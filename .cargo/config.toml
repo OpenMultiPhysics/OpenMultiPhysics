@@ -9,4 +9,4 @@
 # built with `RUSTFLAGS="-C target-feature=-crt-static"` and resolves MSVC runtime DLLs from `lib/runtime` (set on PATH
 # by `omp::platform::init()`).
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "linker=rust-lld"]

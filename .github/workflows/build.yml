@@ -194,19 +194,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         timeout-minutes: 15
         with:
-          fetch-depth: 0     # full parent history and all tags: the app version comes from the newest vX.Y.Z tag (omp-core/build.rs)
+          fetch-depth: 1     # shallow clone; all tags fetched below for version resolution (omp-core/build.rs)
           fetch-tags: true
           submodules: false  # checked out shallowly below only when needed (and skipping the unused cantera submodule)
 
       # ---- per-step artifact caches (WarpBuild runners):
       #   1. prebuilt-v1 (dist/ + repaired wheels + web): reused when only CI workflows, smoke scripts or non-packaged docs change
-      #   2. Each heavy build step restores and saves its own cache immediately upon completion so any later step failure
-      #      or cancellation never discards earlier work:
-      #        omp-bins-v1    (omp + Windows shims + Linux omp-gpu + C++ bridge)  saved right after Build omp + bridge verify
-      #        omp-fmu-v1     (slim libomp_fmu / omp_fmu.dll)                     saved right after Build omp-fmu slim
-      #        omp-gpu-v1     (macOS/Windows omp-gpu)                             saved right after Build omp-gpu
-      #        omp-web-v1     (Linux dist/omp-web with licenses)                  saved right after web portal build + licenses
-      #        pyomp-wheel-v1 (unrepaired maturin wheel in target/wheels)         saved right after Build pyomp wheel
+      #   2. Each heavy build step restores and saves its own cache immediately upon completion using scoped input hashes:
+      #        omp-bins-v1    (omp + Windows shims + shared target/dist/bridge)  keyed on BINS_HASH
+      #        omp-fmu-v1     (slim libomp_fmu / omp_fmu.dll)                    keyed on FMU_HASH
+      #        omp-gpu-v1     (omp-gpu on Linux, macOS, and Windows)             keyed on GPU_HASH
+      #        omp-web-v1     (Linux dist/omp-web with licenses)                 keyed on WEB_HASH
+      #        pyomp-wheel-v1 (unrepaired maturin wheel in target/wheels)        keyed on COMPILE_HASH
       - name: Compute build input hashes
         id: src-hash
         timeout-minutes: 5
@@ -242,20 +241,60 @@ jobs:
           fi
           SHORT_SHA=""
           case "$EFF_VER" in *-rolling) SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo local)" ;; esac
+          CHRONO_SHA="$(git rev-parse HEAD:chrono 2>/dev/null || echo unknown)"
+          SOLIDCRAFT_SHA="$(git rev-parse HEAD:solidcraft 2>/dev/null || echo unknown)"
+          hash_stdin() { (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}'; }
 
-          # Exclude */tests/** and non-embedded crate *.md from COMPILE_HASH; keep LICENSE-MIT, LICENSE-APACHE, and
-          # THIRD_PARTY_NOTICES.md because omp-core/src/docs.rs embeds them via include_str!.
-          COMPILE_HASH="$({
+          # Scoped per-artifact hashes so touching e.g. omp-demos/web/docs does not invalidate omp-gpu or omp-fmu.
+          # Exclude */tests/** and non-embedded crate *.md; keep root LICENSE-MIT, LICENSE-APACHE, and
+          # THIRD_PARTY_NOTICES.md where embedded via include_str!.
+          GPU_HASH="$({
+            echo "profile=${OMP_PROFILE}"
+            echo "rust=${RUST_TOOLCHAIN}"
+            git ls-tree -r HEAD -- Cargo.toml Cargo.lock .cargo/config.toml rust-toolchain.toml lbm mpm vbd omp-gpu \
+              | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
+          } | hash_stdin)"
+          # solidcraft is a submodule (not checked out yet during hash computation), so HEAD:solidcraft covers
+          # solidcraft/vendor/egui and solidcraft/vendor/winit.
+          WEB_HASH="$({
+            echo "profile=${OMP_PROFILE}"
+            echo "rust=${RUST_TOOLCHAIN}"
+            echo "solidcraft=${SOLIDCRAFT_SHA}"
+            git ls-tree -r HEAD -- \
+              Cargo.toml Cargo.lock rust-toolchain.toml web scripts/web_licenses.sh \
+              LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md licenses/fonts \
+              | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
+          } | hash_stdin)"
+          FMU_HASH="$({
             echo "version=${EFF_VER}"
             echo "profile=${OMP_PROFILE}"
             echo "rust=${RUST_TOOLCHAIN}"
-            git rev-parse HEAD:chrono HEAD:solidcraft 2>/dev/null || true
+            echo "chrono=${CHRONO_SHA}"
+            git ls-tree -r HEAD -- \
+              Cargo.toml Cargo.lock .cargo/config.toml rust-toolchain.toml \
+              omp/bridge omp-core mpm vbd cad wbm omp-fmu \
+              | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
+          } | hash_stdin)"
+          BINS_HASH="$({
+            echo "version=${EFF_VER}"
+            echo "profile=${OMP_PROFILE}"
+            echo "rust=${RUST_TOOLCHAIN}"
+            echo "chrono=${CHRONO_SHA}"
+            echo "solidcraft=${SOLIDCRAFT_SHA}"
             git ls-tree -r HEAD -- rust-toolchain.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml \
-              omp-core omp-demos omp-render omp omp-shim omp-gpu cad lbm mpm vbd wbm omp-fmu pyomp web assets \
+              omp-core mpm vbd omp-demos omp-render omp omp-shim cad wbm assets \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
-          } | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
+          } | hash_stdin)"
+          COMPILE_HASH="$({
+            echo "bins=${BINS_HASH}"
+            echo "gpu=${GPU_HASH}"
+            echo "fmu=${FMU_HASH}"
+            echo "web=${WEB_HASH}"
+            git ls-tree -r HEAD -- pyomp \
+              | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
+          } | hash_stdin)"
           PKG_HASH="$({
             echo "compile=${COMPILE_HASH}"
             [ -n "$SHORT_SHA" ] && echo "rolling_sha=${SHORT_SHA}"
@@ -267,13 +306,23 @@ jobs:
               scripts/macos_entitlements.plist \
               scripts/fetch_chrono.sh scripts/fetch_cantera.sh scripts/fetch_ffmpeg.sh \
               scripts/fetch_occt_windows.sh scripts/bridge_dir.sh scripts/web_licenses.sh
-          } | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
+          } | hash_stdin)"
+          echo "chrono_sha=${CHRONO_SHA}" >> "$GITHUB_OUTPUT"
+          echo "gpu_hash=${GPU_HASH}" >> "$GITHUB_OUTPUT"
+          echo "web_hash=${WEB_HASH}" >> "$GITHUB_OUTPUT"
+          echo "fmu_hash=${FMU_HASH}" >> "$GITHUB_OUTPUT"
+          echo "bins_hash=${BINS_HASH}" >> "$GITHUB_OUTPUT"
           echo "compile_hash=${COMPILE_HASH}" >> "$GITHUB_OUTPUT"
           echo "pkg_hash=${PKG_HASH}" >> "$GITHUB_OUTPUT"
           echo "effective version: ${EFF_VER}${SHORT_SHA:+ ($SHORT_SHA)}"
           echo "rust toolchain: ${RUST_TOOLCHAIN}"
-          echo "compile hash (${EFF_VER}): ${COMPILE_HASH}"
-          echo "package hash (${EFF_VER}): ${PKG_HASH}"
+          echo "chrono sha:     ${CHRONO_SHA}"
+          echo "gpu hash:       ${GPU_HASH}"
+          echo "web hash:       ${WEB_HASH}"
+          echo "fmu hash:       ${FMU_HASH}"
+          echo "bins hash:      ${BINS_HASH}"
+          echo "compile hash:   ${COMPILE_HASH}"
+          echo "package hash:   ${PKG_HASH}"
 
       - name: Restore prebuilt package and wheel cache
         if: inputs.skip_prebuilt_cache != true && !matrix.self_hosted
@@ -299,9 +348,8 @@ jobs:
             target/dist/omp-cli.exe
             target/dist/omp-shim.exe
             target/dist/omp-gui-shim.exe
-            target/dist/omp-gpu
-            build/compiled/bridge
-          key: omp-bins-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+            target/dist/bridge
+          key: omp-bins-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.bins_hash }}
 
       - name: Restore omp-fmu cache
         if: inputs.skip_prebuilt_cache != true && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -312,17 +360,17 @@ jobs:
             target/dist/libomp_fmu.so
             target/dist/libomp_fmu.dylib
             target/dist/omp_fmu.dll
-          key: omp-fmu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+          key: omp-fmu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.fmu_hash }}
 
       - name: Restore omp-gpu cache
-        if: runner.os != 'Linux' && inputs.skip_prebuilt_cache != true && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: inputs.skip_prebuilt_cache != true && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
         id: omp-gpu-cache
         uses: WarpBuilds/cache/restore@v2
         with:
           path: |
             target/dist/omp-gpu
             target/dist/omp-gpu.exe
-          key: omp-gpu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+          key: omp-gpu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.gpu_hash }}
 
       - name: Restore web portal cache
         if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && inputs.skip_prebuilt_cache != true && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -330,7 +378,7 @@ jobs:
         uses: WarpBuilds/cache/restore@v2
         with:
           path: dist/omp-web
-          key: omp-web-v1-${{ steps.src-hash.outputs.compile_hash }}
+          key: omp-web-v1-${{ steps.src-hash.outputs.web_hash }}
 
       - name: Restore pyomp wheel cache
         if: inputs.skip_prebuilt_cache != true && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -349,12 +397,12 @@ jobs:
             echo "Per-step build caches for ${{ matrix.name }}:"
             echo "  omp-bins:    ${{ steps.omp-bins-cache.outputs.cache-hit || 'miss' }}"
             echo "  omp-fmu:     ${{ steps.omp-fmu-cache.outputs.cache-hit || 'miss' }}"
-            echo "  omp-gpu:     ${{ steps.omp-gpu-cache.outputs.cache-hit || 'n/a (unified on Linux)' }}"
+            echo "  omp-gpu:     ${{ steps.omp-gpu-cache.outputs.cache-hit || 'miss' }}"
             echo "  omp-web:     ${{ steps.omp-web-cache.outputs.cache-hit || 'n/a' }}"
             echo "  pyomp-wheel: ${{ steps.pyomp-wheel-cache.outputs.cache-hit || 'miss' }}"
-            if [ "${{ steps.omp-bins-cache.outputs.cache-hit }}" = "true" ]; then
-              echo "OMP_BRIDGE_DIR=$PWD/build/compiled/bridge" >> "$GITHUB_ENV"
-              ls -la target/dist build/compiled/bridge 2>/dev/null || true
+            if [ "${{ steps.omp-bins-cache.outputs.cache-hit }}" = "true" ] && [ -f "$PWD/target/dist/bridge/CMakeCache.txt" ]; then
+              echo "OMP_BRIDGE_DIR=$PWD/target/dist/bridge" >> "$GITHUB_ENV"
+              ls -la target/dist target/dist/bridge 2>/dev/null || true
             fi
           fi
 
@@ -379,6 +427,14 @@ jobs:
           retry sudo apt-get "${APT_OPTS[@]}" update
           retry sudo apt-get "${APT_OPTS[@]}" install -y mesa-vulkan-drivers vulkan-tools
 
+      - name: Restore oneMKL cache (Linux)
+        if: runner.os == 'Linux' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        id: linux-mkl-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: /opt/intel/oneapi
+          key: onemkl-linux-x86_64-v1
+
       - name: Dependencies (Linux)
         if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
@@ -397,21 +453,34 @@ jobs:
           [ -n "$OCC_CFG" ] || { echo "::error::OpenCASCADE CMake config not found"; exit 1; }
           echo "OMP_OCC_DIR=$(dirname "$OCC_CFG")" >> "$GITHUB_ENV"
           # Intel oneMKL (Chrono::PardisoMKL sparse direct solver); required for release builds
-          if curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 --max-time 120 \
+          MKL=/opt/intel/oneapi/mkl/latest
+          if [ -f "$MKL/lib/cmake/mkl/MKLConfig.cmake" ]; then
+            echo "== oneMKL restored from cache: $MKL"
+          elif curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 --max-time 120 \
                https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
                | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null \
              && echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
                | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null \
              && retry sudo apt-get "${APT_OPTS[@]}" update \
+               -o Dir::Etc::sourcelist="sources.list.d/oneAPI.list" \
+               -o Dir::Etc::sourceparts="-" \
+               -o APT::Get::List-Cleanup="0" \
              && retry sudo apt-get "${APT_OPTS[@]}" install -y intel-oneapi-mkl-devel; then
-            MKL=/opt/intel/oneapi/mkl/latest
-            echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
-            echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"   # for the bridge build (find_package(Chrono) -> MKL)
-            echo "OMP_EXTRA_LIB_DIRS=$MKL/lib:$MKL/lib/intel64:/opt/intel/oneapi/compiler/latest/lib" >> "$GITHUB_ENV"
+            echo "== oneMKL installed: $MKL"
           else
             echo "::error::oneMKL could not be installed; Chrono::PardisoMKL is required"
             exit 1
           fi
+          echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"   # for the bridge build (find_package(Chrono) -> MKL)
+          echo "OMP_EXTRA_LIB_DIRS=$MKL/lib:$MKL/lib/intel64:/opt/intel/oneapi/compiler/latest/lib" >> "$GITHUB_ENV"
+
+      - name: Save oneMKL cache (Linux)
+        if: runner.os == 'Linux' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.linux-mkl-cache.outputs.cache-hit != 'true'
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: /opt/intel/oneapi
+          key: onemkl-linux-x86_64-v1
 
       - name: Dependencies (macOS)
         if: runner.os == 'macOS' && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -467,8 +536,16 @@ jobs:
           key: vcpkg-${{ matrix.name }}-eigen3-v2
 
       # Intel oneMKL (Chrono::PardisoMKL) + Vulkan headers/loader (Chrono::Sensor Vulkan RT in omp_chrono bridge)
+      - name: Restore oneMKL and Vulkan cache (Windows)
+        if: runner.os == 'Windows' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        id: win-mkl-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: ${{ runner.temp }}/micromamba/envs/mkl
+          key: onemkl-vulkan-${{ matrix.name }}-2026-v1
+
       - name: Install oneMKL and Vulkan (Windows)
-        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.win-mkl-cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
         uses: mamba-org/setup-micromamba@v2.0.5
         with:
@@ -476,8 +553,44 @@ jobs:
           environment-name: mkl
           create-args: mkl-devel=2026.* vulkan-headers libvulkan-loader
           micromamba-root-path: ${{ runner.temp }}/micromamba
-          cache-environment: false   # a restored environment has no package cache, which holds the license files
+          cache-environment: false   # licenses are copied into envs/mkl/conda-licenses below before WarpBuilds/cache saves it
           init-shell: none
+
+      - name: Save oneMKL license texts (Windows)
+        if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.win-mkl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: |
+          ENV_DIR="$(cygpath -u "$RUNNER_TEMP/micromamba/envs/mkl")"
+          mkdir -p "$ENV_DIR/conda-licenses"
+          LIC_COUNT=0
+          for meta in "$ENV_DIR"/conda-meta/*.json; do
+            [ -f "$meta" ] || continue
+            stem="$(basename "$meta" .json)"
+            pkg_dir="$(sed -n 's/.*"extracted_package_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" | head -1 | sed 's|\\\\|/|g')"
+            [ -n "$pkg_dir" ] && pkg_dir="$(cygpath -u "$pkg_dir" 2>/dev/null || printf '%s' "$pkg_dir")"
+            lic_src=""
+            for cand in \
+              "$pkg_dir" \
+              "$(cygpath -u "$RUNNER_TEMP/micromamba/pkgs/$stem" 2>/dev/null || true)"; do
+              if [ -n "$cand" ] && [ -d "$cand/info/licenses" ]; then
+                lic_src="$cand/info/licenses"
+                break
+              fi
+            done
+            if [ -n "$lic_src" ]; then
+              mkdir -p "$ENV_DIR/conda-licenses/$stem"
+              cp -R "$lic_src/." "$ENV_DIR/conda-licenses/$stem/"
+              LIC_COUNT=$((LIC_COUNT + 1))
+            fi
+          done
+          echo "== saved conda-forge license texts for $LIC_COUNT packages in $ENV_DIR/conda-licenses"
+
+      - name: Save oneMKL and Vulkan cache (Windows)
+        if: runner.os == 'Windows' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.win-mkl-cache.outputs.cache-hit != 'true'
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: ${{ runner.temp }}/micromamba/envs/mkl
+          key: onemkl-vulkan-${{ matrix.name }}-2026-v1
 
       - name: Configure oneMKL and Vulkan (Windows)
         if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -604,8 +717,18 @@ jobs:
           key: ${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}
           cache-provider: ${{ matrix.self_hosted && 'github' || 'warpbuild' }}
           cache-on-failure: true
+          cache-workspace-crates: "true"
+          cache-targets: "true"
 
       # ---- Project Chrono: prebuilt release package only (no build from source) --------------------
+      - name: Restore prebuilt Chrono cache
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && !matrix.self_hosted
+        id: chrono-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: build/chrono
+          key: chrono-${{ matrix.name }}-${{ steps.src-hash.outputs.chrono_sha }}
+
       - name: Fetch prebuilt Chrono package
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
@@ -614,7 +737,11 @@ jobs:
           OMP_REQUIRE_EXACT_CHRONO: "1"
         run: |
           retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 10; done; }
-          retry scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the OpenMultiPhysics/chrono release first)"; exit 1; }
+          if [ "${{ steps.chrono-cache.outputs.cache-hit }}" != "true" ]; then
+            retry scripts/fetch_chrono.sh || { echo "::error::no prebuilt Chrono package available (build the OpenMultiPhysics/chrono release first)"; exit 1; }
+          else
+            echo "== Chrono restored from cache (chrono-${{ matrix.name }}-${{ steps.src-hash.outputs.chrono_sha }})"
+          fi
           CFG="$(find build/chrono -name ChronoConfig.cmake 2>/dev/null | head -1)"
           # every package must contain Chrono::Multicore (and its Thrust headers)
           [ -n "$CFG" ] && grep -Eqi 'Chrono_MULTICORE_AVAILABLE[[:space:]]+(ON|TRUE|1)\b' "$CFG" \
@@ -647,6 +774,13 @@ jobs:
           # (also the rolling-develop / latest fallbacks of fetch_chrono.sh) has no such file
           grep -q '^CH_USE_BULLET_DOUBLE=ON' build/chrono/share/chrono/build_options.txt 2>/dev/null \
             || { echo "::error::prebuilt Chrono package was built without double-precision Bullet (CH_USE_BULLET_DOUBLE=ON): push the chrono submodule commit and wait for its release build, then update the submodule pointer"; exit 1; }
+
+      - name: Save prebuilt Chrono cache
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && !matrix.self_hosted && steps.chrono-cache.outputs.cache-hit != 'true'
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: build/chrono
+          key: chrono-${{ matrix.name }}-${{ steps.src-hash.outputs.chrono_sha }}
 
       # ---- Cantera (required: chemistry / gas dynamics) ------------------------------------------------
       # Prebuilt conda-forge package libcantera-devel 3.2.0 (headers, libcantera.a, mechanism data) plus its
@@ -798,22 +932,13 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
             BUILD_ARGS=(build --profile dist -p omp --bin omp-cli -p omp-shim --bin omp-shim --bin omp-gui-shim --locked)
-          elif [ "$RUNNER_OS" = "macOS" ]; then
-            BUILD_ARGS=(build --profile dist -p omp --bin omp --locked)
           else
-            BUILD_ARGS=(build --profile dist -p omp --bin omp -p omp-gpu --bin omp-gpu --locked)
+            BUILD_ARGS=(build --profile dist -p omp --bin omp --locked)
           fi
           cargo "${BUILD_ARGS[@]}" --timings
-          # Replay the exact build-script-executed message (0.3s, zero recompilation) and export OMP_BRIDGE_DIR so
-          # downstream steps (Verify CAD/Cantera, Stage bridge, Package) use this build's bridge.
-          OUT="$(cargo "${BUILD_ARGS[@]}" --message-format=json 2>/dev/null \
-            | grep '"reason":"build-script-executed"' | grep 'OMP_CHRONO_DATA' | tail -1 \
-            | sed -n 's/.*"out_dir":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g')"
-          if [ -n "$OUT" ]; then
-            if command -v cygpath >/dev/null 2>&1; then OUT="$(cygpath -u "$OUT")"; fi
-            [ -f "$OUT/bridge/CMakeCache.txt" ] && echo "OMP_BRIDGE_DIR=$OUT/bridge" >> "$GITHUB_ENV"
-            echo "Exported OMP_BRIDGE_DIR=$OUT/bridge"
-          fi
+          BRIDGE="$(scripts/bridge_dir.sh)"
+          echo "OMP_BRIDGE_DIR=$BRIDGE" >> "$GITHUB_ENV"
+          echo "Exported OMP_BRIDGE_DIR=$BRIDGE"
 
       - name: Upload cargo build timings
         if: always() && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-bins-cache.outputs.cache-hit != 'true'
@@ -857,17 +982,7 @@ jobs:
             exit 1
           fi
 
-      - name: Stage bridge for compiled cache
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-bins-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 5
-        run: |
-          BRIDGE="$(scripts/bridge_dir.sh)"
-          rm -rf build/compiled/bridge
-          mkdir -p build/compiled/bridge
-          cp -R "$BRIDGE/." build/compiled/bridge/
-          echo "OMP_BRIDGE_DIR=$PWD/build/compiled/bridge" >> "$GITHUB_ENV"
-
-      # Save omp core binaries and verified C++ bridge immediately after Build omp finishes.
+      # Save omp core binaries and verified C++ bridge (in-place at target/dist/bridge so CMakeCache.txt paths match).
       - name: Save omp core binaries cache
         if: '!matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != ''true'' && steps.omp-bins-cache.outputs.cache-hit != ''true'''
         uses: WarpBuilds/cache/save@v2
@@ -878,9 +993,8 @@ jobs:
             target/dist/omp-cli.exe
             target/dist/omp-shim.exe
             target/dist/omp-gui-shim.exe
-            target/dist/omp-gpu
-            build/compiled/bridge
-          key: omp-bins-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+            target/dist/bridge
+          key: omp-bins-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.bins_hash }}
 
       # Build omp-fmu separately so omp-core builds with default-features = false (no SolidCraft B-rep kernel),
       # shrinking libomp_fmu from ~357 MB to ~30 MB (~105 MB compressed saved per platform and per exported FMU).
@@ -899,15 +1013,15 @@ jobs:
             target/dist/libomp_fmu.so
             target/dist/libomp_fmu.dylib
             target/dist/omp_fmu.dll
-          key: omp-fmu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+          key: omp-fmu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.fmu_hash }}
 
       # ---- omp-gpu unified GPU compute helper (LBM CFD, MLS-MPM, VBD) -------------------------------
-      # Linux already built and cached omp-gpu in Build omp (dist) above.
+      # Built and cached independently on all platforms (keyed on GPU_HASH, unaffected by Chrono/SolidCraft/omp).
       # Windows: cubecl-cuda -> cubecl-llvm links prebuilt /MD LLVM static libraries, which conflict with
       # the workspace's +crt-static (.cargo/config.toml). Build omp-gpu with the dynamic CRT (/MD); the
       # MSVC runtime DLLs are already bundled in lib/runtime and put on PATH by omp::platform::init().
       - name: Build omp-gpu (dist)
-        if: runner.os != 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-gpu-cache.outputs.cache-hit != 'true'
+        if: steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-gpu-cache.outputs.cache-hit != 'true'
         timeout-minutes: 25
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -917,13 +1031,13 @@ jobs:
           fi
 
       - name: Save omp-gpu cache
-        if: runner.os != 'Linux' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-gpu-cache.outputs.cache-hit != 'true'
+        if: '!matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != ''true'' && steps.omp-gpu-cache.outputs.cache-hit != ''true'''
         uses: WarpBuilds/cache/save@v2
         with:
           path: |
             target/dist/omp-gpu
             target/dist/omp-gpu.exe
-          key: omp-gpu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+          key: omp-gpu-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.gpu_hash }}
 
       - name: Verify omp-gpu --selftest
         if: steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -975,21 +1089,10 @@ jobs:
           fi
 
       # ---- web portal (omp-web, egui on WASM; no Chrono / bridge dependency) -----------------------------------
-      # Only when the crate exists (guarded by file); built once, on Linux. `trunk` bundles it when web/index.html exists.
-      - name: Build web portal (wasm32)
-        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-web-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 25
-        env:
-          RUSTFLAGS: ""
-        run: |
-          if [ ! -f web/Cargo.toml ]; then echo "no web/ crate yet: skipped"; exit 0; fi
-          WEB_PKG="$(sed -n 's/^name *= *"\(.*\)"/\1/p' web/Cargo.toml | head -1)"
-          cargo build --release -p "$WEB_PKG" --target wasm32-unknown-unknown --locked
-          ls -la target/wasm32-unknown-unknown/release/*.wasm
-
+      # Built once, on Linux, directly via `trunk build --release --cargo-profile dist --locked`.
       - name: Bundle web portal (trunk)
         if: runner.os == 'Linux' && hashFiles('web/index.html') != '' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-web-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 20
+        timeout-minutes: 25
         working-directory: web
         env:
           RUSTFLAGS: ""
@@ -997,7 +1100,7 @@ jobs:
         run: |
           wasm-opt --version
           for attempt in 1 2 3 4 5; do
-            if trunk build --release --dist ../dist/omp-web; then
+            if trunk build --release --cargo-profile dist --locked --dist ../dist/omp-web; then
               exit 0
             fi
             echo "::warning::trunk build failed (attempt $attempt/5); clearing trunk tool cache and retrying in 10s"
@@ -1021,7 +1124,7 @@ jobs:
         uses: WarpBuilds/cache/save@v2
         with:
           path: dist/omp-web
-          key: omp-web-v1-${{ steps.src-hash.outputs.compile_hash }}
+          key: omp-web-v1-${{ steps.src-hash.outputs.web_hash }}
 
       - name: Upload web portal
         if: runner.os == 'Linux' && hashFiles('web/index.html') != ''
@@ -1284,11 +1387,17 @@ jobs:
       - name: Test pyomp wheel (clean environment)
         timeout-minutes: 30
         run: |
-          python -m venv "$RUNNER_TEMP/pyvenv"
           if [ "$RUNNER_OS" = "Windows" ]; then VBIN="$(cygpath -u "$RUNNER_TEMP")/pyvenv/Scripts"; else VBIN="$RUNNER_TEMP/pyvenv/bin"; fi
+          WHL="$(ls dist/wheels/pyomp-*.whl | head -1)"
           retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
-          retry "$VBIN/python" -m pip install --upgrade --retries 5 --timeout 60 pip
-          retry "$VBIN/python" -m pip install --retries 5 --timeout 60 "$(ls dist/wheels/pyomp-*.whl | head -1)" pytest pandas fmpy
+          if command -v uv >/dev/null 2>&1 || python -m pip install --quiet --retries 5 --timeout 60 uv; then
+            uv venv "$RUNNER_TEMP/pyvenv"
+            retry uv pip install --python "$VBIN/python" "$WHL" pytest pandas fmpy
+          else
+            python -m venv "$RUNNER_TEMP/pyvenv"
+            retry "$VBIN/python" -m pip install --upgrade --retries 5 --timeout 60 pip
+            retry "$VBIN/python" -m pip install --retries 5 --timeout 60 "$WHL" pytest pandas fmpy
+          fi
           REPO="$PWD"
           mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
           export CLEAN_RUN_PATH="$VBIN"
@@ -1359,7 +1468,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         timeout-minutes: 10
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           fetch-tags: true
           submodules: false
       - name: Restore FabKit OpenUSD assets cache

@@ -36,7 +36,7 @@ flate2 = "1.1"
 image = { version = "0.25", default-features = false }
 libc = "0.2"
 num-complex = "0.4"
-objc2-metal = { version = "0.3", features = ["MTLDevice"] }
+objc2-metal = { version = "0.3", features = ["MTLDevice", "MTLLibrary"] }
 pollster = "1"
 rand = "0.9"
 rand_chacha = "0.9"
@@ -48,7 +48,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
 ureq = "3"
-wgpu = "30"
+wgpu = { version = "30", features = ["fragile-send-sync-non-atomic-wasm", "spirv"] }
 wgpu-hal = "30"
 
 # `--release` is the local development profile: incremental, no LTO and many codegen units, so an edit of a workspace
@@ -104,6 +104,18 @@ strip = "symbols"
 opt-level = "s"
 
 [profile.dist.package.omp-shim]
+opt-level = "s"
+
+[profile.dist.package.schemars]
+opt-level = "s"
+
+[profile.dist.package.serde_path_to_error]
+opt-level = "s"
+
+[profile.dist.package.solidcraft-ui-kit]
+opt-level = "s"
+
+[profile.dist.package.solidcraft-ui-egui]
 opt-level = "s"
 
 # SolidCraft's vendored egui 0.37 patchset (keeps egui-wgpu, glow and embedded CAD viewport callbacks aligned).

@@ -4985,6 +4985,8 @@ impl MpmGpuEngine {
             mean_pressure,
             max_plastic_strain,
             mean_density,
+            dissipation_energy: 0.0,
+            dissipation_power: 0.0,
         })
     }
 

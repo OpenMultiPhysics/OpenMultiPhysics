@@ -7,14 +7,15 @@
 //! elastic cables/rods with augmented penalty rigid-body contact and Coulomb friction.
 
 pub mod link;
-pub mod solver;
+
+pub use ::vbd::{coloring, constraints, cpu, protocol};
 
 use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};
 use crate::issue::Issue;
 use crate::model::{Project, StudyKind};
 use crate::params::P;
 
-use self::solver::{BodyKind, PinMode};
+use ::vbd::constraints::{BodyKind, PinMode};
 
 /// Component kind identifier for Unified VBD deformable bodies.
 pub const VBD_BODY: &str = "vbd_body";

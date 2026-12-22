@@ -64,6 +64,11 @@ pub struct MpmCpuEngine {
     pub total_mass: f64,
     pub last_max_speed: f64,
     pub mesh_sdfs: Vec<MeshSdfGrid>,
+    mu0_base: f64,
+    lam0_base: f64,
+    temp_scale: f64,
+    last_diss_energy: f64,
+    last_diss_power: f64,
     grid_m_bits: Vec<AtomicU64>,
     grid_px_bits: Vec<AtomicU64>,
     grid_py_bits: Vec<AtomicU64>,
@@ -104,6 +109,9 @@ impl MpmCpuEngine {
         let imp_len = if params.solver_mode == SolverMode::Implicit { n_nodes } else { 0 };
         let mk_atomics = || (0..n_nodes).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
 
+        let mu0_base = cfg.mu0;
+        let lam0_base = cfg.lam0;
+
         Ok(Self {
             params,
             cfg,
@@ -120,6 +128,11 @@ impl MpmCpuEngine {
             total_mass,
             last_max_speed,
             mesh_sdfs: Vec::new(),
+            mu0_base,
+            lam0_base,
+            temp_scale: 1.0,
+            last_diss_energy: 0.0,
+            last_diss_power: 0.0,
             grid_m_bits: mk_atomics(),
             grid_px_bits: mk_atomics(),
             grid_py_bits: mk_atomics(),
@@ -160,12 +173,49 @@ impl MpmCpuEngine {
         self.x.len()
     }
 
+    /// Scales elastic Lamé moduli (`mu0`, `lam0`) by
+    /// `scale = clamp(1 + temp_tc * (T - 293.15 K), 0.05, 10.0)` for thermo-mechanical coupling.
+    /// The dimensionless Drucker–Prager friction slope `alpha_dp` depends on `phi`, not modulus,
+    /// so it is intentionally left unscaled.
+    /// No-op when `scale` is unchanged (zero overhead for default `temp_tc == 0.0`).
+    pub fn set_temp_scale(&mut self, scale: f64) {
+        if !scale.is_finite() {
+            return;
+        }
+        let s = scale.clamp(0.05, 10.0);
+        if (s - self.temp_scale).abs() <= 1e-12 {
+            return;
+        }
+        self.temp_scale = s;
+        self.cfg.mu0 = self.mu0_base * s;
+        self.cfg.lam0 = self.lam0_base * s;
+        let stiff = match self.params.material {
+            MaterialKind::Snow if self.params.hardening > 0.0 => 20.0_f64.min(self.params.hardening.exp()),
+            _ => 1.0,
+        };
+        let bulk_eff = self.cfg.lam0 + (2.0 / 3.0) * self.cfg.mu0;
+        self.cfg.p_wave_speed = ((stiff * (self.cfg.lam0 + 2.0 * self.cfg.mu0)) / self.params.rho).sqrt();
+        let eff_mod = match self.params.material {
+            MaterialKind::Viscous => self.cfg.bulk,
+            _ => stiff * (self.cfg.lam0 + 2.0 * self.cfg.mu0).max(1.5 * bulk_eff),
+        };
+        self.cfg.implicit_wave_speed_sq = eff_mod / self.params.rho;
+        let (shear_sq, lame_sq) = match self.params.material {
+            MaterialKind::Viscous => (0.0, self.cfg.bulk / self.params.rho),
+            _ => (stiff * self.cfg.mu0 / self.params.rho, stiff * self.cfg.lam0 / self.params.rho),
+        };
+        self.cfg.implicit_shear_speed_sq = shear_sq;
+        self.cfg.implicit_lame_speed_sq = lame_sq;
+    }
+
     /// Advances over macro interval `dt` [s] in CFL-stable substeps and returns `(stats, wrenches)`.
     pub fn step_macro(&mut self, dt: f64, bodies: &[RigidBodyState]) -> Result<(StepStats, Vec<RigidWrench>), String> {
         if !(dt.is_finite() && dt >= 0.0) {
             return Err("step dt must be finite and >= 0".into());
         }
         if dt == 0.0 {
+            self.last_diss_energy = 0.0;
+            self.last_diss_power = 0.0;
             let stats = self.stats(0);
             let wrenches = bodies.iter().map(|b| RigidWrench { id: b.id, force: [0.0; 3], torque: [0.0; 3] }).collect();
             return Ok((stats, wrenches));
@@ -178,9 +228,11 @@ impl MpmCpuEngine {
         let (n_sub, dt_sub) = self.params.substeps_for(&self.cfg, dt, self.last_max_speed.max(body_max_v));
         let mut impulse_acc = vec![([0.0_f64; 3], [0.0_f64; 3]); bodies.len()];
         let mut body_step = bodies.to_vec();
+        let mut e_diss_total = 0.0_f64;
 
         for sub in 0..n_sub {
-            self.step_sub(dt_sub, &body_step, &mut impulse_acc);
+            let (_mass_sum, e_diss) = self.step_sub_inner(dt_sub, &body_step, &mut impulse_acc);
+            e_diss_total += e_diss;
             // Advance kinematic body proxy linearly across substeps for smoother contact timing.
             if sub + 1 < n_sub {
                 for b in &mut body_step {
@@ -196,6 +248,8 @@ impl MpmCpuEngine {
         self.total_substeps += u64::from(n_sub);
 
         let inv_dt = 1.0 / dt;
+        self.last_diss_energy = if e_diss_total.is_finite() { e_diss_total.max(0.0) } else { 0.0 };
+        self.last_diss_power = self.last_diss_energy * inv_dt;
         let wrenches = bodies
             .iter()
             .zip(impulse_acc.iter())
@@ -213,6 +267,15 @@ impl MpmCpuEngine {
 
     /// Executes one explicit MLS-MPM substep `dt` and returns P2G grid mass sum for diagnostics.
     pub fn step_sub(&mut self, dt: f64, bodies: &[RigidBodyState], impulse_acc: &mut [([f64; 3], [f64; 3])]) -> f64 {
+        self.step_sub_inner(dt, bodies, impulse_acc).0
+    }
+
+    fn step_sub_inner(
+        &mut self,
+        dt: f64,
+        bodies: &[RigidBodyState],
+        impulse_acc: &mut [([f64; 3], [f64; 3])],
+    ) -> (f64, f64) {
         let n_p = self.x.len();
         let dx = self.params.dx;
         let inv_dx = 1.0 / dx;
@@ -415,21 +478,21 @@ impl MpmCpuEngine {
 
         let grid_m = &self.grid_m;
         let mesh_sdfs = &self.mesh_sdfs;
-        let step_impulses = self
+        let (step_impulses, e_diss_grid) = self
             .grid_vx
             .par_iter_mut()
             .zip(self.grid_vy.par_iter_mut())
             .zip(self.grid_vz.par_iter_mut())
             .enumerate()
             .fold(
-                || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                |mut imp_loc, (nidx, ((vx_o, vy_o), vz_o))| {
+                || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                |(mut imp_loc, mut ed), (nidx, ((vx_o, vy_o), vz_o))| {
                     let mi = grid_m[nidx];
                     if mi <= 1e-18 {
                         *vx_o = 0.0;
                         *vy_o = 0.0;
                         *vz_o = 0.0;
-                        return imp_loc;
+                        return (imp_loc, ed);
                     }
                     let mut vi = [*vx_o, *vy_o, *vz_o];
 
@@ -457,6 +520,11 @@ impl MpmCpuEngine {
                                     let s = mu_b * vn / vt_n;
                                     [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
                                 };
+                                let vrel2 = vrel[0] * vrel[0] + vrel[1] * vrel[1] + vrel[2] * vrel[2];
+                                let vrn2 = vrel_new[0] * vrel_new[0]
+                                    + vrel_new[1] * vrel_new[1]
+                                    + vrel_new[2] * vrel_new[2];
+                                ed += (0.5 * mi * (vrel2 - vrn2)).max(0.0);
                                 let vi_new = [vb[0] + vrel_new[0], vb[1] + vrel_new[1], vb[2] + vrel_new[2]];
                                 let dp = [mi * (vi_new[0] - vi[0]), mi * (vi_new[1] - vi[1]), mi * (vi_new[2] - vi[2])];
                                 vi = vi_new;
@@ -476,6 +544,8 @@ impl MpmCpuEngine {
                     //   normal velocity and applies Coulomb friction against that removed normal velocity
                     //   (`floor_mu` on `floor_face`, `side_mu` on lateral/top faces), so the total friction
                     //   impulse is the friction coefficient times the normal impulse of the wall.
+                    // - Dissipation counts only the tangential kinetic energy removed by Coulomb friction
+                    //   (the friction work); the normal velocity removed is the wall reaction and is not counted.
                     let idx_a = [ix, iy, iz];
                     for ax in 0..3 {
                         let (wall_n, apply_fric, wall_mu) = if idx_a[ax] <= 3 {
@@ -494,7 +564,8 @@ impl MpmCpuEngine {
                             if vn < 0.0 {
                                 vi[ax] = 0.0;
                                 if apply_fric && wall_mu > 0.0 {
-                                    let vt_n = (vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2]).sqrt();
+                                    let v2_before = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                                    let vt_n = v2_before.sqrt();
                                     if vt_n <= -wall_mu * vn || vt_n < 1e-12 {
                                         vi = [0.0; 3];
                                     } else {
@@ -503,6 +574,8 @@ impl MpmCpuEngine {
                                         vi[1] *= s;
                                         vi[2] *= s;
                                     }
+                                    let v2_after = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                                    ed += (0.5 * mi * (v2_before - v2_after)).max(0.0);
                                 }
                             }
                         }
@@ -511,12 +584,12 @@ impl MpmCpuEngine {
                     *vx_o = vi[0];
                     *vy_o = vi[1];
                     *vz_o = vi[2];
-                    imp_loc
+                    (imp_loc, ed)
                 },
             )
             .reduce(
-                || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                |mut ia, ib| {
+                || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                |(mut ia, ea), (ib, eb)| {
                     for k in 0..nb {
                         ia[k].0[0] += ib[k].0[0];
                         ia[k].0[1] += ib[k].0[1];
@@ -525,7 +598,7 @@ impl MpmCpuEngine {
                         ia[k].1[1] += ib[k].1[1];
                         ia[k].1[2] += ib[k].1[2];
                     }
-                    ia
+                    (ia, ea + eb)
                 },
             );
 
@@ -540,6 +613,8 @@ impl MpmCpuEngine {
 
         // 4. G2P: gather velocity + APIC C_p, advect x_p, constitutive return mapping & tau cache
         let alpha_dp = self.cfg.alpha_dp;
+        let vol0 = self.vol0;
+        let viscosity = self.params.viscosity;
         let c_scale = 4.0 * inv_dx * inv_dx;
         let pad = 1e-5 * dx;
         let gvx = &self.grid_vx;
@@ -549,7 +624,7 @@ impl MpmCpuEngine {
         let g2p_particle = |((((xp, vp), cp), fp), (jpp, taup)): (
             (((&mut [f64; 3], &mut [f64; 3]), &mut [[f64; 3]; 3]), &mut [[f64; 3]; 3]),
             (&mut f64, &mut [f64; 6]),
-        )| {
+        )| -> f64 {
             let up = [(xp[0] - origin[0]) * inv_dx, (xp[1] - origin[1]) * inv_dx, (xp[2] - origin[2]) * inv_dx];
             let bx = (up[0] - 0.5).floor() as isize;
             let by = (up[1] - 0.5).floor() as isize;
@@ -653,6 +728,7 @@ impl MpmCpuEngine {
             match material {
                 MaterialKind::SoftSolid => {
                     *fp = f_tr;
+                    0.0
                 }
                 MaterialKind::Snow => {
                     let (u, sig, v_mat) = svd3_f64(f_tr);
@@ -678,6 +754,14 @@ impl MpmCpuEngine {
                         2.0 * mu_e * sig_c[2] * (sig_c[2] - 1.0) + vol_term,
                     ];
                     *taup = u_diag_ut_sym_f64(u, diag);
+                    // Plastic compaction energy drop Psi(sig) - Psi(sig_c) [J] (Stomakhin 2013 FCR).
+                    let psi_tr = mu_e
+                        * ((sig[0] - 1.0).powi(2) + (sig[1] - 1.0).powi(2) + (sig[2] - 1.0).powi(2))
+                        + 0.5 * lam_e * (det_tr - 1.0).powi(2);
+                    let psi_c = mu_e
+                        * ((sig_c[0] - 1.0).powi(2) + (sig_c[1] - 1.0).powi(2) + (sig_c[2] - 1.0).powi(2))
+                        + 0.5 * lam_e * (je - 1.0).powi(2);
+                    (vol0 * (psi_tr - psi_c)).max(0.0)
                 }
                 MaterialKind::Sand => {
                     let (u, sig, v_mat) = svd3_f64(f_tr);
@@ -709,24 +793,44 @@ impl MpmCpuEngine {
                         2.0 * mu0 * eps_new[2] + lam0 * tr_en,
                     ];
                     *taup = u_diag_ut_sym_f64(u, diag);
+                    // Hencky elastic strain energy released by Drucker-Prager return mapping [J].
+                    let psi_tr = mu0 * (eps[0] * eps[0] + eps[1] * eps[1] + eps[2] * eps[2]) + 0.5 * lam0 * tr_e * tr_e;
+                    let psi_en = mu0 * (eps_new[0] * eps_new[0] + eps_new[1] * eps_new[1] + eps_new[2] * eps_new[2])
+                        + 0.5 * lam0 * tr_en * tr_en;
+                    (vol0 * (psi_tr - psi_en)).max(0.0)
                 }
                 MaterialKind::Viscous => {
                     let j_new = (mat3_det_f64(inc) * *jpp).clamp(0.2, 5.0);
                     *jpp = j_new;
                     let s = j_new.cbrt();
                     *fp = [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]];
+                    // Newtonian deviatoric viscous dissipation V_p * 2 * mu * ||D'||_F^2 * dt [J].
+                    if viscosity > 0.0 {
+                        let tr_d = c_new[0][0] + c_new[1][1] + c_new[2][2];
+                        let d00 = c_new[0][0] - tr_d / 3.0;
+                        let d11 = c_new[1][1] - tr_d / 3.0;
+                        let d22 = c_new[2][2] - tr_d / 3.0;
+                        let d01 = 0.5 * (c_new[0][1] + c_new[1][0]);
+                        let d02 = 0.5 * (c_new[0][2] + c_new[2][0]);
+                        let d12 = 0.5 * (c_new[1][2] + c_new[2][1]);
+                        let frob2 = d00 * d00 + d11 * d11 + d22 * d22 + 2.0 * (d01 * d01 + d02 * d02 + d12 * d12);
+                        (vol0 * j_new * 2.0 * viscosity * frob2 * dt).max(0.0)
+                    } else {
+                        0.0
+                    }
                 }
             }
         };
 
-        if n_p >= PARALLEL_THRESHOLD {
+        let e_diss_constitutive: f64 = if n_p >= PARALLEL_THRESHOLD {
             self.x
                 .par_iter_mut()
                 .zip(self.v.par_iter_mut())
                 .zip(self.c.par_iter_mut())
                 .zip(self.f.par_iter_mut())
                 .zip(self.jp.par_iter_mut().zip(self.tau.par_iter_mut()))
-                .for_each(g2p_particle);
+                .map(g2p_particle)
+                .sum()
         } else {
             self.x
                 .iter_mut()
@@ -734,12 +838,14 @@ impl MpmCpuEngine {
                 .zip(self.c.iter_mut())
                 .zip(self.f.iter_mut())
                 .zip(self.jp.iter_mut().zip(self.tau.iter_mut()))
-                .for_each(g2p_particle);
-        }
+                .map(g2p_particle)
+                .sum()
+        };
 
         // 5. Particle-level rigid-body SDF non-penetration & Coulomb friction projection at end-of-substep
         // pose: prevents thin blades (thickness <= dx) from tunneling between Eulerian grid nodes while
         // preserving exact Newton's 3rd-law impulse balance on coupled rigid bodies.
+        let mut e_diss_part = 0.0_f64;
         if !bodies.is_empty() {
             let mut bodies_next = bodies.to_vec();
             for b in &mut bodies_next {
@@ -749,106 +855,108 @@ impl MpmCpuEngine {
                 b.quat = advance_quat_f64(b.quat, b.angvel, dt);
             }
             let eps_surf = 1e-4 * dx;
-            let project_particle =
-                |loc: &mut Vec<([f64; 3], [f64; 3])>, ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
-                    let mut xn = *xp;
-                    let mut vn = *vp;
-                    let xo = [xn[0] - dt * vn[0], xn[1] - dt * vn[1], xn[2] - dt * vn[2]];
-                    let mut hit_any = false;
-                    for (bi, (b_old, b_next)) in bodies.iter().zip(bodies_next.iter()).enumerate() {
-                        let (phi_new, n_new) = eval_body_sdf_with_registry_f64(b_next, xn, mesh_sdfs);
-                        if phi_new < 0.0 {
-                            hit_any = true;
-                            let (phi_old, n_old) = eval_body_sdf_with_registry_f64(b_old, xo, mesh_sdfs);
-                            let dot_n = n_new[0] * n_old[0] + n_new[1] * n_old[1] + n_new[2] * n_old[2];
-                            let n_push = if phi_old >= -eps_surf && dot_n < 0.0 {
-                                let r_old = [xo[0] - b_old.pos[0], xo[1] - b_old.pos[1], xo[2] - b_old.pos[2]];
-                                let wcr_old = cross_f64(b_old.angvel, r_old);
-                                let vb_old =
-                                    [b_old.vel[0] + wcr_old[0], b_old.vel[1] + wcr_old[1], b_old.vel[2] + wcr_old[2]];
-                                xn = [
-                                    xo[0] + dt * vb_old[0] + eps_surf * n_old[0],
-                                    xo[1] + dt * vb_old[1] + eps_surf * n_old[1],
-                                    xo[2] + dt * vb_old[2] + eps_surf * n_old[2],
-                                ];
-                                n_old
+            let project_particle = |loc: &mut Vec<([f64; 3], [f64; 3])>,
+                                    ed: &mut f64,
+                                    ((xp, vp), &mp): ((&mut [f64; 3], &mut [f64; 3]), &f64)| {
+                let mut xn = *xp;
+                let mut vn = *vp;
+                let xo = [xn[0] - dt * vn[0], xn[1] - dt * vn[1], xn[2] - dt * vn[2]];
+                let mut hit_any = false;
+                for (bi, (b_old, b_next)) in bodies.iter().zip(bodies_next.iter()).enumerate() {
+                    let (phi_new, n_new) = eval_body_sdf_with_registry_f64(b_next, xn, mesh_sdfs);
+                    if phi_new < 0.0 {
+                        hit_any = true;
+                        let (phi_old, n_old) = eval_body_sdf_with_registry_f64(b_old, xo, mesh_sdfs);
+                        let dot_n = n_new[0] * n_old[0] + n_new[1] * n_old[1] + n_new[2] * n_old[2];
+                        let n_push = if phi_old >= -eps_surf && dot_n < 0.0 {
+                            let r_old = [xo[0] - b_old.pos[0], xo[1] - b_old.pos[1], xo[2] - b_old.pos[2]];
+                            let wcr_old = cross_f64(b_old.angvel, r_old);
+                            let vb_old =
+                                [b_old.vel[0] + wcr_old[0], b_old.vel[1] + wcr_old[1], b_old.vel[2] + wcr_old[2]];
+                            xn = [
+                                xo[0] + dt * vb_old[0] + eps_surf * n_old[0],
+                                xo[1] + dt * vb_old[1] + eps_surf * n_old[1],
+                                xo[2] + dt * vb_old[2] + eps_surf * n_old[2],
+                            ];
+                            n_old
+                        } else {
+                            let push = -phi_new + eps_surf;
+                            xn[0] += push * n_new[0];
+                            xn[1] += push * n_new[1];
+                            xn[2] += push * n_new[2];
+                            n_new
+                        };
+                        let r_arm = [xn[0] - b_next.pos[0], xn[1] - b_next.pos[1], xn[2] - b_next.pos[2]];
+                        let wcr = cross_f64(b_next.angvel, r_arm);
+                        let vb = [b_next.vel[0] + wcr[0], b_next.vel[1] + wcr[1], b_next.vel[2] + wcr[2]];
+                        let vrel = [vn[0] - vb[0], vn[1] - vb[1], vn[2] - vb[2]];
+                        let vn_n = vrel[0] * n_push[0] + vrel[1] * n_push[1] + vrel[2] * n_push[2];
+                        if vn_n < 0.0 {
+                            let vt =
+                                [vrel[0] - vn_n * n_push[0], vrel[1] - vn_n * n_push[1], vrel[2] - vn_n * n_push[2]];
+                            let vt_n = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
+                            let mu_b = b_next.mu.max(0.0);
+                            let vrn = if vt_n <= -mu_b * vn_n || vt_n < 1e-12 {
+                                [0.0; 3]
                             } else {
-                                let push = -phi_new + eps_surf;
-                                xn[0] += push * n_new[0];
-                                xn[1] += push * n_new[1];
-                                xn[2] += push * n_new[2];
-                                n_new
+                                let s = mu_b * vn_n / vt_n;
+                                [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
                             };
-                            let r_arm = [xn[0] - b_next.pos[0], xn[1] - b_next.pos[1], xn[2] - b_next.pos[2]];
-                            let wcr = cross_f64(b_next.angvel, r_arm);
-                            let vb = [b_next.vel[0] + wcr[0], b_next.vel[1] + wcr[1], b_next.vel[2] + wcr[2]];
-                            let vrel = [vn[0] - vb[0], vn[1] - vb[1], vn[2] - vb[2]];
-                            let vn_n = vrel[0] * n_push[0] + vrel[1] * n_push[1] + vrel[2] * n_push[2];
-                            if vn_n < 0.0 {
-                                let vt = [
-                                    vrel[0] - vn_n * n_push[0],
-                                    vrel[1] - vn_n * n_push[1],
-                                    vrel[2] - vn_n * n_push[2],
-                                ];
-                                let vt_n = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
-                                let mu_b = b_next.mu.max(0.0);
-                                let vrn = if vt_n <= -mu_b * vn_n || vt_n < 1e-12 {
-                                    [0.0; 3]
-                                } else {
-                                    let s = mu_b * vn_n / vt_n;
-                                    [vt[0] + s * vt[0], vt[1] + s * vt[1], vt[2] + s * vt[2]]
-                                };
-                                let v_after = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
-                                let dp =
-                                    [mp * (v_after[0] - vn[0]), mp * (v_after[1] - vn[1]), mp * (v_after[2] - vn[2])];
-                                vn = v_after;
-                                let tq = cross_f64(r_arm, dp);
-                                for a in 0..3 {
-                                    loc[bi].0[a] -= dp[a];
-                                    loc[bi].1[a] -= tq[a];
-                                }
+                            let vrel2 = vrel[0] * vrel[0] + vrel[1] * vrel[1] + vrel[2] * vrel[2];
+                            let vrn2 = vrn[0] * vrn[0] + vrn[1] * vrn[1] + vrn[2] * vrn[2];
+                            *ed += (0.5 * mp * (vrel2 - vrn2)).max(0.0);
+                            let v_after = [vb[0] + vrn[0], vb[1] + vrn[1], vb[2] + vrn[2]];
+                            let dp = [mp * (v_after[0] - vn[0]), mp * (v_after[1] - vn[1]), mp * (v_after[2] - vn[2])];
+                            vn = v_after;
+                            let tq = cross_f64(r_arm, dp);
+                            for a in 0..3 {
+                                loc[bi].0[a] -= dp[a];
+                                loc[bi].1[a] -= tq[a];
                             }
                         }
                     }
-                    if hit_any {
-                        for a in 0..3 {
-                            xn[a] = xn[a].clamp(box_min[a] + pad, box_max[a] - pad);
-                        }
-                        *xp = xn;
-                        *vp = vn;
+                }
+                if hit_any {
+                    for a in 0..3 {
+                        xn[a] = xn[a].clamp(box_min[a] + pad, box_max[a] - pad);
                     }
-                };
-            let part_imp = if n_p >= PARALLEL_THRESHOLD {
+                    *xp = xn;
+                    *vp = vn;
+                }
+            };
+            let (part_imp, part_ed) = if n_p >= PARALLEL_THRESHOLD {
                 self.x
                     .par_iter_mut()
                     .zip(self.v.par_iter_mut())
                     .zip(self.m.par_iter())
                     .fold(
-                        || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                        |mut loc, item| {
-                            project_particle(&mut loc, item);
-                            loc
+                        || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                        |(mut loc, mut ed), item| {
+                            project_particle(&mut loc, &mut ed, item);
+                            (loc, ed)
                         },
                     )
                     .reduce(
-                        || vec![([0.0_f64; 3], [0.0_f64; 3]); nb],
-                        |mut a, b| {
+                        || (vec![([0.0_f64; 3], [0.0_f64; 3]); nb], 0.0_f64),
+                        |(mut a, ea), (b, eb)| {
                             for k in 0..nb {
                                 for j in 0..3 {
                                     a[k].0[j] += b[k].0[j];
                                     a[k].1[j] += b[k].1[j];
                                 }
                             }
-                            a
+                            (a, ea + eb)
                         },
                     )
             } else {
                 let mut loc = vec![([0.0_f64; 3], [0.0_f64; 3]); nb];
+                let mut ed = 0.0_f64;
                 for item in self.x.iter_mut().zip(self.v.iter_mut()).zip(self.m.iter()) {
-                    project_particle(&mut loc, item);
+                    project_particle(&mut loc, &mut ed, item);
                 }
-                loc
+                (loc, ed)
             };
+            e_diss_part = part_ed;
             for k in 0..nb {
                 for j in 0..3 {
                     impulse_acc[k].0[j] += part_imp[k].0[j];
@@ -857,7 +965,7 @@ impl MpmCpuEngine {
             }
         }
 
-        p2g_mass_sum
+        (p2g_mass_sum, e_diss_grid + e_diss_constitutive + e_diss_part)
     }
 
     /// Computes summary energy, center of mass, peak speed, particle bounding box, mean
@@ -983,6 +1091,8 @@ impl MpmCpuEngine {
             mean_pressure: sum_p * inv_n,
             max_plastic_strain: max_ep,
             mean_density: sum_rho * inv_n,
+            dissipation_energy: self.last_diss_energy,
+            dissipation_power: self.last_diss_power,
         }
     }
 

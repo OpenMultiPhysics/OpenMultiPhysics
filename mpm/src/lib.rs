@@ -12,14 +12,18 @@
 //!   Minimal Branching and Elementary Floating Point Operations," UW-Madison TR1690, 2011.
 
 pub mod cpu;
+#[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
 pub mod gpu_rt;
 pub mod materials;
 pub mod protocol;
+#[cfg(feature = "gpu")]
 pub mod selftest;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(feature = "gpu")]
 fn print_usage() {
     println!(
         "omp-mpm {} (OpenMultiPhysics MLS-MPM Continuum & Granular Engine)\n\
@@ -42,6 +46,7 @@ fn print_usage() {
 
 /// Shared CLI entry point used by both the standalone `omp-mpm` executable and the unified
 /// multi-call `omp-gpu` helper (`omp-gpu mpm ...`).
+#[cfg(feature = "gpu")]
 pub fn run_cli(args: &[String]) -> std::process::ExitCode {
     use std::io::ErrorKind;
     use std::process::ExitCode;

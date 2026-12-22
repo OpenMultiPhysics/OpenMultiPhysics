@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 lbm = { path = "../lbm" }
-mpm = { path = "../mpm" }
-vbd = { path = "../vbd" }
+mpm = { path = "../mpm", features = ["gpu"] }
+vbd = { path = "../vbd", features = ["gpu"] }
 
 [lints]
 workspace = true

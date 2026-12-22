@@ -11,10 +11,10 @@
 //! - Stomakhin et al. (2013), *A Material Point Method for Snow Simulation*
 //!   (ACM Trans. Graph. 32(4), SIGGRAPH).
 
-pub mod cpu_fallback;
 pub mod link;
 pub mod named_links;
 
+pub use ::mpm::{cpu, materials, protocol};
 pub use named_links::{named_body_links, unmatched_body_link_warnings};
 
 use crate::comp_def::{Cat, CompDef, Dim, Domain, Side, interface};

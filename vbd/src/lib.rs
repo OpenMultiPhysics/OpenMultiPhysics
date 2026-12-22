@@ -17,6 +17,7 @@
 pub mod coloring;
 pub mod constraints;
 pub mod cpu;
+#[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod protocol;
 
@@ -24,6 +25,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Shared CLI entry point used by both the standalone `omp-vbd` executable and the unified
 /// multi-call `omp-gpu` helper (`omp-gpu vbd ...`).
+#[cfg(feature = "gpu")]
 pub fn run_cli(args: &[String]) -> std::process::ExitCode {
     use std::io::ErrorKind;
     use std::process::ExitCode;

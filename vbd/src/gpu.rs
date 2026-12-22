@@ -3059,6 +3059,7 @@ impl GpuVbdSolver {
             com,
             max_disp: 0.0,
             min_det_f: 1.0,
+            dissipation_power: 0.0,
         };
 
         Ok(Self {
@@ -3498,7 +3499,15 @@ impl GpuVbdSolver {
         };
 
         self.last_stats =
-            VbdStepStats { vertex_count: nv, kinetic_energy: ke, elastic_energy: pe, com, max_disp, min_det_f };
+            VbdStepStats {
+                vertex_count: nv,
+                kinetic_energy: ke,
+                elastic_energy: pe,
+                com,
+                max_disp,
+                min_det_f,
+                dissipation_power: 0.0,
+            };
 
         let mut wrenches = vec![[0.0; 6]; nc];
         if nc > 0 {

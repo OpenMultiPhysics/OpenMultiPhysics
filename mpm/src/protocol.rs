@@ -5,7 +5,9 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::cpu::MpmCpuEngine;
+#[cfg(feature = "gpu")]
 use crate::gpu::MpmGpuEngine;
+#[cfg(feature = "gpu")]
 use crate::gpu_rt::{BackendKind, DeviceInfo, RuntimeKind, available_runtimes, enumerate_devices};
 use crate::materials::{BackendChoice, MeshSdfGrid, MpmParams, RigidBodyState, RigidWrench, StepStats};
 
@@ -15,27 +17,40 @@ pub const MAX_SNAPSHOT_PARTICLES: usize = 20_000;
 
 /// Unified solver dispatch across CubeCL GPU and Rayon CPU backends.
 pub enum MpmSolver {
+    #[cfg(feature = "gpu")]
     Gpu(MpmGpuEngine),
     Cpu(MpmCpuEngine),
 }
 
 impl MpmSolver {
     pub fn init(params: MpmParams, backend: BackendChoice, device_id: i32) -> Result<Self, String> {
-        match backend {
-            BackendChoice::Cpu => Ok(Self::Cpu(MpmCpuEngine::new(params)?)),
-            BackendChoice::Gpu => Ok(Self::Gpu(MpmGpuEngine::new(params, device_id, true)?)),
-            BackendChoice::Auto => match MpmGpuEngine::new(params.clone(), device_id, true) {
-                Ok(gpu) => Ok(Self::Gpu(gpu)),
-                Err(gpu_err) => {
-                    eprintln!("omp-mpm: GPU unavailable ({gpu_err}); falling back to Rayon CPU");
-                    Ok(Self::Cpu(MpmCpuEngine::new(params)?))
-                }
-            },
+        #[cfg(feature = "gpu")]
+        {
+            match backend {
+                BackendChoice::Cpu => Ok(Self::Cpu(MpmCpuEngine::new(params)?)),
+                BackendChoice::Gpu => Ok(Self::Gpu(MpmGpuEngine::new(params, device_id, true)?)),
+                BackendChoice::Auto => match MpmGpuEngine::new(params.clone(), device_id, true) {
+                    Ok(gpu) => Ok(Self::Gpu(gpu)),
+                    Err(gpu_err) => {
+                        eprintln!("omp-mpm: GPU unavailable ({gpu_err}); falling back to Rayon CPU");
+                        Ok(Self::Cpu(MpmCpuEngine::new(params)?))
+                    }
+                },
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = device_id;
+            match backend {
+                BackendChoice::Gpu => Err("omp-mpm was built without the `gpu` feature".to_string()),
+                BackendChoice::Cpu | BackendChoice::Auto => Ok(Self::Cpu(MpmCpuEngine::new(params)?)),
+            }
         }
     }
 
     pub fn step_macro(&mut self, dt: f64, bodies: &[RigidBodyState]) -> Result<(StepStats, Vec<RigidWrench>), String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.step_macro(dt, bodies),
             Self::Cpu(c) => c.step_macro(dt, bodies),
         }
@@ -43,6 +58,7 @@ impl MpmSolver {
 
     pub fn export_particles(&self) -> Result<Vec<[f64; 6]>, String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.export_particles(),
             Self::Cpu(c) => Ok(c.export_particles()),
         }
@@ -50,6 +66,7 @@ impl MpmSolver {
 
     pub fn export_positions(&self, max_particles: usize) -> Result<(Vec<[f32; 3]>, usize), String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.export_positions(max_particles),
             Self::Cpu(c) => Ok(c.export_positions(max_particles)),
         }
@@ -60,6 +77,7 @@ impl MpmSolver {
             return Ok(());
         }
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.register_mesh_sdfs(sdfs),
             Self::Cpu(c) => c.register_mesh_sdfs(sdfs),
         }
@@ -67,6 +85,7 @@ impl MpmSolver {
 
     pub fn backend_label(&self) -> &'static str {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(_) => "gpu",
             Self::Cpu(_) => "cpu",
         }
@@ -74,6 +93,7 @@ impl MpmSolver {
 
     pub fn runtime_label(&self) -> &'static str {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.device.runtime.as_str(),
             Self::Cpu(_) => "cpu",
         }
@@ -81,6 +101,7 @@ impl MpmSolver {
 
     pub fn device_backend_label(&self) -> &'static str {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.device.backend.as_str(),
             Self::Cpu(_) => "cpu",
         }
@@ -88,6 +109,7 @@ impl MpmSolver {
 
     pub fn device_name(&self) -> String {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => g.device.name.clone(),
             Self::Cpu(_) => format!("Rayon CPU ({} threads)", rayon::current_num_threads()),
         }
@@ -95,6 +117,7 @@ impl MpmSolver {
 
     pub fn init_summary(&self) -> Result<(StepStats, [usize; 3], f64), String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(g) => {
                 let (_n, dt_sub) = g.params.substeps_for(&g.cfg, 1e-2, g.last_max_speed);
                 let stats = g.read_stats(0)?;
@@ -143,6 +166,7 @@ fn default_dev_id() -> i32 {
     -1
 }
 
+#[cfg(feature = "gpu")]
 #[derive(Serialize)]
 struct DeviceEntry {
     id: usize,
@@ -155,6 +179,7 @@ struct DeviceEntry {
     name: String,
 }
 
+#[cfg(feature = "gpu")]
 impl From<&DeviceInfo> for DeviceEntry {
     fn from(d: &DeviceInfo) -> Self {
         Self {
@@ -169,6 +194,10 @@ impl From<&DeviceInfo> for DeviceEntry {
         }
     }
 }
+
+#[cfg(not(feature = "gpu"))]
+#[derive(Serialize)]
+struct DeviceEntry {}
 
 #[derive(Serialize)]
 struct ErrorReply<'a> {
@@ -294,8 +323,13 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Resul
                 return Ok(());
             }
             Request::Hello => {
-                let runtimes = available_runtimes();
-                let devices = enumerate_devices().unwrap_or_default().iter().map(DeviceEntry::from).collect();
+                #[cfg(feature = "gpu")]
+                let (runtimes, devices) = (
+                    available_runtimes(),
+                    enumerate_devices().unwrap_or_default().iter().map(DeviceEntry::from).collect(),
+                );
+                #[cfg(not(feature = "gpu"))]
+                let (runtimes, devices): (Vec<&'static str>, Vec<DeviceEntry>) = (Vec::new(), Vec::new());
                 write_json(
                     &mut writer,
                     &HelloReply {

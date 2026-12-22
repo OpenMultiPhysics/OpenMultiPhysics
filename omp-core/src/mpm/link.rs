@@ -12,10 +12,57 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::cpu_fallback::{
-    BodyKinState, CpuFallbackSolver, MaterialKind, MeshSdfGrid, MpmDomainCfg, RigidKind, SolverMode,
-};
+use ::mpm::cpu::MpmCpuEngine;
+use ::mpm::materials::{MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState, SolverMode};
 use super::{CHANNELS, KIND, MpmDomainParams};
+
+#[inline]
+fn material_from_choice(choice: &str) -> MaterialKind {
+    if choice.starts_with("Snow") {
+        MaterialKind::Snow
+    } else if choice.starts_with("Soft") {
+        MaterialKind::SoftSolid
+    } else if choice.starts_with("Viscous") {
+        MaterialKind::Viscous
+    } else {
+        MaterialKind::Sand
+    }
+}
+
+#[inline]
+fn material_protocol_str(mat: MaterialKind) -> &'static str {
+    match mat {
+        MaterialKind::Sand => "sand",
+        MaterialKind::Snow => "snow",
+        MaterialKind::SoftSolid => "soft_solid",
+        MaterialKind::Viscous => "viscous",
+    }
+}
+
+#[inline]
+fn solver_mode_from_choice(choice: &str) -> SolverMode {
+    if choice.eq_ignore_ascii_case("Implicit") { SolverMode::Implicit } else { SolverMode::Explicit }
+}
+
+#[inline]
+fn solver_mode_protocol_str(mode: SolverMode) -> &'static str {
+    match mode {
+        SolverMode::Explicit => "explicit",
+        SolverMode::Implicit => "implicit",
+    }
+}
+
+#[inline]
+fn rigid_kind_protocol_str(kind: RigidBodyKind) -> &'static str {
+    match kind {
+        RigidBodyKind::Box => "box",
+        RigidBodyKind::Sphere => "sphere",
+        RigidBodyKind::Cylinder => "cylinder",
+        RigidBodyKind::Ellipsoid => "ellipsoid",
+        RigidBodyKind::MeshSdf => "mesh_sdf",
+        RigidBodyKind::Plane => "plane",
+    }
+}
 use crate::assemble::{Ctx, Probe, Target, Visual};
 use crate::chrono::{FrameRef, Sim};
 use crate::hydroelastic::sdf::SparseVoxelSdf;
@@ -449,14 +496,14 @@ impl Drop for MpmHelper {
 
 enum DomainBackend {
     Helper(MpmHelper),
-    CpuFallback(CpuFallbackSolver),
+    CpuFallback(MpmCpuEngine),
 }
 
 struct CoupledBody {
     name: String,
     chrono_id: i32,
     body_idx: usize,
-    kind: RigidKind,
+    kind: RigidBodyKind,
     dims: [f64; 3],
     offset: [f64; 3],
     mu: f64,
@@ -474,8 +521,8 @@ struct MpmDomainItem {
     gpu_busy_secs: Option<f64>,
     bodies: Vec<CoupledBody>,
     /// Persistent per-body kinematic scratch reused in-place each step (zero per-step
-    /// `Vec` allocations or `Arc<MeshSdfGrid>` refcount churn).
-    kin_buf: Vec<BodyKinState>,
+    /// `Vec` allocations or `MeshSdfGrid` clones; SDF grids are registered once at init).
+    kin_buf: Vec<RigidBodyState>,
     /// Persistent helper RPC body payload reused in-place each step.
     bodies_req_buf: Vec<StepBodyReq>,
     /// Attached `ThermalNet` external exchange index (`None` when `heat` interface is unwired).
@@ -598,7 +645,7 @@ fn resolve_body(
     }
     let chrono_id = bid.ok_or_else(|| format!("coupled component '{trimmed}' does not map to a Chrono rigid body"))?;
 
-    let mut kind = RigidKind::Sphere;
+    let mut kind = RigidBodyKind::Sphere;
     let mut dims = [0.5 * dx_fallback, 0.0, 0.0];
     let mut offset = [0.0; 3];
     let mut mesh_sdf: Option<Arc<MeshSdfGrid>> = None;
@@ -611,19 +658,19 @@ fn resolve_body(
             offset = *voff;
             match *shape {
                 0 => {
-                    kind = RigidKind::Box;
+                    kind = RigidBodyKind::Box;
                     dims = [0.5 * vdims[0], 0.5 * vdims[1], 0.5 * vdims[2]];
                 }
                 1 => {
-                    kind = RigidKind::Sphere;
+                    kind = RigidBodyKind::Sphere;
                     dims = [vdims[0], 0.0, 0.0];
                 }
                 2 => {
-                    kind = RigidKind::Cylinder;
+                    kind = RigidBodyKind::Cylinder;
                     dims = [vdims[0], 0.5 * vdims[1], vdims[2]];
                 }
                 3 => {
-                    kind = RigidKind::Ellipsoid;
+                    kind = RigidBodyKind::Ellipsoid;
                     dims = *vdims;
                 }
                 4 => {
@@ -633,7 +680,7 @@ fn resolve_body(
                         if !s.tris.is_empty()
                             && let Ok(grid) = sample_tri_surf_sdf(s, dx_fallback)
                         {
-                            kind = RigidKind::MeshSdf;
+                            kind = RigidBodyKind::MeshSdf;
                             dims = [0.0; 3];
                             mesh_sdf = Some(Arc::new(grid));
                         } else {
@@ -645,7 +692,7 @@ fn resolve_body(
                                     hi[k] = hi[k].max(f64::from(pt[k]));
                                 }
                             }
-                            kind = RigidKind::Box;
+                            kind = RigidBodyKind::Box;
                             dims = [
                                 0.5 * (hi[0] - lo[0]).max(dx_fallback),
                                 0.5 * (hi[1] - lo[1]).max(dx_fallback),
@@ -656,7 +703,7 @@ fn resolve_body(
                             }
                         }
                     } else {
-                        kind = RigidKind::Box;
+                        kind = RigidBodyKind::Box;
                         dims = [
                             0.5 * vdims[0].max(dx_fallback),
                             0.5 * vdims[1].max(dx_fallback),
@@ -680,7 +727,7 @@ fn resolve_body(
             })
             .unwrap_or(0.0);
         let s = cx.sim.body_get(chrono_id);
-        kind = RigidKind::Plane;
+        kind = RigidBodyKind::Plane;
         dims = [0.0, 0.0, 1.0];
         offset = [0.0, 0.0, floor_h - s[2]];
     }
@@ -743,9 +790,9 @@ pub(crate) fn build(
         let ctx_err = |e: String| if e.starts_with(&c.name) { e } else { format!("{}: {e}", c.name) };
 
         let mp = MpmDomainParams::try_read(&p).map_err(ctx_err)?;
-        let mat = MaterialKind::from_choice(&mp.material);
-        let solver_mode = SolverMode::from_choice(&mp.solver_mode);
-        let cfg = MpmDomainCfg {
+        let mat = material_from_choice(&mp.material);
+        let solver_mode = solver_mode_from_choice(&mp.solver_mode);
+        let cfg = MpmParams {
             material: mat,
             box_min: mp.box_min,
             box_max: mp.box_max,
@@ -823,7 +870,7 @@ pub(crate) fn build(
                         backend: if require_gpu { "gpu" } else { "auto" },
                         device: -1,
                         params: InitParamsReq {
-                            material: cfg.material.protocol_str(),
+                            material: material_protocol_str(cfg.material),
                             box_min: cfg.box_min,
                             box_max: cfg.box_max,
                             seed_min: cfg.seed_min,
@@ -841,7 +888,7 @@ pub(crate) fn build(
                             cfl: cfg.cfl,
                             gravity: cfg.gravity,
                             init_vel: cfg.init_vel,
-                            solver_mode: cfg.solver_mode.protocol_str(),
+                            solver_mode: solver_mode_protocol_str(cfg.solver_mode),
                         },
                         mesh_sdfs,
                     };
@@ -894,9 +941,14 @@ pub(crate) fn build(
                                 return Err(ctx_err(e));
                             }
                             warnings.push(format!("{}: {e}; using Rayon CPU fallback", c.name));
-                            let mut cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+                            let mut cpu = MpmCpuEngine::new(cfg).map_err(ctx_err)?;
+                            let sdfs: Vec<MeshSdfGrid> =
+                                bodies.iter().filter_map(|cb| cb.mesh_sdf.as_deref().cloned()).collect();
+                            if !sdfs.is_empty() {
+                                cpu.register_mesh_sdfs(sdfs).map_err(ctx_err)?;
+                            }
                             cpu.set_temp_scale(init_temp_scale);
-                            let st = cpu.stats();
+                            let st = cpu.stats(0);
                             let init_ch = vec![
                                 st.particle_count as f64,
                                 st.total_mass,
@@ -933,9 +985,14 @@ pub(crate) fn build(
                         return Err(ctx_err(e));
                     }
                     warnings.push(format!("{}: {e}; using in-process Rayon CPU fallback", c.name));
-                    let mut cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+                    let mut cpu = MpmCpuEngine::new(cfg).map_err(ctx_err)?;
+                    let sdfs: Vec<MeshSdfGrid> =
+                        bodies.iter().filter_map(|cb| cb.mesh_sdf.as_deref().cloned()).collect();
+                    if !sdfs.is_empty() {
+                        cpu.register_mesh_sdfs(sdfs).map_err(ctx_err)?;
+                    }
                     cpu.set_temp_scale(init_temp_scale);
-                    let st = cpu.stats();
+                    let st = cpu.stats(0);
                     let init_ch = vec![
                         st.particle_count as f64,
                         st.total_mass,
@@ -967,9 +1024,13 @@ pub(crate) fn build(
                 }
             }
         } else {
-            let mut cpu = CpuFallbackSolver::new(cfg).map_err(ctx_err)?;
+            let mut cpu = MpmCpuEngine::new(cfg).map_err(ctx_err)?;
+            let sdfs: Vec<MeshSdfGrid> = bodies.iter().filter_map(|cb| cb.mesh_sdf.as_deref().cloned()).collect();
+            if !sdfs.is_empty() {
+                cpu.register_mesh_sdfs(sdfs).map_err(ctx_err)?;
+            }
             cpu.set_temp_scale(init_temp_scale);
-            let st = cpu.stats();
+            let st = cpu.stats(0);
             let init_ch = vec![
                 st.particle_count as f64,
                 st.total_mass,
@@ -1020,9 +1081,9 @@ pub(crate) fn build(
             backend_desc
         ));
 
-        let kin_buf: Vec<BodyKinState> = bodies
+        let kin_buf: Vec<RigidBodyState> = bodies
             .iter()
-            .map(|cb| BodyKinState {
+            .map(|cb| RigidBodyState {
                 id: cb.chrono_id,
                 kind: cb.kind,
                 pos: [0.0; 3],
@@ -1032,14 +1093,15 @@ pub(crate) fn build(
                 dims: cb.dims,
                 offset: cb.offset,
                 mu: cb.mu,
-                mesh_sdf: cb.mesh_sdf.clone(),
+                mesh_sdf: None,
+                mesh_sdf_id: cb.mesh_sdf_id,
             })
             .collect();
         let bodies_req_buf: Vec<StepBodyReq> = bodies
             .iter()
             .map(|cb| StepBodyReq {
                 id: cb.chrono_id,
-                kind: cb.kind.protocol_str(),
+                kind: rigid_kind_protocol_str(cb.kind),
                 pos: [0.0; 3],
                 quat: [1.0, 0.0, 0.0, 0.0],
                 vel: [0.0; 3],
@@ -1221,8 +1283,17 @@ impl MpmRt {
                     if first_err.is_some() {
                         continue;
                     }
-                    let (st, wrenches) = cpu.step(dt, &dom.kin_buf);
-                    for (bi, (cb, (f, tq))) in dom.bodies.iter().zip(wrenches.iter()).enumerate() {
+                    let (st, wrenches) = match cpu.step_macro(dt, &dom.kin_buf) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(format!("{}: {e}", dom.name));
+                            }
+                            continue;
+                        }
+                    };
+                    for (bi, (cb, w)) in dom.bodies.iter().zip(wrenches.iter()).enumerate() {
+                        let (f, tq) = (w.force, w.torque);
                         for k in 0..3 {
                             rigid_f_sum[k] += f[k];
                             rigid_t_sum[k] += tq[k];
@@ -1436,7 +1507,7 @@ impl MpmRt {
         let mut out = Vec::with_capacity(self.domains.len());
         for dom in &mut self.domains {
             let pts = match &mut dom.backend {
-                DomainBackend::CpuFallback(cpu) => cpu.particle_positions(MAX_SNAPSHOT_PARTICLES),
+                DomainBackend::CpuFallback(cpu) => cpu.export_positions(MAX_SNAPSHOT_PARTICLES).0,
                 DomainBackend::Helper(helper) => {
                     let req = GetParticlesReq { cmd: "get_particles", max_particles: MAX_SNAPSHOT_PARTICLES };
                     match helper.call::<_, GetParticlesReply>(&req, T_CMD) {

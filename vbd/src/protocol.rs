@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::constraints::{Collider, VbdConfig, VbdProblem, VbdStepStats};
 use crate::cpu::CpuVbdSolver;
+#[cfg(feature = "gpu")]
 use crate::gpu::{DeviceSummary, GpuVbdSolver, available_runtimes, enumerate_devices, select_best_device};
+
+#[cfg(not(feature = "gpu"))]
+#[derive(Debug, Serialize)]
+struct DeviceSummary {}
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -168,6 +173,7 @@ struct QuitReply {
 }
 
 enum SolverInstance {
+    #[cfg(feature = "gpu")]
     Gpu(Box<GpuVbdSolver>),
     Cpu(Box<CpuVbdSolver>),
 }
@@ -175,6 +181,7 @@ enum SolverInstance {
 impl SolverInstance {
     fn stats(&self) -> VbdStepStats {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(s) => s.stats(),
             Self::Cpu(s) => s.stats(),
         }
@@ -182,6 +189,7 @@ impl SolverInstance {
 
     fn positions(&self) -> Result<Vec<[f64; 3]>, String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(s) => s.read_positions(),
             Self::Cpu(s) => Ok(s.pos.clone()),
         }
@@ -191,6 +199,7 @@ impl SolverInstance {
     /// computing `[x, y, z, disp]` directly in `f32`.
     fn positions_with_disp(&self) -> Result<Vec<[f32; 4]>, String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(s) => s.read_positions_with_disp(),
             Self::Cpu(s) => Ok(s
                 .pos
@@ -216,6 +225,7 @@ impl SolverInstance {
         iterations: Option<usize>,
     ) -> Result<(VbdStepStats, Vec<[f64; 6]>), String> {
         match self {
+            #[cfg(feature = "gpu")]
             Self::Gpu(s) => s.step(dt, gravity, colliders, substeps, iterations),
             Self::Cpu(s) => s.step(dt, gravity, colliders, substeps, iterations),
         }
@@ -269,8 +279,13 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
 
         match req {
             Request::Hello => {
-                let runtimes = available_runtimes();
-                let devices = enumerate_devices().unwrap_or_default().iter().map(DeviceSummary::from).collect();
+                #[cfg(feature = "gpu")]
+                let (runtimes, devices) = (
+                    available_runtimes(),
+                    enumerate_devices().unwrap_or_default().iter().map(DeviceSummary::from).collect(),
+                );
+                #[cfg(not(feature = "gpu"))]
+                let (runtimes, devices): (Vec<&'static str>, Vec<DeviceSummary>) = (Vec::new(), Vec::new());
                 write_json_line(
                     writer,
                     &HelloReply {
@@ -282,15 +297,20 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                     },
                 )?;
             }
-            Request::Devices => match enumerate_devices() {
-                Ok(devs) => {
-                    let devices = devs.iter().map(DeviceSummary::from).collect();
-                    write_json_line(writer, &DevicesReply { ok: true, devices })?;
+            Request::Devices => {
+                #[cfg(feature = "gpu")]
+                match enumerate_devices() {
+                    Ok(devs) => {
+                        let devices = devs.iter().map(DeviceSummary::from).collect();
+                        write_json_line(writer, &DevicesReply { ok: true, devices })?;
+                    }
+                    Err(e) => {
+                        write_err(writer, e)?;
+                    }
                 }
-                Err(e) => {
-                    write_err(writer, e)?;
-                }
-            },
+                #[cfg(not(feature = "gpu"))]
+                write_json_line(writer, &DevicesReply { ok: true, devices: Vec::new() })?;
+            }
             Request::Init { id, backend, device, spec } => {
                 let problem = match VbdProblem::from_config(&spec) {
                     Ok(p) => p,
@@ -306,6 +326,7 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                     BackendRequest::Cpu => {
                         (SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))), "cpu", "CPU Rayon".to_string())
                     }
+                    #[cfg(feature = "gpu")]
                     BackendRequest::Gpu => {
                         let dev = match select_best_device(device) {
                             Ok(d) => d,
@@ -323,6 +344,13 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                             }
                         }
                     }
+                    #[cfg(not(feature = "gpu"))]
+                    BackendRequest::Gpu => {
+                        let _ = device;
+                        write_err(writer, "omp-vbd was built without the `gpu` feature")?;
+                        continue;
+                    }
+                    #[cfg(feature = "gpu")]
                     BackendRequest::Auto => match select_best_device(device) {
                         Ok(dev) => {
                             let dev_name = format!("{} ({}/{})", dev.name, dev.runtime.as_str(), dev.backend.as_str());
@@ -342,6 +370,11 @@ pub fn run_loop<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Resu
                             (SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))), "cpu", "CPU Rayon".to_string())
                         }
                     },
+                    #[cfg(not(feature = "gpu"))]
+                    BackendRequest::Auto => {
+                        let _ = device;
+                        (SolverInstance::Cpu(Box::new(CpuVbdSolver::new(problem))), "cpu", "CPU Rayon".to_string())
+                    }
                 };
 
                 let stats = inst.stats();

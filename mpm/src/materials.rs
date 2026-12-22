@@ -324,6 +324,14 @@ pub struct StepStats {
     pub max_plastic_strain: f64,
     #[serde(default)]
     pub mean_density: f64,
+    /// Total plastic, viscous, and contact/wall frictional dissipation energy [J] over the macro step. Domain walls
+    /// contribute only the tangential kinetic energy removed by their Coulomb friction (the friction work); the normal
+    /// velocity removed at a wall is the wall reaction and is not counted.
+    #[serde(default)]
+    pub dissipation_energy: f64,
+    /// Step-averaged mechanical-to-thermal dissipation power `dissipation_energy / dt` [W].
+    #[serde(default)]
+    pub dissipation_power: f64,
 }
 
 /// Identifies which of the 6 domain box faces (`0:-x, 1:+x, 2:-y, 3:+y, 4:-z, 5:+z`)

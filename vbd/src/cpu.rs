@@ -465,6 +465,13 @@ pub struct CpuVbdSolver {
     sc_scratch: SelfContactScratch,
     sc_list: SelfContactList,
     max_self_pen: Vec<f64>,
+    base_mu: f64,
+    base_lam_nh: f64,
+    base_edge_k: Vec<f64>,
+    base_bend_k: Vec<f64>,
+    base_rod_k: Vec<f64>,
+    stiffness_scale: f64,
+    last_diss_power: f64,
 }
 
 impl CpuVbdSolver {
@@ -472,6 +479,11 @@ impl CpuVbdSolver {
         let nv = problem.num_verts();
         let nt = problem.tets.len();
         let pos = problem.rest_pos.clone();
+        let base_mu = problem.mu;
+        let base_lam_nh = problem.lam_nh;
+        let base_edge_k = problem.edges.iter().map(|e| e.stiffness).collect();
+        let base_bend_k = problem.bends.iter().map(|b| b.k_bend).collect();
+        let base_rod_k = problem.rods.iter().map(|r| r.k_bend).collect();
         Self {
             problem,
             pos_prev: pos.clone(),
@@ -492,6 +504,37 @@ impl CpuVbdSolver {
             sc_scratch: SelfContactScratch::default(),
             sc_list: SelfContactList::empty(nv),
             max_self_pen: vec![0.0; nv],
+            base_mu,
+            base_lam_nh,
+            base_edge_k,
+            base_bend_k,
+            base_rod_k,
+            stiffness_scale: 1.0,
+            last_diss_power: 0.0,
+        }
+    }
+
+    /// Scales all elastic stiffnesses (Neo-Hookean Lamé moduli, cloth stretch & bending, rod
+    /// bending) by `scale = clamp(1 + temp_tc * (T - 293.15 K), 0.05, 10.0)`. No-op when unchanged.
+    pub fn set_stiffness_scale(&mut self, scale: f64) {
+        if !scale.is_finite() {
+            return;
+        }
+        let s = scale.clamp(0.05, 10.0);
+        if (s - self.stiffness_scale).abs() <= 1e-12 {
+            return;
+        }
+        self.stiffness_scale = s;
+        self.problem.mu = self.base_mu * s;
+        self.problem.lam_nh = self.base_lam_nh * s;
+        for (e, &k0) in self.problem.edges.iter_mut().zip(&self.base_edge_k) {
+            e.stiffness = k0 * s;
+        }
+        for (b, &k0) in self.problem.bends.iter_mut().zip(&self.base_bend_k) {
+            b.k_bend = k0 * s;
+        }
+        for (r, &k0) in self.problem.rods.iter_mut().zip(&self.base_rod_k) {
+            r.k_bend = k0 * s;
         }
     }
 
@@ -585,7 +628,15 @@ impl CpuVbdSolver {
             pe += er;
         }
 
-        VbdStepStats { vertex_count: nv, kinetic_energy: ke, elastic_energy: pe, com, max_disp, min_det_f }
+        VbdStepStats {
+            vertex_count: nv,
+            kinetic_energy: ke,
+            elastic_energy: pe,
+            com,
+            max_disp,
+            min_det_f,
+            dissipation_power: self.last_diss_power,
+        }
     }
 
     /// Advances the simulation by `dt` seconds under `gravity` and `colliders`, returning
@@ -600,6 +651,7 @@ impl CpuVbdSolver {
         iterations_override: Option<usize>,
     ) -> Result<(VbdStepStats, Vec<[f64; 6]>), String> {
         if dt <= 0.0 || !dt.is_finite() {
+            self.last_diss_power = 0.0;
             return Ok((self.stats(), vec![[0.0; 6]; colliders.len()]));
         }
 
@@ -611,6 +663,7 @@ impl CpuVbdSolver {
         let a_dir = if a_norm > 1e-12 { vscale(gravity, 1.0 / a_norm) } else { [0.0; 3] };
 
         let mut total_wrenches = vec![[0.0; 6]; colliders.len()];
+        let mut e_diss_total = 0.0_f64;
         let mut sub_cols = colliders.to_vec();
         self.sync_collider_slots(colliders, h);
         let nc = colliders.len();
@@ -788,10 +841,94 @@ impl CpuVbdSolver {
                 }
             }
 
+            // Accumulate stiffness-proportional Rayleigh damping dissipation [J] over substep h.
+            let inv_h = 1.0 / h;
+            if damping > 0.0 {
+                let prob = &self.problem;
+                for e in &prob.edges {
+                    let a = e.a as usize;
+                    let b = e.b as usize;
+                    let dv = vsub(vsub(self.pos[a], self.pos_prev[a]), vsub(self.pos[b], self.pos_prev[b]));
+                    let (_, _, h_e) = eval_stretch_spring(self.pos[a], self.pos[b], e.rest_len, e.stiffness);
+                    e_diss_total += ((damping * inv_h) * vdot(dv, m3_mv(h_e, dv))).max(0.0);
+                }
+                for b in &prob.bends {
+                    if b.k_bend <= 0.0 {
+                        continue;
+                    }
+                    let (_, _, _, _, u) = eval_dihedral_bend(
+                        self.pos[b.v0 as usize],
+                        self.pos[b.v1 as usize],
+                        self.pos[b.v2 as usize],
+                        self.pos[b.v3 as usize],
+                        b.rest_angle,
+                        b.k_bend,
+                    );
+                    let verts = [b.v0, b.v1, b.v2, b.v3];
+                    let mut dtheta_dt = 0.0;
+                    for k in 0..4 {
+                        let vk = verts[k] as usize;
+                        dtheta_dt += vdot(u[k], vsub(self.pos[vk], self.pos_prev[vk])) * inv_h;
+                    }
+                    e_diss_total += (h * b.k_bend * damping * dtheta_dt * dtheta_dt).max(0.0);
+                }
+                for (ti, t) in prob.tets.iter().enumerate() {
+                    let x = [
+                        self.pos[t.v[0] as usize],
+                        self.pos[t.v[1] as usize],
+                        self.pos[t.v[2] as usize],
+                        self.pos[t.v[3] as usize],
+                    ];
+                    let mut f_def = [[0.0; 3]; 3];
+                    for k in 0..4 {
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                f_def[r][c] += x[k][r] * t.g[k][c];
+                            }
+                        }
+                    }
+                    let c_cur = m3_t_m(f_def);
+                    let cp = self.c_prev[ti];
+                    let mut tr_de = 0.0;
+                    let mut frob2 = 0.0;
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let d = 0.5 * (c_cur[a][b] - cp[a][b]);
+                            frob2 += d * d;
+                            if a == b {
+                                tr_de += d;
+                            }
+                        }
+                    }
+                    e_diss_total += (t.rest_vol
+                        * (damping * inv_h)
+                        * (2.0 * prob.mu * frob2 + prob.lam_nh * tr_de * tr_de))
+                        .max(0.0);
+                }
+                for rd in &prob.rods {
+                    if rd.k_bend <= 0.0 {
+                        continue;
+                    }
+                    let (_, _, _, j_mats) = eval_rod_bend(
+                        self.pos[rd.v[0] as usize],
+                        self.pos[rd.v[1] as usize],
+                        self.pos[rd.v[2] as usize],
+                        rd.k_bend,
+                    );
+                    let mut ddot = [0.0; 3];
+                    for k in 0..3 {
+                        let vk = rd.v[k] as usize;
+                        let v_k = vscale(vsub(self.pos[vk], self.pos_prev[vk]), inv_h);
+                        ddot = vadd(ddot, m3_mv(j_mats[k], v_k));
+                    }
+                    e_diss_total += (h * damping * rd.k_bend * vnorm2(ddot)).max(0.0);
+                }
+            }
+
             // Update velocities and accelerations
             for i in 0..nv {
-                let v_new = vscale(vsub(self.pos[i], self.pos_prev[i]), 1.0 / h);
-                self.accel_prev[i] = vscale(vsub(v_new, self.vel[i]), 1.0 / h);
+                let v_new = vscale(vsub(self.pos[i], self.pos_prev[i]), inv_h);
+                self.accel_prev[i] = vscale(vsub(v_new, self.vel[i]), inv_h);
                 self.vel[i] = v_new;
             }
 
@@ -815,6 +952,28 @@ impl CpuVbdSolver {
                     let kc = self.floor_k_pen[i];
                     let lam = self.floor_lambda[i];
                     if lam + kc * dp > 0.0 {
+                        if friction > 0.0 {
+                            let mut f_tmp = [0.0; 3];
+                            let mut h_tmp = [[0.0; 3]; 3];
+                            if let Some((_, fc)) = eval_contact_vertex(
+                                self.pos[i],
+                                self.pos_prev[i],
+                                self.pos[i][2] - floor_z,
+                                [0.0, 0.0, 1.0],
+                                [0.0; 3],
+                                margin,
+                                kc,
+                                lam,
+                                friction,
+                                h,
+                                &mut f_tmp,
+                                &mut h_tmp,
+                            ) {
+                                let ft = [fc[0], fc[1], 0.0];
+                                let vt = [self.vel[i][0], self.vel[i][1], 0.0];
+                                e_diss_total += (-vdot(ft, vt) * h).max(0.0);
+                            }
+                        }
                         self.floor_lambda[i] = (lam + beta_al * kc * dp).clamp(0.0, lam_max);
                         if dp > pen_thresh {
                             self.floor_k_pen[i] = (1.5 * kc).min(k_max);
@@ -859,6 +1018,12 @@ impl CpuVbdSolver {
                             &mut f_dummy,
                             &mut h_dummy,
                         ) {
+                            if mu_eff > 0.0 {
+                                let ft = vsub(fc, vscale(n, vdot(fc, n)));
+                                let v_rel = vsub(self.vel[i], v_surf);
+                                let vt = vsub(v_rel, vscale(n, vdot(v_rel, n)));
+                                e_diss_total += (-vdot(ft, vt) * h).max(0.0);
+                            }
                             let f_body = vscale(fc, -1.0);
                             let t_body = vcross(vsub(self.pos[i], col.pos), f_body);
                             total_wrenches[cid][0] += f_body[0];
@@ -931,6 +1096,7 @@ impl CpuVbdSolver {
                 *x *= inv_sub;
             }
         }
+        self.last_diss_power = if e_diss_total.is_finite() { (e_diss_total / dt).max(0.0) } else { 0.0 };
 
         Ok((self.stats(), total_wrenches))
     }

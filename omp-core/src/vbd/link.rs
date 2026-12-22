@@ -4,12 +4,37 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::solver::{BodyKind, Collider, ColliderKind, CpuVbdSolver, VbdConfig, VbdStepStats};
+use ::vbd::constraints::{BodyKind, Collider, ColliderKind, VbdConfig, VbdProblem, VbdStepStats};
+use ::vbd::cpu::CpuVbdSolver;
+
+const T_CMD: Duration = Duration::from_secs(120);
+const T_STEP: Duration = Duration::from_secs(3600);
+const T_DROP_WAIT: Duration = Duration::from_secs(2);
+
+fn cpu_positions_with_disp(cpu: &CpuVbdSolver) -> Vec<[f32; 4]> {
+    cpu.pos
+        .iter()
+        .zip(cpu.problem.rest_pos.iter())
+        .map(|(p, r)| {
+            let dx = (p[0] - r[0]) as f32;
+            let dy = (p[1] - r[1]) as f32;
+            let dz = (p[2] - r[2]) as f32;
+            [p[0] as f32, p[1] as f32, p[2] as f32, (dx * dx + dy * dy + dz * dz).sqrt()]
+        })
+        .collect()
+}
+
+enum VbdHelperMsg {
+    Line(String),
+    Eof,
+}
 use super::{
     CHANNELS, VBD_BODY, VbdBackendChoice, VbdBodyParams, parse_backend, parse_coupled_bodies, parse_kind,
     parse_pin_mode,
@@ -85,8 +110,9 @@ fn qrot_inv(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 struct VbdHelper {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    line_buf: String,
+    rx: Receiver<VbdHelperMsg>,
+    stderr: Arc<Mutex<Vec<String>>>,
+    dead: bool,
 }
 
 impl std::fmt::Debug for VbdHelper {
@@ -177,7 +203,7 @@ impl VbdHelper {
         if let Some(arg) = subcmd {
             cmd.arg(arg);
         }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -185,48 +211,103 @@ impl VbdHelper {
         }
         let mut child = cmd.spawn().map_err(|e| format!("failed to launch '{}': {e}", exe.display()))?;
         let stdin = child.stdin.take().ok_or_else(|| "omp-vbd stdin handle unavailable".to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| "omp-vbd stdout handle unavailable".to_string())?;
+        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(|| "omp-vbd stdout handle unavailable".to_string())?);
+        let err = child.stderr.take().ok_or_else(|| "omp-vbd stderr handle unavailable".to_string())?;
+        let stderr = Arc::new(Mutex::new(Vec::<String>::new()));
+        let err_log = stderr.clone();
+        std::thread::Builder::new()
+            .name("omp-vbd-stderr".into())
+            .spawn(move || {
+                let r = BufReader::new(err);
+                for line in r.lines().map_while(Result::ok) {
+                    let t = line.trim().to_string();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut v) = err_log.lock() {
+                        v.push(t);
+                        if v.len() > 200 {
+                            v.drain(..100);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
 
-        let mut helper = Self {
-            child,
-            stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
-            line_buf: String::with_capacity(1024),
-        };
-        let line = helper.request_line(&HelloReq { cmd: "hello" })?;
-        let hdr: ProtoHeader = serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd hello reply: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("omp-vbd-stdout".into())
+            .spawn(move || {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match stdout.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(VbdHelperMsg::Eof);
+                            return;
+                        }
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() && tx.send(VbdHelperMsg::Line(trimmed.to_string())).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut helper = Self { child, stdin: BufWriter::new(stdin), rx, stderr, dead: false };
+        let line = helper.request_line(&HelloReq { cmd: "hello" }, Duration::from_secs(30))?;
+        let hdr: ProtoHeader = serde_json::from_str(&line).map_err(|e| format!("invalid omp-vbd hello reply: {e}"))?;
         if !hdr.ok {
             return Err(hdr.error.unwrap_or_else(|| "omp-vbd hello rejected".into()));
         }
         Ok(helper)
     }
 
+    fn fail(&mut self, what: &str) -> String {
+        self.dead = true;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let detail = self.stderr.lock().map(|v| v[v.len().saturating_sub(6)..].join(" | ")).unwrap_or_default();
+        if detail.is_empty() { format!("omp-vbd {what}") } else { format!("omp-vbd {what}: {detail}") }
+    }
+
     fn send_req<T: Serialize>(&mut self, msg: &T) -> Result<(), String> {
-        serde_json::to_writer(&mut self.stdin, msg).map_err(|e| format!("omp-vbd serialize error: {e}"))?;
-        self.stdin
-            .write_all(b"\n")
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| format!("omp-vbd write error: {e}"))
-    }
-
-    fn recv_line(&mut self) -> Result<&str, String> {
-        self.line_buf.clear();
-        let n = self.stdout.read_line(&mut self.line_buf).map_err(|e| format!("omp-vbd read error: {e}"))?;
-        if n == 0 {
-            return Err("omp-vbd exited unexpectedly".into());
+        if self.dead {
+            return Err("omp-vbd helper is not running".into());
         }
-        Ok(self.line_buf.trim())
+        if serde_json::to_writer(&mut self.stdin, msg).is_err()
+            || self.stdin.write_all(b"\n").is_err()
+            || self.stdin.flush().is_err()
+        {
+            return Err(self.fail("write error"));
+        }
+        Ok(())
     }
 
-    fn request_line<T: Serialize>(&mut self, msg: &T) -> Result<&str, String> {
+    fn recv_line(&mut self, timeout: Duration) -> Result<String, String> {
+        if self.dead {
+            return Err("omp-vbd helper is not running".into());
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(VbdHelperMsg::Line(line)) => Ok(line),
+            Ok(VbdHelperMsg::Eof) => Err(self.fail("exited unexpectedly")),
+            Err(RecvTimeoutError::Timeout) => Err(self.fail("timed out waiting for reply")),
+            Err(RecvTimeoutError::Disconnected) => Err(self.fail("reply channel disconnected")),
+        }
+    }
+
+    fn request_line<T: Serialize>(&mut self, msg: &T, timeout: Duration) -> Result<String, String> {
         self.send_req(msg)?;
-        self.recv_line()
+        self.recv_line(timeout)
     }
 
     fn init_gpu(&mut self, id: usize, spec: &VbdConfig) -> Result<(String, VbdStepStats), String> {
-        let line = self.request_line(&InitReq { cmd: "init", id, backend: "gpu", device: -1, spec })?;
+        let line = self.request_line(&InitReq { cmd: "init", id, backend: "gpu", device: -1, spec }, T_CMD)?;
         let reply: InitProtoReply =
-            serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd init reply: {e}"))?;
+            serde_json::from_str(&line).map_err(|e| format!("invalid omp-vbd init reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd GPU init failed".into()));
         }
@@ -240,9 +321,9 @@ impl VbdHelper {
     }
 
     fn recv_step(&mut self) -> Result<(VbdStepStats, Vec<[f64; 6]>, Option<f64>), String> {
-        let line = self.recv_line()?;
+        let line = self.recv_line(T_STEP)?;
         let reply: StepProtoReply =
-            serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd step reply: {e}"))?;
+            serde_json::from_str(&line).map_err(|e| format!("invalid omp-vbd step reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd step failed".into()));
         }
@@ -251,9 +332,9 @@ impl VbdHelper {
     }
 
     fn get_positions(&mut self, id: usize) -> Result<Vec<[f32; 4]>, String> {
-        let line = self.request_line(&GetPositionsReq { cmd: "get_positions", id, compact: true })?;
+        let line = self.request_line(&GetPositionsReq { cmd: "get_positions", id, compact: true }, T_CMD)?;
         let reply: PositionsProtoReply =
-            serde_json::from_str(line).map_err(|e| format!("invalid omp-vbd get_positions reply: {e}"))?;
+            serde_json::from_str(&line).map_err(|e| format!("invalid omp-vbd get_positions reply: {e}"))?;
         if !reply.ok {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd get_positions failed".into()));
         }
@@ -280,9 +361,23 @@ impl VbdHelper {
 
 impl Drop for VbdHelper {
     fn drop(&mut self) {
+        if self.dead {
+            return;
+        }
         let _ = self.stdin.write_all(b"{\"cmd\":\"quit\"}\n");
         let _ = self.stdin.flush();
-        let _ = self.child.wait();
+        let deadline = Instant::now() + T_DROP_WAIT;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 
@@ -810,7 +905,8 @@ pub(crate) fn build(
             ));
             (InstanceBackend::GpuHelper { proto_id: pid }, stats)
         } else {
-            let mut cpu = CpuVbdSolver::from_config(&spec).map_err(|e| format!("{}: {e}", comp.name))?;
+            let mut cpu =
+                VbdProblem::from_config(&spec).map(CpuVbdSolver::new).map_err(|e| format!("{}: {e}", comp.name))?;
             cpu.set_stiffness_scale(init_scale);
             let stats = cpu.stats();
             if heat_ext.is_some()
@@ -984,7 +1080,7 @@ impl VbdRt {
                     }
                 }
                 InstanceBackend::CpuLocal(cpu) => {
-                    let p = cpu.positions_with_disp();
+                    let p = cpu_positions_with_disp(cpu);
                     inst.last_positions.clone_from(&p);
                     p
                 }

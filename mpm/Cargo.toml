@@ -5,27 +5,32 @@ edition.workspace = true
 license.workspace = true
 description = "OpenMultiPhysics Moving Least Squares Material Point Method engine (omp-mpm)"
 
+[features]
+default = []
+gpu = ["dep:cubecl", "dep:wgpu", "dep:wgpu-hal", "dep:pollster", "dep:objc2-metal", "dep:cudarc"]
+
 [[bin]]
 name = "omp-mpm"
 path = "src/bin/omp-mpm.rs"
+required-features = ["gpu"]
 
 [dependencies]
-cubecl = { workspace = true, features = ["wgpu", "persistence"] }
+cubecl = { workspace = true, features = ["wgpu", "persistence"], optional = true }
 bytemuck.workspace = true
-wgpu.workspace = true
-wgpu-hal.workspace = true
-pollster.workspace = true
+wgpu = { workspace = true, optional = true }
+wgpu-hal = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-cubecl = { workspace = true, features = ["wgpu-msl"] }
-objc2-metal.workspace = true
+cubecl = { workspace = true, features = ["wgpu-msl"], optional = true }
+objc2-metal = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-cubecl = { workspace = true, features = ["cuda"] }
-cudarc.workspace = true
+cubecl = { workspace = true, features = ["cuda"], optional = true }
+cudarc = { workspace = true, optional = true }
 
 [lints]
 workspace = true

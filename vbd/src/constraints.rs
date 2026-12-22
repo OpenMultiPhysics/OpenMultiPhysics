@@ -103,6 +103,9 @@ pub struct VbdStepStats {
     pub com: [f64; 3],
     pub max_disp: f64,
     pub min_det_f: f64,
+    /// Step-averaged Rayleigh damping + contact friction dissipation power [W].
+    #[serde(default)]
+    pub dissipation_power: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -389,7 +392,7 @@ impl VbdProblem {
                                 ]
                             };
 
-                            for [mut a, mut b, mut c, mut d] in local {
+                            for [a, mut b, mut c, d] in local {
                                 let dm = m3_cols(
                                     vsub(rest_pos[b as usize], rest_pos[a as usize]),
                                     vsub(rest_pos[c as usize], rest_pos[a as usize]),

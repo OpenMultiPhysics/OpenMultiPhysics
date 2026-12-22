@@ -20,6 +20,8 @@ image = { workspace = true, features = ["png", "jpeg", "hdr"] }
 num-complex.workspace = true
 rayon.workspace = true
 wbm = { path = "../wbm", default-features = false }
+mpm = { path = "../mpm", default-features = false }
+vbd = { path = "../vbd", default-features = false }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed", optional = true }
 ureq = { workspace = true, features = ["json"] }
@@ -41,9 +43,6 @@ bytes = "1"
 sha2.workspace = true
 ed25519-dalek = "2"
 semver = "1"
-# colors and 2D points used by headless scene/material/visual structs (pure data types, no windowing/GPU)
-ecolor.workspace = true
-emath.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]

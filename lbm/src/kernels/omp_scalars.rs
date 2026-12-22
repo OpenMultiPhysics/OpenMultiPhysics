@@ -20,7 +20,6 @@
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use half::f16;
 
 use crate::flags::{CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
@@ -637,8 +636,8 @@ pub fn launch_sc_step_sub(
     let tab_elems = tab_len.max(1);
 
     unsafe {
-        if cfg.fp16s {
-            sc_step_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            sc_step_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -664,40 +663,10 @@ pub fn launch_sc_step_sub(
                 ibox.iny,
                 ibox.inz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            sc_step_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(y.clone(), nsc * n_cells),
-                BufferArg::from_raw_parts(yn.clone(), nsc * n_cells),
-                BufferArg::from_raw_parts(sid.clone(), n_cells),
-                BufferArg::from_raw_parts(tab.clone(), tab_elems),
-                BufferArg::from_raw_parts(mcell.clone(), n_cells),
-                sc_cfg.ns,
-                sc_cfg.nt,
-                sc_cfg.d_y,
-                sc_cfg.d_t,
-                dt,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 
@@ -768,8 +737,8 @@ pub fn launch_sc_bflux_sub(
     let nb_u = nb as usize;
 
     unsafe {
-        if cfg.fp16s {
-            sc_bflux_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            sc_bflux_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -795,40 +764,10 @@ pub fn launch_sc_bflux_sub(
                 ibox.iny,
                 ibox.inz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            sc_bflux_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(y.clone(), nsc * n_cells),
-                BufferArg::from_raw_parts(cells.clone(), nb_u),
-                BufferArg::from_raw_parts(acc.clone(), 2 * nsc * nb_u),
-                BufferArg::from_raw_parts(sid.clone(), n_cells),
-                BufferArg::from_raw_parts(tab.clone(), tab_elems),
-                BufferArg::from_raw_parts(mcell.clone(), n_cells),
-                nb,
-                sc_cfg.ns,
-                sc_cfg.nt,
-                dt,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 
@@ -910,8 +849,8 @@ pub fn enqueue_sc_mass_sub(
     let tab_elems = tab_len.max(1);
 
     unsafe {
-        if cfg.fp16s {
-            sc_mass_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            sc_mass_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -933,38 +872,11 @@ pub fn enqueue_sc_mass_sub(
                 ibox.iny,
                 ibox.inz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 subgrid,
             );
-        } else {
-            sc_mass_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(mcell.clone(), n_cells),
-                BufferArg::from_raw_parts(cmax_handle.clone(), 1),
-                BufferArg::from_raw_parts(sid.clone(), n_cells),
-                BufferArg::from_raw_parts(tab.clone(), tab_elems),
-                d_max,
-                ns,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                false,
-                parity,
-                subgrid,
-            );
-        }
+        });
     }
 }
 

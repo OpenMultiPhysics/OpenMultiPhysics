@@ -30,7 +30,6 @@
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use half::f16;
 
 use crate::flags::{CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
@@ -1278,8 +1277,8 @@ pub fn launch_compute_frozen_omega_t_sub(
     let parity = (t_flow & 1) != 0;
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        if cfg.fp16s {
-            compute_frozen_omega_t_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            compute_frozen_omega_t_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1305,44 +1304,12 @@ pub fn launch_compute_frozen_omega_t_sub(
                 ibox.iny,
                 ibox.inz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 cfg.les,
                 rheo.enabled,
             );
-        } else {
-            compute_frozen_omega_t_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(omega_t_out.clone(), n_cells),
-                cfg.tau0,
-                tcfg.tau_t(),
-                rheo.nu0,
-                rheo.nu_inf,
-                rheo.lambda,
-                rheo.n,
-                rheo.a,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                false,
-                parity,
-                cfg.les,
-                rheo.enabled,
-            );
-        }
+        });
     }
 }
 
@@ -1643,8 +1610,8 @@ pub fn launch_collide_and_stream_thermal_mhd_opt_sub(
     let eff_e = mhd.effective_e();
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        if cfg.fp16s {
-            collide_and_stream_thermal_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            collide_and_stream_thermal_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1686,7 +1653,7 @@ pub fn launch_collide_and_stream_thermal_mhd_opt_sub(
                 ibox.inz,
                 lattice,
                 tlattice,
-                true,
+                fp16s_flag,
                 cfg.les,
                 parity,
                 has_frozen,
@@ -1695,59 +1662,7 @@ pub fn launch_collide_and_stream_thermal_mhd_opt_sub(
                 mhd.enabled,
                 has_f_field,
             );
-        } else {
-            collide_and_stream_thermal_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(gi.clone(), qt * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
-                BufferArg::from_raw_parts(t_buf.clone(), n_cells),
-                BufferArg::from_raw_parts(frozen_handle.clone(), frozen_len),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_handle.clone(), f_len),
-                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                beta,
-                cfg.tau0,
-                tcfg.tau_t(),
-                rheo.nu0,
-                rheo.nu_inf,
-                rheo.lambda,
-                rheo.n,
-                rheo.a,
-                mhd.b[0],
-                mhd.b[1],
-                mhd.b[2],
-                mhd.sigma,
-                eff_e[0],
-                eff_e[1],
-                eff_e[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                tlattice,
-                false,
-                cfg.les,
-                parity,
-                has_frozen,
-                rheo.enabled,
-                has_porous,
-                mhd.enabled,
-                has_f_field,
-            );
-        }
+        });
     }
 }
 

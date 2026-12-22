@@ -19,7 +19,6 @@
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use half::f16;
 
 use crate::flags::{
     CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
@@ -1248,8 +1247,8 @@ fn launch_force_cells_inner(
     let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
 
     unsafe {
-        if cfg.fp16s {
-            force_cells_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            force_cells_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1267,40 +1266,14 @@ fn launch_force_cells_inner(
                 cfg.nz,
                 theta0,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 accumulate,
                 fs_on,
                 comp,
                 ibb,
             );
-        } else {
-            force_cells_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
-                BufferArg::from_raw_parts(flags.clone(), n_tot),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
-                BufferArg::from_raw_parts(phi_handle.clone(), n_tot),
-                BufferArg::from_raw_parts(t_handle.clone(), n_tot),
-                BufferArg::from_raw_parts(cells.clone(), listed),
-                BufferArg::from_raw_parts(out_fx.clone(), listed),
-                BufferArg::from_raw_parts(out_fy.clone(), listed),
-                BufferArg::from_raw_parts(out_fz.clone(), listed),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                theta0,
-                lattice,
-                false,
-                parity,
-                accumulate,
-                fs_on,
-                comp,
-                ibb,
-            );
-        }
+        });
     }
 }
 
@@ -1364,8 +1337,8 @@ pub fn launch_pool_cells_ext(
     let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
 
     unsafe {
-        if cfg.fp16s {
-            pool_cells_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            pool_cells_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1379,30 +1352,11 @@ pub fn launch_pool_cells_ext(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 fs_on,
             );
-        } else {
-            pool_cells_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
-                BufferArg::from_raw_parts(flags.clone(), n_tot),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
-                BufferArg::from_raw_parts(phi_handle.clone(), n_tot),
-                BufferArg::from_raw_parts(cells.clone(), listed),
-                BufferArg::from_raw_parts(out_pool.clone(), 4 * listed),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-                fs_on,
-            );
-        }
+        });
     }
 }
 
@@ -1428,8 +1382,8 @@ pub fn launch_wall_dv(
     let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
 
     unsafe {
-        if cfg.fp16s {
-            wall_dv_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            wall_dv_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1441,26 +1395,10 @@ pub fn launch_wall_dv(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            wall_dv_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
-                BufferArg::from_raw_parts(flags.clone(), n_tot),
-                BufferArg::from_raw_parts(cells.clone(), listed),
-                BufferArg::from_raw_parts(du_xyz.clone(), 3 * listed),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 
@@ -1489,8 +1427,8 @@ pub fn launch_refill(
     let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
 
     unsafe {
-        if cfg.fp16s {
-            refill_apply_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            refill_apply_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1505,29 +1443,10 @@ pub fn launch_refill(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            refill_apply_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
-                BufferArg::from_raw_parts(flags.clone(), n_tot),
-                BufferArg::from_raw_parts(rho.clone(), n_tot),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
-                BufferArg::from_raw_parts(cells.clone(), listed),
-                BufferArg::from_raw_parts(refill_rho.clone(), listed),
-                BufferArg::from_raw_parts(u_old_xyz.clone(), 3 * listed),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 
@@ -1552,8 +1471,8 @@ pub fn launch_add_mass(
     let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
 
     unsafe {
-        if cfg.fp16s {
-            add_mass_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            add_mass_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1564,25 +1483,10 @@ pub fn launch_add_mass(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            add_mass_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
-                BufferArg::from_raw_parts(cells.clone(), listed),
-                BufferArg::from_raw_parts(dm.clone(), listed),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 
@@ -2094,8 +1998,8 @@ pub fn launch_curved_wall_ibb(
     let parity = (t_next & 1) != 0;
     let (cube_count, cube_dim) = cell_list_dispatch(n_links);
     unsafe {
-        if cfg.fp16s {
-            curved_wall_ibb_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            curved_wall_ibb_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2108,27 +2012,10 @@ pub fn launch_curved_wall_ibb(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            curved_wall_ibb_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(links.clone(), 4 * (n_links as usize)),
-                n_links,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 

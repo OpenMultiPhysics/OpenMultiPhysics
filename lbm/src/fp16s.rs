@@ -6,7 +6,7 @@
 //!   "Accuracy and performance of the lattice Boltzmann method with 64-bit,
 //!   32-bit, and customized 16-bit number formats," Phys. Rev. E 106, 015308, 2022.
 
-use half::f16;
+pub use half::f16;
 
 /// Exact power-of-two FP16S exponent scale factor: `2^15 = 32768.0`.
 pub const FP16S_SCALE: f32 = 32768.0;
@@ -43,6 +43,37 @@ pub fn encode_fp16s_bits(val: f32) -> u16 {
 #[inline]
 pub fn decode_fp16s_bits(bits: u16) -> f32 {
     decode_fp16s(f16::from_bits(bits))
+}
+
+/// Dispatches `$body` over the DDF storage precision (`half::f16` when `$fp16s` is true,
+/// `f32` otherwise) with zero runtime overhead and identical compiled GPU kernels.
+///
+/// Forms:
+/// - `dispatch_fp!(cfg.fp16s, |F, fp| { ... })` binds both the element type alias `$F` and the
+///   corresponding `bool` specialization flag `$fp` (`true` for `f16`, `false` for `f32`).
+/// - `dispatch_fp!(cfg.fp16s, |F| { ... })` binds only the element type alias `$F`.
+#[macro_export]
+macro_rules! dispatch_fp {
+    ($fp16s:expr, |$F:ident, $fp:ident| $body:block) => {
+        if $fp16s {
+            type $F = $crate::fp16s::f16;
+            let $fp: bool = true;
+            $body
+        } else {
+            type $F = f32;
+            let $fp: bool = false;
+            $body
+        }
+    };
+    ($fp16s:expr, |$F:ident| $body:block) => {
+        if $fp16s {
+            type $F = $crate::fp16s::f16;
+            $body
+        } else {
+            type $F = f32;
+            $body
+        }
+    };
 }
 
 #[cfg(test)]

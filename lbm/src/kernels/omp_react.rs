@@ -20,7 +20,6 @@
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use half::f16;
 
 use crate::flags::{CELL_FLUID, CELL_MOVING, CELL_TEMP_FIXED, MASK_BOUNDARY};
 use crate::kernels::core::{
@@ -611,9 +610,9 @@ pub fn launch_ch_react_sub(
     };
 
     unsafe {
-        match (native_f32_atomic, use_f16) {
-            (true, true) => {
-                ch_react_native_kernel::launch_unchecked::<f16>(
+        if native_f32_atomic {
+            crate::dispatch_fp!(use_f16, |F, fp16s_flag| {
+                ch_react_native_kernel::launch_unchecked::<F>(
                     client,
                     cube_count,
                     cube_dim,
@@ -638,14 +637,15 @@ pub fn launch_ch_react_sub(
                     ibox.inz,
                     lattice,
                     q_t,
-                    true,
+                    fp16s_flag,
                     parity,
                     thermal,
                     subgrid,
                 );
-            }
-            (true, false) => {
-                ch_react_native_kernel::launch_unchecked::<f32>(
+            });
+        } else {
+            crate::dispatch_fp!(use_f16, |F, fp16s_flag| {
+                ch_react_cas_kernel::launch_unchecked::<F>(
                     client,
                     cube_count,
                     cube_dim,
@@ -670,76 +670,12 @@ pub fn launch_ch_react_sub(
                     ibox.inz,
                     lattice,
                     q_t,
-                    false,
+                    fp16s_flag,
                     parity,
                     thermal,
                     subgrid,
                 );
-            }
-            (false, true) => {
-                ch_react_cas_kernel::launch_unchecked::<f16>(
-                    client,
-                    cube_count,
-                    cube_dim,
-                    BufferArg::from_raw_parts(flags.clone(), n_cells),
-                    BufferArg::from_raw_parts(y_buf.clone(), nsc * n_cells),
-                    BufferArg::from_raw_parts(mcell.clone(), n_cells),
-                    BufferArg::from_raw_parts(tab.clone(), tab_elems),
-                    BufferArg::from_raw_parts(acc.clone(), CH_MAX_REACTIONS),
-                    BufferArg::from_raw_parts(smax_bits.clone(), 1),
-                    BufferArg::from_raw_parts(gi_handle.clone(), gi_len),
-                    ns,
-                    nt,
-                    k_steps,
-                    cfg.nx,
-                    cfg.ny,
-                    cfg.nz,
-                    ibox.hx,
-                    ibox.hy,
-                    ibox.hz,
-                    ibox.inx,
-                    ibox.iny,
-                    ibox.inz,
-                    lattice,
-                    q_t,
-                    true,
-                    parity,
-                    thermal,
-                    subgrid,
-                );
-            }
-            (false, false) => {
-                ch_react_cas_kernel::launch_unchecked::<f32>(
-                    client,
-                    cube_count,
-                    cube_dim,
-                    BufferArg::from_raw_parts(flags.clone(), n_cells),
-                    BufferArg::from_raw_parts(y_buf.clone(), nsc * n_cells),
-                    BufferArg::from_raw_parts(mcell.clone(), n_cells),
-                    BufferArg::from_raw_parts(tab.clone(), tab_elems),
-                    BufferArg::from_raw_parts(acc.clone(), CH_MAX_REACTIONS),
-                    BufferArg::from_raw_parts(smax_bits.clone(), 1),
-                    BufferArg::from_raw_parts(gi_handle.clone(), gi_len),
-                    ns,
-                    nt,
-                    k_steps,
-                    cfg.nx,
-                    cfg.ny,
-                    cfg.nz,
-                    ibox.hx,
-                    ibox.hy,
-                    ibox.hz,
-                    ibox.inx,
-                    ibox.iny,
-                    ibox.inz,
-                    lattice,
-                    q_t,
-                    false,
-                    parity,
-                    thermal,
-                    subgrid,
-                );
-            }
+            });
         }
     }
 }

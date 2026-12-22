@@ -4,10 +4,7 @@ use super::{MultiDomainRuntime, for_each_interior_local, pad_local_idx, scatter_
 use crate::domain::reduce::{
     reduce_budget_vals, reduce_comp_extrema, reduce_heat, reduce_max_speed, reduce_scal, reduce_trange,
 };
-use crate::flags::{
-    CELL_EQUIL, CELL_SOLID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, is_fluid_or_moving, is_solid,
-};
-use crate::fp16s::decode_fp16s_bits;
+use crate::flags::{CELL_EQUIL, CELL_SOLID, MASK_BOUNDARY, is_fluid_or_moving};
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::run_kernel;
 use crate::host::objects::coords;
@@ -16,11 +13,10 @@ use crate::host::thermal::{ThermalState, compute_heat_and_trange};
 use crate::kernels::compressible::{decode_comp_extrema_bits, enqueue_comp_extrema_sub};
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq_sub,
-    enqueue_temp_minmax_sub, esoteric_slot, launch_probe_sample, load_neighbor_idx,
+    enqueue_temp_minmax_sub, host_compute_pool_budget_box, launch_probe_sample,
 };
 use crate::kernels::omp_thermal::launch_pool_thermal;
 use crate::kernels::thermal::ThermalLaunchCfg;
-use crate::lattice::D3Q27_Q;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use std::collections::{BTreeMap, HashMap};
@@ -470,7 +466,7 @@ impl MultiDomainRuntime {
         let mut per_dom_hydro = Vec::with_capacity(self.subs.len());
         for (sid, sub) in self.subs.iter().enumerate() {
             let mass_slice = fs.then(|| f32::from_bytes(&raw_mass[sid]));
-            let h = compute_pool_budget_sub(
+            let h = host_compute_pool_budget_box(
                 sub.ccfg,
                 sub.ibox,
                 t_flow,
@@ -614,145 +610,4 @@ impl MultiDomainRuntime {
             t,
         )
     }
-}
-
-#[inline]
-fn decode_fi_elem_host(fi_bytes: &[u8], idx: usize, fp16s: bool) -> f64 {
-    if fp16s {
-        let off = 2 * idx;
-        decode_fp16s_bits(u16::from_le_bytes([fi_bytes[off], fi_bytes[off + 1]])) as f64
-    } else {
-        let off = 4 * idx;
-        f32::from_le_bytes([fi_bytes[off], fi_bytes[off + 1], fi_bytes[off + 2], fi_bytes[off + 3]]) as f64
-    }
-}
-
-#[inline]
-fn opposite_dir(i: usize) -> usize {
-    if i == 0 {
-        0
-    } else if i % 2 == 1 {
-        i + 1
-    } else {
-        i - 1
-    }
-}
-
-fn compute_pool_budget_sub(
-    cfg: CoreLaunchCfg,
-    ibox: InteriorBox,
-    t: u64,
-    fi_bytes: &[u8],
-    flags: &[u32],
-    rho: &[f32],
-    u: &[f32],
-    fs_mass: Option<&[f32]>,
-) -> [f64; 8] {
-    let n_cells = cfg.cells();
-    let q = cfg.q();
-    let nx = cfg.nx as i32;
-    let ny = cfg.ny as i32;
-    let nz = cfg.nz as i32;
-    let nx_u = cfg.nx as usize;
-    let ny_u = cfg.ny as usize;
-    let c = cfg.lattice.velocities();
-    let w = cfg.lattice.weights();
-    let parity = (t & 1) != 0;
-
-    let mut fluid_mass = 0.0_f64;
-    let mut fluid_px = 0.0_f64;
-    let mut fluid_py = 0.0_f64;
-    let mut fluid_pz = 0.0_f64;
-    let mut pool_mass = 0.0_f64;
-    let mut pool_px = 0.0_f64;
-    let mut pool_py = 0.0_f64;
-    let mut pool_pz = 0.0_f64;
-    let mut j = [0usize; D3Q27_Q];
-
-    for z in (ibox.hz as i32)..((ibox.hz + ibox.inz) as i32) {
-        for y in (ibox.hy as i32)..((ibox.hy + ibox.iny) as i32) {
-            for x in (ibox.hx as i32)..((ibox.hx + ibox.inx) as i32) {
-                let n = ((z as usize) * ny_u + (y as usize)) * nx_u + (x as usize);
-                let fc = flags[n];
-                let fluid = is_fluid_or_moving(fc);
-                let solid = is_solid(fc);
-                if !fluid && !solid {
-                    continue;
-                }
-                if let Some(mass) = fs_mass {
-                    if !fluid || (fc & FS_MASK) == FS_GAS {
-                        continue;
-                    }
-                    let m_cell = if (fc & FS_MASK) == FS_INTERFACE { mass[n] as f64 } else { rho[n] as f64 };
-                    let px = m_cell * (u[n] as f64);
-                    let py = m_cell * (u[n_cells + n] as f64);
-                    let pz = m_cell * (u[2 * n_cells + n] as f64);
-                    fluid_mass += m_cell;
-                    fluid_px += px;
-                    fluid_py += py;
-                    fluid_pz += pz;
-                    pool_mass += m_cell;
-                    pool_px += px;
-                    pool_py += py;
-                    pool_pz += pz;
-                    continue;
-                }
-                for i in 0..q {
-                    let jx = (x + c[i][0]).rem_euclid(nx) as usize;
-                    let jy = (y + c[i][1]).rem_euclid(ny) as usize;
-                    let jz = (z + c[i][2]).rem_euclid(nz) as usize;
-                    j[i] = (jz * ny_u + jy) * nx_u + jx;
-                }
-                if fluid {
-                    let r = rho[n] as f64;
-                    fluid_mass += r;
-                    fluid_px += r * (u[n] as f64);
-                    fluid_py += r * (u[n_cells + n] as f64);
-                    fluid_pz += r * (u[2 * n_cells + n] as f64);
-                    for i in 0..q {
-                        let src_cell = j[load_neighbor_idx(i)];
-                        let slot = esoteric_slot(i, parity);
-                        let f_sh = decode_fi_elem_host(fi_bytes, slot * n_cells + src_cell, cfg.fp16s);
-                        let mut f = f_sh + (w[i] as f64);
-                        if i > 0 {
-                            let s = j[opposite_dir(i)];
-                            if is_solid(flags[s]) {
-                                let cu = (c[i][0] as f64) * (u[s] as f64)
-                                    + (c[i][1] as f64) * (u[n_cells + s] as f64)
-                                    + (c[i][2] as f64) * (u[2 * n_cells + s] as f64);
-                                f += 6.0 * (w[i] as f64) * cu;
-                            }
-                        }
-                        pool_mass += f;
-                        pool_px += (c[i][0] as f64) * f;
-                        pool_py += (c[i][1] as f64) * f;
-                        pool_pz += (c[i][2] as f64) * f;
-                    }
-                } else {
-                    let uwx = u[n] as f64;
-                    let uwy = u[n_cells + n] as f64;
-                    let uwz = u[2 * n_cells + n] as f64;
-                    for i in 1..q {
-                        let s = j[opposite_dir(i)];
-                        if !is_fluid_or_moving(flags[s]) {
-                            continue;
-                        }
-                        let src_cell = j[load_neighbor_idx(i)];
-                        let slot = esoteric_slot(i, parity);
-                        let f_sh = decode_fi_elem_host(fi_bytes, slot * n_cells + src_cell, cfg.fp16s);
-                        let cx = c[i][0] as f64;
-                        let cy = c[i][1] as f64;
-                        let cz = c[i][2] as f64;
-                        let cu = cx * uwx + cy * uwy + cz * uwz;
-                        let fo = f_sh + (w[i] as f64) - 6.0 * (w[i] as f64) * cu;
-                        pool_mass += fo;
-                        pool_px -= cx * fo;
-                        pool_py -= cy * fo;
-                        pool_pz -= cz * fo;
-                    }
-                }
-            }
-        }
-    }
-    [fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]
 }

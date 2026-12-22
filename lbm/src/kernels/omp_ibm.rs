@@ -22,7 +22,6 @@
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
-use half::f16;
 
 use crate::flags::{CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, MASK_BOUNDARY};
 use crate::kernels::core::{
@@ -2035,8 +2034,8 @@ fn launch_ibm_force_inner(
     let (cube_count, cube_dim) = linear_dispatch_64(kin.nm);
 
     unsafe {
-        if cfg.fp16s {
-            ibm_force_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            ibm_force_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2075,59 +2074,13 @@ fn launch_ibm_force_inner(
                 closed_outer_mask,
                 halo_w,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 has_t,
                 use_cached_fields,
                 comp,
             );
-        } else {
-            ibm_force_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
-                BufferArg::from_raw_parts(mk.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mfn.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mf.clone(), 6 * nm),
-                kin.nm,
-                kin.c0[0],
-                kin.c0[1],
-                kin.c0[2],
-                kin.v[0],
-                kin.v[1],
-                kin.v[2],
-                kin.w[0],
-                kin.w[1],
-                kin.w[2],
-                kin.k,
-                gain,
-                mode,
-                h,
-                nu_lat,
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                beta,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                split_mask,
-                closed_outer_mask,
-                halo_w,
-                lattice,
-                false,
-                parity,
-                has_t,
-                use_cached_fields,
-                comp,
-            );
-        }
+        });
     }
 }
 
@@ -2348,8 +2301,8 @@ pub fn launch_ibm_mdf_force_sub(
     let (cube_count, cube_dim) = linear_dispatch_64(kin.nm);
 
     unsafe {
-        if cfg.fp16s {
-            ibm_mdf_force_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            ibm_mdf_force_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2385,54 +2338,12 @@ pub fn launch_ibm_mdf_force_sub(
                 closed_outer_mask,
                 halo_w,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 has_t,
                 use_cached_fields,
             );
-        } else {
-            ibm_mdf_force_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
-                BufferArg::from_raw_parts(mk.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mfn.clone(), 10 * nm),
-                BufferArg::from_raw_parts(mf.clone(), 6 * nm),
-                kin.nm,
-                kin.c0[0],
-                kin.c0[1],
-                kin.c0[2],
-                kin.v[0],
-                kin.v[1],
-                kin.v[2],
-                kin.w[0],
-                kin.w[1],
-                kin.w[2],
-                kin.k,
-                gain_m,
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                beta,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                split_mask,
-                closed_outer_mask,
-                halo_w,
-                lattice,
-                false,
-                parity,
-                has_t,
-                use_cached_fields,
-            );
-        }
+        });
     }
 }
 
@@ -2593,8 +2504,8 @@ pub fn launch_ibm_enclosed_sub(
     };
 
     unsafe {
-        if cfg.fp16s {
-            ibm_enclosed_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            ibm_enclosed_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2628,54 +2539,13 @@ pub fn launch_ibm_enclosed_sub(
                 halo_w,
                 BufferArg::from_raw_parts(out_red.clone(), 7 * (n_groups as usize)),
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 has_t,
                 use_cached_fields,
                 false,
             );
-        } else {
-            ibm_enclosed_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(f_field.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(t_handle.clone(), n_cells),
-                BufferArg::from_raw_parts(pts.clone(), 6 * (nm as usize)),
-                nm,
-                ck[0],
-                ck[1],
-                ck[2],
-                cb0[0],
-                cb0[1],
-                cb0[2],
-                cbn[0],
-                cbn[1],
-                cbn[2],
-                n_groups,
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                beta,
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                split_mask,
-                closed_outer_mask,
-                halo_w,
-                BufferArg::from_raw_parts(out_red.clone(), 7 * (n_groups as usize)),
-                lattice,
-                false,
-                parity,
-                has_t,
-                use_cached_fields,
-                false,
-            );
-        }
+        });
     }
     n_groups
 }

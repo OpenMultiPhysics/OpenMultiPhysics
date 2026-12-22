@@ -32,7 +32,8 @@ use half::f16;
 
 use crate::flags::{
     CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, EQUIL_FACE_MASK, EQUIL_FACE_SHIFT, EQUIL_MODE_MASK,
-    EQUIL_VEL_INLET, FS_GAS, FS_MASK, MASK_BOUNDARY, POROUS_MASK, POROUS_SHIFT, is_fluid_or_moving, is_solid,
+    EQUIL_VEL_INLET, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY, POROUS_MASK, POROUS_SHIFT, is_fluid_or_moving,
+    is_solid,
 };
 use crate::fp16s::{FP16_RAW_MAX, FP16S_INV_SCALE, FP16S_SCALE, decode_fp16s};
 use crate::gpu::staging::HostStaging;
@@ -1960,8 +1961,8 @@ pub fn launch_seed_equilibrium(
     let lattice = cfg.lattice_code();
     let (cube_count, cube_dim) = cell_dispatch(cfg);
     unsafe {
-        if cfg.fp16s {
-            seed_equilibrium_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            seed_equilibrium_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -1972,23 +1973,9 @@ pub fn launch_seed_equilibrium(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
             );
-        } else {
-            seed_equilibrium_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-            );
-        }
+        });
     }
 }
 
@@ -2012,8 +1999,8 @@ pub fn launch_apply_boundary_equil(
     let parity = (t & 1) != 0;
     let (cube_count, cube_dim) = cell_dispatch(cfg);
     unsafe {
-        if cfg.fp16s {
-            apply_boundary_equil_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            apply_boundary_equil_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2025,26 +2012,10 @@ pub fn launch_apply_boundary_equil(
                 cfg.ny,
                 cfg.nz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
             );
-        } else {
-            apply_boundary_equil_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                lattice,
-                false,
-                parity,
-            );
-        }
+        });
     }
 }
 
@@ -2088,8 +2059,8 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
     let eff_e = mhd.effective_e();
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        if cfg.fp16s {
-            collide_and_stream_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            collide_and_stream_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2128,7 +2099,7 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
                 ibox.iny,
                 ibox.inz,
                 lattice,
-                true,
+                fp16s_flag,
                 cfg.les,
                 parity,
                 thermal_on,
@@ -2138,57 +2109,7 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
                 has_f_field,
                 cfg.tau_b > 0.0,
             );
-        } else {
-            collide_and_stream_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho_equil.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_handle.clone(), f_len),
-                BufferArg::from_raw_parts(t_handle.clone(), t_len),
-                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                beta,
-                cfg.tau0,
-                cfg.tau_b,
-                rheo.nu0,
-                rheo.nu_inf,
-                rheo.lambda,
-                rheo.n,
-                rheo.a,
-                mhd.b[0],
-                mhd.b[1],
-                mhd.b[2],
-                mhd.sigma,
-                eff_e[0],
-                eff_e[1],
-                eff_e[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                false,
-                cfg.les,
-                parity,
-                thermal_on,
-                rheo.enabled,
-                has_porous,
-                mhd.enabled,
-                has_f_field,
-                cfg.tau_b > 0.0,
-            );
-        }
+        });
     }
 }
 
@@ -2464,8 +2385,8 @@ pub fn launch_macroscopic_update_mhd_opt_sub(
     let eff_e = mhd.effective_e();
     let (cube_count, cube_dim) = box_dispatch(ibox);
     unsafe {
-        if cfg.fp16s {
-            macroscopic_update_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            macroscopic_update_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -2497,54 +2418,14 @@ pub fn launch_macroscopic_update_mhd_opt_sub(
                 ibox.iny,
                 ibox.inz,
                 lattice,
-                true,
+                fp16s_flag,
                 parity,
                 thermal_on,
                 has_porous,
                 mhd.enabled,
                 has_f_field,
             );
-        } else {
-            macroscopic_update_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(rho.clone(), n_cells),
-                BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
-                BufferArg::from_raw_parts(f_handle.clone(), f_len),
-                BufferArg::from_raw_parts(t_handle.clone(), t_len),
-                BufferArg::from_raw_parts(porous_handle.clone(), porous_len),
-                cfg.f_vol[0],
-                cfg.f_vol[1],
-                cfg.f_vol[2],
-                beta,
-                mhd.b[0],
-                mhd.b[1],
-                mhd.b[2],
-                mhd.sigma,
-                eff_e[0],
-                eff_e[1],
-                eff_e[2],
-                cfg.nx,
-                cfg.ny,
-                cfg.nz,
-                ibox.hx,
-                ibox.hy,
-                ibox.hz,
-                ibox.inx,
-                ibox.iny,
-                ibox.inz,
-                lattice,
-                false,
-                parity,
-                thermal_on,
-                has_porous,
-                mhd.enabled,
-                has_f_field,
-            );
-        }
+        });
     }
 }
 
@@ -3992,6 +3873,24 @@ pub fn host_compute_pool_budget(
     u: &[f32],
     _f_field: &[f32],
 ) -> [f64; 8] {
+    host_compute_pool_budget_box(cfg, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz), t, fi_bytes, flags, rho, u, None)
+}
+
+/// Computes `[fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]`
+/// over the interior box `ibox` for both single-domain and multi-domain budgets.
+///
+/// When `fs_mass` is `Some`, uses free-surface VOF cell masses (`mass[n]` for `FS_INTERFACE`,
+/// `rho[n]` for bulk liquid) and skips `FS_GAS` cells.
+pub fn host_compute_pool_budget_box(
+    cfg: CoreLaunchCfg,
+    ibox: InteriorBox,
+    t: u64,
+    fi_bytes: &[u8],
+    flags: &[u32],
+    rho: &[f32],
+    u: &[f32],
+    fs_mass: Option<&[f32]>,
+) -> [f64; 8] {
     let n_cells = cfg.cells();
     let q = cfg.q();
     let elem_bytes = if cfg.fp16s { 2 } else { 4 };
@@ -3999,6 +3898,9 @@ pub fn host_compute_pool_budget(
     assert_eq!(flags.len(), n_cells, "flags length mismatch");
     assert_eq!(rho.len(), n_cells, "rho length mismatch");
     assert_eq!(u.len(), 3 * n_cells, "u length mismatch");
+    if let Some(mass) = fs_mass {
+        assert_eq!(mass.len(), n_cells, "fs_mass length mismatch");
+    }
 
     let nx = cfg.nx as i32;
     let ny = cfg.ny as i32;
@@ -4020,14 +3922,33 @@ pub fn host_compute_pool_budget(
 
     let mut j = [0usize; D3Q27_Q];
 
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 0..nx {
+    for z in (ibox.hz as i32)..((ibox.hz + ibox.inz) as i32) {
+        for y in (ibox.hy as i32)..((ibox.hy + ibox.iny) as i32) {
+            for x in (ibox.hx as i32)..((ibox.hx + ibox.inx) as i32) {
                 let n = ((z as usize) * ny_u + (y as usize)) * nx_u + (x as usize);
                 let fc = flags[n];
                 let fluid = is_fluid_or_moving(fc);
                 let solid = is_solid(fc);
                 if !fluid && !solid {
+                    continue;
+                }
+
+                if let Some(mass) = fs_mass {
+                    if !fluid || (fc & FS_MASK) == FS_GAS {
+                        continue;
+                    }
+                    let m_cell = if (fc & FS_MASK) == FS_INTERFACE { mass[n] as f64 } else { rho[n] as f64 };
+                    let px = m_cell * (u[n] as f64);
+                    let py = m_cell * (u[n_cells + n] as f64);
+                    let pz = m_cell * (u[2 * n_cells + n] as f64);
+                    fluid_mass += m_cell;
+                    fluid_px += px;
+                    fluid_py += py;
+                    fluid_pz += pz;
+                    pool_mass += m_cell;
+                    pool_px += px;
+                    pool_py += py;
+                    pool_pz += pz;
                     continue;
                 }
 

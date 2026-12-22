@@ -10,8 +10,8 @@ use cubecl::server::Handle;
 
 use crate::domain::runtime::{MultiDomainRuntime, finalize_grid_for_start};
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
-    OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_WALL_FACE, is_fluid_or_moving,
+    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY, OWNER_MAX_OBJECT_ID, OWNER_NONE,
+    OWNER_WALL_FACE,
 };
 use crate::gpu::staging::HostStaging;
 use crate::host::freesurf::FsStepReport;
@@ -30,7 +30,7 @@ use crate::kernels::compressible::{
 };
 use crate::kernels::core::{
     InteriorBox, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq, enqueue_temp_minmax,
-    enqueue_thermal_heat_sum, host_compute_pool_budget, launch_apply_boundary_equil, launch_collide_and_stream_mhd_opt,
+    enqueue_thermal_heat_sum, host_compute_pool_budget_box, launch_apply_boundary_equil, launch_collide_and_stream_mhd_opt,
     launch_copy_u32, launch_macroscopic_update_mhd_opt, launch_probe_sample, launch_seed_equilibrium,
     launch_slice_box_filter, launch_volume_box_filter, mhd_mean_u_groups, thermal_heat_sum_groups,
 };
@@ -2437,34 +2437,23 @@ impl LbmEngine {
         let flags: Vec<u32> = HostStaging::read_typed(client, gpu.flags.clone())?;
         let rho: Vec<f32> = HostStaging::read_typed(client, gpu.rho.clone())?;
         let u: Vec<f32> = HostStaging::read_typed(client, gpu.u.clone())?;
-        let f_field: Vec<f32> = if let Some(ref f_h) = gpu.f_field {
-            HostStaging::read_typed(client, f_h.clone())?
-        } else {
-            Vec::new()
-        };
-
-        let mut vals = if self.fs {
+        let fs_mass: Option<Vec<f32>> = if self.fs {
             let fs_g = gpu.fs.as_ref().ok_or("BUDGET: missing FS GPU buffers")?;
-            let mass: Vec<f32> = HostStaging::read_typed(client, fs_g.mass.clone())?;
-            let mut fluid_mass = 0.0_f64;
-            let mut fluid_px = 0.0_f64;
-            let mut fluid_py = 0.0_f64;
-            let mut fluid_pz = 0.0_f64;
-            for i in 0..n_cells {
-                let fc = flags[i];
-                if !is_fluid_or_moving(fc) || (fc & FS_MASK) == FS_GAS {
-                    continue;
-                }
-                let m_cell = if (fc & FS_MASK) == FS_INTERFACE { mass[i] as f64 } else { rho[i] as f64 };
-                fluid_mass += m_cell;
-                fluid_px += m_cell * (u[i] as f64);
-                fluid_py += m_cell * (u[n_cells + i] as f64);
-                fluid_pz += m_cell * (u[2 * n_cells + i] as f64);
-            }
-            vec![fluid_mass, fluid_px, fluid_py, fluid_pz, fluid_mass, fluid_px, fluid_py, fluid_pz]
+            Some(HostStaging::read_typed(client, fs_g.mass.clone())?)
         } else {
-            host_compute_pool_budget(cfg, t_flow, &fi_bytes, &flags, &rho, &u, &f_field).to_vec()
+            None
         };
+        let mut vals = host_compute_pool_budget_box(
+            cfg,
+            InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
+            t_flow,
+            &fi_bytes,
+            &flags,
+            &rho,
+            &u,
+            fs_mass.as_deref(),
+        )
+        .to_vec();
 
         if self.thermal {
             let t_host: Vec<f32> = HostStaging::read_typed(client, gpu.t_buf.as_ref().unwrap().clone())?;

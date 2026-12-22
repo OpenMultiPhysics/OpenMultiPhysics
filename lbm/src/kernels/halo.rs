@@ -689,8 +689,8 @@ pub fn launch_pack_ddf_face(
     let base_halo = fs.plane_base(s_halo_plane);
     let base_in = fs.plane_base(s_in_plane);
     unsafe {
-        if fp16s {
-            pack_ddf_face_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(fp16s, |F| {
+            pack_ddf_face_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -708,26 +708,7 @@ pub fn launch_pack_ddf_face(
                 plan.in_to_halo_mask,
                 plan.n_cross,
             );
-        } else {
-            pack_ddf_face_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi_src.clone(), q_src * n_cells_src),
-                BufferArg::from_raw_parts(slab_out.clone(), plan.n_cross * n_face),
-                n_cells_src as u32,
-                base_halo,
-                base_in,
-                fs.dim_u,
-                fs.dim_v,
-                fs.stride_u,
-                fs.stride_v,
-                plan.slots_lo,
-                plan.slots_hi,
-                plan.in_to_halo_mask,
-                plan.n_cross,
-            );
-        }
+        });
     }
 }
 
@@ -757,8 +738,8 @@ pub fn launch_unpack_ddf_face(
     let base_in = fs.plane_base(r_in_plane);
     let base_halo = fs.plane_base(r_halo_plane);
     unsafe {
-        if fp16s {
-            unpack_ddf_face_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(fp16s, |F| {
+            unpack_ddf_face_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -776,26 +757,7 @@ pub fn launch_unpack_ddf_face(
                 plan.in_to_halo_mask,
                 plan.n_cross,
             );
-        } else {
-            unpack_ddf_face_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(slab_in.clone(), plan.n_cross * n_face),
-                BufferArg::from_raw_parts(fi_dst.clone(), q_dst * n_cells_dst),
-                n_cells_dst as u32,
-                base_in,
-                base_halo,
-                fs.dim_u,
-                fs.dim_v,
-                fs.stride_u,
-                fs.stride_v,
-                plan.slots_lo,
-                plan.slots_hi,
-                plan.in_to_halo_mask,
-                plan.n_cross,
-            );
-        }
+        });
     }
 }
 
@@ -832,8 +794,8 @@ pub fn launch_copy_ddf_face_direct(
     }
     let (cube_count, cube_dim) = halo_dispatch_1d(n_face);
     unsafe {
-        if fp16s {
-            copy_ddf_face_direct_kernel::launch_unchecked::<f16>(
+        crate::dispatch_fp!(fp16s, |F| {
+            copy_ddf_face_direct_kernel::launch_unchecked::<F>(
                 client,
                 cube_count,
                 cube_dim,
@@ -856,31 +818,7 @@ pub fn launch_copy_ddf_face_direct(
                 plan.in_to_halo_mask,
                 plan.n_cross,
             );
-        } else {
-            copy_ddf_face_direct_kernel::launch_unchecked::<f32>(
-                client,
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(fi_src.clone(), q_src * n_cells_src),
-                BufferArg::from_raw_parts(fi_dst.clone(), q_dst * n_cells_dst),
-                n_cells_src as u32,
-                n_cells_dst as u32,
-                fs_src.plane_base(s_halo_plane),
-                fs_src.plane_base(s_in_plane),
-                fs_dst.plane_base(r_in_plane),
-                fs_dst.plane_base(r_halo_plane),
-                fs_src.dim_u,
-                fs_src.dim_v,
-                fs_src.stride_u,
-                fs_src.stride_v,
-                fs_dst.stride_u,
-                fs_dst.stride_v,
-                plan.slots_lo,
-                plan.slots_hi,
-                plan.in_to_halo_mask,
-                plan.n_cross,
-            );
-        }
+        });
     }
 }
 

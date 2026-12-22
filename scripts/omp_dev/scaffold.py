@@ -260,6 +260,24 @@ pub fn build() -> Project {{
     return 0
 
 
+def render_domain_descriptor_skeleton(domain: str, kind: str) -> str:
+    """Return a DomainDescriptor v2 skeleton with all optional hooks defaulting to None."""
+    meta = DOMAIN_LOCATIONS.get(domain, {"prefix": f"{domain}_"})
+    prefix = meta["prefix"] if meta.get("prefix") else kind
+    return f"""    DomainDescriptor {{
+        id: "{domain}",
+        kind_prefixes: &["{prefix}"],
+        defs: crate::{domain}::defs,
+        validate: None,       // Some(crate::{domain}::validate)
+        specific_help: None,  // Some(crate::{domain}::specific_help)
+        channel_notes: None,  // Some(crate::{domain}::channel_notes)
+        migrate: None,        // Some(crate::{domain}::migrate)
+        assemble: None,       // Some(crate::{domain}::assemble)
+        standalone_run: None, // Some(crate::{domain}::standalone_run)
+        prompt_guide: None,   // Some(crate::{domain}::prompt_guide)
+    }},"""
+
+
 def _scaffold_component(args: argparse.Namespace) -> int:
     kind = args.kind
     domain = args.domain
@@ -271,6 +289,7 @@ def _scaffold_component(args: argparse.Namespace) -> int:
         {"solver": f"omp-core/src/{domain}/ (mod.rs, link.rs)", "test_mod": "core", "cat": "Cat::Analysis", "prefix": ""},
     )
     struct_name = "".join(part.capitalize() for part in kind.split("_")) + "Params"
+    descriptor_skeleton = render_domain_descriptor_skeleton(domain, kind)
 
     header(f"New Component Checklist: `{kind}` (domain: {domain})")
     print(f"""  See omp-core/FIRST_COMPONENT.md for the full worked tutorial.
@@ -280,19 +299,28 @@ def _scaffold_component(args: argparse.Namespace) -> int:
        - Define `pub const KIND: &str = "{kind}";` and `pub const CHANNELS: &[(&str, &str)] = &[...];`
        - Declare `crate::define_params! {{ pub struct {struct_name} {{ ... }} }}`
          (generates `param_defs()`, `try_read(&P)`, `read(&P)`, inline `.help(...)`, `.when(...)`)
-       - Implement `defs() -> Vec<CompDef>` (`cat: {meta["cat"]}`), `validate(&Project, &mut Vec<Issue>)`,
-         `specific_help(&str, &str) -> Option<&'static str>`, and `channel_notes(&str) -> Option<&'static str>`.
+       - Implement `defs() -> Vec<CompDef>` (`cat: {meta["cat"]}`), plus any needed
+         `DomainDescriptor` v2 hooks (optional hooks default to `None`):
+         `validate(&Project, &mut Vec<Issue>)`,
+         `specific_help(&str, &str) -> Option<&'static str>`,
+         `channel_notes(&str) -> Option<&'static str>`,
+         `migrate(&mut Project, &mut Vec<String>)`,
+         `assemble`, `standalone_run`, and `prompt_guide`.
        - Add pure-Rust kernel + unit tests in `mod.rs`.
 
   2. Runtime assembly & stepping:
        omp-core/src/{domain}/link.rs  (register in `omp-core/src/assemble/mod.rs`,
-       `omp-core/src/assemble/pipeline.rs`, and step in `omp-core/src/cosim.rs`;
+       `omp-core/src/assemble/pipeline.rs`, and step in `omp-core/src/cosim.rs`,
+       or wire via `DomainDescriptor::assemble` / `standalone_run`;
        expose `reset_state(&mut self)` for fast resets).
 
-  3. Register via `DomainDescriptor`:
+  3. Register via `DomainDescriptor` (v2 skeleton; keep unused hooks `None`):
        omp-core/src/lib.rs (`pub mod {domain};`)
        omp-core/src/domain_registry.rs (add `DomainDescriptor` to `BUILTIN_DOMAINS`,
-         or call `omp_core::domain_registry::register_domain(...)` from an external crate).
+         or call `omp_core::domain_registry::register_domain(...)` from an external crate):
+
+{descriptor_skeleton}
+
        Also add new top-level modules to `scripts/layer_baseline.json` (`domains` layer)
        before running `python3 scripts/dev.py audit`.
 

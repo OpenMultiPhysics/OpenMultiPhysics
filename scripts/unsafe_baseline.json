@@ -12,7 +12,6 @@
     "omp-core/src/gas/cantera.rs": "ffi",
     "omp-core/src/gas/nozzle_fv/solver.rs": "perf_concurrency",
     "omp-core/src/opt/onnx_npu.rs": "ffi",
-    "omp-core/src/pde/accel.rs": "ffi",
     "omp-core/src/pde/gpu/mod.rs": "gpu_ipc",
     "omp-core/src/platform.rs": "os_platform",
     "omp-core/src/preflight.rs": "os_platform",
@@ -69,10 +68,6 @@
     "omp-core/src/opt/onnx_npu.rs": {
       "total": 56,
       "missing_safety": 52
-    },
-    "omp-core/src/pde/accel.rs": {
-      "total": 11,
-      "missing_safety": 10
     },
     "omp-core/src/pde/gpu/mod.rs": {
       "total": 2,

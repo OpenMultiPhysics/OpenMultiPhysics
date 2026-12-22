@@ -583,5 +583,119 @@ class TestPathProseFilterAndGpuPrep(unittest.TestCase):
         self.assertIn("omp-gpu", imp["rebuilds"])
 
 
+class TestDomainDescriptorV2Tooling(unittest.TestCase):
+    def test_index_parses_v1_and_v2_domain_descriptor_hooks(self) -> None:
+        from omp_dev import index as dev_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_dir = root / "omp-core" / "src"
+            reg_dir.mkdir(parents=True)
+            (reg_dir / "domain_registry.rs").write_text(
+                """
+static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
+    DomainDescriptor {
+        id: "alpha",
+        kind_prefixes: &["al_"],
+        defs: crate::alpha::defs,
+        validate: Some(crate::alpha::validate),
+        specific_help: None, // Some(crate::alpha::specific_help)
+        channel_notes: Some(crate::alpha::channel_notes),
+        migrate: None,
+    },
+    DomainDescriptor {
+        id: "beta",
+        kind_prefixes: &[
+            "be_a",
+            "be_b",
+        ],
+        defs: crate::beta::defs,
+        validate: Some(crate::beta::validate),
+        specific_help: Some(crate::beta::specific_help),
+        channel_notes: Some(crate::beta::channel_notes),
+        migrate: Some(crate::beta::migrate),
+        assemble: Some(crate::beta::assemble),
+        standalone_run: None,
+        prompt_guide: Some(crate::beta::prompt_guide),
+    },
+];
+// Unit test fixture outside BUILTIN_DOMAINS must be ignored
+fn test_extra() {
+    register_domain(DomainDescriptor {
+        id: "fake",
+        kind_prefixes: &["fk_"],
+        defs: defs,
+        validate: Some(validate),
+        specific_help: None,
+        channel_notes: None,
+        migrate: None,
+    });
+}
+""",
+                encoding="utf-8",
+            )
+            details = dev_index._parse_domain_descriptor_details(root)
+            self.assertEqual(sorted(details.keys()), ["alpha", "beta"])
+            self.assertEqual(details["alpha"]["prefixes"], ["al_"])
+            self.assertEqual(
+                details["alpha"]["hooks"],
+                {
+                    "validate": True,
+                    "specific_help": False,
+                    "channel_notes": True,
+                    "migrate": False,
+                    "assemble": False,
+                    "standalone_run": False,
+                    "prompt_guide": False,
+                },
+            )
+            self.assertEqual(details["beta"]["prefixes"], ["be_a", "be_b"])
+            self.assertEqual(
+                details["beta"]["hooks"],
+                {
+                    "validate": True,
+                    "specific_help": True,
+                    "channel_notes": True,
+                    "migrate": True,
+                    "assemble": True,
+                    "standalone_run": False,
+                    "prompt_guide": True,
+                },
+            )
+
+            dom_idx = dev_index.build_domain_index("beta", root=root)
+            self.assertEqual(dom_idx["hooks"], details["beta"]["hooks"])
+            overview = dev_index.build_overview_index(root=root)
+            self.assertEqual(overview["domain_descriptors"], ["alpha", "beta"])
+            self.assertEqual(overview["domain_hooks"]["alpha"], details["alpha"]["hooks"])
+            self.assertEqual(overview["domain_hooks"]["beta"], details["beta"]["hooks"])
+
+            self.assertEqual(
+                dev_index._format_hooks(details["beta"]["hooks"]),
+                "validate,specific_help,channel_notes,migrate,assemble,prompt_guide",
+            )
+
+    def test_scaffold_renders_v2_descriptor_skeleton_and_live_index_works(self) -> None:
+        from omp_dev import index as dev_index
+        from omp_dev import scaffold as dev_scaffold
+
+        skel = dev_scaffold.render_domain_descriptor_skeleton("thermal", "th_fin")
+        for hook in dev_index.DOMAIN_DESCRIPTOR_HOOKS:
+            self.assertIn(f"{hook}: None,", skel)
+        self.assertIn('kind_prefixes: &["th_"]', skel)
+        self.assertIn("defs: crate::thermal::defs,", skel)
+
+        mech_skel = dev_scaffold.render_domain_descriptor_skeleton("mechanics", "custom_joint")
+        self.assertIn('kind_prefixes: &["custom_joint"]', mech_skel)
+
+        live_overview = dev_index.build_overview_index(root=dev.REPO_ROOT)
+        self.assertIn("valvetrain", live_overview["domain_hooks"])
+        vt = live_overview["domain_hooks"]["valvetrain"]
+        self.assertEqual(set(vt.keys()), set(dev_index.DOMAIN_DESCRIPTOR_HOOKS))
+        self.assertTrue(vt["validate"])
+        self.assertTrue(vt["specific_help"])
+        self.assertTrue(vt["channel_notes"])
+
+
 if __name__ == "__main__":
     unittest.main()

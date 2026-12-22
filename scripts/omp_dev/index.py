@@ -19,9 +19,14 @@ _COMPDEF_KIND_RE = re.compile(r'\bkind\s*:\s*"([^"]+)"')
 _CHANNELS_RE = re.compile(r"\bpub\s+const\s+([A-Z0-9_]*CHANNELS[A-Z0-9_]*)\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\];", re.DOTALL)
 _CHAN_PAIR_RE = re.compile(r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*\)')
 _TOOL_ENTRY_RE = re.compile(r'ToolEntry::([a-z_]+)\(\s*"([a-z0-9_]+)"\s*,\s*([A-Za-z0-9_:]+)')
-_DESCRIPTOR_RE = re.compile(
-    r'DomainDescriptor\s*\{\s*id:\s*"([^"]+)"\s*,\s*kind_prefixes:\s*&\[([^\]]*)\]',
-    re.DOTALL,
+DOMAIN_DESCRIPTOR_HOOKS: tuple[str, ...] = (
+    "validate",
+    "specific_help",
+    "channel_notes",
+    "migrate",
+    "assemble",
+    "standalone_run",
+    "prompt_guide",
 )
 
 
@@ -33,7 +38,61 @@ def _line_count(path: Path) -> int:
         return 0
 
 
-def _parse_domain_descriptors(root: Path) -> dict[str, list[str]]:
+def _iter_domain_descriptor_blocks(src: str) -> list[str]:
+    blocks: list[str] = []
+    pos = 0
+    marker = "DomainDescriptor"
+    while True:
+        idx = src.find(marker, pos)
+        if idx == -1:
+            break
+        # Ensure word boundary so identifiers like MyDomainDescriptor are ignored.
+        before_ok = idx == 0 or not (src[idx - 1].isalnum() or src[idx - 1] == "_")
+        brace = src.find("{", idx + len(marker))
+        if not before_ok or brace == -1 or src[idx + len(marker) : brace].strip():
+            pos = idx + len(marker)
+            continue
+        depth = 0
+        in_str = False
+        i = brace
+        while i < len(src):
+            ch = src[i]
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+            else:
+                if ch == "/" and i + 1 < len(src) and src[i + 1] == "/":
+                    nl = src.find("\n", i + 2)
+                    i = len(src) if nl == -1 else nl + 1
+                    continue
+                if ch == "/" and i + 1 < len(src) and src[i + 1] == "*":
+                    end_c = src.find("*/", i + 2)
+                    i = len(src) if end_c == -1 else end_c + 2
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        blocks.append(src[brace + 1 : i])
+                        pos = i + 1
+                        break
+            i += 1
+        else:
+            break
+    return blocks
+
+
+def _strip_rust_line_comments(text: str) -> str:
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _parse_domain_descriptor_details(root: Path) -> dict[str, dict[str, Any]]:
     reg_path = root / "omp-core" / "src" / "domain_registry.rs"
     if not reg_path.is_file():
         return {}
@@ -41,12 +100,25 @@ def _parse_domain_descriptors(root: Path) -> dict[str, list[str]]:
     # Slice to the BUILTIN_DOMAINS block so unit-test fixtures are excluded.
     m_blk = re.search(r"static\s+BUILTIN_DOMAINS\s*:[^=]+=\s*&\[(.*?)\];", raw, re.DOTALL)
     src = m_blk.group(1) if m_blk else raw
-    out: dict[str, list[str]] = {}
-    for m in _DESCRIPTOR_RE.finditer(src):
-        dom_id = m.group(1)
-        prefixes = re.findall(r'"([^"]+)"', m.group(2))
-        out[dom_id] = prefixes
+    out: dict[str, dict[str, Any]] = {}
+    for body in _iter_domain_descriptor_blocks(src):
+        clean = _strip_rust_line_comments(body)
+        m_id = re.search(r'\bid\s*:\s*"([^"]+)"', clean)
+        if not m_id:
+            continue
+        dom_id = m_id.group(1)
+        m_px = re.search(r"\bkind_prefixes\s*:\s*&\[([^\]]*)\]", clean, re.DOTALL)
+        prefixes = re.findall(r'"([^"]+)"', m_px.group(1)) if m_px else []
+        hooks: dict[str, bool] = {}
+        for hook in DOMAIN_DESCRIPTOR_HOOKS:
+            m_hk = re.search(rf"\b{hook}\s*:\s*(Some\s*\(|None\b)", clean)
+            hooks[hook] = bool(m_hk and m_hk.group(1).startswith("Some"))
+        out[dom_id] = {"prefixes": prefixes, "hooks": hooks}
     return out
+
+
+def _parse_domain_descriptors(root: Path) -> dict[str, list[str]]:
+    return {dom_id: info["prefixes"] for dom_id, info in _parse_domain_descriptor_details(root).items()}
 
 
 def build_domain_index(domain: str, root: Path | None = None, max_items: int = 24) -> dict[str, Any]:
@@ -65,8 +137,10 @@ def build_domain_index(domain: str, root: Path | None = None, max_items: int = 2
         rs_paths.append(single_rs)
         files.append({"path": single_rs.relative_to(r).as_posix(), "loc": _line_count(single_rs)})
 
-    descriptors = _parse_domain_descriptors(r)
-    prefixes = descriptors.get(domain, [])
+    desc_details = _parse_domain_descriptor_details(r)
+    desc_entry = desc_details.get(domain)
+    prefixes = desc_entry["prefixes"] if desc_entry else []
+    hooks = desc_entry["hooks"] if desc_entry else {h: False for h in DOMAIN_DESCRIPTOR_HOOKS}
 
     kinds: set[str] = set()
     param_structs: list[dict[str, Any]] = []
@@ -150,6 +224,7 @@ def build_domain_index(domain: str, root: Path | None = None, max_items: int = 2
     return {
         "domain": domain,
         "descriptor_prefixes": prefixes,
+        "hooks": hooks,
         "files": files[:max_items],
         "kinds": sorted(kinds)[:max_items],
         "param_structs": param_structs[:8],
@@ -278,13 +353,14 @@ def build_mcp_index(root: Path | None = None) -> dict[str, Any]:
 
 def build_overview_index(root: Path | None = None) -> dict[str, Any]:
     r = root or REPO_ROOT
-    descriptors = _parse_domain_descriptors(r)
+    desc_details = _parse_domain_descriptor_details(r)
     mcp = build_mcp_index(r)
     ffi = build_ffi_index(r, max_items=0)
     mods = available_test_modules(r / "omp" / "tests")
     demo_domains = _available_demo_domains(r / "omp-demos" / "src")
     return {
-        "domain_descriptors": sorted(descriptors.keys()),
+        "domain_descriptors": sorted(desc_details.keys()),
+        "domain_hooks": {dom_id: desc_details[dom_id]["hooks"] for dom_id in sorted(desc_details)},
         "test_modules_count": len(mods),
         "test_modules": mods,
         "demo_domains_count": len(demo_domains),
@@ -294,10 +370,16 @@ def build_overview_index(root: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _format_hooks(hooks: dict[str, bool]) -> str:
+    enabled = [h for h in DOMAIN_DESCRIPTOR_HOOKS if hooks.get(h)]
+    return ",".join(enabled) if enabled else "none"
+
+
 def _print_tsv(data: dict[str, Any]) -> None:
     if "domain" in data:
         print(f"domain\t{data['domain']}")
         print(f"prefixes\t{','.join(data['descriptor_prefixes'])}")
+        print(f"hooks\t{_format_hooks(data.get('hooks', {}))}")
         for f in data["files"]:
             print(f"file\t{f['path']}\t{f['loc']}")
         for k in data["kinds"]:
@@ -335,7 +417,11 @@ def _print_tsv(data: dict[str, Any]) -> None:
             print(f"cantera\t{p['fn']}\t{p['args']}\t{p['cpp']}\t{p['rust']}\t{'ok' if p['match'] else 'MISMATCH'}")
         return
     for k, v in data.items():
-        print(f"{k}\t{v}")
+        if k == "domain_hooks" and isinstance(v, dict):
+            for dom_id, hooks in v.items():
+                print(f"domain_hooks\t{dom_id}\t{_format_hooks(hooks)}")
+        else:
+            print(f"{k}\t{v}")
 
 
 def cmd_index(args: argparse.Namespace) -> int:

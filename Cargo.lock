@@ -6475,6 +6475,7 @@ dependencies = [
  "num-complex",
  "omp-cad",
  "omp-ipc",
+ "omp-sparse-accel",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rand_distr",
@@ -6581,6 +6582,16 @@ name = "omp-shim"
 version = "0.7.1"
 dependencies = [
  "embed-resource",
+]
+
+[[package]]
+name = "omp-sparse-accel"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "faer",
+ "num-complex",
+ "rayon",
 ]
 
 [[package]]
@@ -12050,6 +12061,7 @@ dependencies = [
  "faer",
  "image",
  "num-complex",
+ "omp-sparse-accel",
  "rayon",
  "rfd",
  "serde",

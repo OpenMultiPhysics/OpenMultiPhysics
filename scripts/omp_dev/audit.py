@@ -411,9 +411,9 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
     {
         "name": "services",
         "modules": [
-            "assimilate", "attest", "cloud", "export", "fmu_export", "fmu_import",
+            "assimilate", "attest", "cloud", "diff", "export", "fmu_export", "fmu_import",
             "gltf_export", "hdf5", "html3d", "io", "mechviz", "opt", "pkg", "post",
-            "post3d", "recorder", "report", "result_store", "rom", "scope", "scripts", "stream",
+            "post3d", "recorder", "report", "result_store", "rom", "scope", "scorecard", "scripts", "stream",
             "thermviz", "topopt", "usd_crate", "usd_import",
         ],
     },
@@ -910,7 +910,6 @@ DEFAULT_UNSAFE_ALLOWLIST: dict[str, str] = {
     "omp-core/src/gas/cantera.rs": "ffi",
     "omp-core/src/fmu_import.rs": "ffi",
     "omp-core/src/opt/onnx_npu.rs": "ffi",
-    "omp-core/src/pde/accel.rs": "ffi",
     "omp-core/src/usercode/native.rs": "ffi",
     "omp-core/src/usercode/sdk/guest-rust/src/lib.rs": "ffi",
     "omp-core/src/cfd/helper.rs": "gpu_ipc",

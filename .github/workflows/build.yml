@@ -272,7 +272,7 @@ jobs:
             echo "chrono=${CHRONO_SHA}"
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml rust-toolchain.toml \
-              omp/bridge omp-core mpm vbd omp-ipc cad wbm omp-fmu \
+              omp/bridge omp-core mpm vbd omp-ipc omp-sparse-accel cad wbm omp-fmu \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
           BINS_HASH="$({
@@ -284,7 +284,7 @@ jobs:
             git ls-tree -r HEAD -- rust-toolchain.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml \
-              omp-core mpm vbd omp-ipc omp-demos omp-render omp-ui omp omp-shim cad wbm assets \
+              omp-core mpm vbd omp-ipc omp-sparse-accel omp-demos omp-render omp-ui omp omp-shim cad wbm assets \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
           COMPILE_HASH="$({

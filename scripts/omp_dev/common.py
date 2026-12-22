@@ -41,6 +41,7 @@ REPO_TOP_DIRS: frozenset[str] = frozenset({
     "omp-ipc",
     "omp-render",
     "omp-shim",
+    "omp-sparse-accel",
     "omp-ui",
     "pyomp",
     "scripts",

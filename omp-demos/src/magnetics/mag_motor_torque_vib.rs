@@ -29,12 +29,16 @@ fn sub_circle(r: f64) -> Feature {
 /// (housing vibration does not deform the 2D magnetic air-gap mesh and acoustic pressure does not load the housing).
 /// Analytic check: 3-phase 50 Hz currents (I_pk = 10 A, N = 60 turns per tooth coil on teeth 0, 2, 4, k_w = 0.866)
 /// synchronized with a 4-pole NdFeB rotor at omega_sync = 2*pi*50/2 = 157.08 rad/s (1500 RPM) produce air-gap
-/// flux density B_g ~ 0.62 T and Arkkio electromagnetic torque T_z ~ 1.5-2.5 N*m (depth L_eff = 60 mm) with
-/// 6th-order slot/cogging harmonic ripple at 300 Hz.
+/// flux density B_g ~ 0.62 T and a mean Arkkio electromagnetic torque T_z ~ 2.4 N*m (depth L_eff = 60 mm) with
+/// 6th-order slot/cogging harmonic ripple at 300 Hz (about 0.36 N*m) and a 100 Hz line (about 0.18 N*m).
+/// The phase currents are prescribed (open loop), so the rotor stays in synchronism only when the load matches
+/// the mean air-gap torque: the 2.4 N*m brake holds 1500 rpm within +-0.4 rad/s, while a 1.0 N*m brake lets
+/// the rotor run away (+15 % in 40 ms). The 40 ms run has a 30 ms Hann window (from 10 ms), so the WBM lines
+/// at 100, 200, ... 600 Hz are exact bins of the 33.3 Hz resolution of the window.
 pub fn build() -> Project {
     let mut b = B::new(
         "SPM motor (4-pole, 6-slot) - sliding-band torque and vibro-acoustics",
-        "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.02 s): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 1.0 N·m load brake. The stator link wires to a 3D Tetra-4 elastic stator housing coupled to WBM acoustics (150–300 Hz). Coupling note: the magnetic force → stator housing → WBM acoustic radiation chain is intentionally one-way (electromagnetic tooth forces excite housing vibration and WBM radiates its sound field, without structural deflection feeding back into the 2D magnetic mesh or acoustic pressure loading the housing). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and Arkkio air-gap torque T_z ≈ 1.5–2.5 N·m accelerate the 0.002 kg·m² rotor while exciting 6th-order slot ripple at 150–300 Hz.",
+        "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.04 s, dt = 0.1 ms, HHT): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 2.4 N·m load brake, equal to the mean air-gap torque (the phase currents are prescribed, open loop: a lighter 1.0 N·m brake lets the rotor accelerate out of synchronism). The stator link wires to a 3D Tetra-4 elastic stator housing (HHT-alpha time integration, which keeps the housing vibration undamped) coupled to WBM acoustics at 100–600 Hz on the 50 Hz harmonics (30 ms Hann window from t = 10 ms). Coupling note: the magnetic force → stator housing → WBM acoustic radiation chain is intentionally one-way (electromagnetic tooth forces excite housing vibration and WBM radiates its sound field, without structural deflection feeding back into the 2D magnetic mesh or acoustic pressure loading the housing). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and a mean Arkkio air-gap torque T_z ≈ 2.4 N·m (range 1.9–3.0 N·m) balance the 2.4 N·m brake on the 0.002 kg·m² rotor, which holds 1500 rpm within ±0.4 rad/s, while 6th-order slot ripple (300 Hz, ≈ 0.36 N·m) and the 100 Hz line (≈ 0.18 N·m) excite the housing.",
     );
 
     let mut stator_feats = vec![circle(0.062), sub_circle(0.048)];
@@ -211,7 +215,7 @@ pub fn build() -> Project {
         "ShaftLoad",
         760.0,
         120.0,
-        &[("torque", f(FnSpec::Const { v: -1.0 }))],
+        &[("torque", f(FnSpec::Const { v: -2.4 }))],
     );
 
     let housing = b.add(
@@ -252,14 +256,15 @@ pub fn build() -> Project {
         260.0,
         &[
             ("mode", ch("Radiation of the connected body (rigid or FE solid)")),
-            ("f_min", n(150.0)),
-            ("f_max", n(300.0)),
-            ("n_freq", i(3)),
-            ("t_from", n(0.005)),
+            ("f_min", n(100.0)),
+            ("f_max", n(600.0)),
+            ("n_freq", i(6)),
+            ("t_from", n(0.01)),
+            ("window", ch("Hann")),
             ("mics", txt("0.5 0 0; 0 0.5 0")),
             ("h", n(0.02)),
             ("patches", i(4)),
-            ("store_fields", no()),
+            ("store_fields", yes()),
         ],
     );
 
@@ -277,10 +282,11 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.02;
-    s.dt = 1.0e-3;
-    s.out_dt = 1.0e-3;
+    // HHT-alpha: the default linearized Euler damps the housing vibration that feeds the WBM analysis.
+    s.integrator = Integrator::Hht;
+    s.t_end = 0.04;
+    s.dt = 1.0e-4;
+    s.out_dt = 1.0e-4;
     s.gravity = [0.0; 3];
-    s.solver_qr = false;
     b.p
 }

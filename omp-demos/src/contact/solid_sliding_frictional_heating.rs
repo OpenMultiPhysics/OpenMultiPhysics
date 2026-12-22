@@ -6,8 +6,10 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Brake pad on a disc - Coulomb sliding contact with frictional heating (plane strain FE)",
-        "A resin brake pad (40 mm x 10 mm, E = 10 GPa, k = 5 W/(m K), rho cp = 2.5 MJ/(m^3 K)) pressed by 2 MPa on a cast-iron disc segment (k = 50 W/(m K), rho cp = 3.6 MJ/(m^3 K)), 50 mm wide, mu = 0.4, sliding at 0.1 m/s (Contact 2D, mortar, Coulomb friction, non-matching meshes). Checks: in full slip the tangential force is T = mu N = 0.4 x 4000 N = 1600 N ('T / N' = 0.400); the frictional power Q = mu N v = 160 W is split by the effusivity ratio sqrt(k rho cp): 20.9 % into the pad (Blok 1937); with a contact conductance of 5e4 W/(m^2 K) and both outer faces at 300 K the heat leaves through the pad back (14.7 W) and the disc (145.3 W), which add up to Q (metric 'energy balance' ~1e-13). Interface temperature about 325 K (curve and field 'temperature T').",
+        "A resin brake pad (40 mm x 10 mm, E = 10 GPa, k = 5 W/(m K), rho cp = 2.5 MJ/(m^3 K)) pressed by 2 MPa on a cast-iron disc segment (k = 50 W/(m K), rho cp = 3.6 MJ/(m^3 K)), 50 mm wide, mu = 0.4, sliding at 0.1 m/s (Contact 2D, mortar, Coulomb friction, non-matching meshes). Checks: in full slip the tangential force is T = mu N = 0.4 x 4000 N = 1600 N ('T / N' = 0.400); the frictional power Q = mu N v = 160 W is split by the effusivity ratio sqrt(k rho cp): 20.9 % into the pad (Blok 1937); with a contact conductance of 5e4 W/(m^2 K) and both outer faces at 300 K the heat leaves through the pad back (14.7 W) and the disc (145.3 W), which add up to Q (metric 'energy balance' ~1e-13). Interface temperature about 325 K (curve and field 'temperature T'). Model map: the PadDisc part carries the pad material; the clamp load (pressure x width x depth = 2 MPa x 40 mm x 50 mm = 4000 N) and the disc support are set by the attributes of the Contact 2D analysis (pressure, width, drag, speed, materials, thermal parameters), which read only the material from the part and the temperature from the wired AmbientSink, so there are no separate force or support components.",
     );
+    // Contact pressure, pad width and depth are attributes of the analysis; clamp force = pressure x width x depth = 4000 N.
+    let (pressure, width, thick) = (2.0e6, 0.04, 0.05);
     let part = b.add(
         "fe_solid",
         "PadDisc",
@@ -19,12 +21,8 @@ pub fn build() -> Project {
         part,
         solid_box_asset(
             [0.0, 0.0, 0.0],
-            [0.04, 0.02, 0.05],
-            vec![
-                all_iface("domain"),
-                plane_iface("base", [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
-                plane_iface("top", [0.0, 0.02, 0.0], [0.0, 1.0, 0.0]),
-            ],
+            [width, 0.02, thick],
+            vec![all_iface("domain")],
             0.01,
         ),
         ElemShape::Tet10,
@@ -32,10 +30,6 @@ pub fn build() -> Project {
         0.01,
         1.3,
     );
-    let sup = b.add("fixed_support", "DiscSupport", 100.0, 110.0, &[]);
-    let load = b.add("force", "ClampLoad", 100.0, 220.0, &[("dir", v3(0.0, -4000.0, 0.0))]);
-    b.con(sup, "to", part, "base");
-    b.con(load, "to", part, "top");
     let sink = b.add("th_temperature", "AmbientSink", 500.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let analysis = b.add(
         "solid_contact_2d",
@@ -44,17 +38,17 @@ pub fn build() -> Project {
         160.0,
         &[
             ("config", ch("Block on block (sliding)")),
-            ("width", n(0.04)),
+            ("width", n(width)),
             ("h_top", n(0.01)),
             ("h_base", n(0.01)),
-            ("pressure", n(2.0e6)),
+            ("pressure", n(pressure)),
             ("drag", n(2.0e-5)),
             ("e1", n(10.0e9)),
             ("nu1", n(0.25)),
             ("e2", n(120.0e9)),
             ("nu2", n(0.26)),
             ("plane", ch("Plane strain")),
-            ("thickness", n(0.05)),
+            ("thickness", n(thick)),
             ("mode", ch("Coulomb friction")),
             ("mu", n(0.4)),
             ("basis", ch("Standard")),

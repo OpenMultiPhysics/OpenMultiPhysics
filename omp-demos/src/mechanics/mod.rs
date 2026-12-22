@@ -54,6 +54,7 @@ crate::demo_group! {
     bearing_journal_rotor: "3D", "Mechanisms", "Rotor in short journal bearings (Ocvirk)", "";
     bearing_types_cases: "3D", "Mechanisms", "Rolling bearing types - ball, angular contact, roller, tapered (cases)", "";
     bearing_journal_finite: "3D", "Mechanisms", "Rotor in finite-length journal bearings (Reynolds finite differences)", "";
+    turbine_rotor_rotordynamics: "3D", "Mechanisms", "Turbine rotor on journal bearings - Campbell diagram, critical speed, oil-whip threshold, unbalance response (cases)", "";
     lock_links: "3D", "Joints", "Brake, trajectory and actuator links (ChLinkLock)", "";
     joint_two_body_pairs: "3D", "Joints", "Lock joints between two bodies - free and locked degrees of freedom, reactions", "";
     traj_spline_carrier: "3D", "Joints", "Spline guides on moving carriers - bead on a wedge (point on spline) and driven follower (trajectory)", "";

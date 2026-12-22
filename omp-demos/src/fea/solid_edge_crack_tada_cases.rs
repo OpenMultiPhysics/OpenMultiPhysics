@@ -14,8 +14,10 @@ pub fn build() -> Project {
 'Edge crack (tension)', half model with symmetry on the ligament, Q8 spider mesh with quarter-point elements at the tip). The case parameter [a] sets the crack length to 20, 40 and 60 mm \
 (a/b = 0.2, 0.4, 0.6). Analytic check (Tada, Paris & Irwin 2000, p. 2.10): K_I = sigma sqrt(pi a) (1.122 - 0.231 lambda + 10.55 lambda^2 - 21.71 lambda^3 + 30.382 lambda^4) = 34.41, 74.65 and \
 174.95 MPa sqrt(m). The 'K_I (interaction integral)' is 34.21 (-0.6 %), 74.84 (+0.25 %) and 175.06 MPa sqrt(m) (+0.07 %); the J-integral value 'K from J' agrees with it within 0.03 %, K_II is zero by \
-symmetry, and the three J domains agree within 0.04 %.",
+symmetry, and the three J domains agree within 0.04 %. Model map: the FE part (with the crack notch) carries the material; the load case is set by the attributes of the Crack 2D analysis (b, h, a, sigma = the 100 MPa remote tension, E, nu, plane state, thickness), which read only the material from the part. The symmetry on the ligament is part of the half model of the analysis, so there are no separate force or support components. The crack notch of the part follows the case parameter [a].",
     );
+    // Half panel (symmetry on the ligament): width b, height h, remote stress sigma, thickness t (the analysis attributes).
+    let (bw, h, t, sigma) = (0.1, 0.2, 0.01, 100.0e6);
     let part = b.add(
         "fe_solid",
         "AlPanel",
@@ -23,27 +25,19 @@ symmetry, and the three J domains agree within 0.04 %.",
         160.0,
         &[("element", ch("Tetra 10 (corotational)")), ("E", n(70.0e9)), ("nu", n(0.33))],
     );
-    b.set_geom_mesh(
-        part,
-        solid_box_asset(
-            [0.0, 0.0, 0.0],
-            [0.1, 0.2, 0.01],
-            vec![
-                all_iface("domain"),
-                plane_iface("ligament", [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
-                plane_iface("top", [0.0, 0.2, 0.0], [0.0, 1.0, 0.0]),
-            ],
-            0.02,
-        ),
-        ElemShape::Tet10,
+    let mut panel = solid_box_asset(
+        [0.0, 0.0, 0.0],
+        [bw, h, t],
+        vec![all_iface("domain")],
         0.02,
-        0.02,
-        1.3,
     );
-    let sup = b.add("fixed_support", "LigamentSupport", 100.0, 110.0, &[]);
-    let load = b.add("force", "RemoteTension", 100.0, 220.0, &[("dir", v3(0.0, 1.0e5, 0.0))]);
-    b.con(sup, "to", part, "ligament");
-    b.con(load, "to", part, "top");
+    // Edge crack notch (2 mm opening) of length [a] (case parameter) from the free edge along y = 0; the ligament is the rest of y = 0.
+    panel.features.push(geom_sub(GeomOp::Box {
+        center: [ParamNum::expr("(a-0.001)/2"), pnum(0.0), pnum(t / 2.0)],
+        size: [ParamNum::expr("a+0.001"), pnum(0.002), pnum(3.0 * t)],
+        rot_deg: pv3([0.0; 3]),
+    }));
+    b.set_geom_mesh(part, panel, ElemShape::Tet10, 0.02, 0.02, 1.3);
     let analysis = b.add(
         "solid_crack_2d",
         "Edge-cracked panel",
@@ -51,14 +45,14 @@ symmetry, and the three J domains agree within 0.04 %.",
         160.0,
         &[
             ("config", ch("Edge crack (tension)")),
-            ("b", n(0.1)),
-            ("h", n(0.2)),
+            ("b", n(bw)),
+            ("h", n(h)),
             ("a", Value::Param("a".into())),
-            ("sigma", n(100.0e6)),
+            ("sigma", n(sigma)),
             ("e", n(70.0e9)),
             ("nu", n(0.33)),
             ("plane", ch("Plane strain")),
-            ("thickness", n(0.01)),
+            ("thickness", n(t)),
             ("n_rings", i(22)),
             ("n_rays", i(14)),
             ("r_domain", n(0.6)),

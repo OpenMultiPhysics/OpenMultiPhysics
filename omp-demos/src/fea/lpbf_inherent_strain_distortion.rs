@@ -35,7 +35,7 @@ pub fn build() -> Project {
          plate, ε*_xx = −0.0018). Analytic checks (Keller & Ploshikhin 2014; Liang et al. 2018): \
          released distortion and residual von Mises stress drop by ~2.2× with preheating, \
          `LpbfCantilever | recoater_min_clearance = 40 µm − recoater_max_upward` checks blade \
-         clearance per layer, and 4 compensation iterations reduce `compensated_max_error` by > 100×.",
+         clearance per layer, and 4 compensation iterations reduce `compensated_max_error` by > 100×. The `CantileverPart` FE part supplies the build size and the alloy constants to `am_lpbf`, which meshes its own layered Hex8 grid and emits the deformed 3D cantilever mesh (fields: displacement and von Mises stress) inside the printer chamber assembly.",
     );
 
     if let Some(ti) = find_builtin_material("ti_6al_4v") {
@@ -57,7 +57,7 @@ pub fn build() -> Project {
         200.0,
         &[
             ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Tetra 4 (corotational)")),
+            ("element", ch("Hexa 8 (corotational)")),
             ("E", n(114.0e9)),
             ("nu", n(0.34)),
             ("rho", n(4430.0)),
@@ -102,7 +102,7 @@ pub fn build() -> Project {
         ],
         ..Default::default()
     };
-    b.set_geom_mesh(part, part_geom, ElemShape::Tet4, 0.004, 0.002, 1.3);
+    b.set_geom_mesh(part, part_geom, ElemShape::Hex8, 0.004, 0.002, 1.3);
     if let Some(c) = b.p.comp_mut(part) {
         c.material = Some("ti_6al_4v".into());
     }

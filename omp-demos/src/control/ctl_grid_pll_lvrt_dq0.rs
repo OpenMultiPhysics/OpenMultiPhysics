@@ -105,7 +105,7 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.t_end = 0.30;
     s.dt = 1e-4;
-    s.out_dt = 1e-3;
+    s.out_dt = 2e-4; // 83 samples per 60 Hz grid period
     s.gravity = [0.0; 3];
     b.p
 }

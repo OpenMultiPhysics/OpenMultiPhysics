@@ -89,50 +89,53 @@ const REJECT_STROKE_DEFECT_M: f64 = 0.35;
 const CELL_SFC_PROGRAM: &str = r#"
 // Virtual Robotic Welding Cell Supervisory Sequence (IEC 61131-3 SFC)
 // Step 0: TarpUncover     (0.00..0.40 s) - start fume blower, hold axes while tarp pulls aside
-// Step 1: ClampWorkpiece  (0.40..0.70 s) - clamp plate and index rotary positioner (+18 deg)
-// Step 2: WeldPass        (0.70..1.50 s) - ignite GMAW arc and sweep shoulder across seam
-// Step 3: VisionInspect   (1.50..1.80 s) - trigger overhead thermal vision metrology pass
+// Step 1: IndexPositioner (0.40..0.70 s) - index rotary positioner (+18 deg)
+// Step 2: WeldPass        (0.70..1.50 s) - arc command + sweep robot shoulder across the seam
+// Step 3: VisionInspect   (1.50..1.80 s) - blue andon while the overhead camera frames are taken
 // Step 4: Complete        (1.80..2.00 s) - latch cycle_complete and hold safe standstill
 // Step 99: SafeStop       (interlock trip) - de-energize arc/axes, light red andon + buzzer
+//
+// Inputs: estop_ch1/2 and the cell E-stop / light-curtain contacts are healthy-contact inputs (the
+// model has no push-button hardware; trip them with the CellPLC `faults` injection to reach Step 99).
+// door_angle is the measured ServiceAccessDoor joint angle: the door counts as closed below 0.05 rad.
+// The moving Goldak arc power table of `WeldArc` is a pre-scheduled time function aligned with
+// Step 2 (the solver cannot be driven by a PLC output); its realised power is read back as arc_power_fb.
 
 STEP 0 TarpUncover INITIAL:
   N andon_ANDON_AMBER
   N cell_WLD_FUME_RUN
   N pos_table_speed = 0.0
   N arm_shoulder_speed = 0.0
-  ST: safety_ok := estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
+  ST: safety_ok := estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
 
-STEP 1 ClampWorkpiece:
+STEP 1 IndexPositioner:
   N andon_ANDON_GREEN
   N cell_WLD_FUME_RUN
-  N clamp_cmd
   N pos_table_speed = 1.0472
   N arm_shoulder_speed = 0.0
-  ST: safety_ok := estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
+  ST: safety_ok := estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
 
 STEP 2 WeldPass:
   N andon_ANDON_GREEN
   N cell_WLD_FUME_RUN
   N cell_WLD_ARC_CMD
-  N clamp_cmd
   N pos_table_speed = 0.0
   N arm_shoulder_speed = 0.07
-  ST: safety_ok := estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
+  ST: safety_ok := estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
 
 STEP 3 VisionInspect:
   N andon_ANDON_BLUE
   N cell_WLD_FUME_RUN
-  N vis_trig
   N pos_table_speed = 0.0
   N arm_shoulder_speed = 0.0
-  ST: safety_ok := estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
+  ST: safety_ok := estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
 
 STEP 4 Complete:
   S cycle_complete
   N andon_ANDON_GREEN
   N pos_table_speed = 0.0
   N arm_shoulder_speed = 0.0
-  ST: safety_ok := estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
+  ST: safety_ok := estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK;
 
 STEP 99 SafeStop:
   N andon_ANDON_RED
@@ -142,11 +145,11 @@ STEP 99 SafeStop:
   ST: safety_ok := FALSE;
 
 // Two-channel safety E-stop / guard-door / light-curtain interlocks (highest priority)
-TRANS 0 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
-TRANS 1 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
-TRANS 2 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
-TRANS 3 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
-TRANS 4 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND door_closed AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
+TRANS 0 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
+TRANS 1 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
+TRANS 2 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
+TRANS 3 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
+TRANS 4 -> 99 WHEN NOT (estop_ch1 AND estop_ch2 AND (door_angle < 0.05) AND cell_WLD_ESTOP_OK AND cell_WLD_LIGHT_CURTAIN_OK) PRIORITY 0
 
 // Nominal sequential cell cycle transitions
 TRANS 0 -> 1 WHEN step_time >= 0.40 AND safety_ok PRIORITY 1
@@ -201,10 +204,6 @@ fn default_cell_plc_profile() -> PlcIoProfile {
             io_sig("WLD_ESTOP_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Cell safety E-stop OK", "", ""),
             io_sig("WLD_LIGHT_CURTAIN_OK", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Load-zone optical safety curtain clear", "", ""),
             io_sig("WLD_ARC_CMD", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "GMAW arc start command", "", ""),
-            io_sig("WLD_WFS_CMD", PlcIoDir::Ao, PlcIoType::Real, "m/min", 6.0, "Filler wire feed speed setpoint", "", ""),
-            io_sig("WLD_CURRENT_A", PlcIoDir::Ai, PlcIoType::Real, "A", 0.0, "Measured arc current", "", ""),
-            io_sig("WLD_VOLTAGE_V", PlcIoDir::Ai, PlcIoType::Real, "V", 0.0, "Measured arc voltage", "", ""),
-            io_sig("WLD_POS_ANGLE_CMD", PlcIoDir::Ao, PlcIoType::Real, "rad", 0.0, "Rotary positioner angle setpoint", "", ""),
             io_sig("WLD_FUME_RUN", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Fume extractor blower contactor", "", ""),
         ],
     }
@@ -270,29 +269,40 @@ fn dress_pack_cable_spec() -> CableRouteSpec {
 ///      actuates `+0.35 m` during `1.55..1.85 s` to eject the defective part.
 /// 3. **IEC 61131-3 SFC PLC sequence & 7 FabKit OpenUSD machines (`CellPLC`, 10 ms scan, `safety_gate = true`):**
 ///    - Deterministic step progression: Step 0 `TarpUncover` ($0\text{–}0.40\text{ s}$) ->
-///      Step 1 `ClampWorkpiece` ($0.40\text{–}0.70\text{ s}$, `Cell_StationTurntable` spins at
-///      $\pi/3\text{ rad/s}$ indexing $\Delta\theta = 18.0^\circ$, `Cell_FixtureA` tilts $+14.3^\circ$)
-///      -> Step 2 `WeldPass` ($0.70\text{–}1.50\text{ s}$, `Cell_RobotLowerArm` sweeps at $0.25\text{ rad/s}$
-///      by $11.5^\circ$ with coordinated 6-DOF `RobotTurret`/`RobotArmHousing`/`RobotForearm`/
-///      `RobotWrist`/`RobotToolFlange` motion, `cell_WLD_ARC_CMD = 1`) -> Step 3 `VisionInspect`
+///      Step 1 `IndexPositioner` ($0.40\text{–}0.70\text{ s}$, `Cell_FixtureB` indexed at
+///      $\pi/3\text{ rad/s}$ by $\Delta\theta = 18.0^\circ$ through the PLC AO `pos_table_speed`; the
+///      robot lower arm / housing / wrist descend onto the seam by prescribed steps) -> Step 2
+///      `WeldPass` ($0.70\text{–}1.50\text{ s}$, PLC AO `arm_shoulder_speed` = 0.07 rad/s drives
+///      `Cell_RobotTurret` through $0.056\text{ rad}$, `cell_WLD_ARC_CMD = 1`) -> Step 3 `VisionInspect`
 ///      ($1.50\text{–}1.80\text{ s}$) -> Step 4 `Complete` ($1.80\text{–}2.00\text{ s}$,
-///      `cycle_complete = 1`), with `safety_ok = 1`.
-///    - Downstream `Mdr_` accumulation conveyor advances `Mdr_ProductBox_01` $+0.35\text{ m}$ with
-///      all six `Mdr_ZoneCard_01..06_RollerDrive` motors spinning at $6.0\text{ rad/s}$ into the
-///      flush-mated `Vis_` vision inspection tunnel.
+///      `cycle_complete = 1`), with `safety_ok = 1`. The door input is the measured
+///      `Cell_ServiceAccessDoor_2 | angle` (closed below 0.05 rad), the arc power seen by the plate is
+///      read back as `arc_power_fb` (`WeldArc | heat power`); E-stop / light-curtain contacts are
+///      healthy-contact inputs that the `faults` injection can trip into `SafeStop`.
+///    - The moving Goldak arc power table is a pre-scheduled time function aligned with Step 2 (the
+///      moving-source solver is not a PLC-drivable target), so `cell_WLD_ARC_CMD` and the andon / fume
+///      outputs are logged status signals, and `reject_stroke` is the case-defined disposition of the
+///      part (the vision verdict is evaluated after the run and cannot gate a live actuator).
+///    - Downstream `Mdr_` accumulation conveyor advances `Mdr_ProductBox_01` $+0.35\text{ m}$ (prescribed
+///      position) with all six `Mdr_ZoneCard_01..06_RollerDrive` motors spinning at $6.0\text{ rad/s}$
+///      beside the flush-mated `Vis_` vision inspection tunnel.
 /// 4. **VBD cloth tarp uncover, synthetic FE thermal vision, and Lifting AMR 720-ray LiDAR localization:**
-///    - `Tarp` (8×8 = 81-vertex cloth, $m = 0.1008\text{ kg}$) is swept cleanly off the weld zone
-///      by `PullBar` (+0.55 m stroke during $0.05\text{–}0.45\text{ s}$, `Tarp | com_x` advances
+///    - `Tarp` (6×6 cells = 49-vertex cloth resting on the plate top, $m = 0.0706\text{ kg}$) is dragged
+///      clear of the weld zone by `PullBar` (+0.30 m stroke during $0.05\text{–}0.40\text{ s}$, friction 1.0,
+///      `Tarp | com_x` advances from -0.388 m to about +0.016 m (+0.40 m, left edge beyond the plate)
 ///      from 0.45 m past 0.70 m).
-///    - `WeldCam` (64×48 RGBA, 5 Hz, `render_fe_thermal = true`, `store_raw = true`,
-///      $d_{\text{cam}} = 0.250\text{ m}$, $\theta_h = 36^\circ$, scale $s = 2.538\text{ mm/px}$)
-///      feeds `WeldVision` (`ctl_vision_measure`, `ThermalHotspot`) for automated pass/fail
-///      weld-length inspection.
+///    - `WeldCam` (64×48 RGBA, 2.5 Hz free-running, `render_fe_thermal = true`, `store_raw = true`,
+///      colormap 293..520 K, $d_{\text{cam}} = 0.250\text{ m}$, $\theta_h = 36^\circ$, scale
+///      $s = 2.538\text{ mm/px}$) feeds `WeldVision` (`ctl_vision_measure`, `ThermalHotspot`, ROI on the
+///      plate) whose per-frame `measured_length_mm` / `gap_count` channels are evaluated after the run
+///      (the final-frame metrics at t = 2.0 s see the cooled track, so read the per-frame series; the
+///      torch above the seam and other scene parts also reach the ROI, so the length is a scene
+///      measurement, not a calibrated weld verdict).
 ///    - Real FabKit `Amr_LiftingAmr` (~250 kg total mass, planar-constrained on $Z = 0$) tracks a
-///      smooth unobstructed front-aisle waypoint from $(-2.20, -1.80)$ to $(-1.00, -2.20)\text{ m}$
+///      smooth unobstructed front-aisle waypoint from $(-2.20, -3.10)$ to $(-0.80, -3.10)\text{ m}$
 ///      under critically damped PD control ($\omega_n = 4.0\text{ rad/s}$, $\zeta = 0.9$,
 ///      $K_p = 4000\text{ N/m}$, $K_d = 1800\text{ N}\cdot\text{s/m}$) with rolling drive wheels
-///      (`Amr_DriveWheel_01/02`, $r = 0.090\text{ m}$). `AmrLidar` ranges the cell safety fence
+///      (`Amr_DriveWheel_01/02`, $r = 0.090\text{ m}$, wheel angle prescribed in rolling sync). `AmrLidar` ranges the cell safety fence
 ///      and low-profile aisle bollards cleanly as `AmrLocalize` (`ctl_lidar_localize`, 720 rays,
 ///      360° PL-ICP) maintains sub-15 mm localization accuracy with 0.85 m fence clearance.
 pub fn build() -> Project {
@@ -317,18 +327,18 @@ pub fn build() -> Project {
          vision_inspection_tunnel, and lifting_amr, with automatic offline parametric CAD fallback) \
          and an auto-routed overhead dress-pack cable harness across seven live multiphysics lanes \
          (t_end = 2.0 s, dt = 10 ms): (1) IEC 61131-3 SFC PLC supervisor (CellPLC, 10 ms scan, \
-         safety_gate = true, bound via bind_plc_io_profile) sequencing TarpUncover -> ClampWorkpiece \
+         safety_gate = true, bound via bind_plc_io_profile) sequencing TarpUncover -> IndexPositioner \
          -> WeldPass -> VisionInspect -> Complete with two-channel E-stop/door interlocks; (2) VBD \
-         cloth tarp uncover (Tarp, 6x6 woven cover swept +0.55 m off `Cell_FixtureA` by PullBar during \
-         0.05..0.45 s); (3) real 6-axis welding robot (`Cell_RobotTurret..RobotToolFlange` lowering \
+         cloth tarp uncover (Tarp, 6x6-cell woven cover resting on the weld plate, dragged +0.40 m clear by \
+         PullBar during 0.05..0.40 s); (3) real 6-axis welding robot (`Cell_RobotTurret..RobotToolFlange` lowering \
          onto `Cell_FixtureA` and tracking the 64 mm weld seam during WeldPass) & 2-station positioner \
          (`Cell_FixtureB` indexing on the load side) plus live MDR conveyor (`Mdr_ProductBox_01` + \
-         6 roller drives) and defect-triggered vision tunnel pusher (`Vis_RejectPusher`); (4) 3D \
+         6 roller drives) and vision tunnel reject pusher (`Vis_RejectPusher`, stroke set per case); (4) 3D \
          moving-Goldak thermal welding FEA (`WeldPlate` seated on `Cell_FixtureA`, 10x4x2 = 80 Hex8 \
          S355 steel elements, Q_eff = eta*P = {q_eff:.0} W at v = 80 mm/s, Case 0 nominal continuous \
          64 mm seam vs Case 1 mid-seam arc-loss fault); (5) synthetic overhead FE-thermal camera \
          (WeldCam, 64x48, 2.5 Hz, render_fe_thermal = true, store_raw = true, pinhole scale \
-         {cam_scale_mm_px:.2} mm/px) + calibrated weld metrology (WeldVision, ThermalHotspot); \
+         {cam_scale_mm_px:.2} mm/px) + weld-plate ROI colour/thermal segmentation (WeldVision, ThermalHotspot; per-frame length and gap channels, no live actuator gating); \
          (6) planar-constrained 250 kg Lifting AMR (Amr_LiftingAmr, staged at Y = -3.10 m with \
          0.85 m clearance south of the welding cell, critically damped corridor PD control, rolling \
          drive wheels) carrying 3D floor LiDAR (AmrLidar) and 720-ray PL-ICP scan-matching localizer \
@@ -339,7 +349,7 @@ pub fn build() -> Project {
          t_imp = t_drop + sqrt(2*h/g) = {t_imp:.3} s with v_imp = {v_imp:.3} m/s (second bounce \
          near t_2 = {t_imp2:.3} s); nominal weld energy E_in = {e_in_nom:.0} J (adiabatic bulk rise \
          {dt_bulk_nom:.1} K) vs arc-loss fault E_in = {e_in_drop:.0} J (~28% drop, Vis_RejectPusher \
-         strokes +0.35 m in Case 1); CellPLC steps 0 -> 1 -> 2 -> 3 -> 4 with safety_ok = 1; \
+         strokes +0.35 m in Case 1); CellPLC steps 0 -> 1 -> 2 -> 3 -> 4 with safety_ok = 1 (door angle read from the model; arc power table scheduled to Step 2 and read back as arc_power_fb); \
          Amr_LiftingAmr transits +1.40 m cleanly along the front aisle with 0.85 m fence clearance \
          under sub-15 mm PL-ICP localization. The surrounding cell robot, positioner, enclosure, \
          and conveyor hardware act as synchronized moving scenery alongside the FE weld plate."
@@ -1282,7 +1292,7 @@ pub fn build() -> Project {
     b.con(fix_chill, "surface", weld_plate, "bottom");
 
     // =========================================================================
-    // 3. Lane 3 — VBD Cloth Tarp Uncover atop Cell_FixtureA (t = 0.05..0.45 s)
+    // 3. Lane 3 — VBD Cloth Tarp Uncover atop Cell_FixtureA (t = 0.05..0.40 s)
     // =========================================================================
     let pull_bar = b.add(
         "body",
@@ -1327,8 +1337,8 @@ pub fn build() -> Project {
                 f(FnSpec::Step {
                     t0: 0.05,
                     y0: 0.0,
-                    t1: 0.45,
-                    y1: 0.55,
+                    t1: 0.40,
+                    y1: 0.30,
                 }),
             ),
         ],
@@ -1346,7 +1356,7 @@ pub fn build() -> Project {
         &[
             ("kind", ch("Cloth Sheet")),
             ("dims", v3(0.36, 0.28, 0.002)),
-            ("pos", v3(PLATE_X0 + 0.5 * PLATE_LX, PLATE_YC, PLATE_Z0 + 0.055)),
+            ("pos", v3(PLATE_X0 + 0.5 * PLATE_LX, PLATE_YC, PLATE_Z0 + PLATE_LZ + 0.004)),
             ("nx", i(6)),
             ("ny", i(6)),
             ("nz", i(1)),
@@ -1358,8 +1368,8 @@ pub fn build() -> Project {
             ("substeps", i(2)),
             ("iterations", i(6)),
             ("pin_mode", ch("None")),
-            ("friction", n(0.35)),
-            ("floor_z", n(PLATE_Z0)),
+            ("friction", n(1.0)),
+            ("floor_z", n(PLATE_Z0 + PLATE_LZ)),
             ("coupled_bodies", txt("PullBar")),
             ("backend", ch("Auto (GPU)")),
         ],
@@ -1743,8 +1753,8 @@ pub fn build() -> Project {
             ("light", v3(-0.42, -0.50, 2.20)),
             ("store_raw", yes()),
             ("render_fe_thermal", yes()),
-            ("t_min_k", n(300.0)),
-            ("t_max_k", n(700.0)),
+            ("t_min_k", n(T_INIT_K)),
+            ("t_max_k", n(520.0)),
             ("offset", v3(0.0, 0.0, -0.05)),
             ("yaw", n(90.0)),
             ("pitch", n(90.0)),
@@ -1760,12 +1770,12 @@ pub fn build() -> Project {
         &[
             ("camera_comp", txt("WeldCam")),
             ("mode", ch("ThermalHotspot")),
-            ("threshold", n(0.62)),
+            ("threshold", n(0.35)),
             ("min_blob_px", i(4)),
-            ("roi_u0", n(0.05)),
-            ("roi_v0", n(0.15)),
-            ("roi_u1", n(0.95)),
-            ("roi_v1", n(0.85)),
+            ("roi_u0", n(0.10)),
+            ("roi_v0", n(0.30)),
+            ("roi_u1", n(0.90)),
+            ("roi_v1", n(0.70)),
             ("mm_per_px", n(0.0)),
             ("camera_distance_m", n(CAM_DIST_M)),
             ("fov_h_deg", n(CAM_FOV_DEG)),
@@ -1792,6 +1802,21 @@ pub fn build() -> Project {
         ],
     );
 
+    let door_target = if b.p.components.iter().any(|c| c.name == "Cell_ServiceAccessDoor_2") {
+        "Cell_ServiceAccessDoor_2"
+    } else {
+        ""
+    };
+    let mdr_box_target = if b.p.components.iter().any(|c| c.kind == "body" && c.name == "Mdr_ProductBox_01") {
+        "Mdr_ProductBox_01"
+    } else {
+        ""
+    };
+    let vis_reject_target = if b.p.components.iter().any(|c| c.kind == "body" && c.name == "Vis_RejectPusher") {
+        "Vis_RejectPusher"
+    } else {
+        ""
+    };
     let plant_io = PlcIoProfile {
         plc_ready: true,
         scan_ms: 10.0,
@@ -1799,13 +1824,15 @@ pub fn build() -> Project {
         signals: vec![
             io_sig("estop_ch1", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Two-channel E-stop contact CH1 (NC)", "", ""),
             io_sig("estop_ch2", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Two-channel E-stop contact CH2 (NC)", "", ""),
-            io_sig("door_closed", PlcIoDir::Di, PlcIoType::Bool, "", 1.0, "Safety fence access door RFID interlock", "", ""),
+            io_sig("door_angle", PlcIoDir::Ai, PlcIoType::Real, "rad", 0.0, "Measured service access door joint angle", door_target, if door_target.is_empty() { "" } else { "angle" }),
+            io_sig("arc_power_fb", PlcIoDir::Ai, PlcIoType::Real, "W", 0.0, "Effective arc heat power applied to the weld plate", "WeldArc", "heat power"),
             io_sig("bolt_contact_fn", PlcIoDir::Ai, PlcIoType::Real, "N", 0.0, "Dropped fastener normal impact force", "BoltContact", "fn"),
             io_sig("tarp_com_x", PlcIoDir::Ai, PlcIoType::Real, "m", -0.388, "VBD cloth tarp X center of mass", "Tarp", "com_x"),
+            io_sig("amr_x_fb", PlcIoDir::Ai, PlcIoType::Real, "m", AMR_START_POS[0], "Lifting AMR corridor X position feedback", &amr_root_name, "position x"),
+            io_sig("mdr_box_y_fb", PlcIoDir::Ai, PlcIoType::Real, "m", 2.75, "MDR accumulation conveyor box Y position feedback", mdr_box_target, if mdr_box_target.is_empty() { "" } else { "position y" }),
+            io_sig("vis_reject_x_fb", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Vision tunnel defect reject pusher X position feedback", vis_reject_target, if vis_reject_target.is_empty() { "" } else { "position x" }),
             io_sig("pos_table_speed", PlcIoDir::Ao, PlcIoType::Real, "rad/s", 0.0, "Rotary positioner angular speed command", &pos_drive_name, "fn"),
             io_sig("arm_shoulder_speed", PlcIoDir::Ao, PlcIoType::Real, "rad/s", 0.0, "Welding robot shoulder sweep speed command", &sh_drive_name, "fn"),
-            io_sig("clamp_cmd", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Pneumatic fixture clamp command", "", ""),
-            io_sig("vis_trig", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Overhead thermal vision inspection trigger", "", ""),
             io_sig("cycle_complete", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Latched cell cycle complete status", "", ""),
         ],
     };

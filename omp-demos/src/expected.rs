@@ -391,6 +391,9 @@ impl Expected {
                 if na == 0 || nb == 0 {
                     return Err("empty result".into());
                 }
+                if !ya[..na].iter().chain(&yb[..nb]).chain(&ta[..na]).chain(&tb[..nb]).all(|v| v.is_finite()) {
+                    return Err(format!("non-finite sample in case {} or case {other}", self.case));
+                }
                 let eps = 1e-9 * ta[na - 1].abs().max(1.0);
                 if na == nb && (0..na).all(|i| (ta[i] - tb[i]).abs() <= eps) {
                     Ok((0..na).fold(0.0_f64, |m, i| m.max((ya[i] - yb[i]).abs())))
@@ -483,6 +486,11 @@ impl Stat {
             return Err("empty result".into());
         }
         let (t, y) = (&t[..n], &y[..n]);
+        // `f64::max` / `f64::min` return the other operand for a NaN, so an extremum of a diverged run would read
+        // as 0: a non-finite sample is an error for every statistic
+        if let Some(i) = (0..n).find(|&i| !t[i].is_finite() || !y[i].is_finite()) {
+            return Err(format!("non-finite sample at index {i} (t = {}, y = {})", t[i], y[i]));
+        }
         let window = |t0: f64, t1: f64| -> Result<(Vec<f64>, Vec<f64>), String> {
             let idx: Vec<usize> = (0..n)
                 .filter(|&i| {

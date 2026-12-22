@@ -1,8 +1,8 @@
 //! Self-expanding superelastic Nitinol vascular stent radial deployment and Clausius-Clapeyron hysteresis.
 use crate::prelude::*;
-use omp_core::geom::{ExtrudeTarget, RegionTag};
+use omp_core::geom::{ImportSource, RegionTag};
 use omp_core::materials::{MaterialAppearance, MaterialDef, find_builtin_material};
-use std::f64::consts::TAU;
+use omp_core::soft::cavity_link::laser_cut_stent_obj;
 
 fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> MaterialDef {
     let mut m = find_builtin_material(base).unwrap_or_else(|| find_builtin_material("nitinol_superelastic").unwrap());
@@ -14,135 +14,33 @@ fn custom_mat(base: &str, id: &str, name: &str, app: MaterialAppearance) -> Mate
 }
 
 fn build_stent_lattice_asset() -> GeometryAsset {
-    let mut asset = GeometryAsset {
+    // Watertight electropolished laser-cut Nitinol hypotube vascular stent:
+    // D_nom = 8.0 mm, L = 25 mm, 6 continuous 360° serpentine U-crown rings × 10 crowns/ring,
+    // 180 × 140 µm beveled hypotube strut cross-section, staggered S-curved flex bridges,
+    // and proximal/distal radiopaque marker tabs.
+    let obj_bytes = laser_cut_stent_obj(0.008, 0.025, 0.00018, 0.00014, 6, 10);
+    let mut src = ImportSource::from_embedded("nitinol_stent_lattice.obj", &obj_bytes);
+    src.crease = 38.0;
+    GeometryAsset {
         name: "NitinolStentLattice".into(),
         dim: GeomDim::D3,
         regions: vec![RegionTag {
             name: "nitinol_stent_polished".into(),
             color: Some([195, 206, 218]),
-            note: "Laser-cut superelastic NiTi vascular stent (D = 8.0 mm, L = 25 mm)".into(),
+            note: "Laser-cut superelastic NiTi vascular stent (D = 8.0 mm, L = 25 mm, 6 rings × 10 U-crowns)".into(),
         }],
-        ..Default::default()
-    };
-    let r_nom = 0.0040_f64; // 8.0 mm nominal deployed diameter
-    let r_strut = 0.00016_f64; // ~180 x 140 um strut cross-section equivalent radius
-    let n_rings = 6usize;
-    let n_crowns = 6usize; // clean, fast OCCT B-rep crown lattice
-    let ring_pitch = 0.025 / (n_rings as f64);
-    let amp = 0.38 * ring_pitch;
-
-    let mut push_feat = |name: &str, shape: GeomOp| {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: name.into(),
+        features: vec![GeomFeature {
+            id: 1,
+            name: "LaserCutHypotubeStent".into(),
             enabled: true,
             op: BoolOpOrMod::Union,
             region: None,
-            shape,
-        });
-    };
-
-    // 6 axial zig-zag V-crown rings + peak-to-valley longitudinal connector bridges
-    for ri in 0..n_rings {
-        let zc = -0.0125 + (ri as f64 + 0.5) * ring_pitch;
-        let phase = if ri % 2 == 0 { 0.0 } else { TAU / (2.0 * n_crowns as f64) };
-        for ci in 0..n_crowns {
-            let th0 = phase + TAU * (ci as f64) / (n_crowns as f64);
-            let th1 = phase + TAU * (ci as f64 + 0.5) / (n_crowns as f64);
-            let th2 = phase + TAU * (ci as f64 + 1.0) / (n_crowns as f64);
-            let p0 = [r_nom * th0.cos(), r_nom * th0.sin(), zc - amp];
-            let p1 = [r_nom * th1.cos(), r_nom * th1.sin(), zc + amp];
-            let p2 = [r_nom * th2.cos(), r_nom * th2.sin(), zc - amp];
-            push_feat(
-                "CrownStrutUp",
-                GeomOp::Cylinder { a: pv3(p0), b: pv3(p1), radius: pnum(r_strut) },
-            );
-            push_feat(
-                "CrownStrutDn",
-                GeomOp::Cylinder { a: pv3(p1), b: pv3(p2), radius: pnum(r_strut) },
-            );
-            // Axial connector bridge linking alternating crowns to next ring
-            if ri + 1 < n_rings && ci % 2 == 0 {
-                let pb = [r_nom * th1.cos(), r_nom * th1.sin(), zc + ring_pitch - amp];
-                push_feat(
-                    "AxialBridge",
-                    GeomOp::Cylinder { a: pv3(p1), b: pv3(pb), radius: pnum(0.95 * r_strut) },
-                );
-            }
-        }
-    }
-    // Proximal & distal radiopaque gold-marker crown rings
-    push_feat(
-        "ProximalEndRing",
-        GeomOp::Torus {
-            center: pv3([0.0, 0.0, -0.0125]),
-            axis: pv3([0.0, 0.0, 1.0]),
-            major: pnum(r_nom),
-            minor: pnum(1.1 * r_strut),
-        },
-    );
-    push_feat(
-        "DistalEndRing",
-        GeomOp::Torus {
-            center: pv3([0.0, 0.0, 0.0125]),
-            axis: pv3([0.0, 0.0, 1.0]),
-            major: pnum(r_nom),
-            minor: pnum(1.1 * r_strut),
-        },
-    );
-    asset.interfaces = vec![all_iface("stent")];
-    asset
-}
-
-fn build_arterial_vessel_asset() -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: "ArterialVesselWall".into(),
-        dim: GeomDim::D3,
-        regions: vec![RegionTag {
-            name: "arterial_tissue_rose".into(),
-            color: Some([214, 92, 98]),
-            note: "Translucent compliant arterial vessel wall surrounding deployed stent".into(),
+            shape: GeomOp::SurfaceImport { src },
         }],
+        next_feature_id: 2,
+        interfaces: vec![all_iface("stent")],
         ..Default::default()
-    };
-    // Hollow revolved arterial vessel wall with subtle physiological radial expansion over the stented zone
-    let wall_rz: Vec<[f64; 2]> = vec![
-        [0.00385, -0.017],
-        [0.00408, -0.011],
-        [0.00412, 0.011],
-        [0.00385, 0.017],
-        [0.00475, 0.017],
-        [0.00502, 0.011],
-        [0.00506, -0.011],
-        [0.00475, -0.017],
-    ];
-    let id = asset.alloc_feature_id();
-    asset.features.push(GeomFeature {
-        id,
-        name: "ArterialWallRevol".into(),
-        enabled: true,
-        op: BoolOpOrMod::Union,
-        region: None,
-        shape: GeomOp::Revolve2D {
-            profile: Box::new(ExtrudeTarget::Inline {
-                features: vec![GeomFeature {
-                    id: 1,
-                    name: "ArteryWallProfile".into(),
-                    enabled: true,
-                    op: BoolOpOrMod::Union,
-                    region: None,
-                    shape: GeomOp::Polygon { pts: wall_rz.iter().map(|&p| pv2(p)).collect() },
-                }],
-            }),
-            origin: pv3([0.0; 3]),
-            rot_deg: pv3([90.0, 0.0, 0.0]),
-            axis_origin: pv3([0.0; 3]),
-            axis_dir: pv3([0.0, 0.0, 1.0]),
-            angle_deg: pnum(360.0),
-        },
-    });
-    asset
+    }
 }
 
 /// Self-expanding medical-grade Nitinol (NiTi) vascular stent (`D_nom = 8.0 mm`, crimped catheter
@@ -175,13 +73,15 @@ of the 1D Brinson / Auricchio incremental return-mapping SMA law computes Radial
 outer-fiber martensite fraction xi, and the uniaxial superelastic stress-strain hysteresis loop. \
 Cases compare Clausius-Clapeyron temperature sensitivity at physiological body temperature \
 (310.15 K / 37 C) vs room temperature (295.15 K / 22 C, both above A_f = 292 K for full superelastic \
-recovery). Analytic check (Brinson 1993; Duerig et al. 1999): with M_s = 265 K, A_s = 278 K, and \
+recovery); the case parameter temp_k sets the stent law temperature, the BodyTemp node and the StentLattice \
+reference temperature together. This is a Static (1D fiber) device study of the stent alone: there is no vessel \
+or blood-flow model, hence no pulsatile fluid-structure interaction. Analytic check (Brinson 1993; Duerig et al. 1999): with M_s = 265 K, A_s = 278 K, and \
 C_M = C_A = 7.0 MPa/K, forward/reverse plateau stresses shift exactly by 105 MPa between 310.15 K \
 (sigma_s^AM = 316.1 MPa, sigma_s^MA = 225.1 MPa) and 295.15 K (211.1 MPa / 120.1 MPa), producing \
 strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1.",
     );
 
-    // Authentic biomedical PBR materials: polished superelastic Nitinol and translucent coral-rose arterial tissue
+    // Authentic biomedical PBR material: polished superelastic Nitinol
     b.p.materials.extend([
         custom_mat(
             "nitinol_superelastic",
@@ -191,19 +91,6 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
                 color: [195, 206, 218, 255],
                 metallic: 0.92,
                 roughness: 0.18,
-                ..Default::default()
-            },
-        ),
-        custom_mat(
-            "silicone_elastomer",
-            "arterial_tissue_rose",
-            "Translucent Coral-Rose Arterial Tissue",
-            MaterialAppearance {
-                color: [214, 92, 98, 128],
-                metallic: 0.02,
-                roughness: 0.45,
-                opacity: 0.35,
-                transmission: 0.55,
                 ..Default::default()
             },
         ),
@@ -224,7 +111,7 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
             ("k", n(18.0)),
             ("cp", n(837.0)),
             ("alpha", n(1.1e-5)),
-            ("T0", n(310.15)),
+            ("T0", Value::Param("temp_k".into())),
             ("gravity", no()),
         ],
     );
@@ -233,44 +120,14 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
         c.material = Some("nitinol_stent_polished".into());
     }
 
-    // Physiological thermal bath (37 C / 22 C controlled via case parameter temp_k)
+    // Physiological thermal bath (37 C / 22 C): one case parameter temp_k drives BodyTemp, StentLattice.T0 and NitinolStent.temp
     let body_temp = b.add(
         "th_temperature",
         "BodyTemp",
         380.0,
         340.0,
-        &[("T", fc(310.15))],
+        &[("T", Value::Param("temp_k".into()))],
     );
-
-    // Arterial luminal blood-flow domain and translucent compliant arterial vessel wall
-    let blood_flow = b.add(
-        "cfd_domain",
-        "BloodFlowDomain",
-        630.0,
-        200.0,
-        &[
-            ("dim", ch("3D")),
-            ("fluid", ch("Custom")),
-            ("rho", n(1060.0)),
-            ("nu", n(3.3e-6)),
-        ],
-    );
-    b.set_geom(
-        blood_flow,
-        box_asset("BloodLumenBox", [0.0, 0.0, 0.0], [0.011, 0.011, 0.036], [0.0; 3]),
-    );
-
-    let artery = b.add(
-        "body",
-        "ArterialVessel",
-        630.0,
-        85.0,
-        &[("fixed", yes())],
-    );
-    b.set_geom(artery, build_arterial_vessel_asset());
-    if let Some(c) = b.p.comp_mut(artery) {
-        c.material = Some("arterial_tissue_rose".into());
-    }
 
     let stent = b.add(
         "soft_nitinol_stent",
@@ -300,13 +157,11 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
 
     b.con(stent_part, "stent", stent, "part");
     b.con(body_temp, "node", stent, "thermal");
-    b.con(blood_flow, "objects", stent, "fluid");
-    b.con(artery, "frame", blood_flow, "follow");
 
     b.note(
         60.0,
         35.0,
-        "NiTi stent (8.0 -> 2.5 mm): StentLattice + BodyTemp + BloodFlowDomain/ArterialVessel -> NitinolStent (+105 MPa shift 295->310 K; COF < RRF).",
+        "NiTi stent (8.0 -> 2.5 mm): StentLattice + BodyTemp (case temp_k) -> NitinolStent (+105 MPa shift 295->310 K; COF < RRF).",
     );
 
     b.p.cases.cases = vec![

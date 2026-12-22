@@ -8,7 +8,7 @@ pub fn build() -> Project {
     let ramp = FnSpec::Table { pts: vec![[0.0, 0.0], [0.01, 0.0], [0.11, 1000.0], [0.2, 1000.0]] };
     let mut b = B::new(
         "PMSM drive - switching inverter against the averaged inverter",
-        "Two identical PMSM / FOC drives (the generic 2.2 kW / 400 V interior-magnet preset; speed loop 20 rad/s, current loop 400 rad/s, current limit 12 A) on a 0.02 kg·m² flywheel, 540 V DC link. The speed reference ramps from 0 to 1000 rpm between 0.01 s and 0.11 s and is then held. Top: the inverter in its averaged model. Bottom: the same inverter in 'Switching' mode, 10 kHz SVPWM, 1 µs dead time, IGBT with free-wheeling diodes. The step and the output interval are 50 µs, so the switching ripple of the currents is resolved. \
+        "Two identical PMSM / FOC drives (the generic 2.2 kW / 400 V interior-magnet preset; speed loop 20 rad/s, current loop 400 rad/s, current limit 12 A) on a 0.02 kg·m² flywheel, 540 V DC link. The speed reference ramps from 0 to 1000 rpm between 0.01 s and 0.11 s and is then held. Top: the inverter in its averaged model. Bottom: the same inverter in 'Switching' mode, 10 kHz SVPWM, 1 µs dead time, IGBT with free-wheeling diodes. The step and the output interval are 20 µs (5 samples per PWM period), so the switching ripple of the currents is resolved. \
 Check: both flywheels reach 1000 rpm = 104.72 rad/s (obtained 104.721 and 104.726 rad/s); the electromagnetic torque during the ramp is J·dω/dt = 20.9 N·m for both (obtained about 21.4 N·m mean over 0.03 to 0.10 s); the kinetic energy is ½Jω² = 109.7 J. DC-link energy: the averaged drive takes 148.8 J = kinetic energy 109.7 J + copper loss 39.1 J (closes to 1e-6); the switching drive takes 150.6 J, 1.8 J more, which the inverter dissipates (conduction plus switching loss, 21 W at the end).",
     );
     let g = b.add("el_ground", "GND", 60.0, 330.0, &[]);
@@ -52,7 +52,7 @@ Check: both flywheels reach 1000 rpm = 104.72 rad/s (obtained 104.721 and 104.72
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];
     s.t_end = 0.2;
-    s.dt = 5e-5;
-    s.out_dt = 5e-5;
+    s.dt = 2e-5;
+    s.out_dt = 2e-5;
     b.p
 }

@@ -65,8 +65,10 @@ pub fn build() -> Project {
         settings: OptSettings {
             method: OptMethod::MultiFidelity,
             doe_sampler: DoeSampler::MaximinLhs,
-            doe_samples: 14,
-            max_evals: 28,
+            // 40 DOE points in 3 variables (32 training points per 5-fold split): with 14 points the surrogate of the
+            // skewed squared-dB objective (0.03 .. 1018 dB^2) reached a leave-one-out Q^2 of only 0.26.
+            doe_samples: 40,
+            max_evals: 60,
             surrogate: SurrogateConfig { kind: SurrogateKind::MlpPinn, verify_top_k: 4, ..Default::default() },
             ..Default::default()
         },

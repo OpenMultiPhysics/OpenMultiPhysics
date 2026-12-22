@@ -65,10 +65,17 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 ///   - Case 1 (`pole_mass = 1500 kg`, super-critical side pole crush): `E_k = 91.9 J` -> deep J2
 ///     plastic indentation (`~10.9 mm peak / 5.3 mm permanent`, `~14.8%` peak plastic strain) exceeding
 ///     `delta_crit = 8.0 mm` -> `ShortDetector` latches `shorted` -> closes `CrushSwitch` across
-///     4S pouch stack `CrushedCell` (`ns = 4`, `20 Ah`, `R_0 = 2.0 mOhm/cell`) through `R_isc = 1.5 mOhm`
-///     (~1.3 kA hard short, ~20 kW localized crush-zone Joule heating) -> crushed cell crosses SEI onset
-///     (~140 °C) and `SeparatorMelt` (350 °C) within 0.65 s and enters full two-stage Hatchard/Kim/Feng
-///     thermal runaway (> 600 °C) by `t_end = 1.0 s` while the ethylene-glycol cold-plate loop extracts heat.
+///     4S pouch stack `CrushedCell` (`ns = 4`, `20 Ah`, `R_0 = 2.0 mOhm/cell`) through `R_isc = 3.5 mOhm`
+///     (total loop ~14 mOhm at V_oc ~ 16.8 V: ~1.2 kA hard short, ~12 kW Joule heating dumped into the crush zone)
+///     -> the crush-zone thermal mass `CrushedCellMass` heats at ~200 K/s from the short (t ~ 0.09 s), reaches
+///     SEI onset (~140 °C) at ~0.7 s (462 K at 0.85 s, SEI 5 % converted) and enters full two-stage Hatchard/Kim/Feng thermal runaway (peak ~660 °C,
+///     `SeparatorMelt` opens the short at 600 °C) between 1.15 s and 1.3 s, before `t_end = 1.4 s`, while the
+///     ethylene-glycol cold-plate loop extracts heat.
+/// - Thermal masses: the heated crush zone is the footprint under the pole, 55 mm chord
+///   (`2 sqrt(2 R delta - delta^2)` for `R = 40 mm`, `delta = 10.9 mm`) x 60 mm height x 10.9 mm depth
+///   = 36 cm^3 x 2200 kg/m^3 = 0.08 kg (`C = 88 J/K`); `NeighborCellMass` is the remaining module,
+///   `1.43 - 0.08 = 1.35 kg` (`C = 1.5 kJ/K`). Reaction heats scale with mass (451 kJ/kg of reacting
+///   cell: 6.2 + 29.9 kJ for the crush zone, adiabatic rise 410 K).
 pub fn build() -> Project {
     let mut b = B::new(
         "EV battery pole-impact crush - indentation to internal short and thermal runaway",
@@ -80,9 +87,11 @@ E = 30 MPa, sy = 0.8 MPa, h_iso = 5 MPa) via smooth penalty contact (SMC, stiff 
 Euler implicit). IndentationProbe measures front-face x-displacement into CrushSensor (inverted to \
 positive crush depth) and ShortDetector (FSM latching intact -> shorted at critical indentation \
 delta_crit = 8.0 mm). When latched, GateActuator closes CrushSwitch across the 4S pouch stack \
-CrushedCell (ns = 4, 20 Ah, R_0 = 2.0 mOhm/cell) through ShortResistance (R_isc = 1.5 mOhm) and \
-SeparatorMelt (350 °C latching open-circuit breakdown), driving CrushedCellMass into full two-stage \
-Hatchard/Kim/Feng runaway (20.3 kJ, > 600 °C) within 1.0 s coupled to NeighborCellMass and a shared \
+CrushedCell (ns = 4, 20 Ah, R_0 = 2.0 mOhm/cell) through ShortResistance (R_isc = 3.5 mOhm; ~1.2 kA peak) and \
+SeparatorMelt (600 °C latching open-circuit breakdown), driving the 0.08 kg crush-zone mass CrushedCellMass \
+(55 x 60 x 10.9 mm footprint under the pole x 2200 kg/m^3; C = 88 J/K) into full two-stage \
+Hatchard/Kim/Feng runaway (36 kJ, peak ~660 °C, onset between 1.15 and 1.3 s, t_end = 1.4 s) coupled to \
+NeighborCellMass (remaining 1.35 kg of the module, stays near 25 °C) and a shared \
 Ethylene glycol 50 % liquid cold-plate loop. Case sweep on [pole_mass]: Case 0 (250 kg, E_k = 15.3 J \
 -> dent < 8 mm) stays intact at 25 °C; Case 1 (1500 kg, E_k = 91.9 J -> crush ~10.9 mm > 8 mm) triggers \
 internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
@@ -311,10 +320,10 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
         "CrushedCellMass",
         1020.0,
         120.0,
-        &[("mode", ch("Mass × specific heat")), ("m", n(0.045)), ("cp", n(1100.0)), ("T0", n(t0))],
+        &[("mode", ch("Mass × specific heat")), ("m", n(0.08)), ("cp", n(1100.0)), ("T0", n(t0))],
     );
-    let rx1_sei = b.add("th_reaction", "Cell1SEI", 970.0, 260.0, &[("q_total", n(3500.0)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
-    let rx1_main = b.add("th_reaction", "Cell1MainRx", 1070.0, 260.0, &[("q_total", n(16800.0)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
+    let rx1_sei = b.add("th_reaction", "Cell1SEI", 970.0, 260.0, &[("q_total", n(6.2e3)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
+    let rx1_main = b.add("th_reaction", "Cell1MainRx", 1070.0, 260.0, &[("q_total", n(29.9e3)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
     let tim1 = b.add("th_conduction", "TIM1", 1020.0, 380.0, &[("r", n(2.8))]);
 
     let m2 = b.add(
@@ -322,10 +331,10 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
         "NeighborCellMass",
         1300.0,
         120.0,
-        &[("mode", ch("Mass × specific heat")), ("m", n(0.045)), ("cp", n(1100.0)), ("T0", n(t0))],
+        &[("mode", ch("Mass × specific heat")), ("m", n(1.35)), ("cp", n(1100.0)), ("T0", n(t0))],
     );
-    let rx2_sei = b.add("th_reaction", "Cell2SEI", 1250.0, 260.0, &[("q_total", n(3500.0)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
-    let rx2_main = b.add("th_reaction", "Cell2MainRx", 1350.0, 260.0, &[("q_total", n(16800.0)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
+    let rx2_sei = b.add("th_reaction", "Cell2SEI", 1250.0, 260.0, &[("q_total", n(105.0e3)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
+    let rx2_main = b.add("th_reaction", "Cell2MainRx", 1350.0, 260.0, &[("q_total", n(504.0e3)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
     let tim2 = b.add("th_conduction", "TIM2", 1300.0, 380.0, &[("r", n(2.8))]);
     let contact = b.add("th_conduction", "Contact12", 1160.0, 120.0, &[("r", n(2.0))]);
 
@@ -396,9 +405,9 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.85;
+    s.t_end = 1.4;
     s.dt = 1.4e-3;
-    s.out_dt = 3.5e-3;
+    s.out_dt = 5.0e-3;
     s.integrator = Integrator::EulerImplicit;
     s.max_iters = 30;
     s.contact_method = ContactMethod::Smc;

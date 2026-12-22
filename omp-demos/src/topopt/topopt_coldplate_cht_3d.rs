@@ -70,7 +70,7 @@ fluid-thermal discrete adjoints, 3D Marching Tetrahedra fluid-channel surface ex
 and 3D port/baseplate annotations. Model-map setup: a 3D water CFD Fluid Domain \
 (ColdPlate_3D_Domain, 0.06 x 0.04 x 0.02 m, D3Q19, thermal enabled, T0 = 300 K) is wired to \
 Coolant_Inlet on face x0 and a resolved-CHT Heated_Baseplate coupled to Baseplate_Node and a \
-120 W Baseplate_Heat source; Fluid_CHT_3D_TopOpt runs topopt_fluid_cht in 3D (Volumetric) mode. \
+120 W Baseplate_Heat source; Fluid_CHT_3D_TopOpt runs topopt_fluid_cht in 3D (Volumetric) mode. Naming notes: the Coolant_Inlet kind is the generic opening whose only non-wave mode is called 'Gas jet' (it supplies the mass flow and temperature; the fluid is the water of the domain), and the case parameter [problem] uses the optimizer's problem names, in which 'Cold Plate CHT 2D' is the shared name of the cold-plate problem (it runs as the 3D volumetric cold plate here because the optimizer mode is 3D (Volumetric)). \
 Cases compare: (1) 3D Liquid-Cooled Cold Plate CHT (branching 3D channels over a heated bottom \
 baseplate minimizing pressure drop and KS peak temperature) and (2) 3D 1-to-2 Flow Manifold \
 Splitter (West inlet dividing evenly across East and North 3D outlets while minimizing hydraulic \

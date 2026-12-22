@@ -64,7 +64,8 @@ pub fn build() -> Project {
          Bottom lane (3D coupled electro-thermal bioheat): volumetric Joule heating from DepChannel.heat \
          flows through ChipThermalNode and SubstrateTIM (50 um PDMS, R = 500 K/W) into the underlying \
          1.2 x 0.4 x 0.2 mm perfused micro-tissue substrate (Thermal multiphysics Hexa 8) alongside \
-         localized RF deposition Q_ext = 25 MW/m^3 and arterial boundary walls at T_a = 310.15 K \
+         an imposed RF deposition Q_ext = 25 MW/m^3 (a prescribed volumetric heat source standing in for an external RF applicator; \
+         it is not derived from the DriveElectrode field, whose Joule heat enters through ChipThermalNode) and arterial boundary walls at T_a = 310.15 K \
          (1D steady Dirichlet RF reference peak T(L/2) = {t0:.2} K).",
         cml = cm_live,
         cmd = cm_dead,

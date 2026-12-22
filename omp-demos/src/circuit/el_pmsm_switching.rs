@@ -33,7 +33,8 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];
     s.t_end = 0.15;
-    s.dt = 2e-4;
-    s.out_dt = 2e-4;
+    // 10 samples per 10 kHz PWM period so the Circuit and Timing viewers show the ripple instead of aliasing it
+    s.dt = 1e-5;
+    s.out_dt = 1e-5;
     b.p
 }

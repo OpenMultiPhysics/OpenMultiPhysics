@@ -15,8 +15,14 @@ use omp_core::pcb::l0::{microstrip_hammerstad_jansen, rectangular_loop_inductanc
 /// 3. MOSFET and Schottky losses enter a JEDEC 2-Resistor compact thermal package (`th_delphi`:
 ///    R_jc = 1.2 K/W top convection, R_jb = 3.2 K/W downward through a 12-via copper thermal array
 ///    into a 4-layer PCB copper pour cooled by convection h = 15 W/(m^2*K) and radiation eps = 0.85).
+///    The path resistances are the real ones (R_jb + R_vias = 3.2 + 16.0 K/W to the board, R_amb =
+///    1 / (0.18 + 0.061 W/K) = 4.15 K/W from the board to ambient); the heat capacities are
+///    time-compressed so that the thermal transient fits the 0.2 ms window: C_pcb = 2e-5 J/K
+///    (tau = 83 us instead of 18 J/K and 75 s) and C_die = 6.2e-7 J/K (tau = 12 us instead of 0.2 J/K and
+///    4 s), which keeps the die about 2.4 switching periods slow so it still averages the 5 us loss pulses.
 /// 4. `ctl_life_bondwire` (LESIT) and `ctl_life_solder` (SAC305 Norris-Landzberg) evaluate
-///    junction and board thermal-cycling life from the coupled electro-thermal transient.
+///    junction and board thermal-cycling life from the coupled electro-thermal transient (the run is one
+///    time-compressed power cycle: junction swing 43 K, board swing 6.6 K).
 pub fn build() -> Project {
     // Physical PCB geometry -> L0 closed-form hot-loop trace & stitching-via parasitics
     let trace = microstrip_hammerstad_jansen(2.0, 0.20, 0.070, 4.2, 200.0e3);
@@ -44,10 +50,19 @@ R_load = 1.0 Ohm). PCB hot-loop trace parasitics are derived directly from 4-lay
 R_via = {:.1} mOhm). High-side MOSFET and freewheeling Schottky losses feed into a JEDEC 2-Resistor \
 compact thermal package (th_delphi: R_jc = 1.2 K/W to top convection, R_jb = 3.2 K/W downward through \
 a 12-via copper thermal-via array R_vias = {:.2} K/W into a 4-layer copper pour cooled by natural \
-convection h = 15 W/(m^2*K) and radiation eps = 0.85 to 25 C). Bond-wire (LESIT) and SAC305 solder \
-(Norris-Landzberg) reliability monitors track thermal-cycling damage. Analytic checks: V_out ~ 5.0 V, \
-Delta_I_L = (24 - 5)*0.208/(22 uH * 200 kHz) = 0.90 A, and total loss balances across top case \
-convection and bottom PCB board dissipation.",
+convection h = 15 W/(m^2*K) and radiation eps = 0.85 to 25 C). The thermal resistances are the real \
+ones, but the heat capacities are time-compressed to fit the 0.2 ms electrical window: C_pcb = 2e-5 J/K \
+(thermal time constant 2e-5 J/K * 4.15 K/W = 83 us; a real 18 J/K board needs about 75 s) and the die node \
+plus package (0.05 + 0.15 J/K in the physical model) is 1.5e-7 + 4.7e-7 J/K (time constant 6.2e-7 J/K * \
+19.2 K/W = 12 us, about 2.4 switching periods so the die still averages the 5 us loss pulses). The run is thus \
+one time-compressed power cycle: junction +41 K to 339 K at 0.2 ms, board +6.6 K to 304.8 K (on its way to \
+T_amb + P * 4.15 K/W with the mean device loss P of about 2 W), and the bond-wire (LESIT) and SAC305 solder \
+(Norris-Landzberg) monitors count a 43 K junction swing and a 6.6 K board swing, a damage of about 6e-8 and \
+6e-9 per such cycle (their per-hour and per-year damage rates assume this 0.2 ms window repeats back to \
+back and are not meaningful for a compressed run). Analytic checks: V_out ~ 5.0 V, \
+Delta_I_L = (24 - 5)*0.208/(22 uH * 200 kHz) = 0.90 A, the heat paths R_jb + R_vias = 19.2 K/W against \
+R_jc top convection 190 K/W (about 90 % of the loss goes through the board), and the board settles \
+to a temperature rise of P * R_amb.",
             trace.z0_ohm,
             l_loop_nh,
             via.l_nh,
@@ -120,7 +135,7 @@ convection and bottom PCB board dissipation.",
         "MOSFET_DieNode",
         240.0,
         480.0,
-        &[("mode", ch("Heat capacity")), ("c", n(0.05)), ("T0", n(298.15))],
+        &[("mode", ch("Heat capacity")), ("c", n(1.5e-7)), ("T0", n(298.15))], // time-compressed (physical 0.05 J/K)
     );
     let pkg = b.add(
         "th_delphi",
@@ -130,7 +145,7 @@ convection and bottom PCB board dissipation.",
         &[
             ("mode", ch(DELPHI_MODES[0])),
             ("p_diss", f(FnSpec::Const { v: 0.0 })),
-            ("c_j", n(0.15)),
+            ("c_j", n(4.7e-7)), // time-compressed (physical 0.15 J/K)
             ("T0", n(298.15)),
             ("r_jc", n(1.2)),
             ("r_jb", n(3.2)),
@@ -160,7 +175,7 @@ convection and bottom PCB board dissipation.",
         "PCB_CuPlane",
         860.0,
         540.0,
-        &[("mode", ch("Heat capacity")), ("c", n(18.0)), ("T0", n(298.15))],
+        &[("mode", ch("Heat capacity")), ("c", n(2e-5)), ("T0", n(298.15))], // time-compressed (physical 18 J/K)
     );
     let conv = b.add(
         "th_convection",

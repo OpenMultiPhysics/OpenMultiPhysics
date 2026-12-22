@@ -33,6 +33,6 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.t_end = 0.2;
     s.dt = 5e-5;
-    s.out_dt = 5e-4;
+    s.out_dt = 5e-5; // resolves the ~ms-wide charging pulses of the diode bridge
     b.p
 }

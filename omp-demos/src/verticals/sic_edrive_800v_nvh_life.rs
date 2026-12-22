@@ -49,8 +49,9 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 
 /// 800 V SiC electric traction drive: 1200 V SiC MOSFET switching inverter, 8-pole IPM traction
 /// motor with MTPA + field-weakening FOC, 9:1 two-stage helical gear reducer with 3D Hertzian
-/// deep-groove ball bearings, liquid stator cooling jacket, WBM housing NVH radiation, and
-/// coupled SiC bond-wire / die-attach solder / bearing L10m lifetime monitors.
+/// deep-groove ball bearings, liquid stator cooling jacket, a housing on rubber mounts that radiates
+/// its own simulated motion (hybrid FE–WB), and coupled SiC bond-wire / die-attach solder / bearing
+/// L10m lifetime monitors.
 ///
 /// Analytic checks:
 /// - 8-pole IPM ($p = 4, R_s = 77\text{ m}\Omega, L_d = 0.65\text{ mH}, L_q = 1.75\text{ mH},
@@ -67,6 +68,22 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 ///   bearings (`Z = 9`, $d = 12.7\text{ mm}$, $d_m = 65\text{ mm}$) carries $F_r \approx 1220\text{ N}$
 ///   with ball-pass outer-race frequency $f_{\text{BPFO}} = 9 \times 0.402 \times 50 = 181\text{ Hz}$
 ///   at 3000 rpm and ISO 281 basic life $L_{10} = (42000/1220)^3 = 40\,800\text{ Mrev}$.
+/// - Housing on mounts: the cast housing (`EDriveHousing3D`, 20 kg) carries the stator (15 kg), the inverter box
+///   (8 kg) and, through the bearings, the 4 kg pinion rotor: 47 kg on four rubber mounts of $4.2\cdot 10^5$ N/m
+///   (`RubberMount1`..`4`, 500 N·s/m each). Bounce mode $f_b = \frac{1}{2\pi}\sqrt{4 \cdot 4.2\cdot 10^5 / 47} = 30.1\text{ Hz}$,
+///   $\zeta = 2000 / (2\sqrt{1.68\cdot 10^6 \cdot 47}) = 0.11$, static sag $M g / K = 0.27\text{ mm}$ (roll and pitch
+///   about 40–45 Hz). Above the mounts the housing is mass-controlled, and the gear-mesh and bearing force pairs
+///   are internal to housing plus rotor, so by momentum conservation the housing moves at
+///   $v_h = -(m_{\text{rotor}}/M_{\text{housing}})\,v_{\text{rotor}}$ = 9.3 % of the rotor velocity plus the
+///   reaction of the shaft torques (motor stator `IPM_Motor.housing`, `Stage2Gear.housing`) on the mounts.
+/// - Radiation: `HousingNVH` radiates the real housing surface moving with the simulated 6-DOF motion
+///   (`EDriveHousing3D | velocity x/y/z`, angular velocity), Fourier transformed over 0.04–0.12 s, on a 50 Hz
+///   grid from 200 to 1200 Hz (contains the 200 Hz electrical frequency, the 950 Hz gear-mesh frequency
+///   $19 \times 50$ Hz and the 1200 Hz sixth harmonic). Compact-body check (rigid sphere of equal volume,
+///   $a_{eq} = (3V/4\pi)^{1/3} \approx 0.13$ m, valid up to about 300 Hz): the dipole far field is
+///   $p = \rho c\,k^2 a^3 v\cos\theta/(2r)$, i.e. about $50\text{ dB} + 20\log_{10}(v_{rms}/1\text{ mm/s})$ at 200 Hz
+///   and 1 m. A rigid housing radiates only through its rigid-body motion; shell modes of the real casting need a
+///   flexible housing.
 /// - Stator copper losses (`IPM_Motor.heat`) and live SiC inverter switching/conduction losses
 ///   (`SiC_Inverter.heat`, two-way case-temperature feedback into the SiC Foster junction model)
 ///   flow directly into `StatorCore`, cooled by the pumped water-glycol jacket loop, while
@@ -75,13 +92,13 @@ fn cad_union(name: &str, shapes: Vec<(&str, GeomOp)>) -> GeometryAsset {
 pub fn build() -> Project {
     let mut b = B::new(
         "800 V SiC electric drive - IPM motor, 2-stage gearbox, cooling jacket, NVH and lifetime",
-        "Full multiphysics 800 V SiC electric traction drive (Transient study, 0.12 s, HHT): an 800 V DC bus feeds a 20 kHz switching three-phase 1200 V / 360 A SiC MOSFET inverter (0.5 µs dead time, SVPWM, Foster junction thermal network) driving an 8-pole interior permanent-magnet (IPM) traction motor (p = 4, R_s = 77 mΩ, L_d = 0.65 mH, L_q = 1.75 mH, ψ_f = 70 mWb) under MTPA + field-weakening FOC. The motor shaft (J = 0.025 kg·m²) drives a two-stage 9:1 gear reducer (stage 1: 19/57 teeth = 3:1 onto CounterShaft J = 0.04 kg·m²; stage 2: 20/60 teeth = 3:1 gearbox onto WheelShaft J = 0.80 kg·m², reflected total J = 0.0418 kg·m²) carrying a 540 N·m step road load (60 N·m at the motor pinion, 18.85 kW at 3000 rpm). A 3D pinion rotor body coupled to the pinion shaft is supported by two Hertzian deep-groove ball bearings (Z = 9, d = 12.7 mm, d_m = 65 mm) loaded by a live radial gear-mesh force driven from Stage1Gear input torque via MeshTorqueSens -> MeshForceMag -> MeshForceAct -> MeshRadialLoad (F_mesh = |T_1|/r_b with r_b = 25 mm, reaching 2.4 kN at 60 N·m, ~1.22 kN per bearing, outer-race ball-pass frequency 181 Hz at 3000 rpm, L10 ≈ 40 800 Mrev). Stator winding losses and live SiC inverter switching/conduction losses flow directly through the `heat` interfaces of IPM_Motor and SiC_Inverter into the coolant-coupled StatorCore thermal mass cooled by a pumped water jacket (cold plate + air radiator), with case temperature feeding back into the SiC Foster junction model and stator copper resistance. A 3D WBM acoustic model radiates housing vibration across 200–1200 Hz to 1 m NVH microphones, while three post-processing durability monitors evaluate SiC MOSFET bond-wire power cycling (Bayerer CIPS 2008), die-attach solder fatigue (SAC305 Norris–Landzberg), and ISO 281 modified bearing life L10m.",
+        "Full multiphysics 800 V SiC electric traction drive (Transient study, 0.12 s, HHT): an 800 V DC bus feeds a 20 kHz switching three-phase 1200 V / 360 A SiC MOSFET inverter (0.5 µs dead time, SVPWM, Foster junction thermal network) driving an 8-pole interior permanent-magnet (IPM) traction motor (p = 4, R_s = 77 mΩ, L_d = 0.65 mH, L_q = 1.75 mH, ψ_f = 70 mWb) under MTPA + field-weakening FOC. The motor shaft (J = 0.025 kg·m²) drives a two-stage 9:1 gear reducer (stage 1: 19/57 teeth = 3:1 onto CounterShaft J = 0.04 kg·m²; stage 2: 20/60 teeth = 3:1 gearbox onto WheelShaft J = 0.80 kg·m², reflected total J = 0.0418 kg·m²) carrying a 540 N·m step road load (60 N·m at the motor pinion, 18.85 kW at 3000 rpm). A 3D pinion rotor body coupled to the pinion shaft is supported by two Hertzian deep-groove ball bearings (Z = 9, d = 12.7 mm, d_m = 65 mm) loaded by a live radial gear-mesh force driven from Stage1Gear input torque via MeshTorqueSens -> MeshForceMag -> MeshForceAct -> MeshRadialLoad (F_mesh = |T_1|/r_b with r_b = 25 mm, reaching 2.4 kN at 60 N·m, ~1.22 kN per bearing, outer-race ball-pass frequency 181 Hz at 3000 rpm, L10 ≈ 40 800 Mrev). Stator winding losses and live SiC inverter switching/conduction losses flow directly through the `heat` interfaces of IPM_Motor and SiC_Inverter into the coolant-coupled StatorCore thermal mass cooled by a pumped water jacket (cold plate + air radiator), with case temperature feeding back into the SiC Foster junction model and stator copper resistance. The cast housing is a 20 kg rigid body (with the 15 kg stator and the 8 kg inverter box welded to it) on four rubber mounts (4.2e5 N/m, 500 N·s/m each, 30 Hz bounce mode, ζ = 0.11) to the vehicle subframe; the bearings, the gearbox reaction and the motor stator torque act on it, and the Acoustics (WBM) analysis radiates the sound of the housing's own simulated 6-DOF motion (hybrid FE–WB, 30 mm elements) across 200–1200 Hz in 50 Hz steps to three 1 m NVH microphones (the rigid housing radiates through its rigid-body motion only), while three post-processing durability monitors evaluate SiC MOSFET bond-wire power cycling (Bayerer CIPS 2008), die-attach solder fatigue (SAC305 Norris–Landzberg), and ISO 281 modified bearing life L10m.",
     );
 
     b.note(
         40.0,
         -60.0,
-        "800 V SiC inverter + MTPA/FW FOC -> 8-pole IPM -> 2-stage 9:1 reducer & 3D Hertzian bearings -> WBM housing NVH + SiC/bearing life; stator cooling loop below.",
+        "800 V SiC inverter + MTPA/FW FOC -> 8-pole IPM -> 2-stage 9:1 reducer & 3D Hertzian bearings -> housing on rubber mounts -> radiated NVH (hybrid FE-WB) + SiC/bearing life; stator cooling loop below.",
     );
 
     // ------------------------------------------------------------------ electrical & drive lane
@@ -116,6 +133,7 @@ pub fn build() -> Project {
             ("ld", n(0.65e-3)),
             ("lq", n(1.75e-3)),
             ("psif", n(0.070)),
+            ("housing_axis", v3(1.0, 0.0, 0.0)),
             ("thermal", Value::Bool(false)),
             ("alpha_r", n(0.0039)),
             ("T_ref", n(25.0)),
@@ -174,7 +192,16 @@ pub fn build() -> Project {
             ("dir", v3(1.0, 0.0, 0.0)),
         ],
     );
-    let housing = b.add("ground", "GearboxHousing", 1080.0, 310.0, &[]);
+    // The cast housing is a real rigid body (barrel, gearbox sump, bearing pedestals; geometry set below): 20 kg, carried on
+    // four rubber mounts to the vehicle subframe. Bearings, the gear reaction torques and the motor stator are wired to it.
+    let housing = b.add(
+        "body",
+        "EDriveHousing3D",
+        1080.0,
+        310.0,
+        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(20.0)), ("pos", v3(0.0, 0.0, 0.0))],
+    );
+    let subframe = b.add("ground", "VehicleSubframe", 1280.0, 310.0, &[]);
     let wheel = b.add("shaft", "WheelShaft", 1250.0, 140.0, &[("inertia", n(0.80))]);
     let load = b.add(
         "torque_source",
@@ -190,6 +217,8 @@ pub fn build() -> Project {
     b.con(stage2, "in", counter, "shaft");
     b.con(stage2, "out", wheel, "shaft");
     b.con(stage2, "housing", housing, "frame");
+    // the stator is bolted into the housing: the motor torque reacts on it (rotation axis x, like the gear shafts)
+    b.con(motor, "housing", housing, "frame");
     b.con(load, "out", wheel, "shaft");
 
     // ------------------------------------------------------------------ 3D pinion rotor & Hertzian bearings
@@ -252,17 +281,16 @@ pub fn build() -> Project {
     b.set_geom(rotor_3d, cad_union("PinionRotor", pinion_feats));
     b.p.comp_mut(rotor_3d).unwrap().material = Some("edrive_gear_steel".into());
 
-    let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
+    // Decorative-looking but physical parts bolted to the housing: they carry their mass with it (scaled to the given mass).
+    let add_cad_body = |b: &mut B, name: &str, px: f32, py: f32, mass: f64, mat: &str, asset: GeometryAsset| -> u32 {
         let id = b.add(
             "body",
             name,
             px,
             py,
             &[
-                ("mass_mode", ch("Given mass, COM and inertia")),
-                ("mass", n(1.0)),
-                ("com", v3(0.0, 0.0, 0.0)),
-                ("inertia", v3(0.01, 0.01, 0.01)),
+                ("mass_mode", ch("Given mass (scaled inertia)")),
+                ("mass", n(mass)),
                 ("pos", v3(0.0, 0.0, 0.0)),
                 ("collide", no()),
             ],
@@ -293,7 +321,29 @@ pub fn build() -> Project {
             GeomOp::Torus { center: pv3([rx, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.114), minor: pnum(0.007) },
         ));
     }
-    add_cad_body(&mut b, "EDriveHousing3D", 1560.0, 320.0, "edrive_cast_al", cad_union("EDriveHousing3D", housing_feats));
+    b.set_geom(housing, cad_union("EDriveHousing3D", housing_feats));
+    b.p.comp_mut(housing).unwrap().material = Some("edrive_cast_al".into());
+
+    // Four rubber mounts under the sump corners carry the 47 kg suspended mass (housing 20 + stator 15 + inverter 8 + rotor 4):
+    // 4 x 4.2e5 N/m -> 30 Hz bounce mode, c = 500 N s/m each -> zeta = 0.11; the roll and pitch modes come from the mount
+    // spacing (about 40-45 Hz).
+    for (k, (mx, my)) in [(-0.30, -0.10), (-0.30, 0.10), (0.08, -0.10), (0.08, 0.10)].into_iter().enumerate() {
+        let mnt = b.add(
+            "bushing",
+            &format!("RubberMount{}", k + 1),
+            1280.0,
+            400.0 + 90.0 * k as f32,
+            &[
+                ("loc_mode", ch("Absolute")),
+                ("pos", v3(mx, my, -0.106)),
+                ("type", ch("Spherical (translations only)")),
+                ("kt", v3(4.2e5, 4.2e5, 4.2e5)),
+                ("ct", v3(500.0, 500.0, 500.0)),
+            ],
+        );
+        b.con(mnt, "A", housing, "frame");
+        b.con(mnt, "B", subframe, "frame");
+    }
 
     // Wound copper IPM stator end-turn crowns & stator slot bars
     let mut stator_feats: Vec<(&str, GeomOp)> = vec![
@@ -308,7 +358,7 @@ pub fn build() -> Project {
             GeomOp::Cylinder { a: pv3([-0.334, cy, cz]), b: pv3([-0.124, cy, cz]), radius: pnum(0.007) },
         ));
     }
-    add_cad_body(&mut b, "CopperStator3D", 1560.0, 440.0, "cu_c11000", cad_union("CopperStator3D", stator_feats));
+    add_cad_body(&mut b, "CopperStator3D", 1560.0, 440.0, 15.0, "cu_c11000", cad_union("CopperStator3D", stator_feats));
 
     // Top-mounted 800 V safety-orange SiC inverter enclosure with HV DC cable glands
     let inv_feats = vec![
@@ -322,7 +372,7 @@ pub fn build() -> Project {
         ("HVCollarPos", GeomOp::Torus { center: pv3([-0.362, -0.036, 0.148]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.016), minor: pnum(0.004) }),
         ("HVCollarNeg", GeomOp::Torus { center: pv3([-0.362, 0.036, 0.148]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.016), minor: pnum(0.004) }),
     ];
-    add_cad_body(&mut b, "SiCInverterBox3D", 1560.0, 560.0, "edrive_hv_orange", cad_union("SiCInverterBox3D", inv_feats));
+    add_cad_body(&mut b, "SiCInverterBox3D", 1560.0, 560.0, 8.0, "edrive_hv_orange", cad_union("SiCInverterBox3D", inv_feats));
 
     let mk_brg = |b: &mut B, name: &str, x: f64, px: f32, py: f32| -> u32 {
         b.add(
@@ -452,61 +502,32 @@ pub fn build() -> Project {
     b.con(rad, "out", res, "node");
 
     // ------------------------------------------------------------------ housing NVH acoustic radiation (WBM)
-    let air = b.add(
-        "ac_domain",
-        "AirNVH",
-        960.0,
-        520.0,
-        &[
-            ("adim", ch("3D")),
-            ("region", ch("Unbounded (radiation / scattering)")),
-            ("radius", n(0.45)),
-            ("c", n(343.0)),
-            ("rho", n(1.204)),
-        ],
-    );
-    b.set_geom(air, sphere_asset("AirNVH", [0.0; 3], 0.45));
-    let nvh_src = b.add(
-        "ac_source",
-        "HousingSource",
-        810.0,
-        640.0,
-        &[
-            ("pos", v3(0.0, 0.0, 0.0)),
-            ("skind", ch("Amplitude (Pa at 1 m)")),
-            ("s_src", ch("Study output channel (Fourier transform)")),
-            ("s_ch", txt("PinionRotor | velocity z")),
-        ],
-    );
-    let h_obs = b.add("ac_obstacle", "DriveHousing", 960.0, 640.0, &[("bc", ch("Rigid"))]);
-    b.set_geom(h_obs, box_asset("DriveHousing", [-0.12, 0.0, -0.15], [0.46, 0.24, 0.08], [0.0; 3]));
-    b.p.comp_mut(h_obs).unwrap().material = Some("edrive_cast_al".into());
-    let nvh_mic = b.add(
-        "ac_mic",
-        "NVHMic1m",
-        1110.0,
-        640.0,
-        &[("layout", ch("Point list")), ("points", txt("0 1 0; 1 0 0"))],
-    );
+    // The sound radiated by the simulated housing: the Acoustics (WBM) analysis takes the 6-DOF motion of the wired housing
+    // body (translation and rotation, every surface point moves with V + Omega x r), Fourier transforms it over 0.04-0.12 s
+    // and radiates the actual housing surface with the hybrid FE-WB method (30 mm elements, 4 patches per direction).
+    // The rigid housing only radiates through its rigid-body motion on the mounts (no shell modes).
     let wbm = b.add(
         "wbm_acoustics",
         "HousingNVH",
         1140.0,
         520.0,
         &[
-            ("mode", ch("Acoustic model built on the map")),
+            ("mode", ch("Radiation of the connected body (rigid or FE solid)")),
             ("f_min", n(200.0)),
             ("f_max", n(1200.0)),
-            ("n_freq", i(11)),
+            ("n_freq", i(21)),
             ("t_from", n(0.04)),
             ("window", ch("Hann")),
-            ("store_fields", no()),
+            // 1 m from the housing center (-0.13, 0, 0): beside, above and in front of the drive
+            ("mics", txt("-0.13 1 0; -0.13 0 1; 0.87 0 0")),
+            ("c", n(343.0)),
+            ("rho", n(1.204)),
+            ("h", n(0.03)),
+            ("patches", i(4)),
+            ("store_fields", yes()),
         ],
     );
-    for c in [nvh_src, h_obs, nvh_mic] {
-        b.con(c, "domain", air, "boundaries");
-    }
-    b.con(wbm, "model", air, "boundaries");
+    b.con(wbm, "body", housing, "frame");
 
     // ------------------------------------------------------------------ durability & lifetime monitors
     b.add(

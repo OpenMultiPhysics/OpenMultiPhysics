@@ -76,7 +76,14 @@ pub fn build() -> Project {
          Analytic earthmoving reference (McKyes–Ali 1977 in dense loam: c = {c:.1} kPa, \
          phi = {phi:.1} deg, delta = {del:.1} deg, gamma = {gam:.0} N/m^3): passive earth pressure \
          factor N_gamma = {ng:.2}, optimal failure angle beta = {beta:.2} deg, peak cutting draft \
-         H = {fh:.2} kN ({eng:.1} kJ mechanical dig energy over 2.0 s).",
+         H = {fh:.2} kN ({eng:.1} kJ mechanical dig energy over 2.0 s); these are build-time reference values \
+         for a 1.8 m blade, they are not read from the DEM run. \
+         Scope of the model: the boom lift (BoomLiftActuator, 0.38 rad over t = 1.0-1.9 s) and bucket curl \
+         (BucketCurlActuator, 0.55 rad over t = 0.8-1.55 s) are prescribed angle steps and the wheel hubs follow a \
+         prescribed speed table, so the boom and bucket loads are not supplied by a hydraulic circuit; the chrome \
+         piston rods are visual only. The traction pack, inverter and PMSM supply only the crowd force on the \
+         chassis (DrivetrainForceCouple), so the pack current and the pack / motor heating contain no hydraulic \
+         power for lifting or curling and no dig reaction on the boom.",
         c = soil.cohesion_pa * 1e-3,
         phi = soil.phi_deg,
         del = soil.delta_deg,

@@ -27,6 +27,7 @@ pub fn build() -> Project {
     b.fix(bar, "root", 120.0, 200.0);
     let pos = [l + a, h / 2.0 + d, h / 2.0];
     let refb = b.add("body", "Reference", 740.0, 200.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.01)), ("pos", v3(pos[0], pos[1], pos[2]))]);
+    b.set_geom(refb, sphere_asset("Reference", [0.0; 3], 0.012));
     let rbe = b.add("fe_rbe3", "RBE3", 540.0, 200.0, &[]);
     b.con(rbe, "nodes", bar, "tip");
     b.con(rbe, "ref", refb, "frame");

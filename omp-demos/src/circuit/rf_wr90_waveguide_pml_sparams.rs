@@ -76,7 +76,7 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
         130.0,
         145.0,
         &[
-            ("physics", ch("Linear elastic (3D solid)")),
+            ("physics", ch("Elastic (corotational / ANCF)")),
             ("element", ch("Tetra 4 (corotational)")),
             ("E", n(68.9e9)),
             ("nu", n(0.33)),
@@ -114,7 +114,7 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
         130.0,
         265.0,
         &[
-            ("physics", ch("Linear elastic (3D solid)")),
+            ("physics", ch("Elastic (corotational / ANCF)")),
             ("element", ch("Tetra 4 (corotational)")),
             ("E", n(70.0e9)),
             ("nu", n(0.22)),

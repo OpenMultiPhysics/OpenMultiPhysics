@@ -46,7 +46,10 @@ Analytic check (50 % ethylene glycol ρ ≈ 1065 kg/m³, c_p ≈ 3350 J/(kg·K))
 T_cell = T_air + Q_rad/(ε·C_min) + Q_plate/UA_plate(Q) + Q_zone·(R_tim/36) with coolant rise ΔT_cool = Q_tot/(ṁ·c_p) \
 (≈ 1.6 K at 19.7 L/min), while pumping shaft power obeys the cubic affinity law P_pump ∝ N³ (≈ 45.3 W at 3000 rpm, \
 scaling 42.9× from ≈ 2.9 W at 1200 rpm to ≈ 124 W at 4200 rpm). At the nominal point (2600 rpm, 400 W/K plate, \
-0.8 K/W per-cell TIM, 600 W/K radiator): Q ≈ 19.7 L/min, P_shaft ≈ 29.5 W, T_CellHot ≈ 41–43 °C, and ΔT ≈ 2.4 °C.",
+0.8 K/W per-cell TIM, 600 W/K radiator): Q ≈ 19.7 L/min, P_shaft ≈ 29.5 W, T_CellHot ≈ 41–43 °C, and ΔT ≈ 2.4 °C. \
+Design choice: the cell heat is a constant heat-flow source per zone (a fixed 3.5C fast-charge load case), not a battery model with \
+resistive heating, so the Pareto trade-off is purely thermal and hydraulic; the electrical side (cell resistance, state of charge, heating \
+as a function of temperature) is not part of this example.",
     );
 
     b.note(

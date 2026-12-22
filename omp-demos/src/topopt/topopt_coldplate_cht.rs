@@ -54,7 +54,7 @@ setup: a 2D water CFD Fluid Domain (ColdPlate_Domain, 0.16 x 0.08 m, thermal ena
 is wired to Coolant_Inlet on face x0, adiabatic perimeter Bolt_Bosses (4 M6 corner bosses), and \
 resolved-CHT SiC_Power_Dies coupled to Die_Thermal_Node and a 300 W SiC_Heat_Load; Fluid_CHT_TopOpt \
 connects to both ColdPlate_Domain and Die_Thermal_Node to read fluid properties, inlet temperature, \
-and total heat dissipation directly from the map. Cases compare: \
+and total heat dissipation directly from the map. The Coolant_Inlet kind is the generic opening whose only non-wave mode is called 'Gas jet': it supplies the mass flow and the temperature, the fluid is the water of the domain. SiC_Power_Dies is the footprint of the three dies (phases U, V, W) of the multi-die case. Cases compare: \
 (1) Multi-Die SiC Inverter Cold Plate CHT (3 discrete power dies + 4 perimeter solid bolt bosses, \
 jointly minimizing pressure drop dP and peak die temperature T_max), (2) Borrvall-Petersson 90 deg \
 Pipe Bend (minimizing laminar Stokes-NS viscous power dissipation), (3) Laminar Diffuser 2D \
@@ -144,7 +144,18 @@ Pareto improvement below the uniform porous baseline.",
             ("heat", ch("Resolved (LBM temperature field)")),
         ],
     );
-    b.set_geom(dies, rect_asset("SiC_Power_Dies", [0.08, 0.04], [0.08, 0.06], 0.0));
+    // the three die footprints (phases U, V, W) of the multi-die case, 60 mm tall, shifted 10 mm into the 0.16 m wide plate
+    let die_asset = GeometryAsset {
+        name: "SiC_Power_Dies".into(),
+        dim: GeomDim::D2,
+        features: vec![
+            geom_union(GeomOp::Rect { center: pv2([0.049, 0.04]), size: pv2([0.026, 0.06]), angle_deg: pnum(0.0) }),
+            geom_union(GeomOp::Rect { center: pv2([0.080, 0.04]), size: pv2([0.024, 0.06]), angle_deg: pnum(0.0) }),
+            geom_union(GeomOp::Rect { center: pv2([0.111, 0.04]), size: pv2([0.026, 0.06]), angle_deg: pnum(0.0) }),
+        ],
+        ..Default::default()
+    };
+    b.set_geom(dies, die_asset);
     set_size(&mut b, dies, 110.0, 60.0);
 
     // 5. Lumped thermal node + 300 W SiC die heat dissipation

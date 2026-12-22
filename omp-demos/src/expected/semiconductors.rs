@@ -1349,7 +1349,7 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Abs(1e-3),
         "input high: output at ground",
     ),
-    // --- BJT differential pair, tail current I_EE = 2.0 mA (current mirror): I_C1 = I_EE (1 + tanh(V_id / (2 phi_t))) / 2 with phi_t = 25.69 mV; 5 % covers the mirror's base-current error and the finite beta (alpha ~ 0.99); the transfer of the real pair is a few percent shallower than the ideal tanh (base resistance, finite beta), which the small current at V_id = -0.05 V magnifies to 10 %.
+    // --- BJT differential pair, tail current I_EE = 2.0 mA (current mirror): I_C1 = I_EE (1 + tanh(V_id / (2 phi_t))) / 2 with phi_t = 25.69 mV; 5 % covers the mirror's base-current error and the finite beta (alpha ~ 0.99), and the off-state entry at V_id = -0.25 V allows 1e-3 of I_EE; the transfer of the real pair is a few percent shallower than the ideal tanh (base resistance, finite beta), which the small current at V_id = -0.05 V magnifies to 10 %.
     ex_curve(
         "el_bjt_diff_pair",
         0,
@@ -1357,7 +1357,7 @@ pub const ENTRIES: &[Expected] = &[
         "Ic",
         Stat::At(-0.25),
         1.1877e-07,
-        Tol::Abs(2e-5),
+        Tol::Abs(2e-6),
         "I_C1 = I_EE (1 + tanh(V_id / (2 phi_t))) / 2 at V_id = -0.25 V",
     ),
     ex_curve(

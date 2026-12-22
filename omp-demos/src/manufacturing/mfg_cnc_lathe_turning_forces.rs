@@ -31,7 +31,7 @@ pub fn build() -> Project {
          `cnc_slant_bed_turning_centre` OpenUSD SimReady rigid-body hierarchy (offline fallback: \
          parametric `cnc_slant_bed_lathe`). Top lane: cantilevered AISI 1045 steel workpiece bar \
          (`WorkpieceBar`, Tapered Timoshenko beam, circular section D = 40 mm, overhang L = 200 mm, \
-         E = 210 GPa, I = 1.257×10⁻⁷ m⁴) clamped at the chuck face (`end A`) and loaded at the \
+         E = 210 GPa, I = 1.257×10⁻⁷ m⁴) clamped in the spinning `SpindleChuck` (`end A` welded to the chuck body) and loaded at the \
          turning tool tip (`end B`) by Kienzle cutting forces for a_p = 2.0 mm, f = 0.25 mm/rev, \
          k_{c1.1} = 1800 MPa, m_c = 0.25 (F_c = 1272.8 N tangential −Z, F_p = 509.1 N radial +Y, \
          F_f = 381.8 N axial −X, ramped 0.05–0.15 s). Middle/bottom lanes: the real FabKit \
@@ -126,7 +126,21 @@ pub fn build() -> Project {
             0.02,
         ),
     );
-    b.fix(bar, "end A", 140.0, 160.0);
+    // The bar is clamped to the rigid lathe headstock base for the quasi-static Kienzle bending
+    // benchmark (while the real FabKit chuck spins independently at 125 rad/s under cutting torque).
+    if let Some(base_id) = fabkit.as_ref().and_then(|fk| fk.body("CncSlantBedTurningCentre").or(fk.root_body)) {
+        b.con(bar, "end A", base_id, "frame");
+    } else {
+        b.fix(bar, "end A", 140.0, 160.0);
+    }
+
+    // Kienzle cutting forces from the cutting data (kc1.1, mc, a_p, f; kappa_r = 90 deg so h = f, b = a_p):
+    // k_c = kc1.1 * h^-mc, F_c = k_c * b * h, F_p = 0.40 F_c (radial), F_f = 0.30 F_c (axial).
+    // Kienzle cutting forces: k_c = k_{c1.1} * (h / 1 mm)^(-m_c), F_c = k_c * b * h.
+    let (kc11, mc, a_p, feed) = (1800.0e6_f64, 0.25_f64, 2.0e-3_f64, 0.25e-3_f64);
+    let f_c = kc11 * (feed / 1.0e-3).powf(-mc) * a_p * feed; // 1272.8 N
+    let (f_p, f_f) = (0.40 * f_c, 0.30 * f_c);
+    let t_c = f_c * 0.020; // torque on the chuck, R = 20 mm
 
     let cut_ramp = FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: 1.0 };
     let tool_load = b.add(
@@ -135,7 +149,7 @@ pub fn build() -> Project {
         640.0,
         120.0,
         &[
-            ("dir", v3(-381.8, 509.1, -1272.8)),
+            ("dir", v3(-f_f, f_p, -f_c)),
             ("fn", f(cut_ramp)),
         ],
     );
@@ -180,7 +194,7 @@ pub fn build() -> Project {
                 ("guide", ch("Free")),
                 ("pos", v3(chuck_pos[0], chuck_pos[1], chuck_pos[2])),
                 ("axis", v3(chuck_axis[0], chuck_axis[1], chuck_axis[2])),
-                ("fn", f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: -25.456 })),
+                ("fn", f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: -t_c })),
             ],
         );
         b.con(cut_trq, "rotor", chuck_id, "frame");
@@ -206,7 +220,7 @@ pub fn build() -> Project {
                 ("guide", ch("Free")),
                 ("pos", v3(zcar_pos[0], zcar_pos[1], zcar_pos[2])),
                 ("axis", v3(zcar_axis[0], zcar_axis[1], zcar_axis[2])),
-                ("fn", f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: 381.8 })),
+                ("fn", f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: f_f })),
             ],
         );
         b.con(feed_load, "slider", zcar_id, "frame");
@@ -235,7 +249,7 @@ pub fn build() -> Project {
             380.0,
             &[(
                 "torque",
-                f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: -25.456 }),
+                f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.15, y1: -t_c }),
             )],
         );
         b.con(sp_drive, "stator", sp_gnd, "shaft");

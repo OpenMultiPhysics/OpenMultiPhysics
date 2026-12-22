@@ -41,7 +41,7 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.t_end = 0.02;
     s.dt = 5e-6;
-    s.out_dt = 5e-5;
+    s.out_dt = 1e-5; // 10 samples per 10 kHz switching period
     s.circuit.sw_points = 20.0;
     b.p
 }

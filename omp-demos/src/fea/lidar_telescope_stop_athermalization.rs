@@ -63,10 +63,15 @@ an Aluminum 6061-T6 barrel (alpha = 23.1 ppm/K, k = 167 W/(m*K)) against a passi
 barrel (alpha = 1.2 ppm/K, k = 10.5 W/(m*K)). Analytic check: axial defocus scales as dx ~ alpha * dT_avg * L \
 and bending tilt as dtheta ~ alpha * (dT_top - dT_bot) * L / H; switching from Al 6061-T6 to Invar-36 cuts \
 axial despace by > 10x (~30–40 um down to ~2–3 um) while coupled Sellmeier dn/dT raytracing, Zernike WFE, \
-and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on OpticalBarrel.",
+and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on OpticalBarrel. Coupling notes: the \
+OpticalBarrel is the only thermo-elastic part; the ObjectiveLens is carried by it at the front lens seat (no guide to \
+the bench, so the barrel is free to sag and tilt), the Invar DatumCage and the gold PrimaryMirrorCell are fixed to the \
+bench as visual references and are not coupled to the barrel. The STOP raytrace (wavefront, Strehl, MTF) uses the \
+built-in LiDAR objective prescription, displaced by the FE axial despace, sag and temperature of the barrel; it does \
+not trace the modelled lens geometry.",
     );
 
-    // Authentic optical instrument PBR materials (anodized baffle, N-BK7 glass, gold mirror, Invar-36 metering truss)
+    // Authentic optical instrument PBR materials (anodized baffle, N-BK7 glass, gold mirror, Invar-36 datum cage)
     b.p.materials.extend([
         custom_mat(
             "al_6061_t6",
@@ -107,7 +112,7 @@ and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on Optical
         custom_mat(
             "steel_aisi304",
             "invar_metering_silver",
-            "Satin Silver Invar-36 Metering Struts & Cell",
+            "Satin Silver Invar-36 Datum Cage",
             MaterialAppearance {
                 color: [204, 212, 220, 255],
                 metallic: 0.88,
@@ -161,7 +166,7 @@ and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on Optical
     // Connected optical elements framing the live thermo-elastic OpticalBarrel:
     let bench = b.add("ground", "OpticalBench", 20.0, 220.0, &[]);
 
-    // 1) Revolved plano-convex N-BK7 objective singlet lens guided along the optical axis and coupled to front_lens_seat
+    // 1) Revolved plano-convex N-BK7 objective singlet lens carried by the barrel at front_lens_seat
     let lens_xr: Vec<[f64; 2]> = vec![
         [0.0, 0.0],
         [0.0, 0.014],
@@ -227,16 +232,8 @@ and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on Optical
         ),
     );
     b.p.comp_mut(obj_lens).unwrap().material = Some("nbk7_optical_lens".into());
-    // Axial prismatic rail to OpticalBench + point attachment to OpticalBarrel center seat (preserves front_cell sag)
-    let lens_guide = b.add(
-        "prismatic",
-        "LensAxialGuide",
-        560.0,
-        40.0,
-        &[("pos", v3(0.102, 0.016, 0.016)), ("axis", v3(1.0, 0.0, 0.0))],
-    );
-    b.con(lens_guide, "A", obj_lens, "frame");
-    b.con(lens_guide, "B", bench, "frame");
+    // The lens rides on the barrel only: one node attachment at front_lens_seat. No guide to the bench, so the
+    // barrel stays free to sag and tilt under the asymmetric heating the probes measure.
     b.con(obj_lens, "frame", barrel, "front_lens_seat");
 
     // 2) Gold-coated primary mirror cell & kinematic mount welded to OpticalBench behind rear flange (x = -0.008 m)
@@ -301,10 +298,11 @@ and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on Optical
     b.con(mirror_weld, "A", mirror_cell, "frame");
     b.con(mirror_weld, "B", bench, "frame");
 
-    // 3) Satin-silver Invar-36 metering truss rods & clearance rings (inner R >= 25.0 mm > 22.63 mm barrel diagonal)
+    // 3) Satin-silver Invar-36 datum cage fixed to the bench: a visual reference frame around the barrel (clearance
+    //    R >= 25.0 mm > 22.63 mm barrel diagonal). It is not coupled to the barrel and adds no athermalization.
     let metering = b.add(
         "body",
-        "MeteringTruss",
+        "DatumCage",
         120.0,
         380.0,
         &[
@@ -319,7 +317,7 @@ and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on Optical
     b.set_geom(
         metering,
         compound_asset(
-            "MeteringTruss",
+            "DatumCage",
             "invar_metering_silver",
             [204, 212, 220],
             vec![
@@ -334,7 +332,7 @@ and 2D FFT MTF recovery are evaluated via omp_core::optics::fe_bridge on Optical
         ),
     );
     b.p.comp_mut(metering).unwrap().material = Some("invar_metering_silver".into());
-    let truss_weld = b.add("fixed_joint", "TrussBenchMount", 20.0, 380.0, &[]);
+    let truss_weld = b.add("fixed_joint", "DatumCageMount", 20.0, 380.0, &[]);
     b.con(truss_weld, "A", metering, "frame");
     b.con(truss_weld, "B", bench, "frame");
 

@@ -1,6 +1,12 @@
 use crate::prelude::*;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
+/// The ring is the lumped equivalent of ARRAY_N identical 5-stage oscillators in parallel (a clock tile):
+/// every device has `mult = 10 * ARRAY_N` fingers, every load is `500 pF * ARRAY_N` and the start-up kick is
+/// scaled alike, so the frequency of one oscillator is kept and the power is ARRAY_N times larger.
+const ARRAY_N: f64 = 500.0;
+const MULT: f64 = 10.0 * ARRAY_N;
+
 fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialAppearance) {
     if let Some(mut m) = find_builtin_material(base_id) {
         m.id = id.into();
@@ -13,18 +19,23 @@ fn push_pbr_mat(b: &mut B, base_id: &str, id: &str, name: &str, app: MaterialApp
 
 /// Coupled 5-stage CMOS ring oscillator on a 3D FE silicon die cooled by a heatsink and 3D CFD airflow.
 ///
-/// Five 180 nm CMOS inverter stages (`W_n = 10 um`, `W_p = 30 um`, `C_L = 500 pF`, `V_DD = 2.5 V`,
-/// `f_osc ~ 1 MHz`) dissipate `P_dyn ~ 5 * C_L * V_DD^2 * f_osc ~ 15.6 W` into the painted `hotspot`
-/// face of a `1.0 x 1.0 x 0.1 mm` silicon `fe_solid` die (`rho = 2330 kg/m^3`, `k = 148 W/(m*K)`,
-/// `cp = 700 J/(kg*K)`, `C_die = 1.63e-4 J/K`). Heat conducts through a `2.0 K/W` TIM (`th_conduction`)
-/// into a `1e-4 J/K` heatsink mass cooled by 3D `omp-lbm` airflow (`cfd_body` correlation,
-/// `h*A ~ 1.4 W/K` at nominal 5 m/s). As `T_j` rises by `Delta T_j = P * R_th ~ 40 K`, carrier mobility drops as
-/// `mu(T) ~ T^(-1.5)` (`k_mu = 1.5`), measurably slowing `f_osc(T_j)` relative to the `t = 0` isothermal start.
-/// Cases compare nominal forced-air cooling (`u_inf = 5.0 m/s`) against a degraded airflow / fan-fault case (`u_inf = 0.5 m/s`).
+/// A tile of 500 identical five-stage 180 nm CMOS ring oscillators (`W_n = 10 um`, `W_p = 30 um` per finger,
+/// `C_L = 500 pF`, `V_DD = 2.5 V`) is simulated as one lumped ring (`mult = 5000`, `C_L = 250 nF`). One ring runs at
+/// `f_osc ~ 1.9 MHz` when cold, so `P_dyn ~ 5 * C_L * V_DD^2 * f_osc ~ 14.6 W` (measured Idd ~ 6 A, ~15 W)
+/// goes into the painted `hotspot` face of a `1.0 x 1.0 x 0.1 mm` silicon `fe_solid` die (`rho = 2330 kg/m^3`,
+/// `k = 148 W/(m*K)`, `cp = 700 J/(kg*K)`, `C_die = 1.63e-4 J/K`). Heat conducts through a `2.0 K/W` TIM
+/// (`th_conduction`) into a `1e-4 J/K` heatsink mass cooled by 3D `omp-lbm` airflow (`cfd_body` correlation,
+/// `h*A ~ 1.4 W/K` at nominal 5 m/s). The hotspot rises by about 120 K within 1.5 ms (P times the spreading, TIM
+/// and heatsink resistances); carrier mobility drops as `mu(T) ~ T^(-1.5)` (`k_mu = 1.5`) with a threshold shift,
+/// so `f_osc` falls from 1.87 MHz at t = 0 to 1.66 MHz (-11 %) at 1.5 ms in the nominal case and to 1.63 MHz
+/// (-12.5 %) with the degraded airflow (`u_inf = 0.5 m/s`). Measured on a 0.1 us output grid (see the note on
+/// `IddAvg`); the run records every 20 us, so `Vout` is a sparse (aliased) sample of a 0.5 us period waveform.
+/// The circuit solver needs `circuit.step = 10 ns`: with the automatic step (about the 20 us study step) the ring
+/// stays at its metastable DC point (1.31 V, 53 mW, +0.5 K) and does not oscillate.
 pub fn build() -> Project {
     let mut b = B::new(
         "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling",
-        "Electro-thermal-fluid co-simulation: a 5-stage 180 nm CMOS ring oscillator (W_n = 10 µm, W_p = 30 µm, C_L = 500 pF, V_DD = 2.5 V, f_osc ≈ 1 MHz, P ≈ 15.6 W) injects switching losses via all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a C11000 copper micro-fin heatsink cooled by 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K at 5 m/s nominal). Analytic check: ΔT_j ≈ P·R_th ≈ 40 K lowers carrier mobility μ(T) ∝ T^(−1.5), measurably reducing f_osc(T_j) compared to the t = 0 cold baseline. Cases compare: (1) Nominal Forced-Air Cooling (u_inf = 5.0 m/s, original defaults) and (2) Degraded Airflow / Fan Fault Thermal Throttling (u_inf = 0.5 m/s).",
+        "Electro-thermal-fluid co-simulation: a tile of 500 identical 5-stage 180 nm CMOS ring oscillators (W_n = 10 µm, W_p = 30 µm per finger, C_L = 500 pF, V_DD = 2.5 V) is simulated as one lumped ring (mult = 5000, C_L = 250 nF; the 10 ns circuit step is required to resolve the ~1.9 MHz oscillation). Its switching losses (P ≈ 5·C_L·V_DD²·f_osc ≈ 14.6 W, Idd ≈ 6 A) enter through all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a C11000 copper micro-fin heatsink cooled by 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K at 5 m/s nominal). The hotspot warms by about 120 K in 1.5 ms; mobility μ(T) ∝ T^(−1.5) and the threshold shift lower the oscillation frequency from 1.87 MHz at t = 0 to 1.66 MHz (−11 %) in the nominal case and 1.63 MHz (−12.5 %) with degraded airflow (values from a 0.1 µs output grid). The run stores every 20 µs, so Vout is a sparse (aliased) sample of the 0.5 µs period waveform; IddAvg (high-pass of the supply energy, about the average supply power in W) follows the oscillation frequency instead. Cases compare: (1) Nominal Forced-Air Cooling (u_inf = 5.0 m/s) and (2) Degraded Airflow / Fan Fault Thermal Throttling (u_inf = 0.5 m/s).",
     );
     // Microelectronics PBR material palette: iridescent dark-gray silicon die, C11000 copper micro-fin heatsink, green FR-4 solder mask, gold bond pads
     push_pbr_mat(
@@ -66,7 +77,7 @@ pub fn build() -> Project {
         &[
             ("wave", ch("Pulse")),
             ("v1", n(0.0)),
-            ("v2", n(1e-3)),
+            ("v2", n(1e-3 * ARRAY_N)),
             ("rise", n(1e-9)),
             ("fall", n(1e-9)),
             ("width", n(50e-9)),
@@ -85,16 +96,16 @@ pub fn build() -> Project {
             &format!("MP{}", k + 1),
             x,
             130.0,
-            &[("preset", ch("Generic 180 nm PMOS")), ("w", n(3e-6)), ("mult", n(10.0))],
+            &[("preset", ch("Generic 180 nm PMOS")), ("w", n(3e-6)), ("mult", n(MULT))],
         );
         let mn = b.add(
             "el_nmos",
             &format!("MN{}", k + 1),
             x,
             270.0,
-            &[("preset", ch("Generic 180 nm NMOS")), ("w", n(1e-6)), ("mult", n(10.0))],
+            &[("preset", ch("Generic 180 nm NMOS")), ("w", n(1e-6)), ("mult", n(MULT))],
         );
-        let c = b.add("el_capacitor", &format!("C{}", k + 1), x + 80.0, 380.0, &[("c", n(500e-12))]);
+        let c = b.add("el_capacitor", &format!("C{}", k + 1), x + 80.0, 380.0, &[("c", n(500e-12 * ARRAY_N))]);
         pmos.push(mp);
         nmos.push(mn);
         caps.push(c);
@@ -157,7 +168,7 @@ pub fn build() -> Project {
             ("T0", n(298.15)),
             ("passive_t", Value::Bool(true)),
             ("frame_px", i(160)),
-            ("vol_cells", i(0)),
+            ("vol_cells", i(16000)),
         ],
     );
     b.set_geom(air, box_asset("Airflow", [0.0; 3], [0.04, 0.02, 0.02], [0.0; 3]));
@@ -205,6 +216,17 @@ pub fn build() -> Project {
     b.con(nmos[4], "d", vout, "p");
     b.con(vout, "n", gnd2, "p");
 
+    // Average supply power (W): high-pass of the exactly integrated supply energy, resolves f_osc(T) on the 20 us grid
+    let idd_e = b.add("ctl_sensor", "IddEnergy", 420.0, 60.0, &[("meas", txt("Idd | energy"))]);
+    let idd_avg = b.add(
+        "ctl_filter",
+        "IddAvg",
+        600.0,
+        60.0,
+        &[("filter_type", ch("1st-order HP")), ("tau", n(5e-5)), ("gain", n(2e4))],
+    );
+    b.con(idd_e, "out", idd_avg, "in");
+
     // Thermal & CFD connections
     b.con(die, "top", tim, "a");
     b.con(tim, "b", hs, "node");
@@ -227,6 +249,8 @@ pub fn build() -> Project {
     s.t_end = 1.5e-3;
     s.dt = 20e-6;
     s.out_dt = 20e-6;
+    // 10 ns circuit step: about 50 steps per 0.5 us oscillation period (automatic step = study step would not oscillate)
+    s.circuit.step = 10e-9;
     s.integrator = Integrator::EulerImplicit;
     s.max_iters = 20;
     s.gravity = [0.0, -9.81, 0.0];

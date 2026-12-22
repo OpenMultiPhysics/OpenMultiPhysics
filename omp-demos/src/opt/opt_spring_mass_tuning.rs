@@ -11,7 +11,7 @@ pub fn build() -> Project {
         "A 10 kg mass on a vertical prismatic guide hangs on a spring-damper released from free length under gravity. Parametric optimization tunes spring stiffness [k] in [1000, 20000] N/m and damping [c] in [5, 250] N·s/m to minimize 2 % settling time and deviation from the target natural frequency f_n = 2.5 Hz while bounding step overshoot below 5 %. Analytic optimum: k* = m·(2π·f_n)² = 2467.4 N/m (static drop mg/k* = 39.8 mm) and ζ = 1/√2 ≈ 0.7071 → c* = 2ζ√(k*·m) = 222.14 N·s/m, yielding M_p = exp(−π) = 4.32 % and t_s ≈ 0.27 s.",
     );
     let gnd = b.add("ground", "Ground", 80.0, 280.0, &[]);
-    let m = b.add("body", "Mass", 420.0, 140.0, &[("mass", n(10.0)), ("pos", v3(0.0, 0.0, -0.5))]);
+    let m = b.add("body", "Mass", 420.0, 140.0, &[("mass", Value::Param("m_mass".into())), ("pos", v3(0.0, 0.0, -0.5))]);
     b.set_geom(m, box_asset("Mass", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let sp = b.add(
         "tsda",
@@ -30,6 +30,7 @@ pub fn build() -> Project {
     b.p.cases.params = vec![
         CaseParam { name: "k".into(), unit: "N/m".into(), description: "spring stiffness".into(), values: vec![2467.4] },
         CaseParam { name: "c".into(), unit: "N·s/m".into(), description: "viscous damping".into(), values: vec![222.14] },
+        CaseParam { name: "m_mass".into(), unit: "kg".into(), description: "suspended mass (fixed; not a design variable)".into(), values: vec![10.0] },
     ];
     b.p.opt = Some(OptSetup {
         vars: vec![
@@ -38,14 +39,14 @@ pub fn build() -> Project {
         ],
         objectives: vec![Objective {
             name: "Settling + frequency error".into(),
-            expr: "settling_time(\"Suspension.deflection\", 98.1 / k, 0.02) + 0.5 * pow(sqrt(k / 10.0) / (2 * pi) - 2.5, 2)".into(),
+            expr: "settling_time(\"Suspension.deflection\", m_mass * 9.81 / k, 0.02) + 0.5 * pow(sqrt(k / m_mass) / (2 * pi) - 2.5, 2)".into(),
             goal: OptGoal::Minimize,
             weight: 1.0,
             unit: String::new(),
         }],
         constraints: vec![Constraint {
             name: "Step overshoot <= 5%".into(),
-            expr: "overshoot(\"Suspension.deflection\", 98.1 / k)".into(),
+            expr: "overshoot(\"Suspension.deflection\", m_mass * 9.81 / k)".into(),
             op: CmpOp::Le,
             limit: 0.05,
             tol: 0.0,

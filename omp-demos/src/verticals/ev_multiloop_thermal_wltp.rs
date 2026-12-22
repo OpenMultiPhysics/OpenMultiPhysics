@@ -10,14 +10,15 @@ use crate::prelude::*;
 /// 4) Li-ion cycle + calendar capacity-fade monitor (`ctl_life_battery`) across the WLTP drive duty.
 ///
 /// Analytic / balance checks:
-/// - Battery pack energy balance: ∫ P_loss(t) dt + ∫ Q_recover dt + ∫ P_pump dt = C_pack ΔT + ∫ Q_rad dt.
+/// - Battery pack heat balance: ∫ P_loss(t) dt + ∫ Q_recover dt = C_pack ΔT + ∫ Q_coolant dt (the pump electrical
+///   draw is not on the prescribed-current pack bus and is not included).
 /// - Dual-zone cabin steady heat loss at 21 °C in 5 °C ambient:
 ///   Q_loss = (G_front + G_rear) * (21 - 5) = (20 + 15) * 16 = 560 W; at steady state the R-1234yf
 ///   heat-pump condenser delivers ~560 W at COP_h ~ 3.5–4.5 (electrical draw ~140 W) while its
 ///   evaporator harvests e-drive coolant waste heat via `DriveChiller` + `EvapChillerNode` and
 ///   supplemental outdoor air via `AmbientAirCoupling`.
 /// - Drive loop steady-state rejection: DriveRadiator heat + DriveToBattHX heat + DriveChiller heat
-///   equals mean Inverter + Motor loss + DrivePump loss.
+///   equals the mean Inverter + Motor loss (c0 + a|I| + b I^2 of the pack current) plus the DrivePump hydraulic heat.
 pub fn build() -> Project {
     let mut b = B::new(
         "EV multi-loop thermal management - battery, drive unit and cabin heat pump (WLTP)",
@@ -27,7 +28,8 @@ winter drive cycle (ambient 5 °C = 278.15 K, 80 % RH, cold start at 10 °C cool
 or warmed by an Ethylene glycol 50 % loop (BattTank, PID-controlled BattPump, BattColdPlate, liquid-to-liquid \
 DriveToBattHX recovering e-drive waste heat in winter, 30 °C wax thermostat BattThermostat, and air-cooled \
 BattRadiator) with a Li-ion cycle+calendar aging monitor (PackFadeMonitor, ctl_life_battery). \
-(2) Electric drive loop: SiC Inverter and traction Motor dissipating WLTP-correlated losses into an \
+(2) Electric drive loop: SiC Inverter and traction Motor dissipating losses derived from the wired pack current \
+(PackCurrentSense -> InverterLossMap / MotorLossMap, P = c0 + a|I| + b I^2 -> loss commands) into an \
 Ethylene glycol 50 % loop (DriveTank, DrivePump, InverterPlate, MotorJacket, secondary side of DriveToBattHX, \
 DriveChiller supplying waste heat to the cabin heat pump, and DriveRadiator). \
 (3) Cabin heat-pump HVAC: R-1234yf vapor-compression heat pump (CabinHPComp modulated by CabinPID to \
@@ -36,7 +38,10 @@ th_moist_coil at 80 % RH) whose evaporator heat interface connects through EvapC
 (closing all three thermal loops) with supplemental outdoor ambient air coupling (AmbientAirCoupling), \
 heating a two-zone cabin (FrontCabinZone + RearCabinZone linked by 80 W/K air mixing). Analytic checks: \
 steady dual-zone cabin shell loss is (20 + 15) W/K × 16 K = 560 W; each hydraulic loop conserves mass \
-and thermal energy across DriveToBattHX, DriveChiller, and both radiators.",
+and thermal energy across DriveToBattHX, DriveChiller, and both radiators. Scope: the pack current is \
+prescribed (WLTP_Current), so the pump and heat-pump compressor electrical draws are not added to the pack bus \
+and are not part of the pack energy balance; the drive losses are a quasi-static fit of the pack current, not a \
+motor / inverter model.",
     );
 
     let t_amb = 278.15; // 5 °C winter ambient
@@ -46,14 +51,6 @@ and thermal energy across DriveToBattHX, DriveChiller, and both radiators.",
     let curr_pat: [[f64; 2]; 13] = [
         [0.0, 5.0], [20.0, 65.0], [50.0, 35.0], [70.0, -30.0], [90.0, 10.0], [115.0, 95.0],
         [150.0, 55.0], [175.0, -40.0], [195.0, 15.0], [220.0, 130.0], [260.0, 80.0], [285.0, -45.0], [300.0, 5.0],
-    ];
-    let inv_pat: [[f64; 2]; 13] = [
-        [0.0, 200.0], [20.0, 1100.0], [50.0, 650.0], [70.0, 500.0], [90.0, 250.0], [115.0, 1700.0],
-        [150.0, 950.0], [175.0, 700.0], [195.0, 300.0], [220.0, 2400.0], [260.0, 1400.0], [285.0, 800.0], [300.0, 200.0],
-    ];
-    let mot_pat: [[f64; 2]; 13] = [
-        [0.0, 300.0], [20.0, 2400.0], [50.0, 1400.0], [70.0, 1000.0], [90.0, 450.0], [115.0, 3800.0],
-        [150.0, 2200.0], [175.0, 1500.0], [195.0, 600.0], [220.0, 5600.0], [260.0, 3400.0], [285.0, 1800.0], [300.0, 300.0],
     ];
     let tile = |pat: &[[f64; 2]; 13]| -> Vec<[f64; 2]> {
         let mut pts = Vec::new();
@@ -180,9 +177,33 @@ and thermal energy across DriveToBattHX, DriveChiller, and both radiators.",
     let d_ret = b.add("hyd_junction", "DriveReturn", 1280.0, 480.0, &[("vol", n(0.05))]);
 
     let inv_mass = b.add("th_mass", "InverterMass", 540.0, 620.0, &[("c", n(6.0e3)), ("T0", n(t_init_cool))]);
-    let inv_loss = b.add("th_heat_source", "InverterLoss", 380.0, 620.0, &[("P", f(FnSpec::Table { pts: tile(&inv_pat) }))]);
+    // Drive-unit losses are derived from the wired pack current (BatteryPack | current): a quasi-static
+    // loss map P = c0 + a|I| + b I^2 (idle/gate-drive + switching/iron + conduction/copper terms of a ~96s 355 V
+    // pack) is evaluated by ctl_math and written into the heat sources by ctl_actuator each step.
+    let inv_loss = b.add("th_heat_source", "InverterLoss", 380.0, 620.0, &[("P", fc(0.0))]);
     let mot_mass = b.add("th_mass", "MotorMass", 740.0, 620.0, &[("c", n(2.8e4)), ("T0", n(t_init_cool))]);
-    let mot_loss = b.add("th_heat_source", "MotorLoss", 900.0, 620.0, &[("P", f(FnSpec::Table { pts: tile(&mot_pat) }))]);
+    let mot_loss = b.add("th_heat_source", "MotorLoss", 900.0, 620.0, &[("P", fc(0.0))]);
+    let cur_sens = b.add("ctl_sensor", "PackCurrentSense", 60.0, 700.0, &[("meas", txt("BatteryPack | current (discharge +)"))]);
+    let inv_map = b.add(
+        "ctl_math",
+        "InverterLossMap",
+        220.0,
+        660.0,
+        &[("op", ch("CustomExpr")), ("expr", txt("150 + 14 * abs(u1) + 0.022 * u1 * u1"))],
+    );
+    let inv_act = b.add("ctl_actuator", "InverterLossCmd", 380.0, 700.0, &[("target", txt("InverterLoss | P")), ("u_min", n(0.0)), ("u_max", n(1.0e5))]);
+    let mot_map = b.add(
+        "ctl_math",
+        "MotorLossMap",
+        220.0,
+        760.0,
+        &[("op", ch("CustomExpr")), ("expr", txt("170 + 26.85 * abs(u1) + 0.1148 * u1 * u1"))],
+    );
+    let mot_act = b.add("ctl_actuator", "MotorLossCmd", 540.0, 700.0, &[("target", txt("MotorLoss | P")), ("u_min", n(0.0)), ("u_max", n(1.0e5))]);
+    b.con(cur_sens, "out", inv_map, "in1");
+    b.con(cur_sens, "out", mot_map, "in1");
+    b.con(inv_map, "out", inv_act, "in");
+    b.con(mot_map, "out", mot_act, "in");
 
     b.con(d_tank, "node", d_pump, "in");
     b.con(d_pump, "out", inv_plate, "in");

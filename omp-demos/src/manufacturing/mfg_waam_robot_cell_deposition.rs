@@ -46,7 +46,8 @@ pub fn build() -> Project {
          t_85 heat extraction, keeps fusion width controlled across the second pass, and lowers \
          peak substrate distortion compared to hot uncooled stacking. The surrounding 6-axis WAAM \
          robot cell and positioner move as synchronized kinematic scenery and do not exchange \
-         structural reaction forces with the FE weld substrate.",
+         structural reaction forces with the FE weld substrate; the torch path is the programmed \
+         `GmawTorch` heat-source path, not the tool pose of the robot arm.",
     );
 
     if let Some(ss) = find_builtin_material("steel_aisi316l").or_else(|| find_builtin_material("steel_aisi304")) {

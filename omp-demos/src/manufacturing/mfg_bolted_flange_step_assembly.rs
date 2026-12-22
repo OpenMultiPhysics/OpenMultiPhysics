@@ -21,6 +21,11 @@ use std::collections::BTreeMap;
 ///   * Final bolt tension: F_b = F_0 + Φ·F_ext = 40.0 + 0.25 × 24.0 = 46.0 kN.
 ///   * Residual gasket clamping force: F_c = F_0 − (1 − Φ)·F_ext = 40.0 − 0.75 × 24.0 = 22.0 kN > 0.
 ///   * Joint separation load: F_sep = F_0 / (1 − Φ) = 53.33 kN per bolt (safety factor 2.22).
+///
+/// Modelling note: `FlangeGasketStack` is a lumped spring with its second end on ground, which
+/// stands for the rigid lower flange ring anchored at the nut face (z = 0); the clamped members are
+/// not meshed. The FabKit pipe spool and flange ring are fixed visual scenery and carry no load, so
+/// only the bolt shank, the hub and the spring determine the joint-diagram result.
 pub fn build() -> Project {
     let mut b = B::new(
         "Bolted raised-face pipe flange - pretension and joint diagram",
@@ -34,7 +39,8 @@ pub fn build() -> Project {
          `FlangeHub` bolt-head body). The `BoltPreload` (`bolt_pretension`) RBE3 section ramps the \
          preload to F_0 = 40.0 kN (0–0.10 s) and locks the grip elongation at t_lock = 0.15 s. The \
          clamped flange and elastomeric gasket stack is represented by `FlangeGasketStack` \
-         (k_c = 3·k_b = 1543.5 MN/m, so Φ = k_b/(k_b + k_c) = 0.250). From 0.20 to 0.30 s, an \
+         (k_c = 3·k_b = 1543.5 MN/m, so Φ = k_b/(k_b + k_c) = 0.250; one end is on ground, standing for the \
+         rigid lower flange ring; the clamped members are not meshed and the FabKit spool is scenery). From 0.20 to 0.30 s, an \
          axial hydrostatic pressure thrust F_ext = 24.0 kN per bolt pulls the flange hub upward. \
          Analytic check (VDI 2230 / Shigley joint diagram): bolt force rises from 40.0 kN to \
          F_b = F_0 + Φ·F_ext = 46.0 kN, residual gasket clamping force drops from 40.0 kN to \

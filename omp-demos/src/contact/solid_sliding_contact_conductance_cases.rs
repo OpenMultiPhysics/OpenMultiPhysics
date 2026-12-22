@@ -18,8 +18,10 @@ The case parameter [tcc] sets the contact conductance of the interface: 'None (b
 (m = 0.1, sigma = 1 um, H_c = 1 GPa). Check with the steady 1D heat-flow estimate q_pad = Q (f + hA R_disc) / (1 + hA (R_pad + R_disc)) with R = H/(kA): the 'heat out through the block top' \
 (the pad) is 33.37 W without conductance (computed 33.37 W, exactly f Q), 14.715 W with the constant conductance (computed 14.715 W) and 16.95 W with CMY (h = 1.25 k_s (m/sigma)(p/H_c)^0.95 = 3 101 W/(m^2 K); computed 16.89 W, -0.4 %). \
 In all cases the energy balance (heat out - Q)/Q is below 1e-13 and the maximum interface temperatures differ most for the insulated interface (357 K in the pad, 321 K in the disc) \
-against 325 K and 325 K with the constant conductance.",
+against 325 K and 325 K with the constant conductance. Model map: the PadDisc part carries the pad material; the clamp load (pressure x width x depth = 2 MPa x 40 mm x 50 mm = 4000 N) and the disc support are set by the attributes of the Contact 2D analysis (pressure, width, drag, speed, materials, thermal parameters), which read only the material from the part and the temperature from the wired AmbientSink, so there are no separate force or support components.",
     );
+    // Contact pressure, pad width and depth are attributes of the analysis; clamp force = pressure x width x depth = 4000 N.
+    let (pressure, width, thick) = (2.0e6, 0.04, 0.05);
     let part = b.add(
         "fe_solid",
         "PadDisc",
@@ -31,12 +33,8 @@ against 325 K and 325 K with the constant conductance.",
         part,
         solid_box_asset(
             [0.0, 0.0, 0.0],
-            [0.04, 0.02, 0.05],
-            vec![
-                all_iface("domain"),
-                plane_iface("base", [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
-                plane_iface("top", [0.0, 0.02, 0.0], [0.0, 1.0, 0.0]),
-            ],
+            [width, 0.02, thick],
+            vec![all_iface("domain")],
             0.01,
         ),
         ElemShape::Tet10,
@@ -44,10 +42,6 @@ against 325 K and 325 K with the constant conductance.",
         0.01,
         1.3,
     );
-    let sup = b.add("fixed_support", "DiscSupport", 100.0, 110.0, &[]);
-    let load = b.add("force", "ClampLoad", 100.0, 220.0, &[("dir", v3(0.0, -4000.0, 0.0))]);
-    b.con(sup, "to", part, "base");
-    b.con(load, "to", part, "top");
     let sink = b.add("th_temperature", "AmbientSink", 500.0, 310.0, &[("T", f(FnSpec::Const { v: 300.0 }))]);
     let analysis = b.add(
         "solid_contact_2d",
@@ -56,17 +50,17 @@ against 325 K and 325 K with the constant conductance.",
         160.0,
         &[
             ("config", ch("Block on block (sliding)")),
-            ("width", n(0.04)),
+            ("width", n(width)),
             ("h_top", n(0.01)),
             ("h_base", n(0.01)),
-            ("pressure", n(2.0e6)),
+            ("pressure", n(pressure)),
             ("drag", n(2.0e-5)),
             ("e1", n(10.0e9)),
             ("nu1", n(0.25)),
             ("e2", n(120.0e9)),
             ("nu2", n(0.26)),
             ("plane", ch("Plane strain")),
-            ("thickness", n(0.05)),
+            ("thickness", n(thick)),
             ("mode", ch("Coulomb friction")),
             ("mu", n(0.4)),
             ("basis", ch("Standard")),

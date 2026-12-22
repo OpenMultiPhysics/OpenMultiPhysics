@@ -10,7 +10,7 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Solenoid actuator - plunger pull-in and 3D guide",
-        "Electro-mechanical DC solenoid actuator (0D+3D Transient study, 0.06 s): a 24 V step energizes a 400-turn M19 steel solenoid (R = 4 Ω, g₀ = 0.5 mm, A_g = 2 cm², l_c = 0.10 m) coupled via a translational Shaft to a 50 g 3D Chrono plunger guided on a Z-axis prismatic joint with stroke limits [0, 6 mm] and a 400 N/m return spring (rest at 4.5 mm). Analytic check: steady current I = 6 A (2400 A·turns); at the open 5.0 mm air gap, L ≈ 9.04 mH and pull-in force F_em ≈ ½ i² dL/dx ≈ 29 N accelerates the plunger to the closed stop (x = 0, g = 0.5 mm) in ~5–10 ms, where M19 saturation (B_c ≈ 1.75 T, B_g ≈ 1.66 T) produces ≈ 220 N holding force against the 1.8 N compressed spring.",
+        "Electro-mechanical DC solenoid actuator (0D+3D Transient study, 0.06 s): a 24 V step energizes a 400-turn M19 steel solenoid (R = 4 Ω, g₀ = 0.5 mm, A_g = 2 cm², l_c = 0.10 m) coupled via a translational Shaft to a 50 g 3D Chrono plunger guided on a Z-axis prismatic joint with stroke limits [0, 6 mm] and a 400 N/m return spring (rest at 4.5 mm). Analytic check: steady current I = 6 A (2400 A·turns); at the open 5.0 mm air gap, L ≈ 9.04 mH and pull-in force F_em ≈ ½ i² dL/dx ≈ 29 N accelerates the plunger to the closed stop (x = 0, g = 0.5 mm) in ~5–10 ms, where M19 saturation (B_c ≈ 1.75 T, B_g ≈ 1.66 T) produces ≈ 220 N holding force against the 1.8 N compressed spring. The magnet frame is fixed: the Solenoid housing is wired to the Housing ground, so the reaction of the pull goes into the frame.",
     );
 
     let sup = b.add(
@@ -107,6 +107,7 @@ pub fn build() -> Project {
     b.con(sup, "n", gnd_el, "p");
 
     b.con(sol, "shaft", axis_dof, "shaft");
+    b.con(sol, "housing", frame, "frame");
     b.con(axis_dof, "shaft", link, "shaft");
     b.con(link, "body", plunger, "frame");
     b.con(guide, "A", plunger, "frame");
@@ -117,7 +118,7 @@ pub fn build() -> Project {
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 0.06;
-    s.dt = 1.0e-4;
+    s.dt = 2.5e-5;
     s.out_dt = 2.0e-4;
     s.gravity = [0.0; 3];
     b.p

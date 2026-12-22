@@ -94,7 +94,8 @@ pub fn build() -> Project {
         320.0,
         560.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(M_BALL)),
             ("inertia", v3(I_BALL, I_BALL, I_BALL)),
             ("pos", v3(0.0, 0.0, R_BALL)),
@@ -113,7 +114,8 @@ pub fn build() -> Project {
         860.0,
         560.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(M_BODY)),
             ("inertia", v3(I_BODY_TILT, I_BODY_TILT, I_BODY_YAW)),
             ("pos", v3(body_pos[0], body_pos[1], body_pos[2])),

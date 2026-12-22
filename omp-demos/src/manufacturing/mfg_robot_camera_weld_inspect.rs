@@ -281,6 +281,12 @@ pub fn build() -> Project {
     b.con(fix_sink, "surface", plate, "bottom");
 
     // ------------------------------------------------------------------ 2. End-of-Arm Inspection Camera & Vision Metrology
+    // Optics shared by the camera and the vision calibration: pinhole height above the plate top face
+    // (z = 0.206 m pinhole, z = 0.006 m plate top) and the horizontal field of view.
+    let pinhole_z = 0.206;
+    let plate_top_z = 0.006;
+    let d_cam = pinhole_z - plate_top_z;
+    let cam_fov_deg = 36.0;
     let (cam_parent, cam_offset, cam_yaw, cam_pitch) = if let Some(ref cb) = cam_body
         && let Some(cam_root) = cb.root_body
     {
@@ -349,7 +355,7 @@ pub fn build() -> Project {
             ("mode", ch("Color (RGBA)")),
             ("width", i(160)),
             ("height", i(100)),
-            ("fov", n(36.0)),
+            ("fov", n(cam_fov_deg)),
             ("light", v3(0.04, 0.02, 0.60)),
             ("store_raw", yes()),
             ("render_fe_thermal", yes()),
@@ -377,8 +383,8 @@ pub fn build() -> Project {
             ("roi_u1", n(0.95)),
             ("roi_v1", n(0.85)),
             ("mm_per_px", n(0.0)),
-            ("camera_distance_m", n(0.200)),
-            ("fov_h_deg", n(36.0)),
+            ("camera_distance_m", n(d_cam)),
+            ("fov_h_deg", n(cam_fov_deg)),
             ("min_length_mm", n(28.0)),
             ("max_length_mm", n(75.0)),
             ("max_gap_count", i(0)),

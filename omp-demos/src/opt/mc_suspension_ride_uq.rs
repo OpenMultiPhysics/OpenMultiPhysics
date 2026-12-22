@@ -2,96 +2,91 @@ use crate::prelude::*;
 use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, McOutputSpec, McSampler, McSettings, McSetup, SurrogateKind, UncertainVar};
 
 /// Correlated 3D quarter-car suspension ride Monte Carlo uncertainty quantification with PCE surrogate and Sobol indices.
-/// Analytic check at nominal (m_sprung = 350 kg, k_spring = 22000 N/m, c_damp = 2200 N*s/m, f_bump = 4500 N):
-///   - Natural angular frequency: omega_n = sqrt(k / m) = sqrt(22000 / 350) = 7.928 rad/s (f_n = 1.262 Hz)
-///   - Damping ratio: zeta = c / (2 * sqrt(k * m)) = 2200 / (2 * sqrt(22000 * 350)) = 0.3964
-///   - Static sag under gravity (g = 9.81 m/s^2): delta_st = m * g / k = 0.1561 m (156.1 mm), balanced by preloaded l0 = 0.5 + m*g/k
-///   - Half-sine road bump (4500 N peak, 0.20 s duration at t = 0.20..0.40 s): peak acceleration ~ 8.54 m/s^2,
-///     peak height ~ 0.618 m (+118 mm excursion), peak-to-peak travel ~ 148 mm, RMS acceleration ~ 2.59 m/s^2.
+/// Two-mass quarter car: sprung mass on a spring-damper, unsprung wheel mass on a tire spring, road bump as a prescribed road
+/// displacement (a half-sine of height h_bump over 0.20 s).
+/// Analytic check at nominal (m_sprung = 350 kg, m_unsprung = 40 kg, k_spring = 22000 N/m, c_damp = 2200 N*s/m, tire k_t = 2e5 N/m,
+/// c_t = 100 N*s/m, h_bump = 50 mm):
+///   - Body mode: omega_n = sqrt(k / m) = sqrt(22000 / 350) = 7.928 rad/s (f_n = 1.262 Hz), zeta = c / (2 * sqrt(k * m)) = 0.3964;
+///     wheel-hop mode omega_u = sqrt((k_t + k) / m_u) = 74.5 rad/s (11.9 Hz)
+///   - Static sag under gravity (g = 9.81 m/s^2): suspension m * g / k = 0.1561 m, tire (m + m_u) * g / k_t = 0.0191 m; both springs are preloaded
+///     (l0 = 0.5 + m*g/k and l0 = 0.3 + (m + m_u)*g/k_t) so the car starts in static equilibrium for every sample
+///   - Half-sine road bump, 50 mm over t = 0.20..0.40 s (about 1.1 m long at 20 km/h): linear two-mass integration gives a peak sprung
+///     acceleration of 5.8 m/s^2 (min -6.7 m/s^2), RMS acceleration 1.3 m/s^2 and a suspension travel (max - min of the length) of 75 mm;
+///     the simulation gives 5.8 m/s^2 / -6.5 m/s^2, 1.28 m/s^2 and 73 mm
 pub fn build() -> Project {
     let mut b = B::new(
         "Quarter-car suspension ride UQ - correlated Monte Carlo and PCE surrogate",
-        "A 3D quarter-car sprung mass constrained to vertical translation on a prismatic guide, supported by a preloaded spring-damper (l0 = 0.5 + m_sprung·g/k_spring maintains static ride height z = 0.5 m for every sample) and excited by a 0.20 s half-sine vertical road bump force at t = 0.20–0.40 s. A 128-sample Sobol Monte Carlo + Polynomial Chaos Expansion (PCE) surrogate analysis (trained on 36 physics runs) propagates correlated uncertainties in sprung payload mass [m_sprung] ~ Triangular(300, 350, 440) kg, spring stiffness [k_spring] ~ N(22000, 1100) N/m, damper rate [c_damp] ~ TN(2200, 260; 1400, 3000) N·s/m, and bump force [f_bump] ~ LogNormal(ln(4500), 0.15) N with correlations ρ(k_spring, c_damp) = +0.30 and ρ(m_sprung, f_bump) = +0.25. Analytic check at nominal (350 kg, 22 kN/m, 2.2 kN·s/m, 4.5 kN): ω_n = √(k/m) = 7.928 rad/s (f_n = 1.262 Hz), ζ = c/(2√(k·m)) = 0.3964, static sag m·g/k = 0.1561 m (156.1 mm), peak vertical acceleration ≈ 8.54 m/s², peak-to-peak suspension travel ≈ 148 mm, and RMS acceleration ≈ 2.59 m/s². Outputs evaluate capability (C_pk) and reliability P_f against 11 m/s² peak acceleration and 185 mm travel limits, with P5–P95 time-history envelopes and Sobol sensitivity indices.",
+        "A 3D two-mass quarter car: a sprung mass [m_sprung] on a preloaded spring-damper (l0 = 0.5 + m_sprung·g/k_spring maintains the static ride height for every sample), an unsprung wheel mass (40 kg) on a tire spring (200 kN/m, 100 N·s/m, preloaded the same way) and a road body that is driven by a prescribed vertical displacement, a 0.20 s half-sine bump of height [h_bump] at t = 0.20–0.40 s (about 1.1 m long at 20 km/h). Both masses are constrained to vertical translation on prismatic guides. A 128-sample Sobol Monte Carlo + Polynomial Chaos Expansion (PCE) surrogate analysis (trained on 36 physics runs) propagates correlated uncertainties in sprung payload mass [m_sprung] ~ Triangular(300, 350, 440) kg, spring stiffness [k_spring] ~ N(22000, 1100) N/m, damper rate [c_damp] ~ TN(2200, 260; 1400, 3000) N·s/m, and bump height [h_bump] ~ LogNormal(ln(0.05), 0.15) m with correlations ρ(k_spring, c_damp) = +0.30 and ρ(m_sprung, h_bump) = +0.25. Analytic check at nominal (350 kg, 40 kg, 22 kN/m, 2.2 kN·s/m, 50 mm): body mode ω_n = √(k/m) = 7.928 rad/s (f_n = 1.262 Hz), ζ = c/(2√(k·m)) = 0.3964, wheel hop √((k_t + k)/m_u) = 74.5 rad/s (11.9 Hz), static sag m·g/k = 0.1561 m, and for the 50 mm bump a peak sprung acceleration ≈ 5.8 m/s² (linear two-mass integration 5.84 m/s², simulation 5.78 m/s²), RMS acceleration ≈ 1.3 m/s² and suspension travel ≈ 75 mm (simulation 73 mm). Outputs evaluate capability (C_pk) and reliability P_f against 8 m/s² peak acceleration, 1.8 m/s² RMS acceleration and 100 mm suspension travel limits, with P5–P95 time-history envelopes and Sobol sensitivity indices.",
     );
 
-    let gnd = b.add("ground", "Ground", 520.0, 280.0, &[]);
-    let body = b.add(
-        "body",
-        "SprungMass",
-        300.0,
-        140.0,
-        &[("mass", Value::Param("m_sprung".into())), ("pos", v3(0.0, 0.0, 0.5))],
-    );
+    let gnd = b.add("ground", "Ground", 80.0, 420.0, &[]);
+    let body = b.add("body", "SprungMass", 420.0, 60.0, &[("mass", Value::Param("m_sprung".into())), ("pos", v3(0.0, 0.0, 0.8))]);
     b.set_geom(body, box_asset("SprungMass", [0.0; 3], [0.6, 0.5, 0.25], [0.0; 3]));
+    let wheel = b.add("body", "Wheel", 420.0, 220.0, &[("mass", n(40.0)), ("pos", v3(0.0, 0.0, 0.3))]);
+    b.set_geom(wheel, cyl_asset("Wheel", [0.0, -0.1, 0.0], [0.0, 0.1, 0.0], 0.3));
+    let road = b.add("body", "Road", 420.0, 360.0, &[("mass", n(10.0)), ("pos", v3(0.0, 0.0, -0.01))]);
+    b.set_geom(road, box_asset("Road", [0.0; 3], [0.6, 0.6, 0.02], [0.0; 3]));
 
     let susp = b.add(
         "tsda",
         "Suspension",
-        520.0,
+        600.0,
         140.0,
         &[
-            ("pa", v3(0.0, 0.0, 0.0)),
-            ("pb", v3(0.0, 0.0, 0.5)),
+            ("pa", v3(0.0, 0.0, 0.8)),
+            ("pb", v3(0.0, 0.0, 0.3)),
             ("k", Value::Param("k_spring".into())),
             ("c", Value::Param("c_damp".into())),
             ("l0", Value::Param("0.5 + m_sprung * 9.81 / k_spring".into())),
         ],
     );
-    let guide = b.add("prismatic", "Guide", 300.0, 280.0, &[("axis", v3(0.0, 0.0, 1.0))]);
-
-    let bump = b.add(
-        "force",
-        "RoadBump",
-        80.0,
-        140.0,
+    let tire = b.add(
+        "tsda",
+        "TireSpring",
+        600.0,
+        300.0,
         &[
-            ("mode", ch("Components fx(t), fy(t), fz(t)")),
-            ("fx", f(FnSpec::Const { v: 0.0 })),
-            ("fy", f(FnSpec::Const { v: 0.0 })),
-            (
-                "fz",
-                f(FnSpec::Table {
-                    pts: vec![
-                        [0.000, 0.0],
-                        [0.200, 0.0],
-                        [0.225, 0.3826834 * 4500.0],
-                        [0.250, 0.7071068 * 4500.0],
-                        [0.275, 0.9238795 * 4500.0],
-                        [0.300, 4500.0],
-                        [0.325, 0.9238795 * 4500.0],
-                        [0.350, 0.7071068 * 4500.0],
-                        [0.375, 0.3826834 * 4500.0],
-                        [0.400, 0.0],
-                        [2.500, 0.0],
-                    ],
-                }),
-            ),
-            ("point", v3(0.0, 0.0, 0.0)),
-            ("local", Value::Bool(true)),
+            ("pa", v3(0.0, 0.0, 0.3)),
+            ("pb", v3(0.0, 0.0, 0.0)),
+            ("k", n(2e5)),
+            ("c", n(100.0)),
+            ("l0", Value::Param("0.3 + (m_sprung + 40.0) * 9.81 / 2e5".into())),
         ],
     );
+    let g1 = b.add("prismatic", "BodyGuide", 240.0, 60.0, &[("axis", v3(0.0, 0.0, 1.0))]);
+    let g2 = b.add("prismatic", "WheelGuide", 240.0, 220.0, &[("axis", v3(0.0, 0.0, 1.0))]);
+
+    // road displacement: half-sine bump of height h_bump over 0.20 s at t = 0.20 .. 0.40 s
+    let sine8: Vec<f64> = (0..=8).map(|i| (std::f64::consts::PI * i as f64 / 8.0).sin()).collect();
+    let mut pts = vec![[0.000, 0.0]];
+    for (i, sv) in sine8.iter().enumerate() {
+        pts.push([0.2 + 0.025 * i as f64, 0.05 * sv]);
+    }
+    pts.push([2.500, 0.0]);
+    let bump = b.add("prescribed_motion", "Bump", 240.0, 360.0, &[("z", f(FnSpec::Table { pts }))]);
     if let Some(c) = b.p.components.iter_mut().find(|c| c.id == bump) {
-        c.fn_exprs.insert("fz.table.2.y".into(), "0.3826834 * f_bump".into());
-        c.fn_exprs.insert("fz.table.3.y".into(), "0.7071068 * f_bump".into());
-        c.fn_exprs.insert("fz.table.4.y".into(), "0.9238795 * f_bump".into());
-        c.fn_exprs.insert("fz.table.5.y".into(), "f_bump".into());
-        c.fn_exprs.insert("fz.table.6.y".into(), "0.9238795 * f_bump".into());
-        c.fn_exprs.insert("fz.table.7.y".into(), "0.7071068 * f_bump".into());
-        c.fn_exprs.insert("fz.table.8.y".into(), "0.3826834 * f_bump".into());
+        // table point 0 is t = 0, points 1..=9 are the half-sine samples, point 10 is the end of the run
+        for i in 1..=9usize {
+            c.fn_exprs.insert(format!("z.table.{i}.y"), format!("{:.7} * h_bump", sine8[i - 1]));
+        }
     }
 
-    b.con(bump, "to", body, "frame");
-    b.con(susp, "A", gnd, "frame");
-    b.con(susp, "B", body, "frame");
-    b.con(guide, "A", body, "frame");
-    b.con(guide, "B", gnd, "frame");
+    b.con(susp, "A", body, "frame");
+    b.con(susp, "B", wheel, "frame");
+    b.con(tire, "A", wheel, "frame");
+    b.con(tire, "B", road, "frame");
+    b.con(g1, "A", body, "frame");
+    b.con(g1, "B", gnd, "frame");
+    b.con(g2, "A", wheel, "frame");
+    b.con(g2, "B", gnd, "frame");
+    b.con(bump, "to", road, "frame");
 
     b.p.cases.cases = vec![Case { name: "Nominal".into(), active: true }];
     b.p.cases.params = vec![
         CaseParam { name: "m_sprung".into(), unit: "kg".into(), description: "sprung corner mass (with payload)".into(), values: vec![350.0] },
         CaseParam { name: "k_spring".into(), unit: "N/m".into(), description: "suspension spring stiffness".into(), values: vec![22000.0] },
         CaseParam { name: "c_damp".into(), unit: "N·s/m".into(), description: "shock absorber damping coefficient".into(), values: vec![2200.0] },
-        CaseParam { name: "f_bump".into(), unit: "N".into(), description: "half-sine road bump peak force".into(), values: vec![4500.0] },
+        CaseParam { name: "h_bump".into(), unit: "m".into(), description: "half-sine road bump height".into(), values: vec![0.05] },
     ];
 
     b.p.mc = Some(McSetup {
@@ -112,13 +107,13 @@ pub fn build() -> Project {
                 dist: Distribution::TruncatedNormal { mean: 2200.0, std: 260.0, lo: 1400.0, hi: 3000.0 },
             },
             UncertainVar {
-                param: "f_bump".into(),
-                unit: "N".into(),
-                dist: Distribution::LogNormal { mu_ln: 4500.0_f64.ln(), sigma_ln: 0.15 },
+                param: "h_bump".into(),
+                unit: "m".into(),
+                dist: Distribution::LogNormal { mu_ln: 0.05_f64.ln(), sigma_ln: 0.15 },
             },
         ],
         correlations: CorrelationSpec {
-            pairs: vec![("k_spring".into(), "c_damp".into(), 0.30), ("m_sprung".into(), "f_bump".into(), 0.25)],
+            pairs: vec![("k_spring".into(), "c_damp".into(), 0.30), ("m_sprung".into(), "h_bump".into(), 0.25)],
         },
         outputs: vec![
             McOutputSpec {
@@ -126,36 +121,36 @@ pub fn build() -> Project {
                 expr: "max(\"SprungMass.acceleration z\")".into(),
                 unit: "m/s²".into(),
                 lsl: None,
-                usl: Some(11.0),
+                usl: Some(8.0),
             },
             McOutputSpec {
                 name: "Suspension travel".into(),
-                expr: "max(\"SprungMass.position z\") - min(\"SprungMass.position z\")".into(),
+                expr: "max(\"Suspension.length\") - min(\"Suspension.length\")".into(),
                 unit: "m".into(),
                 lsl: None,
-                usl: Some(0.185),
+                usl: Some(0.10),
             },
             McOutputSpec {
                 name: "RMS vertical acceleration".into(),
                 expr: "rms(\"SprungMass.acceleration z\")".into(),
                 unit: "m/s²".into(),
                 lsl: None,
-                usl: Some(3.3),
+                usl: Some(1.8),
             },
         ],
         constraints: vec![
             Constraint {
-                name: "Peak acceleration <= 11 m/s²".into(),
+                name: "Peak acceleration <= 8 m/s²".into(),
                 expr: "max(\"SprungMass.acceleration z\")".into(),
                 op: CmpOp::Le,
-                limit: 11.0,
+                limit: 8.0,
                 tol: 0.0,
             },
             Constraint {
-                name: "Suspension travel <= 0.185 m".into(),
-                expr: "max(\"SprungMass.position z\") - min(\"SprungMass.position z\")".into(),
+                name: "Suspension travel <= 0.10 m".into(),
+                expr: "max(\"Suspension.length\") - min(\"Suspension.length\")".into(),
                 op: CmpOp::Le,
-                limit: 0.185,
+                limit: 0.10,
                 tol: 0.0,
             },
         ],

@@ -9,6 +9,12 @@ use std::collections::BTreeMap;
 /// fixtured on the FabKit OpenUSD SimReady `welding_table` and `toggle_clamp` rigid-body
 /// assemblies (with offline fallback to the parametric `weldment_butt_plate` CAD assembly).
 ///
+/// Modelling note: the structural restraint of the weld solution is the wired `EndClamps` fixed support.
+/// It is wired to both end-face interfaces of the coupon (`clamps` at x = 0 and `clamps_far` at
+/// x = 80 mm), so the plate nodes on both end faces are pinned in x, y and z (`weld_process` leaves
+/// its `clamp_mode` choice unused when a support is wired). The FabKit table and toggle clamp are
+/// shown as scenery around the coupon.
+///
 /// Analytic checks (Rosenthal 1946; Goldak, Chakravarti & Bibby 1984; AWS/EN 1011-2):
 /// - S355 structural steel butt-weld coupon (80 × 40 × 6 mm Hex8 mesh + 6 × 2 mm quiet weld bead),
 ///   torch power P = 3200 W, absorptivity η = 0.85 (Q_eff = 2720 W), travel speed v = 8 mm/s
@@ -33,8 +39,10 @@ pub fn build() -> Project {
          edge (offline fallback: parametric `weldment_butt_plate` CAD assembly). A moving Goldak \
          double-ellipsoid arc (P = 3200 W, η = 0.85, Q_eff = 2720 W, v = 8 mm/s, a = 3 mm, \
          b = 2.5 mm, c_f = 2 mm, c_r = 6 mm) traverses an 80 × 40 × 6 mm S355 structural steel \
-         butt-weld coupon clamped at both ends. Parametric cases compare Case 0 (nominal \
-         continuous weld across 98% of the 67.2 mm seam) against Case 1 (mid-seam arc-loss fault \
+         butt-weld coupon clamped at both ends (the restraint is the `EndClamps` fixed support wired \
+         to the two end faces of the coupon, x = 0 and x = 80 mm; the FabKit fixture is shown \
+         scenery). Parametric cases \
+         compare Case 0 (nominal continuous weld across 98% of the 67.2 mm seam) against Case 1 (mid-seam arc-loss fault \
          from 30% to 70% of travel). Analytic checks (Rosenthal 1946; Goldak et al. 1984): at \
          k(700 °C) = 31.5 W/(m·K), the 3D semi-infinite Rosenthal baseline cooling time is \
          t_85 = (η·P)/(2π·k·v)·(1/480 − 1/780) = 1.38 s (finite 6 mm plate yields slightly slower \
@@ -82,6 +90,7 @@ pub fn build() -> Project {
         interfaces: vec![
             all_iface("plate"),
             plane_iface("clamps", [0.0, 0.0, 0.003], [-1.0, 0.0, 0.0]),
+            plane_iface("clamps_far", [0.080, 0.0, 0.003], [1.0, 0.0, 0.0]),
         ],
         ..Default::default()
     };
@@ -163,7 +172,6 @@ pub fn build() -> Project {
             ("t_init", n(293.15)),
             ("h_conv", n(20.0)),
             ("h_fixture", n(200.0)),
-            ("clamp_mode", ch("Ends clamped")),
             ("t_cool", n(4.0)),
             ("dt", n(0.4)),
             ("record_frames", yes()),
@@ -173,6 +181,7 @@ pub fn build() -> Project {
         c.size = Some([140.0, 78.0]);
     }
     b.con(clamp_bc, "to", plate, "clamps");
+    b.con(clamp_bc, "to", plate, "clamps_far");
     b.con(arc, "region", plate, "plate");
     b.con(plate, "plate", weld, "part");
     b.con(air_conv, "surface", weld, "thermal");

@@ -12,7 +12,7 @@ pub fn build() -> Project {
 starting temperature to 330, 340, 350 and 360 K; the study runs 2 h with 1 s steps. Analytic check: the energy balance c_p dT/dt = H_r d(alpha)/dt gives T - T0 = (H_r / c_p)(alpha - alpha0), so the \
 adiabatic rise of the fully cured resin is H_r / c_p = 266.67 K and the final temperature is T0 + 266.67 K; the metric 'energy balance' is below 4e-12 K in all cases and the rise is 266.666 to 266.667 K (the 330 K case \
 reaches alpha = 0.999998). The self-heating shortens the gel time (alpha = 0.5) to 6088, 3282, 1835 and 1060 s (101, 55, 31 and 18 min) and raises the peak cure rate from 0.029 to 0.058 1/s; \
-the cured resin ends at Tg = 483 K.",
+the cured resin ends at Tg = 483 K. Model map: the cure model solves the adiabatic energy balance itself; the starting temperature [t0] is the case parameter shared by the cure model, the coupon part (T0) and the wired InitialTemp node, and the coupon FE is not solved, so no heat flows into or out of the resin.",
     );
     let coupon = b.add(
         "fe_solid",
@@ -24,7 +24,7 @@ the cured resin ends at Tg = 483 K.",
             ("k", n(0.2)),
             ("rho", n(1200.0)),
             ("cp", n(1500.0)),
-            ("T0", n(330.0)),
+            ("T0", Value::Param("t0".into())),
         ],
     );
     b.set_geom_mesh(
@@ -35,7 +35,7 @@ the cured resin ends at Tg = 483 K.",
         0.025,
         1.3,
     );
-    let oven = b.add("th_temperature", "InitialTemp", 400.0, 310.0, &[("T", f(FnSpec::Const { v: 330.0 }))]);
+    let oven = b.add("th_temperature", "InitialTemp", 400.0, 310.0, &[("T", Value::Param("t0".into()))]);
     let cure = b.add(
         "solid_cure",
         "Epoxy resin",

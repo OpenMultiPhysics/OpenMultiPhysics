@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 /// recoater-blade clearance screening, and iterative fixed-point pre-distortion compensation.
 ///
 /// Analytic checks (Keller & Ploshikhin 2014; Liang et al. 2018):
-/// - 3D Hex8 Ti-6Al-4V cantilever overhang specimen (L = 40 mm, W = 8 mm, H = 10 mm, 4 build
-///   layers, 40 µm physical powder layer thickness) with sacrificial overhang supports cut after build.
+/// - 3D Hex8 Ti-6Al-4V cantilever overhang specimen (L = 40 mm, W = 8 mm, H = 10 mm, 4 lumped
+///   super-layers of 2.5 mm each (about 62 physical 40 µm powder layers per super-layer); the
+///   40 µm `layer_thickness` is used only by the recoater-clearance screen) with sacrificial overhang supports cut after build.
 /// - Linear inherent-strain scaling: post-release distortion `max_displacement` and residual
 ///   `max_vm_stress` scale linearly with the applied anisotropic inherent strain tensor ε*, so
 ///   reducing ε*_xx from −0.005 (Case 0, aggressive cold-plate scan) to −0.002 (Case 1, preheated
@@ -25,11 +26,12 @@ pub fn build() -> Project {
         "LPBF metal printer - layer-birth inherent strain, recoater clearance & compensation (cases)",
         "Native 3D Hex8 Laser Powder-Bed Fusion (`am_lpbf`) inherent-strain thermomechanical build \
          simulation paired with the parametric `lpbf_metal_printer` SimReady CAD assembly. Four \
-         build layers of a 40 × 8 × 10 mm Ti-6Al-4V cantilever overhang (E = 114 GPa, ν = 0.34, \
+         lumped super-layers (2.5 mm each, about 62 physical 40 µm powder layers per super-layer) \
+         of a 40 × 8 × 10 mm Ti-6Al-4V cantilever overhang (E = 114 GPa, ν = 0.34, \
          σ_y = 950 MPa) are activated incrementally with anisotropic inherent plastic strain \
          ([eps_xx], [eps_yy], ε*_zz = −0.001), followed by sacrificial overhang support cut-off \
-         springback, per-layer recoater-blade interference screening against the 40 µm powder \
-         layer, and 4-iteration fixed-point geometric pre-distortion compensation (α = 1.0). \
+         springback, recoater-blade interference screening of the upward curl against the 40 µm powder \
+         layer (screen only, not a per-powder-layer simulation), and 4-iteration fixed-point geometric pre-distortion compensation (α = 1.0). \
          Parametric cases compare Case 0 (aggressive cold-plate scan ε*_xx = −0.005) against \
          Case 1 (preheated low-stress scan ε*_xx = −0.002). Analytic checks (Keller & Ploshikhin \
          2014; Liang et al. 2018): released distortion and von Mises stress scale by 2.5× between \
@@ -44,7 +46,7 @@ pub fn build() -> Project {
     b.note(
         60.0,
         35.0,
-        "LPBF printer build-chamber study (40x8x10 mm T-coupon on Z-elevator plate Z = 0.907 m): BuildPlateClamp -> LpbfBuildPart + BuildPlateHeater -> LpbfBuild.",
+        "LPBF printer build-chamber study (40x8x10 mm bounding-box cantilever coupon on Z-elevator plate Z = 0.907 m): BuildPlateClamp -> LpbfBuildPart + BuildPlateHeater -> LpbfBuild.",
     );
 
     // 40 x 8 x 10 mm Ti-6Al-4V T-cantilever qualification coupon seated flush on top of Z-Elevator Build Plate

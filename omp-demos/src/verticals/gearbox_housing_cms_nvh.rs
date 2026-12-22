@@ -103,27 +103,39 @@ fn housing_asset() -> GeometryAsset {
 pub fn build() -> Project {
     let mut b = B::new(
         "Gearbox housing CMS reduction and helical whine NVH",
-        "Coupled powertrain and flexible housing showcase ready for post-run `gear_nvh` Campbell whine analysis. \
-         An input motor ramps a 23:71 helical gear stage (`HelicalStage`, ratio = -23/71 = -0.3239, inferred \
-         15 deg helix angle, m_n = 3 mm, b = 25 mm) to 3000 rpm (314.16 rad/s) against a -60 N m load torque. \
-         The gearbox reaction torque (-79.4 N m about x) loads the multi-feature cast-aluminum housing body \
-         (`HousingBody`: finned casing ribs, stepped input/output bearing bosses, perimeter mounting flange, \
-         oil sump pan, and inspection cover), rigidly coupled (`fe_rbe2`) to the bearing edge of a Craig-Bampton \
-         reduced flexible housing wall (`HousingShellCMS`: Reissner 4-node shell, 0.36 x 0.28 m, thickness \
+        "Coupled powertrain, flexible housing support and radiated gear whine of a helical gearbox at its 3000 rpm operating point. \
+         An input motor reaches 3000 rpm (314.16 rad/s) within 50 ms and drives a 23:71 helical gear stage (`HelicalStage`, ratio = \
+         -23/71 = -0.3239, 15 deg helix angle, m_n = 3 mm, b = 25 mm) against a -60 N m load torque. The mean gearbox reaction torque \
+         (-79.4 N m about x) loads the multi-feature cast-aluminum housing body (`HousingBody`: finned casing ribs, stepped input/output \
+         bearing bosses, perimeter mounting flange, oil sump pan, and inspection cover), rigidly coupled (`fe_rbe2`) to the bearing edge \
+         of a Craig-Bampton reduced flexible housing wall (`HousingShellCMS`: Reissner 4-node shell, 0.36 x 0.28 m, thickness \
          parameterized by `h_shell`, E = 71 GPa, nu = 0.33, rho = 2740 kg/m^3, `reduce = true`, `reduction = Craig-Bampton`, \
-         `n_modes = 8`, mount edge clamped). Two parametric cases compare Case 0 (12 mm baseline cast housing, \
-         shell mass 3.31 kg) against Case 1 (7 mm lightweight thin-wall housing, shell mass 1.93 kg, 5.04x higher \
-         bending compliance since D = E*h^3 / (12*(1 - nu^2))). \
-         Analytic checks: output shaft speed reaches -23/71 * 314.16 = -101.77 rad/s (-971.8 rpm); gear-mesh \
-         excitation frequency is f_mesh = z1 * omega1 / (2*pi) = 23 * 3000 / 60 = 1150.0 Hz. Leissa (1969) \
-         cantilever plate first bending frequency f1 = 0.56 / L^2 * sqrt(D / (rho*h)) gives 80.7 Hz (D = 11.47 kN*m, \
-         1x GMF crossing at 211 rpm) for h = 12 mm and 47.1 Hz (D = 2.28 kN*m, crossing at 123 rpm) for h = 7 mm. \
-         Baffled-panel / monopole acoustic radiation estimate at r = 1.0 m (S = 0.1008 m^2, rho0 = 1.225 kg/m^3, \
-         c = 343 m/s): p_rms = rho0 * c * sigma * v_rms * S / (2*pi*r) gives 6.74 mPa (SPL = 50.6 dB re 20 uPa) \
-         per 1 mm/s rms surface velocity at sigma = 1; critical coincidence frequency f_c = c^2/(2*pi*h) * \
-         sqrt(12*rho*(1-nu^2)/E) is 1002 Hz at h = 12 mm (near f_mesh = 1150 Hz, efficient radiation) and 1718 Hz \
-         at h = 7 mm (subcritical). `HousingVibrationIMU` records 3-axis bearing-housing acceleration alongside \
-         `HousingProbe` and `ShellEdgeProbe`; radiated whine SPL is evaluated analytically / via post-run `gear_nvh`.",
+         `n_modes = 8`, mount edge clamped). Gear-mesh excitation: the output torque carries a transmission-error ripple of 5 % of \
+         the load, 3 N m at the mesh frequency f_mesh = z1 * omega1 / (2*pi) = 23 * 3000 / 60 = 1150.0 Hz (the sinusoid is part of the \
+         `OutputLoad` torque), which the gear stage passes to the housing as a reaction torque ripple, and the matching tooth-force \
+         ripple F = 3 N m / r_p2 = 3 / 0.1102 m = 27.2 N acts on the housing through the bearings (`BearingForce`). The Acoustics (WBM) analysis is wired to \
+         the `HousingBody` (its real casing geometry, rigid-body surface velocity (v + omega x r).n), Fourier transforms the housing \
+         motion over 0.1 ... 0.3 s with a Hann window (the 50 ms run-up is skipped; 0.2 s = 230 mesh periods, 5 Hz resolution) and \
+         computes SPL at four microphones 1 m from the housing centre and the radiated sound power at 900 ... 1400 Hz in 50 Hz steps \
+         (hybrid FE-WB method, 40 mm elements), so the whine line at 1150 Hz is on the analysis grid. \
+         Two parametric cases compare Case 0 (12 mm baseline cast housing wall, shell mass 3.31 kg) against Case 1 (7 mm lightweight \
+         thin-wall housing wall, shell mass 1.93 kg, 5.04x higher bending compliance since D = E*h^3 / (12*(1 - nu^2))). \
+         Analytic checks: output shaft speed reaches -23/71 * 314.16 = -101.77 rad/s (-971.8 rpm); f_mesh = 1150.0 Hz; the pitch radii \
+         are r_p1 = z1 * m_n / (2 cos beta) = 35.7 mm and r_p2 = 110.2 mm, so the mean tooth force is T_in / r_p1 = 19.4 N m / 35.7 mm = \
+         544 N and the 5 % ripple is 27 N. Leissa (1969) cantilever plate first bending frequency f1 = 0.56 / L^2 * sqrt(D / (rho*h)) \
+         gives 80.7 Hz (D = 11.47 kN*m, 1x GMF crossing at 211 rpm) for h = 12 mm and 47.1 Hz (D = 2.28 kN*m) for h = 7 mm, so the \
+         1150 Hz whine line lies far above the first plate mode and the housing moves mass-controlled: v = F / (m * omega_mesh) = \
+         27.2 N / (18 kg * 7226 rad/s) = 0.21 mm/s. The monopole / baffled-panel estimate p_rms = rho0 * c * sigma * v_rms * S / (2*pi*r) \
+         (S = 0.1008 m^2, rho0 = 1.225 kg/m^3, c = 343 m/s, r = 1 m, sigma = 1) gives 6.74 mPa (SPL = 50.6 dB re 20 uPa) per 1 mm/s rms, \
+         about 36 dB for 0.21 mm/s as a lower bound for the translation; the 12 mm baseline case reports 39 to 52 dB at 1150 Hz at the \
+         four microphones (the swinging, rolling housing on its flexible wall radiates more than the pure translation), and every other \
+         frequency of the grid is more than 60 dB lower, i.e. only the whine line radiates. Only the rigid-body motion of the casing \
+         radiates (an FE shell cannot be wired as a radiator, only a rigid body or an FE solid part), so panel flexure of the ribbed \
+         casing walls is not included and the levels are a lower bound for a real housing; the critical coincidence frequency \
+         f_c = c^2/(2*pi*h) * sqrt(12*rho*(1-nu^2)/E) = 1002 Hz at h = 12 mm and 1718 Hz at h = 7 mm marks where such panel radiation \
+         would become efficient. The gear stage also reports its own `gear_nvh` whine estimate (Campbell curves over pinion speed). \
+         `HousingVibrationIMU` records 3-axis bearing-housing acceleration alongside `HousingProbe` and \
+         `ShellEdgeProbe`.",
     );
 
     b.p.materials.extend([
@@ -160,7 +172,7 @@ pub fn build() -> Project {
         "DriveMotor",
         160.0,
         140.0,
-        &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.5, y1: 314.15927 }))],
+        &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.05, y1: 314.15927 }))],
     );
     let sin = b.add("shaft", "InputShaft", 300.0, 80.0, &[("inertia", n(0.015))]);
     let gb = b.add(
@@ -179,7 +191,8 @@ pub fn build() -> Project {
         ],
     );
     let sout = b.add("shaft", "OutputShaft", 620.0, 80.0, &[("inertia", n(0.45))]);
-    let drag = b.add("torque_source", "OutputLoad", 780.0, 80.0, &[("torque", f(FnSpec::Const { v: -60.0 }))]);
+    // load torque -60 N m with the 5 % transmission-error ripple at the mesh frequency (23 * 3000 / 60 = 1150 Hz)
+    let drag = b.add("torque_source", "OutputLoad", 780.0, 80.0, &[("torque", f(FnSpec::Sine { amp: 3.0, freq: 1150.0, phase: 0.0, offset: -60.0 }))]);
 
     // Multi-feature 3D cast-aluminum gearbox housing carrying the helical gear reaction torque
     let housing = b.add(
@@ -237,10 +250,41 @@ pub fn build() -> Project {
     b.fix(shell, "mount_edge", 880.0, 320.0);
 
     let rbe = b.add("fe_rbe2", "BearingTie", 590.0, 320.0, &[("cm", txt("123456"))]);
-    let housing_imu = b.add("sens_imu", "HousingVibrationIMU", 310.0, 440.0, &[("rate", n(500.0)), ("offset", v3(0.0, 0.14, 0.12))]);
+    let housing_imu = b.add("sens_imu", "HousingVibrationIMU", 310.0, 440.0, &[("rate", n(5000.0)), ("offset", v3(0.0, 0.14, 0.12))]);
     let housing_probe = b.add("point_probe", "HousingProbe", 460.0, 440.0, &[("point", v3(0.0, 0.14, 0.12))]);
     let edge_probe = b.add("point_probe", "ShellEdgeProbe", 720.0, 440.0, &[("point", v3(0.0, 0.0, 0.0))]);
 
+    let ac = b.add(
+        "wbm_acoustics",
+        "WhineRadiation",
+        720.0,
+        440.0,
+        &[
+            ("mode", ch("Radiation of the connected body (rigid or FE solid)")),
+            ("f_min", n(900.0)),
+            ("f_max", n(1400.0)),
+            ("n_freq", i(11)),
+            ("t_from", n(0.1)),
+            ("window", ch("Hann")),
+            ("mics", txt("1.36 0.14 0; 0.36 1.14 0; 0.36 0.14 1; -0.64 0.14 0")),
+            ("h", n(0.04)),
+            ("patches", i(4)),
+        ],
+    );
+    // tooth-force ripple through the bearings: dT / r_p2 = 3 N m / 0.1102 m = 27.2 N at the mesh frequency
+    let bearing_force = b.add(
+        "force",
+        "BearingForce",
+        310.0,
+        320.0,
+        &[
+            ("dir", v3(0.0, 0.0, 27.2)),
+            ("fn", f(FnSpec::Sine { amp: 1.0, freq: 1150.0, phase: 0.0, offset: 0.0 })),
+            ("point", v3(0.36, 0.14, 0.0)),
+        ],
+    );
+    b.con(bearing_force, "to", housing, "frame");
+    b.con(ac, "body", housing, "frame");
     b.con(m, "out", sin, "shaft");
     b.con(m, "stator", gs, "shaft");
     b.con(gb, "in", sin, "shaft");
@@ -266,9 +310,9 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 1.0;
-    s.dt = 1e-3;
-    s.out_dt = 0.005;
+    s.t_end = 0.3;
+    s.dt = 4e-5; // 25 steps per mesh period
+    s.out_dt = 8e-5; // 10.9 samples per mesh period for the Fourier transform
     s.integrator = Integrator::Hht;
     s.gravity = [0.0; 3];
     s.solver_qr = false;

@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 /// body, 30.67 kg, 0.61 × 0.46 × 0.80 m, CC BY 4.0; offline fallback: parametric
 /// `control_cabinet_din`) populated with internal DIN-rail VFD, PLC, breaker, and PSU hardware
 /// obstacles, obstacle-avoiding 3D auto-routed wire harnesses (`route_cable_around_assembly`), and
-/// a coupled IEC 60890 thermal cooling network comparing natural convection vs forced-fan cooling.
+/// a lumped (0D) IEC 60890 thermal cooling network comparing natural convection vs forced-fan cooling.
+/// The thermal side is a single-node network (`CabinetAir`), not a conjugate-heat-transfer (CHT)
+/// field solution: the component losses are fixed inputs, not computed from the routed harness or
+/// the device geometry.
 ///
 /// Analytic checks (IEC 60890 enclosure thermal balance; Bishop 1975 / Ericson 2004 routing):
 /// - Internal electrical losses into `CabinetAir` (`C = 1800 J/K`, `T_amb = 298.15 K = 25.0 C`):
@@ -30,7 +33,7 @@ use std::collections::BTreeMap;
 ///   translucent inspection cabinet with watertight Bishop-frame swept meshes.
 pub fn build() -> Project {
     let mut b = B::new(
-        "DIN-rail control cabinet CHT cooling & obstacle-avoiding cable harness (cases)",
+        "DIN-rail control cabinet lumped thermal network & obstacle-avoiding cable harness (cases)",
         "",
     );
 
@@ -268,8 +271,8 @@ pub fn build() -> Project {
         "{cab_label} rendered with translucent polycarbonate inspection glazing and populated with \
          internal DIN-rail VFD, PLC, breaker, PSU, and wire-duct hardware obstacles for real \
          obstacle-avoiding 3D wire harness routing via `route_cable_around_assembly` \
-         ({harness_summary}), coupled to an IEC 60890 enclosure thermal cooling network. Internal \
-         losses from `VfdLoss` (260 W), `PlcLoss` (65 W), and `BreakerLoss` (35 W) total Q = 360.0 W \
+         ({harness_summary}), beside a lumped (single-node, not CHT) IEC 60890 enclosure thermal cooling network. Internal \
+         losses from `VfdLoss` (260 W), `PlcLoss` (65 W), and `BreakerLoss` (35 W; fixed inputs) total Q = 360.0 W \
          into `CabinetAir` (C = 1800 J/K, T_amb = 298.15 K = 25.0 °C). Heat rejects through exterior \
          cabinet wall convection (`WallConv`, h = 5.0 W/(m²·K), actual cabinet exterior surface area \
          A = 2.27 m² -> h·A = 11.35 W/K) and a forced ventilation fan loop (`IntakeFan` + \

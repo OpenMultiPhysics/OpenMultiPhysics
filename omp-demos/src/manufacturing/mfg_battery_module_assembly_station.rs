@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 /// stack verified against the VDI 2230 / Shigley bolted-joint diagram.
 ///
 /// When the FabKit cache is present, `StationPLC` directly drives the real FabKit `Comp_PressPlate`
-/// (6.05 kg, Pris X `[0, 0.11 m]`) against `CellStack` (`k = 1.50 MN/m`), plunges `Gantry_HeadZ`
-/// (Pris Z `[-0.254, 0]`), and interlocks all 4 multi-spindle nutrunners (`Gantry_SpindleA_01/02`,
+/// (6.05 kg, Pris X `[0, 0.11 m]`) against `CellStack` (`k = 1.50 MN/m`), plunges `HeadZDrive`
+/// (`Gantry_HeadZ`, Pris Z `[-0.254, 0]`, PLC speed command stopped by the head position feedback at -0.24 m), and interlocks all 4 multi-spindle nutrunners (`Gantry_SpindleA_01/02`,
 /// `Gantry_SpindleB_01/02`). Falls back cleanly to parametric CAD kits + synthetic press/spindle
 /// when the FabKit cache is absent.
 ///
@@ -23,14 +23,18 @@ use std::collections::BTreeMap;
 ///    - Equilibrium stack compression `delta_stack = F_comp / k_stack = 18000 / 1.5e6 = 12.0 mm`
 ///      (well within FabKit `PressPlate` `[0, 110 mm]` travel).
 ///    - `StationPLC` (`scan_ms = 5 ms`) verifies light curtain clear (`cmp_BCMP_LC_SAFE = 1`),
-///      applies `18.0 kN`, holds `TON` dwell (`PT = 80 ms`) once `press_disp >= 10 mm`, and then
+///      applies `18.0 kN`, holds `TON` dwell (`PT = 80 ms`) once `press_disp >= 10 mm`, plunges the head
+///      (`fst_headz_plunge`, -2.0 m/s until `fst_headz_pos <= -0.24 m`), and then
 ///      enables `NutrunnerMotor` (`35.0 N*m` Class-A torque rundown on `Gantry_SpindleA_01`) and
 ///      companion gantry spindles (`SpindleA_02`, `SpindleB_01/02`).
 /// 2. Bolted module end-plate tie-rod joint diagram (`TieBoltLower` + `TieBoltUpper` Hex8 FE,
 ///    `10 x 10 mm`, `A_b = 1.0e-4 m^2`, `L_b = 0.100 m`, `E = 210 GPa` -> `k_b = 210.0 MN/m`;
 ///    clamped frame stack `k_c = 4 * k_b = 840.0 MN/m` -> `Phi = k_b / (k_b + k_c) = 0.200`):
-///    - Bolt pretension ramps to `F_0 = 20.0 kN` (`0.05..0.18 s`) and locks at `t_lock = 0.22 s`.
-///    - EOL cell swelling tension `F_ext = 10.0 kN` ramps over `0.26..0.36 s`:
+///    - Bolt pretension `F_0 = T / (K d) = 35 / (0.175 * 0.010) = 20.0 kN` (nutrunner torque `T = 35 N*m`,
+///      nut factor `K = 0.175`, `d = 10 mm`; derived when the model is built, because `bolt_pretension`
+///      is not a PLC-drivable target) ramps over `0.22..0.32 s` (after the compression permit and the
+///      PLC-driven head plunge) and locks at `t_lock = 0.34 s`.
+///    - EOL cell swelling tension `F_ext = 10.0 kN` (fixed external load, not derived from the stack) ramps over `0.38..0.48 s`:
 ///      * Final tie-rod tension: `F_b = F_0 + Phi * F_ext = 20.0 + 0.20 * 10.0 = 22.0 kN`.
 ///      * Residual module clamp force: `F_c = F_0 - (1 - Phi) * F_ext = 20.0 - 0.80 * 10.0 = 12.0 kN`.
 ///      * Joint separation load: `F_sep = F_0 / (1 - Phi) = 25.0 kN` (safety factor `2.50`).
@@ -45,13 +49,15 @@ pub fn build() -> Project {
          `bolt_pretension` clamping stack. Top lane: `StationPLC` verifies safety light curtain \
          clear, commands `PressActuator` to drive `Comp_PressPlate` (6.05 kg) against `CellStack` \
          (`k_stack = 1.50 MN/m`) at F_comp = 18.0 kN (equilibrium deflection 12.0 mm), waits \
-         80 ms at target compression, plunges `Gantry_HeadZ` (-0.15 m), and releases \
+         80 ms at target compression, plunges `Gantry_HeadZ` (PLC speed command, -0.24 m, \
+         closed on the measured head position), and once the head is down releases \
          `NutrunnerMotor` (35 N·m VDI/VDE 2862 Class-A tightening torque on `Gantry_SpindleA_01`) \
          along with `SpindleA_02`, `SpindleB_01`, and `SpindleB_02`. Bottom lane: M10 Grade 10.9 \
          module tie-rod (`TieBoltLower`/`TieBoltUpper`, A_b = 1.0e-4 m², L_b = 0.100 m, \
-         E = 210 GPa, k_b = 210 MN/m) preloaded to F_0 = 20.0 kN (`TieBoltPreload`, locked at \
-         t = 0.22 s) clamping `ModuleFrameStack` (k_c = 4·k_b = 840 MN/m, Φ = 0.200) under \
-         F_ext = 10.0 kN EOL cell-swelling load (0.26–0.36 s). Analytic checks (VDI 2230 joint \
+         E = 210 GPa, k_b = 210 MN/m) preloaded to F_0 = T/(K·d) = 35/(0.175·0.010) = 20.0 kN (`TieBoltPreload`, computed from the \
+         nutrunner torque when the model is built, ramped 0.22–0.32 s, locked at \
+         t = 0.34 s) clamping `ModuleFrameStack` (k_c = 4·k_b = 840 MN/m, Φ = 0.200) under \
+         F_ext = 10.0 kN EOL cell-swelling load (fixed external input, 0.38–0.48 s). Analytic checks (VDI 2230 joint \
          diagram): bolt tension rises to F_b = F_0 + Φ·F_ext = 22.0 kN, residual clamp force \
          settles to F_c = F_0 − (1 − Φ)·F_ext = 12.0 kN (> 0, separation load 25.0 kN, SF = 2.50), \
          and stack compression equals 12.0 mm. The surrounding compression station frame and \
@@ -220,16 +226,15 @@ pub fn build() -> Project {
             b.con(cell_stack, "B", comp_base, "frame");
         }
 
-        // Fastening gantry: plunge HeadZ (-0.250 m within [-0.254, 0]) so all 4 nutrunner sockets
-        // (Z=[0.895,0.995] -> [0.645,0.745]) descend directly onto Gantry_PackCarrier (Z_max=0.644)
-        // and the FE tie-rod bolt head under SpindleA_01. Drive SpindleA_01 with 35 N*m Torque +
-        // ThreadResistance, and interlock companion spindles SpindleA_02, SpindleB_01, SpindleB_02.
-        gantry.set_motor(
-            &mut b.p,
-            "HeadZ",
-            "Position",
-            FnSpec::Step { t0: 0.06, y0: 0.0, t1: 0.16, y1: -0.250 },
-        );
+        // Fastening gantry: the PLC plunges HeadZ (speed command, stopped by the position feedback
+        // at -0.24 m within [-0.254, 0]) once the compression permit is given, so all 4
+        // nutrunner sockets (Z=[0.895,0.995] -> [0.645,0.745]) descend onto Gantry_PackCarrier
+        // (Z_max=0.644) and the FE tie-rod bolt head under SpindleA_01. Drive SpindleA_01 with
+        // 35 N*m Torque + ThreadResistance, and interlock companion spindles SpindleA_02,
+        // SpindleB_01, SpindleB_02 on the head being down.
+        if let Some(jid) = gantry.set_motor(&mut b.p, "HeadZ", "Speed", FnSpec::Const { v: 0.0 }) {
+            b.p.rename(jid, "HeadZDrive");
+        }
         gantry.set_joint_passive(&mut b.p, "SpindleA_01");
         for (sp, drv_name) in [
             ("SpindleA_02", "SpindleA2Drive"),
@@ -452,6 +457,7 @@ VAR
     t_compress_hold : TON;
     at_compression : BOOL;
     fasten_permit : BOOL;
+    head_down : BOOL;
 END_VAR
 
 safety_ok := cmp_BCMP_LC_SAFE AND fst_BFST_ESTOP_OK;
@@ -463,11 +469,15 @@ IF safety_ok THEN
     t_compress_hold(IN := at_compression, PT := T#80ms);
     cmp_BCMP_AT_FORCE := t_compress_hold.Q;
     fasten_permit := t_compress_hold.Q;
-    fst_BFST_RUN_START := fasten_permit;
-    fst_spindle_a2 := fasten_permit;
-    fst_spindle_b1 := fasten_permit;
-    fst_spindle_b2 := fasten_permit;
+    head_down := fst_headz_pos <= -0.240;
+    fst_headz_plunge := fasten_permit AND NOT head_down;
+    fst_BFST_RUN_START := fasten_permit AND head_down;
+    fst_spindle_a2 := fasten_permit AND head_down;
+    fst_spindle_b1 := fasten_permit AND head_down;
+    fst_spindle_b2 := fasten_permit AND head_down;
 ELSE
+    head_down := FALSE;
+    fst_headz_plunge := FALSE;
     cmp_BCMP_CLAMP_CMD := FALSE;
     cmp_BCMP_FORCE_CMD_N := 0.0;
     cmp_BCMP_AT_FORCE := FALSE;
@@ -553,6 +563,36 @@ END_PROGRAM
                 threshold: 0.5,
             });
         }
+        // HeadZ plunge: the PLC commands -2.0 m/s while the compression permit is given and the head
+        // is not yet down; the measured HeadZ position closes the loop.
+        let head_comp = if using_fabkit { "HeadZDrive" } else { "" };
+        bindings.push(IoBinding {
+            tag: "fst_headz_pos".into(),
+            dir: IoDir::Ai,
+            data_type: PlcType::Real,
+            unit: "m".into(),
+            // offline fallback has no gantry head: report 'head down' so the nutrunner is released
+            default_val: if using_fabkit { 0.0 } else { -0.25 },
+            description: "Gantry head Z position feedback".into(),
+            target_component: head_comp.into(),
+            target_channel: if using_fabkit { "position".into() } else { String::new() },
+            scale: 1.0,
+            offset: 0.0,
+            threshold: 0.5,
+        });
+        bindings.push(IoBinding {
+            tag: "fst_headz_plunge".into(),
+            dir: IoDir::Do,
+            data_type: PlcType::Bool,
+            unit: "m/s".into(),
+            default_val: 0.0,
+            description: "Gantry head Z plunge command (-2.0 m/s)".into(),
+            target_component: head_comp.into(),
+            target_channel: if using_fabkit { "fn".into() } else { String::new() },
+            scale: -2.0,
+            offset: 0.0,
+            threshold: 0.5,
+        });
         if let Ok(json_str) = serde_json::to_string_pretty(&bindings) {
             plc_comp.params.insert("io_map".into(), Value::Text(json_str));
         }
@@ -570,6 +610,9 @@ END_PROGRAM
     let l_b = 0.100;
     let k_b = e_mod * a_b / l_b; // 210.0 MN/m
     let k_c = 4.0 * k_b; // 840.0 MN/m -> Phi = 0.200
+    // Tie-rod preload from the nutrunner torque: F_0 = T / (K * d) = 35 / (0.175 * 0.010) = 20.0 kN
+    // (K = 0.175 nut factor of lightly oiled steel threads, d = 10 mm nominal thread diameter).
+    let f_preload = 35.0 / (0.175 * 0.010);
 
     let bolt_half = |b: &mut B, name: &str, x: f32| {
         b.add(
@@ -632,9 +675,9 @@ END_PROGRAM
         420.0,
         440.0,
         &[
-            ("force", n(2.0e4)),
-            ("fn", f(FnSpec::Step { t0: 0.05, y0: 0.0, t1: 0.18, y1: 1.0 })),
-            ("t_lock", n(0.22)),
+            ("force", n(f_preload)),
+            ("fn", f(FnSpec::Step { t0: 0.22, y0: 0.0, t1: 0.32, y1: 1.0 })),
+            ("t_lock", n(0.34)),
             ("axis", v3(0.0, 0.0, 1.0)),
         ],
     );
@@ -695,14 +738,14 @@ END_PROGRAM
         &[
             ("dir", v3(0.0, 0.0, 1.0e4)),
             ("point", v3(bcx, bcy, bz0 + 0.100)),
-            ("fn", f(FnSpec::Step { t0: 0.26, y0: 0.0, t1: 0.36, y1: 1.0 })),
+            ("fn", f(FnSpec::Step { t0: 0.38, y0: 0.0, t1: 0.48, y1: 1.0 })),
         ],
     );
     b.con(swelling, "to", end_plate, "frame");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.45;
+    s.t_end = 0.55;
     s.dt = 1e-3;
     s.out_dt = 5e-3;
     s.integrator = Integrator::EulerImplicit;

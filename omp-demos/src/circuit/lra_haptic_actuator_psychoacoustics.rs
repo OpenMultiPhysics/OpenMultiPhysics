@@ -2,32 +2,52 @@ use crate::prelude::*;
 
 /// Smartphone Z-axis Linear Resonant Actuator (LRA) haptic motor driven by a 3.3 V H-bridge
 /// producing a 175 Hz resonant pulse burst followed by an active 180° phase-reversed braking pulse,
-/// with coil thermal rise and 3D WBM audible buzz/click monitoring.
+/// with coil thermal rise, the reaction force on a hand-held phone chassis, and the audible buzz
+/// radiated by that vibrating chassis (3D hybrid FE–WB acoustics).
 ///
 /// Analytic checks:
 /// - Moving proof mass $M_{ms} = 2.2\text{ g}$ (0.2 g coil mover + 2.0 g tungsten slug) on a
 ///   flexure suspension $K_{ms} = 2660\text{ N/m}, R_{ms} = 0.12\text{ N}\cdot\text{s/m}$ gives
 ///   mechanical resonance $f_s = \frac{1}{2\pi}\sqrt{2660 / 0.0022} = 175.0\text{ Hz}$ and
-///   mechanical quality factor $Q_m = 2\pi f_s M_{ms} / R_{ms} = 20.16$.
+///   mechanical quality factor $Q_m = 2\pi f_s M_{ms} / R_{ms} = 20.16$ (the flexure acts between the proof mass
+///   and the free chassis, so the resonance is that of the reduced mass $M_{ms}M_c/(M_{ms}+M_c)$, which raises
+///   $f_s$ by $\sqrt{1 + M_{ms}/M_c} - 1 = 0.7\ \%$ to 176.3 Hz: a negligible detuning against the 175 Hz drive).
 /// - Electrical damping adds $Bl^2 / R_e = 1.2^2 / 8.0 = 0.18\text{ N}\cdot\text{s/m}$, lowering
 ///   closed-circuit total damping factor to $Q_t \approx 8.06$ (free decay time constant $\tau \approx 14.7\text{ ms}$).
 /// - H-bridge bipolar output $v = (2 D - 1) V_{\text{bat}}$ delivers a 2.5 V peak 175 Hz burst
-///   ($t = 4$–$32\text{ ms}$) that builds $> 2g$ peak acceleration within ~12 ms, followed by an
-///   active 180° phase-reversed braking pulse ($t = 32$–$39\text{ ms}$) that arrests the proof mass
-///   within ~7 ms instead of ringing for $> 30\text{ ms}$.
+///   ($t = 4$–$32\text{ ms}$) followed by an active 180° phase-reversed braking pulse
+///   ($t = 32$–$39\text{ ms}$) that arrests the proof mass within ~7 ms instead of ringing for $> 30\text{ ms}$.
+///   At resonance the coil force $Bl\,V/R_e = 0.375\text{ N}$ against the total damping 0.30 N·s/m gives a
+///   steady-state proof-mass velocity of 1.25 m/s (1.1 mm stroke, inside the ±2 mm $Bl(x)$ range), of which the
+///   28 ms burst (1.9 $\tau$) reaches about 85 %.
+/// - Reaction on the phone: the flexure and coil forces on the proof mass are equal and opposite on the
+///   chassis, so the chassis feels the proof-mass inertia force $M_{ms}\,a_s \approx K_{ms}\,x \approx 2.3\text{ N}$.
+///   The phone (`Chassis`, 148 g + 2.2 g mover = 150 g) hangs on a soft hand-hold suspension
+///   (`HandHold`, $k = M\omega^2 = 1332$ N/m for 15 Hz, $c = 10$ N·s/m, $\zeta \approx 0.35$), far below 175 Hz,
+///   so it is mass-controlled: $v_c \approx M_{ms} u_s / M = 0.0022 \cdot 1.06 / 0.150 \approx 15\text{ mm/s}$ peak,
+///   $a_c = \omega v_c \approx 16\text{ m/s}^2 \approx 1.6\,g$ peak (momentum conservation) in `Chassis | velocity z` / `acceleration z`.
 /// - Voice-coil Joule dissipation flows into `CoilThermalMass` ($1.8\text{ J/K}$) and
-///   `ChassisConvection` ($R_{\text{th}} \approx 18.2\text{ K/W}$), while `BuzzAcoustics` (3D WBM,
-///   100–700 Hz) evaluates audible buzz and harmonic click SPL at 30 cm and 50 cm listening positions.
+///   `ChassisConvection` ($R_{\text{th}} \approx 18.2\text{ K/W}$).
+/// - Radiation: the actual 70 × 150 × 8 mm chassis slab is the vibrating surface (`PhoneChassis`, prescribed normal
+///   velocity $\mathbf{V}\cdot\mathbf{n}$ with $\mathbf{V} = $ the Fourier transform of `Chassis | velocity z` along z) in a
+///   hybrid FE–WB domain. A rigid plate moving broadside is a dipole (front and back faces in antiphase, null in the
+///   plate plane), $ka \approx 0.2$ at 175 Hz with $a = \sqrt{A/\pi} = 58$ mm; the equivalent monopole level of
+///   $Q = A v_c = 1.6\cdot 10^{-4}\text{ m}^3/\text{s}$ is $\rho\omega Q/(4\pi r) = 0.056\text{ Pa}$ (69 dB) at 0.3 m, and the
+///   cancellation between the faces ($k\,d_{\text{eff}} \approx 0.3$, $d_{\text{eff}}$ the path around the plate edge) lowers
+///   the dipole to about 50–60 dB SPL at the 30 cm microphone on the z axis (order of magnitude; the WBM solves the
+///   real diffraction). Above the near field the SPL
+///   drops by $20\log_{10}(0.5/0.3) = 4.4$ dB from 30 cm to 50 cm. The analysis grid (100–600 Hz in 25 Hz steps)
+///   contains the 175 Hz buzz and its 350 Hz and 525 Hz harmonics.
 pub fn build() -> Project {
     let mut b = B::new(
         "Linear resonant actuator (LRA) haptic motor - H-bridge braking, thermal rise and audible buzz",
-        "Electro-thermo-mechano-acoustic transient model of a smartphone Z-axis Linear Resonant Actuator (LRA) haptic engine (Transient study, 0.060 s): a 3.3 V battery feeds a bipolar H-bridge driver delivering a 2.5 V peak, 175 Hz resonant drive burst (t = 4–32 ms) followed by an active 180° phase-reversed braking pulse (t = 32–39 ms) into a moving-coil actuator (R_e = 8.0 Ω, L_e = 0.25 mH, Bl_0 = 1.2 T·m with symmetric Bl(x) roll-off over ±2 mm). Coil Joule heating feeds an explicit lumped thermal mass (1.8 J/K) and chassis convection path (R_th = 18.2 K/W) with copper α = 0.0039/K. Mechanically, the coil drives a 2.2 g moving proof mass (0.2 g mover + 2.0 g 3D tungsten slug) on a flexure spring (K_ms = 2660 N/m, R_ms = 0.12 N·s/m, f_s = 175.0 Hz, Q_m = 20.2, Q_t = 8.06), achieving > 2 g tactile peak acceleration within ~12 ms and quenching ringing in ~7 ms under active braking. A 3D Acoustics (WBM) model radiates the chassis volume-velocity pulse across 100–700 Hz to 30 cm hand-held and 50 cm desk microphones to monitor audible 175 Hz buzz and 350/525 Hz click harmonics.",
+        "Electro-thermo-mechano-acoustic transient model of a smartphone Z-axis Linear Resonant Actuator (LRA) haptic engine (Transient study, 0.060 s): a 3.3 V battery feeds a bipolar H-bridge driver delivering a 2.5 V peak, 175 Hz resonant drive burst (t = 4–32 ms) followed by an active 180° phase-reversed braking pulse (t = 32–39 ms) into a moving-coil actuator (R_e = 8.0 Ω, L_e = 0.25 mH, Bl_0 = 1.2 T·m with symmetric Bl(x) roll-off over ±2 mm). Coil Joule heating feeds an explicit lumped thermal mass (1.8 J/K) and chassis convection path (R_th = 18.2 K/W) with copper α = 0.0039/K. Mechanically, the coil drives a 2.2 g moving proof mass (0.2 g mover + 2.0 g 3D tungsten slug) on a flexure spring (K_ms = 2660 N/m, R_ms = 0.12 N·s/m, f_s = 175 Hz, Q_m = 20.2, Q_t = 8.06) that acts against the phone chassis: the voice-coil housing interface and the flexure are wired to the free 150 g Chassis body (70 × 150 × 8 mm), which hangs on a soft hand-hold suspension (15 Hz, ζ ≈ 0.35), so the reaction force of the proof mass (about 2.3 N at 175 Hz) shakes the phone with about 15 mm/s (1.6 g) peak, mass-controlled (momentum conservation: v_c ≈ M_ms·u_s / M). The audible buzz is radiated by that vibrating chassis, not by a point source: a 3D hybrid FE–WB Acoustics (WBM) model meshes the actual chassis slab and prescribes the Fourier transform of 'Chassis | velocity z' as the normal velocity of its surface (a plate moving broadside, a dipole radiator), and evaluates the SPL spectrum at 30 cm and 50 cm microphones on the z axis (about 50–60 dB SPL at 30 cm; 4.4 dB lower at 50 cm) over 100–600 Hz in 25 Hz steps, which holds the 175 Hz buzz and its 350 / 525 Hz harmonics.",
     );
 
     b.note(
         20.0,
         -55.0,
-        "3.3 V H-bridge 175 Hz burst (4–32 ms) + 180° active braking (32–39 ms) -> LRA voice coil + thermal rise -> 2.2 g proof mass (f_s = 175 Hz) -> 3D WBM buzz/click monitor.",
+        "3.3 V H-bridge 175 Hz burst (4–32 ms) + 180° active braking (32–39 ms) -> LRA voice coil + thermal rise -> 2.2 g proof mass (f_s = 175 Hz) reacting on the hand-held phone chassis -> chassis slab radiates the buzz (hybrid FE-WB, 30/50 cm mics).",
     );
 
     // Bipolar H-bridge duty table: v_out = (2*duty - 1) * V_bat (3.3 V) -> ±2.5 V peak 175 Hz burst + active braking
@@ -114,9 +134,8 @@ pub fn build() -> Project {
     b.con(lra, "heat", coil_th, "node");
     b.con(conv, "surface", coil_th, "node");
 
-    // ------------------------------------------------------------------ resonant proof-mass mechanics (175 Hz)
+    // ------------------------------------------------------------------ resonant proof-mass mechanics (175 Hz) + hand-held chassis
     let mover = b.add("shaft", "MoverAxis", 650.0, 80.0, &[("inertia", n(0.0002))]);
-    let spring = b.add("torsion_spring", "FlexureSpring", 650.0, 220.0, &[("k", n(2660.0)), ("c", n(0.12))]);
     let link = b.add("shaft_body_trans", "ProofDrive", 810.0, 80.0, &[("axis", v3(0.0, 0.0, 1.0))]);
     let slug = b.add(
         "body",
@@ -128,13 +147,61 @@ pub fn build() -> Project {
     b.set_geom(slug, cyl_asset("ProofMass", [0.0, 0.0, -0.0015], [0.0, 0.0, 0.0015], 0.005));
     let accel_probe = b.add("point_probe", "TactileProbe", 970.0, 210.0, &[]);
 
+    // The phone: 148 g slab (the mover and proof mass add 2.2 g: 150.2 g in total) held in the hand, modelled as a soft
+    // suspension to the ground. Box inertia m/12 (b^2 + c^2) etc. for 70 x 150 x 8 mm.
+    let chassis = b.add(
+        "body",
+        "Chassis",
+        1130.0,
+        80.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(0.148)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(2.82e-4, 6.1e-5, 3.42e-4)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+        ],
+    );
+    let chassis_geom = b.set_geom(chassis, box_asset("Chassis", [0.0; 3], [0.070, 0.150, 0.008], [0.0; 3]));
+    let chassis_probe = b.add("point_probe", "ChassisProbe", 1130.0, 210.0, &[]);
+    let hold = b.add("ground", "HandGrip", 1290.0, 220.0, &[]);
+    // k = M (2 pi 15 Hz)^2 with M = 0.1502 kg, c = 2 zeta sqrt(k M) with zeta = 0.35
+    let hand_hold = b.add(
+        "bushing",
+        "HandHold",
+        1290.0,
+        80.0,
+        &[
+            ("type", ch("Spherical (translations only)")),
+            ("kt", v3(1332.0, 1332.0, 1332.0)),
+            ("ct", v3(10.0, 10.0, 10.0)),
+        ],
+    );
+    // flexure of the proof mass against the chassis (not against the ground): k = 2660 N/m, 0.12 N s/m, along z, 20 mm long
+    let spring = b.add(
+        "tsda",
+        "FlexureSpring",
+        810.0,
+        220.0,
+        &[("pa", v3(0.0, 0.0, 0.02)), ("pb", v3(0.0, 0.0, 0.0)), ("l0", n(0.02)), ("k", n(2660.0)), ("c", n(0.12))],
+    );
+
     b.con(lra, "shaft", mover, "shaft");
-    b.con(spring, "A", mover, "shaft");
     b.con(link, "shaft", mover, "shaft");
     b.con(link, "body", slug, "frame");
+    // the equal and opposite reaction of the coil force acts on the chassis (along housing_axis), back EMF sees the relative velocity
+    b.con(lra, "housing", chassis, "frame");
+    b.con(spring, "A", chassis, "frame");
+    b.con(spring, "B", slug, "frame");
+    b.con(hand_hold, "A", chassis, "frame");
+    b.con(hand_hold, "B", hold, "frame");
     b.con(accel_probe, "at", slug, "frame");
+    b.con(chassis_probe, "at", chassis, "frame");
 
-    // ------------------------------------------------------------------ 3D WBM audible buzz/click monitor
+    // ------------------------------------------------------------------ 3D hybrid FE–WB buzz radiated by the vibrating chassis
+    // Truncation sphere R = 0.14 m around the chassis center; the FE core box (half extents 52 x 92 x 24 mm, 4 mm voxels,
+    // two voxels across the 8 mm thickness) encloses the slab with clearance and lies inside the sphere (corner 108 mm).
+    // The microphones (0.30 m, 0.50 m) are outside the sphere and use its outgoing wave expansion.
     let air = b.add(
         "ac_domain",
         "PhoneAir",
@@ -142,27 +209,31 @@ pub fn build() -> Project {
         350.0,
         &[
             ("adim", ch("3D")),
-            ("region", ch("Unbounded (radiation / scattering)")),
-            ("radius", n(0.25)),
+            ("region", ch("Unbounded with FE near field (3D, hybrid FE–WB)")),
+            ("center", v3(0.0, 0.0, 0.0)),
+            ("fe_core", v3(0.052, 0.092, 0.024)),
+            ("fe_h", n(0.004)),
+            ("fe_layers", i(2)),
+            ("radius", n(0.14)),
             ("c", n(343.0)),
             ("rho", n(1.204)),
         ],
     );
-    b.set_geom(air, sphere_asset("PhoneAir", [0.0; 3], 0.25));
-    let src = b.add(
-        "ac_source",
-        "ChassisSource",
-        620.0,
+    b.set_geom(air, sphere_asset("PhoneAir", [0.0; 3], 0.14));
+    // the actual chassis geometry radiates with the Fourier-transformed z velocity of the simulated chassis body
+    let body_obs = b.add(
+        "ac_obstacle",
+        "PhoneChassis",
+        760.0,
         470.0,
         &[
-            ("pos", v3(0.0, 0.0, 0.0)),
-            ("skind", ch("Volume velocity (m³/s)")),
-            ("s_src", ch("Study output channel (Fourier transform)")),
-            ("s_ch", txt("LRA_Motor | volume velocity")),
+            ("bc", ch("Normal velocity (vibrating)")),
+            ("vn_src", ch("Study output channel (Fourier transform)")),
+            ("vn_ch", txt("Chassis | velocity z")),
+            ("vn_dir", v3(0.0, 0.0, 1.0)),
         ],
     );
-    let body_obs = b.add("ac_obstacle", "PhoneBody", 760.0, 470.0, &[("bc", ch("Rigid"))]);
-    b.set_geom(body_obs, sphere_asset("PhoneBody", [0.0, 0.0, -0.10], 0.03));
+    b.bind_geom(body_obs, chassis_geom);
     let ear_mic = b.add(
         "ac_mic",
         "EarMic",
@@ -178,14 +249,14 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Acoustic model built on the map")),
             ("f_min", n(100.0)),
-            ("f_max", n(700.0)),
-            ("n_freq", i(13)),
+            ("f_max", n(600.0)),
+            ("n_freq", i(21)),
             ("t_from", n(0.002)),
             ("window", ch("Hann")),
-            ("store_fields", no()),
+            ("store_fields", yes()),
         ],
     );
-    for c in [src, body_obs, ear_mic] {
+    for c in [body_obs, ear_mic] {
         b.con(c, "domain", air, "boundaries");
     }
     b.con(ac, "model", air, "boundaries");

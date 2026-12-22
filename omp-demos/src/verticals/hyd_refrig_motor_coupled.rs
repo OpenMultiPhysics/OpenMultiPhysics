@@ -133,9 +133,11 @@ pub fn build() -> Project {
             ("vol", n(0.5)),
             ("flow", n(0.5)),
             ("cp", n(1006.0)),
-            ("T_in", fc(t_amb)),
         ],
     );
+    // condenser air enters at the Ambient node temperature and the rejected heat is absorbed there
+    let ambient = b.add("th_temperature", "Ambient", 1140.0, 20.0, &[("T", fc(t_amb))]);
+    b.con(cond, "heat", ambient, "node");
     let txv = b.add(
         "ref_valve",
         "TXV",

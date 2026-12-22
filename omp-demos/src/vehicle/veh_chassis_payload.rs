@@ -34,6 +34,7 @@ pub fn build() -> Project {
     s.t_end = 4.0;
     s.dt = 5e-4;
     s.out_dt = 0.02;
-    s.solver_qr = true;
+    s.solver_qr = false;
+    s.solver = Some(omp_core::model::LinearSolver::Admm);
     b.p
 }

@@ -46,6 +46,7 @@ pub fn build() -> Project {
             y,
             &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.01)), ("pos", v3(t, h / 2.0, h / 2.0))],
         );
+        b.set_geom(refb, sphere_asset(if rigid { "RefRigid" } else { "RefFree" }, [0.0; 3], 0.012));
         let cpl = if rigid {
             b.add("fe_rbe2", "RBE2", 540.0, y, &[("cm", Value::Text("123456".into()))])
         } else {

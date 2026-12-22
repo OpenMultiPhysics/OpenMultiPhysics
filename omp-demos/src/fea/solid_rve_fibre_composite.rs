@@ -6,7 +6,7 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Glass/epoxy unidirectional composite - periodic RVE homogenization",
-        "Unidirectional glass/epoxy (fibres E = 72 GPa, nu = 0.22, k = 1 W/(m K); matrix E = 3.5 GPa, nu = 0.35, k = 0.2 W/(m K)) at about 50 % fibre volume: a periodic cell of one fibre in a square array, 20^3 voxels (RVE homogenization, six strain and three temperature-gradient load cases). The voxel fibre fraction is 0.520. Checks: E1 = 39.14 GPa equals the rule of mixtures (39.12 GPa, +0.06 %); E2 = 12.71 GPa lies 4.8 % above Halpin-Tsai (12.12 GPa) and above the Mori-Tanaka lower estimate (9.48 GPa); E2 = E3 by the square symmetry; the axial conductivity equals the rule of mixtures exactly (0.616 W/(m K)) and the transverse one (0.420 W/(m K)) lies 1.2 % above Rayleigh's square-array solution. The full C matrix and all engineering constants are metrics; the Fields view shows the voxel phase map.",
+        "Unidirectional glass/epoxy (fibres E = 72 GPa, nu = 0.22, k = 1 W/(m K); matrix E = 3.5 GPa, nu = 0.35, k = 0.2 W/(m K)) at about 50 % fibre volume: a periodic cell of one fibre in a square array, 20^3 voxels (RVE homogenization, six strain and three temperature-gradient load cases). The voxel fibre fraction is 0.520. Checks: E1 = 39.14 GPa equals the rule of mixtures (39.12 GPa, +0.06 %); E2 = 12.71 GPa lies 4.8 % above Halpin-Tsai (12.12 GPa) and above the Mori-Tanaka lower estimate (9.48 GPa); E2 = E3 by the square symmetry; the axial conductivity equals the rule of mixtures exactly (0.616 W/(m K)) and the transverse one (0.420 W/(m K)) lies 1.2 % above Rayleigh's square-array solution. The full C matrix and all engineering constants are metrics; the Fields view shows the voxel phase map. Model map: the UnitCell part carries the matrix material; the RVE analysis builds its own periodic voxel cell from its attributes (inclusion, vf, n_vox, constituent properties) and needs no support, so the cell geometry does not change the result.",
     );
     let cell = b.add(
         "fe_solid",
@@ -20,7 +20,7 @@ pub fn build() -> Project {
         solid_box_asset(
             [0.0, 0.0, 0.0],
             [0.01, 0.01, 0.01],
-            vec![all_iface("domain"), plane_iface("base", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0])],
+            vec![all_iface("domain")],
             0.005,
         ),
         ElemShape::Tet10,
@@ -28,8 +28,6 @@ pub fn build() -> Project {
         0.005,
         1.3,
     );
-    let sup = b.add("fixed_support", "PeriodicRef", 100.0, 160.0, &[]);
-    b.con(sup, "to", cell, "base");
     let analysis = b.add(
         "solid_rve",
         "Glass-epoxy RVE",

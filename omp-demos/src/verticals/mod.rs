@@ -18,7 +18,7 @@ crate::demo_group! {
     wind_gearbox_grid_fault_wec: "0D+3D", "Applications", "Wind 3-stage gearbox under Kaimal inflow, LVRT grid fault and WEC bearing/tooth fatigue", "", Flagship;
     fowt_15mw_bem_tdpf_moorings: "0D+1D+3D", "Applications", "15 MW floating offshore wind turbine - 3D BEM, ANCF catenary moorings and flexible tower", "", Flagship;
     euro7_doc_scr_dpf_cycle: "1D", "Reactive heat transfer", "Exhaust aftertreatment train - DOC exotherm, SCR monolith and DPF pressure drop", "", Advanced;
-    nitinol_stent_pulsatile_fsi: "3D", "Fluid–structure interaction", "Superelastic Nitinol vascular stent - RRF/COF deployment hysteresis (37 C vs 22 C)", "", Flagship;
+    nitinol_stent_pulsatile_fsi: "3D", "FEA solids", "Superelastic Nitinol vascular stent - RRF/COF deployment hysteresis (37 C vs 22 C)", "", Flagship;
     aeroelastic_wing_flutter_vg: "2D+3D", "Fluid–structure interaction", "Aeroelastic flexible wing flutter - 3D LBM airflow and Reissner shell IBM FSI", "", Flagship;
     pbr_lunar_south_pole_lander: "3D", "Applications", "Lunar south pole lander - Hapke regolith and grazing-sun PBR", "", Flagship;
     gearbox_housing_cms_nvh: "0D+2D+3D", "Power-train", "Gearbox housing CMS reduction and helical whine NVH", "", Flagship;

@@ -39,7 +39,6 @@ pub fn build() -> Project {
             ("rth_jc", n(2.0)),
             ("tau1", n(1e-4)),
             ("tau2", n(5e-3)),
-            ("r_ca", n(10.0)),
         ],
     );
     let cl = b.add("el_capacitor", "Cload", 600.0, 160.0, &[("c", n(50e-9))]);

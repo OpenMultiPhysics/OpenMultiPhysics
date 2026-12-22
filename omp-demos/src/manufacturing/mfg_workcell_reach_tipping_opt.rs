@@ -11,6 +11,13 @@ use std::collections::BTreeMap;
 /// (`M_tip / M_stab`), reach, and cycle time across payload / extension cases with an embedded
 /// `OptSetup` optimization problem.
 ///
+/// Modelling note: the overturning moment, the shoulder torque and the optimization use the lumped
+/// planar 2-link model below (`Pedestal`, `UpperArm`, `Forearm`, `WeldPayload`, masses given as
+/// inertia-only bodies without geometry). It is a stand-in with representative masses, not the
+/// dynamics of the FabKit welding robot: the FabKit `Cell_Robot*` links (lower arm 38.0 kg, arm
+/// housing 11.6 kg, forearm 17.5 kg) are only driven kinematically in sync with `t_move` / `q_reach`
+/// for the 3D view and are not part of the reaction at `PedestalAnchor`.
+///
 /// Analytic checks (Rigid-body statics / ISO 10218-2 pedestal tipping check, `g = 9.81 m/s^2`):
 /// - Steel pedestal (`M_ped = 240 kg`, square base width `B = 0.56 m`, half-width `b = 0.28 m`,
 ///   height `H0 = 0.70 m`) anchored at `(0, 0, 0)` via `PedestalAnchor` (`fixed_joint`).
@@ -55,7 +62,10 @@ pub fn build() -> Project {
          0.56 × 0.56 m, half-width b = 0.28 m, unbolted stabilizing moment M_stab = M_ped·g·b = \
          {m_stab:.2} N·m) carrying a 1.50 m welding manipulator (`UpperArm` 32 kg / 0.80 m, \
          `Forearm` 18 kg / 0.70 m, variable `WeldPayload` mass m_pay) pitching from upright home \
-         (q2 = 0) to reach angle q_reach over move time t_move. Three parametric cases sweep \
+         (q2 = 0) to reach angle q_reach over move time t_move. The torque / overturning submodel \
+         is this lumped 2-link model with representative masses (the FabKit forearm, 17.5 kg, is \
+         close to the 18 kg lumped forearm; the FabKit robot itself moves kinematically in sync as \
+         the visible 3D scene and is not part of the reaction at PedestalAnchor). Three parametric cases sweep \
          payload and reach while the embedded `OptSetup` optimizes [q_reach, t_move] for fast \
          cycle time and maximum horizontal reach subject to shoulder/overturning torque <= 550 N·m \
          (M_tip/M_stab <= 0.834). Analytic dwell overturning moment: M_tip = \

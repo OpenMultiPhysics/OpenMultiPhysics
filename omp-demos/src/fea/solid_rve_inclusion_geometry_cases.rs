@@ -14,7 +14,7 @@ The case parameters [inc] and [clo] select the inclusion geometry and the closur
 (max |C - C_Backus| / C11 = 3e-13); E3 = 7.42 GPa (Reuss), in-plane conductivity 0.4667 W/(m K) (rule of mixtures, exact) and normal conductivity 0.2727 W/(m K) (series, exact) with the voxel fraction 0.333. \
 'Spheres': simple cubic array, voxel fraction 0.319; K = 6.40 GPa and the shear modulus C44 = 2.45 GPa lie inside the Hashin-Shtrikman bounds (K 6.06-11.60 GPa, G 2.45-6.88 GPa), the cell is cubic, not isotropic (E = 9.32 GPa along the cell axes). \
 'Short fibres' (aspect ratio 20, a11 = 0.70, a22 = 0.25): the aligned Mori-Tanaka cell has E1 = 20.43 GPa and E2 = 6.17 GPa; averaging over the orientation tensor gives E1 = 11.65 (Linear closure), \
-10.74 (Quadratic) and 11.05 GPa (Hybrid), and the conductivity k11 = 0.395 W/(m K) is the same for all three because it needs only the second-order tensor.",
+10.74 (Quadratic) and 11.05 GPa (Hybrid), and the conductivity k11 = 0.395 W/(m K) is the same for all three because it needs only the second-order tensor. Model map: the UnitCell part carries the matrix material; the RVE analysis builds its own periodic voxel cell from its attributes (inclusion, vf, n_vox, constituent properties) and needs no support, so the cell geometry does not change the result.",
     );
     let cell = b.add(
         "fe_solid",
@@ -28,7 +28,7 @@ The case parameters [inc] and [clo] select the inclusion geometry and the closur
         solid_box_asset(
             [0.0, 0.0, 0.0],
             [0.01, 0.01, 0.01],
-            vec![all_iface("domain"), plane_iface("base", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0])],
+            vec![all_iface("domain")],
             0.005,
         ),
         ElemShape::Tet10,
@@ -36,8 +36,6 @@ The case parameters [inc] and [clo] select the inclusion geometry and the closur
         0.005,
         1.3,
     );
-    let sup = b.add("fixed_support", "PeriodicRef", 100.0, 160.0, &[]);
-    b.con(sup, "to", cell, "base");
     let analysis = b.add(
         "solid_rve",
         "Glass-epoxy RVE",

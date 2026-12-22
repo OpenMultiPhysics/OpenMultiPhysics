@@ -87,8 +87,8 @@ pub const ENTRIES: &[Expected] = &[
         "max |γ − γ_Chebyshev| (K u v ≤ 1.2)",
         Stat::Metric,
         0.0,
-        Tol::Abs(0.15),
-        "fishnet node shear agrees with continuous Chebyshev net on sphere",
+        Tol::Abs(0.1),
+        "fishnet node shear agrees with continuous Chebyshev net on sphere (0.1 deg, as stated above)",
     ),
     // --- fishnet draping on a developable half cylinder (warp 0 deg and 90 deg): Gaussian curvature K = 0 => zero shear identically,
     // and laminate thickness remains flat (1.00 mm).

@@ -17,8 +17,10 @@ cases. Check against Heywood's finite-width concentration factor K_t = [2 + (1 -
 Factors, Eq. 4.2): for a traction-loaded body the in-plane stresses do not depend on Poisson's ratio (Michell), so the plane-stress and plane-strain cases must agree as the mesh converges \
 (on 64 x 40 elements all four are 1.8 to 2.3 % above the fit). On the 32 x 20 mesh the computed 'K_t (global)' is 3.096 (Q8, plane stress), 3.154 (Q4, plane stress), 3.105 (Q8, \
 plane strain) and 3.227 (Q4, plane strain), i.e. +2.1, +4.0, +2.4 and +6.4 % over Heywood: the bilinear element overshoots the peak and locks more in plane strain (effective Poisson ratio nu/(1 - nu) = 0.43), \
-the quadratic element is less sensitive to the plane state.",
+the quadratic element is less sensitive to the plane state. Model map: the quarter-plate FE part (with the hole) carries the material; the load case is set by the attributes of the Elastic part 2D analysis (half_w, hole_r, sigma = the 100 MPa remote tension, E, nu, plane state, thickness, mesh), which read only the material from the part. The symmetry supports are part of the quarter-plate model of the analysis, so there are no separate force or support components.",
     );
+    // Quarter plate: half width, hole radius, remote stress and thickness are the attributes of the analysis below.
+    let (half_w, hole_r, thick, sigma) = (0.1, 0.01, 0.01, 100.0e6);
     let part = b.add(
         "fe_solid",
         "SteelPlate",
@@ -26,27 +28,19 @@ the quadratic element is less sensitive to the plane state.",
         160.0,
         &[("element", ch("Tetra 10 (corotational)")), ("E", n(200.0e9)), ("nu", n(0.3))],
     );
-    b.set_geom_mesh(
-        part,
-        solid_box_asset(
+    let mut plate = solid_box_asset(
             [0.0, 0.0, 0.0],
-            [0.1, 0.1, 0.01],
-            vec![
-                all_iface("domain"),
-                plane_iface("sym_x", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
-                plane_iface("load_x", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            ],
+            [half_w, half_w, thick],
+            vec![all_iface("domain")],
             0.01,
-        ),
-        ElemShape::Tet10,
-        0.01,
-        0.01,
-        1.3,
-    );
-    let sup = b.add("fixed_support", "SymmetrySupport", 100.0, 110.0, &[]);
-    let load = b.add("force", "RemoteTension", 100.0, 220.0, &[("dir", v3(1.0e5, 0.0, 0.0))]);
-    b.con(sup, "to", part, "sym_x");
-    b.con(load, "to", part, "load_x");
+        );
+    // Hole of the quarter model at the origin corner.
+    plate.features.push(geom_sub(GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, -thick]),
+        b: pv3([0.0, 0.0, 2.0 * thick]),
+        radius: pnum(hole_r),
+    }));
+    b.set_geom_mesh(part, plate, ElemShape::Tet10, 0.01, 0.01, 1.3);
     let analysis = b.add(
         "solid_elastic_2d",
         "Plate",
@@ -54,13 +48,13 @@ the quadratic element is less sensitive to the plane state.",
         160.0,
         &[
             ("shape", ch("Plate with hole")),
-            ("half_w", n(0.1)),
-            ("hole_r", n(0.01)),
-            ("sigma", n(100.0e6)),
+            ("half_w", n(half_w)),
+            ("hole_r", n(hole_r)),
+            ("sigma", n(sigma)),
             ("e", n(200.0e9)),
             ("nu", n(0.3)),
             ("plane", Value::Param("plane".into())),
-            ("thickness", n(0.01)),
+            ("thickness", n(thick)),
             ("element", Value::Param("element".into())),
             ("n_t", i(32)),
             ("n_r", i(20)),

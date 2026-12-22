@@ -34,8 +34,13 @@ use std::collections::BTreeMap;
 ///   `F_lat = M * v * psi_dot = 300 N`.
 /// - 720-ray 360-deg LiDAR PL-ICP scan matching (`ctl_lidar_localize`, Huber `delta = 0.08 m`,
 ///   range noise `sigma = 15 mm`) against factory aisle wall and rack segments maintains position
-///   error `< 15 mm` (RMS `< 5 mm`, heading `< 0.5 deg`) across the `8.28 m` route where uncorrected
-///   wheel-odometry + gyro dead-reckoning drifts `~0.25–0.35 m`.
+///   error `< 15 mm` (RMS `< 5 mm`, heading `< 0.5 deg`) across the `8.28 m` route, against the
+///   localizer's own seeded odometry slip/drift model (`x_odom`, `odom_err_m`; its magnitudes are
+///   internal to `ctl_lidar_localize`, no wheel-slip or gyro component is modelled here).
+///
+/// Note: the AMR motion is prescribed (planar traction drives follow the speed/yaw tables and the
+/// wheel angles are set in sync), so the true pose is the commanded path, not the outcome of wheel
+/// dynamics.
 pub fn build() -> Project {
     const R_W_FALLBACK: f64 = 0.085;
     const TRACK_FALLBACK: f64 = 0.560;
@@ -68,16 +73,18 @@ pub fn build() -> Project {
          an exact 90.0-deg left cross-aisle turn at psi_dot = 1.00 rad/s (turning radius R = 1.20 m, \
          centripetal force M*v*psi_dot = 300 N) centered at x = 8.00 m between `RackIslandA` and \
          `RackIslandB` (>= 0.85 m corner clearance from all racks) before stopping at (8.00, 4.24) m \
-         (8.28 m total path). Across this route with 4% wheel slip and 0.01 rad/s gyro bias, \
-         720-ray PL-ICP scan matching bounds localization error to < 15 mm (RMS < 5 mm, heading \
-         < 0.5 deg) versus ~0.3 m uncorrected dead-reckoning drift. Needs Chrono::Sensor with a \
+         (8.28 m total path). The motion is prescribed (planar traction drives follow the commanded \
+         speed/yaw tables, wheel angles in sync; no wheel-slip or gyro component exists in the \
+         model). Across this route 720-ray PL-ICP scan matching bounds localization error to < 15 mm \
+         (RMS < 5 mm, heading < 0.5 deg) against the localizer's seeded odometry slip/drift model \
+         (read `x_odom` / `odom_err_m` for the uncorrected drift). Needs Chrono::Sensor with a \
          ray-tracing backend for live 3D LiDAR captures.",
     );
 
     b.note(
         40.0,
         -40.0,
-        "Left: FabKit lifting_amr (250 kg, planar floor guide, DriveWheel_01/02, LiftPlate). Right: AmrLidar + LidarLocalizer (720-ray PL-ICP < 15 mm vs ~0.3 m odom drift) and factory aisle walls/racks.",
+        "Left: FabKit lifting_amr (250 kg, planar floor guide, DriveWheel_01/02, LiftPlate). Right: AmrLidar + LidarLocalizer (720-ray PL-ICP < 15 mm vs the odom_err_m drift) and factory aisle walls/racks.",
     );
 
     // ------------------------------------------------------------------ 1. Factory Floor & Aisle Obstacles

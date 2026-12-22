@@ -19,6 +19,14 @@ use omp_core::life::semiconductor::SEMI_MODELS;
 /// - Accelerated Life Test AF integration and zero-failure test sizing (`ctl_life_alt`), and
 /// - Multi-case weighted fleet mission combination driven by a `ctl_lut1d` block on the model map
 ///   plus rainflow-counted inter-case macro thermal swings (`ctl_life_mission`).
+///
+/// Heat sources of the junction: conduction loss I^2 R(T) of `SiC_Channel` and the hard-switching loss
+/// P_sw = V_DC * I * f_sw * (t_on + t_off) / 2 (Mohan, Undeland and Robbins, Power Electronics, linear
+/// switching-transition model) with f_sw = 10 kHz and t_on + t_off = 100 ns, so P_sw = 5e-4 * V_DC * I:
+/// 38 W (City, 800 V, 95 A), 56 W (Highway, 800 V, 140 A) and 84 W (ALT, 960 V, 175 A) at the pulse peak.
+/// `V_DC_Bus` carries the phase current (series loop), so its delivered power is V_DC * I and the
+/// `SwitchingLossCalc` gain block (a proportional `ctl_pid` with zero set-point) turns it into the `P`
+/// of the `SwitchingLoss` heat source at the junction. The `R_CapESR` loss heats the DC-link capacitor node.
 pub fn build() -> Project {
     let mut b = B::new(
         "SiC power module electro-thermal reliability, ALT and LUT mission profile",
@@ -28,9 +36,17 @@ acceleration pulses, 5 s ON / 7 s cruise, dt = 0.05 s): Case 1 'City Cruise (800
 (coolant 55 °C, 95 A peak pulse, 30 A ripple), Case 2 'Normal Highway (800 V, 65 °C)' (coolant \
 65 °C, 140 A peak pulse, 45 A ripple), and Case 3 'Accelerated Life Test (960 V, 95 °C)' (coolant \
 95 °C, 960 V bus overvoltage, 175 A peak pulse, 18 V gate overdrive, 65 A ripple). The SiC \
-conduction channel (R_25 = 14 mΩ, α_R = 0.004 /K) injects temperature-dependent Joule losses into \
+conduction channel (R_25 = 14 mΩ, α_R = 0.004 /K) injects temperature-dependent Joule losses and \
+the hard-switching loss P_sw = V_DC·I·f_sw·(t_on + t_off)/2 = 5e-4·V_DC·I (f_sw = 10 kHz, t_on + t_off = 100 ns; \
+the series bus source V_DC_Bus delivers V_DC·I, the SwitchingLossCalc gain block of 5e-4 feeds it to the \
+SwitchingLoss heat source: 38 W City, 56 W Highway and 84 W ALT at the pulse peak, so the 960 V bus of the ALT \
+case now heats the junction harder than the 800 V cases at the same current) into \
 a two-stage Cauer thermal path (SiC_Junction 1.8 J/K -> Rth_jc 0.11 K/W -> Baseplate_DBC 140 J/K \
--> Rth_ch 0.045 K/W -> Coolant). Five post-processing monitors evaluate the final 12 s steady-state \
+-> Rth_ch 0.045 K/W -> Coolant). The ripple current of the DC-link capacitor dissipates I_rms²·ESR in R_CapESR \
+(8.5 W at 65 A peak, ESR 4 mΩ) into the capacitor node DCLink_Cap (5 J/K, 3.5 K/W to the coolant, +30 K core rise \
+at 65 A, the same hotspot rise that the DCLink_MKP_Life monitor computes from its own ESR and R_th,ca). Peak junction temperatures with the \
+switching loss: 355 K (City), 399 K (Highway) and 482 K (ALT), against 349 K, 390 K and 467 K from the \
+conduction loss alone. Five post-processing monitors evaluate the final 12 s steady-state \
 period (Downing-Socie periodic rainflow closure, Industrial 1-Shift 2000 h/yr operating preset, \
 15 yr design target): (1) SiC_Module_Life (ctl_life_power_module) combines timed-rainflow SiC \
 Al-wire Bayerer (CIPS 08, auto t_on = 5 s, live I/8 wires), Darveaux SAC305 die-attach solder, \
@@ -79,7 +95,8 @@ of inter-case junction swings ΔT_{i↔j}.",
         90.0,
         &[("wave", ch("DC")), ("dc", Value::Param("Vbus".into()))],
     );
-    let r_bus = b.add("el_resistor", "R_BusSense", 620.0, 90.0, &[("r", n(1000.0))]);
+    // bleeder / voltage-sense resistor: 0.64 W at 800 V, so the series bus source carries the phase current
+    let r_bus = b.add("el_resistor", "R_BusSense", 620.0, 90.0, &[("r", n(1.0e6))]);
 
     let i_rip = b.add(
         "el_isource",
@@ -93,7 +110,7 @@ of inter-case junction swings ΔT_{i↔j}.",
             ("offset", n(0.0)),
         ],
     );
-    let r_esr = b.add("el_resistor", "R_CapESR", 960.0, 90.0, &[("r", n(0.004))]);
+    let r_esr = b.add("el_resistor", "R_CapESR", 960.0, 90.0, &[("r", n(0.004)), ("alpha_r", n(0.0))]);
 
     let v_gate = b.add(
         "el_vsource",
@@ -113,8 +130,9 @@ of inter-case junction swings ΔT_{i↔j}.",
     let r_gate = b.add("el_resistor", "R_GateLoad", 1300.0, 90.0, &[("r", n(1000.0))]);
     let gnd = b.add("el_ground", "PGND", 680.0, 210.0, &[]);
 
+    // phase current loop through the SiC channel and the DC bus source (V_DC_Bus delivers V_DC * I)
     b.con(i_phase, "p", r_sic, "p");
-    b.con(r_sic, "n", gnd, "p");
+    b.con(r_sic, "n", v_bus, "p");
     b.con(i_phase, "n", gnd, "p");
 
     b.con(v_bus, "p", r_bus, "p");
@@ -171,6 +189,30 @@ of inter-case junction swings ΔT_{i↔j}.",
     b.con(r_jc, "b", tc, "node");
     b.con(tc, "node", r_ch, "a");
     b.con(r_ch, "b", cool, "node");
+
+    // Hard-switching loss P_sw = 5e-4 * V_DC * I into the junction; DC-link capacitor ESR heat into its own node
+    let sw_loss = b.add("th_heat_source", "SwitchingLoss", 240.0, 460.0, &[("P", f(FnSpec::Const { v: 0.0 }))]);
+    b.add(
+        "ctl_pid",
+        "SwitchingLossCalc",
+        460.0,
+        460.0,
+        &[
+            ("meas", txt("V_DC_Bus | power delivered")),
+            ("sp", f(FnSpec::Const { v: 0.0 })),
+            ("target", txt("SwitchingLoss | P")),
+            ("kp", n(10.0e3 * 100.0e-9 / 2.0)), // f_sw * (t_on + t_off) / 2
+            ("ki", n(0.0)),
+            ("u_min", n(0.0)),
+            ("u_max", n(1.0e5)),
+        ],
+    );
+    let cap_node = b.add("th_mass", "DCLink_Cap", 900.0, 440.0, &[("c", n(5.0)), ("T0", Value::Param("Tcool".into()))]);
+    let r_cap = b.add("th_conduction", "Rth_cap", 1120.0, 440.0, &[("mode", ch("Thermal resistance")), ("r", n(3.5))]);
+    b.con(sw_loss, "node", tj, "node");
+    b.con(r_esr, "heat", cap_node, "node");
+    b.con(cap_node, "node", r_cap, "a");
+    b.con(r_cap, "b", cool, "node");
 
     // ------------------------------------------------------------------ Lane 3: Component lifecycle, die wear-out, DC-link capacitor, and ALT sizing monitors
     b.add(

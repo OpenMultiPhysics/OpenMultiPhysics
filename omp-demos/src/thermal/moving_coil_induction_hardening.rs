@@ -32,7 +32,12 @@ pub fn build() -> Project {
          Koistinen–Marburger athermal martensite transformation below M_s = 593.15 K \
          (β = 0.011 K⁻¹), and Blondeau HV/HRC hardness profile. Parametric cases compare Case 0 \
          (25 kHz high-frequency shallow case, H_s = 180 kA/m) against Case 1 (10 kHz \
-         medium-frequency deeper case, H_s = 260 kA/m). Analytic checks (Koistinen & Marburger \
+         medium-frequency deeper case, H_s = 260 kA/m). The surface field is the coil field \
+         H_s = N·I/w of the 4-turn InductorCoil over its 25 mm width, with the case parameter coil_i (1125 A / \
+         1625 A) driving the coil and the matching h_surface (4 × 1125 / 0.025 = 1.8e5 A/m, \
+         4 × 1625 / 0.025 = 2.6e5 A/m) driving am_quench, which does not derive H_s from the coil \
+         itself (and the coil has no frequency attribute, so freq_hz is a case parameter); shaft radius / length and the \
+         spray h and fluid temperature are read from the wired SteelShaft, SprayQuench and QuenchFluid. Analytic checks (Koistinen & Marburger \
          1959): at 25 kHz, skin depth jumps 19.2× across Curie from δ_cold = 0.141 mm to \
          δ_hot = 2.71 mm; quenching to ~300 K yields f_M = 1 − exp(−0.011·(593.15 − 300)) = 0.96 \
          and ~58–60 HRC at the surface, while lowering frequency to 10 kHz deepens `case_depth_hrc50` \
@@ -87,7 +92,11 @@ pub fn build() -> Project {
         c.material = Some("steel_aisi4140".into());
     }
 
-    // Copper induction heating coil surrounding shaft mid-span (z = 60 mm, width = 25 mm)
+    // Copper induction heating coil surrounding shaft mid-span (z = 60 mm, width = 25 mm).
+    // Surface field of the coil: H_s = N * I / coil_width, with the coil current I a case parameter
+    // (coil_i) and H_s (the am_quench input h_surface) the matching case parameter values below.
+    let n_turns: usize = 4;
+    let coil_width = 0.025;
     let coil = b.add(
         "mag_winding",
         "InductorCoil",
@@ -95,33 +104,26 @@ pub fn build() -> Project {
         90.0,
         &[
             ("region", txt("coil")),
-            ("turns", i(4)),
-            ("i_src", f(FnSpec::Const { v: 1800.0 })),
+            ("turns", i(n_turns as i64)),
+            ("i_src", Value::Param("coil_i".into())),
         ],
     );
+    // One torus per turn, evenly spread over the active coil width centered at z = 60 mm
+    let coil_features: Vec<_> = (0..n_turns)
+        .map(|k| {
+            let z = 0.060 + (k as f64 - 0.5 * (n_turns as f64 - 1.0)) * (coil_width / n_turns as f64);
+            geom_union(GeomOp::Torus {
+                center: pv3([0.0, 0.0, z]),
+                axis: pv3([0.0, 0.0, 1.0]),
+                major: pnum(0.027),
+                minor: pnum(0.0028),
+            })
+        })
+        .collect();
     let coil_geom = GeometryAsset {
         name: "InductionCoilTurns".into(),
         dim: GeomDim::D3,
-        features: vec![
-            geom_union(GeomOp::Torus {
-                center: pv3([0.0, 0.0, 0.052]),
-                axis: pv3([0.0, 0.0, 1.0]),
-                major: pnum(0.027),
-                minor: pnum(0.0035),
-            }),
-            geom_union(GeomOp::Torus {
-                center: pv3([0.0, 0.0, 0.060]),
-                axis: pv3([0.0, 0.0, 1.0]),
-                major: pnum(0.027),
-                minor: pnum(0.0035),
-            }),
-            geom_union(GeomOp::Torus {
-                center: pv3([0.0, 0.0, 0.068]),
-                axis: pv3([0.0, 0.0, 1.0]),
-                major: pnum(0.027),
-                minor: pnum(0.0035),
-            }),
-        ],
+        features: coil_features,
         ..Default::default()
     };
     b.set_geom(coil, coil_geom);
@@ -156,22 +158,17 @@ pub fn build() -> Project {
         210.0,
         &[
             ("steel", ch("AISI 1045")),
-            ("radius", n(0.020)),
-            ("length", n(0.120)),
             ("nr", i(50)),
             ("nz", i(1)),
             ("freq_hz", Value::Param("freq_hz".into())),
             ("h_surface", Value::Param("h_surface".into())),
-            ("coil_width", n(0.025)),
+            ("coil_width", n(coil_width)),
             ("scan_speed", n(0.0)),
             ("nonlinear_bh", no()),
             ("t_heat", n(3.0)),
             ("t_quench", n(12.0)),
             ("dt", n(0.01)),
             ("h_air", n(20.0)),
-            ("h_quench", n(8000.0)),
-            ("t_init", n(293.15)),
-            ("t_quench_fluid", n(293.15)),
         ],
     );
     if let Some(c) = b.p.comp_mut(quench) {
@@ -183,6 +180,8 @@ pub fn build() -> Project {
     b.con(quench_conv, "surface", quench, "thermal");
     b.con(quench_fluid, "node", quench_conv, "fluid");
 
+    // 25 kHz: H_s = 4 x 1125 A / 25 mm = 1.8e5 A/m; 10 kHz: H_s = 4 x 1625 A / 25 mm = 2.6e5 A/m
+    let coil_i = [1125.0, 1625.0];
     b.p.cases.cases = vec![
         Case { name: "High-frequency shallow case (25 kHz, 180 kA/m)".into(), active: true },
         Case { name: "Medium-frequency deep case (10 kHz, 260 kA/m)".into(), active: true },
@@ -195,10 +194,16 @@ pub fn build() -> Project {
             values: vec![25_000.0, 10_000.0],
         },
         CaseParam {
+            name: "coil_i".into(),
+            unit: "A".into(),
+            description: "coil current of InductorCoil (N = 4 turns): sets H_s = N I / coil_width".into(),
+            values: coil_i.to_vec(),
+        },
+        CaseParam {
             name: "h_surface".into(),
             unit: "A/m".into(),
-            description: "surface tangential magnetic field amplitude H_s".into(),
-            values: vec![1.8e5, 2.6e5],
+            description: "surface tangential magnetic field amplitude H_s = N I / coil_width of the coil current coil_i".into(),
+            values: coil_i.iter().map(|cur| n_turns as f64 * cur / coil_width).collect(),
         },
     ];
 

@@ -182,7 +182,8 @@ pub fn build() -> Project {
             x_l,
             560.0,
             &[
-                ("mass_mode", ch("Given mass and inertia")),
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("com", v3(0.0, 0.0, 0.0)),
                 ("mass", n(d.mass)),
                 ("inertia", v3(i_xy, i_xy, i_zz)),
                 ("pos", v3(link_com[k][0], link_com[k][1], link_com[k][2])),

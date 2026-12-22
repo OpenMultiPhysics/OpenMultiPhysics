@@ -21,11 +21,14 @@ pub fn build() -> Project {
         "Liquid-metal blanket duct CHT - MHD pressure drop and heat removal",
         "Magnetohydrodynamic (MHD) rectangular blanket cooling duct study (`mhd_blanket_duct`) for \
          eutectic Pb-17Li liquid metal in a B = 5.0 T transverse magnetic field (L = 2.0 m, 2a × 2b = \
-         0.10 × 0.10 m, mass flow 20 kg/s, T_inlet = 600 K, first-wall surface heat flux q'' = 350 kW/m², \
+         0.10 × 0.10 m, mass flow 20 kg/s, T_inlet = 600 K from CoolantInlet, first-wall surface heat flux \
+         q'' = 350 kW/m² from FirstWallFlux (280 kW over the 0.8 m² wetted wall), B = 5 T from TFCoils, \
+         bore dimensions from the PbLiChannel flow-domain geometry (not a CFD run), \
          volumetric nuclear heating q''' = 2.0 MW/m³, 40 axial CHT cells, 2D coupled (u, b_x) quarter-duct \
          FVM cross-section enabled). Parametric cases compare electrically insulating walls (Shercliff 1953, \
          c_H = 0) against conducting Hartmann walls (Hunt 1965, c_H = 0.05). Analytic checks: at 600 K \
-         Pb-17Li (σ ≈ 8.6×10⁵ S/m, μ ≈ 1.93 mPa·s) yields Ha = B·a·√(σ/μ) ≈ 5300 (>> 100); total heat \
+         Pb-17Li (σ ≈ 8.6×10⁵ S/m, μ ≈ 1.93 mPa·s) yields Ha = B·a·√(σ/μ) ≈ 5300 at the inlet and ≈ 5660 at the duct \
+         mid-point where the duct solver evaluates it (>> 100); total heat \
          removed Q = (q''·P_w + q'''·A)·L = 320 kW produces ΔT_bulk = Q/(ṁ·c_p) ≈ 84.4 K (T_out ≈ 684 K); \
          conducting Hartmann walls (c_H = 0.05) increase Lorentz braking pressure drop by over an order of \
          magnitude relative to insulating Shercliff walls and induce pronounced Hunt side-wall velocity jets.",
@@ -132,7 +135,7 @@ pub fn build() -> Project {
         620.0,
         210.0,
         &[
-            ("dim", ch("3D")),
+            ("dim", ch("3D (D3Q19)")),
             ("fluid", ch("Custom")),
             ("rho", n(9806.0)),
             ("nu", n(1.97e-7)),
@@ -248,14 +251,8 @@ pub fn build() -> Project {
         210.0,
         &[
             ("fluid", ch("Pb-17Li")),
-            ("b_field", n(5.0)),
-            ("length", n(2.0)),
-            ("half_height_a", n(0.05)),
-            ("half_width_b", n(0.05)),
             ("wall_conductance", Value::Param("c_H".into())),
             ("mass_flow", n(20.0)),
-            ("t_inlet", n(600.0)),
-            ("wall_heat_flux", n(3.5e5)),
             ("vol_heat", n(2.0e6)),
             ("n_axial", i(40)),
             ("solve_2d_profile", yes()),
@@ -265,6 +262,10 @@ pub fn build() -> Project {
         c.size = Some([144.0, 82.0]);
     }
 
+    // The duct reads its inputs from the wiring (and has no duplicate attributes): bore length / 2a / 2b from the
+    // PbLiChannel bounding box (2.0 x 0.10 x 0.10 m), B from TFCoils (Br = 5 T), wall heat flux from FirstWallFlux
+    // (P / wetted area = 280 kW / 0.8 m^2 = 350 kW/m^2) and the inlet temperature from CoolantInlet (600 K).
+    // The Static study runs the duct solver only; PbLiChannel is not meshed or run as a CFD domain here.
     b.con(wall, "duct", duct, "duct");
     b.con(tf_coils, "domain", duct, "magnetic");
     b.con(pbli_ch, "objects", duct, "fluid");

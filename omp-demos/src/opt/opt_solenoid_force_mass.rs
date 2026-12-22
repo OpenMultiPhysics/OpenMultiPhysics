@@ -51,7 +51,7 @@ pub fn build() -> Project {
     let frame = b.add("ground", "Frame", 60.0, 520.0, &[]);
     let p_shaft = b.add("shaft", "PlungerShaft", 460.0, 120.0, &[("inertia", n(1.0e-4)), ("angle0", n(0.0)), ("speed0", n(0.0))]);
     let p_couple = b.add("shaft_body_trans", "PlungerCouple", 640.0, 200.0, &[("axis", v3(0.0, 0.0, 1.0)), ("pos", v3(0.0, 0.0, 0.0))]);
-    let plunger = b.add("body", "Plunger", 460.0, 520.0, &[("mass", n(0.5)), ("pos", v3(0.0, 0.0, -0.5))]);
+    let plunger = b.add("body", "Plunger", 460.0, 520.0, &[("mass", Value::Param("m_plunger".into())), ("pos", v3(0.0, 0.0, -0.5))]);
     b.set_geom(plunger, cyl_asset("Plunger", [0.0, 0.0, -0.04], [0.0, 0.0, 0.04], 0.016));
     let guide = b.add(
         "prismatic",
@@ -87,6 +87,7 @@ pub fn build() -> Project {
         CaseParam { name: "n_turns".into(), unit: "-".into(), description: "coil turns".into(), values: vec![600.0] },
         CaseParam { name: "wire_d".into(), unit: "mm".into(), description: "copper wire diameter".into(), values: vec![0.45] },
         CaseParam { name: "v_sup".into(), unit: "V".into(), description: "supply voltage".into(), values: vec![12.0] },
+        CaseParam { name: "m_plunger".into(), unit: "kg".into(), description: "plunger mass (fixed; not a design variable)".into(), values: vec![0.5] },
     ];
     b.p.opt = Some(OptSetup {
         vars: vec![
@@ -97,14 +98,14 @@ pub fn build() -> Project {
         objectives: vec![
             Objective {
                 name: "Net actuator force".into(),
-                expr: "final(\"Solenoid.force\") - 0.5 * 9.81".into(),
+                expr: "final(\"Solenoid.force\") - m_plunger * 9.81".into(),
                 goal: OptGoal::Maximize,
                 weight: 1.0,
                 unit: "N".into(),
             },
             Objective {
                 name: "Total actuator mass".into(),
-                expr: format!("0.5 + {m_coil_expr}"),
+                expr: format!("m_plunger + {m_coil_expr}"),
                 goal: OptGoal::Minimize,
                 weight: 1.0,
                 unit: "kg".into(),

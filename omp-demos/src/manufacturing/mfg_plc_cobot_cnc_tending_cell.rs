@@ -26,7 +26,12 @@ use std::collections::BTreeMap;
 ///   `2400 rpm` (`251.33 rad/s`) on `Vmc_Spindle` during `MachineCycle`; `CobotArm` sweeps
 ///   `+0.30 rad` during Load and returns cleanly to `0.00 rad` during Unload, staying clear of the
 ///   VMC enclosure and doors throughout.
-/// - Case 1 (Door interlock opened mid-cut at `t = 2.20 s`, `door_fault = 1`): highest-priority
+/// - Door-closed decision: the PLC combines the measured door position (`door_pos_fb`, `DoorDrive |
+///   position >= 0.45 m`) with the guard-lock contact (`DoorInterlock`, a fault injector that is 1
+///   until `t = 2.2 s` and then `1 - door_fault`). The cobot has no gripper in this model: the
+///   billet is fixed to the table (`BilletFixture`) and no part is transferred; `ArmSwing` only
+///   moves the arm between the load and unload poses.
+/// - Case 1 (guard-lock contact opened mid-cut at `t = 2.20 s`, `door_fault = 1`): highest-priority
 ///   SFC transition `3 -> 7 (SafeHalt)` fires within 1 PLC scan (`t <= 2.21 s`), dropping
 ///   `CellPLC | safety_ok` from `1.0 -> 0.0` and halting `SpindleMotor` (`omega = 0.0 rad/s`).
 pub fn build() -> Project {
@@ -42,9 +47,11 @@ pub fn build() -> Project {
          `safety_gate = true`, auto-populated via `bind_plc_io_profile`). The tending cycle \
          (Step 0 Load -> Step 1 DoorClose -> Step 2 Clamp -> Step 3 MachineCycle -> Step 4 Unclamp \
          -> Step 5 DoorOpen -> Step 6 Unload -> Step 8 Complete, plus Step 7 SafeHalt) drives \
-         `ArmSwing`, `DoorDrive`, `ClampDrive`, and `SpindleMotor`. Parametric cases compare \
-         Case 0 (normal 4.7 s tending cycle) against Case 1 (guard-door safety interlock opened \
-         mid-cut at t = 2.20 s). Analytic checks: Case 0 completes all steps with `safety_ok = 1`, \
+         `ArmSwing`, `DoorDrive`, `ClampDrive`, and `SpindleMotor` (door-closed = measured door \
+         position >= 0.45 m AND a healthy guard-lock contact; the cobot has no gripper in this \
+         model, so the billet stays clamped on the table and no part is transferred). Parametric \
+         cases compare Case 0 (normal 4.7 s tending cycle) against Case 1 (guard-lock contact \
+         opened mid-cut at t = 2.20 s, injected by `DoorInterlock`). Analytic checks: Case 0 completes all steps with `safety_ok = 1`, \
          `Vmc_DoorLeft` starts open and closes +0.48 m in Step 1 before machining, `ViseJaw` \
          clamps `WorkpieceBillet` by +30 mm, `SpindleMotor` holds 2400 rpm (251.33 rad/s) across \
          MachineCycle, and `CobotArm` sweeps +/-0.30 rad back to 0.00 rad; Case 1 transitions \
@@ -530,7 +537,9 @@ pub fn build() -> Project {
         b.con(spindle_motor, "stator", cell_base, "frame");
     }
 
-    // ------------------------------------------------------------------ 3. Safety Interlock Fault Stimulus
+    // ------------------------------------------------------------------ 3. Guard-Lock Contact Fault Injector
+    // Healthy guard-lock contact (1) that drops to 0 at t = 2.2 s when `door_fault = 1`; the PLC
+    // combines it with the measured door position (`door_pos_fb`) to decide `door closed`.
     b.add(
         "ctl_math",
         "DoorInterlock",
@@ -550,7 +559,6 @@ STEP 0 Load INITIAL:
     N door_cmd = 0.0
     N clamp_cmd = 0.0
     N vmc_VMC_SPINDLE_RPM_CMD = 0.0
-    N cbt_CBT_GRIPPER_CMD
 
 STEP 1 DoorClose:
     ST safety_ok := TRUE;
@@ -572,7 +580,6 @@ STEP 3 MachineCycle:
     N door_cmd = 0.0
     N clamp_cmd = 0.0
     N vmc_VMC_SPINDLE_RPM_CMD = 2400.0
-    N vmc_VMC_COOLANT_ON
 
 STEP 4 Unclamp:
     ST safety_ok := TRUE;
@@ -594,7 +601,6 @@ STEP 6 Unload:
     N door_cmd = 0.0
     N clamp_cmd = 0.0
     N vmc_VMC_SPINDLE_RPM_CMD = 0.0
-    N cbt_CBT_GRIPPER_CMD
 
 STEP 7 SafeHalt:
     ST safety_ok := FALSE;
@@ -612,8 +618,9 @@ STEP 8 Complete:
 
 TRANS 0 -> 1 WHEN step_time >= 0.60
 TRANS 1 -> 2 WHEN step_time >= 0.50
-TRANS 2 -> 3 WHEN step_time >= 0.40 AND vmc_VMC_DOOR_CLOSED
-TRANS 3 -> 7 WHEN NOT vmc_VMC_DOOR_CLOSED PRIORITY 0
+// door closed = measured door position (door_pos_fb) past 0.45 m AND the guard-lock contact healthy
+TRANS 2 -> 3 WHEN step_time >= 0.40 AND (door_pos_fb >= 0.45 AND vmc_VMC_DOOR_CLOSED)
+TRANS 3 -> 7 WHEN NOT (door_pos_fb >= 0.45 AND vmc_VMC_DOOR_CLOSED) PRIORITY 0
 TRANS 3 -> 4 WHEN step_time >= 1.50 PRIORITY 1
 TRANS 4 -> 5 WHEN step_time >= 0.40
 TRANS 5 -> 6 WHEN step_time >= 0.50
@@ -699,6 +706,8 @@ TRANS 6 -> 8 WHEN step_time >= 0.60
                 threshold: 0.5,
             });
         }
+        // Drop kit profile tags that neither drive/measure a component nor appear in the program.
+        bindings.retain(|bind| !bind.target_component.is_empty() || sfc_program.contains(bind.tag.as_str()));
         if let Ok(json_str) = serde_json::to_string_pretty(&bindings) {
             plc_comp.params.insert("io_map".into(), Value::Text(json_str));
         }

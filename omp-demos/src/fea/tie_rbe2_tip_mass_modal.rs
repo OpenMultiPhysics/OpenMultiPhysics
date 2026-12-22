@@ -4,7 +4,7 @@ pub fn build() -> Project {
     let (l, h) = (1.0f64, 0.05f64);
     let mut b = B::new(
         "Cantilever with a tip mass on a rigid (RBE2) tie: modal frequency",
-        "A steel cantilever (1 x 0.05 x 0.05 m, Hexa 8 corotational, E = 210 GPa, nu = 0.3, 7800 kg/m3, 19.5 kg) clamped at x = 0 carries a 20 kg body at the centroid of its tip face, tied to the face by a rigid coupling (RBE2). Modal study: the first bending modes (a degenerate pair, y and z) follow the Rayleigh single-degree-of-freedom beam, f = sqrt(3 E I / (M L^3)) / (2 pi) with the effective mass M = m_tip + (33/140) m_beam = 24.6 kg and I = h^4/12: 18.38 Hz; the Hexa 8 mesh is stiffer by about 3 % in bending, so the model gives about 1.5 % more. A shaker force of 1 N on the tip body acts in the Frequency study, where the response at low frequency is the static compliance L^3/(3 E I) = 3.05 um/N (mesh: 3.7 % lower) and the response peaks at the same frequency (see the test rbe2_modal_frequency).",
+        "A steel cantilever (1 x 0.05 x 0.05 m, Hexa 8 corotational, E = 210 GPa, nu = 0.3, 7800 kg/m3, 19.5 kg) clamped at x = 0 carries a 20 kg body at the centroid of its tip face, tied to the face by a rigid coupling (RBE2). Modal study: the first bending modes (a degenerate pair, y and z) follow the Rayleigh single-degree-of-freedom beam, f = sqrt(3 E I / (M L^3)) / (2 pi) with the effective mass M = m_tip + (33/140) m_beam = 24.6 kg and I = h^4/12: 18.38 Hz; the Hexa 8 mesh is stiffer by about 3 % in bending, so the model gives about 1.5 % more. The default study is Modal, so the 1 N shaker force on the tip body and the sweep settings (2 to 40 Hz) are inactive; select the Frequency study to run them. There the response at low frequency is the static compliance L^3/(3 E I) = 3.05 um/N (mesh: 3.7 % lower) and the response peaks at the same frequency (see the test rbe2_modal_frequency).",
     );
     let bar = b.add(
         "fe_solid",
@@ -23,6 +23,8 @@ pub fn build() -> Project {
     );
     b.fix(bar, "root", 120.0, 200.0);
     let tip = b.add("body", "Reference", 740.0, 200.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(20.0)), ("inertia", v3(0.033, 0.033, 0.033)), ("pos", v3(l, h / 2.0, h / 2.0))]);
+    // Visual of the 20 kg tip mass (mass and inertia are given above, the shape does not change them).
+    b.set_geom(tip, sphere_asset("Reference", [0.0; 3], 0.04));
     let rbe = b.add("fe_rbe2", "RBE2", 540.0, 200.0, &[("cm", Value::Text("123456".into()))]);
     b.con(rbe, "nodes", bar, "tip");
     b.con(rbe, "ref", tip, "frame");

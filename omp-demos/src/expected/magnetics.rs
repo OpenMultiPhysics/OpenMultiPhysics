@@ -522,20 +522,22 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Abs(1e-9),
         "no loss model: no core loss",
     ),
-    // --- induction heating of a billet: skin depth 3.56 mm at 10 kHz, Bessel eddy-loss formula with the coil field H_0 = 6420 A/m gives about 49 W (the finite-coil factor is an estimate: 5 %)
-    ex_spec(
+    // --- induction heating of a billet: skin depth 3.56 mm at 10 kHz, Bessel eddy-loss formula with the coil field H_0 = 6420 A/m gives
+    // about 49 W; the transient MQS run (3 ms, 30 periods) heats the time-compressed billet node (C = 0.05 J/K) by P t / C = 2.9 K
+    // (the first periods build up the eddy currents: 0.5 K tolerance)
+    ex(
         "mag_induction_heating",
         0,
-        "HeaterDomain",
-        "eddy loss",
-        Stat::At(10000.0),
-        49.0,
-        Tol::Rel(0.05),
-        "cylindrical Bessel eddy-loss formula at 10 kHz, H_0 = 6420 A/m",
+        "Billet",
+        "temperature",
+        Stat::Final,
+        301.1,
+        Tol::Abs(0.5),
+        "dT = P t / C = 49.5 W * 3 ms / 0.05 J/K",
     ),
     // --- two attracting 20 x 10 x 20 mm NdFeB magnets (Br = 1.20 T, mu_rec = 1.05) across a 4 mm gap on 1e5 N/m elastic bushings:
     // 2D pole-sheet strip integral with finite recoil permeability yields F_y ~ +/- 39.5 N (Tri3 1.2 mm mesh gives +39.34 and -39.41 N);
-    // Newton's third law requires equal and opposite forces (small unstructured-mesh asymmetry < 0.5 N).
+    // Newton's third law requires equal and opposite forces (unstructured-mesh asymmetry 0.07 N on this mesh).
     ex(
         "mag_pm_dipole_force",
         0,
@@ -543,7 +545,7 @@ pub const ENTRIES: &[Expected] = &[
         "force y",
         Stat::Final,
         39.5,
-        Tol::Rel(3e-2),
+        Tol::Rel(1e-2),
         "2D permanent-magnet pole-sheet attraction force on lower magnet",
     ),
     ex(
@@ -553,7 +555,7 @@ pub const ENTRIES: &[Expected] = &[
         "force y",
         Stat::Final,
         -39.5,
-        Tol::Rel(3e-2),
+        Tol::Rel(1e-2),
         "2D permanent-magnet pole-sheet attraction force on upper magnet",
     ),
     ex(
@@ -563,8 +565,8 @@ pub const ENTRIES: &[Expected] = &[
         "net electromagnetic force y",
         Stat::SumChannels(&[("LowerLink", "force y"), ("UpperLink", "force y")], &Stat::Final),
         0.0,
-        Tol::Abs(0.5),
-        "Newton's third law: equal and opposite attraction forces (small Tri3 mesh asymmetry)",
+        Tol::Abs(0.12),
+        "Newton's third law: equal and opposite attraction forces (Tri3 mesh asymmetry 0.073 N, tolerance 0.12 N = 0.3 % of the force)",
     ),
     // --- permeable sphere (mu_r = 10, a = 20 mm) inside grounded air ball (R_b = 65 mm) in Helmholtz field B_0 = 2.2479 mT:
     // Jackson §5.10 with outer grounded ball: k = (a / R_b)^3 = 0.02913, q = (mu_r - 1) / (mu_r (1 - k) + k + 2) = 0.76675 ->

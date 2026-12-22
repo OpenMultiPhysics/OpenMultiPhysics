@@ -9,30 +9,40 @@ use std::collections::BTreeMap;
 /// supported by the FabKit OpenUSD SimReady `weld_positioner` tilt-and-rotate table (with offline
 /// fallback to the parametric `weldment_tjoint` CAD assembly).
 ///
+/// Modelling notes: only the flange plate with its 6 x 3 mm fillet bead is modelled (the web plate of
+/// a full T-joint is not meshed). The clamping that drives `max_distortion` / residual stress comes
+/// from the fixed supports wired to the flange: `FlangeClamp` pins the x = 0 end face (`clamp_end`)
+/// in both cases, and `FarEndClamp` on the x = 90 mm end face (`far_end`) pins x, y and z where the
+/// case parameter `far_clamp` is 1 and is free where it is 0 (`weld_process` leaves its
+/// `clamp_mode` choice unused when supports are wired).
+///
 /// Analytic checks (Masubuchi 1980, *Analysis of Welded Structures*; Radaj 1992; Rosenthal 1946):
 /// - S355 structural steel coupon (90 × 50 × 8 mm Hex8 + 6 × 3 mm quiet fillet-bead birth),
 ///   Goldak arc P = 2800 W, η = 0.80 (Q_eff = 2240 W), v = 8 mm/s, T_init = 293.15 K.
 /// - Rosenthal 3D cooling-time baseline at k(700 °C) = 31.5 W/(m·K):
 ///     t_{8/5,Rosenthal} = (0.80 · 2800) / (2π · 31.5 · 0.008) · (1/480 − 1/780) = 1.13 s.
 /// - Classic welding distortion vs. residual-stress restraint trade-off:
-///   * Case 0 (`Cantilever (x=0 fixed)`): free end bows upward due to top-surface thermal
+///   * Case 0 (`far_clamp` = 0, cantilever: only `FlangeClamp` at x = 0): free end bows upward due to top-surface thermal
 ///     contraction, producing larger `max_distortion` with lower mechanical restraint.
-///   * Case 1 (`Ends clamped`): rigid end clamping strongly suppresses free-end bending
+///   * Case 1 (`far_clamp` = 1, ends clamped: `FlangeClamp` and `FarEndClamp`): rigid end clamping strongly suppresses free-end bending
 ///     distortion (`max_distortion` drops sharply vs Case 0) while trapping yield-level
 ///     tensile residual von Mises stress near S355 yield (σ_y = 355 MPa) and higher
 ///     equivalent plastic strain `max_plastic_strain`.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Fillet-welded T-joint distortion and clamping restraint (cases)",
+        "Fillet weld bead on a T-joint flange: distortion and clamping restraint (cases)",
         "Thermo-elastoplastic J2 welding distortion and residual-stress benchmark (`weld_process`, \
          Hex8 staggered thermal + quiet bead-birth plasticity) mounted atop a 2-axis tilt/rotate \
          weld positioner (`weld_positioner` with `TiltHead` locked at flat pose and `Faceplate` \
          holding steady during welding before post-weld indexing; offline fallback: parametric \
          `weldment_tjoint` CAD assembly). A Goldak double-ellipsoid fillet weld (P = 2800 W, \
          η = 0.80, Q_eff = 2240 W, v = 8 mm/s) deposits a 6 × 3 mm S355 steel bead along a \
-         90 × 50 × 8 mm flange plate. Parametric cases compare clamping restraint via `[clamp]`: \
-         Case 0 (`Cantilever (x=0 fixed)`) allows free-end thermal bowing, whereas Case 1 \
-         (`Ends clamped`) locks both ends to demonstrate the classic welding trade-off \
+         90 × 50 × 8 mm flange plate (flange plate only: the web plate is not meshed; the clamp \
+         restraint comes from the wired fixed supports: `FlangeClamp` pins the x = 0 end face, \
+         `FarEndClamp` pins the x = 90 mm end face when `[far_clamp]` = 1). Parametric cases compare \
+         clamping restraint via `[far_clamp]`: Case 0 (`far_clamp` = 0, cantilever clamped at \
+         x = 0 only) allows free-end thermal bowing, whereas Case 1 (`far_clamp` = 1, both ends \
+         clamped) locks both ends to demonstrate the classic welding trade-off \
          (Masubuchi 1980; Radaj 1992). Analytic checks: 3D Rosenthal cooling baseline is \
          t_85 = 1.13 s at k(700 °C) = 31.5 W/(m·K); clamping both ends markedly reduces \
          `TJointWeld | max_distortion` while elevating locked-in residual von Mises stress toward \
@@ -48,7 +58,7 @@ pub fn build() -> Project {
     b.note(
         60.0,
         35.0,
-        "S355 T-joint fillet weld on horizontal WeldPositioner faceplate: FlangeClamp + FilletArc -> TJointFlange + AirConvection/PositionerChill -> TJointWeld.",
+        "S355 T-joint fillet weld on horizontal WeldPositioner faceplate: FlangeClamp + FarEndClamp + FilletArc -> TJointFlange + AirConvection/PositionerChill -> TJointWeld.",
     );
 
     // S355 T-joint flange plate (90 x 50 x 8 mm, Z = [0, 0.008] seated squarely on horizontal Faceplate top at Z = 0)
@@ -81,6 +91,7 @@ pub fn build() -> Project {
         interfaces: vec![
             all_iface("plate"),
             plane_iface("clamp_end", [0.0, 0.0, 0.004], [-1.0, 0.0, 0.0]),
+            plane_iface("far_end", [0.090, 0.0, 0.004], [1.0, 0.0, 0.0]),
         ],
         ..Default::default()
     };
@@ -95,6 +106,18 @@ pub fn build() -> Project {
         70.0,
         105.0,
         &[("cx", yes()), ("cy", yes()), ("cz", yes())],
+    );
+    // Far end of the flange: pinned only where the case parameter `far_clamp` is non-zero.
+    let far_clamp_bc = b.add(
+        "fixed_support",
+        "FarEndClamp",
+        335.0,
+        105.0,
+        &[
+            ("cx", Value::Param("far_clamp".into())),
+            ("cy", Value::Param("far_clamp".into())),
+            ("cz", Value::Param("far_clamp".into())),
+        ],
     );
     let arc = b.add(
         "heat_source_moving",
@@ -160,7 +183,6 @@ pub fn build() -> Project {
             ("t_init", n(293.15)),
             ("h_conv", n(20.0)),
             ("h_fixture", n(300.0)),
-            ("clamp_mode", Value::Param("clamp".into())),
             ("t_cool", n(5.0)),
             ("dt", n(0.4)),
             ("record_frames", yes()),
@@ -170,6 +192,7 @@ pub fn build() -> Project {
         c.size = Some([140.0, 78.0]);
     }
     b.con(clamp_bc, "to", plate, "clamp_end");
+    b.con(far_clamp_bc, "to", plate, "far_end");
     b.con(arc, "region", plate, "plate");
     b.con(plate, "plate", weld, "part");
     b.con(air_conv, "surface", weld, "thermal");
@@ -235,15 +258,11 @@ pub fn build() -> Project {
         Case { name: "Unrestrained cantilever (x=0 fixed)".into(), active: true },
         Case { name: "High-restraint both ends clamped".into(), active: true },
     ];
-    b.p.cases.choice_params = vec![ChoiceCaseParam {
-        name: "clamp".into(),
-        description: "mechanical fixture clamping mode".into(),
-        options: vec![
-            "Cantilever (x=0 fixed)".into(),
-            "Ends clamped".into(),
-            "Four corners pinned".into(),
-        ],
-        values: vec!["Cantilever (x=0 fixed)".into(), "Ends clamped".into()],
+    b.p.cases.params = vec![CaseParam {
+        name: "far_clamp".into(),
+        unit: "-".into(),
+        description: "far-end clamp FarEndClamp at x = 90 mm (0 = free end, non-zero = pinned)".into(),
+        values: vec![0.0, 1.0],
     }];
 
     let s = &mut b.p.study;

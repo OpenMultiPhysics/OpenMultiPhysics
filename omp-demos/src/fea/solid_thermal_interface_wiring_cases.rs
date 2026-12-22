@@ -9,7 +9,7 @@ pub fn build() -> Project {
         "A Fixed Temperature wired to the 'thermal' interface of five solid analysis components (Elastic part 2D plate with a hole, Crack 2D centre crack, Cohesive zone 2D DCB, \
 RVE homogenization, Fabric draping), run at the case parameter [t_sink] = 300 K and 600 K (Static). Each component reads the wired boundary temperature and computes its thermo-mechanical response \
 (free thermal strain alpha * dT on elastic/crack plates, temperature-softened moduli and fracture energy on cohesive DCB, Levin effective CTE and clamped thermal stress on RVE, and CLT thermal resultants N_T/M_T on draped laminates) \
-while preserving exact mechanical benchmarks at T = 300 K (plate with a hole K_t = 3.17, centre-crack K_I = 47.0 MPa sqrt(m) vs Tada 47.01, DCB compliance 3.041e-5 m/N, fibre RVE E1 = 39.7 GPa, dome shear within 0.07 deg of Chebyshev net).",
+while preserving exact mechanical benchmarks at T = 300 K (plate with a hole K_t = 3.17, centre-crack K_I = 47.0 MPa sqrt(m) vs Tada 47.01, DCB compliance 3.041e-5 m/N, fibre RVE E1 = 39.7 GPa, dome shear within 0.07 deg of Chebyshev net). The components are standalone analyses (no FE part is wired), so the Sink temperature is the only coupling.",
     );
     let sink = b.add("th_temperature", "Sink", 480.0, 420.0, &[("T", Value::Param("t_sink".into()))]);
     let plate = b.add(
@@ -123,7 +123,7 @@ while preserving exact mechanical benchmarks at T = 300 K (plate with a hole K_t
     for c in [plate, crack, dcb, rve, drape] {
         b.con(sink, "node", c, "thermal");
     }
-    b.note(480.0, 60.0, "The thermal interface of these five components imports nothing: results do not depend on the connected temperature.");
+    b.note(480.0, 60.0, "Each of the five components imports the wired temperature (operating temperature, thermal strain, effective CTE, thermal resultants): the 600 K case differs from 300 K in these terms.");
     b.p.cases.cases = vec![Case { name: "300 K".into(), active: true }, Case { name: "600 K".into(), active: true }];
     b.p.cases.params = vec![CaseParam { name: "t_sink".into(), unit: "K".into(), description: "temperature of the wired boundary".into(), values: vec![300.0, 600.0] }];
     let s = &mut b.p.study;

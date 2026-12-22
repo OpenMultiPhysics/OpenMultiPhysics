@@ -25,6 +25,11 @@ use std::collections::BTreeMap;
 ///   gradient ΔT = T_bot − T_top > 0 induces upward (+Z) thermal curvature κ = α·ΔT / h and
 ///   free-corner lift:
 ///     δ_z = +α·ΔT·L² / (2·h) = +0.140 mm/K · (T_bot − T_top).
+///   This is the linear-gradient scale. The run lasts 120 s, far shorter than the through-thickness
+///   diffusion time h²/α_th = 0.04² / (0.25 / (1150·1400)) ≈ 1.0×10⁴ s, so the gradient is a
+///   transient one near the top face and the run reports a transient tip lift (about 5.6 mm in
+///   Case 0 at t = 120 s) rather than the steady value; only the sign, the ordering of the cases
+///   and the > 60% reduction are checked.
 /// - Parametric cases compare:
 ///   * Case 0 (Open ambient frame: T_bed = 383.15 K, T_air = 293.15 K): steep top-surface cooling
 ///     creates a strong positive gradient ΔT = T_bot − T_top > 0 and pronounced upward (+Z) corner
@@ -53,7 +58,8 @@ pub fn build() -> Project {
          enclosure). Analytic check (Wang et al. 2007; Armillotta et al. 2018): upward bending \
          sensitivity is δ_z / ΔT = +α·L²/(2·h) = +0.140 mm/K of (T_bot − T_top), and heating the \
          enclosure in Case 1 cuts upward corner-lift warpage (`TipWarpProbe | area mean \
-         displacement z > 0`) by > 60%. The surrounding printer frame and rastering gantry move \
+         displacement z > 0`) by > 60% (transient 120 s run, far shorter than the ~1e4 s \
+         through-thickness diffusion time, so δ_z/ΔT is a scale, not the reported value). The surrounding printer frame and rastering gantry move \
          as synchronized kinematic scenery and do not apply mechanical loads to the FE polymer bar.",
     );
 

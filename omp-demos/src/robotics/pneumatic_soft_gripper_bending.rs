@@ -45,7 +45,7 @@ residual < 1e-11 and positive boundary PV work.",
         180.0,
         200.0,
         &[
-            ("physics", ch("Linear elastic (3D solid)")),
+            ("physics", ch("Elastic (corotational / ANCF)")),
             ("element", ch("Tetra 4 (corotational)")),
             ("E", n(4.47e5)),
             ("nu", n(0.49)),

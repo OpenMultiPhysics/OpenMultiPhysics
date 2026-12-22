@@ -6,7 +6,7 @@ use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, DesignVar, Distr
 /// under correlated wind-thrust and wave-amplitude uncertainty (`Project::opt` with
 /// `rdo_sigma_weight: 2.0` + `Project::mc` Sobol/PCE UQ).
 ///
-/// OC3-Hywind 5 MW spar class mechanics (Transient HHT study, t_end = 12 s, dt = 0.02 s):
+/// OC3-Hywind 5 MW spar class mechanics (Transient HHT study, t_end = 100 s, dt = 0.02 s; one run takes a few seconds):
 /// - Four-body 3D floating wind turbine assembly (planar surge-heave-pitch motion + spinning rotor):
 ///   - `SparBuoy` (safety-yellow marine coating PBR, multi-feature submerged spar + tapered transition
 ///     cone + splash-zone transition piece, m = 7.40e6 kg at z = -55 m, I_yy = 4.5e9 kg*m^2)
@@ -21,8 +21,12 @@ use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, DesignVar, Distr
 /// - Restoring & mooring elements:
 ///   - `HydrostaticHeave` (`tsda`, waterplane stiffness K_33 = rho*g*pi*3.25^2 = 3.337e5 N/m,
 ///     heave plate damping `heave_damping` in [1.5e5, 9.0e5] N*s/m)
-///   - `PitchRestoring` (`rsda` at z_CG = -44.86 m, metacentric pitch stiffness `ballast_gm` in
-///     [0.9e9, 2.2e9] N*m/rad, radiation damping 1.5e8 N*m*s/rad)
+///   - `PitchRestoring` (`rsda` at z_CG = -44.86 m, radiation damping 1.5e8 N*m*s/rad). The buoyancy
+///     resultant acts at the spar centre (z = -55 m), 10.14 m below the CG, which alone is a destabilizing
+///     couple W * BG = 8.0e8 N*m/rad; the rsda stiffness is `ballast_gm` + W * BG, so that the net metacentric
+///     pitch stiffness K_55 is `ballast_gm` in [0.9e9, 2.2e9] N*m/rad
+///   - the four bodies use "Given mass, COM and inertia" with the centre of mass at the body origin (the
+///     "Given mass and inertia" mode puts it at the centroid of the visual asset, which moves the CG)
 ///   - Opposing fairlead mooring springs `MooringUpwind` & `MooringDownwind` (`tsda` at z = -70 m,
 ///     stiffness `mooring_k` in [2.5e4, 9.0e4] N/m, 10 m static pretension)
 /// - Uncertain metocean forcing (correlated Normal distributions in `Project::mc`, rho = +0.55):
@@ -40,15 +44,16 @@ use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, DesignVar, Distr
 ///   well above wave peak period T_p = 10.0 s to avoid first-order wave resonance).
 /// - Static pitch trim under rated 11.4 m/s wind (F_T ≈ 815 kN at hub height, moment arm 134.86 m):
 ///   theta_static = M_wind / K_55 = (8.15e5 * 134.86) / 1.45e9 = 0.0758 rad = 4.34 deg (dynamic peak
-///   stays below the IEC 61400-3 operational limit of 5.0 deg, while lower ballast_gm <= 1.1e9 N*m/rad
-///   exceeds 5.0 deg under +2 sigma gust + wave loading).
+///   the mooring line pull at z = -70 m adds about 0.7 deg and the dynamic peak is 5.7 deg after one pitch / surge
+///   period at the nominal design (measured, 100 s run), 3.9 deg at ballast_gm = 2.2e9 and 9.0 deg at 0.9e9: the 5 deg
+///   design limit is met only by the stiffer ballast designs, which is what the optimization trades against cost).
 /// - Static surge offset x_st = F_wind / (2 * mooring_k) = 8.15e5 / 9.0e4 = 9.05 m at nominal 45 kN/m,
 ///   upwind fairlead tension T_up ~ 10 * 45 kN + 407 kN = 857 kN (<= 1.6 MN limit).
 pub fn build() -> Project {
     let mut b = B::new(
         "Floating offshore wind spar and mooring - robust design optimization under wave uncertainty",
-        "5 MW floating offshore wind turbine (FOWT) spar-buoy and catenary mooring Robust Design Optimization \
-(RDO) under correlated wind-speed and wave-amplitude uncertainty (0D+3D Transient HHT study, 12 s, dt = 0.02 s). \
+        "5 MW floating offshore wind turbine (FOWT) spar-buoy and spring mooring Robust Design Optimization \
+(RDO) under correlated wind-speed and wave-amplitude uncertainty (0D+3D Transient HHT study, 100 s, dt = 0.02 s: longer than the 22 s pitch period and the 78 s surge period, so the peak pitch is the dynamic response to the wind onset and not a start-up value). \
 A safety-yellow submerged spar and transition piece (SparBuoy, m = 7.40 kt), crisp-white tapered tubular \
 steel tower (Tower, 10–90 m), aerodynamic 5 MW Nacelle (240 t), and a rotating 3-blade RotorHubBlades body \
 (110 t) mounted to the Nacelle via a revolute MainBearing at z = 90 m and coupled to the 0D RotorShaft \
@@ -65,12 +70,20 @@ metocean perturbations per design, paired with a 64-sample Sobol + PCE Monte Car
 [ballast_gm] in [0.9, 2.2] GN·m/rad, [mooring_k] in [25, 90] kN/m, and [heave_damping] in [150, 900] kN·s/m \
 to minimize mean + 2σ of peak platform pitch angle and nacelle fore-aft RMS acceleration under correlated \
 uncertain hub wind speed [wind_speed] ~ N(11.4, 0.6) m/s and 10 s wave amplitude [wave_amp] ~ N(2.0, 0.35) m \
-(ρ = +0.55), subject to peak pitch ≤ 5.0° (IEC 61400-3 operational limit) and upwind fairlead tension ≤ 1.6 MN.\n\n\
+(ρ = +0.55), subject to peak pitch ≤ 5.0° (design limit) and upwind fairlead tension ≤ 1.6 MN. The nacelle acceleration is the RMS over the last 60 s [40, 100] s.\n\n\
 Analytic check: natural pitch period T_5 = 2π·√(I_55 / K_55) = 22.4 s at nominal K_55 = 1.45 GN·m/rad \
 (spanning 18.2–28.4 s across bounds, safely detuned above the T_p = 10 s wave peak period to avoid resonance), \
 and static pitch trim under rated 11.4 m/s hub thrust (~815 kN, 134.86 m lever arm about CG) is \
 θ_static = M_wind / K_55 = 109.9 MN·m / 1.45 GN·m/rad = 4.34°; static surge offset is \
-F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
+F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension. The buoyancy resultant acts at the spar \
+centre, 10.14 m below the CG, which is a destabilizing couple W·BG = 78.97 MN · 10.14 m = 0.80 GN·m/rad; the pitch spring is therefore \
+[ballast_gm] + 0.80 GN·m/rad so that the net K_55 is [ballast_gm] (static check without wind: a 100 MN·m moment gives 3.8° \
+against 3.95° from K_55, the rest being the −7 MN·m weight couple of the upwind rotor). Measured on the 100 s nominal run: peak pitch ≈ 5.7° (mean \
+≈ 5.0°: the 4.34° thrust trim plus ≈ 0.7° from the mooring line pull 25 m below the CG), mean surge ≈ 9 m with a 78 s slow \
+overshoot to ≈ 17.6 m and a peak upwind fairlead tension ≈ 1.19 MN (the static 857 kN plus the surge overshoot); peak pitch 3.9° at \
+[ballast_gm] = 2.2 GN·m/rad and 9.0° at 0.9 GN·m/rad, so the 5° limit is met only by the stiffer ballast designs and the tension \
+limit (1.7 MN at [mooring_k] = 90 kN/m) bounds the mooring stiffness. The mooring is a pair of opposing linear springs, \
+not a catenary line model.",
     );
 
     b.note(
@@ -137,7 +150,8 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         430.0,
         220.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(m_spar)),
             ("inertia", v3(4.5e9, 4.5e9, 1.6e8)),
             ("pos", v3(0.0, 0.0, -55.0)),
@@ -188,7 +202,8 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         640.0,
         220.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(m_tower)),
             ("inertia", v3(1.6e8, 1.6e8, 3.0e6)),
             ("pos", v3(0.0, 0.0, 48.0)),
@@ -208,7 +223,8 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         850.0,
         220.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(m_nacelle)),
             ("inertia", v3(2.0e7, 2.0e7, 1.5e7)),
             ("pos", v3(0.0, 0.0, 90.0)),
@@ -241,7 +257,8 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         1040.0,
         340.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(m_rotor)),
             ("inertia", v3(3.5e7, 2.0e7, 2.0e7)),
             ("pos", v3(-6.5, 0.0, 90.0)),
@@ -343,7 +360,8 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
     b.con(heave, "A", seabed, "frame");
     b.con(heave, "B", spar, "frame");
 
-    // Metacentric hydrostatic pitch restoring K_55 = rho*g*V*GM_L (design variable `ballast_gm`)
+    // Metacentric hydrostatic pitch restoring: net K_55 = rho*g*V*GM_L (design variable `ballast_gm`). The buoyancy resultant sits at the
+    // spar centre, below the CG, which gives a destabilizing couple W * (z_CG - z_B) = 7.897e7 N * 10.14 m that the spring has to carry too.
     let pitch_k = b.add(
         "rsda",
         "PitchRestoring",
@@ -352,7 +370,7 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         &[
             ("pos", v3(0.0, 0.0, z_cg)),
             ("axis", v3(0.0, 1.0, 0.0)),
-            ("k", Value::Param("ballast_gm".into())),
+            ("k", Value::Param("ballast_gm + 7.89705e7 * 10.14".into())),
             ("c", n(1.5e8)),
         ],
     );
@@ -510,7 +528,7 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         CaseParam {
             name: "mooring_k".into(),
             unit: "N/m".into(),
-            description: "horizontal catenary mooring fairlead spring stiffness".into(),
+            description: "horizontal mooring fairlead spring stiffness (each of the two opposing linear springs)".into(),
             values: vec![4.5e4],
         },
         CaseParam {
@@ -534,7 +552,7 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
     ];
 
     let pitch_expr = "max(\"SparBuoy.orientation pitch (Y)\")";
-    let nac_acc_expr = "rms(\"Nacelle.acceleration x\", 4.0, 12.0)";
+    let nac_acc_expr = "rms(\"Nacelle.acceleration x\", 40.0, 100.0)";
     let tension_expr = "max(abs(max(\"MooringUpwind.force\")), abs(min(\"MooringUpwind.force\")))";
 
     // ------------------------------------------------------------------ Robust Design Optimization (mean + 2*sigma)
@@ -570,7 +588,7 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
         }],
         constraints: vec![
             Constraint {
-                name: "Peak platform pitch <= 5.0 deg (IEC 61400-3)".into(),
+                name: "Peak platform pitch <= 5.0 deg".into(),
                 expr: pitch_expr.into(),
                 op: CmpOp::Le,
                 limit: 5.0,
@@ -673,8 +691,8 @@ F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension.",
     s.kind = StudyKind::Transient;
     s.integrator = Integrator::Hht;
     s.gravity = [0.0, 0.0, -g];
-    s.t_end = 12.0;
+    s.t_end = 100.0;
     s.dt = 0.02;
-    s.out_dt = 0.05;
+    s.out_dt = 0.1;
     b.p
 }

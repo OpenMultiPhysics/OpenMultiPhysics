@@ -94,13 +94,17 @@ pub fn build() -> Project {
          a pumped dielectric-oil lubrication loop cools direct meshing losses wired from the `heat` \
          interfaces of all three gearbox stages (PlanetaryStage, InterGearStage, HighSpeedStage) and \
          generator losses. `StatorCurrentMonitor` measures phase-A stator current and `GearboxHousingIMU` \
-         monitors 3-axis gearbox casing acceleration. Cases compare Case 0 (75% LVRT grid voltage dip, \
+         monitors 3-axis gearbox casing acceleration: the casing body (20 kg) carries the HSS roller bearings, the planetary \
+         carrier bearing and the brake caliper, and rests on an elastic mount (CasingMount, 20 MN/m, ~160 Hz) so the bearing \
+         reaction forces excite it (the IMU also reads the +g specific-force offset). Cases compare Case 0 (75% LVRT grid voltage dip, \
          v_rem = 0.25) against Case 1 (nominal healthy grid, v_rem = 1.0). Analytic checks: \
          total gear ratio = 3.5 × 2.0 × 3.0 = 21.0 (rotor ~7.48 rad/s -> HSS 157.08 rad/s / 1500 rpm; \
          nominal λ = 5.75, Cp = 0.351, P_aero ≈ 1.52 kW, T_LSS ≈ 203 N·m); \
          dq0 direct voltage steps from v_d = {vpk:.1} V to {vdip:.1} V during LVRT; static roller bearing \
-         radial load is F_r = m·g/2 = 588.6 N; Kruhöffer–Loos (2017) WEC screening gives peak Hertzian \
-         contact pressure p_max = {p:.2} GPa and cumulative sliding energy density E_f = {ef:.3e} J/m².",
+         radial load is F_r = m·g/2 = 588.6 N. Pre-computed reference values (build-time Kruhöffer–Loos (2017) WEC \
+         screening of an assumed 200 ms sag load history of 28 kN -> 65 kN contact load with 0.05 -> 2.4 m/s slip velocity; these are not \
+         read from this run): peak Hertzian contact pressure p_max = {p:.2} GPa and cumulative sliding energy density \
+         E_f = {ef:.3e} J/m².",
         vpk = vpk_nom,
         vdip = 0.25 * vpk_nom,
         p = wec.peak_hertz_pressure_pa * 1e-9,
@@ -303,7 +307,8 @@ pub fn build() -> Project {
     b.set_geom(hss_body, cad_union("HSSRotor3D", hss_feats));
     b.p.comp_mut(hss_body).unwrap().material = Some("wind_chrome_steel".into());
 
-    let add_mounted_casing = |b: &mut B, name: &str, mount_name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
+    // Casing-like body (mass 20 kg, geometry asset); the caller attaches it to ground or to the casing.
+    let add_casing_body = |b: &mut B, name: &str, px: f32, py: f32, mat: &str, asset: GeometryAsset| -> u32 {
         let id = b.add(
             "body",
             name,
@@ -320,10 +325,12 @@ pub fn build() -> Project {
         );
         b.set_geom(id, asset);
         b.p.comp_mut(id).unwrap().material = Some(mat.into());
+        id
+    };
+    let weld_to = |b: &mut B, mount_name: &str, id: u32, parent: u32, px: f32, py: f32| {
         let fj = b.add("fixed_joint", mount_name, px - 80.0, py, &[]);
         b.con(fj, "A", id, "frame");
-        b.con(fj, "B", housing, "frame");
-        id
+        b.con(fj, "B", parent, "frame");
     };
 
     // Marine-blue cast-iron 3-stage gearbox lower housing with planetary ring gear, torque arms & bearing saddles
@@ -339,7 +346,26 @@ pub fn build() -> Project {
         ("PedestalWebA", GeomOp::Box { center: pv3([-0.18, 0.0, -0.14]), size: pv3([0.055, 0.20, 0.14]), rot_deg: pv3([0.0; 3]) }),
         ("PedestalWebB", GeomOp::Box { center: pv3([0.18, 0.0, -0.14]), size: pv3([0.055, 0.20, 0.14]), rot_deg: pv3([0.0; 3]) }),
     ];
-    let casing_body = add_mounted_casing(&mut b, "GearboxCasing3D", "CasingMount", 1720.0, 260.0, "wind_marine_blue", cad_union("GearboxCasing3D", casing_feats));
+    let casing_body = add_casing_body(&mut b, "GearboxCasing3D", 1720.0, 260.0, "wind_marine_blue", cad_union("GearboxCasing3D", casing_feats));
+    // Casing sits on elastic torque-arm / foot mounts (f ~ 160 Hz translational for the 20 kg casing body,
+    // zeta ~ 0.1) so bearing and gear-mesh reaction forces move it and the IMU reads real casing vibration.
+    let casing_mount = b.add(
+        "bushing",
+        "CasingMount",
+        1640.0,
+        260.0,
+        &[
+            ("type", ch("Generic (6 DOF)")),
+            ("loc_mode", ch("Absolute")),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("kt", v3(2.0e7, 2.0e7, 2.0e7)),
+            ("ct", v3(4.0e3, 4.0e3, 4.0e3)),
+            ("kr", v3(1.0e6, 1.0e6, 1.0e6)),
+            ("cr", v3(1.5e3, 1.5e3, 1.5e3)),
+        ],
+    );
+    b.con(casing_mount, "A", casing_body, "frame");
+    b.con(casing_mount, "B", housing, "frame");
     let housing_imu = b.add("sens_imu", "GearboxHousingIMU", 1840.0, 260.0, &[("rate", n(500.0)), ("offset", v3(0.0, 0.22, -0.05))]);
     b.con(housing_imu, "body", casing_body, "frame");
 
@@ -385,7 +411,7 @@ pub fn build() -> Project {
         &[("loc_mode", ch("Absolute")), ("pos", v3(-0.52, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))],
     );
     b.con(plan_brg, "A", plan_body, "frame");
-    b.con(plan_brg, "B", housing, "frame");
+    b.con(plan_brg, "B", casing_body, "frame");
     let lss_couple = b.add("shaft_body", "LSSCouple", 1620.0, 320.0, &[("axis", v3(1.0, 0.0, 0.0))]);
     b.con(lss_couple, "shaft", rotor_s, "shaft");
     b.con(lss_couple, "body", plan_body, "frame");
@@ -397,7 +423,8 @@ pub fn build() -> Project {
         ("StatorEndTurnR", GeomOp::Torus { center: pv3([0.75, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.132), minor: pnum(0.024) }),
         ("GeneratorFoot", GeomOp::Box { center: pv3([0.56, 0.0, -0.21]), size: pv3([0.34, 0.30, 0.07]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_mounted_casing(&mut b, "GeneratorStator3D", "GenStatorMount", 1720.0, 500.0, "generator_copper_coil", cad_union("GeneratorStator3D", gen_feats));
+    let gen_stator = add_casing_body(&mut b, "GeneratorStator3D", 1720.0, 500.0, "generator_copper_coil", cad_union("GeneratorStator3D", gen_feats));
+    weld_to(&mut b, "GenStatorMount", gen_stator, housing, 1720.0, 500.0);
 
     // Rotating crimson emergency brake disc welded to the spinning 1500 rpm HSSRotor3D shaft
     let brake_disc = b.add(
@@ -435,12 +462,13 @@ pub fn build() -> Project {
     b.con(disc_weld, "A", brake_disc, "frame");
     b.con(disc_weld, "B", hss_body, "frame");
 
-    // Stationary twin-piston emergency brake caliper saddle mounted to GearboxHousing
+    // Stationary twin-piston emergency brake caliper saddle bolted to the gearbox casing
     let caliper_feats = vec![
         ("CaliperSaddle", GeomOp::Box { center: pv3([0.250, 0.0, 0.132]), size: pv3([0.068, 0.095, 0.064]), rot_deg: pv3([0.0; 3]) }),
         ("CaliperPistonL", GeomOp::Cylinder { a: pv3([0.205, 0.0, 0.134]), b: pv3([0.295, 0.0, 0.134]), radius: pnum(0.022) }),
     ];
-    add_mounted_casing(&mut b, "BrakeCaliper3D", "CaliperMount", 1720.0, 620.0, "wind_brake_crimson", cad_union("BrakeCaliper3D", caliper_feats));
+    let caliper = add_casing_body(&mut b, "BrakeCaliper3D", 1720.0, 620.0, "wind_brake_crimson", cad_union("BrakeCaliper3D", caliper_feats));
+    weld_to(&mut b, "CaliperMount", caliper, casing_body, 1720.0, 620.0);
     let sb = b.add("shaft_body", "HSSCouple", 1500.0, 240.0, &[("axis", v3(1.0, 0.0, 0.0))]);
 
     let make_roller = |b: &mut B, name: &str, x: f64, px: f32| -> u32 {
@@ -472,9 +500,9 @@ pub fn build() -> Project {
     b.con(sb, "shaft", hss, "shaft");
     b.con(sb, "body", hss_body, "frame");
     b.con(brg_a, "A", hss_body, "frame");
-    b.con(brg_a, "B", housing, "frame");
+    b.con(brg_a, "B", casing_body, "frame");
     b.con(brg_b, "A", hss_body, "frame");
-    b.con(brg_b, "B", housing, "frame");
+    b.con(brg_b, "B", casing_body, "frame");
 
     b.add(
         "ctl_life_bearing",

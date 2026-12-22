@@ -63,7 +63,7 @@ fn trajectory() -> (Vec<f64>, Vec<[f64; 4]>) {
 pub fn build() -> Project {
     let mut b = B::new(
         "SCARA robot pick and place",
-        "A SCARA robot (two 0.25 m / 0.225 m horizontal arms of 4 kg and 3 kg, a 1.2 kg vertical quill with a 1 kg gripper and part, 0.1 m stroke) carries a part from a pick point to a place point 0.36 m to the side and turns it by 180°, then returns home (4.3 s cycle). The two arm joints and the tool rotation are Rotary Motors in Angle control, the quill is a Linear Actuator in Position control; their set-points are the joint-space image (inverse kinematics with the elbow to the right) of straight tool-point lines with a minimum-jerk time law, sampled every 20 ms. Analytic check: the vertical axes carry no gravity, so J1 and J2 need torque only for the acceleration (peaks of 1.0 N·m and 1.5 N·m in the run), while the quill actuator holds the weight (m_quill + m_gripper)·g = 2.2·9.81 = 21.58 N at every dwell point (the run gives 21.58 N). The gripper reaches the pick point (0.33, 0.18) m and the place point (0.33, −0.18) m at the commanded height of 0.03 m (error below 1e-6 m) and returns to (0.30, 0).",
+        "A SCARA robot (two 0.25 m / 0.225 m horizontal arms of 4 kg and 3 kg, a 1.2 kg vertical quill with a 1 kg gripper including a lumped part, 0.1 m stroke) moves its gripper (the 1 kg gripper mass includes a nominal part) from a pick point to a place point 0.36 m to the side with a 180° tool turn, then returns home (4.3 s cycle). The brass `Workpiece` disc is fixed scenery at the pick station: it is not grasped or carried, and the part mass travels as a lumped part of the gripper. The two arm joints and the tool rotation are Rotary Motors in Angle control, the quill is a Linear Actuator in Position control; their set-points are the joint-space image (inverse kinematics with the elbow to the right) of straight tool-point lines with a minimum-jerk time law, sampled every 20 ms. Analytic check: the vertical axes carry no gravity, so J1 and J2 need torque only for the acceleration (peaks of 1.0 N·m and 1.5 N·m in the run), while the quill actuator holds the weight (m_quill + m_gripper)·g = 2.2·9.81 = 21.58 N at every dwell point (the run gives 21.58 N). The gripper reaches the pick point (0.33, 0.18) m and the place point (0.33, −0.18) m at the commanded height of 0.03 m (error below 1e-6 m) and returns to (0.30, 0).",
     );
     let (q10, q20) = ik(HOME[0], HOME[1]);
     let elbow = [A1 * q10.cos(), A1 * q10.sin()];
@@ -103,6 +103,7 @@ pub fn build() -> Project {
         b.set_geom(st, box_asset(name, [0.0; 3], [0.09, 0.09, 0.01], [0.0; 3]));
         b.p.comp_mut(st).unwrap().material = Some("steel_s355".into());
     }
+    // Fixed station scenery: the carried part mass is lumped into the Gripper body (no grasp or release is modelled).
     let wp = b.add("body", "Workpiece", 1300.0, 440.0, &[("fixed", yes()), ("pos", v3(PICK[0], PICK[1], 0.015))]);
     b.set_geom(wp, cyl_asset("Workpiece", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.018));
     b.p.comp_mut(wp).unwrap().material = Some("brass_c360".into());

@@ -35,6 +35,6 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.t_end = 0.06;
     s.dt = 1e-5;
-    s.out_dt = 1e-4;
+    s.out_dt = 2e-5; // 10 samples per 5 kHz carrier period
     b.p
 }

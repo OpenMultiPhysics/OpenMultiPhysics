@@ -100,8 +100,8 @@ with i_q ≈ 0 A and PLL frequency 60.0 Hz.",
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];
     s.t_end = 0.12;
-    s.dt = 4.0e-5;
-    s.out_dt = 4.0e-5;
+    s.dt = 2.0e-5;
+    s.out_dt = 2.0e-5;
     s.circuit.sw_points = 20.0;
     b.p
 }

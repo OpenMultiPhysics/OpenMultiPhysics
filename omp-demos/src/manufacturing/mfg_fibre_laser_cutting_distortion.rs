@@ -14,7 +14,9 @@ use std::collections::BTreeMap;
 /// - Thin S355 steel sheet (80 × 32 × 2 mm, ρ = 7850 kg/m³, c_p ≈ 580 J/(kg·K), T_solidus = 1713 K,
 ///   T_0 = 293.15 K, ΔT_m = 1420 K, ΔT_HAZ ≈ 707 K for 1000 K austenitization isotherm).
 /// - Moving Gaussian fiber laser: P = 3200 W, absorptivity η = 0.80, Gaussian spot radius a = 2.5 mm,
-///   pinned at four corners (`Four corners pinned`, simulating shuttle slat-bed clamping), while the
+///   pinned at its four bottom corners by the wired `CornerPins` fixed support (`corners` interface:
+///   four small boxes at x in {0, 80 mm}, y = +-16 mm, z = 0, surface nodes; simulates shuttle slat-bed
+///   clamping, and the `weld_process` `clamp_mode` choice is not used), while the
 ///   real FabKit `Gantry` (263.5 kg carrying `CuttingHeadCarriage` + `CuttingHead`) traverses along
 ///   +X at `[v_cut]` directly above the FEA sheet on `PalletInside`.
 /// - Parametric traverse speed sweep `[v_cut]`:
@@ -31,7 +33,7 @@ pub fn build() -> Project {
          (offline fallback: parametric `fibre_laser_shuttle`). The machine frame is positioned so \
          its `PalletInside` slat bed sits at z = 0 and the `CuttingHead` nozzle starts directly \
          above the laser cut entry on an 80 × 32 × 2 mm S355 steel sheet pinned at its four \
-         corners; the real `Gantry` (263.5 kg) traverses along +X synchronously at `[v_cut]` \
+         corners (`CornerPins` fixed support wired to the four-corner `corners` interface of the sheet); the real `Gantry` (263.5 kg) traverses along +X synchronously at `[v_cut]` \
          while auxiliary axes (`CuttingHeadCarriage`, `CuttingHead`, `Console`, doors, pallets) \
          are locked. Parametric cases sweep cutting traverse speed `[v_cut]` between Case 0 \
          (20 mm/s) and Case 1 (40 mm/s). Analytic checks (Adams 1958 2D thin-plate line-source \
@@ -82,7 +84,7 @@ pub fn build() -> Project {
         })],
         interfaces: vec![
             all_iface("sheet"),
-            plane_iface("slats", [0.040, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            corner_pins_iface("corners", 0.080, 0.016),
         ],
         ..Default::default()
     };
@@ -107,7 +109,7 @@ pub fn build() -> Project {
             ("heat_model", ch("Gaussian surface")),
             ("power", fc(3200.0)),
             ("eta", n(0.80)),
-            ("speed", n(0.020)),
+            ("speed", Value::Param("v_cut".into())),
             ("start_pos", v3(0.0064, 0.0, 0.002)),
             ("end_pos", v3(0.0736, 0.0, 0.002)),
             ("a", n(0.0025)),
@@ -154,7 +156,6 @@ pub fn build() -> Project {
             ("t_init", n(293.15)),
             ("h_conv", n(35.0)),
             ("h_fixture", n(40.0)),
-            ("clamp_mode", ch("Four corners pinned")),
             ("t_cool", n(2.5)),
             ("dt", n(0.15)),
             ("record_frames", yes()),
@@ -163,7 +164,7 @@ pub fn build() -> Project {
     if let Some(c) = b.p.comp_mut(weld) {
         c.size = Some([140.0, 78.0]);
     }
-    b.con(pins, "to", sheet, "slats");
+    b.con(pins, "to", sheet, "corners");
     b.con(laser, "region", sheet, "sheet");
     b.con(sheet, "sheet", weld, "part");
     b.con(gas_cool, "surface", weld, "thermal");
@@ -201,12 +202,17 @@ pub fn build() -> Project {
         }
         // Drive `Gantry` across the exact 67.2 mm laser cut length (0 -> 0.0672 m over 0..3.36 s),
         // then hold stationary during post-cut cooling instead of overshooting past the 80 mm sheet.
-        fk.set_motor(
+        // The arrival time at the end of the cut is t = 0.0672 / v_cut, so the gantry follows the
+        // case traverse speed (3.36 s at 20 mm/s, 1.68 s at 40 mm/s).
+        if let Some(gid) = fk.set_motor(
             &mut b.p,
             "Gantry",
             "Position",
             FnSpec::Table { pts: vec![[0.0, 0.0], [3.36, 0.0672], [6.0, 0.0672]] },
-        );
+        ) && let Some(c) = b.p.comp_mut(gid)
+        {
+            c.fn_exprs.insert("fn.table.1.x".into(), "0.0672 / v_cut".into());
+        }
     } else if let Ok((asm, _)) = build_kit_asset(
         "fibre_laser_shuttle",
         SizePreset::Default,
@@ -235,4 +241,23 @@ pub fn build() -> Project {
     s.out_dt = 0.15;
     s.gravity = [0.0; 3];
     b.p
+}
+
+/// Interface of four small boxes at the bottom corners of a `lx` x `2 hw` sheet (`x` in `{0, lx}`,
+/// `y = +-hw`, `z = 0`), each picking the corner surface node of the sheet only.
+fn corner_pins_iface(name: &str, lx: f64, hw: f64) -> GeomInterfaceDef {
+    let r = 1.0e-4;
+    let selectors = [0.0, lx]
+        .into_iter()
+        .flat_map(|x| [-hw, hw].into_iter().map(move |y| (x, y)))
+        .map(|(x, y)| GeomSelector::Box { min: [x - r, y - r, -r], max: [x + r, y + r, r] })
+        .collect();
+    GeomInterfaceDef {
+        name: name.into(),
+        entity_kind: GeomEntityKind::Face,
+        selectors,
+        surface_only: true,
+        frame_axis: None,
+        default_domain: None,
+    }
 }

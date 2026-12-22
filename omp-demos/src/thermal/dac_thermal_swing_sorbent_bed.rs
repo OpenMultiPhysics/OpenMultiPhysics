@@ -16,8 +16,8 @@ pub fn build() -> Project {
         "1D packed-bed Direct Air Capture Thermal-Swing Adsorption (TSA) column study (`echem_dac_sorbent`): \
          ambient air (400 ppm CO2, p_CO2 ≈ 40.5 Pa) flows at superficial velocity u_ads = 0.25 m/s through \
          a 0.25 m × 1.0 m² amine-silica sorbent bed (voidage ε = 0.42, q_max = 3.2 mol/kg, ΔH_ads = -62 kJ/mol, \
-         20 axial FV cells, Glueckauf Linear Driving Force kinetics) during a 600 s adsorption step at 298.15 K, \
-         followed by a 600 s thermal-swing desorption step at 373.15 K with u_purge = 0.05 m/s. Parametric \
+         20 axial FV cells, Glueckauf Linear Driving Force kinetics) during a 600 s adsorption step at 298.15 K (the AmbientAirFeed temperature), \
+         followed by a 600 s thermal-swing desorption step at 373.15 K (the SteamRegenHeat temperature) with u_purge = 0.05 m/s. Parametric \
          cases compare the Toth (1971) heterogeneous solid-amine isotherm against the classical Langmuir \
          isotherm. Analytic checks: adsorption heat release raises bed temperature slightly during capture, \
          heating to 373.15 K shifts equilibrium loading downward via van 't Hoff to desorb concentrated CO2, \
@@ -60,8 +60,6 @@ pub fn build() -> Project {
             ("voidage", n(0.42)),
             ("n_cells", i(20)),
             ("y_co2_ppm", n(400.0)),
-            ("t_ads", n(298.15)),
-            ("t_des", n(373.15)),
             ("t_ads_dur", n(600.0)),
             ("t_des_dur", n(600.0)),
             ("dt", n(10.0)),
@@ -72,6 +70,8 @@ pub fn build() -> Project {
     if let Some(c) = b.p.comp_mut(bed) {
         c.size = Some([140.0, 78.0]);
     }
+    // Adsorption temperature (298.15 K) is read from AmbientAirFeed and the desorption temperature (373.15 K)
+    // from SteamRegenHeat; the bed has no duplicate t_ads / t_des attributes.
     b.con(air_feed, "node", bed, "gas");
     b.con(regen_heat, "node", bed, "thermal");
 

@@ -7,7 +7,7 @@ pub fn build() -> Project {
         concat!(
             "A woven carbon ply (yarn cell 6.25 mm, [0/90/90/0], 0.25 mm plies) is draped by the fishnet algorithm over a half cylinder of radius 100 mm and length 300 mm (axis x, seed on the crest, 60 triangles around). The cases set the warp direction at the seed to 0, 45 and 90 degrees from the cylinder axis.
 ",
-            "Analytic check: a cylinder is developable, so the draped net has no shear. Warp along the axis (0 degrees) and around the circumference (90 degrees) drape the whole surface (6960 of 6960 triangles for 0 degrees, 2499 nodes) with a maximum shear of 5e-13 and 3e-13 degrees, and the most sheared element keeps the flat laminate (A11 = 79.05 MN/m, A12 = 2.795 MN/m, A66 = 7.0 MN/m, thickness 1.00 mm). At 45 degrees the net is rotated symmetrically with respect to the axis and the surface is covered to 98.3 %; the maximum shear angle is 1.95 degrees (mean 1.25 degrees), a discretization effect of the triangulated surface, instead of 0.",
+            "Analytic check: a cylinder is developable, so the draped net has no shear. Warp along the axis (0 degrees) and around the circumference (90 degrees) drape the whole surface (6960 of 6960 triangles for 0 degrees, 2499 nodes) with a maximum shear of 5e-13 and 3e-13 degrees, and the most sheared element keeps the flat laminate (A11 = 79.05 MN/m, A12 = 2.795 MN/m, A66 = 7.0 MN/m, thickness 1.00 mm). At 45 degrees the net is rotated symmetrically with respect to the axis and the surface is covered to 98.3 %; the maximum shear angle is 1.95 degrees (mean 1.25 degrees), a discretization effect of the triangulated surface, instead of 0. Model map: the WovenPly shell is a flat blank of the developed half cylinder (0.3 m x pi R = 0.314 m); the Fabric draping analysis builds the tool surface and the fishnet from its own attributes (surface, radius, length, cell, warp angle, plies; the seed is on the crest) and reads at most the shell material from the part, so the blank geometry does not change the result.",
         ),
     );
     let ply = b.add(
@@ -29,12 +29,10 @@ pub fn build() -> Project {
         ply,
         shell_asset(
             vec![geom_union(GeomOp::Rect { center: pv2([0.0, 0.0]), size: pv2([0.3, 0.314]), angle_deg: pnum(0.0) })],
-            vec![all_iface("domain"), near_iface("seed", [0.0, 0.0, 0.0])],
+            vec![all_iface("domain")],
             0.03,
         ),
     );
-    let sup = b.add("fixed_support", "CrestAnchor", 100.0, 160.0, &[]);
-    b.con(sup, "to", ply, "seed");
     let analysis = b.add(
         "solid_drape",
         "Cylinder ply",

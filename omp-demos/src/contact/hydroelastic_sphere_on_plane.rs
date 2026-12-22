@@ -19,7 +19,7 @@ pub fn build() -> Project {
          F_n = pi E_h delta^2 (R - delta/3) / d_ref, so at rest F_n = m g = 19.62 N requires a \
          penetration delta = 2.50 mm, a peak pressure E_h delta / d_ref = 25.0 kPa and a patch area \
          pi (2 R delta - delta^2) = 1.55e-3 m^2 ('Contact | max_penetration', 'peak_pressure', \
-         'patch_area', 'fz'). Doubling E_h reduces delta by sqrt(2).",
+         'patch_area', 'fz'). Doubling E_h reduces delta by sqrt(2). The FloorSlab is only a visual of the plane z = 0 (fixed, no collision); the contact acts on the analytic ground plane.",
     );
 
     let ball = b.add(
@@ -36,6 +36,16 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(ball, sphere_asset("Ball", [0.0; 3], 0.10));
+
+    // Visual floor only (fixed, no collision): the contact below acts on the analytic plane z = 0, the top face of this slab.
+    let floor = b.add(
+        "body",
+        "FloorSlab",
+        140.0,
+        360.0,
+        &[("fixed", yes()), ("collide", no()), ("pos", v3(0.0, 0.0, -0.01))],
+    );
+    b.set_geom(floor, box_asset("FloorSlab", [0.0; 3], [0.6, 0.6, 0.02], [0.0; 3]));
 
     b.add(
         "hydroelastic_contact",

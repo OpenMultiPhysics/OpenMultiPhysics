@@ -25,6 +25,9 @@ use omp_core::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective,
 /// - Steady-state SiC junction temperature:
 ///   T_j = T_cool + (P_inv + P_cu) / coolant_ua + P_inv * (R_jc / 6 + r_tim_inv)
 ///   with R_jc = 0.0583 K/W per switch (0.00972 K/W module equivalent) -> T_j ~ 45 + 10 + 73 = 128 C <= 135 C.
+/// - The run (60 ms) is far shorter than the thermal time constants, so T_j is evaluated from the window-averaged losses with the
+///   formula above (the inverter heat interface is deliberately unwired); the circuit's own Foster model only supplies the
+///   temperature feedback of R_ds,on.
 /// - Coolant pump parasitic power scales as P_pump = 30 * (coolant_ua / 150)^2.5 W (30 W at 150 W/K up to
 ///   610 W at 500 W/K), creating a genuine Pareto trade-off between maximizing net drive efficiency (~93-94.5 %)
 ///   and minimizing SiC junction temperature (~79-135 C).
@@ -47,7 +50,14 @@ Analytic check: switching loss scales linearly with switching frequency (P_sw = 
 ≈ 294 W at 28 kHz), conduction loss is P_cond ≈ 3·I_rms²·R_ds,on(T_j) ≈ 390 W at I_rms ≈ 134 A, motor copper loss \
 is P_cu = 3·I_rms²·R_s ≈ 2.42 kW, and steady-state junction temperature follows \
 T_j = T_cool + (P_inv + P_cu)/UA + P_inv·(R_jc/6 + R_tim). At nominal (16 kHz, 0.12 K/W TIM, 300 W/K coolant): \
-P_mech = 50.27 kW, P_inv ≈ 560 W, T_j ≈ 128 °C (≤ 135 °C), and net drive efficiency ≈ 93.8 %.",
+P_mech = 50.27 kW, P_inv ≈ 560 W, T_j ≈ 128 °C (≤ 135 °C), and net drive efficiency ≈ 93.8 %.\n\n\
+Thermal modelling choice: the run is an electrical-time-scale study (60 ms), much shorter than the thermal time constants of the \
+module and the stator (the 12 kJ/K StatorCore with 300 W/K has τ ≈ 40 s), so the junction temperature is not read from the \
+simulated thermal states. The inverter heat interface is left unwired: the switching model keeps its own Foster junction model on \
+the equivalent case-to-ambient resistance r_ca = 6·(r_tim_inv + 1/coolant_ua) (a screening value), the inverter losses are the \
+run-averaged 'total loss (average)' of the converter, and the steady-state T_j above is evaluated from those losses and the \
+motor copper loss with the given thermal resistances. Wire the inverter heat interface to a thermal network for a transient \
+thermal study.",
     );
 
     b.note(

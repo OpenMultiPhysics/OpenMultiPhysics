@@ -274,7 +274,6 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
         "cfd_drone" => {
             let y = |k: usize| 230.0 * k as f32;
             h.at("Battery", 0.0, 330.0)
-                .at("Battery Ri", 170.0, 330.0)
                 .at("Battery current", 340.0, 330.0)
                 .at("GND", 300.0, 1120.0);
             h.via("Battery", "GND", &[(0.0, 1120.0)]);
@@ -294,7 +293,9 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
                 h.via(&format!("Motor {k}"), "Airframe", &[(860.0, yk - 50.0)]);
             }
             h.at("Airframe", 1520.0, 345.0).size("Airframe", 70.0, 940.0);
-            h.at("Air", 1520.0, -420.0).at("Airframe flow", 1520.0, -255.0);
+            h.at("Air", 1520.0, -420.0).at("Airframe flow", 1520.0, -255.0).at("Launch pad flow", 1740.0, -255.0);
+            // the pad's flow object runs down the right edge of the map, clear of the sensor column
+            h.via("Launch pad flow", "Launch pad", &[(1900.0, -255.0), (1900.0, 900.0)]);
             h.at("FlightControllerIMU", 1740.0, 360.0).size("FlightControllerIMU", 112.0, 52.0);
             h.at("Height", 1740.0, 600.0).at("Guide rail", 1520.0, 1120.0).at("Ground", 1520.0, 1270.0).at(
                 "Launch pad",
@@ -704,6 +705,8 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             // Optional/bottom probes aligned under their parent bodies.
             h.at("HousingVibrationIMU", 540.0, 440.0).size("HousingVibrationIMU", 116.0, 52.0);
             h.at("ShellEdgeProbe", 920.0, 440.0).size("ShellEdgeProbe", 76.0, 48.0);
+            h.at("BearingForce", 350.0, 440.0).size("BearingForce", 76.0, 48.0);
+            h.at("WhineRadiation", 730.0, 440.0).size("WhineRadiation", 112.0, 64.0);
         }
         "wind_gearbox_grid_fault_wec" => {
             // Lane 1 (control, grid fault, PLL/Park, phase monitors).

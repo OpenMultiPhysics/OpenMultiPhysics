@@ -15,8 +15,10 @@ to 5 mm in 30 steps with eta = 1e-7 m, 'Arc length (dissipation)' constrains the
 regularization. Analytic check (corrected beam theory, Williams 1989): C = 8 (a + chi h)^3 / (E11 b h^3) and P = b sqrt(E11 h^3 G_Ic / 12) / (a + chi h) give a peak load of 63.03 N and an \
 initial compliance of 3.078e-5 m/N (the FE value is 3.066e-5, -0.4 %). The peak load is 62.76 N (-0.4 %) with arc length, 62.59 N (-0.7 %) with arc length and viscosity, 63.27 N (+0.4 %) with displacement control; \
 the maximum deviation of the propagation branch from beam theory is 5.9 %, 10.5 % and 13.9 % (the viscosity and the coarser displacement steps bias the softening branch upward). Energy balance: the dissipated \
-energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %.",
+energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %. Model map: the FE part (a solid strip: the delamination a0 is only modelled by the cohesive elements of the analysis) carries the material; the clamp and the opening load (the path control steps the load-point displacement or the load up to the 63.03 N peak) are set by the attributes of the Cohesive zone 2D analysis (length, arm_h, width, a0, material, cohesive law, path control), which read only the material from the part, so there are no separate force or support components.",
     );
+    // Specimen: length L, arm thickness h, width w, initial crack a0 (the analysis attributes).
+    let (len, arm, w, a0) = (0.1, 1.5e-3, 0.02, 0.03);
     let part = b.add(
         "fe_solid",
         "DcbBeam",
@@ -24,27 +26,16 @@ energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %.",
         160.0,
         &[("element", ch("Tetra 10 (corotational)")), ("E", n(135.3e9)), ("nu", n(0.24))],
     );
-    b.set_geom_mesh(
-        part,
-        solid_box_asset(
-            [0.0, 0.0, 0.0],
-            [0.1, 0.003, 0.02],
-            vec![
-                all_iface("domain"),
-                plane_iface("clamp", [0.1, 0.0, 0.0], [1.0, 0.0, 0.0]),
-                plane_iface("tip", [0.0, 0.003, 0.0], [0.0, 1.0, 0.0]),
-            ],
-            0.005,
-        ),
-        ElemShape::Tet10,
+    let beam = solid_box_asset(
+        [0.0, 0.0, 0.0],
+        [len, 2.0 * arm, w],
+        vec![
+            all_iface("domain"),
+            // Opening loads on the top and bottom edge lines of the loaded end.
+        ],
         0.005,
-        0.005,
-        1.3,
     );
-    let sup = b.add("fixed_support", "EndClamp", 100.0, 110.0, &[]);
-    let load = b.add("force", "OpeningLoad", 100.0, 220.0, &[("dir", v3(0.0, 63.0, 0.0))]);
-    b.con(sup, "to", part, "clamp");
-    b.con(load, "to", part, "tip");
+    b.set_geom_mesh(part, beam, ElemShape::Tet10, 0.005, 0.005, 1.3);
     let analysis = b.add(
         "solid_cohesive_2d",
         "DCB specimen",
@@ -52,10 +43,10 @@ energy 0.1703 J (arc length) matches G_Ic b Delta-a = 0.1689 J within 1 %.",
         160.0,
         &[
             ("specimen", ch("DCB (mode I)")),
-            ("length", n(0.1)),
-            ("arm_h", n(1.5e-3)),
-            ("width", n(0.02)),
-            ("a0", n(0.03)),
+            ("length", n(len)),
+            ("arm_h", n(arm)),
+            ("width", n(w)),
+            ("a0", n(a0)),
             ("e11", n(135.3e9)),
             ("e22", n(9.0e9)),
             ("g12", n(5.2e9)),

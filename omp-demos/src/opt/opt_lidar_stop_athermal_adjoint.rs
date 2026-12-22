@@ -164,7 +164,9 @@ monolithic Invar-36.",
     if let Some(c) = b.p.comp_mut(mirror) {
         c.material = Some(mat_gold.id.clone());
     }
-    b.con(mirror, "frame", bench, "frame");
+    let mirror_mount = b.add("fixed_joint", "MirrorBenchMount", 60.0, 260.0, &[]);
+    b.con(mirror_mount, "A", mirror, "frame");
+    b.con(mirror_mount, "B", bench, "frame");
 
     // ------------------------------------------------------------------ 3D thermo-elastic coaxial hollow OpticalBarrel (L_1 = 120 mm)
     let barrel = b.add(

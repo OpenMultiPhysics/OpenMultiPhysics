@@ -73,7 +73,8 @@ pub fn build() -> Project {
              anchor, or {:.3} N excluding the {:.3} N half-element mass lumped directly on each pin) while \
              horizontal reactions cancel to zero by 3-fold symmetry; (3) elastic elongation ({:.1} mm) visibly \
              drops Junction by {:.1} mm to z_eq ~= {:.3} m with horizontal tension H ~= {h_tens:.2} N and \
-             upper-anchor tension T_top = sqrt(H^2 + Rz^2) ~= {t_top:.2} N (matching Anchor1..3 | reaction |F|).",
+             upper-anchor tension T_top = sqrt(H^2 + Rz^2) ~= {t_top:.2} N (matching Anchor1..3 | reaction |F|). \
+             The AnchorPost bodies are fixed visuals of the supports: the cable ends are pinned at the post tops by the Anchor supports (which also provide the reaction channels), not by the posts.",
             3.0 * w_branch,
             rz_each - (w_branch / 16.0),
             w_branch / 16.0,

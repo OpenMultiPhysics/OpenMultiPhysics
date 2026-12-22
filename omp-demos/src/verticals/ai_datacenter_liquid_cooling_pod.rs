@@ -16,10 +16,12 @@ use omp_core::delphi_dc::DELPHI_MODES;
 /// - Total pod IT power ~450–480 kW (4 × 120 kW peak); liquid capture ~80 % (~370–385 kW),
 ///   residual air rejection ~20 % (~90–96 kW).
 /// - Steady-state liquid energy balance: DryCooler heat + HeatReuseHX heat = ∑ Q_coldplate + ∑ P_pump_loss.
+///   The `ReuseHeatPump` compressor work is outside this balance: the heat pump lifts the HeatReuseHX
+///   heat to the district tank, `Q_cond = Q_evap + W_comp` with `Q_evap` taken from `ReuseWall`, and the
+///   compressor electrical power is not drawn from a pod electrical bus (no PUE accounting in the model).
 /// - When `CDU_Pump_A` trips at t = 300 s, `PumpAFlowSensor` drops below 80 L/min, `CDU_FailoverFSM`
 ///   latches `active`, and `StandbyRamp` (200 rpm/s) brings `CDU_Pump_Standby` to 3000 rpm in 15 s,
 ///   restoring manifold flow and keeping all GPU junctions safely below 85 °C (358.15 K).
-/// - Facility PUE contribution & heat-reuse COP/exergy KPIs match `omp_core::apps::datacenter::solve_pod_steady`.
 pub fn build() -> Project {
     let mut b = B::new(
         "AI data-center liquid cooling pod - 4x120 kW racks, N+1 CDU pump trip and heat reuse",
@@ -36,7 +38,9 @@ and StandbyActuator to ramp CDU_Pump_Standby to 3000 rpm in 15 s, keeping all GP
 booster heat pump that charges the warm-water DistrictHeatTank (th_mass) feeding the 60 °C district \
 heating return header. GPU_SolderLife (ctl_life_solder) evaluates SAC305 package cycling life on Rack 4. \
 Analytic checks: liquid heat rejection (DryCooler + HeatReuseHX) closes against cold-plate load plus \
-pump losses; parallel rack flow splits inversely with branch Δp (60–69 kPa rated).",
+pump losses; parallel rack flow splits inversely with branch Δp (60–69 kPa rated). The heat-pump compressor work \
+is not part of that liquid-loop balance: it only adds to the district-side heat (Q_cond = Q_evap + W_comp into \
+DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
     );
 
     let t_sup = 308.15; // 35 °C ASHRAE W4 supply

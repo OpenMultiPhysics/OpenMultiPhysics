@@ -1243,7 +1243,7 @@ pub fn build() -> Project {
 
     b.p.cases.cases = vec![
         Case { name: case_labels.0.into(), active: true },
-        Case { name: case_labels.1.into(), active: false },
+        Case { name: case_labels.1.into(), active: true },
     ];
     b.p.cases.params = vec![CaseParam {
         name: "m_wp".into(),

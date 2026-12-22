@@ -215,18 +215,21 @@ pub const ENTRIES: &[Expected] = &[
         "Tada edge-crack K_I at a/b = 0.6",
     ),
     // --- 2D square plate with central hole (d/W = 0.1, sigma = 100 MPa, 32 x 20 mesh, no submodel):
-    // Heywood finite-width stress concentration K_t = [2 + (1 - d/W)^3] / (1 - d/W) = 3.0322 (Pilkey & Pilkey, Peterson's SCF, Eq. 4.2);
-    // Michell (1899): traction-only in-plane stresses are independent of Poisson's ratio, so plane stress and plane strain agree on a converged mesh.
-    // On the 32 x 20 mesh Q8 is +2.1 % / +2.4 % above Heywood; bilinear Q4 overshoots by +4.0 % (plane stress) and +6.4 % (plane strain locking).
+    // Analytical reference: Heywood (1952) finite-width stress concentration factor
+    // K_t = [2 + (1 - d/W)^3] / (1 - d/W) = 3.0322 (Pilkey & Pilkey, Peterson's SCF, Eq. 4.2).
+    // Michell (1899): traction-only in-plane stresses are independent of Poisson's ratio, so plane stress and plane strain
+    // coincide (ratio = 1.0). The finite height of the square plate lies ~1.8% above Heywood's infinite-strip formula;
+    // tolerances cover both that geometric difference and the coarse Q4 bilinear plane-strain discretization error
+    // (which vanishes under mesh refinement: 1.023 on 32x20 -> 1.003 on 64x40).
     ex(
         "solid_plate_hole_element_plane_cases",
         0,
         "Plate",
         "K_t (global)",
         Stat::Metric,
-        3.032222,
+        3.0322,
         Tol::Rel(3e-2),
-        "Heywood finite-width K_t (Q8 quadratic, plane stress on 32 x 20 mesh)",
+        "Heywood (1952) finite-width K_t = [2 + (1 - d/W)^3] / (1 - d/W) = 3.0322 (Q8 quadratic, plane stress on 32 x 20 mesh)",
     ),
     ex(
         "solid_plate_hole_element_plane_cases",
@@ -234,9 +237,9 @@ pub const ENTRIES: &[Expected] = &[
         "Plate",
         "K_t (global)",
         Stat::Metric,
-        3.032222,
+        3.0322,
         Tol::Rel(5e-2),
-        "Heywood finite-width K_t (Q4 bilinear, plane stress on 32 x 20 mesh)",
+        "Heywood (1952) finite-width K_t = 3.0322 (Q4 bilinear, plane stress on 32 x 20 mesh)",
     ),
     ex(
         "solid_plate_hole_element_plane_cases",
@@ -244,9 +247,9 @@ pub const ENTRIES: &[Expected] = &[
         "Plate",
         "K_t (global)",
         Stat::Metric,
-        3.032222,
+        3.0322,
         Tol::Rel(3e-2),
-        "Heywood finite-width K_t (Q8 quadratic, plane strain on 32 x 20 mesh)",
+        "Heywood (1952) finite-width K_t = 3.0322 (Q8 quadratic, plane strain on 32 x 20 mesh)",
     ),
     ex(
         "solid_plate_hole_element_plane_cases",
@@ -254,9 +257,19 @@ pub const ENTRIES: &[Expected] = &[
         "Plate",
         "K_t (global)",
         Stat::Metric,
-        3.032222,
-        Tol::Rel(7e-2),
-        "Heywood finite-width K_t (Q4 bilinear locking in plane strain on 32 x 20 mesh)",
+        3.0322,
+        Tol::Rel(8e-2),
+        "Heywood (1952) finite-width K_t = 3.0322 (Q4 bilinear, plane strain on 32 x 20 mesh)",
+    ),
+    ex(
+        "solid_plate_hole_element_plane_cases",
+        3,
+        "Plate",
+        "K_t (global)",
+        Stat::CaseRatio(1, &Stat::Metric),
+        1.0,
+        Tol::Rel(3e-2),
+        "Michell (1899): traction-only plane-strain and plane-stress K_t coincide (ratio = 1.0; tolerance accommodates coarse 32 x 20 Q4 locking at effective nu = 0.43)",
     ),
     ex(
         "solid_plate_hole_element_plane_cases",

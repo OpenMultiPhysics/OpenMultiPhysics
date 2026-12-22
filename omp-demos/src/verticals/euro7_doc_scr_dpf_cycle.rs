@@ -24,41 +24,21 @@ pub fn build() -> Project {
          (2 g soot loading) against a soot-loaded DPF (12 g soot loading). Analytic checks: CO lights \
          off sharply above T50_CO ≈ 450–500 K (> 95% conversion at high temperature), NH3-SCR reaches \
          strong deNOx conversion across 520–700 K, and Darcy DPF backpressure Δp_DPF increases \
-         monotonically with both temperature (gas viscosity/velocity) and soot-cake mass (12 g vs 2 g).",
+         monotonically with both temperature (gas viscosity/velocity) and soot-cake mass (12 g vs 2 g). \
+         This is a standalone Static sweep: the brick evaluates its own inlet-temperature sweep, so it has no upstream \
+         gas source, manifold or thermal node wired (those only act in a Transient gas network with the outlet wired).",
     );
 
     b.note(
         60.0,
         35.0,
-        "Euro-7 DOC + NH3-SCR + DPF sweep (380–760 K, 0.08 kg/s): ExhaustInlet -> ExhaustManifold -> Euro7Aftertreatment <- ThermalSweepMax (2 g vs 12 g soot).",
-    );
-
-    let exh_in = b.add(
-        "gas_ambient",
-        "ExhaustInlet",
-        100.0,
-        200.0,
-        &[("p", fc(101_325.0)), ("T", fc(380.0))],
-    );
-    let plenum = b.add(
-        "gas_volume",
-        "ExhaustManifold",
-        250.0,
-        200.0,
-        &[("v", n(0.00225)), ("p0", n(101_325.0)), ("T0", n(380.0))],
-    );
-    let t_sweep = b.add(
-        "th_temperature",
-        "ThermalSweepMax",
-        440.0,
-        335.0,
-        &[("T", fc(760.0))],
+        "Euro-7 DOC + NH3-SCR + DPF standalone light-off sweep (380-760 K inlet temperature, 0.08 kg/s, 2 g vs 12 g soot). The brick runs self-contained; its gas and thermal interfaces are left open (wire gas and gas_out into a Transient gas network for live flow).",
     );
 
     let brick = b.add(
         "echem_catalyst_brick",
         "Euro7Aftertreatment",
-        440.0,
+        100.0,
         200.0,
         &[
             ("mode", ch("DOC + SCR + DPF Train")),
@@ -79,9 +59,6 @@ pub fn build() -> Project {
     if let Some(c) = b.p.comp_mut(brick) {
         c.size = Some([144.0, 78.0]);
     }
-    b.con(exh_in, "node", plenum, "a");
-    b.con(plenum, "b", brick, "gas");
-    b.con(t_sweep, "node", brick, "thermal");
 
     b.p.cases.cases = vec![
         Case { name: "Clean DPF (2 g soot)".into(), active: true },

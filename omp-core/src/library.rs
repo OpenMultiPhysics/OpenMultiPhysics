@@ -1295,7 +1295,9 @@ fn build_library() -> Vec<CompDef> {
 /// before running standalone (no live step-by-step co-simulation across those wires).
 fn apply_import_only_descriptions(defs: &mut [CompDef]) {
     for d in defs {
-        if let Some(desc) = import_only_description(d.kind) {
+        if let Some(desc) =
+            crate::domain_registry::import_only_description(d.kind).or_else(|| import_only_description(d.kind))
+        {
             d.description = desc;
         }
     }
@@ -1561,6 +1563,11 @@ pub fn interface_points(c: &Component) -> Vec<(InterfaceDef, [f32; 2], [f32; 2])
 /// Thermal boundary conditions and loads.
 const THERMAL_KINDS: &[&str] = &["temperature_bc", "heat_flux_bc", "convection_bc", "radiation_bc", "heat_source"];
 
+/// Structured result-channel metadata declared by the owning domain for `kind` (empty if none).
+pub fn channels_of(kind: &str) -> &'static [CompChannelSpec] {
+    crate::domain_registry::channels_for(kind)
+}
+
 impl CompDef {
     /// Physics types the component belongs to: acoustic components (`ac_*`, the WBM analysis),
     /// electrical ones (`el_*` circuits, drives and power electronics, electrostatic potentials;
@@ -1568,6 +1575,9 @@ impl CompDef {
     /// mechanics too), thermal loads and conditions, and mechanics for the rest. FE solid parts
     /// carry all three of mechanics, thermal and electric (their physics attribute).
     pub fn physics(&self) -> Vec<Physics> {
+        if let Some(p) = crate::domain_registry::physics_for(self) {
+            return p;
+        }
         let k = self.kind;
         if crate::pde::field2d::is_pde(k) {
             return vec![Physics::Acoustics, Physics::Electric, Physics::Thermal];

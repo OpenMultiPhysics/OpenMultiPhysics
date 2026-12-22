@@ -228,6 +228,22 @@ impl ParamDef {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompChannelSpec {
+    pub name: &'static str,
+    pub unit: &'static str,
+    pub summary: &'static str,
+}
+
+/// Optional declarative metadata contributed by a domain for one component kind without breaking
+/// existing `CompDef` struct literals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompMeta {
+    pub channels: &'static [CompChannelSpec],
+    pub physics: &'static [Physics],
+    pub import_only: Option<&'static str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CompDef {
     pub kind: &'static str,

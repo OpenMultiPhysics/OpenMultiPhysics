@@ -980,12 +980,6 @@ impl Built {
     /// before sampling [`Built::channels`].
     pub fn flush_deferred_outputs(&mut self) {
         self.domains.flush_all_outputs();
-        if let Some(g) = self.gas_mut() {
-            g.flush_outputs();
-        }
-        if let Some(h) = self.hyd_mut() {
-            h.flush_outputs();
-        }
     }
 
     /// True when any active subsystem will read result channel buffers at the next macro step

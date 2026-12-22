@@ -34,14 +34,14 @@
 //! * K. Svanberg, "The method of moving asymptotes—a new method for structural optimization",
 //!   Int. J. Numer. Meth. Eng. 24:359–373, 1987.
 
-use super::amg::{Amg, AmgOptions, Coarsening, Cycle, Prolongation, Smoother};
-use super::direct::Reduction;
-use super::krylov::{SolverOptions, cg};
-use super::precond::Jacobi;
-use super::sparse::CsrMatrix;
+use crate::pde::amg::{Amg, AmgOptions, Coarsening, Cycle, Prolongation, Smoother};
+use crate::pde::direct::Reduction;
+use crate::pde::krylov::{SolverOptions, cg};
+use crate::pde::precond::Jacobi;
+use crate::pde::sparse::CsrMatrix;
 use crate::exec::{ParSparseLlt as Llt, ParSymbolicLlt as SymbolicLlt};
 use crate::geom::implicit::{DomainRole, Implicit3D, MultiRegionImplicit3D};
-use crate::topopt::mma::{
+use super::mma::{
     DrawDirectionFilter, LangelaarAmFilter, LocalVolumeCapFilter, MmaConfig, MmaSolver, VirtualPoissonVoidConstraint,
 };
 use faer::Mat;
@@ -599,9 +599,9 @@ impl TopOptProblem {
     }
 
     /// Builds a 2D continuum SIMP problem directly from a rasterized CAD domain mask
-    /// ([`crate::topopt::CadDomainMask2D`]), preserving keep-in/keep-out passive regions,
+    /// ([`super::CadDomainMask2D`]), preserving keep-in/keep-out passive regions,
     /// fixed mount cells, and distributed downward loads.
-    pub fn from_cad_mask_2d(mask: &crate::topopt::CadDomainMask2D, vol_frac: f64, r_min: f64) -> Self {
+    pub fn from_cad_mask_2d(mask: &super::CadDomainMask2D, vol_frac: f64, r_min: f64) -> Self {
         let nx = mask.nx.max(4);
         let ny = mask.ny.max(2);
         let ne = nx * ny;
@@ -1038,9 +1038,9 @@ impl TopOptProblem {
         Ok(Self::from_cad_mask_3d(&mask, vol_frac, r_min))
     }
 
-    /// Builds a 3D H8 continuum SIMP problem directly from a [`crate::topopt::CadDomainSdf3D`].
+    /// Builds a 3D H8 continuum SIMP problem directly from a [`super::CadDomainSdf3D`].
     pub fn from_cad_sdf_3d(
-        cad: &crate::topopt::CadDomainSdf3D,
+        cad: &super::CadDomainSdf3D,
         nx: usize,
         ny: usize,
         nz: usize,
@@ -2846,7 +2846,7 @@ mod tests {
             let n = p.node_idx_3d(p.nx, iy, p.nz);
             load2[3 * n + 1] = 1.0 / (ny + 1) as f64;
         }
-        let am = LangelaarAmFilter::new_3d(p.nx, p.ny, p.nz, crate::topopt::mma::BuildDirection::PosZ).unwrap();
+        let am = LangelaarAmFilter::new_3d(p.nx, p.ny, p.nz, super::mma::BuildDirection::PosZ).unwrap();
         let cfg = TopOptConfig {
             primary_load_weight: Some(1.0),
             extra_loads: vec![(load2, 0.7)],

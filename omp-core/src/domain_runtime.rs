@@ -1393,6 +1393,10 @@ impl DomainRuntime for GasRt {
         self.net.out.as_slice()
     }
 
+    fn flush_outputs(&mut self) {
+        GasRt::flush_outputs(self);
+    }
+
     fn reset_capability(&self) -> ResetCapability {
         ResetCapability::Unsupported
     }
@@ -1511,6 +1515,10 @@ impl DomainRuntime for HydRt {
 
     fn output_slice(&self) -> &[f64] {
         self.out.as_slice()
+    }
+
+    fn flush_outputs(&mut self) {
+        HydRt::flush_outputs(self);
     }
 
     fn reset_capability(&self) -> ResetCapability {

@@ -66,7 +66,6 @@ pub mod rf;
 pub mod rf_topopt_comps;
 pub mod solid;
 pub mod space;
-pub mod topopt;
 pub mod vibroacoustic;
 pub mod vibroacoustic_cavity;
 pub mod weakform;

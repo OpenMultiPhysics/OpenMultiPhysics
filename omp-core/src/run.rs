@@ -3017,6 +3017,24 @@ fn try_run_standalone(
             return true;
         }
     }
+    let mut reg_lines = Vec::new();
+    if let Some(outcome) = crate::domain_registry::try_run_standalone(project, case, cancel, progress, &mut |s| {
+        reg_lines.push(s.to_string());
+    }) {
+        for line in reg_lines {
+            lg.say(line);
+        }
+        match outcome {
+            Ok(new_res) => {
+                *res = new_res;
+                finish_standalone_case(project, res, t0, lg, Ok(()), compute_cad_kpis, kpi_only);
+            }
+            Err(err) => {
+                finish_standalone_case(project, res, t0, lg, Err(err), compute_cad_kpis, kpi_only);
+            }
+        }
+        return true;
+    }
     false
 }
 

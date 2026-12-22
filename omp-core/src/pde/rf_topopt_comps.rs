@@ -4,7 +4,7 @@
 //! | Kind | Physics core | Outputs |
 //! |---|---|---|
 //! | `rf_waveguide_2d` | 2D FEM Helmholtz + UPML + TF/SF wave ports ([`super::rf`]) | `|S11| (dB)`, `|S21| (dB)`, `|S11|^2 + |S21|^2` passivity check, 2D complex field |
-//! | `topopt_simp_2d` | 2D Q4 SIMP compliance topology optimization ([`super::topopt`]) | `compliance` iteration history, final `volume fraction`, 2D density field |
+//! | `topopt_simp_2d` | 2D Q4 SIMP compliance topology optimization ([`crate::topopt::pde_kernel`]) | `compliance` iteration history, final `volume fraction`, 2D density field |
 //!
 //! # Governing equations (SI units)
 //!
@@ -30,7 +30,7 @@ use super::rf::{
     Polarization, WR90_WIDTH_M, WaveguideConfig, WaveguideRegion, cutoff_frequency, slab_fabry_perot_exact,
     solve_waveguide_single,
 };
-use super::topopt::{
+use crate::topopt::pde_kernel::{
     PlaneMode, TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater, elem_strain_energies,
     measure_non_discreteness, solve_topopt,
 };

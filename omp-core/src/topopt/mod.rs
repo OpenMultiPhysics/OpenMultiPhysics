@@ -39,6 +39,7 @@ pub mod eval_wave;
 pub mod map_extract;
 pub mod mma;
 pub mod orchestrator;
+pub mod pde_kernel;
 
 pub use cad_geom::{
     CadDomainMask2D, CadDomainSdf3D, build_surface_mesh_preview, build_surface_mesh_preview_multi,
@@ -50,7 +51,7 @@ pub use cad_geom::{
 pub use comps::{channel_notes, defs, specific_help, validate};
 pub use driver::{DensityMmaConfig, DensityMmaEval, DensityMmaOutcome, LuCache};
 
-pub use crate::pde::topopt::{
+pub use pde_kernel::{
     CadDomainMask3D, DensityFilterHook, TopOptConfig, TopOptFilter, TopOptProblem, TopOptResult, TopOptSolver,
     TopOptUpdater, elem_von_mises, eval_compliance_and_sensitivity_with_config, solve_topopt, solve_topopt_with_config,
 };

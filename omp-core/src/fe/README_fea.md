@@ -2,7 +2,7 @@
 
 [Root README](../../../README.md) · [User Manual](../../README.md) · [Bibliography](../../../BIBLIOGRAPHY.md)
 
-This manual covers OpenMultiPhysics's structural and continuum finite-element capabilities: Chrono::FEA line, shell, and solid parts (geometry, meshing, contact, electrostatics, and modal reduction), Peridynamics, rigid and distributing couplings (RBE2/RBE3), the pure-Rust small-strain solid structural toolkit (`solid_*`), composite laminate mechanics (Classical Laminate Theory), ASME BPVC Section VIII Division 2 stress linearization and structural post-processing, fatigue/life/reliability monitors (`ctl_life_*`), crashworthiness and Johnson–Cook viscoplasticity (`omp-core/src/impact/`), soft robotics and superelastic Nitinol (`omp-core/src/soft/`), multi-physics topology optimization (`omp-core/src/topopt/` and `omp-core/src/pde/topopt.rs`), and the pure-Rust continuum PDE toolkit (`omp-core/src/pde/`). All quantities use SI units unless noted otherwise.
+This manual covers OpenMultiPhysics's structural and continuum finite-element capabilities: Chrono::FEA line, shell, and solid parts (geometry, meshing, contact, electrostatics, and modal reduction), Peridynamics, rigid and distributing couplings (RBE2/RBE3), the pure-Rust small-strain solid structural toolkit (`solid_*`), composite laminate mechanics (Classical Laminate Theory), ASME BPVC Section VIII Division 2 stress linearization and structural post-processing, fatigue/life/reliability monitors (`ctl_life_*`), crashworthiness and Johnson–Cook viscoplasticity (`omp-core/src/impact/`), soft robotics and superelastic Nitinol (`omp-core/src/soft/`), multi-physics topology optimization (`omp-core/src/topopt/` and `omp-core/src/topopt/pde_kernel.rs`), and the pure-Rust continuum PDE toolkit (`omp-core/src/pde/`). All quantities use SI units unless noted otherwise.
 
 ---
 
@@ -189,9 +189,9 @@ Pure-Rust constitutive and coupled study modules for elastomeric soft actuators,
 
 ---
 
-## Topology optimization (`omp-core/src/topopt/` & `omp-core/src/pde/topopt.rs`)
+## Topology optimization (`omp-core/src/topopt/` & `omp-core/src/topopt/pde_kernel.rs`)
 
-OpenMultiPhysics provides both a structured-grid SIMP solver (`omp-core/src/pde/topopt.rs`) and a unified multi-physics implicit & continuum topology optimization platform (`omp-core/src/topopt/`).
+OpenMultiPhysics provides both a structured-grid SIMP solver (`omp-core/src/topopt/pde_kernel.rs`) and a unified multi-physics implicit & continuum topology optimization platform (`omp-core/src/topopt/`).
 
 ### Four unified parametrizations (`TopOptMode`)
 

@@ -15,7 +15,7 @@ use crate::geom::{BoolOpOrMod, GeomInterfaceDef, GeomOp, GeomSelector, GeometryA
 use crate::library::{self, Domain};
 use crate::model::{Component, Project, Value};
 use crate::pde::rf_topopt_comps::{RF_WAVEGUIDE_2D, TOPOPT_SIMP_2D};
-use crate::pde::topopt::{PlaneMode, TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater};
+use super::pde_kernel::{PlaneMode, TopOptFilter, TopOptProblem, TopOptSolver, TopOptUpdater};
 
 use super::cad_geom::{CadDomainSdf3D, cad_assembly_to_domain_2d, cad_assembly_to_multiregion_sdf_3d};
 use super::comps::is_topopt_comp;

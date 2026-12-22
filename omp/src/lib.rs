@@ -31,8 +31,9 @@ pub mod pde {
         LinearSolverConfig, Method, PrecondKind, Preconditioner, Prolongation, RsInterpolation, RsOptions, Smoother,
         SolveStats, SolverOptions, Ssor, StopReason, accel, amg, ams, assembly, bicgstab, cg, cocg, dg, direct, eigen,
         field2d, fvm, gmres, krylov, linsolve, maxwell, mesh, minres, mixed, precond, quad, rf, rf_topopt_comps, rsamg,
-        solid, space, sparse, topopt, vibroacoustic, vibroacoustic_cavity, weakform, weakform_ast,
+        solid, space, sparse, vibroacoustic, vibroacoustic_cavity, weakform, weakform_ast,
     };
+    pub use omp_core::topopt::pde_kernel as topopt;
 
     #[cfg(not(target_arch = "wasm32"))]
     pub mod gpu {

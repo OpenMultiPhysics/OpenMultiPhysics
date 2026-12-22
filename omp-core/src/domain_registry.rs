@@ -10,12 +10,27 @@
 //! `engine` layer: depends on `kernel` (`issue`), `schema` (`comp_def`, `model`), and migrated
 //! `domains` modules.
 
-use crate::comp_def::CompDef;
+use crate::comp_def::{CompChannelSpec, CompDef, Physics};
 use crate::issue::Issue;
 use crate::model::Project;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
+
+/// Predicate selecting whether a registered domain's standalone runner handles `project`.
+pub type StandaloneMatchFn = fn(&Project) -> bool;
+
+/// Standalone solver callback invoked by [`crate::run`] when no Chrono system is required.
+pub type StandaloneRunFn = fn(
+    &Project,
+    usize,
+    &AtomicBool,
+    &mut dyn FnMut(f32),
+    &mut dyn FnMut(&str),
+) -> Result<crate::run::CaseResult, String>;
+
+/// Optional assembly hook invoked with the mutable assembly context [`crate::assemble::Ctx`].
+pub type AssembleHookFn = fn(&mut crate::assemble::Ctx, &Project) -> Result<(), String>;
 
 /// Static metadata and lifecycle hooks for one physics domain.
 #[derive(Clone, Copy)]
@@ -36,6 +51,20 @@ pub struct DomainDescriptor {
     pub channel_notes: Option<fn(&str) -> Option<&'static str>>,
     /// Optional project migration hook called during schema upgrades.
     pub migrate: Option<fn(&mut Project, &mut Vec<String>)>,
+    /// Optional physics classification hook replacing central branches in [`crate::library::CompDef::physics`].
+    pub physics: Option<fn(&CompDef) -> Option<Vec<Physics>>>,
+    /// Optional import-only component description override (`kind -> description`).
+    pub import_only_desc: Option<fn(&str) -> Option<&'static str>>,
+    /// Optional structured result-channel catalog for a component kind (`kind -> specs`).
+    pub channels: Option<fn(&str) -> &'static [CompChannelSpec]>,
+    /// Optional Chrono assembly hook for out-of-tree or migrated domains.
+    pub assemble: Option<AssembleHookFn>,
+    /// Optional predicate matching projects that this domain can solve standalone.
+    pub standalone_matches: Option<StandaloneMatchFn>,
+    /// Optional standalone solver entrypoint matching `standalone_matches`.
+    pub standalone_run: Option<StandaloneRunFn>,
+    /// Optional domain modeling guidance fragment for assistant prompts / documentation.
+    pub prompt_guide: Option<&'static str>,
 }
 
 impl DomainDescriptor {
@@ -54,6 +83,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::valvetrain::specific_help),
         channel_notes: Some(crate::valvetrain::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "tendon",
@@ -63,6 +99,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::tendon::specific_help),
         channel_notes: Some(crate::tendon::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "hydroelastic",
@@ -72,6 +115,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::hydroelastic::specific_help),
         channel_notes: Some(crate::hydroelastic::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "bearing",
@@ -81,6 +131,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::bearing::specific_help),
         channel_notes: Some(crate::bearing::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "hyd",
@@ -90,6 +147,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::hyd::specific_help),
         channel_notes: Some(crate::hyd::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "refrig",
@@ -99,6 +163,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::refrig::specific_help),
         channel_notes: Some(crate::refrig::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "mpm",
@@ -108,6 +179,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::mpm::specific_help),
         channel_notes: Some(crate::mpm::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "robotics",
@@ -117,6 +195,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::robotics::specific_help),
         channel_notes: Some(crate::robotics::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "soft",
@@ -126,6 +211,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::soft::specific_help),
         channel_notes: Some(crate::soft::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "life",
@@ -135,6 +227,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::life::specific_help),
         channel_notes: Some(crate::life::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "rotordyn",
@@ -144,6 +243,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::rotordyn::specific_help),
         channel_notes: Some(crate::rotordyn::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "vbd",
@@ -153,6 +259,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::vbd::specific_help),
         channel_notes: Some(crate::vbd::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "hydro",
@@ -162,6 +275,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::hydro::specific_help),
         channel_notes: Some(crate::hydro::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "sensors",
@@ -171,6 +291,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::sensors::specific_help),
         channel_notes: Some(crate::sensors::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "am",
@@ -180,6 +307,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::am::specific_help),
         channel_notes: Some(crate::am::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "electrochem",
@@ -189,6 +323,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::electrochem::specific_help),
         channel_notes: Some(crate::electrochem::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "mhd",
@@ -198,6 +339,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::mhd::specific_help),
         channel_notes: Some(crate::mhd::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "acoustics1d",
@@ -207,6 +355,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::acoustics1d::specific_help),
         channel_notes: Some(crate::acoustics1d::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "aero",
@@ -216,6 +371,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::aero::specific_help),
         channel_notes: Some(crate::aero::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "sph",
@@ -225,6 +387,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::sph::specific_help),
         channel_notes: Some(crate::sph::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "chem",
@@ -234,6 +403,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::chem::specific_help),
         channel_notes: Some(crate::chem::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "plc",
@@ -243,6 +419,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::plc::specific_help),
         channel_notes: Some(crate::plc::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "rom",
@@ -252,6 +435,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::rom::specific_help),
         channel_notes: Some(crate::rom::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "wbm",
@@ -261,6 +451,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::wbm_link::specific_help),
         channel_notes: Some(crate::wbm_link::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "vehicle",
@@ -270,6 +467,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::vehicle::specific_help),
         channel_notes: Some(crate::vehicle::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "fe",
@@ -279,6 +483,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::fe::specific_help),
         channel_notes: Some(crate::fe::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "pde",
@@ -288,6 +499,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::pde::specific_help),
         channel_notes: Some(crate::pde::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "topopt",
@@ -304,6 +522,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::topopt::specific_help),
         channel_notes: Some(crate::topopt::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "circuit",
@@ -313,6 +538,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::circuit::specific_help),
         channel_notes: Some(crate::circuit::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "mag",
@@ -322,6 +554,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::mag::specific_help),
         channel_notes: Some(crate::mag::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "control",
@@ -331,6 +570,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::control::specific_help),
         channel_notes: Some(crate::control::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "thermal",
@@ -340,6 +586,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::thermal::specific_help),
         channel_notes: Some(crate::thermal::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "gas",
@@ -349,6 +602,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::gas::specific_help),
         channel_notes: Some(crate::gas::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
     DomainDescriptor {
         id: "cfd",
@@ -358,6 +618,13 @@ static BUILTIN_DOMAINS: &[DomainDescriptor] = &[
         specific_help: Some(crate::cfd::specific_help),
         channel_notes: Some(crate::cfd::channel_notes),
         migrate: None,
+        physics: None,
+        import_only_desc: None,
+        channels: None,
+        assemble: None,
+        standalone_matches: None,
+        standalone_run: None,
+        prompt_guide: None,
     },
 ];
 
@@ -517,6 +784,114 @@ pub fn migrate_all(p: &mut Project, notes: &mut Vec<String>) {
     }
 }
 
+/// Resolves physics classifications across built-in and dynamically registered domains.
+pub fn physics_for(def: &CompDef) -> Option<Vec<Physics>> {
+    for d in BUILTIN_DOMAINS {
+        if let Some(f) = d.physics
+            && (d.matches_kind(def.kind) || d.kind_prefixes.is_empty())
+            && let Some(p) = f(def)
+        {
+            return Some(p);
+        }
+    }
+    if !HAS_EXTRA.load(Ordering::Acquire) {
+        return None;
+    }
+    let snapshot: Vec<DomainDescriptor> = extra_store().read().unwrap_or_else(|e| e.into_inner()).clone();
+    for d in snapshot {
+        if let Some(f) = d.physics
+            && (d.matches_kind(def.kind) || d.kind_prefixes.is_empty())
+            && let Some(p) = f(def)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Looks up an import-only standalone component description override across registered domains.
+pub fn import_only_description(kind: &str) -> Option<&'static str> {
+    for d in BUILTIN_DOMAINS {
+        if let Some(f) = d.import_only_desc
+            && (d.matches_kind(kind) || d.kind_prefixes.is_empty())
+            && let Some(desc) = f(kind)
+        {
+            return Some(desc);
+        }
+    }
+    if !HAS_EXTRA.load(Ordering::Acquire) {
+        return None;
+    }
+    let snapshot: Vec<DomainDescriptor> = extra_store().read().unwrap_or_else(|e| e.into_inner()).clone();
+    for d in snapshot {
+        if let Some(f) = d.import_only_desc
+            && (d.matches_kind(kind) || d.kind_prefixes.is_empty())
+            && let Some(desc) = f(kind)
+        {
+            return Some(desc);
+        }
+    }
+    None
+}
+
+/// Returns structured result-channel metadata for `kind`, or `&[]` if none is registered.
+pub fn channels_for(kind: &str) -> &'static [CompChannelSpec] {
+    for d in BUILTIN_DOMAINS {
+        if let Some(f) = d.channels
+            && (d.matches_kind(kind) || d.kind_prefixes.is_empty())
+        {
+            let ch = f(kind);
+            if !ch.is_empty() {
+                return ch;
+            }
+        }
+    }
+    if !HAS_EXTRA.load(Ordering::Acquire) {
+        return &[];
+    }
+    let snapshot: Vec<DomainDescriptor> = extra_store().read().unwrap_or_else(|e| e.into_inner()).clone();
+    for d in snapshot {
+        if let Some(f) = d.channels
+            && (d.matches_kind(kind) || d.kind_prefixes.is_empty())
+        {
+            let ch = f(kind);
+            if !ch.is_empty() {
+                return ch;
+            }
+        }
+    }
+    &[]
+}
+
+/// Collects `(domain_id, prompt_guide)` pairs from all domains that publish prompt guidance.
+pub fn prompt_guides() -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    for d in all_domains() {
+        if let Some(guide) = d.prompt_guide {
+            out.push((d.id, guide));
+        }
+    }
+    out
+}
+
+/// Attempts to dispatch `project` to a registered domain's standalone solver hook.
+pub fn try_run_standalone(
+    project: &Project,
+    case: usize,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    live: &mut dyn FnMut(&str),
+) -> Option<Result<crate::run::CaseResult, String>> {
+    for d in all_domains() {
+        if let (Some(matches_fn), Some(run_fn)) = (d.standalone_matches, d.standalone_run)
+            && matches_fn(project)
+        {
+            return Some(run_fn(project, case, cancel, progress, live));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,8 +959,25 @@ mod tests {
             specific_help: None,
             channel_notes: None,
             migrate: None,
+            physics: None,
+            import_only_desc: None,
+            channels: None,
+            assemble: None,
+            standalone_matches: None,
+            standalone_run: None,
+            prompt_guide: None,
         });
         assert!(crate::library::def("__ignored_x").is_none());
+
+        fn ext_physics(_d: &CompDef) -> Option<Vec<Physics>> {
+            Some(vec![Physics::Thermal])
+        }
+        fn ext_import(_k: &str) -> Option<&'static str> {
+            Some("Extension standalone description.")
+        }
+        fn ext_channels(_k: &str) -> &'static [CompChannelSpec] {
+            &[CompChannelSpec { name: "gain_out", unit: "-", summary: "Gain output" }]
+        }
 
         register_domain(DomainDescriptor {
             id: "__test_ext_domain",
@@ -595,12 +987,23 @@ mod tests {
             specific_help: Some(ext_help),
             channel_notes: Some(ext_notes),
             migrate: None,
+            physics: Some(ext_physics),
+            import_only_desc: Some(ext_import),
+            channels: Some(ext_channels),
+            assemble: None,
+            standalone_matches: None,
+            standalone_run: None,
+            prompt_guide: Some("Use __test_ext_block for synthetic domain checks."),
         });
 
         assert_eq!(domain_id_for_kind("__test_ext_block"), Some("__test_ext_domain"));
         assert!(crate::library::is_kind_family("__test_ext_block", "__test_ext_domain"));
         let d = crate::library::def("__test_ext_block").expect("registered def reachable via library::def");
         assert_eq!(d.name, "Test Extension Block");
+        assert_eq!(d.physics(), vec![Physics::Thermal]);
+        assert_eq!(import_only_description("__test_ext_block"), Some("Extension standalone description."));
+        assert_eq!(crate::library::channels_of("__test_ext_block").len(), 1);
+        assert!(prompt_guides().iter().any(|(id, _)| *id == "__test_ext_domain"));
         assert_eq!(crate::docs::param_help("__test_ext_block", "gain"), "Extension gain parameter help.");
         assert_eq!(crate::docs::component_doc(d).notes, "Extension block notes.");
 

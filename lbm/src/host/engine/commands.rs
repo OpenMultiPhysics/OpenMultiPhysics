@@ -24,7 +24,7 @@ use crate::kernels::compressible::{
     CompressibleCfg, build_comp_face_bc, launch_comp_apply_boundary_equil,
 };
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, MhdCfg, POROUS_STRIDE, RheologyCfg, enqueue_mhd_mean_u_sub,
+    CoreLaunchCfg, FS_BULK_TAU_DEFAULT, InteriorBox, MhdCfg, POROUS_STRIDE, RheologyCfg, bulk_tau, enqueue_mhd_mean_u_sub,
     launch_apply_boundary_equil, launch_macroscopic_update_mhd_opt, launch_vforce_delta,
 };
 use crate::kernels::thermal::{
@@ -82,6 +82,8 @@ impl LbmEngine {
         let mut fs = false;
         let mut ibb_enabled = false;
         let mut comp = CompressibleCfg::default();
+        // bulk viscosity request: None = default for the mode, Some(None) = BGK, Some(Some(nu_b)) = explicit
+        let mut bulk_req: Option<Option<f32>> = None;
         enum WeightsReq {
             Auto,
             Uniform,
@@ -154,6 +156,18 @@ impl LbmEngine {
                         "1" => true,
                         _ => return Err(format!("INIT: comp must be 0 or 1, got '{val}'")),
                     };
+                }
+                "bulk" => {
+                    bulk_req = Some(match val {
+                        "bgk" => None,
+                        _ => {
+                            let v = parse_f32("INIT", val)?;
+                            if !(v.is_finite() && v > 0.0 && v <= 100.0) {
+                                return Err(format!("INIT: bulk must be 'bgk' or a lattice viscosity in (0, 100], got '{val}'"));
+                            }
+                            Some(v)
+                        }
+                    });
                 }
                 "gamma" => {
                     let v = parse_f32("INIT", val)?;
@@ -255,6 +269,9 @@ impl LbmEngine {
                 "INIT: compressible mode (comp=1) uses built-in total energy and cannot be combined with thermal=1 / alpha / beta"
                     .to_string(),
             );
+        }
+        if matches!(bulk_req, Some(Some(_))) && (thermal || comp.enabled) {
+            return Err("INIT: bulk= applies to the isothermal collision only (thermal=0, comp=0)".to_string());
         }
         match lattice {
             LatticeKind::D2Q9 if nz != 1 => {
@@ -368,8 +385,29 @@ impl LbmEngine {
             eprintln!("omp-lbm: warning: tau0 = {tau0:.4} > 1.2 (reduced bounce-back wall accuracy)");
         }
 
-        let cfg =
-            CoreLaunchCfg { lattice, fp16s, les, nx, ny, nz, tau0, f_vol: [fx, fy, if nz == 1 { 0.0 } else { fz }] };
+        // Bulk viscosity of the isothermal collision: BGK (trace relaxed with tau0) unless requested, except with a
+        // free surface, where the default damps the pressure (sound) modes of the liquid (FS_BULK_TAU_DEFAULT).
+        let tau_b = if thermal || comp.enabled {
+            0.0
+        } else {
+            match bulk_req {
+                Some(Some(nu_b)) => bulk_tau(nu_b, lattice.dim() as u32),
+                Some(None) => 0.0,
+                None if fs => FS_BULK_TAU_DEFAULT,
+                None => 0.0,
+            }
+        };
+        let cfg = CoreLaunchCfg {
+            tau_b,
+            lattice,
+            fp16s,
+            les,
+            nx,
+            ny,
+            nz,
+            tau0,
+            f_vol: [fx, fy, if nz == 1 { 0.0 } else { fz }],
+        };
 
         let n_cells = n_cells_u64 as usize;
         Ok(Self {
@@ -441,6 +479,8 @@ impl LbmEngine {
             startup: StartupState::default(),
             move_now_bits: Vec::new(),
             move_seen_bits: Vec::new(),
+            fs_mass_debt: 0.0,
+            saved_fs_mass_debt: 0.0,
             move_cell_to_k: Vec::new(),
             ibb_enabled,
             ibb_dirty: false,

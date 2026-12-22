@@ -2193,6 +2193,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         let nz = 12u32;
         let n_cells = (nx * ny * nz) as usize;
         let ccfg = CoreLaunchCfg {
+            tau_b: 0.0,
             lattice: LatticeKind::D3Q19,
             fp16s: false,
             les: false,
@@ -2253,6 +2254,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         let nz = 1u32;
         let n_cells = (nx * ny * nz) as usize;
         let ccfg = CoreLaunchCfg {
+            tau_b: 0.0,
             lattice: LatticeKind::D2Q9,
             fp16s: false,
             les: false,
@@ -2300,6 +2302,7 @@ pub fn check_thermal_phase5(client: &Client) -> Result<(), String> {
         let nz = 10u32;
         let n_cells = (nx * ny * nz) as usize;
         let ccfg = CoreLaunchCfg {
+            tau_b: 0.0,
             lattice: LatticeKind::D3Q19,
             fp16s: false,
             les: false,

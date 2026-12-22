@@ -1,4 +1,4 @@
-//! Phase 7 engine-level physics & Protocol v3 validation suite for `omp-lbm`.
+//! Engine-level physics & Protocol v3 validation suite for `omp-lbm`.
 //!
 //! Spawns `omp-lbm` via binary-safe stdin/stdout pipes and verifies:
 //! 1. `fs_hydrostatic_rest`: Hydrostatic pressure gradient `dp/dy = rho * g_y` and mass conservation.
@@ -16,6 +16,12 @@
 //! 13. `startup_ramp_removes_impulsive_pressure_wave`: `STARTUP ramp=` removes the impulsive start pulse.
 //! 14. `startup_hydrostatic_free_surface_starts_at_rest`: `STARTUP hydro=1` starts a liquid in equilibrium.
 //! 15. `startup_laplace_droplet_starts_in_equilibrium`: `STARTUP laplace=1` starts drops at `sigma * kappa`.
+//! 16. `fs_submerged_moving_body_force_is_smooth`: no force spikes from cell flips of a body under a free surface.
+//!
+//! Every test needs a compute device. Without one it prints an `OMP-SKIP <test>: <reason>` line and returns;
+//! `OMP_REQUIRE_LBM=1` (or `OMP_REQUIRE_DEVICE=1` / `gpu`) turns that skip into a failure.
+
+mod common;
 
 use std::f64::consts::PI;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -456,8 +462,7 @@ fn icosphere_mesh(cx: f32, cy: f32, cz: f32, radius: f32, subdiv: u32) -> Vec<f3
 /// (`1.1e-3`) within 5%, `max|u| < 1e-4`, and relative mass conservation `< 1e-5`.
 #[test]
 fn fs_hydrostatic_rest() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping fs_hydrostatic_rest: no compute device");
+    if !common::gate_device("fs_hydrostatic_rest", discover_devices().len()) {
         return;
     }
 
@@ -508,8 +513,7 @@ fn fs_hydrostatic_rest() {
 ///   `Delta p_exact = 1.0e-3`, tolerance 8% (8-cell radius curvature discretization), mass error `< 1e-5`.
 #[test]
 fn fs_laplace_droplet() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping fs_laplace_droplet: no compute device");
+    if !common::gate_device("fs_laplace_droplet", discover_devices().len()) {
         return;
     }
 
@@ -579,8 +583,7 @@ fn fs_laplace_droplet() {
 /// (checked within 20% VOF LBM tolerance alongside relative mass error `< 1e-4`).
 #[test]
 fn fs_dam_break_front() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping fs_dam_break_front: no compute device");
+    if !common::gate_device("fs_dam_break_front", discover_devices().len()) {
         return;
     }
 
@@ -659,8 +662,7 @@ fn fs_dam_break_front() {
 /// under vigorous topological wave collapse across `x=32` seam (`1,1,1` vs `OMP_LBM_SPLIT=2,1,1`).
 #[test]
 fn fs_mass_conservation() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping fs_mass_conservation: no compute device");
+    if !common::gate_device("fs_mass_conservation", discover_devices().len()) {
         return;
     }
 
@@ -708,8 +710,7 @@ fn fs_mass_conservation() {
 /// (about `3e-7` of the total).
 #[test]
 fn fs_moving_body_mass_conservation() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping fs_moving_body_mass_conservation: no compute device");
+    if !common::gate_device("fs_moving_body_mass_conservation", discover_devices().len()) {
         return;
     }
 
@@ -747,6 +748,82 @@ fn fs_moving_body_mass_conservation() {
     cli.quit();
 }
 
+/// Reference: a rigid body moving steadily through liquid at rest under a free surface feels a smooth force; the
+/// staircase shape of the voxelized body changes by one cell at a time as it moves (covered and uncovered cells),
+/// and that volume change must go to the free surface (the liquid is nearly incompressible), not compress the
+/// liquid around the body.
+///
+/// A 2D cylinder (`R = 6` cells, 48-gon) starts 16 cells below the free surface of a `48 x 48` tank (liquid
+/// `y < 36`, `g = 2e-5`, `nu = 0.08`, hydrostatic start) and rises at the prescribed speed `2e-4` cells/step for
+/// 30000 steps (6 cells, a few dozen cell flips), re-voxelized every 10 steps. Over the last 80 % of the run:
+/// - the fluctuation of `F_y` about its mean is bounded relative to the buoyancy of the body `F_b = g pi R^2`:
+///   RMS `< 0.12 F_b`, largest deviation `< 0.4 F_b` (measured `0.040` and `0.153`; with the displaced mass
+///   spread over the bulk liquid next to the body they were `3.1` and `26`);
+/// - the mean stays positive (buoyancy minus Stokes drag, measured `0.81 F_b`);
+/// - the liquid mass stays constant within `1e-5` relative (measured `4e-7`);
+/// - and the `2,1,1` domain split gives the same mean force within `1e-3` (it exercises the multi-domain
+///   surface deposit; measured identical).
+#[test]
+fn fs_submerged_moving_body_force_is_smooth() {
+    if !common::gate_device("fs_submerged_moving_body_force_is_smooth", discover_devices().len()) {
+        return;
+    }
+
+    let (nx, ny) = (48_u32, 48_u32);
+    let (g_lat, radius, vy) = (2.0e-5_f64, 6.0_f32, 2.0e-4_f64);
+    let f_b = g_lat * PI * (radius as f64).powi(2);
+    let run_split = |split_env: &str| -> (f64, f64, f64, f64) {
+        let mut cli = LbmClient::spawn(&[("OMP_LBM_SPLIT", split_env)]);
+        cli.send_ok(&format!("INIT {nx} {ny} 1 0.08 0 {} 0 0 0 -1 fs=1", -g_lat));
+        for face in ["x0", "x1", "y0", "y1"] {
+            cli.send_ok(&format!("BOUNDARY {face} wall 0 0 0 1 1"));
+        }
+        cli.send_ok("STARTUP hydro=1");
+        cli.send_ok("SURFTENS 0");
+        cli.send_ok(&format!("FILL box 0 0 0 {nx} 36 1"));
+        let body = circle_poly(0.0, 0.0, radius, 48);
+        let b_obj = cli.send_with_f32_payload("OBJECT 0 poly 0", Some("POLY 48"), &body);
+        assert!(!b_obj.is_err, "OBJECT failed: {}", b_obj.first_line());
+        cli.send_ok(&format!("POSE 0 {} 14 0.5 1 0 0 0 0 {vy} 0 0 0 0", nx / 2));
+        cli.send_ok("START");
+
+        let n_ex = 3000_usize;
+        let mut fy = Vec::with_capacity(n_ex);
+        let mut mass = Vec::with_capacity(n_ex);
+        for _ in 0..n_ex {
+            let b = cli.send_ok("STEP 10 10 0");
+            fy.push(parse_force_line(&b, 0)[1]);
+            mass.push(parse_fs_line(&b).1);
+        }
+        cli.quit();
+
+        let w = &fy[n_ex / 5..];
+        let mean = w.iter().sum::<f64>() / w.len() as f64;
+        let rms = (w.iter().map(|f| (f - mean).powi(2)).sum::<f64>() / w.len() as f64).sqrt();
+        let max_dev = w.iter().fold(0.0_f64, |m, f| m.max((f - mean).abs()));
+        let m_err = mass.iter().fold(0.0_f64, |m, x| m.max((x - mass[0]).abs())) / mass[0];
+        (mean, rms, max_dev, m_err)
+    };
+
+    let mut means = Vec::new();
+    for split in ["1,1,1", "2,1,1"] {
+        let (mean, rms, max_dev, m_err) = run_split(split);
+        means.push(mean);
+        println!(
+            "split {split}: F_y mean {:.4} F_b, RMS {:.4} F_b, max dev {:.4} F_b, liquid mass error {m_err:.3e}",
+            mean / f_b,
+            rms / f_b,
+            max_dev / f_b
+        );
+        assert!(mean > 0.3 * f_b && mean < 1.1 * f_b, "split {split}: mean F_y = {mean:.4e} vs F_b = {f_b:.4e}");
+        assert!(rms < 0.12 * f_b, "split {split}: F_y RMS {rms:.4e} >= 0.12 F_b ({f_b:.4e})");
+        assert!(max_dev < 0.4 * f_b, "split {split}: F_y max deviation {max_dev:.4e} >= 0.4 F_b ({f_b:.4e})");
+        assert!(m_err < 1.0e-5, "split {split}: liquid mass error {m_err:.3e} >= 1e-5");
+    }
+    let split_diff = (means[1] - means[0]).abs() / means[0].abs();
+    assert!(split_diff < 1.0e-3, "2,1,1 vs 1,1,1 mean F_y differ by {split_diff:.3e} (relative)");
+}
+
 // ============================================================================
 // 5. Free-Surface 2D Capillary Standing Wave Dispersion
 // ============================================================================
@@ -757,8 +834,7 @@ fn fs_moving_body_mass_conservation() {
 /// Verified via fundamental cosine mode `a_1(t)` zero-crossings within 12% plus mass conservation.
 #[test]
 fn fs_capillary_wave() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping fs_capillary_wave: no compute device");
+    if !common::gate_device("fs_capillary_wave", discover_devices().len()) {
         return;
     }
 
@@ -869,8 +945,7 @@ fn fs_capillary_wave() {
 /// within 2% and exert zero fluid perturbation compared to an unseeded run.
 #[test]
 fn particles_passive_follow_poiseuille() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping particles_passive_follow_poiseuille: no compute device");
+    if !common::gate_device("particles_passive_follow_poiseuille", discover_devices().len()) {
         return;
     }
 
@@ -946,8 +1021,7 @@ fn particles_passive_follow_poiseuille() {
 /// relative settling velocity `v_y - u_fluid_y(X_p)` against `-V_t` within 5%.
 #[test]
 fn particles_stokes_settling() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping particles_stokes_settling: no compute device");
+    if !common::gate_device("particles_stokes_settling", discover_devices().len()) {
         return;
     }
 
@@ -1043,8 +1117,7 @@ fn particles_stokes_settling() {
 /// Also checks `SAVE`/`RESTORE` trajectory bit-parity and `OMP_LBM_SPLIT=2,1,1` seam migration.
 #[test]
 fn particles_momentum_balance() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping particles_momentum_balance: no compute device");
+    if !common::gate_device("particles_momentum_balance", discover_devices().len()) {
         return;
     }
 
@@ -1249,8 +1322,7 @@ fn particles_momentum_balance() {
 /// produces exact bitwise (`max_abs_diff == 0.0`) equivalence across sub-domain splits.
 #[test]
 fn lbm_split_bitwise_fp32() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping lbm_split_bitwise_fp32: no compute device");
+    if !common::gate_device("lbm_split_bitwise_fp32", discover_devices().len()) {
         return;
     }
 
@@ -1400,8 +1472,7 @@ fn lbm_split_bitwise_fp32() {
 /// and `max|u|` (`40x24x24`, `D3Q19`, `Re = U*D/nu = 0.05*8/0.02 = 20`) within 1.5%.
 #[test]
 fn lbm_fp16s_vs_fp32_cylinder() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping lbm_fp16s_vs_fp32_cylinder: no compute device");
+    if !common::gate_device("lbm_fp16s_vs_fp32_cylinder", discover_devices().len()) {
         return;
     }
 
@@ -1452,9 +1523,13 @@ fn lbm_runtime_agreement() {
     let cuda_dev = devs.iter().find(|d| d.runtime == "cuda");
 
     let (Some(wdev), Some(cdev)) = (wgpu_dev, cuda_dev) else {
-        eprintln!(
-            "skipping lbm_runtime_agreement: requires both wgpu and cuda runtimes (found: {:?})",
-            devs.iter().map(|d| format!("{}:{}({})", d.id, d.runtime, d.name)).collect::<Vec<_>>()
+        // genuinely optional: most machines have no CUDA runtime, so this never turns into a failure
+        common::skip_note(
+            "lbm_runtime_agreement",
+            &format!(
+                "requires both wgpu and cuda runtimes (found: {:?})",
+                devs.iter().map(|d| format!("{}:{}({})", d.id, d.runtime, d.name)).collect::<Vec<_>>()
+            ),
         );
         return;
     };
@@ -1499,8 +1574,7 @@ fn lbm_runtime_agreement() {
 /// `omp-lbm`, leaving the helper responsive to subsequent `HELLO` and valid simulation commands.
 #[test]
 fn protocol_v3_compatibility_matrix() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping protocol_v3_compatibility_matrix: no compute device");
+    if !common::gate_device("protocol_v3_compatibility_matrix", discover_devices().len()) {
         return;
     }
 
@@ -1640,8 +1714,7 @@ fn protocol_v3_compatibility_matrix() {
 /// peak, and both runs agree at the probe 784 steps after the ramp (wake development delayed by about `ramp / 2`).
 #[test]
 fn startup_ramp_removes_impulsive_pressure_wave() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping startup_ramp_removes_impulsive_pressure_wave: no compute device");
+    if !common::gate_device("startup_ramp_removes_impulsive_pressure_wave", discover_devices().len()) {
         return;
     }
     let poly = circle_poly(0.0, 0.0, 10.0, 64);
@@ -1694,8 +1767,7 @@ fn startup_ramp_removes_impulsive_pressure_wave() {
 /// after 200 steps), which is why `fs_hydrostatic_rest` needs 4500 steps to settle.
 #[test]
 fn startup_hydrostatic_free_surface_starts_at_rest() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping startup_hydrostatic_free_surface_starts_at_rest: no compute device");
+    if !common::gate_device("startup_hydrostatic_free_surface_starts_at_rest", discover_devices().len()) {
         return;
     }
     let gy = -1.0e-4_f64;
@@ -1761,21 +1833,25 @@ fn startup_hydrostatic_free_surface_starts_at_rest() {
 /// pressure over the first 400 steps stays within a third of the uniform start's excursion, and the start-up
 /// wave inside the drop is damped: the rms velocity of the liquid cells (`phi == 1`, read from a 1:1 `FIELD`
 /// slice every 5 steps over the first 50 steps) stays below half of the uniform start's, and the mean radial
-/// velocity of the liquid (the drop's breathing) below a fifth of it. The domain-wide max|u| is only bounded by
-/// the uniform start's: it is set by the interface currents of the voxelized polygon's local curvature
-/// (7-12e-4 in both runs), which the Laplace start cannot remove.
+/// velocity of the liquid (the drop's breathing) below a fifth of it, and the largest speed in the drop's core
+/// (`r < R/2`, where the converging start-up wave focuses after `R / (2 c_s) = 12` steps, with about
+/// `sigma kappa / c_s = 6.2e-4`) below half of the uniform start's. The domain-wide max|u| is not compared: in both
+/// runs it is the current at the interface in the first steps, set by the local curvature of the voxelized polygon
+/// (1.1-1.4e-3), which the Laplace start does not remove. With the default bulk viscosity of `fs=1` the uniform
+/// start's wave is damped enough that both maxima are that interface current (1.24e-3 Laplace, 1.21e-3 uniform;
+/// with `bulk=bgk` 1.12e-3 and 1.41e-3). Measured core speeds: 1.04e-4 against 4.71e-4 (`bulk=bgk`: 1.20e-4 against
+/// 7.14e-4).
 #[test]
 fn startup_laplace_droplet_starts_in_equilibrium() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping startup_laplace_droplet_starts_in_equilibrium: no compute device");
+    if !common::gate_device("startup_laplace_droplet_starts_in_equilibrium", discover_devices().len()) {
         return;
     }
     let sigma2 = 0.005_f64;
     let r2 = 14.0_f32;
     let dp2_exact = sigma2 / r2 as f64;
     // returns (initial dp, largest |dp - exact| over 400 steps, largest max|u| over the first 50 steps,
-    // mass error, largest liquid u_rms, largest |mean radial velocity of the liquid|)
-    let run2 = |laplace: bool| -> (f64, f64, f64, f64, f64, f64) {
+    // mass error, largest liquid u_rms, largest |mean radial velocity of the liquid|, largest speed in r < R/2)
+    let run2 = |laplace: bool| -> (f64, f64, f64, f64, f64, f64, f64) {
         let mut cli = LbmClient::spawn(&[]);
         cli.send_ok("INIT 56 56 1 0.1 0 0 0 0 0 0 fs=1");
         cli.send_ok(&format!("SURFTENS {sigma2}"));
@@ -1795,6 +1871,7 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
         let mut umax = 0.0_f64;
         let mut urms = 0.0_f64;
         let mut ur_mean = 0.0_f64;
+        let mut u_core = 0.0_f64;
         let mut mass1 = mass0;
         // the first 50 steps every 5 steps (the start-up wave crosses the drop in R / c_s = 24 steps; later the
         // parasitic currents of the interface, ~1e-3, would mask the difference), then every 25 steps to 400
@@ -1819,6 +1896,9 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
                             let (ux, uy) = (vals[i] as f64, vals[plane + i] as f64);
                             let (dx, dy) = (x as f64 + 0.5 - 28.0, y as f64 + 0.5 - 28.0);
                             let rr = (dx * dx + dy * dy).sqrt().max(1.0e-9);
+                            if rr < 0.5 * r2 as f64 {
+                                u_core = u_core.max((ux * ux + uy * uy).sqrt());
+                            }
                             sum2 += ux * ux + uy * uy;
                             sum_r += (ux * dx + uy * dy) / rr;
                             n_liq += 1;
@@ -1832,10 +1912,14 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
             mass1 = parse_fs_line(&s).1;
         }
         cli.quit();
-        (dp0, dev, umax, (mass1 - mass0).abs() / mass0, urms, ur_mean)
+        (dp0, dev, umax, (mass1 - mass0).abs() / mass0, urms, ur_mean, u_core)
     };
-    let (dp0_l, dev_l, umax_l, mass_err_l, urms_l, ur_l) = run2(true);
-    let (dp0_u, dev_u, umax_u, _, urms_u, ur_u) = run2(false);
+    let (dp0_l, dev_l, umax_l, mass_err_l, urms_l, ur_l, core_l) = run2(true);
+    let (dp0_u, dev_u, umax_u, _, urms_u, ur_u, core_u) = run2(false);
+    println!(
+        "2D drop, first 50 steps: max|u| {umax_l:.3e} (Laplace) / {umax_u:.3e} (uniform), liquid u_rms {urms_l:.3e} / \
+         {urms_u:.3e}, core speed {core_l:.3e} / {core_u:.3e}; pressure excursion {dev_l:.3e} / {dev_u:.3e}"
+    );
     assert!(
         (dp0_l - dp2_exact).abs() < 0.03 * dp2_exact,
         "2D Laplace start: initial dp {dp0_l:.4e} vs sigma/R {dp2_exact:.4e}"
@@ -1853,7 +1937,10 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
         ur_l < 0.2 * ur_u,
         "Laplace start: mean radial velocity {ur_l:.3e} not well below the uniform start's {ur_u:.3e}"
     );
-    assert!(umax_l < umax_u, "Laplace start: max|u| {umax_l:.3e} above the uniform start's {umax_u:.3e}");
+    assert!(
+        core_l < 0.5 * core_u,
+        "Laplace start: speed in the drop's core {core_l:.3e} not well below the uniform start's {core_u:.3e}"
+    );
     assert!(mass_err_l < 1.0e-5, "Laplace start: mass error {mass_err_l:.3e}");
 
     // 3D sphere: the initial jump only
@@ -1880,8 +1967,7 @@ fn startup_laplace_droplet_starts_in_equilibrium() {
 
 #[test]
 fn lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag() {
-    if discover_devices().is_empty() {
-        eprintln!("skipping lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag: no compute device");
+    if !common::gate_device("lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag", discover_devices().len()) {
         return;
     }
 
@@ -1934,10 +2020,16 @@ fn lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag() {
         y0_220_stair - y0_175_stair
     );
 
-    // Part B: Force-consistent reflected momentum exchange on a curved cylinder (Re ~ 16).
-    let run_cyl = |ibb: bool| -> f64 {
+    // Part B: Force-consistent reflected momentum exchange on a curved cylinder (Re = U D / nu = 0.04 * 12 / 0.03 = 16,
+    // blockage D / H = 12 / 48). Reference: the same physical flow on a mesh refined by 2 (acoustic scaling: the Mach
+    // number, i.e. U = 0.04, and Re stay fixed, so nu = 0.06, D = 24, H = 96, twice the steps). The drag coefficient
+    // Cd = 2 F_x / (rho U^2 D) is resolution independent to leading order, so the claim to check is that IBB at the
+    // coarse resolution is closer to the refined result than the staircase wall at the same resolution (the point of
+    // the sub-grid wall treatment), not just that the two coarse results are near each other.
+    let run_cyl = |scale: usize, ibb: bool| -> f64 {
+        let s = scale as f32;
         let mut cli = LbmClient::spawn(&[]);
-        cli.send_ok("INIT 140 48 1 0.03 0 0 0 0 0 0 fp=FP32 les=0");
+        cli.send_ok(&format!("INIT {} {} 1 {} 0 0 0 0 0 0 fp=FP32 les=0", 140 * scale, 48 * scale, 0.03 * scale as f64));
         if ibb {
             cli.send_ok("IBB 1");
         } else {
@@ -1948,26 +2040,33 @@ fn lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag() {
         cli.send_ok("BOUNDARY y0 wall 0 0 0 1 1");
         cli.send_ok("BOUNDARY y1 wall 0 0 0 1 1");
         cli.send_ok("INITFLOW 0.04 0 0 1");
-        let poly = circle_poly(36.0, 24.0, 6.0, 64);
+        let poly = circle_poly(36.0 * s, 24.0 * s, 6.0 * s, 64);
         let b_obj = cli.send_with_f32_payload("OBJECT 1 poly 0", Some(&format!("POLY {}", poly.len() / 2)), &poly);
         assert!(!b_obj.is_err, "OBJECT cylinder failed: {}", b_obj.first_line());
         cli.send_ok("POSE 1 0 0 0.5 1 0 0 0 0 0 0 0 0 0");
         cli.send_ok("START");
-        cli.send_ok("STEP 1200 1 0");
-        let rep = cli.send_ok("STEP 200 1 0");
+        cli.send_ok(&format!("STEP {} 1 0", 1200 * scale));
+        let rep = cli.send_ok(&format!("STEP {} 1 0", 200 * scale));
         let f = parse_force_line(&rep, 1);
         cli.quit();
-        f[0]
+        // drag coefficient, rho = 1, D = 12 * scale cells
+        2.0 * f[0] / (0.04 * 0.04 * 12.0 * scale as f64)
     };
 
-    let fx_stair = run_cyl(false);
-    let fx_ibb = run_cyl(true);
-    assert!(fx_stair.is_finite() && fx_stair > 0.0, "staircase cylinder drag invalid: {fx_stair}");
-    assert!(fx_ibb.is_finite() && fx_ibb > 0.0, "IBB cylinder drag invalid: {fx_ibb}");
-    let rel_diff = (fx_ibb - fx_stair).abs() / fx_stair;
+    let cd_stair = run_cyl(1, false);
+    let cd_ibb = run_cyl(1, true);
+    let cd_ref = run_cyl(2, true);
+    eprintln!("OMP-MEASURE lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag cd_stair value={cd_stair:.6e} ref={cd_ref:.6e} dev={:+.4e}", (cd_stair - cd_ref) / cd_ref);
+    eprintln!("OMP-MEASURE lbm_curved_wall_ibb_subgrid_couette_and_cylinder_drag cd_ibb value={cd_ibb:.6e} ref={cd_ref:.6e} dev={:+.4e}", (cd_ibb - cd_ref) / cd_ref);
+    assert!(cd_stair.is_finite() && cd_stair > 0.0, "staircase cylinder Cd invalid: {cd_stair}");
+    assert!(cd_ibb.is_finite() && cd_ibb > 0.0, "IBB cylinder Cd invalid: {cd_ibb}");
+    assert!(cd_ref.is_finite() && cd_ref > 0.0, "refined cylinder Cd invalid: {cd_ref}");
+    let err_stair = (cd_stair - cd_ref).abs();
+    let err_ibb = (cd_ibb - cd_ref).abs();
     assert!(
-        rel_diff < 0.15,
-        "IBB force-consistent cylinder drag {fx_ibb:.5} differs by {:.1}% from staircase {fx_stair:.5}",
-        rel_diff * 100.0
+        err_ibb < err_stair,
+        "IBB drag error {:.2}% not below the staircase error {:.2}% (Cd stair {cd_stair:.4}, IBB {cd_ibb:.4}, refined {cd_ref:.4})",
+        100.0 * err_ibb / cd_ref,
+        100.0 * err_stair / cd_ref
     );
 }

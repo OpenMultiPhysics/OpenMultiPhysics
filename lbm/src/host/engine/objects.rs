@@ -20,9 +20,10 @@ use crate::host::particles::periodic_mask_for;
 use crate::host::thermal::reconcile_moving_heat_errors;
 use crate::kernels::compressible::{launch_comp_apply_boundary_equil, launch_comp_refill};
 use crate::kernels::core::{
-    launch_apply_boundary_equil, launch_gather_f32, launch_gather_u_vec3, launch_gather_u32, launch_scatter_f32,
-    launch_scatter_u32, should_use_bbox_gather_scatter,
+    InteriorBox, launch_apply_boundary_equil, launch_gather_f32, launch_gather_u_vec3, launch_gather_u32,
+    launch_scatter_f32, launch_scatter_u32, should_use_bbox_gather_scatter,
 };
+use crate::kernels::freesurf::{launch_fs_interface_add_mass_sub, launch_fs_interface_count_sub};
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::launch_thermal_apply_boundary_equil;
 use crate::kernels::voxel::{
@@ -1499,8 +1500,6 @@ impl LbmEngine {
             }
         }
         strip_stolen_cells(&mut self.objects, stolen);
-        let mut fs_add_cells: Vec<u32> = Vec::new();
-        let mut fs_add_dm: Vec<f32> = Vec::new();
         if self.fs {
             let vels = &cfg.lattice.velocities()[1..];
             for k in 0..nb {
@@ -1562,45 +1561,21 @@ impl LbmEngine {
                         }
                     }
                 }
-                // No interface cell near the body (deep body) or the interface cells are full or
-                // empty: spread the rest over bulk liquid cells that read all their incoming
-                // populations from the regular stream addresses (no solid neighbor), so the
-                // device-side mass addition reaches them completely.
-                if rem.abs() > 1e-12 {
-                    let bulk_ks: Vec<usize> = (0..nb)
-                        .filter(|&k| {
-                            let n = cl[k];
-                            let fc = self.host_flags[n as usize];
-                            if !is_fluid_or_moving(fc) || (fc & FS_MASK) != FS_FLUID {
-                                return false;
-                            }
-                            let (cx, cy, cz) = coords(n, cfg.nx, cfg.ny);
-                            vels.iter().all(|v| {
-                                cell_at(
-                                    &self.faces,
-                                    cfg.nx,
-                                    cfg.ny,
-                                    cfg.nz,
-                                    cx as i64 + v[0] as i64,
-                                    cy as i64 + v[1] as i64,
-                                    cz as i64 + v[2] as i64,
-                                )
-                                .is_some_and(|nb_cell| {
-                                    let nf = self.host_flags[nb_cell as usize];
-                                    (nf & MASK_BOUNDARY) != CELL_SOLID
-                                        && !(is_fluid_or_moving(nf) && (nf & FS_MASK) == FS_GAS)
-                                })
-                            })
-                        })
-                        .collect();
-                    if !bulk_ks.is_empty() {
-                        let share = (rem / bulk_ks.len() as f64) as f32;
-                        for &kk in &bulk_ks {
-                            fs_add_cells.push(cl[kk]);
-                            fs_add_dm.push(share);
-                        }
-                    }
-                }
+                // What the interface cells next to the object cannot take (a submerged object has
+                // none within reach, or they are full or empty) goes to the free surface of the
+                // whole domain (`deposit_fs_mass_debt`), not into the bulk liquid around the object.
+                // The covered and uncovered cells themselves are handled locally as in the
+                // liquid-gas-solid scheme of Bogner & Rüde (2013, Comput. Math. Appl. 65, 901-913):
+                // a covered cell becomes an obstacle, an uncovered one is refilled from its non-gas
+                // neighbours at the wall velocity (Lallemand & Luo 2003, J. Comput. Phys. 184,
+                // 406-421), and the momentum they take or give is part of the force through the
+                // pool impulse below. Their net liquid mass is the change of the staircase volume of
+                // the object (one cell per flip), which the nearly incompressible liquid answers by
+                // a rise or fall of the free surface. Added to the few hundred bulk cells of the
+                // object's box instead, it raises their density by O(1e-2) in one step, and the
+                // pressure pulse returns from the free surface as a force spike on the object at
+                // every voxel flip, two orders of magnitude above the hydrostatic load.
+                self.fs_mass_debt += rem;
             }
         }
         let fs_entries: Vec<(u32, f32, f32)> = if self.fs {
@@ -1967,30 +1942,9 @@ impl LbmEngine {
             fl_delta[2] -= w_fs * (r[0] * dp[1] - r[1] * dp[0]);
         }
 
-        if self.fs && !fs_add_cells.is_empty() {
-            if let Some(ref multi) = self.multi {
-                multi.apply_add_mass_and_heat(
-                    &self.clients,
-                    self.alpha,
-                    thermal,
-                    t_flow,
-                    &fs_add_cells,
-                    &fs_add_dm,
-                    &[],
-                    &[],
-                )?;
-            } else {
-                let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
-                let client = &self.client;
-                let d_ac = HostStaging::upload_slice(client, &fs_add_cells);
-                let d_am = HostStaging::upload_slice(client, &fs_add_dm);
-                run_kernel("launch_add_mass(fs)", || {
-                    launch_add_mass(client, cfg, t_flow, &gpu.fi, &d_ac, &d_am, fs_add_cells.len() as u32);
-                })?;
-                HostStaging::sync(client)?;
-            }
+        if self.fs {
+            self.deposit_fs_mass_debt()?;
         }
-
         if !self.fs && !evk.is_empty() {
             let velocities = &cfg.lattice.velocities()[1..];
             let add_m = settle_pool_errors(
@@ -2109,6 +2063,55 @@ impl LbmEngine {
         self.move_cell_to_k = cell_to_k;
         self.move_now_bits = now_bits;
         move_res
+    }
+
+    /// Deposits `fs_mass_debt`, the liquid mass that moving objects displaced (covered cells) or
+    /// released (uncovered cells, mass pumped through the wetted links of an object that pierces
+    /// the surface) and that the interface cells next to the object could not take, uniformly on
+    /// all interface cells of the domain.
+    ///
+    /// The liquid is treated as incompressible on the time scale of one exchange: the volume an
+    /// object displaces raises the free surface rather than the density of the liquid around it.
+    /// With `n_i` interface cells each one gets `debt / n_i`, a fill-level change far below one
+    /// cell, so neither the hydrostatic load nor the surface shape changes measurably, and the liquid
+    /// mass is conserved to round-off. Without interface cells (a domain full of liquid) the debt
+    /// is kept for a later exchange.
+    pub(super) fn deposit_fs_mass_debt(&mut self) -> Result<(), String> {
+        let debt = self.fs_mass_debt;
+        if !self.fs || debt.abs() <= 1e-9 {
+            return Ok(());
+        }
+        let (n_iface, share) = if let Some(mut multi) = self.multi.take() {
+            let res = multi.fs_deposit_interface_mass(&self.clients, debt);
+            self.multi = Some(multi);
+            res?
+        } else {
+            let gpu = self.gpu.as_ref().ok_or("move: missing GPU buffers")?;
+            let fs_g = gpu.fs.as_ref().ok_or("move: missing FS GPU buffers")?;
+            let client = &self.client;
+            let cfg = self.cfg;
+            let ibox = InteriorBox::full(cfg.nx, cfg.ny, cfg.nz);
+            let d_count = HostStaging::upload_slice(client, &[0_u32]);
+            run_kernel("launch_fs_interface_count", || {
+                launch_fs_interface_count_sub(client, cfg, &gpu.flags, &d_count, ibox);
+            })?;
+            let n_iface = HostStaging::read_typed::<u32>(client, d_count)?.first().copied().unwrap_or(0) as u64;
+            if n_iface == 0 {
+                (0, 0.0_f32)
+            } else {
+                let share = (debt / n_iface as f64) as f32;
+                run_kernel("launch_fs_interface_add_mass", || {
+                    launch_fs_interface_add_mass_sub(
+                        client, cfg, &gpu.flags, &gpu.rho, &fs_g.mass, &fs_g.phi, share, ibox,
+                    );
+                })?;
+                HostStaging::sync(client)?;
+                (n_iface, share)
+            }
+        };
+        // Book what was actually added (`f32` shares), so the rounding stays in the debt.
+        self.fs_mass_debt -= share as f64 * n_iface as f64;
+        Ok(())
     }
 
     pub(super) fn rebuild_all_force_cells(&mut self) {

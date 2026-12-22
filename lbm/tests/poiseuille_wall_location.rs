@@ -25,7 +25,8 @@
 //! 0.02 cells^2 (0.03 % of the centerline value 64: float rounding and the O(Ma^2) nonlinearity of the equilibrium).
 //! A plain parabola with the wall on the half link (c = 0) would miss the offsets by 0.24 and 0.83 cells^2.
 //!
-//! Skipped when no compute device is present. Run: about 3 s in release mode.
+//! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
+//! failure. Run: about 3 s in release mode.
 
 mod common;
 

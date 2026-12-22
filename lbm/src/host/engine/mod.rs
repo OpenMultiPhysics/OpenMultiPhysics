@@ -384,6 +384,11 @@ pub struct LbmEngine {
     objects: BTreeMap<u16, LbmObject>,
     /// Step at which each voxelized object was last (re)placed; zero for the placement at START.
     placed_t: BTreeMap<u16, u64>,
+    /// Free-surface liquid mass (lattice units) that moving objects displaced or released and that
+    /// is still to be deposited on the interface cells of the domain (see `deposit_fs_mass_debt`).
+    fs_mass_debt: f64,
+    /// `fs_mass_debt` at the last SAVE.
+    saved_fs_mass_debt: f64,
     thermal_state: ThermalState,
     scalars: ScalarsState,
     react: ReactState,

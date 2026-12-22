@@ -23,7 +23,8 @@
 //! At nu = 0.1 the N = 128 error (about 1e-5) is in the FP32 round-off range of the long run and the order is not
 //! measurable; at tau = 1.4 the errors (1e-2 .. 6e-4) stay far above that floor.
 //!
-//! Skipped when no compute device is present. Run: about 3 s in release mode.
+//! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
+//! failure. Run: about 3 s in release mode.
 
 mod common;
 

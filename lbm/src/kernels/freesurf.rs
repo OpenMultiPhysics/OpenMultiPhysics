@@ -24,9 +24,9 @@ use crate::flags::{
 };
 use crate::gpu::staging::HostStaging;
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, LATTICE_D3Q19, RheologyCfg, box_dispatch, calc_feq_shifted,
-    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_neighbor_indices,
-    lattice_q, lattice_w, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
+    CoreLaunchCfg, InteriorBox, LATTICE_D2Q9, LATTICE_D3Q19, RheologyCfg, box_dispatch, bulk_correction_amp, calc_feq_shifted,
+    decode_ddf_elem, encode_ddf_elem, esoteric_slot, lattice_bulk_basis, lattice_c2, lattice_cx, lattice_cy, lattice_cz, lattice_dim,
+    lattice_neighbor_indices, lattice_q, lattice_w, load_neighbor_idx, solve_porous_guo, store_neighbor_idx,
 };
 use crate::kernels::les::{tau_carreau_yasuda, tau_smagorinsky};
 use crate::lattice::opposite;
@@ -1746,6 +1746,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     fy_vol: f32,
     fz_vol: f32,
     tau0: f32,
+    tau_b: f32,
     sigma: f32,
     rheo_nu0: f32,
     rheo_nu_inf: f32,
@@ -1769,6 +1770,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     #[comptime] has_porous: bool,
     #[comptime] fuse_convert_mark: bool,
     #[comptime] has_f_field: bool,
+    #[comptime] bulk: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1934,6 +1936,11 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     let mut pi_xy = 0.0_f32;
     let mut pi_xz = 0.0_f32;
     let mut pi_yz = 0.0_f32;
+    // trace of the non-equilibrium momentum flux (bulk relaxation, `bulk_correction_amp`)
+    let mut tr_neq = 0.0_f32;
+    if comptime!(bulk) {
+        tr_neq = ux * fx_tot + uy * fy_tot + uz * fz_tot;
+    }
 
     #[unroll]
     for i in 0usize..q {
@@ -1944,6 +1951,9 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
         let w = comptime!(lattice_w(lattice, i));
         let feq_i = calc_feq_shifted(sum_f, r_new, ux, uy, uz, u2, w, cx, cy, cz);
         feq.push(feq_i);
+        if comptime!(bulk) {
+            tr_neq += comptime!(lattice_c2(lattice, i)) * (fi_val - feq_i);
+        }
 
         if comptime!(les_on || non_newtonian) {
             let fneq = fi_val - feq_i;
@@ -1979,6 +1989,7 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
     };
 
     let guo_scale = 1.0_f32 - 0.5_f32 * omega_eff;
+    let bulk_amp = bulk_correction_amp(tr_neq, omega_eff, tau_b, comptime!(lattice_dim(lattice)), bulk);
     #[unroll]
     for i in 0usize..q {
         let fi_val = *Sequence::<f32>::index(&f_in, i);
@@ -1993,7 +2004,10 @@ pub fn fs_collide_and_stream_kernel<F: Float>(
             * ((3.0_f32 * (cx - ux) + 9.0_f32 * cu * cx) * fx_tot
                 + (3.0_f32 * (cy - uy) + 9.0_f32 * cu * cy) * fy_tot
                 + (3.0_f32 * (cz - uz) + 9.0_f32 * cu * cz) * fz_tot);
-        let f_out_i = fi_val - omega_eff * (fi_val - feq_i) + s_i;
+        let mut f_out_i = fi_val - omega_eff * (fi_val - feq_i) + s_i;
+        if comptime!(bulk) {
+            f_out_i += bulk_amp * comptime!(lattice_bulk_basis(lattice, i));
+        }
         let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, next_parity));
         fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(f_out_i, fp16s);
@@ -2950,6 +2964,73 @@ pub fn fs_finalize_kernel<F: Float>(
     }
 }
 
+/// Counts the active `FS_INTERFACE` cells inside `ibox` into the zero-initialized `count[0]`.
+///
+/// Used with [`fs_interface_add_mass_kernel`] to spread a liquid mass uniformly over the free
+/// surface of the domain.
+#[cube(launch_unchecked)]
+pub fn fs_interface_count_kernel(
+    flags: &[u32],
+    count: &[Atomic<u32>],
+    nx: u32,
+    ny: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+) {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
+        terminate!();
+    }
+    let n = fs_lin_idx(hx + lx, hy + ly, hz + lz, nx, ny);
+    let fc = flags[n];
+    if fs_is_non_solid_active(fc) && (fc & comptime!(FS_MASK)) == comptime!(FS_INTERFACE) {
+        count[0usize].fetch_add(1u32);
+    }
+}
+
+/// Adds the liquid mass `dm` to every active `FS_INTERFACE` cell inside `ibox` and updates its
+/// fill level `phi = m / rho` (the rule of `fs_finalize_kernel`).
+///
+/// A cell pushed above `rho` or below zero is converted by the next free-surface step, whose
+/// excess-mass redistribution keeps the liquid mass (Körner et al. 2005).
+#[cube(launch_unchecked)]
+pub fn fs_interface_add_mass_kernel(
+    flags: &[u32],
+    rho: &[f32],
+    mass: &mut [f32],
+    phi: &mut [f32],
+    dm: f32,
+    nx: u32,
+    ny: u32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
+) {
+    let lx = ABSOLUTE_POS_X;
+    let ly = ABSOLUTE_POS_Y;
+    let lz = ABSOLUTE_POS_Z;
+    if lx >= inx || ly >= iny || lz >= inz {
+        terminate!();
+    }
+    let n = fs_lin_idx(hx + lx, hy + ly, hz + lz, nx, ny);
+    let fc = flags[n];
+    if fs_is_non_solid_active(fc) && (fc & comptime!(FS_MASK)) == comptime!(FS_INTERFACE) {
+        let m_new = mass[n] + dm;
+        mass[n] = m_new;
+        let r_safe = rho[n].max(1.0e-6_f32);
+        phi[n] = (m_new / r_safe).clamp(0.0_f32, 1.0_f32);
+    }
+}
+
 /// GPU partial-sum reduction kernel over `ibox` accumulating `[liquid_volume, liquid_mass, interface_area]`
 /// per workgroup (`FS_METRICS_WORKGROUP = 256`) for deterministic `f64` cross-subdomain summation.
 #[cube(launch_unchecked)]
@@ -3534,6 +3615,7 @@ fn launch_fs_collide_and_stream_inner(
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 cfg.tau0,
+                cfg.tau_b,
                 sigma,
                 rheo.nu0,
                 rheo.nu_inf,
@@ -3557,6 +3639,7 @@ fn launch_fs_collide_and_stream_inner(
                 has_porous,
                 fuse_convert_mark,
                 has_f_field,
+                cfg.tau_b > 0.0,
             );
         } else {
             fs_collide_and_stream_kernel::launch_unchecked::<f32>(
@@ -3576,6 +3659,7 @@ fn launch_fs_collide_and_stream_inner(
                 cfg.f_vol[1],
                 cfg.f_vol[2],
                 cfg.tau0,
+                cfg.tau_b,
                 sigma,
                 rheo.nu0,
                 rheo.nu_inf,
@@ -3599,6 +3683,7 @@ fn launch_fs_collide_and_stream_inner(
                 has_porous,
                 fuse_convert_mark,
                 has_f_field,
+                cfg.tau_b > 0.0,
             );
         }
     }
@@ -4567,6 +4652,80 @@ pub fn eval_fs_metrics(
     mass: &Handle,
 ) -> Result<(f64, f64, f64), String> {
     eval_fs_metrics_sub(client, cfg, flags, phi, rho, mass, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz))
+}
+
+/// Enqueues [`fs_interface_count_kernel`] over `ibox`, adding the number of active interface cells
+/// to the `u32` counter `count[0]` (zero it before the first launch).
+pub fn launch_fs_interface_count_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    count: &Handle,
+    ibox: InteriorBox,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 || ibox.cells() == 0 {
+        return;
+    }
+    validate_ibox(cfg, ibox);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
+    unsafe {
+        fs_interface_count_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(count.clone(), 1),
+            cfg.nx,
+            cfg.ny,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
+        );
+    }
+}
+
+/// Enqueues [`fs_interface_add_mass_kernel`] over `ibox`: adds `dm` to the mass of every active
+/// interface cell and updates its fill level.
+pub fn launch_fs_interface_add_mass_sub(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    flags: &Handle,
+    rho: &Handle,
+    mass: &Handle,
+    phi: &Handle,
+    dm: f32,
+    ibox: InteriorBox,
+) {
+    let n_cells = cfg.cells();
+    if n_cells == 0 || ibox.cells() == 0 {
+        return;
+    }
+    validate_ibox(cfg, ibox);
+    let (cube_count, cube_dim) = box_dispatch(ibox);
+    unsafe {
+        fs_interface_add_mass_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(flags.clone(), n_cells),
+            BufferArg::from_raw_parts(rho.clone(), n_cells),
+            BufferArg::from_raw_parts(mass.clone(), n_cells),
+            BufferArg::from_raw_parts(phi.clone(), n_cells),
+            dm,
+            cfg.nx,
+            cfg.ny,
+            ibox.hx,
+            ibox.hy,
+            ibox.hz,
+            ibox.inx,
+            ibox.iny,
+            ibox.inz,
+        );
+    }
 }
 
 // ============================================================================

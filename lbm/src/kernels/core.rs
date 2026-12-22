@@ -543,6 +543,51 @@ pub struct CoreLaunchCfg {
     pub nz: u32,
     pub tau0: f32,
     pub f_vol: [f32; 3],
+    /// Relaxation time `tau_b = 1/omega_b` of the trace of the non-equilibrium momentum flux (bulk viscosity
+    /// `nu_b = (2/D) c_s^2 (tau_b - 1/2)`, see [`bulk_tau`]); `0` keeps the single-relaxation-time (BGK) collision,
+    /// where the trace relaxes with `tau0` (`nu_b = (2/D) nu`).
+    pub tau_b: f32,
+}
+
+/// Default relaxation time `tau_b` of the bulk (trace) moment of the free-surface collision (INIT `bulk=` not
+/// given): lattice bulk viscosity `nu_b = (2/D) c_s^2 (tau_b - 1/2)`, 2 in 2D and 4/3 in 3D, against `(2/D) nu`
+/// (0.01 to 0.1) of the BGK collision.
+///
+/// A free-surface liquid at low lattice viscosity carries standing pressure (sound) waves between the free surface
+/// and the walls, which BGK damps only at the amplitude rate `nu k^2`. In the weakly compressible scheme their
+/// frequencies `c_s k` are artefacts of the lattice sound speed, and a body moved by the lattice forces couples to
+/// them. The bulk stress damps a mode at `Gamma = (1/2) k^2 ((2 (D-1)/D) nu + nu_b)` while
+/// `omega (tau_b - 1/2) << 1` (`omega` in rad/step); near `omega (tau_b - 1/2) ~ 1` the trace no longer relaxes
+/// within a period, the damping saturates and the mode stiffens (2D, `tau_b = 6.5`: 98 % of the rate at a period of
+/// 105 steps, 76 % at 50 steps). This value damps the modes with periods from a few tens to thousands of steps, the
+/// range of the coupling exchange steps, at 20 to 40 times the BGK rate; a larger `tau_b` moves the damping to
+/// longer periods and leaves the short ones lightly damped. Incompressible flow (`div u = 0`) is not affected.
+pub const FS_BULK_TAU_DEFAULT: f32 = 6.5;
+
+/// Relaxation time of the bulk (trace) part of the non-equilibrium momentum flux for a lattice bulk viscosity
+/// `nu_b > 0` on a `dim`-dimensional lattice: `nu_b = (2/D) c_s^2 (tau_b - 1/2)` with `c_s^2 = 1/3`, so
+/// `tau_b = (3 D / 2) nu_b + 1/2` (Dellar 2001, Phys. Rev. E 64:031203, eq. 15; Lallemand & Luo 2000, Phys. Rev. E
+/// 61:6546). The single-relaxation-time collision has `tau_b = tau0`, i.e. `nu_b = (2/D) nu`.
+pub fn bulk_tau(nu_b: f32, dim: u32) -> f32 {
+    1.5_f32 * dim as f32 * nu_b + 0.5_f32
+}
+
+/// Two-relaxation-rate bulk correction of the collision (Dellar 2001; Lallemand & Luo 2000): the BGK step relaxes
+/// the whole non-equilibrium momentum flux with `omega`; the trace `T = sum_i |c_i|^2 f_i^neq + u.F` (with the
+/// Guo-forcing part, so the source of the trace moment is weighted by `1 - omega_b/2`) should relax with
+/// `omega_b`. The difference `(omega - omega_b) T` is put back on the trace moment alone by
+/// `delta f_i = A w_i (|c_i|^2 - D/3)`, `A = (9 / (2D)) (omega - omega_b) T`: it carries no mass, no momentum and no
+/// deviatoric stress, so the shear viscosity and the conserved moments are those of the BGK step.
+/// Returns the amplitude `A`; with `bulk` (compile time, `tau_b > 0`) off the kernels compile the BGK collision as
+/// it was.
+#[cube]
+pub fn bulk_correction_amp(trace_neq: f32, omega: f32, tau_b: f32, #[comptime] dim: u32, #[comptime] bulk: bool) -> f32 {
+    let mut amp = 0.0_f32;
+    if comptime!(bulk) {
+        let omega_b = 1.0_f32 / tau_b;
+        amp = comptime!(4.5_f32 / dim as f32) * (omega - omega_b) * trace_neq;
+    }
+    amp
 }
 
 impl CoreLaunchCfg {
@@ -657,6 +702,30 @@ pub const fn lattice_w(code: u32, i: usize) -> f32 {
         LATTICE_D3Q27 => D3Q27_W[i],
         _ => panic!("invalid hydrodynamic lattice code"),
     }
+}
+
+/// Spatial dimension `D` of a hydrodynamic lattice (2 for `D2Q9`, else 3).
+#[inline]
+pub const fn lattice_dim(code: u32) -> u32 {
+    match code {
+        LATTICE_D2Q9 => 2,
+        LATTICE_D3Q19 | LATTICE_D3Q27 => 3,
+        _ => panic!("invalid hydrodynamic lattice code"),
+    }
+}
+
+/// Squared length `|c_i|^2` of lattice velocity `i`.
+#[inline]
+pub const fn lattice_c2(code: u32, i: usize) -> f32 {
+    let (cx, cy, cz) = (lattice_cx(code, i), lattice_cy(code, i), lattice_cz(code, i));
+    (cx * cx + cy * cy + cz * cz) as f32
+}
+
+/// Population pattern `w_i (|c_i|^2 - D/3)` of the trace of the second moment (`bulk_correction_amp`): its zeroth
+/// and first moments vanish, its second moment is isotropic.
+#[inline]
+pub const fn lattice_bulk_basis(code: u32, i: usize) -> f32 {
+    lattice_w(code, i) * (lattice_c2(code, i) - lattice_dim(code) as f32 / 3.0)
 }
 
 /// Esoteric Pull SoA slot index shared by both `load_ddf(..., t)` and `store_ddf(..., t)`
@@ -933,6 +1002,7 @@ pub fn collide_and_stream_kernel<F: Float>(
     fz_vol: f32,
     beta: f32,
     tau0: f32,
+    tau_b: f32,
     rheo_nu0: f32,
     rheo_nu_inf: f32,
     rheo_lambda: f32,
@@ -963,6 +1033,7 @@ pub fn collide_and_stream_kernel<F: Float>(
     #[comptime] has_porous: bool,
     #[comptime] has_mhd: bool,
     #[comptime] has_f_field: bool,
+    #[comptime] bulk: bool,
 ) {
     let lx = ABSOLUTE_POS_X;
     let ly = ABSOLUTE_POS_Y;
@@ -1298,6 +1369,11 @@ pub fn collide_and_stream_kernel<F: Float>(
         let mut pi_xy = 0.0_f32;
         let mut pi_xz = 0.0_f32;
         let mut pi_yz = 0.0_f32;
+        // trace of the non-equilibrium momentum flux (bulk relaxation, `bulk_correction_amp`)
+        let mut tr_neq = 0.0_f32;
+        if comptime!(bulk) {
+            tr_neq = ux * fx_tot + uy * fy_tot + uz * fz_tot;
+        }
 
         #[unroll]
         for i in 0usize..q {
@@ -1308,6 +1384,9 @@ pub fn collide_and_stream_kernel<F: Float>(
             let w = comptime!(lattice_w(lattice, i));
             let feq_i = calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
             feq.push(feq_i);
+            if comptime!(bulk) {
+                tr_neq += comptime!(lattice_c2(lattice, i)) * (fi_val - feq_i);
+            }
 
             if comptime!(les || non_newtonian) {
                 let fneq = fi_val - feq_i;
@@ -1349,6 +1428,7 @@ pub fn collide_and_stream_kernel<F: Float>(
         };
 
         let guo_scale = 1.0_f32 - 0.5_f32 * omega_eff;
+        let bulk_amp = bulk_correction_amp(tr_neq, omega_eff, tau_b, comptime!(lattice_dim(lattice)), bulk);
         #[unroll]
         for i in 0usize..q {
             let fi_val = *Sequence::<f32>::index(&f_in, i);
@@ -1363,7 +1443,10 @@ pub fn collide_and_stream_kernel<F: Float>(
                 * ((3.0_f32 * (cx - ux) + 9.0_f32 * cu * cx) * fx_tot
                     + (3.0_f32 * (cy - uy) + 9.0_f32 * cu * cy) * fy_tot
                     + (3.0_f32 * (cz - uz) + 9.0_f32 * cu * cz) * fz_tot);
-            let f_out_i = fi_val - omega_eff * (fi_val - feq_i) + s_i;
+            let mut f_out_i = fi_val - omega_eff * (fi_val - feq_i) + s_i;
+            if comptime!(bulk) {
+                f_out_i += bulk_amp * comptime!(lattice_bulk_basis(lattice, i));
+            }
             let dst_cell = *Sequence::<usize>::index(&j, comptime!(store_neighbor_idx(i)));
             let slot = comptime!(esoteric_slot(i, next_parity));
             fi[dst_cell + slot * n_cells] = encode_ddf_elem::<F>(f_out_i, fp16s);
@@ -2022,6 +2105,7 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
+                cfg.tau_b,
                 rheo.nu0,
                 rheo.nu_inf,
                 rheo.lambda,
@@ -2052,6 +2136,7 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
                 has_porous,
                 mhd.enabled,
                 has_f_field,
+                cfg.tau_b > 0.0,
             );
         } else {
             collide_and_stream_kernel::launch_unchecked::<f32>(
@@ -2070,6 +2155,7 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
                 cfg.f_vol[2],
                 beta,
                 cfg.tau0,
+                cfg.tau_b,
                 rheo.nu0,
                 rheo.nu_inf,
                 rheo.lambda,
@@ -2100,6 +2186,7 @@ pub fn launch_collide_and_stream_mhd_opt_sub(
                 has_porous,
                 mhd.enabled,
                 has_f_field,
+                cfg.tau_b > 0.0,
             );
         }
     }
@@ -4051,6 +4138,7 @@ mod tests {
     #[test]
     fn pool_budget_matches_rest_equilibrium_fp32_and_fp16s() {
         let cfg_f32 = CoreLaunchCfg {
+            tau_b: 0.0,
             lattice: LatticeKind::D2Q9,
             fp16s: false,
             les: false,

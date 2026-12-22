@@ -11,6 +11,7 @@ use crate::host::engine::{FaceConfig, run_kernel};
 use crate::host::objects::{LbmObject, arm, coords};
 use crate::kernels::compressible::{launch_comp_apply_boundary_equil, launch_comp_refill};
 use crate::kernels::core::{CoreLaunchCfg, launch_apply_boundary_equil};
+use crate::kernels::freesurf::{launch_fs_interface_add_mass_sub, launch_fs_interface_count_sub};
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::{ThermalLaunchCfg, launch_thermal_apply_boundary_equil};
 use crate::kernels::voxel::{
@@ -1138,6 +1139,45 @@ impl MultiDomainRuntime {
         self.swap_fs_phi_halo(clients, h)?;
         self.swap_fs_mass_halo(clients, 1)?;
         self.sync_all_clients(clients)
+    }
+
+    /// Spreads the liquid mass `debt` uniformly over the free-surface interface cells of all
+    /// sub-domains (interiors only) and refreshes the `phi` / `mass` halos. Returns the number of
+    /// interface cells and the `f32` share each one got (`(0, 0.0)` when there are none, and then
+    /// nothing is changed).
+    pub fn fs_deposit_interface_mass(&mut self, clients: &[Client], debt: f64) -> Result<(u64, f32), String> {
+        if self.subs.iter().any(|s| s.fs.is_none()) {
+            return Ok((0, 0.0));
+        }
+        let mut counts = Vec::with_capacity(self.subs.len());
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let d_count = HostStaging::upload_slice(client, &[0_u32]);
+            run_kernel("launch_fs_interface_count(sub)", || {
+                launch_fs_interface_count_sub(client, sub.ccfg, &sub.flags, &d_count, sub.ibox);
+            })?;
+            counts.push(d_count);
+        }
+        let raw = self.read_handles_batched(clients, &counts)?;
+        let n_iface: u64 = raw.iter().map(|b| u32::from_bytes(b).first().copied().unwrap_or(0) as u64).sum();
+        if n_iface == 0 {
+            return Ok((0, 0.0));
+        }
+        let share = (debt / n_iface as f64) as f32;
+        for sub in &self.subs {
+            let client = &clients[sub.spec.device_slot];
+            let fs = sub.fs.as_ref().expect("fs buffers");
+            run_kernel("launch_fs_interface_add_mass(sub)", || {
+                launch_fs_interface_add_mass_sub(
+                    client, sub.ccfg, &sub.flags, &sub.rho, &fs.mass, &fs.phi, share, sub.ibox,
+                );
+            })?;
+        }
+        let h = self.grid.halo_width;
+        self.swap_fs_phi_halo(clients, h)?;
+        self.swap_fs_mass_halo(clients, 1)?;
+        self.sync_all_clients(clients)?;
+        Ok((n_iface, share))
     }
 
     pub fn apply_add_mass_and_heat(

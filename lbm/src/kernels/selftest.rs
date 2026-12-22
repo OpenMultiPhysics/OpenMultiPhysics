@@ -440,7 +440,7 @@ fn check_lbm_core(
     fp16s: bool,
     les: bool,
 ) -> Result<(), String> {
-    let cfg = CoreLaunchCfg { lattice, fp16s, les, nx, ny, nz, tau0: 0.8, f_vol: [1.0e-5, 0.0, 0.0] };
+    let cfg = CoreLaunchCfg { tau_b: 0.0, lattice, fp16s, les, nx, ny, nz, tau0: 0.8, f_vol: [1.0e-5, 0.0, 0.0] };
     let n = cfg.cells();
     let q = cfg.q();
     let n_steps = 8_u64;
@@ -776,7 +776,7 @@ fn check_moving_solid_kernels(
     uncovered: &[u32],
     expected_ms: usize,
 ) -> Result<(), String> {
-    let cfg = CoreLaunchCfg { lattice, fp16s, les: false, nx, ny, nz, tau0: 0.8, f_vol: [0.0; 3] };
+    let cfg = CoreLaunchCfg { tau_b: 0.0, lattice, fp16s, les: false, nx, ny, nz, tau0: 0.8, f_vol: [0.0; 3] };
     let n_tot = cfg.cells();
     let q = cfg.q();
     let mut flags_host = vec![CELL_FLUID; n_tot];
@@ -975,6 +975,7 @@ fn check_ibm_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool) 
     let (nx, ny, nz) = (16_u32, 16_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let cfg = CoreLaunchCfg {
+        tau_b: 0.0,
         lattice: LatticeKind::D2Q9,
         fp16s: false,
         les: false,
@@ -1096,6 +1097,7 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
     let (nx, ny, nz) = (12_u32, 6_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let cfg = CoreLaunchCfg {
+        tau_b: 0.0,
         lattice: LatticeKind::D2Q9,
         fp16s: false,
         les: false,
@@ -1183,6 +1185,7 @@ fn check_react_phase5(client: &Client, dev: &DeviceInfo, native_f32_atomic: bool
     let (nx, ny, nz) = (4_u32, 4_u32, 1_u32);
     let n_cells = (nx * ny * nz) as usize;
     let cfg = CoreLaunchCfg {
+        tau_b: 0.0,
         lattice: LatticeKind::D2Q9,
         fp16s: false,
         les: false,
@@ -1295,6 +1298,7 @@ fn check_freesurf_phase7(client: &Client, dev: &DeviceInfo, native_f32_atomic: b
     let r = 10.0_f32;
     let sigma = 0.005_f32;
     let cfg = CoreLaunchCfg {
+        tau_b: 0.0,
         lattice: LatticeKind::D2Q9,
         fp16s: false,
         les: false,
@@ -1397,6 +1401,7 @@ fn check_freesurf_phase7(client: &Client, dev: &DeviceInfo, native_f32_atomic: b
     let n3 = (nx3 * ny3 * nz3) as usize;
     let r3 = 6.0_f32;
     let cfg3 = CoreLaunchCfg {
+        tau_b: 0.0,
         lattice: LatticeKind::D3Q19,
         fp16s: false,
         les: false,
@@ -1638,7 +1643,7 @@ fn check_copy_and_temp_minmax(client: &Client, dev: &DeviceInfo, shader_f16: boo
     let (nx, ny, nz) = (8_u32, 6_u32, 4_u32);
     let n = (nx * ny * nz) as usize;
     let cfg =
-        CoreLaunchCfg { lattice: LatticeKind::D3Q19, fp16s: false, les: false, nx, ny, nz, tau0: 1.0, f_vol: [0.0; 3] };
+        CoreLaunchCfg { tau_b: 0.0, lattice: LatticeKind::D3Q19, fp16s: false, les: false, nx, ny, nz, tau0: 1.0, f_vol: [0.0; 3] };
     let mut flags_h = vec![CELL_FLUID; n];
     let mut t_h = vec![1.0_f32; n];
     flags_h[0] = CELL_SOLID;
@@ -1805,7 +1810,7 @@ fn check_compressible(client: &Client, dev: &DeviceInfo) -> Result<(), String> {
     let tau0 = 0.5_f32 + mu0 / theta0;
     let comp = CompressibleCfg { enabled: true, gamma, pr: 0.71_f32, theta0, suth: 0.0_f32 };
     let cfg =
-        CoreLaunchCfg { lattice: LatticeKind::D2Q9, fp16s: false, les: false, nx, ny, nz, tau0, f_vol: [0.0; 3] };
+        CoreLaunchCfg { tau_b: 0.0, lattice: LatticeKind::D2Q9, fp16s: false, les: false, nx, ny, nz, tau0, f_vol: [0.0; 3] };
 
     // Exact Rankine–Hugoniot jump across stationary Mach 2.5 normal shock (gamma = 1.4).
     let m1 = 2.5_f32;
@@ -1962,7 +1967,7 @@ fn check_compressible_viscous_shear(client: &Client, dev: &DeviceInfo) -> Result
     let tau0 = 0.5_f32 + mu0 / theta0;
     let comp = CompressibleCfg { enabled: true, gamma, pr: 0.71_f32, theta0, suth };
     let cfg =
-        CoreLaunchCfg { lattice: LatticeKind::D2Q9, fp16s: false, les: false, nx, ny, nz, tau0, f_vol: [0.0; 3] };
+        CoreLaunchCfg { tau_b: 0.0, lattice: LatticeKind::D2Q9, fp16s: false, les: false, nx, ny, nz, tau0, f_vol: [0.0; 3] };
 
     // Diagonal divergence-free eigenmode `u = u0 * (1, -1) * sin(k * (x + y))` gives nonzero
     // `d_x Phi_x` and `d_y Phi_y` while keeping `div u = 0` and uniform pressure (`s_shock = 0`).

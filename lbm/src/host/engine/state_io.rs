@@ -193,6 +193,7 @@ impl LbmEngine {
             });
         }
         self.saved_porous_gen = self.porous_gen;
+        self.saved_fs_mass_debt = self.fs_mass_debt;
         self.startup.acc_saved = self.startup.acc_applied;
         self.startup.s_saved = self.startup.s_applied;
         self.startup.done_saved = self.startup.done;
@@ -340,6 +341,7 @@ impl LbmEngine {
         }
         self.t = saved.t;
         self.t_flow = saved.t_flow;
+        self.fs_mass_debt = self.saved_fs_mass_debt;
         self.frozen_flow = saved.frozen_flow;
         self.mhd.e_ind = saved.mhd_e_ind;
         self.sync_mhd_to_multi();

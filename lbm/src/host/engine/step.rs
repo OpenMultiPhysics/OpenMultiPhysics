@@ -494,6 +494,7 @@ impl LbmEngine {
         self.started = true;
         self.t = 0;
         self.t_flow = 0;
+        self.fs_mass_debt = 0.0;
         self.startup = StartupState {
             ramp: self.startup.ramp,
             hydro: self.startup.hydro,

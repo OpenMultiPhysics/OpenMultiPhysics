@@ -1507,7 +1507,7 @@ fn verify_split_bitwise(
     }
 
     // 1. Single-domain reference (`split = 1,1,1`).
-    let ref_cfg = CoreLaunchCfg { lattice, fp16s, les, nx: gx_n, ny: gy_n, nz: gz_n, tau0, f_vol };
+    let ref_cfg = CoreLaunchCfg { tau_b: 0.0, lattice, fp16s, les, nx: gx_n, ny: gy_n, nz: gz_n, tau0, f_vol };
     let ref_tcfg = ThermalLaunchCfg::from_core(ref_cfg, alpha_arg);
     let elem_bytes = if fp16s { 2 } else { 4 };
     let fi_ref = client.empty(ref_cfg.q() * n_glob * elem_bytes);
@@ -1584,7 +1584,7 @@ fn verify_split_bitwise(
                         }
                     }
                 }
-                let ccfg = CoreLaunchCfg { lattice, fp16s, les, nx: dims[0], ny: dims[1], nz: dims[2], tau0, f_vol };
+                let ccfg = CoreLaunchCfg { tau_b: 0.0, lattice, fp16s, les, nx: dims[0], ny: dims[1], nz: dims[2], tau0, f_vol };
                 let tcfg = ThermalLaunchCfg::from_core(ccfg, alpha_arg);
                 let ibox =
                     InteriorBox { hx: halo[0], hy: halo[1], hz: halo[2], inx: sub_w[0], iny: sub_w[1], inz: sub_w[2] };

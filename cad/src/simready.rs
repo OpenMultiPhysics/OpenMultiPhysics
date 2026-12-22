@@ -19,7 +19,7 @@
 //!   intersection via [`measure_interference`]. Pairs exhibiting volumetric interpenetration
 //!   (`penetration_depth > 1e-4` m, i.e. > 0.1 mm) are counted as solid interferences; zero-depth
 //!   flush planar contacts are noted without flagging volumetric overlap.
-//! - **Verification criteria:** Positive finite mass, relative mass error $\varepsilon_m \le 0.35$
+//! - **Verification criteria:** Positive finite mass, relative mass error $\varepsilon_m \le 0.10$
 //!   against the cited engineering target mass, all kinematic joints valid with initial coordinate
 //!   within declared travel limits, and zero volumetric solid interferences. Reports use neutral
 //!   verification wording ("meets criterion" / "does not meet criterion") and carry the standard
@@ -346,6 +346,10 @@ pub fn material_density_kg_m3(material_id: Option<&str>) -> f64 {
     }
 }
 
+/// Largest relative difference between the evaluated and the declared (design) mass that still meets the mass
+/// criterion. The parametric kit assets agree with their design mass to within about 7 % at every size preset.
+const MASS_ERR_TOL: f64 = 0.10;
+
 /// Evaluate all part meshes in `asm` and compute an automated physical verification report.
 ///
 /// Checks evaluated polyhedral mass, center of mass, world bounding box, lowest Z contact plane,
@@ -502,8 +506,9 @@ pub fn verify_asset_physics_report(asm: &AssemblyAsset, meta: &SimReadyMetadata)
     }
 
     // Criterion verdicts (neutral wording per omp::attest guidelines).
-    let mass_ok =
-        total_mass_kg.is_finite() && total_mass_kg > 0.0 && (meta.target_mass_kg <= 1e-12 || mass_rel_err <= 0.35);
+    let mass_ok = total_mass_kg.is_finite()
+        && total_mass_kg > 0.0
+        && (meta.target_mass_kg <= 1e-12 || mass_rel_err <= MASS_ERR_TOL);
     if mass_ok {
         notes.push(format!(
             "Mass budget meets criterion: evaluated {:.2} kg vs target {:.2} kg ({:.1}% relative diff).",
@@ -513,10 +518,11 @@ pub fn verify_asset_physics_report(asm: &AssemblyAsset, meta: &SimReadyMetadata)
         ));
     } else {
         notes.push(format!(
-            "Mass budget does not meet criterion: evaluated {:.2} kg vs target {:.2} kg ({:.1}% relative diff > 35%).",
+            "Mass budget does not meet criterion: evaluated {:.2} kg vs target {:.2} kg ({:.1}% relative diff > {:.0}%).",
             total_mass_kg,
             meta.target_mass_kg,
-            mass_rel_err * 100.0
+            mass_rel_err * 100.0,
+            MASS_ERR_TOL * 100.0
         ));
     }
 

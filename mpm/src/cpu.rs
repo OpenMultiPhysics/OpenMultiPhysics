@@ -472,23 +472,20 @@ impl MpmCpuEngine {
                     }
 
                     // Domain box boundary conditions:
-                    // - Strictly exterior ghost nodes (`idx < 3` or `idx > dims - 4`) enforce
-                    //   unilateral no-penetration only so they do not form a multi-cell sticky layer.
-                    // - Wall contact planes (`idx == 3` / `idx == dims - 4`) apply unilateral
-                    //   no-penetration plus Coulomb friction (`floor_mu` on `floor_face`, `side_mu`
-                    //   on lateral/top faces).
+                    // - Every node of the wall layer (`idx <= 3` or `idx >= dims - 4`) removes its inward
+                    //   normal velocity and applies Coulomb friction against that removed normal velocity
+                    //   (`floor_mu` on `floor_face`, `side_mu` on lateral/top faces), so the total friction
+                    //   impulse is the friction coefficient times the normal impulse of the wall.
                     let idx_a = [ix, iy, iz];
                     for ax in 0..3 {
-                        let lo_wall = idx_a[ax] == 3;
-                        let hi_wall = idx_a[ax] == dims[ax] - 4;
                         let (wall_n, apply_fric, wall_mu) = if idx_a[ax] <= 3 {
                             let face = 2 * ax;
                             let mu = if face == floor_face { floor_mu } else { side_mu };
-                            (1.0, lo_wall, mu)
+                            (1.0, true, mu)
                         } else if idx_a[ax] >= dims[ax] - 4 {
                             let face = 2 * ax + 1;
                             let mu = if face == floor_face { floor_mu } else { side_mu };
-                            (-1.0, hi_wall, mu)
+                            (-1.0, true, mu)
                         } else {
                             (0.0, false, 0.0)
                         };

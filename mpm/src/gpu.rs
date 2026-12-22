@@ -1384,15 +1384,16 @@ fn apply_wall_bc_cube(
     let mut vy = vy_in;
     let mut vz = vz_in;
 
-    // X walls: face 0 (-x, ix == 3) and face 1 (+x, ix == nx - 4).
-    // Strictly exterior ghost nodes (`ix < 3` / `ix > nx - 4`) apply no-penetration only.
+    // X walls: face 0 (-x, ix <= 3) and face 1 (+x, ix >= nx - 4).
+    // Every node of the wall layer removes its inward normal velocity and applies Coulomb friction against its own
+    // removed normal velocity, so the friction impulse is mu times the normal impulse of the wall.
     let mu_x_lo = if floor_face == 0u32 { floor_mu } else { side_mu };
     let mu_x_hi = if floor_face == 1u32 { floor_mu } else { side_mu };
     if ix <= 3usize {
         if vx < 0.0_f32 {
             let vn = vx;
             vx = 0.0_f32;
-            if ix == 3usize && mu_x_lo > 0.0_f32 {
+            if mu_x_lo > 0.0_f32 {
                 let vt_n = (vy * vy + vz * vz).sqrt();
                 if vt_n <= -mu_x_lo * vn || vt_n < 1.0e-7_f32 {
                     vy = 0.0_f32;
@@ -1408,7 +1409,7 @@ fn apply_wall_bc_cube(
         if vx > 0.0_f32 {
             let vn = -vx;
             vx = 0.0_f32;
-            if ix == nx - 4usize && mu_x_hi > 0.0_f32 {
+            if mu_x_hi > 0.0_f32 {
                 let vt_n = (vy * vy + vz * vz).sqrt();
                 if vt_n <= -mu_x_hi * vn || vt_n < 1.0e-7_f32 {
                     vy = 0.0_f32;
@@ -1422,14 +1423,14 @@ fn apply_wall_bc_cube(
         }
     }
 
-    // Y walls: face 2 (-y, iy == 3) and face 3 (+y, iy == ny - 4).
+    // Y walls: face 2 (-y, iy <= 3) and face 3 (+y, iy >= ny - 4).
     let mu_y_lo = if floor_face == 2u32 { floor_mu } else { side_mu };
     let mu_y_hi = if floor_face == 3u32 { floor_mu } else { side_mu };
     if iy <= 3usize {
         if vy < 0.0_f32 {
             let vn = vy;
             vy = 0.0_f32;
-            if iy == 3usize && mu_y_lo > 0.0_f32 {
+            if mu_y_lo > 0.0_f32 {
                 let vt_n = (vx * vx + vz * vz).sqrt();
                 if vt_n <= -mu_y_lo * vn || vt_n < 1.0e-7_f32 {
                     vx = 0.0_f32;
@@ -1445,7 +1446,7 @@ fn apply_wall_bc_cube(
         if vy > 0.0_f32 {
             let vn = -vy;
             vy = 0.0_f32;
-            if iy == ny - 4usize && mu_y_hi > 0.0_f32 {
+            if mu_y_hi > 0.0_f32 {
                 let vt_n = (vx * vx + vz * vz).sqrt();
                 if vt_n <= -mu_y_hi * vn || vt_n < 1.0e-7_f32 {
                     vx = 0.0_f32;
@@ -1459,14 +1460,14 @@ fn apply_wall_bc_cube(
         }
     }
 
-    // Z walls: face 4 (-z, iz == 3) and face 5 (+z, iz == nz - 4).
+    // Z walls: face 4 (-z, iz <= 3) and face 5 (+z, iz >= nz - 4).
     let mu_z_lo = if floor_face == 4u32 { floor_mu } else { side_mu };
     let mu_z_hi = if floor_face == 5u32 { floor_mu } else { side_mu };
     if iz <= 3usize {
         if vz < 0.0_f32 {
             let vn = vz;
             vz = 0.0_f32;
-            if iz == 3usize && mu_z_lo > 0.0_f32 {
+            if mu_z_lo > 0.0_f32 {
                 let vt_n = (vx * vx + vy * vy).sqrt();
                 if vt_n <= -mu_z_lo * vn || vt_n < 1.0e-7_f32 {
                     vx = 0.0_f32;
@@ -1482,7 +1483,7 @@ fn apply_wall_bc_cube(
         if vz > 0.0_f32 {
             let vn = -vz;
             vz = 0.0_f32;
-            if iz == nz - 4usize && mu_z_hi > 0.0_f32 {
+            if mu_z_hi > 0.0_f32 {
                 let vt_n = (vx * vx + vy * vy).sqrt();
                 if vt_n <= -mu_z_hi * vn || vt_n < 1.0e-7_f32 {
                     vx = 0.0_f32;

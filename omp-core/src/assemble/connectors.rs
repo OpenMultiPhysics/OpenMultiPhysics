@@ -15,19 +15,32 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-#[allow(dead_code)]
-mod params {
-    use crate::comp_def::{AXIS_MODES, BUSHING_TYPES, LOC_MODES};
+pub(crate) mod params {
+    use crate::comp_def::{AXIS_MODES, BUSHING_TYPES, LOC_MODES, TIME_STUDIES};
     use crate::model::FnSpec;
 
+    const PTS_HELP: &str = "Points the curve passes through, absolute coordinates 'x y z; x y z; …' (a cubic B-spline). The curve is attached to part B.";
+    const TOOTH_HELP: &str = "number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry";
+    const SHAFT_AXIS_HELP: &str = "direction of both parallel shafts, in the frame of body A at the start; body B takes the same direction in space";
+    const MODULE_HELP: &str = "Normal module [mm] (0 = infer from pitch radius or default 3 mm).";
+    const HELIX_HELP: &str = "Helix angle [deg] (0 = spur gear; non-zero = helical gear).";
+    const FACE_WIDTH_HELP: &str = "Common working face width [mm] (0 = infer 10·m_n or default 25 mm).";
+    const TVM_POST_HELP: &str = "Include time-varying mesh stiffness modulation in NVH post-analysis.";
+
+    #[allow(dead_code)]
     crate::define_params! {
         pub struct LocationParams {
-            loc_mode: choice("Location", "Placement", LOC_MODES, "Auto (between parts)"),
-            pos: vec3("Absolute position", "Placement", "m", [0.0; 3]),
-            offset: vec3("Offset in the part frame", "Placement", "m", [0.0; 3]),
+            loc_mode: choice("Location", "Placement", LOC_MODES, "Auto (between parts)")
+                .help("Auto: at the finite element node if a beam or shell node is connected. Otherwise at the center of the overlap of the two parts' bounding boxes (or the midpoint of their closest points), or at the body origin when the other side is ground."),
+            pos: vec3("Absolute position", "Placement", "m", [0.0; 3])
+                .when("loc_mode", &["Absolute"])
+                .help("Joint or connector frame origin in absolute world coordinates [m] (used when Location is set to Absolute)."),
+            offset: vec3("Offset in the part frame", "Placement", "m", [0.0; 3])
+                .when("loc_mode", &["Relative to A", "Relative to B"]),
         }
     }
 
+    #[allow(dead_code)]
     crate::define_params! {
         pub struct LocationAxisParams {
             axis_mode: choice("Axis given", "Placement", AXIS_MODES, "Absolute"),
@@ -38,27 +51,32 @@ mod params {
     crate::define_params! {
         pub struct TwoPointParams {
             pt_mode: choice("Points given", "Placement", &["Absolute", "Relative to parts", "Part origins"], "Absolute"),
-            pa: vec3("Point on A", "Placement", "m", [0.0; 3]),
-            pb: vec3("Point on B", "Placement", "m", [1.0, 0.0, 0.0]),
+            pa: vec3("Point on A", "Placement", "m", [0.0; 3])
+                .when("pt_mode", &["Absolute", "Relative to parts"]),
+            pb: vec3("Point on B", "Placement", "m", [1.0, 0.0, 0.0])
+                .when("pt_mode", &["Absolute", "Relative to parts"]),
         }
     }
 
     crate::define_params! {
         pub struct SlopeClampParams {
             dir_mode: choice("Direction", "Main", &["Current slope", "Direction (absolute)"], "Current slope"),
-            dir: vec3("Direction (absolute)", "Main", "-", [1.0, 0.0, 0.0]),
+            dir: vec3("Direction (absolute)", "Main", "-", [1.0, 0.0, 0.0])
+                .when("dir_mode", &["Direction (absolute)"]),
         }
     }
 
     crate::define_params! {
         pub struct NodeFaceTieParams {
-            max_gap: num("Max. gap", "Main", "m", 0.01),
+            max_gap: num("Max. gap", "Main", "m", 0.01)
+                .help("nodes farther than this from the other surface are not tied"),
         }
     }
 
     crate::define_params! {
         pub struct BeamSleeveParams {
-            pos: vec3("Outlet position (absolute)", "Main", "m", [0.0; 3]),
+            pos: vec3("Outlet position (absolute)", "Main", "m", [0.0; 3])
+                .help("Initial position of the sliding beam outlet in absolute world coordinates [m], attached to the guide body frame."),
         }
     }
 
@@ -66,10 +84,14 @@ mod params {
         pub struct JointBrakeParams {
             tmax: num("Max. braking torque", "Main", "N·m", 100.0),
             modulation: func("Brake command", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
-            stick: num("Sticking coefficient", "Main", "-", 1.0),
-            fade_tc: num("Thermal fade coefficient", "Thermal", "1/K", 0.0),
-            fade_t_ref: num("Fade reference temperature", "Thermal", "K", 293.15),
-            fade_min: num("Minimum fade torque factor", "Thermal", "-", 0.2),
+            stick: num("Sticking coefficient", "Main", "-", 1.0)
+                .help("ratio of static to dynamic braking torque"),
+            fade_tc: num("Thermal fade coefficient", "Thermal", "1/K", 0.0)
+                .help("Linear thermal fade slope α_fade [1/K] in μ(T)/μ₀ = clamp(1 + α_fade·(T − T_ref), fade_min, 2); 0 disables fade."),
+            fade_t_ref: num("Fade reference temperature", "Thermal", "K", 293.15)
+                .help("Reference temperature T_ref [K] at which nominal braking torque applies."),
+            fade_min: num("Minimum fade torque factor", "Thermal", "-", 0.2)
+                .help("Lower clamp on the thermal fade factor μ(T)/μ₀ (0 to 1)."),
         }
     }
 
@@ -92,23 +114,28 @@ mod params {
     crate::define_params! {
         pub struct PointSplineParams {
             pa: vec3("Follower point (absolute)", "Main", "m", [0.0; 3]),
-            points: text("Curve points", "Main", "0 0 0; 0.5 0.2 0; 1 0 0"),
+            points: text("Curve points", "Main", "0 0 0; 0.5 0.2 0; 1 0 0")
+                .help(PTS_HELP),
         }
     }
 
     crate::define_params! {
         pub struct TrajectoryParams {
             pa: vec3("Follower point (absolute)", "Main", "m", [0.0; 3]),
-            points: text("Curve points", "Main", "0 0 0; 0.5 0.2 0; 1 0 0"),
+            points: text("Curve points", "Main", "0 0 0; 0.5 0.2 0; 1 0 0")
+                .help(PTS_HELP),
             fn_spec("fn"): func("Time law s(t)", "Main", "t [s]", "-", FnSpec::Ramp { y0: 0.0, slope: 0.25 }),
         }
     }
 
     crate::define_params! {
         pub struct FeederParams {
-            pos: vec3("Vibration reference point", "Main", "m", [0.0; 3]),
-            v: vec3("Translational vibration velocity", "Main", "m/s", [0.1, 0.0, 0.05]),
-            w: vec3("Rotational vibration velocity", "Main", "rad/s", [0.0; 3]),
+            pos: vec3("Vibration reference point", "Main", "m", [0.0; 3])
+                .help("Reference point [m] in absolute world coordinates about which the virtual rotational vibration velocity acts."),
+            v: vec3("Translational vibration velocity", "Main", "m/s", [0.1, 0.0, 0.05])
+                .help("velocity amplitudes of the virtual vibration. Feeders vibrate along an inclined line, so transport needs a component normal to the surface"),
+            w: vec3("Rotational vibration velocity", "Main", "rad/s", [0.0; 3])
+                .help("Virtual rotational vibration velocity amplitudes [rad/s] about the reference point (combines with translational velocity to transport parts along curved or bowl feeders)."),
         }
     }
 
@@ -131,9 +158,12 @@ mod params {
 
     crate::define_params! {
         pub struct JointLimitsParams {
-            limits: boolean("Limits", "Limits", false),
-            lim_min: num("Lower limit", "Limits", "-", -1.0),
-            lim_max: num("Upper limit", "Limits", "-", 1.0),
+            limits: boolean("Limits", "Limits", false)
+                .help("end stops on the joint coordinate, measured from the initial configuration (0 = as assembled)"),
+            lim_min: num("Lower limit", "Limits", "-", -1.0)
+                .when("limits", &["true"]),
+            lim_max: num("Upper limit", "Limits", "-", 1.0)
+                .when("limits", &["true"]),
         }
     }
 
@@ -145,7 +175,8 @@ mod params {
 
     crate::define_params! {
         pub struct UniversalJointParams {
-            axis_b: vec3("Shaft direction of B (absolute)", "Placement", "-", [0.0; 3]),
+            axis_b: vec3("Shaft direction of B (absolute)", "Placement", "-", [0.0; 3])
+                .help("direction of B's shaft for an angled Cardan joint; 0 0 0: both cross arms perpendicular to the axis"),
         }
     }
 
@@ -176,19 +207,25 @@ mod params {
     crate::define_params! {
         pub struct TsdaParams {
             law: choice("Force law", "Main", &["Linear", "Nonlinear table"], "Linear"),
-            k: num("Stiffness", "Main", "N/m", 1000.0),
+            k: num("Stiffness", "Main", "N/m", 1000.0)
+                .when("law", &["Linear"]),
             c: num("Damping", "Main", "N·s/m", 10.0),
-            f_defl: func("Spring force F(deflection)", "Main", "deflection [m]", "N", FnSpec::Table { pts: vec![[-0.1, -200.0], [0.0, 0.0], [0.1, 100.0]] }),
+            f_defl: func("Spring force F(deflection)", "Main", "deflection [m]", "N", FnSpec::Table { pts: vec![[-0.1, -200.0], [0.0, 0.0], [0.1, 100.0]] })
+                .when("law", &["Nonlinear table"]),
             l0: num("Rest length (<0: initial)", "Main", "m", -1.0),
-            force: func("Actuator force", "Main", "t [s]", "N", FnSpec::Const { v: 0.0 }),
-            c_temp_tc: num("Damping temperature coefficient", "Thermal", "1/K", 0.0),
-            c_t_ref: num("Damping reference temperature", "Thermal", "K", 293.15),
+            force: func("Actuator force", "Main", "t [s]", "N", FnSpec::Const { v: 0.0 })
+                .help("positive pushes A and B apart. The 'force' output channel uses the same sign: a stretched spring reports a negative force"),
+            c_temp_tc: num("Damping temperature coefficient", "Thermal", "1/K", 0.0)
+                .help("Exponential damping temperature coefficient α_c [1/K] in c(T) = c₀·exp(α_c·(T − T_ref)); 0 = constant damping."),
+            c_t_ref: num("Damping reference temperature", "Thermal", "K", 293.15)
+                .help("Reference temperature T_ref [K] at which nominal damping c₀ applies."),
         }
     }
 
     crate::define_params! {
         pub struct FeRbe2Params {
-            cm: text("Constrained components (CM)", "Main", "123456"),
+            cm: text("Constrained components (CM)", "Main", "123456")
+                .help("Nastran CM digits in the axes of the reference body: 1-3 translations x, y, z, 4-6 rotations about x, y, z (nodes with rotations only: beams and shells)"),
         }
     }
 
@@ -196,9 +233,11 @@ mod params {
         pub struct BoltPretensionParams {
             force: num("Pretension force", "Main", "N", 1e4),
             fn_spec("fn"): func("Preload history (factor)", "Main", "t [s]", "-", FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.1, y1: 1.0 }),
-            t_lock: num("Lock time", "Main", "s", 0.15),
+            t_lock: num("Lock time", "Main", "s", 0.15)
+                .help("Simulation time [s] at which the pretension force motor switches off and the section locks at its reached axial closure so external loads share with the clamped flange."),
             axis: vec3("Bolt axis (from side a to side b)", "Main", "-", [0.0, 0.0, 1.0]),
-            ref_mass: num("Reference mass", "Advanced", "kg", 1e-3),
+            ref_mass: num("Reference mass", "Advanced", "kg", 1e-3)
+                .help("Small auxiliary mass [kg] assigned to the two internal RBE3 reference bodies at the cut faces (should be negligible compared to the bolt mass, yet large enough for numerical conditioning)."),
         }
     }
 
@@ -206,10 +245,13 @@ mod params {
         pub struct RsdaParams {
             k: num("Stiffness", "Main", "N·m/rad", 100.0),
             c: num("Damping", "Main", "N·m·s/rad", 1.0),
-            angle0: num("Rest angle", "Main", "rad", 0.0),
+            angle0: num("Rest angle", "Main", "rad", 0.0)
+                .help("relative to the initial configuration; the 'angle' output is the deflection from this rest angle"),
             torque: func("Actuator torque", "Main", "t [s]", "N·m", FnSpec::Const { v: 0.0 }),
-            c_temp_tc: num("Damping temperature coefficient", "Thermal", "1/K", 0.0),
-            c_t_ref: num("Damping reference temperature", "Thermal", "K", 293.15),
+            c_temp_tc: num("Damping temperature coefficient", "Thermal", "1/K", 0.0)
+                .help("Exponential damping temperature coefficient α_c [1/K] in c(T) = c₀·exp(α_c·(T − T_ref)); 0 = constant damping."),
+            c_t_ref: num("Damping reference temperature", "Thermal", "K", 293.15)
+                .help("Reference temperature T_ref [K] at which nominal damping c₀ applies."),
         }
     }
 
@@ -218,9 +260,13 @@ mod params {
             bushing_type("type"): choice("Type", "Main", BUSHING_TYPES, "Generic (6 DOF)"),
             kt: vec3("Translational stiffness", "Main", "N/m", [1e5, 1e5, 1e5]),
             ct: vec3("Translational damping", "Main", "N·s/m", [1e2, 1e2, 1e2]),
-            kr: vec3("Rotational stiffness", "Main", "N·m/rad", [1e3, 1e3, 1e3]),
-            cr: vec3("Rotational damping", "Main", "N·m·s/rad", [1.0, 1.0, 1.0]),
-            yield_force("yield"): vec3("Plastic yield force", "Main", "N", [1e3, 1e3, 1e3]),
+            kr: vec3("Rotational stiffness", "Main", "N·m/rad", [1e3, 1e3, 1e3])
+                .when("type", &["Generic (6 DOF)", "Mate (6 DOF, ChLinkMate-style)"]),
+            cr: vec3("Rotational damping", "Main", "N·m·s/rad", [1.0, 1.0, 1.0])
+                .when("type", &["Generic (6 DOF)", "Mate (6 DOF, ChLinkMate-style)"]),
+            yield_force("yield"): vec3("Plastic yield force", "Main", "N", [1e3, 1e3, 1e3])
+                .when("type", &["Plastic (translations)"])
+                .help("Force beyond which the translational bushing deforms plastically."),
         }
     }
 
@@ -234,15 +280,17 @@ mod params {
         pub struct Gear3dParams {
             ra: num("Primitive radius A", "Main", "m", 0.1),
             rb: num("Primitive radius B", "Main", "m", 0.2),
-            teeth_a: int("Teeth A", "Main", 0),
-            teeth_b: int("Teeth B", "Main", 0),
+            teeth_a: int("Teeth A", "Main", 0).help(TOOTH_HELP),
+            teeth_b: int("Teeth B", "Main", 0).help(TOOTH_HELP),
             epicyclic: boolean("Internal (epicyclic) gear", "Main", false),
-            axis: vec3("Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]),
+            axis: vec3("Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]).help(SHAFT_AXIS_HELP),
             alpha: num("Pressure angle", "Main", "deg", 20.0),
             beta: num("Helix angle", "Main", "deg", 0.0),
             shafts: choice("Shafts through", "Placement", &["Body origins", "Absolute points"], "Body origins"),
-            pos_a: vec3("Point on shaft A (absolute)", "Placement", "m", [0.0; 3]),
-            pos_b: vec3("Point on shaft B (absolute)", "Placement", "m", [0.0; 3]),
+            pos_a: vec3("Point on shaft A (absolute)", "Placement", "m", [0.0; 3])
+                .when("shafts", &["Absolute points"]),
+            pos_b: vec3("Point on shaft B (absolute)", "Placement", "m", [0.0; 3])
+                .when("shafts", &["Absolute points"]),
         }
     }
 
@@ -250,9 +298,9 @@ mod params {
         pub struct PulleyParams {
             ra: num("Pulley radius A", "Main", "m", 0.1),
             rb: num("Pulley radius B", "Main", "m", 0.2),
-            teeth_a: int("Teeth A (toothed belt)", "Main", 0),
-            teeth_b: int("Teeth B (toothed belt)", "Main", 0),
-            axis: vec3("Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]),
+            teeth_a: int("Teeth A (toothed belt)", "Main", 0).help(TOOTH_HELP),
+            teeth_b: int("Teeth B (toothed belt)", "Main", 0).help(TOOTH_HELP),
+            axis: vec3("Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]).help(SHAFT_AXIS_HELP),
         }
     }
 
@@ -260,9 +308,12 @@ mod params {
         pub struct RackPinionParams {
             radius: num("Pinion radius", "Main", "m", 0.05),
             alpha: num("Pressure angle", "Main", "deg", 20.0),
-            pinion_pos: vec3("Pinion center (absolute)", "Main", "m", [0.0; 3]),
-            pinion_axis: vec3("Pinion axis (absolute)", "Main", "-", [0.0, 0.0, 1.0]),
-            rack_dir: vec3("Rack direction (absolute)", "Main", "-", [1.0, 0.0, 0.0]),
+            pinion_pos: vec3("Pinion center (absolute)", "Main", "m", [0.0; 3])
+                .help("Center of the pinion pitch circle in absolute world coordinates [m]."),
+            pinion_axis: vec3("Pinion axis (absolute)", "Main", "-", [0.0, 0.0, 1.0])
+                .help("Pinion rotation axis direction [-] in absolute world coordinates (normalized automatically)."),
+            rack_dir: vec3("Rack direction (absolute)", "Main", "-", [1.0, 0.0, 0.0])
+                .help("Rack translation direction [-] in absolute world coordinates (normalized automatically; perpendicular to the pinion axis)."),
         }
     }
 
@@ -276,16 +327,20 @@ mod params {
 
     crate::define_params! {
         pub struct HydraulicActuatorParams {
-            input: func("Valve command", "Main", "t [s]", "-", FnSpec::Sine { amp: 1.0, freq: 0.5, phase: 0.0, offset: 0.0 }),
+            input: func("Valve command", "Main", "t [s]", "-", FnSpec::Sine { amp: 1.0, freq: 0.5, phase: 0.0, offset: 0.0 })
+                .help("−1 to 1"),
             p_pump: num("Pump pressure", "Circuit", "Pa", 7.6e6),
             p_tank: num("Tank pressure", "Circuit", "Pa", 0.541e6),
             l1: num("Initial chamber length 1", "Cylinder", "m", 0.221),
             l2: num("Initial chamber length 2", "Cylinder", "m", 0.221),
             p1: num("Initial chamber pressure 1", "Cylinder", "Pa", 4.163e6),
             p2: num("Initial chamber pressure 2", "Cylinder", "Pa", 3.461e6),
-            f0: num("Initial load (0 = none)", "Cylinder", "N", 0.0),
-            piston_d: num("Piston diameter", "Cylinder", "m", 0.08),
-            rod_d: num("Rod diameter", "Cylinder", "m", 0.035),
+            f0: num("Initial load (0 = none)", "Cylinder", "N", 0.0)
+                .help("Force the cylinder carries at the start (positive pushes A and B apart): the piston-side initial pressure is then set to (f0 + p2·A2)/A1, replacing 'Initial chamber pressure 1'"),
+            piston_d: num("Piston diameter", "Cylinder", "m", 0.08)
+                .help("bore; piston-side area A1 = π·D²/4"),
+            rod_d: num("Rod diameter", "Cylinder", "m", 0.035)
+                .help("rod-side area A2 = π·(D² − d²)/4. The force is p1·A1 − p2·A2 minus Chrono's fixed viscous friction of 1e5 N·s/m and end-stop dampers"),
         }
     }
 
@@ -298,26 +353,36 @@ mod params {
     crate::define_params! {
         pub struct ShaftBodyTransParams {
             axis: vec3("Direction (body frame)", "Main", "-", [1.0, 0.0, 0.0]),
-            pos: vec3("Point (body frame)", "Main", "m", [0.0; 3]),
+            pos: vec3("Point (body frame)", "Main", "m", [0.0; 3])
+                .help("Attachment point [m] in the body's local reference frame where the translational shaft force acts."),
         }
     }
 
     crate::define_params! {
         pub struct GearboxParams {
             gearbox_type("type"): choice("Type", "Main", &["Parallel shafts", "Angled (bevel)"], "Parallel shafts"),
-            ratio: num("Transmission ratio", "Main", "-", 0.5),
-            teeth_in: int("Teeth input", "Main", 0),
-            teeth_out: int("Teeth output", "Main", 0),
-            dir: vec3("Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0]),
-            dir1: vec3("Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0]),
-            dir2: vec3("Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0]),
-            eta: num("Mesh efficiency η", "Losses", "-", 1.0),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            ratio: num("Transmission ratio", "Main", "-", 0.5)
+                .help("speed ratio ω_out / ω_in; negative when the output turns against the input (external gear pair)"),
+            teeth_in: int("Teeth input", "Main", 0)
+                .help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
+            teeth_out: int("Teeth output", "Main", 0)
+                .help("number of teeth of the output gear (see Teeth input)"),
+            dir: vec3("Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0])
+                .when("type", &["Parallel shafts"]),
+            dir1: vec3("Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0])
+                .when("type", &["Angled (bevel)"])
+                .help("Direction vector [-] of the input shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
+            dir2: vec3("Output direction (housing frame)", "Main", "-", [0.0, 1.0, 0.0])
+                .when("type", &["Angled (bevel)"])
+                .help("Direction vector [-] of the output shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
+            eta: num("Mesh efficiency η", "Losses", "-", 1.0)
+                .help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gearbox. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
             pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
             tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
-            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false).help(TVM_POST_HELP),
         }
     }
 
@@ -333,56 +398,68 @@ mod params {
         pub struct ElasticGearParams {
             ra: num("Primitive radius A", "Main", "m", 0.05),
             rb: num("Primitive radius B", "Main", "m", 0.1),
-            teeth_a: int("Teeth A", "Main", 0),
-            teeth_b: int("Teeth B", "Main", 0),
+            teeth_a: int("Teeth A", "Main", 0).help(TOOTH_HELP),
+            teeth_b: int("Teeth B", "Main", 0).help(TOOTH_HELP),
             internal: boolean("Internal gear", "Main", false),
             k: num("Teeth stiffness", "Main", "N/m", 1e8),
             c: num("Teeth damping", "Main", "N·s/m", 1e3),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
             pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
             tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
-            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false)
+                .help("Modulate elastic_gear mesh stiffness k_m(θ) and static transmission error e(θ) at tooth-pass harmonics."),
         }
     }
 
     crate::define_params! {
         pub struct FreewheelParams {
             mode: choice("Mode", "Main", &["Jamming", "Ratcheting"], "Jamming"),
-            teeth: int("Ratchet teeth", "Main", 24),
-            reverse: boolean("Free in reverse direction", "Main", false),
+            teeth: int("Ratchet teeth", "Main", 24)
+                .when("mode", &["Ratcheting"]),
+            reverse: boolean("Free in reverse direction", "Main", false)
+                .help("off: A may overrun B forward and drives B backward; on: A may turn backward relative to B and drives B forward (bicycle freewheel, A = sprocket)"),
         }
     }
 
     crate::define_params! {
         pub struct AppliedTorqueParams {
-            torque: func("Torque", "Main", "t [s]", "N·m", FnSpec::Const { v: 10.0 }),
+            torque: func("Torque", "Main", "t [s]", "N·m", FnSpec::Const { v: 10.0 })
+                .when("@study", TIME_STUDIES),
         }
     }
 
     crate::define_params! {
         pub struct GearParams {
-            ratio: num("Transmission ratio", "Main", "-", -0.5),
-            teeth_in: int("Teeth input", "Main", 0),
-            teeth_out: int("Teeth output", "Main", 0),
-            eta: num("Mesh efficiency η", "Losses", "-", 1.0),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            ratio: num("Transmission ratio", "Main", "-", -0.5)
+                .help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5"),
+            teeth_in: int("Teeth input", "Main", 0)
+                .help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
+            teeth_out: int("Teeth output", "Main", 0)
+                .help("number of teeth of the output gear (see Teeth input)"),
+            eta: num("Mesh efficiency η", "Losses", "-", 1.0)
+                .help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gear. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
             pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
             tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
-            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false).help(TVM_POST_HELP),
         }
     }
 
     crate::define_params! {
         pub struct ClutchBrakeParams {
             tmax: num("Max. transmitted torque", "Main", "N·m", 200.0),
-            modulation: func("Engagement", "Main", "t [s]", "-", FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.0, y1: 1.0 }),
-            fade_tc: num("Thermal fade coefficient", "Thermal", "1/K", 0.0),
-            fade_t_ref: num("Fade reference temperature", "Thermal", "K", 293.15),
-            fade_min: num("Minimum fade torque factor", "Thermal", "-", 0.2),
+            modulation: func("Engagement", "Main", "t [s]", "-", FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.0, y1: 1.0 })
+                .help("0 = open, 1 = fully engaged"),
+            fade_tc: num("Thermal fade coefficient", "Thermal", "1/K", 0.0)
+                .help("Linear thermal fade slope α_fade [1/K] in μ(T)/μ₀ = clamp(1 + α_fade·(T − T_ref), fade_min, 2); 0 disables fade."),
+            fade_t_ref: num("Fade reference temperature", "Thermal", "K", 293.15)
+                .help("Reference temperature T_ref [K] at which nominal clutch torque applies."),
+            fade_min: num("Minimum fade torque factor", "Thermal", "-", 0.2)
+                .help("Lower clamp on the thermal fade factor μ(T)/μ₀ (0 to 1)."),
         }
     }
 
@@ -400,39 +477,49 @@ mod params {
 
     crate::define_params! {
         pub struct TorqueSourceParams {
-            torque: func("Torque", "Main", "t [s]", "N·m", FnSpec::Const { v: 10.0 }),
+            torque: func("Torque", "Main", "t [s]", "N·m", FnSpec::Const { v: 10.0 })
+                .when("@study", TIME_STUDIES),
         }
     }
 
     crate::define_params! {
         pub struct EngineParams {
-            curve: func("Torque curve", "Main", "ω [rad/s]", "N·m", FnSpec::Const { v: 150.0 }),
-            throttle: func("Throttle", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
+            curve: func("Torque curve", "Main", "ω [rad/s]", "N·m", FnSpec::Table { pts: vec![[-100.0, 0.0], [0.0, 150.0], [200.0, 300.0], [400.0, 320.0], [600.0, 250.0], [700.0, 0.0]] })
+                .help("Full-load torque as a function of crankshaft speed"),
+            throttle: func("Throttle", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 })
+                .help("0 to 1"),
         }
     }
 
     crate::define_params! {
         pub struct PlanetaryParams {
-            t0: num("Ordinary ratio", "Main", "-", -2.5),
-            teeth_sun: int("Teeth sun", "Main", 0),
-            teeth_ring: int("Teeth ring", "Main", 0),
-            eta: num("Mesh efficiency η", "Losses", "-", 1.0),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0),
+            t0: num("Ordinary ratio", "Main", "-", -2.5)
+                .help("Willis ordinary speed ratio t0 = ω_sun / ω_ring with the carrier held (ω_sun = (1 − t0)·ω_carrier + t0·ω_ring; −Z_ring / Z_sun for a standard internal-ring epicyclic set, must not equal 1; overridden when both tooth counts are nonzero)"),
+            teeth_sun: int("Teeth sun", "Main", 0)
+                .help("number of teeth of the sun gear; give both counts (0 = not given: t0 is used as entered); then t0 = −z_ring / z_sun"),
+            teeth_ring: int("Teeth ring", "Main", 0)
+                .help("number of teeth of the ring gear (see Teeth sun)"),
+            eta: num("Mesh efficiency η", "Losses", "-", 1.0)
+                .help("Carrier-frame rolling mesh efficiency η in (0, 1]; 1.0 = ideal lossless planetary set. When η < 1, internal mesh drag acts between sun and carrier and feeds loss power into the optional 'heat' interface."),
+            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
             pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0),
+            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
             tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
-            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false).help(TVM_POST_HELP),
         }
     }
 
     crate::define_params! {
         pub struct TorqueConverterParams {
-            capacity: func("Capacity factor K(SR)", "Main", "speed ratio", "rad/s/√(N·m)", FnSpec::Const { v: 15.0 }),
-            torque_ratio: func("Torque ratio TR(SR)", "Main", "speed ratio", "-", FnSpec::Const { v: 1.0 }),
-            visc_drag: num("Viscous churning drag", "Thermal", "N·m·s/rad", 0.0),
-            visc_beta: num("Oil viscosity exponent β", "Thermal", "K", 0.0),
-            visc_t_ref: num("Oil reference temperature", "Thermal", "K", 353.15),
+            capacity: func("Capacity factor K(SR)", "Main", "speed ratio", "rad/s/√(N·m)", FnSpec::Table { pts: vec![[0.0, 15.0], [0.25, 15.0], [0.5, 15.5], [0.75, 17.0], [0.9, 26.0], [1.0, 1000.0]] }),
+            torque_ratio: func("Torque ratio TR(SR)", "Main", "speed ratio", "-", FnSpec::Table { pts: vec![[0.0, 2.0], [0.25, 1.8], [0.5, 1.5], [0.75, 1.15], [1.0, 1.0]] }),
+            visc_drag: num("Viscous churning drag", "Thermal", "N·m·s/rad", 0.0)
+                .help("Optional oil-churning viscous drag coefficient c_visc [N·m·s/rad] between impeller and turbine (0 = disabled)."),
+            visc_beta: num("Oil viscosity exponent β", "Thermal", "K", 0.0)
+                .help("Arrhenius oil viscosity exponent β [K] in μ(T)/μ_ref = exp(β·(1/T − 1/T_ref)); 0 = constant viscosity."),
+            visc_t_ref: num("Oil reference temperature", "Thermal", "K", 353.15)
+                .help("Reference oil temperature T_ref [K] for viscous churning drag."),
         }
     }
 
@@ -451,7 +538,8 @@ mod params {
 
     crate::define_params! {
         pub struct BeamStressParams {
-            t_skip: num("Ignore until", "Main", "s", 0.0),
+            t_skip: num("Ignore until", "Main", "s", 0.0)
+                .help("Initial transient (settling) during which the stress is reported as zero."),
         }
     }
 }

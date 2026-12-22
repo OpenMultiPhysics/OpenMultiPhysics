@@ -7,10 +7,10 @@ use super::mimic::{JointDef, JointKind, MimicParams, MimicState, eval_mimic, res
 use super::{
     BodyKin, MIMIC, MIMIC_CHANNELS, MimicJointParams, RoutedGeometry, SpatialTendonParams, TENDON, TENDON_CHANNELS,
     TendonParams, TendonScratch, WaypointDef, WaypointKind, add3, cross3, dot3, eval_tendon_polyline,
-    eval_tendon_polyline_from_geom, eval_tendon_with_scratch, is_ground_name, norm3, parse_path_json, qconj, qrot,
+    eval_tendon_polyline_from_geom, eval_tendon_with_scratch, norm3, parse_path_json, qconj, qrot,
     solve_tendon_routing_into, sub3, tendon_polyline_len, unit3,
 };
-use crate::assemble::{Anchor, Ctx, LinkStyle, NodeSrc, P, Probe, Target, Visual};
+use crate::assemble::{Anchor, BodyWrenchSet, Ctx, LinkStyle, NodeSrc, P, Probe, Target, Visual, resolve_body_name};
 use crate::chrono::{FrameRef, Sim};
 use crate::model::{FnSpec, Project};
 use std::collections::{BTreeSet, HashMap};
@@ -104,68 +104,6 @@ pub struct TendonRt {
     out: Vec<f64>,
     /// Shared output buffer read by [`Probe::Vt`] result channels.
     pub buf: Arc<Mutex<Vec<f64>>>,
-}
-
-/// Resolves a waypoint body name to its Chrono body handle (`-1` for ground).
-fn resolve_body_name(
-    cx: &Ctx,
-    project: &Project,
-    targets: &HashMap<(u32, String), Target>,
-    name: &str,
-) -> Result<i32, String> {
-    if is_ground_name(name) {
-        return Ok(-1);
-    }
-    let trimmed = name.trim();
-    if let Some(comp) = project.components.iter().find(|o| o.name == trimmed) {
-        if let Some(Target::Body(id)) = targets.get(&(comp.id, "frame".to_string())) {
-            return Ok(*id);
-        }
-        if let Some(Target::Body(id)) = targets.get(&(comp.id, "chassis".to_string())) {
-            return Ok(*id);
-        }
-        for ((cid, _), t) in targets {
-            if *cid == comp.id
-                && let Target::Body(id) = t
-            {
-                return Ok(*id);
-            }
-        }
-        for v in &cx.visuals {
-            if let Visual::Body { id, comp: vcomp, .. } = v
-                && *vcomp == comp.id
-            {
-                return Ok(*id);
-            }
-        }
-        return Err(format!("body '{trimmed}' is not a rigid body with a Chrono body handle"));
-    }
-    for v in &cx.visuals {
-        if let Visual::Body { id, name: vname, .. } = v
-            && vname == trimmed
-        {
-            return Ok(*id);
-        }
-    }
-    Err(format!("body '{trimmed}' was not found in the model"))
-}
-
-/// Registers a shared local-frame 6-DOF `body_load` set on Chrono body `bid` if not already registered.
-fn ensure_body_loads(cx: &mut Ctx, body_loads: &mut HashMap<i32, [i32; 6]>, bid: i32) -> Result<(), String> {
-    if bid < 0 || body_loads.contains_key(&bid) {
-        return Ok(());
-    }
-    let mut fns = [-1i32; 6];
-    for (k, slot) in fns.iter_mut().enumerate() {
-        let fid = cx.sim.function(0, &[0.0])?;
-        let mut e = [0.0; 3];
-        e[k % 3] = 1.0;
-        // local = true, point = [0, 0, 0] applies force at the body reference origin in body ref frame
-        cx.sim.body_load(bid, k >= 3, [0.0; 3], e, true, fid)?;
-        *slot = fid;
-    }
-    body_loads.insert(bid, fns);
-    Ok(())
 }
 
 /// Reduced inertia $(1/m_a + 1/m_b)^{-1}$ for two series bodies (handles `f64::INFINITY` cleanly).
@@ -396,7 +334,7 @@ pub(crate) fn build(
     let mut tendons = Vec::with_capacity(tendon_comps.len());
     let mut mimics = Vec::with_capacity(mimic_comps.len());
     let mut body_set: BTreeSet<i32> = BTreeSet::new();
-    let mut body_loads: HashMap<i32, [i32; 6]> = HashMap::new();
+    let mut body_loads = BodyWrenchSet::new();
     let mut out: Vec<f64> = Vec::new();
     let mut reg_channels: Vec<(String, Vec<(String, &'static str, usize)>)> = Vec::new();
 
@@ -414,7 +352,7 @@ pub(crate) fn build(
                 resolve_body_name(cx, project, targets, &w.body).map_err(|e| ctx(format!("waypoint {i}: {e}")))?;
             if body >= 0 {
                 body_set.insert(body);
-                ensure_body_loads(cx, &mut body_loads, body).map_err(ctx)?;
+                body_loads.ensure(cx, body).map_err(ctx)?;
             }
             let local_axis = unit3(w.axis);
             let world_axis = if w.kind == WaypointKind::Roller && body >= 0 {
@@ -617,11 +555,11 @@ pub(crate) fn build(
             }
         }
         // Only bodies receiving forces need body_load accumulators
-        ensure_body_loads(cx, &mut body_loads, slave.body_a).map_err(ctx)?;
-        ensure_body_loads(cx, &mut body_loads, slave.body_b).map_err(ctx)?;
+        body_loads.ensure(cx, slave.body_a).map_err(ctx)?;
+        body_loads.ensure(cx, slave.body_b).map_err(ctx)?;
         if bilateral {
-            ensure_body_loads(cx, &mut body_loads, master.body_a).map_err(ctx)?;
-            ensure_body_loads(cx, &mut body_loads, master.body_b).map_err(ctx)?;
+            body_loads.ensure(cx, master.body_a).map_err(ctx)?;
+            body_loads.ensure(cx, master.body_b).map_err(ctx)?;
         }
 
         let ratio = mp.ratio;
@@ -754,7 +692,7 @@ pub(crate) fn build(
 
     let body_ids: Vec<i32> = body_set.into_iter().collect();
     let idx_map: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-    let body_load_fns: Vec<Option<[i32; 6]>> = body_ids.iter().map(|bid| body_loads.get(bid).copied()).collect();
+    let body_load_fns: Vec<Option<[i32; 6]>> = body_ids.iter().map(|bid| body_loads.get(*bid)).collect();
     for td in &mut tendons {
         for (slot, w) in td.wp_body_idx.iter_mut().zip(&td.waypoints) {
             *slot = if w.body >= 0 { idx_map.get(&w.body).copied() } else { None };

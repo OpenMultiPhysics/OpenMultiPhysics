@@ -5,8 +5,8 @@
 
 use super::contact::{BodyKin, HydroContactEval, HydroContactParams, eval_hydroelastic_pair_ex};
 use super::sdf::{HydroSdf, SparseVoxelSdf, SurfaceQuadMesh, add3, norm3, qconj, qrot, sub3, unit3};
-use super::{CHANNELS, HYDROELASTIC, HydroelasticContactParams, is_ground_name};
-use crate::assemble::{Anchor, Ctx, P, Probe, Target, Visual};
+use super::{CHANNELS, HYDROELASTIC, HydroelasticContactParams};
+use crate::assemble::{Anchor, BodyWrenchSet, Ctx, P, Probe, Target, Visual, resolve_body_name};
 use crate::chrono::Sim;
 use crate::model::Project;
 use rayon::prelude::*;
@@ -55,68 +55,6 @@ pub struct HydroelasticRt {
     out: Vec<f64>,
     /// Shared output buffer read by [`Probe::Vt`] result channels.
     pub buf: Arc<Mutex<Vec<f64>>>,
-}
-
-/// Resolves a component name to its Chrono body handle (`-1` for `"ground"`).
-fn resolve_body_name(
-    cx: &Ctx,
-    project: &Project,
-    targets: &HashMap<(u32, String), Target>,
-    name: &str,
-) -> Result<i32, String> {
-    if is_ground_name(name) {
-        return Ok(-1);
-    }
-    let trimmed = name.trim();
-    if let Some(comp) = project.components.iter().find(|o| o.name == trimmed) {
-        if let Some(Target::Body(id)) = targets.get(&(comp.id, "frame".to_string())) {
-            return Ok(*id);
-        }
-        if let Some(Target::Body(id)) = targets.get(&(comp.id, "chassis".to_string())) {
-            return Ok(*id);
-        }
-        for ((cid, _), t) in targets {
-            if *cid == comp.id
-                && let Target::Body(id) = t
-            {
-                return Ok(*id);
-            }
-        }
-        for v in &cx.visuals {
-            if let Visual::Body { id, comp: vcomp, .. } = v
-                && *vcomp == comp.id
-            {
-                return Ok(*id);
-            }
-        }
-        return Err(format!("body '{trimmed}' is not a rigid body with a Chrono body handle"));
-    }
-    for v in &cx.visuals {
-        if let Visual::Body { id, name: vname, .. } = v
-            && vname == trimmed
-        {
-            return Ok(*id);
-        }
-    }
-    Err(format!("body '{trimmed}' was not found in the model"))
-}
-
-/// Registers a shared local-frame 6-DOF `body_load` set on Chrono body `bid` if not already registered.
-fn ensure_body_loads(cx: &mut Ctx, body_loads: &mut HashMap<i32, [i32; 6]>, bid: i32) -> Result<(), String> {
-    if bid < 0 || body_loads.contains_key(&bid) {
-        return Ok(());
-    }
-    let mut fns = [-1i32; 6];
-    for (k, slot) in fns.iter_mut().enumerate() {
-        let fid = cx.sim.function(0, &[0.0])?;
-        let mut e = [0.0; 3];
-        e[k % 3] = 1.0;
-        // local = true, point = [0, 0, 0] applies wrench at body reference origin in body ref frame
-        cx.sim.body_load(bid, k >= 3, [0.0; 3], e, true, fid)?;
-        *slot = fid;
-    }
-    body_loads.insert(bid, fns);
-    Ok(())
 }
 
 /// Generates a closed UV ellipsoid surface mesh for `FromGeom` ellipsoid bodies.
@@ -515,7 +453,7 @@ pub(crate) fn build(
 
     let mut pair_specs = Vec::with_capacity(comps.len());
     let mut body_set = BTreeSet::new();
-    let mut body_loads = HashMap::new();
+    let mut body_loads = BodyWrenchSet::new();
     let mut out = Vec::with_capacity(comps.len() * CHANNELS.len());
     let mut reg_channels = Vec::with_capacity(comps.len());
     let mut dt_lim = f64::INFINITY;
@@ -539,11 +477,11 @@ pub(crate) fn build(
 
         if body_a >= 0 {
             body_set.insert(body_a);
-            ensure_body_loads(cx, &mut body_loads, body_a).map_err(ctx)?;
+            body_loads.ensure(cx, body_a).map_err(ctx)?;
         }
         if body_b >= 0 {
             body_set.insert(body_b);
-            ensure_body_loads(cx, &mut body_loads, body_b).map_err(ctx)?;
+            body_loads.ensure(cx, body_b).map_err(ctx)?;
         }
 
         let shape_a = hp.shape_a;
@@ -640,7 +578,7 @@ pub(crate) fn build(
     let body_ids: Vec<i32> = body_set.into_iter().collect();
     let idx_map: HashMap<i32, usize> = body_ids.iter().enumerate().map(|(i, &b)| (b, i)).collect();
     let body_loads_dense: Vec<[i32; 6]> =
-        body_ids.iter().map(|bid| body_loads.get(bid).copied().unwrap_or([-1; 6])).collect();
+        body_ids.iter().map(|bid| body_loads.get(*bid).unwrap_or([-1; 6])).collect();
     let pairs: Vec<PairItem> = pair_specs
         .into_iter()
         .map(|(name, body_a, body_b, sdf_a, sdf_b, mesh_a, mesh_b, params, samples, base)| PairItem {

@@ -7,7 +7,7 @@ use crate::geom::{
     sync::{prune_dangling_geom_connections, sync_geom_ref},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Function of time (or of another variable for curves); turned into a ChFunction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -599,6 +599,50 @@ pub struct InterfaceRef {
     /// name of the interface (files written before the rename call it "port")
     #[serde(rename = "interface", alias = "port")]
     pub interface: String,
+}
+
+/// Connected components ("nets") of component interfaces built by union-find.
+pub struct InterfaceNets {
+    /// All interfaces across the project: `(comp_id, interface_name, domain)`.
+    pub interfaces: Vec<(u32, String, crate::library::Domain)>,
+    /// Map from `(comp_id, interface_name)` to index in `interfaces`.
+    pub index: HashMap<(u32, String), usize>,
+    parent: Vec<usize>,
+}
+
+impl InterfaceNets {
+    /// Finds the representative root of interface index `i` with path compression.
+    pub fn find(&mut self, i: usize) -> usize {
+        let mut r = i;
+        while self.parent[r] != r {
+            r = self.parent[r];
+        }
+        let mut j = i;
+        while self.parent[j] != r {
+            let n = self.parent[j];
+            self.parent[j] = r;
+            j = n;
+        }
+        r
+    }
+
+    /// Unions the nets containing interface indices `a` and `b`.
+    pub fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        self.parent[ra] = rb;
+    }
+
+    /// Collects all equivalence classes of interface indices in deterministic sorted order.
+    pub fn groups(&mut self) -> Vec<Vec<usize>> {
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..self.interfaces.len() {
+            let r = self.find(i);
+            groups.entry(r).or_default().push(i);
+        }
+        let mut list: Vec<Vec<usize>> = groups.into_values().collect();
+        list.sort();
+        list
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2699,6 +2743,20 @@ impl Project {
     /// Interfaces of component `id` (static library interfaces plus connection areas of FE parts).
     pub fn interfaces(&self, id: u32) -> Vec<crate::library::InterfaceDef> {
         self.comp(id).map(crate::library::interfaces_of).unwrap_or_default()
+    }
+
+    /// Builds the interface table and union-find structure over all components in `self`.
+    pub fn interface_nets(&self) -> InterfaceNets {
+        let mut interfaces: Vec<(u32, String, crate::library::Domain)> = Vec::new();
+        for c in &self.components {
+            for p in crate::library::interfaces_of(c) {
+                interfaces.push((c.id, p.name.clone(), p.domain));
+            }
+        }
+        let index: HashMap<(u32, String), usize> =
+            interfaces.iter().enumerate().map(|(i, k)| ((k.0, k.1.clone()), i)).collect();
+        let parent: Vec<usize> = (0..interfaces.len()).collect();
+        InterfaceNets { interfaces, index, parent }
     }
 
     /// Sets a parameter (builder-style helper used by demos).

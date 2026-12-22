@@ -32,12 +32,102 @@ use connectors::attach;
 use live::fn_live_bounds;
 use pipeline::assemble_impl;
 
+pub(crate) use bcs::params as bc_params;
 pub use bcs::PressureChannelLink;
 pub(crate) use bcs::update_pressure_links;
+pub(crate) use connectors::params as connector_params;
 pub use connectors::{
     MechHeatEntry, MechHeatKind, mech_heat_after, mech_heat_attach, mech_heat_before, mech_heat_has_thermal,
     mech_heat_pull_temp,
 };
+
+/// Shared registry of per-body 6-DOF local-frame `body_load` constant function handles
+/// (`[fx, fy, fz, tx, ty, tz]`), ensuring each Chrono body gets at most one 6-load set.
+#[derive(Clone, Debug, Default)]
+pub struct BodyWrenchSet {
+    loads: HashMap<i32, [i32; 6]>,
+}
+
+impl BodyWrenchSet {
+    pub fn new() -> Self {
+        Self { loads: HashMap::new() }
+    }
+
+    /// Registers a 6-DOF local-frame `body_load` set at the body reference origin on `bid`
+    /// if `bid >= 0` and not already registered.
+    pub fn ensure(&mut self, cx: &mut Ctx, bid: i32) -> Result<(), String> {
+        if bid < 0 || self.loads.contains_key(&bid) {
+            return Ok(());
+        }
+        let mut fns = [-1i32; 6];
+        for (k, slot) in fns.iter_mut().enumerate() {
+            let fid = cx.sim.function(0, &[0.0])?;
+            let mut e = [0.0; 3];
+            e[k % 3] = 1.0;
+            // local = true, point = [0, 0, 0] applies wrench at body reference origin in body ref frame
+            cx.sim.body_load(bid, k >= 3, [0.0; 3], e, true, fid)?;
+            *slot = fid;
+        }
+        self.loads.insert(bid, fns);
+        Ok(())
+    }
+
+    pub fn get(&self, bid: i32) -> Option<[i32; 6]> {
+        self.loads.get(&bid).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.loads.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.loads.is_empty()
+    }
+}
+
+/// Resolves a component or visual body name to its Chrono body handle (`-1` for ground/empty names).
+pub fn resolve_body_name(
+    cx: &Ctx,
+    project: &Project,
+    targets: &HashMap<(u32, String), Target>,
+    name: &str,
+) -> Result<i32, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ground") {
+        return Ok(-1);
+    }
+    if let Some(comp) = project.components.iter().find(|o| o.name == trimmed) {
+        if let Some(Target::Body(id)) = targets.get(&(comp.id, "frame".to_string())) {
+            return Ok(*id);
+        }
+        if let Some(Target::Body(id)) = targets.get(&(comp.id, "chassis".to_string())) {
+            return Ok(*id);
+        }
+        for ((cid, _), t) in targets {
+            if *cid == comp.id
+                && let Target::Body(id) = t
+            {
+                return Ok(*id);
+            }
+        }
+        for v in &cx.visuals {
+            if let Visual::Body { id, comp: vcomp, .. } = v
+                && *vcomp == comp.id
+            {
+                return Ok(*id);
+            }
+        }
+        return Err(format!("body '{trimmed}' is not a rigid body with a Chrono body handle"));
+    }
+    for v in &cx.visuals {
+        if let Visual::Body { id, name: vname, .. } = v
+            && vname == trimmed
+        {
+            return Ok(*id);
+        }
+    }
+    Err(format!("body '{trimmed}' was not found in the model"))
+}
 pub use crate::math::{euler_quat, palette, parse_points, qmul, qrot, quat_euler};
 pub use crate::params::{P, parse_cap_hardening};
 pub use crate::scene::{

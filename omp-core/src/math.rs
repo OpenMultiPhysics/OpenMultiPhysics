@@ -2,7 +2,71 @@
 //!
 //! Pure `kernel` layer: zero dependencies on other `omp-core` modules.
 
+use faer::Mat;
+use faer::linalg::solvers::Solve;
+use num_complex::Complex64;
 use std::collections::HashMap;
+
+/// Solves a dense real linear system `A x = b` (`a` row-major `n × n`, `b` length `n`) via `faer`
+/// partial-pivoting LU. Returns `Err(k)` if pivot `k` is singular (`|U_kk| <= tol` or non-finite).
+pub fn solve_dense_real_tol(a: &[f64], b: &[f64], n: usize, tol: f64) -> Result<Vec<f64>, usize> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mat = Mat::<f64>::from_fn(n, n, |i, j| a[i * n + j]);
+    let rhs = Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
+    let lu = mat.partial_piv_lu();
+    let u = lu.U();
+    for k in 0..n {
+        let diag = u[(k, k)].abs();
+        if !diag.is_finite() || diag <= tol {
+            return Err(k);
+        }
+    }
+    let sol = Solve::solve(&lu, &rhs);
+    Ok((0..n).map(|i| sol[(i, 0)]).collect())
+}
+
+/// Solves a dense real linear system `A x = b` (`a` row-major `n × n`, `b` length `n`) via `faer`
+/// partial-pivoting LU, returning `None` for singular or non-finite systems.
+pub fn solve_dense_real(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    solve_dense_real_tol(a, b, n, 1.0e-300).ok()
+}
+
+/// Solves a dense complex linear system `A x = b` (`a` row-major `n × n`, `b` length `n`) via
+/// `faer` partial-pivoting LU. Returns `Err(k)` if pivot `k` is singular (`|U_kk| <= tol` or
+/// non-finite).
+pub fn solve_dense_complex_tol(a: &[Complex64], b: &[Complex64], n: usize, tol: f64) -> Result<Vec<Complex64>, usize> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mat = Mat::<Complex64>::from_fn(n, n, |i, j| a[i * n + j]);
+    let rhs = Mat::<Complex64>::from_fn(n, 1, |i, _| b[i]);
+    let lu = mat.partial_piv_lu();
+    let u = lu.U();
+    for k in 0..n {
+        let diag = u[(k, k)].norm();
+        if !diag.is_finite() || diag <= tol {
+            return Err(k);
+        }
+    }
+    let sol = Solve::solve(&lu, &rhs);
+    Ok((0..n).map(|i| sol[(i, 0)]).collect())
+}
+
+/// Solves a dense real linear system `A x = b` given as rows (`Vec<Vec<f64>>` / slice of rows) via
+/// `faer` partial-pivoting LU. Returns `None` if dimensions are invalid or the matrix is singular.
+pub fn solve_dense_rows(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    if a.len() != n || a.iter().any(|row| row.len() != n) {
+        return None;
+    }
+    let mut flat = Vec::with_capacity(n * n);
+    for row in a {
+        flat.extend_from_slice(row);
+    }
+    solve_dense_real(&flat, b, n)
+}
 
 /// Converts Cardan Z-Y-X Euler angles `[roll, pitch, yaw]` in degrees to a unit quaternion
 /// `[w, x, y, z]` (`q = qz * qy * qx`, rotating about X, then Y, then Z in the absolute frame).

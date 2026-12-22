@@ -8,8 +8,8 @@ use crate::model::FnSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[allow(dead_code)]
-mod params {
+pub(crate) mod params {
+    use crate::comp_def::TIME_STUDIES;
     use crate::model::FnSpec;
 
     crate::define_params! {
@@ -17,7 +17,8 @@ mod params {
             cx: boolean("Fix X", "DOFs", true),
             cy: boolean("Fix Y", "DOFs", true),
             cz: boolean("Fix Z", "DOFs", true),
-            crx: boolean("Fix rotation X", "DOFs", true),
+            crx: boolean("Fix rotation X", "DOFs", true)
+                .help("bodies and beam/shell nodes"),
             cry: boolean("Fix rotation Y", "DOFs", true),
             crz: boolean("Fix rotation Z", "DOFs", true),
         }
@@ -36,28 +37,52 @@ mod params {
     crate::define_params! {
         pub struct ForceParams {
             force_type("type"): choice("Type", "Main", &["Force", "Moment"], "Force"),
-            mode: choice("Definition", "Main", &["Direction × f(t)", "Components fx(t), fy(t), fz(t)"], "Direction × f(t)"),
-            dir: vec3("Direction × magnitude", "Main", "N | N·m", [0.0, 0.0, 1.0]),
-            fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
-            fx: func("X component", "Main", "t [s]", "N | N·m", FnSpec::Const { v: 0.0 }),
-            fy: func("Y component", "Main", "t [s]", "N | N·m", FnSpec::Const { v: 0.0 }),
-            fz: func("Z component", "Main", "t [s]", "N | N·m", FnSpec::Const { v: 1.0 }),
-            point: vec3("Application point (bodies)", "Main", "m", [0.0; 3]),
+            mode: choice("Definition", "Main", &["Direction × f(t)", "Components fx(t), fy(t), fz(t)"], "Direction × f(t)")
+                .when("@study", TIME_STUDIES),
+            dir: vec3("Direction × magnitude", "Main", "N | N·m", [0.0, 0.0, 1.0])
+                .when("mode", &["Direction × f(t)"])
+                .help("force (or moment) vector; in a frequency-domain study its amplitude vector"),
+            fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 })
+                .when("mode", &["Direction × f(t)"])
+                .when("@study", TIME_STUDIES),
+            fx: func("X component", "Main", "t [s]", "N | N·m", FnSpec::Const { v: 0.0 })
+                .when("mode", &["Components fx(t), fy(t), fz(t)"])
+                .when("@study", TIME_STUDIES),
+            fy: func("Y component", "Main", "t [s]", "N | N·m", FnSpec::Const { v: 0.0 })
+                .when("mode", &["Components fx(t), fy(t), fz(t)"])
+                .when("@study", TIME_STUDIES),
+            fz: func("Z component", "Main", "t [s]", "N | N·m", FnSpec::Const { v: 1.0 })
+                .when("mode", &["Components fx(t), fy(t), fz(t)"])
+                .when("@study", TIME_STUDIES),
+            point: vec3("Application point (bodies)", "Main", "m", [0.0; 3])
+                .help("world coordinates at t = 0 of the material point on the body (moves with the body while keeping the force's global direction); with Body-fixed vectors or Body-fixed application point, coordinates in the body's reference frame"),
             local: boolean("Body-fixed (local) vectors", "Main", false),
-            point_local: boolean("Body-fixed application point (local coords)", "Main", false),
-            point_space_fixed: boolean("Space-fixed application point (world-pinned)", "Main", false),
+            point_local: boolean("Body-fixed application point (local coords)", "Main", false)
+                .when("type", &["Force"])
+                .when("local", &["false"])
+                .help("Interpret 'point' directly in the body's reference frame while the force vector keeps its global direction."),
+            point_space_fixed: boolean("Space-fixed application point (world-pinned)", "Main", false)
+                .when("type", &["Force"])
+                .when("local", &["false"])
+                .when("point_local", &["false"])
+                .help("Keep the application point frozen in world coordinates as the body translates (adds Eulerian torque (point − x_body) × F)."),
             distribute: choice("On node sets", "Main", &["Total (split equally)", "Per node"], "Total (split equally)"),
         }
     }
 
     crate::define_params! {
         pub struct PressureParams {
-            p: num("Pressure", "Main", "Pa", 1000.0),
-            fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 }),
+            p: num("Pressure", "Main", "Pa", 1000.0)
+                .help("pressure (amplitude in a frequency-domain study)"),
+            fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 })
+                .when("@study", TIME_STUDIES),
             flip: boolean("Reverse direction", "Main", false),
-            follower: boolean("Follower load (deformed area)", "Main", false),
-            source_channel: text("Pressure channel (optional)", "Main", ""),
-            p_ref: num("Reference pressure p_ref", "Main", "Pa", 0.0),
+            follower: boolean("Follower load (deformed area)", "Main", false)
+                .help("Update pressure direction and area with the deformed surface triangles and assemble the exact analytical load-stiffness Jacobian for nonlinear 3D FE solids (not supported on multiphysics parts)."),
+            source_channel: text("Pressure channel (optional)", "Main", "")
+                .help("Optional result channel ('Component | channel', e.g. 'Enclosure | pressure' [Pa]) driving the live pressure load Δp(t) = p_channel(t) − p_ref in Transient studies; leave empty to use 'p · fn(t)'."),
+            p_ref: num("Reference pressure p_ref", "Main", "Pa", 0.0)
+                .help("Reference/ambient pressure p_ref [Pa] subtracted from 'source_channel' to form the net gauge pressure load Δp = p_channel − p_ref."),
         }
     }
 
@@ -95,7 +120,8 @@ mod params {
 
     crate::define_params! {
         pub struct VoltageBcParams {
-            v("V"): func("Potential", "Main", "t [s]", "V", FnSpec::Const { v: 100.0 }),
+            v("V"): func("Potential", "Main", "t [s]", "V", FnSpec::Const { v: 100.0 })
+                .help("ignored when the pin is wired to a circuit"),
         }
     }
 

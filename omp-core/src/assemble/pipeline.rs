@@ -1132,62 +1132,36 @@ pub(super) fn assemble_impl(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(crate::run::STOPPED.into());
     }
-    let mut all_interfaces: Vec<(u32, String, Domain)> = vec![];
-    for c in &project.components {
-        for p in library::interfaces_of(c) {
-            all_interfaces.push((c.id, p.name.clone(), p.domain));
-        }
-    }
-    let index: HashMap<(u32, String), usize> =
-        all_interfaces.iter().enumerate().map(|(i, k)| ((k.0, k.1.clone()), i)).collect();
-    let mut parent: Vec<usize> = (0..all_interfaces.len()).collect();
-    fn find(p: &mut [usize], i: usize) -> usize {
-        let mut r = i;
-        while p[r] != r {
-            r = p[r];
-        }
-        let mut j = i;
-        while p[j] != r {
-            let n = p[j];
-            p[j] = r;
-            j = n;
-        }
-        r
-    }
+    let mut nets = project.interface_nets();
     let plabel =
         |k: &(u32, String, Domain)| project.comp(k.0).map(|c| format!("{}:{}", c.name, k.1)).unwrap_or_default();
     for con in &project.connections {
-        let (Some(&ia), Some(&ib)) =
-            (index.get(&(con.a.comp, con.a.interface.clone())), index.get(&(con.b.comp, con.b.interface.clone())))
-        else {
+        let (Some(&ia), Some(&ib)) = (
+            nets.index.get(&(con.a.comp, con.a.interface.clone())),
+            nets.index.get(&(con.b.comp, con.b.interface.clone())),
+        ) else {
             cx.log.push(format!(
                 "ignored a connection to a missing interface ({} / {})",
                 con.a.interface, con.b.interface
             ));
             continue;
         };
-        if all_interfaces[ia].2 != all_interfaces[ib].2 {
+        if nets.interfaces[ia].2 != nets.interfaces[ib].2 {
             // heat interfaces wired to painted FE surfaces are coupled by the thermal network
-            if all_interfaces[ia].2 == Domain::Heat || all_interfaces[ib].2 == Domain::Heat {
+            if nets.interfaces[ia].2 == Domain::Heat || nets.interfaces[ib].2 == Domain::Heat {
                 continue;
             }
             return Err(format!(
                 "connection {} ↔ {} joins incompatible domains",
-                plabel(&all_interfaces[ia]),
-                plabel(&all_interfaces[ib])
+                plabel(&nets.interfaces[ia]),
+                plabel(&nets.interfaces[ib])
             ));
         }
-        let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
-        parent[ra] = rb;
+        nets.union(ia, ib);
     }
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..all_interfaces.len() {
-        let r = find(&mut parent, i);
-        groups.entry(r).or_default().push(i);
-    }
+    let group_list = nets.groups();
+    let all_interfaces = nets.interfaces;
     let mut refs: HashMap<(u32, String), Ref> = HashMap::new();
-    let mut group_list: Vec<Vec<usize>> = groups.into_values().collect();
-    group_list.sort();
     let key = |i: usize| (all_interfaces[i].0, all_interfaces[i].1.clone());
     for g in group_list {
         let dom = all_interfaces[g[0]].2;

@@ -49,6 +49,8 @@
 //! H. Levine and J. Schwinger, "On the radiation of sound from an unflanged
 //! circular pipe", Phys. Rev. 73, 1948.
 
+use crate::acoustics1d::tmm::{self, Gas, IDENTITY, Loss, Section, mul as mat_mul};
+use crate::math::solve_dense_complex_tol;
 use num_complex::Complex64;
 
 /// Mean-state gas properties of an element.
@@ -156,28 +158,18 @@ pub(crate) fn term_admittance(kind: &TermKind, area: f64, m: &Medium, w: f64) ->
     }
 }
 
-fn mat_mul(a: [C; 4], b: [C; 4]) -> [C; 4] {
-    [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3]]
-}
-
 /// Total plane-wave transfer matrix `[A, B, C, D]` of a duct, `[p; Q]_a = T [p; Q]_b`.
+///
+/// Delegates to [`crate::acoustics1d::tmm`] (Kirchhoff wide-duct thermoviscous losses or lossless).
 pub(crate) fn duct_abcd(segs: &[(f64, f64)], m: &Medium, losses: bool, w: f64) -> [C; 4] {
-    let mut t = [ONE, ZERO, ZERO, ONE];
+    let g = Gas { rho: m.rho, c: m.c, mu: m.nu * m.rho, gamma: m.gamma, pr: m.pr, p0: m.rho * m.c * m.c / m.gamma };
+    let loss = if losses { Loss::Kirchhoff } else { Loss::None };
+    let mut t = IDENTITY;
     for &(area, len) in segs {
         let l = len.max(L_MIN);
-        let k = if losses {
-            let r = (area / std::f64::consts::PI).sqrt();
-            let alpha = (1.0 / (r * m.c)) * (m.nu * w / 2.0).sqrt() * (1.0 + (m.gamma - 1.0) / m.pr.sqrt());
-            // Kirchhoff viscothermal boundary layer (e^{jωt}, wave e^{−jkx}): k = ω/c + α(1 − j), the attenuation α
-            // and the same dispersion (phase speed below c) of the Zwikker–Kosten wide-tube limit
-            C::new(w / m.c + alpha, -alpha)
-        } else {
-            C::new(w / m.c, 0.0)
-        };
-        let zc = (m.rho * w) / (k * area);
-        let kl = k * l;
-        let (cs, sn) = (kl.cos(), kl.sin());
-        t = mat_mul(t, [cs, J * zc * sn, J * sn / zc, cs]);
+        let d = 2.0 * (area / std::f64::consts::PI).sqrt();
+        let wv = tmm::wave(&g, &Section::Circle { d }, loss, w);
+        t = mat_mul(t, tmm::pipe(&wv, area, l, 0.0));
     }
     t
 }
@@ -196,49 +188,11 @@ fn stamp_branch(y: &mut [C], n: usize, a: usize, b: Option<usize>, ya: C) {
     }
 }
 
-/// Dense complex Gaussian elimination with partial pivoting; solution is left in `b`.
-fn lu_solve(a: &mut [C], b: &mut [C], n: usize) -> Result<(), String> {
-    for k in 0..n {
-        let mut piv = k;
-        let mut best = a[k * n + k].norm();
-        for i in (k + 1)..n {
-            let v = a[i * n + k].norm();
-            if v > best {
-                best = v;
-                piv = i;
-            }
-        }
-        if !(best > 1.0e-300) {
-            return Err(format!("singular acoustic admittance matrix (node {k})"));
-        }
-        if piv != k {
-            for j in 0..n {
-                a.swap(k * n + j, piv * n + j);
-            }
-            b.swap(k, piv);
-        }
-        let d = a[k * n + k];
-        for i in (k + 1)..n {
-            let f = a[i * n + k] / d;
-            if f == ZERO {
-                continue;
-            }
-            for j in (k + 1)..n {
-                let akj = a[k * n + j];
-                a[i * n + j] -= f * akj;
-            }
-            a[i * n + k] = ZERO;
-            let bk = b[k];
-            b[i] -= f * bk;
-        }
-    }
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..n {
-            s -= a[i * n + j] * b[j];
-        }
-        b[i] = s / a[i * n + i];
-    }
+/// Dense complex LU solve (via `faer` partial pivoting); solution is written back into `b`.
+fn lu_solve(a: &[C], b: &mut [C], n: usize) -> Result<(), String> {
+    let sol = solve_dense_complex_tol(a, b, n, 1.0e-300)
+        .map_err(|k| format!("singular acoustic admittance matrix (node {k})"))?;
+    b.copy_from_slice(&sol);
     Ok(())
 }
 
@@ -429,7 +383,7 @@ fn assemble_freq(net: &AcNet, w: f64) -> (Vec<C>, Vec<C>) {
 /// Assembles and solves one frequency; returns node pressures.
 fn solve_freq(net: &AcNet, w: f64) -> Result<Vec<C>, String> {
     let (mut y, mut rhs) = assemble_freq(net, w);
-    lu_solve(&mut y, &mut rhs, net.n_nodes)
+    lu_solve(&y, &mut rhs, net.n_nodes)
         .map_err(|e| format!("{e} at f = {:.6} Hz", w / (2.0 * std::f64::consts::PI)))?;
     Ok(rhs)
 }

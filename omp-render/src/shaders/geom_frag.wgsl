@@ -10,93 +10,7 @@ struct FsIn {
     @location(2) col: vec4<f32>,
 }
 
-const GF_INV_PI: f32 = 0.318309886;
-
-// AgX view transform (Sobotka's AgX, minimal polynomial fit of "Minimal AgX" by Benjamin Wrensch,
-// MIT License, Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch), see THIRD_PARTY_NOTICES.md; Rec. 2020 variant).
-const GF_SRGB_TO_2020 = mat3x3<f32>(
-    vec3<f32>(0.6274039, 0.06909729, 0.01639144),
-    vec3<f32>(0.32928304, 0.9195404, 0.08801331),
-    vec3<f32>(0.04331307, 0.011362316, 0.89559525),
-);
-const GF_2020_TO_SRGB = mat3x3<f32>(
-    vec3<f32>(1.660491, -0.12455047, -0.018150763),
-    vec3<f32>(-0.5876411, 1.1328999, -0.1005789),
-    vec3<f32>(-0.07284986, -0.008349423, 1.1187297),
-);
-const GF_INSET = mat3x3<f32>(
-    vec3<f32>(0.85662715, 0.13731897, 0.11189821),
-    vec3<f32>(0.09512124, 0.76124197, 0.07679942),
-    vec3<f32>(0.048251606, 0.10143904, 0.8113024),
-);
-const GF_OUTSET = mat3x3<f32>(
-    vec3<f32>(1.1271006, -0.14132977, -0.14132977),
-    vec3<f32>(-0.11060664, 1.1578237, -0.11060664),
-    vec3<f32>(-0.01649394, -0.01649394, 1.2519364),
-);
-
-fn gf_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lo = x / 12.92;
-    let hi = pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
-    return select(hi, lo, x <= vec3<f32>(0.04045));
-}
-
-fn gf_srgb_oetf(c: vec3<f32>) -> vec3<f32> {
-    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lo = x * 12.92;
-    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
-    return select(hi, lo, x <= vec3<f32>(0.0031308));
-}
-
-fn gf_agx_tonemap(lin: vec3<f32>, expo: f32) -> vec3<f32> {
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var c = GF_INSET * (GF_SRGB_TO_2020 * max(lin * expo, vec3<f32>(0.0)));
-    c = clamp((log2(max(c, vec3<f32>(1.0e-10))) - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
-    let c2 = c * c;
-    let c4 = c2 * c2;
-    c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - vec3<f32>(0.00232);
-    c = pow(max(GF_OUTSET * c, vec3<f32>(0.0)), vec3<f32>(2.2));
-    return gf_srgb_oetf(GF_2020_TO_SRGB * c);
-}
-
-fn gf_eval_ggx(
-    n: vec3<f32>,
-    v: vec3<f32>,
-    l: vec3<f32>,
-    ndotv: f32,
-    diff_albedo: vec3<f32>,
-    f0: vec3<f32>,
-    a2: f32,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    let ndotl = max(dot(n, l), 0.0);
-    if (ndotl <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let hv = v + l;
-    let h_len2 = dot(hv, hv);
-    if (h_len2 < 1.0e-12) {
-        return diff_albedo * GF_INV_PI * radiance * ndotl;
-    }
-    let h = hv * inverseSqrt(h_len2);
-    let ndoth = max(dot(n, h), 0.0);
-    let vdoth = max(dot(v, h), 0.0);
-
-    let d_denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-    let d = a2 * GF_INV_PI / max(d_denom * d_denom, 1.0e-12);
-
-    let gv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
-    let gl = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
-    let vis = 0.5 / max(gv + gl, 1.0e-5);
-
-    let om = 1.0 - vdoth;
-    let om2 = om * om;
-    let f = f0 + (vec3<f32>(1.0) - f0) * (om2 * om2 * om);
-
-    return ((vec3<f32>(1.0) - f) * diff_albedo * GF_INV_PI + d * vis * f) * radiance * ndotl;
-}
+// Shared sRGB, AgX, and GGX helpers are prepended from `shading_common.wgsl`.
 
 @fragment
 fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
@@ -118,7 +32,7 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
         n = -n;
     }
 
-    let albedo = gf_srgb_to_linear(base);
+    let albedo = srgb_to_linear(base);
     if (!is_mat) {
         // Colormapped scalar field: neutral achromatic linear shading + sRGB OETF (no AgX desaturation).
         let ndotl_k = max(dot(n, l_key), 0.0);
@@ -128,7 +42,7 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
         let hv = v + l_key;
         let h = hv * inverseSqrt(max(dot(hv, hv), 1.0e-12));
         let spec = 0.045 * pow(max(dot(n, h), 0.0), 32.0) * ndotl_k;
-        return vec4<f32>(gf_srgb_oetf(albedo * diff + vec3<f32>(spec)), 1.0);
+        return vec4<f32>(srgb_oetf(albedo * diff + vec3<f32>(spec)), 1.0);
     }
 
     // Standard material surface: satin dielectric linear studio PBR + hemisphere/softbox IBL + AgX roll-off.
@@ -138,9 +52,9 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
     let ndotv = max(dot(n, v), 1.0e-4);
     let f0 = vec3<f32>(0.04);
 
-    var lin = gf_eval_ggx(n, v, l_key, ndotv, albedo, f0, a2, vec3<f32>(2.15, 2.06, 1.94));
-    lin += gf_eval_ggx(n, v, l_fill, ndotv, albedo, f0, a2, vec3<f32>(0.58, 0.65, 0.78));
-    lin += gf_eval_ggx(n, v, l_rim, ndotv, albedo, f0, a2, vec3<f32>(0.75, 0.80, 0.90));
+    var lin = eval_ggx_light(n, v, l_key, ndotv, albedo, f0, a2, vec3<f32>(2.15, 2.06, 1.94));
+    lin += eval_ggx_light(n, v, l_fill, ndotv, albedo, f0, a2, vec3<f32>(0.58, 0.65, 0.78));
+    lin += eval_ggx_light(n, v, l_rim, ndotv, albedo, f0, a2, vec3<f32>(0.75, 0.80, 0.90));
 
     let hemi_t = 0.5 * dot(n, up_s) + 0.5;
     let om_v = 1.0 - ndotv;
@@ -159,5 +73,5 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
     env_col += vec3<f32>(0.42, 0.48, 0.58) * lobe2 * mix(1.0, 0.32, r);
     lin += env_col * f_env * mix(1.0, 0.45, r * r);
 
-    return vec4<f32>(gf_agx_tonemap(lin, 1.15), 1.0);
+    return vec4<f32>(agx_tonemap(lin, 1.15), 1.0);
 }

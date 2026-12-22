@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const COMMON: &str = include_str!("shaders/denoise_common.wgsl");
 const TEMPORAL: &str = include_str!("shaders/denoise_temporal.wgsl");
 const ATROUS: &str = include_str!("shaders/denoise_atrous.wgsl");
-const FINAL: &str = include_str!("shaders/denoise_final.wgsl");
+const FINAL: &str = concat!(include_str!("shaders/shading_common.wgsl"), "\n", include_str!("shaders/denoise_final.wgsl"));
 
 /// No usable history (first frame, new scene, new size).
 pub const FL_RESET: u32 = 1;

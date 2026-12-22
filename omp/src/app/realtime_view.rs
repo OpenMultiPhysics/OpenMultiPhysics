@@ -2763,83 +2763,21 @@ fn decimate_minmax_series(
         return Vec::new();
     }
     let max_bins = (plot_width_px.ceil() as usize).clamp(64, 4096);
-    if vis <= 2 * max_bins {
-        let mut pts = Vec::with_capacity(vis);
-        for i in start..n {
+    let t0 = times[start] * t_scale;
+    let t1 = times[n - 1] * t_scale;
+    let (x_lo, x_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let mut out = Vec::with_capacity((2 * max_bins).min(vis));
+    super::viewkit::bucket_minmax_emit(
+        start..n,
+        x_lo,
+        x_hi,
+        max_bins,
+        |i| {
             let v = vals[i];
-            if v.is_finite() {
-                pts.push([times[i] * t_scale, v]);
-            }
-        }
-        return pts;
-    }
-
-    let t0 = times[start];
-    let t1 = times[n - 1];
-    let span = t1 - t0;
-    let mut out = Vec::with_capacity(2 * max_bins);
-    if !(span.is_finite() && span > 0.0) {
-        for i in start..n {
-            let v = vals[i];
-            if v.is_finite() {
-                out.push([times[i] * t_scale, v]);
-                if out.len() >= 2 * max_bins {
-                    break;
-                }
-            }
-        }
-        return out;
-    }
-
-    let inv_span = (max_bins as f64) / span;
-    let mut cur_bin = usize::MAX;
-    let mut min_idx = 0usize;
-    let mut max_idx = 0usize;
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    let mut has_any = false;
-
-    let flush = |out: &mut Vec<[f64; 2]>, has_any: bool, min_idx: usize, min_v: f64, max_idx: usize, max_v: f64| {
-        if !has_any {
-            return;
-        }
-        if min_idx == max_idx {
-            out.push([times[min_idx] * t_scale, min_v]);
-        } else if min_idx < max_idx {
-            out.push([times[min_idx] * t_scale, min_v]);
-            out.push([times[max_idx] * t_scale, max_v]);
-        } else {
-            out.push([times[max_idx] * t_scale, max_v]);
-            out.push([times[min_idx] * t_scale, min_v]);
-        }
-    };
-
-    for i in start..n {
-        let v = vals[i];
-        if !v.is_finite() {
-            continue;
-        }
-        let bin = (((times[i] - t0) * inv_span) as usize).min(max_bins - 1);
-        if bin != cur_bin {
-            flush(&mut out, has_any, min_idx, min_v, max_idx, max_v);
-            cur_bin = bin;
-            min_idx = i;
-            max_idx = i;
-            min_v = v;
-            max_v = v;
-            has_any = true;
-        } else {
-            if v < min_v {
-                min_v = v;
-                min_idx = i;
-            }
-            if v > max_v {
-                max_v = v;
-                max_idx = i;
-            }
-        }
-    }
-    flush(&mut out, has_any, min_idx, min_v, max_idx, max_v);
+            v.is_finite().then_some([times[i] * t_scale, v])
+        },
+        &mut out,
+    );
     out
 }
 

@@ -253,9 +253,9 @@ impl Default for State {
     }
 }
 
-/// `ffmpeg` of the package or the system (see [`omp::versions::find_ffmpeg`]).
+/// `ffmpeg` of the package or the system (shared with [`omp::render::export::ffmpeg_path`]).
 fn find_ffmpeg() -> Option<PathBuf> {
-    omp::versions::find_ffmpeg()
+    omp::render::export::ffmpeg_path()
 }
 
 const NO_FFMPEG: &str = "ffmpeg was not found. Install it (macOS: brew install ffmpeg, Linux: your package manager, Windows: winget install ffmpeg; or, in a build from source, run scripts/fetch_ffmpeg.sh) and restart the program";
@@ -620,7 +620,7 @@ impl State {
                     Fmt::Gif => write_gif(&dir, n, fps, &dest, &cancel)
                         .map(|done| done.then(|| format!("saved {} ({n} frames)", dest.display()))),
                     Fmt::Mp4 => match ffmpeg {
-                        Some(f) => run_ffmpeg(&f, &dir, fps, &dest, &cancel)
+                        Some(f) => run_ffmpeg(&f, &dir, n, fps, &dest, &cancel)
                             .map(|done| done.then(|| format!("saved {} ({n} frames)", dest.display()))),
                         None => Err(NO_FFMPEG.to_string()),
                     },
@@ -908,62 +908,11 @@ impl State {
     }
 }
 
-fn run_ffmpeg(ffmpeg: &Path, dir: &Path, fps: f32, dest: &Path, cancel: &AtomicBool) -> Result<bool, String> {
+/// Encodes `frame_00000.png ...` in `dir` as MP4 through [`omp::render::export::encode_video`].
+fn run_ffmpeg(ffmpeg: &Path, dir: &Path, n: usize, fps: f32, dest: &Path, cancel: &AtomicBool) -> Result<bool, String> {
     let input = dir.join("frame_%05d.png");
-    let mut last = String::new();
-    // H.264 from libx264 or, without it, the hardware / OS encoder of the platform (VideoToolbox, Media
-    // Foundation), OpenH264, and last the encoder ffmpeg picks for .mp4 (MPEG-4 part 2, built into every build)
-    const CODECS: [&[&str]; 5] = [
-        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"],
-        &["-c:v", "h264_videotoolbox", "-pix_fmt", "yuv420p", "-q:v", "70"],
-        &["-c:v", "h264_mf", "-pix_fmt", "yuv420p", "-b:v", "8M"],
-        &["-c:v", "libopenh264", "-pix_fmt", "yuv420p", "-b:v", "8M"],
-        &["-pix_fmt", "yuv420p", "-q:v", "3"],
-    ];
-    for codec in CODECS {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let mut c = std::process::Command::new(ffmpeg);
-        c.args(["-y", "-loglevel", "error", "-framerate", &format!("{fps}"), "-i"])
-            .arg(&input)
-            .args(codec)
-            .arg(dest)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let mut child = match c.spawn() {
-            Ok(ch) => ch,
-            Err(e) => return Err(format!("could not start {}: {e}", ffmpeg.display())),
-        };
-        let status = loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(false);
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(e) => return Err(format!("ffmpeg wait failed: {e}")),
-            }
-        };
-        if status.success() {
-            return Ok(true);
-        }
-        let mut err = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            use std::io::Read;
-            let _ = se.read_to_string(&mut err);
-        }
-        last = err.lines().last().unwrap_or("ffmpeg failed").to_string();
-    }
-    Err(format!("ffmpeg failed: {last}"))
+    let video = omp::render::export::VideoFormat::Mp4 { fps: fps as f64, crf: 18 };
+    omp::render::export::encode_video(ffmpeg, &input, n, video, None, dest, &mut || !cancel.load(Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------------- GIF

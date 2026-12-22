@@ -1330,59 +1330,7 @@ const STREAM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const STREAM_SEG_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 const PLANE_LINE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// Byte-budgeted LRU cache so scrubbing across frames or cases cannot grow streamline RAM without bound.
-struct CfdByteLru<K, V> {
-    max_bytes: usize,
-    used_bytes: usize,
-    tick: u64,
-    entries: HashMap<K, (V, usize, u64)>,
-}
-
-impl<K: Eq + std::hash::Hash + Clone, V> CfdByteLru<K, V> {
-    fn new(max_bytes: usize) -> Self {
-        Self { max_bytes: max_bytes.max(1), used_bytes: 0, tick: 0, entries: HashMap::new() }
-    }
-
-    fn get_or_insert_with(&mut self, key: K, build: impl FnOnce() -> V, size_of: impl Fn(&V) -> usize) -> &V {
-        self.tick = self.tick.wrapping_add(1);
-        let t = self.tick;
-        if self.entries.contains_key(&key) {
-            let e = self.entries.get_mut(&key).unwrap();
-            e.2 = t;
-            return &e.0;
-        }
-        let val = build();
-        let bytes = size_of(&val).max(64);
-        self.entries.insert(key.clone(), (val, bytes, t));
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
-        while self.used_bytes > self.max_bytes && self.entries.len() > 1 {
-            if let Some(evict_key) = self
-                .entries
-                .iter()
-                .filter(|(k, _)| **k != key)
-                .min_by_key(|(_, (_, _, ts))| *ts)
-                .map(|(k, _)| k.clone())
-            {
-                if let Some((_, removed, _)) = self.entries.remove(&evict_key) {
-                    self.used_bytes = self.used_bytes.saturating_sub(removed);
-                }
-            } else {
-                break;
-            }
-        }
-        &self.entries.get(&key).unwrap().0
-    }
-
-    #[cfg(test)]
-    fn used_bytes(&self) -> usize {
-        self.used_bytes
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
+use crate::app::viewkit::ByteLruCache as CfdByteLru;
 
 struct Cache {
     /// result (case, samples, visuals, domains ptr, domains len) the defaults and caches are for

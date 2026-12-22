@@ -2905,7 +2905,7 @@ fn run_ffmpeg(ffmpeg: &Path, args: &[String], dest: &Path, alive: &mut dyn FnMut
 /// `audio_wav` into MP4 output via `-i <audio_wav> -c:a aac -shortest`. MP4: H.264 from libx264 or, without it,
 /// the encoder of the platform (VideoToolbox, Media Foundation), OpenH264, and last the MPEG-4 encoder every
 /// ffmpeg has; yuv420p with an even size (a last odd row or column is cropped). Ok(false) when `alive` cancelled it.
-fn encode_video(
+pub fn encode_video(
     ffmpeg: &Path,
     pattern: &Path,
     count: usize,

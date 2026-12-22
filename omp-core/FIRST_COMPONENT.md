@@ -344,15 +344,15 @@ Built-in domain IDs cannot be overwritten; re-registering a custom ID replaces i
 
 ### 5.1 Vector icon (GUI model map)
 
-Every component kind falls back to its category icon if omitted, or you can bind a dedicated crisp vector icon in `omp/src/app/icons/comp_mech.rs` (for mechanics/FEA/acoustics/vehicles) or `omp/src/app/icons/comp_phys.rs` (for thermal/circuit/fluid/chemistry):
+Every component kind falls back to its category icon if omitted, or you can bind a dedicated crisp vector icon in `omp-ui/src/icons/comp_mech.rs` (for mechanics/FEA/acoustics/vehicles) or `omp-ui/src/icons/comp_phys.rs` (for thermal/circuit/fluid/chemistry):
 
-1. To reuse an existing icon (for example `Icon("spring_damper")`), add one line to `BY_KIND` in `omp/src/app/icons/comp_mech.rs`:
+1. To reuse an existing icon (for example `Icon("spring_damper")`), add one line to `BY_KIND` in `omp-ui/src/icons/comp_mech.rs`:
 
    ```rust
    ("cubic_damper", Icon("spring_damper")),
    ```
 
-2. To draw a custom icon, add `Icon("cubic_damper")` to `ALL`, map `("cubic_damper", Icon("cubic_damper"))` in `BY_KIND`, add a drawing arm in `draw(name, p)` using `Pen` primitives on the 24×24 grid (`omp/src/app/icons/pen.rs`), and preview every icon with `scripts/icon_gallery.sh`.
+2. To draw a custom icon, add `Icon("cubic_damper")` to `ALL`, map `("cubic_damper", Icon("cubic_damper"))` in `BY_KIND`, add a drawing arm in `draw(name, p)` using `Pen` primitives on the 24×24 grid (`omp-ui/src/icons/pen.rs`), and preview every icon with `scripts/icon_gallery.sh`.
 
 ### 5.2 MCP channel notes and static channel listing
 

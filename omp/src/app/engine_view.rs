@@ -256,32 +256,21 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Keeps the extremes of equally long runs of samples so that peaks survive.
+/// Keeps the extremes across horizontal buckets so peaks survive (shared [`viewkit::bucket_minmax_emit`]).
 fn decimate(pts: Vec<[f64; 2]>, max: usize) -> Vec<[f64; 2]> {
     if pts.len() <= max {
         return pts;
     }
-    let bucket = pts.len().div_ceil(max / 2).max(2);
-    let mut out = Vec::with_capacity(max + 2);
-    for ch in pts.chunks(bucket) {
-        let lo = ch
-            .iter()
-            .enumerate()
-            .min_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(Ordering::Equal))
-            .map(|x| x.0)
-            .unwrap_or(0);
-        let hi = ch
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1[1].partial_cmp(&b.1[1]).unwrap_or(Ordering::Equal))
-            .map(|x| x.0)
-            .unwrap_or(0);
-        let (a, b) = (lo.min(hi), lo.max(hi));
-        out.push(ch[a]);
-        if b != a {
-            out.push(ch[b]);
+    let (mut x_lo, mut x_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in &pts {
+        if p[0].is_finite() {
+            x_lo = x_lo.min(p[0]);
+            x_hi = x_hi.max(p[0]);
         }
     }
+    let cols = (max / 2).max(1);
+    let mut out = Vec::with_capacity(2 * cols);
+    super::viewkit::bucket_minmax_emit(0..pts.len(), x_lo, x_hi, cols, |i| Some(pts[i]), &mut out);
     out
 }
 

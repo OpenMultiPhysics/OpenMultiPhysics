@@ -18,7 +18,6 @@
 //!   margin bars sorted most-binding first, and an export / high-fidelity verification action bar.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use super::icons;
 use super::numfield;
@@ -225,8 +224,10 @@ struct MeshRenderKey {
     pitch_bits: u32,
     zoom_bits: u32,
     rect_bits: [u32; 4],
+    ppp_bits: u32,
     dark: bool,
     show_scalars: bool,
+    show_wireframe: bool,
     clip_axis: ClipAxis3D,
     clip_flip: bool,
     clip_z_bits: u32,
@@ -234,7 +235,7 @@ struct MeshRenderKey {
 
 struct MeshRenderCache {
     key: MeshRenderKey,
-    mesh: Arc<egui::Mesh>,
+    tex: TextureHandle,
     visible_tris: usize,
 }
 
@@ -326,14 +327,10 @@ pub struct TopOptInspectorView {
     tex_cache: Option<SnapshotTexCache>,
     /// Cached bounding sphere, unit face normals, and deduplicated edges for the active candidate's 3D preview mesh.
     mesh_bounds_cache: Option<MeshBoundsCache>,
-    /// Cached projected/sorted/shaded triangle mesh for zero-work idle frames.
+    /// Cached z-buffered 3D raster texture from `omp::render::cpu_raster` for zero-work idle frames.
     mesh_render_cache: Option<MeshRenderCache>,
     /// Cached live re-extracted 3D isosurface when `iso_threshold_3d` is scrubbed on `volume_field_3d`.
     iso_mesh_cache: Option<IsoMeshCache3D>,
-    /// Reusable vertex projection scratch buffer `[screen_x, screen_y, z_cam]` (kept synced with `mesh_render_cache`).
-    proj_verts: Vec<[f32; 3]>,
-    /// Reusable depth-sorted triangle buffer `(z_cam, tri_idx, per_vertex_colors)`.
-    tri_order: Vec<(f32, usize, [Color32; 3])>,
     /// Reusable O(1) Pareto membership lookup mask indexed by candidate index.
     pareto_mask: Vec<bool>,
     /// Reusable plotted candidate coordinates for allocation-free Pareto hover picking.
@@ -378,8 +375,6 @@ impl Default for TopOptInspectorView {
             mesh_bounds_cache: None,
             mesh_render_cache: None,
             iso_mesh_cache: None,
-            proj_verts: Vec::new(),
-            tri_order: Vec::new(),
             pareto_mask: Vec::new(),
             pareto_plotted: Vec::new(),
         }
@@ -411,8 +406,6 @@ impl TopOptInspectorView {
         self.mesh_bounds_cache = None;
         self.mesh_render_cache = None;
         self.iso_mesh_cache = None;
-        self.proj_verts.clear();
-        self.tri_order.clear();
         self.pareto_mask.clear();
         self.pareto_plotted.clear();
         self.overlay_mode = "Primary".to_string();
@@ -1148,6 +1141,7 @@ impl TopOptInspectorView {
             half_zoom,
             draw_rect.center(),
         );
+        let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
         let rect_bits = [
             draw_rect.min.x.to_bits(),
             draw_rect.min.y.to_bits(),
@@ -1161,35 +1155,49 @@ impl TopOptInspectorView {
             pitch_bits: self.pitch.to_bits(),
             zoom_bits: self.zoom.to_bits(),
             rect_bits,
+            ppp_bits: ppp.to_bits(),
             dark,
             show_scalars: use_scalars,
+            show_wireframe: self.show_wireframe,
             clip_axis,
             clip_flip,
             clip_z_bits: clip_frac.to_bits(),
         };
 
-        // Reuse the cached projected/sorted/shaded egui::Mesh on idle frames (zero projection,
-        // shading, or depth sorting while hovering panels or UI controls).
-        let cached_mesh =
-            self.mesh_render_cache.as_ref().filter(|c| c.key == rkey).map(|c| (Arc::clone(&c.mesh), c.visible_tris));
-        let (render_mesh, visible_tris) = if let Some(hit) = cached_mesh {
-            hit
-        } else {
-            // Project all vertices once into reusable scratch buffer using the shared orbit helper.
-            self.proj_verts.clear();
-            self.proj_verts.reserve(nv);
-            for &v in &mesh.verts {
-                self.proj_verts.push(proj.project_clamped(v, 0.25));
-            }
+        // Rasterize through the shared `omp::render` scene projector + parallel z-buffer rasterizer
+        // (proper perspective-correct depth sorting, smooth per-vertex scalar interpolation, and
+        // depth-tested wireframe segments). Reused verbatim on idle frames.
+        let cache_hit = self.mesh_render_cache.as_ref().is_some_and(|c| c.key == rkey);
+        if !cache_hit {
+            let target = [center[0] as f64, center[1] as f64, center[2] as f64];
+            let dist = (3.2 * radius.max(1e-6)) as f64;
+            let (cr, cu, cf, eye) = omp::render::project::Cam::basis(cam.yaw as f64, cam.pitch as f64, dist, target);
+            let r_cam = omp::render::project::Cam {
+                eye,
+                r: cr,
+                u: cu,
+                f: cf,
+                focal: (half_zoom * 3.2) as f64,
+                ortho: false,
+                ortho_scale: 1.0,
+                ortho_inv_far: 1.0,
+                c: draw_rect.center(),
+                view: draw_rect,
+            };
+            let mut rs = omp::render::scene::RenderScene::new(&r_cam, false, Some(Colormap::Turbo));
 
             let base_alpha = if mesh.color[3] == 0 { 255u8 } else { mesh.color[3] };
+            let fallback_col = if mesh.color[3] == 0 {
+                Color32::from_rgb(145, 175, 205)
+            } else {
+                Color32::from_rgba_unmultiplied(mesh.color[0], mesh.color[1], mesh.color[2], base_alpha)
+            };
             let s_min = bounds_cache.scalar_min;
             let s_max = bounds_cache.scalar_max;
+            let is_blend = base_alpha < 255;
 
-            // Shade and collect visible triangles using smooth vertex normals (when present) and
-            // optional Turbo physics-scalar coloring with X/Y/Z section clipping.
-            self.tri_order.clear();
-            self.tri_order.reserve(nt);
+            rs.tris.reserve(nt);
+            let mut vis_tris = 0usize;
             for (ti, tri) in mesh.tris.iter().enumerate() {
                 let face_n = bounds_cache.face_normals[ti];
                 if face_n == [0.0, 0.0, 0.0] {
@@ -1201,96 +1209,103 @@ impl TopOptInspectorView {
                 let i0 = tri[0] as usize;
                 let i1 = tri[1] as usize;
                 let i2 = tri[2] as usize;
-                let p0 = self.proj_verts[i0];
-                let p1 = self.proj_verts[i1];
-                let p2 = self.proj_verts[i2];
-                if !p0[0].is_finite()
-                    || !p0[1].is_finite()
-                    || !p1[0].is_finite()
-                    || !p1[1].is_finite()
-                    || !p2[0].is_finite()
-                    || !p2[1].is_finite()
-                {
-                    continue;
-                }
-                let z_cam = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
-                let base_rgba = if use_scalars {
-                    let s_avg = tri_average_scalar(active_scalars, *tri);
-                    scalar_to_turbo_rgba(s_avg, s_min, s_max, base_alpha)
+                let (v0, v1, v2) = (mesh.verts[i0], mesh.verts[i1], mesh.verts[i2]);
+                let cols = if use_scalars {
+                    let c_at = |vi: usize| {
+                        let s = active_scalars.get(vi).copied().unwrap_or(0.0);
+                        let rgba = scalar_to_turbo_rgba(s, s_min, s_max, base_alpha);
+                        Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+                    };
+                    [c_at(i0), c_at(i1), c_at(i2)]
                 } else {
-                    mesh.color
+                    [fallback_col, fallback_col, fallback_col]
                 };
-                let cols = if has_vnormals {
+                let (n0, n1, n2) = if has_vnormals {
                     let avg_n = resolve_tri_normal_3d(face_n, *tri, &mesh.vertex_normals);
-                    let flip = dot3_f32(avg_n, basis.2) < 0.0;
-                    let n0 = resolve_vert_normal_3d(i0, avg_n, &mesh.vertex_normals);
-                    let n1 = resolve_vert_normal_3d(i1, avg_n, &mesh.vertex_normals);
-                    let n2 = resolve_vert_normal_3d(i2, avg_n, &mesh.vertex_normals);
-                    [
-                        shade_unit_normal_signed_3d(n0, flip, base_rgba, basis),
-                        shade_unit_normal_signed_3d(n1, flip, base_rgba, basis),
-                        shade_unit_normal_signed_3d(n2, flip, base_rgba, basis),
-                    ]
+                    (
+                        resolve_vert_normal_3d(i0, avg_n, &mesh.vertex_normals),
+                        resolve_vert_normal_3d(i1, avg_n, &mesh.vertex_normals),
+                        resolve_vert_normal_3d(i2, avg_n, &mesh.vertex_normals),
+                    )
                 } else {
-                    let c = shade_unit_normal_3d(face_n, base_rgba, basis);
-                    [c, c, c]
+                    (face_n, face_n, face_n)
                 };
-                self.tri_order.push((z_cam, ti, cols));
+                rs.tris.push(omp::render::scene::WorldTri {
+                    v: [
+                        [v0[0] as f64, v0[1] as f64, v0[2] as f64],
+                        [v1[0] as f64, v1[1] as f64, v1[2] as f64],
+                        [v2[0] as f64, v2[1] as f64, v2[2] as f64],
+                    ],
+                    n: [
+                        [n0[0] as f64, n0[1] as f64, n0[2] as f64],
+                        [n1[0] as f64, n1[1] as f64, n1[2] as f64],
+                        [n2[0] as f64, n2[1] as f64, n2[2] as f64],
+                    ],
+                    col: cols,
+                    val: [0.0; 3],
+                    mat: Some((0.0, 0.45)),
+                    comp: 0,
+                    shade: true,
+                    raw: false,
+                    blend: is_blend,
+                    look: u32::MAX,
+                    tex: u32::MAX,
+                    no_shadow: false,
+                });
+                vis_tris += 1;
             }
 
-            // Sort farthest first (smaller z_cam) to closest last (larger z_cam).
-            self.tri_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let vis_tris = self.tri_order.len();
-
-            // Single-batch egui::Mesh keeps 5k-20k+ triangles at smooth 60 FPS with zero seams.
-            let mut egui_mesh = egui::Mesh::default();
-            egui_mesh.vertices.reserve(vis_tris * 3);
-            egui_mesh.indices.reserve(vis_tris * 3);
-            for &(_, ti, cols) in &self.tri_order {
-                let tri = mesh.tris[ti];
-                let p0 = self.proj_verts[tri[0] as usize];
-                let p1 = self.proj_verts[tri[1] as usize];
-                let p2 = self.proj_verts[tri[2] as usize];
-                let base = egui_mesh.vertices.len() as u32;
-                egui_mesh.colored_vertex(Pos2::new(p0[0], p0[1]), cols[0]);
-                egui_mesh.colored_vertex(Pos2::new(p1[0], p1[1]), cols[1]);
-                egui_mesh.colored_vertex(Pos2::new(p2[0], p2[1]), cols[2]);
-                egui_mesh.add_triangle(base, base + 1, base + 2);
-            }
-
-            let arc_mesh = Arc::new(egui_mesh);
-            self.mesh_render_cache =
-                Some(MeshRenderCache { key: rkey, mesh: Arc::clone(&arc_mesh), visible_tris: vis_tris });
-            (arc_mesh, vis_tris)
-        };
-
-        let clip_painter = ui.painter_at(rect.shrink(1.0));
-        clip_painter.add(Shape::mesh(render_mesh));
-
-        if self.show_wireframe {
-            let wire_col = theme::vp_edge(dark).gamma_multiply(0.35);
-            let wire = Stroke::new(0.55, wire_col);
-            for &[ia, ib] in &bounds_cache.unique_edges {
-                if clip_active {
+            if self.show_wireframe {
+                let wire_rgba = theme::vp_edge(dark).gamma_multiply(0.45).to_array();
+                rs.segs.reserve(bounds_cache.unique_edges.len());
+                for &[ia, ib] in &bounds_cache.unique_edges {
                     let (Some(&va), Some(&vb)) = (mesh.verts.get(ia as usize), mesh.verts.get(ib as usize)) else {
                         continue;
                     };
-                    let mid_c = 0.5 * (va[ax_idx] + vb[ax_idx]);
-                    let keep = if clip_flip { mid_c >= clip_thresh } else { mid_c <= clip_thresh };
-                    if !keep {
-                        continue;
+                    if clip_active {
+                        let mid_c = 0.5 * (va[ax_idx] + vb[ax_idx]);
+                        let keep = if clip_flip { mid_c >= clip_thresh } else { mid_c <= clip_thresh };
+                        if !keep {
+                            continue;
+                        }
                     }
-                }
-                if let (Some(&pa), Some(&pb)) = (self.proj_verts.get(ia as usize), self.proj_verts.get(ib as usize))
-                    && pa[0].is_finite()
-                    && pa[1].is_finite()
-                    && pb[0].is_finite()
-                    && pb[1].is_finite()
-                {
-                    clip_painter.line_segment([Pos2::new(pa[0], pa[1]), Pos2::new(pb[0], pb[1])], wire);
+                    rs.segs.push(omp::render::scene::WorldSeg {
+                        a: [va[0] as f64, va[1] as f64, va[2] as f64],
+                        b: [vb[0] as f64, vb[1] as f64, vb[2] as f64],
+                        half: 0.4,
+                        rgba: wire_rgba,
+                        id: u32::MAX,
+                    });
                 }
             }
+
+            let raw_w = (draw_rect.width() * ppp).max(1.0);
+            let raw_h = (draw_rect.height() * ppp).max(1.0);
+            let fit = (1600.0 / raw_w.max(raw_h)).min(1.0);
+            let scale = (ppp * fit).max(1e-3);
+            let rw = (draw_rect.width() * scale).round().clamp(16.0, 1600.0) as usize;
+            let rh = (draw_rect.height() * scale).round().clamp(16.0, 1600.0) as usize;
+            let sc = omp::render::project::project(&rs, &r_cam);
+            let raster = omp::render::cpu_raster::rasterize(&sc, draw_rect.min, rw, rh, scale, bg, false);
+            let img = ColorImage::from_rgba_premultiplied([raster.w, raster.h], &raster.rgba_bytes());
+            if let Some(cache) = self.mesh_render_cache.as_mut() {
+                cache.key = rkey;
+                cache.tex.set(img, TextureOptions::LINEAR);
+                cache.visible_tris = vis_tris;
+            } else {
+                let tex = ui.ctx().load_texture("topopt_3d_raster", img, TextureOptions::LINEAR);
+                self.mesh_render_cache = Some(MeshRenderCache { key: rkey, tex, visible_tris: vis_tris });
+            }
         }
+        let cache = self.mesh_render_cache.as_ref().unwrap();
+        let visible_tris = cache.visible_tris;
+        let clip_painter = ui.painter_at(rect.shrink(1.0));
+        clip_painter.image(
+            cache.tex.id(),
+            draw_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
 
         // Overlay 3D engineering annotations (force arrows, fixed supports, keep zones, cylinder axes).
         if self.show_annotations && !snap.annotations_3d.is_empty() {
@@ -2988,6 +3003,7 @@ fn field_min_max_f32(vals: &[f32]) -> (f32, f32) {
 
 /// Averages the finite vertex scalar values at triangle `tri`'s three vertices.
 #[inline]
+#[cfg(test)]
 pub(crate) fn tri_average_scalar(vertex_scalars: &[f32], tri: [u32; 3]) -> f32 {
     let mut sum = 0.0_f32;
     let mut cnt = 0.0_f32;
@@ -3064,8 +3080,10 @@ fn resolve_vert_normal_3d(v_idx: usize, fallback: [f32; 3], vertex_normals: &[[f
 }
 
 /// Pre-normalized camera-space key light direction (`normalize([0.45, 0.55, 0.70])`).
+#[cfg(test)]
 const KEY_DIR: [f32; 3] = [0.451_129_23, 0.551_380_2, 0.701_756_6];
 /// Pre-normalized camera-space fill light direction (`normalize([-0.65, -0.25, 0.55])`).
+#[cfg(test)]
 const FILL_DIR: [f32; 3] = [-0.732_467, -0.281_718_08, 0.619_779_8];
 
 /// Precomputes unit face normals (aligned 1:1 with `tris`; `[0.0; 3]` for invalid/degenerate faces)
@@ -3124,6 +3142,7 @@ pub(crate) fn project_point_3d(
         .project_clamped(p, 0.25)
 }
 
+#[cfg(test)]
 #[inline]
 fn shade_unit_normal_signed_3d(
     unit_normal_world: [f32; 3],
@@ -3152,6 +3171,7 @@ fn shade_unit_normal_signed_3d(
     Color32::from_rgba_unmultiplied(scale_c(r0), scale_c(g0), scale_c(b0), a0)
 }
 
+#[cfg(test)]
 #[inline]
 fn shade_unit_normal_3d(
     unit_normal_world: [f32; 3],

@@ -27,7 +27,7 @@ use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const SHADER: &str = include_str!("shaders/geom_raster.wgsl");
+const SHADER: &str = concat!(include_str!("shaders/shading_common.wgsl"), "\n", include_str!("shaders/geom_raster.wgsl"));
 /// Color target: gamma-encoded 8-bit (blending in gamma space, as the software renderer).
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Picking target: component id and camera depth (f32 bits).

@@ -4004,6 +4004,183 @@ pub fn bottom_transport_bar(ui: &mut egui::Ui, id_salt: &str, st: &mut PlaybackS
     changed
 }
 
+/// Byte-budgeted LRU cache keyed by `K` so derived plot, FFT, streamline, and slice buffers
+/// cannot grow RAM without bound.
+pub struct ByteLruCache<K, V> {
+    max_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: HashMap<K, (V, usize, u64)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> ByteLruCache<K, V> {
+    pub fn new(max_bytes: usize) -> Self {
+        Self { max_bytes: max_bytes.max(1), used_bytes: 0, tick: 0, entries: HashMap::new() }
+    }
+
+    pub fn get_touch(&mut self, key: &K) -> Option<&V> {
+        let e = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        e.2 = self.tick;
+        Some(&e.0)
+    }
+
+    pub fn insert(&mut self, key: K, value: V, bytes: usize) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some((_, old_bytes, _)) = self.entries.insert(key, (value, bytes, t)) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        while self.used_bytes > self.max_bytes && self.entries.len() > 1 {
+            if let Some(evict_key) = self.entries.iter().min_by_key(|(_, (_, _, ts))| *ts).map(|(k, _)| k.clone()) {
+                if let Some((_, removed_bytes, _)) = self.entries.remove(&evict_key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn get_or_insert_with(&mut self, key: K, build: impl FnOnce() -> V, size_of: impl Fn(&V) -> usize) -> &V {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if self.entries.contains_key(&key) {
+            let e = self.entries.get_mut(&key).unwrap();
+            e.2 = t;
+            return &e.0;
+        }
+        let val = build();
+        let bytes = size_of(&val).max(64);
+        self.entries.insert(key.clone(), (val, bytes, t));
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        while self.used_bytes > self.max_bytes && self.entries.len() > 1 {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, (_, _, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some((_, removed, _)) = self.entries.remove(&evict_key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(removed);
+                }
+            } else {
+                break;
+            }
+        }
+        &self.entries.get(&key).unwrap().0
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColBucket {
+    min_idx: usize,
+    min_pt: [f64; 2],
+    max_idx: usize,
+    max_pt: [f64; 2],
+}
+
+/// Emits up to `2 * cols` min/max envelope points ordered in time within each horizontal column.
+pub fn bucket_minmax_emit<F>(
+    range: std::ops::Range<usize>,
+    x_lo: f64,
+    x_hi: f64,
+    cols: usize,
+    eval: F,
+    out: &mut Vec<[f64; 2]>,
+) where
+    F: Fn(usize) -> Option<[f64; 2]>,
+{
+    let n = range.end.saturating_sub(range.start);
+    if n == 0 {
+        return;
+    }
+    let cols = cols.max(1);
+    if n <= 2 * cols {
+        for i in range {
+            if let Some(pt) = eval(i) {
+                out.push(pt);
+            }
+        }
+        return;
+    }
+    let span = x_hi - x_lo;
+    if !(span.is_finite() && span > 0.0) {
+        let mut lo: Option<(usize, [f64; 2])> = None;
+        let mut hi: Option<(usize, [f64; 2])> = None;
+        for i in range {
+            let Some(pt) = eval(i) else { continue };
+            if lo.is_none_or(|(_, p)| pt[1] < p[1]) {
+                lo = Some((i, pt));
+            }
+            if hi.is_none_or(|(_, p)| pt[1] > p[1]) {
+                hi = Some((i, pt));
+            }
+        }
+        if let (Some((i0, p0)), Some((i1, p1))) = (lo, hi) {
+            if i0 <= i1 {
+                out.push(p0);
+                if i1 != i0 {
+                    out.push(p1);
+                }
+            } else {
+                out.push(p1);
+                out.push(p0);
+            }
+        }
+        return;
+    }
+    let inv_span = (cols as f64) / span;
+    let mut buckets: Vec<Option<ColBucket>> = vec![None; cols];
+    for i in range {
+        let Some(pt) = eval(i) else { continue };
+        let b = (((pt[0] - x_lo) * inv_span).floor() as isize).clamp(0, (cols - 1) as isize) as usize;
+        match &mut buckets[b] {
+            Some(bk) => {
+                if pt[1] < bk.min_pt[1] {
+                    bk.min_idx = i;
+                    bk.min_pt = pt;
+                }
+                if pt[1] > bk.max_pt[1] {
+                    bk.max_idx = i;
+                    bk.max_pt = pt;
+                }
+            }
+            slot @ None => {
+                *slot = Some(ColBucket { min_idx: i, min_pt: pt, max_idx: i, max_pt: pt });
+            }
+        }
+    }
+    for bk in buckets.into_iter().flatten() {
+        if bk.min_idx <= bk.max_idx {
+            out.push(bk.min_pt);
+            if bk.max_idx != bk.min_idx {
+                out.push(bk.max_pt);
+            }
+        } else {
+            out.push(bk.max_pt);
+            out.push(bk.min_pt);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

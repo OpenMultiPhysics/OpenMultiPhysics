@@ -416,59 +416,7 @@ const FFT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Hard byte budget for cached downsampled plot curves (32 MiB).
 const PLOT_CURVE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// Byte-budgeted LRU cache keyed by `K` so derived plot/FFT buffers cannot grow RAM without bound.
-pub(super) struct ByteLruCache<K, V> {
-    max_bytes: usize,
-    used_bytes: usize,
-    tick: u64,
-    entries: HashMap<K, (V, usize, u64)>,
-}
-
-impl<K: Eq + std::hash::Hash + Clone, V> ByteLruCache<K, V> {
-    pub(super) fn new(max_bytes: usize) -> Self {
-        Self { max_bytes: max_bytes.max(1), used_bytes: 0, tick: 0, entries: HashMap::new() }
-    }
-
-    pub(super) fn get_touch(&mut self, key: &K) -> Option<&V> {
-        let e = self.entries.get_mut(key)?;
-        self.tick = self.tick.wrapping_add(1);
-        e.2 = self.tick;
-        Some(&e.0)
-    }
-
-    pub(super) fn insert(&mut self, key: K, value: V, bytes: usize) {
-        self.tick = self.tick.wrapping_add(1);
-        let t = self.tick;
-        if let Some((_, old_bytes, _)) = self.entries.insert(key, (value, bytes, t)) {
-            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
-        }
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
-        while self.used_bytes > self.max_bytes && self.entries.len() > 1 {
-            if let Some(evict_key) = self.entries.iter().min_by_key(|(_, (_, _, ts))| *ts).map(|(k, _)| k.clone()) {
-                if let Some((_, removed_bytes, _)) = self.entries.remove(&evict_key) {
-                    self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.used_bytes = 0;
-    }
-
-    #[cfg(test)]
-    pub(super) fn used_bytes(&self) -> usize {
-        self.used_bytes
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
+pub(super) use crate::app::viewkit::ByteLruCache;
 
 /// Cache key for a downsampled 2D plot curve buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

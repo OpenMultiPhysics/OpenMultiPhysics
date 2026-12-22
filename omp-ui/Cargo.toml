@@ -1,0 +1,21 @@
+[package]
+name = "omp-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Shared zero-C++-dependency UI tokens, vector icons, bounded numeric inputs, and /api/v1 portal DTOs for OpenMultiPhysics"
+
+# Deliberately zero dependency on `omp-core`, `omp-render`, `wgpu`, or any C++ library
+# so both the desktop GUI (`omp`) and the single-user local browser front end (`omp-web`, WASM)
+# share one lightweight source of truth.
+[features]
+default = ["egui"]
+egui = ["dep:egui"]
+
+[dependencies]
+egui = { version = "0.37", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

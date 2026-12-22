@@ -567,4 +567,4 @@ pub fn source(parts: &[&str]) -> String {
 pub const DRAW_WGSL: &str = include_str!("../shaders/geom_draw.wgsl");
 pub const COMMON_WGSL: &str = include_str!("../shaders/geom_common.wgsl");
 /// Fragment stage of every path (needs `field_color` and `light_dir` of [`DRAW_WGSL`]).
-pub const FRAG_WGSL: &str = include_str!("../shaders/geom_frag.wgsl");
+pub const FRAG_WGSL: &str = concat!(include_str!("../shaders/shading_common.wgsl"), "\n", include_str!("../shaders/geom_frag.wgsl"));

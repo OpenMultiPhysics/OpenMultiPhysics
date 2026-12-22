@@ -170,27 +170,10 @@ fn pin_c(r: &CaseResult, tv: &ThermViz, g: &ThermGeo, pin: &str, k: usize) -> Op
     })
 }
 
-/// Temperature colormap on 0..1: blue → cyan → green → amber → red.
+/// Temperature colormap on 0..1: blue → cyan → green → amber → red, backed by [`omp::colormap::Colormap::Default`].
 fn cm(t: f32) -> Color32 {
-    const S: [(f32, [u8; 3]); 5] = [
-        (0.0, [66, 105, 232]),
-        (0.25, [46, 188, 226]),
-        (0.5, [116, 208, 108]),
-        (0.75, [250, 198, 66]),
-        (1.0, [234, 64, 52]),
-    ];
-    let t = t.clamp(0.0, 1.0);
-    for w in S.windows(2) {
-        if t <= w[1].0 {
-            let u = (t - w[0].0) / (w[1].0 - w[0].0);
-            return mix(
-                Color32::from_rgb(w[0].1[0], w[0].1[1], w[0].1[2]),
-                Color32::from_rgb(w[1].1[0], w[1].1[1], w[1].1[2]),
-                u,
-            );
-        }
-    }
-    Color32::from_rgb(234, 64, 52)
+    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Default, t as f64);
+    Color32::from_rgb(r, g, b)
 }
 
 fn ink(bg: Color32) -> Color32 {

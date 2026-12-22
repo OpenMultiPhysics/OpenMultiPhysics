@@ -10,6 +10,7 @@ description = "OpenMultiPhysics single-user browser front end for a local omp-se
 
 [dependencies]
 egui_plot.workspace = true
+omp-ui = { path = "../omp-ui" }
 serde_json.workspace = true
 
 # native build (development / CI): same eframe backend as the desktop app

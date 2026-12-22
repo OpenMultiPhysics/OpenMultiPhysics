@@ -1557,6 +1557,9 @@ impl SphRt {
                 e.dx_e = e.dx_e.clamp(min_mixed_dx, dx);
             }
 
+            // Out-of-plane depth of a 2D run (mass per unit depth is scaled by it): the physical domain depth, not the
+            // widened box below, so liquid and emitted masses do not depend on the particle spacing.
+            let depth_n = size[axes[2]];
             for s in &mut size {
                 *s = s.max(2.0 * dx);
             }
@@ -1577,7 +1580,6 @@ impl SphRt {
             let g_solver = solver_from_world(g_world, dim3, axes);
             let plane_at = 0.5 * size[axes[2]];
             let plane_world = lo[axes[2]] + plane_at;
-            let depth_n = size[axes[2]].max(dx);
 
             let sparams = SphParams {
                 dim3,

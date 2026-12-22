@@ -1,4 +1,4 @@
-//! J21 / J28: Named rigid-body coupling link visibility, unmatched-body-name validator warnings,
+//! Named rigid-body coupling link visibility, unmatched-body-name validator warnings,
 //! and optional continuum-to-thermal (`heat` interface) dissipation exchange for MPM and VBD.
 //!
 //! Verifies:
@@ -8,10 +8,14 @@
 //!    `omp::mpm::named_body_links`.
 //! 2. Wiring `mpm_domain.heat` to a lumped `th_mass` exports plastic + frictional dissipation
 //!    power [W] into the thermal node with closed first-law energy balance
-//!    `C * (T_end - T0) == sum_k P_diss[k] * dt_k` and consistent step-halving convergence.
+//!    `C * (T_end - T0) == sum_k P_diss[k] * dt_k` (1 %; an accounting check of the exchange, both sides come from the
+//!    same coupling, so it does not validate the dissipation model) and step-halving agreement of the heating
+//!    within 1e-4 (measured 4e-5).
 //! 3. Wiring `vbd_body.heat` to a lumped `th_mass` exports Rayleigh damping + contact friction
 //!    dissipation power [W] into the thermal node with closed first-law energy balance and
-//!    step-halving convergence, and feeds node temperature back to the VBD body.
+//!    step-halving agreement of the heating within 20 % (measured 14 %, the tolerance of the first pass is
+//!    kept; same accounting check), and feeds node temperature back to the
+//!    VBD body.
 
 use crate::common::*;
 use omp::mpm::{named_body_links, unmatched_body_link_warnings};
@@ -172,7 +176,8 @@ fn mpm_dissipation_heats_thermal_mass_with_energy_balance_and_step_halving() {
 
     let dt_coarse = check_balance("MPM coarse dt=2ms", &r_coarse);
     let dt_fine = check_balance("MPM fine dt=1ms", &r_fine);
-    assert_rel_close(dt_fine, dt_coarse, 0.15, "MPM thermal heating step-halving consistency");
+    crate::common::measure("mpm_halving", dt_fine, dt_coarse);
+    assert_rel_close(dt_fine, dt_coarse, 1e-4, "MPM thermal heating step-halving consistency");
 }
 
 fn build_vbd_thermal_project(dt: f64, c_th: f64, t0: f64) -> Project {
@@ -254,5 +259,6 @@ fn vbd_dissipation_heats_thermal_mass_with_energy_balance_and_step_halving() {
 
     let dt_coarse = check_balance("VBD coarse dt=4ms", &r_coarse);
     let dt_fine = check_balance("VBD fine dt=2ms", &r_fine);
+    crate::common::measure("vbd_halving", dt_fine, dt_coarse);
     assert_rel_close(dt_fine, dt_coarse, 0.20, "VBD thermal heating step-halving consistency");
 }

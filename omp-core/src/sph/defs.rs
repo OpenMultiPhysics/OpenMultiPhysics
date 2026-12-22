@@ -239,7 +239,7 @@ crate::define_params! {
             .when("rheology", &RHEOLOGIES[1..])
             .help("Yasuda transition sharpness parameter a controlling the knee between the ν₀ plateau and the power-law region (a = 2 recovers Carreau)."),
         surface_tension: num("Surface tension σ (0: off)", "Surface", "N/m", 0.0728)
-            .help("Physical liquid-gas surface tension σ [N/m] applied via Akinci (2013) cohesion and curvature forces (Young–Laplace Δp = σ/R in 2D, 2σ/R in 3D). Set to 0 to disable surface tension and capillary timestep limits."),
+            .help("Physical liquid-gas surface tension σ [N/m] applied via Continuum Surface Force (Brackbill et al. 1992) with Bonet & Lok (1999) renormalized curvature (Young–Laplace Δp = σ/R in 2D, 2σ/R in 3D). Set to 0 to disable surface tension and capillary timestep limits."),
         contact_angle: num("Wall contact angle θ_w", "Surface", "deg", 90.0)
             .help("Equilibrium liquid-wall contact angle θ_w [deg]: < 90° is hydrophilic (wetting/attraction), 90° is neutral, > 90° is hydrophobic (repulsion). Active when σ > 0."),
         thermal: boolean("Thermal energy & conduction", "Thermal", false)
@@ -426,7 +426,7 @@ pub fn defs() -> Vec<CompDef> {
             also: &[Dim::D2],
             icon: "sph_domain",
             chrono: "Pure-Rust multi-core SPH (DFSPH & δ-WCSPH)",
-            description: "Lagrangian Smoothed Particle Hydrodynamics (SPH) free-surface liquid solver with DFSPH incompressibility, δ-WCSPH Tait compressibility, Akinci surface tension/wetting, thermal conduction/buoyancy, and two-way rigid-body FSI.",
+            description: "Lagrangian Smoothed Particle Hydrodynamics (SPH) free-surface liquid solver with DFSPH incompressibility, δ-WCSPH Tait compressibility, CSF surface tension and Akinci wall wetting, thermal conduction/buoyancy, and two-way rigid-body FSI.",
             interfaces: vec![interface("objects", Domain::Fluid, true, Side::Bottom)],
             params: SphDomainParams::param_defs(),
         },
@@ -503,7 +503,7 @@ pub fn notes(kind: &str) -> &'static str {
             - **Level of Detail (LOD)**: Choose a domain resolution preset (`Draft` / `Standard` / `Fine` / `Ultra`), particles along the longest side, or explicit Δx, plus `h / Δx`, wall layer count, DFSPH tolerance, and output slice/voxel/particle decimation. Each wired liquid region, emitter, immersed body, and probe can override its own particle detail independently.\n\
             - **Solvers**: DFSPH (Bender & Koschier 2017) solves constant-density and divergence-free pressure systems for large CFL timesteps without acoustic pressure ringing; δ-WCSPH (Molteni & Colagrossi 2009) integrates the Tait equation of state with density diffusion.\n\
             - **Boundaries & FSI**: Solid walls and immersed rigid bodies carry Akinci (2012) dummy volume particles with Adami (2012) pressure mirroring and no-slip tangent velocity extrapolation, feeding exact equal-and-opposite hydrodynamic forces and torques back to coupled Chrono bodies.\n\
-            - **Surface Tension & Wetting**: Akinci (2013) cohesion + curvature scaled to physical surface tension σ [N/m] (Young–Laplace Δp = σ/R in 2D, 2σ/R in 3D) and contact angle θ_w, plus per-particle splash/spray fraction for visualization.\n\
+            - **Surface Tension & Wetting**: Continuum Surface Force (Brackbill et al. 1992) with Bonet & Lok (1999) renormalized curvature scaled to physical surface tension σ [N/m] (Young–Laplace Δp = σ/R in 2D, 2σ/R in 3D) and Akinci (2013) wall wetting for contact angle θ_w, plus per-particle splash/spray fraction for visualization.\n\
             - **Thermal SPH**: Cleary & Monaghan (1999) conduction, viscous dissipation heating, Boussinesq buoyancy −g·β·(T − T₀), and two-way heat transfer with wired Thermal nodes."
         }
         "sph_liquid" => {

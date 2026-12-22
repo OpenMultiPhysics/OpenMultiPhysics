@@ -231,7 +231,9 @@ pub struct FallbackStats {
     pub mean_pressure: f64,
     pub max_plastic_strain: f64,
     pub mean_density: f64,
-    /// Total plastic, viscous, and contact/wall frictional dissipation energy [J] over the macro step.
+    /// Total plastic, viscous, and contact/wall frictional dissipation energy [J] over the macro step. Domain walls
+    /// contribute only the tangential kinetic energy removed by their Coulomb friction (the friction work); the normal
+    /// velocity removed at a wall is the wall reaction and is not counted.
     pub dissipation_energy: f64,
     /// Step-averaged mechanical-to-thermal dissipation power `dissipation_energy / dt` [W].
     pub dissipation_power: f64,
@@ -1203,30 +1205,29 @@ impl CpuFallbackSolver {
                         }
                     }
 
-                    let v_before_walls2 = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
-                    let mut hit_wall = false;
+                    // Domain walls: the wall layer is `idx <= 3` (low side) and `idx >= dim - 4` (high side). Every node in
+                    // the layer loses its inward normal velocity, and the Coulomb friction removes `mu |v_n|` of the
+                    // tangential speed at the same node, so the total friction impulse is `mu` times the total normal
+                    // impulse of the wall. The dissipation counts only the kinetic energy removed by this tangential
+                    // impulse; the normal velocity removed does no friction work (it is the wall reaction).
                     let idx_a = [ix, iy, iz];
                     for ax in 0..3 {
-                        let lo_wall = idx_a[ax] == 3;
-                        let hi_wall = idx_a[ax] == dims[ax] - 4;
-                        let (wn, apply_fric, wall_mu) = if idx_a[ax] <= 3 {
+                        let (wn, wall_mu) = if idx_a[ax] <= 3 {
                             let face = 2 * ax;
-                            let mu = if face == floor_face { floor_mu } else { side_mu };
-                            (1.0, lo_wall, mu)
+                            (1.0, if face == floor_face { floor_mu } else { side_mu })
                         } else if idx_a[ax] >= dims[ax] - 4 {
                             let face = 2 * ax + 1;
-                            let mu = if face == floor_face { floor_mu } else { side_mu };
-                            (-1.0, hi_wall, mu)
+                            (-1.0, if face == floor_face { floor_mu } else { side_mu })
                         } else {
-                            (0.0, false, 0.0)
+                            (0.0, 0.0)
                         };
                         if wn != 0.0 {
                             let vn = vi[ax] * wn;
                             if vn < 0.0 {
-                                hit_wall = true;
                                 vi[ax] = 0.0;
-                                if apply_fric && wall_mu > 0.0 {
-                                    let vtn = (vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2]).sqrt();
+                                if wall_mu > 0.0 {
+                                    let v2_before = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                                    let vtn = v2_before.sqrt();
                                     if vtn <= -wall_mu * vn || vtn < 1e-12 {
                                         vi = [0.0; 3];
                                     } else {
@@ -1235,13 +1236,11 @@ impl CpuFallbackSolver {
                                         vi[1] *= s;
                                         vi[2] *= s;
                                     }
+                                    let v2_after = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                                    ed += (0.5 * mi * (v2_before - v2_after)).max(0.0);
                                 }
                             }
                         }
-                    }
-                    if hit_wall {
-                        let v_after_walls2 = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
-                        ed += (0.5 * mi * (v_before_walls2 - v_after_walls2)).max(0.0);
                     }
                     *vx_o = vi[0];
                     *vy_o = vi[1];

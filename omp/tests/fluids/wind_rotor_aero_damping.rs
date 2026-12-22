@@ -4,7 +4,11 @@
 //!    actuator-disk/Glauert $C_t(\lambda,\beta)$, rotor power $P = \frac{1}{2}\rho A C_p v_w^3$,
 //!    aerodynamic torque $T_{\text{aero}} = P/\omega$ against a Chrono shaft (`motor_speed`
 //!    balances $-T_{\text{aero}}$), and aerodynamic thrust $F_T = \frac{1}{2}\rho A C_t v_w^2$, plus
-//!    lookup-table $C_p(\lambda), C_t(\lambda)$ mode and positive pitch $\beta$ sensitivity.
+//!    lookup-table $C_p(\lambda), C_t(\lambda)$ mode and positive pitch $\beta$ sensitivity. $C_p$ is compared with the
+//!    published Heier/Slootweg expression written out in this file; the thrust coefficient is a smooth momentum-theory
+//!    fit of the component (no published coefficient set), so it is only bounded here (0 < $C_t$ <= 1 and
+//!    $C_p$ below the actuator-disk limit for that $C_t$) and the thrust, torque and power channels are checked
+//!    against the component's own $C_t$, $C_p$ (plumbing check).
 //! 2. **Two-way nacelle aerodynamic damping and step-halving convergence**: a rigid nacelle mass
 //!    translating on a 1-DOF spring-rail (zero structural damping, $c = 0$) sees $v_{\text{rel}} = v_w - v_{\text{nac}}$,
 //!    generating aerodynamic damping $\partial F_T / \partial v_{\text{nac}} < 0$ that reduces
@@ -15,12 +19,50 @@ use crate::common::*;
 use omp::aero::{cp_ct_heier_slootweg, eval_wind_rotor};
 use std::f64::consts::PI;
 
+/// Heier (1998) / Slootweg et al. (2003, IEEE Trans. Power Syst. 18(1):144-151) power coefficient, written out here
+/// from the published coefficients (independent of `omp::aero`):
+///   Cp = c1 (c2/λi − c3 β − c4) exp(−c5/λi) + c6 λ,   1/λi = 1/(λ + 0.08 β) − 0.035/(β³ + 1),
+///   c1 = 0.5176, c2 = 116, c3 = 0.4, c4 = 5, c5 = 21, c6 = 0.0068 (β in degrees).
+fn heier_slootweg_cp(lam: f64, beta_deg: f64) -> f64 {
+    let inv_li = 1.0 / (lam + 0.08 * beta_deg) - 0.035 / (beta_deg.powi(3) + 1.0);
+    0.5176 * (116.0 * inv_li - 0.4 * beta_deg - 5.0) * (-21.0 * inv_li).exp() + 0.0068 * lam
+}
+
+/// Cp bound of 1-D momentum (actuator-disk) theory for a given thrust coefficient: with Ct = 4a(1 − a) the power
+/// extracted by the disk is Ct (1 − a) v³ ρ A / 2, and rotor losses (wake rotation, drag) can only reduce it.
+fn cp_disk_bound(ct: f64) -> f64 {
+    let a = 0.5 * (1.0 - (1.0 - ct).sqrt());
+    ct * (1.0 - a)
+}
+
+const WIND_LUT: (&str, &str, &str) = ("wind_rotor", "cp_model", "Lookup tables Cp(λ), Ct(λ)");
+
 #[test]
 fn wind_rotor_steady_power_torque_and_pitch_sensitivity() {
     let (r, rho, vw, w) = (40.0_f64, 1.225_f64, 10.0_f64, 2.0_f64);
     let area = PI * r * r;
     let lam = w * r / vw;
     let (cp_ex, ct_ex) = cp_ct_heier_slootweg(lam, 0.0);
+    // The Cp curve against the published Heier / Slootweg expression (written out above). Hand evaluation (python,
+    // double precision) at the test points: Cp(8, 0°) = 0.479780, Cp(8, 12°) = 0.210641, Cp(6, 0°) = 0.375674,
+    // Cp(10, 0°) = 0.403750 (the curve peaks near Cp ≈ 0.48 at λ ≈ 8, below the Betz limit 16/27 = 0.5926).
+    assert!((lam - 8.0).abs() < 1e-12, "test point must be λ = 8, got {lam}");
+    for (l, beta, cp_hand) in [(8.0, 0.0, 0.479780), (8.0, 12.0, 0.210641), (6.0, 0.0, 0.375674), (10.0, 0.0, 0.403750)] {
+        let cp_pub = heier_slootweg_cp(l, beta);
+        assert!((cp_pub - cp_hand).abs() < 1e-6, "local Heier Cp({l}, {beta}°) = {cp_pub} vs hand value {cp_hand}");
+        let (cp_model, ct_model) = cp_ct_heier_slootweg(l, beta);
+        assert!(
+            (cp_model - cp_pub).abs() < 1e-9,
+            "cp_ct_heier_slootweg Cp({l}, {beta}°) = {cp_model} vs published Heier/Slootweg {cp_pub}"
+        );
+        // the thrust law is a smooth momentum-theory fit: it must stay below the disk limit and keep Cp physical
+        assert!(ct_model > 0.0 && ct_model <= 1.0, "Ct({l}, {beta}°) = {ct_model} outside the momentum-theory range");
+        assert!(
+            cp_model <= cp_disk_bound(ct_model) + 1e-9,
+            "Cp({l}, {beta}°) = {cp_model} exceeds the actuator-disk bound {} at Ct = {ct_model}",
+            cp_disk_bound(ct_model)
+        );
+    }
     let p_ex = 0.5 * rho * area * cp_ex * vw.powi(3);
     let t_ex = p_ex / w;
     let ft_ex = 0.5 * rho * area * ct_ex * vw * vw;
@@ -37,7 +79,7 @@ fn wind_rotor_steady_power_torque_and_pitch_sensitivity() {
             ("pitch", n(pitch_deg)),
         ];
         if use_lut {
-            prms.push(("cp_model", ch("Lookup tables Cp(λ), Ct(λ)")));
+            prms.push((WIND_LUT.1, ch(WIND_LUT.2)));
             prms.push((
                 "cp_table",
                 f(FnSpec::Table { pts: vec![[0.0, 0.0], [4.0, 0.20], [8.0, 0.42], [12.0, 0.20]] }),
@@ -47,7 +89,7 @@ fn wind_rotor_steady_power_torque_and_pitch_sensitivity() {
                 f(FnSpec::Table { pts: vec![[0.0, 0.1], [4.0, 0.50], [8.0, 0.80], [12.0, 0.90]] }),
             ));
         }
-        let wr = b.add("wind_rotor", "Turbine", 0.0, 0.0, &prms);
+        let wr = b.add(WIND_LUT.0, "Turbine", 0.0, 0.0, &prms);
         b.con(wr, "shaft", sh, "shaft");
         b.con(drive, "out", sh, "shaft");
         let s = &mut b.p.study;

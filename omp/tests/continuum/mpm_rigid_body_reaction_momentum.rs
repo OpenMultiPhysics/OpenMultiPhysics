@@ -1,4 +1,4 @@
-//! Two-way MPM–rigid-body impact momentum and impulse conservation (J27).
+//! Two-way MPM–rigid-body impact momentum and impulse conservation.
 //!
 //! A zero-gravity 3D elastoplastic snow block (`mpm_domain`, `0.20 × 0.20 × 0.20 m`, `dx = 0.04 m`,
 //! `ppc = 8` → `1000` particles, `ρ = 400 kg/m³`, `m_snow = 3.200 kg`, initial velocity

@@ -79,7 +79,7 @@ idx: u32,
 // p_geom layout (3 * nf vec4s):
 //   [0 .. nf)       : sb.xyz, cb
 //   [nf .. 2*nf)    : pos.xyz, rho
-//   [2*nf .. 3*nf)  : alpha, nn_f32, delta_rho (rho_i - rho_tgt in f64), 0.0
+//   [2*nf .. 3*nf)  : alpha, nn_f32, delta_rho (rho_i - rho_tgt in f64), div_bilat (1.0 if bilateral Drho/Dt, else 0.0)
 @group(0) @binding(5) var<storage, read> p_geom: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> vel: array<vec4<f32>>;
 // p_dyn layout (nf vec4s): [kappa, dk_over_rho, delta_rho_star_pos_or_drho, err_i]
@@ -156,7 +156,6 @@ if (nn < 2u) {
 }
 let vi = vel[i].xyz;
 let sb_cb = p_geom[i];
-let rho_i = p_geom[params.nf + i].w;
 var s: f32 = dot(vi, sb_cb.xyz) - sb_cb.w;
 for (var slot: u32 = fs; slot < fe; slot = slot + 1u) {
     let e = fnbr_edges[slot];
@@ -165,7 +164,7 @@ for (var slot: u32 = fs; slot < fe; slot = slot + 1u) {
     s = s + dv.x * e.gx + dv.y * e.gy + dv.z * e.gz;
 }
 var err: f32 = 0.0;
-if (nn >= params.min_sup && rho_i >= 0.95 * params.rho_tgt) {
+if (p_geom[2u * params.nf + i].w > 0.5) {
     err = abs(s) / params.rho_tgt * params.dt;
 } else if (s > 0.0) {
     err = s / params.rho_tgt * params.dt;
@@ -191,7 +190,7 @@ let nn = u32(g2.y + 0.5);
 var dk: f32 = 0.0;
 var k_new: f32 = k_old;
 if (nn >= 2u) {
-    if (nn >= params.min_sup && rho_i >= 0.95 * params.rho_tgt) {
+    if (g2.w > 0.5) {
         let d_raw = params.omega * (dr / params.dt) * alpha_i;
         k_new = k_old + d_raw;
         dk = d_raw;
@@ -921,7 +920,21 @@ impl NativeSphGpuWork {
             let delta_rho = (inp.rho[i] - inp.rho_tgt) as f32;
             self.host_p_geom[i] = [sb[0] as f32, sb[1] as f32, sb[2] as f32, inp.cb_val[i] as f32];
             self.host_p_geom[nf + i] = [p[0] as f32, p[1] as f32, p[2] as f32, inp.rho[i] as f32];
-            self.host_p_geom[2 * nf + i] = [inp.alpha[i] as f32, nn as f32, delta_rho, 0.0];
+            let n_in = inp.normal_in.get(i).copied().unwrap_or([0.0; 3]);
+            let div_bilat = if omp_core::sph::solver::is_div_bilateral(
+                nn as usize,
+                inp.rho[i],
+                inp.rho_tgt,
+                inp.min_sup,
+                inp.has_st,
+                n_in,
+                inp.h,
+            ) {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            self.host_p_geom[2 * nf + i] = [inp.alpha[i] as f32, nn as f32, delta_rho, div_bilat];
         }
         self.ctx.queue.write_buffer(&self.p_geom_buf, 0, bytemuck::cast_slice(&self.host_p_geom));
 
@@ -1445,4 +1458,90 @@ pub fn register() {
         solve_density: solve_dfsph_density_gpu,
         solve_divergence: solve_dfsph_divergence_gpu,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn div_bilateral_flag_matches_cpu_predicate_on_capillary_surface() {
+        let rho_tgt = 1000.0_f64;
+        let h = 0.05_f64;
+        let min_sup = 8usize;
+        // Particle 0: deep interior (full support, rho >= 0.995 * rho_tgt, small |normal_in|*h)
+        // Particle 1: capillary free surface (rho >= 0.995 * rho_tgt, large |normal_in|*h >= 0.02)
+        // Particle 2: slightly under-dense shell (rho = 0.98 * rho_tgt >= 0.95 but < 0.995)
+        let nf = 3usize;
+        let rho = [1000.0, 1000.0, 980.0];
+        let normal_in = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let fnbr_off = [0u32, 8, 16, 24];
+        let bnbr_off = [0u32, 0, 0, 0];
+        let fnbr_j = vec![0u32; 24];
+        let fg = vec![0.0_f32; 24];
+        let sb_vec = vec![[0.0; 3]; nf];
+        let cb_val = vec![0.0; nf];
+        let pos = vec![[0.0; 3]; nf];
+        let alpha = vec![1.0; nf];
+
+        let mk = |has_st: bool| DfsphGpuInput {
+            nf,
+            nb: 0,
+            fnbr_off: &fnbr_off,
+            fnbr_j: &fnbr_j,
+            fnbr_mgw_x: &fg,
+            fnbr_mgw_y: &fg,
+            fnbr_mgw_z: &fg,
+            bnbr_off: &bnbr_off,
+            bnbr_jb: &[],
+            bnbr_pgw_x: &[],
+            bnbr_pgw_y: &[],
+            bnbr_pgw_z: &[],
+            wet_b_list: &[],
+            adami_off: &[],
+            adami_i: &[],
+            adami_wnorm: &[],
+            sb_vec: &sb_vec,
+            cb_val: &cb_val,
+            pos: &pos,
+            b_pos: &[],
+            rho: &rho,
+            alpha: &alpha,
+            normal_in: &normal_in,
+            has_st,
+            h,
+            gravity: [0.0; 3],
+            rho_tgt,
+            inv_rho_ref: 1.0 / rho_tgt,
+            dt: 1e-3,
+            warm_scale: 0.0,
+            tol: 1e-4,
+            max_guard: 1e-2,
+            min_sup,
+            max_iters: 10,
+        };
+
+        // With surface tension enabled: only particle 0 is bilateral; 1 and 2 stay unilateral.
+        let inp_st = mk(true);
+        assert!(omp_core::sph::solver::is_div_bilateral(8, rho[0], rho_tgt, min_sup, true, normal_in[0], h));
+        assert!(!omp_core::sph::solver::is_div_bilateral(8, rho[1], rho_tgt, min_sup, true, normal_in[1], h));
+        assert!(!omp_core::sph::solver::is_div_bilateral(8, rho[2], rho_tgt, min_sup, true, normal_in[2], h));
+        // Without surface tension: all three qualify under the 0.95 * rho_tgt threshold.
+        assert!(omp_core::sph::solver::is_div_bilateral(8, rho[1], rho_tgt, min_sup, false, normal_in[1], h));
+        assert!(omp_core::sph::solver::is_div_bilateral(8, rho[2], rho_tgt, min_sup, false, normal_in[2], h));
+
+        // Also check GPU shader compilation & upload/divergence parity when an adapter is available.
+        let mut nw = None;
+        let mut vel = [[0.0; 3]; 3];
+        let mut kv = [0.0; 3];
+        if available() {
+            solve_dfsph_divergence_gpu_native(&mut nw, &inp_st, &mut vel, &mut kv)
+                .expect("GPU divergence solve with surface tension guard");
+            if let Some(nw) = nw.as_ref() {
+                assert_eq!(nw.host_p_geom[2 * nf][3], 1.0);
+                assert_eq!(nw.host_p_geom[2 * nf + 1][3], 0.0);
+                assert_eq!(nw.host_p_geom[2 * nf + 2][3], 0.0);
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@
 //! - DFSPH (Bender & Koschier 2015, 2017): constant-density + divergence-free pressure solvers
 //! - delta-WCSPH (Molteni & Colagrossi 2009; Antuono et al. 2010): Tait EOS + continuity with renormalized density diffusion
 //! - Morris et al. (1997) / Cleary (1998) viscosity, Monaghan artificial viscosity, Carreau-Yasuda with Bonet & Lok (1999) gradient correction
-//! - Continuum Surface Stress (CSS) surface tension (Lafaurie et al. 1994; Hu & Adams 2006), Akinci et al. (2013) wall adhesion, and splash indicator
+//! - Continuum Surface Force (CSF) surface tension (Brackbill et al. 1992) with smoothed inward normals and Bonet & Lok (1999) curvature, Akinci et al. (2013) wall adhesion, and splash indicator
 //! - Cleary & Monaghan (1999) thermal conduction, viscous heating, Boussinesq buoyancy, wall heat flux & linearized conductance
 //! - Akinci et al. (2012) & Adami et al. (2012) two-way rigid-body FSI (force & torque feedback)
 
@@ -327,7 +327,13 @@ pub struct SphSolver {
     b_k_prev: Vec<f64>,
     p_over_rho2: Vec<f64>,
     grad_rho_buf: Vec<[f64; 3]>,
-    css_stress: Vec<[f64; 6]>,
+    csf_gc_s: Vec<[f64; 3]>,
+    csf_gc_tmp: Vec<[f64; 3]>,
+    csf_n: Vec<[f64; 3]>,
+    csf_valid: Vec<u8>,
+    csf_kap: Vec<f64>,
+    csf_kap_s: Vec<f64>,
+    csf_acc: Vec<[f64; 3]>,
     keep_buf: Vec<bool>,
     contact_last_seen: Vec<usize>,
     contact_counts: Vec<usize>,
@@ -469,6 +475,66 @@ fn invert_3x3_sym(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
         ])
     } else {
         None
+    }
+}
+
+#[inline]
+fn invert_2x2_gen(m: [[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let tr = m[0][0] + m[1][1];
+    let avg = 0.5 * tr;
+    if det.abs() > (0.02 * avg * avg).max(1e-4) {
+        let inv_det = 1.0 / det;
+        Some([[m[1][1] * inv_det, -m[0][1] * inv_det], [-m[1][0] * inv_det, m[0][0] * inv_det]])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn invert_3x3_gen(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    let avg = (m[0][0] + m[1][1] + m[2][2]) / 3.0;
+    if det.abs() > (0.01 * avg * avg * avg).abs().max(1e-4) {
+        let inv_det = 1.0 / det;
+        let c10 = m[0][2] * m[2][1] - m[0][1] * m[2][2];
+        let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
+        let c12 = m[0][1] * m[2][0] - m[0][0] * m[2][1];
+        let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
+        let c21 = m[0][2] * m[1][0] - m[0][0] * m[1][2];
+        let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+        Some([
+            [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+            [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+            [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+        ])
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn is_div_bilateral(
+    nn: usize,
+    rho_i: f64,
+    rho_tgt: f64,
+    min_sup: usize,
+    has_st: bool,
+    n_in: [f64; 3],
+    h: f64,
+) -> bool {
+    if nn < min_sup {
+        return false;
+    }
+    if has_st {
+        // Keep the capillary free-surface shell unilateral (p >= 0) so high-curvature or
+        // rebounding interface particles cannot trigger negative-kappa_v checkerboard dipoles.
+        rho_i >= 0.995 * rho_tgt && dot3(n_in, n_in) * (h * h) < 0.02 * 0.02
+    } else {
+        rho_i >= 0.95 * rho_tgt
     }
 }
 
@@ -641,7 +707,13 @@ impl SphSolver {
             b_k_prev: Vec::new(),
             p_over_rho2: Vec::new(),
             grad_rho_buf: Vec::new(),
-            css_stress: Vec::new(),
+            csf_gc_s: Vec::new(),
+            csf_gc_tmp: Vec::new(),
+            csf_n: Vec::new(),
+            csf_valid: Vec::new(),
+            csf_kap: Vec::new(),
+            csf_kap_s: Vec::new(),
+            csf_acc: Vec::new(),
             keep_buf: Vec::new(),
             contact_last_seen: Vec::new(),
             contact_counts: Vec::new(),
@@ -1618,7 +1690,7 @@ impl SphSolver {
     /// Compute inward volume-weighted color gradient `grad_c_i` [1/m] using constant particle
     /// volumes `m_j / rho0` and `psi_b / rho0` so normals never invert near free surfaces. Near
     /// walls, the Akinci boundary term is capped so `rho_f + s_cap * rho_b <= rho_ref`, preventing
-    /// inflated `psi_b` on thin or curved shells from injecting spurious bulk CSS normals while
+    /// inflated `psi_b` on thin or curved shells from injecting spurious bulk CSF normals while
     /// keeping free-surface normals untouched.
     fn compute_grad_c_only(&mut self) {
         let nf = self.pos.len();
@@ -1956,47 +2028,275 @@ impl SphSolver {
         }
     }
 
-    fn prepare_css_stress(&mut self) {
+    /// Continuum Surface Force (CSF, Brackbill et al. 1992) acceleration with two-pass
+    /// Shepard-smoothed inward normals, Bonet & Lok (1999) renormalized curvature
+    /// `kappa = -tr(L . grad n)`, and one-pass gradient-weighted curvature smoothing:
+    ///
+    ///   a_csf,i = (2 * sigma / rho0) * kappa_i * |grad c_i| * n_i   [m/s^2]
+    ///
+    /// where `grad c_i` [1/m] is the inward volume-weighted color gradient (wall-capped by
+    /// `compute_grad_c_only`). Because the single-phase free surface only spans the liquid
+    /// half-space (`c` drops from 1 in the bulk to 0.5 at the surface, so
+    /// `int_liquid |grad c| dn = 1/2`), the exact factor `2 * sigma` recovers the
+    /// Young-Laplace jump `(d - 1) * sigma / R` in both 2D and 3D without tangential tensile
+    /// pairing instability.
+    fn prepare_csf_forces(&mut self) {
         let sigma = self.p.surface_tension;
-        if sigma <= 0.0 {
+        let nf = self.pos.len();
+        if sigma <= 0.0 || nf == 0 {
             return;
         }
-        let nf = self.pos.len();
-        self.css_stress.resize(nf, [0.0; 6]);
-        // Free-surface half-interface compensation (~2.8x) recovers exact Young-Laplace (d-1)*sigma/R
-        // across kernels, h_ratio, and dimensions for single-phase free surfaces.
-        let sigma_eff = 2.8 * sigma;
-        let eps_gc2 = (1e-6 / self.kern.h) * (1e-6 / self.kern.h);
+        if self.normal_in.len() < nf {
+            self.compute_grad_c_only();
+        }
+        self.csf_gc_s.resize(nf, [0.0; 3]);
+        self.csf_gc_tmp.resize(nf, [0.0; 3]);
+        self.csf_n.resize(nf, [0.0; 3]);
+        self.csf_valid.resize(nf, 0);
+        self.csf_kap.resize(nf, 0.0);
+        self.csf_kap_s.resize(nf, 0.0);
+        self.csf_acc.resize(nf, [0.0; 3]);
+
+        let use_par = self.use_par_fluid(nf);
+        let chunk_len = self.step_chunk_len;
         let dim3 = self.p.dim3;
-        let normal_in = &self.normal_in;
+        let h = self.kern.h;
+        let w0 = self.kern.w(0.0);
+        let inv_rho0 = 1.0 / self.p.rho0;
+        let n_thresh2 = (0.03 / h) * (0.03 / h);
+        let gc_apply_thresh2 = (0.01 / h) * (0.01 / h);
+        let kap_max = if dim3 { 2.0 / h } else { 1.5 / h };
 
-        let work = |(i, t_out): (usize, &mut [f64; 6])| {
-            let gc = normal_in[i];
-            let gn2 = gc[0] * gc[0] + gc[1] * gc[1] + gc[2] * gc[2];
-            if gn2 > eps_gc2 {
-                let gn = gn2.sqrt();
-                let inv = 1.0 / gn;
-                let nx = gc[0] * inv;
-                let ny = gc[1] * inv;
-                let nz = if dim3 { gc[2] * inv } else { 0.0 };
-                let s_gn = sigma_eff * gn;
-                *t_out = [
-                    s_gn * (1.0 - nx * nx),
-                    s_gn * (1.0 - ny * ny),
-                    if dim3 { s_gn * (1.0 - nz * nz) } else { 0.0 },
-                    -s_gn * nx * ny,
-                    if dim3 { -s_gn * nx * nz } else { 0.0 },
-                    if dim3 { -s_gn * ny * nz } else { 0.0 },
-                ];
+        self.csf_gc_s.copy_from_slice(&self.normal_in[..nf]);
+
+        // Two volume-weighted Shepard smoothing passes suppress discrete staircase normal noise.
+        let p_mass = &self.p_mass;
+        let fnbr_off = &self.fnbr_off;
+        let fnbr_j = &self.fnbr_j;
+        let fnbr_w = &self.fnbr_w;
+        for _ in 0..2 {
+            let src = &self.csf_gc_s;
+            let smooth_work = |(i, out): (usize, &mut [f64; 3])| {
+                let wi = p_mass[i] * w0;
+                let mut sx = src[i][0] * wi;
+                let mut sy = src[i][1] * wi;
+                let mut sz = if dim3 { src[i][2] * wi } else { 0.0 };
+                let mut ws = wi;
+                let fs = fnbr_off[i] as usize;
+                let fe = fnbr_off[i + 1] as usize;
+                for slot in fs..fe {
+                    let j = fnbr_j[slot] as usize;
+                    let wj = p_mass[j] * (fnbr_w[slot] as f64);
+                    sx += src[j][0] * wj;
+                    sy += src[j][1] * wj;
+                    if dim3 {
+                        sz += src[j][2] * wj;
+                    }
+                    ws += wj;
+                }
+                if ws > 1e-30 {
+                    let inv_ws = 1.0 / ws;
+                    *out = [sx * inv_ws, sy * inv_ws, if dim3 { sz * inv_ws } else { 0.0 }];
+                } else {
+                    *out = [0.0; 3];
+                }
+            };
+            if use_par {
+                self.csf_gc_tmp.par_iter_mut().enumerate().with_min_len(chunk_len).for_each(smooth_work);
             } else {
-                *t_out = [0.0; 6];
+                self.csf_gc_tmp.iter_mut().enumerate().for_each(smooth_work);
             }
-        };
+            std::mem::swap(&mut self.csf_gc_s, &mut self.csf_gc_tmp);
+        }
 
-        if self.use_par_fluid(nf) {
-            self.css_stress.par_iter_mut().enumerate().with_min_len(self.step_chunk_len).for_each(work);
-        } else {
-            self.css_stress.iter_mut().enumerate().for_each(work);
+        // Normalize smoothed inward interface normals on particles with non-trivial color gradient.
+        {
+            let gc_s = &self.csf_gc_s;
+            let norm_work = |(i, (n_out, v_out)): (usize, (&mut [f64; 3], &mut u8))| {
+                let g = gc_s[i];
+                let gz = if dim3 { g[2] } else { 0.0 };
+                let gn2 = g[0] * g[0] + g[1] * g[1] + gz * gz;
+                if gn2 > n_thresh2 {
+                    let inv = 1.0 / gn2.sqrt();
+                    *n_out = [g[0] * inv, g[1] * inv, gz * inv];
+                    *v_out = 1;
+                } else {
+                    *n_out = [0.0; 3];
+                    *v_out = 0;
+                }
+            };
+            if use_par {
+                self.csf_n
+                    .par_iter_mut()
+                    .zip(self.csf_valid.par_iter_mut())
+                    .enumerate()
+                    .with_min_len(chunk_len)
+                    .for_each(norm_work);
+            } else {
+                self.csf_n.iter_mut().zip(self.csf_valid.iter_mut()).enumerate().for_each(norm_work);
+            }
+        }
+
+        // Bonet & Lok (1999) renormalized normal divergence:
+        //   G = sum_j (n_j - n_i) (x) (V_j grad_i W_ij),
+        //   M = sum_j (x_j - x_i) (x) (V_j grad_i W_ij),
+        //   kappa_i = -div(n_i) = -tr(G M^-1) = -sum_{a,b} G_ab (M^-1)_ba.
+        {
+            let pos = &self.pos;
+            let csf_n = &self.csf_n;
+            let csf_valid = &self.csf_valid;
+            let fnbr_mgw_x = &self.fnbr_mgw_x;
+            let fnbr_mgw_y = &self.fnbr_mgw_y;
+            let fnbr_mgw_z = &self.fnbr_mgw_z;
+            let kap_work = |(i, k_out): (usize, &mut f64)| {
+                if csf_valid[i] == 0 {
+                    *k_out = 0.0;
+                    return;
+                }
+                let pi = pos[i];
+                let ni = csf_n[i];
+                let fs = fnbr_off[i] as usize;
+                let fe = fnbr_off[i + 1] as usize;
+                if dim3 {
+                    let mut m_cor = [[0.0f64; 3]; 3];
+                    let mut g_n = [[0.0f64; 3]; 3];
+                    for slot in fs..fe {
+                        let j = fnbr_j[slot] as usize;
+                        if csf_valid[j] == 0 {
+                            continue;
+                        }
+                        let pj = pos[j];
+                        let nj = csf_n[j];
+                        let gw = [
+                            (fnbr_mgw_x[slot] as f64) * inv_rho0,
+                            (fnbr_mgw_y[slot] as f64) * inv_rho0,
+                            (fnbr_mgw_z[slot] as f64) * inv_rho0,
+                        ];
+                        let xji = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+                        let dn = [nj[0] - ni[0], nj[1] - ni[1], nj[2] - ni[2]];
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                m_cor[a][b] += xji[a] * gw[b];
+                                g_n[a][b] += dn[a] * gw[b];
+                            }
+                        }
+                    }
+                    if let Some(inv_m) = invert_3x3_gen(m_cor) {
+                        let mut div_n = 0.0;
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                div_n += g_n[a][b] * inv_m[b][a];
+                            }
+                        }
+                        *k_out = (-div_n).clamp(-kap_max, kap_max);
+                    } else {
+                        *k_out = 0.0;
+                    }
+                } else {
+                    let mut m_cor = [[0.0f64; 2]; 2];
+                    let mut g_n = [[0.0f64; 2]; 2];
+                    for slot in fs..fe {
+                        let j = fnbr_j[slot] as usize;
+                        if csf_valid[j] == 0 {
+                            continue;
+                        }
+                        let pj = pos[j];
+                        let nj = csf_n[j];
+                        let gwx = (fnbr_mgw_x[slot] as f64) * inv_rho0;
+                        let gwy = (fnbr_mgw_y[slot] as f64) * inv_rho0;
+                        let xji0 = pj[0] - pi[0];
+                        let xji1 = pj[1] - pi[1];
+                        let dn0 = nj[0] - ni[0];
+                        let dn1 = nj[1] - ni[1];
+                        m_cor[0][0] += xji0 * gwx;
+                        m_cor[0][1] += xji0 * gwy;
+                        m_cor[1][0] += xji1 * gwx;
+                        m_cor[1][1] += xji1 * gwy;
+                        g_n[0][0] += dn0 * gwx;
+                        g_n[0][1] += dn0 * gwy;
+                        g_n[1][0] += dn1 * gwx;
+                        g_n[1][1] += dn1 * gwy;
+                    }
+                    if let Some(inv_m) = invert_2x2_gen(m_cor) {
+                        let div_n = g_n[0][0] * inv_m[0][0]
+                            + g_n[0][1] * inv_m[1][0]
+                            + g_n[1][0] * inv_m[0][1]
+                            + g_n[1][1] * inv_m[1][1];
+                        *k_out = (-div_n).clamp(-kap_max, kap_max);
+                    } else {
+                        *k_out = 0.0;
+                    }
+                }
+            };
+            if use_par {
+                self.csf_kap.par_iter_mut().enumerate().with_min_len(chunk_len).for_each(kap_work);
+            } else {
+                self.csf_kap.iter_mut().enumerate().for_each(kap_work);
+            }
+        }
+
+        // One |grad c|-weighted Shepard pass suppresses local curvature oscillations across the shell.
+        {
+            let normal_in = &self.normal_in;
+            let csf_valid = &self.csf_valid;
+            let csf_kap = &self.csf_kap;
+            let ks_work = |(i, ks_out): (usize, &mut f64)| {
+                if csf_valid[i] == 0 {
+                    *ks_out = 0.0;
+                    return;
+                }
+                let gi = normal_in[i];
+                let gm_i = dot3(gi, gi).sqrt();
+                let wi = gm_i * p_mass[i] * w0;
+                let mut acc_k = csf_kap[i] * wi;
+                let mut ws = wi;
+                let fs = fnbr_off[i] as usize;
+                let fe = fnbr_off[i + 1] as usize;
+                for slot in fs..fe {
+                    let j = fnbr_j[slot] as usize;
+                    if csf_valid[j] != 0 {
+                        let gj = normal_in[j];
+                        let wj = dot3(gj, gj).sqrt() * p_mass[j] * (fnbr_w[slot] as f64);
+                        acc_k += csf_kap[j] * wj;
+                        ws += wj;
+                    }
+                }
+                *ks_out = if ws > 1e-30 { acc_k / ws } else { csf_kap[i] };
+            };
+            if use_par {
+                self.csf_kap_s.par_iter_mut().enumerate().with_min_len(chunk_len).for_each(ks_work);
+            } else {
+                self.csf_kap_s.iter_mut().enumerate().for_each(ks_work);
+            }
+        }
+
+        // Assemble CSF acceleration a_csf,i = (2 * sigma / rho0) * kappa_i * |grad c_i| * n_i.
+        {
+            let normal_in = &self.normal_in;
+            let csf_valid = &self.csf_valid;
+            let csf_n = &self.csf_n;
+            let csf_kap_s = &self.csf_kap_s;
+            let c_st = 2.0 * sigma * inv_rho0;
+            let acc_work = |(i, a_out): (usize, &mut [f64; 3])| {
+                if csf_valid[i] == 0 {
+                    *a_out = [0.0; 3];
+                    return;
+                }
+                let gc = normal_in[i];
+                let gn2 = gc[0] * gc[0] + gc[1] * gc[1] + if dim3 { gc[2] * gc[2] } else { 0.0 };
+                if gn2 > gc_apply_thresh2 {
+                    let fac = c_st * csf_kap_s[i] * gn2.sqrt();
+                    let n = csf_n[i];
+                    *a_out = [fac * n[0], fac * n[1], if dim3 { fac * n[2] } else { 0.0 }];
+                } else {
+                    *a_out = [0.0; 3];
+                }
+            };
+            if use_par {
+                self.csf_acc.par_iter_mut().enumerate().with_min_len(chunk_len).for_each(acc_work);
+            } else {
+                self.csf_acc.iter_mut().enumerate().for_each(acc_work);
+            }
         }
     }
 
@@ -2006,7 +2306,7 @@ impl SphSolver {
         self.compute_adami_boundary_velocity();
         self.compute_carreau_yasuda_viscosity();
         if self.p.surface_tension > 0.0 {
-            self.prepare_css_stress();
+            self.prepare_csf_forces();
         }
 
         let nbodies = self.bodies.len();
@@ -2015,7 +2315,6 @@ impl SphSolver {
 
         let p_mass = &self.p_mass;
         let rho0 = self.p.rho0;
-        let inv_rho02 = 1.0 / (rho0 * rho0);
         let h = self.kern.h;
         let r_sup = self.kern.r_sup;
         let eta2 = 0.01 * h * h;
@@ -2037,7 +2336,7 @@ impl SphSolver {
         let rho = &self.rho;
         let temp = &self.temp;
         let nu_eff = &self.nu_eff;
-        let css_stress = &self.css_stress;
+        let csf_acc = &self.csf_acc;
         let b_pos = &self.b_pos;
         let b_psi = &self.b_psi;
         let b_vel_extrap = &self.b_vel_extrap;
@@ -2064,6 +2363,12 @@ impl SphSolver {
                 ay += fac * g[1];
                 az += fac * g[2];
             }
+            if sigma > 0.0 {
+                let a_st = csf_acc[i];
+                ax += a_st[0];
+                ay += a_st[1];
+                az += a_st[2];
+            }
 
             let mi = p_mass[i];
             let pi = pos[i];
@@ -2071,13 +2376,11 @@ impl SphSolver {
             let ri = rho[i];
             let nui = if is_newtonian { nu_const } else { nu_eff[i] };
             let mui = ri * nui;
-            let ti = if sigma > 0.0 { css_stress[i] } else { [0.0; 6] };
 
             let fs = fnbr_off[i] as usize;
             let fe = fnbr_off[i + 1] as usize;
             for slot in fs..fe {
                 let j = fnbr_j[slot] as usize;
-                let mj = p_mass[j];
                 let rj = rho[j];
                 let nuj = if is_newtonian { nu_const } else { nu_eff[j] };
                 let muj = rj * nuj;
@@ -2107,26 +2410,6 @@ impl SphSolver {
                         ay -= pi_ij * (fnbr_mgw_y[slot] as f64);
                         az -= pi_ij * (fnbr_mgw_z[slot] as f64);
                     }
-                }
-
-                // Continuum Surface Stress (CSS) tensor divergence:
-                // a_ij = ((m_i / (m_j * rho0^2)) T_i + (m_j / (m_i * rho0^2)) T_j) . (m_j grad_i W_ij)
-                if sigma > 0.0 {
-                    let tj = css_stress[j];
-                    let ci = (mi / mj) * inv_rho02;
-                    let cj = (mj / mi) * inv_rho02;
-                    let txx = ci * ti[0] + cj * tj[0];
-                    let tyy = ci * ti[1] + cj * tj[1];
-                    let tzz = ci * ti[2] + cj * tj[2];
-                    let txy = ci * ti[3] + cj * tj[3];
-                    let txz = ci * ti[4] + cj * tj[4];
-                    let tyz = ci * ti[5] + cj * tj[5];
-                    let gx = fnbr_mgw_x[slot] as f64;
-                    let gy = fnbr_mgw_y[slot] as f64;
-                    let gz = fnbr_mgw_z[slot] as f64;
-                    ax += txx * gx + txy * gy + txz * gz;
-                    ay += txy * gx + tyy * gy + tyz * gz;
-                    az += txz * gx + tyz * gy + tzz * gz;
                 }
             }
 
@@ -3128,11 +3411,13 @@ impl SphSolver {
         let h = self.kern.h;
         let dx_cfl = self.dx_min.min(self.p.dx).max(1e-6);
         let l_scale = (self.p.h_ratio * dx_cfl).min(h);
-        let dt_cfl = self.p.cfl * dx_cfl / vmax.max(0.5);
+        let has_gravity = dot3(self.p.gravity, self.p.gravity) > 1e-12;
+        let v_cfl_floor = if !has_gravity && self.p.surface_tension > 0.0 { 0.05 } else { 0.5 };
+        let dt_cfl = self.p.cfl * dx_cfl / vmax.max(v_cfl_floor);
         let dt_acc = 0.25 * (l_scale / amax).sqrt();
         let dt_visc = if numax > 1e-12 { (0.125 * l_scale * l_scale / numax) * min_rho_ratio } else { 1.0 };
         let dt_st = if self.p.surface_tension > 0.0 {
-            0.25 * (self.p.rho0 * l_scale * l_scale * l_scale / (2.8 * self.p.surface_tension)).sqrt()
+            0.25 * (self.p.rho0 * l_scale * l_scale * l_scale / (2.0 * self.p.surface_tension)).sqrt()
         } else {
             1.0
         };
@@ -3536,6 +3821,9 @@ impl SphSolver {
         let bnbr_off = &self.bnbr_off;
         let sb_vec = &self.sb_vec;
         let cb_val = &self.cb_val;
+        let has_st = self.p.surface_tension > 0.0;
+        let h = self.kern.h;
+        let normal_in = &self.normal_in;
 
         let work = |(i, dr_i): (usize, &mut f64)| -> (f64, f64) {
             let fs = fnbr_off[i] as usize;
@@ -3559,7 +3847,8 @@ impl SphSolver {
                     + (viz - vel_z[j]) * (fnbr_mgw_z[slot] as f64);
             }
             *dr_i = s;
-            let e = if nn >= min_sup && rho[i] >= 0.95 * rho_tgt {
+            let n_in = if has_st { normal_in.get(i).copied().unwrap_or([0.0; 3]) } else { [0.0; 3] };
+            let e = if is_div_bilateral(nn, rho[i], rho_tgt, min_sup, has_st, n_in, h) {
                 s.abs() / rho_tgt * dt
             } else if s > 0.0 {
                 s / rho_tgt * dt
@@ -3668,7 +3957,24 @@ impl SphSolver {
         let hyd_scale = (self.rho_ref / self.p.rho0) / self.grad_lat;
         let gravity_hyd = [self.p.gravity[0] * hyd_scale, self.p.gravity[1] * hyd_scale, self.p.gravity[2] * hyd_scale];
         let mut omega_rho = 0.50;
-        let dfsph_tol = self.p.dfsph_tol.clamp(1e-6, 1e-2);
+        let base_tol = self.p.dfsph_tol.clamp(1e-6, 1e-2);
+        // In capillary-dominated regimes, tighten the DFSPH tolerance when dt^2 / (rho * h^2)
+        // would otherwise make the Laplace pressure invisible to the default density threshold
+        // (preventing skip-then-spike sawtooth pressure at small timesteps).
+        let dfsph_tol = if self.p.surface_tension > 0.0 {
+            let h = self.kern.h.max(1e-6);
+            let l_cap = 6.0 * h;
+            let p_cap_est = self.p.surface_tension / l_cap;
+            let p_grav_est = self.p.rho0 * dot3(self.p.gravity, self.p.gravity).sqrt() * l_cap;
+            if p_cap_est > p_grav_est {
+                let tol_cap = (0.05 * p_cap_est * dt2 / (self.p.rho0 * h * h)).max(1e-6);
+                base_tol.min(tol_cap)
+            } else {
+                base_tol
+            }
+        } else {
+            base_tol
+        };
         let max_guard = (25.0 * dfsph_tol).max(2.5e-3);
         let warm_scale_rho =
             if self.dt_prev_dfsph > 0.0 { (self.dt_prev_dfsph / dt).clamp(0.25, 1.5) * 0.75 } else { 0.0 };
@@ -3701,6 +4007,9 @@ impl SphSolver {
                 b_pos: &self.b_pos,
                 rho: &self.rho,
                 alpha: &self.alpha,
+                normal_in: &self.normal_in,
+                has_st: self.p.surface_tension > 0.0,
+                h: self.kern.h,
                 gravity: gravity_hyd,
                 rho_tgt,
                 inv_rho_ref,
@@ -3904,6 +4213,9 @@ impl SphSolver {
                 b_pos: &self.b_pos,
                 rho: &self.rho,
                 alpha: &self.alpha,
+                normal_in: &self.normal_in,
+                has_st: self.p.surface_tension > 0.0,
+                h: self.kern.h,
                 gravity: gravity_hyd,
                 rho_tgt,
                 inv_rho_ref,
@@ -3993,6 +4305,8 @@ impl SphSolver {
                     let rho = &self.rho;
                     let drho = &self.drho_buf;
                     let alpha = &self.alpha;
+                    let normal_in = &self.normal_in;
+                    let h = self.kern.h;
                     self.dk_buf
                         .par_iter_mut()
                         .zip(kv.par_iter_mut())
@@ -4000,7 +4314,8 @@ impl SphSolver {
                         .with_min_len(self.step_chunk_len)
                         .for_each(|(i, (dk, k))| {
                         let nn = ((fnbr_off[i + 1] - fnbr_off[i]) + (bnbr_off[i + 1] - bnbr_off[i])) as usize;
-                        if nn >= min_sup && rho[i] >= 0.95 * rho_tgt {
+                        let n_in = if want_grad_c { normal_in.get(i).copied().unwrap_or([0.0; 3]) } else { [0.0; 3] };
+                        if is_div_bilateral(nn, rho[i], rho_tgt, min_sup, want_grad_c, n_in, h) {
                             // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
                             let d = omega_v * drho[i] / dt * alpha[i];
                             *dk = d;
@@ -4016,10 +4331,13 @@ impl SphSolver {
                         }
                     });
                 } else {
+                    let h = self.kern.h;
                     for i in 0..nf {
                         let nn = ((self.fnbr_off[i + 1] - self.fnbr_off[i]) + (self.bnbr_off[i + 1] - self.bnbr_off[i]))
                             as usize;
-                        if nn >= min_sup && self.rho[i] >= 0.95 * rho_tgt {
+                        let n_in =
+                            if want_grad_c { self.normal_in.get(i).copied().unwrap_or([0.0; 3]) } else { [0.0; 3] };
+                        if is_div_bilateral(nn, self.rho[i], rho_tgt, min_sup, want_grad_c, n_in, h) {
                             // Bilateral constraint for well-supported interior particles (prevents wake cavitation)
                             let d = omega_v * self.drho_buf[i] / dt * self.alpha[i];
                             self.dk_buf[i] = d;
@@ -4193,7 +4511,7 @@ impl SphSolver {
         }
         if self.p.surface_tension > 0.0 {
             self.compute_grad_c_only();
-            self.prepare_css_stress();
+            self.prepare_csf_forces();
         }
 
         self.compute_adami_boundary_velocity();
@@ -4213,14 +4531,13 @@ impl SphSolver {
         }
         self.adami_mirror_wcsph();
 
-        // Fused pass: gravity + buoyancy + viscosity + AV + CSS + Tait pressure gradient + FSI
+        // Fused pass: gravity + buoyancy + viscosity + AV + CSF + Tait pressure gradient + FSI
         self.acc_np.resize(nf, [0.0; 3]);
         self.step_ft_buf.resize(nbodies, ([0.0; 3], [0.0; 3]));
         self.step_ft_buf.fill(([0.0; 3], [0.0; 3]));
 
         {
             let p_mass = &self.p_mass;
-            let inv_rho02 = 1.0 / (rho0 * rho0);
             let h = self.kern.h;
             let r_sup = self.kern.r_sup;
             let eta2 = 0.01 * h * h;
@@ -4242,7 +4559,7 @@ impl SphSolver {
             let pr = &self.p_over_rho2;
             let temp = &self.temp;
             let nu_eff = &self.nu_eff;
-            let css_stress = &self.css_stress;
+            let csf_acc = &self.csf_acc;
             let b_pos = &self.b_pos;
             let b_psi = &self.b_psi;
             let b_vel_extrap = &self.b_vel_extrap;
@@ -4273,6 +4590,12 @@ impl SphSolver {
                     ay += fac * g[1];
                     az += fac * g[2];
                 }
+                if sigma > 0.0 {
+                    let a_st = csf_acc[i];
+                    ax += a_st[0];
+                    ay += a_st[1];
+                    az += a_st[2];
+                }
 
                 let mi = p_mass[i];
                 let pi = pos[i];
@@ -4281,13 +4604,11 @@ impl SphSolver {
                 let pr_i = pr[i];
                 let nui = if is_newtonian { nu_const } else { nu_eff[i] };
                 let mui = ri * nui;
-                let ti = if sigma > 0.0 { css_stress[i] } else { [0.0; 6] };
 
                 let fs = fnbr_off[i] as usize;
                 let fe = fnbr_off[i + 1] as usize;
                 for slot in fs..fe {
                     let j = fnbr_j[slot] as usize;
-                    let mj = p_mass[j];
                     let rj = rho[j];
                     let gx = fnbr_mgw_x[slot] as f64;
                     let gy = fnbr_mgw_y[slot] as f64;
@@ -4325,22 +4646,6 @@ impl SphSolver {
                             ay -= pi_ij * gy;
                             az -= pi_ij * gz;
                         }
-                    }
-
-                    // CSS surface tension
-                    if sigma > 0.0 {
-                        let tj = css_stress[j];
-                        let ci = (mi / mj) * inv_rho02;
-                        let cj = (mj / mi) * inv_rho02;
-                        let txx = ci * ti[0] + cj * tj[0];
-                        let tyy = ci * ti[1] + cj * tj[1];
-                        let tzz = ci * ti[2] + cj * tj[2];
-                        let txy = ci * ti[3] + cj * tj[3];
-                        let txz = ci * ti[4] + cj * tj[4];
-                        let tyz = ci * ti[5] + cj * tj[5];
-                        ax += txx * gx + txy * gy + txz * gz;
-                        ay += txy * gx + tyy * gy + tyz * gz;
-                        az += txz * gx + tyz * gy + tzz * gz;
                     }
                 }
 

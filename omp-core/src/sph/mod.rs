@@ -7,7 +7,7 @@
 //! - Boundary handling and two-way rigid-body coupling (Akinci et al. 2012; Adami et al. 2012).
 //! - Laminar viscosity (Morris et al. 1997; Cleary 1998), Carreau-Yasuda non-Newtonian rheology,
 //!   and heat conduction (Cleary & Monaghan 1999).
-//! - Surface tension cohesion, curvature, and wall adhesion (Akinci et al. 2013).
+//! - Continuum Surface Force (CSF) surface tension with renormalized curvature (Brackbill et al. 1992; Bonet & Lok 1999) and wall wetting adhesion (Akinci et al. 2013).
 
 pub mod defs;
 pub mod gpu;

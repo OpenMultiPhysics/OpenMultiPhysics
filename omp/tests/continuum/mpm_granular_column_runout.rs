@@ -2,8 +2,11 @@
 //!
 //! Sources:
 //! - Lube, Huppert, Sparks & Freundt (2005), *Collapses of two-dimensional granular columns*,
-//!   Phys. Rev. E 72, 041301: for rectangular channel collapses with aspect ratio `a = H_0 / L_0 <= 1.8`,
-//!   the normalized run-out distance follows `(x_max - L_0) / L_0 ≈ 1.24 * a`.
+//!   Phys. Rev. E 72, 041301: for rectangular channel collapses with small aspect ratio `a = H_0 / L_0`
+//!   (linear regime, `a` below about 1.8), the normalized run-out distance follows
+//!   `(x_inf - L_0) / L_0 ≈ 1.2 * a` (and `1.9 * a^(2/3)` for larger `a`). The coefficient 1.24 of the
+//!   axisymmetric column (Lube et al. 2004, *J. Fluid Mech.* 508, 175) is not the 2D one; Balmforth & Kerswell
+//!   (2005) report `(0.9 +- 0.1) a` for wide channels with a material-dependent constant.
 //! - Balmforth & Kerswell (2005), *Granular collapse in two dimensions*, J. Fluid Mech. 538, 399–428;
 //!   Lajeunesse, Monnier & Homsy (2005), Phys. Fluids 17, 103302.
 //!
@@ -21,11 +24,11 @@
 //! 3. Centre-of-mass slump (`com_z` drops below `0.08 m`) and energy arrest (`KE < 0.05 * PE_0`),
 //! 4. Intact top-plateau height (`max_z`) matches Lube et al. (2005) Eq. (3) ($H_\infty = H_0 = 0.20\text{ m}$
 //!    for $a = 1.0 \le 1.15$) within 12 % (measured 0.183 m, −8.5 %),
-//! 5. Normalized run-out `(max_x - L_0) / L_0` matches `1.24 * a = 1.24` within 20 % on `dx = 0.02 m`.
+//! 5. Normalized run-out `(max_x - L_0) / L_0` matches `1.2 * a = 1.2` within 8 % on `dx = 0.02 m` (measured 1.253, +4.4 %).
 //!    Note: `max_x` tracks the extreme single-particle bounding-box front rather than a 99th-percentile
 //!    bulk toe; refining `dx` below `0.02 m` keeps bulk `com_x` converged (~0.135–0.138 m) while stray
-//!    leading-edge particles jet further on the `mu = 0.325` bed, so tolerance is not artificially
-//!    tightened pending a bulk-front percentile channel or bed-friction study.
+//!    leading-edge particles jet further on the `mu = 0.325` bed, which is why the front is compared with the
+//!    experimental fit (itself scattered by about 10 % between experiments) only to 8 %.
 
 use crate::common::*;
 
@@ -124,17 +127,21 @@ fn mpm_granular_column_runout_matches_lube_scaling() {
     // Lube et al. (2005) Eq. (3): for a = H0/L0 <= 1.15, a central triangular wedge remains intact
     // at H_inf = H0 = 0.20 m (tolerance 12% covers particle radius offset 0.5*dx/2 = 5 mm and minor slump; measured 0.183 m).
     let h_final = *max_z.last().unwrap();
+    crate::common::measure("h_final", h_final, H0);
     assert!(
         rel(h_final, H0) < 0.12,
         "final deposit peak height max_z = {h_final:.4} m vs Lube et al. (2005) intact plateau H0 = {H0:.4} m"
     );
 
-    // Lube et al. (2005) 2D channel scaling: (x_max - L0) / L0 ≈ 1.24 * a for a = 1.0.
+    // Lube et al. (2005) 2D channel scaling: (x_inf - L0) / L0 ≈ 1.2 * a for a = 1.0.
     let x_front = *max_x.last().unwrap();
     let runout_norm = (x_front - L0) / L0;
-    let runout_ref = 1.24 * ASPECT;
+    let runout_ref = 1.2 * ASPECT;
+    crate::common::measure("runout_norm", runout_norm, runout_ref);
+    crate::common::measure("com_x_end", last(&r, "Sand", "com_x"), f64::NAN);
+    crate::common::measure("com_z_end", com_z_end, f64::NAN);
     assert!(
-        rel(runout_norm, runout_ref) < 0.20,
-        "normalized run-out (x_max - L0)/L0 = {runout_norm:.3} (x_max = {x_front:.4} m) vs Lube et al. (2005) 1.24*a = {runout_ref:.3}"
+        rel(runout_norm, runout_ref) < 0.08,
+        "normalized run-out (x_max - L0)/L0 = {runout_norm:.3} (x_max = {x_front:.4} m) vs Lube et al. (2005) 1.2*a = {runout_ref:.3}"
     );
 }

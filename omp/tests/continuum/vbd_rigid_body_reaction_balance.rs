@@ -1,4 +1,4 @@
-//! Two-way VBD deformable–rigid-body reaction force and impulse balance (J27).
+//! Two-way VBD deformable–rigid-body reaction force and impulse balance.
 //!
 //! Uses the volumetric hyperelastic Neo-Hookean elastomer pinch-and-lift model
 //! (`vbd_soft_block_pinch_carry`: `0.12 m` cube, `m_cube = 1.728 kg`, weight `W_cube = 16.9517 N`,

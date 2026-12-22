@@ -71,6 +71,9 @@ pub struct DfsphGpuInput<'a> {
     pub b_pos: &'a [[f64; 3]],
     pub rho: &'a [f64],
     pub alpha: &'a [f64],
+    pub normal_in: &'a [[f64; 3]],
+    pub has_st: bool,
+    pub h: f64,
     pub gravity: [f64; 3],
     pub rho_tgt: f64,
     /// Inverse lattice reference density `1 / rho_ref` used for boundary `b_kappa / rho_ref`

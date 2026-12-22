@@ -1437,9 +1437,47 @@ impl ResultsView {
     pub(super) fn anim_inspector(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         use crate::app::harmonic::{self, HField};
 
+        let dark = ui.visuals().dark_mode;
+        let card_gap = crate::app::theme::SP_SM;
+
+        if !results.is_empty() {
+            let cur_case = self.anim_case.min(results.len() - 1);
+            let badge = (results.len() > 1).then(|| format!("{}", results.len()));
+            viewkit::card(ui, "Cases", badge.as_deref(), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("res_3d_cases")
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, cr) in results.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let picked = if results.len() > 1 {
+                                    ui.radio(cur_case == i, &cr.case_name)
+                                        .on_hover_text("Select active simulation case in 3D view")
+                                        .clicked()
+                                } else {
+                                    ui.label(&cr.case_name);
+                                    false
+                                };
+                                if picked {
+                                    self.select_anim_case(i, results);
+                                    ui.ctx().request_repaint();
+                                }
+                                if let Some(e) = &cr.error {
+                                    icons::show(ui, ui::WARNING, 14.0, crate::app::theme::error(dark))
+                                        .on_hover_text(e);
+                                } else {
+                                    ui.label(RichText::new(viewkit::fmt_time(cr.wall_time)).small().weak());
+                                }
+                            });
+                        }
+                    });
+            });
+            ui.add_space(card_gap);
+        }
+
         let anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[anim_case];
-        let dark = ui.visuals().dark_mode;
         self.hover_part_comp = None;
 
         let focus = self.pending_filter_focus.take();
@@ -1452,8 +1490,6 @@ impl ResultsView {
         if self.view.field != Field::None && !avail.iter().any(|(f, _)| *f == self.view.field) {
             self.view.field = avail.first().map(|x| x.0).unwrap_or(Field::None);
         }
-
-        let card_gap = crate::app::theme::SP_SM;
 
         // Result: modes, color by, colormap and range
         viewkit::section_header(ui, "Result", None);

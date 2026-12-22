@@ -50,7 +50,9 @@ pub fn has_data(r: &CaseResult) -> bool {
 fn is_sensor_or_probe_channel(comp: &str, name: &str) -> bool {
     let lc = comp.to_ascii_lowercase();
     let ln = name.to_ascii_lowercase();
-    lc.contains("imu")
+    lc.starts_with("sens_")
+        || lc.starts_with("sensor_")
+        || lc.contains("imu")
         || lc.contains("gps")
         || lc.contains("sens")
         || lc.contains("lidar")
@@ -65,18 +67,68 @@ fn is_sensor_or_probe_channel(comp: &str, name: &str) -> bool {
         || lc.contains("tach")
         || lc.contains("encoder")
         || lc.contains("gauge")
+        || lc.contains("torque_cell")
+        || lc.contains("load_cell")
         || ln.contains("accelerometer")
         || ln.contains("gyroscope")
+        || ln.contains("acceleration x")
+        || ln.contains("acceleration y")
+        || ln.contains("acceleration z")
+        || ln.contains("angular velocity x")
+        || ln.contains("angular velocity y")
+        || ln.contains("angular velocity z")
         || ln.contains("measured_length")
         || ln.contains("measured_width")
+        || ln.contains("blob_count")
+        || ln.contains("gap_count")
+        || ln.contains("area_mm2")
         || ln.contains("point_count")
         || ln.contains("mean_range")
         || ln.contains("min_range")
+        || ln.contains("mean range")
+        || ln.contains("nearest range")
+        || ln.contains("farthest range")
+        || ln.contains("mean depth")
+        || ln.contains("nearest depth")
+        || ln.contains("farthest depth")
+        || ln.contains("valid pixel fraction")
+        || ln.contains("mean intensity")
+        || ln.contains("mean relative speed")
+        || ln.contains("mean amplitude")
         || ln.contains("illuminance")
         || ln.contains("mean_luma")
+        || ln.contains("darkest luminance")
+        || ln.contains("brightest luminance")
+        || ln.contains("n_contacts")
         || matches!(
             ln.as_str(),
-            "ax" | "ay" | "az" | "wx" | "wy" | "wz" | "lat" | "lon" | "alt" | "east" | "north" | "up"
+            "ax" | "ay"
+                | "az"
+                | "wx"
+                | "wy"
+                | "wz"
+                | "lat"
+                | "lon"
+                | "alt"
+                | "latitude"
+                | "longitude"
+                | "altitude"
+                | "east"
+                | "north"
+                | "up"
+                | "fn"
+                | "ft"
+                | "fx"
+                | "fy"
+                | "fz"
+                | "tx"
+                | "ty"
+                | "tz"
+                | "returns"
+                | "detections"
+                | "tach"
+                | "measured torque"
+                | "shaft torque"
         )
 }
 
@@ -746,10 +798,17 @@ impl SensorView {
                         ui.add_space(gap);
                     }
 
-                    // 4. Stacked unit-grouped telemetry strip with inline Time | FFT Spectrum | Spectrogram toggle
+                    // 4. Stacked unit-grouped Sensor Telemetry strip with inline Time | FFT Spectrum | Spectrogram toggle
                     if has_telemetry {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::semibold("Telemetry").size(12.5).color(theme::ink_primary(dark)));
+                            ui.label(theme::semibold("Sensor Telemetry").size(12.5).color(theme::ink_primary(dark)));
+                            if !has_raw {
+                                ui.label(
+                                    RichText::new("(channel telemetry — no raw 2D camera/LiDAR/radar captures stored)")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
                             ui.separator();
                             ui.selectable_value(&mut self.telemetry_mode, TelemetryMode::Time, "Time");
                             ui.selectable_value(&mut self.telemetry_mode, TelemetryMode::Fft, "FFT Spectrum");
@@ -2812,7 +2871,11 @@ fn collect_sensor_trace_groups(r: &CaseResult, dark: bool) -> Vec<SensorTelemetr
                 let title = match ch.unit.as_str() {
                     "m/s²" => "Acceleration",
                     "rad/s" | "deg/s" => "Angular rate",
+                    "rpm" => "Tachometer speed",
                     "deg" => "Position (lat/lon)",
+                    "m" => "Position / range",
+                    "mm" => "Vision metrology length",
+                    "mm²" => "Vision metrology area",
                     "N" => "Contact / reaction force",
                     "N·m" => "Contact / reaction torque",
                     "V" => "Voltage",
@@ -2878,11 +2941,25 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
     ];
     let has_contact = contact_f.iter().any(|(_, v)| v.is_some());
     let has_vm = r.channels.iter().any(|c| c.comp.to_ascii_lowercase().contains("voltmeter") || c.comp.to_ascii_lowercase().contains("ammeter"));
+    let has_tach_torque = r.channels.iter().any(|c| {
+        let lc = c.comp.to_ascii_lowercase();
+        let ln = c.name.to_ascii_lowercase();
+        lc.contains("tach")
+            || lc.contains("encoder")
+            || (lc.contains("torque") && (lc.contains("sens") || lc.contains("cell")))
+            || matches!(ln.as_str(), "tach" | "measured torque" | "shaft torque")
+    });
+    let has_vision_meas = r.channels.iter().any(|c| {
+        matches!(
+            c.name.as_str(),
+            "measured_length_mm" | "measured_width_mm" | "blob_count" | "gap_count" | "area_mm2"
+        )
+    });
     let has_misc = r.channels.iter().any(|c| {
         let lc = c.comp.to_ascii_lowercase();
         lc.contains("thermocouple") || lc.contains("pressure") || lc.contains("mic")
     });
-    if !has_imu && !has_gps && !has_contact && !has_vm && !has_misc {
+    if !has_imu && !has_gps && !has_contact && !has_vm && !has_tach_torque && !has_vision_meas && !has_misc {
         return;
     }
 
@@ -3003,6 +3080,52 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
                             .monospace()
                             .small(),
                     );
+                }
+            });
+        }
+        if has_tach_torque {
+            viewkit::card(ui, "Tachometer / Torque", None, |ui| {
+                ui.set_min_width(180.0);
+                for (ci, ch) in r.channels.iter().enumerate().take(64) {
+                    let lc = ch.comp.to_ascii_lowercase();
+                    let ln = ch.name.to_ascii_lowercase();
+                    if !(lc.contains("tach")
+                        || lc.contains("encoder")
+                        || (lc.contains("torque") && (lc.contains("sens") || lc.contains("cell")))
+                        || matches!(ln.as_str(), "tach" | "measured torque" | "shaft torque"))
+                    {
+                        continue;
+                    }
+                    if let Some(v) = r.channel_at(ci, k) {
+                        let v_fmt = LiveNumFormat::for_scale(channel_peak_abs(r, ci).max(1e-2), true);
+                        ui.label(
+                            RichText::new(format!("{}.{}: {}", ch.comp, ch.name, v_fmt.fmt_with_unit(v, &ch.unit)))
+                                .monospace()
+                                .small(),
+                        );
+                    }
+                }
+            });
+        }
+        if has_vision_meas {
+            viewkit::card(ui, "Vision Metrology", Some("ctl_vision_measure"), |ui| {
+                ui.set_min_width(200.0);
+                for (ci, ch) in r.channels.iter().enumerate() {
+                    if !matches!(
+                        ch.name.as_str(),
+                        "measured_length_mm" | "measured_width_mm" | "blob_count" | "gap_count" | "area_mm2" | "pass"
+                    ) {
+                        continue;
+                    }
+                    if let Some(v) = r.channel_at(ci, k) {
+                        let txt = if ch.name == "pass" {
+                            if v >= 0.5 { "meets criterion".to_string() } else { "below criterion".to_string() }
+                        } else {
+                            let v_fmt = LiveNumFormat::for_scale(channel_peak_abs(r, ci).max(1e-2), false);
+                            v_fmt.fmt_with_unit(v, &ch.unit)
+                        };
+                        ui.label(RichText::new(format!("{}: {txt}", ch.name)).monospace().small());
+                    }
                 }
             });
         }

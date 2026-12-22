@@ -1221,7 +1221,7 @@ impl ResultsView {
         self.playing = r.kind == StudyKind::Modal;
         // schematic views of results without 3D geometry, in the order of preference
         let schematic = |r: &CaseResult| -> Option<RTab> {
-            if r.flow.is_some() && !r.flow_frames.is_empty() {
+            if crate::app::flow::has_data(r) {
                 Some(RTab::Flow)
             } else if crate::app::mag_view::has_data(r) && r.mag.as_ref().is_some_and(|m| !m.domains.is_empty()) {
                 Some(RTab::Magnetics)
@@ -1243,10 +1243,22 @@ impl ResultsView {
         let has_vis = r.visuals.iter().any(|v| !matches!(v, omp::assemble::Visual::Valvetrain { .. }));
         self.tab = match r.kind {
             StudyKind::Modal | StudyKind::Buckling => {
-                if !has_vis && crate::app::mech_view::has_data(r) {
-                    RTab::Mechanics
-                } else {
+                if !r.modes.is_empty() && (has_vis || !crate::app::mech_view::has_data(r)) {
                     RTab::Modes
+                } else if !has_vis && crate::app::pde_view::has_data(r) {
+                    RTab::PdeField
+                } else if crate::app::cfd_view::has_data(r) {
+                    RTab::Cfd
+                } else if !r.spectra.is_empty() {
+                    RTab::Spectra
+                } else if has_animation(r) {
+                    RTab::Animation
+                } else if !has_vis && crate::app::mech_view::has_data(r) {
+                    RTab::Mechanics
+                } else if !r.modes.is_empty() {
+                    RTab::Modes
+                } else {
+                    fallback_tab(results)
                 }
             }
             StudyKind::Frequency => {
@@ -1258,7 +1270,17 @@ impl ResultsView {
                 } else if crate::app::circuit_view::has_data(r) {
                     RTab::Circuit
                 } else if r.spectra.is_empty() && !has_vis {
-                    schematic(r).unwrap_or(RTab::Spectra)
+                    if crate::app::pde_view::has_data(r) {
+                        RTab::PdeField
+                    } else if crate::app::cfd_view::has_data(r) {
+                        RTab::Cfd
+                    } else {
+                        schematic(r).unwrap_or_else(|| fallback_tab(results))
+                    }
+                } else if !r.spectra.is_empty() {
+                    RTab::Spectra
+                } else if has_animation(r) {
+                    RTab::Animation
                 } else {
                     RTab::Spectra
                 }
@@ -1277,6 +1299,10 @@ impl ResultsView {
                     RTab::Animation
                 } else if !has_vis && crate::app::pde_view::has_data(r) {
                     RTab::PdeField
+                } else if crate::app::cfd_view::has_data(r) {
+                    RTab::Cfd
+                } else if !r.spectra.is_empty() {
+                    RTab::Spectra
                 } else if !has_vis {
                     schematic(r).unwrap_or(RTab::Table)
                 } else {
@@ -1289,6 +1315,8 @@ impl ResultsView {
                     RTab::Animation
                 } else if crate::app::cfd_view::has_data(r) {
                     RTab::Cfd
+                } else if crate::app::pde_view::has_data(r) {
+                    RTab::PdeField
                 } else if crate::app::motor_view::has_data(r) {
                     RTab::Motor
                 } else if crate::app::nozzle_view::has_data(r) {
@@ -1298,7 +1326,7 @@ impl ResultsView {
                     RTab::Magnetics
                 } else if crate::app::engine_view::has_data(r) {
                     RTab::Engine
-                } else if r.flow.is_some() && !r.flow_frames.is_empty() {
+                } else if crate::app::flow::has_data(r) {
                     RTab::Flow
                 } else if crate::app::thermal_view::has_loop(r) {
                     RTab::Thermal
@@ -1310,6 +1338,10 @@ impl ResultsView {
                     RTab::Mechanics
                 } else if crate::app::thermal_view::has_data(r) {
                     RTab::Thermal
+                } else if has_animation(r) {
+                    RTab::Animation
+                } else if !r.spectra.is_empty() && r.sample_count() < 2 {
+                    RTab::Spectra
                 } else {
                     RTab::Plots
                 }
@@ -1334,8 +1366,21 @@ impl ResultsView {
         {
             self.tab = RTab::PdeField;
         }
+        // Auto-open rich visual/field/spectral tabs when no multi-sample time channels exist.
+        if self.tab == RTab::Plots && r.sample_count() < 2 {
+            if crate::app::pde_view::has_data(r) {
+                self.tab = RTab::PdeField;
+            } else if crate::app::cfd_view::has_data(r) {
+                self.tab = RTab::Cfd;
+            } else if !r.spectra.is_empty() {
+                self.tab = RTab::Spectra;
+            } else if has_animation(r) {
+                self.tab = RTab::Animation;
+            }
+        }
         // views of the schematic data need it
         if (self.tab == RTab::Circuit && !crate::app::circuit_view::has_data(r))
+            || (self.tab == RTab::Flow && !crate::app::flow::has_data(r))
             || (self.tab == RTab::Timing && !crate::app::timing_view::has_data(r))
             || (self.tab == RTab::Plc && !crate::app::plc_view::has_data(r))
             || (self.tab == RTab::Magnetics && !crate::app::mag_view::has_data(r))
@@ -1345,7 +1390,7 @@ impl ResultsView {
             || (self.tab == RTab::Vehicle && !crate::app::vehicle_view::has_data(r))
             || (self.tab == RTab::Sensors && !crate::app::sensor_view::has_data(r))
         {
-            self.tab = if !has_vis { RTab::Plots } else { RTab::Animation };
+            self.tab = fallback_tab(results);
         }
         self.audio.reset();
         self.view.mag3d.active_domain = None;
@@ -2152,12 +2197,12 @@ pub fn tab_available_full(t: RTab, results: &[CaseResult], has_opt_mc: bool) -> 
         RTab::Plots => any(&|r| !r.channels.is_empty()),
         RTab::Table | RTab::Log => !results.is_empty(),
         RTab::Animation => results.first().is_some_and(|r| r.kind != StudyKind::Modal) && any(&has_animation),
-        RTab::Modes => any(&|r| !r.modes.is_empty()) || results.first().is_some_and(|r| r.kind == StudyKind::Modal),
+        RTab::Modes => any(&|r| !r.modes.is_empty()),
         RTab::Spectra => any(&|r| !r.spectra.is_empty()),
         RTab::Curves => crate::app::curves::has_curves(results),
         RTab::Chemistry => crate::app::chem_view::has_data(results),
         RTab::Fields => any(&|r| !r.fields.is_empty()),
-        RTab::Flow => any(&|r| r.flow.is_some() && !r.flow_frames.is_empty()),
+        RTab::Flow => any(&crate::app::flow::has_data),
         RTab::Engine => any(&crate::app::engine_view::has_data),
         RTab::Cfd => any(&crate::app::cfd_view::has_data),
         RTab::Nozzle => any(&crate::app::nozzle_view::has_data),

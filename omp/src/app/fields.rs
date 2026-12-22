@@ -8,6 +8,7 @@ use super::viewkit::{self, Hover, KpiItem, UnitSel, fmt2};
 use eframe::egui::{self, RichText, Vec2};
 use egui_plot::{Bar, BarChart, LineStyle};
 use omp::colormap::Colormap;
+use omp::model::StudyKind;
 use omp::run::CaseResult;
 use omp::wbm_link::FieldResult;
 
@@ -72,8 +73,96 @@ impl Quantity {
 }
 
 
+/// True only when `f` holds acoustic pressure in Pa (never structural stress, fluid/static
+/// pressure, temperature, velocity, void fraction, or electromagnetic fields).
 pub(super) fn is_pressure(f: &FieldResult) -> bool {
-    f.unit.trim() == "Pa"
+    if f.unit.trim() != "Pa" {
+        return false;
+    }
+    if f.eval.available() {
+        return true;
+    }
+    let name = f.name.to_ascii_lowercase();
+    let comp = f.comp.to_ascii_lowercase();
+    // Explicitly reject non-acoustic Pa quantities (stress, structural, hydrostatic/fluid, etc.).
+    const NON_ACOUSTIC: &[&str] = &[
+        "stress",
+        "mises",
+        "shear",
+        "principal",
+        "cauchy",
+        "yield",
+        "tension",
+        "compression",
+        "hydrostatic",
+        "static pressure",
+        "dynamic pressure",
+        "total pressure",
+        "stagnation",
+        "fluid pressure",
+        "gauge pressure",
+        "pressure drop",
+        "pressure rise",
+        "differential",
+        "void",
+        "fraction",
+        "temperature",
+        "velocity",
+        "flux",
+        "magnetic",
+        "electric",
+        "strain",
+        "displacement",
+    ];
+    if NON_ACOUSTIC.iter().any(|tok| name.contains(tok)) {
+        return false;
+    }
+    const ACOUSTIC: &[&str] =
+        &["acoustic", "sound", "spl", "radiated pressure", "scattered pressure", "incident pressure", "helmholtz"];
+    if ACOUSTIC.iter().any(|tok| name.contains(tok)) {
+        return true;
+    }
+    name.trim() == "pressure"
+        && (comp.starts_with("ac_")
+            || comp.contains("acoustic")
+            || comp.contains("wbm")
+            || comp.contains("helmholtz")
+            || comp.contains("horn")
+            || comp.contains("muffler")
+            || comp.contains("baffle")
+            || comp.contains("speaker"))
+}
+
+/// Label metadata `(title, short_x_label, section_plural, unit)` for a field's sweep axis (`freqs`).
+fn sweep_axis(kind: Option<StudyKind>, f: &FieldResult) -> (&'static str, &'static str, &'static str, &'static str) {
+    if f.eval.available() {
+        return ("Frequency", "f", "Frequencies", "Hz");
+    }
+    match kind {
+        Some(StudyKind::Frequency | StudyKind::RandomVibration) => ("Frequency", "f", "Frequencies", "Hz"),
+        Some(StudyKind::Transient) => ("Time", "t", "Time steps", "s"),
+        Some(StudyKind::Modal | StudyKind::Buckling) => ("Mode", "mode", "Modes", ""),
+        Some(StudyKind::Static | StudyKind::DcSweep) => ("Step", "step", "Steps", ""),
+        None if is_pressure(f) => ("Frequency", "f", "Frequencies", "Hz"),
+        None => ("Index", "idx", "Frames", ""),
+    }
+}
+
+/// Formats one axis sample for display in lists/KPIs without falsely appending "Hz".
+fn fmt_axis_val(val: f64, idx: usize, ax_label: &str, ax_unit: &str, ax_sel: &UnitSel) -> String {
+    if !ax_unit.is_empty() {
+        format!("{} {}", fmt2(ax_sel.v(val)), ax_sel.shown)
+    } else if ax_label == "Mode" {
+        if val.is_finite() && val > 0.0 {
+            format!("#{} ({})", idx + 1, fmt2(val))
+        } else {
+            format!("#{}", idx + 1)
+        }
+    } else if ax_label == "Step" {
+        format!("{} ({})", idx + 1, fmt2(val))
+    } else {
+        fmt2(val)
+    }
 }
 
 pub(super) fn case_fields(results: &[CaseResult], case: usize) -> Vec<(usize, &FieldResult)> {
@@ -155,7 +244,7 @@ impl Default for FieldView {
         FieldView {
             field: 0,
             freq: 0,
-            quantity: Quantity::Spl,
+            quantity: Quantity::Magnitude,
             profile_axis: 0,
             slices_for: String::new(),
             bounds: ([0.0; 3], [1.0; 3]),
@@ -185,6 +274,7 @@ impl FieldView {
             self.profile_cache = None;
             self.hist_cache = None;
             self.freq_sweep_cache = None;
+            self.quantity = if is_pressure(f) { Quantity::Spl } else { Quantity::Magnitude };
         }
         if !is_pressure(f) && self.quantity == Quantity::Spl {
             self.quantity = Quantity::Magnitude;
@@ -217,8 +307,10 @@ impl FieldView {
         }
         let (ci, f) = fields[self.field];
         self.prepare(ci, f);
+        let kind = results.get(ci).map(|r| r.kind);
+        let (ax_label, _ax_short, ax_plural, ax_unit) = sweep_axis(kind, f);
         let us = UnitSel::get(ui.ctx(), &f.unit);
-        let hz = UnitSel::get(ui.ctx(), "Hz");
+        let ax_sel = UnitSel::get(ui.ctx(), ax_unit);
         let is_pa = is_pressure(f);
         ui.separator();
         ui.label(RichText::new("Quantity").strong());
@@ -226,13 +318,14 @@ impl FieldView {
             ui.radio_value(&mut self.quantity, q, q.name(&us.shown));
         }
         ui.separator();
-        egui::CollapsingHeader::new(RichText::new(format!("Frequencies ({})", f.freqs.len())).strong())
+        egui::CollapsingHeader::new(RichText::new(format!("{ax_plural} ({})", f.freqs.len())).strong())
             .id_salt("field_freqs")
             .default_open(false)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("field_freq_list").max_height(220.0).show(ui, |ui| {
                     for (k, fr) in f.freqs.iter().enumerate() {
-                        ui.selectable_value(&mut self.freq, k, format!("{} {}", fmt2(hz.v(*fr)), hz.shown));
+                        let lbl = fmt_axis_val(*fr, k, ax_label, ax_unit, &ax_sel);
+                        ui.selectable_value(&mut self.freq, k, lbl);
                     }
                 });
             });
@@ -268,16 +361,21 @@ impl FieldView {
                 viewkit::empty_state(
                     ui,
                     super::icons::views::FIELD,
-                    "No field frequencies",
-                    "The selected field has no frequency points.",
+                    "No field samples",
+                    "The selected field has no stored frames.",
                 );
             });
             return;
         }
         self.prepare(ci, f);
         self.freq = self.freq.min(f.freqs.len() - 1);
+        let kind = results.get(ci).map(|r| r.kind);
+        let (ax_label, ax_short, _ax_plural, ax_unit) = sweep_axis(kind, f);
+        let ax_lower = ax_label.to_ascii_lowercase();
+        let is_pa = is_pressure(f);
         let us = UnitSel::get(ui.ctx(), &f.unit);
-        let hz = UnitSel::get(ui.ctx(), "Hz");
+        let ax_sel = UnitSel::get(ui.ctx(), ax_unit);
+        let ax_unit_shown = if ax_unit.is_empty() { "" } else { ax_sel.shown.as_str() };
         let is_3d = self.is_3d();
         let q = self.quantity;
         let scale = if matches!(q, Quantity::Real | Quantity::Imag | Quantity::Magnitude) { us.a } else { 1.0 };
@@ -319,11 +417,11 @@ impl FieldView {
             let sweep_key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                (&self.slices_for, q as u8, us.shown.as_str(), hz.shown.as_str(), f.freqs.len()).hash(&mut h);
+                (&self.slices_for, q as u8, us.shown.as_str(), ax_label, ax_unit_shown, f.freqs.len()).hash(&mut h);
                 h.finish()
             };
             if self.freq_sweep_cache.as_ref().is_none_or(|c| c.key != sweep_key) {
-                self.freq_sweep_cache = Some(build_freq_sweep_cache(sweep_key, f, q, scale, &hz));
+                self.freq_sweep_cache = Some(build_freq_sweep_cache(sweep_key, f, q, scale, ax_unit, &ax_sel));
             }
         }
         let unit_short: &str = match q {
@@ -335,21 +433,32 @@ impl FieldView {
         egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().id_salt("fields_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                viewkit::in_3d_row(ui, &[("Sound pressure", "acoustic")]);
+                if is_pa {
+                    viewkit::in_3d_row(ui, &[("Sound pressure", "acoustic")]);
+                } else {
+                    viewkit::in_3d_row(ui, &[(f.name.as_str(), "field")]);
+                }
                 ui.add_space(4.0);
                 let d = self.data.as_ref().unwrap();
                 let fmt = |x: f64| if x.is_finite() { fmt2(x) } else { "–".into() };
                 let freq_note = format!("{} of {}", self.freq + 1, f.freqs.len());
+                let cur_ax_str = if !ax_unit.is_empty() {
+                    fmt2(ax_sel.v(f.freqs[self.freq]))
+                } else if ax_label == "Mode" {
+                    format!("#{}", self.freq + 1)
+                } else {
+                    fmt2(f.freqs[self.freq])
+                };
                 let kpis = [
                     KpiItem::new("Minimum", fmt(d.min), unit_short),
                     KpiItem::new("Maximum", fmt(d.max), unit_short),
                     KpiItem::new("Mean", fmt(d.mean), unit_short),
-                    KpiItem::new("Frequency", fmt2(hz.v(f.freqs[self.freq])), &hz.shown).with_note(&freq_note, None),
+                    KpiItem::new(ax_label, cur_ax_str, ax_unit_shown).with_note(&freq_note, None),
                 ];
                 viewkit::kpi_strip(ui, &kpis);
                 if f.freqs.len() > 1 {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Frequency").size(theme::FONT_MIN).color(theme::ink_muted(dark)));
+                        ui.label(RichText::new(ax_label).size(theme::FONT_MIN).color(theme::ink_muted(dark)));
                         let mut k = self.freq;
                         ui.spacing_mut().slider_width = 160.0;
                         viewkit::scrubber(ui, &mut k, f.freqs.len() - 1);
@@ -427,14 +536,16 @@ impl FieldView {
                     if f.freqs.len() > 1
                         && let Some(sw) = &this.freq_sweep_cache
                     {
-                        let cur_f = hz.v(f.freqs[this.freq]);
+                        let cur_x = if !ax_unit.is_empty() { ax_sel.v(f.freqs[this.freq]) } else { f.freqs[this.freq] };
+                        let cur_txt = fmt_axis_val(f.freqs[this.freq], this.freq, ax_label, ax_unit, &ax_sel);
+                        let card_title = format!("Field extrema vs {ax_lower}");
                         viewkit::chart_card(
                             ui,
-                            "Field extrema vs frequency",
+                            &card_title,
                             unit_badge,
                             |ui| {
                                 ui.label(
-                                    RichText::new(format!("{} {}", fmt2(cur_f), hz.shown))
+                                    RichText::new(cur_txt)
                                         .monospace()
                                         .size(theme::FONT_MIN)
                                         .color(theme::ink_muted(dark)),
@@ -443,7 +554,7 @@ impl FieldView {
                             |ui| {
                                 let plot = viewkit::with_legend(
                                     ui,
-                                    viewkit::plot(("field_freq_sweep", &this.slices_for, q as u8, &hz.shown))
+                                    viewkit::plot(("field_freq_sweep", &this.slices_for, q as u8, ax_label, ax_unit_shown))
                                         .height(chart_h),
                                 );
                                 let resp = plot.show(ui, |pu| {
@@ -468,13 +579,13 @@ impl FieldView {
                                     );
                                     hv
                                 });
-                                viewkit::now_line_themed(ui, &resp.transform, cur_f);
-                                resp.inner.paint(ui, &resp.transform, "f", &hz.shown);
+                                viewkit::now_line_themed(ui, &resp.transform, cur_x);
+                                resp.inner.paint(ui, &resp.transform, ax_short, ax_unit_shown);
                                 viewkit::axis_chips(
                                     ui,
                                     &resp.response,
                                     &resp.transform,
-                                    Some(("frequency", "Hz")),
+                                    Some((ax_lower.as_str(), ax_unit_shown)),
                                     Some(("", unit_short)),
                                 );
                             },
@@ -583,8 +694,15 @@ fn build_axis_profile(verts: &[[f64; 3]], sv: &[f64], used: &[bool], axis: usize
     out
 }
 
-/// Computes cached peak and mean field values across every frequency of `f`.
-fn build_freq_sweep_cache(key: u64, f: &FieldResult, q: Quantity, scale: f64, hz: &UnitSel) -> FreqSweepCache {
+/// Computes cached peak and mean field values across every sweep point of `f`.
+fn build_freq_sweep_cache(
+    key: u64,
+    f: &FieldResult,
+    q: Quantity,
+    scale: f64,
+    ax_unit: &str,
+    ax_sel: &UnitSel,
+) -> FreqSweepCache {
     let mut peak = Vec::with_capacity(f.freqs.len());
     let mut mean = Vec::with_capacity(f.freqs.len());
     for (k, &fr) in f.freqs.iter().enumerate() {
@@ -603,7 +721,7 @@ fn build_freq_sweep_cache(key: u64, f: &FieldResult, q: Quantity, scale: f64, hz
             }
         }
         if n > 0 {
-            let fx = hz.v(fr);
+            let fx = if !ax_unit.is_empty() { ax_sel.v(fr) } else { fr };
             peak.push([fx, p_max]);
             mean.push([fx, sum / n as f64]);
         }

@@ -1469,14 +1469,34 @@ mod tests {
             comp: "insp_cam".into(),
             kind: "sens_camera".into(),
             data: SensorRawData::CameraRgba(vec![CameraRgbaFrame { t: 2.0, width: 16, height: 12, rgba: cam_rgba }]),
+            comp_id: 0,
+            body_idx: -1,
+            mount_offset: [0.0; 3],
+            mount_quat: [1.0, 0.0, 0.0, 0.0],
+            fov_deg: 60.0,
+            aspect: 16.0 / 12.0,
+            max_range: 0.0,
+            exposure_label: String::new(),
+            vision_overlays: Vec::new(),
         });
         res.sensor_raw.push(SensorRawCapture {
             comp: "amr_lidar".into(),
             kind: "sens_lidar".into(),
             data: SensorRawData::Lidar(vec![LidarPointCloud {
                 t: 2.0,
+                sensor_pos: [0.0; 3],
+                sensor_quat: [1.0, 0.0, 0.0, 0.0],
                 points: vec![[1.0, 0.5, 0.0, 0.8], [-1.2, 0.4, 0.0, 0.7], [0.2, -1.0, 0.0, 0.9]],
             }]),
+            comp_id: 0,
+            body_idx: -1,
+            mount_offset: [0.0; 3],
+            mount_quat: [1.0, 0.0, 0.0, 0.0],
+            fov_deg: 360.0,
+            aspect: 1.0,
+            max_range: 10.0,
+            exposure_label: String::new(),
+            vision_overlays: Vec::new(),
         });
         res
     }
@@ -1524,6 +1544,7 @@ mod tests {
                 status_pass: Some(true),
                 anchor: HudAnchor::TopLeft,
             }),
+            exposure_badge: None,
             opacity: 0.85,
         }
     }

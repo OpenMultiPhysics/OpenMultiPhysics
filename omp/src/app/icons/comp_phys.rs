@@ -42,9 +42,9 @@ kinds! {
     "cfd_domain", "cfd_body", "cfd_rotor", "wind_rotor", "cfd_probe", "cfd_inlet", "cfd_liquid", "cfd_particles",
     "sph_domain", "sph_liquid", "sph_body", "sph_inlet", "sph_probe",
     // refrigeration and heat pumps
-    "ref_compressor", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
+    "ref_compressor", "ref_pump", "ref_turbine", "ref_condenser", "ref_evaporator", "ref_valve", "ref_receiver", "ref_accumulator", "ref_ihx",
     // liquid hydraulic and coolant networks
-    "hyd_setup", "hyd_pipe", "hyd_junction", "hyd_pump", "hyd_valve_2way", "hyd_valve_3way", "hyd_valve_4way", "hyd_thermostat",
+    "hyd_setup", "hyd_pipe", "hyd_junction", "hyd_pump", "hyd_turbine", "hyd_valve_2way", "hyd_valve_3way", "hyd_valve_4way", "hyd_thermostat",
     "hyd_cold_plate", "hyd_hx", "hyd_tank", "hyd_ambient", "hyd_orifice", "hyd_check_valve", "hyd_relief_valve", "hyd_cylinder", "hyd_plunger", "hyd_injector",
     // control blocks, life monitors, duct acoustics, later physics
     "ctl_sensor",
@@ -91,6 +91,7 @@ kinds! {
     "ctl_life_bondwire",
     "ctl_life_aging",
     "ctl_life_bearing",
+    "rotor_dynamics",
     "ctl_life_battery",
     "ctl_life_alt",
     "ctl_life_power_module",
@@ -884,6 +885,17 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([5.5, 7.3], [19.5, 10.0]);
             p.line([5.5, 16.7], [19.5, 14.0]);
         }
+        "ref_turbine" => {
+            // circle with the two lines diverging towards the exhaust (expansion)
+            p.circle([12.0, 12.0], 8.0);
+            p.line([5.5, 10.0], [19.5, 7.3]);
+            p.line([5.5, 14.0], [19.5, 16.7]);
+        }
+        "ref_pump" => {
+            // circle with the discharge triangle (liquid feed pump)
+            p.circle([12.0, 12.0], 8.0);
+            p.closed(&[[7.0, 16.5], [12.0, 5.5], [17.0, 16.5]]);
+        }
         "ref_condenser" | "ref_evaporator" => {
             if name == "ref_condenser" {
                 p.rect(3.0, 8.0, 21.0, 20.5, 1.5);
@@ -945,6 +957,16 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             p.line([12.0, 5.0], [20.0, 3.0]);
             p.line([20.0, 3.0], [22.0, 3.0]);
             p.closed(&[[7.0, 17.5], [12.0, 6.5], [17.0, 17.5]]);
+        }
+        "hyd_turbine" => {
+            // casing circle with a runner of three blades and the inlet / outlet stubs
+            p.circle([12.0, 12.0], 8.0);
+            p.line([2.0, 12.0], [4.0, 12.0]);
+            p.line([20.0, 12.0], [22.0, 12.0]);
+            p.line([12.0, 12.0], [12.0, 5.5]);
+            p.line([12.0, 12.0], [17.6, 15.2]);
+            p.line([12.0, 12.0], [6.4, 15.2]);
+            p.dot([12.0, 12.0], 1.6);
         }
         "hyd_valve_2way" => {
             p.closed(&[[3.0, 7.0], [12.0, 12.0], [3.0, 17.0]]);
@@ -1528,6 +1550,14 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.bezier([5.0, 16.0], [5.0, 3.0], [19.0, 3.0], [19.0, 16.0]);
         }
         "ctl_life_aging" => return super::ui::draw("busy", p),
+        "rotor_dynamics" => {
+            // shaft through two bearing pedestals with a disk, and a whirl orbit around it
+            p.line([2.0, 12.0], [22.0, 12.0]);
+            p.rect(5.0, 13.0, 8.0, 19.0, 0.5);
+            p.rect(16.0, 13.0, 19.0, 19.0, 0.5);
+            p.line([12.0, 5.0], [12.0, 19.0]);
+            p.circle([12.0, 12.0], 4.5);
+        }
         "ctl_life_bearing" => {
             // rolling element ring
             p.circle([12.0, 12.0], 9.0);

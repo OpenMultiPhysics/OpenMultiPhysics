@@ -23,22 +23,23 @@ fn tab_action_strip(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui))
 }
 
 impl ResultsView {
-    /// Gas network flow view with pinned bottom transport bar.
+    /// Gas network or hydraulic (`hyd_*`) flow view with pinned bottom transport bar.
     pub(super) fn flow_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
-        if r.flow.is_none() || r.flow_frames.is_empty() {
+        if !crate::app::flow::has_data(r) {
             viewkit::empty_state(
                 ui,
                 views::FLOW,
-                "No gas network in this case",
-                "Add gas network components (tubes, vessels, cylinders) and run a study to inspect flow results.",
+                "No flow network in this case",
+                "Add gas network (tubes, vessels, cylinders) or hydraulic (hyd_*) components and run a study to inspect flow results.",
             );
             return;
         }
-        let times: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
+        let is_gas = r.flow.is_some() && !r.flow_frames.is_empty();
+        let times = crate::app::flow::times(r);
         let kind = r.kind;
-        let is_static_pair = kind == StudyKind::Static && times.len() == 2;
+        let is_static_pair = is_gas && kind == StudyKind::Static && times.len() == 2;
         if !is_static_pair && times.len() > 1 {
             self.sync_frame_from_play_time(&times);
             if let Some(new_case) = self.bottom_transport_bar(ui, &times, true, results) {
@@ -48,7 +49,7 @@ impl ResultsView {
             }
         }
         // Fit lives in the viewer's card header; the strip only carries the state toggle or note
-        if is_static_pair || kind == StudyKind::Frequency {
+        if is_gas && (is_static_pair || kind == StudyKind::Frequency) {
             tab_action_strip(ui, |ui| {
                 if is_static_pair {
                     self.state_toggle_inline(ui);
@@ -64,11 +65,16 @@ impl ResultsView {
         self.export.set_area(ui);
         let case = self.anim_case.min(results.len() - 1);
         let r = &results[case];
-        let k = self.frame.min(r.flow_frames.len().saturating_sub(1));
+        let max_len = if is_gas { r.flow_frames.len() } else { r.sample_count() };
+        let k = self.frame.min(max_len.saturating_sub(1));
         let seek_t = {
             let fv = self.flow_for_mut(r);
             fv.show(ui, case, r, k);
-            fv.take_seek().and_then(|fi| r.flow_frames.get(fi).map(|fr| (fi, fr.t)))
+            if is_gas {
+                fv.take_seek().and_then(|fi| r.flow_frames.get(fi).map(|fr| (fi, fr.t)))
+            } else {
+                None
+            }
         };
         if let Some((fi, t)) = seek_t {
             self.frame = fi;
@@ -88,7 +94,7 @@ impl ResultsView {
                 ui,
                 views::ENGINE,
                 "No engine cylinder results",
-                "Run a transient study with Engine Cylinder components to inspect p–V diagrams and crank-angle traces.",
+                "Run a transient study with Engine Cylinder or Rotary Engine Rotor components to inspect p–V diagrams and crank- or shaft-angle traces.",
             );
             return;
         }

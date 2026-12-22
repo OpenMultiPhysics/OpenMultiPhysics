@@ -790,6 +790,36 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 mod tests {
     use super::*;
 
+    fn project(v: &View3D, rect: Rect, w: [f64; 3]) -> Option<Pos2> {
+        let (r, u, back) = basis(v);
+        let f = scale(back, -1.0);
+        let eye = add(v.target, scale(back, v.dist));
+        let d = sub(w, eye);
+        let z = dot(d, f);
+        if z <= 1e-9 {
+            return None;
+        }
+        let foc = focal(rect);
+        let (x, y) = (dot(d, r), dot(d, u));
+        let c = rect.center();
+        Some(if v.ortho {
+            let s = foc / v.dist;
+            Pos2::new((c.x as f64 + x * s) as f32, (c.y as f64 - y * s) as f32)
+        } else {
+            Pos2::new((c.x as f64 + x / z * foc) as f32, (c.y as f64 - y / z * foc) as f32)
+        })
+    }
+
+    fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+        let ab = b - a;
+        let len2 = ab.length_sq();
+        if len2 <= 1e-12 {
+            return p.distance(a);
+        }
+        let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+        p.distance(a + ab * t)
+    }
+
     fn rect() -> Rect {
         Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(800.0, 600.0))
     }

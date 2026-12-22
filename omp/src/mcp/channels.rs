@@ -26,6 +26,26 @@ fn skipped(kind: &str) -> Option<&'static str> {
             "channels exist after a run: active count [-], mean x/y/z [m], mean speed [m/s], mean vx/vy/vz [m/s], max speed [m/s], kinetic energy [J]",
         );
     }
+    if kind == "hyd_turbine" {
+        return Some(
+            "channels exist after a run: 'flow' [L/min], 'flow (m³/s)' [m³/s], 'head' [m], 'pressure drop' [Pa], 'inlet pressure' / 'outlet pressure' [Pa], 'gate opening' / 'gate command' [-], 'speed' [rpm], 'speed (per unit)' [-], 'hydraulic power' / 'mechanical power' [W], 'efficiency' [-], 'torque' [N·m], 'unit speed ratio' [-], 'unit speed n11' [rpm·m/√m] (or 'bucket-speed ratio u/c1' [-] for Pelton), 'outlet temperature' [K], 'mechanical energy' [J]; metric 'mechanical energy' [kWh]",
+        );
+    }
+    if kind == "ref_pump" {
+        return Some(
+            "channels exist after a run (power cycle owner, requires Cantera pure fluid): 'speed' [rpm], 'running' [-], 'mass flow' [kg/s], 'shaft power' [W], 'electrical power' (or 'power input (shaft)') [W], 'torque' [N·m], 'inlet pressure' / 'outlet pressure' [Pa], 'pressure ratio' [-], 'inlet temperature' / 'outlet temperature' [K], 'inlet subcooling' [K], 'evaporating temperature' / 'condensing temperature' [K], 'net power' / 'heat input' / 'heat rejected' [W], 'thermal efficiency' / 'back-work ratio' / 'Carnot efficiency (source and sink inlet)' / 'Curzon-Ahlborn efficiency (source and sink inlet)' [-], 'refrigerant in heat exchangers' [kg], 'net energy' [J]",
+        );
+    }
+    if kind == "ref_turbine" {
+        return Some(
+            "channels exist after a run (requires a power cycle owned by ref_pump and Cantera pure fluid): 'speed' [rpm], 'mass flow' [kg/s], 'inlet pressure' / 'outlet pressure' [Pa], 'pressure ratio' [-], 'inlet temperature' / 'outlet temperature' [K], 'outlet quality' [-], 'isentropic efficiency' [-], 'isentropic enthalpy drop' [J/kg], 'shaft power' [W], 'torque' [N·m]",
+        );
+    }
+    if kind == "rotor_dynamics" {
+        return Some(
+            "post-study lateral rotordynamics analysis (no time channels): curves 'Campbell mode k (F|B|M)' [Hz], 'Excitation h×' [Hz], 'Log decrement mode k' [-], 'Unbalance response <station>' [m], 'Unbalance phase <station>' [deg], 'Bearing force <bearing>' [N], journal bearing eccentricity ratio and stiffness/damping coefficients over speed [rpm], and 'Mode k shape' over axial position [m]; metrics: rotor mass [kg], operating speed [rpm], critical speeds with whirl direction, separation margin [%], stability threshold [rpm], whirl frequency ratio [-], log decrements at operating speed, peak unbalance response [m] and amplification factor [-]",
+        );
+    }
     if kind == "hyd_plunger" {
         return Some(
             "channels exist after a run: cam angle [deg], lift [mm], plunger speed [m/s], chamber pressure [Pa], chamber volume [mm³], port area [mm²], port flow, delivery flow, leakage [L/min], delivery per stroke [mm³], torque [N·m], hydraulic power [W]; metric: delivery per stroke",

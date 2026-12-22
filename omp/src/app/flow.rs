@@ -19,7 +19,7 @@ use super::icons::{self, ui as ui_icons, views};
 use super::theme;
 use super::viewkit::{self, ColorScaleCfg, Hover, KpiItem, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
 use egui_plot::LineStyle;
 use omp::gas::viz::{CELL_STRIDE, FlowFrame, FlowLayout, OutlineGeo, PipeGeo};
@@ -132,6 +132,8 @@ pub struct FlowView {
     seek_k: Option<usize>,
     cache: Option<Cache>,
     xt: Option<((usize, usize, usize, FField, &'static str, usize), egui::TextureHandle)>,
+    /// Selected component name when rendering a hydraulic (`hyd_*`) fallback schematic.
+    hyd_sel: Option<String>,
 }
 
 impl Default for FlowView {
@@ -162,6 +164,7 @@ impl Default for FlowView {
             seek_k: None,
             cache: None,
             xt: None,
+            hyd_sel: None,
         }
     }
 }
@@ -463,7 +466,12 @@ impl FlowView {
 
     /// Settings in the tree on the left.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
-        let Some(l) = &r.flow else { return };
+        let Some(l) = &r.flow else {
+            if has_hyd_data(r) {
+                self.hyd_tree(ui, r);
+            }
+            return;
+        };
         let u_len = UnitSel::get(ui.ctx(), "m");
         let dark = ui.visuals().dark_mode;
         ui.horizontal_wrapped(|ui| {
@@ -580,15 +588,23 @@ impl FlowView {
     /// The network at frame `k` of `r` (case `case`).
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(l) = &r.flow else {
+            if has_hyd_data(r) {
+                self.show_hyd(ui, case, r, k);
+                return;
+            }
             viewkit::empty_state(
                 ui,
                 ui_icons::PHYS_FLUIDS,
-                "No gas network",
-                "This case does not contain a 1D gas-dynamics network.",
+                "No flow network",
+                "This case does not contain a 1D gas-dynamics or hydraulic network.",
             );
             return;
         };
         if r.flow_frames.is_empty() {
+            if has_hyd_data(r) {
+                self.show_hyd(ui, case, r, k);
+                return;
+            }
             viewkit::empty_state(
                 ui,
                 ui_icons::PHYS_FLUIDS,
@@ -3599,4 +3615,550 @@ fn draw_scaled(
         cx.u_vel.shown,
         fmt2((v[2].abs() / v[4].max(1e-6)) as f64)
     ))
+}
+
+// -----------------------------------------------------------------------------
+// Hydraulic network (hyd_*) schematic fallback when no gas network layout exists
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HydRole {
+    Pump,
+    Tank,
+    Accumulator,
+    Pipe,
+    Valve,
+    Orifice,
+    Cylinder,
+    Turbine,
+    Junction,
+}
+
+impl HydRole {
+    fn label(self) -> &'static str {
+        match self {
+            HydRole::Pump => "Pump",
+            HydRole::Tank => "Tank",
+            HydRole::Accumulator => "Accumulator",
+            HydRole::Pipe => "Pipe",
+            HydRole::Valve => "Valve",
+            HydRole::Orifice => "Orifice",
+            HydRole::Cylinder => "Cylinder",
+            HydRole::Turbine => "Turbine",
+            HydRole::Junction => "Node",
+        }
+    }
+
+    fn sort_rank(self) -> u8 {
+        match self {
+            HydRole::Tank => 0,
+            HydRole::Pump => 1,
+            HydRole::Accumulator => 2,
+            HydRole::Pipe => 3,
+            HydRole::Valve => 4,
+            HydRole::Orifice => 5,
+            HydRole::Cylinder => 6,
+            HydRole::Turbine => 7,
+            HydRole::Junction => 8,
+        }
+    }
+}
+
+struct HydCompSummary {
+    comp: String,
+    role: HydRole,
+    pressure_ch: Option<usize>,
+    flow_ch: Option<usize>,
+    extra_ch: Option<usize>,
+    all_ch: Vec<usize>,
+}
+
+/// True when `r` carries hydraulic network (`hyd_*`) pressure/flow channels without a gas layout.
+pub fn has_hyd_data(r: &CaseResult) -> bool {
+    if r.flow.is_some() && !r.flow_frames.is_empty() {
+        return false;
+    }
+    let has_hyd_sig = r.channels.iter().any(|c| {
+        c.unit == "L/min"
+            || matches!(
+                c.name.as_str(),
+                "pressure rise"
+                    | "flow into the network"
+                    | "cavity volume"
+                    | "wave speed"
+                    | "gate opening"
+                    | "hydraulic power"
+                    | "pressure A"
+                    | "pressure B"
+                    | "pressure P"
+            )
+    });
+    let has_pressure = r.channels.iter().any(|c| {
+        c.unit == "Pa"
+            && c.name.to_ascii_lowercase().contains("pressure")
+            && !c.name.to_ascii_lowercase().contains("stress")
+    });
+    has_hyd_sig && has_pressure
+}
+
+/// True when `RTab::Flow` has either gas-dynamics frames or hydraulic network channels to display.
+pub fn has_data(r: &CaseResult) -> bool {
+    (r.flow.is_some() && !r.flow_frames.is_empty()) || has_hyd_data(r)
+}
+
+/// Timeline samples for the Flow tab (gas frames when present, otherwise result time vector).
+pub fn times(r: &CaseResult) -> Vec<f64> {
+    if r.flow.is_some() && !r.flow_frames.is_empty() {
+        return r.flow_frames.iter().map(|f| f.t).collect();
+    }
+    r.time_cow().into_owned()
+}
+
+fn is_hyd_channel(c: &omp_core::result::ChannelMeta) -> bool {
+    let ln = c.name.to_ascii_lowercase();
+    c.unit == "L/min"
+        || c.unit == "m³/s"
+        || (c.unit == "Pa" && ln.contains("pressure") && !ln.contains("stress"))
+        || matches!(
+            c.name.as_str(),
+            "head"
+                | "opening"
+                | "gate opening"
+                | "level"
+                | "gas volume"
+                | "cavity volume"
+                | "wave speed"
+                | "velocity"
+                | "Reynolds number"
+                | "hydraulic power"
+                | "shaft power"
+                | "temperature"
+                | "inlet temperature"
+                | "outlet temperature"
+        )
+}
+
+fn classify_hyd_role(comp: &str, ch_names: &[&str]) -> HydRole {
+    let lc = comp.to_ascii_lowercase();
+    let has = |needle: &str| ch_names.iter().any(|n| *n == needle);
+    if lc.contains("pump") || has("pressure rise") {
+        HydRole::Pump
+    } else if lc.contains("turb") || has("gate opening") || has("bucket-speed ratio u/c1") {
+        HydRole::Turbine
+    } else if lc.contains("accum") || (has("gas volume") && !has("cavity volume")) {
+        HydRole::Accumulator
+    } else if lc.contains("tank") || lc.contains("reservoir") || has("level") {
+        HydRole::Tank
+    } else if lc.contains("cyl") || lc.contains("actuator") || (has("pressure A") && has("pressure B")) {
+        HydRole::Cylinder
+    } else if lc.contains("orif") || lc.contains("restrict") {
+        HydRole::Orifice
+    } else if lc.contains("valve") || lc.contains("thermostat") || has("opening") || has("flow common-a") {
+        HydRole::Valve
+    } else if lc.contains("pipe") || lc.contains("line") || lc.contains("hose") || has("wave speed") || has("Reynolds number") {
+        HydRole::Pipe
+    } else {
+        HydRole::Junction
+    }
+}
+
+fn hyd_components(r: &CaseResult) -> Vec<HydCompSummary> {
+    let mut by_comp: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, c) in r.channels.iter().enumerate() {
+        if is_hyd_channel(c) {
+            by_comp.entry(c.comp.clone()).or_default().push(i);
+        }
+    }
+    let mut out: Vec<HydCompSummary> = by_comp
+        .into_iter()
+        .filter_map(|(comp, idxs)| {
+            let names: Vec<&str> = idxs.iter().map(|&i| r.channels[i].name.as_str()).collect();
+            let has_pf = idxs.iter().any(|&i| r.channels[i].unit == "L/min" || r.channels[i].unit == "Pa");
+            if !has_pf {
+                return None;
+            }
+            let role = classify_hyd_role(&comp, &names);
+            let pressure_ch = idxs
+                .iter()
+                .copied()
+                .find(|&i| {
+                    matches!(
+                        r.channels[i].name.as_str(),
+                        "pressure" | "outlet pressure" | "pressure rise" | "pressure drop" | "pressure A" | "pressure P" | "inlet pressure"
+                    )
+                })
+                .or_else(|| idxs.iter().copied().find(|&i| r.channels[i].unit == "Pa"));
+            let flow_ch = idxs
+                .iter()
+                .copied()
+                .find(|&i| {
+                    matches!(
+                        r.channels[i].name.as_str(),
+                        "flow" | "flow at inlet" | "flow into the network" | "flow to port A" | "flow side 1" | "flow common-a"
+                    )
+                })
+                .or_else(|| idxs.iter().copied().find(|&i| r.channels[i].unit == "L/min"));
+            let extra_ch = idxs.iter().copied().find(|&i| {
+                matches!(
+                    r.channels[i].name.as_str(),
+                    "head" | "opening" | "gate opening" | "level" | "gas volume" | "hydraulic power" | "velocity"
+                )
+            });
+            Some(HydCompSummary { comp, role, pressure_ch, flow_ch, extra_ch, all_ch: idxs })
+        })
+        .collect();
+    out.sort_by(|a, b| a.role.sort_rank().cmp(&b.role.sort_rank()).then_with(|| a.comp.cmp(&b.comp)));
+    out
+}
+
+impl FlowView {
+    fn hyd_tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        let comps = hyd_components(r);
+        let dark = ui.visuals().dark_mode;
+        ui.label(theme::semibold("Hydraulic network").size(12.0).color(theme::ink_primary(dark)));
+        ui.label(
+            RichText::new("Pressure / flow schematic derived from hyd_* result channels.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(4.0);
+        if ui.selectable_label(self.hyd_sel.is_none(), "All components").clicked() {
+            self.hyd_sel = None;
+        }
+        ui.separator();
+        for hc in &comps {
+            let sel = self.hyd_sel.as_deref() == Some(hc.comp.as_str());
+            let lbl = format!("{}  ({})", hc.comp, hc.role.label());
+            if ui.selectable_label(sel, lbl).clicked() {
+                self.hyd_sel = if sel { None } else { Some(hc.comp.clone()) };
+            }
+        }
+    }
+
+    fn show_hyd(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
+        let dark = ui.visuals().dark_mode;
+        let comps = hyd_components(r);
+        if comps.is_empty() {
+            viewkit::empty_state(
+                ui,
+                ui_icons::PHYS_FLUIDS,
+                "No hydraulic network channels",
+                "Add hyd_* components (pump, pipe, valve, cylinder, tank, orifice) and run a study to inspect pressure/flow schematics.",
+            );
+            return;
+        }
+        let time = r.time_cow();
+        let ki = k.min(time.len().saturating_sub(1));
+        let t_now = time.get(ki).copied().unwrap_or(0.0);
+        let u_p = UnitSel::get(ui.ctx(), "Pa");
+        let u_q = UnitSel::get(ui.ctx(), "L/min");
+
+        let (mut p_min, mut p_max, mut q_max) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+        for hc in &comps {
+            if let Some(ci) = hc.pressure_ch
+                && let Some(v) = r.channel_at(ci, ki)
+                && v.is_finite()
+            {
+                p_min = p_min.min(v);
+                p_max = p_max.max(v);
+            }
+            if let Some(ci) = hc.flow_ch
+                && let Some(v) = r.channel_at(ci, ki)
+                && v.is_finite()
+            {
+                q_max = q_max.max(v.abs());
+            }
+        }
+        let p_lo = if p_min.is_finite() { p_min } else { 0.0 };
+        let p_hi = if p_max.is_finite() { p_max.max(p_lo + 1.0) } else { 1.0 };
+
+        let mut traces: Vec<Trace> = Vec::new();
+        let picked: Vec<&HydCompSummary> = match &self.hyd_sel {
+            Some(name) => comps.iter().filter(|hc| hc.comp == *name).collect(),
+            None => comps.iter().take(6).collect(),
+        };
+        for (idx, hc) in picked.iter().enumerate() {
+            for ch_opt in [hc.pressure_ch, hc.flow_ch] {
+                if let Some(ci) = ch_opt {
+                    let ch = &r.channels[ci];
+                    let vals = r.channel_cow(ci);
+                    let pts: Vec<[f64; 2]> =
+                        time.iter().zip(vals.iter()).filter(|(_, v)| v.is_finite()).map(|(&t, &v)| [t, v]).collect();
+                    if !pts.is_empty() {
+                        traces.push(Trace {
+                            label: format!("{}: {}", ch.comp, ch.name),
+                            unit: ch.unit.clone(),
+                            pts,
+                            color: viewkit::pal_for(idx * 2 + usize::from(ch.unit == "L/min"), dark),
+                        });
+                    }
+                }
+            }
+        }
+
+        let tf = viewkit::TimeFormat::for_span(
+            time.first().copied().unwrap_or(0.0),
+            time.last().copied().unwrap_or(0.0),
+            time.len(),
+        );
+        let t_str = tf.fmt_with_unit(t_now);
+        let dp_txt = if p_min.is_finite() && p_max.is_finite() {
+            fmt2(u_p.v((p_max - p_min).max(0.0)))
+        } else {
+            "–".into()
+        };
+        let dp_note = if p_min.is_finite() && p_max.is_finite() {
+            format!("{} … {} {}", fmt2(u_p.v(p_min)), fmt2(u_p.v(p_max)), u_p.shown)
+        } else {
+            String::new()
+        };
+        let kpis = [
+            KpiItem::new("Peak flow", fmt2(u_q.v(q_max)), &u_q.shown),
+            if dp_note.is_empty() {
+                KpiItem::new("Pressure span", dp_txt, &u_p.shown)
+            } else {
+                KpiItem::new("Pressure span", dp_txt, &u_p.shown).with_note(&dp_note, None)
+            },
+            KpiItem::new("Components", format!("{}", comps.len()), ""),
+            KpiItem::new("Time", t_str.as_str(), ""),
+        ];
+
+        egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("hyd_flow_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                viewkit::kpi_strip(ui, &kpis);
+                ui.add_space(8.0);
+                let mut clicked: Option<String> = None;
+                viewkit::viz_card(
+                    ui,
+                    "Hydraulic network schematic",
+                    Some("ordered by role — click a component to filter plots"),
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("Color: pressure ({})", u_p.shown))
+                                .size(theme::FONT_MIN)
+                                .color(theme::ink_muted(dark)),
+                        );
+                    },
+                    |ui| {
+                        let avail_w = ui.available_width().max(320.0);
+                        let cell_w = 132.0_f32;
+                        let cell_h = 92.0_f32;
+                        let cols = ((avail_w / (cell_w + 18.0)).floor() as usize).clamp(1, comps.len().max(1));
+                        let rows = comps.len().div_ceil(cols);
+                        let canvas_h = (rows as f32 * (cell_h + 24.0) + 28.0).clamp(160.0, 460.0);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, canvas_h), Sense::click());
+                        let painter = ui.painter_at(rect);
+                        let (bg, tc, wall) = viewkit::theme(dark);
+                        painter.rect_filled(rect, CornerRadius::same(theme::r_sm()), bg);
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(theme::r_sm()),
+                            Stroke::new(1.0, wall.gamma_multiply(0.5)),
+                            StrokeKind::Inside,
+                        );
+                        let gap_x = ((avail_w - cols as f32 * cell_w) / (cols as f32 + 1.0)).max(12.0);
+                        let gap_y = 20.0_f32;
+                        let mut centers: Vec<Pos2> = Vec::with_capacity(comps.len());
+                        for idx in 0..comps.len() {
+                            let row = idx / cols;
+                            let col = idx % cols;
+                            let cx = rect.left() + gap_x + cell_w * 0.5 + col as f32 * (cell_w + gap_x);
+                            let cy = rect.top() + 20.0 + cell_h * 0.5 + row as f32 * (cell_h + gap_y);
+                            centers.push(Pos2::new(cx, cy));
+                        }
+                        // Connect consecutive components with directional flow pipes
+                        for w in centers.windows(2) {
+                            let (a, b) = (w[0], w[1]);
+                            let st = Stroke::new(2.2, wall.gamma_multiply(0.75));
+                            if (a.y - b.y).abs() < 4.0 {
+                                painter.line_segment([a, b], st);
+                                let mid = Pos2::new(0.5 * (a.x + b.x), a.y);
+                                let tip = Pos2::new(mid.x + 5.0, mid.y);
+                                painter.add(Shape::convex_polygon(
+                                    vec![tip, Pos2::new(mid.x - 4.0, mid.y - 4.0), Pos2::new(mid.x - 4.0, mid.y + 4.0)],
+                                    wall,
+                                    Stroke::NONE,
+                                ));
+                            } else {
+                                let mid_y = 0.5 * (a.y + b.y);
+                                painter.add(Shape::line(
+                                    vec![
+                                        a,
+                                        Pos2::new(a.x, mid_y),
+                                        Pos2::new(b.x, mid_y),
+                                        b,
+                                    ],
+                                    st,
+                                ));
+                            }
+                        }
+                        let ptr = resp.hover_pos();
+                        for (idx, hc) in comps.iter().enumerate() {
+                            let c = centers[idx];
+                            let box_r = Rect::from_center_size(c, Vec2::new(cell_w, cell_h));
+                            let is_sel = self.hyd_sel.as_deref() == Some(hc.comp.as_str());
+                            let p_val = hc.pressure_ch.and_then(|ci| r.channel_at(ci, ki)).filter(|v| v.is_finite());
+                            let q_val = hc.flow_ch.and_then(|ci| r.channel_at(ci, ki)).filter(|v| v.is_finite());
+                            let p_norm = p_val.map(|v| ((v - p_lo) / (p_hi - p_lo).max(1e-9)).clamp(0.0, 1.0)).unwrap_or(0.35);
+                            let rgb = colormap::eval_rgb(Colormap::Viridis, p_norm);
+                            let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let hovered = ptr.is_some_and(|mp| box_r.contains(mp));
+                            let stroke_col = if is_sel { theme::accent(dark) } else { wall };
+                            painter.rect_filled(box_r, CornerRadius::same(theme::r_sm()), theme::card_fill(dark, hovered));
+                            painter.rect_stroke(
+                                box_r,
+                                CornerRadius::same(theme::r_sm()),
+                                Stroke::new(if is_sel { 2.2 } else { 1.0 }, stroke_col),
+                                StrokeKind::Inside,
+                            );
+                            // Typed schematic glyph centered in the top portion of the card
+                            let gc = Pos2::new(c.x, box_r.top() + 26.0);
+                            draw_hyd_glyph(&painter, hc.role, gc, fill, tc);
+                            // Labels & live readouts
+                            painter.text(
+                                Pos2::new(c.x, box_r.top() + 50.0),
+                                Align2::CENTER_CENTER,
+                                &hc.comp,
+                                FontId::proportional(theme::FONT_MIN),
+                                tc,
+                            );
+                            let pq = match (p_val, q_val) {
+                                (Some(p), Some(q)) => format!(
+                                    "{} {} · {} {}",
+                                    fmt2(u_p.v(p)),
+                                    u_p.shown,
+                                    fmt2(u_q.v(q)),
+                                    u_q.shown
+                                ),
+                                (Some(p), None) => format!("{} {}", fmt2(u_p.v(p)), u_p.shown),
+                                (None, Some(q)) => format!("{} {}", fmt2(u_q.v(q)), u_q.shown),
+                                (None, None) => hc.role.label().to_string(),
+                            };
+                            painter.text(
+                                Pos2::new(c.x, box_r.top() + 68.0),
+                                Align2::CENTER_CENTER,
+                                pq,
+                                FontId::monospace(10.0),
+                                theme::ink_muted(dark),
+                            );
+                            if let Some(ei) = hc.extra_ch
+                                && let Some(ev) = r.channel_at(ei, ki)
+                                && ev.is_finite()
+                            {
+                                let ec = &r.channels[ei];
+                                painter.text(
+                                    Pos2::new(c.x, box_r.bottom() - 8.0),
+                                    Align2::CENTER_CENTER,
+                                    format!("{} {}", fmt2(ev), ec.unit),
+                                    FontId::monospace(9.5),
+                                    theme::ink_muted(dark),
+                                );
+                            }
+                            if let Some(mp) = ptr
+                                && box_r.contains(mp)
+                            {
+                                if resp.clicked() {
+                                    clicked = Some(hc.comp.clone());
+                                }
+                                let mut tip = format!("{} ({})", hc.comp, hc.role.label());
+                                for &ci in &hc.all_ch {
+                                    if let Some(v) = r.channel_at(ci, ki)
+                                        && v.is_finite()
+                                    {
+                                        let ch = &r.channels[ci];
+                                        tip.push_str(&format!("\n{}: {} {}", ch.name, fmt2(v), ch.unit));
+                                    }
+                                }
+                                resp.clone().on_hover_text(tip);
+                            }
+                        }
+                    },
+                );
+                if let Some(name) = clicked {
+                    self.hyd_sel = if self.hyd_sel.as_deref() == Some(name.as_str()) { None } else { Some(name) };
+                }
+                ui.add_space(10.0);
+                let title = match &self.hyd_sel {
+                    Some(name) => format!("Pressure & flow — {name}"),
+                    None => "Pressure & flow traces".to_string(),
+                };
+                let salt = format!("hyd_trace_{case}");
+                let chart_h = 260.0_f32;
+                viewkit::chart_card(ui, &title, None, |_| {}, |ui| {
+                    viewkit::trace_plots_by(ui, &salt, &traces, ("time", "s"), Some(t_now), chart_h, false);
+                });
+            });
+        });
+    }
+}
+
+fn draw_hyd_glyph(p: &egui::Painter, role: HydRole, c: Pos2, fill: Color32, ink: Color32) {
+    let st = Stroke::new(1.5, ink);
+    match role {
+        HydRole::Pump => {
+            p.circle(c, 12.0, fill, st);
+            p.add(Shape::convex_polygon(
+                vec![c + Vec2::new(7.0, 0.0), c + Vec2::new(-5.0, -6.5), c + Vec2::new(-5.0, 6.5)],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        HydRole::Turbine => {
+            p.add(Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-13.0, -10.0),
+                    c + Vec2::new(13.0, -6.0),
+                    c + Vec2::new(13.0, 6.0),
+                    c + Vec2::new(-13.0, 10.0),
+                ],
+                fill,
+                st,
+            ));
+        }
+        HydRole::Valve => {
+            p.add(Shape::convex_polygon(
+                vec![c + Vec2::new(-12.0, -8.0), c + Vec2::new(-12.0, 8.0), c],
+                fill,
+                st,
+            ));
+            p.add(Shape::convex_polygon(
+                vec![c + Vec2::new(12.0, -8.0), c + Vec2::new(12.0, 8.0), c],
+                fill,
+                st,
+            ));
+        }
+        HydRole::Orifice => {
+            p.line_segment([c + Vec2::new(-14.0, -5.0), c + Vec2::new(14.0, -5.0)], st);
+            p.line_segment([c + Vec2::new(-14.0, 5.0), c + Vec2::new(14.0, 5.0)], st);
+            p.line_segment([c + Vec2::new(-4.0, -9.0), c + Vec2::new(0.0, -2.5)], Stroke::new(2.0, fill));
+            p.line_segment([c + Vec2::new(-4.0, 9.0), c + Vec2::new(0.0, 2.5)], Stroke::new(2.0, fill));
+        }
+        HydRole::Cylinder => {
+            let r = Rect::from_center_size(c, Vec2::new(26.0, 16.0));
+            p.rect(r, CornerRadius::same(2), fill.gamma_multiply(0.65), st, StrokeKind::Inside);
+            p.line_segment([Pos2::new(c.x - 2.0, r.top()), Pos2::new(c.x - 2.0, r.bottom())], Stroke::new(2.2, ink));
+            p.line_segment([Pos2::new(c.x - 2.0, c.y), Pos2::new(r.right() + 7.0, c.y)], Stroke::new(2.0, ink));
+        }
+        HydRole::Tank => {
+            let r = Rect::from_center_size(c, Vec2::new(24.0, 18.0));
+            p.rect_filled(r, CornerRadius::same(2), fill.gamma_multiply(0.35));
+            let liq = Rect::from_min_max(Pos2::new(r.left(), c.y + 1.0), r.max);
+            p.rect_filled(liq, CornerRadius::same(1), fill);
+            p.line_segment([r.left_top(), r.left_bottom()], st);
+            p.line_segment([r.left_bottom(), r.right_bottom()], st);
+            p.line_segment([r.right_bottom(), r.right_top()], st);
+        }
+        HydRole::Accumulator => {
+            let r = Rect::from_center_size(c, Vec2::new(20.0, 22.0));
+            p.rect(r, CornerRadius::same(8), fill.gamma_multiply(0.55), st, StrokeKind::Inside);
+            p.line_segment([Pos2::new(r.left() + 2.0, c.y), Pos2::new(r.right() - 2.0, c.y)], Stroke::new(1.5, ink));
+        }
+        HydRole::Pipe => {
+            let r = Rect::from_center_size(c, Vec2::new(32.0, 10.0));
+            p.rect(r, CornerRadius::same(2), fill, st, StrokeKind::Inside);
+        }
+        HydRole::Junction => {
+            p.circle(c, 7.0, fill, st);
+        }
+    }
 }

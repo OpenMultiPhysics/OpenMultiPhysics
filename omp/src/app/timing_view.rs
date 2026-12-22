@@ -62,6 +62,32 @@ impl BusRadix {
     }
 }
 
+fn is_power_switch_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "el_inverter3" | "el_half_bridge" | "el_hbridge" | "el_mosfet" | "el_igbt" | "el_switch"
+    )
+}
+
+fn is_power_switch_channel(name: &str) -> bool {
+    matches!(name, "duty" | "output voltage" | "voltage Vds" | "gate" | "state")
+        || name.ends_with(" duty")
+        || name.ends_with(" output voltage")
+        || name.ends_with(" voltage Vds")
+        || name.ends_with(" gate")
+        || name.ends_with(" state")
+}
+
+fn is_plc_digital_io(name: &str, unit: &str) -> bool {
+    name.starts_with("io:") && matches!(unit.trim(), "-" | "" | "bool" | "1" | "V")
+}
+
+fn is_ctl_timing_channel(name: &str, unit: &str) -> bool {
+    name == "state_id"
+        || (name == "state" && matches!(unit.trim(), "-" | "" | "1"))
+        || is_plc_digital_io(name, unit)
+}
+
 pub fn has_data(r: &CaseResult) -> bool {
     if r.kind != omp::model::StudyKind::Transient || r.sample_count() < 2 {
         return false;
@@ -69,37 +95,49 @@ pub fn has_data(r: &CaseResult) -> bool {
     let has_meta =
         r.circ.as_ref().is_some_and(|c| c.logic_meta.is_some() && (r.sample_count() > 0 || !c.frames.is_empty()));
     let has_logic_comp_ch = r.circ.as_ref().is_some_and(|c| {
-        let logic_names: BTreeSet<&str> = c
-            .layout
-            .comps
-            .iter()
-            .filter(|g| {
-                matches!(
-                    g.kind.as_str(),
-                    "el_gate"
-                        | "el_dff"
-                        | "el_dlatch"
-                        | "el_clock"
-                        | "el_pattern"
-                        | "el_adc"
-                        | "el_dac"
-                        | "el_comparator"
-                        | "el_schmitt"
-                        | "el_nmos"
-                        | "el_pmos"
-                )
-            })
-            .map(|g| g.name.as_str())
-            .collect();
+        let mut logic_names = BTreeSet::new();
+        let mut comp_schmitt_names = BTreeSet::new();
+        let mut pwm_names = BTreeSet::new();
+        let mut therm_names = BTreeSet::new();
+        let mut power_names = BTreeSet::new();
+        for g in &c.layout.comps {
+            match g.kind.as_str() {
+                "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac" | "el_nmos"
+                | "el_pmos" => {
+                    logic_names.insert(g.name.as_str());
+                }
+                "el_comparator" | "el_schmitt" => {
+                    logic_names.insert(g.name.as_str());
+                    comp_schmitt_names.insert(g.name.as_str());
+                }
+                "el_pwm" => {
+                    pwm_names.insert(g.name.as_str());
+                }
+                "el_thermostat" => {
+                    therm_names.insert(g.name.as_str());
+                }
+                k if is_power_switch_kind(k) => {
+                    power_names.insert(g.name.as_str());
+                }
+                _ => {}
+            }
+        }
         let has_cmos_stim = c.layout.comps.iter().any(|g| matches!(g.kind.as_str(), "el_nmos" | "el_pmos"))
             && c.layout.comps.iter().any(|g| g.kind == "el_vsource" && matches!(g.wave.as_str(), "pulse" | "fn"));
         has_cmos_stim
             || r.channels.iter().any(|ch| {
-                logic_names.contains(ch.comp.as_str())
-                    && matches!(ch.name.as_str(), "logic_out" | "logic_q" | "logic" | "bus" | "code" | "violations")
+                let comp = ch.comp.as_str();
+                let name = ch.name.as_str();
+                (logic_names.contains(comp)
+                    && matches!(name, "logic_out" | "logic_q" | "logic" | "bus" | "code" | "violations"))
+                    || (comp_schmitt_names.contains(comp) && matches!(name, "state" | "vout"))
+                    || (pwm_names.contains(comp) && name == "voltage")
+                    || (therm_names.contains(comp) && matches!(name, "contacts closed" | "switching operations"))
+                    || (power_names.contains(comp) && is_power_switch_channel(name))
             })
     });
-    has_meta || has_logic_comp_ch
+    let has_ctl_ch = r.channels.iter().any(|ch| is_ctl_timing_channel(&ch.name, &ch.unit));
+    has_meta || has_logic_comp_ch || has_ctl_ch
 }
 
 /// Extracted timing signal (voltage or logic trace aligned with `time`).
@@ -117,46 +155,75 @@ struct SigInfo {
 
 fn collect_signals(r: &CaseResult) -> Vec<SigInfo> {
     let mut out = Vec::new();
-    let (logic_comps, cmos_comps, stim_comps, has_digital_ctx) = if let Some(c) = &r.circ {
-        let mut lc = BTreeSet::new();
-        let mut cc = BTreeSet::new();
-        let mut sc = BTreeSet::new();
-        let mut has_dig = c.logic_meta.is_some();
-        for g in &c.layout.comps {
-            match g.kind.as_str() {
-                "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac"
-                | "el_comparator" | "el_schmitt" => {
-                    lc.insert(g.name.as_str());
-                    has_dig = true;
+    let (logic_comps, pwm_comps, therm_comps, power_comps, cmos_comps, stim_comps, has_digital_ctx) =
+        if let Some(c) = &r.circ {
+            let mut lc = BTreeSet::new();
+            let mut pwmc = BTreeSet::new();
+            let mut thc = BTreeSet::new();
+            let mut pwc = BTreeSet::new();
+            let mut cc = BTreeSet::new();
+            let mut sc = BTreeSet::new();
+            let mut has_dig = c.logic_meta.is_some();
+            for g in &c.layout.comps {
+                match g.kind.as_str() {
+                    "el_gate" | "el_dff" | "el_dlatch" | "el_clock" | "el_pattern" | "el_adc" | "el_dac"
+                    | "el_comparator" | "el_schmitt" => {
+                        lc.insert(g.name.as_str());
+                        has_dig = true;
+                    }
+                    "el_pwm" => {
+                        pwmc.insert(g.name.as_str());
+                    }
+                    "el_thermostat" => {
+                        thc.insert(g.name.as_str());
+                    }
+                    k if is_power_switch_kind(k) => {
+                        pwc.insert(g.name.as_str());
+                    }
+                    "el_nmos" | "el_pmos" => {
+                        cc.insert(g.name.as_str());
+                    }
+                    "el_vsource" if matches!(g.wave.as_str(), "pulse" | "fn") => {
+                        sc.insert(g.name.as_str());
+                    }
+                    _ => {}
                 }
-                "el_nmos" | "el_pmos" => {
-                    cc.insert(g.name.as_str());
-                }
-                "el_vsource" if matches!(g.wave.as_str(), "pulse" | "fn") => {
-                    sc.insert(g.name.as_str());
-                }
-                _ => {}
             }
-        }
-        if !cc.is_empty()
-            && (!sc.is_empty()
-                || lc.iter().any(|n| {
-                    c.layout.comps.iter().any(|g| g.name == *n && matches!(g.kind.as_str(), "el_clock" | "el_pattern"))
-                }))
-        {
-            has_dig = true;
-        }
-        (lc, cc, sc, has_dig)
-    } else {
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), false)
-    };
+            if !cc.is_empty()
+                && (!sc.is_empty()
+                    || lc.iter().any(|n| {
+                        c.layout
+                            .comps
+                            .iter()
+                            .any(|g| g.name == *n && matches!(g.kind.as_str(), "el_clock" | "el_pattern"))
+                    }))
+            {
+                has_dig = true;
+            }
+            (lc, pwmc, thc, pwc, cc, sc, has_dig)
+        } else {
+            (
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                false,
+            )
+        };
 
     for (i, ch) in r.channels.iter().enumerate() {
         let is_v = ch.unit == "V";
         let ln = ch.name.as_str();
-        let is_dig = logic_comps.contains(ch.comp.as_str());
-        let is_cmos = has_digital_ctx && cmos_comps.contains(ch.comp.as_str());
-        let is_stim = has_digital_ctx && stim_comps.contains(ch.comp.as_str());
+        let comp = ch.comp.as_str();
+        let is_dig = logic_comps.contains(comp);
+        let is_pwm = pwm_comps.contains(comp) && ln == "voltage";
+        let is_therm = therm_comps.contains(comp) && matches!(ln, "contacts closed" | "switching operations");
+        let is_power = power_comps.contains(comp) && is_power_switch_channel(ln);
+        let is_cmos = has_digital_ctx && cmos_comps.contains(comp);
+        let is_stim = has_digital_ctx && stim_comps.contains(comp);
+        let is_ctl = is_ctl_timing_channel(ln, &ch.unit);
         let is_bit =
             ln.strip_prefix('b').is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
         let is_logic = (is_v
@@ -164,7 +231,11 @@ fn collect_signals(r: &CaseResult) -> Vec<SigInfo> {
                 || (is_cmos && ln != "Vbs")
                 || (is_stim && ln == "voltage")
                 || (is_dig && (matches!(ln, "vout" | "q" | "qn" | "vin" | "out") || is_bit))))
-            || (is_dig && matches!(ln, "logic_out" | "logic_q" | "logic" | "state"));
+            || (is_dig && matches!(ln, "logic_out" | "logic_q" | "logic" | "state"))
+            || is_pwm
+            || is_therm
+            || is_power
+            || is_ctl;
         out.push(SigInfo {
             idx: i,
             label: format!("{}.{}", ch.comp, ch.name),

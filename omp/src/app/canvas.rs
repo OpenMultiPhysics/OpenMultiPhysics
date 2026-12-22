@@ -5506,7 +5506,7 @@ fn unique_copy_name(project: &Project, src_name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOTTOM_WIRE_CLEARANCE, merge_band_selection, ortho_route};
+    use super::{BOTTOM_WIRE_CLEARANCE, for_each_dashed_polyline_seg, merge_band_selection, ortho_route};
     use eframe::egui::{Pos2, Rect, Vec2};
     use omp::library::Side;
 

@@ -48,7 +48,7 @@ impl Workspace {
             Workspace::Geometry => "Geometry",
             Workspace::Model => "Model",
             Workspace::Study => "Study",
-            Workspace::Optimize => "Optimize",
+            Workspace::Optimize => "Case Setup & Optimization",
             Workspace::Results => "Results",
             Workspace::Live => "Live",
         }
@@ -677,7 +677,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
             RGroup::new(
                 "Define",
                 vec![
-                    RItem::large(ic::SLIDERS, "Problem", "Design variables, objectives, and constraints", RibbonAction::SetOptSub(OptSubView::Problem))
+                    RItem::large(ic::SLIDERS, "Problem", "Case setup, parameters, design variables, objectives, and constraints", RibbonAction::SetOptSub(OptSubView::Problem))
                         .sel(d.opt_sub == OptSubView::Problem),
                     RItem::large(vi::TOPOLOGY, "Topology", "SIMP / level-set structural topology optimization", RibbonAction::SetOptSub(OptSubView::Topology))
                         .sel(d.opt_sub == OptSubView::Topology),
@@ -1245,7 +1245,7 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
     let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
 
     // Reserve right side for Search Commands pill when width allows.
-    let search_w = if rect.width() > 620.0 { 184.0 } else if rect.width() > 480.0 { 32.0 } else { 0.0 };
+    let search_w = if rect.width() > 700.0 { 184.0 } else if rect.width() > 540.0 { 32.0 } else { 0.0 };
     let tabs_right = rect.right() - search_w - 8.0;
 
     let mut x = rect.left() + 8.0;

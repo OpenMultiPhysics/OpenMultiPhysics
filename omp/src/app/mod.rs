@@ -3879,7 +3879,7 @@ impl OmpApp {
         builtin.extend([
             ("Workspace", ic::MAP, "Model", format!("{m}2"), Cmd::Workspace(ribbon::Workspace::Model)),
             ("Workspace", ic::SLIDERS, "Study", format!("{m}3"), Cmd::Workspace(ribbon::Workspace::Study)),
-            ("Workspace", icons::views::OPTIMIZE, "Optimize", format!("{m}4"), Cmd::Workspace(ribbon::Workspace::Optimize)),
+            ("Workspace", icons::views::OPTIMIZE, "Case Setup & Optimization", format!("{m}4"), Cmd::Workspace(ribbon::Workspace::Optimize)),
             ("Workspace", ic::CHART, "Results", format!("{m}5"), Cmd::Workspace(ribbon::Workspace::Results)),
         ]);
         if pal_live_ok {

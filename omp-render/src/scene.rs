@@ -4303,12 +4303,12 @@ mod tests {
             assert_eq!(sc.spheres.iter().filter(|s| s.comp == 10).count(), 3);
             assert_eq!(sc.spheres.iter().filter(|s| s.comp == 11).count(), 0);
 
-            // Distinct marker shapes & colors for 's' (cube: 12 tris), 'c' (octahedron: 8 tris), 'p' (sphere)
+            // Distinct marker shapes & colors for 's' (load-cell disc + boss: 16*4 + 12*4 = 112 tris), 'c' (camera), 'p' (sphere)
             let s_tris: Vec<&WorldTri> = sc.tris.iter().filter(|t| t.comp == 30).collect();
             let c_tris: Vec<&WorldTri> = sc.tris.iter().filter(|t| t.comp == 31).collect();
             let p_sphs: Vec<&WorldSphere> = sc.spheres.iter().filter(|s| s.comp == 32).collect();
-            assert_eq!(s_tris.len(), 12);
-            assert_eq!(c_tris.len(), 8);
+            assert_eq!(s_tris.len(), 112);
+            assert_eq!(c_tris.len(), 108);
             assert_eq!(p_sphs.len(), 1);
             assert_ne!(s_tris[0].col[0], c_tris[0].col[0]);
             assert_ne!(c_tris[0].col[0], p_sphs[0].colors[0]);

@@ -10,8 +10,9 @@
 use super::icons::ui as ui_icons;
 use super::theme;
 use super::viewkit::{self, KpiItem, QSel, Qty, Trace, UnitSel, fmt2};
-use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, RichText, Sense, Vec2};
+use eframe::egui::{self, Align2, Color32, ColorImage, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use omp::cfd::viz::{DomainViz, FieldFrame};
+use omp::colormap::{self, Colormap};
 use omp::run::CaseResult;
 use std::borrow::Cow;
 
@@ -28,6 +29,18 @@ pub type Lines = Vec<Vec<[f32; 2]>>;
 /// (case, domain, frames ptr, frames len, frame) the key figures were computed for.
 type KpiKey = (usize, usize, usize, usize, usize);
 
+/// Field selected in the embedded 2D CFD slice viewer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum SliceField {
+    Speed,
+    Pressure,
+    Temperature,
+    Extra(usize),
+}
+
+/// Texture cache key for the embedded 2D CFD slice image.
+type SliceTexKey = (usize, usize, usize, usize, usize, SliceField, bool);
+
 pub struct CfdView {
     pub domain: usize,
     qs: QSel,
@@ -36,11 +49,23 @@ pub struct CfdView {
     init: Option<(usize, usize, usize, usize)>,
     /// cached per-frame `(u_max, p_min, p_max)` over fluid cells for the key figures
     kpi_cache: Option<(KpiKey, (f32, f32, f32))>,
+    /// selected scalar field in the embedded 2D slice panel
+    slice_field: SliceField,
+    /// cached GPU texture + `(min, max)` scalar range for the embedded 2D slice
+    slice_tex: Option<(SliceTexKey, TextureHandle, f32, f32)>,
 }
 
 impl Default for CfdView {
     fn default() -> Self {
-        CfdView { domain: 0, qs: QSel::default(), sel: None, init: None, kpi_cache: None }
+        CfdView {
+            domain: 0,
+            qs: QSel::default(),
+            sel: None,
+            init: None,
+            kpi_cache: None,
+            slice_field: SliceField::Speed,
+            slice_tex: None,
+        }
     }
 }
 
@@ -334,6 +359,7 @@ impl CfdView {
     pub fn reset(&mut self) {
         self.init = None;
         self.kpi_cache = None;
+        self.slice_tex = None;
         self.qs.reset();
         self.sel = None;
     }
@@ -412,6 +438,7 @@ impl CfdView {
             {
                 self.domain = i;
                 self.kpi_cache = None;
+                self.slice_tex = None;
                 self.qs.reset();
                 self.sel = None;
             }
@@ -564,7 +591,6 @@ impl CfdView {
         let salt = format!("cfd_trace_{case}_{}", self.domain);
         let vp_h = ui.available_height();
         let chart_h = (vp_h * 0.5).clamp(200.0, 420.0);
-        let qs = &mut self.qs;
 
         egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("cfd_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -601,6 +627,12 @@ impl CfdView {
                 viewkit::kpi_strip(ui, &kpis);
                 ui.add_space(4.0);
 
+                // ------------------------------------------------ 2D flow-field slice (incl. void fraction / phase extras)
+                if fr.w >= 2 && fr.h >= 2 {
+                    self.draw_slice_card(ui, case, fptr, flen, fi, d, fr, dark);
+                    ui.add_space(6.0);
+                }
+
                 if !bpf_rows.is_empty() {
                     ui.add_space(6.0);
                     draw_bpf_bars(ui, &bpf_rows, dark);
@@ -612,13 +644,230 @@ impl CfdView {
                     ui,
                     "Checked quantities",
                     None,
-                    |ui| qs.plot_controls(ui, sel_name.as_deref()),
+                    |ui| self.qs.plot_controls(ui, sel_name.as_deref()),
                     |ui| {
                         viewkit::trace_plots_by(ui, &salt, &traces, ("time", "s"), Some(fr.t), chart_h, each);
                     },
                 );
             });
         });
+    }
+    /// Renders a cached 2D slice heatmap from `fr` (speed, pressure, temperature, and any extra
+    /// scalar fields such as void fraction or phase fraction).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slice_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        case: usize,
+        fptr: usize,
+        flen: usize,
+        fi: usize,
+        d: &DomainViz,
+        fr: &FieldFrame,
+        dark: bool,
+    ) {
+        let np = fr.w * fr.h;
+        let has_speed = fr.ua.len() == np && fr.ub.len() == np;
+        let has_p = fr.p.len() == np;
+        let has_temp = fr.temp.len() == np;
+        let avail_extras: Vec<usize> = (0..d.extras.len())
+            .filter(|&i| fr.extra.get(i).is_some_and(|e| e.v.len() == np))
+            .collect();
+        // Ensure the active field exists on this frame
+        let valid = match self.slice_field {
+            SliceField::Speed => has_speed,
+            SliceField::Pressure => has_p,
+            SliceField::Temperature => has_temp,
+            SliceField::Extra(ei) => avail_extras.contains(&ei),
+        };
+        if !valid {
+            self.slice_field = if let Some(&ei) = avail_extras.iter().find(|&&i| {
+                let n = d.extras[i].name.to_ascii_lowercase();
+                n.contains("void") || n.contains("alpha") || n.contains("phase")
+            }) {
+                SliceField::Extra(ei)
+            } else if has_speed {
+                SliceField::Speed
+            } else if has_p {
+                SliceField::Pressure
+            } else if has_temp {
+                SliceField::Temperature
+            } else if let Some(&ei) = avail_extras.first() {
+                SliceField::Extra(ei)
+            } else {
+                return;
+            };
+        }
+        let field = self.slice_field;
+        let (f_name, f_unit, f_signed) = match field {
+            SliceField::Speed => ("Speed |u|", "m/s", false),
+            SliceField::Pressure => ("Pressure", "Pa", false),
+            SliceField::Temperature => ("Temperature", "K", false),
+            SliceField::Extra(ei) => {
+                let em = &d.extras[ei];
+                (em.name.as_str(), em.unit.as_str(), em.signed)
+            }
+        };
+        let u_sel = UnitSel::get(ui.ctx(), if f_unit == "-" { "" } else { f_unit });
+        let tex_key: SliceTexKey = (case, self.domain, fptr, flen, fi, field, dark);
+        let sample_val = |n: usize| -> f32 {
+            match field {
+                SliceField::Speed => {
+                    let ua = fr.ua.get(n).copied().unwrap_or(0.0);
+                    let ub = fr.ub.get(n).copied().unwrap_or(0.0);
+                    let un = fr.un.get(n).copied().unwrap_or(0.0);
+                    (ua * ua + ub * ub + un * un).sqrt()
+                }
+                SliceField::Pressure => fr.p.get(n).copied().unwrap_or(f32::NAN),
+                SliceField::Temperature => fr.temp.get(n).copied().unwrap_or(f32::NAN),
+                SliceField::Extra(ei) => fr.extra.get(ei).and_then(|e| e.v.get(n)).copied().unwrap_or(f32::NAN),
+            }
+        };
+        let cmap = if f_signed { Colormap::Coolwarm } else { Colormap::Viridis };
+        if self.slice_tex.as_ref().is_none_or(|(k0, _, _, _)| *k0 != tex_key) {
+            let (mut vmin, mut vmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            for n in 0..np {
+                if fr.solid.get(n).is_some_and(|&s| s > 127) {
+                    continue;
+                }
+                let v = sample_val(n);
+                if v.is_finite() {
+                    vmin = vmin.min(v);
+                    vmax = vmax.max(v);
+                }
+            }
+            if !vmin.is_finite() {
+                vmin = 0.0;
+                vmax = 1.0;
+            } else if f_signed {
+                let m = vmin.abs().max(vmax.abs()).max(1e-12);
+                vmin = -m;
+                vmax = m;
+            }
+            let span = (vmax - vmin).max(1e-12);
+            let solid_col = if dark { Color32::from_rgb(56, 62, 72) } else { Color32::from_rgb(132, 138, 148) };
+            let mut pixels = vec![Color32::TRANSPARENT; np];
+            // Flip vertically so y increases upward in screen coordinates
+            for j in 0..fr.h {
+                let src_row = (fr.h - 1 - j) * fr.w;
+                let dst_row = j * fr.w;
+                for i in 0..fr.w {
+                    let sidx = src_row + i;
+                    let col = if fr.solid.get(sidx).is_some_and(|&s| s > 127) {
+                        solid_col
+                    } else {
+                        let v = sample_val(sidx);
+                        if v.is_finite() {
+                            let t = ((v - vmin) / span).clamp(0.0, 1.0) as f64;
+                            let rgb = colormap::eval_rgb(cmap, t);
+                            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                        } else {
+                            Color32::from_gray(if dark { 32 } else { 220 })
+                        }
+                    };
+                    pixels[dst_row + i] = col;
+                }
+            }
+            let img = ColorImage { size: [fr.w, fr.h], source_size: Vec2::new(fr.w as f32, fr.h as f32), pixels };
+            let tex = ui.ctx().load_texture(format!("cfd_slice_{case}_{}", self.domain), img, TextureOptions::LINEAR);
+            self.slice_tex = Some((tex_key, tex, vmin, vmax));
+        }
+
+        let Some((_, tex, vmin, vmax)) = self.slice_tex.as_ref() else { return };
+        let tex_id = tex.id();
+        let (vmin, vmax) = (*vmin, *vmax);
+        let subtitle = if !d.plane.is_empty() { d.plane.as_str() } else { "2D domain slice" };
+        let mut next_field = field;
+        viewkit::viz_card(
+            ui,
+            &format!("2D Field Slice — {f_name}"),
+            Some(subtitle),
+            |ui| {
+                if has_speed {
+                    ui.selectable_value(&mut next_field, SliceField::Speed, "Speed");
+                }
+                if has_p {
+                    ui.selectable_value(&mut next_field, SliceField::Pressure, "Pressure");
+                }
+                if has_temp {
+                    ui.selectable_value(&mut next_field, SliceField::Temperature, "Temp");
+                }
+                for &ei in &avail_extras {
+                    ui.selectable_value(&mut next_field, SliceField::Extra(ei), &d.extras[ei].name);
+                }
+            },
+            |ui| {
+                let avail_w = ui.available_width().max(240.0);
+                let aspect = if d.extent[0] > 0.0 && d.extent[1] > 0.0 {
+                    (d.extent[0] / d.extent[1]) as f32
+                } else {
+                    fr.w as f32 / fr.h.max(1) as f32
+                };
+                let max_h = 300.0_f32;
+                let w = avail_w.min(max_h * aspect.clamp(0.4, 4.0)).max(180.0);
+                let h = (w / aspect.clamp(0.4, 4.0)).clamp(120.0, max_h);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                let p = ui.painter_at(rect);
+                p.image(tex_id, rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(theme::r_sm()),
+                    Stroke::new(1.0, theme::border_subtle(dark)),
+                    StrokeKind::Inside,
+                );
+                if let Some(mp) = resp.hover_pos()
+                    && rect.contains(mp)
+                {
+                    let u = ((mp.x - rect.left()) / rect.width()).clamp(0.0, 0.9999);
+                    let v = (1.0 - (mp.y - rect.top()) / rect.height()).clamp(0.0, 0.9999);
+                    let ci = (u * fr.w as f32) as usize;
+                    let cj = (v * fr.h as f32) as usize;
+                    let idx = cj.min(fr.h - 1) * fr.w + ci.min(fr.w - 1);
+                    let val_txt = if fr.solid.get(idx).is_some_and(|&s| s > 127) {
+                        "solid".to_string()
+                    } else {
+                        let raw = sample_val(idx);
+                        if raw.is_finite() {
+                            if u_sel.shown.is_empty() {
+                                fmt2(u_sel.v(raw as f64))
+                            } else {
+                                format!("{} {}", fmt2(u_sel.v(raw as f64)), u_sel.shown)
+                            }
+                        } else {
+                            "–".to_string()
+                        }
+                    };
+                    resp.on_hover_text(format!("Cell ({ci}, {cj})\n{f_name}: {val_txt}"));
+                }
+                ui.add_space(4.0);
+                // Compact horizontal colorbar legend
+                ui.horizontal(|ui| {
+                    let lo_txt = if u_sel.shown.is_empty() {
+                        fmt2(u_sel.v(vmin as f64))
+                    } else {
+                        format!("{} {}", fmt2(u_sel.v(vmin as f64)), u_sel.shown)
+                    };
+                    let hi_txt = if u_sel.shown.is_empty() {
+                        fmt2(u_sel.v(vmax as f64))
+                    } else {
+                        format!("{} {}", fmt2(u_sel.v(vmax as f64)), u_sel.shown)
+                    };
+                    ui.label(RichText::new(lo_txt).monospace().small().color(theme::ink_muted(dark)));
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(140.0, 10.0), Sense::hover());
+                    let bp = ui.painter_at(bar);
+                    let steps = 28usize;
+                    let sw = bar.width() / steps as f32;
+                    for s in 0..steps {
+                        let rgb = colormap::eval_rgb(cmap, s as f64 / (steps - 1) as f64);
+                        let sr = Rect::from_min_size(egui::pos2(bar.left() + s as f32 * sw, bar.top()), Vec2::new(sw + 0.5, bar.height()));
+                        bp.rect_filled(sr, CornerRadius::ZERO, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    }
+                    bp.rect_stroke(bar, CornerRadius::ZERO, Stroke::new(0.8, theme::border_subtle(dark)), StrokeKind::Inside);
+                    ui.label(RichText::new(hi_txt).monospace().small().color(theme::ink_muted(dark)));
+                });
+            },
+        );
+        self.slice_field = next_field;
     }
 }
 

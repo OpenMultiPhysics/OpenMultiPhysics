@@ -33,12 +33,23 @@ const MAX_TIME_PTS: usize = 6000;
 /// Samples per cycle below which the diagrams get coarse.
 const COARSE: usize = 90;
 
-/// Cylinders (with the frames of a transient run) the engine view can show.
+/// Cylinders or rotary rotors (with the frames of a transient run) the engine view can show.
 pub fn has_data(r: &CaseResult) -> bool {
-    r.kind == StudyKind::Transient
-        && r.flow.as_ref().is_some_and(|l| !l.cyls.is_empty())
-        && r.flow_frames.len() >= 3
-        && r.flow_frames[0].cyls.len() == r.flow.as_ref().map_or(0, |l| l.cyls.len())
+    if r.kind != StudyKind::Transient || r.flow_frames.len() < 3 {
+        return false;
+    }
+    let Some(l) = r.flow.as_ref() else { return false };
+    let f0 = &r.flow_frames[0];
+    if !l.cyls.is_empty() {
+        return f0.cyls.len() == l.cyls.len();
+    }
+    // rotary (Wankel) engines record their chambers per rotor
+    !l.rotors.is_empty() && f0.rotors.len() == l.rotors.len()
+}
+
+/// Engine without reciprocating cylinders: the view shows the rotary rotors instead.
+fn is_rotary(r: &CaseResult) -> bool {
+    r.flow.as_ref().is_some_and(|l| l.cyls.is_empty() && !l.rotors.is_empty())
 }
 
 /// Frame times of the run (playback).
@@ -181,6 +192,8 @@ pub struct EngineView {
     /// markers at the playback frame
     pub marks: bool,
     cache: Option<Cache>,
+    /// state of the rotary (Wankel) mode
+    rot: RotState,
 }
 
 impl Default for EngineView {
@@ -198,6 +211,7 @@ impl Default for EngineView {
             others: false,
             marks: true,
             cache: None,
+            rot: RotState::default(),
         }
     }
 }
@@ -734,11 +748,13 @@ impl EngineView {
     /// Triggers a one-frame reset of plotted cylinder diagrams.
     pub fn reset_views(&mut self) {
         self.cache = None;
+        self.rot.cache = None;
     }
 
     /// New results: forgets the choices and shows the first cylinder.
     pub fn reset(&mut self, r: &CaseResult) {
         self.cache = None;
+        self.rot.reset(r);
         let n = r.flow.as_ref().map_or(0, |l| l.cyls.len());
         self.sel = (0..n).map(|i| i == 0).collect();
         self.cycle = CycleSel::Last;
@@ -786,6 +802,10 @@ impl EngineView {
 
     /// Settings in the tree on the left.
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        if is_rotary(r) {
+            self.rot.tree(ui, r);
+            return;
+        }
         self.ensure(r.case, r);
         let dark = ui.visuals().dark_mode;
         let names = Self::names(r);
@@ -876,6 +896,10 @@ impl EngineView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
+        if is_rotary(r) {
+            self.rot.show(ui, case, r, k);
+            return;
+        }
         self.ensure(case, r);
         let Some(cache) = self.cache.take() else {
             viewkit::empty_state(
@@ -2006,5 +2030,745 @@ impl EngineView {
             }
         }
         s
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rotary (Wankel) engines
+//
+// A rotary engine records its three working chambers per rotor ([`omp::gas::viz::FlowFrame::rotors`]:
+// eccentric-shaft angle with the rotor phase, the pressure of each chamber, the temperature of the first,
+// total heat release rate and indicated torque). Chamber volumes follow from that angle and the housing
+// geometry ([`omp::gas::viz::RotaryGeo`]) with the kinematic relation of the solver. A chamber completes one
+// cycle per 1080° of eccentric-shaft rotation, and the three chambers of a rotor are 360° apart, so the work
+// of the last 1080° is the sum of ∮p dV of the three chambers. IMEP is that work per chamber over the
+// chamber displacement, power the work over the time of the window and torque the work over its angle.
+// ---------------------------------------------------------------------------------------------
+
+/// Per-frame states of a rotor, in the units of the plots.
+struct RotData {
+    name: String,
+    /// eccentric-shaft angle with phase, unwrapped [rad]
+    th: Vec<f64>,
+    /// pressure [bar] and volume [L] of the three chambers (volume empty without the compression ratio)
+    p: [Vec<f32>; 3],
+    v: [Vec<f32>; 3],
+    /// heat release rate [W]
+    q: Vec<f32>,
+    /// indicated torque (decimated) and per frame [N·m]
+    torque: Vec<[f64; 2]>,
+    tq: Vec<f32>,
+    /// eccentric-shaft speed [rpm] (decimated)
+    rpm: Vec<[f64; 2]>,
+    /// displacement per chamber [m³]
+    vd: f64,
+    e: f64,
+    r_gen: f64,
+}
+
+struct RotCache {
+    key: (usize, usize, usize),
+    t: Vec<f64>,
+    /// rotors in natural name order
+    rotors: Vec<RotData>,
+}
+
+/// Indicators of the last 1080° of eccentric-shaft rotation of a rotor.
+#[derive(Clone, Copy, Default)]
+struct RotStats {
+    /// indicated work of the three chambers [J]
+    work: f64,
+    /// [bar]
+    imep: f64,
+    /// [W]
+    power: f64,
+    /// [N·m]
+    torque: f64,
+    /// mean of the recorded indicated torque over the window [N·m]
+    torque_rec: f64,
+    /// [bar] and chamber cycle angle [deg]
+    pmax: f64,
+    pmax_deg: f64,
+    /// heat released [J]
+    q: f64,
+    /// eccentric-shaft speed [rpm]
+    rpm: f64,
+    samples: usize,
+}
+
+fn rot_cycle_deg(th: f64, j: usize) -> f64 {
+    omp::gas::rotary::RotaryRotor::cycle_deg_1080(th + (j as f64) * 2.0 * PI)
+}
+
+fn build_rot(key: (usize, usize, usize), r: &CaseResult) -> Option<RotCache> {
+    let l = r.flow.as_ref()?;
+    let n = r.flow_frames.len();
+    if n == 0 {
+        return None;
+    }
+    let t: Vec<f64> = r.flow_frames.iter().map(|f| f.t).collect();
+    let mut order: Vec<usize> = (0..l.rotors.len()).collect();
+    order.sort_by(|&a, &b| natural_cmp(&l.rotors[a].comp, &l.rotors[b].comp));
+    let mut rotors = Vec::with_capacity(order.len());
+    for ri in order {
+        let g = &l.rotors[ri];
+        let st = |i: usize| r.flow_frames[i].rotors.get(ri).copied().unwrap_or([0.0; 10]);
+        // angles that were wrapped on recording continue past the wrap
+        let mut th = Vec::with_capacity(n);
+        let (mut off, mut prev) = (0.0_f64, None::<f64>);
+        for i in 0..n {
+            let a = st(i)[0] as f64;
+            if prev.is_some_and(|pv| a - pv < -PI) {
+                off += 2.0 * PI;
+            }
+            prev = Some(a);
+            th.push(a + off);
+        }
+        let mut p: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(n));
+        let mut v: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::new());
+        let geom = (g.rc > 1.0 && g.e > 0.0 && g.r_gen > 0.0 && g.width > 0.0)
+            .then(|| omp::gas::rotary::RotaryGeom::new(g.e, g.r_gen, g.width, g.rc));
+        if geom.is_some() {
+            v.iter_mut().for_each(|x| x.reserve(n));
+        }
+        for i in 0..n {
+            let s = st(i);
+            for j in 0..3 {
+                p[j].push(s[1 + j] * 1e-5);
+                if let Some(gm) = &geom {
+                    v[j].push((gm.vol_dv(rot_cycle_deg(th[i], j).to_radians()).0 * 1e3) as f32);
+                }
+            }
+        }
+        let q: Vec<f32> = (0..n).map(|i| st(i)[5]).collect();
+        let tq: Vec<f32> = (0..n).map(|i| st(i)[6]).collect();
+        let torque: Vec<[f64; 2]> = (0..n).map(|i| [t[i], tq[i] as f64]).collect();
+        let rpm: Vec<[f64; 2]> = (0..n)
+            .filter_map(|i| {
+                let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
+                let dt = t[b] - t[a];
+                (b > a && dt > 0.0).then(|| [t[i], (th[b] - th[a]) / dt * 30.0 / PI])
+            })
+            .collect();
+        rotors.push(RotData {
+            name: g.comp.clone(),
+            th,
+            p,
+            v,
+            q,
+            torque: decimate(torque, MAX_TIME_PTS),
+            tq,
+            rpm: decimate(rpm, MAX_TIME_PTS),
+            vd: g.vd,
+            e: g.e,
+            r_gen: g.r_gen,
+        });
+    }
+    Some(RotCache { key, t, rotors })
+}
+
+/// Frames `s..=end` that span the last 1080° of eccentric-shaft rotation before frame `end`.
+fn rot_window(d: &RotData, end: usize) -> Option<(usize, usize)> {
+    let target = d.th.get(end)? - 6.0 * PI;
+    let s = (0..=end).rev().find(|&i| d.th[i] <= target)?;
+    Some((s, end))
+}
+
+fn rot_stats(t: &[f64], d: &RotData, s: usize, e: usize) -> Option<RotStats> {
+    let span = t[e] - t[s];
+    let dth = d.th[e] - d.th[s];
+    if !(span > 0.0 && dth > 0.0) {
+        return None;
+    }
+    let mut st = RotStats { rpm: dth / span * 30.0 / PI, samples: e - s + 1, ..Default::default() };
+    st.pmax = f64::NEG_INFINITY;
+    let has_v = !d.v[0].is_empty();
+    for i in s..=e {
+        for j in 0..3 {
+            let p = d.p[j][i] as f64;
+            if p > st.pmax {
+                st.pmax = p;
+                st.pmax_deg = rot_cycle_deg(d.th[i], j);
+            }
+            if has_v && i < e {
+                // bar · L = 100 J
+                st.work += 100.0 * 0.5 * (p + d.p[j][i + 1] as f64) * (d.v[j][i + 1] - d.v[j][i]) as f64;
+            }
+        }
+        if i < e {
+            let dt = t[i + 1] - t[i];
+            st.q += 0.5 * (d.q[i] + d.q[i + 1]) as f64 * dt;
+            st.torque_rec += 0.5 * (d.tq[i] + d.tq[i + 1]) as f64 * dt;
+        }
+    }
+    st.torque_rec /= span;
+    if has_v {
+        st.imep = st.work / 3.0 / d.vd.max(1e-12) * 1e-5;
+        st.power = st.work / span;
+        st.torque = st.work / dth;
+    } else {
+        st.imep = f64::NAN;
+        st.power = f64::NAN;
+        st.torque = f64::NAN;
+        st.work = f64::NAN;
+    }
+    Some(st)
+}
+
+struct RotState {
+    sel: Vec<bool>,
+    /// window of the frame under playback instead of the last 1080°
+    follow: bool,
+    /// all three chambers of a rotor instead of the first
+    all_ch: bool,
+    marks: bool,
+    loglog: bool,
+    /// p–V, p over cycle angle, torque, speed
+    plots: [bool; 4],
+    cache: Option<RotCache>,
+}
+
+impl Default for RotState {
+    fn default() -> Self {
+        RotState {
+            sel: vec![],
+            follow: false,
+            all_ch: false,
+            marks: true,
+            loglog: false,
+            plots: [true, true, true, false],
+            cache: None,
+        }
+    }
+}
+
+const ROT_PLOTS: [&str; 4] = [
+    "p–V diagram",
+    "Pressure over cycle angle",
+    "Indicated torque over time",
+    "Eccentric-shaft speed over time",
+];
+
+impl RotState {
+    fn reset(&mut self, r: &CaseResult) {
+        self.cache = None;
+        let n = r.flow.as_ref().map_or(0, |l| l.rotors.len());
+        self.sel = (0..n).map(|i| i == 0).collect();
+        self.follow = false;
+    }
+
+    fn ensure(&mut self, case: usize, r: &CaseResult) {
+        let key = (case, r.flow_frames.len(), r.flow_frames.as_ptr() as usize);
+        if self.cache.as_ref().map(|c| c.key) != Some(key) {
+            self.cache = build_rot(key, r);
+            let n = self.cache.as_ref().map_or(0, |c| c.rotors.len());
+            if self.sel.len() != n {
+                self.sel = (0..n).map(|i| i == 0).collect();
+            }
+        }
+    }
+
+    fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
+        self.ensure(r.case, r);
+        let dark = ui.visuals().dark_mode;
+        let names: Vec<String> = self.cache.as_ref().map(|c| c.rotors.iter().map(|d| d.name.clone()).collect()).unwrap_or_default();
+        if self.sel.len() != names.len() {
+            self.sel = (0..names.len()).map(|i| i == 0).collect();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::semibold("Rotors").size(12.0).color(theme::ink_primary(dark)));
+            if ui.small_button("All").clicked() {
+                self.sel.iter_mut().for_each(|s| *s = true);
+            }
+            if ui.small_button("None").clicked() {
+                self.sel.iter_mut().for_each(|s| *s = false);
+            }
+            icons::tool_button(
+                ui,
+                ui_icons::HELP,
+                14.0,
+                "Derived from the recorded chamber pressures and the eccentric-shaft angle of each rotor; chamber volumes follow from the housing geometry.\nWork is the sum of the three chambers' p dV over the last 1080° of shaft rotation; IMEP = work per chamber / chamber displacement.",
+            );
+        });
+        for (i, n) in names.iter().enumerate() {
+            ui.checkbox(&mut self.sel[i], RichText::new(n).color(viewkit::pal_text(i, dark)));
+        }
+        viewkit::section_header(ui, "Window", None);
+        ui.radio_value(&mut self.follow, false, "Last 1080° of rotation");
+        ui.radio_value(&mut self.follow, true, "1080° before playback frame")
+            .on_hover_text("Indicators and diagrams of the cycle that ends at the current playback frame");
+        ui.checkbox(&mut self.all_ch, "All three chambers")
+            .on_hover_text("Each chamber of a rotor is 360° of shaft rotation behind the previous one; they trace the same cycle");
+        ui.checkbox(&mut self.marks, "Markers at playback frame");
+        viewkit::section_header(ui, "Plots", None);
+        for (i, n) in ROT_PLOTS.iter().enumerate() {
+            ui.checkbox(&mut self.plots[i], *n);
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
+        self.ensure(case, r);
+        let Some(cache) = self.cache.take() else {
+            viewkit::empty_state(
+                ui,
+                ui_icons::CHART,
+                "No rotary engine states",
+                "Run a transient study with Rotary Rotor components to inspect p–V diagrams and cycle indicators.",
+            );
+            return;
+        };
+        self.body(ui, r, k.min(cache.t.len().saturating_sub(1)), &cache);
+        self.cache = Some(cache);
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, r: &CaseResult, k: usize, c: &RotCache) {
+        let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let u_bar = UnitSel::get(&ctx, "bar");
+        let u_kw = UnitSel::get(&ctx, "kW");
+        let u_nm = UnitSel::get(&ctx, "N·m");
+        let u_deg = UnitSel::get(&ctx, "deg");
+        let n = c.t.len();
+        let end = if self.follow { k } else { n - 1 };
+        let wins: Vec<Option<(usize, usize)>> = c.rotors.iter().map(|d| rot_window(d, end)).collect();
+        let stats: Vec<Option<RotStats>> =
+            c.rotors.iter().zip(&wins).map(|(d, w)| w.and_then(|(s, e)| rot_stats(&c.t, d, s, e))).collect();
+        let sel: Vec<usize> = (0..c.rotors.len()).filter(|i| self.sel.get(*i).copied().unwrap_or(false)).collect();
+        let has_vol = c.rotors.iter().any(|d| !d.v[0].is_empty());
+        let nst = stats.iter().flatten().count();
+
+        // totals over all rotors of the engine
+        let (mut w, mut pw, mut tq, mut tq_rec, mut q, mut vd, mut rpm) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut pmax, mut pmax_deg) = (f64::NEG_INFINITY, f64::NAN);
+        for (d, s) in c.rotors.iter().zip(&stats) {
+            let Some(s) = s else { continue };
+            w += s.work;
+            pw += s.power;
+            tq += s.torque;
+            tq_rec += s.torque_rec;
+            q += s.q;
+            vd += d.vd;
+            rpm += s.rpm;
+            if s.pmax > pmax {
+                pmax = s.pmax;
+                pmax_deg = s.pmax_deg;
+            }
+        }
+        let have = nst > 0;
+        let imep = if have && has_vol && vd > 1e-12 { w / 3.0 / vd * 1e-5 } else { f64::NAN };
+        let eta = if have && has_vol && q > 1e-3 { w / q * 100.0 } else { f64::NAN };
+        let rpm = if have { rpm / nst as f64 } else { f64::NAN };
+        let fmt_opt = |v: f64| if v.is_finite() { fmt2(v) } else { "–".to_string() };
+        let tq_note = if have && tq_rec.is_finite() {
+            format!("recorded mean {} {}", fmt2(u_nm.v(tq_rec)), u_nm.shown)
+        } else {
+            String::new()
+        };
+        let pmax_note = if pmax_deg.is_finite() {
+            format!("at {} {}", fmt2(u_deg.v(pmax_deg)), u_deg.shown)
+        } else {
+            String::new()
+        };
+        let speed_note = format!("{} rotor · {} chambers", c.rotors.len(), 3 * c.rotors.len());
+        let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
+            viewkit::KpiItem::new("Eccentric-shaft speed", fmt_opt(rpm), "rpm").with_note(&speed_note, None),
+            {
+                let item = viewkit::KpiItem::new(
+                    "Indicated torque",
+                    fmt_opt(if has_vol { u_nm.v(tq) } else { f64::NAN }),
+                    &u_nm.shown,
+                );
+                if !tq_note.is_empty() { item.with_note(&tq_note, None) } else { item }
+            },
+            viewkit::KpiItem::new("IMEP", fmt_opt(u_bar.v(imep)), &u_bar.shown),
+            viewkit::KpiItem::new(
+                "Indicated power",
+                fmt_opt(if have && has_vol { u_kw.v(pw * 1e-3) } else { f64::NAN }),
+                &u_kw.shown,
+            ),
+            viewkit::KpiItem::new("Indicated efficiency", fmt_opt(eta), "%").with_note("work / heat release", None),
+            {
+                let item = viewkit::KpiItem::new(
+                    "Peak pressure",
+                    fmt_opt(if pmax.is_finite() { u_bar.v(pmax) } else { f64::NAN }),
+                    &u_bar.shown,
+                );
+                if !pmax_note.is_empty() { item.with_note(&pmax_note, None) } else { item }
+            },
+        ];
+        if !have {
+            // keep the strip honest: nothing complete yet
+            kpis.truncate(1);
+        }
+        let tf = viewkit::TimeFormat::for_span(c.t[0], c.t[n - 1], n);
+        let sub = format!("{} · t = {}", r.case_name, tf.fmt_with_unit(c.t[k]));
+        let first_sel = sel.first().copied();
+
+        egui::Frame::new()
+            .fill(theme::page_fill(dark))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                egui::ScrollArea::vertical().id_salt("engine_rot_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    let avail_w = (ui.available_width() - 2.0).max(240.0);
+                    viewkit::kpi_strip(ui, &kpis);
+                    if !have {
+                        viewkit::status_banner(
+                            ui,
+                            Severity::Warn,
+                            "The run covers less than 1080° of eccentric-shaft rotation (one chamber cycle): indicators are not available, the diagrams show the recorded part.",
+                        );
+                        ui.add_space(6.0);
+                    } else if !has_vol {
+                        viewkit::status_banner(
+                            ui,
+                            Severity::Warn,
+                            "These results do not carry the compression ratio of the rotors (written by an older version): p–V diagram, IMEP, work and power need a new run.",
+                        );
+                        ui.add_space(6.0);
+                    } else if let Some(s) = stats.iter().flatten().find(|s| s.samples < 6 * 90 / 2) {
+                        viewkit::status_banner(
+                            ui,
+                            Severity::Warn,
+                            &format!(
+                                "Only {} samples in 1080° of rotation: reduce the output interval of the study for smooth diagrams and accurate IMEP.",
+                                s.samples
+                            ),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    let gap = 10.0;
+                    let wide = avail_w >= 780.0;
+                    let col_w = if wide { ((avail_w - gap) * 0.5).floor() } else { avail_w };
+                    let h = 235.0_f32;
+                    let ca_axis = Id::unique("engine_rot_ca_axis");
+                    let time_axis = Id::unique("engine_rot_time_axis");
+
+                    let mut cards: Vec<Option<usize>> = vec![None];
+                    cards.extend((0..ROT_PLOTS.len()).filter(|&i| self.plots[i]).map(Some));
+                    for row in cards.chunks(if wide { 2 } else { 1 }) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for card in row {
+                                ui.vertical(|ui| {
+                                    ui.set_width(col_w);
+                                    ui.set_max_width(col_w);
+                                    match card {
+                                        None => {
+                                            viewkit::viz_card_with(
+                                                ui,
+                                                "Rotor and housing",
+                                                Some(&sub),
+                                                self,
+                                                |_, _| {},
+                                                |ui, this| {
+                                                    let inner_w = ui.available_width().max(180.0);
+                                                    this.schematic(ui, c, first_sel, k, inner_w, h + 40.0, dark);
+                                                },
+                                            );
+                                        }
+                                        Some(pi) => {
+                                            let pi = *pi;
+                                            viewkit::chart_card_with(
+                                                ui,
+                                                ROT_PLOTS[pi],
+                                                None,
+                                                self,
+                                                |ui, this| {
+                                                    if pi == 0 {
+                                                        ui.checkbox(&mut this.loglog, "Log–log");
+                                                    }
+                                                },
+                                                |ui, this| {
+                                                    let inner_w = ui.available_width().max(180.0);
+                                                    let spec = this.spec(
+                                                        pi, c, &sel, &wins, k, ca_axis, time_axis, dark,
+                                                    );
+                                                    draw_plot(ui, spec, inner_w, h);
+                                                },
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
+                    if sel.is_empty() {
+                        viewkit::empty_state(
+                            ui,
+                            ui_icons::CHART,
+                            "No rotors selected",
+                            "Tick one or more rotors in the sidebar on the left.",
+                        );
+                    }
+                    self.table(ui, c, &stats);
+                });
+            });
+    }
+
+    /// Per-rotor indicator table with a total row.
+    fn table(&self, ui: &mut egui::Ui, c: &RotCache, stats: &[Option<RotStats>]) {
+        let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let u_bar = UnitSel::get(&ctx, "bar");
+        let u_kw = UnitSel::get(&ctx, "kW");
+        let u_nm = UnitSel::get(&ctx, "N·m");
+        let u_deg = UnitSel::get(&ctx, "deg");
+        let f = |v: f64| if v.is_finite() { fmt2(v) } else { "–".to_string() };
+        egui::Grid::new("engine_rot_table").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+            for h in [
+                "Rotor".to_string(),
+                format!("IMEP [{}]", u_bar.shown),
+                "Work [J]".to_string(),
+                format!("Power [{}]", u_kw.shown),
+                format!("Torque [{}]", u_nm.shown),
+                format!("Peak p [{}]", u_bar.shown),
+                format!("at [{}]", u_deg.shown),
+                "Efficiency [%]".to_string(),
+            ] {
+                ui.label(theme::semibold(&h).size(12.0).color(theme::ink_primary(dark)));
+            }
+            ui.end_row();
+            let (mut w, mut pw, mut tq) = (0.0, 0.0, 0.0);
+            for (i, (d, s)) in c.rotors.iter().zip(stats).enumerate() {
+                ui.label(RichText::new(&d.name).color(viewkit::pal_text(i, dark)));
+                match s {
+                    Some(s) => {
+                        w += s.work;
+                        pw += s.power;
+                        tq += s.torque;
+                        let eta = if s.q > 1e-3 { s.work / s.q * 100.0 } else { f64::NAN };
+                        for v in [
+                            u_bar.v(s.imep),
+                            s.work,
+                            u_kw.v(s.power * 1e-3),
+                            u_nm.v(s.torque),
+                            u_bar.v(s.pmax),
+                            u_deg.v(s.pmax_deg),
+                            eta,
+                        ] {
+                            ui.label(f(v));
+                        }
+                    }
+                    None => {
+                        for _ in 0..7 {
+                            ui.label("–");
+                        }
+                    }
+                }
+                ui.end_row();
+            }
+            if c.rotors.len() > 1 {
+                ui.label(theme::semibold("Total").size(12.0));
+                ui.label("");
+                ui.label(f(w));
+                ui.label(f(u_kw.v(pw * 1e-3)));
+                ui.label(f(u_nm.v(tq)));
+                for _ in 0..3 {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spec(
+        &self,
+        pi: usize,
+        c: &RotCache,
+        sel: &[usize],
+        wins: &[Option<(usize, usize)>],
+        k: usize,
+        ca_axis: Id,
+        time_axis: Id,
+        dark: bool,
+    ) -> PlotSpec {
+        let mut s = PlotSpec {
+            salt: "engine_rot_plot",
+            x: ("", ""),
+            y: ("", ""),
+            log: (false, false),
+            group: None,
+            lines: vec![],
+            marks: vec![],
+            vrefs: vec![],
+            now_x: None,
+            loop_tip: false,
+        };
+        let chambers: &[usize] = if self.all_ch { &[0, 1, 2] } else { &[0] };
+        // frames of the shown window of a rotor (everything when no complete window exists)
+        let range = |i: usize| wins[i].map_or(0..c.t.len(), |(a, b)| a..b + 1);
+        match pi {
+            0 => {
+                s.salt = "engine_rot_pv";
+                s.x = ("volume", "L");
+                s.y = ("pressure", "bar");
+                s.log = (self.loglog, self.loglog);
+                s.loop_tip = true;
+                for &i in sel {
+                    let d = &c.rotors[i];
+                    if d.v[0].is_empty() {
+                        continue;
+                    }
+                    for &j in chambers {
+                        s.lines.push(PLine {
+                            name: if chambers.len() > 1 { format!("{} ch{}", d.name, j + 1) } else { d.name.clone() },
+                            color: viewkit::pal_for(i, dark),
+                            width: if j == 0 { 2.0 } else { 1.2 },
+                            dashed: j > 0,
+                            pts: range(i).map(|q| [d.v[j][q] as f64, d.p[j][q] as f64]).collect(),
+                            track: false,
+                        });
+                        if self.marks {
+                            s.marks.push(([d.v[j][k] as f64, d.p[j][k] as f64], viewkit::pal_for(i, dark), None));
+                        }
+                    }
+                }
+            }
+            1 => {
+                s.salt = "engine_rot_p";
+                s.x = ("cycle angle (0 = firing TDC)", "deg");
+                s.y = ("pressure", "bar");
+                s.group = Some(ca_axis);
+                s.vrefs = vec![(0.0, "TDC"), (270.0, "BDC"), (-270.0, "BDC")];
+                for &i in sel {
+                    let d = &c.rotors[i];
+                    for &j in chambers {
+                        // one curve per pass through the angle range
+                        let mut seg: Vec<[f64; 2]> = vec![];
+                        let mut first = true;
+                        let flush = |seg: &mut Vec<[f64; 2]>, first: &mut bool, s: &mut PlotSpec| {
+                            if seg.is_empty() {
+                                return;
+                            }
+                            s.lines.push(PLine {
+                                name: if *first {
+                                    if chambers.len() > 1 { format!("{} ch{}", d.name, j + 1) } else { d.name.clone() }
+                                } else {
+                                    String::new()
+                                },
+                                color: viewkit::pal_for(i, dark),
+                                width: if j == 0 { 2.0 } else { 1.2 },
+                                dashed: j > 0,
+                                pts: std::mem::take(seg),
+                                track: false,
+                            });
+                            *first = false;
+                        };
+                        for q in range(i) {
+                            let a = rot_cycle_deg(d.th[q], j);
+                            if seg.last().is_some_and(|l| (a - l[0]).abs() > 300.0) {
+                                flush(&mut seg, &mut first, &mut s);
+                            }
+                            seg.push([a, d.p[j][q] as f64]);
+                        }
+                        flush(&mut seg, &mut first, &mut s);
+                        if self.marks {
+                            s.marks.push((
+                                [rot_cycle_deg(d.th[k], j), d.p[j][k] as f64],
+                                viewkit::pal_for(i, dark),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+            2 | 3 => {
+                let torque = pi == 2;
+                s.salt = if torque { "engine_rot_torque" } else { "engine_rot_speed" };
+                s.x = ("time", "s");
+                s.y = if torque { ("indicated torque", "N·m") } else { ("speed", "rpm") };
+                s.group = Some(time_axis);
+                s.now_x = Some(c.t[k]);
+                for &i in sel {
+                    let d = &c.rotors[i];
+                    s.lines.push(PLine {
+                        name: d.name.clone(),
+                        color: viewkit::pal_for(i, dark),
+                        width: 1.6,
+                        dashed: false,
+                        pts: if torque { d.torque.clone() } else { d.rpm.clone() },
+                        track: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+        s
+    }
+
+    /// Housing contour, rotor and eccentric shaft at the angle of the playback frame, with the chamber
+    /// pressures and volumes of the first selected rotor.
+    #[allow(clippy::too_many_arguments)]
+    fn schematic(&self, ui: &mut egui::Ui, c: &RotCache, rotor: Option<usize>, k: usize, w: f32, h: f32, dark: bool) {
+        let (resp, p) = ui.allocate_painter(Vec2::new(w, h.max(200.0)), Sense::hover());
+        let rect = resp.rect;
+        let rr = CornerRadius::same(theme::r_sm());
+        p.rect_filled(rect, rr, theme::canvas_fill(dark));
+        p.rect_stroke(rect, rr, Stroke::new(1.0, theme::border_subtle(dark)), StrokeKind::Inside);
+        let p = p.with_clip_rect(rect);
+        let Some(i) = rotor.or(if c.rotors.is_empty() { None } else { Some(0) }) else { return };
+        let d = &c.rotors[i];
+        if !(d.e > 0.0 && d.r_gen > 0.0) {
+            return;
+        }
+        let ink = theme::ink_primary(dark);
+        let muted = theme::ink_muted(dark);
+        let col = viewkit::pal_for(i, dark);
+        // fit the housing (half extent R + e) into the area right of the read-out
+        let readout_w = 150.0_f32.min(rect.width() * 0.4);
+        let area = Rect::from_min_max(Pos2::new(rect.left() + readout_w, rect.top()), rect.max).shrink(14.0);
+        let half = (d.r_gen + d.e) * 1.04;
+        let sc = (area.width().min(area.height()) * 0.5) as f64 / half;
+        let ctr = area.center();
+        let to = |x: f64, y: f64| Pos2::new(ctr.x + (x * sc) as f32, ctr.y - (y * sc) as f32);
+        let n = 120;
+        let housing: Vec<Pos2> = (0..n)
+            .map(|q| {
+                let [u, v] = omp::gas::rotary::epitrochoid_point(d.e, d.r_gen, 2.0 * PI * q as f64 / n as f64);
+                to(u, v)
+            })
+            .collect();
+        p.add(egui::Shape::closed_line(housing, Stroke::new(2.0, muted)));
+        let th = d.th[k];
+        let (rot_s, rot_c) = (th / 3.0).sin_cos();
+        let (cx, cy) = (d.e * th.cos(), d.e * th.sin());
+        let rotor_pts: Vec<Pos2> = omp::gas::rotary::rotor_flank_points(d.e, d.r_gen, 0.0, 180)
+            .into_iter()
+            .map(|[x, y]| to(cx + rot_c * x - rot_s * y, cy + rot_s * x + rot_c * y))
+            .collect();
+        p.add(egui::Shape::convex_polygon(
+            rotor_pts,
+            col.gamma_multiply(0.22),
+            Stroke::new(2.0, col),
+        ));
+        // eccentric shaft, rotor centre and the eccentric arm
+        p.line_segment([to(0.0, 0.0), to(cx, cy)], Stroke::new(1.5, ink));
+        p.circle_filled(to(0.0, 0.0), 4.0, ink);
+        p.circle_stroke(to(cx, cy), 5.0, Stroke::new(1.5, ink));
+        // read-out
+        let f_lbl = theme::font_semibold(12.0);
+        let f_min = FontId::proportional(theme::FONT_MIN);
+        let mut y = rect.top() + 10.0;
+        let x = rect.left() + 10.0;
+        let line = |p: &egui::Painter, y: &mut f32, txt: String, f: FontId, c: Color32| {
+            let r = p.text(Pos2::new(x, *y), Align2::LEFT_TOP, txt, f, c);
+            *y += r.height() + 3.0;
+        };
+        line(&p, &mut y, d.name.clone(), f_lbl, col);
+        line(&p, &mut y, format!("shaft angle {:.0}°", th.to_degrees()), f_min.clone(), ink);
+        for j in 0..3 {
+            let vtxt = if d.v[j].is_empty() { String::new() } else { format!(", {:.0} cm³", d.v[j][k] * 1e3) };
+            line(
+                &p,
+                &mut y,
+                format!("ch{}: {:.1} bar{}", j + 1, d.p[j][k], vtxt),
+                f_min.clone(),
+                muted,
+            );
+        }
+        line(&p, &mut y, format!("{:.0}° of cycle (ch1)", rot_cycle_deg(th, 0)), f_min, muted);
     }
 }

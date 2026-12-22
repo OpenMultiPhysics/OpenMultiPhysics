@@ -8,60 +8,37 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
+use omp_ipc::shm::{
+    DEFAULT_SHM_TOTAL_BYTES, MAX_SHM_TOTAL_BYTES, MIN_SHM_TOTAL_BYTES, SHM_THRESHOLD_BYTES, ShmRx, ShmTx,
+};
+use omp_ipc::spawn;
+
 /// Folders searched for the unified multi-call `omp-gpu` helper (`OMP_GPU_DIR`, `lib/gpu`,
 /// package roots, and workspace `target/{dist,release,debug}`).
 pub fn gpu_search_dirs() -> Vec<PathBuf> {
-    let mut v = vec![];
-    if let Some(d) = std::env::var_os("OMP_GPU_DIR")
-        && !d.is_empty()
-    {
-        v.push(PathBuf::from(d));
-    }
-    for r in crate::platform::roots() {
-        v.push(r.join("lib").join("gpu"));
-        v.push(r.clone());
-    }
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
-    v
+    omp_ipc::locate::gpu_search_dirs()
 }
 
 /// Path of the unified multi-call `omp-gpu` helper executable, if installed.
 pub fn locate_gpu() -> Option<PathBuf> {
-    let file = if cfg!(windows) { "omp-gpu.exe" } else { "omp-gpu" };
-    gpu_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+    omp_ipc::locate::locate_gpu()
 }
 
 /// Folders searched for the standalone `omp-lbm` helper (`OMP_LBM_DIR`, `lib/lbm`, package roots,
 /// and workspace `target/{dist,release,debug}`).
 pub fn lbm_search_dirs() -> Vec<PathBuf> {
-    let mut v = vec![];
-    if let Some(d) = std::env::var_os("OMP_LBM_DIR")
-        && !d.is_empty()
-    {
-        v.push(PathBuf::from(d));
-    }
-    for r in crate::platform::roots() {
-        v.push(r.join("lib").join("lbm"));
-        v.push(r.clone());
-    }
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
-    v
+    omp_ipc::locate::helper_search_dirs("OMP_LBM_DIR", "lbm")
 }
 
 /// Path of the standalone `omp-lbm` Protocol v3 helper executable, if installed.
 pub fn locate_lbm_standalone() -> Option<PathBuf> {
-    let file = if cfg!(windows) { "omp-lbm.exe" } else { "omp-lbm" };
-    lbm_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+    omp_ipc::locate::locate_helper_standalone("OMP_LBM_DIR", "lbm", "omp-lbm")
 }
 
 /// Path of the `omp-lbm` Protocol v3 helper executable (or the unified `omp-gpu` fallback), if installed.
@@ -70,10 +47,7 @@ pub fn locate_lbm() -> Option<PathBuf> {
 }
 
 fn resolve_lbm_cmd() -> Option<(PathBuf, Option<&'static str>)> {
-    if let Some(path) = locate_lbm_standalone() {
-        return Some((path, None));
-    }
-    locate_gpu().map(|path| (path, Some("lbm")))
+    omp_ipc::locate::resolve_helper_cmd("OMP_LBM_DIR", "lbm", "omp-lbm", "lbm")
 }
 
 enum Msg {
@@ -224,16 +198,6 @@ pub(crate) fn write_f32_le<W: Write>(w: &mut W, data: &[f32]) -> std::io::Result
     }
 }
 
-/// Payloads at or above this byte size (4 KB) use shared-memory bulk transport when attached.
-const SHM_THRESHOLD_BYTES: usize = 4096;
-
-/// Default total backing-file size in bytes (32 MB sparse file = 16 MB per direction).
-const DEFAULT_SHM_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-const MIN_SHM_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SHM_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
-const SHM_PAGE_ALIGN: usize = 4096;
-const SHM_PAYLOAD_ALIGN: usize = 16;
-
 /// Max number of recycled bulk payload `Vec<u8>` buffers kept per helper (avoids repeated OS
 /// page faults for multi-MB `FIELD`/`VOLUME`/`IBMF`/`PART` replies without unbounded retention).
 const BIN_POOL_MAX_BUFS: usize = 4;
@@ -250,307 +214,6 @@ fn shm_total_bytes_env() -> usize {
         },
         Err(_) => DEFAULT_SHM_TOTAL_BYTES,
     })
-}
-
-#[inline]
-const fn shm_align_up(n: usize, align: usize) -> usize {
-    (n + (align - 1)) & !(align - 1)
-}
-
-mod shm_ipc {
-    use super::{
-        MAX_SHM_TOTAL_BYTES, MIN_SHM_TOTAL_BYTES, SHM_PAGE_ALIGN, SHM_PAYLOAD_ALIGN, SHM_THRESHOLD_BYTES, shm_align_up,
-    };
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering, fence};
-    use std::sync::{Arc, Mutex};
-
-    #[cfg(unix)]
-    mod os_map {
-        use std::ffi::c_void;
-        use std::fs::File;
-        use std::io;
-        use std::os::fd::AsRawFd;
-
-        pub struct RawMap {
-            pub ptr: *mut u8,
-            pub len: usize,
-        }
-
-        pub fn map_file(file: &File, len: usize) -> io::Result<RawMap> {
-            let fd = file.as_raw_fd();
-            // SAFETY: `fd` is an open read/write file descriptor of length >= `len`, `len > 0`.
-            let ptr = unsafe {
-                libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
-            };
-            if ptr.is_null() || ptr == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(RawMap { ptr: ptr.cast::<u8>(), len })
-        }
-
-        impl Drop for RawMap {
-            fn drop(&mut self) {
-                if !self.ptr.is_null() && self.len > 0 {
-                    // SAFETY: `ptr` and `len` come from a successful `libc::mmap` call.
-                    unsafe {
-                        let _ = libc::munmap(self.ptr.cast::<c_void>(), self.len);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    mod os_map {
-        use std::ffi::c_void;
-        use std::fs::File;
-        use std::io;
-        use std::os::windows::io::AsRawHandle;
-
-        const PAGE_READWRITE: u32 = 0x04;
-        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CreateFileMappingW(
-                h_file: *mut c_void,
-                lp_file_mapping_attributes: *mut c_void,
-                fl_protect: u32,
-                dw_maximum_size_high: u32,
-                dw_maximum_size_low: u32,
-                lp_name: *const u16,
-            ) -> *mut c_void;
-            fn MapViewOfFile(
-                h_file_mapping_object: *mut c_void,
-                dw_desired_access: u32,
-                dw_file_offset_high: u32,
-                dw_file_offset_low: u32,
-                dw_number_of_bytes_to_map: usize,
-            ) -> *mut c_void;
-            fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
-            fn CloseHandle(h_object: *mut c_void) -> i32;
-        }
-
-        pub struct RawMap {
-            pub ptr: *mut u8,
-            pub len: usize,
-            handle: *mut c_void,
-        }
-
-        pub fn map_file(file: &File, len: usize) -> io::Result<RawMap> {
-            let h_file = file.as_raw_handle().cast::<c_void>();
-            let len_u64 = len as u64;
-            let hi = (len_u64 >> 32) as u32;
-            let lo = (len_u64 & 0xFFFF_FFFF) as u32;
-            // SAFETY: `h_file` is a valid open read/write file handle of size >= `len`.
-            let handle =
-                unsafe { CreateFileMappingW(h_file, std::ptr::null_mut(), PAGE_READWRITE, hi, lo, std::ptr::null()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `handle` is a valid file-mapping handle of size >= `len`.
-            let ptr = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len) };
-            if ptr.is_null() {
-                let err = io::Error::last_os_error();
-                // SAFETY: `handle` is non-null and owned here.
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return Err(err);
-            }
-            Ok(RawMap { ptr: ptr.cast::<u8>(), len, handle })
-        }
-
-        impl Drop for RawMap {
-            fn drop(&mut self) {
-                if !self.ptr.is_null() {
-                    // SAFETY: `ptr` came from a successful `MapViewOfFile`.
-                    unsafe {
-                        let _ = UnmapViewOfFile(self.ptr.cast::<c_void>());
-                    }
-                }
-                if !self.handle.is_null() {
-                    // SAFETY: `handle` came from a successful `CreateFileMappingW`.
-                    unsafe {
-                        let _ = CloseHandle(self.handle);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    mod os_map {
-        use std::fs::File;
-        use std::io;
-
-        pub struct RawMap {
-            pub ptr: *mut u8,
-            pub len: usize,
-        }
-
-        pub fn map_file(_file: &File, _len: usize) -> io::Result<RawMap> {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "shared-memory mmap transport is not supported on this target",
-            ))
-        }
-    }
-
-    struct ShmMapping {
-        map: os_map::RawMap,
-        _file: File,
-        half_bytes: usize,
-        path: Mutex<Option<PathBuf>>,
-    }
-
-    // SAFETY: `ShmTx` accesses only Region A `[0 .. half_bytes)` on the `Helper` thread,
-    // and `ShmRx` accesses only Region B `[half_bytes .. 2 * half_bytes)` on `omp-lbm-stdout`.
-    unsafe impl Send for ShmMapping {}
-    unsafe impl Sync for ShmMapping {}
-
-    impl Drop for ShmMapping {
-        fn drop(&mut self) {
-            if let Ok(mut guard) = self.path.lock()
-                && let Some(p) = guard.take()
-            {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-
-    /// Host -> Helper Region A writer (owned exclusively by [`super::Helper`]).
-    pub(super) struct ShmTx {
-        mapping: Arc<ShmMapping>,
-        cursor: usize,
-    }
-
-    /// Helper -> Host Region B reader (owned exclusively by the `omp-lbm-stdout` thread).
-    pub(super) struct ShmRx {
-        mapping: Arc<ShmMapping>,
-    }
-
-    pub(super) fn create(total_bytes: usize) -> io::Result<(ShmTx, ShmRx, PathBuf)> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let half =
-            shm_align_up((total_bytes / 2).max(MIN_SHM_TOTAL_BYTES / 2), SHM_PAGE_ALIGN).min(MAX_SHM_TOTAL_BYTES / 2);
-        let total = half * 2;
-        let pid = std::process::id();
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("omp_lbm_shm_{pid}_{id}.bin"));
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
-        file.set_len(total as u64)?;
-        let map = os_map::map_file(&file, total)?;
-        let mapping = Arc::new(ShmMapping { map, _file: file, half_bytes: half, path: Mutex::new(Some(path.clone())) });
-        Ok((ShmTx { mapping: mapping.clone(), cursor: 0 }, ShmRx { mapping }, path))
-    }
-
-    impl ShmTx {
-        #[inline]
-        pub(super) fn total_bytes(&self) -> usize {
-            self.mapping.map.len
-        }
-
-        #[inline]
-        pub(super) fn reset_cursor(&mut self) {
-            self.cursor = 0;
-        }
-
-        #[inline]
-        pub(super) fn can_ever_fit(&self, byte_len: usize) -> bool {
-            byte_len >= SHM_THRESHOLD_BYTES && shm_align_up(byte_len, SHM_PAYLOAD_ALIGN) <= self.mapping.half_bytes
-        }
-
-        #[inline]
-        pub(super) fn can_fit_at_cursor(&self, byte_len: usize) -> bool {
-            let aligned = shm_align_up(byte_len, SHM_PAYLOAD_ALIGN);
-            self.cursor.checked_add(aligned).is_some_and(|end| end <= self.mapping.half_bytes)
-        }
-
-        /// Unlinks the backing file early on Unix once both processes hold open `mmap` views,
-        /// preventing leaked temp files even on abrupt `SIGKILL`.
-        #[cfg(unix)]
-        pub(super) fn unlink_backing_file(&self) {
-            if let Ok(mut guard) = self.mapping.path.lock()
-                && let Some(p) = guard.take()
-            {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-
-        /// Writes `data` in little-endian `f32` wire order into Region A at `self.cursor`.
-        pub(super) fn write_f32(&mut self, data: &[f32]) -> Option<(usize, usize)> {
-            let byte_len = data.len().checked_mul(4)?;
-            if byte_len < SHM_THRESHOLD_BYTES {
-                return None;
-            }
-            let aligned = shm_align_up(byte_len, SHM_PAYLOAD_ALIGN);
-            let offset = self.cursor;
-            let end = offset.checked_add(aligned)?;
-            if end > self.mapping.half_bytes {
-                return None;
-            }
-            // SAFETY: Region A `[0..half_bytes)` is written exclusively by `ShmTx`.
-            let dst = unsafe { std::slice::from_raw_parts_mut(self.mapping.map.ptr.add(offset), byte_len) };
-            #[cfg(target_endian = "little")]
-            {
-                dst.copy_from_slice(bytemuck::cast_slice(data));
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                for (chunk, &v) in dst.chunks_exact_mut(4).zip(data.iter()) {
-                    chunk.copy_from_slice(&v.to_le_bytes());
-                }
-            }
-            fence(Ordering::Release);
-            self.cursor = end;
-            Some((offset, byte_len))
-        }
-    }
-
-    impl ShmRx {
-        /// Copies `len` bytes from Region B `[offset .. offset + len)` into `dst`.
-        pub(super) fn read_into(&self, offset: usize, len: usize, dst: &mut Vec<u8>) -> bool {
-            let Some(end) = offset.checked_add(len) else {
-                return false;
-            };
-            if end > self.mapping.half_bytes {
-                return false;
-            }
-            fence(Ordering::Acquire);
-            dst.resize(len, 0);
-            if len > 0 {
-                let abs_off = self.mapping.half_bytes + offset;
-                // SAFETY: `abs_off + len <= 2 * half_bytes == map.len` and `omp-lbm` finished
-                // writing Region B before emitting the stdout `@@OMP SHM` descriptor.
-                let src = unsafe { std::slice::from_raw_parts(self.mapping.map.ptr.add(abs_off), len) };
-                dst.copy_from_slice(src);
-            }
-            true
-        }
-
-        #[cfg(test)]
-        pub(super) fn write_region_b_for_test(&self, offset: usize, bytes: &[u8]) {
-            assert!(offset + bytes.len() <= self.mapping.half_bytes);
-            let abs_off = self.mapping.half_bytes + offset;
-            // SAFETY: test-only write into valid Region B bounds.
-            let dst = unsafe { std::slice::from_raw_parts_mut(self.mapping.map.ptr.add(abs_off), bytes.len()) };
-            dst.copy_from_slice(bytes);
-            fence(Ordering::Release);
-        }
-
-        #[cfg(test)]
-        pub(super) fn read_region_a_for_test(&self, offset: usize, len: usize) -> Vec<u8> {
-            assert!(offset + len <= self.mapping.half_bytes);
-            fence(Ordering::Acquire);
-            // SAFETY: test-only read from valid Region A bounds.
-            let src = unsafe { std::slice::from_raw_parts(self.mapping.map.ptr.add(offset), len) };
-            src.to_vec()
-        }
-    }
 }
 
 fn take_pooled_buf(pool: &Arc<Mutex<Vec<Vec<u8>>>>, len: usize) -> Vec<u8> {
@@ -609,39 +272,13 @@ pub struct Helper {
     pipelined_bytes: usize,
     gpu_slot: Option<(usize, usize)>,
     gpu_permit: Option<GpuStepPermit>,
-    shm_tx: Option<shm_ipc::ShmTx>,
-    shm_rx_slot: Arc<OnceLock<shm_ipc::ShmRx>>,
+    shm_tx: Option<ShmTx>,
+    shm_rx_slot: Arc<OnceLock<ShmRx>>,
     /// Persistent scratch buffer for outgoing command formatting and small inline payloads.
     write_buf: Vec<u8>,
     /// Persistent scratch buffer for incoming decode helpers / recycled bulk payload pool.
     read_buf: Vec<u8>,
     bin_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-}
-
-/// Strips ANSI escapes and carriage returns of an `omp-lbm` console line.
-fn clean(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            // CSI: ESC [ … final byte
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if d.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if c == '\r' {
-            out.clear();
-            continue;
-        }
-        out.push(c);
-    }
-    out.trim_end().to_string()
 }
 
 impl Helper {
@@ -676,28 +313,23 @@ impl Helper {
     /// Best-effort shared-memory bulk transport negotiation (`SHM_ATTACH`); silently falls back
     /// to pipe transport on any OS, sandbox, or protocol error.
     fn try_attach_shm(&mut self, total_bytes: usize) {
-        let Ok((tx, rx, path)) = shm_ipc::create(total_bytes) else {
+        let Ok((tx, rx, target)) = omp_ipc::shm::create_pair(total_bytes) else {
             return;
         };
-        let Some(path_str) = path.to_str() else {
-            return;
-        };
-        if path_str.contains('\n') || path_str.contains('\r') {
+        if target.contains('\n') || target.contains('\r') {
             return;
         }
         if self.shm_rx_slot.set(rx).is_err() {
             return;
         }
-        let cmd = format!("SHM_ATTACH {} {path_str}", tx.total_bytes());
+        let cmd = format!("SHM_ATTACH {} {target}", tx.total_bytes());
         match self.call(&cmd, None, Duration::from_secs(15)) {
             Ok(rep) if rep.first("SHM").is_some_and(|f| f.first().copied() == Some("OK")) => {
-                #[cfg(unix)]
                 tx.unlink_backing_file();
                 self.shm_tx = Some(tx);
             }
             _ => {
-                // Keep pure pipe transport; unlink temp file right away on Unix (or on Drop on Windows).
-                #[cfg(unix)]
+                // Keep pure pipe transport; unlink temp file right away on Unix (no-op for Windows pagefile sections).
                 tx.unlink_backing_file();
             }
         }
@@ -731,43 +363,13 @@ impl Helper {
     }
 
     fn spawn_path(name: &'static str, path: &std::path::Path, subcmd: Option<&str>) -> Result<Helper, String> {
-        let mut cmd = Command::new(path);
-        cmd.env_remove("OMP_GPU_MODE");
-        if let Some(arg) = subcmd {
-            cmd.arg(arg);
-        }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", path.display()))?;
+        let mut child = spawn::spawn_command(path, subcmd)?;
         let stdin = std::io::BufWriter::with_capacity(64 * 1024, child.stdin.take().ok_or("helper stdin")?);
         let mut out = BufReader::new(child.stdout.take().ok_or("helper stdout")?);
         let err = child.stderr.take().ok_or("helper stderr")?;
-        let stderr = Arc::new(Mutex::new(Vec::<String>::new()));
-        let log = stderr.clone();
-        std::thread::Builder::new()
-            .name("omp-lbm-stderr".into())
-            .spawn(move || {
-                let r = BufReader::new(err);
-                for line in r.split(b'\n').map_while(Result::ok) {
-                    let l = clean(&String::from_utf8_lossy(&line));
-                    if l.is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut v) = log.lock() {
-                        v.push(l);
-                        if v.len() > 400 {
-                            v.drain(..200);
-                        }
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        let stderr = spawn::spawn_stderr_collector("omp-lbm-stderr", err, 400, 200, true)?;
         let (tx, rx) = mpsc::channel();
-        let shm_rx_slot: Arc<OnceLock<shm_ipc::ShmRx>> = Arc::new(OnceLock::new());
+        let shm_rx_slot: Arc<OnceLock<ShmRx>> = Arc::new(OnceLock::new());
         let shm_rx_thread = shm_rx_slot.clone();
         let bin_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(BIN_POOL_MAX_BUFS)));
         let bin_pool_thread = bin_pool.clone();
@@ -915,28 +517,18 @@ impl Helper {
 
     /// The last lines `omp-lbm` printed (stderr of the helper).
     pub fn console_tail(&self, n: usize) -> Vec<String> {
-        self.stderr.lock().map(|v| v[v.len().saturating_sub(n)..].to_vec()).unwrap_or_default()
+        spawn::console_tail(&self.stderr, n)
     }
 
     /// Takes the `omp-lbm` console lines printed so far (for the run log).
     pub fn take_console(&self) -> Vec<String> {
-        self.stderr.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+        spawn::take_console(&self.stderr)
     }
 
     fn failure(&mut self, what: &str) -> String {
         self.dead = true;
         self.gpu_permit = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        std::thread::sleep(Duration::from_millis(50));
-        let tail = self.console_tail(12);
-        let errs: Vec<&String> = tail.iter().filter(|l| l.contains("Error") || l.contains("error")).collect();
-        let detail = if errs.is_empty() {
-            tail.join(" | ")
-        } else {
-            errs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | ")
-        };
-        format!("{} {what}{}", self.name, if detail.is_empty() { String::new() } else { format!(": {detail}") })
+        spawn::kill_and_format_error(&mut self.child, &self.stderr, self.name, what, 12, true)
     }
 
     fn write_cmd(&mut self, line: &str, payload: Option<&[f32]>, flush: bool) -> Result<(), String> {
@@ -1258,16 +850,7 @@ impl Drop for Helper {
                 self.drain_brief(pending, Duration::from_millis(250));
             }
             self.gpu_permit = None;
-            let _ = writeln!(self.stdin, "QUIT");
-            let _ = self.stdin.flush();
-            for _ in 0..20 {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            spawn::shutdown_child(&mut self.child, &mut self.stdin, b"QUIT\n", Duration::from_millis(500));
         }
     }
 }
@@ -1282,6 +865,24 @@ pub struct DeviceInfo {
     pub name: String,
     pub runtime: String,
     pub backend: String,
+}
+
+impl DeviceInfo {
+    /// Device VRAM in bytes, if reported by the helper (`None` when `mem_mb == 0`).
+    pub fn vram_bytes(&self) -> Option<u64> {
+        (self.mem_mb > 0).then(|| self.mem_mb.saturating_mul(1024 * 1024))
+    }
+
+    /// Converts this entry into shared `omp-ipc` GPU telemetry metadata.
+    pub fn to_telemetry(&self) -> omp_ipc::telemetry::GpuDeviceTelemetry {
+        omp_ipc::telemetry::GpuDeviceTelemetry::from_mb(
+            self.name.clone(),
+            self.runtime.clone(),
+            self.backend.clone(),
+            self.mem_mb,
+            self.is_gpu,
+        )
+    }
 }
 
 fn parse_device_line(f: &[&str]) -> Option<DeviceInfo> {
@@ -1464,7 +1065,7 @@ mod tests {
         assert_eq!(parse_shm_line("SHM 0"), None);
         assert_eq!(parse_shm_line("FIELD 8 8 256"), None);
 
-        let (mut tx, rx, path) = shm_ipc::create(MIN_SHM_TOTAL_BYTES).expect("create shm");
+        let (mut tx, rx, path) = omp_ipc::shm::create_file_pair(MIN_SHM_TOTAL_BYTES).expect("create shm");
         assert!(path.exists());
 
         // Below 4 KB threshold stays on pipe (`write_f32` returns None)

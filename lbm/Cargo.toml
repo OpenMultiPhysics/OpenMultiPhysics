@@ -10,20 +10,19 @@ name = "omp-lbm"
 path = "src/bin/omp-lbm.rs"
 
 [dependencies]
+omp-cubecl-rt = { path = "../omp-cubecl-rt", features = ["wgpu", "f16"] }
+omp-ipc = { path = "../omp-ipc" }
 cubecl = { workspace = true, features = ["wgpu", "persistence"] }
 half = "2"
 bytemuck.workspace = true
-wgpu.workspace = true
-wgpu-hal.workspace = true
 pollster.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 cubecl = { workspace = true, features = ["wgpu-msl"] }
-objc2-metal.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
+omp-cubecl-rt = { path = "../omp-cubecl-rt", features = ["cuda"] }
 cubecl = { workspace = true, features = ["cuda"] }
-cudarc.workspace = true
 
 [lints]
 workspace = true

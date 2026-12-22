@@ -2,13 +2,15 @@
 //! fallback) and Project Chrono rigid bodies (`VbdRt`).
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{Child, ChildStdin};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use omp_ipc::spawn::{self, LineMsg};
+use omp_ipc::telemetry::{GpuDeviceTelemetry, HelperGpuTelemetry};
 use serde::{Deserialize, Serialize};
 
 use ::vbd::constraints::{BodyKind, Collider, ColliderKind, VbdConfig, VbdProblem, VbdStepStats};
@@ -31,10 +33,6 @@ fn cpu_positions_with_disp(cpu: &CpuVbdSolver) -> Vec<[f32; 4]> {
         .collect()
 }
 
-enum VbdHelperMsg {
-    Line(String),
-    Eof,
-}
 use super::{
     CHANNELS, VBD_BODY, VbdBackendChoice, VbdBodyParams, parse_backend, parse_coupled_bodies, parse_kind,
     parse_pin_mode,
@@ -48,38 +46,21 @@ use crate::scene::NodeSrc;
 /// Candidate directories searched for the standalone `omp-vbd` executable (`OMP_VBD_DIR`,
 /// `lib/vbd`, package roots, and workspace `target/{dist,release,debug}`).
 pub fn vbd_search_dirs() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(d) = std::env::var_os("OMP_VBD_DIR")
-        && !d.is_empty()
-    {
-        v.push(PathBuf::from(d));
-    }
-    for r in crate::platform::roots() {
-        v.push(r.join("lib").join("vbd"));
-        v.push(r.clone());
-    }
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
-    v
+    omp_ipc::locate::helper_search_dirs("OMP_VBD_DIR", "vbd")
 }
 
 /// Locates the standalone `omp-vbd` GPU/CPU helper executable, if installed.
 pub fn locate_vbd_standalone() -> Option<PathBuf> {
-    let file = if cfg!(windows) { "omp-vbd.exe" } else { "omp-vbd" };
-    vbd_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+    omp_ipc::locate::locate_helper_standalone("OMP_VBD_DIR", "vbd", "omp-vbd")
 }
 
 /// Locates the `omp-vbd` helper executable (or the unified `omp-gpu` fallback), if installed.
 pub fn locate_vbd() -> Option<PathBuf> {
-    locate_vbd_standalone().or_else(crate::cfd::helper::locate_gpu)
+    locate_vbd_standalone().or_else(omp_ipc::locate::locate_gpu)
 }
 
 fn resolve_vbd_cmd() -> Option<(PathBuf, Option<&'static str>)> {
-    if let Some(path) = locate_vbd_standalone() {
-        return Some((path, None));
-    }
-    crate::cfd::helper::locate_gpu().map(|path| (path, Some("vbd")))
+    omp_ipc::locate::resolve_helper_cmd("OMP_VBD_DIR", "vbd", "omp-vbd", "vbd")
 }
 
 #[inline]
@@ -107,11 +88,26 @@ fn qrot_inv(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     qrot([q[0], -q[1], -q[2], -q[3]], v)
 }
 
+#[derive(Clone, Deserialize)]
+struct HelloDeviceReply {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    runtime: String,
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    memory_mb: u64,
+    #[serde(default)]
+    is_gpu: bool,
+}
+
 struct VbdHelper {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    rx: Receiver<VbdHelperMsg>,
+    rx: Receiver<LineMsg>,
     stderr: Arc<Mutex<Vec<String>>>,
+    devices: Vec<HelloDeviceReply>,
     dead: bool,
 }
 
@@ -157,6 +153,8 @@ struct ProtoHeader {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    devices: Vec<HelloDeviceReply>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +164,8 @@ struct InitProtoReply {
     error: Option<String>,
     #[serde(default)]
     device_name: Option<String>,
+    #[serde(default)]
+    device_memory_mb: Option<u64>,
     stats: Option<VbdStepStats>,
 }
 
@@ -198,80 +198,26 @@ impl VbdHelper {
             "omp-vbd / omp-gpu executable not found (set OMP_GPU_DIR / OMP_VBD_DIR or build the `omp-gpu` crate)"
                 .to_string()
         })?;
-        let mut cmd = Command::new(&exe);
-        cmd.env_remove("OMP_GPU_MODE");
-        if let Some(arg) = subcmd {
-            cmd.arg(arg);
-        }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("failed to launch '{}': {e}", exe.display()))?;
+        let mut child = spawn::spawn_command(&exe, subcmd)?;
         let stdin = child.stdin.take().ok_or_else(|| "omp-vbd stdin handle unavailable".to_string())?;
-        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(|| "omp-vbd stdout handle unavailable".to_string())?);
+        let stdout = child.stdout.take().ok_or_else(|| "omp-vbd stdout handle unavailable".to_string())?;
         let err = child.stderr.take().ok_or_else(|| "omp-vbd stderr handle unavailable".to_string())?;
-        let stderr = Arc::new(Mutex::new(Vec::<String>::new()));
-        let err_log = stderr.clone();
-        std::thread::Builder::new()
-            .name("omp-vbd-stderr".into())
-            .spawn(move || {
-                let r = BufReader::new(err);
-                for line in r.lines().map_while(Result::ok) {
-                    let t = line.trim().to_string();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut v) = err_log.lock() {
-                        v.push(t);
-                        if v.len() > 200 {
-                            v.drain(..100);
-                        }
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        let stderr = spawn::spawn_stderr_collector("omp-vbd-stderr", err, 200, 100, false)?;
+        let rx = spawn::spawn_line_stdout_reader("omp-vbd-stdout", stdout)?;
 
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("omp-vbd-stdout".into())
-            .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match stdout.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(VbdHelperMsg::Eof);
-                            return;
-                        }
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() && tx.send(VbdHelperMsg::Line(trimmed.to_string())).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut helper = Self { child, stdin: BufWriter::new(stdin), rx, stderr, dead: false };
+        let mut helper = Self { child, stdin: BufWriter::new(stdin), rx, stderr, devices: Vec::new(), dead: false };
         let line = helper.request_line(&HelloReq { cmd: "hello" }, Duration::from_secs(30))?;
         let hdr: ProtoHeader = serde_json::from_str(&line).map_err(|e| format!("invalid omp-vbd hello reply: {e}"))?;
         if !hdr.ok {
             return Err(hdr.error.unwrap_or_else(|| "omp-vbd hello rejected".into()));
         }
+        helper.devices = hdr.devices;
         Ok(helper)
     }
 
     fn fail(&mut self, what: &str) -> String {
         self.dead = true;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let detail = self.stderr.lock().map(|v| v[v.len().saturating_sub(6)..].join(" | ")).unwrap_or_default();
-        if detail.is_empty() { format!("omp-vbd {what}") } else { format!("omp-vbd {what}: {detail}") }
+        spawn::kill_and_format_error(&mut self.child, &self.stderr, "omp-vbd", what, 6, false)
     }
 
     fn send_req<T: Serialize>(&mut self, msg: &T) -> Result<(), String> {
@@ -292,8 +238,8 @@ impl VbdHelper {
             return Err("omp-vbd helper is not running".into());
         }
         match self.rx.recv_timeout(timeout) {
-            Ok(VbdHelperMsg::Line(line)) => Ok(line),
-            Ok(VbdHelperMsg::Eof) => Err(self.fail("exited unexpectedly")),
+            Ok(LineMsg::Line(line)) => Ok(line),
+            Ok(LineMsg::Eof) => Err(self.fail("exited unexpectedly")),
             Err(RecvTimeoutError::Timeout) => Err(self.fail("timed out waiting for reply")),
             Err(RecvTimeoutError::Disconnected) => Err(self.fail("reply channel disconnected")),
         }
@@ -304,7 +250,16 @@ impl VbdHelper {
         self.recv_line(timeout)
     }
 
-    fn init_gpu(&mut self, id: usize, spec: &VbdConfig) -> Result<(String, VbdStepStats), String> {
+    fn match_device_telemetry(&self, dev_label: &str, mem_mb_opt: Option<u64>) -> GpuDeviceTelemetry {
+        let base_name = dev_label.rsplit_once(" (").filter(|(_, s)| s.ends_with(')')).map(|(n, _)| n).unwrap_or(dev_label);
+        let matched = self.devices.iter().find(|d| d.is_gpu && (d.name == dev_label || d.name == base_name));
+        let mem_mb = mem_mb_opt.filter(|&m| m > 0).or_else(|| matched.map(|d| d.memory_mb).filter(|&m| m > 0)).unwrap_or(0);
+        let runtime = matched.map(|d| d.runtime.clone()).unwrap_or_default();
+        let backend = matched.map(|d| d.backend.clone()).unwrap_or_default();
+        GpuDeviceTelemetry::from_mb(dev_label.to_string(), runtime, backend, mem_mb, true)
+    }
+
+    fn init_gpu(&mut self, id: usize, spec: &VbdConfig) -> Result<(String, GpuDeviceTelemetry, VbdStepStats), String> {
         let line = self.request_line(&InitReq { cmd: "init", id, backend: "gpu", device: -1, spec }, T_CMD)?;
         let reply: InitProtoReply =
             serde_json::from_str(&line).map_err(|e| format!("invalid omp-vbd init reply: {e}"))?;
@@ -312,8 +267,9 @@ impl VbdHelper {
             return Err(reply.error.unwrap_or_else(|| "omp-vbd GPU init failed".into()));
         }
         let dev_name = reply.device_name.unwrap_or_else(|| "GPU".to_string());
+        let dev_tel = self.match_device_telemetry(&dev_name, reply.device_memory_mb);
         let stats = reply.stats.ok_or_else(|| "omp-vbd init reply missing stats".to_string())?;
-        Ok((dev_name, stats))
+        Ok((dev_name, dev_tel, stats))
     }
 
     fn send_step(&mut self, id: usize, dt: f64, gravity: [f64; 3], colliders: &[Collider]) -> Result<(), String> {
@@ -361,22 +317,8 @@ impl VbdHelper {
 
 impl Drop for VbdHelper {
     fn drop(&mut self) {
-        if self.dead {
-            return;
-        }
-        let _ = self.stdin.write_all(b"{\"cmd\":\"quit\"}\n");
-        let _ = self.stdin.flush();
-        let deadline = Instant::now() + T_DROP_WAIT;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            }
+        if !self.dead {
+            spawn::shutdown_child(&mut self.child, &mut self.stdin, b"{\"cmd\":\"quit\"}\n", T_DROP_WAIT);
         }
     }
 }
@@ -413,6 +355,7 @@ struct VbdInstance {
     last_rigid_t: [f64; 3],
     last_positions: Vec<[f32; 4]>,
     backend: InstanceBackend,
+    gpu_device: Option<GpuDeviceTelemetry>,
     gpu_busy_secs: Option<f64>,
     /// Attached `ThermalNet` external exchange index (`None` when `heat` interface is unwired).
     heat_ext: Option<usize>,
@@ -865,7 +808,7 @@ pub(crate) fn build(
                 VbdBackendChoice::Cpu => false,
             }
         };
-        let mut init_gpu_res: Option<(usize, String, VbdStepStats)> = None;
+        let mut init_gpu_res: Option<(usize, String, GpuDeviceTelemetry, VbdStepStats)> = None;
         if try_gpu {
             if helper.is_none() && helper_failed_msg.is_none() {
                 match VbdHelper::spawn() {
@@ -876,9 +819,9 @@ pub(crate) fn build(
             if let Some(h) = helper.as_mut() {
                 let pid = next_proto_id;
                 match h.init_gpu(pid, &spec) {
-                    Ok((dev_name, stats)) => {
+                    Ok((dev_name, dev_tel, stats)) => {
                         next_proto_id += 1;
-                        init_gpu_res = Some((pid, dev_name, stats));
+                        init_gpu_res = Some((pid, dev_name, dev_tel, stats));
                     }
                     Err(e) => {
                         if backend_choice == VbdBackendChoice::Gpu {
@@ -898,12 +841,12 @@ pub(crate) fn build(
             }
         }
 
-        let (backend, last_stats) = if let Some((pid, dev_name, stats)) = init_gpu_res {
+        let (backend, gpu_device, last_stats) = if let Some((pid, dev_name, dev_tel, stats)) = init_gpu_res {
             cx.log.push(format!(
                 "{}: running VBD on GPU via omp-vbd [{dev_name}] ({} vertices).",
                 comp.name, stats.vertex_count
             ));
-            (InstanceBackend::GpuHelper { proto_id: pid }, stats)
+            (InstanceBackend::GpuHelper { proto_id: pid }, Some(dev_tel), stats)
         } else {
             let mut cpu =
                 VbdProblem::from_config(&spec).map(CpuVbdSolver::new).map_err(|e| format!("{}: {e}", comp.name))?;
@@ -920,7 +863,7 @@ pub(crate) fn build(
                     if heat_ext.is_some() { ", thermal coupled" } else { "" }
                 ));
             }
-            (InstanceBackend::CpuLocal(Box::new(cpu)), stats)
+            (InstanceBackend::CpuLocal(Box::new(cpu)), None, stats)
         };
 
         let (nv, tris, lines, line_radius, color, aabb) = build_mesh_viz(&spec);
@@ -961,6 +904,7 @@ pub(crate) fn build(
             last_rigid_t: [0.0; 3],
             last_positions: init_positions,
             backend,
+            gpu_device,
             gpu_busy_secs: None,
             heat_ext,
             temp_tc,
@@ -1006,29 +950,23 @@ impl VbdRt {
         self.mp_base
     }
 
+    /// Returns aggregated GPU device identity, VRAM, and busy-time telemetry across all VBD instances.
+    pub fn gpu_device_telemetry(&self) -> HelperGpuTelemetry {
+        let mut agg = HelperGpuTelemetry::default();
+        for inst in &self.instances {
+            if matches!(inst.backend, InstanceBackend::GpuHelper { .. }) {
+                agg.record(inst.gpu_device.as_ref(), inst.gpu_busy_secs);
+            }
+        }
+        agg
+    }
+
     /// Returns `(gpu_active, reported_gpu_busy_secs)` across all VBD instances.
     /// When any GPU helper instance runs without reporting per-step GPU timing telemetry,
     /// returns `(true, None)` so callers can report `active (timing not reported)`.
     pub fn gpu_telemetry(&self) -> (bool, Option<f64>) {
-        let mut any_gpu = false;
-        let mut all_timed = true;
-        let mut total = 0.0;
-        for inst in &self.instances {
-            if matches!(inst.backend, InstanceBackend::GpuHelper { .. }) {
-                any_gpu = true;
-                match inst.gpu_busy_secs {
-                    Some(s) => total += s,
-                    None => all_timed = false,
-                }
-            }
-        }
-        if !any_gpu {
-            (false, None)
-        } else if all_timed {
-            (true, Some(total))
-        } else {
-            (true, None)
-        }
+        let t = self.gpu_device_telemetry();
+        (t.active, t.busy_secs)
     }
 
     /// Returns the number of VBD deformable body meshes managed by this runtime.

@@ -22,6 +22,7 @@ rayon.workspace = true
 wbm = { path = "../wbm", default-features = false }
 mpm = { path = "../mpm", default-features = false }
 vbd = { path = "../vbd", default-features = false }
+omp-ipc = { path = "../omp-ipc" }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed", optional = true }
 ureq = { workspace = true, features = ["json"] }

@@ -1,0 +1,15 @@
+[package]
+name = "omp-ipc"
+version = "0.7.1"
+edition.workspace = true
+license.workspace = true
+description = "Lightweight dual-ring SPSC shared-memory transport, GPU helper locator/spawner, and GPU telemetry metadata for OpenMultiPhysics"
+
+[dependencies]
+bytemuck.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

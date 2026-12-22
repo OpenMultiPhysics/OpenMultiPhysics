@@ -1,0 +1,39 @@
+[package]
+name = "omp-cubecl-rt"
+version = "0.7.1"
+edition.workspace = true
+license.workspace = true
+description = "Shared CubeCL GPU runtime discovery, single wgpu registry, VRAM queries, cache config, and host staging for OpenMultiPhysics"
+
+[features]
+default = []
+wgpu = [
+    "dep:cubecl",
+    "dep:wgpu",
+    "dep:wgpu-hal",
+    "dep:pollster",
+    "dep:objc2-metal",
+    "cubecl/wgpu",
+    "cubecl/persistence",
+]
+cuda = ["dep:cubecl", "dep:cudarc", "cubecl/cuda", "cubecl/persistence"]
+f16 = ["dep:half"]
+serde = ["dep:serde"]
+
+[dependencies]
+cubecl = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+wgpu-hal = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+half = { version = "2", optional = true }
+serde = { workspace = true, optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+cubecl = { workspace = true, features = ["wgpu-msl"], optional = true }
+objc2-metal = { workspace = true, optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cudarc = { workspace = true, optional = true }
+
+[lints]
+workspace = true

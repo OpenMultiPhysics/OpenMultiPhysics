@@ -3,13 +3,15 @@
 //! poses/velocities and reaction wrenches, and publishes result channels via [`Probe::Vt`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{Child, ChildStdin};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use omp_ipc::spawn::{self, LineMsg};
+use omp_ipc::telemetry::{GpuDeviceTelemetry, HelperGpuTelemetry};
 use serde::{Deserialize, Serialize};
 
 use ::mpm::cpu::MpmCpuEngine;
@@ -78,43 +80,21 @@ pub const MAX_SNAPSHOT_PARTICLES: usize = 20_000;
 /// Folders searched for the standalone `omp-mpm` executable (`OMP_MPM_DIR`, `lib/mpm`,
 /// package roots, and workspace `target/{dist,release,debug}`).
 pub fn mpm_search_dirs() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(d) = std::env::var_os("OMP_MPM_DIR")
-        && !d.is_empty()
-    {
-        v.push(PathBuf::from(d));
-    }
-    for r in crate::platform::roots() {
-        v.push(r.join("lib").join("mpm"));
-        v.push(r.clone());
-    }
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/dist")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release")));
-    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug")));
-    v
+    omp_ipc::locate::helper_search_dirs("OMP_MPM_DIR", "mpm")
 }
 
 /// Path of the standalone `omp-mpm` executable, if present.
 pub fn locate_mpm_standalone() -> Option<PathBuf> {
-    let file = if cfg!(windows) { "omp-mpm.exe" } else { "omp-mpm" };
-    mpm_search_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+    omp_ipc::locate::locate_helper_standalone("OMP_MPM_DIR", "mpm", "omp-mpm")
 }
 
 /// Path of the `omp-mpm` executable (or the unified `omp-gpu` fallback), if present.
 pub fn locate_mpm() -> Option<PathBuf> {
-    locate_mpm_standalone().or_else(crate::cfd::helper::locate_gpu)
+    locate_mpm_standalone().or_else(omp_ipc::locate::locate_gpu)
 }
 
 fn resolve_mpm_cmd() -> Option<(PathBuf, Option<&'static str>)> {
-    if let Some(path) = locate_mpm_standalone() {
-        return Some((path, None));
-    }
-    crate::cfd::helper::locate_gpu().map(|path| (path, Some("mpm")))
-}
-
-enum HelperMsg {
-    Line(String),
-    Eof,
+    omp_ipc::locate::resolve_helper_cmd("OMP_MPM_DIR", "mpm", "omp-mpm", "mpm")
 }
 
 trait HelperReply {
@@ -134,11 +114,27 @@ struct HelloReq {
     cmd: &'static str,
 }
 
+#[derive(Clone, Deserialize)]
+struct HelloDeviceReply {
+    #[serde(default)]
+    runtime: String,
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    memory_mb: u64,
+    #[serde(default)]
+    is_gpu: bool,
+    #[serde(default)]
+    name: String,
+}
+
 #[derive(Deserialize)]
 struct HelloReply {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    devices: Vec<HelloDeviceReply>,
 }
 
 impl HelperReply for HelloReply {
@@ -201,6 +197,8 @@ struct InitReply {
     device_backend: String,
     #[serde(default)]
     device_name: String,
+    #[serde(default)]
+    device_memory_mb: Option<u64>,
     #[serde(default)]
     particle_count: usize,
     #[serde(default)]
@@ -336,7 +334,7 @@ impl HelperReply for GetParticlesReply {
 struct MpmHelper {
     child: Child,
     stdin: std::io::BufWriter<ChildStdin>,
-    rx: Receiver<HelperMsg>,
+    rx: Receiver<LineMsg>,
     stderr: Arc<Mutex<Vec<String>>>,
     dead: bool,
 }
@@ -346,7 +344,7 @@ impl MpmHelper {
         let (path, subcmd) = resolve_mpm_cmd().ok_or_else(|| {
             let dirs: Vec<String> = mpm_search_dirs()
                 .into_iter()
-                .chain(crate::cfd::helper::gpu_search_dirs())
+                .chain(omp_ipc::locate::gpu_search_dirs())
                 .map(|d| d.display().to_string())
                 .collect();
             format!(
@@ -360,78 +358,22 @@ impl MpmHelper {
     }
 
     fn spawn_path(path: &Path, subcmd: Option<&str>) -> Result<Self, String> {
-        let mut cmd = Command::new(path);
-        cmd.env_remove("OMP_GPU_MODE");
-        if let Some(arg) = subcmd {
-            cmd.arg(arg);
-        }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", path.display()))?;
+        let mut child = spawn::spawn_command(path, subcmd)?;
         let stdin = std::io::BufWriter::new(child.stdin.take().ok_or("omp-mpm stdin")?);
-        let mut stdout = BufReader::new(child.stdout.take().ok_or("omp-mpm stdout")?);
+        let stdout = child.stdout.take().ok_or("omp-mpm stdout")?;
         let err = child.stderr.take().ok_or("omp-mpm stderr")?;
-        let stderr = Arc::new(Mutex::new(Vec::<String>::new()));
-        let err_log = stderr.clone();
-        std::thread::Builder::new()
-            .name("omp-mpm-stderr".into())
-            .spawn(move || {
-                let r = BufReader::new(err);
-                for line in r.lines().map_while(Result::ok) {
-                    let t = line.trim().to_string();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut v) = err_log.lock() {
-                        v.push(t);
-                        if v.len() > 200 {
-                            v.drain(..100);
-                        }
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("omp-mpm-stdout".into())
-            .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match stdout.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(HelperMsg::Eof);
-                            return;
-                        }
-                        Ok(_) => {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() && tx.send(HelperMsg::Line(trimmed.to_string())).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-
+        let stderr = spawn::spawn_stderr_collector("omp-mpm-stderr", err, 200, 100, false)?;
+        let rx = spawn::spawn_line_stdout_reader("omp-mpm-stdout", stdout)?;
         Ok(Self { child, stdin, rx, stderr, dead: false })
     }
 
     fn take_console(&self) -> Vec<String> {
-        self.stderr.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+        spawn::take_console(&self.stderr)
     }
 
     fn fail(&mut self, what: &str) -> String {
         self.dead = true;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let detail = self.stderr.lock().map(|v| v[v.len().saturating_sub(6)..].join(" | ")).unwrap_or_default();
-        if detail.is_empty() { format!("omp-mpm {what}") } else { format!("omp-mpm {what}: {detail}") }
+        spawn::kill_and_format_error(&mut self.child, &self.stderr, "omp-mpm", what, 6, false)
     }
 
     fn send_req<Req: Serialize>(&mut self, req: &Req) -> Result<(), String> {
@@ -450,7 +392,7 @@ impl MpmHelper {
             return Err("omp-mpm helper is not running".into());
         }
         match self.rx.recv_timeout(timeout) {
-            Ok(HelperMsg::Line(resp)) => match serde_json::from_str::<Resp>(&resp) {
+            Ok(LineMsg::Line(resp)) => match serde_json::from_str::<Resp>(&resp) {
                 Ok(v) if v.ok() => Ok(v),
                 Ok(v) => Err(format!("omp-mpm: {}", v.error().unwrap_or("unknown helper error"))),
                 Err(parse_err) => {
@@ -462,7 +404,7 @@ impl MpmHelper {
                     Err(format!("omp-mpm invalid JSON reply '{resp}': {parse_err}"))
                 }
             },
-            Ok(HelperMsg::Eof) | Err(RecvTimeoutError::Disconnected) => Err(self.fail("ended unexpectedly")),
+            Ok(LineMsg::Eof) | Err(RecvTimeoutError::Disconnected) => Err(self.fail("ended unexpectedly")),
             Err(RecvTimeoutError::Timeout) => Err(self.fail(&format!("timed out after {} s", timeout.as_secs()))),
         }
     }
@@ -480,16 +422,7 @@ impl MpmHelper {
 impl Drop for MpmHelper {
     fn drop(&mut self) {
         if !self.dead {
-            let _ = writeln!(self.stdin, "{{\"cmd\":\"quit\"}}");
-            let _ = self.stdin.flush();
-            for _ in 0..20 {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            spawn::shutdown_child(&mut self.child, &mut self.stdin, b"{\"cmd\":\"quit\"}\n", Duration::from_millis(400));
         }
     }
 }
@@ -518,6 +451,7 @@ struct MpmDomainItem {
     particle_radius: f64,
     backend: DomainBackend,
     is_gpu: bool,
+    gpu_device: Option<GpuDeviceTelemetry>,
     gpu_busy_secs: Option<f64>,
     bodies: Vec<CoupledBody>,
     /// Persistent per-body kinematic scratch reused in-place each step (zero per-step
@@ -851,9 +785,9 @@ pub(crate) fn build(
         let want_helper = heat_ext.is_none() && !backend_choice.eq_ignore_ascii_case("CPU");
         let require_gpu = heat_ext.is_none() && backend_choice.eq_ignore_ascii_case("GPU");
 
-        let (backend, is_gpu, init_stats, backend_desc) = if want_helper {
+        let (backend, is_gpu, gpu_device, init_stats, backend_desc) = if want_helper {
             match MpmHelper::spawn() {
-                Ok((mut helper, _hello)) => {
+                Ok((mut helper, hello)) => {
                     let mesh_sdfs: Vec<MeshSdfReq<'_>> = bodies
                         .iter()
                         .filter_map(|cb| {
@@ -899,6 +833,28 @@ pub(crate) fn build(
                             let db =
                                 if reply.device_backend.is_empty() { "cpu" } else { reply.device_backend.as_str() };
                             let is_gpu = !rt.eq_ignore_ascii_case("cpu") && !db.eq_ignore_ascii_case("cpu");
+                            let mem_mb = reply.device_memory_mb.filter(|&m| m > 0).or_else(|| {
+                                hello
+                                    .devices
+                                    .iter()
+                                    .find(|d| {
+                                        d.is_gpu == is_gpu
+                                            && d.name == reply.device_name
+                                            && (d.runtime.is_empty() || d.runtime.eq_ignore_ascii_case(rt))
+                                            && (d.backend.is_empty() || d.backend.eq_ignore_ascii_case(db))
+                                    })
+                                    .map(|d| d.memory_mb)
+                                    .filter(|&m| m > 0)
+                            });
+                            let gpu_dev = is_gpu.then(|| {
+                                GpuDeviceTelemetry::from_mb(
+                                    dev.to_string(),
+                                    rt.to_string(),
+                                    db.to_string(),
+                                    mem_mb.unwrap_or(0),
+                                    true,
+                                )
+                            });
                             let desc = format!("{rt}/{db} ({dev})");
                             let com = reply.com.unwrap_or([
                                 0.5 * (cfg.seed_min[0] + cfg.seed_max[0]),
@@ -934,7 +890,7 @@ pub(crate) fn build(
                             init_ch[22] = reply.mean_density;
                             init_ch[23] = 0.0;
                             init_ch[24] = temp_k;
-                            (DomainBackend::Helper(helper), is_gpu, init_ch, desc)
+                            (DomainBackend::Helper(helper), is_gpu, gpu_dev, init_ch, desc)
                         }
                         Err(e) => {
                             if require_gpu {
@@ -976,7 +932,7 @@ pub(crate) fn build(
                                 0.0,
                                 temp_k,
                             ];
-                            (DomainBackend::CpuFallback(cpu), false, init_ch, "in-process Rayon CPU fallback".into())
+                            (DomainBackend::CpuFallback(cpu), false, None, init_ch, "in-process Rayon CPU fallback".into())
                         }
                     }
                 }
@@ -1020,7 +976,7 @@ pub(crate) fn build(
                         0.0,
                         temp_k,
                     ];
-                    (DomainBackend::CpuFallback(cpu), false, init_ch, "in-process Rayon CPU fallback".into())
+                    (DomainBackend::CpuFallback(cpu), false, None, init_ch, "in-process Rayon CPU fallback".into())
                 }
             }
         } else {
@@ -1063,7 +1019,7 @@ pub(crate) fn build(
             } else {
                 "in-process Rayon CPU".into()
             };
-            (DomainBackend::CpuFallback(cpu), false, init_ch, desc)
+            (DomainBackend::CpuFallback(cpu), false, None, init_ch, desc)
         };
 
         let base = out.len();
@@ -1120,6 +1076,7 @@ pub(crate) fn build(
             particle_radius,
             backend,
             is_gpu,
+            gpu_device,
             gpu_busy_secs: None,
             bodies,
             kin_buf,
@@ -1446,29 +1403,23 @@ impl MpmRt {
         self.finish_step(sim, pending)
     }
 
+    /// Returns aggregated GPU device identity, VRAM, and busy-time telemetry across all MPM domains.
+    pub fn gpu_device_telemetry(&self) -> HelperGpuTelemetry {
+        let mut agg = HelperGpuTelemetry::default();
+        for d in &self.domains {
+            if d.is_gpu {
+                agg.record(d.gpu_device.as_ref(), d.gpu_busy_secs);
+            }
+        }
+        agg
+    }
+
     /// Returns `(gpu_active, reported_gpu_busy_secs)` across all MPM domains.
     /// When a GPU helper is active without reporting per-step GPU timing telemetry,
     /// returns `(true, None)` so callers can report `active (timing not reported)`.
     pub fn gpu_telemetry(&self) -> (bool, Option<f64>) {
-        let mut any_gpu = false;
-        let mut all_timed = true;
-        let mut total = 0.0;
-        for d in &self.domains {
-            if d.is_gpu {
-                any_gpu = true;
-                match d.gpu_busy_secs {
-                    Some(s) => total += s,
-                    None => all_timed = false,
-                }
-            }
-        }
-        if !any_gpu {
-            (false, None)
-        } else if all_timed {
-            (true, Some(total))
-        } else {
-            (true, None)
-        }
+        let t = self.gpu_device_telemetry();
+        (t.active, t.busy_secs)
     }
 
     /// Number of MPM particle clouds managed by this runtime (one per `mpm_domain`).

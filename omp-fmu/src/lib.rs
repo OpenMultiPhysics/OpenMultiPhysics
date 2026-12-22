@@ -81,12 +81,67 @@ fn resource_dir(p: &Path) -> PathBuf {
     if p.join("omp_fmu.json").is_file() { p.to_path_buf() } else { p.join("resources") }
 }
 
+/// Parses an FMI `fmuResourceLocation` URI or plain filesystem path, handling `file:///`
+/// (case-insensitive scheme), `file://localhost/...`, percent-encoding, and Windows drive paths
+/// (`file:///C:/...`, `file:///c%3A/...`, `file://C:/...`).
+fn parse_resource_location(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let normalized = if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("file://")
+    {
+        let rest = &trimmed[7..];
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        format!("file://{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    omp_core::fmu_import::file_uri_to_path(&normalized)
+}
+
+fn env_unset_or_missing_dir(key: &str) -> bool {
+    match std::env::var_os(key) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !Path::new(&v).is_dir(),
+    }
+}
+
+/// Resolves bundled `resources/{cantera,vehicle,bin}` relative to the unpacked FMU resources
+/// directory and installs fallback `OMP_CANTERA_DATA`, `OMP_CHRONO_DATA`, and `OMP_GPU_DIR`
+/// environment variables when each variable is unset, empty, or points to a missing directory.
+fn configure_fmu_resource_env(res_dir: &Path) {
+    use std::sync::Mutex;
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let cantera_dir = res_dir.join("cantera");
+    if cantera_dir.is_dir() && env_unset_or_missing_dir("OMP_CANTERA_DATA") {
+        // SAFETY: Serialized by `ENV_LOCK` during FMU instantiation before launching solvers.
+        unsafe { std::env::set_var("OMP_CANTERA_DATA", &cantera_dir) };
+    }
+
+    // `omp_core::chrono::data_dir()` expects the parent directory containing `vehicle/`.
+    if res_dir.join("vehicle").is_dir() && env_unset_or_missing_dir("OMP_CHRONO_DATA") {
+        // SAFETY: Serialized by `ENV_LOCK` during FMU instantiation before launching solvers.
+        unsafe { std::env::set_var("OMP_CHRONO_DATA", res_dir) };
+    }
+
+    let bin_dir = res_dir.join("bin");
+    let gpu_exe = if cfg!(windows) { "omp-gpu.exe" } else { "omp-gpu" };
+    if bin_dir.is_dir() && bin_dir.join(gpu_exe).is_file() && env_unset_or_missing_dir("OMP_GPU_DIR") {
+        // SAFETY: Serialized by `ENV_LOCK` during FMU instantiation before launching solvers.
+        unsafe { std::env::set_var("OMP_GPU_DIR", &bin_dir) };
+    }
+}
+
 fn cstr(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string() }
 }
 
 fn create(resources: &Path, name: &str, log: Log, logging_on: bool) -> Result<*mut c_void, String> {
-    let rt = FmuRuntime::from_resources_dir(&resource_dir(resources))?;
+    let res_dir = resource_dir(resources);
+    configure_fmu_resource_env(&res_dir);
+    let rt = FmuRuntime::from_resources_dir(&res_dir)?;
     let inst = Instance { rt, name: CString::new(name).unwrap_or_default(), log, logging_on, strings: vec![] };
     Ok(Box::into_raw(Box::new(inst)) as *mut c_void)
 }
@@ -219,7 +274,7 @@ pub unsafe extern "C" fn fmi2Instantiate(
         say("this FMU supports Co-Simulation only");
         return std::ptr::null_mut();
     }
-    let dir = omp_core::fmu_import::file_uri_to_path(&cstr(resource_location));
+    let dir = parse_resource_location(&cstr(resource_location));
     match catch_unwind(AssertUnwindSafe(|| create(&dir, &name, log_clone(&log), logging_on != 0))) {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
@@ -525,7 +580,7 @@ pub unsafe extern "C" fn fmi3InstantiateCoSimulation(
             unsafe { logger(*env, ERROR, c"logStatusError".as_ptr(), m.as_ptr()) };
         }
     };
-    let dir = PathBuf::from(cstr(resource_path));
+    let dir = parse_resource_location(&cstr(resource_path));
     match catch_unwind(AssertUnwindSafe(|| create(&dir, &name, log_clone(&log), logging_on))) {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
@@ -853,3 +908,69 @@ fmi3_unsupported!(
 
 #[allow(dead_code)]
 const _STATUS_NAMES: [c_int; 2] = [WARNING, DISCARD];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_resource_location_handles_file_uris_and_windows_drives() {
+        assert_eq!(parse_resource_location("file:///tmp/my%20fmu/resources"), PathBuf::from("/tmp/my fmu/resources"));
+        assert_eq!(parse_resource_location("FILE:///C:/Users/me/fmu/resources"), PathBuf::from("C:/Users/me/fmu/resources"));
+        assert_eq!(
+            parse_resource_location("file:///c%3A/my%20fmu/resources?v=1#frag"),
+            PathBuf::from("c:/my fmu/resources")
+        );
+        assert_eq!(
+            parse_resource_location("file://localhost/C:/fmu/resources"),
+            PathBuf::from("C:/fmu/resources")
+        );
+        assert_eq!(parse_resource_location("/plain/path/resources"), PathBuf::from("/plain/path/resources"));
+    }
+
+    #[test]
+    fn configure_fmu_resource_env_sets_missing_only() {
+        let base = std::env::temp_dir().join(format!("omp_fmu_res_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cantera = base.join("cantera");
+        let vehicle = base.join("vehicle");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&cantera).unwrap();
+        std::fs::create_dir_all(&vehicle).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let gpu_exe = if cfg!(windows) { "omp-gpu.exe" } else { "omp-gpu" };
+        std::fs::write(bin.join(gpu_exe), b"").unwrap();
+
+        let saved_ct = std::env::var_os("OMP_CANTERA_DATA");
+        let saved_ch = std::env::var_os("OMP_CHRONO_DATA");
+        let saved_gp = std::env::var_os("OMP_GPU_DIR");
+
+        // SAFETY: Single-threaded test verifying env fallback behavior; values are restored below.
+        unsafe {
+            std::env::set_var("OMP_CANTERA_DATA", base.join("does_not_exist"));
+            std::env::remove_var("OMP_CHRONO_DATA");
+            std::env::remove_var("OMP_GPU_DIR");
+        }
+        configure_fmu_resource_env(&base);
+        assert_eq!(std::env::var_os("OMP_CANTERA_DATA"), Some(cantera.into_os_string()));
+        assert_eq!(std::env::var_os("OMP_CHRONO_DATA"), Some(base.clone().into_os_string()));
+        assert_eq!(std::env::var_os("OMP_GPU_DIR"), Some(bin.into_os_string()));
+
+        // SAFETY: Restore previous environment state.
+        unsafe {
+            match saved_ct {
+                Some(v) => std::env::set_var("OMP_CANTERA_DATA", v),
+                None => std::env::remove_var("OMP_CANTERA_DATA"),
+            }
+            match saved_ch {
+                Some(v) => std::env::set_var("OMP_CHRONO_DATA", v),
+                None => std::env::remove_var("OMP_CHRONO_DATA"),
+            }
+            match saved_gp {
+                Some(v) => std::env::set_var("OMP_GPU_DIR", v),
+                None => std::env::remove_var("OMP_GPU_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

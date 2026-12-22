@@ -28,6 +28,7 @@
 #include "chrono_vehicle/utils/ChVehicleUtilsJSON.h"
 #include "chrono_vehicle/utils/ChVehiclePath.h"
 #include "chrono_vehicle/wheeled_vehicle/ChWheeledVehicle.h"
+#include "chrono_vehicle/wheeled_vehicle/driveline/ChShaftsDriveline6WD.h"
 #include "chrono_vehicle/wheeled_vehicle/tire/ChDeformableTire.h"
 #include "chrono_vehicle/wheeled_vehicle/tire/ChRigidTire.h"
 #include "chrono_vehicle/wheeled_vehicle/vehicle/WheeledVehicle.h"
@@ -77,11 +78,10 @@ OMP_HAS(HasShoe, std::declval<T&>().SetTrackShoeType(TrackShoeType::SINGLE_PIN))
 
 static const TireModelType kTires[] = {TireModelType::TMEASY, TireModelType::PAC89,  TireModelType::PAC02,
                                        TireModelType::FIALA,  TireModelType::TMSIMPLE, TireModelType::RIGID,
-                                       TireModelType::RIGID_MESH, TireModelType::ANCF, TireModelType::REISSNER,
-                                       TireModelType::FEA};
+                                       TireModelType::RIGID_MESH, TireModelType::ANCF, TireModelType::REISSNER};
 static const EngineModelType kEngines[] = {EngineModelType::SHAFTS, EngineModelType::SIMPLE_MAP, EngineModelType::SIMPLE};
 static const TransmissionModelType kTrans[] = {TransmissionModelType::AUTOMATIC_SHAFTS, TransmissionModelType::AUTOMATIC_SIMPLE_MAP,
-                                               TransmissionModelType::AUTOMATIC_SIMPLE_CVT, TransmissionModelType::MANUAL_SHAFTS};
+                                               TransmissionModelType::AUTOMATIC_SIMPLE_CVT};
 static const DrivelineTypeWV kDrives[] = {DrivelineTypeWV::AWD, DrivelineTypeWV::RWD, DrivelineTypeWV::FWD, DrivelineTypeWV::SIMPLE,
                                           DrivelineTypeWV::AWD6, DrivelineTypeWV::AWD8, DrivelineTypeWV::SIMPLE_XWD};
 static const BrakeType kBrakes[] = {BrakeType::SHAFTS, BrakeType::SIMPLE};
@@ -487,6 +487,10 @@ static std::shared_ptr<VehicleBase> MakeWheeled(ChSystem* sys, const double* o, 
         }
     }
     m.Initialize();
+    // The 6WD shafts driveline is a 6x4 (central differential to the two rear axles) until its hang-on clutch is locked,
+    // which gives the front axle its share of the driveshaft torque: the 6x6 option engages it
+    if (std::dynamic_pointer_cast<ChShaftsDriveline6WD>(m.GetVehicle().GetDriveline()))
+        m.GetVehicle().LockCentralDifferential(0, true);
     m.SetChassisVisualizationType(VisualizationType::NONE);
     return w;
 }

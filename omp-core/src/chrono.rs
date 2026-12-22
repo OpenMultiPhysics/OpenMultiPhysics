@@ -267,6 +267,7 @@ unsafe extern "C" {
         f2: c_int,
     ) -> c_int;
     fn omp_shaft_torque_set(s: *mut OmpSys, item: c_int, torque: c_double);
+    fn omp_shaft_gear_backlash_set(s: *mut OmpSys, item: c_int, delta_m: c_double);
     fn omp_shaft_body_add(s: *mut OmpSys, ty: c_int, shaft: c_int, body: c_int, dir: D, pos: D) -> c_int;
     fn omp_shaft_gearbox_add(
         s: *mut OmpSys,
@@ -590,6 +591,13 @@ unsafe extern "C" {
     fn omp_node_attach(s: *mut OmpSys, node: c_int, body: c_int) -> c_int;
     fn omp_node_weld(s: *mut OmpSys, a: c_int, b: c_int) -> c_int;
     fn omp_node_load(s: *mut OmpSys, node: c_int, f: D, fun: c_int) -> c_int;
+    fn omp_fea_pressure_follower_add(
+        s: *mut OmpSys,
+        tri_nodes: *const c_int,
+        n_tris: c_int,
+        p_scale: c_double,
+        fn_id: c_int,
+    ) -> c_int;
     fn omp_nodes_state(s: *mut OmpSys, nodes: *const c_int, n: c_int, out: *mut c_double);
     fn omp_nodes_ext_force(s: *mut OmpSys, nodes: *const c_int, n: c_int, f: *const c_double) -> c_int;
     fn omp_nodes_ext_torque(s: *mut OmpSys, nodes: *const c_int, n: c_int, t: *const c_double) -> c_int;
@@ -649,6 +657,14 @@ unsafe extern "C" {
         fun: c_int,
     ) -> c_int;
     fn omp_mp_node_load(s: *mut OmpSys, solid: c_int, node: c_int, f: D, fun: c_int) -> c_int;
+    fn omp_mp_pressure_follower_add(
+        s: *mut OmpSys,
+        solid: c_int,
+        tri_nodes: *const c_int,
+        n_tris: c_int,
+        p_scale: c_double,
+        fn_id: c_int,
+    ) -> c_int;
     fn omp_mp_faces_bc(
         s: *mut OmpSys,
         solid: c_int,
@@ -2366,6 +2382,14 @@ impl Sim {
         unsafe { omp_shaft_torque_set(self.p, item, torque) }
     }
 
+    pub fn shaft_gear_backlash_set(&mut self, item: i32, delta_m: f64) {
+        if self.is_inert() {
+            return;
+        }
+        // SAFETY: `!self.is_inert()` ensures `self.p` points to a live `OmpSys`; `omp_shaft_gear_backlash_set` checks `item` bounds.
+        unsafe { omp_shaft_gear_backlash_set(self.p, item, delta_m) }
+    }
+
     pub fn shaft_body_add(&mut self, ty: i32, shaft: i32, body: i32, dir: [f64; 3], pos: [f64; 3]) -> R<i32> {
         if self.is_inert() {
             return Err("shaft_body_add requires an active Chrono system".into());
@@ -3117,6 +3141,19 @@ impl Sim {
         self.check(r)
     }
 
+    pub fn fea_pressure_follower_add(&mut self, tri_nodes: &[i32], p_scale: f64, fn_id: i32) -> R<i32> {
+        if self.is_inert() {
+            return Err("fea_pressure_follower_add requires an active Chrono system".into());
+        }
+        if tri_nodes.len() % 3 != 0 {
+            return Err("fea_pressure_follower_add expects tri_nodes length multiple of 3".into());
+        }
+        let n_tris = (tri_nodes.len() / 3) as c_int;
+        // SAFETY: `!self.is_inert()` ensures `self.p` is a live `OmpSys`, and `tri_nodes` holds `3 * n_tris` valid `c_int` entries.
+        let r = unsafe { omp_fea_pressure_follower_add(self.p, tri_nodes.as_ptr(), n_tris, p_scale, fn_id) };
+        self.check(r)
+    }
+
     /// State of the listed FEA nodes (absolute frame): position, velocity, orientation quaternion (w, x, y, z; identity
     /// without rotation) and angular velocity per node.
     pub fn nodes_state(&mut self, nodes: &[i32]) -> Vec<[f64; 13]> {
@@ -3405,6 +3442,19 @@ impl Sim {
         }
         let r = unsafe { omp_mp_node_load(self.p, solid, node, f.as_ptr(), fun) };
         self.check(r).map(|_| ())
+    }
+
+    pub fn mp_pressure_follower_add(&mut self, solid: i32, tri_nodes: &[i32], p_scale: f64, fn_id: i32) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_pressure_follower_add requires an active Chrono system".into());
+        }
+        if !tri_nodes.len().is_multiple_of(3) {
+            return Err("mp_pressure_follower_add expects tri_nodes length multiple of 3".into());
+        }
+        let n_tris = (tri_nodes.len() / 3) as c_int;
+        // SAFETY: `!self.is_inert()` ensures `self.p` is a live `OmpSys`, and `tri_nodes` holds `3 * n_tris` valid `c_int` entries.
+        let r = unsafe { omp_mp_pressure_follower_add(self.p, solid, tri_nodes.as_ptr(), n_tris, p_scale, fn_id) };
+        self.check(r)
     }
 
     pub fn mp_faces_bc(

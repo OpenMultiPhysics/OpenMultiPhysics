@@ -2001,10 +2001,17 @@ int omp_buckling_solve(OmpSys* s, int nmodes, double* load_factors) {
     };
     residual();
     // stiffness at the reference state, linear static analysis under the applied (reference) loads, stiffness at the
-    // pre-buckling state: their difference is the stress stiffness of the reference loads
+    // pre-buckling state: their difference is the stress stiffness of the reference loads. The reference stiffness and
+    // the pre-buckling solve leave out the geometric stiffness of the multiphysics solids: at a reference state
+    // prestressed by imposed temperatures (thermal eigenstress) it would otherwise be in K0 and cancel in K1 - K0, so
+    // that the thermal stress would not count as load. At a stress-free reference state it is zero anyway.
     ChSparseMatrix K0, K1, Cq;
-    s->sys.GetStiffnessMatrix(K0);
-    bool ok = s->sys.DoStaticLinear();
+    bool ok;
+    {
+        MpMaterialStiffnessOnly material_stiffness(s);
+        s->sys.GetStiffnessMatrix(K0);
+        ok = s->sys.DoStaticLinear();
+    }
     CheckFreeMotion(s);
     if (!ok)
         throw std::runtime_error("the pre-buckling static analysis failed");

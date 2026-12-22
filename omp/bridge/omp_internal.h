@@ -38,6 +38,10 @@ namespace peridynamics {
 class ChPeridynamics;
 class ChMatterPeriBase;
 }  // namespace peridynamics
+namespace fea {
+class ChFEModelDeformation;
+class ChFEModelThermoDeformation;
+}  // namespace fea
 }  // namespace chrono
 
 namespace omp {
@@ -76,6 +80,7 @@ struct Item {
     std::shared_ptr<ChShaft> sa, sb;
     std::shared_ptr<ChLoadBase> load;
     double k = 0, c = 0, phase = 0;
+    std::shared_ptr<double> backlash_m;
 };
 
 struct MpSolid {
@@ -359,6 +364,29 @@ void AutoCollisionSize(OmpSys* s, chrono::ChBody& b, double hmin);
 MpSolid& GetMp(OmpSys* s, int id);
 bool MpElementLoads(MpSolid& ms, const std::shared_ptr<chrono::fea::ChFieldElement>& el, chrono::ChVectorDynamic<>& Fi);
 void LinearEval(OmpSys* s, int n, double* out, const std::function<void(double*)>& eval);
+void MpGeometricLoads(OmpSys* s,
+                      MpSolid& ms,
+                      const std::vector<std::shared_ptr<chrono::fea::ChFieldElement>>& els,
+                      std::vector<chrono::ChVectorDynamic<>>& out);
+
+// Leaves out the geometric (initial stress) stiffness of the multiphysics deformation / thermo-deformation parts
+// while it lives, and restores their previous settings afterwards (also when an exception is thrown). Used by the
+// linear static analysis (omp_static) and by the reference stiffness and pre-buckling solve of the linear buckling
+// analysis: at a state x0 prestressed by an imposed temperature (thermal eigenstress of the constrained expansion),
+// the complete tangent would add the stress stiffening of that eigenstress, so that a single linear solve is not the
+// small-displacement solution (the deflection of a bimetal strip is too large, and at a large temperature change it
+// can even reverse). At a stress-free x0 the geometric part is zero and this changes nothing. (omp_fea.cpp)
+class MpMaterialStiffnessOnly {
+  public:
+    explicit MpMaterialStiffnessOnly(OmpSys* s);
+    ~MpMaterialStiffnessOnly();
+    MpMaterialStiffnessOnly(const MpMaterialStiffnessOnly&) = delete;
+    MpMaterialStiffnessOnly& operator=(const MpMaterialStiffnessOnly&) = delete;
+
+  private:
+    std::vector<std::pair<std::shared_ptr<chrono::fea::ChFEModelDeformation>, bool>> deform;
+    std::vector<std::pair<std::shared_ptr<chrono::fea::ChFEModelThermoDeformation>, bool>> thermo;
+};
 
 // Solver, joint-limit, spring-stiffening, modal-reduction & free-motion helpers (omp_solvers.cpp)
 std::vector<int> RedundantConstraintRows(const chrono::ChSparseMatrix& A, int row0, int m, int col0, int nv);

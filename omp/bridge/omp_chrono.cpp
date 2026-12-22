@@ -822,6 +822,21 @@ int omp_monitor_get(OmpSys* s, int mon, double* out, int max) {
                     eval(sum);
                 if (!ok)
                     return 0;
+                if (m.kind == 1 && s->lin.on) {
+                    // the linear solve left out the geometric stiffness of the thermal prestress at x0
+                    // (MpMaterialStiffnessOnly), LinearEval differentiates the complete element loads: remove it
+                    std::vector<ChVectorDynamic<>> geo;
+                    MpGeometricLoads(s, ms, m.fel, geo);
+                    for (size_t e = 0; e < m.fel.size() && e < geo.size(); e++) {
+                        int nn = (int)m.fel[e]->GetNumNodes();
+                        for (int k : m.loc[e]) {
+                            int o = ms.tf ? nn + 3 * k : 3 * k;
+                            if (o + 2 < geo[e].size())
+                                for (int c = 0; c < 3; c++)
+                                    sum[c] -= geo[e](o + c);
+                        }
+                    }
+                }
                 if (m.kind == 1 && ms.df) {
                     // External nodal loads on fixed monitored nodes are skipped by Chrono's residual assembly and
                     // carried directly by the support: equilibrium Fi + F_ext + F_grav + R = 0 gives

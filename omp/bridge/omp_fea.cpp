@@ -1506,6 +1506,92 @@ void LinearEval(OmpSys* s, int n, double* out, const std::function<void(double*)
         out[i] = f0[i] + (fp[i] - fm[i]) / (2 * eps);
 }
 
+MpMaterialStiffnessOnly::MpMaterialStiffnessOnly(OmpSys* s) {
+    for (auto& m : s->mp) {
+        if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(m.model)) {
+            deform.emplace_back(md, md->UsingGeometricStiffness());
+            md->SetGeometricStiffness(false);
+        } else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(m.model)) {
+            thermo.emplace_back(mt, mt->UsingGeometricStiffness());
+            mt->SetGeometricStiffness(false);
+        }
+    }
+}
+
+MpMaterialStiffnessOnly::~MpMaterialStiffnessOnly() {
+    for (auto& d : deform)
+        d.first->SetGeometricStiffness(d.second);
+    for (auto& t : thermo)
+        t.first->SetGeometricStiffness(t.second);
+}
+
+// After a linear static solve (s->lin.on): K_geo(x0)·Δe for each element of `els` of a multiphysics deformation /
+// thermo-deformation part, in the layout of MpElementLoads (empty vectors otherwise), with K_geo the geometric
+// (initial stress) stiffness at x0 and Δe the element's displacement increment x1 − x0. LinearEval differentiates the
+// element loads, so it applies the complete tangent K(x0) = K_mat + K_geo, while the linear solve used K_mat only
+// (MpMaterialStiffnessOnly): adding this to its result gives the element loads Fi(x0) − K_mat·Δ that balance the
+// linear solution. Zero at a stress-free x0 (thermal eigenstress free), so the read-outs are unchanged there.
+void MpGeometricLoads(OmpSys* s,
+                      MpSolid& ms,
+                      const std::vector<std::shared_ptr<ChFieldElement>>& els,
+                      std::vector<ChVectorDynamic<>>& out) {
+    out.assign(els.size(), ChVectorDynamic<>());
+    auto& L = s->lin;
+    auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model);
+    auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+    if (!L.on || !ms.df || (!md && !mt) || els.empty())
+        return;
+    const Eigen::Index nx = L.x0.size();
+    const bool geo_before = md ? md->UsingGeometricStiffness() : mt->UsingGeometricStiffness();
+    auto tangent = [&](const std::shared_ptr<ChFieldElement>& el, bool geometric, ChMatrixDynamic<>& K) {
+        const int nn = (int)el->GetNumNodes();
+        const int nc = (mt ? 4 : 3) * nn;
+        K.setZero(nc, nc);
+        if (md) {
+            md->SetGeometricStiffness(geometric);
+            md->ElementComputeKRMmatrices(el, md->ElementData(el), K, 1, 0, 0);
+        } else {
+            mt->SetGeometricStiffness(geometric);
+            mt->ElementComputeKRMmatrices(el, mt->ElementData(el), K, 1, 0, 0);
+        }
+    };
+    auto restore = [&]() {
+        if (md)
+            md->SetGeometricStiffness(geo_before);
+        else
+            mt->SetGeometricStiffness(geo_before);
+        s->sys.StateScatter(L.x1, L.v, L.t, UpdateFlags::UPDATE_ALL_NO_VISUAL);
+    };
+    try {
+        s->sys.StateScatter(L.x0, L.v, L.t, UpdateFlags::UPDATE_ALL_NO_VISUAL);
+        ChMatrixDynamic<> K_full, K_mat;
+        for (size_t e = 0; e < els.size(); e++) {
+            const auto& el = els[e];
+            const int nn = (int)el->GetNumNodes();
+            const int off = mt ? nn : 0;  // temperatures first in thermo-deformation element vectors
+            ChVectorDynamic<> d;
+            d.setZero((mt ? 4 : 3) * nn);
+            for (int k = 0; k < nn; k++) {
+                auto& nd = ms.df->NodeData(el->GetNode((unsigned int)k));
+                if (nd.IsFixed())
+                    continue;
+                const Eigen::Index o = (Eigen::Index)nd.DataGetOffsetPosLevel();
+                if (o + 3 > nx || o + 3 > L.x1.size())
+                    continue;
+                for (int c = 0; c < 3; c++)
+                    d(off + 3 * k + c) = L.x1(o + c) - L.x0(o + c);
+            }
+            tangent(el, true, K_full);
+            tangent(el, false, K_mat);
+            out[e] = (K_full - K_mat) * d;
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+}
+
 // nodal loads Fi of one multiphysics element: [temperature of every node | displacement of every node (3 each)]
 // for thermo-elastic parts, only the temperatures (thermal) or only the displacements (elastic) otherwise
 bool MpElementLoads(MpSolid& ms, const std::shared_ptr<ChFieldElement>& el, ChVectorDynamic<>& Fi) {
@@ -3573,6 +3659,146 @@ int omp_node_load(OmpSys* s, int node, const double f[3], int fn) {
     OMP_CATCH(-1)
 }
 
+}  // extern "C"
+
+// Follower pressure over a single deformed FE surface triangle (n0, n1, n2):
+//   f_a = (1/6) * p_eff(t) * (x1 - x0) x (x2 - x0),   a = 0, 1, 2
+// with p_eff(t) = p_scale * load_scale * fn(t).
+// Analytical load-stiffness Jacobian K_{a,b} = -df_a / dx_b (R = 0, M = 0):
+//   K_{a,0} = c * S(x1 - x2),  K_{a,1} = c * S(x2 - x0),  K_{a,2} = c * S(x0 - x1),
+// where c = p_eff / 6 and S(v) u = v x u.
+class OmpLoadFollowerPressure : public ChLoadCustomMultiple {
+  public:
+    OmpLoadFollowerPressure(const OmpSys* sys_ptr,
+                            std::shared_ptr<ChNodeFEAxyz> n0,
+                            std::shared_ptr<ChNodeFEAxyz> n1,
+                            std::shared_ptr<ChNodeFEAxyz> n2,
+                            double p_scale,
+                            std::shared_ptr<ChFunction> fn)
+        : ChLoadCustomMultiple(n0, n1, n2), m_sys(sys_ptr), m_p_scale(p_scale), m_fn(std::move(fn)) {
+        int po = 0;
+        int vo = 0;
+        for (int a = 0; a < 3; ++a) {
+            m_pos_off[a] = po;
+            m_vel_off[a] = vo;
+            po += (int)loadables[a]->GetLoadableNumCoordsPosLevel();
+            vo += (int)loadables[a]->GetLoadableNumCoordsVelLevel();
+        }
+        m_n_vel = vo;
+    }
+
+    virtual OmpLoadFollowerPressure* Clone() const override { return new OmpLoadFollowerPressure(*this); }
+
+    virtual bool IsStiff() override { return true; }
+
+    static inline Eigen::Matrix3d Skew(const ChVector3d& v) {
+        Eigen::Matrix3d S;
+        S << 0.0, -v.z(), v.y(),
+             v.z(), 0.0, -v.x(),
+            -v.y(), v.x(), 0.0;
+        return S;
+    }
+
+    void ReadPositions(ChState* state_x, ChVector3d x[3]) const {
+        for (int a = 0; a < 3; ++a) {
+            if (state_x) {
+                const int o = m_pos_off[a];
+                x[a] = ChVector3d((*state_x)(o), (*state_x)(o + 1), (*state_x)(o + 2));
+            } else {
+                x[a] = std::dynamic_pointer_cast<ChNodeFEAxyz>(loadables[a])->GetPos();
+            }
+        }
+    }
+
+    double EffectiveC() const {
+        const double t = m_sys ? m_sys->sys.GetChTime() : 0.0;
+        const double ls = m_sys ? m_sys->load_scale : 1.0;
+        const double fv = m_fn ? m_fn->GetVal(t) : 1.0;
+        return (m_p_scale * ls * fv) / 6.0;
+    }
+
+    virtual void ComputeQ(ChState* state_x, ChStateDelta* /*state_w*/) override {
+        ChVector3d x[3];
+        ReadPositions(state_x, x);
+        const double c = EffectiveC();
+        const ChVector3d e1 = x[1] - x[0];
+        const ChVector3d e2 = x[2] - x[0];
+        const ChVector3d fa = (e1 % e2) * c;
+        load_Q.setZero();
+        for (int a = 0; a < 3; ++a) {
+            load_Q.segment(m_vel_off[a], 3) = fa.eigen();
+        }
+    }
+
+    virtual void ComputeJacobian(ChState* state_x, ChStateDelta* /*state_w*/) override {
+        if (!m_jacobians)
+            return;
+        ChVector3d x[3];
+        ReadPositions(state_x, x);
+        const double c = EffectiveC();
+        const ChVector3d e1 = x[1] - x[0];
+        const ChVector3d e2 = x[2] - x[0];
+        const ChVector3d fa = (e1 % e2) * c;
+        load_Q.setZero();
+        for (int a = 0; a < 3; ++a) {
+            load_Q.segment(m_vel_off[a], 3) = fa.eigen();
+        }
+        const Eigen::Matrix3d K0 = c * Skew(x[1] - x[2]);
+        const Eigen::Matrix3d K1 = c * Skew(e2);
+        const Eigen::Matrix3d K2 = -c * Skew(e1);
+        m_jacobians->K.setZero(m_n_vel, m_n_vel);
+        m_jacobians->R.setZero(m_n_vel, m_n_vel);
+        m_jacobians->M.setZero(m_n_vel, m_n_vel);
+        for (int a = 0; a < 3; ++a) {
+            const int ro = m_vel_off[a];
+            m_jacobians->K.block<3, 3>(ro, m_vel_off[0]) = K0;
+            m_jacobians->K.block<3, 3>(ro, m_vel_off[1]) = K1;
+            m_jacobians->K.block<3, 3>(ro, m_vel_off[2]) = K2;
+        }
+    }
+
+  private:
+    const OmpSys* m_sys;
+    double m_p_scale;
+    std::shared_ptr<ChFunction> m_fn;
+    int m_pos_off[3] = {0, 3, 6};
+    int m_vel_off[3] = {0, 3, 6};
+    int m_n_vel = 9;
+};
+
+extern "C" {
+
+int omp_fea_pressure_follower_add(OmpSys* s, const int* tri_nodes, int n_tris, double p_scale, int fn_id) {
+    OMP_TRY
+    if (!s || !tri_nodes || n_tris < 0)
+        throw std::runtime_error("invalid follower pressure arguments");
+    if (n_tris == 0)
+        return 0;
+    auto fun = s->Fn(fn_id);
+    auto container = s->Loads();
+    int added = 0;
+    for (int t = 0; t < n_tris; ++t) {
+        const int ids[3] = {tri_nodes[3 * t], tri_nodes[3 * t + 1], tri_nodes[3 * t + 2]};
+        std::shared_ptr<ChNodeFEAxyz> ns[3];
+        for (int a = 0; a < 3; ++a) {
+            if (ids[a] < 0 || ids[a] >= (int)s->nodes.size())
+                throw std::runtime_error("invalid node id in follower pressure triangle");
+            ns[a] = std::dynamic_pointer_cast<ChNodeFEAxyz>(s->nodes[ids[a]]);
+            if (!ns[a])
+                throw std::runtime_error("follower pressure requires ChNodeFEAxyz surface nodes");
+        }
+        if (ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0])
+            continue;
+        auto load = chrono_types::make_shared<OmpLoadFollowerPressure>(s, ns[0], ns[1], ns[2], p_scale, fun);
+        container->Add(load);
+        for (int a = 0; a < 3; ++a)
+            s->loaded_nodes.insert(ids[a]);
+        ++added;
+    }
+    return added;
+    OMP_CATCH(-1)
+}
+
 // one load function for all external nodal loads of a co-simulation: forces add to the other nodal loads; torques
 
 }  // extern "C"
@@ -4009,6 +4235,169 @@ int omp_mp_nodes_bc(OmpSys* s, int solid, const int* nodes, int n, int type, dou
             throw std::runtime_error("unknown multiphysics node condition");
     }
     return 0;
+    OMP_CATCH(-1)
+}
+
+}  // extern "C"
+
+// Lightweight ChLoadable adapter wrapping one node of a multiphysics ChFieldDisplacement3D so
+// ChLoadCustomMultiple can apply follower pressure with exact analytical load-stiffness tangent.
+class OmpMpNodeLoadable : public ChLoadable {
+  public:
+    OmpMpNodeLoadable(std::shared_ptr<ChFieldDisplacement3D> df, std::shared_ptr<ChNodeFEAfieldXYZ> nd)
+        : m_df(std::move(df)), m_nd(std::move(nd)) {}
+
+    ChVector3d GetPos() const { return m_df->NodeData(m_nd).GetPos(); }
+
+    virtual unsigned int GetLoadableNumCoordsPosLevel() override { return 3; }
+    virtual unsigned int GetLoadableNumCoordsVelLevel() override { return 3; }
+
+    virtual void LoadableGetStateBlockPosLevel(int block_offset, ChState& mD) override {
+        mD.segment(block_offset, 3) = m_df->GetNodeDataPointer(m_nd)->State();
+    }
+    virtual void LoadableGetStateBlockVelLevel(int block_offset, ChStateDelta& mD) override {
+        mD.segment(block_offset, 3) = m_df->GetNodeDataPointer(m_nd)->StateDt();
+    }
+    virtual void LoadableStateIncrement(const unsigned int off_x,
+                                        ChState& x_new,
+                                        const ChState& x,
+                                        const unsigned int off_v,
+                                        const ChStateDelta& Dv) override {
+        m_df->GetNodeDataPointer(m_nd)->DataIntStateIncrement(off_x, x_new, x, off_v, Dv);
+    }
+    virtual unsigned int GetNumFieldCoords() override { return 3; }
+    virtual unsigned int GetNumSubBlocks() override { return 1; }
+    virtual unsigned int GetSubBlockOffset(unsigned int /*nblock*/) override {
+        return m_df->GetNodeDataPointer(m_nd)->DataGetOffsetVelLevel();
+    }
+    virtual unsigned int GetSubBlockSize(unsigned int /*nblock*/) override { return 3; }
+    virtual bool IsSubBlockActive(unsigned int /*nblock*/) const override {
+        return !m_df->GetNodeDataPointer(m_nd)->IsFixed();
+    }
+    virtual void LoadableGetVariables(std::vector<ChVariables*>& mvars) override {
+        mvars.push_back(&m_df->GetNodeDataPointer(m_nd)->GetVariable());
+    }
+
+  private:
+    std::shared_ptr<ChFieldDisplacement3D> m_df;
+    std::shared_ptr<ChNodeFEAfieldXYZ> m_nd;
+};
+
+// Follower pressure over a single deformed multiphysics FE surface triangle (n0, n1, n2):
+//   f_a = (1/6) * p_eff(t) * (x1 - x0) x (x2 - x0),   a = 0, 1, 2
+// with p_eff(t) = p_scale * load_scale * fn(t) and exact load-stiffness Jacobian K_{a,b} = -df_a / dx_b:
+//   K_{a,0} = c * S(x1 - x2),  K_{a,1} = c * S(x2 - x0),  K_{a,2} = c * S(x0 - x1),  c = p_eff / 6.
+class OmpLoadMpFollowerPressure : public ChLoadCustomMultiple {
+  public:
+    OmpLoadMpFollowerPressure(const OmpSys* sys_ptr,
+                              std::shared_ptr<OmpMpNodeLoadable> n0,
+                              std::shared_ptr<OmpMpNodeLoadable> n1,
+                              std::shared_ptr<OmpMpNodeLoadable> n2,
+                              double p_scale,
+                              std::shared_ptr<ChFunction> fn)
+        : ChLoadCustomMultiple(n0, n1, n2), m_sys(sys_ptr), m_p_scale(p_scale), m_fn(std::move(fn)) {}
+
+    virtual OmpLoadMpFollowerPressure* Clone() const override { return new OmpLoadMpFollowerPressure(*this); }
+
+    virtual bool IsStiff() override { return true; }
+
+    void ReadPositions(ChState* state_x, ChVector3d x[3]) const {
+        for (int a = 0; a < 3; ++a) {
+            if (state_x) {
+                const int o = 3 * a;
+                x[a] = ChVector3d((*state_x)(o), (*state_x)(o + 1), (*state_x)(o + 2));
+            } else {
+                x[a] = static_cast<const OmpMpNodeLoadable*>(loadables[a].get())->GetPos();
+            }
+        }
+    }
+
+    double EffectiveC() const {
+        const double t = m_sys ? m_sys->sys.GetChTime() : 0.0;
+        const double ls = m_sys ? m_sys->load_scale : 1.0;
+        const double fv = m_fn ? m_fn->GetVal(t) : 1.0;
+        return (m_p_scale * ls * fv) / 6.0;
+    }
+
+    virtual void ComputeQ(ChState* state_x, ChStateDelta* /*state_w*/) override {
+        ChVector3d x[3];
+        ReadPositions(state_x, x);
+        const double c = EffectiveC();
+        const ChVector3d fa = ((x[1] - x[0]) % (x[2] - x[0])) * c;
+        load_Q.setZero();
+        for (int a = 0; a < 3; ++a)
+            load_Q.segment(3 * a, 3) = fa.eigen();
+    }
+
+    virtual void ComputeJacobian(ChState* state_x, ChStateDelta* /*state_w*/) override {
+        if (!m_jacobians)
+            return;
+        ChVector3d x[3];
+        ReadPositions(state_x, x);
+        const double c = EffectiveC();
+        const ChVector3d e1 = x[1] - x[0];
+        const ChVector3d e2 = x[2] - x[0];
+        const ChVector3d fa = (e1 % e2) * c;
+        load_Q.setZero();
+        for (int a = 0; a < 3; ++a)
+            load_Q.segment(3 * a, 3) = fa.eigen();
+        const Eigen::Matrix3d K0 = c * OmpLoadFollowerPressure::Skew(x[1] - x[2]);
+        const Eigen::Matrix3d K1 = c * OmpLoadFollowerPressure::Skew(e2);
+        const Eigen::Matrix3d K2 = -c * OmpLoadFollowerPressure::Skew(e1);
+        m_jacobians->K.setZero(9, 9);
+        m_jacobians->R.setZero(9, 9);
+        m_jacobians->M.setZero(9, 9);
+        for (int a = 0; a < 3; ++a) {
+            const int ro = 3 * a;
+            m_jacobians->K.block<3, 3>(ro, 0) = K0;
+            m_jacobians->K.block<3, 3>(ro, 3) = K1;
+            m_jacobians->K.block<3, 3>(ro, 6) = K2;
+        }
+    }
+
+  private:
+    const OmpSys* m_sys;
+    double m_p_scale;
+    std::shared_ptr<ChFunction> m_fn;
+};
+
+extern "C" {
+
+int omp_mp_pressure_follower_add(OmpSys* s, int solid, const int* tri_nodes, int n_tris, double p_scale, int fn_id) {
+    OMP_TRY
+    if (!s || !tri_nodes || n_tris < 0)
+        throw std::runtime_error("invalid multiphysics follower pressure arguments");
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("follower pressure requires a displacement field (thermal-only part)");
+    if (n_tris == 0)
+        return 0;
+    auto fun = s->Fn(fn_id);
+    auto container = s->Loads();
+    std::unordered_map<int, std::shared_ptr<OmpMpNodeLoadable>> adapters;
+    auto get_ld = [&](int nid) -> std::shared_ptr<OmpMpNodeLoadable> {
+        if (nid < 0 || nid >= (int)ms.nodes.size())
+            throw std::runtime_error("invalid node id in multiphysics follower pressure triangle");
+        auto it = adapters.find(nid);
+        if (it != adapters.end())
+            return it->second;
+        auto ld = chrono_types::make_shared<OmpMpNodeLoadable>(ms.df, ms.nodes[nid]);
+        adapters.emplace(nid, ld);
+        return ld;
+    };
+    int added = 0;
+    for (int t = 0; t < n_tris; ++t) {
+        const int ids[3] = {tri_nodes[3 * t], tri_nodes[3 * t + 1], tri_nodes[3 * t + 2]};
+        if (ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0])
+            continue;
+        auto load = chrono_types::make_shared<OmpLoadMpFollowerPressure>(
+            s, get_ld(ids[0]), get_ld(ids[1]), get_ld(ids[2]), p_scale, fun);
+        container->Add(load);
+        for (int a = 0; a < 3; ++a)
+            ms.loaded.insert(ids[a]);
+        ++added;
+    }
+    return added;
     OMP_CATCH(-1)
 }
 

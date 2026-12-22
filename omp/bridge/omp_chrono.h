@@ -309,6 +309,8 @@ void omp_shaft_get(OmpSys* s, int shaft, double out[3]);
 int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const double* p, int np, int fn1, int fn2);
 // Sets the torque of a type-12 shaft coupling (electric motor torque of the circuit co-simulation).
 void omp_shaft_torque_set(OmpSys* s, int item, double torque);
+// Sets the accumulated wear backlash deadband [m] on a type-9 elastic gear coupling (no-op for rigid gear items).
+void omp_shaft_gear_backlash_set(OmpSys* s, int item, double delta_m);
 // ChShaftBodyRotation (type 0) / ChShaftBodyTranslation (type 1)
 int omp_shaft_body_add(OmpSys* s, int type, int shaft, int body, const double dir[3], const double pos[3]);
 // ChShaftsGearbox (type 0, dir1 = shaft direction) / ChShaftsGearboxAngled (type 1)
@@ -437,6 +439,11 @@ int omp_node_attach(OmpSys* s, int node, int body);
 int omp_node_weld(OmpSys* s, int a, int b);
 // Nodal force f * fn(t), accumulated with other loads on the same node.
 int omp_node_load(OmpSys* s, int node, const double f[3], int fn);
+// Follower pressure over deformed FE surface triangles (ChLoadCustomMultiple with analytical load-stiffness
+// Jacobian): f_a = (1/6) * p_scale * load_scale * fn(t) * (x1 - x0) x (x2 - x0) for a = 0,1,2.
+// tri_nodes holds 3 * n_tris node indices. Pass p_scale = -p when triangle winding points outward.
+// Returns the number of triangle loads added, or -1 on error.
+int omp_fea_pressure_follower_add(OmpSys* s, const int* tri_nodes, int n_tris, double p_scale, int fn_id);
 // State of the listed FEA nodes, 13 values per node (absolute frame): x y z, vx vy vz, orientation quaternion
 // qw qx qy qz (identity for nodes without rotation), angular velocity wx wy wz (zero without rotation). Zeros and the
 // identity for invalid ids.
@@ -483,6 +490,10 @@ int omp_mp_tie_node_face(OmpSys* s, int slave_solid, int slave_node, int master_
 // Per-node spatial temperature BC: T_i(t) = values[i] * fn(t) (fn < 0 => constant 1).
 int omp_mp_nodes_temp_values(OmpSys* s, int solid, const int* nodes, const double* values, int n, int fn);
 int omp_mp_node_load(OmpSys* s, int solid, int node, const double f[3], int fn);
+// Follower pressure load on deformed triangles of a multiphysics displacement part (ChFieldDisplacement3D).
+// Each triangle applies f_a = (1/6) * p_scale * load_scale * fn(t) * (x1 - x0) x (x2 - x0) per vertex
+// with the exact analytical load-stiffness tangent Jacobian. Returns number of triangles added or -1 on error.
+int omp_mp_pressure_follower_add(OmpSys* s, int solid, const int* tri_nodes, int n_tris, double p_scale, int fn_id);
 // Face loads on boundary faces given by element index and corner nodes (ncorner per face):
 //      type 2 heat flux q = fn(t), 3 convection [h] with T∞ = fn(t), 5 radiation [emissivity] T_env = fn(t)
 int omp_mp_faces_bc(OmpSys* s, int solid, const int* elems, const int* corners, int nf, int ncorner, int type,

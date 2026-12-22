@@ -983,18 +983,23 @@ int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const doub
             // Optional tooth-pass time-varying mesh stiffness k_m(theta) and static transmission
             // error excitation e(theta)/ra [rad] (3 Fourier harmonics):
             //   P(5)=z1, P(6)=k_mean, P(7..12)=(ak_h, bk_h), P(13..18)=(ae_h, be_h).
-            if (np >= 19 && P(5) >= 1.0 && P(6) > 0.0) {
-                const double z1 = P(5);
-                const double k_mean = P(6);
-                const double ak[3] = {P(7), P(9), P(11)};
-                const double bk[3] = {P(8), P(10), P(12)};
-                const double ae[3] = {P(13), P(15), P(17)};
-                const double be[3] = {P(14), P(16), P(18)};
-                const double k_floor = 0.1 * k_mean;
-                s->prestep.push_back([c, sa, z1, k_mean, k_floor, ak, bk, ae, be](double) {
+            // Also supports live wear backlash deadband via omp_shaft_gear_backlash_set().
+            auto backlash_ptr = std::make_shared<double>(0.0);
+            const bool has_tvms = (np >= 19 && P(5) >= 1.0 && P(6) > 0.0);
+            const double z1 = has_tvms ? P(5) : 0.0;
+            const double k_mean = has_tvms ? P(6) : k0;
+            const double ak[3] = {has_tvms ? P(7) : 0.0, has_tvms ? P(9) : 0.0, has_tvms ? P(11) : 0.0};
+            const double bk[3] = {has_tvms ? P(8) : 0.0, has_tvms ? P(10) : 0.0, has_tvms ? P(12) : 0.0};
+            const double ae[3] = {has_tvms ? P(13) : 0.0, has_tvms ? P(15) : 0.0, has_tvms ? P(17) : 0.0};
+            const double be[3] = {has_tvms ? P(14) : 0.0, has_tvms ? P(16) : 0.0, has_tvms ? P(18) : 0.0};
+            const double k_floor = 0.1 * k_mean;
+            const double ratio_el = c->GetTransmissionRatio();
+            auto backlash_was_active = std::make_shared<bool>(false);
+            s->prestep.push_back([c, sa, sb, ra, ratio_el, has_tvms, z1, k_mean, k_floor, c0, ak, bk, ae, be, backlash_ptr, backlash_was_active](double) {
+                double k_val = k_mean;
+                double err_rad = 0.0;
+                if (has_tvms) {
                     const double theta = sa->GetPos();
-                    double k_val = k_mean;
-                    double err_rad = 0.0;
                     for (int h = 0; h < 3; ++h) {
                         const double arg = (h + 1) * z1 * theta;
                         const double cs = std::cos(arg);
@@ -1002,15 +1007,39 @@ int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const doub
                         k_val += ak[h] * cs + bk[h] * sn;
                         err_rad += ae[h] * cs + be[h] * sn;
                     }
-                    c->SetTeethStiffness(std::max(k_floor, k_val));
+                    k_val = std::max(k_floor, k_val);
+                }
+                const double b = std::max(0.0, *backlash_ptr);
+                if (b > 0.0 && std::abs(ratio_el) > 1e-12 && ra > 0.0) {
+                    *backlash_was_active = true;
+                    const double rel = ra * (sa->GetPos() - err_rad) - (ra / ratio_el) * sb->GetPos();
+                    const double half_b = 0.5 * b;
+                    if (rel > half_b) {
+                        c->SetTeethStiffness(k_val);
+                        c->SetTeethDamping(c0);
+                        c->SetRestPhase(err_rad + half_b / ra);
+                    } else if (rel < -half_b) {
+                        c->SetTeethStiffness(k_val);
+                        c->SetTeethDamping(c0);
+                        c->SetRestPhase(err_rad - half_b / ra);
+                    } else {
+                        c->SetTeethStiffness(1e-6 * k_mean);
+                        c->SetTeethDamping(0.0);
+                        c->SetRestPhase(err_rad);
+                    }
+                } else if (has_tvms || *backlash_was_active) {
+                    *backlash_was_active = false;
+                    c->SetTeethStiffness(k_val);
+                    c->SetTeethDamping(c0);
                     c->SetRestPhase(err_rad);
-                });
-            }
+                }
+            });
             s->Loads()->Add(c);
             int id = s->AddItem(ItemKind::ShaftCouple, 9, nullptr);
             s->items[id].load = c;
             s->items[id].sa = sa;
             s->items[id].sb = sb;
+            s->items[id].backlash_m = backlash_ptr;
             return id;
         }
         case 10: {
@@ -1065,6 +1094,17 @@ void omp_shaft_torque_set(OmpSys* s, int item, double torque) {
     });
 }
 
+void omp_shaft_gear_backlash_set(OmpSys* s, int item, double delta_m) {
+    if (!s)
+        return;
+    omp_guarded(s, [&]() {
+        if (item < 0 || item >= (int)s->items.size())
+            return;
+        if (s->items[item].backlash_m)
+            *s->items[item].backlash_m = std::max(0.0, delta_m);
+    });
+}
+
 int omp_shaft_body_add(OmpSys* s, int type, int shaft, int body, const double dir[3], const double pos[3]) {
     OMP_TRY
     std::shared_ptr<ChPhysicsItem> obj;
@@ -1116,16 +1156,31 @@ int omp_item_get(OmpSys* s, int item, double* out, int max) {
                 auto l = std::dynamic_pointer_cast<ChLinkBase>(it.obj);
                 if (l) {
                     auto w = l->GetReaction2();
+                    auto F1 = l->GetFrame1Abs();
                     auto F = l->GetFrame2Abs();
                     auto f = F.TransformDirectionLocalToParent(w.force);
                     auto t = F.TransformDirectionLocalToParent(w.torque);
-                    if (it.subtype == 30 || (it.kind == ItemKind::NodeLink && it.subtype == 2)) {
+                    const bool use_frame1 = (it.subtype == 30 || (it.kind == ItemKind::NodeLink && it.subtype == 2));
+                    if (use_frame1) {
                         // supports (frames and partial supports of FE nodes): the wrench on the supported part
                         // (body / node, link frame 1)
                         auto w1 = l->GetReaction1();
-                        auto F1 = l->GetFrame1Abs();
                         f = F1.TransformDirectionLocalToParent(w1.force);
                         t = F1.TransformDirectionLocalToParent(w1.torque);
+                    }
+                    if (auto lm = std::dynamic_pointer_cast<ChLinkMarkers>(it.obj); lm && !lm->IsDisabled()) {
+                        // ChLinkLock / ChLinkMarkers keep internal actuator, spring/damper, clearance, and
+                        // step-locked ChLinkLockBrake loads in C_force / C_torque (expressed in Frame2 orientation,
+                        // applied at Frame1 origin) separately from constraint GetReaction1()/GetReaction2().
+                        const ChVector3d f_int = F.TransformDirectionLocalToParent(lm->GetAccumulatedForce());
+                        const ChVector3d t_int = F.TransformDirectionLocalToParent(lm->GetAccumulatedTorque());
+                        if (use_frame1) {
+                            f += f_int;
+                            t += t_int;
+                        } else {
+                            f -= f_int;
+                            t -= t_int + (F1.GetPos() - F.GetPos()).Cross(f_int);
+                        }
                     }
                     v = {f.x(), f.y(), f.z(), t.x(), t.y(), t.z()};
                     if (auto d = std::dynamic_pointer_cast<ChLinkDistance>(it.obj))

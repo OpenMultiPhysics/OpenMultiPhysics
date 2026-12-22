@@ -2914,7 +2914,10 @@ int omp_static(OmpSys* s, int nonlinear) {
         L.x0.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
         L.v.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
         s->sys.StateGather(L.x0, L.v, L.t);
-        ok = s->sys.DoStaticLinear();
+        {
+            MpMaterialStiffnessOnly material_stiffness(s);  // small-displacement solution about a prestressed x0
+            ok = s->sys.DoStaticLinear();
+        }
         L.x1.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
         s->sys.StateGather(L.x1, L.v, L.t);
         L.on = ok && L.x0.size() == L.x1.size();

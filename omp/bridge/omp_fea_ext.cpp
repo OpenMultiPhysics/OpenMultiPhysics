@@ -53,12 +53,17 @@ int omp_mp_material_set(OmpSys* s, int solid, int kind, const double* p, int np)
     std::shared_ptr<ChMaterial3DStress> mat;
     double rho = 0;
     if (kind == 0) {
-        // J2: p = [rho, E, nu, sigma_y, H_iso, sigma_inf, delta, H_kin]
+        // J2: p = [rho, E, nu, sigma_y, H_iso, sigma_inf, delta, H_kin, (strain formulation: 0 Green-Lagrange, 1 Hencky)]
         if (np < 8)
             throw std::runtime_error("J2 plasticity needs 8 parameters");
         if (!(p[3] > 0))
             throw std::runtime_error("J2 plasticity: the yield stress must be positive");
+        const bool hencky = np > 8 && p[8] > 0.5;
+        if (hencky && p[7] != 0)
+            throw std::runtime_error("J2 plasticity: kinematic hardening is not available with the finite strain (logarithmic) measure");
         auto m = chrono_types::make_shared<ChMaterial3DStressPlasticJ2>(p[1], p[2], p[3]);
+        if (hencky)
+            m->SetStrainFormulation(ChMaterial3DStressPlasticJ2::StrainFormulation::Hencky);
         m->SetIsotropicHardeningModulus(p[4]);
         // sigma_inf <= sigma_y or delta <= 0: no Voce term
         if (p[5] > p[3] && p[6] > 0)

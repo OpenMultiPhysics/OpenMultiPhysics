@@ -5229,12 +5229,10 @@ version = "0.7.1"
 dependencies = [
  "bytemuck",
  "cubecl",
- "cudarc",
  "half",
- "objc2-metal 0.3.2",
+ "omp-cubecl-rt",
+ "omp-ipc",
  "pollster 1.0.3",
- "wgpu",
- "wgpu-hal",
 ]
 
 [[package]]
@@ -5568,14 +5566,10 @@ version = "0.7.1"
 dependencies = [
  "bytemuck",
  "cubecl",
- "cudarc",
- "objc2-metal 0.3.2",
- "pollster 1.0.3",
+ "omp-cubecl-rt",
  "rayon",
  "serde",
  "serde_json",
- "wgpu",
- "wgpu-hal",
 ]
 
 [[package]]
@@ -6437,6 +6431,7 @@ dependencies = [
  "omp-core",
  "omp-demos",
  "omp-render",
+ "omp-ui",
  "pollster 1.0.3",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
@@ -6479,6 +6474,7 @@ dependencies = [
  "mpm",
  "num-complex",
  "omp-cad",
+ "omp-ipc",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rand_distr",
@@ -6496,6 +6492,20 @@ dependencies = [
  "vbd",
  "wasmi",
  "wbm",
+]
+
+[[package]]
+name = "omp-cubecl-rt"
+version = "0.7.1"
+dependencies = [
+ "cubecl",
+ "cudarc",
+ "half",
+ "objc2-metal 0.3.2",
+ "pollster 1.0.3",
+ "serde",
+ "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -6533,6 +6543,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-ipc"
+version = "0.7.1"
+dependencies = [
+ "bytemuck",
+ "libc",
+]
+
+[[package]]
 name = "omp-render"
 version = "0.7.1"
 dependencies = [
@@ -6566,12 +6584,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "omp-web"
 version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_plot",
  "js-sys",
+ "omp-ui",
  "rfd",
  "serde_json",
  "ureq",
@@ -11340,14 +11368,10 @@ version = "0.7.1"
 dependencies = [
  "bytemuck",
  "cubecl",
- "cudarc",
- "objc2-metal 0.3.2",
- "pollster 1.0.3",
+ "omp-cubecl-rt",
  "rayon",
  "serde",
  "serde_json",
- "wgpu",
- "wgpu-hal",
 ]
 
 [[package]]

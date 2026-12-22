@@ -34,10 +34,6 @@
       "total": 11,
       "missing_safety": 10
     },
-    "omp-core/src/cfd/helper.rs": {
-      "total": 12,
-      "missing_safety": 2
-    },
     "omp-core/src/chem/mod.rs": {
       "total": 16,
       "missing_safety": 16
@@ -59,7 +55,7 @@
       "missing_safety": 0
     },
     "omp-core/src/fmu_import.rs": {
-      "total": 45,
+      "total": 46,
       "missing_safety": 42
     },
     "omp-core/src/gas/cantera.rs": {

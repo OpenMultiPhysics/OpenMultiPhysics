@@ -251,7 +251,7 @@ jobs:
           GPU_HASH="$({
             echo "profile=${OMP_PROFILE}"
             echo "rust=${RUST_TOOLCHAIN}"
-            git ls-tree -r HEAD -- Cargo.toml Cargo.lock .cargo/config.toml rust-toolchain.toml lbm mpm vbd omp-gpu \
+            git ls-tree -r HEAD -- Cargo.toml Cargo.lock .cargo/config.toml rust-toolchain.toml lbm mpm vbd omp-cubecl-rt omp-ipc omp-gpu \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
           # solidcraft is a submodule (not checked out yet during hash computation), so HEAD:solidcraft covers
@@ -261,7 +261,7 @@ jobs:
             echo "rust=${RUST_TOOLCHAIN}"
             echo "solidcraft=${SOLIDCRAFT_SHA}"
             git ls-tree -r HEAD -- \
-              Cargo.toml Cargo.lock rust-toolchain.toml web scripts/web_licenses.sh \
+              Cargo.toml Cargo.lock rust-toolchain.toml web omp-ui scripts/web_licenses.sh \
               LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md licenses/fonts \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
@@ -272,7 +272,7 @@ jobs:
             echo "chrono=${CHRONO_SHA}"
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml rust-toolchain.toml \
-              omp/bridge omp-core mpm vbd cad wbm omp-fmu \
+              omp/bridge omp-core mpm vbd omp-ipc cad wbm omp-fmu \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
           BINS_HASH="$({
@@ -284,7 +284,7 @@ jobs:
             git ls-tree -r HEAD -- rust-toolchain.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md
             git ls-tree -r HEAD -- \
               Cargo.toml Cargo.lock .cargo/config.toml \
-              omp-core mpm vbd omp-demos omp-render omp omp-shim cad wbm assets \
+              omp-core mpm vbd omp-ipc omp-demos omp-render omp-ui omp omp-shim cad wbm assets \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
           COMPILE_HASH="$({

@@ -375,7 +375,7 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
         "modules": [
             "units", "expr", "hash", "colormap", "platform", "versions",
             "demo_registry", "layout_flow", "geom2d",
-            "comp_types", "exec", "issue", "math", "psd", "result", "scene", "telemetry",
+            "comp_types", "exec", "issue", "math", "psd", "result", "scene", "telemetry", "zipio",
         ],
     },
     {
@@ -387,7 +387,7 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
     },
     {
         "name": "numerics",
-        "modules": ["pde", "fe", "geom", "sph"],
+        "modules": ["builder", "pde", "fe", "geom", "sph"],
     },
     {
         "name": "domains",

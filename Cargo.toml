@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wbm", "omp-core", "omp-demos", "omp-render", "omp", "omp-shim", "lbm", "mpm", "vbd", "omp-gpu", "cad", "omp-fmu", "pyomp", "web"]
+members = ["wbm", "omp-core", "omp-demos", "omp-render", "omp-ui", "omp", "omp-shim", "lbm", "mpm", "vbd", "omp-cubecl-rt", "omp-ipc", "omp-gpu", "cad", "omp-fmu", "pyomp", "web"]
 default-members = ["omp"]
 exclude = ["solidcraft"]
 

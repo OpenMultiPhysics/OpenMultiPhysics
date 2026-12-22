@@ -20,7 +20,8 @@
         "psd",
         "result",
         "scene",
-        "telemetry"
+        "telemetry",
+        "zipio"
       ]
     },
     {
@@ -41,6 +42,7 @@
     {
       "name": "numerics",
       "modules": [
+        "builder",
         "pde",
         "fe",
         "geom",

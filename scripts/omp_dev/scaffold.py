@@ -298,7 +298,7 @@ def _scaffold_component(args: argparse.Namespace) -> int:
 
   4. Static MCP channel metadata & vector icon:
        omp/src/mcp/channels.rs (`fixed_channels("{kind}")` -> `omp_core::{domain}::CHANNELS`)
-       omp/src/app/icons/comp_mech.rs or comp_phys.rs (optional; preview with `scripts/icon_gallery.sh`).
+       omp-ui/src/icons/comp_mech.rs or comp_phys.rs (optional; preview with `scripts/icon_gallery.sh`).
 
   5. Example model & closed-form validation test:
        python3 scripts/dev.py new demo {kind}_example --domain {domain} --topic "{domain.capitalize()}" --register

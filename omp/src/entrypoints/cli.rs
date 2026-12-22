@@ -152,9 +152,6 @@ usage: omp-cli <command> [arguments]
                                          tracing tier (ray queries / compute BVH), mesh and storage limits, and the adapter that would be used
   geom-check [<out_dir>]                 check of the GPU geometry: mesh shaders vs compute vs CPU frame times and images,
                                          GPU isosurface against the CPU one (JSON; exit 1 unless it passes)
-  render-spike <example | model.json | results.ompr> --out <png> --geom-bench [--size WxH] [--run] [--subdivide L]
-                                         GPU geometry benchmark (CPU / compute / mesh-shader frame times); path tracing is now
-                                         available via `render --preset pt`
   export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]
                                          OpenUSD (.usda) export of the 3D scene: meshes with time-sampled points and vertex colors, spheres, lines,
                                          UsdPreviewSurface materials (+ textures copied to textures/), camera and lights; for Omniverse, Blender, Houdini
@@ -1235,10 +1232,11 @@ struct ScorecardCliArgs {
     json: bool,
     timeout_s: f64,
     out_path: Option<String>,
+    telemetry_json: Option<String>,
 }
 
 fn scorecard_usage() -> &'static str {
-    "usage: omp-cli scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>]\n\
+    "usage: omp-cli scorecard [--list] [--domain <filter>] [--md] [--json] [--timeout <sec>] [--out <path>] [--telemetry-json <path>]\n\
      \n\
      Runs the public Open V&V Accuracy Scorecard (19 fast built-in analytic/reference benchmarks\n\
      across FEA, modal, multibody, electrical, magnetics, thermal, gas, WBM acoustics, and\n\
@@ -1250,7 +1248,8 @@ fn scorecard_usage() -> &'static str {
        --md                    render GitHub-flavored Markdown scorecard\n\
        --json                  render structured JSON report\n\
        --timeout <sec>         per-benchmark wall-time limit in seconds (default: 60)\n\
-       --out, -o <path>        write the scorecard report to a file"
+       --out, -o <path>        write the scorecard report to a file\n\
+       --telemetry-json <path> write omp-website-telemetry-v1 JSON report to a file"
 }
 
 fn parse_scorecard_args(args: &[String]) -> ScorecardCliArgs {
@@ -1260,6 +1259,7 @@ fn parse_scorecard_args(args: &[String]) -> ScorecardCliArgs {
     let mut json = false;
     let mut timeout_s = crate::scorecard::ScorecardOptions::default().timeout_s;
     let mut out_path: Option<String> = None;
+    let mut telemetry_json: Option<String> = None;
 
     let need_val = |args: &[String], i: usize, flag: &str| -> String {
         args.get(i + 1).cloned().unwrap_or_else(|| {
@@ -1297,6 +1297,10 @@ fn parse_scorecard_args(args: &[String]) -> ScorecardCliArgs {
                 out_path = Some(need_val(args, i, a));
                 i += 1;
             }
+            "--telemetry-json" => {
+                telemetry_json = Some(need_val(args, i, a));
+                i += 1;
+            }
             x => {
                 eprintln!("error: unknown option '{x}' for `scorecard`\n\n{}", scorecard_usage());
                 std::process::exit(1);
@@ -1305,7 +1309,7 @@ fn parse_scorecard_args(args: &[String]) -> ScorecardCliArgs {
         i += 1;
     }
 
-    ScorecardCliArgs { list, domains, md, json, timeout_s, out_path }
+    ScorecardCliArgs { list, domains, md, json, timeout_s, out_path, telemetry_json }
 }
 
 /// `WxH` of `--size`.
@@ -1758,7 +1762,7 @@ pub fn main() {
         .is_some_and(|a| matches!(a.as_str(), "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report"))
         && args.iter().skip(2).any(|a| a == "--help" || a == "-h")
     {
-        println!("{}", e5_usage());
+        println!("{}", studies_usage());
         return;
     }
     if let Some(c @ ("attest" | "certify" | "pkg" | "cluster")) = args.get(1).map(|a| a.as_str())
@@ -2244,141 +2248,6 @@ pub fn main() {
             let r = crate::render::geom::check::check_g3m(Path::new(&out));
             println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
             std::process::exit(if r["pass"].as_bool() == Some(true) { 0 } else { 1 });
-        }
-        Some("render-spike") => {
-            // GPU geometry benchmark; path tracing is now `render --preset pt`
-            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
-            let Some(out) = flag("--out").filter(|_| args.iter().any(|a| a == "--geom-bench")) else {
-                eprintln!(
-                    "usage: omp-cli render-spike <example | model.json | results.ompr> --out <png> --geom-bench [--size WxH] [--run] [--subdivide L]"
-                );
-                eprintln!("(the path tracer spike was replaced by: omp-cli render <example> --preset pt --out <png>)");
-                std::process::exit(1);
-            };
-            let (mut width, mut height) = (1280u32, 720u32);
-            if let Some(sz) = flag("--size") {
-                let parsed =
-                    sz.split_once(['x', 'X']).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
-                match parsed {
-                    Some((w, h)) if w > 0 && h > 0 => (width, height) = (w, h),
-                    _ => {
-                        eprintln!("error: --size expects WxH, e.g. 1920x1080 (got '{sz}')");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            let num = |n: &str| {
-                flag(n).map(|v| {
-                    v.parse::<u32>().unwrap_or_else(|_| {
-                        eprintln!("error: {n} expects a non-negative integer (got '{v}')");
-                        std::process::exit(1)
-                    })
-                })
-            };
-            let loaded = load_full_or_exit(args.get(2));
-            let mut results = loaded.results;
-            if results.is_empty() && args.iter().any(|a| a == "--run") {
-                results = run_cases_collect(&loaded.project, &[0], |_, _| {});
-                if let Some(e) = results.first().and_then(|r| r.error.as_ref()) {
-                    eprintln!("warning: the run reported an error: {e}");
-                }
-            }
-            let name = args.get(2).cloned().unwrap_or_default();
-            let scene = match results
-                .first()
-                .and_then(|r| r.frame_count().checked_sub(1).and_then(|i| r.frame_at(i)).map(|frame| (r, frame)))
-            {
-                Some((r, frame)) => {
-                    crate::render::spike::SpikeScene::from_visuals(&name, &r.visuals, &frame, &r.field_name)
-                }
-                None => {
-                    let pv = crate::run::preview(&loaded.project);
-                    if let Some(e) = &pv.error {
-                        eprintln!("warning: the preview reported an error: {e}");
-                    }
-                    crate::render::spike::SpikeScene::from_visuals(&name, &pv.visuals, &pv.snap, "")
-                }
-            };
-            let scene = match num("--subdivide") {
-                Some(l) if l > 0 => scene.subdivided(l),
-                _ => scene,
-            };
-            eprintln!(
-                "scene: {} vertices, {} triangles, scalar: {}",
-                scene.positions.len(),
-                scene.triangles.len(),
-                scene.scalar_source
-            );
-            let rd = match crate::render::device::RenderDevice::create(&Default::default()) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                }
-            };
-            eprintln!("adapter: {}", rd.caps.summary_line());
-            if args.iter().any(|a| a == "--geom-bench") {
-                let gopts = crate::render::geom::bench::GeoBenchOptions { width, height, ..Default::default() };
-                match crate::render::geom::bench::run_geom_bench(&rd, &scene, &gopts) {
-                    Ok((report, images)) => {
-                        let stem = out.strip_suffix(".png").unwrap_or(&out).to_string();
-                        if let Some(dir) = Path::new(&out).parent().filter(|d| !d.as_os_str().is_empty()) {
-                            let _ = std::fs::create_dir_all(dir);
-                        }
-                        for (name, rgba) in &images {
-                            let file = format!("{stem}_{name}.png");
-                            if let Err(e) =
-                                crate::render::export::write_png(Path::new(&file), report.width, report.height, rgba)
-                            {
-                                eprintln!("error: {e}");
-                            }
-                        }
-                        let side = format!("{stem}_geom.json");
-                        let _ = std::fs::write(&side, serde_json::to_string_pretty(&report).unwrap_or_default());
-                        println!(
-                            "geometry: {} vertices, {} triangles, {} meshlets (max {}v/{}t, mean fill {:.1}v/{:.1}t, build {:.1} ms)",
-                            report.vertices,
-                            report.triangles,
-                            report.meshlets,
-                            report.meshlet_max_vertices,
-                            report.meshlet_max_triangles,
-                            report.mean_meshlet_fill_vertices,
-                            report.mean_meshlet_fill_triangles,
-                            report.meshlet_build_ms
-                        );
-                        for p in &report.paths {
-                            match &p.error {
-                                Some(e) => println!("  {:8} unavailable: {e}", p.path),
-                                None => println!(
-                                    "  {:8} frame {:.3} ms (p90 {:.3}), pipelined {:.3} ms, visible meshlets {:?}, triangles {:?}, max diff vs cpu {:?}, pixels>2 {:?}, setup {:.1} ms",
-                                    p.path,
-                                    p.frame_ms_median,
-                                    p.frame_ms_p90,
-                                    p.pipelined_ms_median,
-                                    p.visible_meshlets,
-                                    p.visible_triangles,
-                                    p.max_channel_diff,
-                                    p.pixels_over_2,
-                                    p.setup_ms
-                                ),
-                            }
-                        }
-                        if let Some(m) = &report.msl_passthrough {
-                            println!("  MSL passthrough mesh probe: {m}");
-                        }
-                        for e in &report.device_errors {
-                            eprintln!("device error: {e}");
-                        }
-                        println!("sidecar {side}");
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            unreachable!("--geom-bench returned above");
         }
         Some("visuals") => {
             // assembly diagnostics: visual entities and resolved connector locations
@@ -3241,6 +3110,15 @@ pub fn main() {
                     println!();
                 }
             }
+            if let Some(ref path) = cli.telemetry_json {
+                if let Err(e) = crate::scorecard::write_telemetry_json(std::path::Path::new(path), &report) {
+                    eprintln!("error: failed to write telemetry JSON '{path}': {e}");
+                    std::process::exit(1);
+                }
+                if !cli.json {
+                    eprintln!("wrote telemetry JSON to {path}");
+                }
+            }
             if !report.all_passed() {
                 std::process::exit(2);
             }
@@ -3311,7 +3189,7 @@ pub fn main() {
         Some("cad") => run_cad_cli(&args),
         Some("export-fmu") => run_export_fmu_cli(&args),
         Some("daq") | Some("calibrate") | Some("efficiency-map") | Some("drive-cycle") | Some("report") => {
-            run_e5_cli(&args)
+            run_studies_cli(&args)
         }
         Some("post3d") => match crate::post3d::tools::cli(&args[2..]) {
             Ok(s) => println!("{s}"),
@@ -4130,7 +4008,7 @@ fn run_export_fmu_cli(args: &[String]) {
     }
 }
 
-fn e5_usage() -> &'static str {
+fn studies_usage() -> &'static str {
     "usage:\n\
      \x20 omp-cli daq <file.tdms|mf4|h5|csv>\n\
      \x20 omp-cli calibrate <model> [--data <file>|project] [--setup setup.json] [--method auto|lbfgsb|neldermead|bo|adjoint|lm] [--max-evals N] [--span X] [--max-time-shift S] [--apply <out.ompr>] [--json]\n\
@@ -4149,7 +4027,7 @@ fn e5_usage() -> &'static str {
      (stored results, else the study is run) or from --cycle (drive-cycle simulation of the machine in --model). Exit code 2 when a check fails."
 }
 
-fn run_e5_cli(args: &[String]) {
+fn run_studies_cli(args: &[String]) {
     use crate::opt::calibrate as cal;
     use crate::studies::{drive_cycle as dcy, effmap as eff};
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
@@ -4178,7 +4056,8 @@ fn run_e5_cli(args: &[String]) {
     let num = |k: &str| -> Option<f64> {
         opts.get(k).map(|v| v.parse::<f64>().unwrap_or_else(|_| die(format!("--{k} expects a number (got '{v}')"))))
     };
-    let first = pos.first().cloned().unwrap_or_else(|| die(format!("`{cmd}` needs an argument\n\n{}", e5_usage())));
+    let first =
+        pos.first().cloned().unwrap_or_else(|| die(format!("`{cmd}` needs an argument\n\n{}", studies_usage())));
     match cmd {
         "daq" => {
             let d = crate::daq::read_daq_file(Path::new(&first)).unwrap_or_else(|e| die(e));

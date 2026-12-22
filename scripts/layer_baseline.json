@@ -19,7 +19,8 @@
         "math",
         "psd",
         "result",
-        "scene"
+        "scene",
+        "telemetry"
       ]
     },
     {
@@ -223,7 +224,7 @@
     "library -> am": 3,
     "library -> assemble": 1,
     "library -> cfd": 1,
-    "library -> control": 2,
+    "library -> control": 3,
     "library -> delphi_dc": 2,
     "library -> domain_registry": 3,
     "library -> electrochem": 3,
@@ -328,6 +329,7 @@
     "thermal -> assemble": 1,
     "thermal -> rom": 1,
     "thermal -> topopt": 1,
+    "usercode -> fmu_import": 1,
     "validate -> mechviz": 1,
     "validate -> opt": 9,
     "validate -> scope": 3,

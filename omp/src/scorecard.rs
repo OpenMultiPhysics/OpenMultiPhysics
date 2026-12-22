@@ -1586,6 +1586,94 @@ pub fn format_markdown(report: &ScorecardReport) -> String {
     out
 }
 
+/// Converts a [`ScorecardReport`] into the `omp-website-telemetry-v1` schema.
+pub fn scorecard_to_telemetry(report: &ScorecardReport) -> crate::telemetry::TelemetryReport {
+    use crate::telemetry::{
+        CATEGORY_VALIDATION, ComparisonRecord, EnvironmentInfo, ProblemSize, ProvenanceInfo, ResourceMetrics,
+        SCHEMA_VERSION, TelemetryReport, TestTelemetryRecord, TimingMetrics, ToleranceSpec, VERDICT_ERROR,
+        VERDICT_MEETS, VERDICT_OUTSIDE, VERDICT_SKIPPED, current_environment, now_epoch_s, summarize,
+    };
+    let records: Vec<TestTelemetryRecord> = report
+        .outcomes
+        .iter()
+        .map(|o| {
+            let verdict = match o.status {
+                BenchStatus::Pass => VERDICT_MEETS,
+                BenchStatus::Fail => VERDICT_OUTSIDE,
+                BenchStatus::Skipped => VERDICT_SKIPPED,
+                BenchStatus::Error | BenchStatus::Timeout => VERDICT_ERROR,
+            };
+            let abs_error = match (o.measured, o.reference) {
+                (Some(m), Some(r)) if m.is_finite() && r.is_finite() => Some((m - r).abs()),
+                _ => None,
+            };
+                let rel_error = o.rel_error_pct.filter(|p| p.is_finite()).map(|p| p / 100.0);
+            let measured = o.measured.filter(|v| v.is_finite());
+            let reference = o.reference.filter(|v| v.is_finite());
+            let tol_val = if o.tol_pct.is_finite() { o.tol_pct } else { 0.0 };
+            let comparisons = if measured.is_some() || reference.is_some() {
+                vec![ComparisonRecord {
+                    label: o.quantity.clone(),
+                    measured,
+                    reference,
+                    unit: o.unit.clone(),
+                    abs_error,
+                    rel_error,
+                    tolerance: ToleranceSpec { kind: "pct".into(), value: tol_val, unit: "%".into() },
+                    verdict: verdict.into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            TestTelemetryRecord {
+                id: o.id.clone(),
+                domain: o.domain.clone(),
+                category: CATEGORY_VALIDATION.into(),
+                title: o.title.clone(),
+                verdict: verdict.into(),
+                problem_size: ProblemSize::default(),
+                timing: TimingMetrics {
+                    wall_time_s: if o.wall_time_s.is_finite() { o.wall_time_s } else { 0.0 },
+                    solver_wall_time_s: o.wall_time_s.is_finite().then_some(o.wall_time_s),
+                    simulated_time_s: None,
+                    cpu_user_s: None,
+                    cpu_system_s: None,
+                },
+                resources: ResourceMetrics {
+                    peak_rss_bytes: None,
+                    rss_delta_bytes: None,
+                    threads: crate::exec::thread_budget(),
+                },
+                gpu: None,
+                comparisons,
+                detail: o.detail.clone(),
+            }
+        })
+        .collect();
+    let summary = summarize(&records);
+    let env: EnvironmentInfo = current_environment();
+    TelemetryReport {
+        schema: SCHEMA_VERSION.into(),
+        disclaimer: crate::attest::DISCLAIMER.into(),
+        provenance: ProvenanceInfo {
+            omp_version: report.omp_version.clone(),
+            chrono_version: report.chrono_version.clone(),
+            git_commit: option_env!("OMP_GIT_COMMIT").map(str::to_string),
+            source: "scorecard".into(),
+            timestamp_utc_epoch_s: now_epoch_s(),
+        },
+        environment: env,
+        summary,
+        records,
+    }
+}
+
+/// Converts `report` to `omp-website-telemetry-v1` and writes it as pretty JSON to `path`.
+pub fn write_telemetry_json(path: &std::path::Path, report: &ScorecardReport) -> Result<(), String> {
+    let tel = scorecard_to_telemetry(report);
+    crate::telemetry::write_report_json(path, &tel)
+}
+
 // -------------------------------------------------------------------------------------------------
 // Unit tests
 // -------------------------------------------------------------------------------------------------

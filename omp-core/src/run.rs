@@ -1447,7 +1447,47 @@ pub fn scalar_field_name(project: &Project) -> String {
 /// Runs one case. `progress` receives fractions in [0, 1]. Setting `cancel` stops it: a
 /// transient study keeps the steps computed so far, other studies end with [`STOPPED`].
 pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> CaseResult {
-    run_case_logged(project, case, cancel, progress, &mut |_| {})
+    if !crate::telemetry::active() {
+        return run_case_logged(project, case, cancel, progress, &mut |_| {});
+    }
+    let r0 = crate::telemetry::sample_resources();
+    let t0 = Instant::now();
+    let res = run_case_logged(project, case, cancel, progress, &mut |_| {});
+    let wall_s = t0.elapsed().as_secs_f64();
+    let r1 = crate::telemetry::sample_resources();
+    let (nb, nn, ne) = res.n_coords;
+    let ps = crate::telemetry::ProblemSize {
+        bodies: project.components.len(),
+        nodes: nn,
+        elements: ne,
+        dofs: nb.saturating_add(nn).saturating_add(ne),
+        channels: res.channels.len(),
+        samples: res.time.len(),
+        frames: res.frames.len(),
+    };
+    let timing = crate::telemetry::TimingMetrics {
+        wall_time_s: wall_s,
+        solver_wall_time_s: res.solver_wall_time,
+        simulated_time_s: res.simulated_time,
+        cpu_user_s: Some((r1.user_s - r0.user_s).max(0.0)),
+        cpu_system_s: Some((r1.sys_s - r0.sys_s).max(0.0)),
+    };
+    let resources = crate::telemetry::ResourceMetrics {
+        peak_rss_bytes: Some(r1.peak_rss_bytes),
+        rss_delta_bytes: Some(r1.peak_rss_bytes as i64 - r0.peak_rss_bytes as i64),
+        threads: crate::exec::thread_budget(),
+    };
+    crate::telemetry::record_run(
+        &project.name,
+        case,
+        res.error.is_none(),
+        ps,
+        timing,
+        resources,
+        None,
+        res.error.as_deref(),
+    );
+    res
 }
 
 /// Wall-clock part of a log time stamp: "HH:MM:SS.mmm" in local time (UTC on Windows, where std has no

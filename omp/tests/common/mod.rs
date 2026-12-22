@@ -71,8 +71,12 @@ pub fn rel(a: f64, b: f64) -> f64 {
 
 /// Asserts that `got` and `expected` are finite and within absolute tolerance `tol`.
 pub fn close(got: f64, expected: f64, tol: f64, label: &str) {
+    let ok = got.is_finite() && expected.is_finite() && (got - expected).abs() <= tol;
+    if omp::telemetry::active() {
+        omp::telemetry::record_comparison(label, got, expected, tol, "abs", ok);
+    }
     assert!(
-        got.is_finite() && expected.is_finite() && (got - expected).abs() <= tol,
+        ok,
         "{label}: got = {got:.12e}, expected = {expected:.12e}, abs_err = {:.3e} > {tol:.1e}",
         (got - expected).abs(),
     );
@@ -82,8 +86,12 @@ pub fn close(got: f64, expected: f64, tol: f64, label: &str) {
 pub fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);
     let err = (got - expected).abs() / denom;
+    let ok = got.is_finite() && expected.is_finite() && err <= tol;
+    if omp::telemetry::active() {
+        omp::telemetry::record_comparison(label, got, expected, tol, "rel", ok);
+    }
     assert!(
-        got.is_finite() && expected.is_finite() && err <= tol,
+        ok,
         "{label}: got = {got:.12e}, expected = {expected:.12e}, rel_err = {err:.3e} > {tol:.1e}",
     );
 }

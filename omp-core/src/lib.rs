@@ -99,6 +99,7 @@ pub mod sph;
 pub mod stream;
 pub mod studies;
 pub mod subassembly;
+pub mod telemetry;
 pub mod tendon;
 pub mod thermal;
 pub mod thermviz;

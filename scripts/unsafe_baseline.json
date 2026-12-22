@@ -18,6 +18,7 @@
     "omp-core/src/preflight.rs": "os_platform",
     "omp-core/src/realtime/async_rt.rs": "perf_concurrency",
     "omp-core/src/run.rs": "os_platform",
+    "omp-core/src/telemetry.rs": "os_platform",
     "omp-core/src/usercode/native.rs": "ffi",
     "omp-core/src/usercode/sdk/guest-rust/src/lib.rs": "ffi",
     "omp-core/src/versions.rs": "os_platform",
@@ -46,11 +47,11 @@
       "missing_safety": 0
     },
     "omp-core/src/chrono.rs": {
-      "total": 265,
-      "missing_safety": 253
+      "total": 275,
+      "missing_safety": 241
     },
     "omp-core/src/exec.rs": {
-      "total": 1,
+      "total": 4,
       "missing_safety": 0
     },
     "omp-core/src/fe/mod.rs": {
@@ -58,7 +59,7 @@
       "missing_safety": 0
     },
     "omp-core/src/fmu_import.rs": {
-      "total": 42,
+      "total": 45,
       "missing_safety": 42
     },
     "omp-core/src/gas/cantera.rs": {
@@ -71,7 +72,7 @@
     },
     "omp-core/src/opt/onnx_npu.rs": {
       "total": 56,
-      "missing_safety": 53
+      "missing_safety": 52
     },
     "omp-core/src/pde/accel.rs": {
       "total": 11,
@@ -96,6 +97,10 @@
     "omp-core/src/run.rs": {
       "total": 7,
       "missing_safety": 5
+    },
+    "omp-core/src/telemetry.rs": {
+      "total": 4,
+      "missing_safety": 0
     },
     "omp-core/src/usercode/native.rs": {
       "total": 5,

@@ -332,3 +332,13 @@ values from it only where they are legible, and ask when they are not. A note th
 relevant text. An attached OpenMultiPhysics model file arrives as a note with its saved path and is not open: call open_model with that path only when the user wants it \
 opened or analysed (it replaces the open model).\n"
 );
+
+/// Returns dynamic prompt guidance contributed by registered domains with `prompt_guide: Some(...)`.
+pub fn domain_prompt_guides() -> String {
+    let guides: Vec<String> = omp_core::domain_registry::prompt_guides()
+        .into_iter()
+        .filter(|(_, g)| !g.is_empty())
+        .map(|(id, g)| format!("- {id}: {g}"))
+        .collect();
+    if guides.is_empty() { String::new() } else { format!("\n\nDomain guidance:\n{}", guides.join("\n")) }
+}

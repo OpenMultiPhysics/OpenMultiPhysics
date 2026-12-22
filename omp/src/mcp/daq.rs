@@ -3,7 +3,7 @@
 //! `import_daq`, `efficiency_map`, `drive_cycle` and `render_report` run inside `acc.edit`; `calibrate_model` follows the
 //! `run_optimization` pattern of `opt.rs` (snapshot inside a brief `acc.edit`, run the model outside it, write back).
 
-use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, f_arg, s_arg, u_arg};
 use crate::model::Project;
 use crate::opt::calibrate::{
     CalChannel, CalMethod, CalParam, CalSetup, MEASURED_TABLE_PREFIX, calibrate_project, daq_from_tables, export_luts,
@@ -27,51 +27,42 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             "import_daq",
             Files,
             "Read a measurement file (NI .tdms, ASAM .mf4, HDF5 .h5, oscilloscope / generic .csv; the format is detected from the content) and list its groups and channels with unit, sample count, time span, minimum, maximum and mean. With to_table=true, stores the selected (or all) channel(s) as 1D lookup tables in the open model (Project::tables). Use it before calibrate_model or assimilate_data to see the channel names.",
-            obj(
-                json!({
-                    "path": st("path of the measurement file"),
-                    "to_table": bo("store imported channel(s) into Project::tables as 1D tables (default false)"),
-                    "table_prefix": st("optional table name prefix when to_table=true (default 'daq_')"),
-                    "channels": json!({"type": "array", "items": {"type": "string"}, "description": "optional subset of channel names (or 'group/channel') to save when to_table=true"})
-                }),
-                &["path"],
-            ),
+            crate::mcp_tool_args! {
+                req path: string => "path of the measurement file",
+                to_table: boolean => "store imported channel(s) into Project::tables as 1D tables (default false)",
+                table_prefix: string => "optional table name prefix when to_table=true (default 'daq_')",
+                channels: array(string) => "optional subset of channel names (or 'group/channel') to save when to_table=true",
+            },
             import_daq,
         ),
         ToolEntry::edit_ctx(
             "assimilate_data",
             Runs,
             "Run an offline state-estimation filter (KF, UKF, EnKF, or ETKF from omp_core::assimilate) over measured time-series samples from a DAQ file (.tdms/.mf4/.h5/.csv) or 1D project tables. Provide an AssimConfig JSON object or path via 'config' / 'config_path'. Returns final state mean, standard deviation, covariance diagonal, step count, and innovation summary.",
-            obj(
-                json!({
-                    "config": json!({"type": "object", "description": "AssimConfig JSON: {filter: 'kf'|'ukf'|'enkf'|'etkf', model: {kind:'linear'|'rom',...}, measured:[...], r:[...], q?:[...], x0?:[...], p0?:[...], inputs?:[...]}"}),
-                    "config_path": st("path to an AssimConfig JSON file (alternative to 'config')"),
-                    "daq_path": st("measurement file (.tdms/.mf4/.h5/.csv); omit to read 1D tables from Project::tables matching config.measured"),
-                    "dt": nu("fallback sample interval [s] when a channel has no uniform/explicit time axis (default 0.01)"),
-                    "max_steps": int("maximum number of samples to assimilate (default 10000)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                config: object => "AssimConfig JSON: {filter: 'kf'|'ukf'|'enkf'|'etkf', model: {kind:'linear'|'rom',...}, measured:[...], r:[...], q?:[...], x0?:[...], p0?:[...], inputs?:[...]}",
+                config_path: string => "path to an AssimConfig JSON file (alternative to 'config')",
+                daq_path: string => "measurement file (.tdms/.mf4/.h5/.csv); omit to read 1D tables from Project::tables matching config.measured",
+                dt: number => "fallback sample interval [s] when a channel has no uniform/explicit time axis (default 0.01)",
+                max_steps: integer => "maximum number of samples to assimilate (default 10000)",
+            },
             assimilate_data,
         ),
         ToolEntry::direct(
             "calibrate_model",
             Runs,
             "Guided calibration: fit case parameters of the open model to measured channels. Without 'params' / 'channels' the bench maps every measured channel to the result channel of the same name and fits every positive case parameter within a factor 'span' of its current value (log scale); give 'params' / 'channels' (or a full 'setup' object) to choose. The objective is the weighted mean of the squared normalized RMS errors; optimizers: auto (Nelder-Mead then L-BFGS-B), lbfgsb, neldermead, bo, adjoint (exact gradients when the model qualifies), lm. Returns the fitted values with 95 % confidence intervals (Jacobian), the correlation and the fit quality per channel. The model is run once per evaluation, so keep max_evals small for slow models.",
-            obj(
-                json!({
-                    "data": st("measurement file path (tdms, mf4, h5, csv) or 'project' for 1-D project tables named meas_<channel> (axis time [s]); default 'project'"),
-                    "params": json!({"type": "array", "description": "parameters to fit: [{name, lo, hi, initial?, log_scale?, unit?}] (name = case parameter)", "items": {"type": "object"}}),
-                    "channels": json!({"type": "array", "description": "channel map: [{measured, model: 'Component.channel', weight?, scale?, gain?, offset?}]", "items": {"type": "object"}}),
-                    "setup": json!({"type": "object", "description": "complete calibration setup (same fields as the CalSetup JSON); overrides the guided setup"}),
-                    "method": st("auto | lbfgsb | neldermead | bo | adjoint | lm (default auto)"),
-                    "max_evals": int("model evaluation budget (default 400, at most 2000)"),
-                    "span": nu("guided setup: fit each case parameter within [v / span, v * span] (default 10)"),
-                    "max_time_shift": nu("fit a time offset of the record within +- this value [s] (time-aligned objective)"),
-                    "apply": bo("write the fitted values into the case parameters of the model (default false)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                data: string => "measurement file path (tdms, mf4, h5, csv) or 'project' for 1-D project tables named meas_<channel> (axis time [s]); default 'project'",
+                params: array(object) => "parameters to fit: [{name, lo, hi, initial?, log_scale?, unit?}] (name = case parameter)",
+                channels: array(object) => "channel map: [{measured, model: 'Component.channel', weight?, scale?, gain?, offset?}]",
+                setup: object => "complete calibration setup (same fields as the CalSetup JSON); overrides the guided setup",
+                method: string => "auto | lbfgsb | neldermead | bo | adjoint | lm (default auto)",
+                max_evals: integer => "model evaluation budget (default 400, at most 2000)",
+                span: number => "guided setup: fit each case parameter within [v / span, v * span] (default 10)",
+                max_time_shift: number => "fit a time offset of the record within +- this value [s] (time-aligned objective)",
+                apply: boolean => "write the fitted values into the case parameters of the model (default false)",
+            },
             calibrate_model,
         )
         .with_trace_run(),
@@ -79,49 +70,40 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             "efficiency_map",
             ReadOnly,
             "Torque-speed-efficiency map of the first el_pmsm of the model (MTPA below base speed, field weakening above it, MTPV where the voltage ellipse allows it; limits from the inverter dc link and the FOC current limit i_max / k_u; a MachineLut of the machine is used when present). Returns base speed, peak torque, peak power, peak efficiency and an efficiency table. With 'install_prefix' the map is stored as lookup tables <prefix>_eta, _loss_w, _id, _iq, _v_amp, _t_max, _t_min in the model.",
-            obj(
-                json!({
-                    "speed_max_rpm": nu("map range [rpm] (default 12000)"),
-                    "n_speed": int("speed grid points (default 49)"),
-                    "n_torque": int("torque grid points over -T_peak..T_peak (default 41)"),
-                    "install_prefix": st("store the map as project tables with this name prefix")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                speed_max_rpm: number => "map range [rpm] (default 12000)",
+                n_speed: integer => "speed grid points (default 49)",
+                n_torque: integer => "torque grid points over -T_peak..T_peak (default 41)",
+                install_prefix: string => "store the map as project tables with this name prefix",
+            },
             efficiency_map,
         ),
         ToolEntry::edit_ctx(
             "drive_cycle",
             ReadOnly,
             "Energy consumption of a vehicle on a speed trace (WLTP class 3, FTP-75, US06, NEDC) with a road-load model and the efficiency map of the first el_pmsm of the model: battery energy, Wh/km, regenerated and friction-braked energy, machine losses, time at the torque limit. The 'vehicle' object overrides mass_kg, cd_a_m2, c_rr, rho_air, wheel_radius_m, gear_ratio, gear_eff, rotating_mass_kg, motor_inertia, n_motors, aux_power_w, battery_eff_discharge, battery_eff_charge, regen_share.",
-            obj(
-                json!({
-                    "cycle": st("wltp | ftp75 | us06 | nedc (default wltp)"),
-                    "vehicle": json!({"type": "object", "description": "vehicle data overrides (defaults: 1650 kg, C_d*A 0.62 m2, c_rr 0.009, 0.32 m wheels, gear 9)"}),
-                    "speed_max_rpm": nu("efficiency map range [rpm] (default 12000)"),
-                    "n_speed": int("map speed grid points (default 33)"),
-                    "n_torque": int("map torque grid points (default 31)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                cycle: string => "wltp | ftp75 | us06 | nedc (default wltp)",
+                vehicle: object => "vehicle data overrides (defaults: 1650 kg, C_d*A 0.62 m2, c_rr 0.009, 0.32 m wheels, gear 9)",
+                speed_max_rpm: number => "efficiency map range [rpm] (default 12000)",
+                n_speed: integer => "map speed grid points (default 33)",
+                n_torque: integer => "map torque grid points (default 31)",
+            },
             drive_cycle,
         ),
         ToolEntry::edit_ctx(
             "render_report",
             Files,
             "Render a report template into Markdown, HTML and plot images. The template is Markdown with pointers {{kpi: max(\"Comp.channel\") | fmt=.2f unit=K}}, {{channel: Comp.channel | stat=final}}, {{metric: Comp.name}}, {{param: name}}, {{value: scalar}}, {{info: name}}, {{check: expr < limit | label=\"...\"}}, {{plot: A.x; B.y | title=...}}, {{table: A.x | times=0,1,2}}, {{channels}}, {{metrics}} and {{# comment}} that are filled from the stored results of the open model (run_study first) or, with 'cycle', from a drive-cycle simulation of the model's machine. Re-render after every run to refresh the report. Every report ends with the statement that it is a verification & validation benchmark report, not a regulatory certification.",
-            obj(
-                json!({
-                    "template": st("template text"),
-                    "template_file": st("path of a template file (used when 'template' is not given)"),
-                    "case": int("result index (default 0)"),
-                    "cycle": st("render from a drive-cycle simulation (wltp | ftp75 | us06 | nedc) instead of a stored result; its scalars are available as {{value: ...}}"),
-                    "out_dir": st("write <name>.md, <name>.html and the plot files into this folder"),
-                    "name": st("base name of the written files (default 'report')"),
-                    "strict": bo("an unresolved pointer is an error (default false)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                template: string => "template text",
+                template_file: string => "path of a template file (used when 'template' is not given)",
+                case: integer => "result index (default 0)",
+                cycle: string => "render from a drive-cycle simulation (wltp | ftp75 | us06 | nedc) instead of a stored result; its scalars are available as {{value: ...}}",
+                out_dir: string => "write <name>.md, <name>.html and the plot files into this folder",
+                name: string => "base name of the written files (default 'report')",
+                strict: boolean => "an unresolved pointer is an error (default false)",
+            },
             render_report,
         ),
     ]

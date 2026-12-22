@@ -11,7 +11,7 @@
 //! small functions of [`ext`], the one place to adapt when those modules change.
 
 use super::spec::{self, Spec};
-use super::tools::{Access, Effect, ToolEntry, arg, b_arg, bo, call_tool, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Effect, ToolEntry, arg, b_arg, call_tool, f_arg, s_arg, u_arg};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -164,38 +164,32 @@ fn roms() -> &'static RomStore {
 /// Tool registrations contributed to [`super::tools::tool_defs`].
 pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
-    let spec_arg = || json!({"description": "the requirements spec: a JSON object (or its JSON text); see omp/examples/requirements/requirements_schema.json"});
+    let spec_arg = "the requirements spec: a JSON object (or its JSON text); see omp/examples/requirements/requirements_schema.json";
     vec![
         ToolEntry::direct_access(
             "validate_spec",
             ReadOnly,
             "Check a requirements spec (requirements.json): targets with units and tolerances, constraints, design variables with bounds, physics scope, study and verification settings. Names every offending field, checks units and measurement expressions, and with check_model also that the components of the design variables exist in the open model. Give 'spec' (object or JSON text) or 'path' (a .json file).",
-            obj(
-                json!({
-                    "spec": spec_arg(),
-                    "path": st("path of a requirements.json file (used when 'spec' is not given)"),
-                    "check_model": bo("also check design-variable components against the open model (default false)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                spec: any => spec_arg,
+                path: string => "path of a requirements.json file (used when 'spec' is not given)",
+                check_model: boolean => "also check design-variable components against the open model (default false)",
+            },
             validate_spec,
         ),
         ToolEntry::direct(
             "synthesize_from_spec",
             Runs,
             "Turn a requirements spec into a verified model: validate the spec -> plan -> (build: when the open model is empty this returns a build brief for you to execute with the normal tools, then call this tool again) -> apply (set_study, define_optimization from the design variables / targets, bind \"[name]\" case parameters to the attributes they drive) -> optimize (run_optimization, promote_and_verify, apply_design) -> verify (run_study, every target and constraint evaluated with its tolerance, conservation audit of every case) -> save -> attest (attest_model when the spec asks for it and everything passed). Returns a compact report with a PASS / FAIL result per criterion against the spec, followed by the statement that it is a verification & validation benchmark report and not a regulatory certification. Stages: 'plan' only plans; 'apply', 'optimize', 'verify' run that one step; 'all' (default) runs the rest of the pipeline.",
-            obj(
-                json!({
-                    "spec": spec_arg(),
-                    "path": st("path of a requirements.json file (used when 'spec' is not given)"),
-                    "stage": st("plan | apply | optimize | verify | all (default all)"),
-                    "model_path": st("where to save the verified model (.json); needed for the evidence pack when the model has no file yet"),
-                    "attest": bo("force or suppress the evidence pack (default: spec.verification.attest; `certify` is the former name)"),
-                    "skip_optimization": bo("do not run the optimizer even when the spec has design variables (default false)"),
-                    "timeout_s": nu("time limit of the verification run [s] (default 300)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                spec: any => spec_arg,
+                path: string => "path of a requirements.json file (used when 'spec' is not given)",
+                stage: string => "plan | apply | optimize | verify | all (default all)",
+                model_path: string => "where to save the verified model (.json); needed for the evidence pack when the model has no file yet",
+                attest: boolean => "force or suppress the evidence pack (default: spec.verification.attest; `certify` is the former name)",
+                skip_optimization: boolean => "do not run the optimizer even when the spec has design variables (default false)",
+                timeout_s: number => "time limit of the verification run [s] (default 300)",
+            },
             synthesize_from_spec,
         )
         .with_trace_run(),
@@ -203,94 +197,82 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             "train_rom",
             Runs,
             "Train a reduced-order model (ROM) of a parametric model or field and keep it under a name for predict_rom. Either give samples: 'param_names', 'bounds' ([[lo, hi], ...] in the units of the parameters), 'inputs' (one parameter vector per sample) and 'outputs' (one output vector per sample); or set from_doe to learn the objectives and constraints of the last run_doe / run_optimization.",
-            obj(
-                json!({
-                    "name": st("name to store the ROM under"),
-                    "from_doe": bo("train on the candidates of the last DOE / optimization run (needs no other sample arguments)"),
-                    "param_names": json!({"type": "array", "items": {"type": "string"}, "description": "parameter names, in the order of the vectors in 'inputs'"}),
-                    "bounds": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[lo, hi], ...] per parameter, in the units of the parameter"}),
-                    "inputs": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "parameter vectors, one per sample"}),
-                    "outputs": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "output vectors, one per sample"}),
-                    "output_names": json!({"type": "array", "items": {"type": "string"}, "description": "names of the outputs, one per value of an output vector (default y1, y2, ...)"}),
-                    "kind": st("ROM method: auto (default) or a method name of the ROM module")
-                }),
-                &["name"],
-            ),
+            crate::mcp_tool_args! {
+                req name: string => "name to store the ROM under",
+                from_doe: boolean => "train on the candidates of the last DOE / optimization run (needs no other sample arguments)",
+                param_names: array(string) => "parameter names, in the order of the vectors in 'inputs'",
+                bounds: array(array(number)) => "[[lo, hi], ...] per parameter, in the units of the parameter",
+                inputs: array(array(number)) => "parameter vectors, one per sample",
+                outputs: array(array(number)) => "output vectors, one per sample",
+                output_names: array(string) => "names of the outputs, one per value of an output vector (default y1, y2, ...)",
+                kind: string => "ROM method: auto (default) or a method name of the ROM module",
+            },
             train_rom,
         ),
         ToolEntry::direct_args(
             "predict_rom",
             ReadOnly,
             "Evaluate a trained ROM at a parameter point (milliseconds, no physics run). Returns the outputs and, when the ROM provides it, their standard deviation; warns when the point is outside the training bounds. ROM predictions are not simulation results: confirm a chosen design with run_study or promote_and_verify.",
-            obj(
-                json!({
-                    "name": st("name given to train_rom"),
-                    "params": json!({"description": "parameter values: an object {name: value} or a list in the order of the ROM's parameters"})
-                }),
-                &["name", "params"],
-            ),
+            crate::mcp_tool_args! {
+                req name: string => "name given to train_rom",
+                req params: any => "parameter values: an object {name: value} or a list in the order of the ROM's parameters",
+            },
             predict_rom,
         ),
         ToolEntry::direct_access(
             "train_field_rom",
             Runs,
             "Train a parametric reduced-order model of a whole field (POD basis + regression of the coefficients on the case parameters) from the results of the last run_study over several cases, and keep it under a name for predict_rom / save_rom / export_rom. Needs results of at least 2 cases of a case-parametric model (add_case / set_case_param with \"[name]\" attributes, then run_study for all cases) or, for one transient case, time_as_param = true (the ROM then takes t as its only parameter). 'source' selects the field: pde_field (node field of a pde_field_2d component; 'comp' names it, default the first one), node_field (scalar node field of the 3D FE parts), part_temperature ('part' index of a multiphysics part), stress ('part' index of a stress part, von Mises per element) or channels ('channels': result channel names 'Component | channel', a plain vector of values). Predictions are surrogate values, not simulation results.",
-            obj(
-                json!({
-                    "name": st("name to store the ROM under"),
-                    "source": json!({"type": "string", "enum": ["pde_field", "node_field", "part_temperature", "stress", "channels"], "description": "which result field to learn (default pde_field)"}),
-                    "comp": st("pde_field_2d component name (source pde_field; default: the first one with a field)"),
-                    "part": int("part index (source part_temperature or stress; default 0)"),
-                    "channels": json!({"type": "array", "items": {"type": "string"}, "description": "result channels 'Component | channel' forming the field vector (source channels)"}),
-                    "kind": st("regressor of the POD coefficients: auto / gp (default), pce, rbf, mlp"),
-                    "energy": nu("captured POD energy fraction in (0, 1] that fixes the number of modes (default 0.99999)"),
-                    "max_rank": int("most POD modes kept (0 = no limit, default)"),
-                    "last_only": bo("one snapshot per case: its last frame (steady or end-of-run fields; default false)"),
-                    "every": int("keep every n-th frame (default 1)"),
-                    "t_min": nu("keep frames with t >= t_min [s]"),
-                    "t_max": nu("keep frames with t <= t_max [s]"),
-                    "time_as_param": bo("append the frame time [s] as the last parameter 't' (transient field ROMs; default false)"),
-                    "dynamic": json!({"type": "string", "enum": ["opinf", "dmd"], "description": "optional reduced dynamical system trainer instead of static POD+regression: 'opinf' (operator inference across case trajectories) or 'dmd' (exact DMD of the first case)"}),
-                    "inputs": json!({"type": "array", "items": {"type": "string"}, "description": "result channels 'Component | channel' that drive a dynamic OpInf ROM (when dynamic='opinf')"})
-                }),
-                &["name"],
-            ),
+            crate::mcp_tool_args! {
+                req name: string => "name to store the ROM under",
+                source: enum ["pde_field", "node_field", "part_temperature", "stress", "channels"] => "which result field to learn (default pde_field)",
+                comp: string => "pde_field_2d component name (source pde_field; default: the first one with a field)",
+                part: integer => "part index (source part_temperature or stress; default 0)",
+                channels: array(string) => "result channels 'Component | channel' forming the field vector (source channels)",
+                kind: string => "regressor of the POD coefficients: auto / gp (default), pce, rbf, mlp",
+                energy: number => "captured POD energy fraction in (0, 1] that fixes the number of modes (default 0.99999)",
+                max_rank: integer => "most POD modes kept (0 = no limit, default)",
+                last_only: boolean => "one snapshot per case: its last frame (steady or end-of-run fields; default false)",
+                every: integer => "keep every n-th frame (default 1)",
+                t_min: number => "keep frames with t >= t_min [s]",
+                t_max: number => "keep frames with t <= t_max [s]",
+                time_as_param: boolean => "append the frame time [s] as the last parameter 't' (transient field ROMs; default false)",
+                dynamic: enum ["opinf", "dmd"] => "optional reduced dynamical system trainer instead of static POD+regression: 'opinf' (operator inference across case trajectories) or 'dmd' (exact DMD of the first case)",
+                inputs: array(string) => "result channels 'Component | channel' that drive a dynamic OpInf ROM (when dynamic='opinf')",
+            },
             train_field_rom,
         ),
         ToolEntry::direct_args(
             "save_rom",
             Files,
             "Write a ROM trained with train_rom / train_field_rom to a .omprom file (gzip JSON). The file loads in a ctl_rom block (attribute 'file') and in the ROM explorer of the app. Give a path ending in .omprom (a path ending in .json writes plain JSON; without extension .omprom is appended).",
-            obj(json!({"name": st("name given to train_rom / train_field_rom"), "path": st("destination file")}), &["name", "path"]),
+            crate::mcp_tool_args! {
+                req name: string => "name given to train_rom / train_field_rom",
+                req path: string => "destination file",
+            },
             save_rom,
         ),
         ToolEntry::direct_args(
             "export_rom",
             Files,
             "Export the POD decoder of a ROM (field = mean + Φ a, with the POD coefficients a [rank values] as input) as an embeddable model: 'c99' (one self-contained header, static arrays and an allocation-free {prefix}_decode function) or 'onnx' (ONNX graph with one Gemm, input 'a', output 'field'). Only the decoder is exported: the regression from the case parameters to a stays in the .omprom file (save_rom), so a runtime that must map parameters to coefficients keeps the .omprom (ctl_rom) or fits its own map.",
-            obj(
-                json!({
-                    "name": st("name given to train_rom / train_field_rom"),
-                    "format": json!({"type": "string", "enum": ["c99", "onnx"], "description": "export format"}),
-                    "path": st("destination file (.h for c99, .onnx for onnx)"),
-                    "prefix": st("C identifier prefix of the generated header (c99 only; default: the ROM name)"),
-                    "dt": nu("step size [s] for exporting a continuous-time dynamic ROM to ONNX")
-                }),
-                &["name", "format", "path"],
-            ),
+            crate::mcp_tool_args! {
+                req name: string => "name given to train_rom / train_field_rom",
+                req format: enum ["c99", "onnx"] => "export format",
+                req path: string => "destination file (.h for c99, .onnx for onnx)",
+                prefix: string => "C identifier prefix of the generated header (c99 only; default: the ROM name)",
+                dt: number => "step size [s] for exporting a continuous-time dynamic ROM to ONNX",
+            },
             export_rom,
         ),
         ToolEntry::direct_access(
             "attest_model",
             Files,
             "Run check sets on a model file and bundle model, results and manifest into a hash-signed evidence pack (what `omp-cli attest run` does; `certify_model` is the former name). Without 'path' the open model is saved first. The pack documents what was computed; it is a verification & validation benchmark report, not a regulatory certification. Returns the pack path.",
-            obj(
-                json!({
-                    "path": st("model file (.json / .ompr); default: the open model, saved first"),
-                    "check_set": st("check set(s), comma separated, or 'all' (default 'basic': tool identification, physics audit, reproducibility); `omp-cli attest list` shows the sets")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                path: string => "model file (.json / .ompr); default: the open model, saved first",
+                check_set: string => "check set(s), comma separated, or 'all' (default 'basic': tool identification, physics audit, reproducibility); `omp-cli attest list` shows the sets",
+            },
             attest_model,
         )
         .with_trace_run(),
@@ -298,29 +280,33 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             "pkg_search",
             ReadOnly,
             "Search the package index (component libraries, material sets, example models, templates) for packages matching words.",
-            obj(json!({"query": st("words to search for"), "limit": int("most results (default 20)")}), &["query"]),
+            crate::mcp_tool_args! {
+                req query: string => "words to search for",
+                limit: integer => "most results (default 20)",
+            },
             pkg_search,
         ),
         ToolEntry::direct_args(
             "pkg_install",
             Files,
             "Install a package found with pkg_search. With dry_run lists what would be installed without changing anything.",
-            obj(json!({"id": st("package id from pkg_search"), "version": st("version (default: latest)"), "dry_run": bo("only list what would happen (default false)")}), &["id"]),
+            crate::mcp_tool_args! {
+                req id: string => "package id from pkg_search",
+                version: string => "version (default: latest)",
+                dry_run: boolean => "only list what would happen (default false)",
+            },
             pkg_install,
         ),
         ToolEntry::direct_args(
             "run_on_workers",
             Runs,
             "Run the cases of a saved model file on remote omp-worker processes (cases are distributed, results come back as one file). Use for long parametric / DOE case lists; save_model first.",
-            obj(
-                json!({
-                    "model_path": st("model file to run (save_model first)"),
-                    "workers": json!({"type": "array", "items": {"type": "string"}, "description": "worker addresses; default: the workers configured for the app"}),
-                    "cases": json!({"type": "array", "items": {"type": "integer"}, "description": "case indices to run (default: all active)"}),
-                    "timeout_s": nu("time limit per case [s] (default 300)")
-                }),
-                &["model_path"],
-            ),
+            crate::mcp_tool_args! {
+                req model_path: string => "model file to run (save_model first)",
+                workers: array(string) => "worker addresses; default: the workers configured for the app",
+                cases: array(integer) => "case indices to run (default: all active)",
+                timeout_s: number => "time limit per case [s] (default 300)",
+            },
             run_on_workers,
         ),
     ]

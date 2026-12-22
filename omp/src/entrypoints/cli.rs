@@ -258,6 +258,14 @@ usage: omp-cli <command> [arguments]
                                          render a pointer template into Markdown, HTML and PNG / SVG plots
   post3d <map|calc|vortex|probe|diff|demo> key=value ...
                                          3D field post-processing: non-conformal mapping, field calculator, Q / lambda2 vortex cores, probes, case diff
+  pcb [<board.kicad_pcb|board.xml|sample_mixed_signal>] [--fidelity L0|L1|L2|L3] [--board-type <t>] [--intent <file.json>] [--nets a,b] [--rails r1,r2] [--wall-budget <s>] [--review] [--json] [--out <path>]
+                                         PCB layout physics inspection, L0-L3 evaluation, and severity-ranked review
+  topopt <saved.ompr> [--case N] [--list] [--export <file.stl|3mf|obj>] [--candidate N] [--format stl_binary|3mf|obj] [--json] [--out <path>] | --bench [--samples N] [--json] [--out <path>]
+                                         topology optimization archive inspection, 3D mesh export, and rebuild benchmark
+  plc <program.st|ld|sfc|model.json|saved.ompr|demo> [--lang st|ld|sfc] [--component <name>] [--steps <steps.json>] [--faults <faults.json>] [--json] [--out <path>]
+                                         IEC 61131-3 PLC program check, I/O inspection, and interlock verification
+  reliability <saved.ompr|model.json|demo> [--case N] [--channel <comp|name>] [--spec <json|file.json>] [--method <m>] [--part <fe_part>] [--sf <Pa>] [--b <exp>] [--mean-correction <name>] [--json] [--out <path>]
+                                         reliability monitors, fatigue life, and FE stress-tensor damage summary
   life <saved.ompr> '<json>'             fatigue / damage of a result channel (arguments of the fatigue_analysis tool)
   visuals <example | model.json>         assembly diagnostics (visual entities, joint locations)
   audio <saved.ompr | example | model.json> [out_dir] [options]   WAV clips of acoustic results (see the README)
@@ -3198,6 +3206,10 @@ pub fn main() {
                 std::process::exit(2)
             }
         },
+        Some("pcb") => run_pcb_cli(&args[2..]),
+        Some("topopt") => run_topopt_cli(&args[2..]),
+        Some("plc") => run_plc_cli(&args[2..]),
+        Some("reliability") => run_reliability_cli(&args[2..]),
         Some("life") => {
             let path = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let spec = args.get(3).map(|s| s.as_str()).unwrap_or("{}");
@@ -4541,6 +4553,900 @@ fn run_cad_cli(args: &[String]) {
                 sum["connections_created"],
                 sum["validation_errors"]
             );
+        }
+    }
+}
+
+fn write_cli_text(out_path: Option<&str>, text: &str) -> Result<(), String> {
+    if let Some(p) = out_path {
+        let path = Path::new(p);
+        if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+fn cli_next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i).map(|s| s.as_str()).ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn pcb_usage() -> &'static str {
+    "usage: omp-cli pcb [<board.kicad_pcb|board.xml|board.cvg|sample_mixed_signal>] [options]\n\
+     \n\
+     Options:\n\
+       --fidelity <L0|L1|L2|L3>        evaluation fidelity level (default: L1)\n\
+       --board-type <type>             general | mixed_signal | power | rf | high_speed (default: mixed_signal)\n\
+       --intent <intent.json>          optional DesignIntent JSON file\n\
+       --nets <n1,n2,...>              optional comma-separated net filter\n\
+       --rails <r1,r2,...>             optional comma-separated power rail filter\n\
+       --wall-budget <s>               optional wall-time budget [s] (default: 30)\n\
+       --review                        emit severity-ranked physics review report (default behavior)\n\
+       --json                          emit structured JSON output\n\
+       --out <path>                    write report to file instead of stdout\n\
+       -h, --help                      print this help and exit"
+}
+
+fn run_pcb_cli(args: &[String]) {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", pcb_usage());
+        return;
+    }
+    let mut target: Option<String> = None;
+    let mut fidelity_s = "L1".to_string();
+    let mut board_type_s = "mixed_signal".to_string();
+    let mut intent_path: Option<String> = None;
+    let mut nets: Vec<String> = Vec::new();
+    let mut rails: Vec<String> = Vec::new();
+    let mut wall_budget_s = 30.0_f64;
+    let mut as_json = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let res: Result<(), String> = match a {
+            "--fidelity" => cli_next_arg(args, &mut i, a).map(|v| fidelity_s = v.to_string()),
+            "--board-type" => cli_next_arg(args, &mut i, a).map(|v| board_type_s = v.to_string()),
+            "--intent" => cli_next_arg(args, &mut i, a).map(|v| intent_path = Some(v.to_string())),
+            "--nets" => cli_next_arg(args, &mut i, a).map(|v| {
+                nets = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            }),
+            "--rails" => cli_next_arg(args, &mut i, a).map(|v| {
+                rails = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            }),
+            "--wall-budget" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                let x = v.parse::<f64>().map_err(|_| format!("invalid --wall-budget '{v}'"))?;
+                if !x.is_finite() || x < 0.0 {
+                    return Err(format!("--wall-budget must be finite and non-negative (got '{v}')"));
+                }
+                wall_budget_s = x;
+                Ok(())
+            }),
+            "--review" => Ok(()),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
+            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
+            pos => {
+                if target.is_none() {
+                    target = Some(pos.to_string());
+                    Ok(())
+                } else {
+                    Err(format!("unexpected positional argument '{pos}'"))
+                }
+            }
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}\n{}", pcb_usage());
+            std::process::exit(1);
+        }
+        i += 1;
+    }
+
+    let exec = (|| -> Result<String, String> {
+        let fidelity = crate::pcb::Fidelity::parse(&fidelity_s)?;
+        let board = match target.as_deref() {
+            None | Some("sample_mixed_signal") | Some("mixed_signal") | Some("default") => {
+                crate::pcb::board::BoardModel::sample_4layer_mixed_signal()
+            }
+            Some(p) => {
+                let path = Path::new(p);
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "xml" || ext == "cvg" {
+                    crate::pcb::ipc2581::read_ipc2581_file(path)?
+                } else {
+                    crate::pcb::kicad::read_kicad_pcb_file(path)?
+                }
+            }
+        };
+        let board_type = match board_type_s.trim().to_ascii_lowercase().as_str() {
+            "general" | "mixed_signal" | "power" | "rf" | "high_speed" => {
+                crate::pcb::intent::BoardType::parse(&board_type_s)
+            }
+            other => {
+                return Err(format!(
+                    "unknown --board-type '{other}'; expected general, mixed_signal, power, rf, or high_speed"
+                ));
+            }
+        };
+        let intent = match intent_path.as_deref() {
+            Some(ip) => {
+                let txt = std::fs::read_to_string(ip)
+                    .map_err(|e| format!("failed to read DesignIntent '{ip}': {e}"))?;
+                crate::pcb::intent::DesignIntent::from_json(&txt)?
+            }
+            None => crate::pcb::intent::DesignIntent::from_board_defaults(&board, board_type),
+        };
+        let opts = crate::pcb::EvalOptions { fidelity, nets, rails, wall_budget_s };
+        let mut cache = crate::pcb::PcbCache::new();
+        let eval = crate::pcb::evaluate_pcb(&board, &intent, &opts, &mut cache)?;
+        let review = crate::pcb::review::build_review_report(&eval, &intent);
+        if as_json {
+            let payload = serde_json::json!({
+                "board": {
+                    "name": board.name,
+                    "source_format": board.source_format,
+                    "board_hash": board.board_hash(),
+                    "layers": board.stackup.layers.len(),
+                    "nets": board.nets.len(),
+                    "footprints": board.footprints.len(),
+                    "tracks": board.tracks.len(),
+                    "vias": board.vias.len(),
+                    "zones": board.zones.len(),
+                },
+                "eval": eval,
+                "review": review,
+            });
+            let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            s.push('\n');
+            Ok(s)
+        } else {
+            let mut s = format!(
+                "Board: {} (format: {}, hash: {}, layers: {}, nets: {}, footprints: {}, tracks: {}, vias: {}, zones: {})\n\n",
+                board.name,
+                board.source_format,
+                board.board_hash(),
+                board.stackup.layers.len(),
+                board.nets.len(),
+                board.footprints.len(),
+                board.tracks.len(),
+                board.vias.len(),
+                board.zones.len(),
+            );
+            s.push_str(&review.to_markdown());
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            Ok(s)
+        }
+    })();
+
+    match exec.and_then(|s| write_cli_text(out_path.as_deref(), &s)) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn topopt_usage() -> &'static str {
+    "usage: omp-cli topopt <saved.ompr> [--case N] [--list] [--export <out.stl|3mf|obj>] [--candidate N] [--format stl_binary|3mf|obj] [--json] [--out <path>]\n\
+            omp-cli topopt --bench [--samples N] [--json] [--out <path>]\n\
+     \n\
+     Options:\n\
+       --case <N>                      case index containing CaseResult::topopt (default: first case with archive)\n\
+       --list                          list archived topology optimization candidates (default)\n\
+       --candidate <N>                 candidate index to export (default: best feasible, else last with 3D mesh)\n\
+       --export <path>                 export selected candidate 3D surface mesh (.stl, .3mf, or .obj)\n\
+       --format <stl_binary|3mf|obj>   mesh export format (default: inferred from --export extension)\n\
+       --bench                         run the 3D implicit lights-out rebuild reliability benchmark\n\
+       --samples <N>                   sample count for --bench (default: 16)\n\
+       --json                          emit structured JSON output\n\
+       --out <path>                    write text/JSON summary to file instead of stdout\n\
+       -h, --help                      print this help and exit"
+}
+
+fn run_topopt_cli(args: &[String]) {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", topopt_usage());
+        return;
+    }
+    let mut target: Option<String> = None;
+    let mut case_req: Option<usize> = None;
+    let mut cand_req: Option<usize> = None;
+    let mut export_path: Option<String> = None;
+    let mut fmt_opt: Option<String> = None;
+    let mut bench = false;
+    let mut samples: usize = 16;
+    let mut as_json = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let res: Result<(), String> = match a {
+            "--case" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                case_req = Some(v.parse::<usize>().map_err(|_| format!("invalid --case '{v}'"))?);
+                Ok(())
+            }),
+            "--candidate" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                cand_req = Some(v.parse::<usize>().map_err(|_| format!("invalid --candidate '{v}'"))?);
+                Ok(())
+            }),
+            "--export" => cli_next_arg(args, &mut i, a).map(|v| export_path = Some(v.to_string())),
+            "--format" | "-f" => cli_next_arg(args, &mut i, a).map(|v| fmt_opt = Some(v.to_string())),
+            "--list" => Ok(()),
+            "--bench" => {
+                bench = true;
+                Ok(())
+            }
+            "--samples" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                samples = v.parse::<usize>().map_err(|_| format!("invalid --samples '{v}'"))?;
+                Ok(())
+            }),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
+            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
+            pos => {
+                if target.is_none() {
+                    target = Some(pos.to_string());
+                    Ok(())
+                } else {
+                    Err(format!("unexpected positional argument '{pos}'"))
+                }
+            }
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}\n{}", topopt_usage());
+            std::process::exit(1);
+        }
+        i += 1;
+    }
+
+    let exec = (|| -> Result<String, String> {
+        if bench {
+            let n = samples.max(1);
+            let rep = crate::topopt::run_lights_out_rebuild_benchmark(n);
+            if as_json {
+                let mut s = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
+                s.push('\n');
+                return Ok(s);
+            }
+            return Ok(format!(
+                "TopOpt 3D lights-out rebuild benchmark ({} samples)\n\
+                 exact_builds:             {}/{}\n\
+                 watertight_surfaces:      {}/{}\n\
+                 zero_inverted_tet_meshes: {}/{}\n\
+                 volume range:             [{:.3}, {:.3}] cm^3\n\
+                 mean rebuild/surf/tet:    {:.2} / {:.2} / {:.2} ms (total {:.2} ms)\n\
+                 Note: Verification & validation benchmark report only; not a regulatory certification.\n",
+                rep.n_samples,
+                rep.exact_builds,
+                rep.n_samples,
+                rep.watertight_surfaces,
+                rep.n_samples,
+                rep.zero_inverted_tet_meshes,
+                rep.n_samples,
+                rep.min_volume_cm3,
+                rep.max_volume_cm3,
+                rep.mean_rebuild_ms,
+                rep.mean_surface_ms,
+                rep.mean_tet_mesh_ms,
+                rep.total_elapsed_ms
+            ));
+        }
+
+        let path_str = target.as_deref().ok_or_else(|| "missing <saved.ompr> path (or pass --bench)".to_string())?;
+        let (_, results, _, _) = crate::run::load_file_full(Path::new(path_str))?;
+        let res = match case_req {
+            Some(ci) => results
+                .iter()
+                .find(|r| r.case == ci)
+                .ok_or_else(|| format!("no results for case {ci}"))?,
+            None => results
+                .iter()
+                .find(|r| r.topopt.is_some())
+                .ok_or("no CaseResult contains a topopt archive")?,
+        };
+        let archive = res
+            .topopt
+            .as_ref()
+            .ok_or_else(|| format!("case {} has no topopt archive", res.case))?;
+
+        let mut exported_json = serde_json::Value::Null;
+        if let Some(exp_p) = export_path.as_deref() {
+            let cand = if let Some(idx) = cand_req {
+                archive
+                    .candidates
+                    .get(idx)
+                    .ok_or_else(|| format!("candidate {idx} out of range ({} candidates)", archive.candidates.len()))?
+            } else if let Some(best) = archive.best_feasible_index.and_then(|idx| archive.candidates.get(idx)) {
+                best
+            } else {
+                archive
+                    .candidates
+                    .iter()
+                    .rev()
+                    .find(|cd| cd.snapshot.as_ref().is_some_and(|s| s.mesh_3d.is_some()))
+                    .or_else(|| archive.baseline_candidate.as_ref())
+                    .ok_or("topopt archive has no candidate with a 3D mesh")?
+            };
+            let snap = cand.snapshot.as_ref().ok_or("selected candidate has no TopologySnapshot")?;
+            let preview = snap
+                .mesh_3d
+                .as_ref()
+                .ok_or("selected candidate snapshot has no 3D surface mesh (mesh_3d is None)")?;
+            let mesh = crate::geom::export_implicit::SurfaceMesh3D {
+                verts: preview.verts.iter().map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect(),
+                tris: preview.tris.clone(),
+                normals: preview.vertex_normals.iter().map(|n| [n[0] as f64, n[1] as f64, n[2] as f64]).collect(),
+            };
+            let out_exp = Path::new(exp_p);
+            let inferred = out_exp
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("stl")
+                .to_ascii_lowercase();
+            let fmt = fmt_opt.as_deref().unwrap_or(&inferred).trim().to_ascii_lowercase();
+            let name = if archive.problem_name.trim().is_empty() {
+                format!("topopt_cand_{}", cand.id)
+            } else {
+                format!("{}_cand_{}", archive.problem_name.replace(' ', "_"), cand.id)
+            };
+            let bytes = match fmt.as_str() {
+                "stl_binary" | "stl" => crate::geom::export_implicit::export_stl_binary_3d(&mesh, &name),
+                "3mf" => crate::geom::export_implicit::export_3mf_zip_bytes(
+                    &mesh,
+                    crate::geom::export_implicit::ThreeMfUnit::Millimeter,
+                    &name,
+                ),
+                "obj" => crate::geom::export_implicit::export_obj_3d(&mesh, &name).into_bytes(),
+                other => return Err(format!("unknown export format '{other}' (expected stl_binary, 3mf, or obj)")),
+            };
+            if let Some(parent) = out_exp.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
+            }
+            std::fs::write(out_exp, &bytes).map_err(|e| format!("cannot write '{}': {e}", out_exp.display()))?;
+            exported_json = serde_json::json!({
+                "candidate_id": cand.id,
+                "format": fmt,
+                "path": exp_p,
+                "vertices": mesh.verts.len(),
+                "triangles": mesh.tris.len(),
+                "bytes": bytes.len(),
+            });
+        }
+
+        let candidates_json: Vec<serde_json::Value> = archive
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, cd)| {
+                serde_json::json!({
+                    "index": idx,
+                    "id": cd.id,
+                    "feasible": cd.feasible,
+                    "max_violation": cd.max_violation,
+                    "objectives": cd.objectives,
+                    "highest_stage_reached": cd.highest_stage_reached,
+                    "has_mesh_3d": cd.snapshot.as_ref().is_some_and(|s| s.mesh_3d.is_some()),
+                })
+            })
+            .collect();
+
+        if as_json {
+            let payload = serde_json::json!({
+                "case": res.case,
+                "problem_name": archive.problem_name,
+                "objective_specs": archive.objective_specs,
+                "var_names": archive.var_names,
+                "total_evals": archive.total_evals,
+                "total_elapsed_ms": archive.total_elapsed_ms,
+                "best_feasible_index": archive.best_feasible_index,
+                "pareto_indices": archive.pareto_indices,
+                "stage_eval_counts": archive.stage_eval_counts,
+                "stage_pass_counts": archive.stage_pass_counts,
+                "candidates": candidates_json,
+                "exported": exported_json,
+                "disclaimer": "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and PE sign-off.",
+            });
+            let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            s.push('\n');
+            Ok(s)
+        } else {
+            let mut s = format!(
+                "TopOpt Archive: {} (case {}, evals: {}, elapsed: {:.1} ms, candidates: {}, best_feasible: {:?}, pareto: {:?})\n",
+                archive.problem_name,
+                res.case,
+                archive.total_evals,
+                archive.total_elapsed_ms,
+                archive.candidates.len(),
+                archive.best_feasible_index,
+                archive.pareto_indices
+            );
+            for (idx, cd) in archive.candidates.iter().enumerate() {
+                let mesh_flag = if cd.snapshot.as_ref().is_some_and(|sn| sn.mesh_3d.is_some()) {
+                    "mesh3d"
+                } else {
+                    "no-mesh"
+                };
+                let status = if cd.feasible { "meets" } else { "outside" };
+                s.push_str(&format!(
+                    "  [{idx}] id={} {status} max_viol={:.3e} obj={:?} {mesh_flag}\n",
+                    cd.id, cd.max_violation, cd.objectives
+                ));
+            }
+            if !exported_json.is_null() {
+                s.push_str(&format!(
+                    "Exported candidate {} to {} ({}, {} verts, {} tris, {} bytes)\n",
+                    exported_json["candidate_id"],
+                    exported_json["path"],
+                    exported_json["format"],
+                    exported_json["vertices"],
+                    exported_json["triangles"],
+                    exported_json["bytes"]
+                ));
+            }
+            s.push_str("Note: Verification & validation benchmark report only; not a regulatory certification.\n");
+            Ok(s)
+        }
+    })();
+
+    match exec.and_then(|s| write_cli_text(out_path.as_deref(), &s)) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn plc_usage() -> &'static str {
+    "usage: omp-cli plc <program.st|program.ld|program.sfc|model.json|saved.ompr|demo> [options]\n\
+     \n\
+     Modes:\n\
+       Standalone program file (.st, .ld, .sfc, or --lang st|ld|sfc): parses and compiles IEC 61131-3 source to ProgramIr.\n\
+       Model / results (.json, .ompr, demo id/number): runs PLC validation, inspects I/O bindings, and optionally runs interlock verification.\n\
+     \n\
+     Options:\n\
+       --lang <st|ld|sfc>              override language when checking a standalone PLC program file\n\
+       --component <name>              filter ctl_plc component name (required with --steps when multiple PLCs exist)\n\
+       --steps <steps.json>            JSON array of InterlockStep objects to verify against ctl_plc\n\
+       --faults <faults.json>          optional JSON array of FaultSpec overrides for interlock verification\n\
+       --json                          emit structured JSON output\n\
+       --out <path>                    write report to file instead of stdout\n\
+       -h, --help                      print this help and exit"
+}
+
+fn run_plc_cli(args: &[String]) {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", plc_usage());
+        return;
+    }
+    let mut target: Option<String> = None;
+    let mut lang_opt: Option<String> = None;
+    let mut comp_opt: Option<String> = None;
+    let mut steps_path: Option<String> = None;
+    let mut faults_path: Option<String> = None;
+    let mut as_json = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let res: Result<(), String> = match a {
+            "--lang" => cli_next_arg(args, &mut i, a).map(|v| lang_opt = Some(v.to_string())),
+            "--component" => cli_next_arg(args, &mut i, a).map(|v| comp_opt = Some(v.to_string())),
+            "--steps" => cli_next_arg(args, &mut i, a).map(|v| steps_path = Some(v.to_string())),
+            "--faults" => cli_next_arg(args, &mut i, a).map(|v| faults_path = Some(v.to_string())),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
+            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
+            pos => {
+                if target.is_none() {
+                    target = Some(pos.to_string());
+                    Ok(())
+                } else {
+                    Err(format!("unexpected positional argument '{pos}'"))
+                }
+            }
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}\n{}", plc_usage());
+            std::process::exit(1);
+        }
+        i += 1;
+    }
+
+    let exec = (|| -> Result<(String, bool), String> {
+        let tgt = target.as_deref().ok_or_else(|| "missing PLC program or model path".to_string())?;
+        let ext = Path::new(tgt).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_prog = lang_opt.is_some() || matches!(ext.as_str(), "st" | "ld" | "sfc");
+
+        if is_prog {
+            let src = std::fs::read_to_string(tgt).map_err(|e| format!("cannot read '{tgt}': {e}"))?;
+            let lang = match lang_opt.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("st") | Some("structured_text") => crate::plc::PLC_LANGS[0],
+                Some("ld") | Some("ladder") => crate::plc::PLC_LANGS[1],
+                Some("sfc") => crate::plc::PLC_LANGS[2],
+                Some(other) => return Err(format!("unknown --lang '{other}' (expected st, ld, or sfc)")),
+                None => match ext.as_str() {
+                    "ld" => crate::plc::PLC_LANGS[1],
+                    "sfc" => crate::plc::PLC_LANGS[2],
+                    _ => crate::plc::PLC_LANGS[0],
+                },
+            };
+            let ir = crate::plc::compile_program_for_lang(lang, &src)?;
+            if as_json {
+                let payload = serde_json::json!({
+                    "file": tgt,
+                    "lang": lang,
+                    "program_name": ir.name,
+                    "var_count": ir.var_decls.len(),
+                    "fb_count": ir.fb_decls.len(),
+                    "stmt_count": ir.stmts.len(),
+                    "rung_count": ir.rung_labels.len(),
+                    "sfc_step_count": ir.sfc_step_names.len(),
+                    "status": "meets criterion",
+                    "disclaimer": crate::plc::PLC_VV_DISCLAIMER,
+                });
+                let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                s.push('\n');
+                Ok((s, false))
+            } else {
+                Ok((
+                    format!(
+                        "PLC compile check: {tgt} ({lang})\n  program: {}\n  vars: {}, fbs: {}, stmts: {}, rungs: {}, sfc_steps: {}\n  status: meets criterion\nNote: {}\n",
+                        ir.name,
+                        ir.var_decls.len(),
+                        ir.fb_decls.len(),
+                        ir.stmts.len(),
+                        ir.rung_labels.len(),
+                        ir.sfc_step_names.len(),
+                        crate::plc::PLC_VV_DISCLAIMER
+                    ),
+                    false,
+                ))
+            }
+        } else {
+            let loaded = load_full(tgt)?;
+            let mut issues = Vec::new();
+            crate::plc::validate(&loaded.project, &mut issues);
+            let has_errors = issues.iter().any(|it| it.error);
+            let io = crate::plc::mcp_inspect_io(&loaded.project, &loaded.results, comp_opt.as_deref())?;
+
+            let interlock_report = if let Some(sp) = steps_path.as_deref() {
+                let steps_txt =
+                    std::fs::read_to_string(sp).map_err(|e| format!("cannot read --steps '{sp}': {e}"))?;
+                let steps_json: serde_json::Value =
+                    serde_json::from_str(&steps_txt).map_err(|e| format!("invalid --steps JSON: {e}"))?;
+                let faults_json: Option<serde_json::Value> = match faults_path.as_deref() {
+                    Some(fp) => {
+                        let ft =
+                            std::fs::read_to_string(fp).map_err(|e| format!("cannot read --faults '{fp}': {e}"))?;
+                        Some(serde_json::from_str(&ft).map_err(|e| format!("invalid --faults JSON: {e}"))?)
+                    }
+                    None => None,
+                };
+                let comp_name = match comp_opt.as_deref() {
+                    Some(n) => n.to_string(),
+                    None => {
+                        let plcs: Vec<&str> = loaded
+                            .project
+                            .components
+                            .iter()
+                            .filter(|c| crate::plc::is_plc(&c.kind))
+                            .map(|c| c.name.as_str())
+                            .collect();
+                        if plcs.len() == 1 {
+                            plcs[0].to_string()
+                        } else if plcs.is_empty() {
+                            return Err("model has no ctl_plc components".to_string());
+                        } else {
+                            return Err(format!(
+                                "model has multiple ctl_plc components ({}); specify --component <name>",
+                                plcs.join(", ")
+                            ));
+                        }
+                    }
+                };
+                Some(crate::plc::mcp_validate_interlocks(
+                    &loaded.project,
+                    &comp_name,
+                    &steps_json,
+                    faults_json.as_ref(),
+                )?)
+            } else {
+                None
+            };
+
+            let issue_list: Vec<serde_json::Value> = issues
+                .iter()
+                .map(|it| serde_json::json!({"error": it.error, "comp": it.comp, "msg": it.msg}))
+                .collect();
+            if as_json {
+                let payload = serde_json::json!({
+                    "target": tgt,
+                    "validation_errors": issues.iter().filter(|it| it.error).count(),
+                    "validation_warnings": issues.iter().filter(|it| !it.error).count(),
+                    "issues": issue_list,
+                    "io": io,
+                    "interlocks": interlock_report,
+                    "disclaimer": crate::plc::PLC_VV_DISCLAIMER,
+                });
+                let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                s.push('\n');
+                Ok((s, has_errors))
+            } else {
+                let mut s = format!(
+                    "PLC check: {tgt} ({} error(s), {} warning(s))\n",
+                    issues.iter().filter(|it| it.error).count(),
+                    issues.iter().filter(|it| !it.error).count()
+                );
+                for it in &issues {
+                    let lvl = if it.error { "error" } else { "warning" };
+                    s.push_str(&format!("  [{lvl}] {}\n", it.msg));
+                }
+                s.push_str(&format!("I/O summary:\n{}\n", serde_json::to_string_pretty(&io).unwrap_or_default()));
+                if let Some(ref rep) = interlock_report {
+                    s.push_str(&format!(
+                        "Interlock verification:\n{}\n",
+                        serde_json::to_string_pretty(rep).unwrap_or_default()
+                    ));
+                }
+                s.push_str(&format!("Note: {}\n", crate::plc::PLC_VV_DISCLAIMER));
+                Ok((s, has_errors))
+            }
+        }
+    })();
+
+    match exec {
+        Ok((s, has_errors)) => {
+            if let Err(e) = write_cli_text(out_path.as_deref(), &s) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            if has_errors {
+                std::process::exit(2);
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn reliability_usage() -> &'static str {
+    "usage: omp-cli reliability <saved.ompr|model.json|demo> [options]\n\
+     \n\
+     Evaluates all ctl_life_* reliability monitors on the loaded results and optionally runs\n\
+     channel or FE stress-tensor fatigue analysis via omp_core::life.\n\
+     \n\
+     Options:\n\
+       --case <N>                      case index (default: first case with results)\n\
+       --channel <comp|name>           result channel to run fatigue analysis on\n\
+       --part <fe_part>                FE part name for stress-tensor fatigue map (method=fe_map)\n\
+       --method <name>                 rainflow | dirlik | narrow_band | tovo_benasciutti | steinberg | fe_map\n\
+       --sf <Pa>                       Basquin fatigue strength coefficient [Pa]\n\
+       --b <exp>                       Basquin exponent (negative)\n\
+       --mean-correction <name>        none | goodman | gerber | soderberg | morrow | walker\n\
+       --spec <json|file.json>         raw JSON arguments passed to fatigue_analysis\n\
+       --json                          emit structured JSON output\n\
+       --out <path>                    write report to file instead of stdout\n\
+       -h, --help                      print this help and exit"
+}
+
+fn run_reliability_cli(args: &[String]) {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", reliability_usage());
+        return;
+    }
+    let mut target: Option<String> = None;
+    let mut case_req: Option<usize> = None;
+    let mut channel: Option<String> = None;
+    let mut part: Option<String> = None;
+    let mut method: Option<String> = None;
+    let mut sf: Option<f64> = None;
+    let mut b_exp: Option<f64> = None;
+    let mut mean_corr: Option<String> = None;
+    let mut spec_arg: Option<String> = None;
+    let mut as_json = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let res: Result<(), String> = match a {
+            "--case" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                case_req = Some(v.parse::<usize>().map_err(|_| format!("invalid --case '{v}'"))?);
+                Ok(())
+            }),
+            "--channel" => cli_next_arg(args, &mut i, a).map(|v| channel = Some(v.to_string())),
+            "--part" => cli_next_arg(args, &mut i, a).map(|v| part = Some(v.to_string())),
+            "--method" => cli_next_arg(args, &mut i, a).map(|v| method = Some(v.to_string())),
+            "--sf" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                sf = Some(v.parse::<f64>().map_err(|_| format!("invalid --sf '{v}'"))?);
+                Ok(())
+            }),
+            "--b" => cli_next_arg(args, &mut i, a).and_then(|v| {
+                b_exp = Some(v.parse::<f64>().map_err(|_| format!("invalid --b '{v}'"))?);
+                Ok(())
+            }),
+            "--mean-correction" => cli_next_arg(args, &mut i, a).map(|v| mean_corr = Some(v.to_string())),
+            "--spec" => cli_next_arg(args, &mut i, a).map(|v| spec_arg = Some(v.to_string())),
+            "--json" => {
+                as_json = true;
+                Ok(())
+            }
+            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
+            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
+            pos => {
+                if target.is_none() {
+                    target = Some(pos.to_string());
+                    Ok(())
+                } else {
+                    Err(format!("unexpected positional argument '{pos}'"))
+                }
+            }
+        };
+        if let Err(e) = res {
+            eprintln!("error: {e}\n{}", reliability_usage());
+            std::process::exit(1);
+        }
+        i += 1;
+    }
+
+    let exec = (|| -> Result<String, String> {
+        let tgt = target.as_deref().ok_or_else(|| "missing <saved.ompr|model.json|demo> path".to_string())?;
+        let loaded = load_full(tgt)?;
+        let res = loaded
+            .results
+            .iter()
+            .find(|r| case_req.is_none_or(|i| r.case == i))
+            .ok_or_else(|| "no result case found; pass a .ompr file with stored simulation results".to_string())?;
+
+        let mut monitors_json = Vec::new();
+        let mut monitor_lines = Vec::new();
+        for comp in loaded.project.components.iter().filter(|c| crate::life::is_life(&c.kind)) {
+            let p = omp_core::params::P { comp, project: &loaded.project, case: res.case };
+            match crate::life::monitor::evaluate(&p, res) {
+                Ok(rep) => {
+                    let metrics: Vec<serde_json::Value> = rep
+                        .metrics
+                        .iter()
+                        .map(|(n, v, u)| serde_json::json!({"name": n, "value": v, "unit": u}))
+                        .collect();
+                    monitor_lines.push(format!(
+                        "  {} ({}): {}",
+                        comp.name,
+                        comp.kind,
+                        rep.metrics
+                            .iter()
+                            .map(|(n, v, u)| format!("{n}={v:.4} {u}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    monitors_json.push(serde_json::json!({
+                        "component": comp.name,
+                        "kind": comp.kind,
+                        "metrics": metrics,
+                        "note": rep.note,
+                    }));
+                }
+                Err(e) => {
+                    monitor_lines.push(format!("  {} ({}): unavailable ({e})", comp.name, comp.kind));
+                    monitors_json.push(serde_json::json!({
+                        "component": comp.name,
+                        "kind": comp.kind,
+                        "error": e,
+                    }));
+                }
+            }
+        }
+
+        let stored_metrics: Vec<serde_json::Value> = res
+            .metrics
+            .iter()
+            .map(|(c, n, v, u)| serde_json::json!({"component": c, "name": n, "value": v, "unit": u}))
+            .collect();
+
+        let fatigue_out: Option<String> = if spec_arg.is_some() || channel.is_some() || part.is_some() {
+            let mut spec_val: serde_json::Value = if let Some(sa) = spec_arg.as_deref() {
+                let raw = if Path::new(sa).is_file() {
+                    std::fs::read_to_string(sa).map_err(|e| format!("cannot read --spec '{sa}': {e}"))?
+                } else {
+                    sa.to_string()
+                };
+                serde_json::from_str(&raw).map_err(|e| format!("invalid --spec JSON: {e}"))?
+            } else {
+                serde_json::json!({})
+            };
+            let obj = spec_val
+                .as_object_mut()
+                .ok_or_else(|| "--spec must be a JSON object".to_string())?;
+            if let Some(ch) = channel {
+                obj.insert("channel".to_string(), serde_json::json!(ch));
+            }
+            if let Some(pt) = part {
+                obj.insert("part".to_string(), serde_json::json!(pt));
+            }
+            if let Some(m) = method {
+                obj.insert("method".to_string(), serde_json::json!(m));
+            }
+            if let Some(v) = sf {
+                obj.insert("sf".to_string(), serde_json::json!(v));
+            }
+            if let Some(v) = b_exp {
+                obj.insert("b".to_string(), serde_json::json!(v));
+            }
+            if let Some(mc) = mean_corr {
+                obj.insert("mean_correction".to_string(), serde_json::json!(mc));
+            }
+            Some(crate::life::fatigue_tool(res, &spec_val)?)
+        } else {
+            None
+        };
+
+        let disclaimer = "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and Professional Engineer (PE) sign-off.";
+        if as_json {
+            let payload = serde_json::json!({
+                "target": tgt,
+                "case": res.case,
+                "monitors": monitors_json,
+                "stored_metrics": stored_metrics,
+                "fatigue_analysis": fatigue_out,
+                "disclaimer": disclaimer,
+            });
+            let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            s.push('\n');
+            Ok(s)
+        } else {
+            let mut s = format!(
+                "Reliability Summary: {tgt} (case {}, {} life monitor(s), {} stored metric(s))\n",
+                res.case,
+                monitors_json.len(),
+                res.metrics.len()
+            );
+            if monitor_lines.is_empty() {
+                s.push_str("  (no ctl_life_* monitors in model)\n");
+            } else {
+                for line in monitor_lines {
+                    s.push_str(&line);
+                    s.push('\n');
+                }
+            }
+            if let Some(ft) = fatigue_out {
+                s.push('\n');
+                s.push_str(&ft);
+                if !ft.ends_with('\n') {
+                    s.push('\n');
+                }
+            }
+            s.push_str(&format!("Note: {disclaimer}\n"));
+            Ok(s)
+        }
+    })();
+
+    match exec.and_then(|s| write_cli_text(out_path.as_deref(), &s)) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
         }
     }
 }

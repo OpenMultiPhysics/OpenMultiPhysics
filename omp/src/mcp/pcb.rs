@@ -6,7 +6,7 @@
 //! synthetic reference boards) are stored in an in-memory session with an incremental
 //! [`crate::pcb::PcbCache`] so repeated L0/L1 evaluations reuse unchanged geometry hashes.
 
-use super::tools::{Ctx, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Ctx, Effect, ToolEntry, arg, b_arg, f_arg, s_arg, u_arg};
 use crate::pcb::board::BoardModel;
 use crate::pcb::cavity::CavitySpec;
 use crate::pcb::intent::{BoardType, DesignIntent};
@@ -43,117 +43,94 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             "import_pcb",
             Files,
             "Import a PCB layout from a KiCad 7-9 (.kicad_pcb) or open XML IPC-2581 (.xml/.cvg) file, inline KiCad text, or built-in synthetic benchmark ('sample_mixed_signal'). Optionally loads a DesignIntent JSON file or initializes a board-type checklist (general | mixed_signal | power | rf | high_speed). Returns stackup, net/footprint/track/via/zone counts, and geometry hash.",
-            obj(
-                json!({
-                    "path": st("path to a .kicad_pcb or IPC-2581 .xml/.cvg file"),
-                    "kicad_text": st("inline KiCad 7-9 .kicad_pcb s-expression text (alternative to path)"),
-                    "preset": st("built-in synthetic board preset: 'sample_mixed_signal'"),
-                    "board_type": st("general | mixed_signal | power | rf | high_speed (default mixed_signal)"),
-                    "intent_path": st("optional path to a DesignIntent JSON file"),
-                    "intent_json": st("optional inline DesignIntent JSON string")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                path: string => "path to a .kicad_pcb or IPC-2581 .xml/.cvg file",
+                kicad_text: string => "inline KiCad 7-9 .kicad_pcb s-expression text (alternative to path)",
+                preset: string => "built-in synthetic board preset: 'sample_mixed_signal'",
+                board_type: string => "general | mixed_signal | power | rf | high_speed (default mixed_signal)",
+                intent_path: string => "optional path to a DesignIntent JSON file",
+                intent_json: string => "optional inline DesignIntent JSON string",
+            },
             tool_import_pcb,
         ),
         ToolEntry::edit_args(
             "review_pcb",
             ReadOnly,
             "Run a severity-ranked physics review of the loaded PCB layout at fidelity L0 (closed-form rules, <10 ms), L1 (+ 2D cross-section quasi-TEM, plane IR drop, 2.5D thermal), L2 (+ PDN cavity + decap AC impedance), or L3 (+ Ott/Paul relative EMI screening). Lists violations ranked Critical->Info with KPI values, thresholds, coordinates, physics explanations, suggested fixes, unchecked design-intent items, and timing.",
-            obj(
-                json!({
-                    "fidelity": st("L0 | L1 | L2 | L3 (default L1)"),
-                    "nets": json!({"type": "array", "items": {"type": "string"}, "description": "optional list of net names to filter"}),
-                    "rails": json!({"type": "array", "items": {"type": "string"}, "description": "optional list of power rail names to filter"}),
-                    "wall_budget_s": nu("optional wall-time budget [s] (default 30)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                fidelity: string => "L0 | L1 | L2 | L3 (default L1)",
+                nets: array(string) => "optional list of net names to filter",
+                rails: array(string) => "optional list of power rail names to filter",
+                wall_budget_s: number => "optional wall-time budget [s] (default 30)",
+            },
             tool_review_pcb,
         ),
         ToolEntry::edit_args(
             "evaluate_pcb",
             ReadOnly,
             "Evaluate physics KPIs of the loaded PCB layout using the incremental geometry-hash cache. Supports fidelity L0, L1, L2, or L3 and optional net/rail filtering. Returns a structured summary with cache hit/miss counts and solver/wall time.",
-            obj(
-                json!({
-                    "fidelity": st("L0 | L1 | L2 | L3 (default L1)"),
-                    "nets": json!({"type": "array", "items": {"type": "string"}, "description": "optional subset of net names"}),
-                    "rails": json!({"type": "array", "items": {"type": "string"}, "description": "optional subset of power rail names"}),
-                    "clear_cache": bo("clear incremental geometry-hash cache before evaluating (default false)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                fidelity: string => "L0 | L1 | L2 | L3 (default L1)",
+                nets: array(string) => "optional subset of net names",
+                rails: array(string) => "optional subset of power rail names",
+                clear_cache: boolean => "clear incremental geometry-hash cache before evaluating (default false)",
+            },
             tool_evaluate_pcb,
         ),
         ToolEntry::edit_args(
             "pcb_kpis",
             ReadOnly,
             "Return compact JSON of the most recent PCB physics KPIs (fits comfortably within tool output limits). Runs L0 automatically if no evaluation has been run yet.",
-            obj(
-                json!({
-                    "fidelity": st("optional fidelity to evaluate if no cached report exists: L0 | L1 | L2 | L3 (default L0)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                fidelity: string => "optional fidelity to evaluate if no cached report exists: L0 | L1 | L2 | L3 (default L0)",
+            },
             tool_pcb_kpis,
         ),
         ToolEntry::edit_args(
             "explain_kpi",
             ReadOnly,
             "Explain the governing physics equations, open literature reference, and layout design levers behind a PCB KPI identifier (e.g. 'return_path_split', 'trace_impedance_err', 'pdn_dc_ir_drop', 'pdn_ac_peak_z', 'board_t_max', 'cte_warpage', 'emi_screening').",
-            obj(json!({"kpi_id": st("PCB KPI or rule identifier")}), &["kpi_id"]),
+            crate::mcp_tool_args! {
+                req kpi_id: string => "PCB KPI or rule identifier",
+            },
             tool_explain_kpi,
         ),
         ToolEntry::edit_args(
             "optimize_pcb",
             Runs,
             "Optimize continuous/discrete PCB layout choices without altering routing connectivity: mode 'decap' (exact AC-adjoint continuous relaxation + discrete open-catalog MLCC selection to meet Z_target), 'trace_yield' (Monte Carlo fabrication tolerance UQ & impedance C_pk), or 'placement' (staged key-part Pareto front over dT_max, hot-loop L, analog-digital coupling, HPWL, and pin-escape).",
-            obj(
-                json!({
-                    "mode": st("decap | trace_yield | placement (default decap)"),
-                    "max_evals": int("evaluation budget (default 40)"),
-                    "wall_budget_s": nu("wall-time budget [s] (default 15)"),
-                    "z_target_ohm": nu("decap mode: PDN target impedance Z_target [Ohm]"),
-                    "target_z_ohm": nu("trace_yield mode: target trace impedance [Ohm] (default 50)"),
-                    "tol_pct": nu("trace_yield mode: impedance tolerance [%] (default 10)"),
-                    "seed": int("deterministic RNG seed (default 42)"),
-                    "apply": bo("apply best decap values or top Pareto placement to the in-memory board (default false)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                mode: string => "decap | trace_yield | placement (default decap)",
+                max_evals: integer => "evaluation budget (default 40)",
+                wall_budget_s: number => "wall-time budget [s] (default 15)",
+                z_target_ohm: number => "decap mode: PDN target impedance Z_target [Ohm]",
+                target_z_ohm: number => "trace_yield mode: target trace impedance [Ohm] (default 50)",
+                tol_pct: number => "trace_yield mode: impedance tolerance [%] (default 10)",
+                seed: integer => "deterministic RNG seed (default 42)",
+                apply: boolean => "apply best decap values or top Pareto placement to the in-memory board (default false)",
+            },
             tool_optimize_pcb,
         ),
         ToolEntry::edit_args(
             "export_pcb_changes",
             Files,
             "Export targeted PCB part moves, rotations, and component value changes (never full re-routing) as a reviewable unified diff and optional updated .kicad_pcb file.",
-            obj(
-                json!({
-                    "changes": json!({
-                        "type": "array",
-                        "description": "list of part changes: [{refdes, new_pos_mm?: [x, y], new_rot_deg?: deg, new_value?: str, reason?: str}]",
-                        "items": {"type": "object"}
-                    }),
-                    "out_path": st("optional file path to write the updated .kicad_pcb text (omit for dry-run diff only)")
-                }),
-                &["changes"],
-            ),
+            crate::mcp_tool_args! {
+                req changes: array(object) => "list of part changes: [{refdes, new_pos_mm?: [x, y], new_rot_deg?: deg, new_value?: str, reason?: str}]",
+                out_path: string => "optional file path to write the updated .kicad_pcb text (omit for dry-run diff only)",
+            },
             tool_export_pcb_changes,
         ),
         ToolEntry::edit_ctx(
             "pcb_to_thermal_model",
             Edits,
             "Bridge the loaded PCB layout (and latest Joule/thermal evaluation in PcbSession) into lumped thermal network components (th_mass, th_heat_source, th_conduction, th_convection) added to the open model.",
-            obj(
-                json!({
-                    "ambient_c": nu("ambient air temperature [°C] (default 25.0)"),
-                    "h_conv": nu("effective board convection coefficient [W/(m²·K)] (default 12.0)"),
-                    "min_power_w": nu("only create individual thermal nodes for footprints with power_w >= min_power_w [W] (default 0.05)"),
-                    "include_joule_loss": bo("include latest L1 PDN DC Joule loss [W] as board heating source (default true)")
-                }),
-                &[],
-            ),
+            crate::mcp_tool_args! {
+                ambient_c: number => "ambient air temperature [°C] (default 25.0)",
+                h_conv: number => "effective board convection coefficient [W/(m²·K)] (default 12.0)",
+                min_power_w: number => "only create individual thermal nodes for footprints with power_w >= min_power_w [W] (default 0.05)",
+                include_joule_loss: boolean => "include latest L1 PDN DC Joule loss [W] as board heating source (default true)",
+            },
             tool_pcb_to_thermal_model,
         ),
     ]

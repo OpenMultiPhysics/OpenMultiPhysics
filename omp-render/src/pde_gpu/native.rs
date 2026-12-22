@@ -22,6 +22,8 @@ const F32_INNER_RTOL: f64 = 1e-4;
 /// stagnated (the matrix is too ill-conditioned for `f32` kernels).
 const F32_MIN_PROGRESS: f64 = 0.5;
 const F32_MAX_OUTER: usize = 30;
+const F32_NO_F64_MAX_OUTER: usize = 8;
+const F32_NO_F64_STALL_PROGRESS: f64 = 0.25;
 const F64_MAX_OUTER: usize = 5;
 /// Iterations without a new best recurrence residual after which an inner solve gives up (at least; see
 /// [`stall_window`]).
@@ -710,8 +712,13 @@ impl GpuCsr {
             let di_packed = pack(prec, di, 1.0);
             self.ctx.queue.write_buffer(&w.vecs, self.slot_offset(SLOT_DI), di_packed.as_bytes());
 
-            let max_outer = if prec == Precision::F32 { F32_MAX_OUTER } else { F64_MAX_OUTER };
+            let max_outer = if prec == Precision::F32 {
+                if self.ctx.info.has_f64 { F32_MAX_OUTER } else { F32_NO_F64_MAX_OUTER }
+            } else {
+                F64_MAX_OUTER
+            };
             let mut outer = 0usize;
+            let mut marginal_passes = 0usize;
             while rn > target && iters < opts.max_iter && outer < max_outer {
                 outer += 1;
                 // Inner problem  A_s e = r / ||r||  (A_s = A / scale), so  A d = r  with  d = (||r|| / scale) e.
@@ -777,11 +784,21 @@ impl GpuCsr {
                         if opts.history {
                             hist.push(rn / scale_h);
                         }
-                        if rn > target && prec == Precision::F32 && progress > F32_MIN_PROGRESS && flag != 3.0 {
-                            breakdown = Some(format!(
-                                "single-precision refinement stagnated at relative residual {:.2e} (the system is too ill-conditioned for f32 kernels)",
-                                rn / scale_h
-                            ));
+                        if rn > target && prec == Precision::F32 {
+                            if progress > F32_NO_F64_STALL_PROGRESS {
+                                marginal_passes += 1;
+                            } else {
+                                marginal_passes = 0;
+                            }
+                            if (progress > F32_MIN_PROGRESS && flag != 3.0)
+                                || (!self.ctx.info.has_f64
+                                    && ((flag == 2.0 && progress > F32_NO_F64_STALL_PROGRESS) || marginal_passes >= 2))
+                            {
+                                breakdown = Some(format!(
+                                    "single-precision refinement stagnated at relative residual {:.2e} (the system is too ill-conditioned for f32 kernels)",
+                                    rn / scale_h
+                                ));
+                            }
                         }
                     }
                 }

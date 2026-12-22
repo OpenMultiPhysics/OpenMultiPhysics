@@ -996,31 +996,6 @@ unsafe extern "C" {
     fn omp_sensor_get_radar(s: *mut OmpSys, sid: c_int, out: *mut f32, max_targets: c_int, ts: *mut c_double) -> c_int;
     fn omp_sensor_get_imu(s: *mut OmpSys, sid: c_int, out: *mut c_double) -> c_int;
     fn omp_sensor_get_gps(s: *mut OmpSys, sid: c_int, out: *mut c_double) -> c_int;
-
-    fn omp_fmi_available() -> c_int;
-    fn omp_fmi_create(
-        s: *mut OmpSys,
-        name: *const c_char,
-        path: *const c_char,
-        unpack: *const c_char,
-        err: *mut c_char,
-        errlen: c_int,
-    ) -> c_int;
-    fn omp_fmi_set_param_real(h: c_int, name: *const c_char, val: c_double, err: *mut c_char, errlen: c_int) -> c_int;
-    fn omp_fmi_set_initial_state(
-        h: c_int,
-        name: *const c_char,
-        val: c_double,
-        err: *mut c_char,
-        errlen: c_int,
-    ) -> c_int;
-    fn omp_fmi_initialize(h: c_int, err: *mut c_char, errlen: c_int) -> c_int;
-    fn omp_fmi_set_real(h: c_int, name: *const c_char, val: c_double, err: *mut c_char, errlen: c_int) -> c_int;
-    fn omp_fmi_get_real(h: c_int, name: *const c_char, val: *mut c_double, err: *mut c_char, errlen: c_int) -> c_int;
-    fn omp_fmi_step(h: c_int, dt: c_double, err: *mut c_char, errlen: c_int) -> c_int;
-    fn omp_fmi_num_states(h: c_int) -> c_int;
-    fn omp_fmi_get_states(h: c_int, out: *mut c_double, max_n: c_int) -> c_int;
-    fn omp_fmi_free(h: c_int);
 }
 
 /// Chrono version shown in the app and the CLI: the branch of the Chrono source the library is built from (`develop`,
@@ -1369,16 +1344,17 @@ impl Sim {
 
     /// New Chrono system: smooth (SMC, penalty) or non-smooth (NSC, complementarity) contact.
     pub fn new(nsc: bool) -> R<Sim> {
-        Sim::new_ex(nsc, false, 0)
+        Sim::new_ex(nsc, false, crate::exec::thread_budget())
     }
 
     /// New Chrono system; `multicore`: ChSystemMulticoreSMC / NSC (Chrono::Multicore, when built
-    /// with it); `threads`: OpenMP threads of the system (0 = all cores).
+    /// with it); `threads`: OpenMP threads of the system (`0` = [`crate::exec::thread_budget()`]).
     pub fn new_ex(nsc: bool, multicore: bool, threads: usize) -> R<Sim> {
         check_bridge_abi()?;
         ensure_exec_blas_hook();
+        let eff_threads = if threads > 0 { threads } else { crate::exec::thread_budget() };
         // SAFETY: `omp_create_ex` allocates a new `OmpSys` or returns null on failure (checked below).
-        let p = unsafe { omp_create_ex(nsc as c_int, multicore as c_int, threads as c_int) };
+        let p = unsafe { omp_create_ex(nsc as c_int, multicore as c_int, eff_threads as c_int) };
         if p.is_null() {
             return Err("could not create the Chrono system".into());
         }
@@ -4902,8 +4878,9 @@ pub fn tdpf_available() -> bool {
 pub fn sensor_available() -> i32 {
     unsafe { omp_sensor_available() }
 }
+/// Reports whether the Chrono::FMI C++ bridge is available (always `false`; use pure-Rust `omp_core::fmu_import`).
 pub fn fmi_available() -> bool {
-    unsafe { omp_fmi_available() != 0 }
+    false
 }
 
 /// Toggle single-threaded execution for Apple Accelerate BLAS (no-op on other platforms).
@@ -5003,80 +4980,48 @@ pub fn shell_plasticity_eval(
     if r < 0 { Err("shell plasticity evaluation failed".to_string()) } else { Ok((r > 0, stress, eq_p)) }
 }
 
-pub struct FmiInstance(c_int);
+/// Retired Chrono::FMI handle stub. Use pure-Rust [`crate::fmu_import`] for Co-Simulation FMU 2.0 / 3.0 loading.
+pub struct FmiInstance(());
 
 impl FmiInstance {
-    fn fmi_err(buf: &[c_char]) -> String {
-        unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+    const UNAVAILABLE: &'static str =
+        "Chrono::FMI C++ bridge was removed; use pure-Rust omp_core::fmu_import instead";
+
+    pub fn load(
+        _sim: Option<&mut Sim>,
+        _instance_name: &str,
+        _fmu_path: &str,
+        _unpack_dir: &str,
+    ) -> Result<Self, String> {
+        Err(Self::UNAVAILABLE.to_string())
     }
 
-    pub fn load(sim: Option<&mut Sim>, instance_name: &str, fmu_path: &str, unpack_dir: &str) -> Result<Self, String> {
-        let cn = CString::new(instance_name).map_err(|e| e.to_string())?;
-        let cp = CString::new(fmu_path).map_err(|e| e.to_string())?;
-        let cu = CString::new(unpack_dir).map_err(|e| e.to_string())?;
-        let mut err = [0 as c_char; 512];
-        let sys_ptr = sim.map(|s| s.p).unwrap_or(std::ptr::null_mut());
-        let h = unsafe {
-            omp_fmi_create(sys_ptr, cn.as_ptr(), cp.as_ptr(), cu.as_ptr(), err.as_mut_ptr(), err.len() as c_int)
-        };
-        if h < 0 { Err(Self::fmi_err(&err)) } else { Ok(Self(h)) }
+    pub fn set_param_real(&mut self, _name: &str, _val: f64) -> Result<(), String> {
+        Err(Self::UNAVAILABLE.to_string())
     }
 
-    pub fn set_param_real(&mut self, name: &str, val: f64) -> Result<(), String> {
-        let cn = CString::new(name).map_err(|e| e.to_string())?;
-        let mut err = [0 as c_char; 512];
-        let r = unsafe { omp_fmi_set_param_real(self.0, cn.as_ptr(), val, err.as_mut_ptr(), err.len() as c_int) };
-        if r < 0 { Err(Self::fmi_err(&err)) } else { Ok(()) }
-    }
-
-    pub fn set_initial_state(&mut self, name: &str, val: f64) -> Result<(), String> {
-        let cn = CString::new(name).map_err(|e| e.to_string())?;
-        let mut err = [0 as c_char; 512];
-        let r = unsafe { omp_fmi_set_initial_state(self.0, cn.as_ptr(), val, err.as_mut_ptr(), err.len() as c_int) };
-        if r < 0 { Err(Self::fmi_err(&err)) } else { Ok(()) }
+    pub fn set_initial_state(&mut self, _name: &str, _val: f64) -> Result<(), String> {
+        Err(Self::UNAVAILABLE.to_string())
     }
 
     pub fn initialize(&mut self) -> Result<(), String> {
-        let mut err = [0 as c_char; 512];
-        let r = unsafe { omp_fmi_initialize(self.0, err.as_mut_ptr(), err.len() as c_int) };
-        if r < 0 { Err(Self::fmi_err(&err)) } else { Ok(()) }
+        Err(Self::UNAVAILABLE.to_string())
     }
 
-    pub fn set_real(&mut self, name: &str, val: f64) -> Result<(), String> {
-        let cn = CString::new(name).map_err(|e| e.to_string())?;
-        let mut err = [0 as c_char; 512];
-        let r = unsafe { omp_fmi_set_real(self.0, cn.as_ptr(), val, err.as_mut_ptr(), err.len() as c_int) };
-        if r < 0 { Err(Self::fmi_err(&err)) } else { Ok(()) }
+    pub fn set_real(&mut self, _name: &str, _val: f64) -> Result<(), String> {
+        Err(Self::UNAVAILABLE.to_string())
     }
 
-    pub fn get_real(&self, name: &str) -> Result<f64, String> {
-        let cn = CString::new(name).map_err(|e| e.to_string())?;
-        let mut val = 0.0;
-        let mut err = [0 as c_char; 512];
-        let r = unsafe { omp_fmi_get_real(self.0, cn.as_ptr(), &mut val, err.as_mut_ptr(), err.len() as c_int) };
-        if r < 0 { Err(Self::fmi_err(&err)) } else { Ok(val) }
+    pub fn get_real(&self, _name: &str) -> Result<f64, String> {
+        Err(Self::UNAVAILABLE.to_string())
     }
 
-    pub fn step(&mut self, dt: f64) -> Result<(), String> {
-        let mut err = [0 as c_char; 512];
-        let r = unsafe { omp_fmi_step(self.0, dt, err.as_mut_ptr(), err.len() as c_int) };
-        if r < 0 { Err(Self::fmi_err(&err)) } else { Ok(()) }
+    pub fn step(&mut self, _dt: f64) -> Result<(), String> {
+        Err(Self::UNAVAILABLE.to_string())
     }
 
     pub fn states(&self) -> Vec<f64> {
-        let n = unsafe { omp_fmi_num_states(self.0) };
-        if n <= 0 {
-            return Vec::new();
-        }
-        let mut out = vec![0.0; n as usize];
-        unsafe { omp_fmi_get_states(self.0, out.as_mut_ptr(), n) };
-        out
-    }
-}
-
-impl Drop for FmiInstance {
-    fn drop(&mut self) {
-        unsafe { omp_fmi_free(self.0) };
+        Vec::new()
     }
 }
 

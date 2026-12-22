@@ -7,14 +7,11 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod app;
-mod gui_entry;
-
 fn main() -> eframe::Result<()> {
     // Multi-call dispatch: on Unix portable packages, omp-cli / omp-mcp / omp-server / omp-stream / omp-worker
     // are symlinks to this single binary, sharing the entire solver & CAD payload without duplicating it.
     if omp::entrypoints::dispatch_multicall() {
         return Ok(());
     }
-    gui_entry::run()
+    omp::gui_entry::run()
 }

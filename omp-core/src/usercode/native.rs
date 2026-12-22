@@ -23,7 +23,8 @@ impl NativeBackend {
             return Err(UserCodeError::NativeDisabled { module: name.to_string() });
         }
         // SAFETY: loading a library runs its initializers; native plugins are trusted code and only loaded on request.
-        let lib = unsafe { Library::new(path) }.map_err(|e| fail(format!("cannot load '{}': {e}", path.display())))?;
+        let lib = unsafe { crate::fmu_import::open_shared_library(path) }
+            .map_err(|e| fail(format!("cannot load '{}': {e}", path.display())))?;
         // SAFETY: the symbol types are the documented plugin ABI; a library that exports a different signature under
         // these names violates the ABI.
         let version = unsafe { lib.get::<VersionFn>(b"omp_abi_version\0") }

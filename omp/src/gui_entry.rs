@@ -14,7 +14,7 @@ fn app_icon() -> eframe::egui::IconData {
     }
 }
 
-pub(crate) fn run() -> eframe::Result<()> {
+pub fn run() -> eframe::Result<()> {
     // first: puts the bundled libraries on the search path (Windows) before anything reaches the C bridges
     omp::platform::init();
     // before MKL / OpenMP start: the Intel OpenMP runtime must not busy-wait next to the other threads

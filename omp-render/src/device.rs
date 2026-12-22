@@ -227,15 +227,20 @@ impl RenderDevice {
     /// Creates a device on the best adapter of the selected backends (`power_preference`), or fails with the reason.
     pub fn create(opts: &DeviceOptions) -> Result<Self, RenderDeviceError> {
         let (instance, backends) = new_instance()?;
-        // On Windows auto selection, prefer hardware DX12 with DXC > hardware Vulkan > hardware DX12-FXC
-        // so legacy FXC SM 5.1 does not win over a working hardware Vulkan driver.
+        // On Windows auto selection, prefer hardware Vulkan when it exposes ray queries or f64 shaders
+        // over hardware DX12 with DXC, then plain Vulkan, then DX12-FXC so legacy FXC SM 5.1 never wins
+        // and adapters with native f64/RT compute capabilities are preferred automatically.
         let adapter = if cfg!(windows) && requested_renderer().is_none() && std::env::var_os("WGPU_BACKEND").is_none() {
             let adapters = pollster::block_on(instance.enumerate_adapters(backends));
             adapters
                 .into_iter()
                 .max_by_key(|a| {
                     let i = a.get_info();
+                    let f = a.features();
+                    let vk_cap =
+                        f.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) || f.contains(wgpu::Features::SHADER_F64);
                     let api = match i.backend {
+                        wgpu::Backend::Vulkan if vk_cap => 5,
                         wgpu::Backend::Dx12 if !is_dx12_fxc(a) => 4,
                         wgpu::Backend::Vulkan => 3,
                         wgpu::Backend::Dx12 => 2,
@@ -248,7 +253,7 @@ impl RenderDevice {
                         wgpu::DeviceType::Other => 1,
                         wgpu::DeviceType::Cpu => 0,
                     };
-                    (kind > 0, api, kind)
+                    (kind > 0, kind, api)
                 })
                 .ok_or_else(|| RenderDeviceError::NoAdapter("no graphics adapter found".to_string()))?
         } else {

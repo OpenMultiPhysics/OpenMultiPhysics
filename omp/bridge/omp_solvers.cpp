@@ -53,6 +53,7 @@
 #endif
 #ifdef OMP_HAVE_PARDISOMKL
 #include "chrono_pardisomkl/ChSolverPardisoMKL.h"
+#include <mkl_service.h>
 #endif
 #ifdef OMP_HAVE_MUMPS
 #include "chrono_mumps/ChSolverMumps.h"
@@ -257,10 +258,13 @@ class EigenLUFactor : public OmpSparseFactor {
 // Intel oneMKL Pardiso through Eigen (real unsymmetric matrix type 11: METIS ordering, scaling and
 // weighted matching, pivots perturbed by 1e-13 instead of failing on singular matrices, up to 2 steps of
 // iterative refinement). Each instance has its own Pardiso handle, so separate systems may be solved
-// concurrently. The MKL thread count is left as it is.
+// concurrently. Scopes MKL's thread-local pool to the owning system's thread budget to prevent N^2
+// oversubscription when cases run in parallel.
 class PardisoFactor : public OmpSparseFactor {
   public:
+    explicit PardisoFactor(int threads = 1) : m_threads(std::max(1, threads)) {}
     virtual bool Factor(const ChSparseMatrix& A, bool analyze) override {
+        MklThreadsGuard guard(m_threads);
         if (analyze || !m_analyzed) {
             m_lu.analyzePattern(A);
             m_analyzed = m_lu.info() == Eigen::Success;
@@ -271,12 +275,19 @@ class PardisoFactor : public OmpSparseFactor {
         return m_lu.info() == Eigen::Success;
     }
     virtual bool Solve(const ChVectorDynamic<double>& b, ChVectorDynamic<double>& x) override {
+        MklThreadsGuard guard(m_threads);
         x = m_lu.solve(b);
         return m_lu.info() == Eigen::Success;
     }
 
   private:
+    struct MklThreadsGuard {
+        int prev;
+        explicit MklThreadsGuard(int threads) : prev(mkl_set_num_threads_local(threads)) {}
+        ~MklThreadsGuard() { mkl_set_num_threads_local(prev); }
+    };
     Eigen::PardisoLU<ChSparseMatrix> m_lu;
+    int m_threads;
     bool m_analyzed = false;
 };
 #endif
@@ -362,6 +373,7 @@ ChSparseMatrix WithoutRowsCols(const ChSparseMatrix& A, const std::vector<int>& 
 class OmpDirectCore {
   public:
     explicit OmpDirectCore(std::string* note = nullptr) : m_note(note) {}
+    void SetThreads(int threads) { m_threads = std::max(1, threads); }
 
     // A = [H Cqᵀ; Cq −E] with its nvar variables first (nvar < 0: the constraint rows are the trailing rows
     // with a zero diagonal)
@@ -703,6 +715,7 @@ class OmpDirectCore {
     std::vector<int> m_drop;  // left-out (redundant) constraint rows, ascending
     long m_n_constraints = 0;
     std::string* m_note;
+    int m_threads = 1;
     std::string m_fast_name, m_reason;
     long m_n_fast = 0, m_n_reduced = 0, m_n_qr = 0, m_max_drop = 0;
     double m_max_cond = 0;
@@ -899,7 +912,7 @@ class OmpDirectCore {
 #if defined(OMP_HAVE_PARDISOMKL)
         (void)symmetric;
         name = "Intel oneMKL Pardiso LU";
-        return std::unique_ptr<OmpSparseFactor>(new PardisoFactor());
+        return std::unique_ptr<OmpSparseFactor>(new PardisoFactor(m_threads));
 #elif defined(__APPLE__)
         name = symmetric ? "Apple Accelerate LDLᵀ" : AccelerateHasLU() ? "Apple Accelerate LU" : "Apple Accelerate QR";
         return MakeAccelerateFactor(symmetric ? 1 : 2);
@@ -1174,6 +1187,7 @@ class OmpDirectCore {
 class OmpSolverSparseQR : public ChDirectSolverLS {
   public:
     explicit OmpSolverSparseQR(std::string* note = nullptr) : m_core(note) {}
+    void SetThreads(int threads) { m_core.SetThreads(threads); }
     virtual Type GetType() const override { return Type::SPARSE_QR; }
     const OmpDirectCore* Core() const { return &m_core; }
     void FlushNote() const { m_core.FlushReport(); }
@@ -1245,6 +1259,7 @@ class OmpSolverSparseQR : public ChDirectSolverLS {
 class OmpSolverSparseLU : public ChDirectSolverLS {
   public:
     explicit OmpSolverSparseLU(std::string* note = nullptr) : m_core(note) {}
+    void SetThreads(int threads) { m_core.SetThreads(threads); }
     virtual Type GetType() const override { return Type::SPARSE_LU; }
     const OmpDirectCore* Core() const { return m_use_core ? &m_core : nullptr; }
     void FlushNote() const {
@@ -1397,6 +1412,11 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
 class OmpSolverSparseLU : public ChDirectSolverLS {
   public:
     explicit OmpSolverSparseLU(std::string* note = nullptr) : m_note(note) {}
+    void SetThreads(int threads) {
+        m_threads = std::max(1, threads);
+        if (m_core)
+            m_core->SetThreads(m_threads);
+    }
     virtual Type GetType() const override { return Type::SPARSE_LU; }
     // the robust solver used for the systems SparseLU could not factorize (null before the first)
     const OmpDirectCore* Core() const { return m_use_core ? m_core.get() : nullptr; }
@@ -1467,6 +1487,7 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
     std::unique_ptr<OmpDirectCore> m_core;
     std::string m_core_note;
     std::string* m_note;
+    int m_threads = 1;
     int m_nvar = -1;
     int m_ncon = -1;
     bool m_lti_reuse = false;
@@ -1492,8 +1513,10 @@ class OmpSolverSparseLU : public ChDirectSolverLS {
         bool ok = true;
         if (m_use_core) {
             m_failed++;
-            if (!m_core)
+            if (!m_core) {
                 m_core.reset(new OmpDirectCore(&m_core_note));
+                m_core->SetThreads(m_threads);
+            }
             ok = m_core->Factorize(m_mat, m_nvar, true);
         }
         if (m_note && m_failed > 0)
@@ -1548,6 +1571,7 @@ class OmpSolverHybridVI : public ChSolverVI {
 
     explicit OmpSolverHybridVI(std::shared_ptr<ChIterativeSolverVI> fallback, std::string* note = nullptr)
         : m_fallback(std::move(fallback)), m_core(note) {}
+    void SetThreads(int threads) { m_core.SetThreads(threads); }
 
     ChIterativeSolverVI* Fallback() const { return m_fallback.get(); }
     void ResetCache() { m_core.ResetState(); }
@@ -2525,6 +2549,7 @@ void omp_set_solver(OmpSys* s, int kind) {
             // with empty-matrix guards, redundant-constraint elimination, iterative refinement,
             // and Eigen SparseQR fallback on rank-deficient systems (e.g. step-0 zero-stiffness DOFs).
             auto solver = chrono_types::make_shared<OmpSolverSparseQR>(&s->solver_note);
+            solver->SetThreads(std::max(1, s->threads));
             solver->UseSparsityPatternLearner(true);
             solver->LockSparsityPattern(false);
             s->sys.SetSolver(solver);
@@ -2550,6 +2575,7 @@ void omp_set_solver(OmpSys* s, int kind) {
             // so contact-topology changes never hit stale sparsity; OmpDirectCore::Factorize reuses
             // symbolic factorizations automatically via byte-exact CSR pattern memcmp.
             auto inner = chrono_types::make_shared<OmpSolverSparseLU>(nullptr);
+            inner->SetThreads(std::max(1, s->threads));
             inner->UseSparsityPatternLearner(true);
             inner->LockSparsityPattern(false);
             auto solver = chrono_types::make_shared<OmpSolverADMM>(inner);
@@ -2567,6 +2593,7 @@ void omp_set_solver(OmpSys* s, int kind) {
             fallback->EnableDiagonalPreconditioner(true);
             fallback->EnableWarmStart(false);
             auto solver = chrono_types::make_shared<OmpSolverHybridVI>(fallback, &s->solver_note);
+            solver->SetThreads(std::max(1, s->threads));
             s->vi_iterations = 600;
             s->sys.SetSolver(solver);
             return;
@@ -2591,10 +2618,15 @@ void omp_set_solver(OmpSys* s, int kind) {
             return;
         }
         std::shared_ptr<ChDirectSolverLS> solver;
-        if (kind == OMP_SOLVER_SPARSE_QR)
-            solver = chrono_types::make_shared<OmpSolverSparseQR>(&s->solver_note);
-        else
-            solver = chrono_types::make_shared<OmpSolverSparseLU>(&s->solver_note);
+        if (kind == OMP_SOLVER_SPARSE_QR) {
+            auto qr = chrono_types::make_shared<OmpSolverSparseQR>(&s->solver_note);
+            qr->SetThreads(std::max(1, s->threads));
+            solver = qr;
+        } else {
+            auto lu = chrono_types::make_shared<OmpSolverSparseLU>(&s->solver_note);
+            lu->SetThreads(std::max(1, s->threads));
+            solver = lu;
+        }
         solver->UseSparsityPatternLearner(true);
         solver->LockSparsityPattern(false);
         s->sys.SetSolver(solver);

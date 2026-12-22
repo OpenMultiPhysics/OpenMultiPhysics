@@ -32,6 +32,58 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`) so Win32 APIs and
+/// dynamic loaders (`LoadLibraryExW`) resolve dependent DLLs reliably alongside the library.
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Opens a shared library while ensuring sibling DLLs in its directory are searched on Windows
+/// (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`), preventing Win32 Error 126
+/// when loading FMUs, ONNX Runtime, or native plugins from non-PATH folders.
+///
+/// # Safety
+/// Same contract as [`libloading::Library::new`]: loading executes library initializers.
+pub(crate) unsafe fn open_shared_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    let clean = strip_verbatim_prefix(path);
+    #[cfg(windows)]
+    {
+        if clean.is_absolute() {
+            // From Win32 libloaderapi.h.
+            const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+            const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+            // SAFETY: caller upholds `Library::new` contract; `clean` is absolute, so Windows accepts
+            // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` and searches the DLL directory first.
+            unsafe {
+                libloading::os::windows::Library::load_with_flags(
+                    &clean,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+                .map(Into::into)
+            }
+        } else {
+            // Relative paths and bare DLL names reject `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` with Win32 error 87.
+            // SAFETY: caller upholds `Library::new` contract.
+            unsafe { libloading::Library::new(&clean) }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: caller upholds `Library::new` contract.
+        unsafe { libloading::Library::new(&clean) }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------
 // model description
 // ------------------------------------------------------------------------------------------------------------
@@ -1074,7 +1126,8 @@ impl FmuUnit {
     /// Instantiates the Co-Simulation interface of an unpacked FMU.
     pub fn from_package(pkg: FmuPackage, instance_name: &str) -> Result<FmuUnit, String> {
         let bin = pkg.binary_path()?;
-        let lib = unsafe { libloading::Library::new(&bin) }
+        // SAFETY: loading an FMU shared library runs its initializers; required by the FMI specification.
+        let lib = unsafe { open_shared_library(&bin) }
             .map_err(|e| format!("cannot load the FMU library {}: {e}", bin.display()))?;
         let md = pkg.md.clone();
         let slave: Box<dyn FmuSlave> = match md.version {

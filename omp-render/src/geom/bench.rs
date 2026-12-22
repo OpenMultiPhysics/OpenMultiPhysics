@@ -12,7 +12,6 @@ use super::{
     CULL_CONE, CULL_FRUSTUM, Camera, DRAW_WGSL, FRAG_WGSL, FrameUniforms, GeoGpu, GeoMesh, Mat4, source, transform,
 };
 use crate::device::RenderDevice;
-use crate::spike::SpikeScene;
 use crate::util::{buffer_empty, buffer_with, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
@@ -345,24 +344,6 @@ pub fn unpack_color(w: f32) -> [u8; 4] {
         return [0; 4];
     }
     [(b & 255) as u8, ((b >> 8) & 255) as u8, ((b >> 16) & 255) as u8, 255]
-}
-
-/// Runs the three paths on the scene. Returns the report and the images (`cpu`, `cx`, `ms`, `cx_cone`, `ms_cone`).
-pub fn run_geom_bench(
-    rd: &RenderDevice,
-    scene: &SpikeScene,
-    opts: &GeoBenchOptions,
-) -> Result<(GeoReport, Vec<(String, Vec<u8>)>), String> {
-    let lim = &rd.caps.mesh_limits;
-    let params = if rd.request.mesh_shaders {
-        MeshletParams::for_limits(lim.max_mesh_output_vertices, lim.max_mesh_output_primitives)
-    } else {
-        MeshletParams::default()
-    };
-    let t0 = Instant::now();
-    let g = GeoMesh::from_scene(scene, params, opts.amplitude);
-    let meshlet_build_ms = t0.elapsed().as_secs_f64() * 1e3;
-    run_geom_bench_mesh(rd, &g, params, meshlet_build_ms, opts)
 }
 
 /// The three paths on a prepared mesh (`params` and `meshlet_build_ms` are for the report).

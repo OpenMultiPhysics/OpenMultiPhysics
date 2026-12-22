@@ -27,7 +27,6 @@ pub mod select;
 
 use super::device::RenderDevice;
 use super::scene::RenderScene;
-use super::spike::SpikeScene;
 use super::util::{buffer_empty, buffer_with};
 use bytemuck::{Pod, Zeroable};
 use meshlet::{MeshletCache, MeshletParams, Meshlets, build_meshlets};
@@ -352,44 +351,6 @@ pub struct GeoMesh {
 }
 
 impl GeoMesh {
-    /// Render-space copy of the scene without its floors (center and radius from the scene bounds) with its meshlets.
-    pub fn from_scene(scene: &SpikeScene, params: MeshletParams, amplitude: f32) -> Self {
-        Self::from_scene_cached(scene, params, amplitude, None)
-    }
-
-    /// [`from_scene`](Self::from_scene) taking the meshlets from `cache` when the topology is known.
-    pub fn from_scene_cached(
-        scene: &SpikeScene,
-        params: MeshletParams,
-        amplitude: f32,
-        cache: Option<&mut MeshletCache>,
-    ) -> Self {
-        let nf = scene.floor_from.min(scene.positions.len()).max(1);
-        let rs = super::accel::RenderSpace::from_points(scene.positions[..nf].iter());
-        let pos: Vec<[f32; 3]> = scene.positions[..nf].iter().map(|p| rs.to_render(*p)).collect();
-        let rest: Vec<[f32; 4]> = pos.iter().zip(&scene.scalar).map(|(p, s)| [p[0], p[1], p[2], *s]).collect();
-        let normals: Vec<[f32; 4]> = scene.normals[..nf].iter().map(|n| [n[0], n[1], n[2], 0.0]).collect();
-        let triangles: Vec<[u32; 3]> =
-            scene.triangles.iter().copied().filter(|t| t.iter().all(|&i| (i as usize) < nf)).collect();
-        let disp = synthetic_mode(&pos, &normals, amplitude);
-        let meshlets = match cache {
-            Some(c) => c.get_or_build(&pos, &triangles, params).0,
-            None => Arc::new(build_meshlets(&pos, &triangles, params)),
-        };
-        Self {
-            meshlets,
-            rest,
-            normals,
-            disp,
-            max_disp: amplitude.abs(),
-            scalar_range: scene.scalar_range,
-            triangles,
-            lut: default_lut(),
-            light: SPIKE_LIGHT,
-            origin: [0.0; 3],
-        }
-    }
-
     /// The opaque triangles of a render scene as one indexed mesh, in coordinates relative to `origin` (world position of
     /// the render-space origin, e.g. the eye of the camera). Corners that agree in position, normal, color and field value
     /// are welded, so the meshlets share vertices. Field-colored corners (`val` finite) keep their normalized value (the
@@ -514,17 +475,6 @@ fn smooth_mode(pos: &[[f32; 3]], amplitude: f32, radius: f32) -> Vec<[f32; 4]> {
         .map(|p| {
             let (x, y, z) = (k * p[0], k * p[1], k * p[2]);
             [amplitude * (y + 0.5 * z).sin(), amplitude * (z + 0.3 * x).sin(), amplitude * (x + 0.7 * y).sin(), 0.0]
-        })
-        .collect()
-}
-
-/// Smooth bending-like mode along the normals (a stand-in for the nodal displacements of an FE result).
-fn synthetic_mode(pos: &[[f32; 3]], normals: &[[f32; 4]], amplitude: f32) -> Vec<[f32; 4]> {
-    pos.iter()
-        .zip(normals)
-        .map(|(p, n)| {
-            let a = amplitude * (0.5 + 0.5 * (4.0 * (p[0] + 0.7 * p[1] + 0.4 * p[2])).sin());
-            [n[0] * a, n[1] * a, n[2] * a, 0.0]
         })
         .collect()
 }

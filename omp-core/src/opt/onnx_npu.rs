@@ -767,8 +767,9 @@ fn load_runtime_from_path(path: &Path) -> Result<Arc<OrtRuntime>, String> {
         return Ok(Arc::clone(rt));
     }
 
-    let lib =
-        unsafe { libloading::Library::new(path) }.map_err(|e| format!("failed to load '{}': {e}", path.display()))?;
+    // SAFETY: loading the user-configured ONNX Runtime shared library runs its initializers.
+    let lib = unsafe { crate::fmu_import::open_shared_library(path) }
+        .map_err(|e| format!("failed to load '{}': {e}", path.display()))?;
 
     let get_api_base: OrtGetApiBaseFn = unsafe {
         *lib.get::<OrtGetApiBaseFn>(b"OrtGetApiBase\0")

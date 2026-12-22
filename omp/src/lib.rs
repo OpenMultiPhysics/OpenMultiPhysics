@@ -4,14 +4,17 @@
 
 #![recursion_limit = "256"]
 
+extern crate self as omp;
+
 pub use omp_core::{
     VERSION, acoustics1d, aero, am, apps, assemble, assimilate, attest, audio, audit, bearing, biomed, cfd, chem, chrono,
-    circuit, colormap, comp, control, control_blocks, cosim, cosim_energy, daq, delphi_dc, demo_registry, docs, drivetrain,
+    circuit, colormap, comp, control, control_blocks, cosim, cosim_energy, daq, delphi_dc, demo_registry, docs,
+    domain_registry, drivetrain,
     electrochem, exec, export, expr, fe, fluids, fmu_export, fmu_import, gas, gears, geom, geom2d, gltf_export, hash, hdf5,
     html3d, hyd, hydro, hydroelastic, impact, layout_flow, library, life, mag, materials, mechviz, mhd, migrate, model,
     mpm, opt, optics, pcb, pcm, pkg, plc, post, post3d, preflight, psychoacoustics, psychro, radiation, realtime,
     realtime_async, recorder, refrig, report, result_store, robotics, rom, run, scope, scripts, sensors, soft, sph,
-    stream, studies, subassembly, tendon, thermal_net, thermviz, topopt, turbo, units, usd_crate, usd_import, usercode,
+    stream, studies, subassembly, telemetry, tendon, thermal_net, thermviz, topopt, turbo, units, usd_crate, usd_import, usercode,
     validate, valvetrain, vbd, vehicle, versions, wbm_link,
 };
 
@@ -53,8 +56,12 @@ pub mod platform {
     }
 }
 
+#[cfg(feature = "gui")]
+pub mod app;
 pub mod diff;
 pub mod entrypoints;
+#[cfg(feature = "gui")]
+pub mod gui_entry;
 pub mod mcp;
 pub mod portal;
 pub mod scorecard;

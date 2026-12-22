@@ -715,7 +715,10 @@ extern "C" int omp_pde_matrix_backend(void) {
     return 2;
 }
 
-extern "C" void omp_set_blas_single_threaded(int /*single*/) {}
+extern "C" void omp_set_blas_single_threaded(int single) {
+    // Limit MKL's thread-local pool to 1 when called from inside parallel outer loops (or restore default with 0).
+    mkl_set_num_threads_local(single ? 1 : 0);
+}
 
 extern "C" void* omp_pde_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row_idx, const double* vals,
                                        int32_t kind, int32_t* out_actual_kind) {

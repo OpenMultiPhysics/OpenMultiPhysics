@@ -874,20 +874,6 @@ int omp_sensor_get_gps(OmpSys* s, int sid, double out[4]);
 int omp_contact_wrench(OmpSys* s, int body, int counterpart_body, double out[9]);
 int omp_contact_wrenches_batch(OmpSys* s, int count, const int* bodies, const int* counterpart_bodies, double* out_9n);
 
-// Chrono::FMI (ChExternalFmu model-exchange FMU 2.0 / 3.0 import)
-int omp_fmi_available(void);
-int omp_fmi_create(OmpSys* s, const char* instance_name, const char* fmu_path, const char* unpack_dir,
-                   char* err, int errlen);
-int omp_fmi_set_param_real(int handle, const char* name, double value, char* err, int errlen);
-int omp_fmi_set_initial_state(int handle, const char* name, double value, char* err, int errlen);
-int omp_fmi_initialize(int handle, char* err, int errlen);
-int omp_fmi_set_real(int handle, const char* name, double value, char* err, int errlen);
-int omp_fmi_get_real(int handle, const char* name, double* value, char* err, int errlen);
-int omp_fmi_step(int handle, double dt, char* err, int errlen);
-int omp_fmi_num_states(int handle);
-int omp_fmi_get_states(int handle, double* out, int max_n);
-void omp_fmi_free(int handle);
-
 // ---- PDE CPU matrix-engine kernels (see omp_accel.cpp) ----------------------
 // Returns 1 on Apple Accelerate (AMX/SME), 2 on Intel oneMKL, 0 otherwise (faer fallback).
 int omp_pde_matrix_backend(void);

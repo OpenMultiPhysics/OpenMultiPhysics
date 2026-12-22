@@ -67,21 +67,5 @@ required-features = ["gui"]
 name = "omp-cli"
 path = "src/bin/omp-cli.rs"
 
-[[bin]]
-name = "omp-mcp"
-path = "src/bin/omp-mcp.rs"
-
-[[bin]]
-name = "omp-stream"
-path = "src/bin/omp-stream.rs"
-
-[[bin]]
-name = "omp-worker"
-path = "src/bin/omp-worker.rs"
-
-[[bin]]
-name = "omp-server"
-path = "src/bin/omp-server.rs"
-
 [lints]
 workspace = true

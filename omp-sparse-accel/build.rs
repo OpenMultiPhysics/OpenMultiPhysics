@@ -29,6 +29,16 @@ fn main() {
     }
 
     let mkl_disabled = env::var("OMP_SPARSE_NO_MKL").is_ok() || env::var("WBM_NO_MKL").is_ok();
+    // The pure-Rust faer backend is the designed fallback, but on x86_64 Linux / Windows a missing
+    // MKLROOT is the usual reason for landing on it, so say so once (macOS uses Accelerate by design).
+    if arch == "x86_64" && (os == "linux" || os == "windows") && !mkl_disabled && env::var_os("MKLROOT").is_none() {
+        println!(
+            "cargo:warning=omp-sparse-accel: MKLROOT is not set, so the pure-Rust faer sparse/dense backend is \
+             built (slower direct solves on large models); to use Intel oneMKL Pardiso, install oneMKL, set \
+             MKLROOT to its root (for example by sourcing setvars) and rebuild; set OMP_SPARSE_NO_MKL=1 to \
+             silence this message"
+        );
+    }
     if arch == "x86_64"
         && !mkl_disabled
         && let Ok(root) = env::var("MKLROOT")

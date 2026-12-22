@@ -28,6 +28,51 @@ pub trait RomHandle: Send + Sync {
     fn field(&self) -> Option<&crate::rom::FieldRom> {
         None
     }
+    /// the reduced dynamical system behind the handle (OpInf / DMD)
+    fn system(&self) -> Option<&crate::rom::ReducedSystem> {
+        None
+    }
+}
+
+/// Handle wrapper around a reduced dynamical system (`opinf` or `dmd`).
+struct DynamicRomHandle {
+    sys: crate::rom::ReducedSystem,
+    param_names: Vec<String>,
+    bounds: Vec<(f64, f64)>,
+}
+
+impl DynamicRomHandle {
+    fn new(sys: crate::rom::ReducedSystem, t_bounds: (f64, f64), u_bounds: Vec<(f64, f64)>) -> Self {
+        let mut param_names = Vec::with_capacity(1 + sys.input_names.len());
+        param_names.push("t".to_string());
+        param_names.extend(sys.input_names.iter().cloned());
+        let mut bounds = Vec::with_capacity(1 + u_bounds.len());
+        bounds.push(t_bounds);
+        bounds.extend(u_bounds);
+        Self { sys, param_names, bounds }
+    }
+}
+
+impl RomHandle for DynamicRomHandle {
+    fn predict(&self, x: &[f64]) -> (Vec<f64>, Option<Vec<f64>>) {
+        let t = x.first().copied().unwrap_or(0.0).max(0.0);
+        let u = if x.len() > 1 { &x[1..] } else { &[] };
+        let mut state = self.sys.x0.clone();
+        if t > 0.0 {
+            self.sys.step(&mut state, u, t);
+        }
+        let y = self.sys.reconstruct(&state).unwrap_or_else(|| self.sys.output(&state, u));
+        (y, None)
+    }
+    fn param_names(&self) -> &[String] {
+        &self.param_names
+    }
+    fn bounds(&self) -> &[(f64, f64)] {
+        &self.bounds
+    }
+    fn system(&self) -> Option<&crate::rom::ReducedSystem> {
+        Some(&self.sys)
+    }
 }
 
 /// Training data handed to [`ext::rom_train`]: `inputs[i]` are the parameters (in the order of `param_names`) of
@@ -204,7 +249,9 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "every": int("keep every n-th frame (default 1)"),
                     "t_min": nu("keep frames with t >= t_min [s]"),
                     "t_max": nu("keep frames with t <= t_max [s]"),
-                    "time_as_param": bo("append the frame time [s] as the last parameter 't' (transient field ROMs; default false)")
+                    "time_as_param": bo("append the frame time [s] as the last parameter 't' (transient field ROMs; default false)"),
+                    "dynamic": json!({"type": "string", "enum": ["opinf", "dmd"], "description": "optional reduced dynamical system trainer instead of static POD+regression: 'opinf' (operator inference across case trajectories) or 'dmd' (exact DMD of the first case)"}),
+                    "inputs": json!({"type": "array", "items": {"type": "string"}, "description": "result channels 'Component | channel' that drive a dynamic OpInf ROM (when dynamic='opinf')"})
                 }),
                 &["name"],
             ),
@@ -226,7 +273,8 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "name": st("name given to train_rom / train_field_rom"),
                     "format": json!({"type": "string", "enum": ["c99", "onnx"], "description": "export format"}),
                     "path": st("destination file (.h for c99, .onnx for onnx)"),
-                    "prefix": st("C identifier prefix of the generated header (c99 only; default: the ROM name)")
+                    "prefix": st("C identifier prefix of the generated header (c99 only; default: the ROM name)"),
+                    "dt": nu("step size [s] for exporting a continuous-time dynamic ROM to ONNX")
                 }),
                 &["name", "format", "path"],
             ),
@@ -920,6 +968,87 @@ fn train_field_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
     }
     copts.last_only = b_arg(a, "last_only")?.unwrap_or(false);
     copts.time_as_param = b_arg(a, "time_as_param")?.unwrap_or(false);
+    let dynamic = s_arg(a, "dynamic").map(|s| s.trim().to_ascii_lowercase());
+    if let Some(d_mode) = dynamic.as_deref() {
+        if !matches!(d_mode, "opinf" | "dmd") {
+            return Err(format!("unknown dynamic '{d_mode}'; use opinf or dmd"));
+        }
+        if arg(a, "inputs").is_some() {
+            copts.inputs = str_list(arg(a, "inputs"), "inputs")?;
+        }
+        let mut pod_opts = crate::rom::PodOptions::default();
+        if let Some(e) = f_arg(a, "energy")? {
+            if !(e > 0.0 && e <= 1.0) {
+                return Err("'energy' must be in (0, 1]".into());
+            }
+            pod_opts.energy = e;
+        }
+        if let Some(r) = u_arg(a, "max_rank")? {
+            pod_opts.max_rank = r;
+        }
+        let slot: Arc<Mutex<Option<DynamicRomHandle>>> = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        let mode = d_mode.to_string();
+        let info = acc.edit(
+            "train_field_rom",
+            Box::new(move |c| {
+                if c.results.is_empty() {
+                    return Err("no results: run_study on a transient model first, then train_field_rom with dynamic".into());
+                }
+                let set = crate::rom::collect(c.project, c.results, &src, &copts)?;
+                let (sys, t_bounds, u_bounds) = if mode == "opinf" {
+                    let pod = crate::rom::Pod::fit(&set.snapshots, &pod_opts)?;
+                    let sys = crate::rom::opinf_from_snapshots(&set, pod, &crate::rom::OpInfOptions::default())?;
+                    let t_lo = set.times.iter().copied().fold(f64::INFINITY, f64::min);
+                    let t_hi = set.times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let ub = (0..sys.m)
+                        .map(|j| {
+                            let lo = set.inputs.iter().filter_map(|u| u.get(j).copied()).fold(f64::INFINITY, f64::min);
+                            let hi = set.inputs.iter().filter_map(|u| u.get(j).copied()).fold(f64::NEG_INFINITY, f64::max);
+                            if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 0.0) }
+                        })
+                        .collect();
+                    (sys, (0.0, (t_hi - t_lo).max(0.0)), ub)
+                } else {
+                    let first = set.trajectory.first().copied().unwrap_or(0);
+                    let idx: Vec<usize> = (0..set.len()).filter(|&j| set.trajectory[j] == first).collect();
+                    if idx.len() < 3 {
+                        return Err("DMD needs at least 3 time frames in the first case".into());
+                    }
+                    let snaps: Vec<Vec<f64>> = idx.iter().map(|&j| set.snapshots[j].clone()).collect();
+                    let span = set.times[idx[idx.len() - 1]] - set.times[idx[0]];
+                    let dt = span / (idx.len() - 1) as f64;
+                    let d = crate::rom::Dmd::fit(
+                        &snaps,
+                        dt,
+                        &crate::rom::DmdOptions {
+                            rank: pod_opts.max_rank,
+                            energy: pod_opts.energy,
+                            ..Default::default()
+                        },
+                    )?;
+                    (d.to_reduced_system(&snaps[0]), (0.0, span.max(0.0)), Vec::new())
+                };
+                let msg = format!(
+                    "dynamic {mode} ROM from {} snapshot(s) of {} value(s): rank {}, {} input(s) [{}], mode {:?}",
+                    set.len(),
+                    set.n_dof,
+                    sys.r,
+                    sys.m,
+                    sys.input_names.join(", "),
+                    sys.mode
+                );
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(DynamicRomHandle::new(sys, t_bounds, u_bounds));
+                Ok(Json::String(msg))
+            }),
+        )?;
+        let handle = slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("training produced no dynamic ROM")?;
+        roms().lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), Arc::new(handle));
+        return Ok(format!(
+            "dynamic ROM '{name}' trained ({})\nnext: predict_rom (evaluate at t and inputs), save_rom (.omprom), export_rom (c99 / onnx step)\n",
+            info.as_str().unwrap_or("")
+        ));
+    }
     let opts = rom_field_options(a)?;
     let slot: Arc<Mutex<Option<crate::rom::FieldRom>>> = Arc::new(Mutex::new(None));
     let out = slot.clone();
@@ -977,47 +1106,87 @@ fn save_rom(a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").ok_or("'name' is required")?;
     let raw = s_arg(a, "path").ok_or("'path' is required (a .omprom file)")?;
     let rom = stored_rom(name)?;
-    let f = rom.field().ok_or("this ROM cannot be saved")?;
     let mut path = PathBuf::from(raw);
     if path.extension().is_none() {
         path.set_extension("omprom");
     }
-    f.save(&path)?;
-    Ok(format!(
-        "ROM '{name}' written to {} ({} parameter(s), POD rank {}, {} value(s) per field); use it in a ctl_rom block (attribute 'file') or open it in the ROM explorer\n",
-        path.display(),
-        f.param_names().len(),
-        f.rank(),
-        f.n_dof()
-    ))
+    if let Some(f) = rom.field() {
+        f.save(&path)?;
+        return Ok(format!(
+            "ROM '{name}' written to {} ({} parameter(s), POD rank {}, {} value(s) per field); use it in a ctl_rom block (attribute 'file') or open it in the ROM explorer\n",
+            path.display(),
+            f.param_names().len(),
+            f.rank(),
+            f.n_dof()
+        ));
+    }
+    if let Some(sys) = rom.system() {
+        crate::rom::io::save_system(&path, sys)?;
+        return Ok(format!(
+            "dynamic ROM '{name}' written to {} (rank {}, {} input(s), mode {:?}); use it in ctl_rom / rom_thermal / rom_shaft\n",
+            path.display(),
+            sys.r,
+            sys.m,
+            sys.mode
+        ));
+    }
+    Err("this ROM cannot be saved".into())
 }
 
 fn export_rom(a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").ok_or("'name' is required")?;
     let raw = s_arg(a, "path").ok_or("'path' is required")?;
     let rom = stored_rom(name)?;
-    let f = rom.field().ok_or("this ROM cannot be exported")?;
     let format = s_arg(a, "format").ok_or("'format' is required: c99 or onnx")?.trim().to_ascii_lowercase();
     let path = PathBuf::from(raw);
-    let bytes: Vec<u8> = match format.as_str() {
-        "c99" | "c" => {
-            let prefix = s_arg(a, "prefix").unwrap_or(name);
-            crate::rom::export_c::pod_decoder_c99(f.pod(), prefix, &f.meta().name).into_bytes()
-        }
-        "onnx" => crate::rom::export_onnx::pod_decoder_onnx(f.pod()),
-        other => return Err(format!("unknown format '{other}'; use c99 or onnx")),
+    let (bytes, desc): (Vec<u8>, String) = if let Some(f) = rom.field() {
+        let bytes = match format.as_str() {
+            "c99" | "c" => {
+                let prefix = s_arg(a, "prefix").unwrap_or(name);
+                crate::rom::export_c::pod_decoder_c99(f.pod(), prefix, &f.meta().name).into_bytes()
+            }
+            "onnx" => crate::rom::export_onnx::pod_decoder_onnx(f.pod()),
+            other => return Err(format!("unknown format '{other}'; use c99 or onnx")),
+        };
+        (
+            bytes,
+            format!(
+                "POD decoder of ROM '{name}' ({} modes, {} values) written to {} as {format}",
+                f.rank(),
+                f.n_dof(),
+                path.display()
+            ),
+        )
+    } else if let Some(sys) = rom.system() {
+        let dt = match sys.mode {
+            crate::rom::TimeMode::Discrete { dt } => f_arg(a, "dt")?.unwrap_or(dt),
+            crate::rom::TimeMode::Continuous { max_step } => f_arg(a, "dt")?.unwrap_or(max_step),
+        };
+        let bytes = match format.as_str() {
+            "c99" | "c" => {
+                let prefix = s_arg(a, "prefix").unwrap_or(name);
+                crate::rom::export_c::reduced_system_c99(sys, prefix).into_bytes()
+            }
+            "onnx" => crate::rom::export_onnx::reduced_system_step_onnx(sys, dt),
+            other => return Err(format!("unknown format '{other}'; use c99 or onnx")),
+        };
+        (
+            bytes,
+            format!(
+                "dynamic ROM '{name}' (rank {}, {} input(s), dt={dt} s) written to {} as {format}",
+                sys.r,
+                sys.m,
+                path.display()
+            ),
+        )
+    } else {
+        return Err("this ROM cannot be exported".into());
     };
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     std::fs::write(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(format!(
-        "POD decoder of ROM '{name}' ({} modes, {} values) written to {} as {format} ({} bytes): field = mean + basis * a; the parameter -> a regression is in the .omprom (save_rom)\n",
-        f.rank(),
-        f.n_dof(),
-        path.display(),
-        bytes.len()
-    ))
+    Ok(format!("{desc} ({} bytes)\n", bytes.len()))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -428,6 +428,22 @@ class Results:
         pick = range(len(names)) if channels is None else [_find(names, c, "channel") for c in channels]
         return pd.DataFrame({names[i]: y[i] for i in pick}, index=pd.Index(t, name="time [s]"))
 
+    def modes(self, case: int = 0) -> List[dict]:
+        """Modal / buckling modes of a case (freq, damping, eff_mass, eff_mass_fraction, n_frames)."""
+        return self._s.results_modes(case)
+
+    def spectra(self, case: int = 0) -> List[dict]:
+        """Frequency-domain spectra of a case (comp, name, unit, freq, data)."""
+        return self._s.results_spectra(case)
+
+    def curves(self, case: int = 0) -> List[dict]:
+        """x-y curves of a case (comp, name, x_name, x_unit, unit, x, y, log_x, log_y, domain)."""
+        return self._s.results_curves(case)
+
+    def frame(self, frame_idx: int = 0, case: int = 0) -> dict:
+        """3D snapshot dictionary at `frame_idx` for `case` (ResultStore-aware)."""
+        return self._s.results_frame(case, frame_idx)
+
     def export_vtkhdf(self, path: str, case: int = 0) -> str:
         """Writes the fields of a case as a ParaView VTKHDF file."""
         return self._s.export_vtkhdf(case, str(path))
@@ -521,11 +537,24 @@ class Model:
         """Study and solver settings: kind, t_end, dt, out_dt, integrator, solver, gravity, ..."""
         return self.call("set_study", **settings)
 
-    def set_case_param(self, name: str, values: Union[Number, Sequence[Number]], unit: Optional[str] = None, description: Optional[str] = None) -> str:
-        """A case parameter, one value per case (a list longer than the number of cases adds cases). Attributes use it as '[name]'."""
+    def set_case_param(
+        self,
+        name: str,
+        values: Union[Number, str, Sequence[Union[Number, str]]],
+        unit: Optional[str] = None,
+        description: Optional[str] = None,
+        options: Optional[Sequence[str]] = None,
+    ) -> str:
+        """A numeric or choice case parameter, one value per case (a list longer than the number of cases adds cases). Attributes use it as '[name]'."""
+        opts = [str(o) for o in options] if options is not None else None
+        if isinstance(values, str):
+            return self.call("set_case_param", name=name, value=values, unit=unit, description=description, options=opts)
         if isinstance(values, (int, float, np.number)):
-            return self.call("set_case_param", name=name, value=float(values), unit=unit, description=description)
-        return self.call("set_case_param", name=name, values=[float(v) for v in values], unit=unit, description=description)
+            return self.call("set_case_param", name=name, value=float(values), unit=unit, description=description, options=opts)
+        seq = list(values)
+        if any(isinstance(v, str) for v in seq) or opts is not None:
+            return self.call("set_case_param", name=name, values=[str(v) for v in seq], unit=unit, description=description, options=opts)
+        return self.call("set_case_param", name=name, values=[float(v) for v in seq], unit=unit, description=description)
 
     def add_case(self, name: Optional[str] = None) -> str:
         return self.call("add_case", name=name)
@@ -1292,3 +1321,70 @@ def load_example(name: str) -> Model:
     m = Model()
     m.call("load_example", name=name)
     return m
+
+
+def export_mlp_weights(
+    layers: Sequence[Union[Mapping[str, Any], Tuple[Any, Any, str], Tuple[Any, Any]]],
+    obs_mean: Optional[Sequence[float]] = None,
+    obs_std: Optional[Sequence[float]] = None,
+    act_scale: Optional[Sequence[float]] = None,
+    act_bias: Optional[Sequence[float]] = None,
+    path: Optional[str] = None,
+) -> str:
+    """Serialize dense MLP layers into the zero-dependency JSON format consumed by `ctl_onnx`.
+
+    Each entry in `layers` may be either:
+    - a mapping `{"weights": [[...]], "bias": [...], "activation": "tanh"}` (`weights` shaped `[out_dim, in_dim]`), or
+    - a tuple `(weights, bias)` (activation defaults to `"linear"`) or `(weights, bias, activation)`.
+
+    If `path` is given, writes the JSON string to that file and still returns it.
+    """
+    valid_acts = {"linear", "tanh", "relu", "sigmoid", "silu", "elu", "gelu"}
+    encoded_layers: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(layers):
+        if isinstance(entry, Mapping):
+            weights = entry["weights"]
+            bias = entry.get("bias")
+            activation = str(entry.get("activation", "linear")).lower()
+        elif isinstance(entry, tuple) and len(entry) in (2, 3):
+            weights, bias = entry[0], entry[1]
+            activation = str(entry[2]).lower() if len(entry) == 3 else "linear"
+        else:
+            raise ValueError(f"layer {idx}: expected dict or (weights, bias[, activation]) tuple")
+        if activation not in valid_acts:
+            raise ValueError(f"layer {idx}: unknown activation '{activation}'; valid: {sorted(valid_acts)}")
+        w_mat = [[float(v) for v in row] for row in weights]
+        if not w_mat or not w_mat[0]:
+            raise ValueError(f"layer {idx}: weights must be a non-empty 2D [out_dim, in_dim] matrix")
+        in_dim = len(w_mat[0])
+        if any(len(row) != in_dim for row in w_mat):
+            raise ValueError(f"layer {idx}: ragged weight matrix rows")
+        b_vec = [0.0] * len(w_mat) if bias is None else [float(v) for v in bias]
+        if len(b_vec) != len(w_mat):
+            raise ValueError(f"layer {idx}: bias length {len(b_vec)} != out_dim {len(w_mat)}")
+        encoded_layers.append({"weights": w_mat, "bias": b_vec, "activation": activation})
+
+    payload: Dict[str, Any] = {"layers": encoded_layers}
+    for key, vec in (
+        ("obs_mean", obs_mean),
+        ("obs_std", obs_std),
+        ("act_scale", act_scale),
+        ("act_bias", act_bias),
+    ):
+        if vec is not None:
+            payload[key] = [float(v) for v in vec]
+    text = json.dumps(payload, separators=(",", ":"))
+    if path is not None:
+        with _os_open_write(str(path)) as fh:
+            fh.write(text)
+    return text
+
+
+def _os_open_write(path: str):
+    import builtins
+    import os
+
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return builtins.open(path, "w", encoding="utf-8")

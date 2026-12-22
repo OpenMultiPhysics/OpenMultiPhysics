@@ -6,7 +6,7 @@
 //! synthetic reference boards) are stored in an in-memory session with an incremental
 //! [`crate::pcb::PcbCache`] so repeated L0/L1 evaluations reuse unchanged geometry hashes.
 
-use super::tools::{Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Ctx, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::pcb::board::BoardModel;
 use crate::pcb::cavity::CavitySpec;
 use crate::pcb::intent::{BoardType, DesignIntent};
@@ -140,6 +140,21 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                 &["changes"],
             ),
             tool_export_pcb_changes,
+        ),
+        ToolEntry::edit_ctx(
+            "pcb_to_thermal_model",
+            Edits,
+            "Bridge the loaded PCB layout (and latest Joule/thermal evaluation in PcbSession) into lumped thermal network components (th_mass, th_heat_source, th_conduction, th_convection) added to the open model.",
+            obj(
+                json!({
+                    "ambient_c": nu("ambient air temperature [°C] (default 25.0)"),
+                    "h_conv": nu("effective board convection coefficient [W/(m²·K)] (default 12.0)"),
+                    "min_power_w": nu("only create individual thermal nodes for footprints with power_w >= min_power_w [W] (default 0.05)"),
+                    "include_joule_loss": bo("include latest L1 PDN DC Joule loss [W] as board heating source (default true)")
+                }),
+                &[],
+            ),
+            tool_pcb_to_thermal_model,
         ),
     ]
 }
@@ -480,4 +495,133 @@ fn compact_kpi_json(eval: &EvalReport) -> Json {
         })),
         "validity_warnings": eval.validity_warnings
     })
+}
+
+fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
+    let amb_c = f_arg(a, "ambient_c")?.unwrap_or(25.0);
+    let amb_k = amb_c + 273.15;
+    let h_conv = f_arg(a, "h_conv")?.unwrap_or(12.0).max(0.1);
+    let min_power_w = f_arg(a, "min_power_w")?.unwrap_or(0.05).max(0.0);
+    let include_joule = b_arg(a, "include_joule_loss")?.unwrap_or(true);
+
+    let (board, joule_w) = {
+        let s = session().lock().map_err(|_| "PCB session lock poisoned".to_string())?;
+        let b = s.board.clone().ok_or("no PCB loaded; call import_pcb first")?;
+        let jw = s.last_eval.as_ref().and_then(|e| e.l1_pdn_dc.as_ref()).map(|p| p.total_joule_w).unwrap_or(0.0);
+        (b, jw)
+    };
+
+    let bb = board.bbox_mm();
+    let area_m2 = (bb.width() * bb.height() * 1e-6).max(1e-6);
+    let t_board_m = (board.stackup.total_thickness_mm() * 1e-3).max(1e-4);
+    let mut k_weighted = 0.0;
+    let mut t_sum = 0.0;
+    for l in &board.stackup.layers {
+        let th = l.thickness_mm.max(0.0);
+        k_weighted += l.k_th_w_mk * th;
+        t_sum += th;
+    }
+    let k_eff_z = if t_sum > 0.0 {
+        let inv_sum: f64 = board
+            .stackup
+            .layers
+            .iter()
+            .filter(|l| l.thickness_mm > 0.0 && l.k_th_w_mk > 0.0)
+            .map(|l| l.thickness_mm / l.k_th_w_mk)
+            .sum();
+        if inv_sum > 0.0 { t_sum / inv_sum } else { 0.35 }
+    } else {
+        0.35
+    };
+    let _k_eff_xy = if t_sum > 0.0 { k_weighted / t_sum } else { 20.0 };
+
+    // Approximate board lumped thermal capacitance (FR4 ~ 1850 kg/m³ * 1100 J/(kg·K))
+    let c_board = (area_m2 * t_board_m * 1850.0 * 1100.0).max(0.5);
+    let p = &mut *c.project;
+    let board_id = p.add("th_mass", [0.0, 0.0]);
+    let board_name = p.unique_component_name(Some(board_id), &format!("PCB_{}", board.name.replace(' ', "_")));
+    if let Some(comp) = p.comp_mut(board_id) {
+        comp.name = board_name;
+        comp.params.insert("mode".into(), crate::model::Value::Choice("Heat capacity".into()));
+        comp.params.insert("c".into(), crate::model::Value::Num(c_board));
+        comp.params.insert("T0".into(), crate::model::Value::Num(amb_k));
+    }
+
+    let conv_id = p.add("th_convection", [180.0, 0.0]);
+    let conv_name = p.unique_component_name(Some(conv_id), "PCB_Convection");
+    if let Some(comp) = p.comp_mut(conv_id) {
+        comp.name = conv_name;
+        comp.params.insert("h".into(), crate::model::Value::Num(h_conv));
+        comp.params.insert("area".into(), crate::model::Value::Num(2.0 * area_m2));
+        comp.params.insert("Tf".into(), crate::model::Value::Func(crate::model::FnSpec::Const { v: amb_k }));
+    }
+    p.connect((conv_id, "surface"), (board_id, "node"));
+
+    let mut created_parts = 0usize;
+    let mut total_part_w = 0.0;
+    let mut y = -160.0_f32;
+    for fp in &board.footprints {
+        if fp.power_w < min_power_w {
+            continue;
+        }
+        let fp_area = (fp.size_mm[0].max(1.0) * fp.size_mm[1].max(1.0) * 1e-6).max(1e-7);
+        let r_th = (t_board_m / (k_eff_z.max(0.05) * fp_area)).clamp(0.05, 500.0);
+        let c_part = (fp_area * 1e-3 * 2500.0 * 700.0).max(0.05);
+
+        let m_id = p.add("th_mass", [-220.0, y]);
+        let q_id = p.add("th_heat_source", [-390.0, y]);
+        let r_id = p.add("th_conduction", [-110.0, y]);
+        let m_name = p.unique_component_name(Some(m_id), &format!("PCB_{}", fp.refdes));
+        if let Some(comp) = p.comp_mut(m_id) {
+            comp.name = m_name;
+            comp.params.insert("mode".into(), crate::model::Value::Choice("Heat capacity".into()));
+            comp.params.insert("c".into(), crate::model::Value::Num(c_part));
+            comp.params.insert("T0".into(), crate::model::Value::Num(amb_k));
+        }
+        let q_name = p.unique_component_name(Some(q_id), &format!("Q_{}", fp.refdes));
+        if let Some(comp) = p.comp_mut(q_id) {
+            comp.name = q_name;
+            comp.params.insert("P".into(), crate::model::Value::Func(crate::model::FnSpec::Const { v: fp.power_w }));
+        }
+        let r_name = p.unique_component_name(Some(r_id), &format!("Rth_{}", fp.refdes));
+        if let Some(comp) = p.comp_mut(r_id) {
+            comp.name = r_name;
+            comp.params.insert("mode".into(), crate::model::Value::Choice("Thermal resistance".into()));
+            comp.params.insert("r".into(), crate::model::Value::Num(r_th));
+        }
+        p.connect((q_id, "node"), (m_id, "node"));
+        p.connect((m_id, "node"), (r_id, "a"));
+        p.connect((r_id, "b"), (board_id, "node"));
+        y -= 110.0;
+        created_parts += 1;
+        total_part_w += fp.power_w;
+    }
+
+    let joule_added = if include_joule && joule_w > 0.0 {
+        let j_id = p.add("th_heat_source", [0.0, 140.0]);
+        let j_name = p.unique_component_name(Some(j_id), "PCB_JouleLoss");
+        if let Some(comp) = p.comp_mut(j_id) {
+            comp.name = j_name;
+            comp.params.insert("P".into(), crate::model::Value::Func(crate::model::FnSpec::Const { v: joule_w }));
+        }
+        p.connect((j_id, "node"), (board_id, "node"));
+        joule_w
+    } else {
+        0.0
+    };
+    c.touched = true;
+
+    let out = json!({
+        "board_name": board.name,
+        "board_area_m2": area_m2,
+        "board_thickness_mm": board.stackup.total_thickness_mm(),
+        "k_eff_z_w_mk": k_eff_z,
+        "board_capacitance_j_k": c_board,
+        "h_conv_w_m2k": h_conv,
+        "ambient_c": amb_c,
+        "footprint_nodes_created": created_parts,
+        "footprint_power_w": total_part_w,
+        "pdn_joule_loss_w": joule_added,
+    });
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }

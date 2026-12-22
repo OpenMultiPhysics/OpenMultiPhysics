@@ -35,7 +35,19 @@ pub const KNOWN_SCOPES: &[&str] = &[
 
 const GOALS_TARGET: &[&str] = &["minimize", "maximize", "equal", "at_most", "at_least", "within"];
 const GOALS_CONSTRAINT: &[&str] = &["equal", "at_most", "at_least", "within"];
-const STUDY_KINDS: &[&str] = &["transient", "static", "modal", "frequency", "dc_sweep"];
+const STUDY_KINDS: &[&str] =
+    &["transient", "static", "modal", "frequency", "random_vibration", "dc_sweep", "buckling"];
+
+fn known_scopes() -> Vec<String> {
+    let mut out: Vec<String> = KNOWN_SCOPES.iter().map(|s| (*s).to_string()).collect();
+    for d in crate::domain_registry::all_domains() {
+        let id = norm(d.id);
+        if !id.is_empty() && !out.iter().any(|x| x == &id) {
+            out.push(id);
+        }
+    }
+    out
+}
 const METHODS: &[&str] =
     &["auto", "bayesian_opt", "cma_es", "nsga2", "bobyqa", "nelder_mead", "lbfgsb", "multi_fidelity"];
 
@@ -499,12 +511,13 @@ pub fn validate(v: &Json) -> SpecReport {
     }
     match o.get("physics_scope") {
         Some(Json::Array(a)) if !a.is_empty() => {
+            let scopes = known_scopes();
             for (i, s) in a.iter().enumerate() {
                 match s.as_str() {
-                    Some(t) if KNOWN_SCOPES.contains(&norm(t).as_str()) => {}
+                    Some(t) if scopes.iter().any(|k| k == &norm(t)) => {}
                     Some(t) => warnings.push(format!(
                         "spec.physics_scope[{i}] '{t}' is not a known scope ({}); it is passed to the builder as text",
-                        KNOWN_SCOPES.join(", ")
+                        scopes.join(", ")
                     )),
                     None => errors.push(format!("spec.physics_scope[{i}] must be a string")),
                 }

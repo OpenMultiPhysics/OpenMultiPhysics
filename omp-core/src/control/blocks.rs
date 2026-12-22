@@ -138,8 +138,60 @@ pub const EXTRAP_MODES: &[&str] = &["Clamp", "Linear"];
 pub const DQ0_MODES: &[&str] = &["abc -> dq0", "dq0 -> abc"];
 pub const DQ0_SCALES: &[&str] = &["Amplitude-invariant", "Power-invariant"];
 
-/// Maximum wired observation inputs and action outputs of a `ctl_onnx` control block.
-pub const CTL_ONNX_PORTS: usize = 8;
+/// Default wired observation inputs and action outputs exposed on a `ctl_onnx` control block.
+pub const CTL_ONNX_DEFAULT_PORTS: usize = 8;
+/// Maximum configurable wired observation inputs and action outputs of a `ctl_onnx` control block.
+pub const CTL_ONNX_PORTS: usize = 64;
+
+const CTL_ONNX_IN_PORTS: [&str; CTL_ONNX_PORTS] = [
+    "in1", "in2", "in3", "in4", "in5", "in6", "in7", "in8",
+    "in9", "in10", "in11", "in12", "in13", "in14", "in15", "in16",
+    "in17", "in18", "in19", "in20", "in21", "in22", "in23", "in24",
+    "in25", "in26", "in27", "in28", "in29", "in30", "in31", "in32",
+    "in33", "in34", "in35", "in36", "in37", "in38", "in39", "in40",
+    "in41", "in42", "in43", "in44", "in45", "in46", "in47", "in48",
+    "in49", "in50", "in51", "in52", "in53", "in54", "in55", "in56",
+    "in57", "in58", "in59", "in60", "in61", "in62", "in63", "in64",
+];
+
+const CTL_ONNX_OUT_PORTS: [&str; CTL_ONNX_PORTS] = [
+    "out1", "out2", "out3", "out4", "out5", "out6", "out7", "out8",
+    "out9", "out10", "out11", "out12", "out13", "out14", "out15", "out16",
+    "out17", "out18", "out19", "out20", "out21", "out22", "out23", "out24",
+    "out25", "out26", "out27", "out28", "out29", "out30", "out31", "out32",
+    "out33", "out34", "out35", "out36", "out37", "out38", "out39", "out40",
+    "out41", "out42", "out43", "out44", "out45", "out46", "out47", "out48",
+    "out49", "out50", "out51", "out52", "out53", "out54", "out55", "out56",
+    "out57", "out58", "out59", "out60", "out61", "out62", "out63", "out64",
+];
+
+/// Dynamic interfaces of a placed `ctl_onnx` component: keeps at least 8 input/output ports for
+/// backward compatibility with existing saved models, and expands up to [`CTL_ONNX_PORTS`] (64)
+/// when `n_in` or `n_out` exceeds 8.
+pub fn onnx_interfaces(c: &Component) -> Vec<InterfaceDef> {
+    let read_count = |key: &str| -> usize {
+        c.params
+            .get(key)
+            .and_then(|v| match v {
+                Value::Num(x) => Some(*x),
+                _ => None,
+            })
+            .map(|x| x.round() as i64)
+            .filter(|&n| n >= 1)
+            .map(|n| (n as usize).clamp(CTL_ONNX_DEFAULT_PORTS, CTL_ONNX_PORTS))
+            .unwrap_or(CTL_ONNX_DEFAULT_PORTS)
+    };
+    let n_in = read_count("n_in");
+    let n_out = read_count("n_out");
+    let mut out = Vec::with_capacity(n_in + n_out);
+    for &name in &CTL_ONNX_IN_PORTS[..n_in] {
+        out.push(sig_in(name));
+    }
+    for &name in &CTL_ONNX_OUT_PORTS[..n_out] {
+        out.push(sig_out(name));
+    }
+    out
+}
 
 /// Orientation input conventions for `ctl_ik`.
 pub const IK_ROT_MODES: &[&str] = &["Euler XYZ (RPY)", "Rotation vector (SO3)"];
@@ -316,7 +368,7 @@ pub fn block_defs() -> Vec<CompDef> {
             "ONNX / Neural Policy",
             "ONNX",
             "Control signal graph: neural/RL control policy (.onnx via dynamic ONNX Runtime or pure-Rust JSON MLP weights) with sample-and-hold decimation, action clipping, and latency buffer",
-            "Runs a learned policy or MLP mapping up to 8 wired inputs (in1..in8) to up to 8 wired outputs (out1..out8). Accepts either a float32/float64 .onnx file (executed via dynamically loaded ONNX Runtime) or pure-Rust JSON MLP weights (.json file or inline weights_json, requiring no external runtime). Supports policy update rate decimation (ZOH between ticks), action scaling/clamping, and a discrete delay_steps latency ring buffer for sim-to-real transfer.",
+            "Runs a learned policy or MLP mapping configurable wired inputs (in1..inN, default 8, up to 64) to configurable wired outputs (out1..outM, default 8, up to 64). Accepts either a float32/float64 .onnx file (executed via dynamically loaded ONNX Runtime) or pure-Rust JSON MLP weights (.json file or inline weights_json, requiring no external runtime). Supports policy update rate decimation (ZOH between ticks), action scaling/clamping, and a discrete delay_steps latency ring buffer for sim-to-real transfer.",
             vec![
                 sig_in("in1"),
                 sig_in("in2"),
@@ -2603,7 +2655,7 @@ fn block_in_ports(kind: &str) -> &'static [&'static str] {
         "ctl_lut1d" => &["in1"],
         "ctl_state_space" => &["in1", "in2", "in3", "in4"],
         "ctl_fmu" | "ctl_rom" | "ctl_wasm" | "ctl_diff_ik" => &["in1", "in2", "in3", "in4", "in5", "in6"],
-        "ctl_onnx" => &["in1", "in2", "in3", "in4", "in5", "in6", "in7", "in8"],
+        "ctl_onnx" => &CTL_ONNX_IN_PORTS,
         "ctl_switch" => &["in_hi", "in_lo", "sel"],
         "ctl_mux" => &["in1", "in2", "in3", "in4", "sel"],
         "ctl_pid_gs" => &["sp", "meas", "sched"],

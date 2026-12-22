@@ -42,13 +42,43 @@ fn rt_err(e: String) -> PyErr {
     PyRuntimeError::new_err(e)
 }
 
-fn copy_f64_le_into(values: &[f64], dst: &mut [u8]) {
+/// Plain-old-data little-endian element types packed directly into Python byte buffers.
+trait PodLe: Copy {
+    fn write_le(self, dst: &mut [u8]);
+}
+
+impl PodLe for f64 {
+    #[inline]
+    fn write_le(self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl PodLe for f32 {
+    #[inline]
+    fn write_le(self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl PodLe for [f32; 4] {
+    #[inline]
+    fn write_le(self, dst: &mut [u8]) {
+        for (c4, x) in dst.chunks_exact_mut(4).zip(self.iter()) {
+            c4.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+fn copy_pod_le_into<T: PodLe>(values: &[T], dst: &mut [u8]) {
+    let elem = std::mem::size_of::<T>();
     debug_assert_eq!(dst.len(), std::mem::size_of_val(values));
     #[cfg(target_endian = "little")]
     {
         if !dst.is_empty() {
-            // SAFETY: f64 is a plain-old-data primitive with no padding; on little-endian targets
-            // its in-memory bytes match IEEE 754 little-endian representation.
+            // SAFETY: every `PodLe` impl (`f64`, `f32`, `[f32; 4]`) is tightly packed POD with no
+            // padding bytes; on little-endian targets its in-memory layout matches wire order.
+            let _ = elem;
             unsafe {
                 std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
             }
@@ -56,9 +86,24 @@ fn copy_f64_le_into(values: &[f64], dst: &mut [u8]) {
     }
     #[cfg(not(target_endian = "little"))]
     {
-        for (chunk, x) in dst.chunks_exact_mut(8).zip(values.iter()) {
-            chunk.copy_from_slice(&x.to_le_bytes());
+        for (chunk, &v) in dst.chunks_exact_mut(elem).zip(values.iter()) {
+            v.write_le(chunk);
         }
+    }
+}
+
+fn pybytes_from_pod_le<'py, T: PodLe>(py: Python<'py>, values: &[T]) -> Bound<'py, PyBytes> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: every `PodLe` impl has no padding bytes and native byte order is little-endian.
+        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
+        PyBytes::new(py, bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = vec![0u8; std::mem::size_of_val(values)];
+        copy_pod_le_into(values, &mut out);
+        PyBytes::new(py, &out)
     }
 }
 
@@ -66,91 +111,6 @@ fn fill_f64_nan_le(dst: &mut [u8]) {
     let nan = f64::NAN.to_le_bytes();
     for chunk in dst.chunks_exact_mut(8) {
         chunk.copy_from_slice(&nan);
-    }
-}
-
-fn pybytes_from_f64<'py>(py: Python<'py>, values: &[f64]) -> Bound<'py, PyBytes> {
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: f64 has no padding bytes and native byte order is little-endian.
-        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
-        PyBytes::new(py, bytes)
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let mut out = vec![0u8; values.len() * 8];
-        copy_f64_le_into(values, &mut out);
-        PyBytes::new(py, &out)
-    }
-}
-
-fn copy_f32_le_into(values: &[f32], dst: &mut [u8]) {
-    debug_assert_eq!(dst.len(), std::mem::size_of_val(values));
-    #[cfg(target_endian = "little")]
-    {
-        if !dst.is_empty() {
-            // SAFETY: f32 has no padding bytes and native byte order is little-endian.
-            unsafe {
-                std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
-            }
-        }
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for (chunk, x) in dst.chunks_exact_mut(4).zip(values.iter()) {
-            chunk.copy_from_slice(&x.to_le_bytes());
-        }
-    }
-}
-
-fn pybytes_from_f32<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes> {
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: f32 has no padding bytes and native byte order is little-endian.
-        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) };
-        PyBytes::new(py, bytes)
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let mut out = vec![0u8; values.len() * 4];
-        copy_f32_le_into(values, &mut out);
-        PyBytes::new(py, &out)
-    }
-}
-
-fn copy_lidar_le_into(points: &[[f32; 4]], dst: &mut [u8]) {
-    debug_assert_eq!(dst.len(), std::mem::size_of_val(points));
-    #[cfg(target_endian = "little")]
-    {
-        if !dst.is_empty() {
-            // SAFETY: [f32; 4] is tightly packed with no padding bytes and native order is little-endian.
-            unsafe {
-                std::ptr::copy_nonoverlapping(points.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
-            }
-        }
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for (chunk, p) in dst.chunks_exact_mut(16).zip(points.iter()) {
-            for (c4, x) in chunk.chunks_exact_mut(4).zip(p.iter()) {
-                c4.copy_from_slice(&x.to_le_bytes());
-            }
-        }
-    }
-}
-
-fn pybytes_from_lidar_f32<'py>(py: Python<'py>, points: &[[f32; 4]]) -> Bound<'py, PyBytes> {
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: [f32; 4] has no padding bytes and native byte order is little-endian.
-        let bytes = unsafe { std::slice::from_raw_parts(points.as_ptr().cast::<u8>(), std::mem::size_of_val(points)) };
-        PyBytes::new(py, bytes)
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let mut out = vec![0u8; points.len() * 16];
-        copy_lidar_le_into(points, &mut out);
-        PyBytes::new(py, &out)
     }
 }
 
@@ -589,7 +549,7 @@ impl Session {
                             let time = r.time_cow();
                             let n_t = time.len().min(nt);
                             let t_end = 16 + n_t * 8;
-                            copy_f64_le_into(&time[..n_t], &mut out[16..t_end]);
+                            copy_pod_le_into(&time[..n_t], &mut out[16..t_end]);
                             if n_t < nt {
                                 fill_f64_nan_le(&mut out[t_end..16 + nt * 8]);
                             }
@@ -600,7 +560,7 @@ impl Session {
                                 let ch = r.channel_cow(k);
                                 let n_c = ch.len().min(nt);
                                 let c_end = base + n_c * 8;
-                                copy_f64_le_into(&ch[..n_c], &mut out[base..c_end]);
+                                copy_pod_le_into(&ch[..n_c], &mut out[base..c_end]);
                                 if n_c < nt {
                                     fill_f64_nan_le(&mut out[c_end..base + nt * 8]);
                                 }
@@ -820,21 +780,21 @@ impl Stepper {
     /// All outputs now, little-endian `float64`.
     fn sample<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let y = self.lock().sample();
-        Ok(pybytes_from_f64(py, &y))
+        Ok(pybytes_from_pod_le(py, &y))
     }
 
     /// Selected outputs `out_indices` now, little-endian `float64` (evaluates only requested channels).
     fn sample_selected<'py>(&self, py: Python<'py>, out_indices: Vec<usize>) -> PyResult<Bound<'py, PyBytes>> {
         let mut y = vec![0.0; out_indices.len()];
         self.lock().sample_selected_into(&out_indices, &mut y).map_err(rt_err)?;
-        Ok(pybytes_from_f64(py, &y))
+        Ok(pybytes_from_pod_le(py, &y))
     }
 
     /// `step(u) -> y`: sets all inputs, takes one step, returns all outputs (little-endian `float64`, GIL released).
     fn step_with<'py>(&self, py: Python<'py>, u: Vec<f64>) -> PyResult<Bound<'py, PyBytes>> {
         let sim = &self.sim;
         let y = py.allow_threads(|| sim.lock().unwrap_or_else(|e| e.into_inner()).step_with(&u)).map_err(rt_err)?;
-        Ok(pybytes_from_f64(py, &y))
+        Ok(pybytes_from_pod_le(py, &y))
     }
 
     /// Sets selected inputs `in_indices` from little-endian `float64` buffer `u_bytes`, runs `n` steps and returns
@@ -873,7 +833,7 @@ impl Stepper {
                 Ok((out, t))
             })
             .map_err(rt_err)?;
-        Ok((pybytes_from_f64(py, &y), t))
+        Ok((pybytes_from_pod_le(py, &y), t))
     }
 
     /// Resets the model to time 0 using fast in-place restore when supported, falling back to full re-assembly otherwise (GIL released).
@@ -909,13 +869,13 @@ impl Stepper {
     /// Latest raw depth frame for depth camera `comp`: `(width, height, time_s, depth_f32_le_bytes)` or `None`.
     fn camera_depth<'py>(&self, py: Python<'py>, comp: &str) -> Option<(u32, u32, f64, Bound<'py, PyBytes>)> {
         let g = self.lock();
-        g.camera_depth_ref(comp).map(|(w, h, t, d)| (w, h, t, pybytes_from_f32(py, d)))
+        g.camera_depth_ref(comp).map(|(w, h, t, d)| (w, h, t, pybytes_from_pod_le(py, d)))
     }
 
     /// Latest raw LiDAR XYZI point cloud for `comp`: `(time_s, n_points, xyzi_f32_le_bytes)` or `None`.
     fn lidar_points<'py>(&self, py: Python<'py>, comp: &str) -> Option<(f64, usize, Bound<'py, PyBytes>)> {
         let g = self.lock();
-        g.lidar_points_ref(comp).map(|(t, pts)| (t, pts.len(), pybytes_from_lidar_f32(py, pts)))
+        g.lidar_points_ref(comp).map(|(t, pts)| (t, pts.len(), pybytes_from_pod_le(py, pts)))
     }
 
     /// Log lines of the solvers since the last call.
@@ -1192,7 +1152,7 @@ impl NativeVecEnv {
             })
             .map_err(rt_err)?;
         let st = self.lock();
-        Ok((pybytes_from_f64(py, &st.obs_buf), pybytes_from_f64(py, &st.times_buf), in_place_flags))
+        Ok((pybytes_from_pod_le(py, &st.obs_buf), pybytes_from_pod_le(py, &st.times_buf), in_place_flags))
     }
 
     /// Steps all `num_envs` environments in parallel across CPU cores via Rayon (GIL released).
@@ -1289,7 +1249,7 @@ impl NativeVecEnv {
             StepErr::Runtime(msg) => PyRuntimeError::new_err(msg),
         })?;
         let st = self.lock();
-        Ok((pybytes_from_f64(py, &st.obs_buf), pybytes_from_f64(py, &st.times_buf)))
+        Ok((pybytes_from_pod_le(py, &st.obs_buf), pybytes_from_pod_le(py, &st.times_buf)))
     }
 
     /// Samples current selected outputs and simulation times across all environments in parallel (GIL released).
@@ -1320,7 +1280,7 @@ impl NativeVecEnv {
         })
         .map_err(rt_err)?;
         let st = self.lock();
-        Ok((pybytes_from_f64(py, &st.obs_buf), pybytes_from_f64(py, &st.times_buf)))
+        Ok((pybytes_from_pod_le(py, &st.obs_buf), pybytes_from_pod_le(py, &st.times_buf)))
     }
 
     /// Current simulation times [s] of all environments as little-endian `float64[num_envs]`.
@@ -1330,7 +1290,7 @@ impl NativeVecEnv {
         for (env, slot) in envs.iter_mut().zip(times_buf.iter_mut()) {
             *slot = env.time();
         }
-        pybytes_from_f64(py, times_buf)
+        pybytes_from_pod_le(py, times_buf)
     }
 
     /// Updates gravity `[gx, gy, gz]` [m/s²] in-place on environment `env_index`.
@@ -1409,7 +1369,7 @@ impl NativeVecEnv {
         let st = self.lock();
         st.envs
             .iter()
-            .map(|env| env.camera_depth_ref(comp).map(|(w, h, t, d)| (w, h, t, pybytes_from_f32(py, d))))
+            .map(|env| env.camera_depth_ref(comp).map(|(w, h, t, d)| (w, h, t, pybytes_from_pod_le(py, d))))
             .collect()
     }
 
@@ -1442,7 +1402,7 @@ impl NativeVecEnv {
             if frame_bytes > 0 {
                 envs.par_iter_mut().zip(dst.par_chunks_mut(frame_bytes)).for_each(|(env, slot)| {
                     if let Some((_, _, _, d)) = env.camera_depth_ref(comp) {
-                        copy_f32_le_into(d, slot);
+                        copy_pod_le_into(d, slot);
                     }
                 });
             }
@@ -1456,7 +1416,7 @@ impl NativeVecEnv {
         let st = self.lock();
         st.envs
             .iter()
-            .map(|env| env.lidar_points_ref(comp).map(|(t, pts)| (t, pts.len(), pybytes_from_lidar_f32(py, pts))))
+            .map(|env| env.lidar_points_ref(comp).map(|(t, pts)| (t, pts.len(), pybytes_from_pod_le(py, pts))))
             .collect()
     }
 
@@ -1485,7 +1445,7 @@ impl NativeVecEnv {
             if scan_bytes > 0 {
                 envs.par_iter_mut().zip(dst.par_chunks_mut(scan_bytes)).for_each(|(env, slot)| {
                     if let Some((_, pts)) = env.lidar_points_ref(comp) {
-                        copy_lidar_le_into(pts, slot);
+                        copy_pod_le_into(pts, slot);
                     }
                 });
             }

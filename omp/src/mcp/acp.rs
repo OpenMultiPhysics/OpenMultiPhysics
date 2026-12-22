@@ -455,8 +455,16 @@ fn reads_only_in(call: &Json, dir: &std::path::Path) -> bool {
 }
 
 /// `file:` URI of an absolute path (spaces and other reserved characters percent-encoded).
+/// Strips Windows verbatim prefixes (`\\?\`, `\\?\UNC\`) before encoding.
 fn file_uri(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
+    let raw = p.to_string_lossy();
+    let s = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}").replace('\\', "/")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
     let mut out = String::from(if s.starts_with('/') { "file://" } else { "file:///" });
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) {

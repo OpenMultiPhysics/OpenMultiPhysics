@@ -16,10 +16,10 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "manage_materials",
             Edits,
-            "Manage unified multiphysics engineering materials: list_builtins (the material library: the built-in presets and the materials of installed material packages), list project materials, add_builtin, add_custom, eval at operating state (T, freq, H, wavelength), or assign_to_component.",
+            "Manage unified multiphysics engineering materials: list_builtins (the material library: the built-in presets and the materials of installed material packages), list project materials, add_builtin, add_custom, remove, eval at operating state (T, freq, H, wavelength), or assign_to_component.",
             obj(
                 json!({
-                    "action": st("list_builtins | list | add_builtin | add_custom | eval | assign_to_component"),
+                    "action": st("list_builtins | list | add_builtin | add_custom | remove | eval | assign_to_component"),
                     "id": st("material id or name (for add_builtin, add_custom, eval, assign_to_component)"),
                     "name": st("human-readable material name (for add_custom)"),
                     "category": st("category filter (list_builtins) or category for add_custom: StructuralAlloy | Polymer | PcbPackaging | OpticalGlass | CoolantFluid | PhaseChange | Magnetic | Semiconductor | Composite | Custom"),
@@ -44,17 +44,20 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_ctx(
             "manage_tables",
             Edits,
-            "Manage first-class 1D/2D/3D engineering lookup tables (TableAsset with Linear, Akima, or monotonic PCHIP cubic interpolation and analytical gradients): list, add_1d, add_2d, import_csv, eval, or from_doe.",
+            "Manage first-class 1D/2D/3D engineering lookup tables (TableAsset with Linear, Akima, or monotonic PCHIP cubic interpolation and analytical gradients): list, add_1d, add_2d, add_3d, remove, link_param, import_csv, eval, or from_doe.",
             obj(
                 json!({
-                    "action": st("list | add_1d | add_2d | import_csv | eval | from_doe"),
-                    "name": st("unique table name"),
+                    "action": st("list | add_1d | add_2d | add_3d | remove | link_param | import_csv | eval | from_doe"),
+                    "name": st("unique table name (empty string unlinks for link_param)"),
                     "description": st("optional table description"),
                     "axis_name": st("1D axis name (for add_1d)"),
                     "axis_unit": st("1D axis unit (for add_1d)"),
                     "coords": json!({"type": "array", "items": {"type": "number"}, "description": "1D breakpoints (add_1d) or evaluation query coordinates [x, ...] (eval)"}),
-                    "axis0": json!({"type": "object", "description": "2D row axis {name, unit?, coords: [...]}"}),
-                    "axis1": json!({"type": "object", "description": "2D column axis {name, unit?, coords: [...]}"}),
+                    "axis0": json!({"type": "object", "description": "2D/3D axis 0 {name, unit?, coords: [...]}"}),
+                    "axis1": json!({"type": "object", "description": "2D/3D axis 1 {name, unit?, coords: [...]}"}),
+                    "axis2": json!({"type": "object", "description": "3D axis 2 {name, unit?, coords: [...]}"}),
+                    "component": comp_ref("target component id or name for link_param"),
+                    "param": st("component attribute key to bind to a project table (for link_param)"),
                     "values": json!({"type": "array", "description": "table values (flat row-major numbers, or 2D array of rows for add_2d)"}),
                     "value_unit": st("unit of table output values"),
                     "interp": st("interpolation scheme: linear | akima | monotonic_cubic (pchip) (default linear)"),
@@ -356,6 +359,7 @@ pub(super) fn manage_materials(p: &mut Project, a: &Json) -> Result<String, Stri
             let comp = p.comp_mut(cid).ok_or("no such component")?;
             let kind = comp.kind.clone();
             let cname = comp.name.clone();
+            comp.material = Some(mat.id.clone());
             apply_material_to_component_params(&mat, &state, &tables_snap, &kind, &mut comp.params);
             Ok(format!(
                 "applied material '{}' ({}) at T = {} K to component #{} '{}' [{}]",
@@ -367,8 +371,30 @@ pub(super) fn manage_materials(p: &mut Project, a: &Json) -> Result<String, Stri
                 kind
             ))
         }
+        "remove" | "delete" => {
+            let id_q = s_arg(a, "id").or_else(|| s_arg(a, "name")).ok_or("remove requires 'id'")?;
+            let pos = p
+                .materials
+                .iter()
+                .position(|m| m.id.eq_ignore_ascii_case(id_q) || m.name.eq_ignore_ascii_case(id_q))
+                .ok_or_else(|| format!("material '{id_q}' not found in project"))?;
+            let removed = p.materials.remove(pos);
+            let mut cleared = 0usize;
+            for comp in &mut p.components {
+                if comp.material.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&removed.id)) {
+                    comp.material = None;
+                    cleared += 1;
+                }
+            }
+            Ok(format!(
+                "removed material '{}' ({}); cleared link from {cleared} component(s); project has {} material(s)",
+                removed.id,
+                removed.name,
+                p.materials.len()
+            ))
+        }
         other => Err(format!(
-            "unknown manage_materials action '{other}'; valid: list_builtins, list, add_builtin, add_custom, eval, assign_to_component"
+            "unknown manage_materials action '{other}'; valid: list_builtins, list, add_builtin, add_custom, remove, eval, assign_to_component"
         )),
     }
 }
@@ -490,6 +516,75 @@ pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
             }
             upsert_table(c.project, tbl);
             Ok(format!("stored 2D table '{name}' ({nx} x {ny} grid)"))
+        }
+        "add3d" => {
+            let name = s_arg(a, "name").ok_or("add_3d requires 'name'")?.trim().to_string();
+            let ax0 = parse_axis(arg(a, "axis0").ok_or("add_3d requires 'axis0'")?, "axis0")?;
+            let ax1 = parse_axis(arg(a, "axis1").ok_or("add_3d requires 'axis1'")?, "axis1")?;
+            let ax2 = parse_axis(arg(a, "axis2").ok_or("add_3d requires 'axis2'")?, "axis2")?;
+            let vals = parse_f64_vec(arg(a, "values").ok_or("add_3d requires 'values'")?, "values")?;
+            let (nx, ny, nz) = (ax0.coords.len(), ax1.coords.len(), ax2.coords.len());
+            let mut tbl = TableAsset::new_3d(
+                name.clone(),
+                ax0,
+                ax1,
+                ax2,
+                vals,
+                s_arg(a, "value_unit").unwrap_or(""),
+                parse_interp(s_arg(a, "interp"))?,
+                parse_extrap(s_arg(a, "extrap"))?,
+            )?;
+            if let Some(desc) = s_arg(a, "description") {
+                tbl.description = desc.to_string();
+            }
+            upsert_table(c.project, tbl);
+            Ok(format!("stored 3D table '{name}' ({nx} x {ny} x {nz} grid)"))
+        }
+        "remove" | "delete" => {
+            let name = s_arg(a, "name").ok_or("remove requires 'name'")?;
+            let pos = c
+                .project
+                .tables
+                .iter()
+                .position(|t| t.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("table '{name}' not found"))?;
+            let removed = c.project.tables.remove(pos);
+            let mut unlinked = 0usize;
+            for comp in &mut c.project.components {
+                let before = comp.table_links.len();
+                comp.table_links.retain(|_, tn| !tn.eq_ignore_ascii_case(&removed.name));
+                unlinked += before - comp.table_links.len();
+            }
+            Ok(format!(
+                "removed table '{}' ({}D); cleared {unlinked} component table_link(s); project has {} table(s)",
+                removed.name,
+                removed.ndim(),
+                c.project.tables.len()
+            ))
+        }
+        "linkparam" | "link" => {
+            let cid = find_arg(c.project, a, "component")?;
+            let param = s_arg(a, "param").ok_or("link_param requires 'param'")?.trim().to_string();
+            if param.is_empty() {
+                return Err("'param' must not be empty".into());
+            }
+            let tbl_name = s_arg(a, "name").unwrap_or("").trim().to_string();
+            if tbl_name.is_empty() {
+                let comp = c.project.comp_mut(cid).ok_or("no such component")?;
+                let removed = comp.table_links.remove(&param);
+                let cname = comp.name.clone();
+                return Ok(match removed {
+                    Some(prev) => format!("unlinked table '{prev}' from {cname}.{param}"),
+                    None => format!("no table link was set on {cname}.{param}"),
+                });
+            }
+            let canonical = find_table(&c.project.tables, &tbl_name)
+                .ok_or_else(|| format!("table '{tbl_name}' not found; create it first with add_1d/add_2d/add_3d/import_csv"))?
+                .name
+                .clone();
+            let comp = c.project.comp_mut(cid).ok_or("no such component")?;
+            comp.table_links.insert(param.clone(), canonical.clone());
+            Ok(format!("linked table '{canonical}' to {}.{}", comp.name, param))
         }
         "importcsv" => {
             let name = s_arg(a, "name").ok_or("import_csv requires 'name'")?.trim().to_string();
@@ -630,7 +725,7 @@ pub(super) fn manage_tables(c: &mut Ctx, a: &Json) -> Result<String, String> {
             Ok(format!("created {}D DOE table '{name}' with grid {:?}", dims.len(), dims))
         }
         other => Err(format!(
-            "unknown manage_tables action '{other}'; valid: list, add_1d, add_2d, import_csv, eval, from_doe"
+            "unknown manage_tables action '{other}'; valid: list, add_1d, add_2d, add_3d, remove, link_param, import_csv, eval, from_doe"
         )),
     }
 }

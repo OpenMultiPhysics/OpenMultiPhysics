@@ -188,7 +188,8 @@ fn circuit_step_props() -> Json {
         "circuit_step_halving": bo("enable Newton non-convergence rollback and step-halving in transient runs (default true)"),
         "circuit_logic_vdd_default": nu("default logic rail supply voltage when gates use internal rails [V] (default 1.8)"),
         "circuit_logic_vil_frac": nu("default normalized low-input logic threshold V_IL / (V_DD - V_SS) in (0, 1) (default 0.3)"),
-        "circuit_logic_vih_frac": nu("default normalized high-input logic threshold V_IH / (V_DD - V_SS) in (0, 1) (default 0.7)")
+        "circuit_logic_vih_frac": nu("default normalized high-input logic threshold V_IH / (V_DD - V_SS) in (0, 1) (default 0.7)"),
+        "record_net_voltages": bo("automatically record all circuit net voltages (default false)")
     })
 }
 
@@ -224,7 +225,25 @@ fn multirate_props() -> Json {
         "hyd_dt": nu("per-physics hydraulics / liquid network time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
         "refrig_dt": nu("per-physics refrigerant loop time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
         "mag_dt": nu("per-physics magnetics transient time step [s] (0 = follow Study dt; smaller sub-steps, larger runs coarser)"),
-        "control_dt": nu("per-physics control blocks & PID sampling interval [s] (0 = follow Study dt; larger runs at a coarser sampling cadence)")
+        "control_dt": nu("per-physics control blocks & PID sampling interval [s] (0 = follow Study dt; larger runs at a coarser sampling cadence)"),
+        "sph_dt": nu("per-physics SPH particle domain exchange interval [s] (0 = follow Study dt)"),
+        "mpm_dt": nu("per-physics MPM material-point domain exchange interval [s] (0 = follow Study dt)")
+    })
+}
+
+/// Random-vibration PSD, Newmark parameters, and stress-tensor storage settings (`set_study` helper keeping `json!` nesting shallow).
+fn psd_and_numerics_props() -> Json {
+    json!({
+        "psd_f_min": nu("random_vibration: sweep start frequency [Hz] (> 0)"),
+        "psd_f_max": nu("random_vibration: sweep end frequency [Hz] (>= psd_f_min)"),
+        "psd_n_freqs": int("random_vibration: number of frequency grid points (>= 2)"),
+        "psd_damping": nu("random_vibration: modal damping ratio ζ [-] (>= 0)"),
+        "psd_axis": json!({"type": "array", "items": {"type": "number"}, "description": "random_vibration: base-acceleration unit direction vector [ax, ay, az]"}),
+        "psd_points": json!({"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "random_vibration: base-acceleration ASD breakpoints [[freq_hz, psd_value], ...]"}),
+        "psd_unit": st_enum("random_vibration: ordinate unit of psd_points ('g2_per_hz' | 'accel_si2_per_hz')", &["g2_per_hz", "accel_si2_per_hz"]),
+        "store_stress_tensor": bo("store full 6-component elemental Cauchy stress tensors (null/omit = auto)"),
+        "newmark_gamma": nu("Newmark integrator parameter γ (default 0.5 for energy-conserving average acceleration)"),
+        "newmark_beta": nu("Newmark integrator parameter β (default 0.25 with γ=0.5)")
     })
 }
 
@@ -564,11 +583,18 @@ fn core_entries() -> Vec<ToolEntry> {
                 "circuit_method": st_enum("tr_bdf2 | trapezoidal | bdf2 | backward_euler (circuit integration rule)", &["tr_bdf2", "trapezoidal", "bdf2", "backward_euler"]), "circuit_step": nu("circuit time step [s], 0 = automatic, else at least 1e-15"), "circuit_sw_points": nu("circuit steps per switching period"),
                 "circuit_max_iter": int("circuit iterations per step"), "circuit_reltol": nu("circuit relative tolerance"), "circuit_abstol": nu("circuit absolute tolerance"), "circuit_dc_init": bo("start the transient circuit from its DC operating point"), "ambient_temperature": nu("ambient temperature of the circuit self-heating models [°C]"),
                 "chem_rtol": nu("Cantera reactor relative tolerance (0 = default)"), "chem_atol": nu("Cantera reactor absolute tolerance (0 = default)"), "ignition_rise": nu("temperature rise [K] that marks an ignition"),
-                "flame_transport": st_enum("mixture_averaged | multicomponent | unity_lewis", &["mixture_averaged", "multicomponent", "unity_lewis"]), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props()).with_props(dc_sweep_props()).with_props(multirate_props()), set_study),
+                "flame_transport": st_enum("mixture_averaged | multicomponent | unity_lewis", &["mixture_averaged", "multicomponent", "unity_lewis"]), "flame_ratio": nu("flame grid refinement ratio"), "flame_slope": nu("flame grid refinement slope"), "flame_curve": nu("flame grid refinement curve")}), &[]).with_props(circuit_step_props()).with_props(dc_sweep_props()).with_props(multirate_props()).with_props(psd_and_numerics_props()), set_study),
         ToolEntry::edit_ctx("set_model_info", Edits, "Rename the model or change its description.",
             obj(json!({"name": st("model name"), "description": st("description")}), &[]), set_model_info_tool),
-        ToolEntry::edit_project("set_case_param", Edits, "Create or change a case parameter (a named value with one entry per case). Attributes refer to it as \"[name]\". 'values' with more entries than there are cases adds cases; a single 'value' applies to every case.",
-            obj(json!({"name": st("parameter name"), "values": json!({"type": "array", "items": {"type": "number"}, "description": "one value per case"}), "value": nu("same value in every case"), "unit": st("unit text"), "description": st("description")}), &["name"]), set_case_param),
+        ToolEntry::edit_project("set_case_param", Edits, "Create or change a numeric or choice case parameter (a named value with one entry per case). Attributes refer to it as \"[name]\". 'values' with more entries than there are cases adds cases; a single 'value' applies to every case. Pass strings (and optional 'options') for a choice parameter.",
+            obj(json!({
+                "name": st("parameter name"),
+                "values": json!({"type": "array", "items": {"type": ["number", "string"]}, "description": "one numeric or choice string value per case"}),
+                "value": json!({"type": ["number", "string"], "description": "same numeric or choice string value in every case"}),
+                "options": json!({"type": "array", "items": {"type": "string"}, "description": "allowed option strings for a choice parameter"}),
+                "unit": st("unit text"),
+                "description": st("description")
+            }), &["name"]), set_case_param),
         ToolEntry::edit_ctx("remove_case_param", Edits, "Delete a case parameter.", obj(json!({"name": st("parameter name")}), &["name"]), remove_case_param_tool),
         ToolEntry::edit_ctx("update_case", Edits, "Rename a case or activate / deactivate it (only active cases run).",
             obj(json!({"case": int("case index (see model_summary)"), "name": st("new name"), "active": bo("run this case")}), &["case"]), update_case_tool),
@@ -714,6 +740,51 @@ fn core_entries() -> Vec<ToolEntry> {
                 &["action"],
             ),
             rom_compile_tool,
+        ),
+        ToolEntry::edit_project(
+            "manage_scripts",
+            Edits,
+            "Manage project-level centralized scripts/programs (Project::scripts, referenced from component text params as '@script:<name>'): list, get, set, or remove.",
+            obj(
+                json!({
+                    "action": st_enum("list | get | set | remove", &["list", "get", "set", "remove"]),
+                    "name": st("script asset name (required for get, set, remove)"),
+                    "lang": st_enum("language for set: structured_text | ladder | sfc | json | expression | state_machine | plain_text", &["structured_text", "ladder", "sfc", "json", "expression", "state_machine", "plain_text"]),
+                    "source": st("script source text (required for set)"),
+                    "description": st("optional description for set")
+                }),
+                &["action"],
+            ),
+            manage_scripts_tool,
+        ),
+        ToolEntry::edit_args(
+            "run_scorecard",
+            Runs,
+            "Run the built-in Open V&V Accuracy Scorecard (19 fast physics benchmarks) and return a JSON summary using 'meets' / 'outside' verdicts with the V&V / PE sign-off disclaimer.",
+            obj(
+                json!({
+                    "domains": json!({"type": "array", "items": {"type": "string"}, "description": "optional case-insensitive filter matched against domain, id, or demo_id"}),
+                    "timeout_s": nu("per-benchmark wall-time bound [s] (default 60)")
+                }),
+                &[],
+            ),
+            run_scorecard_tool,
+        ),
+        ToolEntry::edit_args(
+            "diff_models",
+            Files,
+            "Compute a semantic model and optional KPI diff between two model/result files (.json, .ompr, .h5) using crate::diff. Returns text, markdown, or JSON summary.",
+            obj(
+                json!({
+                    "left": st("left (baseline) model/result path or target spec"),
+                    "right": st("right (candidate) model/result path or target spec"),
+                    "format": st_enum("output format: text | markdown | json (default text)", &["text", "markdown", "json"]),
+                    "rel_tol": nu("relative tolerance for KPI comparisons (default 1e-3)"),
+                    "abs_tol": nu("absolute tolerance near zero (default 1e-9)")
+                }),
+                &["left", "right"],
+            ),
+            diff_models_tool,
         ),
     ]
 }
@@ -1607,6 +1678,8 @@ fn study_str(s: &Study) -> String {
                     ("refrig_dt", s.substeps.refrig_dt),
                     ("mag_dt", s.substeps.mag_dt),
                     ("control_dt", s.substeps.control_dt),
+                    ("sph_dt", s.substeps.sph_dt),
+                    ("mpm_dt", s.substeps.mpm_dt),
                 ] {
                     if v > 0.0 {
                         parts.push(format!("{k}={} s", fmt_num(v)));
@@ -2831,6 +2904,8 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
         ("refrig_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.refrig_dt),
         ("mag_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.mag_dt),
         ("control_dt", crate::model::MIN_CIRCUIT_STEP, &mut next.substeps.control_dt),
+        ("sph_dt", crate::model::MIN_TIME_STEP, &mut next.substeps.sph_dt),
+        ("mpm_dt", crate::model::MIN_TIME_STEP, &mut next.substeps.mpm_dt),
     ] {
         if let Some(v) = f_arg(a, key)? {
             if v < 0.0 || (v != 0.0 && (!v.is_finite() || v < floor)) {
@@ -3155,8 +3230,76 @@ fn set_study(p: &mut Project, a: &Json) -> Result<String, String> {
     if let Some(v) = pos_arg(a, "flame_slope")? {
         next.chem.flame_slope = v;
     }
-    if let Some(v) = pos_arg(a, "flame_curve")? {
+    if let Some(v) = f_arg(a, "flame_curve")? {
         next.chem.flame_curve = v;
+    }
+    if let Some(v) = b_arg(a, "record_net_voltages")? {
+        next.circuit.record_net_voltages = v;
+    }
+    if let Some(v) = b_arg(a, "store_stress_tensor")? {
+        next.store_stress_tensor = Some(v);
+    }
+    if let Some(v) = f_arg(a, "newmark_gamma")? {
+        if !v.is_finite() || v < 0.0 || v > 1.5 {
+            return Err("'newmark_gamma' must be finite and in [0, 1.5]".into());
+        }
+        next.newmark_gamma = Some(v);
+    }
+    if let Some(v) = f_arg(a, "newmark_beta")? {
+        if !v.is_finite() || v < 0.0 || v > 1.0 {
+            return Err("'newmark_beta' must be finite and in [0, 1.0]".into());
+        }
+        next.newmark_beta = Some(v);
+    }
+    if let Some(v) = pos_arg(a, "psd_f_min")? {
+        next.psd_f_min = v;
+    }
+    if let Some(v) = pos_arg(a, "psd_f_max")? {
+        next.psd_f_max = v;
+    }
+    if next.psd_f_max < next.psd_f_min {
+        return Err("psd_f_max must not be below psd_f_min".into());
+    }
+    if let Some(v) = u_arg(a, "psd_n_freqs")? {
+        if v < 2 {
+            return Err("psd_n_freqs must be at least 2".into());
+        }
+        next.psd_n_freqs = v;
+    }
+    if let Some(v) = f_arg(a, "psd_damping")? {
+        if !v.is_finite() || v < 0.0 {
+            return Err("psd_damping must be finite and >= 0".into());
+        }
+        next.psd_damping = v;
+    }
+    if let Some(ax) = arg(a, "psd_axis") {
+        next.psd_axis = params::vec3_of(ax).ok_or("psd_axis must be [ax, ay, az]")?;
+    }
+    if let Some(pts) = arg(a, "psd_points") {
+        let arr = pts.as_array().ok_or("psd_points must be an array of [freq_hz, psd_value] pairs")?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let pair = item
+                .as_array()
+                .ok_or_else(|| format!("psd_points[{i}] must be [freq_hz, psd_value]"))?;
+            if pair.len() != 2 {
+                return Err(format!("psd_points[{i}] must have exactly 2 elements"));
+            }
+            let f = num_of(&pair[0]).ok_or_else(|| format!("psd_points[{i}][0] must be a finite number"))?;
+            let val = num_of(&pair[1]).ok_or_else(|| format!("psd_points[{i}][1] must be a finite number"))?;
+            if f <= 0.0 || val < 0.0 {
+                return Err(format!("psd_points[{i}] requires freq_hz > 0 and psd_value >= 0"));
+            }
+            parsed.push([f, val]);
+        }
+        next.psd_points = parsed;
+    }
+    if let Some(u) = s_arg(a, "psd_unit") {
+        next.psd_unit = match norm(u).as_str() {
+            "g2perhz" | "g2hz" => crate::model::PsdInputUnit::G2PerHz,
+            "accelsi2perhz" | "ms22perhz" | "si" => crate::model::PsdInputUnit::AccelSi2PerHz,
+            _ => return Err("psd_unit must be g2_per_hz or accel_si2_per_hz".into()),
+        };
     }
     let mut warn = String::new();
     if !next.linear_solver().available() {
@@ -4282,6 +4425,164 @@ fn rom_compile_tool(acc: &dyn Access, a: &Json) -> Result<String, String> {
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown rom_compile action '{other}' (expected 'inspect' or 'compile')")),
+    }
+}
+
+fn manage_scripts_tool(p: &mut Project, a: &Json) -> Result<String, String> {
+    use crate::scripts::{ScriptAsset, ScriptLang, find_script, script_usage};
+    let action = s_arg(a, "action").ok_or("missing 'action'")?;
+    match norm(action).as_str() {
+        "list" => {
+            let items: Vec<Json> = p
+                .scripts
+                .iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "lang": s.lang,
+                        "description": s.description,
+                        "bytes": s.source.len(),
+                        "used_by": script_usage(p, &s.name),
+                    })
+                })
+                .collect();
+            serde_json::to_string_pretty(&json!({"count": items.len(), "scripts": items})).map_err(|e| e.to_string())
+        }
+        "get" => {
+            let name = s_arg(a, "name").ok_or("get requires 'name'")?;
+            let s = find_script(&p.scripts, name).ok_or_else(|| format!("script '{name}' not found"))?;
+            serde_json::to_string_pretty(&json!({
+                "name": s.name,
+                "lang": s.lang,
+                "description": s.description,
+                "source": s.source,
+                "used_by": script_usage(p, &s.name),
+            }))
+            .map_err(|e| e.to_string())
+        }
+        "set" => {
+            let name = s_arg(a, "name").ok_or("set requires 'name'")?.trim().to_string();
+            if name.is_empty() {
+                return Err("'name' must not be empty".into());
+            }
+            let source = s_arg(a, "source").ok_or("set requires 'source'")?.to_string();
+            let lang = match s_arg(a, "lang") {
+                Some(l) => match norm(l).as_str() {
+                    "structuredtext" | "st" => ScriptLang::StructuredText,
+                    "ladder" | "ld" => ScriptLang::Ladder,
+                    "sfc" => ScriptLang::Sfc,
+                    "json" => ScriptLang::Json,
+                    "expression" | "expr" => ScriptLang::Expression,
+                    "statemachine" | "fsm" => ScriptLang::StateMachine,
+                    "plaintext" | "txt" | "text" => ScriptLang::PlainText,
+                    other => {
+                        return Err(format!(
+                            "unknown lang '{other}'; valid: structured_text, ladder, sfc, json, expression, state_machine, plain_text"
+                        ));
+                    }
+                },
+                None => find_script(&p.scripts, &name).map(|s| s.lang).unwrap_or(ScriptLang::StructuredText),
+            };
+            let description = s_arg(a, "description").map(str::to_string);
+            if let Some(ex) = p.scripts.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
+                ex.lang = lang;
+                ex.source = source;
+                if let Some(d) = description {
+                    ex.description = d;
+                }
+                Ok(format!("updated script '{}' ({} bytes); reference with '@script:{}'", ex.name, ex.source.len(), ex.name))
+            } else {
+                let mut asset = ScriptAsset::new(name.clone(), lang, source);
+                if let Some(d) = description {
+                    asset.description = d;
+                }
+                let bytes = asset.source.len();
+                p.scripts.push(asset);
+                Ok(format!("created script '{name}' ({bytes} bytes); reference with '@script:{name}'"))
+            }
+        }
+        "remove" | "delete" => {
+            let name = s_arg(a, "name").ok_or("remove requires 'name'")?;
+            let pos = p
+                .scripts
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("script '{name}' not found"))?;
+            let removed = p.scripts.remove(pos);
+            let users = script_usage(p, &removed.name);
+            let note = if users.is_empty() {
+                String::new()
+            } else {
+                format!("; warning: still referenced by {}", users.join(", "))
+            };
+            Ok(format!("removed script '{}'{note}", removed.name))
+        }
+        other => Err(format!("unknown manage_scripts action '{other}'; valid: list, get, set, remove")),
+    }
+}
+
+fn run_scorecard_tool(a: &Json) -> Result<String, String> {
+    let domains: Vec<String> = arg(a, "domains")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let timeout_s = f_arg(a, "timeout_s")?.unwrap_or(60.0).max(1.0);
+    let opts = crate::scorecard::ScorecardOptions { domains, timeout_s };
+    let report = crate::scorecard::run_scorecard(&opts, |_| {});
+    let outcomes: Vec<Json> = report
+        .outcomes
+        .iter()
+        .map(|o| {
+            let verdict = match o.status {
+                crate::scorecard::BenchStatus::Pass => "meets",
+                crate::scorecard::BenchStatus::Fail => "outside",
+                crate::scorecard::BenchStatus::Skipped => "skipped",
+                crate::scorecard::BenchStatus::Error | crate::scorecard::BenchStatus::Timeout => "error",
+            };
+            json!({
+                "id": o.id,
+                "domain": o.domain,
+                "verdict": verdict,
+                "measured": o.measured,
+                "reference": o.reference,
+                "unit": o.unit,
+                "rel_error_pct": o.rel_error_pct,
+                "tol_pct": o.tol_pct,
+                "wall_time_s": o.wall_time_s,
+                "detail": o.detail,
+            })
+        })
+        .collect();
+    let out = json!({
+        "omp_version": report.omp_version,
+        "chrono_version": report.chrono_version,
+        "cantera_available": report.cantera_available,
+        "total": report.total,
+        "meets": report.passed,
+        "outside_or_error": report.failed,
+        "skipped": report.skipped,
+        "total_wall_time_s": report.total_wall_time_s,
+        "outcomes": outcomes,
+        "disclaimer": crate::attest::DISCLAIMER,
+    });
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+}
+
+fn diff_models_tool(a: &Json) -> Result<String, String> {
+    let left_spec = s_arg(a, "left").ok_or("diff_models requires 'left'")?;
+    let right_spec = s_arg(a, "right").ok_or("diff_models requires 'right'")?;
+    let opts = crate::diff::DiffOptions {
+        rel_tol: f_arg(a, "rel_tol")?.unwrap_or(1e-3).max(0.0),
+        abs_tol: f_arg(a, "abs_tol")?.unwrap_or(1e-9).max(0.0),
+    };
+    let left = crate::diff::load_target(left_spec)?;
+    let right = crate::diff::load_target(right_spec)?;
+    let diff = crate::diff::diff_targets(&left, &right, opts);
+    match norm(s_arg(a, "format").unwrap_or("text")).as_str() {
+        "text" => Ok(crate::diff::format_text(&diff)),
+        "markdown" | "md" => Ok(crate::diff::format_markdown(&diff)),
+        "json" => serde_json::to_string_pretty(&diff).map_err(|e| e.to_string()),
+        other => Err(format!("unknown format '{other}'; use text, markdown, or json")),
     }
 }
 

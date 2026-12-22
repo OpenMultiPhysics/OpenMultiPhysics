@@ -1646,6 +1646,9 @@ pub fn interfaces_of(c: &Component) -> Vec<InterfaceDef> {
     if crate::radiation::is_s2s(&c.kind) {
         return crate::radiation::s2s_interfaces(c);
     }
+    if c.kind == "ctl_onnx" {
+        return crate::control::blocks::onnx_interfaces(c);
+    }
     if let Some(v) = crate::hyd::dynamic_interfaces(c) {
         return v;
     }

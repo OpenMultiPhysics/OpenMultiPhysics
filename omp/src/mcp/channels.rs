@@ -173,7 +173,7 @@ fn skipped(kind: &str) -> Option<&'static str> {
     }
     if kind == "ctl_onnx" {
         return Some(
-            "Control signal block (ONNX / inline JSON MLP policy): channels 'out1' ... 'out8' [-] (action outputs matching configured outputs), evaluated inside the control signal graph during Transient runs",
+            "Control signal block (ONNX / inline JSON MLP policy): channels 'out1' ... 'out64' [-] (action outputs matching configured n_out, default up to 8), evaluated inside the control signal graph during Transient runs",
         );
     }
     if kind == "ctl_vision_measure" {
@@ -184,6 +184,11 @@ fn skipped(kind: &str) -> Option<&'static str> {
     if kind == "ctl_lidar_localize" {
         return Some(
             "2D LiDAR scan-matching & EKF/odometry AMR localization block, channels [unit]: 'x_true' / 'y_true' [m], 'x_est' / 'y_est' [m], 'x_odom' / 'y_odom' [m], 'pos_err_m' [m], 'odom_err_m' [m], 'heading_err_deg' [deg], 'scan_match_rms_m' [m]; metrics 'rms_pos_err_m' [m], 'max_pos_err_m' [m]",
+        );
+    }
+    if kind == "sph_domain" {
+        return Some(
+            "channels exist after a Transient SPH run: 'active particles' [-], 'liquid mass' [kg], 'kinetic energy' [J], 'potential energy' [J], 'mean speed' [m/s], 'max speed' [m/s], 'max pressure' [Pa], 'mean density' [kg/m³] (plus 'emitted mass' [kg] with sph_inlet, and 'thermal energy' [J] / 'mean temperature' [K] when thermal is enabled). Attach sph_liquid / sph_inlet / sph_body / sph_probe components to its domain.",
         );
     }
     if kind == "sph_liquid" {
@@ -267,6 +272,51 @@ fn skipped(kind: &str) -> Option<&'static str> {
     if kind == "ctl_life_battery" {
         return Some(
             "post-processing monitor, results exist after the run: channel 'capacity loss' [%] (history); metrics 'capacity loss' [%], 'cycle loss' [%], 'calendar loss' [%], 'charge throughput' [Ah], 'remaining capacity' [Ah], 'damage' [-] (loss / end-of-life loss), 'repeats to end of life' [-], 'life' [h]",
+        );
+    }
+    if kind == "ctl_life_capacitor" {
+        return Some(
+            "post-processing DC-link / electrolytic capacitor lifetime monitor: history channel 'damage' [-]; metrics 'damage' [-], 'life' [h], 'life (repeats of this run)' [-], 'hotspot temperature' [K], 'ripple current rms' [A], 'voltage stress ratio' [-]",
+        );
+    }
+    if kind == "ctl_life_power_module" {
+        return Some(
+            "post-processing multi-mechanism semiconductor power-module reliability monitor (bond-wire, die-attach solder, DBC/AMB substrate): history channel 'damage' [-]; metrics 'damage' [-], 'life' [h], 'life (repeats of this run)' [-], per-mechanism damage and dominant wearout mode",
+        );
+    }
+    if kind == "ctl_life_semiconductor" {
+        return Some(
+            "post-processing semiconductor wearout monitor (electromigration, TDDB, HCI, NBTI): history channel 'damage' [-]; metrics 'damage' [-], 'life' [h], 'life (repeats of this run)' [-], dominant mechanism and acceleration factor",
+        );
+    }
+    if kind == "ctl_life_creep" {
+        return Some(
+            "post-processing high-temperature creep rupture & creep-fatigue monitor (Larson-Miller / Norton-Bailey): history channel 'damage' [-]; metrics 'damage' [-], 'life' [h], 'life (repeats of this run)' [-], 'peak temperature' [K], 'mean stress' [Pa]",
+        );
+    }
+    if kind == "ctl_life_crack" {
+        return Some(
+            "post-processing LEFM fatigue crack growth monitor (Paris / Walker / Forman): history channels 'crack length' [m], 'da/dN' [m/cycle]; metrics 'final crack length' [m], 'critical crack length' [m], 'life' [h], 'cycles to failure' [-]",
+        );
+    }
+    if kind == "ctl_life_gear" {
+        return Some(
+            "post-processing gear tooth-root bending and Hertzian contact fatigue monitor: history channel 'damage' [-]; metrics 'bending damage' [-], 'pitting damage' [-], 'damage' [-], 'life' [h], 'safety factor' [-]",
+        );
+    }
+    if kind == "ctl_life_wear" {
+        return Some(
+            "post-processing Archard sliding wear / cavitation erosion monitor: history channel 'wear depth' [m]; metrics 'final wear depth' [m], 'wear volume' [m³], 'damage' [-], 'life' [h]",
+        );
+    }
+    if kind == "ctl_life_alt" {
+        return Some(
+            "post-processing accelerated life testing (ALT) acceleration-factor monitor (Arrhenius, Eyring, Peck, Coffin-Manson, inverse power law): history channel 'equivalent age' [h]; metrics 'acceleration factor' [-], 'equivalent field hours' [h], 'damage' [-], 'life' [h]",
+        );
+    }
+    if kind == "ctl_life_mission" {
+        return Some(
+            "post-processing mission-profile fatigue/reliability aggregator: combines weighted segments across damage histories into metrics 'damage' [-], 'life' [h], 'mission repeats' [-], and dominant segment",
         );
     }
     if library::is_kind_family(kind, "life") {

@@ -5,7 +5,7 @@
 //! - `run_topopt_workflow`: bounded headless multi-physics topology optimization workflows with optional one-shot CAD/AM export
 //! - `export_implicit_cad`: watertight STL, OPC-ZIP 3MF, OBJ, GLB, SolidCraft B-Rep STEP, DXF/SVG, and VTU export
 
-use super::tools::{Access, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
+use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, bo, f_arg, int, nu, obj, s_arg, st, u_arg};
 use crate::fe::geom::{V2, V3};
 use crate::fe::{ElemShape, Mesh};
 use crate::geom::dfm::{
@@ -189,7 +189,142 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             ),
             entry_export_implicit_cad,
         ),
+        ToolEntry::edit_ctx(
+            "promote_topopt_result",
+            Files,
+            "Read the latest TopOptStudyResult from CaseResult::topopt, export its winning (or chosen) candidate 3D surface mesh to STL binary / 3MF / OBJ, and optionally promote it into Project::geometries as a GeometryAsset.",
+            obj(
+                json!({
+                    "case": int("case index (default: first case with topopt result)"),
+                    "candidate": int("candidate index (default: best_feasible_index, else last candidate with a 3D mesh)"),
+                    "format": json!({"type": "string", "enum": ["stl_binary", "3mf", "obj"], "description": "export mesh format (default 'stl_binary')"}),
+                    "output_path": st("destination mesh path (.stl / .3mf / .obj); required when exporting to disk or promoting"),
+                    "name": st("GeometryAsset name when add_to_project=true (default: problem_name)"),
+                    "add_to_project": bo("register the exported mesh as a Project::geometries GeometryAsset (default true)")
+                }),
+                &[],
+            ),
+            entry_promote_topopt_result,
+        ),
     ]
+}
+
+fn entry_promote_topopt_result(c: &mut Ctx, a: &Json) -> Result<String, String> {
+    let case_req = u_arg(a, "case")?;
+    let res = match case_req {
+        Some(ci) => c
+            .results
+            .iter()
+            .find(|r| r.case == ci)
+            .ok_or_else(|| format!("no results for case {ci}; run_study first"))?,
+        None => c
+            .results
+            .iter()
+            .find(|r| r.topopt.is_some())
+            .ok_or("no CaseResult has a topopt archive; run a topology optimization study first")?,
+    };
+    let archive = res
+        .topopt
+        .as_ref()
+        .ok_or_else(|| format!("case {} has no topopt archive", res.case))?;
+    let cand = if let Some(idx) = u_arg(a, "candidate")? {
+        archive
+            .candidates
+            .get(idx)
+            .ok_or_else(|| format!("candidate {idx} out of range ({} candidates)", archive.candidates.len()))?
+    } else if let Some(best) = archive.best_feasible_index.and_then(|i| archive.candidates.get(i)) {
+        best
+    } else {
+        archive
+            .candidates
+            .iter()
+            .rev()
+            .find(|cd| cd.snapshot.as_ref().is_some_and(|s| s.mesh_3d.is_some()))
+            .or_else(|| archive.baseline_candidate.as_ref())
+            .ok_or("topopt archive has no candidate with a 3D mesh")?
+    };
+    let snap = cand.snapshot.as_ref().ok_or("selected candidate has no TopologySnapshot")?;
+    let preview = snap
+        .mesh_3d
+        .as_ref()
+        .ok_or("selected candidate snapshot has no 3D surface mesh (mesh_3d is None)")?;
+    let mesh = SurfaceMesh3D {
+        verts: preview.verts.iter().map(|v| [v[0] as f64, v[1] as f64, v[2] as f64]).collect(),
+        tris: preview.tris.clone(),
+        normals: preview.vertex_normals.iter().map(|n| [n[0] as f64, n[1] as f64, n[2] as f64]).collect(),
+    };
+    let fmt = s_arg(a, "format").unwrap_or("stl_binary").trim().to_ascii_lowercase();
+    let add_to_project = b_arg(a, "add_to_project")?.unwrap_or(true);
+    let default_name = if archive.problem_name.trim().is_empty() {
+        format!("topopt_cand_{}", cand.id)
+    } else {
+        format!("{}_cand_{}", archive.problem_name.replace(' ', "_"), cand.id)
+    };
+    let asset_name = s_arg(a, "name").unwrap_or(&default_name).to_string();
+    let safe_stem: String = asset_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let safe_stem = if safe_stem.is_empty() { format!("topopt_cand_{}", cand.id) } else { safe_stem };
+    let ext = match fmt.as_str() {
+        "stl_binary" | "stl" => "stl",
+        "3mf" => "3mf",
+        "obj" => "obj",
+        other => return Err(format!("unknown format '{other}'; use stl_binary, 3mf, or obj")),
+    };
+    let out_path = match s_arg(a, "output_path") {
+        Some(p) => PathBuf::from(p),
+        None => std::env::temp_dir().join(format!("{safe_stem}.{ext}")),
+    };
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let bytes: Vec<u8> = match fmt.as_str() {
+        "stl_binary" | "stl" => export_stl_binary_3d(&mesh, &asset_name),
+        "3mf" => export_3mf_zip_bytes(&mesh, ThreeMfUnit::Millimeter, &asset_name),
+        "obj" => export_obj_3d(&mesh, &asset_name).into_bytes(),
+        _ => unreachable!(),
+    };
+    std::fs::write(&out_path, &bytes).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+
+    let geom_id = if add_to_project {
+        let mut asset = crate::geom::GeometryAsset::default();
+        asset.name = asset_name.clone();
+        asset.dim = crate::geom::GeomDim::D3;
+        let src = crate::geom::ImportSource {
+            path: out_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        asset.features.push(crate::geom::GeomFeature {
+            id: 1,
+            name: asset_name.clone(),
+            enabled: true,
+            op: crate::geom::BoolOpOrMod::Union,
+            region: None,
+            shape: crate::geom::GeomOp::SurfaceImport { src },
+        });
+        asset.next_feature_id = 2;
+        let gid = c.project.add_geometry(asset);
+        c.touched = true;
+        Some(gid)
+    } else {
+        None
+    };
+
+    let out = json!({
+        "case": res.case,
+        "candidate_id": cand.id,
+        "feasible": cand.feasible,
+        "vertices": mesh.verts.len(),
+        "triangles": mesh.tris.len(),
+        "format": fmt,
+        "bytes": bytes.len(),
+        "output_path": out_path.to_string_lossy(),
+        "geometry_asset_id": geom_id,
+    });
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
 fn entry_define_implicit_geometry(acc: &dyn Access, a: &Json) -> Result<String, String> {

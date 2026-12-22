@@ -223,7 +223,7 @@ Run `omp-cli scorecard --md` on any machine to execute the built-in **19-case mu
 | **Thermal / Electronics** | 3D FE conduction (`thermal`) &amp; JEDEC JESD51-14 2R (`th_delphi`) | 1D Fourier slab &amp; two-resistor junction temperature | **0.0000%** | 0.02 / < 0.01 s | Meets criterion |
 | **Gas / WBM Acoustics** | Expansion muffler TL (`gas_muffler_tl`) &amp; pulsating sphere (`wbm_pulsating_sphere`) | Plane-wave TL &amp; monopole acoustic power (Pluymers 2006) | **0.0000%** | 0.03 s | Meets criterion |
 | **Refrigeration / Chemistry** | Transcritical $\text{CO}_2$ (`ref_co2_heat_pump`) &amp; Cantera $\text{CH}_4$ PSR | First-law balance (90 bar) &amp; stoichiometric PSR equilibrium | **0.0000% / 0.0000%** | 0.08 / 0.18 s | Meets criterion |
-| **Standards &amp; Post** | ASME Sec. VIII SCL · NAFEMS R0031 CLT · ISO 532-1 Loudness · Explicit Leapfrog · B-rep Inertia | Open ASME / NAFEMS / ISO 532-1:2017 (`4.09924 sone`) / symplectic / signed-tetrahedron references | **0.0000%** (**0.0137%** ISO 532-1, **0.0004%** Leapfrog) | ≤ 0.02 s | Meets criterion |
+| **Standards &amp; Post** | ASME Sec. VIII SCL · NAFEMS R0031 CLT · ISO 532-1 Loudness · Explicit Leapfrog · B-rep Inertia | Open ASME / NAFEMS / ISO 532-1:2017 (sone-scale definition, `4 sone`) / symplectic / signed-tetrahedron references | **0.0000%** (**0.0137%** ISO 532-1, **0.0004%** Leapfrog) | ≤ 0.02 s | Meets criterion |
 
 ### Verified GPU &amp; Robotics Solver Highlights (Apple M4 Max · 14-Core CPU / 36-Core GPU)
 

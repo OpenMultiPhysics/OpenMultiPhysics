@@ -51,7 +51,7 @@ This document reports verified accuracy and wall-clock performance benchmarks fo
 | 11 | Acoustics (WBM) | `wbm_pulsating_sphere` | Monopole radiated acoustic power $W(f) = \frac{1}{2}\rho_0 c_0 (4\pi a^2) v^2 \frac{(ka)^2}{1 + (ka)^2}$ (Pluymers 2006) | **0.0000%** | 0.03 s |
 | 12 | Refrigeration | `ref_co2_heat_pump` | First-law transcritical R-744 energy balance $Q_{\mathrm{gc}} = Q_{\mathrm{evap}} + (1 - f_{\mathrm{loss}}) P_{\mathrm{shaft}}$ | **0.0000%** | 0.08 s |
 | 13 | Structural Post | `asme_scl` | ASME BPVC Sec. VIII Div. 2 Stress Classification Line ($P_m$, $P_b$, $F$) | **0.0000%** | 0.00 s |
-| 14 | Psychoacoustics | `iso_532_1` | ISO 532-1:2017 normative Zwicker free-field loudness for 1 kHz 60 dB SPL tone (`4.099801` vs `4.09924 sone`) | **0.0137%** | 0.01 s |
+| 14 | Psychoacoustics | `iso_532_1` | ISO 532-1:2017 Zwicker free-field loudness for 1 kHz 60 dB SPL tone against the definition of the sone scale (`4.099801` vs `4 sone`) | **2.4950%** | 0.01 s |
 | 15 | Chemistry | `cantera_psr` | Cantera ROP identity, H₂/O₂ sensitivity, and stoichiometric CH₄/air PSR enthalpy & species balance | **0.0000%** | 0.18 s |
 | 16 | Electronics Thermal | `jedec_2r` | JEDEC JESD51-14 two-resistor compact thermal network steady junction temperature | **0.0000%** | 0.00 s |
 | 17 | Composites | `nafems_r0031` | NAFEMS R0031 `[0/90/0]` Classical Laminate Theory ($D_{11}, D_{22}, D_{66}, \mathbf{B} = \mathbf{0}$) | **0.0000%** | 0.00 s |

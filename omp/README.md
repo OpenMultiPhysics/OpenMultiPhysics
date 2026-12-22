@@ -2,7 +2,7 @@
 
 OpenMultiPhysics is a desktop, CLI, Python (`pyomp`), real-time streaming (`omp-stream`),
 single-user web (`omp-server` / `omp-web`), and AI/MCP-driven multiphysics modeling and
-post-processing environment written in Rust. It ships **379 library components**, **738 built-in
+post-processing environment written in Rust. It ships **383 library components**, **738 built-in
 examples**, and **151 MCP tools** spanning multibody dynamics, finite elements, GPU continuum
 solvers, electromagnetics, circuits, PCB SI/PI, heat transfer, CFD, gas dynamics & combustion,
 chemistry, refrigeration, hydraulics, acoustics, robotics, and design-space optimization / UQ.
@@ -977,7 +977,7 @@ is found; use `--connect`.
 
 ### Tools
 
-The tool layer exposes **150 MCP tools** covering core model authoring, subassemblies, 3D rendering
+The tool layer exposes **151 MCP tools** covering core model authoring, subassemblies, 3D rendering
 and export, DAQ import and calibration, optimization/surrogates/UQ (see
 [`../omp-core/src/opt/README_optimization.md`](../omp-core/src/opt/README_optimization.md)), PCB layout/SI/PI, topology
 optimization, and evidence-pack attestation (`attest_model`). Key tool groups:

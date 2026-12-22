@@ -1,60 +1,16 @@
 //! Expected values of the fatigue, life and reliability examples (topic "Life & reliability").
 use super::*;
 
+#[rustfmt::skip]
 pub const ENTRIES: &[Expected] = &[
     // --- rainflow fatigue mean-stress corrections on sigma = 100 + 200 sin(2 pi 10 t) MPa over 2 s (n = 19.5 equivalent full cycles),
     // Basquin law sigma_a = 900 MPa (2 N)^-0.09, S_u = 600 MPa, S_y = 450 MPa, Walker gamma = 0.5:
     // N = 0.5 (sigma_eq / sigma_f')^(1/b), D = n / N. 0.2 % covers the small end-of-history half-cycle mean-stress contribution.
-    ex(
-        "life_mean_stress_corrections_rainflow",
-        0,
-        "Fatigue",
-        "damage",
-        Stat::Metric,
-        2.153514e-6,
-        Tol::Rel(2e-3),
-        "no mean-stress correction: sigma_eq = 200 MPa, D = 19.5 / N",
-    ),
-    ex(
-        "life_mean_stress_corrections_rainflow",
-        1,
-        "Fatigue",
-        "damage",
-        Stat::Metric,
-        1.632824e-5,
-        Tol::Rel(2e-3),
-        "Goodman correction: sigma_eq = sigma_a / (1 - sigma_m / S_u) = 240 MPa",
-    ),
-    ex(
-        "life_mean_stress_corrections_rainflow",
-        2,
-        "Fatigue",
-        "damage",
-        Stat::Metric,
-        2.945006e-6,
-        Tol::Rel(2e-3),
-        "Gerber correction: sigma_eq = sigma_a / (1 - (sigma_m / S_u)^2) = 205.71 MPa",
-    ),
-    ex(
-        "life_mean_stress_corrections_rainflow",
-        3,
-        "Fatigue",
-        "damage",
-        Stat::Metric,
-        3.514505e-5,
-        Tol::Rel(2e-3),
-        "Soderberg correction: sigma_eq = sigma_a / (1 - sigma_m / S_y) = 257.14 MPa",
-    ),
-    ex(
-        "life_mean_stress_corrections_rainflow",
-        4,
-        "Fatigue",
-        "damage",
-        Stat::Metric,
-        7.970933e-6,
-        Tol::Rel(2e-3),
-        "Morrow correction: sigma_eq = sigma_a / (1 - sigma_m / sigma_f') = 225 MPa",
-    ),
+    ex("life_mean_stress_corrections_rainflow", 0, "Fatigue", "damage", Stat::Metric, 2.153514e-6, Tol::Rel(2e-3), "no mean-stress correction: sigma_eq = 200 MPa, D = 19.5 / N"),
+    ex("life_mean_stress_corrections_rainflow", 1, "Fatigue", "damage", Stat::Metric, 1.632824e-5, Tol::Rel(2e-3), "Goodman correction: sigma_eq = sigma_a / (1 - sigma_m / S_u) = 240 MPa"),
+    ex("life_mean_stress_corrections_rainflow", 2, "Fatigue", "damage", Stat::Metric, 2.945006e-6, Tol::Rel(2e-3), "Gerber correction: sigma_eq = sigma_a / (1 - (sigma_m / S_u)^2) = 205.71 MPa"),
+    ex("life_mean_stress_corrections_rainflow", 3, "Fatigue", "damage", Stat::Metric, 3.514505e-5, Tol::Rel(2e-3), "Soderberg correction: sigma_eq = sigma_a / (1 - sigma_m / S_y) = 257.14 MPa"),
+    ex("life_mean_stress_corrections_rainflow", 4, "Fatigue", "damage", Stat::Metric, 7.970933e-6, Tol::Rel(2e-3), "Morrow correction: sigma_eq = sigma_a / (1 - sigma_m / sigma_f') = 225 MPa"),
     ex(
         "life_mean_stress_corrections_rainflow",
         5,
@@ -69,16 +25,7 @@ pub const ENTRIES: &[Expected] = &[
     // k = 11.8369) and below-endurance-limit treatment at 200 MPa (n = 19.5 equivalent cycles over 2 s at 10 Hz):
     // at 300 MPa all three definitions give D = 19.5 / (1e3 (457.0722/300)^k) = 1.33505e-4;
     // at 200 MPa: Ignore -> 0; Haibach (slope 2k - 1 = 22.6738) -> 7.90163e-8; elementary Miner -> 1.09931e-6.
-    ex(
-        "life_sn_curve_sources_and_endurance_limit_treatment_cases",
-        0,
-        "Fatigue 300 MPa",
-        "damage",
-        Stat::Metric,
-        1.335046e-4,
-        Tol::Rel(1e-3),
-        "Basquin S-N curve at 300 MPa (n = 19.5 cycles)",
-    ),
+    ex("life_sn_curve_sources_and_endurance_limit_treatment_cases", 0, "Fatigue 300 MPa", "damage", Stat::Metric, 1.335046e-4, Tol::Rel(1e-3), "Basquin S-N curve at 300 MPa (n = 19.5 cycles)"),
     ex(
         "life_sn_curve_sources_and_endurance_limit_treatment_cases",
         1,
@@ -197,16 +144,7 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(1e-3),
         "exact spectral moment ratio sqrt(m_4 / m_2) of 40 equal-power lines 60..177 Hz",
     ),
-    ex(
-        "life_random_vibration_spectral_fatigue_methods",
-        0,
-        "Dirlik",
-        "irregularity alpha2",
-        Stat::Metric,
-        0.878779,
-        Tol::Rel(1e-3),
-        "irregularity factor m_2 / sqrt(m_0 m_4)",
-    ),
+    ex("life_random_vibration_spectral_fatigue_methods", 0, "Dirlik", "irregularity alpha2", Stat::Metric, 0.878779, Tol::Rel(1e-3), "irregularity factor m_2 / sqrt(m_0 m_4)"),
     ex(
         "life_random_vibration_spectral_fatigue_methods",
         0,
@@ -217,26 +155,8 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(1e-3),
         "Bendat (1964) narrow-band damage E[0] T (2 sqrt(2 m_0))^k Gamma(1 + k/2) / K",
     ),
-    ex(
-        "life_random_vibration_spectral_fatigue_methods",
-        0,
-        "Dirlik",
-        "damage",
-        Stat::Metric,
-        5.621095e-5,
-        Tol::Rel(1e-3),
-        "Dirlik (1985) empirical wide-band spectral fatigue damage",
-    ),
-    ex(
-        "life_random_vibration_spectral_fatigue_methods",
-        0,
-        "TovoBenasciutti",
-        "damage",
-        Stat::Metric,
-        4.550116e-5,
-        Tol::Rel(1e-3),
-        "Tovo & Benasciutti (2005) wide-band spectral fatigue damage",
-    ),
+    ex("life_random_vibration_spectral_fatigue_methods", 0, "Dirlik", "damage", Stat::Metric, 5.621095e-5, Tol::Rel(1e-3), "Dirlik (1985) empirical wide-band spectral fatigue damage"),
+    ex("life_random_vibration_spectral_fatigue_methods", 0, "TovoBenasciutti", "damage", Stat::Metric, 4.550116e-5, Tol::Rel(1e-3), "Tovo & Benasciutti (2005) wide-band spectral fatigue damage"),
     ex(
         "life_random_vibration_spectral_fatigue_methods",
         0,

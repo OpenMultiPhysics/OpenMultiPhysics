@@ -20,16 +20,37 @@ pub struct Section {
     pub items: Vec<Item>,
 }
 
-/// Where `omp-mcp` is: in the package roots (next to the executable or next to the macOS `.app` bundle), else the bare name.
-pub fn mcp_exe() -> String {
-    let name = if cfg!(windows) { "omp-mcp.exe" } else { "omp-mcp" };
-    for root in crate::platform::roots() {
-        let p = root.join(name);
-        if p.exists() {
-            return p.display().to_string();
+/// How the MCP server is started: the program and the arguments that come before any option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpCommand {
+    pub exe: String,
+    pub args: Vec<String>,
+}
+
+impl McpCommand {
+    /// The command as one line for a terminal (the program quoted when its path has a space).
+    pub fn line(&self) -> String {
+        let mut s = if self.exe.contains(' ') { format!("\"{}\"", self.exe) } else { self.exe.clone() };
+        for a in &self.args {
+            s.push(' ');
+            s += a;
+        }
+        s
+    }
+}
+
+/// How to start the MCP server of this installation: `omp-mcp` from the package roots (next to the executable or
+/// next to the macOS `.app` bundle) when it is installed there, else `omp-cli mcp` from the same roots (a build
+/// tree has no `omp-mcp`), else the bare name `omp-mcp`.
+pub fn mcp_command() -> McpCommand {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let roots = crate::platform::roots();
+    for (name, args) in [("omp-mcp", &[][..]), ("omp-cli", &["mcp"][..])] {
+        if let Some(p) = roots.iter().map(|r| r.join(format!("{name}{ext}"))).find(|p| p.exists()) {
+            return McpCommand { exe: p.display().to_string(), args: args.iter().map(|a| a.to_string()).collect() };
         }
     }
-    name.to_string()
+    McpCommand { exe: format!("omp-mcp{ext}"), args: Vec::new() }
 }
 
 fn text(s: &str) -> Item {
@@ -40,15 +61,16 @@ fn code(label: &str, s: impl Into<String>) -> Item {
     Item::Code(label.to_string(), s.into())
 }
 
-fn json_config(exe: &str) -> String {
-    let e = serde_json::to_string(exe).unwrap_or_else(|_| "\"omp-mcp\"".into());
+fn json_config(cmd: &McpCommand) -> String {
+    let e = serde_json::to_string(&cmd.exe).unwrap_or_else(|_| "\"omp-mcp\"".into());
+    let a = serde_json::to_string(&cmd.args).unwrap_or_else(|_| "[]".into());
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"openmultiphysics\": {{\n      \"command\": {e},\n      \"args\": []\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    \"openmultiphysics\": {{\n      \"command\": {e},\n      \"args\": {a}\n    }}\n  }}\n}}"
     )
 }
 
-pub fn sections(exe: &str) -> Vec<Section> {
-    let quoted = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.to_string() };
+pub fn sections(cmd: &McpCommand) -> Vec<Section> {
+    let quoted = cmd.line();
     let tools = tool_defs()
         .iter()
         .map(|d| format!("{}: {}", d.name, d.description.split(". ").next().unwrap_or("").trim_end_matches('.')))
@@ -199,7 +221,7 @@ pub fn sections(exe: &str) -> Vec<Section> {
                 text(
                     "Open Settings > Developer > Edit Config (the file is claude_desktop_config.json: ~/Library/Application Support/Claude/ on macOS, %APPDATA%\\Claude\\ on Windows), add the server, and restart Claude Desktop:",
                 ),
-                code("claude_desktop_config.json", json_config(exe)),
+                code("claude_desktop_config.json", json_config(cmd)),
             ],
         },
         Section {
@@ -213,7 +235,7 @@ pub fn sections(exe: &str) -> Vec<Section> {
                 text(
                     "Or edit mcp_config.json directly (global: ~/.gemini/config/mcp_config.json on macOS / Linux, %USERPROFILE%\\.gemini\\config\\mcp_config.json on Windows; workspace-local: .agents/mcp_config.json; in Antigravity IDE / App: agent panel '...' menu > MCP Servers > Manage MCP Servers > View raw config):",
                 ),
-                code("mcp_config.json", json_config(exe)),
+                code("mcp_config.json", json_config(cmd)),
             ],
         },
         Section {
@@ -223,7 +245,7 @@ pub fn sections(exe: &str) -> Vec<Section> {
                 text(
                     "Add the server to ~/.cursor/mcp.json (all projects) or .cursor/mcp.json (one project), or use Settings > MCP > Add new server:",
                 ),
-                code("mcp.json", json_config(exe)),
+                code("mcp.json", json_config(cmd)),
             ],
         },
         Section {
@@ -291,10 +313,10 @@ pub fn sections(exe: &str) -> Vec<Section> {
 }
 
 /// The sections as plain text (for logs and the README generator).
-pub fn plain(exe: &str) -> String {
+pub fn plain(cmd: &McpCommand) -> String {
     let mut s = String::new();
     let mut group = "";
-    for sec in sections(exe) {
+    for sec in sections(cmd) {
         if sec.group != group {
             group = sec.group;
             s += &format!("# {group}\n\n");

@@ -7,7 +7,8 @@
 //! `help` of an unknown command exits 2; the ids of `list --ids --dim 0D` are exactly the ids of
 //! `list --json --dim 0D`, every JSON entry has the six documented keys and a dim that includes 0D, and the unfiltered id list is a
 //! strict superset; the two forms together are refused with exit code 2; `info` names the compiled linear-algebra
-//! backend, and `info --require-mkl` exits 8 exactly when that backend is not MKL.
+//! backend, and `info --require-mkl` exits 8 exactly when that backend is not MKL; `omp-cli mcp | server | worker |
+//! stream --help` print the help of the service tool without a separate executable.
 
 use crate::cli_support::*;
 use serde_json::Value as Json;
@@ -36,6 +37,25 @@ fn top_level_help_is_short_and_command_help_holds_the_details() {
 
     let unknown = cli(d, &["help", "frobnicate"]);
     assert_eq!(unknown.code, 2, "{}{}", unknown.stdout, unknown.stderr);
+}
+
+/// The service tools are reachable as subcommands of `omp-cli` even when no `omp-mcp` / `omp-server` /
+/// `omp-worker` / `omp-stream` executable is installed next to it (a build tree has only `omp-cli`): each prints
+/// its own help, which names the tool.
+#[test]
+fn service_tools_run_as_subcommands() {
+    let dir = scratch("cli-service-tools");
+    let d = dir.as_path();
+    for (tool, needle) in [("mcp", "omp-mcp"), ("server", "omp-server"), ("worker", "omp-worker"), ("stream", "omp-stream")] {
+        let out = cli(d, &[tool, "--help"]);
+        assert_eq!(out.code, 0, "omp-cli {tool} --help\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
+        assert!(
+            out.stdout.contains(needle) || out.stderr.contains(needle),
+            "omp-cli {tool} --help should print the help of {needle}\nstdout: {}\nstderr: {}",
+            out.stdout,
+            out.stderr
+        );
+    }
 }
 
 #[test]

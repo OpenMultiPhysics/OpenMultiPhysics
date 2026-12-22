@@ -620,9 +620,10 @@ fn rpc_message(e: &Json) -> String {
     }
 }
 
-/// Runs `omp-mcp --version` once per binary build before ACP `session/new`, so OS first-launch
-/// verification and dynamic library loading finish before the ACP server's MCP preload deadline.
-fn prewarm_mcp_exe(exe: &str, cancel: &AtomicBool) {
+/// Runs `omp-mcp --version` (`args` first: `omp-cli mcp --version` in a build tree) once per binary build before ACP
+/// `session/new`, so OS first-launch verification and dynamic library loading finish before the ACP server's MCP
+/// preload deadline.
+fn prewarm_mcp_exe(exe: &str, args: &[String], cancel: &AtomicBool) {
     static WARMED: OnceLock<Mutex<Option<(String, Option<SystemTime>)>>> = OnceLock::new();
     let mtime = std::fs::metadata(exe).and_then(|m| m.modified()).ok();
     let key = (exe.to_string(), mtime);
@@ -631,7 +632,8 @@ fn prewarm_mcp_exe(exe: &str, cancel: &AtomicBool) {
         return;
     }
     let Some(path) = config::find_exe(exe) else { return };
-    let Ok(mut cmd) = config::command(&path, &["--version".to_string()]) else { return };
+    let version_args: Vec<String> = args.iter().cloned().chain(["--version".to_string()]).collect();
+    let Ok(mut cmd) = config::command(&path, &version_args) else { return };
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else { return };
     let start = Instant::now();
@@ -855,11 +857,13 @@ impl Conn {
             .flatten()
             .filter_map(|m| m["id"].as_str().map(str::to_string))
             .collect();
-        let mcp_exe = setup::mcp_exe();
-        prewarm_mcp_exe(&mcp_exe, cancel);
+        let setup::McpCommand { exe: mcp_exe, args: mut mcp_args } = setup::mcp_command();
+        prewarm_mcp_exe(&mcp_exe, &mcp_args, cancel);
         // Antigravity ACP has a ~16 KB eager-tool budget and does not enable lazy tools from
         // session/new mcpServers; --compact keeps all core tools eager and exposes omp_help/omp_call.
-        let mcp_args: Vec<&str> = if cfg.agent == AcpAgent::Antigravity { vec!["--compact"] } else { vec![] };
+        if cfg.agent == AcpAgent::Antigravity {
+            mcp_args.push("--compact".to_string());
+        }
         let params = json!({
             "cwd": config::config_dir().join("acp").display().to_string(),
             // OMP_APP_PID: omp-mcp ends itself when this app is gone, even if the agent outlives it

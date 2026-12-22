@@ -23,7 +23,7 @@ pub fn main() {
         return;
     }
     if args.iter().any(|a| a == "--print-config") {
-        print!("{}", setup::plain(&setup::mcp_exe()));
+        print!("{}", setup::plain(&setup::mcp_command()));
         return;
     }
     let headless = args.iter().any(|a| a == "--headless");

@@ -503,6 +503,24 @@ const COMMANDS: &[CommandHelp] = &[
         long: r#"  stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr]   stream a real-time run (WebSocket / MQTT)"#,
     },
     CommandHelp {
+        name: "mcp",
+        synopsis: "[--headless] [--compact] [--connect PORT] [--print-config]",
+        purpose: "the MCP server on stdio (same as omp-mcp)",
+        long: "  mcp [--headless] [--compact] [--connect PORT] [--print-config]\n                                         the MCP server for AI assistants on stdio, same as omp-mcp (options: omp-cli mcp --help)",
+    },
+    CommandHelp {
+        name: "server",
+        synopsis: "[options]",
+        purpose: "the single-user server (same as omp-server)",
+        long: "  server [options]                       the single-user server, same as omp-server (options: omp-cli server --help)",
+    },
+    CommandHelp {
+        name: "worker",
+        synopsis: "[options]",
+        purpose: "the remote worker (same as omp-worker)",
+        long: "  worker [options]                       the remote worker, same as omp-worker (options: omp-cli worker --help)",
+    },
+    CommandHelp {
         name: "import-usd",
         synopsis: "<scene.usda> --out <model.json>",
         purpose: "convert an OpenUSD scene to a model",
@@ -550,6 +568,48 @@ fn usage_text() -> String {
 }
 
 /// Full help of one command: its entry of [`COMMANDS`], then the usage text of its own parser when it has one.
+/// Runs one of the service tools of the multi-call executable (`omp-cli stream | mcp | server | worker ...`): the
+/// `omp-<tool>` executable when one is installed next to this program, otherwise this executable again under that
+/// tool's name (`OMP_MULTICALL`), so the tools also work from a build tree that has only `omp-cli`.
+fn run_service_tool(tool: &str, rest: &[String]) -> ! {
+    let name = if cfg!(windows) { format!("omp-{tool}.exe") } else { format!("omp-{tool}") };
+    let sibling = crate::platform::roots().into_iter().map(|r| r.join(&name)).find(|p| p.exists());
+    let mut cmd = match sibling {
+        Some(p) => {
+            let mut c = std::process::Command::new(p);
+            c.env_remove("OMP_MULTICALL");
+            c
+        }
+        None => match std::env::current_exe() {
+            Ok(me) => {
+                let mut c = std::process::Command::new(me);
+                c.env("OMP_MULTICALL", tool);
+                c
+            }
+            Err(e) => {
+                eprintln!("cannot run {name}: this executable was not found ({e})");
+                std::process::exit(2)
+            }
+        },
+    };
+    cmd.args(rest);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        eprintln!("cannot run {name}: {e}");
+        std::process::exit(2)
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("cannot run {name}: {e}");
+            std::process::exit(2)
+        }
+    }
+}
+
 fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
@@ -2091,7 +2151,9 @@ pub fn main() {
         // `rom inspect -h` / `rom compile -h` have their own one-line usage in the subcommand
         let rom_sub = args.get(1).is_some_and(|a| a == "rom")
             && args.get(2).is_some_and(|a| matches!(a.as_str(), "inspect" | "compile"));
-        if !rom_sub {
+        // the service tools print their own help
+        let service = args.get(1).is_some_and(|a| matches!(a.as_str(), "stream" | "mcp" | "server" | "worker"));
+        if !rom_sub && !service {
             match args.get(1).and_then(|c| command_help(c)) {
                 Some(t) => println!("{t}"),
                 None => println!("{}", usage_text()),
@@ -3536,22 +3598,8 @@ pub fn main() {
                 std::process::exit(1);
             }
         },
-        Some("stream") => {
-            // `omp-cli stream <model> [--endpoint URI]... [--rate HZ] [--speed X] [--format json|bin|cdr] ...` is `omp-stream <model> ...`
-            let name = if cfg!(windows) { "omp-stream.exe" } else { "omp-stream" };
-            let exe = crate::platform::roots()
-                .into_iter()
-                .map(|r| r.join(name))
-                .find(|p| p.exists())
-                .unwrap_or_else(|| name.into());
-            match std::process::Command::new(&exe).env_remove("OMP_MULTICALL").args(&args[2..]).status() {
-                Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-                Err(e) => {
-                    eprintln!("cannot run {}: {e} (cargo build --release -p omp --bins)", exe.display());
-                    std::process::exit(2)
-                }
-            }
-        }
+        // `omp-cli stream|mcp|server|worker <arguments>` is `omp-stream|omp-mcp|omp-server|omp-worker <arguments>`
+        Some(tool @ ("stream" | "mcp" | "server" | "worker")) => run_service_tool(tool, &args[2..]),
         Some("worker-run") => match crate::cloud::run_cli(&args[2..]) {
             Ok(t) => print!("{t}"),
             Err(e) => {

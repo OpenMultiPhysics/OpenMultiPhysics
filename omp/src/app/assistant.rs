@@ -549,7 +549,7 @@ pub struct Assistant {
     jobs: Receiver<UiJob>,
     bridge: Option<Bridge>,
     bridge_err: Option<String>,
-    exe: String,
+    mcp_cmd: setup::McpCommand,
     copied: Option<String>,
     settings_msg: Option<String>,
     show_key: bool,
@@ -606,7 +606,7 @@ impl Assistant {
             jobs,
             bridge: None,
             bridge_err: None,
-            exe: setup::mcp_exe(),
+            mcp_cmd: setup::mcp_command(),
             copied: None,
             settings_msg: None,
             show_key: false,
@@ -2767,12 +2767,12 @@ impl Assistant {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("MCP server program:").strong());
-                ui.label(RichText::new(&self.exe).small().monospace());
+                ui.label(RichText::new(self.mcp_cmd.line()).small().monospace());
             });
             ui.label(RichText::new("Settings (provider, command, keys, MCP port) are on the Settings tab; this page only explains how to set things up.").small().weak());
             ui.add_space(4.0);
             let mut group = "";
-            for (si, sec) in setup::sections(&self.exe).into_iter().enumerate() {
+            for (si, sec) in setup::sections(&self.mcp_cmd).into_iter().enumerate() {
                 if sec.group != group {
                     group = sec.group;
                     ui.add_space(6.0);

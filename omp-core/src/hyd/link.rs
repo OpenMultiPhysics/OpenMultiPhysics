@@ -689,22 +689,7 @@ pub(crate) fn build(
 
     // ---- liquid lines: nodes joined by branches share one liquid, reference pressure and start temperature
     let nn = topo.members.len();
-    let mut parent: Vec<usize> = (0..nn).collect();
-    fn find(parent: &mut [usize], i: usize) -> usize {
-        let mut r = i;
-        while parent[r] != r {
-            r = parent[r];
-        }
-        r
-    }
-    for c in project.components.iter().filter(|c| super::is_hyd(&c.kind)) {
-        for (a, b) in super::branch_ends(c) {
-            if let (Some(na), Some(nb)) = (topo.node(c.id, a), topo.node(c.id, b)) {
-                let (ra, rb) = (find(&mut parent, na), find(&mut parent, nb));
-                parent[ra] = rb;
-            }
-        }
-    }
+    let line_of = topo.lines(project);
     #[derive(Clone)]
     struct Line {
         fluid: String,
@@ -714,7 +699,7 @@ pub(crate) fn build(
     let mut lines: HashMap<usize, Line> = HashMap::new();
     for c in project.components.iter().filter(|c| matches!(c.kind.as_str(), "hyd_tank" | "hyd_ambient")) {
         let Some(n) = topo.node(c.id, "node") else { continue };
-        let g = find(&mut parent, n);
+        let g = line_of.of(n);
         let p = P { comp: c, project, case };
         let e = ctxe(&c.name);
         let (t0, p0) = if c.kind == "hyd_tank" {
@@ -732,7 +717,7 @@ pub(crate) fn build(
     let mut node_fluid = vec![0usize; nn];
     let mut node_line: Vec<Line> = vec![];
     for (n, nf) in node_fluid.iter_mut().enumerate() {
-        let g = find(&mut parent, n);
+        let g = line_of.of(n);
         let l = lines.get(&g).cloned().unwrap_or(Line { fluid: "Water".into(), t0: 293.15, p0: P_ATM });
         let fi = match fluid_names.iter().position(|x| *x == l.fluid) {
             Some(i) => i,

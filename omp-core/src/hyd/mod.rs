@@ -30,35 +30,38 @@ use crate::comp_types::Domain;
 use crate::issue::Issue;
 use crate::library;
 use crate::model::{Component, Project, StudyKind, Value};
+use crate::nets::{Groups, NetSpec, Nets};
 use std::collections::HashMap;
 
-/// Nodes of the liquid wiring: every group of liquid interfaces joined by wires.
-pub struct Topo {
-    /// node index of a liquid interface (component id, interface)
-    pub node_of: HashMap<(u32, String), usize>,
-    /// the interfaces of every node
-    pub members: Vec<Vec<(u32, String)>>,
+/// Nodes of the liquid wiring: every group of liquid interfaces joined by wires (an unwired interface is a
+/// node of its own). Dereferences to the nets: `members` holds the interfaces of every node.
+pub struct Topo(Nets);
+
+impl std::ops::Deref for Topo {
+    type Target = Nets;
+    fn deref(&self) -> &Nets {
+        &self.0
+    }
 }
 
 impl Topo {
     /// Node of an interface.
     pub fn node(&self, comp: u32, interface: &str) -> Option<usize> {
-        self.node_of.get(&(comp, interface.to_string())).copied()
+        self.0.net(comp, interface)
     }
-}
 
-fn find(parent: &mut [usize], i: usize) -> usize {
-    let mut r = i;
-    while parent[r] != r {
-        r = parent[r];
+    /// Lines of the network: nodes joined through the branches of the hydraulic components.
+    pub fn lines(&self, p: &Project) -> Groups {
+        let mut pairs: Vec<(usize, usize)> = vec![];
+        for c in p.components.iter().filter(|c| is_hyd(&c.kind)) {
+            for (a, b) in branch_ends(c) {
+                if let (Some(na), Some(nb)) = (self.node(c.id, a), self.node(c.id, b)) {
+                    pairs.push((na, nb));
+                }
+            }
+        }
+        self.0.join(pairs)
     }
-    let mut j = i;
-    while parent[j] != r {
-        let next = parent[j];
-        parent[j] = r;
-        j = next;
-    }
-    r
 }
 
 /// Whether `c` is a fluid-domain inlet (`cfd_inlet` or `sph_inlet`) with a wired `liquid` interface.
@@ -71,37 +74,8 @@ pub fn is_liquid_domain_inlet(p: &Project, c: &crate::model::Component) -> bool 
 
 /// Groups the liquid interfaces of the model into nodes (an unwired interface is a node of its own).
 pub fn topology(p: &Project) -> Topo {
-    let mut keys: Vec<(u32, String)> = vec![];
-    for c in p.components.iter().filter(|c| is_hyd(&c.kind) || is_liquid_domain_inlet(p, c)) {
-        for i in library::interfaces_of(c) {
-            if i.domain == Domain::Liquid {
-                keys.push((c.id, i.name.clone()));
-            }
-        }
-    }
-    let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
-    let mut parent: Vec<usize> = (0..keys.len()).collect();
-    for con in &p.connections {
-        if let (Some(&a), Some(&b)) =
-            (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
-        {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            parent[ra] = rb;
-        }
-    }
-    let mut map: HashMap<usize, usize> = HashMap::new();
-    let mut members: Vec<Vec<(u32, String)>> = vec![];
-    let mut node_of = HashMap::new();
-    for (i, k) in keys.iter().enumerate() {
-        let r = find(&mut parent, i);
-        let g = *map.entry(r).or_insert_with(|| {
-            members.push(vec![]);
-            members.len() - 1
-        });
-        members[g].push(k.clone());
-        node_of.insert(k.clone(), g);
-    }
-    Topo { node_of, members }
+    let in_network = |p: &Project, c: &Component| is_hyd(&c.kind) || is_liquid_domain_inlet(p, c);
+    Topo(Nets::build(p, &NetSpec::new(Domain::Liquid).components(&in_network)))
 }
 
 /// Choice attribute of a component (stored value, else the default of the definition).
@@ -183,7 +157,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             .any(|x| (x.a.comp == id && x.a.interface == interface) || (x.b.comp == id && x.b.interface == interface))
     };
     // nodes joined through branches: one pressure level (and one liquid) per group
-    let mut parent: Vec<usize> = (0..topo.members.len()).collect();
+    let mut branch_pairs: Vec<(usize, usize)> = vec![];
     let mut has_branch = vec![false; topo.members.len()];
     let mut first_branch: HashMap<usize, u32> = HashMap::new();
     for c in p.components.iter().filter(|c| is_hyd(&c.kind)) {
@@ -200,8 +174,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             if let (Some(na), Some(nb)) = (topo.node(c.id, a), topo.node(c.id, b)) {
-                let (ra, rb) = (find(&mut parent, na), find(&mut parent, nb));
-                parent[ra] = rb;
+                branch_pairs.push((na, nb));
                 has_branch[na] = true;
                 has_branch[nb] = true;
                 first_branch.entry(na).or_insert(c.id);
@@ -216,13 +189,14 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
         }
     }
+    let lines = topo.join(branch_pairs);
     // references and liquids per group
     let mut refs: HashMap<usize, usize> = HashMap::new();
     let mut fluids: HashMap<usize, String> = HashMap::new();
     let mut fixed_at: HashMap<usize, u32> = HashMap::new();
     for c in p.components.iter().filter(|c| matches!(c.kind.as_str(), "hyd_tank" | "hyd_ambient")) {
         let Some(n) = topo.node(c.id, "node") else { continue };
-        let g = find(&mut parent, n);
+        let g = lines.of(n);
         let pressure_ref = match c.kind.as_str() {
             "hyd_tank" => true,
             _ => choice_of(c, "mode") == defs::AMBIENT_MODES[0],
@@ -255,7 +229,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     }
     for c in p.components.iter().filter(|c| is_liquid_domain_inlet(p, c)) {
         let Some(n) = topo.node(c.id, "liquid") else { continue };
-        let g = find(&mut parent, n);
+        let g = lines.of(n);
         *refs.entry(g).or_default() += 1;
         if let Some(other) = fixed_at.insert(n, c.id) {
             let name = p.comp(other).map(|o| o.name.clone()).unwrap_or_default();
@@ -271,7 +245,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         if !has_branch[n] {
             continue;
         }
-        let g = find(&mut parent, n);
+        let g = lines.of(n);
         if refs.get(&g).copied().unwrap_or(0) == 0 && !reported.contains(&g) {
             reported.push(g);
             err(

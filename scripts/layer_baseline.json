@@ -21,7 +21,8 @@
         "result",
         "scene",
         "telemetry",
-        "zipio"
+        "zipio",
+        "dsu"
       ]
     },
     {
@@ -36,7 +37,8 @@
         "materials",
         "migrate",
         "subassembly",
-        "docs"
+        "docs",
+        "nets"
       ]
     },
     {

@@ -19,6 +19,7 @@ use crate::comp_types::Domain;
 use crate::issue::Issue;
 use crate::library;
 use crate::model::{FnSpec, Project, StudyKind, Value};
+use crate::nets::{NetSpec, Nets};
 use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -116,69 +117,15 @@ enum Member {
     Sensor,
 }
 
-fn find(p: &mut [usize], i: usize) -> usize {
-    let mut r = i;
-    while p[r] != r {
-        r = p[r];
-    }
-    p[i] = r;
-    r
-}
-
-/// Groups of wired gas interfaces.
-struct GasNets {
-    net_of: HashMap<(u32, String), usize>,
-    members: Vec<Vec<(u32, String)>>,
-}
-
-impl GasNets {
-    fn new(project: &Project) -> GasNets {
-        GasNets::of(project, Domain::Gas)
-    }
-
-    /// Groups of wired interfaces of one domain (gas flow, or the control signals of the engine parts).
-    fn of(project: &Project, domain: Domain) -> GasNets {
-        let mut keys: Vec<(u32, String)> = vec![];
-        for c in project
-            .components
-            .iter()
-            .filter(|c| {
-                is_gas(&c.kind)
-                    || c.kind == crate::cfd::defs::INLET
-                    || c.kind == "th_reaction"
-                    || crate::electrochem::comps::is_live_gas_echem(project, c)
-            })
-        {
-            for pt in library::interfaces_of(c) {
-                if pt.domain == domain {
-                    keys.push((c.id, pt.name.clone()));
-                }
-            }
-        }
-        let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
-        let mut parent: Vec<usize> = (0..keys.len()).collect();
-        for con in &project.connections {
-            if let (Some(&i), Some(&j)) =
-                (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
-            {
-                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                parent[ri] = rj;
-            }
-        }
-        let mut root: HashMap<usize, usize> = HashMap::new();
-        let mut net_of = HashMap::new();
-        let mut members: Vec<Vec<(u32, String)>> = vec![];
-        for (i, k) in keys.iter().enumerate() {
-            let r = find(&mut parent, i);
-            let n = *root.entry(r).or_insert_with(|| {
-                members.push(vec![]);
-                members.len() - 1
-            });
-            members[n].push(k.clone());
-            net_of.insert(k.clone(), n);
-        }
-        GasNets { net_of, members }
-    }
+/// Groups of wired interfaces of one domain (gas flow, or the control signals of the engine parts).
+fn gas_nets(project: &Project, domain: Domain) -> Nets {
+    let in_network = |p: &Project, c: &crate::model::Component| {
+        is_gas(&c.kind)
+            || c.kind == crate::cfd::defs::INLET
+            || c.kind == "th_reaction"
+            || crate::electrochem::comps::is_live_gas_echem(p, c)
+    };
+    Nets::build(project, &NetSpec::new(domain).components(&in_network))
 }
 
 /// Face areas of a pipe of `n` cells.
@@ -793,7 +740,7 @@ pub(crate) fn build(
     }
 
     // ---------------------------------------------------------------- nodes
-    let nets = GasNets::new(project);
+    let nets = gas_nets(project, Domain::Gas);
     let mut node_of_net: Vec<Option<NodeRef>> = vec![None; nets.members.len()];
     let mut ambient: Option<usize> = None;
     let mut amb = |rt: &mut Runtime| -> usize {
@@ -1685,7 +1632,7 @@ pub(crate) fn build(
         }
     }
     // ---------------------------------------------------------------- pass 3: engine control
-    let sig = GasNets::of(project, Domain::Signal);
+    let sig = gas_nets(project, Domain::Signal);
     // the component (id) of `kind` whose `interface` shares the signal net of (id, interface)
     let peers = |id: u32, interface: &str, kind: &str, peer_interface: &str| -> Vec<u32> {
         sig.net_of
@@ -3142,7 +3089,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             "gas dynamics components take part in Transient and Steady State (acoustic) studies only".into(),
         );
     }
-    let nets = GasNets::new(p);
+    let nets = gas_nets(p, Domain::Gas);
     let wired = |id: u32, interface: &str| {
         nets.net_of.get(&(id, interface.to_string())).map(|n| nets.members[*n].len() > 1).unwrap_or(false)
     };
@@ -3243,7 +3190,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if txt(c, "comb").starts_with("Detailed") && !super::cantera::available() {
                     warn(out, id, "detailed kinetics need Cantera (scripts/build_cantera.sh): the global one-step model is used instead".into());
                 }
-                let sig = GasNets::of(p, Domain::Signal);
+                let sig = gas_nets(p, Domain::Signal);
                 let plugs: std::collections::HashSet<u32> = sig
                     .net_of
                     .get(&(c.id, "spark".to_string()))
@@ -3294,7 +3241,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if !pos("a_in") || !pos("a_ex") || !pos("cd_in") || !pos("cd_ex") {
                     err(out, id, "intake and exhaust port areas and discharge coefficients must be positive".into());
                 }
-                let sig = GasNets::of(p, Domain::Signal);
+                let sig = gas_nets(p, Domain::Signal);
                 let plugs: std::collections::HashSet<u32> = sig
                     .net_of
                     .get(&(c.id, "spark".to_string()))
@@ -3333,7 +3280,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "gas_spark_plug" | "gas_fuel_injector" => {
-                let sig = GasNets::of(p, Domain::Signal);
+                let sig = gas_nets(p, Domain::Signal);
                 let targets: std::collections::HashSet<u32> = sig
                     .net_of
                     .get(&(c.id, "cyl".to_string()))
@@ -3365,7 +3312,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "gas_throttle" => {
-                let sig = GasNets::of(p, Domain::Signal);
+                let sig = gas_nets(p, Domain::Signal);
                 let ecu = sig.net_of.get(&(c.id, "cmd".to_string())).is_some_and(|n| sig.members[*n].len() > 1);
                 if txt(c, "control").starts_with("ECU") && !ecu {
                     err(out, id, "position from the ECU, but 'cmd' is not wired to an ECU 'throttle' interface".into());

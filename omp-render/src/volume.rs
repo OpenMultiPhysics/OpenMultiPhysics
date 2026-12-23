@@ -18,7 +18,7 @@ use super::accel::RenderSpace;
 use super::device::RenderDevice;
 use super::pt_scene::srgb_to_linear;
 use super::scene::apply_cmap;
-use super::util::buffer_with;
+use super::util::{buffer_with, float_texture_entry};
 use omp_core::cfd::viz::{DomainViz, LiquidAppearance};
 use omp_core::mag::viz::Mag3dViz;
 use rayon::prelude::*;
@@ -2279,15 +2279,8 @@ pub struct VolumeBinding {
 impl VolumeBinding {
     /// Layout entries of the bindings `first`, `first + 1` (textures) and `first + 2` (uniform).
     pub fn layout_entries(first: u32) -> [wgpu::BindGroupLayoutEntry; 3] {
-        let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D3,
-                multisampled: false,
-            },
-            count: None,
+        let tex = |binding: u32| {
+            float_texture_entry(binding, wgpu::ShaderStages::COMPUTE, false, wgpu::TextureViewDimension::D3)
         };
         [
             tex(first),

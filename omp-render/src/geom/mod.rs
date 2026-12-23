@@ -27,7 +27,7 @@ pub mod select;
 
 use super::device::RenderDevice;
 use super::scene::RenderScene;
-use super::util::{buffer_empty, buffer_with};
+use super::util::{buffer_empty, buffer_with, storage_entry, uniform_entry};
 use bytemuck::{Pod, Zeroable};
 use meshlet::{MeshletCache, MeshletParams, Meshlets, build_meshlets};
 use std::sync::Arc;
@@ -287,19 +287,9 @@ impl FrameUniforms {
 
     /// Bind group layout entries 0 and 10 of the fragment shader (and the vertex stage for the matrix).
     pub fn draw_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
-        let uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         vec![
-            uniform(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
-            uniform(10, wgpu::ShaderStages::FRAGMENT),
+            uniform_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+            uniform_entry(10, wgpu::ShaderStages::FRAGMENT),
         ]
     }
 
@@ -531,20 +521,7 @@ impl GeoGpu {
     /// Bind group layout entries 0..6 shared by the CX and MS shaders, visible to `vis`.
     pub fn common_layout_entries(vis: wgpu::ShaderStages) -> Vec<wgpu::BindGroupLayoutEntry> {
         (0..7u32)
-            .map(|b| wgpu::BindGroupLayoutEntry {
-                binding: b,
-                visibility: vis,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if b == 0 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage { read_only: true }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
+            .map(|b| if b == 0 { uniform_entry(b, vis) } else { storage_entry(b, vis, true) })
             .collect()
     }
 

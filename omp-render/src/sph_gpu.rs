@@ -1,6 +1,7 @@
 //! Native `wgpu` GPU compute backend for DFSPH pressure/divergence solves (`omp-render::sph_gpu`).
 
 use omp_core::sph::gpu::{DfsphGpuInput, SphGpuBackend, SphGpuWork};
+use crate::util::buffer_entry;
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock, mpsc};
 
@@ -465,12 +466,7 @@ fn init_ctx() -> Result<SphGpuCtx, String> {
     let queue = rd.queue.clone();
     let name = rd.adapter_info().name.clone();
 
-    let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
-        count: None,
-    };
+    let entry = |binding: u32, ty: wgpu::BufferBindingType| buffer_entry(binding, wgpu::ShaderStages::COMPUTE, ty);
     let uni = wgpu::BufferBindingType::Uniform;
     let ro = wgpu::BufferBindingType::Storage { read_only: true };
     let rw = wgpu::BufferBindingType::Storage { read_only: false };

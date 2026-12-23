@@ -9,7 +9,7 @@ use super::cx::{TriDraw, VERTEX_STRIDE, begin_draw_pass};
 use super::ms::{FragGroup, frag_wgsl, mesh_grid, mesh_pipeline};
 use super::{DRAW_WGSL, FrameUniforms, pack_color, source};
 use crate::device::RenderDevice;
-use crate::util::{buffer_empty, buffer_with, read_buffer, with_error_scopes};
+use crate::util::{buffer_empty, buffer_with, read_buffer, storage_entry, uniform_entry, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 
@@ -171,33 +171,11 @@ impl ExpandGpu {
     }
 }
 
-fn ro_storage(binding: u32, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: vis,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
 fn input_layout_entries(vis: wgpu::ShaderStages) -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        },
-        ro_storage(2, vis),
-        ro_storage(3, vis),
+        uniform_entry(1, vis),
+        storage_entry(2, vis, true),
+        storage_entry(3, vis, true),
     ]
 }
 
@@ -225,16 +203,7 @@ impl ExpandCx {
     pub fn new(rd: &RenderDevice) -> Result<Self, String> {
         let vis = wgpu::ShaderStages::COMPUTE;
         let mut entries = input_layout_entries(vis);
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 8,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        });
+        entries.push(storage_entry(8, vis, false));
         let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("expand cx bgl"),
             entries: &entries,
@@ -355,16 +324,7 @@ impl ExpandMs {
             return Err("the device was created without mesh shaders".into());
         }
         let mesh = wgpu::ShaderStages::MESH;
-        let mut entries = vec![wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: mesh,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }];
+        let mut entries = vec![uniform_entry(0, mesh)];
         entries.extend(input_layout_entries(mesh));
         let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("expand ms bgl"),

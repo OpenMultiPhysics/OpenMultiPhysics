@@ -17,7 +17,7 @@ use super::pt_scene::{
     self, DataLayout, HdriCdf, LightDerived, MaterialKind, NONE, PtBuildStats, PtCpu, PtGeometry, PtLighting,
     assemble_data, cmap_lut, comp_tables, linear_to_srgb,
 };
-use super::util::{buffer_empty, buffer_with, read_buffer, with_error_scopes};
+use super::util::{buffer_empty, buffer_with, float_texture_entry, read_buffer, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -956,16 +956,7 @@ impl PathTracer {
             entry(9, rw, false, None),
         ];
         v.extend(super::volume::VolumeBinding::layout_entries(11));
-        v.push(wgpu::BindGroupLayoutEntry {
-            binding: 14,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2Array,
-                multisampled: false,
-            },
-            count: None,
-        });
+        v.push(float_texture_entry(14, wgpu::ShaderStages::COMPUTE, true, wgpu::TextureViewDimension::D2Array));
         v.push(wgpu::BindGroupLayoutEntry {
             binding: 15,
             visibility: wgpu::ShaderStages::COMPUTE,

@@ -19,7 +19,7 @@ use super::export::{BackendImage, CpuRaster, StillBackend, StillRequest};
 use super::geom::lut_of;
 use super::project::{Cam, project};
 use super::scene::{BG_ID, RenderScene, WorldTri};
-use super::util::with_error_scopes;
+use super::util::{uniform_entry, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use ecolor::Color32;
 use emath::Pos2;
@@ -214,13 +214,7 @@ impl GpuRaster {
         let dev = &rd.device;
         let (pipes, bgl) = with_error_scopes(rd, || {
             let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("geom_raster"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-            let uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            };
-            let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("raster"), entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), uniform(1, wgpu::ShaderStages::FRAGMENT)] });
+            let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("raster"), entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), uniform_entry(1, wgpu::ShaderStages::FRAGMENT)] });
             let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
             let tri_attr = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4, 3 => Float32, 4 => Uint32, 5 => Float32x2, 6 => Uint32];
             let sph_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x4, 5 => Unorm8x4, 6 => Unorm8x4, 7 => Uint32];

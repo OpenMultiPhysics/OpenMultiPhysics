@@ -19,7 +19,7 @@
 
 use super::device::RenderDevice;
 use super::pt::PtCamera;
-use super::util::{buffer_empty, with_error_scopes};
+use super::util::{buffer_empty, storage_entry, with_error_scopes};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::num::NonZeroU64;
@@ -168,19 +168,6 @@ struct Kernel {
     pipe: wgpu::ComputePipeline,
 }
 
-fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
 fn params_entry() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -203,7 +190,7 @@ impl Kernel {
         storage_ro: &[bool],
     ) -> Result<Kernel, String> {
         let mut entries = vec![params_entry()];
-        entries.extend(storage_ro.iter().enumerate().map(|(k, ro)| storage(k as u32 + 1, *ro)));
+        entries.extend(storage_ro.iter().enumerate().map(|(k, ro)| storage_entry(k as u32 + 1, wgpu::ShaderStages::COMPUTE, *ro)));
         let source = format!("{COMMON}\n{kernel_src}");
         with_error_scopes(rd, || {
             let bgl = rd

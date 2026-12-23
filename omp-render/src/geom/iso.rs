@@ -11,7 +11,7 @@ use super::cx::{TriDraw, VERTEX_STRIDE, begin_draw_pass};
 use super::ms::{FragGroup, frag_wgsl, mesh_grid, mesh_pipeline};
 use super::{DRAW_WGSL, FrameUniforms, source};
 use crate::device::RenderDevice;
-use crate::util::{buffer_empty, read_buffer, with_error_scopes};
+use crate::util::{buffer_empty, float_texture_entry, read_buffer, storage_entry, uniform_entry, with_error_scopes};
 use crate::volume::{VolumeGpu, VolumeGrid};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
@@ -79,50 +79,10 @@ pub struct IsoStats {
 
 fn volume_layout_entries(vis: wgpu::ShaderStages) -> Vec<wgpu::BindGroupLayoutEntry> {
     vec![
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 2,
-            visibility: vis,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D3,
-                multisampled: false,
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 3,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        },
+        uniform_entry(1, vis),
+        float_texture_entry(2, vis, false, wgpu::TextureViewDimension::D3),
+        storage_entry(3, vis, true),
     ]
-}
-
-fn rw_storage(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: false },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
 }
 
 fn volume_bind_entries<'a>(params: &'a wgpu::Buffer, vol: &'a VolumeGpu) -> Vec<wgpu::BindGroupEntry<'a>> {
@@ -167,8 +127,8 @@ impl IsoCx {
         }
         let vis = wgpu::ShaderStages::COMPUTE;
         let mut entries = volume_layout_entries(vis);
-        entries.push(rw_storage(8, vis));
-        entries.push(rw_storage(9, vis));
+        entries.push(storage_entry(8, vis, false));
+        entries.push(storage_entry(9, vis, false));
         let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iso cx bgl"),
             entries: &entries,
@@ -338,18 +298,9 @@ impl IsoMs {
         let grid = mesh_grid(rd, n_bricks(vol))
             .ok_or_else(|| format!("{} bricks exceed the mesh-shader dispatch limits", n_bricks(vol)))?;
         let task_mesh = wgpu::ShaderStages::TASK | wgpu::ShaderStages::MESH;
-        let mut entries = vec![wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: task_mesh,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }];
+        let mut entries = vec![uniform_entry(0, task_mesh)];
         entries.extend(volume_layout_entries(task_mesh));
-        entries.push(rw_storage(9, wgpu::ShaderStages::TASK));
+        entries.push(storage_entry(9, wgpu::ShaderStages::TASK, false));
         let bgl = rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iso ms bgl"),
             entries: &entries,

@@ -7,7 +7,7 @@
 use super::cx::begin_draw_pass;
 use super::{COMMON_WGSL, DRAW_WGSL, FRAG_WGSL, FrameUniforms, GeoGpu, source};
 use crate::device::RenderDevice;
-use crate::util::{buffer_empty, read_buffer, with_error_scopes};
+use crate::util::{buffer_empty, read_buffer, storage_entry, uniform_entry, with_error_scopes};
 use std::borrow::Cow;
 
 const MS_WGSL: &str = include_str!("../shaders/geom_ms.wgsl");
@@ -22,16 +22,7 @@ pub struct FragGroup {
 
 impl FragGroup {
     pub fn new(rd: &RenderDevice) -> Self {
-        let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let uniform = |binding: u32| uniform_entry(binding, wgpu::ShaderStages::FRAGMENT);
         Self {
             layout: rd.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("mesh fragment bgl"),
@@ -162,16 +153,7 @@ impl Ms {
             return Err("the device was created without mesh shaders".into());
         }
         let mut entries = GeoGpu::common_layout_entries(wgpu::ShaderStages::TASK | wgpu::ShaderStages::MESH);
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 9,
-            visibility: wgpu::ShaderStages::TASK,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        });
+        entries.push(storage_entry(9, wgpu::ShaderStages::TASK, false));
         let bgl = rd
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ms bgl"), entries: &entries });

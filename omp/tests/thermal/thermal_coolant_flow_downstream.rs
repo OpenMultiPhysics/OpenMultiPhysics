@@ -41,7 +41,7 @@ fn thermal_coolant_flow_downstream() {
     let exact = tin + pw / g * (1.0 - (-res.time[k] / tau).exp());
     assert!((t[k] - exact).abs() < 0.01 * pw / g, "T(τ) = {} vs {exact}", t[k]);
     assert!((t.last().unwrap() - (tin + pw / g)).abs() < 0.01, "{}", t.last().unwrap());
-    assert!(rel(last(&res, "Out", "flow rate"), lpm) < 1e-9);
+    assert_rel_below(last(&res, "Out", "flow rate"), lpm, 1e-9, "outlet flow rate vs lpm");
     let s = run(&build(StudyKind::Static), 0);
     assert!((last(&s, "M", "temperature") - (tin + pw / g)).abs() < 1e-6);
 }

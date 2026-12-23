@@ -33,6 +33,11 @@ fn thermal_radiation_convection_steady_state() {
     let t = last(&r, "Q", "temperature");
     let sigma = 5.670374419e-8;
     let balance = h * area * (t - tinf) + eps * sigma * area * (t.powi(4) - tinf.powi(4));
-    assert!(rel(balance, pw) < 1e-6, "T = {t}: {balance} W");
-    assert!(rel(last(&r, "Conv", "heat flow") + last(&r, "Rad", "heat flow"), pw) < 1e-6);
+    assert_rel_below(balance, pw, 1e-6, &format!("T = {t}: energy balance"));
+    assert_rel_below(
+        last(&r, "Conv", "heat flow") + last(&r, "Rad", "heat flow"),
+        pw,
+        1e-6,
+        "Conv + Rad heat flow vs source power",
+    );
 }

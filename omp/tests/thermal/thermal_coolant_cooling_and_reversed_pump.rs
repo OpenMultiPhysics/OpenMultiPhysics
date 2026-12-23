@@ -91,9 +91,11 @@ fn thermal_coolant_cooling_and_reversed_pump() {
         tqc < 0.0 && tqw > 0.0 && (tqc + tqw).abs() < 1e-9,
         "load torques {tqc} N m and {tqw} N m oppose the rotation"
     );
-    assert!(
-        rel(tqw.abs(), 60.0 / (3000.0 * std::f64::consts::PI / 30.0)) < 1e-4,
-        "torque magnitude {tqw} N m vs P_rated / omega_rated"
+    assert_rel_below(
+        tqw.abs(),
+        60.0 / (3000.0 * std::f64::consts::PI / 30.0),
+        1e-4,
+        "torque magnitude vs P_rated / omega_rated",
     );
     let (qc, qw) = (last(&r, "CoolPump", "flow rate"), last(&r, "WarmPump", "flow rate"));
     assert!(
@@ -101,21 +103,22 @@ fn thermal_coolant_cooling_and_reversed_pump() {
         "signed flow rates {qc} and {qw} L/min"
     );
     let q_ret = last(&r, "WarmReturn", "flow rate");
-    assert!(rel(q_ret, -6.0) < 1e-3, "follower WarmReturn must reverse flow with WarmPump: {q_ret} L/min");
+    assert_rel_below(q_ret, -6.0, 1e-3, "follower WarmReturn must reverse flow with WarmPump [L/min]");
     // |torque| x |omega| = shaft power; shaft energy = integral of the pump power
     for (tag, shaft) in [("Cool", "CoolSpindle"), ("Warm", "WarmSpindle")] {
         let w = channel(&r, shaft, "speed");
         let pw = channel(&r, &format!("{tag}Pump"), "shaft power");
         let tq = last(&r, &format!("{tag}Pump"), "load torque");
         let om = last(&r, &format!("{tag}Pump"), "speed") * std::f64::consts::PI / 30.0;
-        assert!(
-            rel(tq.abs() * om.abs(), *pw.last().unwrap()) < 1e-9,
-            "{tag}: torque {tq} N m, speed {om} rad/s, power {} W",
-            pw.last().unwrap()
+        assert_rel_below(
+            tq.abs() * om.abs(),
+            *pw.last().unwrap(),
+            1e-9,
+            &format!("{tag}: torque {tq} N m, speed {om} rad/s, power"),
         );
         let ke = 0.5 * 1000.0 * (w[0] * w[0] - w[n - 1] * w[n - 1]);
         let e_pump: f64 = (1..n).map(|i| pw[i] * (r.time[i] - r.time[i - 1])).sum();
-        assert!(rel(ke, e_pump) < 3e-3, "{tag}: shaft lost {ke} J, pump took {e_pump} J");
+        assert_rel_below(ke, e_pump, 3e-3, &format!("{tag}: shaft energy lost vs pump energy"));
     }
 }
 
@@ -185,7 +188,7 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
         let end_exact = 400.0 - 80.0 * (-10.0 / (C / G)).exp();
         assert!((tv - end_exact).abs() < 0.05, "{vol}: settled at {tv} K vs reversed-donor exact {end_exact} K");
         let q_flow = last(&r, link_in, "flow rate");
-        assert!(rel(q_flow, -6.0) < 1e-3, "{link_in}: expected -6 L/min, got {q_flow}");
+        assert_rel_below(q_flow, -6.0, 1e-3, &format!("{link_in}: flow [L/min] vs -6"));
         // Steady-state energy balance across the stream: Drain supplies G*(400 - 273.15), Inlet absorbs G*(T_vol - 273.15)
         let q_drain_in = last(&r, drain, "heat flow in");
         let q_inlet_out = last(&r, inlet, "heat flow out");
@@ -195,7 +198,7 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
             h_in < 0.0 && h_out < 0.0,
             "{link_in}/{link_out}: reversed enthalpy flows must be negative ({h_in}, {h_out} W)"
         );
-        assert!(rel(q_drain_in, G * (400.0 - 273.15)) < 2e-3, "{drain}: heat flow in {q_drain_in} W");
-        assert!(rel(q_inlet_out, G * (tv - 273.15)) < 2e-3, "{inlet}: heat flow out {q_inlet_out} W");
+        assert_rel_below(q_drain_in, G * (400.0 - 273.15), 2e-3, &format!("{drain}: heat flow in"));
+        assert_rel_below(q_inlet_out, G * (tv - 273.15), 2e-3, &format!("{inlet}: heat flow out"));
     }
 }

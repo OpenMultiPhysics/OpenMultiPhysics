@@ -49,16 +49,8 @@ fn motor_driven_pump_operating_point() {
     let c2 = p_r / w_r.powi(3);
     let w = (-(k * k / ra) + ((k * k / ra).powi(2) + 4.0 * c2 * k * v / ra).sqrt()) / (2.0 * c2);
     let rpm = last(&r, "Pump", "speed");
-    assert!(
-        rel(rpm, w * 30.0 / std::f64::consts::PI) < 0.01,
-        "pump speed {rpm} rpm vs {}",
-        w * 30.0 / std::f64::consts::PI
-    );
-    assert!(rel(last(&r, "Pump", "flow rate"), q_r * w / w_r) < 0.01, "flow {}", last(&r, "Pump", "flow rate"));
-    assert!(rel(last(&r, "Return", "flow rate"), q_r * w / w_r) < 0.01, "follower flow");
-    assert!(
-        rel(last(&r, "Pump", "shaft power"), p_r * (w / w_r).powi(3)) < 0.03,
-        "shaft power {}",
-        last(&r, "Pump", "shaft power")
-    );
+    assert_rel_below(rpm, w * 30.0 / std::f64::consts::PI, 0.01, "pump speed [rpm] vs ω·30/π");
+    assert_rel_below(last(&r, "Pump", "flow rate"), q_r * w / w_r, 0.01, "pump flow vs q_r·w/w_r");
+    assert_rel_below(last(&r, "Return", "flow rate"), q_r * w / w_r, 0.01, "follower flow");
+    assert_rel_below(last(&r, "Pump", "shaft power"), p_r * (w / w_r).powi(3), 0.03, "shaft power");
 }

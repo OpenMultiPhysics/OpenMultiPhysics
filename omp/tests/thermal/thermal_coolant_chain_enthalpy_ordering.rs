@@ -53,7 +53,7 @@ fn thermal_coolant_chain_enthalpy_ordering() {
     assert!((t1 - 302.0).abs() < 1e-6 && (t2 - 303.0).abs() < 1e-6, "T1 = {t1} K, T2 = {t2} K vs 302 K, 303 K");
     let h = |c: &str| last(&r, c, "enthalpy flow (rel. 0 °C)");
     for (c, t) in [("In", 300.0), ("Mid", 302.0), ("Out", 303.0)] {
-        assert!(rel(h(c), g * (t - 273.15)) < 1e-6, "{c}: enthalpy flow {} W vs {} W", h(c), g * (t - 273.15));
+        assert_rel_below(h(c), g * (t - 273.15), 1e-6, &format!("{c}: enthalpy flow"));
     }
     assert!(
         (h("Mid") - h("In") - 800.0).abs() < 1e-4 && (h("Out") - h("Mid") - 400.0).abs() < 1e-4,
@@ -63,7 +63,7 @@ fn thermal_coolant_chain_enthalpy_ordering() {
     );
     let net = last(&r, "Drain", "heat flow out") + last(&r, "Inlet", "heat flow out");
     assert!((net - 1200.0).abs() < 1e-4, "net heat absorbed by the fixed temperatures {net} W vs 1200 W");
-    assert!(rel(last(&r, "Out", "flow rate"), 6.0) < 1e-9);
+    assert_rel_below(last(&r, "Out", "flow rate"), 6.0, 1e-9, "outlet flow rate");
 
     // ordering: no heat in M2 leaves M1 untouched
     let r0 = run(&chain(0.0, 1.0), 0);
@@ -80,5 +80,5 @@ fn thermal_coolant_chain_enthalpy_ordering() {
         (h1 - 304.0).abs() < 1e-6 && (h2 - 306.0).abs() < 1e-6,
         "half speed: T1 = {h1} K, T2 = {h2} K vs 304 K, 306 K"
     );
-    assert!(rel(last(&rh, "Out", "flow rate"), 3.0) < 1e-9, "flow rate {}", last(&rh, "Out", "flow rate"));
+    assert_rel_below(last(&rh, "Out", "flow rate"), 3.0, 1e-9, "outlet flow rate");
 }

@@ -41,5 +41,5 @@ fn pin_fin_heat_flow_matches_tanh() {
     let m = (h * per / (k * area)).sqrt();
     let exact = (h * per * k * area).sqrt() * 50.0 * (m * l).tanh();
     println!("base heat flow {q} W vs {exact} W (mL = {})", m * l);
-    assert!(rel(q, exact) < 2e-3, "{q} vs {exact}");
+    assert_rel_below(q, exact, 2e-3, "fin base heat flow vs closed form");
 }

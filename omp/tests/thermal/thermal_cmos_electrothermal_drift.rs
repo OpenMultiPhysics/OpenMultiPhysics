@@ -74,11 +74,7 @@ fn electrothermal_self_heating_nmos_npn_diode() {
 
     let dt_k = t_die_k - t_amb_k;
     assert!(dt_k > 10.0, "Expected substantial NMOS self-heating ΔT > 10 K, got {dt_k:.2} K");
-    assert!(
-        rel(dt_k, p_hot_w * r_th) < 1e-4,
-        "NMOS steady energy balance ΔT={dt_k:.4} K vs P·R_th={:.4} K",
-        p_hot_w * r_th
-    );
+    assert_rel_below(dt_k, p_hot_w * r_th, 1e-4, "NMOS steady energy balance: ΔT vs P·R_th");
     assert!((tj_hot_c - (t_die_k - 273.15)).abs() < 1e-3);
     assert!(
         (id_hot - id_iso).abs() / id_iso > 0.02,
@@ -92,7 +88,7 @@ fn electrothermal_self_heating_nmos_npn_diode() {
     ep.ad = 3.0 * ep.w * ep.l;
     ep.as_ = 3.0 * ep.w * ep.l;
     let ev_hot = ep.eval([1.8, 1.8, 0.0, 0.0], tj_hot_c);
-    assert!(rel(id_hot, ev_hot.ids) < 1e-4, "Ids={id_hot:.6e} vs EKV(Tj)={:.6e}", ev_hot.ids);
+    assert_rel_below(id_hot, ev_hot.ids, 1e-4, "Ids vs EKV(Tj)");
 
     // Transient reaches the same coupled steady state (tau = R_th * C_th = 0.5 s)
     let mut p_tr = build_nmos(r_th, true);
@@ -132,7 +128,7 @@ fn electrothermal_self_heating_nmos_npn_diode() {
     let pq_w = last(&rq, "Q1", "power");
     let dt_q = last(&rq, "PkgQ", "temperature") - t_amb_k;
     assert!(dt_q > 5.0, "NPN self-heating ΔT={dt_q:.2} K");
-    assert!(rel(dt_q, pq_w * r_th_bjt) < 1e-4, "NPN ΔT={dt_q:.4} K vs P·R_th={:.4} K", pq_w * r_th_bjt);
+    assert_rel_below(dt_q, pq_w * r_th_bjt, 1e-4, "NPN ΔT vs P·R_th");
 
     // 3. Shockley el_diode self-heating into th_mass + th_convection (R_th = 100 K/W)
     let r_th_d = 100.0;
@@ -166,5 +162,5 @@ fn electrothermal_self_heating_nmos_npn_diode() {
     let pd_w = last(&rd, "D1", "power");
     let dt_d = last(&rd, "PkgD", "temperature") - t_amb_k;
     assert!(dt_d > 5.0, "Diode self-heating ΔT={dt_d:.2} K");
-    assert!(rel(dt_d, pd_w * r_th_d) < 1e-4, "Diode ΔT={dt_d:.4} K vs P·R_th={:.4} K", pd_w * r_th_d);
+    assert_rel_below(dt_d, pd_w * r_th_d, 1e-4, "Diode ΔT vs P·R_th");
 }

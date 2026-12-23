@@ -54,8 +54,8 @@ fn thermal_radiation_two_node_exchange() {
     let r = run(&p, 0);
     let (s, e) = (last(&r, "S", "temperature"), last(&r, "E", "temperature"));
     assert!((s - ts).abs() < 1e-3 && (e - te).abs() < 1e-3, "T_s = {s} K, T_e = {e} K vs {ts} K, {te} K");
-    assert!(rel(last(&r, "Rad", "heat flow"), pw) < 1e-6, "radiation carries {} W", last(&r, "Rad", "heat flow"));
-    assert!(rel(last(&r, "Air", "heat flow"), pw) < 1e-6, "convection carries {} W", last(&r, "Air", "heat flow"));
+    assert_rel_below(last(&r, "Rad", "heat flow"), pw, 1e-6, "radiation carries");
+    assert_rel_below(last(&r, "Air", "heat flow"), pw, 1e-6, "convection carries");
     // only ε·F matters
     let r2 = run(&model(0.4, 1.0, StudyKind::Static), 0);
     assert!(

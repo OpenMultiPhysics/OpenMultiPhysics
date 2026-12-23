@@ -207,16 +207,8 @@ fn two_node_driven_radiation_to_ambient_matches_rk4_and_steady_state() {
     let r_stat = run(&build(StudyKind::Static), 0);
     let t1_stat = last(&r_stat, "M1", "temperature");
     let t2_stat = last(&r_stat, "M2", "temperature");
-    assert!(
-        rel(t1_stat, t1_inf) < 1e-8,
-        "steady T1 = {t1_stat:.8} K vs analytic {t1_inf:.8} K (rel = {:.3e})",
-        rel(t1_stat, t1_inf)
-    );
-    assert!(
-        rel(t2_stat, t2_inf) < 1e-8,
-        "steady T2 = {t2_stat:.8} K vs analytic {t2_inf:.8} K (rel = {:.3e})",
-        rel(t2_stat, t2_inf)
-    );
+    assert_rel_below(t1_stat, t1_inf, 1e-8, "steady T1 vs analytic");
+    assert_rel_below(t2_stat, t2_inf, 1e-8, "steady T2 vs analytic");
 
     // 2. Transient trajectory vs 4th-order RK4 reference ODE.
     let r_tr = run(&build(StudyKind::Transient), 0);

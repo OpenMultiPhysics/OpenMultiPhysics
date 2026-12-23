@@ -13,6 +13,7 @@
 //! m = (2 g rho^2 beta Q dz A^2 / (cp K))^(1/3) = 13.198916 kg/s (rho 990, beta 4e-4, cp 4180),
 //! 10.653543 kg/s (rho 998.2, beta 2.07e-4, cp 4182) and 17.842177 kg/s (rho 740, beta 2.2e-3, cp 5200).
 
+use crate::common::assert_rel_below;
 use crate::support::{channel, curve, metric, single_comp_project};
 use omp::mhd::comps::{PK_MODES, TH_POINT_KINETICS, defs, run_standalone, validate};
 use omp::mhd::point_kinetics::{KEEPIN_U235_6GROUP, ThermosyphonConfig, prompt_jump_ratio};
@@ -57,7 +58,7 @@ fn th_point_kinetics_prompt_jump_feedback_and_thermosyphon() {
     let m_ss_exact = balanced_flow(990.0, 4.0e-4, 4180.0, 1.0e6, geo.delta_z_m, geo.flow_area_m2, geo.k_loss_total);
     assert!((m_ss_exact - 13.198916).abs() < 1e-5, "balance solver {m_ss_exact} vs hand value 13.198916 kg/s");
     let m_ss_rep = metric(&r_fb, "PkLoop", "analytical steady-state flow");
-    assert!((m_ss_rep - m_ss_exact).abs() / m_ss_exact < 1e-12, "m_ss {m_ss_rep} != {m_ss_exact}");
+    assert_rel_below(m_ss_rep, m_ss_exact, 1e-12, "m_ss");
     assert!(t_ch.iter().all(|&t| t > 300.0 && t.is_finite()));
     assert!(m_ch.iter().all(|&m| m > 0.0 && m.is_finite()));
 
@@ -72,7 +73,7 @@ fn th_point_kinetics_prompt_jump_feedback_and_thermosyphon() {
     let n_eq = metric(&r_eq, "PkZero", "final normalized power");
     let m_eq = metric(&r_eq, "PkZero", "final natural circulation flow");
     assert!((n_eq - 1.0).abs() < 1e-10, "zero-reactivity steady power drifted: {n_eq}");
-    assert!((m_eq - m_ss_exact).abs() / m_ss_exact < 1e-10, "steady flow drifted: {m_eq} vs {m_ss_exact}");
+    assert_rel_below(m_eq, m_ss_exact, 1e-10, "steady flow vs m_ss");
 
     // 3. Zero-feedback +0.25$ prompt jump vs analytical beta / (beta - rho) = 4/3
     let p_nofb = single_comp_project(
@@ -93,10 +94,7 @@ fn th_point_kinetics_prompt_jump_feedback_and_thermosyphon() {
     assert!((metric(&r_nofb, "PkNoFb", "prompt jump ratio") - pj_exact).abs() < 1e-12);
     // At t = 0.05 s (5 steps, well after prompt time Lambda/(beta-rho) ~ 0.01 s, before delayed growth)
     let n_after_jump = channel(&r_nofb, "PkNoFb", "normalized power")[5];
-    assert!(
-        (n_after_jump - pj_exact).abs() / pj_exact < 0.03,
-        "prompt-jump n(0.05s) = {n_after_jump:.4} vs analytical {pj_exact:.4}"
-    );
+    assert_rel_below(n_after_jump, pj_exact, 0.03, "prompt-jump n(0.05s) vs analytical");
 
     // 4. Negative feedback turns over power compared to zero-feedback growth
     let n_fb_end = metric(&r_fb, "PkLoop", "final normalized power");
@@ -152,7 +150,7 @@ fn th_point_kinetics_fluid_interface_imports_coolant_properties_and_temp() {
     let m_w_exact = balanced_flow(998.2, 2.07e-4, 4182.0, 1.0e6, geo.delta_z_m, geo.flow_area_m2, geo.k_loss_total);
     assert!((m_w_exact - 10.653543).abs() < 1e-5, "balance solver {m_w_exact} vs hand value 10.653543 kg/s");
     let m_w_got = metric(&r_w, "PkWater", "final natural circulation flow");
-    assert!((m_w_got - m_w_exact).abs() / m_w_exact < 1e-10, "water preset flow {m_w_got} != analytical {m_w_exact}");
+    assert_rel_below(m_w_got, m_w_exact, 1e-10, "water preset flow vs analytical");
     assert!((metric(&r_w, "PkWater", "coolant density") - 998.2).abs() < 1e-9);
     assert!((metric(&r_w, "PkWater", "coolant thermal expansion") - 2.07e-4).abs() < 1e-12);
     // Equilibrium cold-leg T_c0 = T_sink + P0/UA = 293.15 + 20 = 313.15 K, T_hot = T_c0 + P0/(m*cp)
@@ -193,7 +191,7 @@ fn th_point_kinetics_fluid_interface_imports_coolant_properties_and_temp() {
     let m_h_exact = balanced_flow(740.0, 2.2e-3, 5200.0, 1.0e6, geo.delta_z_m, geo.flow_area_m2, geo.k_loss_total);
     assert!((m_h_exact - 17.842177).abs() < 1e-5, "balance solver {m_h_exact} vs hand value 17.842177 kg/s");
     let m_h_got = metric(&r_h, "PkHot", "final natural circulation flow");
-    assert!((m_h_got - m_h_exact).abs() / m_h_exact < 1e-10, "hot coolant flow {m_h_got} != analytical {m_h_exact}");
+    assert_rel_below(m_h_got, m_h_exact, 1e-10, "hot coolant flow vs analytical");
     assert!(
         m_h_got > 1.5 * m_w_got,
         "higher thermal expansion coolant must drive stronger buoyancy flow ({m_h_got} vs {m_w_got} kg/s)"
@@ -211,6 +209,7 @@ mod merged_mhd_point_kinetics_thermosyphon {
     // Inhour asymptotic period $\omega$), Wigner–Way decay heat, and passive natural-circulation
     // thermosyphon steady-state flow balance.
 
+    use crate::common::assert_rel_below;
     use omp::mhd::{
         DecayHeatCurve, PointKineticsParams, PointKineticsSolver, ThermosyphonConfig, ThermosyphonLoop, inhour_omega,
         prompt_jump_ratio,
@@ -253,18 +252,12 @@ mod merged_mhd_point_kinetics_thermosyphon {
         let pj_analytic = prompt_jump_ratio(rho0, beta);
         let tau_p = params.lambda_gen_s / (beta - rho0);
         let pj_transient_0p05 = pj_analytic - (rho0 / (beta - rho0)) * (-0.05 / tau_p).exp();
-        assert!(
-            (n_0p05 - pj_transient_0p05).abs() / pj_transient_0p05 < 0.005,
-            "prompt jump transient n(0.05s)={n_0p05:.6} vs constant-precursor {pj_transient_0p05:.6}"
-        );
-        assert!(
-            (n_0p08 - pj_analytic).abs() / pj_analytic < 0.005,
-            "prompt jump plateau n(0.08s)={n_0p08:.6} vs analytic {pj_analytic:.6}"
-        );
+        assert_rel_below(n_0p05, pj_transient_0p05, 0.005, "prompt jump transient n(0.05 s) vs constant-precursor");
+        assert_rel_below(n_0p08, pj_analytic, 0.005, "prompt jump plateau n(0.08s)");
 
         let w_num = (n_150 / n_100).ln() / 50.0;
         let w_inhour = inhour_omega(rho0, params.lambda_gen_s, &params.groups);
-        assert!((w_num - w_inhour).abs() / w_inhour < 0.005, "asymptotic omega {w_num:.6} /s vs Inhour {w_inhour:.6} /s");
+        assert_rel_below(w_num, w_inhour, 0.005, "asymptotic omega [1/s] vs Inhour");
 
         // Wigner-Way decay heat exact correlation and monotonic decay after shutdown
         let t_op = 1.0e7_f64;
@@ -285,13 +278,7 @@ mod merged_mhd_point_kinetics_thermosyphon {
         for _ in 0..800 {
             last = loop_sim.step(q_const, 1.0);
         }
-        let rel_err = (last.mdot_kg_s - mdot_ss_exact).abs() / mdot_ss_exact;
-        assert!(
-            rel_err < 0.005,
-            "thermosyphon flow {:.4} kg/s vs analytical steady balance {:.4} kg/s (err={rel_err:.4})",
-            last.mdot_kg_s,
-            mdot_ss_exact
-        );
+        assert_rel_below(last.mdot_kg_s, mdot_ss_exact, 0.005, "thermosyphon flow [kg/s] vs analytical steady balance");
         assert!(
             (last.dp_buoyancy_pa - last.dp_friction_pa).abs() / last.dp_buoyancy_pa < 0.01,
             "buoyancy {} Pa vs friction {} Pa imbalance",

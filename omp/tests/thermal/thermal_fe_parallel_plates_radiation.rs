@@ -107,7 +107,7 @@ fn thermal_fe_parallel_plates_radiation() {
             );
             // infinite plates
             let ideal = SIGMA * (t1.powi(4) - t2.powi(4)) / (1.0 / 0.8 + 1.0 / 0.5 - 1.0) * AREA;
-            assert!(rel(q_12, ideal) < 0.01, "{label}: exchange {q_12} W vs infinite plates {ideal} W");
+            assert_rel_below(q_12, ideal, 0.01, &format!("{label}: exchange vs infinite plates"));
             assert!(
                 q_12 * (held1 - held2) > 0.0,
                 "{label}: heat must flow from the hotter plate to the colder one ({q_12} W)"
@@ -126,13 +126,8 @@ fn thermal_fe_parallel_plates_radiation() {
             );
             q12_dt.push(q_12);
         }
-        assert!(
-            rel(q12_dt[0], q12_dt[1]) < 1e-4,
-            "case {case}: exchange {} W at dt = 4 s, {} W at dt = 1 s",
-            q12_dt[0],
-            q12_dt[1]
-        );
+        assert_rel_below(q12_dt[0], q12_dt[1], 1e-4, &format!("case {case}: exchange at dt = 4 s vs dt = 1 s"));
         q12.push(q12_dt[1]);
     }
-    assert!(rel(q12[0], -q12[1]) < 1e-3, "mirrored exchange {} W vs {} W", q12[0], q12[1]);
+    assert_rel_below(q12[0], -q12[1], 1e-3, "mirrored exchange vs -q12[1]");
 }

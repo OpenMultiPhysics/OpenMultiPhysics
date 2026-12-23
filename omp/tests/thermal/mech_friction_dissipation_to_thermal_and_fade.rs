@@ -58,10 +58,7 @@ fn clutch_friction_dissipation_heats_thermal_mass_and_triggers_fade() {
     let q_sim = c_th * (t_end - 300.0);
     let q_ref = 20.0 * 100.0 * 0.2;
     measure("clutch_heat_energy_J", q_sim, q_ref);
-    assert!(
-        rel(q_sim, q_ref) < 1e-3,
-        "clutch thermal energy {q_sim:.3} J vs frictional work {q_ref:.3} J"
-    );
+    assert_rel_below(q_sim, q_ref, 1e-3, "clutch thermal energy vs frictional work");
 
     // 2. Thermal fade: starting hot at T0 = 400 K with fade_tc = -0.005 1/K, fade_t_ref = 300 K,
     //    fade_min = 0.25 -> factor = 1 - 0.005*(400 - 300) = 0.50 -> transmitted torque drops ~50 %.
@@ -128,7 +125,7 @@ fn joint_brake_and_bearing_dissipation_couple_to_thermal_mass() {
     // With 0.5x fade: w(0.4) = 10 - 2.5*0.4 = 9.0 rad/s.
     let q_pad = 1000.0 * (last(&r_c, "Pad", "temperature") - 300.0);
     measure("joint_brake_thermal_energy_J", q_pad, 18.0);
-    assert!(rel(w_c, 8.0) < 1e-2, "un-faded brake speed {w_c:.3} vs 8.0 rad/s");
-    assert!(rel(w_h, 9.0) < 2e-2, "faded brake speed {w_h:.3} vs 9.0 rad/s");
-    assert!(rel(q_pad, 18.0) < 1e-2, "joint brake heat {q_pad:.3} J vs KE loss 18.0 J");
+    assert_rel_below(w_c, 8.0, 1e-2, "un-faded brake speed");
+    assert_rel_below(w_h, 9.0, 2e-2, "faded brake speed");
+    assert_rel_below(q_pad, 18.0, 1e-2, "joint brake heat vs KE loss 18.0 J");
 }

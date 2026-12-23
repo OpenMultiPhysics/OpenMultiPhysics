@@ -73,11 +73,11 @@ fn fe_direct_fixed_temperature_and_heat_source_slab() {
     let (tmin, tmax) = (last(&r, "Bar", "part temperature min"), last(&r, "Bar", "part temperature max"));
     assert!((tmin - 300.0).abs() < 0.02 && (tmax - t_exact).abs() < 0.02, "profile extremes {tmin} K, {tmax} K");
     let q_fe = k * a * (tmax - tmin) / l;
-    assert!(rel(q_fe, pw) < 5e-3, "flux through the part {q_fe} W vs source {pw} W");
+    assert_rel_below(q_fe, pw, 5e-3, "flux through the part vs source");
     // Fixed Temperature wired directly to the FE surface must report the heat it absorbs (heat flow out = +P, heat flow in = -P)
     let q_out = last(&r, "Fixed", "heat flow out");
     let q_in = last(&r, "Fixed", "heat flow in");
-    assert!(rel(q_out, pw) < 5e-3, "Fixed on FE surface reports heat flow out {q_out} W vs source {pw} W");
+    assert_rel_below(q_out, pw, 5e-3, "Fixed on FE surface reports heat flow out vs source");
     assert!((q_out + q_in).abs() < 1e-9 * pw.abs(), "Fixed heat flow out {q_out} W + heat flow in {q_in} W != 0");
 }
 

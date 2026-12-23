@@ -9,7 +9,7 @@
 //! * Koistinen–Marburger with `Ms = 593.15 K`, `beta = 0.011 /K`: `f_M(Ms - ln2 / beta) = 0.5` (T = 530.137 K) and
 //!   `f_M(293.15 K) = 1 - exp(-3.3) = 0.963117`.
 
-use crate::common::measure;
+use crate::common::{assert_rel_below, measure};
 use omp::am::{CurieMaterial, InductionQuenchConfig, InductionQuenchSolver, koistinen_marburger, skin_depth};
 
 #[test]
@@ -31,10 +31,10 @@ fn curie_skin_depth_jump_and_koistinen_marburger() {
     // Skin depth delta = 1/sqrt(pi f mu0 mu_r sigma) at two hand-computed states (cold, hot above Curie)
     let d_cold = skin_depth(cfg.freq_hz, mat.mu_r(293.15, 0.0), mat.sigma(293.15));
     let d_hot = skin_depth(cfg.freq_hz, mat.mu_r(1250.0, 0.0), mat.sigma(1250.0));
-    assert!((d_cold - 1.409500e-4).abs() / 1.409500e-4 < 1e-5, "cold skin depth {d_cold:.6e} m vs hand 1.409500e-4 m");
-    assert!((d_hot - 2.709992e-3).abs() / 2.709992e-3 < 1e-5, "hot skin depth {d_hot:.6e} m vs hand 2.709992e-3 m");
+    assert_rel_below(d_cold, 1.409500e-4, 1e-5, "cold skin depth vs hand 1.409500e-4 m");
+    assert_rel_below(d_hot, 2.709992e-3, 1e-5, "hot skin depth vs hand 2.709992e-3 m");
     let ratio = d_hot / d_cold;
-    assert!((ratio - 19.2266).abs() / 19.2266 < 1e-4, "Curie skin-depth jump ratio {ratio:.4} vs hand 19.2266");
+    assert_rel_below(ratio, 19.2266, 1e-4, "Curie skin-depth jump ratio vs hand 19.2266");
 
     let radius = cfg.radius;
     let res = InductionQuenchSolver::new(mat.clone(), cfg).solve().expect("induction solve");

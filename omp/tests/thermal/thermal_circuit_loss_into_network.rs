@@ -30,5 +30,5 @@ fn thermal_circuit_loss_into_network() {
     let res = run(&p, 0);
     assert!((last(&res, "Case", "temperature") - 310.0).abs() < 0.05);
     assert!((last(&res, "R1", "temperature") - (310.0 - 273.15)).abs() < 0.05);
-    assert!(rel(last(&res, "Rth", "heat flow"), 10.0) < 2e-3);
+    assert_rel_below(last(&res, "Rth", "heat flow"), 10.0, 2e-3, "heat flow through Rth");
 }

@@ -39,8 +39,8 @@ fn thermal_heat_examples_connection_rules() {
     let tr = last(&r, "PowerResistor", "temperature");
     assert!((tr - tr_eq_c).abs() < 0.3, "resistor {tr} °C vs steady balance {tr_eq_c:.3} °C");
     let q = last(&r, "AirCooling", "heat flow") + last(&r, "Radiation", "heat flow");
-    assert!(rel(q, last(&r, "PowerResistor", "power")) < 0.02, "{q}");
-    assert!(rel(q, q_eq) < 0.02, "steady heat flow {q} W vs balance {q_eq:.2} W");
+    assert_rel_below(q, last(&r, "PowerResistor", "power"), 0.02, "convective + radiative heat flow vs resistor power");
+    assert_rel_below(q, q_eq, 0.02, "steady heat flow vs balance");
     // a heat interface wires to a painted area of a thermal FE part, but not of an elastic one
     let mut p = demo_id("th_fe_heatsink_plate");
     let plate = p.components.iter().find(|c| c.name == "Plate").unwrap().id;

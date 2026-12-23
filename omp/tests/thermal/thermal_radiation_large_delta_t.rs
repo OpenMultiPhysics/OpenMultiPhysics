@@ -42,10 +42,10 @@ fn radiation_balance_above_the_old_clamp() {
     let p_w = SIGMA * (6000f64.powi(4) - 300f64.powi(4));
     let rs = run(&model(StudyKind::Static, p_w), 0);
     let ts = last(&rs, "Plate", "temperature");
-    assert!(rel(ts, 6000.0) < 1e-6, "static T = {ts} K vs 6000 K");
+    assert_rel_below(ts, 6000.0, 1e-6, "static T");
     let rt = run(&model(StudyKind::Transient, p_w), 0);
     let tt = last(&rt, "Plate", "temperature");
-    assert!(rel(tt, 6000.0) < 1e-6, "transient T = {tt} K vs 6000 K");
+    assert_rel_below(tt, 6000.0, 1e-6, "transient T");
     // never above the steady state (implicit Euler of a monotone heating)
     assert!(channel(&rt, "Plate", "temperature").iter().all(|t| *t <= 6000.0 * (1.0 + 1e-6)));
 }

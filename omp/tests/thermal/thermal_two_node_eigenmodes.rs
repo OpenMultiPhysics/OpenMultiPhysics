@@ -81,5 +81,5 @@ fn thermal_two_node_eigenmodes() {
     let (i0, i1) = (at(900.0), at(1400.0));
     let (d0, d1) = (ta + pw / g1 - t2[i0], ta + pw / g1 - t2[i1]);
     let rate = (d1 / d0).ln() / (r.time[i1] - r.time[i0]);
-    assert!(rel(rate, l_slow) < 5e-3, "decay rate {rate} 1/s vs slow eigenvalue {l_slow} 1/s");
+    assert_rel_below(rate, l_slow, 5e-3, "decay rate [1/s] vs slow eigenvalue");
 }

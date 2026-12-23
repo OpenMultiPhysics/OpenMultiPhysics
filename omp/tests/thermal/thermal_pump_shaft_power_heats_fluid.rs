@@ -57,23 +57,24 @@ fn thermal_pump_shaft_power_heats_fluid() {
     assert!(validation_errors(&p).is_empty(), "{:?}", validation_errors(&p));
     let r = run(&p, 0);
     let t_end = last(&r, "M", "temperature");
-    assert!(rel(t_end - 300.0, 0.09) < 1e-3, "M = {t_end} K vs 300.09 K");
-    assert!(rel(last(&r, "Pump", "flow rate"), 6.0) < 1e-3, "flow rate {}", last(&r, "Pump", "flow rate"));
+    assert_rel_below(t_end - 300.0, 0.09, 1e-3, "temperature rise M - 300 K vs 0.09 K");
+    assert_rel_below(last(&r, "Pump", "flow rate"), 6.0, 1e-3, "flow rate");
     // shaft energy against the integrated pump power
     let w = channel(&r, "Spindle", "speed");
     let pw = channel(&r, "Pump", "shaft power");
     let ke = 0.5 * j * (w[0] * w[0] - w.last().unwrap() * w.last().unwrap());
     let e_pump: f64 = (1..r.time.len()).map(|i| pw[i] * (r.time[i] - r.time[i - 1])).sum();
     assert!((w[0] - w_r).abs() < 1e-9 * w_r, "initial speed {} rad/s", w[0]);
-    assert!(rel(e_pump, 60.0 * 20.0) < 1e-3, "pump energy {e_pump} J vs 1200 J");
-    assert!(rel(ke, e_pump) < 2e-3, "shaft lost {ke} J, pump took {e_pump} J");
+    assert_rel_below(e_pump, 60.0 * 20.0, 1e-3, "pump energy");
+    assert_rel_below(ke, e_pump, 2e-3, "shaft energy lost vs pump energy");
     // torque · speed = power
     let tq = last(&r, "Pump", "load torque");
     let om = last(&r, "Pump", "speed") * std::f64::consts::PI / 30.0;
-    assert!(
-        rel(tq.abs() * om, last(&r, "Pump", "shaft power")) < 1e-9,
-        "torque {tq} N·m · {om} rad/s vs power {} W",
-        last(&r, "Pump", "shaft power")
+    assert_rel_below(
+        tq.abs() * om,
+        last(&r, "Pump", "shaft power"),
+        1e-9,
+        &format!("torque {tq} N·m · {om} rad/s vs power"),
     );
     // no fluid heating without heat_frac
     let r0 = run(&pump_model(0.0), 0);

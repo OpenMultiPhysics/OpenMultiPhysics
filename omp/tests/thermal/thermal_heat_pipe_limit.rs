@@ -27,7 +27,7 @@ fn heat_pipe_conductance_and_capillary_limit() {
     static_study(&mut p);
     let r = run(&p, 0);
     let q = |c: &str| last(&r, c, "heat flow");
-    assert!(rel(q("Limited"), q_max) < 1e-9, "limited {}", q("Limited"));
-    assert!(rel(q("Free"), g * 5.0) < 1e-9, "free {}", q("Free"));
-    assert!(rel(q("Frozen"), g_off * 5.0) < 1e-9, "frozen {}", q("Frozen"));
+    assert_rel_below(q("Limited"), q_max, 1e-9, "limited");
+    assert_rel_below(q("Free"), g * 5.0, 1e-9, "free");
+    assert_rel_below(q("Frozen"), g_off * 5.0, 1e-9, "frozen");
 }

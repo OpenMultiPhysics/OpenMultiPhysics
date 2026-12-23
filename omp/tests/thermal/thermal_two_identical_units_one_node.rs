@@ -58,13 +58,13 @@ fn thermal_two_identical_units_one_node() {
         last(&r1, "Rth", "heat flow")
     );
     for c in ["R1", "R2"] {
-        assert!(rel(last(&r2, c, "power"), 10.0) < 1e-9, "{c} power {} W", last(&r2, c, "power"));
+        assert_rel_below(last(&r2, c, "power"), 10.0, 1e-9, &format!("{c} power"));
     }
 
     // (b) two convections on one held plate
     let (ca, cb, c1) =
         (last(&r2, "ConvA", "heat flow"), last(&r2, "ConvB", "heat flow"), last(&r1, "ConvA", "heat flow"));
-    assert!(rel(c1, 250.0) < 1e-9, "single convection {c1} W vs h A dT = 250 W");
+    assert_rel_below(c1, 250.0, 1e-9, "single convection vs h A dT");
     assert!(
         rel(ca, c1) < 1e-9 && rel(cb, c1) < 1e-9,
         "each of the two convections carries {ca} W and {cb} W vs {c1} W alone"

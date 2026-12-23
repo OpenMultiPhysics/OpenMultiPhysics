@@ -11,7 +11,7 @@
 //! - J. H. Rushton, E. W. Costich & H. J. Everett, *Chem. Eng. Prog.* 46, 467–476, 1950;
 //!   A. W. Nienow, *Chem. Eng. Sci.* 52(15), 2557–2565, 1997 (Rushton N_p and blend time N*theta_95).
 
-use crate::common::measure;
+use crate::common::{assert_rel_below, measure};
 use omp::biomed::bioheat::{
     BioheatBc, BioheatMaterial, BioheatProblem, TissueGeometry, compute_cem43_minutes, solve_bioheat_transient,
     steady_cylindrical_analytical,
@@ -197,33 +197,19 @@ fn bioreactor_kolmogorov_and_vant_riet_mass_transfer() {
     // P_g = 0.72 (P0^2 N D^3 / Q^0.56)^0.45 = 960.55 W -> P_g/V = 1223.0 W/m^3; u_s = Q / A = 0.0100000 m/s;
     // van 't Riet (1979) coalescing k_L a = 0.026 (P_g/V)^0.4 u_s^0.5 = 0.044663 1/s. The 0.5 % tolerance covers the
     // model's finite-Re power number (4.998 instead of 5.0 at Re = 5e5, a 0.04 % change of P0).
-    assert!(
-        (h_water.ungassed_power_w - 1871.25).abs() / 1871.25 < 5e-3,
-        "ungassed power {} W vs hand value 1871.25 W",
-        h_water.ungassed_power_w
-    );
-    assert!(
-        (h_water.gassed_power_w - 960.55).abs() / 960.55 < 5e-3,
-        "gassed power {} W vs hand value 960.55 W",
-        h_water.gassed_power_w
-    );
-    assert!(
-        (h_water.k_l_a_1_s - 0.044_663).abs() / 0.044_663 < 5e-3,
-        "van 't Riet k_L a {} 1/s vs hand value 0.044663 1/s",
-        h_water.k_l_a_1_s
-    );
+    assert_rel_below(h_water.ungassed_power_w, 1871.25, 5e-3, "ungassed power vs hand value 1871.25 W");
+    assert_rel_below(h_water.gassed_power_w, 960.55, 5e-3, "gassed power vs hand value 960.55 W");
+    assert_rel_below(h_water.k_l_a_1_s, 0.044_663, 5e-3, "van 't Riet k_L a 1/s vs hand value 0.044663 1/s");
     // Check P_g/V is near 1 kW/m^3 and k_L a matches van 't Riet (1979) air-water value (~0.041 s^-1, ±35% scatter)
-    assert!(
-        (h_water.power_per_volume_w_m3 - 1000.0).abs() / 1000.0 < 0.35,
-        "air-water P_g/V = {:.1} W/m^3",
-        h_water.power_per_volume_w_m3
-    );
-    assert!(
-        (h_water.k_l_a_1_s - 0.041).abs() / 0.041 < 0.35,
-        "van 't Riet air-water k_L a = {:.4} s^-1 vs published ~0.041 s^-1 (P_g/V={:.0} W/m^3, u_s={:.4} m/s)",
+    assert_rel_below(h_water.power_per_volume_w_m3, 1000.0, 0.35, "air-water P_g/V [W/m^3]");
+    assert_rel_below(
         h_water.k_l_a_1_s,
-        h_water.power_per_volume_w_m3,
-        h_water.superficial_gas_vel_m_s
+        0.041,
+        0.35,
+        &format!(
+            "van 't Riet air-water k_L a [1/s] vs published ~0.041 (P_g/V = {:.0} W/m^3, u_s = {:.4} m/s)",
+            h_water.power_per_volume_w_m3, h_water.superficial_gas_vel_m_s
+        ),
     );
     // Non-coalescing electrolyte broth at high power density (~2 kW/m^3) exhibits substantially higher k_L a
     // than pure coalescing water (van 't Riet 1979, Tables I-II; Garcia-Ochoa & Gomez 2009).
@@ -243,10 +229,7 @@ fn bioreactor_kolmogorov_and_vant_riet_mass_transfer() {
     // Grenville (1992) / Nienow (1997) dimensionless turbulent blend time N * theta_95 = 5.2*(T/D)^2*N_p^(-1/3):
     // For T/D = 3 and Rushton N_p = 5.0, N * theta_95 = 5.2 * 9 / 5^(1/3) = 27.37 revolutions.
     let n_theta95 = (spec_water.speed_rpm / 60.0) * h_coal_hi.mixing_time_95_s;
-    assert!(
-        (n_theta95 - 27.37).abs() / 27.37 < 0.02,
-        "Nienow turbulent blend revolutions N*theta_95 = {n_theta95:.2} vs 27.37"
-    );
+    assert_rel_below(n_theta95, 27.37, 0.02, "Nienow turbulent blend revolutions N*theta_95");
 
     // Default fermenter Kolmogorov microscale lies in published 20-80 um range for mammalian/microbial tanks
     let spec_def = BioreactorSpec::default();
@@ -280,20 +263,7 @@ fn bioreactor_kolmogorov_and_vant_riet_mass_transfer() {
     measure("bioreactor_default_max_shear_pa", hydro.max_shear_stress_pa, tau_ref);
     // observed +0.02 %, +0.03 % and -0.04 % (the reference here is evaluated from the same correlations with the
     // component's own inputs, so the difference is rounding of constants and tabulated properties): bound 0.1 %
-    assert!(
-        (hydro.kolmogorov_eta_m - eta_ref).abs() / eta_ref < 1e-3,
-        "Kolmogorov eta {:.2} um vs closed form {:.2} um",
-        hydro.kolmogorov_eta_m * 1e6,
-        eta_ref * 1e6
-    );
-    assert!(
-        (hydro.mixing_time_95_s - th_ref).abs() / th_ref < 1e-3,
-        "blend time {:.3} s vs closed form {th_ref:.3} s",
-        hydro.mixing_time_95_s
-    );
-    assert!(
-        (hydro.max_shear_stress_pa - tau_ref).abs() / tau_ref < 1e-3,
-        "max shear {:.3} Pa vs closed form {tau_ref:.3} Pa",
-        hydro.max_shear_stress_pa
-    );
+    assert_rel_below(hydro.kolmogorov_eta_m, eta_ref, 1e-3, "Kolmogorov eta vs closed form");
+    assert_rel_below(hydro.mixing_time_95_s, th_ref, 1e-3, "blend time vs closed form");
+    assert_rel_below(hydro.max_shear_stress_pa, tau_ref, 1e-3, "max shear vs closed form");
 }

@@ -313,7 +313,7 @@ fn nafems_t2_1d_steady_radiation() {
         let q = last(&r, "RadEnd", "heat flow into part");
         println!("NAFEMS T2 (h={size} m): T_L = {tl:.4} K (exact {exact:.4} K), Q = {q:.4} W (exact {q_exact:.4} W)");
         assert!((tl - exact).abs() < 0.1, "T2 (h={size}): T_L = {tl:.4} K vs {exact:.4} K");
-        assert!(rel(q, q_exact) < 5e-3, "T2 (h={size}): Q = {q:.4} W vs {q_exact:.4} W");
+        assert_rel_below(q, q_exact, 5e-3, &format!("T2 (h={size}): Q"));
     }
 }
 

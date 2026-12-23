@@ -24,5 +24,10 @@ fn runaway_propagates_only_through_small_contact_resistance() {
         assert!(tmax < 373.15, "spacer: cell {k} peaks at {tmax} K");
     }
     // energy of the reaction: the heat released equals the reaction enthalpy
-    assert!(rel(last(&spaced, "Cell1Decomposition", "heat released"), 20000.0) < 1e-3);
+    assert_rel_below(
+        last(&spaced, "Cell1Decomposition", "heat released"),
+        20000.0,
+        1e-3,
+        "heat released equals the reaction enthalpy",
+    );
 }

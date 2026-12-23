@@ -228,7 +228,7 @@ mod merged_echem_dac_sorbent_component {
     //   upper C V (T_des - T_end_ads) + |dH| n_solid, lower C V (T_end - T_end_ads) + |dH| n_solid - u_p rho c_p A (T_des
     //   - T_ads) t_des (the purge gas can only add heat), with C = 447085 J/(m^3 K) and |dH| = 62 kJ/mol.
 
-    use crate::common::measure;
+    use crate::common::{assert_rel_below, measure};
     use crate::support::{channel, curve, metric, single_comp_project};
     use omp::electrochem::comps::{DAC_ISOTHERMS, DAC_SORBENT, defs, run_standalone, validate};
     use omp::electrochem::dac::{DacBedConfig, DacColumnSolver, SorbentMaterial};
@@ -345,7 +345,7 @@ mod merged_echem_dac_sorbent_component {
         let b_ref = mat.b0_1_pa; // T_ads == T_ref == 298.15 K
         let q_exact = mat.q_max_mol_kg * (b_ref * p_co2) / (1.0 + b_ref * p_co2);
         let q_reported = metric(&r_lang, "DacLangmuir", "equilibrium loading at feed");
-        assert!((q_reported - q_exact).abs() / q_exact < 1e-12, "Langmuir equilibrium loading {q_reported} != {q_exact}");
+        assert_rel_below(q_reported, q_exact, 1e-12, "Langmuir equilibrium loading");
         assert!(metric(&r_lang, "DacLangmuir", "mass balance relative error") < 1e-10);
     }
 }

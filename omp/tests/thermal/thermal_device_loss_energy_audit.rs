@@ -27,6 +27,6 @@ fn device_heat_equals_reported_loss() {
             .sum();
         let e_heat = last(&r, path, "heat transferred");
         assert!(e_dev > 1e-5, "{dev}: loss energy {e_dev}");
-        assert!(rel(e_heat, e_dev) < 1e-4, "{dev}: heat into the network {e_heat} J vs reported loss {e_dev} J");
+        assert_rel_below(e_heat, e_dev, 1e-4, &format!("{dev}: heat into the network vs reported loss"));
     }
 }

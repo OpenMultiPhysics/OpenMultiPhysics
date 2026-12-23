@@ -53,10 +53,10 @@ fn thermal_conduction_series_parallel_static() {
     assert!((t1 - 362.5).abs() < 1e-5, "Node1 {t1} K vs 362.5 K");
     assert!((t2 - 337.5).abs() < 1e-5, "Node2 {t2} K vs 337.5 K");
     for (c, q) in [("K1", 7.5), ("K3", 7.5), ("Rb", 2.5), ("Gb", 5.0)] {
-        assert!(rel(last(&r, c, "heat flow"), q) < 1e-6, "{c}: {} W vs {q} W", last(&r, c, "heat flow"));
+        assert_rel_below(last(&r, c, "heat flow"), q, 1e-6, &format!("{c}: heat flow"));
     }
     // conservation: the Cold node absorbs what the Hot node gives up
     let (q_cold, q_hot) = (last(&r, "Cold", "heat flow out"), last(&r, "Hot", "heat flow out"));
-    assert!(rel(q_cold, 7.5) < 1e-6, "Cold absorbs {q_cold} W vs 7.5 W");
+    assert_rel_below(q_cold, 7.5, 1e-6, "heat absorbed by Cold");
     assert!((q_cold + q_hot).abs() < 1e-6, "Hot {q_hot} W and Cold {q_cold} W do not balance");
 }

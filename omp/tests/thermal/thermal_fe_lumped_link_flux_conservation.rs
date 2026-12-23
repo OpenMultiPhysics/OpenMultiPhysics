@@ -77,7 +77,7 @@ fn thermal_fe_lumped_link_flux_conservation() {
     );
     let q_net = last(&r, "Link", "heat flow");
     let q_fe = k * a * (t_face - t_cold) / l;
-    assert!(rel(q_net, pw) < 5e-3, "network flux {q_net} W vs {pw} W");
-    assert!(rel(q_fe, pw) < 5e-3, "FE flux {q_fe} W vs {pw} W");
-    assert!(rel(q_net, q_fe) < 5e-3, "flux across the interface: network {q_net} W, FE {q_fe} W");
+    assert_rel_below(q_net, pw, 5e-3, "network flux");
+    assert_rel_below(q_fe, pw, 5e-3, "FE flux");
+    assert_rel_below(q_net, q_fe, 5e-3, "flux across the interface: network vs FE");
 }

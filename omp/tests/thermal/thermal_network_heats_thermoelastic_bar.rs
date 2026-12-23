@@ -122,17 +122,9 @@ fn thermal_network_heats_thermoelastic_bar() {
                 "{label}: the bar must {} (free end {u_end} m)",
                 if s > 0.0 { "expand" } else { "shorten" }
             );
-            assert!(
-                rel(u_end, ALPHA * L * d_exact) < 5e-3,
-                "{label}: end displacement {u_end} m vs alpha L dT = {} m",
-                ALPHA * L * d_exact
-            );
+            assert_rel_below(u_end, ALPHA * L * d_exact, 5e-3, &format!("{label}: end displacement vs alpha L dT"));
             let f_end = *fa.last().unwrap();
-            assert!(
-                rel(f_end, E * AREA * ALPHA * d_exact) < 5e-3,
-                "{label}: reaction {f_end} N vs E A alpha dT = {} N",
-                E * AREA * ALPHA * d_exact
-            );
+            assert_rel_below(f_end, E * AREA * ALPHA * d_exact, 5e-3, &format!("{label}: reaction vs E A alpha dT"));
             assert!(
                 f_end * s > 0.0 && fb.last().unwrap() * s < 0.0,
                 "{label}: heated bar is in compression (A pushes +x, B pushes -x), cooled bar in tension"

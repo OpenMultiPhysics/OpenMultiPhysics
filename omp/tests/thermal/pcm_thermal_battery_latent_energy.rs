@@ -23,19 +23,9 @@ fn battery_stores_m_l_on_a_plateau_inside_the_melting_range() {
     let temp = channel(&r, "Battery", "temperature");
     let phi = channel(&r, "Battery", "liquid fraction");
     let i = at(9000.0);
-    assert!(
-        rel(lat[i], m * l) < 5e-3,
-        "latent energy after the charge {} MJ vs m·L = {} MJ",
-        lat[i] / 1e6,
-        m * l / 1e6
-    );
+    assert_rel_below(lat[i], m * l, 5e-3, "latent energy after the charge vs m·L");
     let e_ref = m * cp * (temp[i] - 293.15) + m * l;
-    assert!(
-        rel(stored[i], e_ref) < 5e-3,
-        "stored energy {} MJ vs m·c_p·ΔT + m·L = {} MJ",
-        stored[i] / 1e6,
-        e_ref / 1e6
-    );
+    assert_rel_below(stored[i], e_ref, 5e-3, "stored energy vs m·c_p·ΔT + m·L");
     assert!(lat.last().unwrap().abs() < 5e-3 * m * l, "latent energy after the discharge {} J", lat.last().unwrap());
     // plateau: inside the melting range while partly molten, 0.1 < φ < 0.9 for about 3040 s of the charge
     let mut dur = 0.0;

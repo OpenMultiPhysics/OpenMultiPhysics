@@ -65,9 +65,13 @@ fn check_energy_balance(r: &CaseResult, trap_tol: f64, label: &str) {
         r.time.windows(2).zip(q_cool.windows(2)).map(|(tw, qw)| 0.5 * (qw[0] + qw[1]) * (tw[1] - tw[0])).sum();
     let stored_end = C_MASS * (*temp.last().unwrap() - T0);
     let q_rel_end = *q_rel.last().unwrap();
-    assert!(
-        rel(q_conv_trap + stored_end, q_rel_end) < trap_tol,
-        "{label}: trapezoid 1st law: convected {q_conv_trap:.4} J + stored {stored_end:.4} J vs released {q_rel_end:.4} J (limit {trap_tol})"
+    assert_rel_below(
+        q_conv_trap + stored_end,
+        q_rel_end,
+        trap_tol,
+        &format!(
+            "{label}: trapezoid 1st law: convected {q_conv_trap:.4} J + stored {stored_end:.4} J, limit {trap_tol}"
+        ),
     );
 }
 
@@ -81,7 +85,7 @@ fn semenov_ignition_and_extinction() {
     assert!(tmax > T0 + 300.0, "no ignition: peak {tmax} K");
     let x = last(&r, "Reaction", "conversion");
     assert!(x > 0.99, "conversion {x}");
-    assert!(rel(last(&r, "Reaction", "heat released"), Q * x) < 1e-6);
+    assert_rel_below(last(&r, "Reaction", "heat released"), Q * x, 1e-6, "heat released vs Q x conversion");
     let t_end = last(&r, "Mass", "temperature");
     assert!((t_end - T0).abs() < 0.1, "end temperature {t_end} K vs T0 {T0} K");
     // Exact pointwise first-law closure (< 1e-5*Q) + out_dt=1 s trapezoid cross-check (< 1% over sharp runaway spike)

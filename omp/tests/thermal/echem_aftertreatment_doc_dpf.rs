@@ -10,7 +10,7 @@
 //! 4 backward-Euler substeps each (80 substeps), whose error in the unconverted fraction R = exp(-x) is about
 //! R x^2 / 160, so the tolerance is twice that plus 0.01 % of the conversion.
 
-use crate::common::measure;
+use crate::common::{assert_rel_below, close, measure};
 use omp::electrochem::{
     CatalystBrick, CatalystKind, DocKinetics, DpfConfig, ExhaustGas, MonolithGeometry, R_GAS, ScrKinetics, WallFlowDpf,
 };
@@ -73,22 +73,12 @@ fn doc_light_off_scr_reduction_and_dpf_darcy_cake() {
     // wall velocity v_w = (m_dot / rho) / A = 0.0255542 m/s; Sutherland viscosity of air
     // mu = 1.716e-5 (T / 273.15)^1.5 (273.15 + 110.4) / (T + 110.4) = 3.016209e-5 Pa s.
     assert!((a_filt - 16.0 / 3.0).abs() < 1e-9, "filtration area {a_filt} vs 5.33333 m2");
-    assert!((mu_g - 3.016_209e-5).abs() / 3.016_209e-5 < 1e-6, "viscosity {mu_g} vs Sutherland 3.016209e-5 Pa s");
-    assert!((vw - 0.025_554_197).abs() / 0.025_554_197 < 1e-6, "wall velocity {vw} vs hand value 0.0255542 m/s");
+    assert_rel_below(mu_g, 3.016_209e-5, 1e-6, "viscosity vs Sutherland 3.016209e-5 Pa s");
+    assert_rel_below(vw, 0.025_554_197, 1e-6, "wall velocity vs hand value 0.0255542 m/s");
     let dp_wall_exact = mu_g * vw * dpf_cfg.wall_thickness_m / dpf_cfg.wall_permeability_m2;
     let dp_cake_exact = mu_g * vw * target_cake_thickness / dpf_cfg.soot_cake_permeability_m2;
-    assert!(
-        (r_dpf.dp_wall_pa - dp_wall_exact).abs() / dp_wall_exact < 1e-6,
-        "DPF wall dP {} vs Darcy {}",
-        r_dpf.dp_wall_pa,
-        dp_wall_exact
-    );
-    assert!(
-        (r_dpf.dp_cake_pa - dp_cake_exact).abs() / dp_cake_exact < 1e-6,
-        "DPF cake dP {} vs Darcy {}",
-        r_dpf.dp_cake_pa,
-        dp_cake_exact
-    );
+    assert_rel_below(r_dpf.dp_wall_pa, dp_wall_exact, 1e-6, "DPF wall dP vs Darcy");
+    assert_rel_below(r_dpf.dp_cake_pa, dp_cake_exact, 1e-6, "DPF cake dP vs Darcy");
 }
 
 /// CO conversion of an isothermal Voltz DOC channel (RK4 in the residence time) for the default geometry and kinetics.
@@ -151,10 +141,7 @@ fn doc_light_off_matches_isothermal_voltz_pfr() {
         // at the conversion that is small.
         let tol = 2.0 * r * x * x / 160.0 + 1e-4 * conv_ref;
         measure(&format!("doc_co_conversion_{t:.0}k"), conv, conv_ref);
-        assert!(
-            (conv - conv_ref).abs() <= tol,
-            "DOC CO conversion at {t} K: {conv:.6} vs isothermal Voltz PFR {conv_ref:.6} (tolerance {tol:.2e})"
-        );
+        close(conv, conv_ref, tol, &format!("DOC CO conversion at {t} K vs isothermal Voltz PFR"));
     }
 }
 
@@ -221,7 +208,7 @@ mod merged_echem_catalyst_brick_component {
     // Verifies zero validation issues, CO light-off S-curve (low conversion cold, > 90% hot),
     // NH3-SCR deNOx conversion, and exact analytical DPF filtration area & soot-cake thickness.
 
-    use crate::common::measure;
+    use crate::common::{assert_rel_below, measure};
     use crate::support::{curve, metric, single_comp_project};
     use omp::electrochem::aftertreatment::DpfConfig;
     use omp::electrochem::comps::{CATALYST_BRICK, defs, run_standalone, validate};
@@ -278,8 +265,8 @@ mod merged_echem_catalyst_brick_component {
 
         let a_filt = metric(&r, "AftertreatmentTrain", "DPF filtration area");
         let w_cake = metric(&r, "AftertreatmentTrain", "DPF soot cake thickness");
-        assert!((a_filt - a_filt_exact).abs() / a_filt_exact < 1e-12, "A_filt {a_filt} != {a_filt_exact}");
-        assert!((w_cake - w_cake_exact).abs() / w_cake_exact < 1e-12, "w_cake {w_cake} != {w_cake_exact}");
+        assert_rel_below(a_filt, a_filt_exact, 1e-12, "A_filt");
+        assert_rel_below(w_cake, w_cake_exact, 1e-12, "w_cake");
 
         // DPF pressure drop increases with gas temperature (lower density + higher Sutherland viscosity)
         assert!(

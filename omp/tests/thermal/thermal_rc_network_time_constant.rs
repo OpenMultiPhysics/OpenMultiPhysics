@@ -38,8 +38,8 @@ fn thermal_rc_network_time_constant() {
     assert!((t[k] - exact).abs() < 0.01 * pw * r, "T(τ) = {} vs {exact}", t[k]);
     assert!((t.last().unwrap() - (ta + pw * r)).abs() < 0.01, "{}", t.last().unwrap());
     // the path carries the source power at steady state, the fixed temperature absorbs it
-    assert!(rel(last(&res, "R", "heat flow"), pw) < 1e-3);
-    assert!(rel(last(&res, "Amb", "heat flow out"), pw) < 1e-3);
+    assert_rel_below(last(&res, "R", "heat flow"), pw, 1e-3, "steady heat flow through R vs source power");
+    assert_rel_below(last(&res, "Amb", "heat flow out"), pw, 1e-3, "steady heat flow into Amb vs source power");
     // static study: steady state directly
     let s = run(&rc(pw, c, r, ta, StudyKind::Static), 0);
     assert!((last(&s, "M", "temperature") - (ta + pw * r)).abs() < 1e-6);

@@ -35,16 +35,8 @@ fn thermal_fvm_channel_wall_thermal_import() {
     // heat-flux wall
     for (label, r) in [("hot case", &hot), ("cold case", &cold)] {
         let qf = q(r, "Heated wall");
-        assert!(
-            rel(qf, 500.0 * 2.0 * l) < 1e-4,
-            "{label}: heat-flux wall delivers {qf} W vs q 2 L = {} W",
-            500.0 * 2.0 * l
-        );
-        assert!(
-            rel(last(r, "Heated wall", "inlet mass flow"), 0.1) < 1e-6,
-            "{label}: mass flow {}",
-            last(r, "Heated wall", "inlet mass flow")
-        );
+        assert_rel_below(qf, 500.0 * 2.0 * l, 1e-4, &format!("{label}: heat-flux wall delivers vs q·2L"));
+        assert_rel_below(last(r, "Heated wall", "inlet mass flow"), 0.1, 1e-6, &format!("{label}: mass flow"));
     }
     assert!(
         (q(&hot, "Heated wall") - q(&cold, "Heated wall")).abs() < 1e-6 * 2000.0,
@@ -77,5 +69,5 @@ fn thermal_fvm_wired_overrides_hardcoded_and_supports_total_power_mode() {
     assert!((qh + qc).abs() < 1e-4 * qh.abs(), "oddness with wired override: {qh} W vs {qc} W");
     // Wired Heat Flow Source (2000 W total power over 4 m^2 wall area) overrides hardcoded q_wall=12345
     let q_power = q(&hot, "Heated wall");
-    assert!(rel(q_power, 2000.0) < 1e-4, "total-power mode expected 2000 W, got {q_power} W");
+    assert_rel_below(q_power, 2000.0, 1e-4, "total-power mode heat flow");
 }

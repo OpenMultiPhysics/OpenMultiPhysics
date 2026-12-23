@@ -157,9 +157,11 @@ impl Nets {
         }
         let mut group_of_root: Vec<usize> = vec![usize::MAX; n];
         let mut id_of: Vec<usize> = vec![0; n];
+        let mut root_of: Vec<usize> = vec![0; n];
         let mut nets: Vec<Vec<usize>> = vec![];
         for net in 0..n {
             let r = dsu.find(net);
+            root_of[net] = r;
             if group_of_root[r] == usize::MAX {
                 group_of_root[r] = nets.len();
                 nets.push(vec![]);
@@ -167,13 +169,14 @@ impl Nets {
             id_of[net] = group_of_root[r];
             nets[group_of_root[r]].push(net);
         }
-        Groups { id_of, nets }
+        Groups { id_of, root_of, nets }
     }
 }
 
 /// Groups of nets joined through branch elements.
 pub struct Groups {
     id_of: Vec<usize>,
+    root_of: Vec<usize>,
     nets: Vec<Vec<usize>>,
 }
 
@@ -190,6 +193,13 @@ impl Groups {
     /// Group of a net.
     pub fn of(&self, net: usize) -> usize {
         self.id_of[net]
+    }
+
+    /// Representative net of the group of `net`: the root of the unions, in `0..nets`. Which net it is depends on
+    /// the order and the orientation of the pairs given to [`Nets::join`], so it is not the smallest net. It is
+    /// for code that is indexed or ordered by the root of the former per-domain union-find.
+    pub fn root(&self, net: usize) -> usize {
+        self.root_of[net]
     }
 
     /// Nets of a group, ascending.
@@ -390,6 +400,38 @@ mod tests {
         assert_eq!(groups.nets(0), &[0, 8]);
         assert_eq!(groups.nets(2), &[2, 5, 7]);
         assert_eq!(nets.join(std::iter::empty()).len(), 9);
+    }
+
+    #[test]
+    fn group_roots_follow_the_unions() {
+        let mut p = Project::default();
+        for i in 0..4 {
+            p.add("gas_volume", [100.0 * i as f32, 0.0]);
+        }
+        let nets = Nets::build(&p, &NetSpec::new(Domain::Gas));
+        let n = nets.len();
+        let mut rng = Lcg(7);
+        for _ in 0..200 {
+            let pairs: Vec<(usize, usize)> = (0..rng.next(n + 3)).map(|_| (rng.next(n), rng.next(n))).collect();
+            // plain union-find with the same orientation, as the per-domain copies did
+            let mut parent: Vec<usize> = (0..n).collect();
+            fn find(p: &mut [usize], i: usize) -> usize {
+                let mut r = i;
+                while p[r] != r {
+                    r = p[r];
+                }
+                r
+            }
+            for &(a, b) in &pairs {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra] = rb;
+            }
+            let groups = nets.join(pairs);
+            for net in 0..n {
+                assert_eq!(groups.root(net), find(&mut parent, net));
+                assert_eq!(groups.root(net) == groups.root(0), groups.of(net) == groups.of(0));
+            }
+        }
     }
 
     #[test]

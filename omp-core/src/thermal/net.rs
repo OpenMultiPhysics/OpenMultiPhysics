@@ -44,6 +44,7 @@ use crate::circuit::linalg::CircuitMatrix;
 use crate::comp_def::{Cat, CompDef, Dim, Domain, InterfaceDef, ParamDef, Side, interface};
 use crate::issue::Issue;
 use crate::model::{FnSpec, Project, StudyKind, Value};
+use crate::nets::{Edge, NetSpec, Nets};
 use crate::params::P;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -844,21 +845,19 @@ pub(crate) struct Ext {
     t_cum: f64,
 }
 
-/// Groups of heat interfaces (thermal nets): members and the FE areas among them.
+/// Groups of heat interfaces (thermal nets): the nets of the heat interfaces, and the FE areas among them.
+/// Dereferences to the nets (`members`, `net`).
 pub(crate) struct HeatNets {
-    net_of: HashMap<(u32, String), usize>,
-    pub(crate) members: Vec<Vec<(u32, String)>>,
+    nets: Nets,
     /// FE areas wired to each net: (part component, area name)
     pub(crate) fe: Vec<Vec<(u32, String)>>,
 }
 
-fn find(p: &mut [usize], i: usize) -> usize {
-    let mut r = i;
-    while p[r] != r {
-        r = p[r];
+impl std::ops::Deref for HeatNets {
+    type Target = Nets;
+    fn deref(&self) -> &Nets {
+        &self.nets
     }
-    p[i] = r;
-    r
 }
 
 /// Whether a connection between interfaces `a` (of a `ka` component) and `b` (of a `kb` component)
@@ -870,59 +869,23 @@ pub fn heat_fe_pair(ka: &str, a: &InterfaceDef, kb: &str, b: &InterfaceDef) -> b
 
 impl HeatNets {
     pub(crate) fn new(project: &Project) -> HeatNets {
-        let mut keys: Vec<(u32, String)> = vec![];
-        for c in &project.components {
-            for pt in crate::library::interfaces_of(c) {
-                if pt.domain == Domain::Heat {
-                    keys.push((c.id, pt.name.clone()));
-                }
-            }
-        }
-        let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
-        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        // an interface wired to an FE solid part (a painted surface of it) is a dangling end of a heat net
         let mut fe_of: Vec<(usize, (u32, String))> = vec![];
-        for con in &project.connections {
-            let ka = (con.a.comp, con.a.interface.clone());
-            let kb = (con.b.comp, con.b.interface.clone());
-            match (idx.get(&ka), idx.get(&kb)) {
-                (Some(&i), Some(&j)) => {
-                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                    parent[ri] = rj;
-                }
-                (Some(&i), None) if project.comp(kb.0).map(|c| c.kind == "fe_solid").unwrap_or(false) => {
-                    fe_of.push((i, kb))
-                }
-                (None, Some(&j)) if project.comp(ka.0).map(|c| c.kind == "fe_solid").unwrap_or(false) => {
-                    fe_of.push((j, ka))
-                }
-                _ => {}
+        let nets = Nets::build_with(project, &NetSpec::new(Domain::Heat), &mut |e| {
+            if let Edge::Dangling { key, other } = e
+                && project.comp(other.comp).map(|c| c.kind == "fe_solid").unwrap_or(false)
+            {
+                fe_of.push((key, (other.comp, other.interface.clone())));
             }
-        }
-        let mut root_net: HashMap<usize, usize> = HashMap::new();
-        let mut net_of = HashMap::new();
-        let mut members: Vec<Vec<(u32, String)>> = vec![];
-        let mut fe: Vec<Vec<(u32, String)>> = vec![];
-        for (i, k) in keys.iter().enumerate() {
-            let r = find(&mut parent, i);
-            let n = *root_net.entry(r).or_insert_with(|| {
-                members.push(vec![]);
-                fe.push(vec![]);
-                members.len() - 1
-            });
-            members[n].push(k.clone());
-            net_of.insert(k.clone(), n);
-        }
+        });
+        let mut fe: Vec<Vec<(u32, String)>> = vec![vec![]; nets.len()];
         for (i, area) in fe_of {
-            let n = net_of[&keys[i]];
+            let n = nets.net_of[&nets.keys[i]];
             if !fe[n].contains(&area) {
                 fe[n].push(area);
             }
         }
-        HeatNets { net_of, members, fe }
-    }
-
-    pub(crate) fn net(&self, comp: u32, interface: &str) -> Option<usize> {
-        self.net_of.get(&(comp, interface.to_string())).copied()
+        HeatNets { nets, fe }
     }
 
     /// Whether a heat interface is wired to anything (another heat interface or an FE surface).
@@ -4375,7 +4338,7 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
     let kind = |id: u32| p.comp(id).map(|c| c.kind.as_str()).unwrap_or("");
     let n = nets.members.len();
     let wired_net = |k: usize| nets.members[k].len() > 1 || !nets.fe[k].is_empty();
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut branches: Vec<(usize, usize)> = vec![];
     for c in p.components.iter().filter(|c| {
         matches!(
             c.kind.as_str(),
@@ -4393,10 +4356,11 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
         if let (Some(a), Some(b)) =
             (nets.net(c.id, pa).filter(|_| nets.wired(c.id, pa)), nets.net(c.id, pb).filter(|_| nets.wired(c.id, pb)))
         {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            parent[ra] = rb;
+            branches.push((a, b));
         }
     }
+    // a group is named by its representative net (the root of the unions), which also fixes the report order below
+    let groups_of = nets.join(branches);
     let transient = p.study.kind == StudyKind::Transient;
     let groups: usize = n;
     let (mut heated, mut sink, mut cap, mut fe, mut first) =
@@ -4405,7 +4369,7 @@ fn group_checks(p: &Project, nets: &HeatNets, out: &mut Vec<Issue>) {
         if !wired_net(k) {
             continue;
         }
-        let g = find(&mut parent, k);
+        let g = groups_of.root(k);
         fe[g] |= !nets.fe[k].is_empty();
         for (id, interface) in &nets.members[k] {
             first[g] = first[g].or(Some(*id));
@@ -5020,5 +4984,124 @@ mod tests {
         let max_ss_diff =
             rt_sparse.nodes.iter().zip(&rt_dense.nodes).map(|(a, b)| (a.t - b.t).abs()).fold(0.0f64, f64::max);
         assert!(max_ss_diff < 1e-11, "steady sparse vs dense diff {max_ss_diff:e}");
+    }
+
+    /// Former heat net builder (own union-find, FE areas by connection), verbatim.
+    #[allow(clippy::type_complexity)]
+    fn legacy_heat_nets(
+        project: &Project,
+    ) -> (HashMap<(u32, String), usize>, Vec<Vec<(u32, String)>>, Vec<Vec<(u32, String)>>) {
+        fn find(p: &mut [usize], i: usize) -> usize {
+            let mut r = i;
+            while p[r] != r {
+                r = p[r];
+            }
+            p[i] = r;
+            r
+        }
+        let mut keys: Vec<(u32, String)> = vec![];
+        for c in &project.components {
+            for pt in crate::library::interfaces_of(c) {
+                if pt.domain == Domain::Heat {
+                    keys.push((c.id, pt.name.clone()));
+                }
+            }
+        }
+        let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        let mut fe_of: Vec<(usize, (u32, String))> = vec![];
+        for con in &project.connections {
+            let ka = (con.a.comp, con.a.interface.clone());
+            let kb = (con.b.comp, con.b.interface.clone());
+            match (idx.get(&ka), idx.get(&kb)) {
+                (Some(&i), Some(&j)) => {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    parent[ri] = rj;
+                }
+                (Some(&i), None) if project.comp(kb.0).map(|c| c.kind == "fe_solid").unwrap_or(false) => {
+                    fe_of.push((i, kb))
+                }
+                (None, Some(&j)) if project.comp(ka.0).map(|c| c.kind == "fe_solid").unwrap_or(false) => {
+                    fe_of.push((j, ka))
+                }
+                _ => {}
+            }
+        }
+        let mut root_net: HashMap<usize, usize> = HashMap::new();
+        let mut net_of = HashMap::new();
+        let mut members: Vec<Vec<(u32, String)>> = vec![];
+        let mut fe: Vec<Vec<(u32, String)>> = vec![];
+        for (i, k) in keys.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let n = *root_net.entry(r).or_insert_with(|| {
+                members.push(vec![]);
+                fe.push(vec![]);
+                members.len() - 1
+            });
+            members[n].push(k.clone());
+            net_of.insert(k.clone(), n);
+        }
+        for (i, area) in fe_of {
+            let n = net_of[&keys[i]];
+            if !fe[n].contains(&area) {
+                fe[n].push(area);
+            }
+        }
+        (net_of, members, fe)
+    }
+
+    /// Thermal and gas parts, an FE part and random wires between all interfaces, with duplicate, reversed and
+    /// self connections, isolated parts and wires to interfaces that are not heat interfaces.
+    fn random_heat_project(seed: u64) -> Project {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let mut p = Project::default();
+        let mut ends: Vec<(u32, String)> = vec![];
+        for i in 0..2 + next(9) {
+            let kind = ["th_mass", "th_conduction", "th_convection", "gas_volume", "th_mass"][next(5)];
+            let id = p.add(kind, [100.0 * i as f32, 0.0]);
+            for pt in crate::library::interfaces_of(p.comp(id).unwrap()) {
+                ends.push((id, pt.name.clone()));
+            }
+        }
+        let fe = p.add("th_mass", [0.0, 200.0]);
+        p.components.last_mut().unwrap().kind = "fe_solid".into();
+        ends.push((fe, "area_1".into()));
+        ends.push((fe, "area_2".into()));
+        for _ in 0..next(18) {
+            let (a, b) = (ends[next(ends.len())].clone(), ends[next(ends.len())].clone());
+            let con = crate::model::Connection {
+                a: crate::model::InterfaceRef { comp: a.0, interface: a.1 },
+                b: crate::model::InterfaceRef { comp: b.0, interface: b.1 },
+                pts: vec![],
+                ends: None,
+                auto_sides: false,
+                free_segs: vec![],
+            };
+            if next(4) == 0 {
+                p.connections.push(con.clone());
+            }
+            p.connections.push(con);
+        }
+        p
+    }
+
+    #[test]
+    fn heat_nets_match_the_former_builder_on_generated_graphs() {
+        for seed in 0..400u64 {
+            let p = random_heat_project(seed);
+            let (net_of, members, fe) = legacy_heat_nets(&p);
+            let nets = HeatNets::new(&p);
+            assert_eq!(nets.net_of, net_of, "seed {seed}");
+            assert_eq!(nets.members, members, "seed {seed}");
+            assert_eq!(nets.fe, fe, "seed {seed}");
+            for (k, &n) in &net_of {
+                assert_eq!(nets.net(k.0, &k.1), Some(n));
+                assert_eq!(nets.wired(k.0, &k.1), members[n].len() > 1 || !fe[n].is_empty(), "seed {seed}");
+            }
+        }
     }
 }

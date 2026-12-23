@@ -26,9 +26,11 @@ use super::thermal::Heat;
 use super::waveform::{Carrier, Waveform};
 use crate::assemble::{Built, Ctx, Probe};
 use crate::comp_def::Domain;
+use crate::dsu::Dsu;
 use crate::issue::Issue;
 use crate::library;
 use crate::model::{FnSpec, Project, Study, Value};
+use crate::nets::{NetSpec, Nets as KernelNets, number_with_reference};
 use crate::params::P;
 use num_complex::Complex64;
 use std::collections::{HashMap, HashSet};
@@ -1110,91 +1112,31 @@ pub struct Nets {
     pub pins: HashMap<usize, usize>,
 }
 
-fn find(p: &mut [usize], i: usize) -> usize {
-    let mut r = i;
-    while p[r] != r {
-        r = p[r];
-    }
-    let mut j = i;
-    while p[j] != r {
-        let n = p[j];
-        p[j] = r;
-        j = n;
-    }
-    r
-}
-
 impl Nets {
     pub fn new(project: &Project) -> Nets {
-        let mut keys: Vec<(u32, String, Domain)> = vec![];
         // electrodes (voltage_bc) have a 'pin' that wires them to a circuit node
-        for c in project
-            .components
-            .iter()
-            .filter(|c| {
-                super::is_circuit(&c.kind)
-                    || c.kind == "voltage_bc"
-                    || crate::mag::is_magnetic(&c.kind)
-                    || crate::electrochem::comps::is_live_circuit_echem(project, c)
-            })
-        {
-            for pt in library::interfaces_of(c) {
-                if matches!(pt.domain, Domain::Electric | Domain::Signal) {
-                    keys.push((c.id, pt.name.clone(), pt.domain));
-                }
-            }
-        }
-        let idx: HashMap<(u32, String), usize> =
-            keys.iter().enumerate().map(|(i, k)| ((k.0, k.1.clone()), i)).collect();
-        let mut parent: Vec<usize> = (0..keys.len()).collect();
-        for con in &project.connections {
-            if let (Some(&a), Some(&b)) =
-                (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
-                && keys[a].2 == keys[b].2
-            {
-                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                parent[ra] = rb;
-            }
-        }
-        // ground group
-        let mut ground_roots = vec![];
-        for (i, k) in keys.iter().enumerate() {
-            if k.2 == Domain::Electric && project.comp(k.0).map(|c| c.kind == "el_ground").unwrap_or(false) {
-                ground_roots.push(find(&mut parent, i));
-            }
-        }
-        let mut node_of_root: HashMap<usize, usize> = HashMap::new();
-        for r in &ground_roots {
-            node_of_root.insert(*r, 0);
-        }
-        let mut next = 1;
+        let in_network = |p: &Project, c: &crate::model::Component| {
+            super::is_circuit(&c.kind)
+                || c.kind == "voltage_bc"
+                || crate::mag::is_magnetic(&c.kind)
+                || crate::electrochem::comps::is_live_circuit_echem(p, c)
+        };
+        // a connection joins interfaces of one domain only: the two builds see their own domain's interfaces
+        let elec = KernelNets::build(project, &NetSpec::new(Domain::Electric).components(&in_network));
+        let sig = KernelNets::build(project, &NetSpec::new(Domain::Signal).components(&in_network));
+        // every net with an electrical ground is the ground node 0; the others count 1, 2, ... by first appearance
+        let is_ground =
+            |n: usize| elec.members[n].iter().any(|k| project.comp(k.0).map(|c| c.kind == "el_ground").unwrap_or(false));
+        let order: Vec<usize> = (0..elec.len()).collect();
+        let (node_of_net, n_nodes) = number_with_reference(&order, is_ground);
         let mut node = HashMap::new();
         let mut pins: HashMap<usize, usize> = HashMap::new();
-        let mut sig_root: HashMap<usize, usize> = HashMap::new();
-        let mut sig_of = HashMap::new();
-        let mut sig_members: Vec<Vec<(u32, String)>> = vec![];
-        for (i, k) in keys.iter().enumerate() {
-            let r = find(&mut parent, i);
-            match k.2 {
-                Domain::Electric => {
-                    let n = *node_of_root.entry(r).or_insert_with(|| {
-                        next += 1;
-                        next - 1
-                    });
-                    node.insert((k.0, k.1.clone()), n);
-                    *pins.entry(n).or_default() += 1;
-                }
-                _ => {
-                    let s = *sig_root.entry(r).or_insert_with(|| {
-                        sig_members.push(vec![]);
-                        sig_members.len() - 1
-                    });
-                    sig_members[s].push((k.0, k.1.clone()));
-                    sig_of.insert((k.0, k.1.clone()), s);
-                }
-            }
+        for k in &elec.keys {
+            let n = node_of_net[elec.net_of[k]];
+            node.insert(k.clone(), n);
+            *pins.entry(n).or_default() += 1;
         }
-        Nets { node, n_nodes: next, sig_of, sig_members, pins }
+        Nets { node, n_nodes, sig_of: sig.net_of, sig_members: sig.members, pins }
     }
 
     pub fn n(&self, comp: u32, pin: &str) -> usize {
@@ -3973,14 +3915,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         }
     }
     // isolated parts: groups of nodes without a path to ground through any component
-    let mut cparent: Vec<usize> = (0..nets.n_nodes + 1).collect();
+    let mut cparent = Dsu::new(nets.n_nodes + 1);
     for c in &comps {
         for (a, b, _) in branches(c, &nets).unwrap_or_default() {
-            let (a, b) = (find(&mut cparent, a), find(&mut cparent, b));
-            cparent[a] = b;
+            cparent.union(a, b);
         }
     }
-    let g = find(&mut cparent, 0);
+    let g = cparent.find(0);
     if grounds > 0 {
         let mut reported = std::collections::HashSet::new();
         for c in &comps {
@@ -3994,7 +3935,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 if is_optional_pin(c, &pt.name) && nets.pins.get(&n).copied().unwrap_or(0) <= 1 {
                     continue;
                 }
-                let r = find(&mut cparent, n);
+                let r = cparent.find(n);
                 if r != g && reported.insert(r) {
                     warn(out, Some(c.id), "part of the circuit has no connection to ground (its potential is arbitrary): wire one of its nodes to an Electrical Ground (an isolated transformer secondary needs its own ground too)".into());
                 }
@@ -4728,14 +4669,10 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
     }
     let nn = nets.n_nodes + 1;
     // (component, groups of pins joined by the element, joins in the DC analysis too)
-    let mut all: Vec<usize> = (0..nn).collect();
-    let mut tran: Vec<usize> = (0..nn).collect();
-    let mut dc: Vec<usize> = (0..nn).collect();
+    let mut all = Dsu::new(nn);
+    let mut tran = Dsu::new(nn);
+    let mut dc = Dsu::new(nn);
     let mut stamped: Vec<(usize, u32)> = vec![];
-    let join = |par: &mut Vec<usize>, a: usize, b: usize| {
-        let (ra, rb) = (find(par, a), find(par, b));
-        par[ra] = rb;
-    };
     for c in comps {
         let Some(def) = library::def(&c.kind) else { continue };
         let pins: Vec<usize> =
@@ -4748,12 +4685,12 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
             stamped.push((*pin, c.id));
         }
         for (a, b, tie) in brs {
-            join(&mut all, a, b);
+            all.union(a, b);
             if tie != Tie::Current {
-                join(&mut tran, a, b);
+                tran.union(a, b);
             }
             if tie == Tie::Dc {
-                join(&mut dc, a, b);
+                dc.union(a, b);
             }
         }
     }
@@ -4766,27 +4703,27 @@ fn cutset_checks(p: &Project, comps: &[&crate::model::Component], nets: &Nets, o
             let (np, nn) = (nets.n(c.id, "p"), nets.n(c.id, "n"));
             stamped.push((np, c.id));
             stamped.push((nn, c.id));
-            join(&mut all, np, nn);
-            join(&mut tran, np, nn);
-            join(&mut dc, np, nn);
+            all.union(np, nn);
+            tran.union(np, nn);
+            dc.union(np, nn);
         }
     }
     let use_dc = p.study.kind == crate::model::StudyKind::Static || p.study.circuit.dc_init;
-    let (ga, gt, gd) = (find(&mut all, 0), find(&mut tran, 0), find(&mut dc, 0));
+    let (ga, gt, gd) = (all.find(0), tran.find(0), dc.find(0));
     let mut seen_t = std::collections::HashSet::new();
     let mut seen_d = std::collections::HashSet::new();
     for (node, cid) in stamped {
-        if node == 0 || find(&mut all, node) != ga {
+        if node == 0 || all.find(node) != ga {
             continue; // isolated parts are reported separately
         }
-        let rt = find(&mut tran, node);
+        let rt = tran.find(node);
         if rt != gt {
             if seen_t.insert(rt) {
                 out.push(Issue { error: true, comp: Some(cid), conn: None, msg: "a node of this component is connected to the rest of the circuit only through current sources: its voltage is undefined (e.g. two current sources in series). Add a resistor across a source or to ground".into() });
             }
             continue;
         }
-        let rd = find(&mut dc, node);
+        let rd = dc.find(node);
         if use_dc && rd != gd && seen_d.insert(rd) {
             out.push(Issue { error: true, comp: Some(cid), conn: None, msg: "a node of this component has no DC path to ground (only capacitors, current sources or machine windings lead to it): the DC operating point is undefined. Add a resistor to ground (e.g. 1 MΩ) or switch off 'start from the DC operating point'".into() });
         }
@@ -5645,4 +5582,148 @@ pub fn run_dc_sweep(
 
     say(format!("DC Sweep '{}': {} curves × {} points", x_label, res.curves.len(), x_vals.len()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Key = (u32, String);
+
+    /// Former node builder: one union-find over the electrical and the signal interfaces, ground roots to node 0.
+    #[allow(clippy::type_complexity)]
+    fn legacy_nets(
+        project: &Project,
+    ) -> (HashMap<Key, usize>, usize, HashMap<Key, usize>, Vec<Vec<Key>>, HashMap<usize, usize>) {
+        fn find(p: &mut [usize], i: usize) -> usize {
+            let mut r = i;
+            while p[r] != r {
+                r = p[r];
+            }
+            let mut j = i;
+            while p[j] != r {
+                let n = p[j];
+                p[j] = r;
+                j = n;
+            }
+            r
+        }
+        let mut keys: Vec<(u32, String, Domain)> = vec![];
+        for c in project.components.iter().filter(|c| {
+            crate::circuit::is_circuit(&c.kind)
+                || c.kind == "voltage_bc"
+                || crate::mag::is_magnetic(&c.kind)
+                || crate::electrochem::comps::is_live_circuit_echem(project, c)
+        }) {
+            for pt in library::interfaces_of(c) {
+                if matches!(pt.domain, Domain::Electric | Domain::Signal) {
+                    keys.push((c.id, pt.name.clone(), pt.domain));
+                }
+            }
+        }
+        let idx: HashMap<(u32, String), usize> =
+            keys.iter().enumerate().map(|(i, k)| ((k.0, k.1.clone()), i)).collect();
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        for con in &project.connections {
+            if let (Some(&a), Some(&b)) =
+                (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
+                && keys[a].2 == keys[b].2
+            {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra] = rb;
+            }
+        }
+        let mut ground_roots = vec![];
+        for (i, k) in keys.iter().enumerate() {
+            if k.2 == Domain::Electric && project.comp(k.0).map(|c| c.kind == "el_ground").unwrap_or(false) {
+                ground_roots.push(find(&mut parent, i));
+            }
+        }
+        let mut node_of_root: HashMap<usize, usize> = HashMap::new();
+        for r in &ground_roots {
+            node_of_root.insert(*r, 0);
+        }
+        let mut next = 1;
+        let mut node = HashMap::new();
+        let mut pins: HashMap<usize, usize> = HashMap::new();
+        let mut sig_root: HashMap<usize, usize> = HashMap::new();
+        let mut sig_of = HashMap::new();
+        let mut sig_members: Vec<Vec<(u32, String)>> = vec![];
+        for (i, k) in keys.iter().enumerate() {
+            let r = find(&mut parent, i);
+            match k.2 {
+                Domain::Electric => {
+                    let n = *node_of_root.entry(r).or_insert_with(|| {
+                        next += 1;
+                        next - 1
+                    });
+                    node.insert((k.0, k.1.clone()), n);
+                    *pins.entry(n).or_default() += 1;
+                }
+                _ => {
+                    let s = *sig_root.entry(r).or_insert_with(|| {
+                        sig_members.push(vec![]);
+                        sig_members.len() - 1
+                    });
+                    sig_members[s].push((k.0, k.1.clone()));
+                    sig_of.insert((k.0, k.1.clone()), s);
+                }
+            }
+        }
+        (node, next, sig_of, sig_members, pins)
+    }
+
+    /// Resistors, sources, grounds (zero, one or several), controllers with signal interfaces and wires between
+    /// every kind of interface: duplicate, reversed and self connections, isolated parts, electrical to signal.
+    fn random_circuit_project(seed: u64) -> Project {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let mut p = Project::default();
+        let mut ends: Vec<(u32, String)> = vec![];
+        for i in 0..2 + next(10) {
+            let kind = ["el_resistor", "el_resistor", "el_vsource", "el_ground", "el_foc", "th_mass"][next(6)];
+            let id = p.add(kind, [100.0 * i as f32, 0.0]);
+            for pt in library::interfaces_of(p.comp(id).unwrap()) {
+                ends.push((id, pt.name.clone()));
+            }
+        }
+        for _ in 0..next(20) {
+            let (a, b) = (ends[next(ends.len())].clone(), ends[next(ends.len())].clone());
+            let con = crate::model::Connection {
+                a: crate::model::InterfaceRef { comp: a.0, interface: a.1 },
+                b: crate::model::InterfaceRef { comp: b.0, interface: b.1 },
+                pts: vec![],
+                ends: None,
+                auto_sides: false,
+                free_segs: vec![],
+            };
+            if next(4) == 0 {
+                p.connections.push(con.clone());
+            }
+            p.connections.push(con);
+        }
+        p
+    }
+
+    #[test]
+    fn circuit_nets_match_the_former_builder_on_generated_graphs() {
+        let mut with_ground = 0;
+        for seed in 0..400u64 {
+            let p = random_circuit_project(seed);
+            let (node, n_nodes, sig_of, sig_members, pins) = legacy_nets(&p);
+            let nets = Nets::new(&p);
+            assert_eq!(nets.node, node, "seed {seed}");
+            assert_eq!(nets.n_nodes, n_nodes, "seed {seed}");
+            assert_eq!(nets.sig_of, sig_of, "seed {seed}");
+            assert_eq!(nets.sig_members, sig_members, "seed {seed}");
+            assert_eq!(nets.pins, pins, "seed {seed}");
+            if node.values().any(|&n| n == 0) {
+                with_ground += 1;
+            }
+        }
+        assert!(with_ground > 50, "the generator should produce grounded circuits ({with_ground})");
+    }
 }

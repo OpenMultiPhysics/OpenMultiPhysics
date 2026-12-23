@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
+    println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os == "windows" {
         // An importer loads the library from `binaries/win64/` with the default DLL search order, which does not contain
@@ -55,9 +56,15 @@ fn main() {
     }
 }
 
+/// The switch that builds without oneMKL: `OMP_SPARSE_NO_MKL` or the older `WBM_NO_MKL` (either one, as in
+/// `omp-sparse-accel/build.rs`).
+fn no_mkl() -> bool {
+    env::var_os("OMP_SPARSE_NO_MKL").is_some() || env::var_os("WBM_NO_MKL").is_some()
+}
+
 /// Fallback when `DEP_OMP_BRIDGE_MKL_RT_DLL` is unset: look for `mkl_rt*.dll` under `MKLROOT`.
 fn fallback_mkl_rt_dll() -> Option<String> {
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || env::var("WBM_NO_MKL").is_ok() {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || no_mkl() {
         return None;
     }
     let root = PathBuf::from(env::var("MKLROOT").ok()?);

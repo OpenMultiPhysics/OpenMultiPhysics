@@ -21,11 +21,17 @@ fn env_flag(name: &str) -> bool {
     env::var(name).is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"))
 }
 
+/// The switch that builds without oneMKL: `OMP_SPARSE_NO_MKL` or the older `WBM_NO_MKL` (either one, as in
+/// `omp-sparse-accel/build.rs`).
+fn no_mkl() -> bool {
+    env::var_os("OMP_SPARSE_NO_MKL").is_some() || env::var_os("WBM_NO_MKL").is_some()
+}
+
 /// File name of the MKL runtime DLL the `wbm` crate links through `mkl_rt.lib` (conda-forge: `mkl_rt.2.dll`, oneAPI:
 /// `mkl_rt.2.dll` ...; the number changes with the MKL release). Same conditions as `wbm/build.rs`; `None` when wbm
 /// is built without MKL. Read from the import library itself, else found by scanning the MKL `bin` folders.
 fn mkl_rt_dll() -> Option<String> {
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || env::var("WBM_NO_MKL").is_ok() {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || no_mkl() {
         return None;
     }
     let root = PathBuf::from(env::var("MKLROOT").ok()?);
@@ -174,7 +180,7 @@ fn lbm_versions(root: &Path) -> (Option<String>, Option<String>) {
 
 /// Intel oneMKL version from `$MKLROOT/include/mkl_version.h`, when the build links MKL (same conditions as `mkl_rt_dll`).
 fn mkl_version() -> Option<String> {
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || env::var("WBM_NO_MKL").is_ok() {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") || no_mkl() {
         return None;
     }
     let h = PathBuf::from(env::var("MKLROOT").ok()?).join("include/mkl_version.h");
@@ -338,6 +344,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
+    println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
     let bridge_src = root.join("omp/bridge");
     if let Ok(rd) = std::fs::read_dir(&bridge_src) {

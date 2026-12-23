@@ -524,6 +524,7 @@ mod accel {
 #[cfg(omp_sparse_mkl)]
 mod pardiso {
     use super::*;
+    use crate::runtime::init_runtime;
     use std::os::raw::{c_int, c_void};
 
     // SAFETY: Intel oneMKL single dynamic library `mkl_rt` C ABI (LP64 / 32-bit MKL_INT).

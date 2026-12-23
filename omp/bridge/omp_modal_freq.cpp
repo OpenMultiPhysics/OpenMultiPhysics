@@ -768,75 +768,6 @@ static void UndampedSolve(ChAssembly& assembly, int nmodes, bool verbose, ChMatr
     }
 }
 
-extern "C" {
-
-int omp_modal_set_spin(OmpSys* s, const double omega[3]) {
-    OMP_TRY
-    if (!s)
-        return -1;
-    s->modal_spin = omega ? V(omega) : ChVector3d(0.0, 0.0, 0.0);
-    return 0;
-    OMP_CATCH(-1)
-}
-
-int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* damping_ratio) {
-    OMP_TRY
-    StiffenSprings(s);
-    s->ApplyTimeLoads(s->sys.GetChTime());
-    s->InitializeSystem();
-    PeriSetup(s);
-    ReduceModal(s);
-    ReleaseFreeStops stops(s);
-    s->sys.Setup();
-    s->sys.Update(UpdateFlags::UPDATE_ALL);
-    auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
-
-    s->x0.setZero(assembly.GetNumCoordsPosLevel(), nullptr);
-    ChStateDelta dummy;
-    dummy.setZero(assembly.GetNumCoordsVelLevel(), nullptr);
-    double t;
-    assembly.IntStateGather(0, s->x0, 0, dummy, t);
-    s->have_x0 = true;
-
-    // Some elements (e.g. ChElementShellReissner4) cache their tangent stiffness while computing
-    // internal forces: evaluate the force residual once so K is available to the eigen solver.
-    {
-        ChVectorDynamic<> R(assembly.GetNumCoordsVelLevel());
-        R.setZero();
-        assembly.IntLoadResidual_F(0, R, 1.0);
-    }
-
-    ChVectorDynamic<double> f;
-    ChVectorDynamic<double> zeta;
-    bool verbose = std::getenv("OMP_MODAL_VERBOSE") != nullptr;
-    const bool has_spin = s->modal_spin.Length2() > 0.0;
-    const bool complex_solve = (damped != 0) || has_spin;
-    int free = 0;
-    if (UseDenseModes(assembly, nmodes, complex_solve, free)) {
-        DenseModes(s, assembly, nmodes, damped != 0, s->modal_spin, s->eigvects, f, zeta);
-    } else if (complex_solve) {
-        IterativeDampedModes(s, assembly, nmodes, free, verbose, s->modal_spin, s->eigvects, f, zeta);
-    } else {
-        // Same steps as ChModalSolverUndamped::Solve(assembly, ...), but without merging repeated
-        // eigenvalues ("uniquify"), so that degenerate pairs (e.g. symmetric bending) are both kept.
-        ChMatrixDynamic<double> ev;
-        ChVectorDynamic<double> eigvals;
-        UndampedSolve(assembly, std::max(1, std::min(nmodes, free)), verbose, ev, eigvals);
-        f.resize(eigvals.size());
-        for (int i = 0; i < eigvals.size(); i++)
-            f(i) = ChGeneralizedEigenSolverSym::GetNaturalFrequency(eigvals(i));
-        s->eigvects = ev.cast<std::complex<double>>();
-        zeta.setZero(f.size());
-    }
-    int n = (int)std::min<Eigen::Index>(f.size(), nmodes);
-    for (int i = 0; i < n; i++) {
-        freq[i] = f(i);
-        damping_ratio[i] = i < zeta.size() ? zeta(i) : 0.0;
-    }
-    return n;
-    OMP_CATCH(-1)
-}
-
 // Collect bodies rigidly locked to ground (directly fixed, chained through ChLinkMateFix /
 // ChLinkLockLock / 3-axis translating ChLinkMateGeneric links, or having zero translational
 // norm in the constraint nullspace Z for dense-sized models).
@@ -923,6 +854,75 @@ static std::set<const ChBodyFrame*> GroundedBodies(OmpSys* s,
         }
     }
     return grounded;
+}
+
+extern "C" {
+
+int omp_modal_set_spin(OmpSys* s, const double omega[3]) {
+    OMP_TRY
+    if (!s)
+        return -1;
+    s->modal_spin = omega ? V(omega) : ChVector3d(0.0, 0.0, 0.0);
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_modal_solve(OmpSys* s, int nmodes, int damped, double* freq, double* damping_ratio) {
+    OMP_TRY
+    StiffenSprings(s);
+    s->ApplyTimeLoads(s->sys.GetChTime());
+    s->InitializeSystem();
+    PeriSetup(s);
+    ReduceModal(s);
+    ReleaseFreeStops stops(s);
+    s->sys.Setup();
+    s->sys.Update(UpdateFlags::UPDATE_ALL);
+    auto& assembly = const_cast<ChAssembly&>(s->sys.GetAssembly());
+
+    s->x0.setZero(assembly.GetNumCoordsPosLevel(), nullptr);
+    ChStateDelta dummy;
+    dummy.setZero(assembly.GetNumCoordsVelLevel(), nullptr);
+    double t;
+    assembly.IntStateGather(0, s->x0, 0, dummy, t);
+    s->have_x0 = true;
+
+    // Some elements (e.g. ChElementShellReissner4) cache their tangent stiffness while computing
+    // internal forces: evaluate the force residual once so K is available to the eigen solver.
+    {
+        ChVectorDynamic<> R(assembly.GetNumCoordsVelLevel());
+        R.setZero();
+        assembly.IntLoadResidual_F(0, R, 1.0);
+    }
+
+    ChVectorDynamic<double> f;
+    ChVectorDynamic<double> zeta;
+    bool verbose = std::getenv("OMP_MODAL_VERBOSE") != nullptr;
+    const bool has_spin = s->modal_spin.Length2() > 0.0;
+    const bool complex_solve = (damped != 0) || has_spin;
+    int free = 0;
+    if (UseDenseModes(assembly, nmodes, complex_solve, free)) {
+        DenseModes(s, assembly, nmodes, damped != 0, s->modal_spin, s->eigvects, f, zeta);
+    } else if (complex_solve) {
+        IterativeDampedModes(s, assembly, nmodes, free, verbose, s->modal_spin, s->eigvects, f, zeta);
+    } else {
+        // Same steps as ChModalSolverUndamped::Solve(assembly, ...), but without merging repeated
+        // eigenvalues ("uniquify"), so that degenerate pairs (e.g. symmetric bending) are both kept.
+        ChMatrixDynamic<double> ev;
+        ChVectorDynamic<double> eigvals;
+        UndampedSolve(assembly, std::max(1, std::min(nmodes, free)), verbose, ev, eigvals);
+        f.resize(eigvals.size());
+        for (int i = 0; i < eigvals.size(); i++)
+            f(i) = ChGeneralizedEigenSolverSym::GetNaturalFrequency(eigvals(i));
+        s->eigvects = ev.cast<std::complex<double>>();
+        zeta.setZero(f.size());
+    }
+    int n = (int)std::min<Eigen::Index>(f.size(), nmodes);
+    for (int i = 0; i < n; i++) {
+        freq[i] = f(i);
+        damping_ratio[i] = i < zeta.size() ? zeta(i) : 0.0;
+    }
+    return n;
+    OMP_CATCH(-1)
 }
 
 // Effective modal masses of the last modal solution (call right after omp_modal_solve): out[0..3] the

@@ -451,7 +451,8 @@ const COMMANDS: &[CommandHelp] = &[
         synopsis: r#"[<board>] [--fidelity L0..L3] [options]"#,
         purpose: r#"PCB layout physics inspection, evaluation and review"#,
         long: r#"  pcb [<board.kicad_pcb|board.xml|sample_mixed_signal>] [--fidelity L0|L1|L2|L3] [--board-type <t>] [--intent <file.json>] [--nets a,b] [--rails r1,r2] [--wall-budget <s>] [--review] [--json] [--out <path>]
-                                         PCB layout physics inspection, L0-L3 evaluation, and severity-ranked review"#,
+                                         PCB layout physics inspection, L0-L3 evaluation, and severity-ranked review
+                                         generated from the pcb_report operation: `omp-cli pcb --help` lists every option"#,
     },
     CommandHelp {
         name: "topopt",
@@ -636,14 +637,13 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" | "plc" | "reliability" | "doe" | "opt" | "mc" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "post" => Some(post_usage().to_string()),
         "psycho" => Some(psycho_usage().to_string()),
         "cad" => Some(cad_usage().to_string()),
         "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
-        "pcb" => Some(pcb_usage().to_string()),
         "topopt" => Some(topopt_usage().to_string()),
         "attest" => Some(crate::attest::usage().to_string()),
         "pkg" => Some(crate::pkg::usage().to_string()),
@@ -2892,7 +2892,7 @@ pub fn main() {
                 std::process::exit(2)
             }
         },
-        Some("pcb") => run_pcb_cli(&args[2..]),
+        Some("pcb") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("pcb", &args[2..]))),
         Some("topopt") => run_topopt_cli(&args[2..]),
         Some(command @ ("plc" | "reliability")) => {
             // without arguments the generated help is shown (exit 0), as before
@@ -4106,168 +4106,6 @@ fn write_cli_text(out_path: Option<&str>, text: &str) -> Result<(), String> {
 fn cli_next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
     *i += 1;
     args.get(*i).map(|s| s.as_str()).ok_or_else(|| format!("missing value for {flag}"))
-}
-
-fn pcb_usage() -> &'static str {
-    "usage: omp-cli pcb [<board.kicad_pcb|board.xml|board.cvg|sample_mixed_signal>] [options]\n\
-     \n\
-     Options:\n\
-       --fidelity <L0|L1|L2|L3>        evaluation fidelity level (default: L1)\n\
-       --board-type <type>             general | mixed_signal | power | rf | high_speed (default: mixed_signal)\n\
-       --intent <intent.json>          optional DesignIntent JSON file\n\
-       --nets <n1,n2,...>              optional comma-separated net filter\n\
-       --rails <r1,r2,...>             optional comma-separated power rail filter\n\
-       --wall-budget <s>               optional wall-time budget [s] (default: 30)\n\
-       --review                        emit severity-ranked physics review report (default behavior)\n\
-       --json                          emit structured JSON output\n\
-       --out <path>                    write report to file instead of stdout\n\
-       -h, --help                      print this help and exit"
-}
-
-fn run_pcb_cli(args: &[String]) {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{}", pcb_usage());
-        return;
-    }
-    let mut target: Option<String> = None;
-    let mut fidelity_s = "L1".to_string();
-    let mut board_type_s = "mixed_signal".to_string();
-    let mut intent_path: Option<String> = None;
-    let mut nets: Vec<String> = Vec::new();
-    let mut rails: Vec<String> = Vec::new();
-    let mut wall_budget_s = 30.0_f64;
-    let mut as_json = false;
-    let mut out_path: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let res: Result<(), String> = match a {
-            "--fidelity" => cli_next_arg(args, &mut i, a).map(|v| fidelity_s = v.to_string()),
-            "--board-type" => cli_next_arg(args, &mut i, a).map(|v| board_type_s = v.to_string()),
-            "--intent" => cli_next_arg(args, &mut i, a).map(|v| intent_path = Some(v.to_string())),
-            "--nets" => cli_next_arg(args, &mut i, a).map(|v| {
-                nets = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-            }),
-            "--rails" => cli_next_arg(args, &mut i, a).map(|v| {
-                rails = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-            }),
-            "--wall-budget" => cli_next_arg(args, &mut i, a).and_then(|v| {
-                let x = v.parse::<f64>().map_err(|_| format!("invalid --wall-budget '{v}'"))?;
-                if !x.is_finite() || x < 0.0 {
-                    return Err(format!("--wall-budget must be finite and non-negative (got '{v}')"));
-                }
-                wall_budget_s = x;
-                Ok(())
-            }),
-            "--review" => Ok(()),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
-            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_string());
-                    Ok(())
-                } else {
-                    Err(format!("unexpected positional argument '{pos}'"))
-                }
-            }
-        };
-        if let Err(e) = res {
-            eprintln!("error: {e}\n{}", pcb_usage());
-            std::process::exit(1);
-        }
-        i += 1;
-    }
-
-    let exec = (|| -> Result<String, String> {
-        let fidelity = crate::pcb::Fidelity::parse(&fidelity_s)?;
-        let board = match target.as_deref() {
-            None | Some("sample_mixed_signal") | Some("mixed_signal") | Some("default") => {
-                crate::pcb::board::BoardModel::sample_4layer_mixed_signal()
-            }
-            Some(p) => {
-                let path = Path::new(p);
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                if ext == "xml" || ext == "cvg" {
-                    crate::pcb::ipc2581::read_ipc2581_file(path)?
-                } else {
-                    crate::pcb::kicad::read_kicad_pcb_file(path)?
-                }
-            }
-        };
-        let board_type = match board_type_s.trim().to_ascii_lowercase().as_str() {
-            "general" | "mixed_signal" | "power" | "rf" | "high_speed" => {
-                crate::pcb::intent::BoardType::parse(&board_type_s)
-            }
-            other => {
-                return Err(format!(
-                    "unknown --board-type '{other}'; expected general, mixed_signal, power, rf, or high_speed"
-                ));
-            }
-        };
-        let intent = match intent_path.as_deref() {
-            Some(ip) => {
-                let txt = std::fs::read_to_string(ip)
-                    .map_err(|e| format!("failed to read DesignIntent '{ip}': {e}"))?;
-                crate::pcb::intent::DesignIntent::from_json(&txt)?
-            }
-            None => crate::pcb::intent::DesignIntent::from_board_defaults(&board, board_type),
-        };
-        let opts = crate::pcb::EvalOptions { fidelity, nets, rails, wall_budget_s };
-        let mut cache = crate::pcb::PcbCache::new();
-        let eval = crate::pcb::evaluate_pcb(&board, &intent, &opts, &mut cache)?;
-        let review = crate::pcb::review::build_review_report(&eval, &intent);
-        if as_json {
-            let payload = serde_json::json!({
-                "board": {
-                    "name": board.name,
-                    "source_format": board.source_format,
-                    "board_hash": board.board_hash(),
-                    "layers": board.stackup.layers.len(),
-                    "nets": board.nets.len(),
-                    "footprints": board.footprints.len(),
-                    "tracks": board.tracks.len(),
-                    "vias": board.vias.len(),
-                    "zones": board.zones.len(),
-                },
-                "eval": eval,
-                "review": review,
-            });
-            let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-            s.push('\n');
-            Ok(s)
-        } else {
-            let mut s = format!(
-                "Board: {} (format: {}, hash: {}, layers: {}, nets: {}, footprints: {}, tracks: {}, vias: {}, zones: {})\n\n",
-                board.name,
-                board.source_format,
-                board.board_hash(),
-                board.stackup.layers.len(),
-                board.nets.len(),
-                board.footprints.len(),
-                board.tracks.len(),
-                board.vias.len(),
-                board.zones.len(),
-            );
-            s.push_str(&review.to_markdown());
-            if !s.ends_with('\n') {
-                s.push('\n');
-            }
-            Ok(s)
-        }
-    })();
-
-    match exec.and_then(|s| write_cli_text(out_path.as_deref(), &s)) {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    }
 }
 
 fn topopt_usage() -> &'static str {

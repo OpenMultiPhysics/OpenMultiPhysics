@@ -168,6 +168,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     omp_core::ops::life::entries,
     omp_core::ops::plc::entries,
     omp_core::ops::study::entries,
+    omp_core::ops::pcb::entries,
 ];
 
 fn build_table() -> Registry {

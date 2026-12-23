@@ -8,7 +8,7 @@
 //! * [`schema`]: the schema builder and the `mcp_tool_args!` macro
 //! * [`cli`]: command-line parsing against a schema, generated help and listings
 //! * [`export`]: the export family (`export_results`, `export_fmu`)
-//! * [`life`], [`plc`]: the reliability and PLC reports of the command line
+//! * [`life`], [`plc`], [`pcb`]: the reliability, PLC and PCB reports of the command line
 //! * [`study`]: the studies a model carries (DOE, optimization, Monte Carlo) as the command line runs them
 //! * [`target`]: the loader of the models and examples those reports read
 
@@ -18,6 +18,7 @@ pub mod ctx;
 pub mod effect;
 pub mod export;
 pub mod life;
+pub mod pcb;
 pub mod plc;
 pub mod registry;
 pub mod schema;

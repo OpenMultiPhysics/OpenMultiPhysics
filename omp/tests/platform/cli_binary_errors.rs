@@ -36,7 +36,7 @@ fn bad_input_gives_an_exit_code_and_a_message_that_names_it() {
     let missing = path_str(d, "nofile.json");
     cli(d, &["check", &missing])
         .fails(1, &["cannot load", "nofile.json", "example number or id from `omp-cli list`, or a model file"]);
-    cli(d, &["export", &missing, &path_str(d, "o.csv"), "--format", "csv"]).fails(1, &["cannot load", "nofile.json"]);
+    cli(d, &["export", &missing, &path_str(d, "o.csv"), "--format", "csv"]).fails(3, &["cannot load", "nofile.json"]);
 
     // corrupt JSON: names the file and where the parser stopped
     let bad = path_str(d, "bad.json");

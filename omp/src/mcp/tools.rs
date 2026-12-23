@@ -8,6 +8,7 @@
 
 use super::params::{self, kind_str, match_choice, num_of, parse_value, show};
 use super::summary::{self, clip};
+use omp_core::ops::Registry;
 use super::{cad_tools, geom_tools, mat_tools, post_tools};
 use crate::library::{self, CompDef, Dim, ParamDef};
 use crate::model::*;
@@ -16,158 +17,15 @@ use crate::validate;
 use serde_json::{Map, Value as Json, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 /// Longest tool result handed back (characters).
 pub const MAX_OUT: usize = 14_000;
 
-/// The live model a tool edits. The flags tell a GUI what to refresh.
-pub struct Ctx<'a> {
-    pub project: &'a mut Project,
-    pub path: &'a mut Option<PathBuf>,
-    pub results: &'a mut Vec<CaseResult>,
-    pub results_name: &'a mut String,
-    pub opt_result: &'a mut Option<crate::opt::OptimizationResult>,
-    pub mc_result: &'a mut Option<crate::opt::MonteCarloResult>,
-    pub surrogates: &'a mut std::collections::BTreeMap<String, crate::opt::surrogate::SurrogateModel>,
-    pub design_log: &'a mut Vec<crate::opt::DesignLogEntry>,
-    /// the model was edited (re-validate, refresh the preview, record an undo step)
-    pub touched: bool,
-    /// another model was loaded in place of the current one
-    pub replaced: bool,
-    /// `results` changed
-    pub results_changed: bool,
-    /// `opt_result` or `mc_result` changed
-    pub opt_mc_changed: bool,
-    /// the model was written to `path` (it is no longer "unsaved")
-    pub saved_now: bool,
-}
-
-impl<'a> Ctx<'a> {
-    pub fn new(
-        project: &'a mut Project,
-        path: &'a mut Option<PathBuf>,
-        results: &'a mut Vec<CaseResult>,
-        results_name: &'a mut String,
-        opt_result: &'a mut Option<crate::opt::OptimizationResult>,
-        mc_result: &'a mut Option<crate::opt::MonteCarloResult>,
-        surrogates: &'a mut std::collections::BTreeMap<String, crate::opt::surrogate::SurrogateModel>,
-        design_log: &'a mut Vec<crate::opt::DesignLogEntry>,
-    ) -> Self {
-        Ctx {
-            project,
-            path,
-            results,
-            results_name,
-            opt_result,
-            mc_result,
-            surrogates,
-            design_log,
-            touched: false,
-            replaced: false,
-            results_changed: false,
-            opt_mc_changed: false,
-            saved_now: false,
-        }
-    }
-}
-
-/// Work to do on the live model.
-pub type EditFn = Box<dyn FnOnce(&mut Ctx<'_>) -> Result<Json, String> + Send>;
-
-/// Where the live model is: runs an edit against it (and waits for it).
-pub trait Access: Send + Sync {
-    /// `label` names the tool call for logs.
-    fn edit(&self, label: &str, f: EditFn) -> Result<Json, String>;
-}
-
-/// An in-memory model session (the headless MCP server).
-pub struct Local(Mutex<LocalState>);
-
-struct LocalState {
-    project: Project,
-    path: Option<PathBuf>,
-    results: Vec<CaseResult>,
-    results_name: String,
-    opt_result: Option<crate::opt::OptimizationResult>,
-    mc_result: Option<crate::opt::MonteCarloResult>,
-    surrogates: std::collections::BTreeMap<String, crate::opt::surrogate::SurrogateModel>,
-    design_log: Vec<crate::opt::DesignLogEntry>,
-}
-
-impl Local {
-    pub fn new() -> Self {
-        Local(Mutex::new(LocalState {
-            project: Project::default(),
-            path: None,
-            results: vec![],
-            results_name: String::new(),
-            opt_result: None,
-            mc_result: None,
-            surrogates: std::collections::BTreeMap::new(),
-            design_log: vec![],
-        }))
-    }
-}
-
-impl Default for Local {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Access for Local {
-    fn edit(&self, _label: &str, f: EditFn) -> Result<Json, String> {
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let st = &mut *g;
-        let mut c = Ctx::new(
-            &mut st.project,
-            &mut st.path,
-            &mut st.results,
-            &mut st.results_name,
-            &mut st.opt_result,
-            &mut st.mc_result,
-            &mut st.surrogates,
-            &mut st.design_log,
-        );
-        f(&mut c)
-    }
-}
-
-/// What a tool does, for approval hints (MCP annotations).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Effect {
-    ReadOnly,
-    /// changes the model
-    Edits,
-    /// replaces the open model (load / new)
-    Replaces,
-    /// reads or writes files
-    Files,
-    /// runs a simulation
-    Runs,
-}
-
-pub struct ToolDef {
-    pub name: &'static str,
-    pub effect: Effect,
-    pub description: &'static str,
-    pub schema: Json,
-}
-
-impl ToolDef {
-    /// MCP `tools/list` entry.
-    pub fn mcp(&self) -> Json {
-        let ro = self.effect == Effect::ReadOnly;
-        json!({
-            "name": self.name,
-            "title": self.name.replace('_', " "),
-            "description": self.description,
-            "inputSchema": self.schema,
-            "annotations": {"readOnlyHint": ro, "destructiveHint": matches!(self.effect, Effect::Replaces | Effect::Files), "idempotentHint": ro, "openWorldHint": false},
-        })
-    }
-}
+pub use omp_core::ops::{Access, Ctx, EditFn, Effect, Local, ToolDef};
+pub use omp_core::ops::registry::{Handler as ToolHandler, OpEntry as ToolEntry};
+/// Argument readers (one definition for every front end).
+pub(super) use omp_core::ops::args::{arg, b_arg, f_arg, norm, s_arg, u_arg};
 
 /// A string that lives as long as the program (tool descriptions that are built from the library once).
 fn leak(s: String) -> &'static str {
@@ -290,204 +148,10 @@ pub(super) fn geom_ref(d: &str) -> Json {
     json!({"type": ["string", "integer"], "description": d})
 }
 
-fn canonical_tool_name(name: &str) -> &str {
-    match name {
-        "add_geom_feature" => "add_geometry_feature",
-        "define_geom_interface" => "define_geometry_interface",
-        // pre-rename name, kept as a deprecated alias for one release
-        "cad_solidcraft_command" => "cad_brep_command",
-        // pre-rename name (evidence packs), kept as a deprecated alias for one release
-        "certify_model" => "attest_model",
-        _ => name,
-    }
-}
-
-/// How a tool executes when invoked by [`call_tool`].
-#[derive(Clone, Copy)]
-pub(super) enum ToolHandler {
-    /// Runs inside `acc.edit(...)` with mutable [`Ctx`].
-    EditCtx(fn(&mut Ctx<'_>, &Json) -> Result<String, String>),
-    /// Runs inside `acc.edit(...)` with shared [`Ctx`].
-    ReadCtx(fn(&Ctx<'_>, &Json) -> Result<String, String>),
-    /// Runs inside `acc.edit(...)` with mutable [`Project`].
-    EditProject(fn(&mut Project, &Json) -> Result<String, String>),
-    /// Runs inside `acc.edit(...)` with shared [`Project`].
-    ReadProject(fn(&Project, &Json) -> Result<String, String>),
-    /// Runs inside `acc.edit(...)` with arguments only.
-    EditArgs(fn(&Json) -> Result<String, String>),
-    /// Runs directly outside `acc.edit(...)` with [`Access`], arguments, and cancellation flag.
-    Direct(fn(&dyn Access, &Json, &Arc<AtomicBool>) -> Result<String, String>),
-    /// Runs directly outside `acc.edit(...)` with [`Access`] and arguments.
-    DirectAccess(fn(&dyn Access, &Json) -> Result<String, String>),
-    /// Runs directly outside `acc.edit(...)` with arguments only.
-    DirectArgs(fn(&Json) -> Result<String, String>),
-}
-
-impl ToolHandler {
-    #[cfg(test)]
-    fn is_direct(self) -> bool {
-        matches!(self, Self::Direct(_) | Self::DirectAccess(_) | Self::DirectArgs(_))
-    }
-
-    fn invoke(
-        self,
-        acc: &dyn Access,
-        name: &str,
-        args: &Json,
-        effect: Effect,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<String, String> {
-        match self {
-            Self::Direct(f) => f(acc, args, cancel),
-            Self::DirectAccess(f) => f(acc, args),
-            Self::DirectArgs(f) => f(args),
-            Self::EditCtx(_) | Self::ReadCtx(_) | Self::EditProject(_) | Self::ReadProject(_) | Self::EditArgs(_) => {
-                let a = args.clone();
-                acc.edit(name, Box::new(move |c| self.invoke_edit(c, &a, effect).map(Json::String)))
-                    .map(|j| j.as_str().unwrap_or("").to_string())
-            }
-        }
-    }
-
-    fn invoke_edit(self, c: &mut Ctx<'_>, a: &Json, effect: Effect) -> Result<String, String> {
-        let r = match self {
-            Self::EditCtx(f) => f(c, a),
-            Self::ReadCtx(f) => f(c, a),
-            Self::EditProject(f) => f(c.project, a),
-            Self::ReadProject(f) => f(c.project, a),
-            Self::EditArgs(f) => f(a),
-            Self::Direct(_) | Self::DirectAccess(_) | Self::DirectArgs(_) => {
-                unreachable!("direct tool dispatched through invoke_edit")
-            }
-        }?;
-        if effect != Effect::ReadOnly {
-            c.touched = true;
-        }
-        Ok(r)
-    }
-}
-
-/// Declarative registration binding a tool's schema/metadata to its execution handler.
-pub(super) struct ToolEntry {
-    pub def: ToolDef,
-    pub handler: ToolHandler,
-    /// Record a [`super::trace::RunLink`] (and post-run snapshot) when an agent trace is active.
-    pub trace_run: bool,
-    /// Capture a model snapshot in an active agent trace even when `def.effect` is `Files`/`ReadOnly`.
-    pub trace_snapshot: bool,
-}
-
-impl ToolEntry {
-    fn new(name: &'static str, effect: Effect, description: &'static str, schema: Json, handler: ToolHandler) -> Self {
-        Self { def: ToolDef { name, effect, description, schema }, handler, trace_run: false, trace_snapshot: false }
-    }
-
-    pub(super) fn edit_ctx(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&mut Ctx<'_>, &Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::EditCtx(handler))
-    }
-
-    pub(super) fn read_ctx(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&Ctx<'_>, &Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::ReadCtx(handler))
-    }
-
-    pub(super) fn edit_project(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&mut Project, &Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::EditProject(handler))
-    }
-
-    pub(super) fn read_project(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&Project, &Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::ReadProject(handler))
-    }
-
-    pub(super) fn edit_args(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::EditArgs(handler))
-    }
-
-    pub(super) fn direct(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&dyn Access, &Json, &Arc<AtomicBool>) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::Direct(handler))
-    }
-
-    pub(super) fn direct_access(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&dyn Access, &Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::DirectAccess(handler))
-    }
-
-    pub(super) fn direct_args(
-        name: &'static str,
-        effect: Effect,
-        description: &'static str,
-        schema: Json,
-        handler: fn(&Json) -> Result<String, String>,
-    ) -> Self {
-        Self::new(name, effect, description, schema, ToolHandler::DirectArgs(handler))
-    }
-
-    pub(super) fn with_trace_run(mut self) -> Self {
-        self.trace_run = true;
-        self
-    }
-
-    pub(super) fn with_trace_snapshot(mut self) -> Self {
-        self.trace_snapshot = true;
-        self
-    }
-}
-
-struct ToolDispatch {
-    handler: ToolHandler,
-    trace_run: bool,
-    trace_snapshot: bool,
-}
-
-struct ToolTable {
-    defs: Vec<ToolDef>,
-    dispatch: Vec<ToolDispatch>,
-    by_name: std::collections::HashMap<&'static str, usize>,
-}
-
 /// Ordered registry of tool modules. Adding a tool to an existing module only edits that module's `entries()`.
 const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     core_entries,
+    omp_core::ops::export::entries,
     geom_tools::entries,
     cad_tools::entries,
     mat_tools::entries,
@@ -502,40 +166,25 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::topopt::entries,
 ];
 
-fn build_table() -> ToolTable {
-    let mut defs = Vec::new();
-    let mut dispatch = Vec::new();
-    let mut by_name = std::collections::HashMap::new();
-    for module in TOOL_MODULES {
-        for entry in module() {
-            let idx = defs.len();
-            let prev = by_name.insert(entry.def.name, idx);
-            assert!(prev.is_none(), "duplicate MCP tool registration '{}'", entry.def.name);
-            defs.push(entry.def);
-            dispatch.push(ToolDispatch {
-                handler: entry.handler,
-                trace_run: entry.trace_run,
-                trace_snapshot: entry.trace_snapshot,
-            });
-        }
-    }
-    ToolTable { defs, dispatch, by_name }
+fn build_table() -> Registry {
+    // the `usda` export draws with the renderer, which the operation layer cannot reach
+    omp_core::ops::export::set_usda_hook(super::render::export_usda);
+    Registry::build(TOOL_MODULES)
 }
 
-fn tool_table() -> &'static ToolTable {
-    static TABLE: OnceLock<ToolTable> = OnceLock::new();
+/// The table of all operations (tools), assembled once.
+pub fn registry() -> &'static Registry {
+    static TABLE: OnceLock<Registry> = OnceLock::new();
     TABLE.get_or_init(build_table)
 }
 
 /// All tools, with their JSON schemas.
 pub fn tool_defs() -> &'static [ToolDef] {
-    &tool_table().defs
+    registry().defs()
 }
 
 pub fn tool_def(name: &str) -> Option<&'static ToolDef> {
-    let table = tool_table();
-    let name = canonical_tool_name(name);
-    table.by_name.get(name).map(|&i| &table.defs[i])
+    registry().def(name)
 }
 
 fn core_entries() -> Vec<ToolEntry> {
@@ -836,53 +485,6 @@ fn core_entries() -> Vec<ToolEntry> {
                 with_results: boolean => "store the results too (.ompr)",
             }, save_model)
             .with_trace_snapshot(),
-        ToolEntry::read_ctx("export_results", Files, "Export simulation results or circuit netlists directly to disk in scientific / EDA / 3D formats without truncation: CSV time-series / curves / spectra ('csv'), VTK UnstructuredGrid for ParaView / PyVista ('vtu'), compressed VTKHDF 2.1 HDF5 ('hdf5' / 'vtkhdf', .vtkhdf/.h5/.hdf5), Touchstone v1.1 RF/SI/PI network parameters ('touchstone', .s1p/.s2p), standard SPICE3 netlist ('spice', .cir; does not require running the study first), binary glTF 2.0 3D scene ('glb', .glb; KHR transmission / IOR / emissive strength and textures of the component materials), self-contained offline WebGL2 HTML 3D viewer ('html3d', .html), or animated OpenUSD text scene for Omniverse / Blender / Houdini ('usda', .usda; time-sampled meshes, UsdPreviewSurface materials, camera; also works for a model without results). Texture files of 'glb' / 'usda' must lie inside the model's folder.",
-            crate::mcp_tool_args! {
-                req path: string => "destination file path (extension .csv, .vtu, .pvd, .vtkhdf, .h5, .hdf5, .s1p, .s2p, .cir, .glb, .html, or .usda)",
-                format: string => "export format: 'csv', 'vtu', 'hdf5', 'touchstone', 'spice', 'glb', 'html3d', or 'usda' (optional: inferred from path extension)",
-                case: integer => "case index (CSV default: all cases; VTU / Touchstone / SPICE / GLB / HTML3D default: 0)",
-                channels: array(string) => "CSV: optional channel/curve/spectrum name filters",
-                source: string => "VTU: spatial field source ('auto', 'fe', 'mag3d', 'mag2d', 'cfd', 'field', 'pde' = pde_field_2d)",
-                frame: integer => "VTU / GLB / HTML3D: frame or frequency index (default: last frame, or 0 for complex fields)",
-                domain: string => "VTU: optional component / domain name filter",
-                all_frames: boolean => "VTU: export all frames as <stem>_NNNN.vtu plus a ParaView .pvd collection (default false)",
-                z0: number => "Touchstone: reference impedance Z0 in Ohms (default 50)",
-                param: string => "Touchstone: network parameter kind ('S', 'Z', or 'Y', default 'S')",
-                ts_format: string => "Touchstone: complex data format ('RI', 'MA', or 'DB', default 'RI')",
-                freq_unit: string => "Touchstone: frequency unit ('HZ', 'KHZ', 'MHZ', or 'GHZ', default 'HZ')",
-                ports: integer => "Touchstone: 1 (.s1p) or 2 (.s2p) (default: inferred from extension or probes)",
-                probe: string => "Touchstone: Port 1 impedance probe or response channel name",
-                port2_probe: string => "Touchstone: Port 2 impedance probe name (2-port mode)",
-                s21_channel: string => "Touchstone: forward transfer channel for S21 (2-port mode)",
-                ref_channel: string => "Touchstone: reference denominator channel so H = out / ref",
-                reciprocal: boolean => "Touchstone: assume S12 = S21 in 2-port mode (default false)",
-                include_analysis: boolean => "SPICE: emit .OP/.TRAN/.AC/.DC study directive (default true)",
-                include_node_map: boolean => "SPICE: emit node-connectivity header comments (default true)",
-                animate: boolean => "GLB / HTML3D: embed morph-target keyframe animation across frames (default false)",
-                max_frames: integer => "GLB / HTML3D: maximum animation frames when animate=true (default 24)",
-                frames: raw(json!({"type": ["string", "integer", "object"], "description": "USDA: 'all' (default), 'last', a frame index, or {first, last, step} (indices, inclusive)"})),
-                camera: any => "USDA: the camera of the scene, as render_view: 'fit' (default), or an object {eye, target, up, fov, ortho}",
-                width: integer => "USDA: image width [px] that gives the aspect of the camera (default 1600)",
-                height: integer => "USDA: image height [px] (default 900)",
-                fps: number => "USDA: time codes per second (default: from the frame times, else 24)",
-                lights: boolean => "USDA: write a dome and a distant light (default true)",
-                displacement_scale: number => "GLB / HTML3D: deformation amplification factor (default 1.0)",
-                colormap: string => "GLB / HTML3D: scalar field colormap ('default', 'turbo', 'viridis', 'diverging', 'phase', 'coolwarm', 'plasma')",
-                viewer_mode: string => "HTML3D: 'interactive' (default: Three.js + lazy MuTracer ray tracing + offline fallback), 'raytraced' (auto-start MuTracer), or 'offline' (zero-CDN glTF WebGL2)",
-                initial_field: string => "HTML3D: optional initial scalar field key to activate on load",
-                quantities: array(string) => "HTML3D: optional allow-list of result quantities to embed (exact keys such as 'fe:stress', 'cfd:speed', 'mag3d:b_mag', 'mag2d:az', 'nozzle:mach', 'wbm:spl', 'modes', 'harmonics', domain wildcards such as 'cfd:*', or short names such as 'stress', 'speed'); omit for all quantities, or pass [] / ['none'] for geometry only",
-                title: string => "HTML3D: optional viewer page title (default: project name)",
-            }, export_results),
-        ToolEntry::direct_access("export_fmu", Files, "Write the open model as a Co-Simulation FMU (a .fmu file, FMI 2.0 or 3.0) that other tools can import: the live controls of the model (actuators, sources, heat sources, set-points, ...: the inputs of the real-time mode) become input variables, its result channels ('Component | channel', as in get_results) become outputs, and its case parameters become parameters (a drop-down case parameter becomes a String parameter). The FMU advances the model by the study step of the transient study per internal step; communication steps must be multiples of it. The model must have a Transient study. The FMU also needs the omp-fmu shared library (cargo build --release -p omp-fmu, or OMP_FMU_LIB): without it the file holds the description and resources only, and the result says so.",
-            crate::mcp_tool_args! {
-                req path: string => "destination file, ending in .fmu (the folder must exist)",
-                version: raw(json!({"type": ["string", "integer"], "description": "FMI version: 2 or 3 (default 2)"})),
-                case: integer => "case of the model to export (default 0): its case-parameter values are the start values of the FMU's parameters",
-                inputs: raw(json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "live controls to expose as inputs, named 'Component | label' as in the real-time mode (default: all). A list, or one text with ';' between the names"})),
-                outputs: raw(json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "result channels to expose as outputs, named 'Component | channel' (default: all, at most 1000). A list, or one text with ';' between the names"})),
-                params: raw(json!({"type": ["array", "string"], "items": {"type": "string"}, "description": "case parameters to expose as parameters (default: all; an empty list exposes none)"})),
-                model_identifier: string => "modelIdentifier = the file name of the library inside the FMU (default: the model name made of letters, digits and _)",
-            }, export_fmu),
         ToolEntry::read_project("get_mag_regions", ReadOnly, "Read Component::mag_regions (inline multi-region JSON) on a magnetic domain component (mag_domain_2d, mag_domain_axi, mag_domain_3d).",
             crate::mcp_tool_args! {
                 req component: comp_ref => "magnetic domain component id or name",
@@ -986,225 +588,24 @@ fn core_entries() -> Vec<ToolEntry> {
     ]
 }
 
-/// Unwraps a JSON-encoded string (up to 2 levels for double-encoded tool arguments)
-/// when the parsed value satisfies `pred`.
-fn parse_json_str(s: &str, pred: impl Fn(&Json) -> bool) -> Option<Json> {
-    let parsed: Json = serde_json::from_str(s.trim()).ok()?;
-    if pred(&parsed) {
-        return Some(parsed);
-    }
-    if let Json::String(inner) = parsed {
-        let p2: Json = serde_json::from_str(inner.trim()).ok()?;
-        if pred(&p2) {
-            return Some(p2);
-        }
-    }
-    None
-}
-
-/// Models sometimes send object or array tool arguments as JSON-encoded strings
-/// (for example `"params": "{\"dx\": 0.02}"` or `"points": "[[0, 0], [10, 10]]"`).
-/// Decode those strings according to the tool's JSON schema before validation and dispatch.
-fn coerce_args(schema: &Json, v: &mut Json) {
-    if let Json::String(s) = v {
-        let types: Vec<&str> = match &schema["type"] {
-            Json::String(t) => vec![t.as_str()],
-            Json::Array(a) => a.iter().filter_map(|t| t.as_str()).collect(),
-            _ => vec![],
-        };
-        if !types.contains(&"string") {
-            let want_obj = types.contains(&"object");
-            let want_arr = types.contains(&"array");
-            if (want_obj || want_arr)
-                && let Some(parsed) = parse_json_str(s, |j| (want_obj && j.is_object()) || (want_arr && j.is_array()))
-            {
-                *v = parsed;
-            }
-        }
-    }
-    match v {
-        Json::Object(map) => {
-            if let Some(props) = schema["properties"].as_object() {
-                for (k, val) in map.iter_mut() {
-                    if let Some(ps) = props.get(k) {
-                        coerce_args(ps, val);
-                    }
-                }
-            }
-        }
-        Json::Array(arr) => {
-            if schema["items"].is_object() {
-                for item in arr.iter_mut() {
-                    coerce_args(&schema["items"], item);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Checks `args` against a tool's schema: object, required keys, no unknown keys, types, enums.
 pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
-    let Some(a) = args.as_object() else { return Err(format!("arguments of {} must be an object", def.name)) };
-    let props = def.schema["properties"].as_object().cloned().unwrap_or_default();
-    for r in def.schema["required"].as_array().into_iter().flatten().filter_map(|r| r.as_str()) {
-        let allows_null = props.get(r).is_some_and(|p| {
-            p.get("type").is_none()
-                || p.get("type").and_then(|t| t.as_str()) == Some("null")
-                || p.get("type")
-                    .and_then(|t| t.as_array())
-                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("null")))
-        });
-        match a.get(r) {
-            None => return Err(format!("{}: missing required argument '{r}'", def.name)),
-            Some(v) if v.is_null() && !allows_null => {
-                return Err(format!("{}: missing required argument '{r}'", def.name));
-            }
-            _ => {}
-        }
-    }
-    for (k, v) in a {
-        let Some(p) = props.get(k) else {
-            if def.name == "create_geometry" && matches!(k.as_str(), "import_path" | "import_kind") {
-                return Err("create_geometry does not read files from disk; use import_geometry instead".into());
-            }
-            let keys: Vec<&String> = props.keys().collect();
-            return Err(format!(
-                "{}: unknown argument '{k}'; arguments: {}",
-                def.name,
-                keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ")
-            ));
-        };
-        if v.is_null() {
-            continue;
-        }
-        let types: Vec<&str> = match &p["type"] {
-            Json::String(s) => vec![s.as_str()],
-            Json::Array(a) => a.iter().filter_map(|t| t.as_str()).collect(),
-            _ => vec![],
-        };
-        if types.is_empty() {
-            continue;
-        }
-        let ok = types.iter().any(|t| match *t {
-            "string" => v.is_string(),
-            // models often send numbers and flags as text
-            "number" | "integer" => num_of(v).is_some_and(|x| *t == "number" || x.fract() == 0.0),
-            "boolean" => params::bool_of(v).is_some(),
-            "array" => v.is_array(),
-            "object" => v.is_object(),
-            _ => true,
-        });
-        if !ok {
-            return Err(format!(
-                "{}: argument '{k}' must be of type {} (got {})",
-                def.name,
-                types.join(" or "),
-                clip(&v.to_string(), 60)
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Arguments under their former names are still accepted: they are renamed before the schema check. A new name that
-/// is given as well wins. "port" became "interface" in every tool (also inside the items of `links`); `update_case`
-/// and `remove_case` took the case as `index` (now `case`, as in `get_results`) and `run_study` filtered with
-/// `channels` (now `query`, as in `get_results`).
-fn former_names(tool: &str, schema: &Json, mut args: Json) -> Json {
-    const RENAMED: [(&str, &str); 4] = [
-        ("port_a", "interface_a"),
-        ("port_b", "interface_b"),
-        ("connect_port", "connect_interface"),
-        ("port", "interface"),
-    ];
-    const LINK_RENAMED: [(&str, &str); 6] = [
-        ("port_a", "interface_a"),
-        ("port_b", "interface_b"),
-        ("connect_port", "connect_interface"),
-        ("port", "interface"),
-        ("pts", "points"),
-        ("bend_points", "points"),
-    ];
-    // (tool, former name, name)
-    const TOOL_RENAMED: [(&str, &str, &str); 21] = [
-        ("update_case", "index", "case"),
-        ("remove_case", "index", "case"),
-        ("run_study", "channels", "query"),
-        ("import_geometry", "import_path", "path"),
-        ("get_geometry", "asset_id", "asset"),
-        ("inspect_geometry_topology", "asset_id", "asset"),
-        ("cad_export", "asset_id", "asset"),
-        ("import_geometry", "asset_id", "asset"),
-        ("delete_geometry", "asset_id", "asset"),
-        ("rename_geometry", "asset_id", "asset"),
-        ("duplicate_geometry", "asset_id", "asset"),
-        ("add_geometry_feature", "asset_id", "asset"),
-        ("define_geometry_interface", "asset_id", "asset"),
-        ("mesh_geometry", "asset_id", "asset"),
-        ("bind_component_geometry", "asset_id", "asset"),
-        ("bind_component_geometry", "geometry", "asset"),
-        ("connect", "pts", "points"),
-        ("connect", "bend_points", "points"),
-        ("set_connection_points", "pts", "points"),
-        ("set_connection_points", "bend_points", "points"),
-        ("synthesize_from_spec", "certify", "attest"),
-    ];
-    fn rename(o: &mut serde_json::Map<String, Json>, pairs: &[(&str, &str)]) {
-        for (old, new) in pairs {
-            if let Some(v) = o.remove(*old)
-                && !o.contains_key(*new)
-            {
-                o.insert(new.to_string(), v);
-            }
-        }
-    }
-    let schema_props = schema.get("properties").and_then(|p| p.as_object());
-    let canon = canonical_tool_name(tool);
-    let own: Vec<(&str, &str)> =
-        TOOL_RENAMED.iter().filter(|(t, _, _)| *t == canon).map(|(_, old, new)| (*old, *new)).collect();
-    if let Some(o) = args.as_object_mut() {
-        let generic: Vec<(&str, &str)> = RENAMED
-            .iter()
-            .copied()
-            .filter(|(old, _)| !schema_props.is_some_and(|props| props.contains_key(*old)))
-            .collect();
-        rename(o, &generic);
-        rename(o, &own);
-        for l in o.get_mut("links").and_then(|l| l.as_array_mut()).into_iter().flatten() {
-            if let Some(lo) = l.as_object_mut() {
-                rename(lo, &LINK_RENAMED);
-            }
-        }
-    }
-    args
+    omp_core::ops::args::check_args(def.name, &def.schema, args)
 }
 
 /// Runs a tool and returns its text result, or the error text. Model edits go through `acc`.
 pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
-    let raw_name = name;
-    let name = canonical_tool_name(raw_name);
-    let table = tool_table();
-    let idx = *table.by_name.get(name).ok_or_else(|| {
-        format!(
-            "unknown tool '{raw_name}'; tools: {}",
-            table.defs.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
-        )
-    })?;
-    let def = &table.defs[idx];
-    let disp = &table.dispatch[idx];
-    let mut args = if args.is_null() { json!({}) } else { args.clone() };
-    if let Json::String(s) = &args
-        && let Some(obj) = parse_json_str(s, |v| v.is_object())
-    {
-        args = obj;
+    let reg = registry();
+    let prep = reg.prepare(name, args).map_err(|e| e.message)?;
+    if prep.envelope.session.is_some() || prep.envelope.background == Some(true) {
+        return Err("the arguments 'session' and 'background' are not available in this version; leave them out".into());
     }
-    let mut args = former_names(name, &def.schema, args);
-    coerce_args(&def.schema, &mut args);
-    let args = former_names(name, &def.schema, args);
-    check_args(def, &args)?;
+    let def = &reg.defs()[prep.idx];
+    let disp = reg.meta(prep.idx);
+    let name = def.name;
+    let args = prep.args;
     let started = std::time::Instant::now();
-    let out = disp.handler.invoke(acc, name, &args, def.effect, cancel);
+    let out = reg.invoke(prep.idx, acc, &args, cancel);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let clipped = out.map(|s| clip(&s, MAX_OUT)).map_err(|e| clip(&e, 3000));
     if !name.starts_with("trace_")
@@ -1267,18 +668,6 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
 // argument helpers
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn arg<'a>(a: &'a Json, k: &str) -> Option<&'a Json> {
-    a.get(k).filter(|v| !v.is_null())
-}
-pub(super) fn s_arg<'a>(a: &'a Json, k: &str) -> Option<&'a str> {
-    arg(a, k).and_then(|v| v.as_str())
-}
-pub(super) fn f_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
-    match arg(a, k) {
-        None => Ok(None),
-        Some(v) => num_of(v).map(Some).ok_or_else(|| format!("'{k}' must be a number")),
-    }
-}
 fn pos_arg(a: &Json, k: &str) -> Result<Option<f64>, String> {
     match f_arg(a, k)? {
         Some(x) if x <= 0.0 => Err(format!("'{k}' must be positive")),
@@ -1301,23 +690,7 @@ fn step_arg(a: &Json, k: &str, min_dt: f64) -> Result<Option<f64>, String> {
         o => Ok(o),
     }
 }
-pub(super) fn b_arg(a: &Json, k: &str) -> Result<Option<bool>, String> {
-    match arg(a, k) {
-        None => Ok(None),
-        Some(v) => params::bool_of(v).map(Some).ok_or_else(|| format!("'{k}' must be true or false")),
-    }
-}
-pub(super) fn u_arg(a: &Json, k: &str) -> Result<Option<usize>, String> {
-    match f_arg(a, k)? {
-        None => Ok(None),
-        Some(x) if x >= 0.0 && x.fract() == 0.0 => Ok(Some(x as usize)),
-        Some(_) => Err(format!("'{k}' must be a non-negative integer")),
-    }
-}
 
-pub(super) fn norm(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
-}
 
 /// The component a name / id refers to.
 pub(super) fn find(p: &Project, v: &Json) -> Result<u32, String> {
@@ -4157,168 +3530,6 @@ fn get_mag_field_summary(c: &Ctx, a: &Json) -> Result<String, String> {
     }
 }
 
-fn export_results(c: &Ctx, a: &Json) -> Result<String, String> {
-    use crate::export::{
-        self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit, TouchstoneOptions,
-        TouchstoneParam, VtkOptions, VtkSource,
-    };
-
-    let raw_path = s_arg(a, "path").ok_or("give a destination 'path'")?;
-    let path = PathBuf::from(raw_path);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !parent.is_dir()
-    {
-        return Err(format!("folder {} does not exist", parent.display()));
-    }
-
-    // OpenUSD scene (not an `ExportFormat`: it draws from the renderer's scene, not from the result channels)
-    let is_usd = |t: &str| matches!(t.trim().trim_start_matches('.').to_ascii_lowercase().as_str(), "usda" | "usd");
-    let usd_by_ext = s_arg(a, "format").is_none() && path.extension().is_some_and(|e| is_usd(&e.to_string_lossy()));
-    if s_arg(a, "format").is_some_and(is_usd) || usd_by_ext {
-        return super::render::export_usda(c, &path, a);
-    }
-
-    let fmt = match s_arg(a, "format") {
-        Some(f) => ExportFormat::parse(f)
-            .ok_or_else(|| format!("unknown export format '{f}' (use csv, vtu, hdf5, touchstone, spice, glb, html3d, or usda)"))?,
-        None => ExportFormat::from_path(&path)
-            .ok_or_else(|| format!("cannot infer export format from '{}'; specify 'format' (csv, vtu, hdf5, touchstone, spice, glb, html3d, usda)", path.display()))?,
-    };
-    let case = u_arg(a, "case")?;
-
-    let summary = match fmt {
-        ExportFormat::Csv => {
-            let channels = arg(a, "channels")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
-                .filter(|v| !v.is_empty());
-            let opts = CsvOptions { channels, ..Default::default() };
-            export::export_csv(&path, c.results, case, &opts)?
-        }
-        ExportFormat::Vtu | ExportFormat::VtkHdf => {
-            let r = export::select_case(c.results, case)?;
-            let source = match s_arg(a, "source") {
-                Some(s) => VtkSource::parse(s).ok_or_else(|| {
-                    format!("unknown VTK source '{s}' (use auto, fe, mag3d, mag2d, cfd, field, or pde)")
-                })?,
-                None => VtkSource::Auto,
-            };
-            let opts = VtkOptions {
-                source,
-                frame: u_arg(a, "frame")?,
-                domain: s_arg(a, "domain").map(str::to_string),
-                all_frames: b_arg(a, "all_frames")?.unwrap_or(false),
-            };
-            if fmt == ExportFormat::VtkHdf {
-                export::export_vtkhdf(&path, r, &opts)?
-            } else {
-                export::export_vtk(&path, r, &opts)?
-            }
-        }
-        ExportFormat::Touchstone => {
-            let r = export::select_case(c.results, case)?;
-            let mut opts = TouchstoneOptions::default();
-            if let Some(z0) = f_arg(a, "z0")? {
-                opts.z0 = z0;
-            }
-            if let Some(p) = s_arg(a, "param") {
-                opts.param = TouchstoneParam::parse(p)
-                    .ok_or_else(|| format!("unknown Touchstone param '{p}' (use S, Z, or Y)"))?;
-            }
-            if let Some(f) = s_arg(a, "ts_format") {
-                opts.format = TouchstoneFormat::parse(f)
-                    .ok_or_else(|| format!("unknown Touchstone format '{f}' (use RI, MA, or DB)"))?;
-            }
-            if let Some(u) = s_arg(a, "freq_unit") {
-                opts.freq_unit = TouchstoneFreqUnit::parse(u)
-                    .ok_or_else(|| format!("unknown Touchstone freq_unit '{u}' (use HZ, KHZ, MHZ, or GHZ)"))?;
-            }
-            opts.ports = u_arg(a, "ports")?;
-            opts.probe = s_arg(a, "probe").map(str::to_string);
-            opts.port2_probe = s_arg(a, "port2_probe").map(str::to_string);
-            opts.s21_channel = s_arg(a, "s21_channel").map(str::to_string);
-            opts.ref_channel = s_arg(a, "ref_channel").map(str::to_string);
-            opts.reciprocal = b_arg(a, "reciprocal")?.unwrap_or(false);
-            export::export_touchstone(&path, r, &opts)?
-        }
-        ExportFormat::Spice => {
-            let opts = SpiceOptions {
-                case: case.unwrap_or(0),
-                include_analysis: b_arg(a, "include_analysis")?.unwrap_or(true),
-                include_node_map: b_arg(a, "include_node_map")?.unwrap_or(true),
-            };
-            export::export_spice(&path, c.project, &opts)?
-        }
-        ExportFormat::Glb | ExportFormat::Html3d => {
-            let cmap_raw = s_arg(a, "colormap").map(norm);
-            let colormap = match cmap_raw.as_deref() {
-                None | Some("turbo") => crate::gltf_export::Colormap::Turbo,
-                Some("viridis") => crate::gltf_export::Colormap::Viridis,
-                Some("coolwarm") | Some("diverging") => crate::gltf_export::Colormap::Coolwarm,
-                Some("plasma") => crate::gltf_export::Colormap::Plasma,
-                Some("default") | Some("phase") if fmt == ExportFormat::Html3d => crate::gltf_export::Colormap::Turbo,
-                Some(cm) => return Err(format!("unknown colormap '{cm}' (use turbo, viridis, coolwarm, or plasma)")),
-            };
-            let opts = crate::gltf_export::GlbOptions {
-                frame: u_arg(a, "frame")?,
-                animate: b_arg(a, "animate")?.unwrap_or(false),
-                max_frames: u_arg(a, "max_frames")?.unwrap_or(24).max(2),
-                displacement_scale: f_arg(a, "displacement_scale")?.unwrap_or(1.0) as f32,
-                colormap,
-                include_bodies: true,
-                include_fe: true,
-                appearances: crate::materials::component_appearances(c.project),
-                texture_dir: c
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.parent())
-                    .filter(|d| !d.as_os_str().is_empty())
-                    .map(|d| d.to_path_buf()),
-                confine_textures: true,
-            };
-            if fmt == ExportFormat::Glb {
-                export::export_glb(&path, c.results, case, &opts)?
-            } else {
-                let mode = match s_arg(a, "viewer_mode") {
-                    None => crate::html3d::HtmlViewerMode::Interactive,
-                    Some(m) => crate::html3d::HtmlViewerMode::parse(m)
-                        .ok_or_else(|| format!("unknown viewer_mode '{m}' (use interactive, raytraced, or offline)"))?,
-                };
-                let mut h_opts = crate::html3d::Html3dOptions::from_glb_options(&opts, mode);
-                h_opts.animate = b_arg(a, "animate")?.unwrap_or(true);
-                if let Some(cm) = cmap_raw {
-                    h_opts.colormap = match cm.as_str() {
-                        "coolwarm" => "diverging".into(),
-                        "plasma" => "turbo".into(),
-                        other => other.into(),
-                    };
-                }
-                h_opts.initial_field = s_arg(a, "initial_field").map(str::to_string);
-                if let Some(qval) = arg(a, "quantities") {
-                    let arr = qval.as_array().ok_or("quantities must be an array of strings")?;
-                    let mut specs = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let s = item.as_str().ok_or("each entry in quantities must be a string")?;
-                        specs.push(s.to_string());
-                    }
-                    let r = export::select_case(c.results, case)?;
-                    let resolved = crate::html3d::resolve_quantities(r, &specs)?;
-                    h_opts.include_quantities = Some(resolved);
-                }
-                let title = s_arg(a, "title").unwrap_or(&c.project.name);
-                export::export_html3d(&path, title, c.results, case, &h_opts)?
-            }
-        }
-    };
-
-    let extra = if summary.extra_files.is_empty() {
-        String::new()
-    } else {
-        format!(" (+ {} frame file(s))", summary.extra_files.len())
-    };
-    Ok(format!("exported {} ({} bytes): {}{extra}", summary.path.display(), summary.bytes, summary.note))
-}
-
 /// Runs the active cases (or `cases`) on a copy of the model on worker threads; the results go
 /// back into the live session. `cancel` stops the solvers.
 fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
@@ -4410,96 +3621,6 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
             Ok(Json::Null)
         }),
     );
-    Ok(s)
-}
-
-/// Writes the model as a Co-Simulation FMU. Works on a copy of the model (taken like `run_study` does), so the
-/// session is not locked while the model is assembled once to find its inputs and outputs.
-fn export_fmu(acc: &dyn Access, a: &Json) -> Result<String, String> {
-    use crate::fmu_export::{FmiVersion, FmuOptions};
-
-    let path = PathBuf::from(s_arg(a, "path").ok_or("give a destination 'path' (a file ending in .fmu)")?);
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fmu")) {
-        return Err(format!("FMUs end in .fmu (got '{}')", path.display()));
-    }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !parent.is_dir()
-    {
-        return Err(format!("folder {} does not exist", parent.display()));
-    }
-    let version = match arg(a, "version") {
-        None => FmiVersion::V2,
-        Some(v) => {
-            let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-            FmiVersion::parse(&text).ok_or_else(|| format!("'version' must be 2 or 3 (got {text})"))?
-        }
-    };
-    // a list of names, or one text with ';' between them
-    let names = |k: &str| -> Result<Option<Vec<String>>, String> {
-        match arg(a, k) {
-            None => Ok(None),
-            Some(Json::String(s)) => Ok(Some(crate::fmu_import::split_names(s))),
-            Some(Json::Array(list)) => list
-                .iter()
-                .map(|x| {
-                    x.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("'{k}' must be a list of names"))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some),
-            Some(_) => Err(format!("'{k}' must be a list of names")),
-        }
-    };
-    let opts = FmuOptions {
-        version,
-        case: u_arg(a, "case")?.unwrap_or(0),
-        model_identifier: s_arg(a, "model_identifier").map(str::to_string),
-        inputs: names("inputs")?,
-        outputs: names("outputs")?,
-        params: names("params")?,
-        ..Default::default()
-    };
-    let snap = acc.edit(
-        "export_fmu",
-        Box::new(|c| serde_json::to_value(&*crate::subassembly::rooted(c.project)).map_err(|e| e.to_string())),
-    )?;
-    let project: Project = serde_json::from_value(snap).map_err(|e| e.to_string())?;
-    if !project.cases.cases.is_empty() && opts.case >= project.cases.cases.len() {
-        return Err(format!("no case {} (cases 0..{})", opts.case, project.cases.cases.len() - 1));
-    }
-    let out = crate::fmu_export::write_fmu(&project, &opts, &path)?;
-    let list = |v: Vec<&str>| -> String {
-        let shown = v.iter().take(8).copied().collect::<Vec<_>>().join(", ");
-        if v.len() > 8 { format!("{shown}, ... ({} in all)", v.len()) } else { shown }
-    };
-    let mut s = format!(
-        "wrote {} ({} bytes): FMI {} Co-Simulation FMU '{}', internal step {} s, end time {} s, platform {}{}\n",
-        path.display(),
-        out.bytes.len(),
-        out.version.text(),
-        out.spec.model_identifier,
-        out.spec.dt,
-        out.spec.t_end,
-        out.platform,
-        if out.has_binary { "" } else { " (no library inside)" }
-    );
-    s += &format!(
-        "inputs ({}): {}\n",
-        out.spec.inputs.len(),
-        list(out.spec.inputs.iter().map(|i| i.name.as_str()).collect())
-    );
-    s += &format!(
-        "outputs ({}): {}\n",
-        out.spec.outputs.len(),
-        list(out.spec.outputs.iter().map(|o| o.name.as_str()).collect())
-    );
-    s += &format!(
-        "parameters ({}): {}\n",
-        out.spec.params.len(),
-        list(out.spec.params.iter().map(|p| p.name.as_str()).collect())
-    );
-    for n in &out.notes {
-        s += &format!("note: {n}\n");
-    }
     Ok(s)
 }
 
@@ -4828,7 +3949,7 @@ mod tests {
     #[test]
     fn set_study_schema_emits_valid_enums_accepted_by_handler() {
         let table = build_table();
-        let def = table.defs.iter().find(|d| d.name == "set_study").expect("set_study tool must be defined");
+        let def = table.defs().iter().find(|d| d.name == "set_study").expect("set_study tool must be defined");
         let props = def.schema["properties"].as_object().expect("set_study schema must have properties object");
 
         let required_enums: &[(&str, &[&str])] = &[
@@ -4875,14 +3996,12 @@ mod tests {
     #[test]
     fn all_declared_tools_have_valid_schemas_and_dispatch_cleanly() {
         let table = build_table();
-        assert!(!table.defs.is_empty());
-        assert_eq!(table.defs.len(), table.dispatch.len());
-        assert_eq!(table.defs.len(), table.by_name.len());
+        assert!(!table.defs().is_empty());
 
         let mut seen = BTreeSet::new();
-        for (i, d) in table.defs.iter().enumerate() {
+        for (i, d) in table.defs().iter().enumerate() {
             assert!(seen.insert(d.name), "duplicate tool definition '{}'", d.name);
-            assert_eq!(table.by_name.get(d.name), Some(&i), "index mismatch for '{}'", d.name);
+            assert_eq!(table.index(d.name), Some(i), "index mismatch for '{}'", d.name);
             assert!(!d.description.is_empty(), "tool '{}' has empty description", d.name);
             assert_eq!(d.schema["type"].as_str(), Some("object"), "tool '{}' schema must be an object", d.name);
             let props = d.schema["properties"]
@@ -4902,7 +4021,8 @@ mod tests {
 
         // Verify every Edit-mode tool dispatches through `ToolHandler::invoke_edit` cleanly.
         let empty = json!({});
-        for (d, disp) in table.defs.iter().zip(table.dispatch.iter()) {
+        for (i, d) in table.defs().iter().enumerate() {
+            let disp = table.meta(i);
             if disp.handler.is_direct() {
                 continue;
             }

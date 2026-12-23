@@ -158,6 +158,12 @@
         "usd_import",
         "capabilities"
       ]
+    },
+    {
+      "name": "ops",
+      "modules": [
+        "ops"
+      ]
     }
   ],
   "upward_refs": {

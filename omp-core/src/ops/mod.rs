@@ -1,0 +1,26 @@
+//! The operation table: one definition per operation (name, JSON schema, effect, handler, command-line metadata),
+//! from which the MCP tool list, `omp-cli call`, the named command-line subcommands, their help, the pyomp stubs and
+//! the documentation table are generated.
+//!
+//! * [`registry`]: [`Operation`](registry::OpEntry) types, the [`Registry`](registry::Registry), errors and exit codes
+//! * [`ctx`]: the live model an operation edits ([`Ctx`], [`Access`], [`Local`])
+//! * [`args`]: argument repair, schema checks and the typed readers handlers use
+//! * [`schema`]: the schema builder and the `mcp_tool_args!` macro
+//! * [`cli`]: command-line parsing against a schema, generated help and listings
+//! * [`export`]: the export family (`export_results`, `export_fmu`)
+
+pub mod args;
+pub mod cli;
+pub mod ctx;
+pub mod effect;
+pub mod export;
+pub mod registry;
+pub mod schema;
+
+pub use ctx::{Access, Ctx, EditFn, Local};
+pub use effect::Effect;
+pub use registry::{
+    CliAlias, CliMeta, ErrKind, Frontend, Handler, MAX_OUT, Needs, OpEntry, OpError, OpMeta, Prepared, Registry, RunCtl,
+    ToolDef,
+};
+pub use schema::ToolSchema;

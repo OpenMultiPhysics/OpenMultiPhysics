@@ -16,6 +16,7 @@ pub mod attach;
 pub mod bridge;
 mod cad_tools;
 pub mod channels;
+pub mod cli_call;
 pub mod config;
 mod daq;
 mod geom_tools;

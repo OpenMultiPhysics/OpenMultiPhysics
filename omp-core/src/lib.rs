@@ -74,6 +74,7 @@ pub mod migrate;
 pub mod model;
 pub mod mpm;
 pub mod nets;
+pub mod ops;
 pub mod opt;
 pub mod optics;
 pub mod params;

@@ -52,6 +52,8 @@ mod model_check_hints_say_how_to_fix;
 mod model_check_rule_matrix;
 mod model_check_unknown_attribute_suggestion;
 mod numerical_artifact_warnings;
+mod ops_export_parity;
+mod ops_registry;
 mod package_materials_in_global_library;
 mod physics_short_labels;
 mod readme_references;

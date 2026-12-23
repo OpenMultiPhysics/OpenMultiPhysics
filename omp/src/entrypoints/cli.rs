@@ -18,10 +18,7 @@
 //! it is a saved result file); without an output folder it lists the audio sources.
 
 use crate::demos::demos;
-use crate::export::{
-    self, CsvOptions, ExportFormat, SpiceOptions, TouchstoneFormat, TouchstoneFreqUnit, TouchstoneOptions,
-    TouchstoneParam, VtkExtendedOptions, VtkExtendedSource, VtkOptions,
-};
+use crate::export;
 use crate::model::{Project, StudyKind};
 use crate::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
 use std::path::Path;
@@ -352,9 +349,10 @@ const COMMANDS: &[CommandHelp] = &[
         name: "export",
         synopsis: r#"<model> <file.json> | --input <model> --output <path> [options]"#,
         purpose: r#"model JSON, or CSV / VTU / VTKHDF / Touchstone / SPICE / glTF / HTML export"#,
-        long: r#"  export <example | model.json> <file.json>                 write a model as JSON (legacy shorthand)
-  export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model|results.ompr> --output <path> [--case N] [options]
-                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir, glTF .glb, offline WebGL2 .html)"#,
+        long: r#"  export <example | model.json> <file.json>                 write a model as JSON (shorthand)
+  export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|usda|json] --input <model|results.ompr> --output <path> [--case N] [options]
+                                         headless scientific & EDA export (CSV, VTK .vtu, VTKHDF .vtkhdf/.h5, Touchstone .s1p/.s2p, SPICE .cir, glTF .glb, offline WebGL2 .html, OpenUSD .usda)
+                                         generated from the export_results operation: `omp-cli export --help` lists every option"#,
     },
     CommandHelp {
         name: "export-fmu",
@@ -362,6 +360,23 @@ const COMMANDS: &[CommandHelp] = &[
         purpose: r#"FMI 2.0 / 3.0 Co-Simulation FMU of a transient model"#,
         long: r#"  export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs ..] [--outputs ..] [--params ..] [--id <name>] [--binary <lib>] [--require-binary]
                                          FMI 2.0 / 3.0 Co-Simulation FMU of a transient model (live controls = inputs, result channels = outputs, case parameters = parameters)"#,
+    },
+    CommandHelp {
+        name: "call",
+        synopsis: r#"<operation> [key=value ...] [--model <file|example>] [--save [out]]"#,
+        purpose: r#"any MCP tool by name on a model file (key=value, key:=json, --json)"#,
+        long: r#"  call <operation> [key=value ...] [key:=<json>] [--json '{...}'] [--args-file f.json] [--model <file|example>] [--results f.ompr] [--save [out.json]] [--run | --no-run]
+  call --batch ops.jsonl --model <file> [--save [out.json]]
+                                         runs one of the operations that `omp-cli ops` lists (the same operations as the MCP tools) on a model file;
+                                         editing operations write the model back only with --save; --batch runs one {"op": ..., "args": {...}} per line on one loaded model
+                                         exit codes: 0 done, 1 failed, 2 usage, 3 not found / I/O, 4 model invalid, 124 time-out, 130 cancelled"#,
+    },
+    CommandHelp {
+        name: "ops",
+        synopsis: r#"[<operation> | --json | --markdown | --emit pyi]"#,
+        purpose: r#"list the operations (MCP tools), show one, or generate tables and Python stubs"#,
+        long: r#"  ops [<operation>] [--json | --markdown | --emit pyi]
+                                         without arguments one line per operation with its effect and command-line aliases; with a name the generated help of that operation"#,
     },
     CommandHelp {
         name: "post",
@@ -619,13 +634,12 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" => Some(export_usage().to_string()),
+        "export" | "export-fmu" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "post" => Some(post_usage().to_string()),
         "psycho" => Some(psycho_usage().to_string()),
         "cad" => Some(cad_usage().to_string()),
-        "export-fmu" => Some(export_fmu_usage().to_string()),
         "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
         "pcb" => Some(pcb_usage().to_string()),
         "topopt" => Some(topopt_usage().to_string()),
@@ -666,387 +680,6 @@ struct StudyCliArgs {
     target: String,
     out_path: Option<String>,
     json: bool,
-}
-
-struct ExportCliArgs {
-    input: String,
-    output: String,
-    format: Option<String>,
-    case: Option<usize>,
-    force_run: bool,
-    no_run: bool,
-    csv: CsvOptions,
-    vtk_ext: VtkExtendedOptions,
-    all_domains: bool,
-    glb_all_scalars: bool,
-    touchstone: TouchstoneOptions,
-    spice: SpiceOptions,
-    viewer_mode: crate::html3d::HtmlViewerMode,
-    quantities: Option<Vec<String>>,
-    initial_field: Option<String>,
-}
-
-fn export_usage() -> &'static str {
-    "usage: omp-cli export [--format csv|vtu|hdf5|touchstone|spice|glb|html3d|json] --input <model.json|results.ompr|demo> --output <path> [--case N] [options]\n\
-     \n\
-     Positional shorthand: omp-cli export <input> <output> [--format <fmt>] [options]\n\
-     \n\
-     Common options:\n\
-       --format <csv|vtu|hdf5|touchstone|spice|glb|html3d|json>  export format (inferred from --output extension when omitted)\n\
-       --input <path|demo>                        model .json, saved .ompr, or example id/number\n\
-       --output <path>                            destination file path\n\
-       --case <N>                                 case index (CSV/multi-case HDF5 default: all cases; VTU/Touchstone/SPICE/GLB/HTML3D default: 0)\n\
-       --run / --no-run                           force running study / forbid auto-run when input has no stored results\n\
-     CSV options:\n\
-       --channels <a,b,...>                       comma-separated channel/curve/spectrum filter (repeatable)\n\
-       --circuit-nets                             append named circuit net voltage sections\n\
-       --pipe-profiles                            append gas pipe spatial pressure/Mach profile sections\n\
-       --no-metrics --no-modes --no-curves --no-spectra --no-comments\n\
-     VTK (.vtu) / VTKHDF (.vtkhdf, .h5, .hdf5) options:\n\
-       --source <auto|fe|mag3d|mag2d|cfd|field|pde|particles|nozzle|harmonics>  spatial field source (default: auto)\n\
-       --frame <N>                                frame / frequency index (default: last frame for .vtu, or all frames for .vtkhdf)\n\
-       --mode <N>                                 0-based modal shape index for modal VTU / VTKHDF / GLB export (default: 0)\n\
-       --domain <name>                            filter by component/domain name\n\
-       --all-frames                               export all frames (.vtu + ParaView .pvd collection; .vtkhdf embeds /VTKHDF/Steps)\n\
-       --all-domains                              export every available physics domain (.vtu per domain + .vtm/.pvd; .vtkhdf /omp_domains/*)\n\
-     glTF 2.0 (.glb) / Interactive Three.js + MuTracer 3D HTML Viewer (.html):\n\
-       --format glb | html3d                      exports 3D meshes, rigid bodies, CFD, magnetics, acoustics, modes, and harmonics\n\
-       --all-scalars                              GLB: attach all available FE scalar fields as custom _OMP_SCALAR_* vertex attributes\n\
-       --viewer-mode <interactive|raytraced|offline>  HTML3D engine: Three.js + lazy MuTracer (default), auto-start MuTracer, or offline WebGL2\n\
-       --quantities <k1,k2,...> (alias --fields)  HTML3D: comma-separated result quantities to include (e.g. fe:stress,cfd:speed, stress,speed, cfd:*, or none for geometry only; repeatable)\n\
-       --initial-field <key>                      HTML3D: optional initial scalar field key to activate on load\n\
-     Touchstone (.s1p/.s2p) options:\n\
-       --z0 <ohms>                                reference impedance Z0 [Ohm] (default: 50)\n\
-       --param <S|Z|Y>                            network parameter type (default: S)\n\
-       --ts-format <RI|MA|DB>                     complex data format (default: RI)\n\
-       --freq-unit <HZ|KHZ|MHZ|GHZ>               frequency unit (default: HZ)\n\
-       --ports <1|2>                              port count (default: auto or from .s1p/.s2p extension)\n\
-       --probe <name> --port2 <name>              Port 1 / Port 2 probe or channel selector\n\
-       --s21 <name> --ref <name>                  forward transfer channel and optional denominator reference\n\
-       --reciprocal                               set S12 = S21 in 2-port mode\n\
-     SPICE (.cir) options:\n\
-       --no-analysis --no-node-map                omit .OP/.TRAN/.AC/.DC cards or node-map header comments"
-}
-
-fn parse_export_args(args: &[String]) -> ExportCliArgs {
-    let mut input: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut format: Option<String> = None;
-    let mut case: Option<usize> = None;
-    let mut force_run = false;
-    let mut no_run = false;
-    let mut csv = CsvOptions::default();
-    let mut vtk = VtkOptions::default();
-    let mut source_ext: Option<VtkExtendedSource> = None;
-    let mut mode_index: Option<usize> = None;
-    let mut all_domains = false;
-    let mut glb_all_scalars = false;
-    let mut touchstone = TouchstoneOptions::default();
-    let mut spice = SpiceOptions::default();
-    let mut viewer_mode = crate::html3d::HtmlViewerMode::Interactive;
-    let mut quantities: Option<Vec<String>> = None;
-    let mut initial_field: Option<String> = None;
-    let mut chan_filters: Vec<String> = vec![];
-
-    let need_val = |args: &[String], i: usize, flag: &str| -> String {
-        args.get(i + 1).cloned().unwrap_or_else(|| {
-            eprintln!("error: {flag} requires a value");
-            std::process::exit(1);
-        })
-    };
-
-    let mut i = 2;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--format" | "-f" => {
-                format = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--input" | "-i" => {
-                input = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--output" | "-o" => {
-                output = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--case" => {
-                let v = need_val(args, i, a);
-                case = Some(v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --case expects a non-negative integer (got '{v}')");
-                    std::process::exit(1);
-                }));
-                i += 1;
-            }
-            "--run" => force_run = true,
-            "--no-run" => no_run = true,
-            "--channels" => {
-                let v = need_val(args, i, a);
-                for part in v.split(',') {
-                    let s = part.trim();
-                    if !s.is_empty() {
-                        chan_filters.push(s.to_string());
-                    }
-                }
-                i += 1;
-            }
-            "--circuit-nets" => csv.include_circuit_nets = true,
-            "--pipe-profiles" => csv.include_pipe_profiles = true,
-            "--no-metrics" => csv.include_metrics = false,
-            "--no-modes" => csv.include_modes = false,
-            "--no-curves" => csv.include_curves = false,
-            "--no-spectra" => csv.include_spectra = false,
-            "--no-comments" => csv.include_header_comments = false,
-            "--source" => {
-                let v = need_val(args, i, a);
-                let parsed = VtkExtendedSource::parse(&v).unwrap_or_else(|| {
-                    eprintln!(
-                        "error: unknown --source '{v}' (use auto, fe, mag3d, mag2d, cfd, field, pde, particles, nozzle, harmonics)"
-                    );
-                    std::process::exit(1);
-                });
-                source_ext = Some(parsed);
-                i += 1;
-            }
-            "--frame" => {
-                let v = need_val(args, i, a);
-                vtk.frame = Some(v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --frame expects a non-negative integer (got '{v}')");
-                    std::process::exit(1);
-                }));
-                i += 1;
-            }
-            "--mode" => {
-                let v = need_val(args, i, a);
-                mode_index = Some(v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --mode expects a non-negative integer (got '{v}')");
-                    std::process::exit(1);
-                }));
-                i += 1;
-            }
-            "--domain" => {
-                vtk.domain = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--all-frames" => vtk.all_frames = true,
-            "--all-domains" => all_domains = true,
-            "--all-scalars" => glb_all_scalars = true,
-            "--z0" => {
-                let v = need_val(args, i, a);
-                touchstone.z0 = v.parse::<f64>().unwrap_or_else(|_| {
-                    eprintln!("error: --z0 expects a number in Ohms (got '{v}')");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--param" => {
-                let v = need_val(args, i, a);
-                touchstone.param = TouchstoneParam::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown --param '{v}' (use S, Z, or Y)");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--ts-format" => {
-                let v = need_val(args, i, a);
-                touchstone.format = TouchstoneFormat::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown --ts-format '{v}' (use RI, MA, or DB)");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--freq-unit" => {
-                let v = need_val(args, i, a);
-                touchstone.freq_unit = TouchstoneFreqUnit::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown --freq-unit '{v}' (use HZ, KHZ, MHZ, or GHZ)");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--ports" => {
-                let v = need_val(args, i, a);
-                touchstone.ports = Some(v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --ports expects 1 or 2 (got '{v}')");
-                    std::process::exit(1);
-                }));
-                i += 1;
-            }
-            "--probe" => {
-                touchstone.probe = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--port2" => {
-                touchstone.port2_probe = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--s21" => {
-                touchstone.s21_channel = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--ref" => {
-                touchstone.ref_channel = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--reciprocal" => touchstone.reciprocal = true,
-            "--viewer-mode" => {
-                let v = need_val(args, i, a);
-                viewer_mode = crate::html3d::HtmlViewerMode::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: unknown --viewer-mode '{v}' (use interactive, raytraced, or offline)");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--quantities" | "--fields" => {
-                let v = need_val(args, i, a);
-                let list = quantities.get_or_insert_with(Vec::new);
-                for part in v.split(',') {
-                    let s = part.trim();
-                    if !s.is_empty() {
-                        list.push(s.to_string());
-                    }
-                }
-                i += 1;
-            }
-            "--initial-field" => {
-                initial_field = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--no-analysis" => spice.include_analysis = false,
-            "--no-node-map" => spice.include_node_map = false,
-            x if x.starts_with('-') => {
-                eprintln!("error: unknown option '{x}' for `export`\n\n{}", export_usage());
-                std::process::exit(1);
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_string());
-                } else if output.is_none() {
-                    output = Some(pos.to_string());
-                } else {
-                    eprintln!("error: unexpected argument '{pos}'\n\n{}", export_usage());
-                    std::process::exit(1);
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !chan_filters.is_empty() {
-        csv.channels = Some(chan_filters);
-    }
-    if let Some(c) = case {
-        spice.case = c;
-    }
-
-    let (Some(input), Some(output)) = (input, output) else {
-        eprintln!("{}", export_usage());
-        std::process::exit(1);
-    };
-
-    ExportCliArgs {
-        input,
-        output,
-        format,
-        case,
-        force_run,
-        no_run,
-        csv,
-        vtk_ext: VtkExtendedOptions { vtk, source_ext, mode_index },
-        all_domains,
-        glb_all_scalars,
-        touchstone,
-        spice,
-        viewer_mode,
-        quantities,
-        initial_field,
-    }
-}
-
-fn run_export_dispatch(
-    fmt: ExportFormat,
-    out_path: &Path,
-    project: &Project,
-    results: &[crate::run::CaseResult],
-    case: Option<usize>,
-    csv: &CsvOptions,
-    vtk_ext: &VtkExtendedOptions,
-    all_domains: bool,
-    glb_all_scalars: bool,
-    touchstone: &TouchstoneOptions,
-    spice: &SpiceOptions,
-    viewer_mode: crate::html3d::HtmlViewerMode,
-    quantities: Option<&[String]>,
-    initial_field: Option<&str>,
-    model_dir: Option<&Path>,
-) -> Result<export::ExportSummary, String> {
-    let glb = || crate::gltf_export::GlbOptions {
-        appearances: crate::materials::component_appearances(project),
-        texture_dir: model_dir.map(|d| d.to_path_buf()),
-        ..Default::default()
-    };
-    match fmt {
-        ExportFormat::Csv => export::export_csv(out_path, results, case, csv),
-        ExportFormat::Vtu => {
-            let r = export::select_case(results, case)?;
-            if all_domains {
-                export::export_vtk_all_domains(out_path, r, &vtk_ext.vtk)
-            } else {
-                export::export_vtk_ext(out_path, r, vtk_ext)
-            }
-        }
-        ExportFormat::VtkHdf => {
-            if all_domains {
-                let r = export::select_case(results, case)?;
-                export::export_vtkhdf_all_domains(out_path, r, &vtk_ext.vtk)
-            } else if case.is_none()
-                && results.len() > 1
-                && vtk_ext.source_ext.is_none()
-                && vtk_ext.mode_index.is_none()
-            {
-                export::export_vtkhdf_cases(out_path, results, &vtk_ext.vtk)
-            } else {
-                let r = export::select_case(results, case)?;
-                export::export_vtkhdf_ext(out_path, r, vtk_ext)
-            }
-        }
-        ExportFormat::Touchstone => {
-            let r = export::select_case(results, case)?;
-            export::export_touchstone(out_path, r, touchstone)
-        }
-        ExportFormat::Spice => export::export_spice(out_path, project, spice),
-        ExportFormat::Glb => {
-            if vtk_ext.mode_index.is_some() || glb_all_scalars {
-                let g_ext = crate::gltf_export::GlbExtendedOptions {
-                    base: glb(),
-                    mode_index: vtk_ext.mode_index,
-                    attach_all_scalars: glb_all_scalars,
-                    ..Default::default()
-                };
-                export::export_glb_ext(out_path, results, case, &g_ext)
-            } else {
-                export::export_glb(out_path, results, case, &glb())
-            }
-        }
-        ExportFormat::Html3d => {
-            let include_quantities = match quantities {
-                None => None,
-                Some(qs) => {
-                    let r = export::select_case(results, case)?;
-                    Some(crate::html3d::resolve_quantities(r, qs)?)
-                }
-            };
-            let h_opts = crate::html3d::Html3dOptions {
-                mode: viewer_mode,
-                initial_field: initial_field.map(str::to_string),
-                include_quantities,
-                appearances: crate::materials::component_appearances(project),
-                texture_dir: model_dir.map(|d| d.to_path_buf()),
-                ..Default::default()
-            };
-            export::export_html3d(out_path, &project.name, results, case, &h_opts)
-        }
-    }
 }
 
 fn parse_study_args(cmd: &str, args: &[String]) -> StudyCliArgs {
@@ -2090,7 +1723,7 @@ pub fn main() {
         }
     }
     if args.get(1).is_some_and(|a| a == "export") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
-        println!("{}", export_usage());
+        println!("{}", crate::mcp::cli_call::alias_help("export").unwrap_or_default());
         return;
     }
     if args.get(1).is_some_and(|a| a == "diff") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
@@ -2114,7 +1747,7 @@ pub fn main() {
         return;
     }
     if args.get(1).is_some_and(|a| a == "export-fmu") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
-        println!("{}", export_fmu_usage());
+        println!("{}", crate::mcp::cli_call::alias_help("export-fmu").unwrap_or_default());
         return;
     }
     if args
@@ -2761,99 +2394,7 @@ pub fn main() {
                 println!("  comp {c}: {what} at {pos:?}");
             }
         }
-        Some("export") => {
-            let cli = parse_export_args(&args);
-            let out_path = Path::new(&cli.output);
-            let is_json = match cli.format.as_deref() {
-                Some(f) => f.trim().eq_ignore_ascii_case("json"),
-                None => out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")),
-            };
-            if is_json {
-                let p = load_or_exit(Some(&cli.input));
-                let text = serde_json::to_string_pretty(&p).unwrap_or_else(|e| {
-                    eprintln!("error: cannot serialize the model: {e}");
-                    std::process::exit(1)
-                });
-                if let Err(e) = std::fs::write(out_path, text) {
-                    eprintln!("error: cannot write {}: {e}", out_path.display());
-                    std::process::exit(1);
-                }
-                return;
-            }
-            let fmt = match cli.format.as_deref() {
-                Some(f) => ExportFormat::parse(f).unwrap_or_else(|| {
-                    eprintln!("error: unknown export format '{f}' (use csv, vtu, hdf5, touchstone, spice, glb, html3d, or json)");
-                    std::process::exit(1);
-                }),
-                None => ExportFormat::from_path(out_path).unwrap_or_else(|| {
-                    eprintln!(
-                        "error: cannot infer export format from '{}'; pass --format csv|vtu|hdf5|touchstone|spice|glb|html3d|json",
-                        out_path.display()
-                    );
-                    std::process::exit(1);
-                }),
-            };
-            let loaded = load_full_or_exit(Some(&cli.input));
-            let p = loaded.project;
-            let mut results = loaded.results;
-            if fmt.needs_results() && (cli.force_run || results.is_empty()) {
-                if cli.no_run && results.is_empty() {
-                    eprintln!(
-                        "error: '{}' contains no stored results and --no-run was passed (run the study first or pass an .ompr file)",
-                        cli.input
-                    );
-                    std::process::exit(1);
-                }
-                let cases: Vec<usize> = match cli.case {
-                    Some(c) if c < p.cases.cases.len() => vec![c],
-                    Some(_) => {
-                        eprintln!("error: --case needs a case number 0..{}", p.cases.cases.len().saturating_sub(1));
-                        std::process::exit(1);
-                    }
-                    None => (0..p.cases.cases.len()).filter(|i| p.cases.cases[*i].active).collect(),
-                };
-                if results.is_empty() {
-                    eprintln!("no stored results in '{}'; running study ({} case(s))...", cli.input, cases.len());
-                }
-                results = run_cases_collect(&p, &cases, |_, _| {});
-                for r in &results {
-                    if let Some(e) = &r.error {
-                        eprintln!("warning: case '{}' reported error: {e}", r.case_name);
-                    }
-                }
-            }
-            match run_export_dispatch(
-                fmt,
-                out_path,
-                &p,
-                &results,
-                cli.case,
-                &cli.csv,
-                &cli.vtk_ext,
-                cli.all_domains,
-                cli.glb_all_scalars,
-                &cli.touchstone,
-                &cli.spice,
-                cli.viewer_mode,
-                cli.quantities.as_deref(),
-                cli.initial_field.as_deref(),
-                crate::render::export::model_dir(Path::new(&cli.input)).as_deref(),
-            ) {
-                Ok(sum) => {
-                    println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note);
-                    if !sum.extra_files.is_empty() {
-                        println!("  + {} companion file(s)", sum.extra_files.len());
-                    }
-                    for w in &sum.warnings {
-                        eprintln!("warning: {w}");
-                    }
-                }
-                Err(e) => {
-                    eprintln!("error: export failed: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
+        Some("export") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("export", &args[2..]))),
         Some("run") => {
             let loaded = load_full_or_exit(args.get(2));
             let mut p = loaded.project;
@@ -3048,43 +2589,23 @@ pub fn main() {
                         std::process::exit(1);
                     };
                     let out_path = Path::new(file);
-                    let fmt = match explicit_export_fmt.as_deref() {
-                        Some(f) => ExportFormat::parse(f).unwrap_or_else(|| {
-                            eprintln!("error: unknown --export-format '{f}' (use csv, vtu, hdf5, touchstone, spice, glb, or html3d)");
-                            std::process::exit(1);
-                        }),
-                        None => ExportFormat::from_path(out_path).unwrap_or_else(|| {
-                            eprintln!(
-                                "error: cannot infer export format from '{}'; pass --export-format csv|vtu|hdf5|touchstone|spice|glb|html3d",
-                                out_path.display()
-                            );
-                            std::process::exit(1);
-                        }),
-                    };
-                    let spice_opts = SpiceOptions { case: run_case_opt.unwrap_or(0), ..Default::default() };
-                    match run_export_dispatch(
-                        fmt,
-                        out_path,
-                        &p,
-                        &all,
-                        run_case_opt,
-                        &CsvOptions::default(),
-                        &VtkExtendedOptions::default(),
-                        false,
-                        false,
-                        &TouchstoneOptions::default(),
-                        &spice_opts,
-                        crate::html3d::HtmlViewerMode::Interactive,
-                        run_quantities.as_deref(),
-                        run_initial_field.as_deref(),
-                        crate::render::export::model_dir(Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("0")))
-                            .as_deref(),
-                    ) {
-                        Ok(sum) => {
-                            println!("exported {} ({} bytes): {}", sum.path.display(), sum.bytes, sum.note);
-                            for w in &sum.warnings {
-                                eprintln!("warning: {w}");
-                            }
+                    let mut export_args = serde_json::json!({"path": file});
+                    if let Some(f) = explicit_export_fmt.as_deref() {
+                        export_args["format"] = serde_json::json!(f);
+                    }
+                    if let Some(c) = run_case_opt {
+                        export_args["case"] = serde_json::json!(c);
+                    }
+                    if let Some(q) = &run_quantities {
+                        export_args["quantities"] = serde_json::json!(q);
+                    }
+                    if let Some(f) = &run_initial_field {
+                        export_args["initial_field"] = serde_json::json!(f);
+                    }
+                    let model_file = args.get(2).map(Path::new).filter(|m| m.is_file());
+                    match crate::mcp::cli_call::export_loaded(&p, &all, model_file, &export_args) {
+                        Ok(text) => {
+                            println!("{text}");
                         }
                         Err(e) => {
                             eprintln!("export failed ({}): {e}", out_path.display());
@@ -3664,7 +3185,9 @@ pub fn main() {
         Some("post") => run_post_cli(&args),
         Some("psycho") => run_psycho_cli(&args),
         Some("cad") => run_cad_cli(&args),
-        Some("export-fmu") => run_export_fmu_cli(&args),
+        Some("export-fmu") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("export-fmu", &args[2..]))),
+        Some("call") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_call(&args[2..]))),
+        Some("ops") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_ops(&args[2..]))),
         Some("daq") | Some("calibrate") | Some("efficiency-map") | Some("drive-cycle") | Some("report") => {
             run_studies_cli(&args)
         }
@@ -4329,162 +3852,6 @@ fn run_psycho_cli(args: &[String]) {
                 "  EPNL:        {:.2} EPNdB (PNLTM = {:.2} PNdB, D = {:.2} dB)",
                 e.epnl_epndb, e.pnltm, e.duration_corr_d
             );
-        }
-    }
-}
-
-fn export_fmu_usage() -> &'static str {
-    "usage: omp-cli export-fmu <example | model.json> [<out.fmu>] [--fmi 2|3] [--case N] [options]\n\
-     \n\
-     Writes a transient model as a Co-Simulation FMU (FMI 2.0 or 3.0). The live controls of the model\n\
-     (actuators, sources, set-points: the inputs of the real-time mode) become input variables, its\n\
-     result channels ('Component | channel') outputs and its case parameters parameters; the FMU\n\
-     advances the model by its study step per internal step.\n\
-     \n\
-     Options:\n\
-       --output <out.fmu>, -o      destination (default: <model identifier>.fmu in the current folder)\n\
-       --fmi <2|3>                 FMI version (default: 2)\n\
-       --case <N>                  case of the model to export (default: 0)\n\
-       --inputs <a;b;...>          live controls to expose as inputs (default: all); repeatable, ';' separates names\n\
-       --outputs <a;b;...>         result channels to expose as outputs (default: all, at most 1000)\n\
-       --params <a;b;...>          case parameters to expose (default: all)\n\
-       --id <name>                 modelIdentifier = file name of the FMU's library (default: the model name)\n\
-       --binary <lib>              the omp-fmu shared library to pack (default: OMP_FMU_LIB, then next to omp-cli / in lib/fmu)\n\
-       --bundle <lib>              a further shared library to copy next to it; repeatable\n\
-       --require-binary            fail instead of writing an FMU without a library (exit code 3)\n\
-       --author <text>             author in modelDescription.xml\n\
-     \n\
-     Build the library with `cargo build --release -p omp-fmu`. Without it the FMU holds the description and\n\
-     resources only and an importer cannot simulate it."
-}
-
-fn run_export_fmu_cli(args: &[String]) {
-    use crate::fmu_export::{FmiVersion, FmuOptions};
-
-    let mut input: Option<String> = None;
-    let mut output: Option<String> = None;
-    let mut opts = FmuOptions::default();
-
-    let need_val = |args: &[String], i: usize, flag: &str| -> String {
-        args.get(i + 1).cloned().unwrap_or_else(|| {
-            eprintln!("error: {flag} requires a value");
-            std::process::exit(1);
-        })
-    };
-    // `a;b` or one name per repeated flag; the names of live controls and channels contain spaces and `|`, never `;`
-    let add_names = |slot: &mut Option<Vec<String>>, v: &str| {
-        slot.get_or_insert_with(Vec::new).extend(crate::fmu_import::split_names(v));
-    };
-
-    let mut i = 2;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--output" | "-o" => {
-                output = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--fmi" | "--version" => {
-                let v = need_val(args, i, a);
-                opts.version = FmiVersion::parse(&v).unwrap_or_else(|| {
-                    eprintln!("error: {a} expects 2 or 3 (got '{v}')");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--case" => {
-                let v = need_val(args, i, a);
-                opts.case = v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --case expects a non-negative integer (got '{v}')");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--inputs" => {
-                let v = need_val(args, i, a);
-                add_names(&mut opts.inputs, &v);
-                i += 1;
-            }
-            "--outputs" => {
-                let v = need_val(args, i, a);
-                add_names(&mut opts.outputs, &v);
-                i += 1;
-            }
-            "--params" => {
-                let v = need_val(args, i, a);
-                add_names(&mut opts.params, &v);
-                i += 1;
-            }
-            "--id" => {
-                opts.model_identifier = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--binary" => {
-                opts.binary = Some(std::path::PathBuf::from(need_val(args, i, a)));
-                i += 1;
-            }
-            "--bundle" => {
-                opts.bundle.push(std::path::PathBuf::from(need_val(args, i, a)));
-                i += 1;
-            }
-            "--author" => {
-                opts.author = need_val(args, i, a);
-                i += 1;
-            }
-            "--require-binary" => opts.require_binary = true,
-            x if x.starts_with('-') => {
-                eprintln!("error: unknown option '{x}' for `export-fmu`\n\n{}", export_fmu_usage());
-                std::process::exit(1);
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_string());
-                } else if output.is_none() {
-                    output = Some(pos.to_string());
-                } else {
-                    eprintln!("error: unexpected argument '{pos}'\n\n{}", export_fmu_usage());
-                    std::process::exit(1);
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let Some(inp) = input else {
-        eprintln!("{}", export_fmu_usage());
-        std::process::exit(1);
-    };
-    let project = load_or_exit(Some(&inp));
-    let out_path = output.unwrap_or_else(|| {
-        format!(
-            "{}.fmu",
-            opts.model_identifier
-                .clone()
-                .map(|s| crate::fmu_export::sanitize_identifier(&s))
-                .unwrap_or_else(|| crate::fmu_export::sanitize_identifier(&project.name))
-        )
-    });
-    match crate::fmu_export::write_fmu(&project, &opts, Path::new(&out_path)) {
-        Ok(out) => {
-            println!(
-                "wrote {out_path}: FMI {} Co-Simulation, {} inputs, {} outputs, {} parameters, step {} s, end {} s, platform {}{}",
-                out.version.text(),
-                out.spec.inputs.len(),
-                out.spec.outputs.len(),
-                out.spec.params.len(),
-                out.spec.dt,
-                out.spec.t_end,
-                out.platform,
-                if out.has_binary { "" } else { " (no library inside)" }
-            );
-            for n in &out.notes {
-                eprintln!("note: {n}");
-            }
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            // a missing library is the one failure a build script can test for
-            std::process::exit(if opts.require_binary && e.contains("omp-fmu") { 3 } else { 1 });
         }
     }
 }

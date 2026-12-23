@@ -607,29 +607,18 @@ pub struct InterfaceNets {
     pub interfaces: Vec<(u32, String, crate::library::Domain)>,
     /// Map from `(comp_id, interface_name)` to index in `interfaces`.
     pub index: HashMap<(u32, String), usize>,
-    parent: Vec<usize>,
+    dsu: crate::dsu::Dsu,
 }
 
 impl InterfaceNets {
     /// Finds the representative root of interface index `i` with path compression.
     pub fn find(&mut self, i: usize) -> usize {
-        let mut r = i;
-        while self.parent[r] != r {
-            r = self.parent[r];
-        }
-        let mut j = i;
-        while self.parent[j] != r {
-            let n = self.parent[j];
-            self.parent[j] = r;
-            j = n;
-        }
-        r
+        self.dsu.find(i)
     }
 
     /// Unions the nets containing interface indices `a` and `b`.
     pub fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        self.parent[ra] = rb;
+        self.dsu.union(a, b);
     }
 
     /// Collects all equivalence classes of interface indices in deterministic sorted order.
@@ -2762,8 +2751,8 @@ impl Project {
         }
         let index: HashMap<(u32, String), usize> =
             interfaces.iter().enumerate().map(|(i, k)| ((k.0, k.1.clone()), i)).collect();
-        let parent: Vec<usize> = (0..interfaces.len()).collect();
-        InterfaceNets { interfaces, index, parent }
+        let dsu = crate::dsu::Dsu::new(interfaces.len());
+        InterfaceNets { interfaces, index, dsu }
     }
 
     /// Sets a parameter (builder-style helper used by demos).

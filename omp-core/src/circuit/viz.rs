@@ -936,24 +936,9 @@ impl Recorder {
         // spanning forest over the electrical wires (root: a ground pin of every net if any)
         let np = pin_tab.len();
         let mut adj: Vec<Vec<(usize, usize, bool)>> = vec![vec![]; np];
-        let mut uf: Vec<usize> = (0..np).collect();
-        fn find(u: &mut [usize], i: usize) -> usize {
-            let mut r = i;
-            while u[r] != r {
-                r = u[r];
-            }
-            let mut j = i;
-            while u[j] != r {
-                let n = u[j];
-                u[j] = r;
-                j = n;
-            }
-            r
-        }
+        let mut uf = crate::dsu::Dsu::new(np);
         for (k, (a, b, _)) in ewires.iter().enumerate() {
-            let (ra, rb) = (find(&mut uf, *a), find(&mut uf, *b));
-            if ra != rb {
-                uf[ra] = rb;
+            if uf.union(*a, *b) {
                 adj[*a].push((*b, k, true));
                 adj[*b].push((*a, k, false));
             }

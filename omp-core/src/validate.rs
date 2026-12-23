@@ -2,8 +2,10 @@
 //! (issues are shown on the map; a connection that would introduce a new error is refused)
 //! and again before every run (errors block the run).
 
+use crate::dsu::Dsu;
 use crate::library::{self, Cat, Domain};
 use crate::model::{Connection, InterfaceRef, Project, StudyKind, Value};
+use crate::nets::Nets;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use crate::issue::Issue;
@@ -113,43 +115,8 @@ struct Net {
 }
 
 fn net(p: &Project) -> Net {
-    let mut keys: Vec<(u32, String)> = vec![];
-    for c in &p.components {
-        for interface in library::interfaces_of(c) {
-            keys.push((c.id, interface.name.clone()));
-        }
-    }
-    let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
-    let mut parent: Vec<usize> = (0..keys.len()).collect();
-    fn find(p: &mut [usize], i: usize) -> usize {
-        let mut r = i;
-        while p[r] != r {
-            r = p[r];
-        }
-        p[i] = r;
-        r
-    }
-    for con in &p.connections {
-        if let (Some(&a), Some(&b)) =
-            (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
-        {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            parent[ra] = rb;
-        }
-    }
-    let mut map: HashMap<usize, usize> = HashMap::new();
-    let mut members: Vec<Vec<(u32, String)>> = vec![];
-    let mut group_of = HashMap::new();
-    for (i, k) in keys.iter().enumerate() {
-        let r = find(&mut parent, i);
-        let g = *map.entry(r).or_insert_with(|| {
-            members.push(vec![]);
-            members.len() - 1
-        });
-        members[g].push(k.clone());
-        group_of.insert(k.clone(), g);
-    }
-    Net { group_of, members }
+    let nets = Nets::all_interfaces(p);
+    Net { group_of: nets.net_of, members: nets.members }
 }
 
 impl Net {
@@ -228,16 +195,10 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
                     )
             })
     };
-    let mut parent: HashMap<u32, u32> = p.components.iter().filter(|c| is_part(c)).map(|c| (c.id, c.id)).collect();
-    fn root(parent: &mut HashMap<u32, u32>, mut i: u32) -> u32 {
-        while parent[&i] != i {
-            let next = parent[&i];
-            let grand = parent[&next];
-            parent.insert(i, grand);
-            i = next;
-        }
-        i
-    }
+    // the parts, in component order; the sets of parts joined by connections live over their positions
+    let part_ids: Vec<u32> = p.components.iter().filter(|c| is_part(c)).map(|c| c.id).collect();
+    let slot: HashMap<u32, usize> = part_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut parent = Dsu::new(part_ids.len());
     // (part, translations x, y, z it is held along)
     let mut seeds: Vec<(u32, [bool; 3])> = vec![];
     for c in &p.components {
@@ -296,10 +257,7 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
                     }
                 }
                 for w in parts.windows(2) {
-                    let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
-                    if a != b {
-                        parent.insert(a, b);
-                    }
+                    parent.union(slot[&w[0]], slot[&w[1]]);
                 }
             }
             _ => {}
@@ -333,31 +291,28 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
             }
         }
         for w in parts.windows(2) {
-            let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
-            if a != b {
-                parent.insert(a, b);
-            }
+            parent.union(slot[&w[0]], slot[&w[1]]);
         }
     }
-    let mut held: HashMap<u32, [bool; 3]> = HashMap::new();
+    let mut held: HashMap<usize, [bool; 3]> = HashMap::new();
     for (q, m) in seeds {
-        let r = root(&mut parent, q);
+        let r = parent.find(slot[&q]);
         let h = held.entry(r).or_insert([false; 3]);
         for k in 0..3 {
             h[k] |= m[k];
         }
     }
     let mut out = vec![];
-    let mut ids: Vec<u32> = parent.keys().copied().collect();
+    let mut ids: Vec<u32> = part_ids.clone();
     ids.sort();
-    let mut reported: HashSet<u32> = HashSet::new();
+    let mut reported: HashSet<usize> = HashSet::new();
     for id in ids {
         // parts without any connection already have their own rule
         let Some(c) = p.comp(id) else { continue };
         if !library::interfaces_of(c).iter().any(|pd| n.connected(id, &pd.name)) {
             continue;
         }
-        let r = root(&mut parent, id);
+        let r = parent.find(slot[&id]);
         if !reported.insert(r) {
             continue; // one message per group of joined parts
         }
@@ -7131,15 +7086,7 @@ fn disconnected_physics_group_details(p: &Project) -> Vec<(Vec<&'static str>, Ve
         .map(|c| (c.name.trim(), c.id))
         .collect();
 
-    let mut parent: Vec<usize> = (0..p.components.len()).collect();
-    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            let next = parent[x];
-            parent[x] = parent[next];
-            x = next;
-        }
-        x
-    }
+    let mut parent = Dsu::new(p.components.len());
     let mut uf_union = |a_id: u32, b_id: u32| {
         let (Some(&ia), Some(&ib)) = (idx_by_id.get(&a_id), idx_by_id.get(&b_id)) else {
             return;
@@ -7147,11 +7094,7 @@ fn disconnected_physics_group_details(p: &Project) -> Vec<(Vec<&'static str>, Ve
         if is_ground_ref_kind(&p.components[ia].kind) || is_ground_ref_kind(&p.components[ib].kind) {
             return;
         }
-        let ra = uf_find(&mut parent, ia);
-        let rb = uf_find(&mut parent, ib);
-        if ra != rb {
-            parent[ra] = rb;
-        }
+        parent.union(ia, ib);
     };
 
     // (a) Explicit wires (skipping pure ground references so unrelated subsystems cannot merge through ground)
@@ -7200,7 +7143,7 @@ fn disconnected_physics_group_details(p: &Project) -> Vec<(Vec<&'static str>, Ve
         if is_ignored_physics_group_comp(p, c, &referenced_by_other) {
             continue;
         }
-        let r = uf_find(&mut parent, i);
+        let r = parent.find(i);
         let entry = by_root.entry(r).or_insert_with(|| (BTreeSet::new(), Vec::new(), true));
         for d in component_group_domains(c) {
             entry.0.insert(d);
@@ -7437,5 +7380,373 @@ mod tests {
         p3.comp_mut(a3).unwrap().params.insert("target".into(), Value::Text(format!("{v3_name} | dc")));
         p3.connect((s3, "out"), (a3, "in"));
         assert!(disconnected_physics_groups(&p3).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+    use crate::nets::random_wired_project;
+
+    const MECH: &[&str] = &["body", "body", "body", "floor", "fixed_support", "revolute", "fixed_joint", "prescribed_motion"];
+    const MIXED: &[&str] = &["body", "revolute", "fixed_joint", "el_resistor", "el_ground", "th_mass", "th_conduction", "gas_volume"];
+
+    /// Former construction of the interface groups of the model, verbatim.
+    #[allow(clippy::type_complexity)]
+    fn legacy_net(p: &Project) -> Net {
+        let mut keys: Vec<(u32, String)> = vec![];
+        for c in &p.components {
+            for interface in library::interfaces_of(c) {
+                keys.push((c.id, interface.name.clone()));
+            }
+        }
+        let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        fn find(p: &mut [usize], i: usize) -> usize {
+            let mut r = i;
+            while p[r] != r {
+                r = p[r];
+            }
+            p[i] = r;
+            r
+        }
+        for con in &p.connections {
+            if let (Some(&a), Some(&b)) =
+                (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
+            {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                parent[ra] = rb;
+            }
+        }
+        let mut map: HashMap<usize, usize> = HashMap::new();
+        let mut members: Vec<Vec<(u32, String)>> = vec![];
+        let mut group_of = HashMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let g = *map.entry(r).or_insert_with(|| {
+                members.push(vec![]);
+                members.len() - 1
+            });
+            members[g].push(k.clone());
+            group_of.insert(k.clone(), g);
+        }
+        Net { group_of, members }
+    }
+
+    /// Former chain of joined parts with its own union-find, verbatim.
+    fn legacy_static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
+        // bodies and FE parts: rigid / flexible components with a mechanical owner interface
+        // (thermal-only and scalar-field parts have no displacements: nothing to hold)
+        let is_part = |c: &crate::model::Component| {
+            library::def(&c.kind).map_or(false, |d| matches!(d.cat, Cat::Rigid | Cat::Flexible))
+                && library::interfaces_of(c).iter().any(|pd| {
+                    pd.owner
+                        && pd.domain == Domain::Mech
+                        && !matches!(
+                            owner_of(c, &pd.name),
+                            Some(Owner::Set { mech: false, .. }) | Some(Owner::Set { scalar: true, .. })
+                        )
+                })
+        };
+        let mut parent: HashMap<u32, u32> = p.components.iter().filter(|c| is_part(c)).map(|c| (c.id, c.id)).collect();
+        fn root(parent: &mut HashMap<u32, u32>, mut i: u32) -> u32 {
+            while parent[&i] != i {
+                let next = parent[&i];
+                let grand = parent[&next];
+                parent.insert(i, grand);
+                i = next;
+            }
+            i
+        }
+        // (part, translations x, y, z it is held along)
+        let mut seeds: Vec<(u32, [bool; 3])> = vec![];
+        for c in &p.components {
+            if is_part(c) {
+                if flag(c, "fixed") {
+                    seeds.push((c.id, [true; 3]));
+                }
+                continue;
+            }
+            let Some(def) = library::def(&c.kind) else { continue };
+            let mech: Vec<_> =
+                library::interfaces_of(c).into_iter().filter(|pd| pd.domain == Domain::Mech && !pd.owner).collect();
+            if mech.is_empty() {
+                continue;
+            }
+            let mut parts: Vec<u32> = vec![];
+            let mut to_ground = false;
+            for pd in &mech {
+                match n.group_of.get(&(c.id, pd.name.clone())) {
+                    Some(&g) if n.members[g].len() > 1 => {
+                        for (cid, pn) in &n.members[g] {
+                            let Some(cc) = p.comp(*cid) else { continue };
+                            if cc.kind == "floor"
+                                || (cc.kind == "heightfield" && flag(cc, "fixed"))
+                                || matches!(owner_of(cc, pn), Some(Owner::Ground))
+                            {
+                                to_ground = true;
+                            } else if *cid != c.id && is_part(cc) && owner_of(cc, pn).is_some() {
+                                parts.push(*cid);
+                            }
+                        }
+                    }
+                    // an unconnected joint interface is attached to ground
+                    _ => to_ground = true,
+                }
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            match c.kind.as_str() {
+                "fixed_support" => {
+                    let mask = [flag(c, "cx"), flag(c, "cy"), flag(c, "cz")];
+                    for &q in &parts {
+                        seeds.push((q, mask));
+                    }
+                }
+                "prescribed_motion" => {
+                    for &q in &parts {
+                        seeds.push((q, [true; 3]));
+                    }
+                }
+                _ if def.cat == Cat::Connection => {
+                    if to_ground {
+                        for &q in &parts {
+                            seeds.push((q, [true; 3]));
+                        }
+                    }
+                    for w in parts.windows(2) {
+                        let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+                        if a != b {
+                            parent.insert(a, b);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // parts wired directly to each other (a body on an FE connection area, FE area to FE area) or to the ground: no
+        // connection component in between. Such a wire ties the parts (and holds them to ground when it ends there).
+        for g in &n.members {
+            if g.len() < 2 {
+                continue;
+            }
+            let mut parts: Vec<u32> = vec![];
+            let mut to_ground = false;
+            for (cid, pn) in g {
+                let Some(cc) = p.comp(*cid) else { continue };
+                if !library::interfaces_of(cc).iter().any(|pd| pd.name == *pn && pd.domain == Domain::Mech) {
+                    continue;
+                }
+                if cc.kind == "floor"
+                    || (cc.kind == "heightfield" && flag(cc, "fixed"))
+                    || matches!(owner_of(cc, pn), Some(Owner::Ground))
+                {
+                    to_ground = true;
+                } else if is_part(cc) && owner_of(cc, pn).is_some() && !parts.contains(cid) {
+                    parts.push(*cid);
+                }
+            }
+            if to_ground {
+                for &q in &parts {
+                    seeds.push((q, [true; 3]));
+                }
+            }
+            for w in parts.windows(2) {
+                let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+                if a != b {
+                    parent.insert(a, b);
+                }
+            }
+        }
+        let mut held: HashMap<u32, [bool; 3]> = HashMap::new();
+        for (q, m) in seeds {
+            let r = root(&mut parent, q);
+            let h = held.entry(r).or_insert([false; 3]);
+            for k in 0..3 {
+                h[k] |= m[k];
+            }
+        }
+        let mut out = vec![];
+        let mut ids: Vec<u32> = parent.keys().copied().collect();
+        ids.sort();
+        let mut reported: HashSet<u32> = HashSet::new();
+        for id in ids {
+            // parts without any connection already have their own rule
+            let Some(c) = p.comp(id) else { continue };
+            if !library::interfaces_of(c).iter().any(|pd| n.connected(id, &pd.name)) {
+                continue;
+            }
+            let r = root(&mut parent, id);
+            if !reported.insert(r) {
+                continue; // one message per group of joined parts
+            }
+            let h = held.get(&r).copied().unwrap_or([false; 3]);
+            let free: Vec<&str> = ["x", "y", "z"].iter().zip(h).filter(|(_, v)| !*v).map(|(a, _)| *a).collect();
+            if free.len() == 3 {
+                out.push((id, "no support, joint, spring or tie holds this part (or the parts joined to it) to ground: its rigid-body motion is free in a static analysis (small models are solved by the slow sparse QR, large ones stop)".to_string()));
+            } else if !free.is_empty() {
+                out.push((id, format!("the Fixed Supports of this part (and of the parts joined to it) leave the translation along {} free in a static analysis", free.join(" and "))));
+            }
+        }
+        out
+    }
+
+    /// Former grouping of the components by connection, verbatim.
+    fn legacy_disconnected_physics_group_details(p: &Project) -> Vec<(Vec<&'static str>, Vec<String>)> {
+        if p.components.len() < 2 {
+            return Vec::new();
+        }
+        let idx_by_id: HashMap<u32, usize> = p.components.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        let name_to_id: HashMap<&str, u32> = p
+            .components
+            .iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| (c.name.trim(), c.id))
+            .collect();
+
+        let mut parent: Vec<usize> = (0..p.components.len()).collect();
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                let next = parent[x];
+                parent[x] = parent[next];
+                x = next;
+            }
+            x
+        }
+        let mut uf_union = |a_id: u32, b_id: u32| {
+            let (Some(&ia), Some(&ib)) = (idx_by_id.get(&a_id), idx_by_id.get(&b_id)) else {
+                return;
+            };
+            if is_ground_ref_kind(&p.components[ia].kind) || is_ground_ref_kind(&p.components[ib].kind) {
+                return;
+            }
+            let ra = uf_find(&mut parent, ia);
+            let rb = uf_find(&mut parent, ib);
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        };
+
+        // (a) Explicit wires (skipping pure ground references so unrelated subsystems cannot merge through ground)
+        for con in &p.connections {
+            uf_union(con.a.comp, con.b.comp);
+        }
+
+        // (b) & (c) Named component/body references and control/channel signal paths
+        let mut referenced_by_other: HashSet<u32> = HashSet::new();
+        let mut refs: Vec<u32> = Vec::new();
+        let mut bus_tags: HashMap<String, Vec<u32>> = HashMap::new();
+        for c in &p.components {
+            refs.clear();
+            extract_named_refs(c, &name_to_id, &mut refs);
+            for &target_id in &refs {
+                referenced_by_other.insert(target_id);
+                uf_union(c.id, target_id);
+            }
+            if matches!(c.kind.as_str(), "ctl_goto" | "ctl_from")
+                && let Some(Value::Text(tag)) = c.params.get("tag")
+            {
+                let t = tag.trim();
+                if !t.is_empty() {
+                    bus_tags.entry(t.to_string()).or_default().push(c.id);
+                }
+            }
+        }
+        for ids in bus_tags.values() {
+            for w in ids.windows(2) {
+                uf_union(w[0], w[1]);
+            }
+        }
+
+        // (d) Shared Chrono 3D contact world (contact-enabled bodies, FE parts, particles, and vehicles)
+        let contact_ids: Vec<u32> =
+            p.components.iter().filter(|c| is_chrono_contact_participant(c)).map(|c| c.id).collect();
+        for w in contact_ids.windows(2) {
+            uf_union(w[0], w[1]);
+        }
+
+        // Partition non-ignored physics components by connected component root
+        // Track whether a group is purely static ground-mounted visual scenery (only non-colliding `body` + `fixed` joints,
+        // with no component referenced by another subsystem).
+        let mut by_root: BTreeMap<usize, (BTreeSet<GroupDomain>, Vec<String>, bool)> = BTreeMap::new();
+        for (i, c) in p.components.iter().enumerate() {
+            if is_ignored_physics_group_comp(p, c, &referenced_by_other) {
+                continue;
+            }
+            let r = uf_find(&mut parent, i);
+            let entry = by_root.entry(r).or_insert_with(|| (BTreeSet::new(), Vec::new(), true));
+            for d in component_group_domains(c) {
+                entry.0.insert(d);
+            }
+            entry.1.push(c.name.clone());
+            let is_static_mount_piece =
+                matches!(c.kind.as_str(), "body" | "fixed" | "fixed_joint" | "weld" | "fixed_support")
+                    && !flag(c, "collide")
+                    && !referenced_by_other.contains(&c.id);
+            if !is_static_mount_piece {
+                entry.2 = false;
+            }
+        }
+
+        by_root.retain(|_, (_, _, static_scenery)| !*static_scenery);
+
+        if by_root.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut groups: Vec<(BTreeSet<GroupDomain>, Vec<String>)> =
+            by_root.into_values().map(|(d, n, _)| (d, n)).collect();
+        let first_doms = &groups[0].0;
+        let has_distinct_domains = groups.iter().skip(1).any(|(d, _)| d != first_doms);
+        if !has_distinct_domains {
+            return Vec::new();
+        }
+
+        for (_, names) in &mut groups {
+            names.sort();
+        }
+        groups.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        groups
+            .into_iter()
+            .map(|(doms, names)| (doms.into_iter().map(GroupDomain::label).collect(), names))
+            .collect()
+    }
+
+    #[test]
+    fn interface_groups_match_the_former_construction_on_generated_graphs() {
+        for seed in 0..300u64 {
+            let p = random_wired_project(seed, MIXED);
+            let (now, before) = (net(&p), legacy_net(&p));
+            assert_eq!(now.group_of, before.group_of, "seed {seed}");
+            assert_eq!(now.members, before.members, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn static_free_parts_match_the_former_chain_on_generated_graphs() {
+        let mut reported = 0;
+        for seed in 0..400u64 {
+            let p = random_wired_project(seed, MECH);
+            let n = net(&p);
+            let now = static_free_parts(&p, &n);
+            assert_eq!(now, legacy_static_free_parts(&p, &n), "seed {seed}");
+            reported += now.len();
+        }
+        assert!(reported > 5, "{reported}");
+    }
+
+    #[test]
+    fn disconnected_physics_groups_match_the_former_grouping_on_generated_graphs() {
+        let mut reported = 0;
+        for seed in 0..400u64 {
+            let p = random_wired_project(seed, MIXED);
+            let now = disconnected_physics_group_details(&p);
+            assert_eq!(now, legacy_disconnected_physics_group_details(&p), "seed {seed}");
+            if !now.is_empty() {
+                reported += 1;
+            }
+        }
+        assert!(reported > 0);
     }
 }

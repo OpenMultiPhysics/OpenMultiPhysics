@@ -641,22 +641,13 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
     // spanning forest of the connection graph (roots: grounds)
     let nc = layout.comps.len();
     let mut adj: Vec<Vec<(usize, usize, bool)>> = vec![vec![]; nc];
-    let mut uf: Vec<usize> = (0..nc).collect();
-    fn find(u: &mut [usize], i: usize) -> usize {
-        let mut r = i;
-        while u[r] != r {
-            r = u[r];
-        }
-        r
-    }
+    let mut uf = crate::dsu::Dsu::new(nc);
     for (k, l) in layout.links.iter().enumerate() {
         let (a, b) = (l.a.0, l.b.0);
         if a == b {
             continue;
         }
-        let (ra, rb) = (find(&mut uf, a), find(&mut uf, b));
-        if ra != rb {
-            uf[ra] = rb;
+        if uf.union(a, b) {
             adj[a].push((b, k, true));
             adj[b].push((a, k, false));
         }

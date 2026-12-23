@@ -83,6 +83,17 @@ impl Nets {
         Nets::from_keys_with(project, keys, on_edge)
     }
 
+    /// Nets of every interface of every component, whatever its domain.
+    pub fn all_interfaces(project: &Project) -> Nets {
+        let mut keys: Vec<Key> = vec![];
+        for c in &project.components {
+            for pt in library::interfaces_of(c) {
+                keys.push((c.id, pt.name.clone()));
+            }
+        }
+        Nets::from_keys(project, keys)
+    }
+
     /// Nets of an explicit key list, in that order.
     pub fn from_keys(project: &Project, keys: Vec<Key>) -> Nets {
         Nets::from_keys_with(project, keys, &mut |_| {})
@@ -229,6 +240,46 @@ pub fn number_with_reference(nets: &[usize], is_ref: impl Fn(usize) -> bool) -> 
 /// `component:interface` of a key, for messages.
 pub fn label(project: &Project, k: &Key) -> String {
     format!("{}:{}", project.comp(k.0).map(|c| c.name.as_str()).unwrap_or_default(), k.1)
+}
+
+/// Components of the given kinds wired at random: duplicate, reversed and self connections, isolated parts, and
+/// half of the wires joining interfaces of the same name so that nets of several components form.
+#[cfg(test)]
+pub(crate) fn random_wired_project(seed: u64, kinds: &[&str]) -> Project {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = |n: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 33) as usize) % n
+    };
+    let mut p = Project::default();
+    let mut ends: Vec<Key> = vec![];
+    for i in 0..2 + next(11) {
+        let id = p.add(kinds[next(kinds.len())], [100.0 * i as f32, 0.0]);
+        for pt in library::interfaces_of(p.comp(id).unwrap()) {
+            ends.push((id, pt.name.clone()));
+        }
+    }
+    if ends.is_empty() {
+        return p;
+    }
+    for _ in 0..next(20) {
+        let a = ends[next(ends.len())].clone();
+        let same: Vec<&Key> = ends.iter().filter(|e| e.1 == a.1).collect();
+        let b = if next(2) == 0 { same[next(same.len())].clone() } else { ends[next(ends.len())].clone() };
+        let con = crate::model::Connection {
+            a: InterfaceRef { comp: a.0, interface: a.1 },
+            b: InterfaceRef { comp: b.0, interface: b.1 },
+            pts: vec![],
+            ends: None,
+            auto_sides: false,
+            free_segs: vec![],
+        };
+        if next(4) == 0 {
+            p.connections.push(con.clone());
+        }
+        p.connections.push(con);
+    }
+    p
 }
 
 #[cfg(test)]
@@ -431,6 +482,54 @@ mod tests {
                 assert_eq!(groups.root(net), find(&mut parent, net));
                 assert_eq!(groups.root(net) == groups.root(0), groups.of(net) == groups.of(0));
             }
+        }
+    }
+
+    #[test]
+    fn all_interfaces_match_the_former_validation_groups_on_generated_graphs() {
+        let kinds = ["gas_volume", "gas_pipe", "th_mass", "th_conduction", "el_resistor", "el_ground", "body"];
+        for seed in 0..300u64 {
+            let p = random_wired_project(seed, &kinds);
+            let nets = Nets::all_interfaces(&p);
+            // the former construction: own union-find over every interface, groups numbered by first appearance
+            let mut keys: Vec<Key> = vec![];
+            for c in &p.components {
+                for interface in library::interfaces_of(c) {
+                    keys.push((c.id, interface.name.clone()));
+                }
+            }
+            let idx: HashMap<Key, usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+            let mut parent: Vec<usize> = (0..keys.len()).collect();
+            fn find(p: &mut [usize], i: usize) -> usize {
+                let mut r = i;
+                while p[r] != r {
+                    r = p[r];
+                }
+                p[i] = r;
+                r
+            }
+            for con in &p.connections {
+                if let (Some(&a), Some(&b)) =
+                    (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
+                {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    parent[ra] = rb;
+                }
+            }
+            let mut map: HashMap<usize, usize> = HashMap::new();
+            let mut members: Vec<Vec<Key>> = vec![];
+            let mut group_of = HashMap::new();
+            for (i, k) in keys.iter().enumerate() {
+                let r = find(&mut parent, i);
+                let g = *map.entry(r).or_insert_with(|| {
+                    members.push(vec![]);
+                    members.len() - 1
+                });
+                members[g].push(k.clone());
+                group_of.insert(k.clone(), g);
+            }
+            assert_eq!(nets.net_of, group_of, "seed {seed}");
+            assert_eq!(nets.members, members, "seed {seed}");
         }
     }
 

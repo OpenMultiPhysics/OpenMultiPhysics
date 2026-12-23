@@ -361,51 +361,19 @@ struct Nets {
 
 impl Nets {
     fn new(p: &Project) -> Nets {
-        let mut idx: HashMap<(u32, String), usize> = HashMap::new();
+        // the wired interfaces, in order of first appearance in the connections
+        let mut seen: HashSet<(u32, String)> = HashSet::new();
         let mut keys: Vec<(u32, String)> = vec![];
-        let mut id_of = |k: (u32, String), keys: &mut Vec<(u32, String)>| -> usize {
-            *idx.entry(k.clone()).or_insert_with(|| {
-                keys.push(k);
-                keys.len() - 1
-            })
-        };
-        let mut edges: Vec<(usize, usize)> = vec![];
         for con in &p.connections {
-            let a = id_of((con.a.comp, con.a.interface.clone()), &mut keys);
-            let b = id_of((con.b.comp, con.b.interface.clone()), &mut keys);
-            edges.push((a, b));
-        }
-        let mut parent: Vec<usize> = (0..keys.len()).collect();
-        fn find(p: &mut [usize], i: usize) -> usize {
-            let mut r = i;
-            while p[r] != r {
-                r = p[r];
+            for end in [&con.a, &con.b] {
+                let k = (end.comp, end.interface.clone());
+                if seen.insert(k.clone()) {
+                    keys.push(k);
+                }
             }
-            let mut j = i;
-            while p[j] != r {
-                let n = p[j];
-                p[j] = r;
-                j = n;
-            }
-            r
         }
-        for (a, b) in edges {
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            parent[ra] = rb;
-        }
-        let mut gid: HashMap<usize, usize> = HashMap::new();
-        let mut members: Vec<Vec<(u32, String)>> = vec![];
-        let mut group = HashMap::new();
-        for (i, k) in keys.iter().enumerate() {
-            let r = find(&mut parent, i);
-            let g = *gid.entry(r).or_insert_with(|| {
-                members.push(vec![]);
-                members.len() - 1
-            });
-            members[g].push(k.clone());
-            group.insert(k.clone(), g);
-        }
-        Nets { group, members }
+        let nets = crate::nets::Nets::from_keys(p, keys);
+        Nets { group: nets.net_of, members: nets.members }
     }
 
     /// Other interfaces on the connection node of `(comp, iface)`.
@@ -1623,5 +1591,73 @@ mod tests {
         let w = p.add("wbm_acoustics", [0.0, 0.0]);
         set(&mut p, w, "window", Value::Choice("Blackman".into()));
         assert!(check(&p).iter().any(|i| i.comp == Some(w) && i.error && i.msg.contains("not one of its options")));
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+    use crate::nets::random_wired_project;
+
+    const KINDS: &[&str] = &["body", "revolute", "el_resistor", "el_ground", "th_mass", "th_conduction", "gas_volume"];
+
+    /// Former construction of the connection nodes, verbatim.
+    fn legacy_nets(p: &Project) -> Nets {
+        let mut idx: HashMap<(u32, String), usize> = HashMap::new();
+        let mut keys: Vec<(u32, String)> = vec![];
+        let mut id_of = |k: (u32, String), keys: &mut Vec<(u32, String)>| -> usize {
+            *idx.entry(k.clone()).or_insert_with(|| {
+                keys.push(k);
+                keys.len() - 1
+            })
+        };
+        let mut edges: Vec<(usize, usize)> = vec![];
+        for con in &p.connections {
+            let a = id_of((con.a.comp, con.a.interface.clone()), &mut keys);
+            let b = id_of((con.b.comp, con.b.interface.clone()), &mut keys);
+            edges.push((a, b));
+        }
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        fn find(p: &mut [usize], i: usize) -> usize {
+            let mut r = i;
+            while p[r] != r {
+                r = p[r];
+            }
+            let mut j = i;
+            while p[j] != r {
+                let n = p[j];
+                p[j] = r;
+                j = n;
+            }
+            r
+        }
+        for (a, b) in edges {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            parent[ra] = rb;
+        }
+        let mut gid: HashMap<usize, usize> = HashMap::new();
+        let mut members: Vec<Vec<(u32, String)>> = vec![];
+        let mut group = HashMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let g = *gid.entry(r).or_insert_with(|| {
+                members.push(vec![]);
+                members.len() - 1
+            });
+            members[g].push(k.clone());
+            group.insert(k.clone(), g);
+        }
+        Nets { group, members }
+    }
+
+    #[test]
+    fn connection_nodes_match_the_former_construction_on_generated_graphs() {
+        for seed in 0..300u64 {
+            let p = random_wired_project(seed, KINDS);
+            let (now, before) = (Nets::new(&p), legacy_nets(&p));
+            assert_eq!(now.group, before.group, "seed {seed}");
+            assert_eq!(now.members, before.members, "seed {seed}");
+            assert!(!before.members.is_empty() || p.connections.is_empty(), "seed {seed}");
+        }
     }
 }

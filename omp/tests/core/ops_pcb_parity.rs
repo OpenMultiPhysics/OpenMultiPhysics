@@ -8,6 +8,7 @@
 //! Board: the built-in four-layer mixed-signal reference board (every evaluation takes about 40 ms).
 
 use crate::common::mcp::{call, ok};
+use crate::common::pcb_session_guard;
 use omp::mcp::cli_call;
 use omp::mcp::tools::{Local, tool_defs};
 use serde_json::{Value, json};
@@ -42,17 +43,13 @@ fn json_without_times(s: &str) -> Value {
 }
 
 /// The import summary and the review text of the tools for the reference board. The tools keep one board for the whole
-/// process, so a call that another test interleaved is repeated.
+/// process, so the two calls run under the guard that the other tests of the PCB tools hold.
 fn tools_review(fidelity: &str) -> (Value, String) {
+    let _board = pcb_session_guard();
     let l = Local::new();
-    for _ in 0..8 {
-        let summary: Value = serde_json::from_str(&ok(&l, "import_pcb", json!({"preset": "sample_mixed_signal"}))).unwrap();
-        let review = ok(&l, "review_pcb", json!({"fidelity": fidelity}));
-        if review.contains(summary["board_name"].as_str().unwrap()) {
-            return (summary, review);
-        }
-    }
-    panic!("the shared PCB session kept changing under the test");
+    let summary: Value = serde_json::from_str(&ok(&l, "import_pcb", json!({"preset": "sample_mixed_signal"}))).unwrap();
+    let review = ok(&l, "review_pcb", json!({"fidelity": fidelity}));
+    (summary, review)
 }
 
 #[test]

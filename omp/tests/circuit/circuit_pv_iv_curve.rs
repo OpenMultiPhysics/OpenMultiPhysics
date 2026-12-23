@@ -52,10 +52,10 @@ fn pv_module_iv_curve() {
         assert!((i[k] - ix).abs() < 0.005 * ISC, "I({}) = {} vs {ix}", v[k], i[k]);
     }
     let isc = i[1] + (i[2] - i[1]) * (0.0 - v[1]) / (v[2] - v[1]);
-    assert!(rel(isc, ISC) < 0.005, "I_sc {isc}");
+    assert_rel_below(isc, ISC, 0.005, "I_sc");
     let k = (1..v.len()).find(|&k| i[k] <= 0.0).expect("open circuit reached");
     let voc = v[k - 1] + (v[k] - v[k - 1]) * i[k - 1] / (i[k - 1] - i[k]);
-    assert!(rel(voc, VOC) < 0.005, "V_oc {voc}");
+    assert_rel_below(voc, VOC, 0.005, "V_oc");
     let (pm, vm) = (1..v.len()).map(|k| (v[k] * i[k], v[k])).fold((0.0, 0.0), |a, b| if b.0 > a.0 { b } else { a });
     let (mut pmx, mut vmx) = (0.0, 0.0);
     for j in 0..40000 {
@@ -68,6 +68,6 @@ fn pv_module_iv_curve() {
     }
     assert!(rel(pm, pmx) < 0.005 && rel(vm, vmx) < 0.005, "MPP {pm} W at {vm} V vs {pmx} W at {vmx} V");
     let ff = pm / (voc * isc);
-    assert!(rel(ff, pmx / (VOC * ISC)) < 0.005, "fill factor {ff}");
+    assert_rel_below(ff, pmx / (VOC * ISC), 0.005, "fill factor");
     assert!(ff > 0.7 && ff < 0.85);
 }

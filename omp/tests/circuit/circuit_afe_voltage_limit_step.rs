@@ -119,6 +119,6 @@ fn afe_reference_step_saturates_without_tail() {
         id_ref = (p_load + 1.5 * r_f * id_ref * id_ref) / (1.5 * e);
     }
     println!("mean d current {id_mean:.3} A vs power balance {id_ref:.3} A");
-    assert!(rel(id_mean, id_ref) < 5e-3, "d current {id_mean} A vs {id_ref} A");
+    assert_rel_below(id_mean, id_ref, 5e-3, "d current");
     assert!(last(&r, "AFE_Ctrl", "voltage limited") < 1.0, "still voltage limited at the end");
 }

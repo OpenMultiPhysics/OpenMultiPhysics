@@ -43,20 +43,17 @@ fn boost_converter() {
 
     let t_avg = 5.0e-3;
     let vout = mean_after(&r, "C1", "voltage", t_avg);
-    assert!(rel(vout, vout_ref) < 0.02, "Vout {vout:.4} V vs conduction-loss-adjusted {vout_ref:.4} V");
+    assert_rel_below(vout, vout_ref, 0.02, "Vout vs conduction-loss-adjusted");
     let il = mean_after(&r, "L1", "current", t_avg);
     let il_ref = vout / ((1.0 - duty) * r_load);
-    assert!(rel(il, il_ref) < 0.02, "I_L {il:.4} A vs Vout/((1-D)R)={il_ref:.4} A");
+    assert_rel_below(il, il_ref, 0.02, "I_L vs Vout/((1-D)R)");
 
     let t_rip = p.study.t_end - 1.0 / fsw;
     let ripple_v = peak_to_peak_after(&r, "C1", "voltage", t_rip);
     let dv_ref = (vout / r_load) * duty / (c * fsw);
-    assert!(rel(ripple_v, dv_ref) < 0.10, "Vout ripple {ripple_v:.5} V vs Iout*D/(C*f_sw)={dv_ref:.5} V");
+    assert_rel_below(ripple_v, dv_ref, 0.10, "Vout ripple vs Iout*D/(C*f_sw)");
 
     let ripple_i = peak_to_peak_after(&r, "L1", "current", t_rip);
     let di_ref = (vin - il * (r_l + r_on)) * duty / (l * fsw);
-    assert!(
-        rel(ripple_i, di_ref) < 0.10,
-        "I_L ripple {ripple_i:.5} A vs (Vin - I_L(R_L+R_on))D/(L*f_sw)={di_ref:.5} A"
-    );
+    assert_rel_below(ripple_i, di_ref, 0.10, "I_L ripple vs (Vin - I_L(R_L + R_on))·D/(L·f_sw)");
 }

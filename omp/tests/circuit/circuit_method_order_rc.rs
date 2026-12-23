@@ -58,11 +58,15 @@ fn method_order_rc() {
         assert!(e[0] > e[1] && e[1] > e[2] && e[2] > 0.0, "{name}: errors must fall with h: {e:?}");
         for k in 0..2 {
             let observed = (e[k] / e[k + 1]).log2();
-            assert!(
-                (observed - order).abs() <= 0.25,
-                "{name}: observed order {observed:.3} between N = {} and {} (errors {e:?}), expected {order} +- 0.25",
-                10 << k,
-                20 << k
+            close(
+                observed,
+                order,
+                0.25,
+                &format!(
+                    "{name}: observed order between N = {} and {} (errors {e:?}), expected +- 0.25",
+                    10 << k,
+                    20 << k
+                ),
             );
         }
     }

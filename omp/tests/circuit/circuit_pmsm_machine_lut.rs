@@ -82,8 +82,8 @@ fn pmsm_linear_lut_matches_constant_parameters() {
     // Analytic flywheel coast speed: alpha = T / J = 5 / 0.05 = 100 rad/s^2 for 0.29 s -> 29 rad/s
     let w_const = last(&r_const, "Motor", "speed");
     let w_lut = last(&r_lut, "Motor", "speed");
-    assert!(rel(w_const, 29.0) < 0.01, "const speed {w_const} rad/s vs 29.0");
-    assert!(rel(w_lut, 29.0) < 0.01, "LUT speed {w_lut} rad/s vs 29.0");
+    assert_rel_below(w_const, 29.0, 0.01, "const speed");
+    assert_rel_below(w_lut, 29.0, 0.01, "LUT speed");
 
     // Frame-by-frame equivalence on speed, id, iq, and electromagnetic torque (< 1e-3 relative)
     for name in ["speed", "id", "iq", "electromagnetic torque"] {
@@ -246,21 +246,9 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     let core_ref = p_core0 * ratio.powf(alpha_core);
     let rot_ref = p_rot0 * ratio * ratio;
     let ac_ref = p_ac0 * ratio * ratio;
-    assert!(
-        rel(*p_core.last().unwrap(), core_ref) < 1e-4,
-        "coasting core loss {} vs {core_ref} W",
-        p_core.last().unwrap()
-    );
-    assert!(
-        rel(*p_rot.last().unwrap(), rot_ref) < 1e-4,
-        "coasting rotor loss {} vs {rot_ref} W",
-        p_rot.last().unwrap()
-    );
-    assert!(
-        rel(*p_ac.last().unwrap(), ac_ref) < 1e-4,
-        "coasting winding AC loss {} vs {ac_ref} W",
-        p_ac.last().unwrap()
-    );
+    assert_rel_below(*p_core.last().unwrap(), core_ref, 1e-4, "coasting core loss");
+    assert_rel_below(*p_rot.last().unwrap(), rot_ref, 1e-4, "coasting rotor loss");
+    assert_rel_below(*p_ac.last().unwrap(), ac_ref, 1e-4, "coasting winding AC loss");
 
     // 5. Adiabatic thermal energy balance: C_th * (T_end - T_0) = integral P_total dt
     let e_trap: f64 =
@@ -268,15 +256,8 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     let e_mass = c_th * (temp.last().unwrap() - temp[0]);
     assert!(e_mass > 50.0, "expected substantial thermal energy rise, got {e_mass} J");
     // Trapezoidal quadrature over out_dt = 2 ms across the 0.1 ms torque step edges contributes ~0.15% error
-    assert!(
-        rel(e_mass, e_trap) < 0.01,
-        "adiabatic energy balance: C_th*dT={e_mass:.4} J vs int P_total dt={e_trap:.4} J (rel={:.4})",
-        rel(e_mass, e_trap)
-    );
+    assert_rel_below(e_mass, e_trap, 0.01, "adiabatic energy balance: C_th·ΔT vs ∫P_total dt");
     // Exact sub-step energy accumulation reported via average heat dissipation matches C_th * dT
     let e_substep = metric(&r, "Motor", "average heat dissipation") * (*r.time.last().unwrap());
-    assert!(
-        rel(e_mass, e_substep) < 1e-4,
-        "sub-step heat conservation: C_th*dT={e_mass:.6} J vs avg_heat*t_end={e_substep:.6} J"
-    );
+    assert_rel_below(e_mass, e_substep, 1e-4, "sub-step heat conservation: C_th·ΔT vs avg_heat·t_end");
 }

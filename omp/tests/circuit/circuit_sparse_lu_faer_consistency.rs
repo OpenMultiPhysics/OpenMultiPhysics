@@ -60,12 +60,7 @@ fn sparse_lu_faer_matches_dense_lu() {
     for ch_name in [("R50", "voltage"), ("R50", "current"), ("Rload", "voltage"), ("MN", "Ids")] {
         let a = last(&rs_sp, ch_name.0, ch_name.1);
         let b = last(&rs_dn, ch_name.0, ch_name.1);
-        assert!(
-            (a - b).abs() <= 1e-11 * (1.0 + b.abs()),
-            "DC sparse vs dense mismatch on {}:{}: {a:.15e} vs {b:.15e}",
-            ch_name.0,
-            ch_name.1
-        );
+        close(a, b, 1e-11 * (1.0 + b.abs()), &format!("DC sparse vs dense mismatch on {}:{}", ch_name.0, ch_name.1));
     }
 
     // 2. AC Frequency consistency
@@ -86,11 +81,11 @@ fn sparse_lu_faer_matches_dense_lu() {
         assert_eq!(sp.comp, dn.comp);
         assert_eq!(sp.name, dn.name);
         for (vs, vd) in sp.data.iter().zip(&dn.data) {
-            assert!(
-                (*vs - *vd).abs() <= 1e-11 * (1.0 + vd.abs()),
-                "AC sparse vs dense mismatch on {} {}: {vs:.15e} vs {vd:.15e}",
-                sp.comp,
-                sp.name
+            close(
+                *vs,
+                *vd,
+                1e-11 * (1.0 + vd.abs()),
+                &format!("AC sparse vs dense mismatch on {} {}", sp.comp, sp.name),
             );
         }
     }

@@ -46,7 +46,7 @@ fn foc_commanded_voltage_matches_machine_equations() {
     let vq = rs * iq + we * (ld * id + psif);
     let (vd_c, vq_c) = (last(&r, "FOC", "vd command"), last(&r, "FOC", "vq command"));
     println!("id {id} iq {iq}: vd {vd_c} vs {vd}, vq {vq_c} vs {vq}");
-    assert!(rel(last(&r, "Motor", "electromagnetic torque"), 7.0) < 0.01);
+    assert_rel_below(last(&r, "Motor", "electromagnetic torque"), 7.0, 0.01, "electromagnetic torque");
     assert!(
         (vd_c - vd).abs() < 1.5 && (vq_c - vq).abs() < 1.5,
         "commanded ({vd_c}, {vq_c}) V vs machine ({vd}, {vq}) V"

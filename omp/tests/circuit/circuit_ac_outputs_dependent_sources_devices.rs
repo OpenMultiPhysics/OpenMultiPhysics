@@ -113,7 +113,7 @@ fn ac_sweep_reports_dependent_sources_transformer_diodes_and_legs() {
     };
     let check = |comp: &str, name: &str, ex: f64| {
         for a in amp(comp, name) {
-            assert!(rel(a, ex) < 1e-4, "{comp} {name}: {a} vs {ex}");
+            assert_rel_below(a, ex, 1e-4, &format!("{comp} {name}"));
         }
     };
     check("E1", "voltage amplitude", 3.0);

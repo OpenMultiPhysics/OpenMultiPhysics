@@ -15,5 +15,5 @@ fn dc_generator_braking() {
     }
     let e = last(&r, "LoadCurrent", "energy");
     let expect = 0.8 * 0.5 * 2e-3 * 200.0f64.powi(2) * (1.0 - (-2.0f64 * 3.0).exp());
-    assert!(rel(e, expect) < 0.02, "load energy {e} vs {expect}");
+    assert_rel_below(e, expect, 0.02, "load energy");
 }

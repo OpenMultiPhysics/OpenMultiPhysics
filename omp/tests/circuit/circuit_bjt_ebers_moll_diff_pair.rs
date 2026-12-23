@@ -56,8 +56,8 @@ fn bjt_ebers_moll_and_diff_pair() {
     let vbc = vbe - vce;
     let ic_exact = is0 * ((vbe / vt).exp() - 1.0) * (1.0 - vbc / vaf);
     let ib_exact = is0 * ((vbe / vt).exp() - 1.0) / bf;
-    assert!(rel(ic_sim, ic_exact) < 5e-3, "NPN Ic={ic_sim:.6e} A vs Ebers-Moll+Early {ic_exact:.6e} A");
-    assert!(rel(ib_sim, ib_exact) < 5e-3, "NPN Ib={ib_sim:.6e} A vs {ib_exact:.6e} A");
+    assert_rel_below(ic_sim, ic_exact, 5e-3, "NPN Ic vs Ebers-Moll + Early");
+    assert_rel_below(ib_sim, ib_exact, 5e-3, "NPN Ib vs Ebers-Moll + Early");
 
     // 2. Differential pair tanh transfer curve via DcSweep
     let (i_ee, r_c, v_cc) = (1.0e-3, 2.0e3, 5.0);
@@ -134,9 +134,5 @@ fn bjt_ebers_moll_and_diff_pair() {
     let ic_q = 0.5 * alpha_f * i_ee;
     let gm = ic_q / vt;
     let gain_exact = 0.5 * gm * r_c;
-    assert!(
-        rel(rc1_v.data[0], gain_exact) < 0.01,
-        "Diff-pair single-ended AC gain |vc1/vid|={:.4} vs 0.5·gm·Rc={gain_exact:.4}",
-        rc1_v.data[0]
-    );
+    assert_rel_below(rc1_v.data[0], gain_exact, 0.01, "diff-pair single-ended AC gain |vc1/vid| vs 0.5·gm·Rc");
 }

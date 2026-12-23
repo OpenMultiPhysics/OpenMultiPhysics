@@ -16,5 +16,5 @@ fn resistor_heating_without_feedback_is_exponential() {
         let exact = 25.0 + p * r_th * (1.0 - (-time / (r_th * c)).exp());
         assert!((temp - exact).abs() < 0.05, "t = {time}: {temp} vs {exact}");
     }
-    assert!(rel(last(&r, "H1", "power"), p) < 1e-6);
+    assert_rel_below(last(&r, "H1", "power"), p, 1e-6, "heater power");
 }

@@ -61,7 +61,7 @@ fn averaged_half_bridge_charges_the_inductor_exponentially() {
         assert!((im - exact).abs() < 1e-3 * i_end, "t = {t}: {im} A vs {exact} A");
     }
     let vo = last(&r, "Leg", "leg output voltage");
-    assert!(rel(vo, D * VDC) < 1e-6, "leg output voltage {vo} V vs {} V", D * VDC);
+    assert_rel_below(vo, D * VDC, 1e-6, "leg output voltage");
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn switching_half_bridge_mean_current_follows_volt_second_balance() {
     let mean = acc / span;
     let exact = D * VDC / (R + 1e-3);
     assert!(span > 0.99 * (t1 - t0), "averaging window {span} s");
-    assert!(rel(mean, exact) < 2e-3, "mean current {mean} A vs D·V_dc/(R + R_on) = {exact} A");
+    assert_rel_below(mean, exact, 2e-3, "mean current vs D·V_dc/(R + R_on)");
     // the ripple is the triangular one: ΔI = D(1 − D)V_dc/(L·f_sw). The samples (20 per period) may miss an extreme by one
     // sample of the slope (V_dc·(1 − D)/L·dt = 0.035 A), so the lower bound is 20 % below the reference.
     let tail: Vec<f64> = r.time.iter().zip(&i).filter(|(t, _)| **t >= t0).map(|(_, y)| *y).collect();

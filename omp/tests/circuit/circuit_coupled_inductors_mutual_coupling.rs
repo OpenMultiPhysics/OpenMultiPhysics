@@ -65,7 +65,7 @@ fn open_circuit_voltage_ratios_follow_the_mutual_inductance() {
         );
     }
     let peak2 = v2.iter().fold(0.0f64, |a, x| a.max(x.abs()));
-    assert!(rel(peak2, ratio_12 * amp) < 1e-3, "secondary peak {peak2} V vs {} V", ratio_12 * amp);
+    assert_rel_below(peak2, ratio_12 * amp, 1e-3, "secondary peak");
     // winding 2 driven: v1 = (M/L2)·v2
     let r2 = run(&open_winding(2), 0);
     let (w1, w2) = (channel(&r2, "CL", "voltage"), channel(&r2, "CL", "voltage 2"));
@@ -81,14 +81,9 @@ fn open_circuit_voltage_ratios_follow_the_mutual_inductance() {
         );
     }
     // reciprocity: the product of the ratios is k²
-    assert!(rel(ratio_12 * ratio_21, K * K) < 1e-12);
+    assert_rel_below(ratio_12 * ratio_21, K * K, 1e-12, "product of the winding ratios vs k²");
     let peak1 = w1.iter().fold(0.0f64, |a, x| a.max(x.abs()));
-    assert!(
-        rel((peak2 / amp) * (peak1 / amp), K * K) < 2e-3,
-        "measured ratio product {} vs k² = {}",
-        (peak2 / amp) * (peak1 / amp),
-        K * K
-    );
+    assert_rel_below((peak2 / amp) * (peak1 / amp), K * K, 2e-3, "measured ratio product vs k²");
 }
 
 #[test]

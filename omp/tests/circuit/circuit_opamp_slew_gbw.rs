@@ -69,11 +69,12 @@ fn opamp_gain_gbw_and_slew_rate() {
         rf_res.spectra.iter().find(|s| s.comp == "U1" && s.name == "vout amplitude").expect("U1 vout AC amplitude");
     let g_dc = vout_ac.data[0];
     let g_3db = vout_ac.data[1];
-    assert!(rel(g_dc, rf / ri) < 1e-3, "Low-freq AC gain={g_dc} vs {}", rf / ri);
-    assert!(
-        rel(g_3db, g_dc / std::f64::consts::SQRT_2) < 0.02,
-        "At f_{{-3dB}}={f_3db:.1} Hz: |Vout|={g_3db:.4} vs |G_dc|/sqrt(2)={:.4}",
-        g_dc / std::f64::consts::SQRT_2
+    assert_rel_below(g_dc, rf / ri, 1e-3, "Low-freq AC gain");
+    assert_rel_below(
+        g_3db,
+        g_dc / std::f64::consts::SQRT_2,
+        0.02,
+        &format!("at the -3 dB frequency {f_3db:.1} Hz: |Vout| vs |G_dc|/sqrt(2)"),
     );
 
     // 2. Voltage follower large-step slew rate (0 -> 5 V step, SR = 1e7 V/s -> ramps in 0.5 µs)
@@ -125,5 +126,5 @@ fn opamp_gain_gbw_and_slew_rate() {
     let i0 = index_at_time(&rs.time, 0.08e-6);
     let i1 = index_at_time(&rs.time, 0.30e-6);
     let slope = (vo[i1] - vo[i0]) / (rs.time[i1] - rs.time[i0]);
-    assert!(rel(slope, sr) < 0.02, "Op-amp slew rate dVout/dt = {slope:.4e} V/s vs SR = {sr:.4e} V/s");
+    assert_rel_below(slope, sr, 0.02, "op-amp slew rate dVout/dt vs SR");
 }

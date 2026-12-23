@@ -145,8 +145,8 @@ fn logic_gates_schmitt_and_dff() {
     let tin_hl = half_cross_time(&r.time, &a_v, 0.9, 19.9e-9, false);
     let tout_hl = half_cross_time(&r.time, &buf_v, 0.9, 19.9e-9, false);
     let tp_hl_meas = tout_hl - tin_hl;
-    assert!(rel(tp_lh_meas, 150.0e-12) < 0.08, "t_pLH={tp_lh_meas:.3e} s vs 150 ps");
-    assert!(rel(tp_hl_meas, 300.0e-12) < 0.08, "t_pHL={tp_hl_meas:.3e} s vs 300 ps");
+    assert_rel_below(tp_lh_meas, 150.0e-12, 0.08, "t_pLH vs 150 ps");
+    assert_rel_below(tp_hl_meas, 300.0e-12, 0.08, "t_pHL vs 300 ps");
 
     // 2. Schmitt trigger hysteresis V_T+ = 1.17 V, V_T- = 0.63 V
     let mut bs = B::new("schmitt_hyst", "");

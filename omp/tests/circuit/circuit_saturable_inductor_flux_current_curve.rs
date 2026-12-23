@@ -73,12 +73,7 @@ fn saturable_inductor_flux_current_curve() {
             );
         }
         if x > 1e-3 {
-            assert!(
-                (psi[k] - smooth(i[k])).abs() <= 0.02 * smooth(i[k]).abs(),
-                "table psi {} vs smooth {} at i = {x} A",
-                psi[k],
-                smooth(i[k])
-            );
+            close(psi[k], smooth(i[k]), 0.02 * smooth(i[k]).abs(), &format!("table psi vs smooth at i = {x} A"));
         }
     }
 

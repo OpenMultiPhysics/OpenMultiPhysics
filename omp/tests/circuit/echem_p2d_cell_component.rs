@@ -5,6 +5,7 @@
 //! (< 1e-10 relative error), monotonic discharge voltage & SOC drop, positive overpotential and
 //! heat generation, and NMC vs LFP nominal voltage ordering.
 
+use crate::common::assert_rel_below;
 use crate::support::{channel, curve, metric, single_comp_project};
 use omp::electrochem::comps::{P2D_CELL, P2D_CHEMISTRIES, P2D_MODELS, defs, run_standalone, validate};
 use omp::electrochem::p2d::LiIonCellParams;
@@ -39,7 +40,7 @@ fn echem_p2d_cell_nmc_and_spme_lfp() {
     // Exact 1C current density reference
     let ref_i_1c = 0.80 * LiIonCellParams::nmc_graphite().theoretical_anode_c_m2() / 3600.0;
     let i_app = metric(&r_nmc, "CellNMC", "applied current density");
-    assert!((i_app - ref_i_1c).abs() / ref_i_1c < 1e-12, "applied 1C current density {i_app} != {ref_i_1c}");
+    assert_rel_below(i_app, ref_i_1c, 1e-12, "applied 1C current density");
 
     // Exact solid lithium conservation across spherical particles
     let li_err = metric(&r_nmc, "CellNMC", "solid lithium balance error");
@@ -90,6 +91,7 @@ mod merged_echem_p2d_faraday_conservation {
     // Newman P2D & SPMe Li-ion battery verification: Faraday lithium mass conservation across
     // anode, cathode, and electrolyte, and C-rate discharge voltage response.
 
+    use crate::common::assert_rel_below;
     use omp::electrochem::{FARADAY, LiIonCellParams, P2dBatterySolver, SpmeBatterySolver};
 
     #[test]
@@ -121,8 +123,8 @@ mod merged_echem_p2d_faraday_conservation {
         let dq_an = (th_n_0 - last.theta_n_mean) * cap_n;
         let dq_ca = (last.theta_p_mean - th_p_0) * cap_p;
         let dq_faraday = i_app * (n_steps as f64 * dt) / FARADAY;
-        assert!((dq_an - dq_faraday).abs() / dq_faraday < 1e-7, "anode Faraday dQ {dq_an:.6} vs I*t/F {dq_faraday:.6}");
-        assert!((dq_ca - dq_faraday).abs() / dq_faraday < 1e-7, "cathode Faraday dQ {dq_ca:.6} vs I*t/F {dq_faraday:.6}");
+        assert_rel_below(dq_an, dq_faraday, 1e-7, "anode Faraday dQ vs I*t/F");
+        assert_rel_below(dq_ca, dq_faraday, 1e-7, "cathode Faraday dQ vs I*t/F");
         assert!(
             last.voltage_v < res.steps[0].voltage_v && last.voltage_v > 3.0,
             "NMC discharge voltage curve invalid: V0={}, Vend={}",

@@ -50,7 +50,7 @@ fn static_motor_holds_load() {
     let rt = run(&model(StudyKind::Transient), 0);
     let th_t = last(&rt, "OutShaft", "angle");
     println!("static {th_s} rad (torque {te_s} N·m), transient end {th_t} rad, analytic {exact} rad");
-    assert!(rel(te_s, K * V / RA) < 1e-6, "stall torque {te_s}");
-    assert!(rel(th_s, exact) < 0.01, "static angle {th_s} vs {exact}");
-    assert!(rel(th_s, th_t) < 0.01, "static {th_s} vs transient {th_t}");
+    assert_rel_below(te_s, K * V / RA, 1e-6, "stall torque");
+    assert_rel_below(th_s, exact, 0.01, "static angle");
+    assert_rel_below(th_s, th_t, 0.01, "static vs transient");
 }

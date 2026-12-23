@@ -42,8 +42,8 @@ fn dc_motor_on_a_light_shaft_is_stable_above_the_explicit_limit() {
     assert!(w.iter().all(|x| x.is_finite()) && peak < 1.3 * w_inf, "peak speed {peak} rad/s vs V/k = {w_inf}");
     for (t, x) in r.time.iter().zip(&w) {
         if *t >= 0.4 {
-            assert!(rel(*x, w_inf) < 5e-3, "t = {t}: speed {x} rad/s vs {w_inf}");
+            assert_rel_below(*x, w_inf, 5e-3, &format!("t = {t}: speed"));
         }
     }
-    assert!(rel(*w.last().unwrap(), w_inf) < 1e-3, "final speed {} vs {w_inf}", w.last().unwrap());
+    assert_rel_below(*w.last().unwrap(), w_inf, 1e-3, "final speed");
 }

@@ -62,13 +62,14 @@ fn heat_examples_run_and_heat() {
         let got = if t_s >= 60.0 { *tn.last().unwrap() } else { tn[at_n(t_s)] };
         assert!((got - t_ref).abs() < tol, "NTC T at {t_s} s: {got:.2} °C vs ODE {t_ref:.2} °C (tol {tol} K)");
     }
-    assert!(rel(*res.last().unwrap(), 1.1077) < 0.005, "NTC R(60 s) = {:.4} Ω vs ODE 1.1077 Ω", res.last().unwrap());
-    assert!(
-        rel(*i.last().unwrap(), 0.98155) < 0.003,
-        "bus current at 60 s = {:.4} A vs ODE 0.98155 A",
-        i.last().unwrap()
+    assert_rel_below(*res.last().unwrap(), 1.1077, 0.005, "NTC resistance at 60 s vs ODE");
+    assert_rel_below(*i.last().unwrap(), 0.98155, 0.003, "bus current at 60 s vs ODE");
+    assert_rel_below(
+        *i.last().unwrap(),
+        325.0 / (330.0 + res.last().unwrap()),
+        2e-3,
+        "bus current vs 325 / (330 + R_ntc)",
     );
-    assert!(rel(*i.last().unwrap(), 325.0 / (330.0 + res.last().unwrap())) < 2e-3);
     // DC motor duty cycle: the winding heats under load, cools in the light-load phase and heats again
     let r = run(&demo_id("el_dc_motor_thermal"), 0);
     let tw = channel(&r, "Motor", "winding temperature");
@@ -83,6 +84,6 @@ fn heat_examples_run_and_heat() {
     // R_a(T) = 0.5 (1 + 0.0039 (T - 25)) at the last sample (the resistance channel is the temperature-corrected R_a).
     let r_end = last(&r, "Motor", "winding resistance");
     let r_law = 0.5 * (1.0 + 0.0039 * (tw.last().unwrap() - 25.0));
-    assert!(rel(r_end, r_law) < 1e-3, "winding resistance {r_end:.4} Ω vs 0.5 (1 + α ΔT) = {r_law:.4} Ω");
+    assert_rel_below(r_end, r_law, 1e-3, "winding resistance vs 0.5 (1 + α ΔT)");
     assert!(last(&r, "Motor", "winding resistance") > 0.5);
 }

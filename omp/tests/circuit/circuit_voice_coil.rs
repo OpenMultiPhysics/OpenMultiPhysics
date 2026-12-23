@@ -51,8 +51,8 @@ fn loudspeaker_impedance_and_static_force() {
     let (k, zm) =
         sp.data.iter().enumerate().fold((0, 0.0), |(kb, zb), (k, z)| if *z > zb { (k, *z) } else { (kb, zb) });
     let f_pk = sp.freq[k];
-    assert!(rel(f_pk, fs) < 0.01, "resonance {f_pk} vs {fs}");
-    assert!(rel(zm, zmax) < 0.01, "Z_max {zm} vs {zmax}");
+    assert_rel_below(f_pk, fs, 0.01, "resonance");
+    assert_rel_below(zm, zmax, 0.01, "Z_max");
     let r0 = zm / RE;
     let zx = (RE * zm).sqrt();
     let cross = |range: Vec<usize>| -> f64 {
@@ -69,8 +69,8 @@ fn loudspeaker_impedance_and_static_force() {
     let qms_m = f_pk * r0.sqrt() / (f2 - f1);
     let qes_m = qms_m / (r0 - 1.0);
     let qts_m = qms_m * qes_m / (qms_m + qes_m);
-    assert!(rel(qms_m, qms) < 0.01, "Q_ms {qms_m} vs {qms}");
-    assert!(rel(qts_m, qts) < 0.01, "Q_ts {qts_m} vs {qts}");
+    assert_rel_below(qms_m, qms, 0.01, "Q_ms");
+    assert_rel_below(qts_m, qts, 0.01, "Q_ts");
 
     // static force of a DC current: F = Bl·I, x = Bl·I/K_ms
     let i = 1.0;
@@ -87,7 +87,7 @@ fn loudspeaker_impedance_and_static_force() {
     p.study.dt = 1e-4;
     p.study.out_dt = 0.01;
     let res = run(&p, 0);
-    assert!(rel(last(&res, "Driver", "force"), BL * i) < 1e-6, "force {}", last(&res, "Driver", "force"));
+    assert_rel_below(last(&res, "Driver", "force"), BL * i, 1e-6, "force");
     let x = last(&res, "Driver", "displacement");
-    assert!(rel(x, BL * i / KMS) < 0.005, "displacement {x} vs {}", BL * i / KMS);
+    assert_rel_below(x, BL * i / KMS, 0.005, "displacement");
 }

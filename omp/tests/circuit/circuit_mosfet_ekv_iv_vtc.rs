@@ -62,7 +62,7 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     let curve = r.curves.iter().find(|c| c.comp == "M1" && c.name == "Ids").expect("M1 Ids curve");
     for (&vg_val, &id_sim) in curve.x.iter().zip(&curve.y) {
         let id_quad = 0.5 * k_n * (vg_val - vth0).powi(2) * (1.0 + lambda * 1.8);
-        assert!(rel(id_sim, id_quad) < 0.01, "Vgs={vg_val}: Ids={id_sim:.6e} A vs quadratic {id_quad:.6e} A");
+        assert_rel_below(id_sim, id_quad, 0.01, &format!("Vgs = {vg_val}: Ids vs quadratic"));
     }
 
     // 2. Subthreshold slope S = dVgs / d(log10 Id) with non-zero body factor γ = 0.42
@@ -101,13 +101,7 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     ep.vth0 = 0.50;
     let ev_mid = ep.eval([1.0, 0.15, 0.0, 0.0], 25.0);
     let s_exact = ev_mid.n_slope * thermal_voltage(25.0) * 10.0_f64.ln();
-    assert!(
-        rel(s_meas, s_exact) < 0.02,
-        "Subthreshold slope S={:.2} mV/dec vs n·φ_t·ln(10)={:.2} mV/dec (n={:.3})",
-        s_meas * 1e3,
-        s_exact * 1e3,
-        ev_mid.n_slope
-    );
+    assert_rel_below(s_meas, s_exact, 0.02, &format!("subthreshold slope vs n·φ_t·ln(10) (n = {:.3})", ev_mid.n_slope));
 
     // 3. Matched CMOS inverter switching threshold V_M = V_DD / 2 = 0.90 V
     // Long-channel matched k_p = k_n (μ_n/μ_p = 3 -> W_p/W_n = 3) with V_thn = -V_thp = 0.45 V

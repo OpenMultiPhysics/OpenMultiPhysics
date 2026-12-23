@@ -150,11 +150,7 @@ fn foc_locked_rotor_torque_steps() {
             );
         } else {
             assert!(cl == 0.0, "{t_ref} N·m is within the current limit, flag {cl}");
-            assert!(
-                rel(last(&r, "Motor", "electromagnetic torque"), t_ref) < 5e-4,
-                "torque {} vs {t_ref}",
-                last(&r, "Motor", "electromagnetic torque")
-            );
+            assert_rel_below(last(&r, "Motor", "electromagnetic torque"), t_ref, 5e-4, "torque");
         }
     }
 }

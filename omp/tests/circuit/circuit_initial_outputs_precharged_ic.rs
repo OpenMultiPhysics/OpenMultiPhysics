@@ -24,21 +24,9 @@ fn first_output_point_shows_the_precharged_state() {
     p.study.dt = 1e-4;
     p.study.out_dt = 1e-3;
     let res = run(&p, 0);
-    assert!(
-        rel(channel(&res, "R1", "current")[0], 0.5) < 1e-4,
-        "R current at t = 0: {}",
-        channel(&res, "R1", "current")[0]
-    );
-    assert!(
-        rel(channel(&res, "C1", "voltage")[0], 5.0) < 1e-4,
-        "C voltage at t = 0: {}",
-        channel(&res, "C1", "voltage")[0]
-    );
-    assert!(
-        rel(last(&res, "C1", "voltage"), 5.0 * (-5.0f64).exp()) < 0.01,
-        "C voltage after 5 RC: {}",
-        last(&res, "C1", "voltage")
-    );
+    assert_rel_below(channel(&res, "R1", "current")[0], 0.5, 1e-4, "R current at t = 0");
+    assert_rel_below(channel(&res, "C1", "voltage")[0], 5.0, 1e-4, "C voltage at t = 0");
+    assert_rel_below(last(&res, "C1", "voltage"), 5.0 * (-5.0f64).exp(), 0.01, "C voltage after 5 RC");
 
     // inductor
     let mut m = B::new("LR decay", "");
@@ -54,38 +42,19 @@ fn first_output_point_shows_the_precharged_state() {
     p.study.dt = 1e-4;
     p.study.out_dt = 1e-3;
     let res = run(&p, 0);
-    assert!(
-        rel(channel(&res, "R1", "current")[0], 2.0) < 1e-4,
-        "R current at t = 0: {}",
-        channel(&res, "R1", "current")[0]
-    );
-    assert!(
-        rel(channel(&res, "R1", "voltage")[0], 10.0) < 1e-4,
-        "R voltage at t = 0: {}",
-        channel(&res, "R1", "voltage")[0]
-    );
+    assert_rel_below(channel(&res, "R1", "current")[0], 2.0, 1e-4, "R current at t = 0");
+    assert_rel_below(channel(&res, "R1", "voltage")[0], 10.0, 1e-4, "R voltage at t = 0");
     let t_end = *res.time.last().unwrap();
-    assert!(
-        rel(last(&res, "L1", "current"), 2.0 * (-t_end * 5.0 / 0.1).exp()) < 0.01,
-        "L current at {t_end} s: {}",
-        last(&res, "L1", "current")
+    assert_rel_below(
+        last(&res, "L1", "current"),
+        2.0 * (-t_end * 5.0 / 0.1).exp(),
+        0.01,
+        &format!("L current at {t_end} s"),
     );
 
     // buck converter example
     let res = run(&demo_id("el_buck"), 0);
-    assert!(
-        rel(channel(&res, "Iout", "current")[0], 11.8 / 2.4) < 1e-4,
-        "load current at t = 0: {}",
-        channel(&res, "Iout", "current")[0]
-    );
-    assert!(
-        rel(channel(&res, "C1", "voltage")[0], 11.8) < 1e-4,
-        "C1 voltage at t = 0: {}",
-        channel(&res, "C1", "voltage")[0]
-    );
-    assert!(
-        rel(channel(&res, "L1", "current")[0], 5.0) < 1e-3,
-        "L1 current at t = 0: {}",
-        channel(&res, "L1", "current")[0]
-    );
+    assert_rel_below(channel(&res, "Iout", "current")[0], 11.8 / 2.4, 1e-4, "load current at t = 0");
+    assert_rel_below(channel(&res, "C1", "voltage")[0], 11.8, 1e-4, "C1 voltage at t = 0");
+    assert_rel_below(channel(&res, "L1", "current")[0], 5.0, 1e-3, "L1 current at t = 0");
 }

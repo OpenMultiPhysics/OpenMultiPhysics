@@ -9,9 +9,9 @@ fn bridge_and_diode_operating_point() {
     let r = run(&p, 0);
     assert!(r.error.is_none(), "{:?}", r.error);
     let vb = last(&r, "Bridge", "voltage");
-    assert!(rel(vb, 10.0 * (1.1 / 2.1 - 0.5)) < 1e-6, "bridge voltage {vb}");
+    assert_rel_below(vb, 10.0 * (1.1 / 2.1 - 0.5), 1e-6, "bridge voltage");
     let (vd, id) = (last(&r, "Vdiode", "voltage"), last(&r, "Rd", "current"));
-    assert!(rel(id, (10.0 - vd) / 470.0) < 1e-6, "KVL in the diode branch: {id} A, {vd} V");
+    assert_rel_below(id, (10.0 - vd) / 470.0, 1e-6, &format!("KVL in the diode branch (V_d = {vd} V)"));
     // thermal voltage of the circuit engine (25 °C)
     let vt = omp::circuit::semi::thermal_voltage(25.0);
     let vd_exact = vt * (1.0 + id / 1e-12).ln();

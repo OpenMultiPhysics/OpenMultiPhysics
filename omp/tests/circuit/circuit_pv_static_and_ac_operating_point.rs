@@ -51,8 +51,8 @@ fn pv_dc_operating_point_and_small_signal_conductance() {
     let ix = reference(30.0);
     let res = run(&model(StudyKind::Static), 0);
     let i = last(&res, "Module", "current");
-    assert!(rel(i, ix) < 1e-4, "static current {i} A vs {ix} A");
-    assert!(rel(last(&res, "Module", "voltage"), 30.0) < 1e-9);
+    assert_rel_below(i, ix, 1e-4, "static current");
+    assert_rel_below(last(&res, "Module", "voltage"), 30.0, 1e-9, "module voltage");
 
     let slope = (reference(30.0 - 1e-3) - reference(30.0 + 1e-3)) / 2e-3;
     let res = run(&model(StudyKind::Frequency), 0);
@@ -64,7 +64,7 @@ fn pv_dc_operating_point_and_small_signal_conductance() {
     };
     let (amp, ph) = (find("current amplitude"), find("current phase"));
     for k in 0..amp.data.len() {
-        assert!(rel(amp.data[k], slope) < 1e-4, "{} Hz: |I| = {} A vs |dI/dV| = {slope} S", amp.freq[k], amp.data[k]);
+        assert_rel_below(amp.data[k], slope, 1e-4, &format!("{} Hz: |I| vs |dI/dV| = S", amp.freq[k]));
         assert!(
             (ph.data[k].abs() - 180.0).abs() < 1e-6,
             "{} Hz: phase {}°, the current falls as the voltage rises",

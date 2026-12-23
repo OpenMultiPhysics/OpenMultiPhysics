@@ -20,5 +20,5 @@ fn rlc_step_response() {
     assert!(((peak / v - 1.0) - overshoot).abs() < 0.01, "overshoot {} vs {overshoot}", peak / v - 1.0);
     let fd = calc::rlc_damped_freq(r_, l, c);
     let t_num = period(&res.time, &vc, 1e-4);
-    assert!(rel(t_num, 1.0 / fd) < 0.03, "period {t_num} vs {}", 1.0 / fd);
+    assert_rel_below(t_num, 1.0 / fd, 0.03, "period");
 }

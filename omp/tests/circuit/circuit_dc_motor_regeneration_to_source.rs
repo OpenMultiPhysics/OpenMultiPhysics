@@ -67,13 +67,7 @@ fn overdriven_dc_motor_returns_power_to_the_source() {
             i_arm[q],
             i_sup[q]
         );
-        assert!(
-            rel(i_sup[q], i_arm[q]) < 1e-4,
-            "t = {}: supply current {} A vs armature current {} A",
-            r.time[q],
-            i_sup[q],
-            i_arm[q]
-        );
+        assert_rel_below(i_sup[q], i_arm[q], 1e-4, &format!("t = {}: supply current vs armature current", r.time[q]));
         assert!(
             p_el[q] < 0.0 && p_mech[q] < 0.0 && p_cu[q] > 0.0,
             "t = {}: p_el {} W, p_mech {} W, p_cu {} W",
@@ -95,5 +89,5 @@ fn overdriven_dc_motor_returns_power_to_the_source() {
     let w_end = w[w.len() - 1];
     let e_ref = v * (j / k) * (w_end - w0);
     assert!(e_src < 0.0, "supply energy {e_src} J must be negative (power returned)");
-    assert!(rel(e_src, e_ref) < 1.5e-2, "supply energy {e_src} J vs V·J/k·(ω_end − ω₀) = {e_ref} J");
+    assert_rel_below(e_src, e_ref, 1.5e-2, "supply energy vs V·J/k·(ω_end − ω₀)");
 }

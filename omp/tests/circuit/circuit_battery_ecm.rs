@@ -48,14 +48,14 @@ fn battery_constant_current_discharge() {
         let s = soc0 - i * t / q;
         assert!((soc[k] / 100.0 - s).abs() < 1e-4, "SOC at {t} s: {} vs {s}", soc[k] / 100.0);
         let vx = ocv_fn.eval(s) - i * r0 - i * r1 * (1.0 - (-t / tau).exp());
-        assert!(rel(v[k], vx) < 0.005, "terminal voltage at {t} s: {} vs {vx}", v[k]);
+        assert_rel_below(v[k], vx, 0.005, &format!("terminal voltage at {t} s"));
     }
     // heat: closed form, battery channel and the thermal mass agree
     let t = *res.time.last().unwrap();
     let qx = i * i * r0 * t
         + i * i * r1 * (t - 2.0 * tau * (1.0 - (-t / tau).exp()) + 0.5 * tau * (1.0 - (-2.0 * t / tau).exp()));
     let qb = last(&res, "Cell", "heat energy");
-    assert!(rel(qb, qx) < 1e-3, "heat {qb} vs {qx}");
+    assert_rel_below(qb, qx, 1e-3, "heat");
     let qm = cm * (last(&res, "CellMass", "temperature") - 298.15);
-    assert!(rel(qm, qb) < 1e-3, "thermal mass {qm} vs battery heat {qb}");
+    assert_rel_below(qm, qb, 1e-3, "thermal mass vs battery heat");
 }

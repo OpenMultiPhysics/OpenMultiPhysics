@@ -4,6 +4,7 @@
 //! Verifies zero validation issues, exact Nernst reversible potential, exact Springer Nafion
 //! proton conductivity, exact Faraday stoichiometric H2 mass flow, and polarization monotonicity.
 
+use crate::common::assert_rel_below;
 use crate::support::{curve, metric, single_comp_project};
 use omp::electrochem::FARADAY;
 use omp::electrochem::comps::{FC_TECHS, FUEL_CELL, defs, run_standalone, validate};
@@ -38,23 +39,20 @@ fn echem_fuel_cell_pemfc_sofc_and_pemwe() {
     assert!((e_nernst - e_nernst_ref).abs() < 1e-12, "PEMFC Nernst {e_nernst} != {e_nernst_ref}");
     let sigma_ref = springer_sigma_s_m(springer_lambda(1.0), 353.15);
     let sigma = metric(&r_pem, "PemStack", "electrolyte conductivity");
-    assert!((sigma - sigma_ref).abs() / sigma_ref < 1e-12, "Springer sigma {sigma} != {sigma_ref}");
+    assert_rel_below(sigma, sigma_ref, 1e-12, "Springer sigma");
     // Closed form of Springer, Zawodzinski & Gottesfeld (1991) written out here: lambda(a = 1) = 0.043 + 17.81 -
     // 39.85 + 36.0 = 14.003 and sigma = (0.005139 lambda - 0.00326) exp(1268 (1/303 - 1/T)) S/cm at T = 353.15 K,
     // i.e. 0.124468 S/cm = 12.4468 S/m.
     let lambda_1 = 0.043 + 17.81 - 39.85 + 36.0;
     let sigma_springer = (0.005_139 * lambda_1 - 0.003_26) * (1268.0_f64 * (1.0 / 303.0 - 1.0 / 353.15)).exp() * 100.0;
     assert!((sigma_springer - 12.446_768).abs() < 1e-5, "closed-form Springer sigma {sigma_springer} S/m");
-    assert!(
-        (sigma - sigma_springer).abs() / sigma_springer < 1e-9,
-        "component sigma {sigma} vs Springer {sigma_springer}"
-    );
+    assert_rel_below(sigma, sigma_springer, 1e-9, "component sigma vs Springer");
 
     // Exact Faraday H2 mass flow at mid-sweep current density (7550 A/m^2)
     let j_mid = 0.5 * (100.0 + 15_000.0);
     let m_h2_exact = 100.0 * (j_mid * 0.03) * 2.015_88e-3 / (2.0 * FARADAY);
     let m_h2 = metric(&r_pem, "PemStack", "rated H2 flow");
-    assert!((m_h2 - m_h2_exact).abs() / m_h2_exact < 1e-12, "Faraday H2 flow {m_h2} != {m_h2_exact}");
+    assert_rel_below(m_h2, m_h2_exact, 1e-12, "Faraday H2 flow");
 
     // Polarization curve strictly decreasing with j for fuel cell
     for w in v_curve.y.windows(2) {
@@ -113,6 +111,7 @@ mod merged_echem_pemfc_pemwe_nernst {
     // PEMFC, SOFC, and PEMWE verification: Nernst reversible voltage, Springer (1991) Nafion
     // conductivity, Faraday $\text{H}_2$ rate, and 1D along-channel current distribution.
 
+    use crate::common::assert_rel_below;
     use omp::electrochem::{
         FARADAY, FuelCellChannel1d, FuelCellConfig, FuelCellSolver, R_GAS, springer_lambda, springer_sigma_s_m,
     };
@@ -143,20 +142,10 @@ mod merged_echem_pemfc_pemwe_nernst {
         let pt_high = we.evaluate(j_high);
         assert!(pt_low.cell_voltage_v > we.nernst_voltage());
         let i_expected = j_high * we_cfg.active_area_m2;
-        assert!(
-            (pt_high.stack_current_a - i_expected).abs() / i_expected < 1e-12,
-            "PEMWE stack current {} A vs j*A {} A",
-            pt_high.stack_current_a,
-            i_expected
-        );
+        assert_rel_below(pt_high.stack_current_a, i_expected, 1e-12, "PEMWE stack current vs j*A");
         let h2_expected =
             we_cfg.faraday_eff * j_high * we_cfg.active_area_m2 * we_cfg.n_cells as f64 * 2.015_88e-3 / (2.0 * FARADAY);
-        assert!(
-            (pt_high.mdot_h2_kg_s - h2_expected).abs() / h2_expected < 1e-9,
-            "PEMWE Faraday H2 rate {} vs {}",
-            pt_high.mdot_h2_kg_s,
-            h2_expected
-        );
+        assert_rel_below(pt_high.mdot_h2_kg_s, h2_expected, 1e-9, "PEMWE Faraday H2 rate");
 
         // SOFC operating point and 1D PEMFC along-channel depletion
         let sofc = FuelCellSolver::new(FuelCellConfig::sofc_default());

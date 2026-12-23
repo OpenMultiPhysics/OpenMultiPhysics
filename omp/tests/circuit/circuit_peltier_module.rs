@@ -50,7 +50,7 @@ fn peltier_cooler_and_generator() {
     let res = run(&cooler(i_opt, 0.0), 0);
     let tc = last(&res, "TEC", "cold side temperature");
     let dt_max = TH - tc_min;
-    assert!(rel(TH - tc, dt_max) < 0.01, "ΔT_max {} vs Z·Tc²/2 = {dt_max}", TH - tc);
+    assert_rel_below(TH - tc, dt_max, 0.01, "ΔT_max vs Z·Tc²/2");
     assert!(last(&res, "TEC", "cooling power Q_c").abs() < 0.01 * K * dt_max, "Q_c at ΔT_max");
 
     // heat load
@@ -58,12 +58,12 @@ fn peltier_cooler_and_generator() {
     let res = run(&cooler(i, ql), 0);
     let tcx = (ql + 0.5 * i * i * R + K * TH) / (ALPHA * i + K);
     let tc = last(&res, "TEC", "cold side temperature");
-    assert!(rel(TH - tc, TH - tcx) < 0.01, "T_c {tc} vs {tcx}");
+    assert_rel_below(TH - tc, TH - tcx, 0.01, &format!("T_c {tc} vs {tcx}"));
     let qc = last(&res, "TEC", "cooling power Q_c");
-    assert!(rel(qc, ql) < 0.01, "Q_c {qc} vs load {ql}");
+    assert_rel_below(qc, ql, 0.01, "Q_c vs load");
     let (qh, v) = (last(&res, "TEC", "heat rejected Q_h"), last(&res, "TEC", "voltage"));
-    assert!(rel(qh, qc + v * i) < 1e-4, "Q_h {qh} vs Q_c + V·I = {}", qc + v * i);
-    assert!(rel(v, ALPHA * (TH - tc) + i * R) < 1e-4, "V {v}");
+    assert_rel_below(qh, qc + v * i, 1e-4, "Q_h vs Q_c + V·I");
+    assert_rel_below(v, ALPHA * (TH - tc) + i * R, 1e-4, "V");
 
     // generator on a matched load between 400 K and 300 K
     let mut b = B::new("TEG", "");
@@ -91,8 +91,8 @@ fn peltier_cooler_and_generator() {
     p.study.out_dt = 0.1;
     let res = run(&p, 0);
     let v = last(&res, "TEG", "voltage");
-    assert!(rel(v, ALPHA * 100.0 / 2.0) < 1e-6, "matched-load voltage {v}");
+    assert_rel_below(v, ALPHA * 100.0 / 2.0, 1e-6, "matched-load voltage");
     let pl = last(&res, "Load", "power");
-    assert!(rel(pl, (ALPHA * 100.0).powi(2) / (4.0 * R)) < 1e-6, "load power {pl}");
-    assert!(rel(last(&res, "TEG", "Seebeck voltage"), ALPHA * 100.0) < 1e-9);
+    assert_rel_below(pl, (ALPHA * 100.0).powi(2) / (4.0 * R), 1e-6, "load power");
+    assert_rel_below(last(&res, "TEG", "Seebeck voltage"), ALPHA * 100.0, 1e-9, "Seebeck voltage vs ALPHA x 100");
 }

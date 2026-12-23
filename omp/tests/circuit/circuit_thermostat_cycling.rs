@@ -51,7 +51,7 @@ fn thermostat_cycles_between_its_switching_temperatures() {
     let duty = (a..z).map(|k| closed[k] * (time[k + 1] - time[k])).sum::<f64>() / span;
     let t_mean = (a..z).map(|k| t[k] * (time[k + 1] - time[k])).sum::<f64>() / span;
     let duty_x = g * (t_mean - ta) / (v * v / r);
-    assert!(rel(duty, duty_x) < 0.03, "duty {duty} vs loss / power {duty_x} (mean T {t_mean})");
+    assert_rel_below(duty, duty_x, 0.03, &format!("duty vs loss / power (mean T {t_mean})"));
     // and the mean lies inside the band
     assert!(t_mean > t_lo && t_mean < t_hi);
 }

@@ -158,8 +158,8 @@ fn drive_limit_channels() {
     );
     assert!(cl == 0.0, "current limited {cl}");
     assert!(t_req == 30.0, "requested torque {t_req}");
-    assert!(rel(t_real, te) < 0.01, "realizable torque {t_real} vs motor torque {te}");
-    assert!(rel(te, te_eq) < 0.03, "voltage-limited torque {te} vs analytic dq equilibrium {te_eq} N·m");
+    assert_rel_below(t_real, te, 0.01, "realizable torque vs motor torque");
+    assert_rel_below(te, te_eq, 0.03, "voltage-limited torque vs analytic dq equilibrium");
     let share = r
         .metrics
         .iter()

@@ -97,15 +97,17 @@ fn ring_oscillator_sub_ns_step_and_cap_scaling() {
     let t_fast_ref = 2.0 * 5.0 * t_stage_fast;
     let t_slow_ref = 2.0 * 5.0 * t_stage_slow;
 
-    assert!(
-        rel(t_fast, t_fast_ref) < 0.05,
-        "5-stage ring T_fast={t_fast:.4e} s (f={:.3} GHz) vs 2N*t_stage={t_fast_ref:.4e} s",
-        f_fast * 1e-9
+    assert_rel_below(
+        t_fast,
+        t_fast_ref,
+        0.05,
+        &format!("5-stage ring T_fast (f = {:.3} GHz) vs 2N·t_stage", f_fast * 1e-9),
     );
-    assert!(
-        rel(t_slow, t_slow_ref) < 0.05,
-        "Loaded 5-stage ring T_slow={t_slow:.4e} s (f={:.3} GHz) vs 2N*t_stage={t_slow_ref:.4e} s",
-        f_slow * 1e-9
+    assert_rel_below(
+        t_slow,
+        t_slow_ref,
+        0.05,
+        &format!("loaded 5-stage ring T_slow (f = {:.3} GHz) vs 2N·t_stage", f_slow * 1e-9),
     );
     assert!(
         f_slow < 0.85 * f_fast,
@@ -117,5 +119,5 @@ fn ring_oscillator_sub_ns_step_and_cap_scaling() {
     // Check period delta ΔT = 2 * N * ln(2) * R_out * ΔC_L within 8%
     let dt_meas = t_slow - t_fast;
     let dt_rc = 2.0 * 5.0 * std::f64::consts::LN_2 * r_out * (500.0e-15 - 10.0e-15);
-    assert!(rel(dt_meas, dt_rc) < 0.08, "Ring period shift ΔT={dt_meas:.3e} s vs 2N·ln(2)·R·ΔC={dt_rc:.3e} s");
+    assert_rel_below(dt_meas, dt_rc, 0.08, "ring period shift ΔT vs 2N·ln(2)·R·ΔC");
 }

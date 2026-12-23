@@ -74,8 +74,8 @@ fn controlled_sources_have_the_right_signs_and_balance_power() {
     ];
     for (name, v, i) in expect {
         let (vm, im) = (last(&r, name, "voltage"), last(&r, name, "current"));
-        assert!(rel(vm, v) < 1e-4, "{name}: voltage {vm} V vs {v} V");
-        assert!(rel(im, i) < 1e-4, "{name}: current {im} A vs {i} A");
+        assert_rel_below(vm, v, 1e-4, &format!("{name}: voltage"));
+        assert_rel_below(im, i, 1e-4, &format!("{name}: current"));
     }
 
     // current delivered out of p by each source, passive-source sign convention (positive while delivering)
@@ -83,16 +83,16 @@ fn controlled_sources_have_the_right_signs_and_balance_power() {
     let mut p_src = 0.0;
     for (name, i, v) in delivered {
         let (im, vm) = (last(&r, name, "current"), last(&r, name, "voltage"));
-        assert!(rel(im, i) < 1e-4, "{name}: delivered current {im} A vs {i} A");
-        assert!(rel(vm, v) < 1e-4, "{name}: voltage {vm} V vs {v} V");
+        assert_rel_below(im, i, 1e-4, &format!("{name}: delivered current"));
+        assert_rel_below(vm, v, 1e-4, &format!("{name}: voltage"));
         p_src += im * vm;
     }
     // Tellegen: the sources deliver exactly what the resistors dissipate
     let p_res: f64 = ["Rin", "RE", "RG", "RH", "R1", "R2", "RF"].iter().map(|c| last(&r, c, "power")).sum();
-    assert!(rel(p_src, 92e-3) < 1e-4, "delivered power {p_src} W vs 92 mW");
-    assert!(rel(p_res, p_src) < 1e-4, "dissipated {p_res} W vs delivered {p_src} W");
+    assert_rel_below(p_src, 92e-3, 1e-4, "delivered power vs 92 mW");
+    assert_rel_below(p_res, p_src, 1e-4, "dissipated vs delivered");
     // Kirchhoff at the V1+ node: the three branches it feeds
     let i_v1 = last(&r, "V1", "current");
     let i_sum = last(&r, "Rin", "current") + last(&r, "R1", "current") + last(&r, "R2", "current");
-    assert!(rel(i_v1, i_sum) < 1e-4, "V1 current {i_v1} A vs sum of branch currents {i_sum} A");
+    assert_rel_below(i_v1, i_sum, 1e-4, "V1 current vs sum of branch currents");
 }

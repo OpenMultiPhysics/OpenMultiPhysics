@@ -37,6 +37,6 @@ fn lc_tank_energy_and_frequency() {
         let per = period(&r.time, &channel(&r, "C1", "voltage"), 0.0);
         println!("{m:?}: energy drift over 100 periods {drift}, frequency {} Hz vs {f0}", 1.0 / per);
         assert!(drift < tol, "{m:?}: energy drift {drift}");
-        assert!(rel(1.0 / per, f0) < 2e-3, "{m:?}: frequency {}", 1.0 / per);
+        assert_rel_below(1.0 / per, f0, 2e-3, &format!("{m:?}: frequency"));
     }
 }

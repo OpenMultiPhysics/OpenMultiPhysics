@@ -43,7 +43,7 @@ fn foc_speed_step_without_windup() {
         "peak {peak} rpm, final {} rpm, max torque reference {t_ref_max}, max torque {te_max}",
         rpm.last().unwrap()
     );
-    assert!(rel(*rpm.last().unwrap(), 1000.0) < 2e-3);
+    assert_rel_below(*rpm.last().unwrap(), 1000.0, 2e-3, "final speed [rpm]");
     // the torque reference stays within what the current limit realizes
     assert!(t_ref_max < 1.03 * te_max, "torque reference {t_ref_max} vs realizable {te_max}");
     assert!(peak < 1030.0, "overshoot: peak {peak} rpm");

@@ -14,5 +14,5 @@ fn rc_step_response() {
     }
     // energy stored 1/2 C V² at the end (5 τ)
     let e = last(&r, "C1", "energy");
-    assert!(rel(e, 0.5 * 1e-6 * (5.0 * (1.0 - (-5.0f64).exp())).powi(2)) < 5e-3, "energy {e}");
+    assert_rel_below(e, 0.5 * 1e-6 * (5.0 * (1.0 - (-5.0f64).exp())).powi(2), 5e-3, "energy");
 }

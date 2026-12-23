@@ -42,5 +42,5 @@ fn three_phase_rectifier_average_voltage() {
     let avg = (m.last().unwrap() * tb - m[k] * ta) / (tb - ta);
     let exact = rl / (rl + 2.0 * rd) * (3.0 * 3f64.sqrt() * vm / std::f64::consts::PI - 2.0 * vf);
     println!("{avg} V vs {exact} V");
-    assert!(rel(avg, exact) < 3e-3, "{avg} vs {exact}");
+    assert_rel_below(avg, exact, 3e-3, "average output voltage");
 }

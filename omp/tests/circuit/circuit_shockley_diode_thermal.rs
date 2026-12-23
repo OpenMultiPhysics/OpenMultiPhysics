@@ -98,8 +98,5 @@ fn shockley_diode_tempco_and_thermal_energy() {
     let t_end_k = last(&rt, "Die", "temperature");
     let q_th = c_th * (t_end_k - t0_k);
     assert!(t_end_k - t0_k > 5.0, "Diode should heat thermal mass measurably: ΔT = {:.2} K", t_end_k - t0_k);
-    assert!(
-        rel(q_el, q_th) < 5e-3,
-        "Shockley diode electro-thermal energy balance: ∫P dt={q_el:.5} J vs C·ΔT={q_th:.5} J"
-    );
+    assert_rel_below(q_el, q_th, 5e-3, "electro-thermal energy balance: ∫P dt vs C·ΔT");
 }

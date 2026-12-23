@@ -47,6 +47,6 @@ fn ac_sweep_solves_a_badly_scaled_matrix() {
     for (fq, a) in s.freq.iter().zip(&s.data) {
         let w = 2.0 * std::f64::consts::PI * fq;
         let ex = 1.0 / (1.0 + (w * r_ * c_).powi(2)).sqrt();
-        assert!(rel(*a, ex) < 1e-6, "{fq} Hz: |V_C| = {a} vs {ex}");
+        assert_rel_below(*a, ex, 1e-6, &format!("{fq} Hz: |V_C|"));
     }
 }

@@ -9,7 +9,7 @@ fn pmsm_torque_mode_accelerates_flywheel() {
     assert!(r.error.is_none(), "{:?}", r.error);
     let w = last(&r, "Flywheel", "speed");
     let w_exact = 5.0 * 0.29 / 0.05;
-    assert!(rel(w, w_exact) < 0.01, "final speed {w} rad/s vs T·Δt/J = {w_exact} rad/s");
+    assert_rel_below(w, w_exact, 0.01, "final speed vs T·Δt/J");
     let te = channel(&r, "Motor", "electromagnetic torque");
     let k = r.time.iter().position(|t| *t >= 0.2).unwrap();
     assert!((te[k] - 5.0).abs() < 0.05, "torque at 0.2 s: {}", te[k]);

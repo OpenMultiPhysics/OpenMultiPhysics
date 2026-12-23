@@ -62,7 +62,7 @@ fn energy_audit_motor_flywheel() {
     // energy the brake takes from the shaft (its mechanical power is negative while generating) ≈ ∫b·ω² dt
     let e_fric = -trap(&channel(&r, "Brake", "mechanical power"));
     let e_visc = trap(&w.iter().map(|x| bf * x * x).collect::<Vec<_>>());
-    assert!(rel(e_fric, e_visc) < 0.01, "brake {e_fric} J vs ∫b·ω² {e_visc} J");
+    assert_rel_below(e_fric, e_visc, 0.01, "brake vs ∫b·ω²");
     let e_cu = trap(&pcu);
     let wl = *w.last().unwrap();
     let il = last(&r, "Motor", "armature current");
@@ -70,6 +70,6 @@ fn energy_audit_motor_flywheel() {
     let e_mag = 0.5 * la * il * il;
     let e_heat = c * (last(&r, "Winding", "temperature") - 300.0);
     println!("in {e_in} J = kinetic {e_kin} + friction {e_fric} + copper {e_cu} (heat {e_heat}) + magnetic {e_mag}");
-    assert!(rel(e_kin + e_fric + e_heat + e_mag, e_in) < 5e-3, "balance {} vs {e_in}", e_kin + e_fric + e_heat + e_mag);
-    assert!(rel(e_heat, e_cu) < 5e-3, "heat {e_heat} vs copper loss {e_cu}");
+    assert_rel_below(e_kin + e_fric + e_heat + e_mag, e_in, 5e-3, "balance");
+    assert_rel_below(e_heat, e_cu, 5e-3, "heat vs copper loss");
 }

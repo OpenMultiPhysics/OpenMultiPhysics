@@ -39,15 +39,15 @@ fn dc_motor_steady_state() {
     let r = run(&model(StudyKind::Transient), 0);
     let w_exact = (v - ra * tl / k) / (k + ra * b_ / k);
     let w = last(&r, "M1", "speed");
-    assert!(rel(w, w_exact) < 0.005, "speed {w} vs {w_exact}");
+    assert_rel_below(w, w_exact, 0.005, "speed");
     let i_exact = (tl + b_ * w_exact) / k;
-    assert!(rel(last(&r, "M1", "armature current"), i_exact) < 0.01);
+    assert_rel_below(last(&r, "M1", "armature current"), i_exact, 0.01, "armature current vs closed form");
     // electromechanical time constant J·R/k² · (1 + …) ≈ 0.1 s: 63 % of the final speed near t = τ
     let ws = channel(&r, "M1", "speed");
     let tau = 1e-3 * ra / (k * k + ra * b_);
     let k_tau = r.time.iter().position(|t| *t >= tau).unwrap();
-    assert!(rel(ws[k_tau], 0.632 * w_exact) < 0.03, "w(τ) = {}", ws[k_tau]);
+    assert_rel_below(ws[k_tau], 0.632 * w_exact, 0.03, "w(τ)");
     // static study: DC operating point of the motor at standstill: stall current V/R
     let s = run(&model(StudyKind::Static), 0);
-    assert!(rel(last(&s, "M1", "armature current"), v / ra) < 1e-6);
+    assert_rel_below(last(&s, "M1", "armature current"), v / ra, 1e-6, "static armature current vs v / ra");
 }

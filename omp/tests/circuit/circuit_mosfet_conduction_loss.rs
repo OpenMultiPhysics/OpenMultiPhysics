@@ -38,8 +38,8 @@ fn mosfet_conduction_loss() {
     p.study.dt = 1e-5;
     p.study.out_dt = 1e-5;
     let r = run(&p, 0);
-    assert!(rel(last(&r, "Q1", "voltage Vds"), 0.5) < 1e-3);
-    assert!(rel(last(&r, "Q1", "conduction loss"), 5.0) < 1e-3);
-    assert!(rel(last(&r, "D1", "voltage"), 0.8 + 0.01 * 10.0) < 1e-3);
-    assert!(rel(last(&r, "D1", "current"), 10.0) < 1e-3);
+    assert_rel_below(last(&r, "Q1", "voltage Vds"), 0.5, 1e-3, "MOSFET Vds");
+    assert_rel_below(last(&r, "Q1", "conduction loss"), 5.0, 1e-3, "MOSFET conduction loss");
+    assert_rel_below(last(&r, "D1", "voltage"), 0.8 + 0.01 * 10.0, 1e-3, "diode forward voltage");
+    assert_rel_below(last(&r, "D1", "current"), 10.0, 1e-3, "diode current");
 }

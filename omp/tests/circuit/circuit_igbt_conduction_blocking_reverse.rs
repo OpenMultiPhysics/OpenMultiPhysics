@@ -73,22 +73,22 @@ fn igbt_conduction_reverse_diode_and_blocking() {
     for (name, i, v, loss) in [("Q1", 20.0, 1.3, 26.0), ("Q2", 40.0, 1.7, 68.0)] {
         let (vm, im, pm) =
             (last(&r, name, "voltage Vds"), last(&r, name, "current"), last(&r, name, "conduction loss"));
-        assert!(rel(vm, v) < 1e-3, "{name}: V_ce {vm} V vs {v} V");
-        assert!(rel(im, i) < 1e-3, "{name}: current {im} A vs {i} A");
-        assert!(rel(pm, loss) < 1e-3, "{name}: conduction loss {pm} W vs {loss} W");
+        assert_rel_below(vm, v, 1e-3, &format!("{name}: V_ce"));
+        assert_rel_below(im, i, 1e-3, &format!("{name}: current"));
+        assert_rel_below(pm, loss, 1e-3, &format!("{name}: conduction loss"));
     }
     // reverse current through the free-wheeling diode with the gate off
     let (vm, im, pm) = (last(&r, "Q3", "voltage Vds"), last(&r, "Q3", "current"), last(&r, "Q3", "conduction loss"));
-    assert!(rel(vm, -1.1) < 1e-3, "Q3: V_ds {vm} V vs −1.1 V");
-    assert!(rel(im, -10.0) < 1e-3, "Q3: current {im} A vs −10 A");
-    assert!(rel(pm, 11.0) < 1e-3, "Q3: diode loss {pm} W vs 11 W");
+    assert_rel_below(vm, -1.1, 1e-3, "Q3: V_ds");
+    assert_rel_below(im, -10.0, 1e-3, "Q3: current");
+    assert_rel_below(pm, 11.0, 1e-3, "Q3: diode loss");
     // gate below the threshold blocks, above it saturates
     let (v4, i4) = (last(&r, "Q4", "voltage Vds"), last(&r, "Q4", "current"));
-    assert!(rel(v4, 100.0) < 1e-4, "Q4 (gate 5.0 V): blocking voltage {v4} V vs 100 V");
+    assert_rel_below(v4, 100.0, 1e-4, "Q4 (gate 5.0 V): blocking voltage");
     assert!(i4.abs() < 1e-6, "Q4 (gate 5.0 V): leakage {i4} A");
     // Q5: I = (100 − V)/1k, V = 0.9 + 0.02·I  =>  I = 99.1/(1000 + 0.02)
     let i5_ref = 99.1 / 1000.02;
     let (v5, i5) = (last(&r, "Q5", "voltage Vds"), last(&r, "Q5", "current"));
-    assert!(rel(i5, i5_ref) < 1e-3, "Q5 (gate 6.0 V): current {i5} A vs {i5_ref} A");
-    assert!(rel(v5, 0.9 + 0.02 * i5_ref) < 1e-3, "Q5 (gate 6.0 V): V_ce {v5} V vs {} V", 0.9 + 0.02 * i5_ref);
+    assert_rel_below(i5, i5_ref, 1e-3, "Q5 (gate 6.0 V): current");
+    assert_rel_below(v5, 0.9 + 0.02 * i5_ref, 1e-3, "Q5 (gate 6.0 V): V_ce");
 }

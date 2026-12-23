@@ -44,38 +44,33 @@ fn dc_ladder_meters_kirchhoff_and_tellegen() {
 
     let i_tot = 12.0 / 220.0;
     let v_a = i_tot * 120.0;
-    assert!(rel(last(&r, "Ia", "current"), i_tot) < 1e-6, "ammeter {} A vs {i_tot} A", last(&r, "Ia", "current"));
-    assert!(rel(last(&r, "Va", "voltage"), v_a) < 1e-6, "voltmeter at A {} V vs {v_a} V", last(&r, "Va", "voltage"));
-    assert!(
-        rel(last(&r, "Vr1", "voltage"), 12.0 - v_a) < 1e-6,
-        "voltmeter across R1 {} V vs {} V",
-        last(&r, "Vr1", "voltage"),
-        12.0 - v_a
-    );
+    assert_rel_below(last(&r, "Ia", "current"), i_tot, 1e-6, "ammeter");
+    assert_rel_below(last(&r, "Va", "voltage"), v_a, 1e-6, "voltmeter at A");
+    assert_rel_below(last(&r, "Vr1", "voltage"), 12.0 - v_a, 1e-6, "voltmeter across R1");
     // the meters agree with the element channels
-    assert!(rel(last(&r, "Ia", "current"), last(&r, "R1", "current")) < 1e-9);
-    assert!(rel(last(&r, "Vr1", "voltage"), last(&r, "R1", "voltage")) < 1e-9);
+    assert_rel_below(last(&r, "Ia", "current"), last(&r, "R1", "current"), 1e-9, "ammeter current vs R1 current");
+    assert_rel_below(last(&r, "Vr1", "voltage"), last(&r, "R1", "voltage"), 1e-9, "voltmeter voltage vs R1 voltage");
     // KCL at node A and KVL around the first mesh
     let (i1, i2, i3) = (last(&r, "R1", "current"), last(&r, "R2", "current"), last(&r, "R3", "current"));
     assert!(rel(i2, v_a / 200.0) < 1e-6 && rel(i3, v_a / 300.0) < 1e-6, "branch currents {i2} A, {i3} A");
     assert!((i1 - i2 - i3).abs() < 1e-9, "KCL at A: {i1} − {i2} − {i3} = {}", i1 - i2 - i3);
     assert!((last(&r, "V1", "voltage") - last(&r, "R1", "voltage") - last(&r, "Va", "voltage")).abs() < 1e-9, "KVL");
-    assert!(rel(last(&r, "V1", "current"), i1) < 1e-9, "source current {} A vs {i1} A", last(&r, "V1", "current"));
+    assert_rel_below(last(&r, "V1", "current"), i1, 1e-9, "source current");
     // Tellegen: the source delivers what the resistors dissipate
     let p_src = last(&r, "V1", "power delivered");
     let p_res: f64 = ["R1", "R2", "R3"].iter().map(|c| last(&r, c, "power")).sum();
-    assert!(rel(p_src, 12.0 * i_tot) < 1e-6, "source power {p_src} W vs {} W", 12.0 * i_tot);
-    assert!(rel(p_res, p_src) < 1e-6, "resistor power {p_res} W vs source {p_src} W");
+    assert_rel_below(p_src, 12.0 * i_tot, 1e-6, "source power");
+    assert_rel_below(p_res, p_src, 1e-6, "resistor power vs source");
     // ammeter power channels: v(p)·i with respect to ground, its running average
-    assert!(rel(last(&r, "Ia", "power (V·I to ground)"), 12.0 * i_tot) < 1e-6);
-    assert!(
-        rel(last(&r, "Ia", "average power"), 12.0 * i_tot) < 2e-3,
-        "average power {} W vs {} W",
-        last(&r, "Ia", "average power"),
-        12.0 * i_tot
+    assert_rel_below(
+        last(&r, "Ia", "power (V·I to ground)"),
+        12.0 * i_tot,
+        1e-6,
+        "source power vs 12 V x total current",
     );
+    assert_rel_below(last(&r, "Ia", "average power"), 12.0 * i_tot, 2e-3, "average power");
     let e = last(&r, "Ia", "energy");
-    assert!(rel(e, 12.0 * i_tot * 1.0) < 2e-3, "energy {e} J vs {} J", 12.0 * i_tot);
+    assert_rel_below(e, 12.0 * i_tot * 1.0, 2e-3, "energy vs 12 V x total current x 1 s");
 }
 
 #[test]
@@ -104,29 +99,15 @@ fn sine_ladder_running_rms_mean_and_average_power() {
     let s2 = std::f64::consts::SQRT_2;
     let v_b_amp = amp * rb / (ra + rb);
     let i_amp = amp / (ra + rb);
-    assert!(
-        rel(last(&r, "Vb", "RMS (running)"), v_b_amp / s2) < 1e-3,
-        "RMS voltage {} V vs {} V",
-        last(&r, "Vb", "RMS (running)"),
-        v_b_amp / s2
-    );
+    assert_rel_below(last(&r, "Vb", "RMS (running)"), v_b_amp / s2, 1e-3, "RMS voltage");
     assert!(
         last(&r, "Vb", "mean (running)").abs() < 1e-3 * v_b_amp,
         "mean voltage {} V",
         last(&r, "Vb", "mean (running)")
     );
-    assert!(
-        rel(last(&r, "Ia", "RMS (running)"), i_amp / s2) < 1e-3,
-        "RMS current {} A vs {} A",
-        last(&r, "Ia", "RMS (running)"),
-        i_amp / s2
-    );
+    assert_rel_below(last(&r, "Ia", "RMS (running)"), i_amp / s2, 1e-3, "RMS current");
     let p_ref = 0.5 * amp * i_amp;
-    assert!(
-        rel(last(&r, "Ia", "average power"), p_ref) < 1e-3,
-        "average power {} W vs {p_ref} W",
-        last(&r, "Ia", "average power")
-    );
+    assert_rel_below(last(&r, "Ia", "average power"), p_ref, 1e-3, "average power");
     // the instantaneous voltmeter channel is the divider output
     let vbs = channel(&r, "Vb", "voltage");
     for (t, v) in r.time.iter().zip(&vbs) {

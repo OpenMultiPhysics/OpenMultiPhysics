@@ -60,7 +60,7 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
     for q in k0..r.time.len() {
         let we = pp * w[q];
         let i_ref = we * psif / ((rs + rl).powi(2) + (we * ls).powi(2)).sqrt();
-        assert!(rel(amp[q], i_ref) < 5e-3, "t = {}: current amplitude {} A vs {i_ref} A", r.time[q], amp[q]);
+        assert_rel_below(amp[q], i_ref, 5e-3, &format!("t = {}: current amplitude", r.time[q]));
         let p_load: f64 = pl.iter().map(|x| x[q]).sum();
         assert!(
             (p_el[q] + p_load).abs() < 1e-4 * p_el[q].abs(),
@@ -89,7 +89,7 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
     // electrical power level at the start speed: 3/2·I²·(R_s + R_L)
     let i0 = pp * w0 * psif / ((rs + rl).powi(2) + (pp * w0 * ls).powi(2)).sqrt();
     let p_ref = 1.5 * i0 * i0 * (rs + rl);
-    assert!(rel(-te[k0] * w[k0], p_ref) < 1e-2, "shaft power {} W vs {p_ref} W", -te[k0] * w[k0]);
+    assert_rel_below(-te[k0] * w[k0], p_ref, 1e-2, "shaft power");
 
     // energy balance over the whole run
     let trap =
@@ -102,5 +102,5 @@ fn pmsm_generator_on_a_chrono_shaft_conserves_power() {
     let e_kin = 0.5 * j * (w[0] * w[0] - w_end * w_end);
     let rhs = e_load + e_cu + w_mag;
     println!("kinetic energy lost {e_kin} J = load {e_load} + copper {e_cu} + magnetic {w_mag} = {rhs}");
-    assert!(rel(e_kin, rhs) < 1.5e-2, "kinetic energy lost {e_kin} J vs load + copper + magnetic = {rhs} J");
+    assert_rel_below(e_kin, rhs, 1.5e-2, "kinetic energy lost vs load + copper + magnetic");
 }

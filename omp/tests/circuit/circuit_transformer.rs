@@ -75,5 +75,5 @@ fn ideal_and_coupled_transformers() {
     let j = Complex64::i();
     let h = j * w * mm * rload / ((r1 + j * w * l1) * (r2 + j * w * l2 + rload) + w * w * mm * mm);
     println!("|V2/V1| {} vs {}", s.data[0], h.norm());
-    assert!(rel(s.data[0], h.norm()) < 1e-3, "{} vs {}", s.data[0], h.norm());
+    assert_rel_below(s.data[0], h.norm(), 1e-3, "|V2/V1| vs closed form");
 }

@@ -44,18 +44,18 @@ fn buck_converter() {
 
     let t0 = 9e-4;
     let vout = mean_after(&r, "C1", "voltage", t0);
-    assert!(rel(vout, vout_ref) < 0.005, "Vout {vout:.4} V vs conduction-loss-adjusted {vout_ref:.4} V");
+    assert_rel_below(vout, vout_ref, 0.005, "Vout vs conduction-loss-adjusted");
     let il_mean = mean_after(&r, "L1", "current", t0);
-    assert!(rel(il_mean, il_ref) < 0.005, "I_L mean {il_mean:.4} A vs Vout_ref/R={il_ref:.4} A");
+    assert_rel_below(il_mean, il_ref, 0.005, "I_L mean vs Vout_ref/R");
 
     // Independent analytical inductor current and output voltage ripples over the final switching period (10 µs)
     let t_rip = p.study.t_end - 1.0 / fsw;
     let ripple_i = peak_to_peak_after(&r, "L1", "current", t_rip);
     let di_ref = (vin - vout_ref - il_ref * (r_on + r_l)) * duty / (l * fsw);
-    assert!(rel(ripple_i, di_ref) < 0.01, "I_L ripple {ripple_i:.5} A vs independent {di_ref:.5} A");
+    assert_rel_below(ripple_i, di_ref, 0.01, "I_L ripple vs independent");
     let ripple_v = peak_to_peak_after(&r, "C1", "voltage", t_rip);
     let dv_ref = di_ref / (8.0 * c * fsw);
-    assert!(rel(ripple_v, dv_ref) < 0.02, "Vout ripple {ripple_v:.5} V vs ΔI/(8*C*f_sw)={dv_ref:.5} V");
+    assert_rel_below(ripple_v, dv_ref, 0.02, "Vout ripple vs ΔI/(8*C*f_sw)");
 
     // power balance: input = output + losses of the devices and the inductor. The input power is pulsed at
     // the switching frequency, so the balance uses the energy integrated over every solver step by ammeters

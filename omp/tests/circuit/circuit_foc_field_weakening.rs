@@ -112,7 +112,7 @@ fn foc_field_weakening_envelope_and_zero_error() {
             .unwrap();
         let env = envelope(PP * w[k], v_fw, 12.0);
         println!("{:.0} rpm: torque {:.4} N·m, envelope {:.4} N·m", rpm[k], te[k], env);
-        assert!(rel(te[k], env) < 5e-3, "{} rpm: torque {} vs envelope {env}", rpm[k], te[k]);
+        assert_rel_below(te[k], env, 5e-3, &format!("{} rpm: torque vs envelope", rpm[k]));
     }
     // smooth d-current reference while weakening
     let d2 = (1..t.len() - 1)

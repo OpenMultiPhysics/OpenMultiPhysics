@@ -55,6 +55,6 @@ fn coupled_dc_motor_gearbox_time_constant() {
     let wl = last(&r, "LoadShaft", "speed");
     println!("ω∞ {winf} rad/s, τ ≈ {} s, final {} / load {wl}, max error {err}", jm * ra / a0, w.last().unwrap());
     assert!(err < 0.01, "max deviation {err} of ω∞");
-    assert!(rel(wl * nr, *w.last().unwrap()) < 1e-3);
-    assert!(rel(*w.last().unwrap(), winf) < 5e-3);
+    assert_rel_below(wl * nr, *w.last().unwrap(), 1e-3, "load speed x ratio vs motor speed");
+    assert_rel_below(*w.last().unwrap(), winf, 5e-3, "final motor speed vs w_inf");
 }

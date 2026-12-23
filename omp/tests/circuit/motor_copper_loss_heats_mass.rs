@@ -55,5 +55,10 @@ fn motor_copper_loss_heats_mass() {
     // resistance follows it
     let tw = last(&r, "Motor", "winding temperature");
     assert!((tw + 273.15 - t.last().unwrap()).abs() < 0.01, "winding {tw} °C");
-    assert!(rel(last(&r, "Motor", "winding resistance"), r0 * (1.0 + alpha * (tw - t_ref))) < 1e-9);
+    assert_rel_below(
+        last(&r, "Motor", "winding resistance"),
+        r0 * (1.0 + alpha * (tw - t_ref)),
+        1e-9,
+        "winding resistance vs r0 (1 + alpha (T - T_ref))",
+    );
 }

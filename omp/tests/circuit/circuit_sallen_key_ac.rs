@@ -12,6 +12,6 @@ fn sallen_key_transfer_function() {
         let w = 2.0 * std::f64::consts::PI * f;
         let (re, im) = (1.0 - w * w * 1e8 * 22e-9 * 10e-9, w * 2e4 * 10e-9);
         let exact = 1.0 / (re * re + im * im).sqrt();
-        assert!(rel(*a, exact) < 1e-3, "{f} Hz: {a} vs {exact}");
+        assert_rel_below(*a, exact, 1e-3, &format!("{f} Hz"));
     }
 }

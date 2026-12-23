@@ -55,7 +55,7 @@ fn bridge_rectifier_average_voltage() {
     let r = run(&bridge(0.0), 0);
     let avg = mean_over(&r, 0.1);
     println!("resistive load: {avg} V vs {exact} V");
-    assert!(rel(avg, exact) < 3e-3, "{avg} vs {exact}");
+    assert_rel_below(avg, exact, 3e-3, "resistive-load average output voltage");
     // capacitor filter
     let r = run(&bridge(10e-3), 0);
     let avg = mean_over(&r, 0.1);
@@ -64,5 +64,5 @@ fn bridge_rectifier_average_voltage() {
         vdc = vm - 2.0 * vf - 0.5 * (vdc / rl) / (2.0 * 50.0 * 10e-3);
     }
     println!("10 mF filter: {avg} V vs {vdc} V");
-    assert!(rel(avg, vdc) < 0.01, "{avg} vs {vdc}");
+    assert_rel_below(avg, vdc, 0.01, "filtered average output voltage");
 }

@@ -23,7 +23,7 @@ fn pwl_diode_voltage_and_current_positive_in_conduction() {
             if i[k] > 1.0 {
                 n_on += 1;
                 assert!(v[k] > 0.4, "{d}: forward voltage {} V at {} A, t = {}", v[k], i[k], r.time[k]);
-                assert!(rel(p[k], v[k] * i[k]) < 1e-6, "{d}: conduction loss {} W vs v·i = {} W", p[k], v[k] * i[k]);
+                assert_rel_below(p[k], v[k] * i[k], 1e-6, &format!("{d}: conduction loss vs v·i"));
             }
         }
         assert!(n_on > 20, "{d} conducts in only {n_on} samples");

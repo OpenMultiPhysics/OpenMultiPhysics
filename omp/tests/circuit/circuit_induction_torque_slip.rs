@@ -47,6 +47,6 @@ fn induction_torque_slip_curve() {
     for s in [0.02, 0.05, 0.2, -0.03] {
         let (te, exact) = torque_at(s);
         println!("slip {s}: {te} N·m vs {exact} N·m");
-        assert!(rel(te, exact) < 0.01, "slip {s}: {te} vs {exact}");
+        assert_rel_below(te, exact, 0.01, &format!("slip {s}"));
     }
 }

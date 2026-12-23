@@ -28,8 +28,8 @@ fn pmsm_no_load_back_emf() {
     let peak = v[k0..].iter().fold(0.0f64, |a, x| a.max(x.abs()));
     let exact = 3f64.sqrt() * pp * w * psif;
     println!("line voltage amplitude {peak} V vs {exact} V");
-    assert!(rel(peak, exact) < 5e-3, "{peak} vs {exact}");
+    assert_rel_below(peak, exact, 5e-3, "line voltage amplitude");
     let per = period(&r.time, &v, 0.05);
     let f_exact = pp * w / (2.0 * std::f64::consts::PI);
-    assert!(rel(1.0 / per, f_exact) < 2e-3, "frequency {} vs {f_exact}", 1.0 / per);
+    assert_rel_below(1.0 / per, f_exact, 2e-3, "frequency");
 }

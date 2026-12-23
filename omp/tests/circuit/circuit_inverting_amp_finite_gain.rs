@@ -30,5 +30,5 @@ fn inverting_amplifier_closed_loop_gain() {
     let exact = -(r2v / r1v) / (1.0 + (1.0 + r2v / r1v) / a);
     let got = last(&r, "Vout", "voltage");
     println!("{got} V vs {exact} V");
-    assert!(rel(got, exact) < 1e-6, "{got} vs {exact}");
+    assert_rel_below(got, exact, 1e-6, "finite-gain inverting amplifier output");
 }

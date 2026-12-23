@@ -100,6 +100,17 @@ fn load(arg: &str, err: &mut String) -> Result<Loaded, OpError> {
     ))
 }
 
+/// The loader of the report operations (`reliability_report`, `plc_check`): a model file, an example number or an
+/// example id, with the migration notes on stderr.
+pub(super) fn load_target(arg: &str) -> Result<omp_core::ops::target::Target, String> {
+    let mut notes = String::new();
+    let loaded = load(arg, &mut notes);
+    eprint!("{notes}");
+    loaded
+        .map(|l| omp_core::ops::target::Target { project: l.project, results: l.results })
+        .map_err(|e| e.message)
+}
+
 /// Runs `cases` of `p` (as `omp-cli run` does) and returns the results in case order.
 fn run_cases(p: &Project, cases: &[usize]) -> Vec<CaseResult> {
     let cancel = AtomicBool::new(false);
@@ -198,7 +209,15 @@ fn execute(reg: &Registry, idx: usize, args: Json, opts: &CallOptions) -> Outcom
         Ok(t) => t,
         Err(e) => return Outcome::failed(&e, err),
     };
+    // a complete report that states a failed check (for example validation errors) still goes to stdout
+    let status = reg.meta(idx).cli.and_then(|c| c.status).and_then(|f| f(&args, &text));
     let mut out = text;
+    if let Some(path) = &opts.out {
+        if let Err(e) = write_text(path, &out) {
+            return Outcome::failed(&e, err);
+        }
+        out = String::new();
+    }
     if opts.save.is_some() {
         match save_session(local, opts) {
             Ok(m) => out = format!("{}\n{m}", out.trim_end()),
@@ -207,7 +226,24 @@ fn execute(reg: &Registry, idx: usize, args: Json, opts: &CallOptions) -> Outcom
     } else if matches!(def.effect, Effect::Edits | Effect::Replaces) {
         out = format!("{}\nnot saved (pass --save)", out.trim_end());
     }
-    Outcome { code: 0, stdout: with_newline(out), stderr: err }
+    let code = match status {
+        Some(kind) => {
+            err.push_str(&format!("error: {} reported a failed check (exit {})\n", def.name, kind.exit_code()));
+            kind.exit_code()
+        }
+        None => 0,
+    };
+    Outcome { code, stdout: with_newline(out), stderr: err }
+}
+
+/// Writes the text of a result to the file of `--out`, creating its folders.
+fn write_text(path: &str, text: &str) -> Result<(), OpError> {
+    let p = Path::new(path);
+    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| OpError::new(ErrKind::Io, format!("cannot create '{}': {e}", dir.display())))?;
+    }
+    std::fs::write(p, text).map_err(|e| OpError::new(ErrKind::Io, format!("cannot write '{}': {e}", p.display())))
 }
 
 /// `omp-cli call --batch ops.jsonl --model <file>`: the operations of the file, in order, on one loaded model.

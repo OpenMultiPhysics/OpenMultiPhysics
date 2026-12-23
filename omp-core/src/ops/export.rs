@@ -376,6 +376,7 @@ static EXPORT_CLI: CliMeta = CliMeta {
     }],
     synopsis: "<model.json|results.ompr|example> <out> [--format F] [--case N] [--run | --no-run] [options]",
     examples: &["omp-cli export rc_step out.csv", "omp-cli export model.json out.vtu --case 2 --all-frames"],
+    status: None,
 };
 
 static EXPORT_FMU_CLI: CliMeta = CliMeta {
@@ -393,6 +394,7 @@ static EXPORT_FMU_CLI: CliMeta = CliMeta {
     }],
     synopsis: "<model.json|example> [<out.fmu>] [--fmi 2|3] [--case N] [--inputs a;b] [--outputs a;b] [--params a;b]",
     examples: &["omp-cli export-fmu rc_step rc.fmu --fmi 3"],
+    status: None,
 };
 
 /// The operations of this module.

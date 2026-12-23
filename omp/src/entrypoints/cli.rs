@@ -465,14 +465,16 @@ const COMMANDS: &[CommandHelp] = &[
         synopsis: r#"<program|model|demo> [options]"#,
         purpose: r#"IEC 61131-3 PLC program check, I/O inspection, interlock verification"#,
         long: r#"  plc <program.st|ld|sfc|model.json|saved.ompr|demo> [--lang st|ld|sfc] [--component <name>] [--steps <steps.json>] [--faults <faults.json>] [--json] [--out <path>]
-                                         IEC 61131-3 PLC program check, I/O inspection, and interlock verification"#,
+                                         IEC 61131-3 PLC program check, I/O inspection, and interlock verification
+                                         generated from the plc_check operation: `omp-cli plc --help` lists every option; exit 4 when the model has validation errors"#,
     },
     CommandHelp {
         name: "reliability",
         synopsis: r#"<saved.ompr|model|demo> [options]"#,
         purpose: r#"reliability monitors, fatigue life, FE stress-tensor damage"#,
         long: r#"  reliability <saved.ompr|model.json|demo> [--case N] [--channel <comp|name>] [--spec <json|file.json>] [--method <m>] [--part <fe_part>] [--sf <Pa>] [--b <exp>] [--mean-correction <name>] [--json] [--out <path>]
-                                         reliability monitors, fatigue life, and FE stress-tensor damage summary"#,
+                                         reliability monitors, fatigue life, and FE stress-tensor damage summary
+                                         generated from the reliability_report operation: `omp-cli reliability --help` lists every option"#,
     },
     CommandHelp {
         name: "life",
@@ -634,7 +636,7 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "plc" | "reliability" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "post" => Some(post_usage().to_string()),
@@ -643,8 +645,6 @@ fn command_help(name: &str) -> Option<String> {
         "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
         "pcb" => Some(pcb_usage().to_string()),
         "topopt" => Some(topopt_usage().to_string()),
-        "plc" => Some(plc_usage().to_string()),
-        "reliability" => Some(reliability_usage().to_string()),
         "attest" => Some(crate::attest::usage().to_string()),
         "pkg" => Some(crate::pkg::usage().to_string()),
         "cluster" => Some(crate::cloud::cluster::usage().to_string()),
@@ -3200,8 +3200,11 @@ pub fn main() {
         },
         Some("pcb") => run_pcb_cli(&args[2..]),
         Some("topopt") => run_topopt_cli(&args[2..]),
-        Some("plc") => run_plc_cli(&args[2..]),
-        Some("reliability") => run_reliability_cli(&args[2..]),
+        Some(command @ ("plc" | "reliability")) => {
+            // without arguments the generated help is shown (exit 0), as before
+            let rest = if args.len() <= 2 { vec!["--help".to_string()] } else { args[2..].to_vec() };
+            std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias(command, &rest)))
+        }
         Some("life") => {
             let path = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let spec = args.get(3).map(|s| s.as_str()).unwrap_or("{}");
@@ -4835,445 +4838,6 @@ fn run_topopt_cli(args: &[String]) {
                 ));
             }
             s.push_str("Note: Verification & validation benchmark report only; not a regulatory certification.\n");
-            Ok(s)
-        }
-    })();
-
-    match exec.and_then(|s| write_cli_text(out_path.as_deref(), &s)) {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn plc_usage() -> &'static str {
-    "usage: omp-cli plc <program.st|program.ld|program.sfc|model.json|saved.ompr|demo> [options]\n\
-     \n\
-     Modes:\n\
-       Standalone program file (.st, .ld, .sfc, or --lang st|ld|sfc): parses and compiles IEC 61131-3 source to ProgramIr.\n\
-       Model / results (.json, .ompr, demo id/number): runs PLC validation, inspects I/O bindings, and optionally runs interlock verification.\n\
-     \n\
-     Options:\n\
-       --lang <st|ld|sfc>              override language when checking a standalone PLC program file\n\
-       --component <name>              filter ctl_plc component name (required with --steps when multiple PLCs exist)\n\
-       --steps <steps.json>            JSON array of InterlockStep objects to verify against ctl_plc\n\
-       --faults <faults.json>          optional JSON array of FaultSpec overrides for interlock verification\n\
-       --json                          emit structured JSON output\n\
-       --out <path>                    write report to file instead of stdout\n\
-       -h, --help                      print this help and exit"
-}
-
-fn run_plc_cli(args: &[String]) {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{}", plc_usage());
-        return;
-    }
-    let mut target: Option<String> = None;
-    let mut lang_opt: Option<String> = None;
-    let mut comp_opt: Option<String> = None;
-    let mut steps_path: Option<String> = None;
-    let mut faults_path: Option<String> = None;
-    let mut as_json = false;
-    let mut out_path: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let res: Result<(), String> = match a {
-            "--lang" => cli_next_arg(args, &mut i, a).map(|v| lang_opt = Some(v.to_string())),
-            "--component" => cli_next_arg(args, &mut i, a).map(|v| comp_opt = Some(v.to_string())),
-            "--steps" => cli_next_arg(args, &mut i, a).map(|v| steps_path = Some(v.to_string())),
-            "--faults" => cli_next_arg(args, &mut i, a).map(|v| faults_path = Some(v.to_string())),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
-            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_string());
-                    Ok(())
-                } else {
-                    Err(format!("unexpected positional argument '{pos}'"))
-                }
-            }
-        };
-        if let Err(e) = res {
-            eprintln!("error: {e}\n{}", plc_usage());
-            std::process::exit(1);
-        }
-        i += 1;
-    }
-
-    let exec = (|| -> Result<(String, bool), String> {
-        let tgt = target.as_deref().ok_or_else(|| "missing PLC program or model path".to_string())?;
-        let ext = Path::new(tgt).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let is_prog = lang_opt.is_some() || matches!(ext.as_str(), "st" | "ld" | "sfc");
-
-        if is_prog {
-            let src = std::fs::read_to_string(tgt).map_err(|e| format!("cannot read '{tgt}': {e}"))?;
-            let lang = match lang_opt.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                Some("st") | Some("structured_text") => crate::plc::PLC_LANGS[0],
-                Some("ld") | Some("ladder") => crate::plc::PLC_LANGS[1],
-                Some("sfc") => crate::plc::PLC_LANGS[2],
-                Some(other) => return Err(format!("unknown --lang '{other}' (expected st, ld, or sfc)")),
-                None => match ext.as_str() {
-                    "ld" => crate::plc::PLC_LANGS[1],
-                    "sfc" => crate::plc::PLC_LANGS[2],
-                    _ => crate::plc::PLC_LANGS[0],
-                },
-            };
-            let ir = crate::plc::compile_program_for_lang(lang, &src)?;
-            if as_json {
-                let payload = serde_json::json!({
-                    "file": tgt,
-                    "lang": lang,
-                    "program_name": ir.name,
-                    "var_count": ir.var_decls.len(),
-                    "fb_count": ir.fb_decls.len(),
-                    "stmt_count": ir.stmts.len(),
-                    "rung_count": ir.rung_labels.len(),
-                    "sfc_step_count": ir.sfc_step_names.len(),
-                    "status": "meets criterion",
-                    "disclaimer": crate::plc::PLC_VV_DISCLAIMER,
-                });
-                let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                s.push('\n');
-                Ok((s, false))
-            } else {
-                Ok((
-                    format!(
-                        "PLC compile check: {tgt} ({lang})\n  program: {}\n  vars: {}, fbs: {}, stmts: {}, rungs: {}, sfc_steps: {}\n  status: meets criterion\nNote: {}\n",
-                        ir.name,
-                        ir.var_decls.len(),
-                        ir.fb_decls.len(),
-                        ir.stmts.len(),
-                        ir.rung_labels.len(),
-                        ir.sfc_step_names.len(),
-                        crate::plc::PLC_VV_DISCLAIMER
-                    ),
-                    false,
-                ))
-            }
-        } else {
-            let loaded = load_full(tgt)?;
-            let mut issues = Vec::new();
-            crate::plc::validate(&loaded.project, &mut issues);
-            let has_errors = issues.iter().any(|it| it.error);
-            let io = crate::plc::mcp_inspect_io(&loaded.project, &loaded.results, comp_opt.as_deref())?;
-
-            let interlock_report = if let Some(sp) = steps_path.as_deref() {
-                let steps_txt =
-                    std::fs::read_to_string(sp).map_err(|e| format!("cannot read --steps '{sp}': {e}"))?;
-                let steps_json: serde_json::Value =
-                    serde_json::from_str(&steps_txt).map_err(|e| format!("invalid --steps JSON: {e}"))?;
-                let faults_json: Option<serde_json::Value> = match faults_path.as_deref() {
-                    Some(fp) => {
-                        let ft =
-                            std::fs::read_to_string(fp).map_err(|e| format!("cannot read --faults '{fp}': {e}"))?;
-                        Some(serde_json::from_str(&ft).map_err(|e| format!("invalid --faults JSON: {e}"))?)
-                    }
-                    None => None,
-                };
-                let comp_name = match comp_opt.as_deref() {
-                    Some(n) => n.to_string(),
-                    None => {
-                        let plcs: Vec<&str> = loaded
-                            .project
-                            .components
-                            .iter()
-                            .filter(|c| crate::plc::is_plc(&c.kind))
-                            .map(|c| c.name.as_str())
-                            .collect();
-                        if plcs.len() == 1 {
-                            plcs[0].to_string()
-                        } else if plcs.is_empty() {
-                            return Err("model has no ctl_plc components".to_string());
-                        } else {
-                            return Err(format!(
-                                "model has multiple ctl_plc components ({}); specify --component <name>",
-                                plcs.join(", ")
-                            ));
-                        }
-                    }
-                };
-                Some(crate::plc::mcp_validate_interlocks(
-                    &loaded.project,
-                    &comp_name,
-                    &steps_json,
-                    faults_json.as_ref(),
-                )?)
-            } else {
-                None
-            };
-
-            let issue_list: Vec<serde_json::Value> = issues
-                .iter()
-                .map(|it| serde_json::json!({"error": it.error, "comp": it.comp, "msg": it.msg}))
-                .collect();
-            if as_json {
-                let payload = serde_json::json!({
-                    "target": tgt,
-                    "validation_errors": issues.iter().filter(|it| it.error).count(),
-                    "validation_warnings": issues.iter().filter(|it| !it.error).count(),
-                    "issues": issue_list,
-                    "io": io,
-                    "interlocks": interlock_report,
-                    "disclaimer": crate::plc::PLC_VV_DISCLAIMER,
-                });
-                let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                s.push('\n');
-                Ok((s, has_errors))
-            } else {
-                let mut s = format!(
-                    "PLC check: {tgt} ({} error(s), {} warning(s))\n",
-                    issues.iter().filter(|it| it.error).count(),
-                    issues.iter().filter(|it| !it.error).count()
-                );
-                for it in &issues {
-                    let lvl = if it.error { "error" } else { "warning" };
-                    s.push_str(&format!("  [{lvl}] {}\n", it.msg));
-                }
-                s.push_str(&format!("I/O summary:\n{}\n", serde_json::to_string_pretty(&io).unwrap_or_default()));
-                if let Some(ref rep) = interlock_report {
-                    s.push_str(&format!(
-                        "Interlock verification:\n{}\n",
-                        serde_json::to_string_pretty(rep).unwrap_or_default()
-                    ));
-                }
-                s.push_str(&format!("Note: {}\n", crate::plc::PLC_VV_DISCLAIMER));
-                Ok((s, has_errors))
-            }
-        }
-    })();
-
-    match exec {
-        Ok((s, has_errors)) => {
-            if let Err(e) = write_cli_text(out_path.as_deref(), &s) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-            if has_errors {
-                std::process::exit(2);
-            }
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn reliability_usage() -> &'static str {
-    "usage: omp-cli reliability <saved.ompr|model.json|demo> [options]\n\
-     \n\
-     Evaluates all ctl_life_* reliability monitors on the loaded results and optionally runs\n\
-     channel or FE stress-tensor fatigue analysis via omp_core::life.\n\
-     \n\
-     Options:\n\
-       --case <N>                      case index (default: first case with results)\n\
-       --channel <comp|name>           result channel to run fatigue analysis on\n\
-       --part <fe_part>                FE part name for stress-tensor fatigue map (method=fe_map)\n\
-       --method <name>                 rainflow | dirlik | narrow_band | tovo_benasciutti | steinberg | fe_map\n\
-       --sf <Pa>                       Basquin fatigue strength coefficient [Pa]\n\
-       --b <exp>                       Basquin exponent (negative)\n\
-       --mean-correction <name>        none | goodman | gerber | soderberg | morrow | walker\n\
-       --spec <json|file.json>         raw JSON arguments passed to fatigue_analysis\n\
-       --json                          emit structured JSON output\n\
-       --out <path>                    write report to file instead of stdout\n\
-       -h, --help                      print this help and exit"
-}
-
-fn run_reliability_cli(args: &[String]) {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{}", reliability_usage());
-        return;
-    }
-    let mut target: Option<String> = None;
-    let mut case_req: Option<usize> = None;
-    let mut channel: Option<String> = None;
-    let mut part: Option<String> = None;
-    let mut method: Option<String> = None;
-    let mut sf: Option<f64> = None;
-    let mut b_exp: Option<f64> = None;
-    let mut mean_corr: Option<String> = None;
-    let mut spec_arg: Option<String> = None;
-    let mut as_json = false;
-    let mut out_path: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let res: Result<(), String> = match a {
-            "--case" => cli_next_arg(args, &mut i, a).and_then(|v| {
-                case_req = Some(v.parse::<usize>().map_err(|_| format!("invalid --case '{v}'"))?);
-                Ok(())
-            }),
-            "--channel" => cli_next_arg(args, &mut i, a).map(|v| channel = Some(v.to_string())),
-            "--part" => cli_next_arg(args, &mut i, a).map(|v| part = Some(v.to_string())),
-            "--method" => cli_next_arg(args, &mut i, a).map(|v| method = Some(v.to_string())),
-            "--sf" => cli_next_arg(args, &mut i, a).and_then(|v| {
-                sf = Some(v.parse::<f64>().map_err(|_| format!("invalid --sf '{v}'"))?);
-                Ok(())
-            }),
-            "--b" => cli_next_arg(args, &mut i, a).and_then(|v| {
-                b_exp = Some(v.parse::<f64>().map_err(|_| format!("invalid --b '{v}'"))?);
-                Ok(())
-            }),
-            "--mean-correction" => cli_next_arg(args, &mut i, a).map(|v| mean_corr = Some(v.to_string())),
-            "--spec" => cli_next_arg(args, &mut i, a).map(|v| spec_arg = Some(v.to_string())),
-            "--json" => {
-                as_json = true;
-                Ok(())
-            }
-            "--out" | "-o" => cli_next_arg(args, &mut i, a).map(|v| out_path = Some(v.to_string())),
-            x if x.starts_with('-') => Err(format!("unknown flag '{x}'")),
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_string());
-                    Ok(())
-                } else {
-                    Err(format!("unexpected positional argument '{pos}'"))
-                }
-            }
-        };
-        if let Err(e) = res {
-            eprintln!("error: {e}\n{}", reliability_usage());
-            std::process::exit(1);
-        }
-        i += 1;
-    }
-
-    let exec = (|| -> Result<String, String> {
-        let tgt = target.as_deref().ok_or_else(|| "missing <saved.ompr|model.json|demo> path".to_string())?;
-        let loaded = load_full(tgt)?;
-        let res = loaded
-            .results
-            .iter()
-            .find(|r| case_req.is_none_or(|i| r.case == i))
-            .ok_or_else(|| "no result case found; pass a .ompr file with stored simulation results".to_string())?;
-
-        let mut monitors_json = Vec::new();
-        let mut monitor_lines = Vec::new();
-        for comp in loaded.project.components.iter().filter(|c| crate::life::is_life(&c.kind)) {
-            let p = omp_core::params::P { comp, project: &loaded.project, case: res.case };
-            match crate::life::monitor::evaluate(&p, res) {
-                Ok(rep) => {
-                    let metrics: Vec<serde_json::Value> = rep
-                        .metrics
-                        .iter()
-                        .map(|(n, v, u)| serde_json::json!({"name": n, "value": v, "unit": u}))
-                        .collect();
-                    monitor_lines.push(format!(
-                        "  {} ({}): {}",
-                        comp.name,
-                        comp.kind,
-                        rep.metrics
-                            .iter()
-                            .map(|(n, v, u)| format!("{n}={v:.4} {u}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                    monitors_json.push(serde_json::json!({
-                        "component": comp.name,
-                        "kind": comp.kind,
-                        "metrics": metrics,
-                        "note": rep.note,
-                    }));
-                }
-                Err(e) => {
-                    monitor_lines.push(format!("  {} ({}): unavailable ({e})", comp.name, comp.kind));
-                    monitors_json.push(serde_json::json!({
-                        "component": comp.name,
-                        "kind": comp.kind,
-                        "error": e,
-                    }));
-                }
-            }
-        }
-
-        let stored_metrics: Vec<serde_json::Value> = res
-            .metrics
-            .iter()
-            .map(|(c, n, v, u)| serde_json::json!({"component": c, "name": n, "value": v, "unit": u}))
-            .collect();
-
-        let fatigue_out: Option<String> = if spec_arg.is_some() || channel.is_some() || part.is_some() {
-            let mut spec_val: serde_json::Value = if let Some(sa) = spec_arg.as_deref() {
-                let raw = if Path::new(sa).is_file() {
-                    std::fs::read_to_string(sa).map_err(|e| format!("cannot read --spec '{sa}': {e}"))?
-                } else {
-                    sa.to_string()
-                };
-                serde_json::from_str(&raw).map_err(|e| format!("invalid --spec JSON: {e}"))?
-            } else {
-                serde_json::json!({})
-            };
-            let obj = spec_val
-                .as_object_mut()
-                .ok_or_else(|| "--spec must be a JSON object".to_string())?;
-            if let Some(ch) = channel {
-                obj.insert("channel".to_string(), serde_json::json!(ch));
-            }
-            if let Some(pt) = part {
-                obj.insert("part".to_string(), serde_json::json!(pt));
-            }
-            if let Some(m) = method {
-                obj.insert("method".to_string(), serde_json::json!(m));
-            }
-            if let Some(v) = sf {
-                obj.insert("sf".to_string(), serde_json::json!(v));
-            }
-            if let Some(v) = b_exp {
-                obj.insert("b".to_string(), serde_json::json!(v));
-            }
-            if let Some(mc) = mean_corr {
-                obj.insert("mean_correction".to_string(), serde_json::json!(mc));
-            }
-            Some(crate::life::fatigue_tool(res, &spec_val)?)
-        } else {
-            None
-        };
-
-        let disclaimer = "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and Professional Engineer (PE) sign-off.";
-        if as_json {
-            let payload = serde_json::json!({
-                "target": tgt,
-                "case": res.case,
-                "monitors": monitors_json,
-                "stored_metrics": stored_metrics,
-                "fatigue_analysis": fatigue_out,
-                "disclaimer": disclaimer,
-            });
-            let mut s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-            s.push('\n');
-            Ok(s)
-        } else {
-            let mut s = format!(
-                "Reliability Summary: {tgt} (case {}, {} life monitor(s), {} stored metric(s))\n",
-                res.case,
-                monitors_json.len(),
-                res.metrics.len()
-            );
-            if monitor_lines.is_empty() {
-                s.push_str("  (no ctl_life_* monitors in model)\n");
-            } else {
-                for line in monitor_lines {
-                    s.push_str(&line);
-                    s.push('\n');
-                }
-            }
-            if let Some(ft) = fatigue_out {
-                s.push('\n');
-                s.push_str(&ft);
-                if !ft.ends_with('\n') {
-                    s.push('\n');
-                }
-            }
-            s.push_str(&format!("Note: {disclaimer}\n"));
             Ok(s)
         }
     })();

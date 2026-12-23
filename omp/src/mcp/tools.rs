@@ -164,11 +164,16 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::pcb::entries,
     super::trace::entries,
     super::topopt::entries,
+    // command-line-only operations come after every MCP tool
+    omp_core::ops::life::entries,
+    omp_core::ops::plc::entries,
 ];
 
 fn build_table() -> Registry {
     // the `usda` export draws with the renderer, which the operation layer cannot reach
     omp_core::ops::export::set_usda_hook(super::render::export_usda);
+    // the report operations read models and examples through the loader of the command line
+    omp_core::ops::target::set_loader(super::cli_call::load_target);
     Registry::build(TOOL_MODULES)
 }
 
@@ -180,11 +185,12 @@ pub fn registry() -> &'static Registry {
 
 /// All tools, with their JSON schemas.
 pub fn tool_defs() -> &'static [ToolDef] {
-    registry().defs()
+    registry().mcp_defs()
 }
 
 pub fn tool_def(name: &str) -> Option<&'static ToolDef> {
-    registry().def(name)
+    let reg = registry();
+    reg.index(name).filter(|i| !reg.meta(*i).cli_only).map(|i| &reg.defs()[i])
 }
 
 fn core_entries() -> Vec<ToolEntry> {
@@ -602,6 +608,9 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
     }
     let def = &reg.defs()[prep.idx];
     let disp = reg.meta(prep.idx);
+    if disp.cli_only {
+        return Err(format!("'{}' is available on the command line only (omp-cli call {})", def.name, def.name));
+    }
     let name = def.name;
     let args = prep.args;
     let started = std::time::Instant::now();

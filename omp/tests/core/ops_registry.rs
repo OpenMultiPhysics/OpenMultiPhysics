@@ -20,7 +20,12 @@ fn words(v: &[&str]) -> Vec<String> {
 #[test]
 fn registry_and_tool_list_are_the_same_table_and_aliases_point_at_real_arguments() {
     let reg = registry();
-    assert_eq!(reg.defs().len(), tool_defs().len());
+    // the MCP tools come first; the operations of the command line only follow and are not tools
+    assert_eq!(reg.mcp_defs().len(), tool_defs().len());
+    assert!(reg.defs().len() > tool_defs().len(), "the command-line-only operations are registered");
+    for (i, d) in reg.defs().iter().enumerate() {
+        assert_eq!(reg.meta(i).cli_only, i >= tool_defs().len(), "{} is in the wrong part of the table", d.name);
+    }
     let mut seen = std::collections::BTreeSet::new();
     for d in reg.defs() {
         assert!(seen.insert(d.name), "duplicate operation {}", d.name);
@@ -34,7 +39,7 @@ fn registry_and_tool_list_are_the_same_table_and_aliases_point_at_real_arguments
         assert!(reg.index(alias.command).is_none(), "alias {} shadows an operation name", alias.command);
         let def = &reg.defs()[*idx];
         let props = def.schema["properties"].as_object().expect("properties");
-        let reachable = |target: &str| props.contains_key(target) || target == "model" || target == "results";
+        let reachable = |target: &str| props.contains_key(target) || ["model", "results", "out"].contains(&target);
         for (flag, target) in alias.flag_map {
             assert!(flag.starts_with('-'), "{}: flag '{flag}' must start with '-'", alias.command);
             assert!(reachable(*target), "{}: flag {flag} maps to unknown argument '{target}'", alias.command);
@@ -166,7 +171,7 @@ fn call_and_ops_commands_report_usage_errors_with_code_2() {
     let o = cli_call::run_ops(&words(&["--json"]));
     assert_eq!(o.code, 0);
     let list: serde_json::Value = serde_json::from_str(&o.stdout).expect("ops --json is JSON");
-    assert_eq!(list.as_array().unwrap().len(), tool_defs().len());
+    assert_eq!(list.as_array().unwrap().len(), registry().defs().len());
     let o = cli_call::run_ops(&words(&["--emit", "pyi"]));
     assert!(o.stdout.contains("def export_results(self, path: str, *,"), "{}", o.stdout);
 }

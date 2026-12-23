@@ -42,6 +42,9 @@ pub struct CliMeta {
     /// one-line usage for listings of operations
     pub synopsis: &'static str,
     pub examples: &'static [&'static str],
+    /// the exit status of a finished call, from its arguments and its text: a report that is complete but states that a
+    /// check was not met (`Some(kind)`), or `None` for success
+    pub status: Option<fn(&Json, &str) -> Option<ErrKind>>,
 }
 
 /// A named subcommand of the command line that is generated from an operation.
@@ -150,9 +153,12 @@ impl OpError {
             || m.contains("no such file")
             || (m.contains("omp-fmu") && m.contains("was not found"))
             || (m.contains("library") && m.contains("does not exist"))
+            || (m.starts_with("cannot load") && m.contains("not a model file or an example"))
         {
             ErrKind::NotFound
-        } else if m.starts_with("cannot write") || m.starts_with("cannot read") || m.contains("(os error") {
+        } else if m.starts_with("cannot write")
+            || m.starts_with("cannot read")
+            || m.starts_with("cannot create") || m.contains("(os error") {
             ErrKind::Io
         } else {
             ErrKind::Failed
@@ -274,6 +280,8 @@ pub struct OpEntry {
     /// what the operation needs for these arguments (`None`: `needs`)
     pub needs_for: Option<fn(&Json) -> Needs>,
     pub cli: Option<&'static CliMeta>,
+    /// reachable only from the command line (`omp-cli call`, aliases): not an MCP tool
+    pub cli_only: bool,
 }
 
 type Schema = Json;
@@ -288,6 +296,7 @@ impl OpEntry {
             needs: Needs::None,
             needs_for: None,
             cli: None,
+            cli_only: false,
         }
     }
 
@@ -391,6 +400,13 @@ impl OpEntry {
         self
     }
 
+    /// Keeps the operation off the MCP tool list: it exists for the command line only. Register such operations after
+    /// all MCP tools.
+    pub fn command_line_only(mut self) -> Self {
+        self.cli_only = true;
+        self
+    }
+
     /// What a command line has to load before the call, and how the operation is reached from it.
     pub fn with_cli(mut self, needs: Needs, needs_for: Option<fn(&Json) -> Needs>, cli: &'static CliMeta) -> Self {
         self.needs = needs;
@@ -409,6 +425,7 @@ pub struct OpMeta {
     pub needs: Needs,
     pub needs_for: Option<fn(&Json) -> Needs>,
     pub cli: Option<&'static CliMeta>,
+    pub cli_only: bool,
 }
 
 impl OpMeta {
@@ -431,6 +448,8 @@ pub struct Registry {
     meta: Vec<OpMeta>,
     by_name: HashMap<&'static str, usize>,
     by_command: HashMap<&'static str, (usize, usize)>,
+    /// the first `mcp_count` operations are MCP tools; the command-line-only ones follow
+    mcp_count: usize,
 }
 
 impl Registry {
@@ -441,11 +460,18 @@ impl Registry {
         let mut meta = Vec::new();
         let mut by_name = HashMap::new();
         let mut by_command = HashMap::new();
+        let mut mcp_count = 0;
         for module in modules {
             for entry in module() {
                 let idx = defs.len();
                 let prev = by_name.insert(entry.def.name, idx);
                 assert!(prev.is_none(), "duplicate MCP tool registration '{}'", entry.def.name);
+                if entry.cli_only {
+                    assert!(entry.cli.is_some(), "command-line-only operation '{}' needs command-line metadata", entry.def.name);
+                } else {
+                    assert!(mcp_count == idx, "MCP tool '{}' is registered after a command-line-only operation", entry.def.name);
+                    mcp_count += 1;
+                }
                 if let Some(cli) = entry.cli {
                     for (k, a) in cli.aliases.iter().enumerate() {
                         let prev = by_command.insert(a.command, (idx, k));
@@ -459,16 +485,22 @@ impl Registry {
                     needs: entry.needs,
                     needs_for: entry.needs_for,
                     cli: entry.cli,
+                    cli_only: entry.cli_only,
                 });
                 defs.push(entry.def);
             }
         }
-        Registry { defs, meta, by_name, by_command }
+        Registry { defs, meta, by_name, by_command, mcp_count }
     }
 
     /// All operations, in registration order.
     pub fn defs(&self) -> &[ToolDef] {
         &self.defs
+    }
+
+    /// The MCP tools: every operation that is not command-line-only, in registration order.
+    pub fn mcp_defs(&self) -> &[ToolDef] {
+        &self.defs[..self.mcp_count]
     }
 
     pub fn meta(&self, idx: usize) -> &OpMeta {
@@ -509,7 +541,7 @@ impl Registry {
         let Some(idx) = self.index(raw_name) else {
             return Err(OpError::usage(format!(
                 "unknown tool '{raw_name}'; tools: {}",
-                self.defs.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
+                self.mcp_defs().iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
             )));
         };
         let def = &self.defs[idx];
@@ -549,6 +581,12 @@ impl Registry {
         fe: Frontend,
     ) -> Result<String, OpError> {
         let p = self.prepare(name, args)?;
+        if fe != Frontend::Cli && self.meta[p.idx].cli_only {
+            return Err(OpError::usage(format!(
+                "'{}' is available on the command line only (omp-cli call {})",
+                self.defs[p.idx].name, self.defs[p.idx].name
+            )));
+        }
         if p.envelope.session.is_some() || p.envelope.background == Some(true) {
             return Err(OpError::usage(
                 "the arguments 'session' and 'background' are not available in this version; leave them out",

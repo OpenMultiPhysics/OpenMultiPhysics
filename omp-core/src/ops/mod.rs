@@ -8,14 +8,19 @@
 //! * [`schema`]: the schema builder and the `mcp_tool_args!` macro
 //! * [`cli`]: command-line parsing against a schema, generated help and listings
 //! * [`export`]: the export family (`export_results`, `export_fmu`)
+//! * [`life`], [`plc`]: the reliability and PLC reports of the command line
+//! * [`target`]: the loader of the models and examples those reports read
 
 pub mod args;
 pub mod cli;
 pub mod ctx;
 pub mod effect;
 pub mod export;
+pub mod life;
+pub mod plc;
 pub mod registry;
 pub mod schema;
+pub mod target;
 
 pub use ctx::{Access, Ctx, EditFn, Local};
 pub use effect::Effect;

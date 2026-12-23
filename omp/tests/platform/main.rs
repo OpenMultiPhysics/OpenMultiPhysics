@@ -5,6 +5,7 @@
 mod common;
 
 mod attest_check_and_tamper;
+mod capabilities_report_schema_is_stable;
 mod cli_binary;
 mod cli_binary_errors;
 mod cli_binary_help_and_list_flags;

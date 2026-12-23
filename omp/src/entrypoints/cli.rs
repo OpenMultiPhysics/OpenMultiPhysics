@@ -161,12 +161,17 @@ const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "info",
-        synopsis: r#"[--require-cantera|gpu|lbm|mpm|vbd|mkl]"#,
-        purpose: r#"versions, GPU diagnostics, linear-algebra backend, data folders"#,
-        long: r#"  info [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd] [--require-mkl]
+        synopsis: r#"[--json [--section <id>[,..]] [--probe-helpers] [--redact]] [--require <id>[,..]] [--require-cantera|gpu|lbm|mpm|vbd|mkl]"#,
+        purpose: r#"versions, capabilities report, GPU diagnostics, linear-algebra backend, data folders"#,
+        long: r#"  info [--json] [--section <id>[,..]] [--probe-helpers] [--redact] [--require <id>[,..]]
+       [--require-cantera] [--require-gpu] [--require-lbm] [--require-mpm] [--require-vbd] [--require-mkl]
                                          versions, GPU diagnostics, the sparse / dense linear-algebra backend (mkl, accelerate or
-                                         faer), and data folders of the loaded libraries; --require-mkl exits 8 unless the build
-                                         has the MKL backend (macOS builds use Accelerate)"#,
+                                         faer) and data folders of the loaded libraries; --json prints the capabilities report
+                                         (schema omp-capabilities-v1; never starts a helper unless --probe-helpers is given;
+                                         --section limits it to the named groups or top-level sections; --redact replaces the
+                                         home and package folders in paths and drops the executable path); --require <id>
+                                         exits 9 and lists every id (backend or group) that is not available;
+                                         --require-mkl exits 8 unless the build has the MKL backend (macOS builds use Accelerate)"#,
     },
     CommandHelp {
         name: "licenses",
@@ -2282,99 +2287,148 @@ pub fn main() {
         // versions, GPU diagnostics, and data folders of the libraries this build loaded; the package
         // smoke test (scripts/package.sh) uses --require-* to make sure required libraries/helpers are present
         Some("info") => {
-            let ct = crate::gas::cantera::available();
-            for l in crate::versions::lines() {
-                println!("{l}");
-            }
-            println!(
-                "Build: profile={}, omp-core opt-level={}",
-                crate::run::BUILD_PROFILE,
-                crate::run::CORE_OPT_LEVEL
-            );
-            println!("Chrono data: {}", crate::chrono::data_dir());
-            if ct {
-                println!("Cantera mechanisms: {}", crate::gas::cantera::data_dir());
-            }
-            let sensor_status = match crate::chrono::sensor_available() {
-                2 => "available (IMU/GPS + ray-traced Camera/LiDAR/Radar)",
-                1 => "dynamic only (IMU/GPS; no ray-tracing backend)",
-                _ => "not available in this build",
+            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
+            let json = args.iter().any(|a| a == "--json");
+            let level = if args.iter().any(|a| a == "--probe-helpers") {
+                crate::capabilities::Level::ProbeHelpers
+            } else {
+                crate::capabilities::Level::Default
             };
-            println!("Chrono::Sensor: {sensor_status}");
+            let want_ids: Vec<String> = flag("--require")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default();
+            let ct = crate::gas::cantera::available();
             let gpu_helper = crate::cfd::helper::locate_gpu();
             let lbm = crate::cfd::helper::locate_lbm();
             let mpm = crate::mpm::link::locate_mpm();
             let vbd = crate::vbd::link::locate_vbd();
-            match &gpu_helper {
-                None => println!("omp-gpu unified helper: not found (cargo build --release -p omp-gpu)"),
-                Some(path) => println!("omp-gpu unified helper: {}", path.display()),
-            }
-            match crate::cfd::helper::locate_lbm_standalone() {
-                Some(path) => println!("omp-lbm CFD helper: {}", path.display()),
-                None => match &gpu_helper {
-                    Some(path) => println!("omp-lbm CFD helper: {} (via omp-gpu lbm)", path.display()),
-                    None => println!("omp-lbm CFD helper: not found (cargo build --release -p omp-gpu)"),
-                },
-            }
-            match crate::mpm::link::locate_mpm_standalone() {
-                Some(path) => println!("omp-mpm helper: {}", path.display()),
-                None => match &gpu_helper {
-                    Some(path) => println!("omp-mpm helper: {} (via omp-gpu mpm)", path.display()),
-                    None => println!("omp-mpm helper: not found (CPU fallback; cargo build --release -p omp-gpu)"),
-                },
-            }
-            match crate::vbd::link::locate_vbd_standalone() {
-                Some(path) => println!("omp-vbd helper: {}", path.display()),
-                None => match &gpu_helper {
-                    Some(path) => println!("omp-vbd helper: {} (via omp-gpu vbd)", path.display()),
-                    None => println!("omp-vbd helper: not found (CPU fallback; cargo build --release -p omp-gpu)"),
-                },
-            }
-            match crate::fmu_export::locate_fmu_library() {
-                None => println!("omp-fmu FMU library: not found (cargo build --release -p omp-fmu)"),
-                Some(path) => println!("omp-fmu FMU library: {}", path.display()),
-            }
-            match (crate::render::oidn::version(), crate::render::oidn::library_path()) {
-                (Some(v), Some(p)) => println!("Open Image Denoise: {v} ({})", p.display()),
-                _ => println!("Open Image Denoise: not installed (omp-cli oidn-install)"),
-            }
             let compiled_la = crate::pde::accel::compiled_backend();
-            println!(
-                "Sparse / dense linear algebra (omp-sparse-accel): compiled {}, active {}",
-                compiled_la.as_str(),
-                crate::pde::accel::backend_name()
-            );
-            println!("PDE matrix engine: {}", crate::pde::accel::backend_name());
-            match crate::pde::gpu::status() {
-                Ok(info) => println!(
-                    "PDE GPU: {} ({}, {}, {})",
-                    info.name,
-                    info.backend,
-                    info.device_type,
-                    if info.has_f64 { "f64" } else { "f32+refinement" }
-                ),
-                Err(err) => println!("PDE GPU: unavailable ({err})"),
+            if json || !want_ids.is_empty() {
+                let report = crate::capabilities::probe(level);
+                if json {
+                    let mut v = report.to_value(args.iter().any(|a| a == "--redact"));
+                    if let Some(sections) = flag("--section") {
+                        let keep: Vec<&str> = sections.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.retain(|k, _| {
+                                matches!(k.as_str(), "schema" | "schema_version" | "generated") || keep.contains(&k.as_str())
+                            });
+                            if !keep.contains(&"groups") {
+                                if let Some(groups) = obj.get_mut("groups").and_then(|g| g.as_object_mut()) {
+                                    groups.retain(|k, _| keep.contains(&k.as_str()));
+                                }
+                                if obj.get("groups").and_then(|g| g.as_object()).is_some_and(|g| g.is_empty()) {
+                                    obj.remove("groups");
+                                }
+                            }
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                }
+                let missing: Vec<String> = want_ids
+                    .iter()
+                    .filter(|id| report.is_available(id) != Some(true))
+                    .map(|id| match report.is_available(id) {
+                        None => format!("{id}: unknown capability id"),
+                        Some(_) => format!("{id}: {}", report.reason(id).unwrap_or_else(|| "not available".to_string())),
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    for m in &missing {
+                        eprintln!("error: --require {m}");
+                    }
+                    std::process::exit(9);
+                }
             }
-            if crate::sph::gpu::gpu_available() {
-                let dev = crate::sph::gpu::gpu_device_name().unwrap_or_else(|| "wgpu compute adapter".to_string());
-                println!("SPH GPU: available ({dev})");
-            } else {
-                println!("SPH GPU: unavailable (CPU fallback)");
-            }
-            let npu = crate::opt::probe_npu_runtime();
-            if npu.available {
-                let ver = npu.runtime_version.as_deref().unwrap_or("?");
-                let eps = if npu.available_providers.is_empty() {
-                    "none".to_string()
-                } else {
-                    npu.available_providers.join(", ")
-                };
-                println!("NPU / ONNX Runtime: v{ver} (selected={}, providers=[{eps}])", npu.selected_provider);
-            } else {
+            if !json {
+                for l in crate::versions::lines() {
+                    println!("{l}");
+                }
                 println!(
-                    "NPU / ONNX Runtime: not loaded (selected={}, set OMP_ONNXRUNTIME_LIB to enable)",
-                    npu.selected_provider
+                    "Build: profile={}, omp-core opt-level={}",
+                    crate::run::BUILD_PROFILE,
+                    crate::run::CORE_OPT_LEVEL
                 );
+                println!("Chrono data: {}", crate::chrono::data_dir());
+                if ct {
+                    println!("Cantera mechanisms: {}", crate::gas::cantera::data_dir());
+                }
+                let sensor_status = match crate::chrono::sensor_available() {
+                    2 => "available (IMU/GPS + ray-traced Camera/LiDAR/Radar)",
+                    1 => "dynamic only (IMU/GPS; no ray-tracing backend)",
+                    _ => "not available in this build",
+                };
+                println!("Chrono::Sensor: {sensor_status}");
+                match &gpu_helper {
+                    None => println!("omp-gpu unified helper: not found (cargo build --release -p omp-gpu)"),
+                    Some(path) => println!("omp-gpu unified helper: {}", path.display()),
+                }
+                match crate::cfd::helper::locate_lbm_standalone() {
+                    Some(path) => println!("omp-lbm CFD helper: {}", path.display()),
+                    None => match &gpu_helper {
+                        Some(path) => println!("omp-lbm CFD helper: {} (via omp-gpu lbm)", path.display()),
+                        None => println!("omp-lbm CFD helper: not found (cargo build --release -p omp-gpu)"),
+                    },
+                }
+                match crate::mpm::link::locate_mpm_standalone() {
+                    Some(path) => println!("omp-mpm helper: {}", path.display()),
+                    None => match &gpu_helper {
+                        Some(path) => println!("omp-mpm helper: {} (via omp-gpu mpm)", path.display()),
+                        None => println!("omp-mpm helper: not found (CPU fallback; cargo build --release -p omp-gpu)"),
+                    },
+                }
+                match crate::vbd::link::locate_vbd_standalone() {
+                    Some(path) => println!("omp-vbd helper: {}", path.display()),
+                    None => match &gpu_helper {
+                        Some(path) => println!("omp-vbd helper: {} (via omp-gpu vbd)", path.display()),
+                        None => println!("omp-vbd helper: not found (CPU fallback; cargo build --release -p omp-gpu)"),
+                    },
+                }
+                match crate::fmu_export::locate_fmu_library() {
+                    None => println!("omp-fmu FMU library: not found (cargo build --release -p omp-fmu)"),
+                    Some(path) => println!("omp-fmu FMU library: {}", path.display()),
+                }
+                match (crate::render::oidn::version(), crate::render::oidn::library_path()) {
+                    (Some(v), Some(p)) => println!("Open Image Denoise: {v} ({})", p.display()),
+                    _ => println!("Open Image Denoise: not installed (omp-cli oidn-install)"),
+                }
+                println!(
+                    "Sparse / dense linear algebra (omp-sparse-accel): compiled {}, active {}",
+                    compiled_la.as_str(),
+                    crate::pde::accel::backend_name()
+                );
+                println!("PDE matrix engine: {}", crate::pde::accel::backend_name());
+                match crate::pde::gpu::status() {
+                    Ok(info) => println!(
+                        "PDE GPU: {} ({}, {}, {})",
+                        info.name,
+                        info.backend,
+                        info.device_type,
+                        if info.has_f64 { "f64" } else { "f32+refinement" }
+                    ),
+                    Err(err) => println!("PDE GPU: unavailable ({err})"),
+                }
+                if crate::sph::gpu::gpu_available() {
+                    let dev = crate::sph::gpu::gpu_device_name().unwrap_or_else(|| "wgpu compute adapter".to_string());
+                    println!("SPH GPU: available ({dev})");
+                } else {
+                    println!("SPH GPU: unavailable (CPU fallback)");
+                }
+                let npu = crate::opt::probe_npu_runtime();
+                if npu.available {
+                    let ver = npu.runtime_version.as_deref().unwrap_or("?");
+                    let eps = if npu.available_providers.is_empty() {
+                        "none".to_string()
+                    } else {
+                        npu.available_providers.join(", ")
+                    };
+                    println!("NPU / ONNX Runtime: v{ver} (selected={}, providers=[{eps}])", npu.selected_provider);
+                } else {
+                    println!(
+                        "NPU / ONNX Runtime: not loaded (selected={}, set OMP_ONNXRUNTIME_LIB to enable)",
+                        npu.selected_provider
+                    );
+                }
             }
             if args.iter().any(|a| a == "--require-cantera") && !ct {
                 eprintln!("error: --require-cantera: the Cantera library is not available in this build");

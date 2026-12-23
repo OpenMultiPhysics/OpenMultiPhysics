@@ -22,7 +22,8 @@
         "scene",
         "telemetry",
         "zipio",
-        "dsu"
+        "dsu",
+        "hostprobe"
       ]
     },
     {
@@ -154,7 +155,8 @@
         "thermviz",
         "topopt",
         "usd_crate",
-        "usd_import"
+        "usd_import",
+        "capabilities"
       ]
     }
   ],

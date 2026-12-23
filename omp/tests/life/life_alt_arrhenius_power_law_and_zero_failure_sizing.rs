@@ -12,16 +12,6 @@
 use crate::common::*;
 use crate::metric;
 
-/// Runs case `case` and evaluates the life monitors unless the run already did.
-fn run_life_case(p: &Project, case: usize) -> CaseResult {
-    let mut r = run(p, case);
-    let has = r.metrics.iter().any(|m| p.components.iter().any(|c| omp::life::is_life(&c.kind) && c.name == m.0));
-    if !has {
-        omp::life::finalize(p, case, &mut r);
-    }
-    r
-}
-
 #[test]
 fn alt_monitor_matches_the_acceleration_factor_and_the_zero_failure_sizing() {
     let p = demo_id("life_power_module_alt");

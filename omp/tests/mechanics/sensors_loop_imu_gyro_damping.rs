@@ -10,14 +10,6 @@
 
 use crate::common::*;
 
-fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
-    {
-        Some(Value::Num(v)) => *v,
-        other => panic!("{comp}.{key} = {other:?}"),
-    }
-}
-
 #[test]
 fn imu_gyroscope_loop_damps_the_spin_exponentially() {
     if !crate::common::require_or_skip("OMP_REQUIRE_SENSOR", omp::chrono::sensor_available() != 0, "Chrono::Sensor") {

@@ -8,23 +8,9 @@
 //! the input must keep the command at 0 although the stimulus says healthy. The report carries the V&V / PE sign-off
 //! disclaimer and uses "meets criterion", not a pass / fail verdict.
 
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, json_of, ok};
+use omp::mcp::tools::Local;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
-
-fn json_of(l: &Local, tool: &str, args: Value) -> Value {
-    let t = ok(l, tool, args);
-    serde_json::from_str(&t).unwrap_or_else(|e| panic!("{tool}: not JSON ({e}): {t}"))
-}
 
 const PROGRAM: &str = "safety_ok := estop_ok;\nIF estop_ok THEN\n run_cmd := TRUE;\nELSE\n run_cmd := FALSE;\nEND_IF;";
 

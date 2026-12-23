@@ -11,18 +11,9 @@
 //! life is its inverse. Tolerance 2 % on damage (the smaller cycles), 0.1 % on N_f (closed form).
 //! With an endurance limit above the amplitude (300 MPa) no cycle damages.
 
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
+use serde_json::json;
 
 /// Value of the line "  <key>: <number> <unit>".
 fn field(text: &str, key: &str) -> f64 {

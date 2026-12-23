@@ -15,18 +15,9 @@
 //! per km: rolling resistance and inertia scale with the mass, aerodynamic drag does not, so the ratio lies strictly
 //! between 1 and 2000/1650 = 1.21; a larger drag area uses more energy as well.
 
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
 
 /// The number that follows `key` in `text` (up to the next space).
 fn after(text: &str, key: &str) -> f64 {

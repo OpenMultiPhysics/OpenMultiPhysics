@@ -10,14 +10,6 @@
 
 use crate::common::*;
 
-fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
-    {
-        Some(Value::Num(v)) => *v,
-        other => panic!("{comp}.{key} = {other:?}"),
-    }
-}
-
 #[test]
 fn length_pid_on_the_tendon_payout_follows_the_first_order_payout_law() {
     let p = demo_id("ctl_pid_tendon_payout_length");

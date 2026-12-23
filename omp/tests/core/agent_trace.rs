@@ -6,16 +6,16 @@
 //! I = V / (R1 + R2) = 5.0 mA and V_R2 = V * R2 / (R1 + R2) = 5.0 V (exact linear MNA solution,
 //! tolerance 1e-9 V / 1e-12 A for floating-point round-off).
 
-use omp::mcp::tools::{Access, Local, call_tool, check_args, tool_def, tool_defs};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::{Access, Local, check_args, tool_def, tool_defs};
 use omp::mcp::trace::{
     self, AgentTrace, CorrectionSource, ModelLinkRole, ModelSnapshot, RunLink, TraceQuery, TraceStatus, TraceStepKind,
     context_brief, diff_snapshots, import_trace, list_traces, load_trace, save_trace, search_traces,
 };
 use omp::model::{Project, StudyKind, Value};
-use serde_json::{Value as Json, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const TRACE_TOOLS: [&str; 5] = ["trace_plan", "trace_log", "trace_search", "trace_get", "trace_export"];
 
@@ -70,14 +70,6 @@ impl ScopedTraceDir {
     fn dir(&self) -> &Path {
         self.dir.path()
     }
-}
-
-fn call(l: &Local, tool: &str, args: Json) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Json) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
 }
 
 #[test]

@@ -22,16 +22,6 @@ fn last_window(t: &[f64], span: f64) -> std::ops::Range<usize> {
     idx.min(n - 2)..n
 }
 
-/// Runs case `case` and evaluates the life monitors unless the run already did.
-fn run_life_case(p: &Project, case: usize) -> CaseResult {
-    let mut r = run(p, case);
-    let has = r.metrics.iter().any(|m| p.components.iter().any(|c| omp::life::is_life(&c.kind) && c.name == m.0));
-    if !has {
-        omp::life::finalize(p, case, &mut r);
-    }
-    r
-}
-
 #[test]
 fn film_capacitor_monitor_matches_ripple_heating_and_wear_out_law() {
     let p = demo_id("life_power_module_alt");

@@ -21,10 +21,6 @@
 
 use crate::common::*;
 
-fn trapz(t: &[f64], y: &[f64]) -> f64 {
-    (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum()
-}
-
 fn build_switching_buck(t0_k: f64, dt: f64) -> Project {
     let mut bld = B::new("half_bridge_heat_balance", "");
     let gnd = bld.add("el_ground", "Gnd", 0.0, 200.0, &[]);

@@ -28,25 +28,11 @@
 //!   (`n = [-1, 0, 0]`) translates the second conveyor by `+2.4 m` along `+x`, making the two ports
 //!   coincident with anti-parallel normals (`dot = -1`).
 
+use crate::common::mcp::{call, json_of, ok};
 use crate::common::{measure, rel};
-use omp::mcp::tools::{Local, call_tool};
+use omp::mcp::tools::Local;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
-
-fn json_of(l: &Local, tool: &str, args: Value) -> Value {
-    let t = ok(l, tool, args);
-    serde_json::from_str(&t).unwrap_or_else(|e| panic!("{tool}: not JSON ({e}): {t}"))
-}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("omp_mcp_remaining_{tag}_{}", std::process::id()));

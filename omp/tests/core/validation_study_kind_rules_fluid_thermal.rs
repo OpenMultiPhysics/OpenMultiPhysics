@@ -6,23 +6,9 @@
 //! fragments are the messages of `thermal_net.rs`, `hyd/mod.rs`, `refrig/mod.rs` and `gas/link.rs`.
 
 use crate::common::*;
+use crate::common::model_check::{expect, listing};
 use omp::demos::fc;
 use omp::validate::validate;
-
-fn listing(p: &Project) -> Vec<String> {
-    validate(p).iter().map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg)).collect()
-}
-
-/// Fails unless the check of `p` has an issue (an error when `error`, else a warning) containing `needle`.
-fn expect(what: &str, p: &Project, error: bool, needle: &str) {
-    let issues = validate(p);
-    assert!(
-        issues.iter().any(|i| i.error == error && i.msg.contains(needle)),
-        "{what}: expected {} containing '{needle}', got {:#?}",
-        if error { "an error" } else { "a warning" },
-        listing(p)
-    );
-}
 
 /// Fails when any issue of the check of `p` contains `needle` (control model in the supported study).
 fn expect_absent(what: &str, p: &Project, needle: &str) {

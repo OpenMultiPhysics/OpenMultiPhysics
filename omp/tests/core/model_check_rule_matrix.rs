@@ -20,6 +20,7 @@
 //! listed site: write the row and delete the entry. Structural check, no numerical reference.
 
 use crate::common::*;
+use crate::common::model_check::listing;
 use omp::demos::fc;
 use omp::model::{ContactMethod, InterfaceRef, LinearSolver, MulticoreMode, StaticContinuation};
 use omp::opt::schema as sch;
@@ -3088,10 +3089,6 @@ fn cap_rows() -> Vec<CapRow> {
             },
         ),
     ]
-}
-
-fn listing(p: &Project) -> Vec<String> {
-    validate(p).iter().map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg)).collect()
 }
 
 #[test]

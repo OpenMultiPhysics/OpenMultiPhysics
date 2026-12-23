@@ -17,11 +17,10 @@
 //! A unit of the wrong family ("1 kg" for a resistance) must be refused.
 
 use crate::common::*;
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
 use serde_json::{Value as Json, json};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 struct Dir(PathBuf);
 
@@ -42,18 +41,10 @@ impl Drop for Dir {
     }
 }
 
-fn call(l: &Local, tool: &str, args: Json) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
 fn one_param(comp: &str, key: &str, text: &str) -> Json {
     let mut params = serde_json::Map::new();
     params.insert(key.to_string(), Json::String(text.to_string()));
     json!({"component": comp, "params": params})
-}
-
-fn ok(l: &Local, tool: &str, args: Json) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
 }
 
 /// Applies `edits` (component, attribute, text with unit) through the assistant tools to a model

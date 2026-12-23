@@ -14,23 +14,9 @@
 //! - Library material al_6061_t6 has rho = 2700 kg/m^3 (the tool reports it), so the 1 dm^3 plate weighs 2.7 kg.
 //! - STL stores single precision floats, so a re-imported bounding box agrees to 1e-6 m.
 
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, json_of, ok};
+use omp::mcp::tools::Local;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
-
-fn json_of(l: &Local, tool: &str, args: Value) -> Value {
-    let t = ok(l, tool, args);
-    serde_json::from_str(&t).unwrap_or_else(|e| panic!("{tool}: not JSON ({e}): {t}"))
-}
 
 fn close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * a.abs().max(b.abs()).max(1e-300)

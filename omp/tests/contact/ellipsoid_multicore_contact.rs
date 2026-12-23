@@ -26,17 +26,7 @@
 //! `OMP_REQUIRE_MULTICORE=1` is set (which fails fast), like `multicore_settling`.
 
 use crate::common::*;
-use omp::geom::v3_num;
 use omp::model::{ContactMethod, LinearSolver, MulticoreMode};
-
-fn ellipsoid_asset(name: &str, center: [f64; 3], semi: [f64; 3]) -> GeometryAsset {
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features: vec![geom_union(GeomOp::Ellipsoid { center: v3_num(center), semi: v3_num(semi) })],
-        ..Default::default()
-    }
-}
 
 const RHO: f64 = 1000.0;
 const G: f64 = 9.81;
@@ -59,10 +49,6 @@ fn ellipsoid_radius_z(s: [f64; 3], q: [f64; 4]) -> f64 {
 fn hertz(force: f64, young: f64, r_eff: f64) -> f64 {
     let e_eff = young / (2.0 * (1.0 - 0.3 * 0.3));
     (3.0 * force / (4.0 * e_eff * r_eff.sqrt())).powf(2.0 / 3.0)
-}
-
-fn mean_from(v: &[f64], i0: usize) -> f64 {
-    v[i0..].iter().sum::<f64>() / (v.len() - i0) as f64
 }
 
 /// Floor and one ellipsoid of semi-axes `semi` (unit size) at size factor `scale`, Euler angles `rot`

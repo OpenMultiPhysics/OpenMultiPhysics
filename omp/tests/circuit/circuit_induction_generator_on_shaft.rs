@@ -10,10 +10,6 @@
 
 use crate::common::*;
 
-fn trapz(t: &[f64], y: &[f64]) -> f64 {
-    (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum()
-}
-
 #[test]
 fn induction_machine_above_synchronous_speed_generates() {
     let p = demo_id("drive_induction_generator_flywheel");

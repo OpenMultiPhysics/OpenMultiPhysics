@@ -7,27 +7,7 @@
 //! numerical reference. The fragments are the messages of `validate.rs`.
 
 use crate::common::*;
-use omp::validate::validate;
-
-fn listing(p: &Project) -> Vec<String> {
-    validate(p).iter().map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg)).collect()
-}
-
-/// Fails unless the check of `p` has an issue (an error when `error`, else a warning) containing `needle`.
-fn expect(what: &str, p: &Project, error: bool, needle: &str) {
-    let issues = validate(p);
-    assert!(
-        issues.iter().any(|i| i.error == error && i.msg.contains(needle)),
-        "{what}: expected {} containing '{needle}', got {:#?}",
-        if error { "an error" } else { "a warning" },
-        listing(p)
-    );
-}
-
-/// Fails when any issue of the check of `p` contains `needle`.
-fn expect_absent(what: &str, p: &Project, needle: &str) {
-    assert!(!validate(p).iter().any(|i| i.msg.contains(needle)), "{what}: unexpected '{needle}' in {:#?}", listing(p));
-}
+use crate::common::model_check::{expect, expect_absent};
 
 /// A point mass in a Frequency study with the sweep `f_min` .. `f_max` Hz in `n_freq` points, plus the given components.
 fn sweep(f_min: f64, f_max: f64, n_freq: usize, extra: &[&str]) -> Project {

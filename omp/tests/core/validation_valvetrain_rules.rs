@@ -8,22 +8,8 @@
 //! fragments are the messages of `valvetrain/link.rs`.
 
 use crate::common::*;
+use crate::common::model_check::{expect, listing};
 use omp::validate::validate;
-
-fn listing(p: &Project) -> Vec<String> {
-    validate(p).iter().map(|i| format!("{}{}", if i.error { "[error] " } else { "[warning] " }, i.msg)).collect()
-}
-
-/// Fails unless the check of `p` has an issue (an error when `error`, else a warning) containing `needle`.
-fn expect(what: &str, p: &Project, error: bool, needle: &str) {
-    let issues = validate(p);
-    assert!(
-        issues.iter().any(|i| i.error == error && i.msg.contains(needle)),
-        "{what}: expected {} containing '{needle}', got {:#?}",
-        if error { "an error" } else { "a warning" },
-        listing(p)
-    );
-}
 
 /// One valvetrain component of `kind` with the attributes, in the given study.
 fn single(kind: &str, params: &[(&str, Value)], study: StudyKind) -> Project {

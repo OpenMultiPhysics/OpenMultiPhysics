@@ -2,11 +2,10 @@
 //! platform tools (`validate_spec`, `synthesize_from_spec`, `train_rom`, `predict_rom`, `attest_model`, `pkg_*`,
 //! `run_on_workers`).
 
+use crate::common::mcp::call;
 use omp::mcp::spec::{Criterion, Tolerance, validate};
-use omp::mcp::tools::{Local, call_tool, check_args, tool_def, tool_defs};
+use omp::mcp::tools::{Local, check_args, tool_def, tool_defs};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 const PLATFORM_TOOLS: [&str; 11] = [
     "validate_spec",
@@ -21,10 +20,6 @@ const PLATFORM_TOOLS: [&str; 11] = [
     "pkg_install",
     "run_on_workers",
 ];
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
 
 fn good_spec() -> Value {
     json!({

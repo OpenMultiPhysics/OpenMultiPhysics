@@ -21,15 +21,14 @@
 //! criterion for the controller.
 
 use crate::common::*;
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
 use omp::model::CaseParam;
 use omp::opt::schema::{
     CmpOp, Constraint, DesignVar, Distribution, McOutputSpec, McSettings, McSetup, Objective, OptGoal, OptSetup,
     UncertainVar, VarKind,
 };
-use serde_json::{Value as Json, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use serde_json::json;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Store {
@@ -296,14 +295,6 @@ fn controller_with_removed_measurement_blocks_the_run() {
 }
 
 // ---- the assistant route ----
-
-fn call(l: &Local, tool: &str, args: Json) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Json) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
 
 #[test]
 fn mcp_rename_and_remove_keep_the_controller_consistent() {

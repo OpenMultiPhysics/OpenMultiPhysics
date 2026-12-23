@@ -14,20 +14,11 @@
 //! A second test covers the other texts of `connect`: several valid interface pairs (the list of pairs), an interface
 //! pair that is connected already, and a component connected to itself.
 
+use crate::common::mcp::{call, ok};
 use omp::library::{Domain, library};
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
+use omp::mcp::tools::Local;
+use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
 
 const DOMAINS: [Domain; 14] = [
     Domain::Mech,

@@ -53,13 +53,6 @@ fn energy_residual(r: &CaseResult) -> f64 {
     (e_in - e_r - w) / e_in
 }
 
-fn with_dt(p: &Project, dt: f64) -> Project {
-    let mut q = p.clone();
-    q.study.dt = dt;
-    q.study.out_dt = dt;
-    q
-}
-
 #[test]
 fn fe_winding_on_voltage_source_follows_rl_step_response() {
     let p = demo_id("mag_winding_rl_circuit_2d");

@@ -28,10 +28,6 @@ const K_STACK: f64 = F_BLOCK / (X_FREE_UM * 1e-6); // 5e6 N/m
 const C0: f64 = C_FREE_UF * 1e-6 - (N_RATIO * N_RATIO) / K_STACK; // 5e-6 F
 const M_TIP: f64 = 0.5; // kg
 
-fn trapz(t: &[f64], y: &[f64]) -> f64 {
-    (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum()
-}
-
 fn add_tip_and_piezo(bld: &mut B, v0_z: f64) -> (u32, u32) {
     let gnd_m = bld.add("ground", "MechGnd", 0.0, 200.0, &[]);
     let tip = bld.add(

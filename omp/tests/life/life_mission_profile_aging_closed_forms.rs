@@ -35,16 +35,6 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
-/// Runs case `case` and evaluates the life monitors unless the run already did.
-fn run_life_case(p: &Project, case: usize) -> CaseResult {
-    let mut r = run(p, case);
-    let has = r.metrics.iter().any(|m| p.components.iter().any(|c| omp::life::is_life(&c.kind) && c.name == m.0));
-    if !has {
-        omp::life::finalize(p, case, &mut r);
-    }
-    r
-}
-
 #[test]
 fn aging_bond_wire_and_bearing_monitors_match_closed_forms() {
     let p = demo_id("life_mission_profile_aging_bondwire_bearing");

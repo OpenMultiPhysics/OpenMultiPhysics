@@ -60,7 +60,8 @@
 //! and the constants `a, b, c = -2.822e-10, 2.529e-5, 1.591` printed on a later page of the same document, which
 //! disagree with Eq. (1) in the text (`-2.381e-10, 2.327e-5, 1.590`). The text and Fig. 3 are used.
 
-use omp::fe::{ElemShape, Mesh};
+use crate::common::build_graded_tet4_mesh;
+use omp::fe::Mesh;
 use omp::mag::MU0;
 use omp::mag::fem3d_edge::{EdgeDirichletBc, EdgeGauge, EdgeRegionSpec, EdgeStaticConfig, solve_edge_static};
 use omp::mag::gauge::EdgeMesh;
@@ -209,60 +210,6 @@ fn is_team13_steel(c: [f64; 3]) -> bool {
         false
     };
     in_channel(x, y, z) || in_channel(-x, -y, z)
-}
-
-/// Builds a conforming graded 5-tet mesh on `[xs] x [ys] x [zs]` with region classifier `reg_fn`.
-fn build_graded_tet4_mesh(xs: &[f64], ys: &[f64], zs: &[f64], reg_fn: impl Fn([f64; 3]) -> u32) -> Mesh {
-    let (nx, ny, nz) = (xs.len(), ys.len(), zs.len());
-    let nid = |i: usize, j: usize, k: usize| -> u32 { ((i * ny + j) * nz + k) as u32 };
-    let mut nodes = Vec::with_capacity(nx * ny * nz);
-    for &x in xs {
-        for &y in ys {
-            for &z in zs {
-                nodes.push([x, y, z]);
-            }
-        }
-    }
-    let n_hex = (nx - 1) * (ny - 1) * (nz - 1);
-    let mut elems = Vec::with_capacity(n_hex * 5);
-    let mut elem_region = Vec::with_capacity(n_hex * 5);
-    for i in 0..(nx - 1) {
-        let xm = 0.5 * (xs[i] + xs[i + 1]);
-        for j in 0..(ny - 1) {
-            let ym = 0.5 * (ys[j] + ys[j + 1]);
-            for k in 0..(nz - 1) {
-                let zm = 0.5 * (zs[k] + zs[k + 1]);
-                let reg = reg_fn([xm, ym, zm]);
-                let (c000, c100, c110, c010) = (nid(i, j, k), nid(i + 1, j, k), nid(i + 1, j + 1, k), nid(i, j + 1, k));
-                let (c001, c101, c111, c011) =
-                    (nid(i, j, k + 1), nid(i + 1, j, k + 1), nid(i + 1, j + 1, k + 1), nid(i, j + 1, k + 1));
-                let tets: [[u32; 4]; 5] = if (i + j + k) % 2 == 0 {
-                    [
-                        [c000, c110, c011, c101],
-                        [c100, c110, c000, c101],
-                        [c010, c000, c110, c011],
-                        [c001, c101, c000, c011],
-                        [c111, c110, c101, c011],
-                    ]
-                } else {
-                    [
-                        [c100, c010, c001, c111],
-                        [c000, c100, c010, c001],
-                        [c110, c010, c100, c111],
-                        [c101, c100, c001, c111],
-                        [c011, c001, c010, c111],
-                    ]
-                };
-                for t in tets {
-                    elems.push(t.to_vec());
-                    elem_region.push(reg);
-                }
-            }
-        }
-    }
-    let mut mesh = Mesh { nodes, elems, shape: ElemShape::Tet4, elem_region, ..Default::default() };
-    mesh.finalize();
-    mesh
 }
 
 /// Magnitude of the volume-averaged normal flux density component `(1/V) |int_V B_axis dV|` [T]

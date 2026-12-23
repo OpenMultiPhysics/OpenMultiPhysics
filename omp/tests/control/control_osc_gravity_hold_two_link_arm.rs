@@ -14,14 +14,6 @@
 
 use crate::common::*;
 
-fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
-    {
-        Some(Value::Num(v)) => *v,
-        other => panic!("{comp}.{key} = {other:?}"),
-    }
-}
-
 #[test]
 fn osc_holds_a_raised_two_link_arm_without_drift_and_the_arm_falls_without_it() {
     let p = demo_id("robot_two_link_osc_gravity_hold");

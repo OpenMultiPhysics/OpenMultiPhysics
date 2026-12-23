@@ -22,24 +22,10 @@
 //!
 //! The tools are the interface for agents: bad arguments must name the missing field or the valid choices.
 
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
+use crate::common::mcp::{call, json_of};
+use omp::mcp::tools::Local;
+use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
-
-fn json_of(l: &Local, tool: &str, args: Value) -> Value {
-    let t = ok(l, tool, args);
-    serde_json::from_str(&t).unwrap_or_else(|e| panic!("{tool}: not JSON ({e}): {t}"))
-}
 
 fn close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * a.abs().max(b.abs()).max(1e-300)

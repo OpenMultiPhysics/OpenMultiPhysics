@@ -11,19 +11,10 @@
 //! max(1, |value|)): a lost reference after a rename, a connection dropped by a save / open round trip or a changed
 //! default would show as a real difference.
 
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
 
 fn link(a: &str, ia: &str, b: &str, ib: &str) -> Value {
     json!({"a": a, "b": b, "interface_a": ia, "interface_b": ib})

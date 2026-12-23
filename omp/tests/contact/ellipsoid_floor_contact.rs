@@ -14,24 +14,6 @@
 //! and fell through the floor.
 
 use crate::common::*;
-use omp::geom::v3_num;
-
-fn ellipsoid_asset(name: &str, center: [f64; 3], semi: [f64; 3]) -> GeometryAsset {
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features: vec![geom_union(GeomOp::Ellipsoid { center: v3_num(center), semi: v3_num(semi) })],
-        ..Default::default()
-    }
-}
-
-/// Center height of an ellipsoid with semi-axes `s` and unit quaternion `q` above its lowest point.
-fn support_height(s: [f64; 3], q: [f64; 4]) -> f64 {
-    let [w, x, y, z] = q;
-    // third row of the rotation matrix: world z of the body axes
-    let r2 = [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)];
-    ((r2[0] * s[0]).powi(2) + (r2[1] * s[1]).powi(2) + (r2[2] * s[2]).powi(2)).sqrt()
-}
 
 #[test]
 fn ellipsoid_floor_contact() {

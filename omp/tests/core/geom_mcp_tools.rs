@@ -8,18 +8,9 @@
 //! - `model_summary` folds untouched single-component default assets into component lines while
 //!   listing customized or shared geometry assets.
 
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
+use serde_json::json;
 
 fn extract_asset_id(resp: &str) -> u32 {
     let after = resp.split("asset_id=").nth(1).unwrap_or_else(|| panic!("expected asset_id= in '{resp}'"));

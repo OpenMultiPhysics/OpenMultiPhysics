@@ -9,14 +9,6 @@
 
 use crate::common::*;
 
-fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
-    {
-        Some(Value::Num(v)) => *v,
-        other => panic!("{comp}.{key} = {other:?}"),
-    }
-}
-
 fn text_of(p: &Project, comp: &str, key: &str) -> String {
     match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
     {

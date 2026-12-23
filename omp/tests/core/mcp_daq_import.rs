@@ -7,18 +7,9 @@
 //! 5 - 5 (1 - r^101) / (101 (1 - r)) with r = exp(-0.01 / tau). The constant channel has min = max = mean = 2.
 //! The text prints 7 significant digits, so the comparisons use 1e-6 relative.
 
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
+use serde_json::json;
 
 fn num(s: &str) -> f64 {
     s.trim().parse().unwrap_or_else(|_| panic!("not a number: '{s}'"))

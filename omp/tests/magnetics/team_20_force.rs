@@ -37,7 +37,8 @@
 //! Tet4 mesh resolution in the 1.5 mm bottom gap and 1.0 mm side gap plus experimental force
 //! measurement scatter reported across COMPUMAG submissions).
 
-use omp::fe::{ElemShape, Mesh};
+use crate::common::build_graded_tet4_mesh;
+use omp::fe::Mesh;
 use omp::mag::MU0;
 use omp::mag::fem3d_edge::{
     EdgeDirichletBc, EdgeGauge, EdgeRegionSpec, EdgeStaticConfig, force_mst_edge, force_virtual_work_edge,
@@ -192,59 +193,6 @@ fn team20_region(c: [f64; 3]) -> u32 {
         }
     }
     REG_AIR
-}
-
-fn build_graded_tet4_mesh(xs: &[f64], ys: &[f64], zs: &[f64], reg_fn: impl Fn([f64; 3]) -> u32) -> Mesh {
-    let (nx, ny, nz) = (xs.len(), ys.len(), zs.len());
-    let nid = |i: usize, j: usize, k: usize| -> u32 { ((i * ny + j) * nz + k) as u32 };
-    let mut nodes = Vec::with_capacity(nx * ny * nz);
-    for &x in xs {
-        for &y in ys {
-            for &z in zs {
-                nodes.push([x, y, z]);
-            }
-        }
-    }
-    let n_hex = (nx - 1) * (ny - 1) * (nz - 1);
-    let mut elems = Vec::with_capacity(n_hex * 5);
-    let mut elem_region = Vec::with_capacity(n_hex * 5);
-    for i in 0..(nx - 1) {
-        let xm = 0.5 * (xs[i] + xs[i + 1]);
-        for j in 0..(ny - 1) {
-            let ym = 0.5 * (ys[j] + ys[j + 1]);
-            for k in 0..(nz - 1) {
-                let zm = 0.5 * (zs[k] + zs[k + 1]);
-                let reg = reg_fn([xm, ym, zm]);
-                let (c000, c100, c110, c010) = (nid(i, j, k), nid(i + 1, j, k), nid(i + 1, j + 1, k), nid(i, j + 1, k));
-                let (c001, c101, c111, c011) =
-                    (nid(i, j, k + 1), nid(i + 1, j, k + 1), nid(i + 1, j + 1, k + 1), nid(i, j + 1, k + 1));
-                let tets: [[u32; 4]; 5] = if (i + j + k) % 2 == 0 {
-                    [
-                        [c000, c110, c011, c101],
-                        [c100, c110, c000, c101],
-                        [c010, c000, c110, c011],
-                        [c001, c101, c000, c011],
-                        [c111, c110, c101, c011],
-                    ]
-                } else {
-                    [
-                        [c100, c010, c001, c111],
-                        [c000, c100, c010, c001],
-                        [c110, c010, c100, c111],
-                        [c101, c100, c001, c111],
-                        [c011, c001, c010, c111],
-                    ]
-                };
-                for t in tets {
-                    elems.push(t.to_vec());
-                    elem_region.push(reg);
-                }
-            }
-        }
-    }
-    let mut mesh = Mesh { nodes, elems, shape: ElemShape::Tet4, elem_region, ..Default::default() };
-    mesh.finalize();
-    mesh
 }
 
 #[test]

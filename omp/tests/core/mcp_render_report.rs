@@ -5,18 +5,9 @@
 //! printed with `fmt=.3f` therefore reads 4.966 (rounding error 5e-4). A check `max < 6` passes (`**PASS**`) and
 //! `max < 4` fails (`**FAIL**`). Every report carries the verification & validation / PE sign-off statement.
 
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
+use serde_json::json;
 
 fn run_rc() -> Local {
     let l = Local::new();

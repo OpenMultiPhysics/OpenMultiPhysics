@@ -10,14 +10,6 @@
 
 use crate::common::*;
 
-fn num_of(p: &Project, comp: &str, key: &str) -> f64 {
-    match p.components.iter().find(|c| c.name == comp).unwrap_or_else(|| panic!("no component {comp}")).params.get(key)
-    {
-        Some(Value::Num(v)) => *v,
-        other => panic!("{comp}.{key} = {other:?}"),
-    }
-}
-
 fn slope(t: &[f64], y: &[f64], t0: f64, t1: f64) -> f64 {
     let pts: Vec<(f64, f64)> = t.iter().cloned().zip(y.iter().cloned()).filter(|(t, _)| *t >= t0 && *t <= t1).collect();
     let n = pts.len() as f64;

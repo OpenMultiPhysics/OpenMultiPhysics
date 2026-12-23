@@ -10,19 +10,10 @@
 //! stepping error with dt = 10 us is below 0.003 V), and the exploded model must reproduce it exactly, which shows that
 //! the exposed value was written into the inner resistor.
 
-use omp::mcp::tools::{Local, call_tool};
-use serde_json::{Value, json};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
+use serde_json::json;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
 
 /// Runs the study and returns the column `name` of the CSV export.
 fn run_column(l: &Local, dir: &Path, tag: &str, name: &str) -> Vec<f64> {

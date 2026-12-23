@@ -37,10 +37,6 @@ fn mean_win(t: &[f64], y: &[f64], t0: f64, t1: f64) -> f64 {
     sum / n as f64
 }
 
-fn trapz(t: &[f64], y: &[f64]) -> f64 {
-    (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum()
-}
-
 #[test]
 fn sic_edrive_inverter_motor_power_and_energy_balance() {
     let p = demo_id("opt_sic_edrive_inverter_motor_pareto");

@@ -46,10 +46,6 @@ fn bridge(ls: f64, c: f64, t_end: f64, h: f64) -> Project {
     p
 }
 
-fn trapz(t: &[f64], y: &[f64]) -> f64 {
-    (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum()
-}
-
 /// (relative energy residual, final capacitor voltage, notes of the run log)
 fn balance(r: &CaseResult) -> (f64, f64) {
     let e_src = trapz(&r.time, &channel(r, "Vac", "power delivered"));

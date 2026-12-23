@@ -9,18 +9,9 @@
 //! W_g = Phi^2 g / (2 mu0 A_g), and the force on the gap faces is F = W_g / g = B^2 A_g / (2 mu0); the gap flux density is
 //! Phi / A_g. mu0 = 4 pi 1e-7 (the pre-2019 exact value differs from the CODATA value by 1e-10 relative).
 
-use omp::mcp::tools::{Local, call_tool};
+use crate::common::mcp::{call, ok};
+use omp::mcp::tools::Local;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-fn call(l: &Local, tool: &str, args: Value) -> Result<String, String> {
-    call_tool(l, tool, &args, &Arc::new(AtomicBool::new(false)))
-}
-
-fn ok(l: &Local, tool: &str, args: Value) -> String {
-    call(l, tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-}
 
 fn close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * a.abs().max(b.abs()).max(1e-300)

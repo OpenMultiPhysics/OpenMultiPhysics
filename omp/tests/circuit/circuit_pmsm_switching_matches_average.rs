@@ -10,10 +10,6 @@
 
 use crate::common::*;
 
-fn trapz(t: &[f64], y: &[f64]) -> f64 {
-    (1..t.len()).map(|k| 0.5 * (y[k] + y[k - 1]) * (t[k] - t[k - 1])).sum()
-}
-
 #[test]
 fn switching_drive_matches_the_averaged_drive() {
     let p = demo_id("drive_pmsm_switching_vs_average");

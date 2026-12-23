@@ -16,16 +16,6 @@
 use crate::common::*;
 use crate::metric;
 
-/// Runs case `case` and evaluates the life monitors unless the run already did.
-fn run_life_case(p: &Project, case: usize) -> CaseResult {
-    let mut r = run(p, case);
-    let has = r.metrics.iter().any(|m| p.components.iter().any(|c| omp::life::is_life(&c.kind) && c.name == m.0));
-    if !has {
-        omp::life::finalize(p, case, &mut r);
-    }
-    r
-}
-
 /// Time at which the hazard Σ (t/η)^β reaches `h` (bisection on a bracketing interval).
 fn series_weibull_time(mech: &[(f64, f64)], h: f64) -> f64 {
     let hazard = |t: f64| mech.iter().map(|&(eta, beta)| (t / eta).powf(beta)).sum::<f64>();

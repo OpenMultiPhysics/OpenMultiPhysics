@@ -76,13 +76,6 @@ fn energy_residual(r: &CaseResult) -> f64 {
     (e_in - e_cu - (w_mag + ke + pe + e_damp)) / (e_in - e_cu)
 }
 
-fn with_dt(p: &Project, dt: f64) -> Project {
-    let mut q = p.clone();
-    q.study.dt = dt;
-    q.study.out_dt = dt;
-    q
-}
-
 #[test]
 fn reluctance_torque_on_shaft_matches_closed_form_and_balances_energy() {
     let p = demo_id("mag_reluctance_rotary_on_shaft");

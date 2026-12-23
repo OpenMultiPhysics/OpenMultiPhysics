@@ -47,31 +47,13 @@
 //! SMC penetration then agrees with the Hertz value of the shape-based effective radius to 1e-9 m.
 
 use crate::common::*;
-use omp::geom::v3_num;
 use omp::model::{ContactMethod, LinearSolver};
-
-fn ellipsoid_asset(name: &str, center: [f64; 3], semi: [f64; 3]) -> GeometryAsset {
-    GeometryAsset {
-        name: name.into(),
-        dim: GeomDim::D3,
-        features: vec![geom_union(GeomOp::Ellipsoid { center: v3_num(center), semi: v3_num(semi) })],
-        ..Default::default()
-    }
-}
 
 const RHO: f64 = 1000.0;
 const G: f64 = 9.81;
 
 fn vol(s: [f64; 3]) -> f64 {
     4.0 / 3.0 * std::f64::consts::PI * s[0] * s[1] * s[2]
-}
-
-/// Center height of an ellipsoid with semi-axes `s` and unit quaternion `q` above its lowest point.
-fn support_height(s: [f64; 3], q: [f64; 4]) -> f64 {
-    let [w, x, y, z] = q;
-    // third row of the rotation matrix: world z of the body axes
-    let r2 = [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)];
-    ((r2[0] * s[0]).powi(2) + (r2[1] * s[1]).powi(2) + (r2[2] * s[2]).powi(2)).sqrt()
 }
 
 /// Radius of curvature a·b·c/h² of an ellipsoid (semi-axes `s`, quaternion `q`) at the point whose outward
@@ -93,11 +75,6 @@ fn ellipsoid_radius(s: [f64; 3], q: [f64; 4], axis: usize) -> f64 {
 fn hertz(force: f64, young: f64, r_eff: f64) -> f64 {
     let e_eff = young / (2.0 * (1.0 - 0.3 * 0.3));
     (3.0 * force / (4.0 * e_eff * r_eff.sqrt())).powf(2.0 / 3.0)
-}
-
-/// Mean of `v` from index `i0` on.
-fn mean_from(v: &[f64], i0: usize) -> f64 {
-    v[i0..].iter().sum::<f64>() / (v.len() - i0) as f64
 }
 
 #[derive(Clone, Copy)]

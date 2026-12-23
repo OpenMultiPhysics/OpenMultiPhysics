@@ -12,16 +12,6 @@
 use crate::common::*;
 use crate::metric;
 
-/// Runs case `case` and evaluates the life monitors unless the run already did.
-fn run_life_case(p: &Project, case: usize) -> CaseResult {
-    let mut r = run(p, case);
-    let has = r.metrics.iter().any(|m| p.components.iter().any(|c| omp::life::is_life(&c.kind) && c.name == m.0));
-    if !has {
-        omp::life::finalize(p, case, &mut r);
-    }
-    r
-}
-
 #[test]
 fn tddb_monitor_matches_the_e_model_on_the_recorded_channels() {
     let p = demo_id("life_power_module_alt");

@@ -1360,7 +1360,7 @@ impl ResultsView {
                 }
             };
             let Some(path) =
-                rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("plot_results.csv").save_file()
+                viewkit::save_dialog("CSV", &["csv"], "plot_results.csv")
             else {
                 return;
             };
@@ -1370,7 +1370,7 @@ impl ResultsView {
             }
             return;
         }
-        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("results.csv").save_file()
+        let Some(path) = viewkit::save_dialog("CSV", &["csv"], "results.csv")
         else {
             return;
         };

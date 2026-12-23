@@ -212,7 +212,7 @@ impl ResultsView {
                     *sp_status = Some((true, format!("Copied {default_name} to clipboard.")));
                 } else if ui.small_button("Export CSV…").clicked() {
                     if let Some(path) =
-                        rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(default_name).save_file()
+                        viewkit::save_dialog("CSV", &["csv"], default_name)
                     {
                         match std::fs::write(&path, csv) {
                             Ok(()) => *sp_status = Some((true, format!("Saved {}", path.display()))),

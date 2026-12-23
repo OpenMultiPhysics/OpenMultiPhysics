@@ -18,7 +18,6 @@ use omp::realtime::RtAssessment;
 use omp::run::{self, CaseResult, Preview, RunMsg};
 use omp::validate::Issue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,9 +46,7 @@ struct BlobPool {
 
 impl BlobPool {
     fn hash_str(s: &str) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        s.hash(&mut h);
-        h.finish()
+        super::viewkit::hash_value(s)
     }
 
     fn intern(&mut self, s: String) -> Arc<str> {
@@ -2326,15 +2323,9 @@ impl Doc {
         let path = if as_new || first || (with_results && !self.path.as_deref().is_some_and(is_ompr)) {
             let base = sanitize_filename(&self.project.name);
             if with_results {
-                rfd::FileDialog::new()
-                    .add_filter("Model with results (HDF5 / VTKHDF)", &["ompr", "vtkhdf", "h5", "hdf5"])
-                    .set_file_name(format!("{base}.ompr"))
-                    .save_file()
+                crate::app::viewkit::save_dialog("Model with results (HDF5 / VTKHDF)", &["ompr", "vtkhdf", "h5", "hdf5"], format!("{base}.ompr"))
             } else {
-                rfd::FileDialog::new()
-                    .add_filter("OpenMultiPhysics model", &["omp.json", "json"])
-                    .set_file_name(format!("{base}.omp.json"))
-                    .save_file()
+                crate::app::viewkit::save_dialog("OpenMultiPhysics model", &["omp.json", "json"], format!("{base}.omp.json"))
             }
         } else {
             self.path.clone()

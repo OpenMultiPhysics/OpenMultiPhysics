@@ -882,28 +882,7 @@ impl TopOptInspectorView {
                     });
 
                 ui.label(RichText::new("Colormap:").small().weak());
-                let cmap_name = if self.color_scale.auto_cmap {
-                    "Auto"
-                } else {
-                    self.color_scale.cmap.name()
-                };
-                egui::ComboBox::from_id_salt("topopt_color_ramp")
-                    .selected_text(cmap_name)
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(self.color_scale.auto_cmap, "Auto").clicked() {
-                            self.color_scale.auto_cmap = true;
-                        }
-                        for c in Colormap::ALL {
-                            if ui
-                                .selectable_label(!self.color_scale.auto_cmap && self.color_scale.cmap == c, c.name())
-                                .clicked()
-                            {
-                                self.color_scale.auto_cmap = false;
-                                self.color_scale.cmap = c;
-                            }
-                        }
-                    });
+                viewkit::scale_cmap_combo(ui, "topopt_color_ramp", Some(96.0), "Auto", &mut self.color_scale);
 
                 ui.checkbox(&mut self.show_contours, "Contours")
                     .on_hover_text(

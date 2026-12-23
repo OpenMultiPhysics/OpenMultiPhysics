@@ -26,14 +26,7 @@ fn open_id() -> egui::Id {
 }
 
 fn state_id(project: &Project) -> egui::Id {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    project.name.hash(&mut h);
-    project.components.len().hash(&mut h);
-    for c in project.components.iter().take(4) {
-        c.id.hash(&mut h);
-        c.kind.hash(&mut h);
-    }
-    egui::Id::unique(("omp_materials_editor_state", h.finish()))
+    egui::Id::unique(("omp_materials_editor_state", viewkit::project_shape_hash(project)))
 }
 
 fn req_id() -> egui::Id {
@@ -67,12 +60,11 @@ fn tables_for<'a>(
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    ctx.request_repaint();
+    viewkit::set_window_open(ctx, open_id(), open);
 }
 
 /// Opens the editor, optionally selecting a material by id or name.
@@ -250,6 +242,11 @@ fn json_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("Material library (JSON)", &["json"])
 }
 
+/// Save dialog of the material library file type.
+fn save_json(name: impl Into<String>) -> Option<std::path::PathBuf> {
+    viewkit::save_dialog("Material library (JSON)", &["json"], name)
+}
+
 fn write_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -300,7 +297,7 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             .button("Export all…")
             .on_hover_text("Write all materials of this model (with the tables they use) to a file")
             .clicked()
-            && let Some(path) = json_dialog().set_file_name("materials.json").save_file()
+            && let Some(path) = save_json("materials.json")
         {
             let text = materials::export_library_json(&project.materials, &project.tables, false);
             match write_file(&path, &text) {
@@ -314,7 +311,7 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
                 .on_hover_text("All materials and all tables of this model in one file")
                 .clicked()
             {
-                if let Some(path) = json_dialog().set_file_name("omp_materials_backup.json").save_file() {
+                if let Some(path) = save_json("omp_materials_backup.json") {
                     let text = materials::export_library_json(&project.materials, &project.tables, true);
                     match write_file(&path, &text) {
                         Ok(()) => st.set_ok(format!("Backup written to {}", path.display())),
@@ -1088,7 +1085,7 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
             let m = &mut project.materials[i];
             changed |= material_form(ui, st, m, tables, true);
             if exp
-                && let Some(path) = json_dialog().set_file_name(format!("{}.json", project.materials[i].id)).save_file()
+                && let Some(path) = save_json(format!("{}.json", project.materials[i].id))
             {
                 let text =
                     materials::export_library_json(std::slice::from_ref(&project.materials[i]), &project.tables, false);
@@ -1133,7 +1130,7 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
                     let tabs = tables_for(base, &project.tables);
                     material_form(ui, st, &mut tmp, &tabs, false);
                 }
-                if exp && let Some(path) = json_dialog().set_file_name(format!("{}.json", base.id)).save_file() {
+                if exp && let Some(path) = save_json(format!("{}.json", base.id)) {
                     let text = materials::export_library_json(std::slice::from_ref(base), &entry.tables, false);
                     match write_file(&path, &text) {
                         Ok(()) => st.set_ok(format!("Exported to {}", path.display())),

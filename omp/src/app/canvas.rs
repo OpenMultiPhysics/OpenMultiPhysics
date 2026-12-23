@@ -1030,10 +1030,7 @@ impl Canvas {
             Action::SaveFile(id) => {
                 let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
                 if let Some(d) = def
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Subassembly", &["json"])
-                        .set_file_name(format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT))
-                        .save_file()
+                    && let Some(path) = crate::app::viewkit::save_dialog("Subassembly", &["json"], format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT))
                 {
                     match omp::subassembly::save_def(project, &d, &path) {
                         Ok(()) => self.info = Some(format!("saved {}", path.display())),
@@ -5199,10 +5196,7 @@ impl Canvas {
             self.textures.remove(&c.id);
             return None;
         };
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut h);
-        let key = h.finish();
+        let key = super::viewkit::hash_value(data);
         if let Some((k, t)) = self.textures.get(&c.id)
             && *k == key
         {

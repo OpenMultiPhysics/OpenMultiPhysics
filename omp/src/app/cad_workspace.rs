@@ -301,9 +301,7 @@ fn unnamed_face(index: usize) -> String {
 }
 
 fn hash_str(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+    super::viewkit::hash_value(s)
 }
 
 fn unique_cad_doc_name(project: &Project, base: &str) -> String {

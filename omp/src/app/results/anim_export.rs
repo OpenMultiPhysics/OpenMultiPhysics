@@ -430,7 +430,7 @@ impl State {
             f => {
                 let (ext, name) = if f == Fmt::Gif { ("gif", "animation.gif") } else { ("mp4", "animation.mp4") };
                 let Some(d) =
-                    rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(name).save_file()
+                    crate::app::viewkit::save_dialog(ext.to_uppercase(), &[ext], name)
                 else {
                     return;
                 };

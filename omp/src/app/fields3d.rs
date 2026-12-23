@@ -248,12 +248,7 @@ impl Default for Fields3d {
     }
 }
 
-fn hash_of(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
-    use std::hash::Hasher;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    f(&mut h);
-    h.finish()
-}
+use super::viewkit::hash_with as hash_of;
 
 impl Fields3d {
     /// A new state, boxed for the results view; `on` is off when another overlay already shows

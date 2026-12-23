@@ -1096,10 +1096,7 @@ impl AudioView {
                                                     .on_hover_text("Spatialize and save as 16-bit stereo WAV")
                                                     .clicked()
                                                     && let Some(clip) = clip_opt
-                                                    && let Some(path) = rfd::FileDialog::new()
-                                                        .add_filter("Stereo WAV audio", &["wav"])
-                                                        .set_file_name(format!("{file_stem}_binaural.wav"))
-                                                        .save_file()
+                                                    && let Some(path) = viewkit::save_dialog("Stereo WAV audio", &["wav"], format!("{file_stem}_binaural.wav"))
                                                 {
                                                     self.spawn_binaural(clip, Some(path));
                                                 }
@@ -1446,10 +1443,7 @@ impl AudioView {
                     }
                     if save_wav_req
                         && let Some(clip) = self.render(results, case)
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("WAV audio", &["wav"])
-                            .set_file_name(format!("{}.wav", audio::file_stem(&src)))
-                            .save_file()
+                        && let Some(path) = viewkit::save_dialog("WAV audio", &["wav"], format!("{}.wav", audio::file_stem(&src)))
                     {
                         match audio::write_wav(&path, &clip) {
                             Ok(()) => {

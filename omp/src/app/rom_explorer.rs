@@ -171,12 +171,11 @@ fn open_id() -> egui::Id {
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    ctx.request_repaint();
+    viewkit::set_window_open(ctx, open_id(), open);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -923,10 +922,7 @@ impl Explorer {
                             .on_hover_text("Write this field ROM as a .omprom file (reload with 'Open ROM file…')")
                             .on_disabled_hover_text("The built-in demo surrogate cannot be saved");
                         if resp.clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Reduced-order model", &["omprom"])
-                                .set_file_name(format!("{}.omprom", self.label.replace(['/', '\\', ' '], "_")))
-                                .save_file()
+                            && let Some(path) = viewkit::save_dialog("Reduced-order model", &["omprom"], format!("{}.omprom", self.label.replace(['/', '\\', ' '], "_")))
                         {
                             let path = if path.extension().is_none() { path.with_extension("omprom") } else { path };
                             match m.save_rom(&path) {

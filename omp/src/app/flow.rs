@@ -798,16 +798,7 @@ impl FlowView {
                                         }
                                     }
                                 });
-                                let cmap_cur = hdr_cmap.map(|c| c.label()).unwrap_or("Auto");
-                                egui::ComboBox::from_id_salt("flow_hdr_cmap")
-                                    .selected_text(cmap_cur)
-                                    .width(92.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut hdr_cmap, None, "Auto");
-                                        for c in Colormap::ALL {
-                                            ui.selectable_value(&mut hdr_cmap, Some(c), c.label());
-                                        }
-                                    });
+                                viewkit::colormap_option_combo(ui, "flow_hdr_cmap", 92.0, "Auto", &mut hdr_cmap);
                                 egui::ComboBox::from_id_salt("flow_hdr_field")
                                     .selected_text(hdr_field.name(l))
                                     .width(138.0)
@@ -2279,16 +2270,7 @@ impl FlowView {
                                 if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
                                     do_fit = true;
                                 }
-                                let cmap_cur = hdr_cmap.map(|c| c.label()).unwrap_or("Auto");
-                                egui::ComboBox::from_id_salt("flow_det_cmap")
-                                    .selected_text(cmap_cur)
-                                    .width(92.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut hdr_cmap, None, "Auto");
-                                        for c in Colormap::ALL {
-                                            ui.selectable_value(&mut hdr_cmap, Some(c), c.label());
-                                        }
-                                    });
+                                viewkit::colormap_option_combo(ui, "flow_det_cmap", 92.0, "Auto", &mut hdr_cmap);
                                 egui::ComboBox::from_id_salt("flow_det_field")
                                     .selected_text(hdr_field.name(l))
                                     .width(138.0)

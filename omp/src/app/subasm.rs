@@ -220,10 +220,7 @@ pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
         props::SubAct::SaveFile => {
             let def = d.project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
             if let Some(def) = def
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Subassembly", &["json"])
-                    .set_file_name(format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT))
-                    .save_file()
+                && let Some(path) = crate::app::viewkit::save_dialog("Subassembly", &["json"], format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT))
             {
                 match omp::subassembly::save_def(&d.project, &def, &path) {
                     Ok(()) => d.canvas.info = Some(format!("Saved {}", path.display())),

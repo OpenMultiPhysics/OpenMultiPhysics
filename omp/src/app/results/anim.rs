@@ -56,13 +56,16 @@ impl ResultsView {
         // moments and contact forces separately (their magnitudes differ by orders of magnitude);
         // kept while the run and the vector settings stay the same
         let n_frames = if override_frame.is_some() { 1 } else { r.frame_count() };
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (r.store_key(), n_frames, r.arrows.len(), f.component, f.forces, f.moments, f.contacts, &f.hidden)
-                .hash(&mut h);
-            h.finish()
-        };
+        let key = crate::app::viewkit::hash_value(&(
+            r.store_key(),
+            n_frames,
+            r.arrows.len(),
+            f.component,
+            f.forces,
+            f.moments,
+            f.contacts,
+            &f.hidden,
+        ));
         let cached =
             self.arrow_max.get().filter(|(k, _)| *k == key && override_frame.is_none() && n_frames > 1).map(|x| x.1);
         let (mut fmax, mut mmax, mut cmax) = cached.unwrap_or((0.0f64, 0.0f64, 0.0f64));

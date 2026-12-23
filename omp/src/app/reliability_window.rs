@@ -11,7 +11,6 @@ use omp::opt::reliability::{self, ReliabilityResult};
 use omp::opt::schema::{CmpOp, Distribution, ReliabilityMethod, ReliabilitySettings};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,14 +62,7 @@ fn new_state() -> St {
 }
 
 fn doc_key(project: &Project) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    project.name.hash(&mut h);
-    project.components.len().hash(&mut h);
-    for c in project.components.iter().take(4) {
-        c.id.hash(&mut h);
-        c.kind.hash(&mut h);
-    }
-    format!("{}:{:016x}", project.name, h.finish())
+    format!("{}:{:016x}", project.name, viewkit::project_shape_hash(project))
 }
 
 fn fmt_dist(d: &Distribution) -> String {
@@ -111,12 +103,11 @@ fn open_id() -> egui::Id {
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    ctx.request_repaint();
+    viewkit::set_window_open(ctx, open_id(), open);
 }
 
 /// Draws the window when open.

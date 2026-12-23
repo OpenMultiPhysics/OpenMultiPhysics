@@ -1619,10 +1619,7 @@ fn run_setup_cards(
                         )
                         .changed();
                     if ui.button("Browse…").clicked()
-                        && let Some(p) = rfd::FileDialog::new()
-                            .add_filter("State checkpoint", &["omps"])
-                            .set_file_name("state.omps")
-                            .save_file()
+                        && let Some(p) = viewkit::save_dialog("State checkpoint", &["omps"], "state.omps")
                     {
                         st.save_checkpoint_file = p.to_string_lossy().into_owned();
                         changed = true;
@@ -2051,10 +2048,7 @@ fn outputs_cards(
                         )
                         .changed();
                     if ui.button("Browse…").clicked()
-                        && let Some(p) = rfd::FileDialog::new()
-                            .add_filter("State checkpoint", &["omps"])
-                            .set_file_name("state.omps")
-                            .save_file()
+                        && let Some(p) = viewkit::save_dialog("State checkpoint", &["omps"], "state.omps")
                     {
                         st.save_checkpoint_file = p.to_string_lossy().into_owned();
                         changed = true;

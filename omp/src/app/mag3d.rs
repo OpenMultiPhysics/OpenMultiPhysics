@@ -1012,15 +1012,15 @@ impl MagOverlay3d {
     /// The scalar volume of the 3D domains in frame `frame_idx` for the traced presets (rebuilt when the frame, the quantity or
     /// the transfer function change).
     fn volume_media(&mut self, viz: &Mag3dViz, frame_idx: usize) -> Option<MediaInput> {
-        use std::hash::{Hash, Hasher};
         let shape = TfShape::Magnitude;
         self.volume.follow(shape);
-        let key = {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (viz.domains.as_ptr() as usize, viz.domains.len(), frame_idx, self.live_q as u8, self.volume.key(shape))
-                .hash(&mut h);
-            h.finish()
-        };
+        let key = super::viewkit::hash_value(&(
+            viz.domains.as_ptr() as usize,
+            viz.domains.len(),
+            frame_idx,
+            self.live_q as u8,
+            self.volume.key(shape),
+        ));
         if let Some((k, m)) = &self.media_cache
             && *k == key
         {

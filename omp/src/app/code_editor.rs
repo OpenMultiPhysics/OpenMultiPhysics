@@ -30,14 +30,7 @@ fn open_id() -> egui::Id {
 }
 
 fn state_id(project: &Project) -> egui::Id {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    project.name.hash(&mut h);
-    project.components.len().hash(&mut h);
-    for c in project.components.iter().take(4) {
-        c.id.hash(&mut h);
-        c.kind.hash(&mut h);
-    }
-    egui::Id::unique(("omp_code_editor_state", h.finish()))
+    egui::Id::unique(("omp_code_editor_state", viewkit::project_shape_hash(project)))
 }
 
 fn req_id() -> egui::Id {
@@ -54,13 +47,12 @@ struct Req {
 
 /// Whether the PLC / Code editor window is open.
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 /// Opens or closes the PLC / Code editor window.
 pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    ctx.request_repaint();
+    viewkit::set_window_open(ctx, open_id(), open);
 }
 
 /// Opens the PLC / Code editor window, optionally selecting the script `select`.
@@ -146,9 +138,7 @@ impl CodeEditorUi {
 }
 
 fn hash_str(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+    viewkit::hash_value(s)
 }
 
 fn line_count(s: &str) -> usize {
@@ -858,10 +848,7 @@ fn asset_editor_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Pr
         if ui.button("Export…").on_hover_text("Save source text to a file").clicked() {
             let s = &project.scripts[si];
             let ext = s.lang.extension();
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter(s.lang.label(), &[ext, "txt"])
-                .set_file_name(format!("{}.{ext}", s.name))
-                .save_file()
+            if let Some(path) = viewkit::save_dialog(s.lang.label(), &[ext, "txt"], format!("{}.{ext}", s.name))
             {
                 match std::fs::write(&path, &s.source) {
                     Ok(()) => st.set_ok(format!("Saved {}", path.display())),

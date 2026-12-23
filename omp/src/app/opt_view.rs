@@ -734,14 +734,11 @@ impl DesignSpaceView {
                         .add(icons::button(icons::ui::EXPORT, "Export CSV…"))
                         .on_hover_text("Save candidates table (all or Pareto) as CSV")
                         .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("CSV", &["csv"])
-                            .set_file_name(if self.tab == DsTab::Pareto {
+                        && let Some(path) = viewkit::save_dialog("CSV", &["csv"], if self.tab == DsTab::Pareto {
                                 "pareto_candidates.csv"
                             } else {
                                 "design_space_candidates.csv"
                             })
-                            .save_file()
                     {
                         let csv = build_candidates_csv(opt, self.tab == DsTab::Pareto && !opt.pareto_indices.is_empty());
                         self.export_status = Some(match std::fs::write(&path, csv) {
@@ -1622,14 +1619,11 @@ impl DesignSpaceView {
                             self.export_status = Some((true, "Copied candidates CSV to clipboard.".into()));
                         }
                         if ui.add(icons::button(icons::ui::EXPORT, "Save CSV…")).clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("CSV", &["csv"])
-                                .set_file_name(if self.table_pareto_only {
+                            && let Some(path) = viewkit::save_dialog("CSV", &["csv"], if self.table_pareto_only {
                                     "pareto_candidates.csv"
                                 } else {
                                     "all_candidates.csv"
                                 })
-                                .save_file()
                         {
                             let csv = build_candidates_csv(opt, self.table_pareto_only);
                             self.export_status = Some(match std::fs::write(&path, csv) {

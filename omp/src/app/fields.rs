@@ -382,10 +382,7 @@ impl FieldView {
 
         // values at the vertices of the stored mesh (cut planes and boundary surfaces)
         let data_key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&self.slices_for, self.freq, q as u8, us.shown.as_str()).hash(&mut h);
-            h.finish()
+            viewkit::hash_value(&(&self.slices_for, self.freq, q as u8, us.shown.as_str()))
         };
         if self.data.as_ref().is_none_or(|d| d.key != data_key) {
             let verts: Vec<[f64; 3]> = f.verts.iter().map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();

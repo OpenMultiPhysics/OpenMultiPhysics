@@ -20,6 +20,7 @@ use egui_plot::{
     Points,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Pan / zoom camera over canvas units.
 pub struct Cam {
@@ -529,18 +530,7 @@ pub fn legend_interactive(
 
         ui.horizontal(|ui| {
             ui.label("Colormap:");
-            let cur_name = if cfg.auto_cmap { "Auto" } else { cfg.cmap.name() };
-            egui::ComboBox::from_id_salt(id.with("cmap")).selected_text(cur_name).show_ui(ui, |ui| {
-                if ui.selectable_label(cfg.auto_cmap, "Auto").clicked() {
-                    cfg.auto_cmap = true;
-                }
-                for c in wbm::render::Colormap::ALL {
-                    if ui.selectable_label(!cfg.auto_cmap && cfg.cmap == c, c.name()).clicked() {
-                        cfg.auto_cmap = false;
-                        cfg.cmap = c;
-                    }
-                }
-            });
+            scale_cmap_combo(ui, id.with("cmap"), None, "Auto", cfg);
         });
 
         ui.add_space(super::theme::SP_XS);
@@ -624,37 +614,11 @@ pub fn phasor_text(z: [f32; 2], unit: &str) -> String {
 //  * counts are plain integers (`to_string`).
 // Input fields keep their precision (`omp::model::fmt_num`): they are not results.
 
-/// A number for tooltips, legends and on-screen labels: at most two decimal digits (0.5, 0.03,
-/// 1.23, 1234.57); scientific notation with a two-digit fraction below 0.01 and from 1e5
-/// (3.4e-3, 1.23e5), so small values do not show as 0. NaN shows as "–", infinities as "∞" / "-∞".
-pub fn fmt2(v: f64) -> String {
-    if v.is_nan() {
-        return "–".into();
-    }
-    if v.is_infinite() {
-        return if v > 0.0 { "∞".into() } else { "-∞".into() };
-    }
-    let a = v.abs();
-    if a == 0.0 {
-        return "0".into();
-    }
-    let sci = || {
-        let s = format!("{v:.2e}");
-        match s.split_once('e') {
-            Some((m, e)) => format!("{}e{e}", trim_zeros(m)),
-            None => s,
-        }
-    };
-    if a >= 1e5 || a < 1e-2 {
-        return sci();
-    }
-    let s = format!("{v:.2}");
-    // 99999.996 rounds to 100000.00: shown in scientific notation like every value from 1e5
-    if s.parse::<f64>().is_ok_and(|r| r.abs() >= 1e5) {
-        return sci();
-    }
-    trim_zeros(&s)
-}
+// A number for tooltips, legends and on-screen labels: at most two decimal digits (0.5, 0.03,
+// 1.23, 1234.57); scientific notation with a two-digit fraction below 0.01 and from 1e5
+// (3.4e-3, 1.23e5), so small values do not show as 0. NaN shows as "–", infinities as "∞" / "-∞".
+// Shared with the web front end (`omp_ui::num`).
+pub use omp_ui::num::fmt2;
 
 /// "1.50" -> "1.5", "2.00" -> "2", "-0.00" -> "0".
 fn trim_zeros(s: &str) -> String {
@@ -4338,4 +4302,94 @@ mod tests {
         assert!((q.x - (sc.x + 20.0)).abs() < 1e-5);
         assert!((q.y - (sc.y - 30.0)).abs() < 1e-5);
     }
+}
+
+/// Native "save as" dialog with one file type filter and a default file name; `None` when cancelled.
+pub fn save_dialog(
+    filter: impl Into<String>,
+    exts: &[impl ToString],
+    default_name: impl Into<String>,
+) -> Option<PathBuf> {
+    rfd::FileDialog::new().add_filter(filter, exts).set_file_name(default_name).save_file()
+}
+
+/// Combo box of the colormap of an optional choice: `None` (shown as `auto_label`) or one of the maps.
+pub fn colormap_option_combo(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    auto_label: &str,
+    cmap: &mut Option<omp::colormap::Colormap>,
+) {
+    let cur = cmap.map(|c| c.label()).unwrap_or(auto_label);
+    egui::ComboBox::from_id_salt(id_salt).selected_text(cur).width(width).show_ui(ui, |ui| {
+        ui.selectable_value(cmap, None, auto_label);
+        for c in omp::colormap::Colormap::ALL {
+            ui.selectable_value(cmap, Some(c), c.label());
+        }
+    });
+}
+
+/// Combo box of the colormap of a [`ColorScaleCfg`]: the automatic choice (shown as `auto_label`)
+/// or one of the maps; `width` is left to the combo box when `None`.
+pub fn scale_cmap_combo(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    width: Option<f32>,
+    auto_label: &str,
+    cfg: &mut ColorScaleCfg,
+) {
+    let cur = if cfg.auto_cmap { auto_label } else { cfg.cmap.name() };
+    let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(cur);
+    if let Some(w) = width {
+        combo = combo.width(w);
+    }
+    combo.show_ui(ui, |ui| {
+        if ui.selectable_label(cfg.auto_cmap, auto_label).clicked() {
+            cfg.auto_cmap = true;
+        }
+        for c in wbm::render::Colormap::ALL {
+            if ui.selectable_label(!cfg.auto_cmap && cfg.cmap == c, c.name()).clicked() {
+                cfg.auto_cmap = false;
+                cfg.cmap = c;
+            }
+        }
+    });
+}
+
+/// Whether the window whose open flag is stored under `id` in the context data is open.
+pub fn window_open(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
+}
+
+/// Stores the open flag of a window under `id` and repaints.
+pub fn set_window_open(ctx: &egui::Context, id: egui::Id, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(id, open));
+    ctx.request_repaint();
+}
+
+/// Hash of one value (a tuple hashes its fields in order), used as an in-memory cache key.
+pub fn hash_value<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
+    hash_with(|h| v.hash(h))
+}
+
+/// Hash of whatever `f` feeds into the hasher, used as an in-memory cache key.
+pub fn hash_with(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    f(&mut h);
+    h.finish()
+}
+
+/// Cache key of the identity of a model: its name, component count and the first four components.
+pub fn project_shape_hash(project: &omp::model::Project) -> u64 {
+    use std::hash::Hash;
+    hash_with(|h| {
+        project.name.hash(h);
+        project.components.len().hash(h);
+        for c in project.components.iter().take(4) {
+            c.id.hash(h);
+            c.kind.hash(h);
+        }
+    })
 }

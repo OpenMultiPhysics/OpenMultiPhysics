@@ -132,7 +132,7 @@ fn open_id() -> egui::Id {
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 pub fn set_open(ctx: &egui::Context, open: bool) {

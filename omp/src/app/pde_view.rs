@@ -144,13 +144,7 @@ impl PdeView {
         viewkit::section_header(ui, "Display", None);
         ui.horizontal_wrapped(|ui| {
             ui.label("Colormap");
-            let cur = self.cmap.map(|c| c.label()).unwrap_or("Default");
-            egui::ComboBox::from_id_salt("pde_cmap").selected_text(cur).width(110.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.cmap, None, "Default");
-                for c in Colormap::ALL {
-                    ui.selectable_value(&mut self.cmap, Some(c), c.label());
-                }
-            });
+            viewkit::colormap_option_combo(ui, "pde_cmap", 110.0, "Default", &mut self.cmap);
         });
         ui.checkbox(&mut self.fixed, "One color scale for the whole run");
     }
@@ -320,16 +314,7 @@ impl PdeView {
                                 }
                                 ui.toggle_value(&mut hdr_fixed, "Global scale")
                                     .on_hover_text("Use one color scale across all frames");
-                                let cmap_cur = hdr_cmap.map(|c| c.label()).unwrap_or("Auto");
-                                egui::ComboBox::from_id_salt("pde_hdr_cmap")
-                                    .selected_text(cmap_cur)
-                                    .width(96.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut hdr_cmap, None, "Auto");
-                                        for c in Colormap::ALL {
-                                            ui.selectable_value(&mut hdr_cmap, Some(c), c.label());
-                                        }
-                                    });
+                                viewkit::colormap_option_combo(ui, "pde_hdr_cmap", 96.0, "Auto", &mut hdr_cmap);
                                 if usable_fields.len() > 1 {
                                     let cur_lbl = usable_fields
                                         .iter()

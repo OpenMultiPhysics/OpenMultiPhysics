@@ -3384,10 +3384,7 @@ impl OmpApp {
             .button("Export glTF")
             .on_hover_text("Export the active case's 3D meshes and scalar vertex colors to binary glTF 2.0 (.glb)")
             .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("glTF 2.0 Binary", &["glb"])
-                .set_file_name(format!("{}.glb", d.title().replace(' ', "_")))
-                .save_file()
+            && let Some(path) = viewkit::save_dialog("glTF 2.0 Binary", &["glb"], format!("{}.glb", d.title().replace(' ', "_")))
         {
             let opts = omp::gltf_export::GlbOptions {
                 animate: d.results[ci].frames.len() > 1,
@@ -3478,10 +3475,7 @@ impl OmpApp {
                     }
                     let ext = if self.script_cli_mode { "sh" } else { "py" };
                     if ui.add(icons::button(ic::SAVE, format!("Save .{ext}…"))).clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter(if self.script_cli_mode { "Shell script" } else { "Python script" }, &[ext])
-                            .set_file_name(format!("{}_recorded.{ext}", d.title().replace(' ', "_")))
-                            .save_file()
+                        && let Some(path) = viewkit::save_dialog(if self.script_cli_mode { "Shell script" } else { "Python script" }, &[ext], format!("{}_recorded.{ext}", d.title().replace(' ', "_")))
                     {
                         match std::fs::write(&path, script.as_bytes()) {
                             Ok(()) => self.script_status = format!("Saved {}", path.display()),

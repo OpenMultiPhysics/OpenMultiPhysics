@@ -2546,7 +2546,7 @@ impl Assistant {
                     let md = trace::render_markdown(t);
                     let dflt = format!("trace_{}.md", t.id);
                     if let Some(path) =
-                        rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name(dflt).save_file()
+                        viewkit::save_dialog("Markdown", &["md"], dflt)
                     {
                         match std::fs::write(&path, md.as_bytes()) {
                             Ok(()) => {
@@ -2564,7 +2564,7 @@ impl Assistant {
                 {
                     let dflt = format!("trace_{}.json", t.id);
                     if let Some(path) =
-                        rfd::FileDialog::new().add_filter("Agent Trace JSON", &["json"]).set_file_name(dflt).save_file()
+                        viewkit::save_dialog("Agent Trace JSON", &["json"], dflt)
                     {
                         let res = serde_json::to_string_pretty(t)
                             .map_err(|e| format!("serialize trace: {e}"))

@@ -16,7 +16,7 @@ use eframe::egui::{
     text::{LayoutJob, TextFormat},
     vec2,
 };
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::Arc;
 
 /// Target of a link the user clicked.
@@ -186,9 +186,7 @@ fn cached_headings(text: &str) -> Vec<(u8, String)> {
 }
 
 fn cached(ctx: &egui::Context, text: &str) -> Arc<Vec<Block>> {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    let key = egui::Id::unique(("omp_markdown_cache", h.finish()));
+    let key = egui::Id::unique(("omp_markdown_cache", super::viewkit::hash_value(text)));
     if let Some(b) = ctx.data_mut(|d| d.get_temp::<Arc<Vec<Block>>>(key)) {
         return b;
     }

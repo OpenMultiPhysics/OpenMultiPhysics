@@ -18,14 +18,7 @@ fn open_id() -> egui::Id {
 }
 
 fn state_id(project: &Project) -> egui::Id {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    project.name.hash(&mut h);
-    project.components.len().hash(&mut h);
-    for c in project.components.iter().take(4) {
-        c.id.hash(&mut h);
-        c.kind.hash(&mut h);
-    }
-    egui::Id::unique(("omp_tables_window_state", h.finish()))
+    egui::Id::unique(("omp_tables_window_state", viewkit::project_shape_hash(project)))
 }
 
 fn req_id() -> egui::Id {
@@ -44,12 +37,11 @@ struct Req {
 
 /// Whether the Tables window is open.
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    ctx.request_repaint();
+    viewkit::set_window_open(ctx, open_id(), open);
 }
 
 /// Opens the window, optionally selecting the table `select`.
@@ -1518,7 +1510,7 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
         }
         if ui.button("Export CSV…").clicked()
             && let Some(path) =
-                rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(format!("{}.csv", t.name)).save_file()
+                viewkit::save_dialog("CSV", &["csv"], format!("{}.csv", t.name))
         {
             match std::fs::write(&path, t.to_csv()) {
                 Ok(()) => st.set_ok(format!("Saved {}", path.display())),

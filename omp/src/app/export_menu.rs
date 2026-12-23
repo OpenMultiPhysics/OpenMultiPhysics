@@ -158,12 +158,11 @@ fn open_id() -> egui::Id {
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(open_id())).unwrap_or(false)
+    viewkit::window_open(ctx, open_id())
 }
 
 pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    ctx.request_repaint();
+    viewkit::set_window_open(ctx, open_id(), open);
 }
 
 /// Opens the window on the tab of `kind`.
@@ -880,7 +879,7 @@ fn start(
         ExportKind::Pyomp => return,
     };
     let dflt = format!("{stem}{suffix}");
-    let Some(path) = rfd::FileDialog::new().add_filter(filter_name, exts).set_file_name(dflt).save_file() else {
+    let Some(path) = viewkit::save_dialog(filter_name, exts, dflt) else {
         return;
     };
     let answer: Answer = Arc::new(Mutex::new(None));

@@ -1293,25 +1293,7 @@ impl SensorView {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Colormap:");
-                        let name =
-                            if self.depth_scale.auto_cmap { "Turbo (default)" } else { self.depth_scale.cmap.name() };
-                        egui::ComboBox::from_id_salt("depth_cmap_pop").selected_text(name).show_ui(ui, |ui| {
-                            if ui.selectable_label(self.depth_scale.auto_cmap, "Turbo (default)").clicked() {
-                                self.depth_scale.auto_cmap = true;
-                            }
-                            for c in Colormap::ALL {
-                                if ui
-                                    .selectable_label(
-                                        !self.depth_scale.auto_cmap && self.depth_scale.cmap == c,
-                                        c.name(),
-                                    )
-                                    .clicked()
-                                {
-                                    self.depth_scale.auto_cmap = false;
-                                    self.depth_scale.cmap = c;
-                                }
-                            }
-                        });
+                        viewkit::scale_cmap_combo(ui, "depth_cmap_pop", None, "Turbo (default)", &mut self.depth_scale);
                     });
                     ui.checkbox(&mut self.depth_scale.manual, "Manual depth clamp [m]");
                     if self.depth_scale.manual {
@@ -2329,7 +2311,7 @@ impl SensorView {
             comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let default_file = format!("{safe_name}_frame_{frame_idx:04}.png");
         let Some(path) =
-            rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name(&default_file).save_file()
+            viewkit::save_dialog("PNG image", &["png"], &default_file)
         else {
             return;
         };
@@ -2348,7 +2330,7 @@ impl SensorView {
             comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let default_file = format!("{safe_name}_scan_{scan_idx:04}.csv");
         let Some(path) =
-            rfd::FileDialog::new().add_filter("CSV point cloud", &["csv"]).set_file_name(&default_file).save_file()
+            viewkit::save_dialog("CSV point cloud", &["csv"], &default_file)
         else {
             return;
         };
@@ -2371,7 +2353,7 @@ impl SensorView {
             comp.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
         let default_file = format!("{safe_name}_scan_{scan_idx:04}.ply");
         let Some(path) =
-            rfd::FileDialog::new().add_filter("PLY point cloud", &["ply"]).set_file_name(&default_file).save_file()
+            viewkit::save_dialog("PLY point cloud", &["ply"], &default_file)
         else {
             return;
         };

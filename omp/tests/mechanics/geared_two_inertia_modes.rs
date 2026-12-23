@@ -34,6 +34,6 @@ fn geared_two_inertia_modes() {
     assert!(r.modes.len() >= 2, "{} modes", r.modes.len());
     for k in 0..2 {
         let f = w[k] / (2.0 * std::f64::consts::PI);
-        assert!(rel(r.modes[k].freq, f) < 5e-3, "mode {k}: {} Hz vs {f}", r.modes[k].freq);
+        assert_rel_below(r.modes[k].freq, f, 5e-3, &format!("mode {k}"));
     }
 }

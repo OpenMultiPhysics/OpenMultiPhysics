@@ -39,17 +39,13 @@ fn spline_guides_on_moving_carriers() {
     let n_force = big_m * m * g * phi.cos() / denom;
     let (xw, vw, aw) =
         (last(&r, "Wedge", "position x") - 0.6, last(&r, "Wedge", "velocity x"), last(&r, "Wedge", "acceleration x"));
-    assert!(
-        rel(-xw, 0.5 * a_wedge * t * t) < 4e-3,
-        "wedge displacement {xw} m vs -A t^2/2 = {}",
-        -0.5 * a_wedge * t * t
-    );
-    assert!(rel(-vw, a_wedge * t) < 4e-3, "wedge speed {vw} m/s vs -A t = {}", -a_wedge * t);
-    assert!(rel(-aw, a_wedge) < 2e-3, "wedge acceleration {aw} vs -{a_wedge}");
+    assert_rel_below(-xw, 0.5 * a_wedge * t * t, 4e-3, "wedge displacement vs -A t^2/2");
+    assert_rel_below(-vw, a_wedge * t, 4e-3, "wedge speed vs -A t");
+    assert_rel_below(-aw, a_wedge, 2e-3, "wedge acceleration vs -A");
     let (xb, zb) = (last(&r, "Bead", "position x"), last(&r, "Bead", "position z"));
     // distance along the track: the horizontal motion of the bead relative to the wedge over cos(phi)
     let s = (xb - xw) / phi.cos();
-    assert!(rel(s, 0.5 * a_rel * t * t) < 4e-3, "distance along the track {s} m vs a t^2/2 = {}", 0.5 * a_rel * t * t);
+    assert_rel_below(s, 0.5 * a_rel * t * t, 4e-3, "distance along the track vs a t^2/2");
     assert!((zb + s * phi.sin()).abs() < 1e-3, "bead off the track: z = {zb} m vs {}", -s * phi.sin());
     // horizontal momentum and energy
     let (vbx, vbz) = (last(&r, "Bead", "velocity x"), last(&r, "Bead", "velocity z"));
@@ -66,7 +62,7 @@ fn spline_guides_on_moving_carriers() {
         (fx * phi.cos() - fz * phi.sin()).abs() < 1e-3 * n_force,
         "joint force ({fx}, {fz}) N has a component along the track"
     );
-    assert!(rel(fx.hypot(fz), n_force) < 2e-3, "joint force {} N vs N = {n_force}", fx.hypot(fz));
+    assert_rel_below(fx.hypot(fz), n_force, 2e-3, "joint force vs N");
     assert!(fx < 0.0 && fz < 0.0, "the bead presses the wedge back and down: ({fx}, {fz}) N");
     assert!((fx - big_m * aw).abs() < 2e-3 * n_force, "joint force Fx = {fx} N vs M a_wedge = {}", big_m * aw);
     assert!(last(&r, "Track", "constraint violation").abs() < 1e-5, "track constraint violation");
@@ -114,7 +110,12 @@ fn spline_guides_on_moving_carriers() {
     }
     // the carrier recoils: m_c * dx_c = -m_f * dx_f
     let (dxc, dxf) = (xc[n - 1] - xc[0], xf[n - 1] - xf[0]);
-    assert!(rel(mc * dxc, -mf * dxf) < 1e-4, "recoil {dxc} m vs follower travel {dxf} m");
+    assert_rel_below(
+        mc * dxc,
+        -mf * dxf,
+        1e-4,
+        &format!("carrier momentum mc·dxc vs −mf·dxf (dxc = {dxc} m, dxf = {dxf} m)"),
+    );
     assert!(dxf > 0.0 && dxc < 0.0, "the carrier moves against the follower: {dxc}, {dxf}");
     assert!(channel(&r, "Path", "constraint violation").iter().all(|v| v.abs() < 1e-5), "path constraint violation");
 }

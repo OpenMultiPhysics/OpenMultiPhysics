@@ -37,7 +37,7 @@ fn gear_pair_kinematics() {
     let r = run(&p, 0);
     for (name, w) in [("GearA", wa), ("GearB", wb)] {
         let x = last(&r, name, "angular velocity z");
-        assert!(rel(x, w) < 5e-3, "{name}: ω = {x} vs {w}");
+        assert_rel_below(x, w, 5e-3, &format!("{name}: ω"));
     }
     let ke = channel(&r, "Energy", "kinetic energy (bodies)");
     let drift = ke.iter().fold(0.0f64, |a, e| a.max((e - ke[0]).abs()));

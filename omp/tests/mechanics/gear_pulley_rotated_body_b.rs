@@ -53,7 +53,7 @@ fn gear_pulley_rotated_body_b() {
             let r = run(&p, 0);
             for (name, w) in [("GearA", wa), ("GearB", wb)] {
                 let x = last(&r, name, "angular velocity z");
-                assert!(rel(x, w) < 1e-3, "{kind}, B rotated by {rot:?}: {name} ω = {x} vs {w}");
+                assert_rel_below(x, w, 1e-3, &format!("{kind}, B rotated by {rot:?}: {name} ω"));
             }
             let ke = channel(&r, "Energy", "kinetic energy (bodies)");
             let drift = ke.iter().fold(0.0f64, |m, e| m.max((e - ke[0]).abs()));

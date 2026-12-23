@@ -42,7 +42,7 @@ fn bushing_mate_twist_torque() {
     let tz = last(&r, "Mount", "bushing Tz (local)");
     let fz = last(&r, "Mount", "bushing Fz (local)");
     let yaw = last(&r, "Block", "orientation yaw (Z)").to_radians();
-    assert!(rel(yaw, t / krz) < 1e-2, "twist {yaw} rad vs {}", t / krz);
-    assert!(rel(tz.abs(), t) < 1e-2, "bushing torque {tz} N·m vs {t}");
-    assert!(rel(fz.abs(), m * g) < 1e-2, "bushing force {fz} N vs weight {}", m * g);
+    assert_rel_below(yaw, t / krz, 1e-2, "twist");
+    assert_rel_below(tz.abs(), t, 1e-2, "bushing torque");
+    assert_rel_below(fz.abs(), m * g, 1e-2, "bushing force vs weight");
 }

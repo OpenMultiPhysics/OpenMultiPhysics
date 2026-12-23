@@ -12,6 +12,7 @@
 //!   (ISO 281 roller-bearing rating life L_10 = (C/P)^(10/3)).
 //! - W. Kruhöffer & J. Loos, *Tribol. Trans.* 60(3), 516–529, 2017 (WEC sliding energy density).
 
+use crate::common::assert_rel_below;
 use omp::drivetrain::actuator::{ActuatorReducer, MotorThermalModel, simulate_actuator_duty_cycle};
 use omp::drivetrain::excavation::{BladeTool, SoilProps, mckyes_ali_3d_force, simulate_dig_cycle};
 use omp::drivetrain::wind_wec::{
@@ -34,7 +35,7 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let res_2d = mckyes_ali_3d_force(&soil, &wide);
     let kp = (45.0_f64 + 15.0).to_radians().tan().powi(2);
     let exact_2d = 0.5 * soil.unit_weight_n_m3() * wide.width_m * wide.depth_m.powi(2) * kp;
-    assert!((res_2d.horizontal_draft_n - exact_2d).abs() / exact_2d < 1e-4);
+    assert_rel_below(res_2d.horizontal_draft_n, exact_2d, 1e-4, "2D passive horizontal draft");
     assert!((res_2d.failure_angle_beta_deg - 30.0).abs() < 0.05);
 
     // Independent textbook benchmark 1: Coulomb (1776) passive earth-pressure coefficient with wall
@@ -51,18 +52,8 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let res_coulomb = mckyes_ali_3d_force(&soil_fric, &wall_1m);
     let p_coulomb_exact = 0.5 * soil_fric.unit_weight_n_m3() * wall_1m.width_m * wall_1m.depth_m.powi(2) * kp_coulomb;
     let fh_coulomb_exact = p_coulomb_exact * del_r.cos();
-    assert!(
-        (res_coulomb.total_force_n - p_coulomb_exact).abs() / p_coulomb_exact < 1e-3,
-        "Coulomb passive total force {} vs exact {}",
-        res_coulomb.total_force_n,
-        p_coulomb_exact
-    );
-    assert!(
-        (res_coulomb.horizontal_draft_n - fh_coulomb_exact).abs() / fh_coulomb_exact < 1e-3,
-        "Coulomb passive horizontal force {} vs exact {}",
-        res_coulomb.horizontal_draft_n,
-        fh_coulomb_exact
-    );
+    assert_rel_below(res_coulomb.total_force_n, p_coulomb_exact, 1e-3, "Coulomb passive total force");
+    assert_rel_below(res_coulomb.horizontal_draft_n, fh_coulomb_exact, 1e-3, "Coulomb passive horizontal force");
 
     // Independent textbook benchmark 2: Rankine cohesive-frictional (c-phi) soil with surcharge
     // (phi = 30 deg -> K_p = 3, c = 10 kPa, q = 5 kPa, gamma = 1800*9.81 = 17658 N/m^3, d = 1.0 m):
@@ -71,12 +62,7 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let res_cphi = mckyes_ali_3d_force(&soil_cphi, &wall_1m);
     let pp_per_m = 0.5 * soil_cphi.unit_weight_n_m3() * kp + 5_000.0 * kp + 2.0 * 10_000.0 * kp.sqrt();
     let exact_cphi = pp_per_m * wall_1m.width_m;
-    assert!(
-        (res_cphi.horizontal_draft_n - exact_cphi).abs() / exact_cphi < 1e-3,
-        "Rankine c-phi passive force {} vs exact {}",
-        res_cphi.horizontal_draft_n,
-        exact_cphi
-    );
+    assert_rel_below(res_cphi.horizontal_draft_n, exact_cphi, 1e-3, "Rankine c-phi passive force");
 
     // Narrow 3D blade has higher effective dimensionless force factor N_gamma than infinite 2D wall
     let narrow = BladeTool { width_m: 0.4, ..wide };
@@ -94,8 +80,8 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let v_step1 = 0.5 * (0.0 + 0.3) * 0.5 * (0.0 + 1.2) * 2.2; // trapezoidal swept volume in step 1 = 0.198 m^3
     let v_step2 = v_step1 + 0.3 * 1.2 * 2.2; // swept volume in step 2 = 0.990 m^3
     let expected_lift_j = 0.5 * (v_step2 * loam.rho_kg_m3 * loam.gravity_mps2 * 1.0) * 1.0;
-    assert!((sum.cutting_energy_j - expected_cut_j).abs() / expected_cut_j < 1e-9);
-    assert!((sum.lifting_energy_j - expected_lift_j).abs() / expected_lift_j < 1e-9);
+    assert_rel_below(sum.cutting_energy_j, expected_cut_j, 1e-9, "cutting energy");
+    assert_rel_below(sum.lifting_energy_j, expected_lift_j, 1e-9, "lifting energy");
     assert!((sum.total_mechanical_energy_j - (expected_cut_j + expected_lift_j)).abs() < 1e-6);
     assert!((sum.electrical_battery_energy_j - (expected_cut_j + expected_lift_j) / 0.80).abs() < 1e-6);
 }
@@ -114,7 +100,7 @@ fn kaimal_psd_integral_and_wec_sliding_energy() {
         let fb = f_min * (log_step * (i + 1) as f64).exp();
         variance += kaimal_psd_u(0.5 * (fa + fb), v_hub, l_u, sigma) * (fb - fa);
     }
-    assert!((variance - sigma * sigma).abs() / (sigma * sigma) < 2e-3);
+    assert_rel_below(variance, sigma * sigma, 2e-3, "Kaimal spectrum variance vs sigma^2");
 
     // Synthesized wind record has mean near V_hub and bounded positive turbulence
     let ws = synthesize_kaimal_wind(&KaimalWindParams::default(), 60.0, 0.05);
@@ -136,12 +122,7 @@ fn kaimal_psd_integral_and_wec_sliding_energy() {
     let e_star = 207.0e9 / (2.0 * (1.0 - 0.30_f64.powi(2)));
     let p0_johnson = ((10_000.0 / 0.020) * e_star / (std::f64::consts::PI * 0.010)).sqrt();
     let p0_got = hertz_max_pressure_pa(&spec_flat, 10_000.0);
-    assert!(
-        (p0_got - p0_johnson).abs() / p0_johnson < 1e-4,
-        "Hertz line-contact pressure {:.4e} Pa vs Johnson Eq. (4.39) {:.4e} Pa",
-        p0_got,
-        p0_johnson
-    );
+    assert_rel_below(p0_got, p0_johnson, 1e-4, "Hertz line-contact pressure vs Johnson Eq. (4.39)");
 
     // Independent ISO 281 roller-bearing rating life benchmark (Harris & Kotzalas, Ch. 11):
     // C = 350 kN, constant radial load P = 35 kN (C/P = 10) at 1500 rpm =>
@@ -151,18 +132,8 @@ fn kaimal_psd_integral_and_wec_sliding_energy() {
     let (_, sum_s) = simulate_wec_transient(&spec, &hist_iso);
     let l10_exact = 10.0_f64.powf(10.0 / 3.0);
     let l10h_exact = 1.0e6 * l10_exact / (60.0 * 1500.0);
-    assert!(
-        (sum_s.iso281_l10_mrev - l10_exact).abs() / l10_exact < 1e-6,
-        "ISO 281 L10 {} vs exact {} Mrev",
-        sum_s.iso281_l10_mrev,
-        l10_exact
-    );
-    assert!(
-        (sum_s.iso281_l10_hours - l10h_exact).abs() / l10h_exact < 1e-6,
-        "ISO 281 L10h {} vs exact {} h",
-        sum_s.iso281_l10_hours,
-        l10h_exact
-    );
+    assert_rel_below(sum_s.iso281_l10_mrev, l10_exact, 1e-6, "ISO 281 L10");
+    assert_rel_below(sum_s.iso281_l10_hours, l10h_exact, 1e-6, "ISO 281 L10h");
     // Steady rolling under 35 kN yields typical cylindrical-roller Hertz pressure ~0.8-1.5 GPa
     // and sliding energy density E_f = mu * p_0 * v_slip * T
     assert!(
@@ -171,7 +142,7 @@ fn kaimal_psd_integral_and_wec_sliding_energy() {
         sum_s.peak_hertz_pressure_pa
     );
     let exact_ef = spec.friction_coeff * sum_s.peak_hertz_pressure_pa * 0.2 * 1.0;
-    assert!((sum_s.total_frictional_energy_density_j_m2 - exact_ef).abs() / exact_ef < 1e-10);
+    assert_rel_below(sum_s.total_frictional_energy_density_j_m2, exact_ef, 1e-10, "total frictional energy density");
 
     let hist_lvrt: Vec<_> = (0..=100).map(|k| (0.01 * k as f64, 65_000.0, 1.8, 1500.0)).collect();
     let (_, sum_f) = simulate_wec_transient(&spec, &hist_lvrt);

@@ -19,6 +19,6 @@ fn torsional_damper_decay() {
         p.study.solver = Some(solver);
         let w = last(&run(&p, 0), "Disc", "speed");
         let exact = w0 * (-c / j * 1.0f64).exp();
-        assert!(rel(w, exact) < 1e-2, "{solver:?}: ω(1 s) = {w} vs {exact}");
+        assert_rel_below(w, exact, 1e-2, &format!("{solver:?}: ω(1 s)"));
     }
 }

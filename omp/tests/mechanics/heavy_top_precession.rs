@@ -44,6 +44,6 @@ fn heavy_top_precession() {
     }
     let rate = psi.last().unwrap() / res.time.last().unwrap();
     let dip = z.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-    assert!(rel(rate, om) < 1e-2, "precession {rate} rad/s vs {om}");
+    assert_rel_below(rate, om, 1e-2, "precession");
     assert!(dip < 0.01 * l, "nutation: the axis leaves the horizontal by {dip} m");
 }

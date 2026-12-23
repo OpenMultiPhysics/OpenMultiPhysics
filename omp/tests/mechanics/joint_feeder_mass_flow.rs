@@ -64,7 +64,7 @@ fn feeder_conveys_parts_at_the_commanded_speed_and_mass_flow() {
         let v1 = channel(&r, "Part 1", "velocity x");
         for (t, v) in r.time.iter().zip(&v1) {
             if *t >= t_end - 1.0 {
-                assert!(rel(*v, vx) < 1e-3, "vx = {vx}: Part 1 moves at {v} m/s at t = {t} s");
+                assert_rel_below(*v, vx, 1e-3, &format!("Part 1 speed at t = {t} s"));
             }
         }
         // the three parts cross the plane one pitch / v_x apart: mass flow
@@ -79,15 +79,12 @@ fn feeder_conveys_parts_at_the_commanded_speed_and_mass_flow() {
         );
         let m_dot = M_PART / (0.5 * (dt21 + dt32));
         let m_dot_exact = M_PART * vx / PITCH;
-        assert!(
-            rel(m_dot, m_dot_exact) < 1.5e-2,
-            "vx = {vx}: mass flow {m_dot} kg/s vs m v / pitch = {m_dot_exact} kg/s"
-        );
+        assert_rel_below(m_dot, m_dot_exact, 1.5e-2, &format!("vx = {vx}: mass flow vs m v / pitch [kg/s]"));
         flows.push(m_dot);
     }
     // proportional to the commanded speed
-    assert!(rel(flows[1] / flows[0], 2.0) < 2e-2, "mass flow ratio 0.2 / 0.1 m/s: {}", flows[1] / flows[0]);
-    assert!(rel(flows[2] / flows[0], 3.0) < 2e-2, "mass flow ratio 0.3 / 0.1 m/s: {}", flows[2] / flows[0]);
+    assert_rel_below(flows[1] / flows[0], 2.0, 2e-2, "mass flow ratio 0.2 / 0.1 m/s");
+    assert_rel_below(flows[2] / flows[0], 3.0, 2e-2, "mass flow ratio 0.3 / 0.1 m/s");
 }
 
 #[test]

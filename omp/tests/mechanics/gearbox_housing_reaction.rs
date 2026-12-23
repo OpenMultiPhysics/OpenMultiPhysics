@@ -98,14 +98,14 @@ fn gearbox_housing_reaction_parallel() {
         check_torques(&r, tau);
         let expect = T_LOAD * (1.0 - tau);
         let hx = last(&r, "Gb", "reaction torque on housing x");
-        assert!(rel(hx, expect) < 1e-3, "τ = {tau}: housing torque {hx} N·m vs T_L·(1 − τ) = {expect}");
+        assert_rel_below(hx, expect, 1e-3, &format!("τ = {tau}: housing torque vs T_L·(1 − τ)"));
         for ax in ["y", "z"] {
             let h = last(&r, "Gb", &format!("reaction torque on housing {ax}"));
             assert!(h.abs() < 1e-3, "τ = {tau}: housing torque {ax} = {h} N·m, expected 0");
         }
         // the weld carries the housing torque
         let tw = last(&r, "Weld", "reaction |T|");
-        assert!(rel(tw, expect.abs()) < 1e-3, "τ = {tau}: weld torque {tw} N·m vs {}", expect.abs());
+        assert_rel_below(tw, expect.abs(), 1e-3, &format!("τ = {tau}: weld torque"));
     }
 }
 
@@ -122,5 +122,5 @@ fn gearbox_housing_reaction_angled() {
     assert!((hy - ey).abs() < 1e-3 * T_LOAD.abs(), "housing torque y {hy} N·m vs T_L = {ey}");
     assert!(hz.abs() < 1e-3, "housing torque z {hz} N·m, expected 0");
     let tw = last(&r, "Weld", "reaction |T|");
-    assert!(rel(tw, ex.hypot(ey)) < 1e-3, "weld torque {tw} N·m vs {}", ex.hypot(ey));
+    assert_rel_below(tw, ex.hypot(ey), 1e-3, "weld torque");
 }

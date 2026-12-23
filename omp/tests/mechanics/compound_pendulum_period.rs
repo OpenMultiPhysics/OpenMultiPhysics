@@ -42,5 +42,5 @@ fn compound_pendulum_period() {
     // I about the hinge: m(l² + w²)/12 + m(l/2)²; finite amplitude correction 1 + θ²/16
     let io_over_m = (l * l + w * w) / 12.0 + 0.25 * l * l;
     let t_exact = 2.0 * std::f64::consts::PI * (io_over_m / (9.81 * 0.5 * l)).sqrt() * (1.0 + th * th / 16.0);
-    assert!(rel(t_num, t_exact) < 5e-3, "{t_num} vs {t_exact}");
+    assert_rel_below(t_num, t_exact, 5e-3, "period");
 }

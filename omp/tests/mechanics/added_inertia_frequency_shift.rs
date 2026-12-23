@@ -70,15 +70,15 @@ fn added_mass_lowers_spring_frequency() {
     let cross = zero_crossings(&r.time, &z);
     assert!(cross.len() >= 6, "too few oscillations");
     for c in cross.windows(2) {
-        assert!(
-            rel(c[1] - c[0], half) < 1e-3,
-            "half period {} s vs π/√(k/(M + m_a)) = {half} s (without m_a: {})",
+        assert_rel_below(
             c[1] - c[0],
-            std::f64::consts::PI / (k / m0).sqrt()
+            half,
+            1e-3,
+            &format!("half period vs π/√(k/(M + m_a)) (without m_a: {})", std::f64::consts::PI / (k / m0).sqrt()),
         );
     }
     let amp = z.iter().fold(0.0f64, |a, x| a.max(x.abs()));
-    assert!(rel(amp, v0 / w) < 5e-3, "amplitude {amp} m vs v₀/ω = {}", v0 / w);
+    assert_rel_below(amp, v0 / w, 5e-3, "amplitude vs v₀/ω");
 }
 
 #[test]
@@ -124,13 +124,13 @@ fn added_moment_of_inertia_lowers_torsional_frequency() {
     let cross = zero_crossings(&r.time, &th);
     assert!(cross.len() >= 4, "too few oscillations");
     for c in cross.windows(2) {
-        assert!(
-            rel(c[1] - c[0], half) < 1e-3,
-            "half period {} s vs π/√(k/(J + J_a)) = {half} s (without J_a: {})",
+        assert_rel_below(
             c[1] - c[0],
-            std::f64::consts::PI / (kt / j0).sqrt()
+            half,
+            1e-3,
+            &format!("half period vs π/√(k/(J + J_a)) (without J_a: {})", std::f64::consts::PI / (kt / j0).sqrt()),
         );
     }
     let amp = th.iter().fold(0.0f64, |a, x| a.max(x.abs()));
-    assert!(rel(amp, w0 / w) < 5e-3, "amplitude {amp} rad vs θ̇₀/ω = {}", w0 / w);
+    assert_rel_below(amp, w0 / w, 5e-3, "amplitude vs θ̇₀/ω");
 }

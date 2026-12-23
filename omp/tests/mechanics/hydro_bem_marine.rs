@@ -14,6 +14,7 @@
 //! - J. N. Newman, *Marine Hydrodynamics*, MIT Press, 1977 (long-wave hydrostatic heave RAO
 //!   |xi_3 / A| -> 1 and resonant single-DOF heave RAO response).
 
+use crate::common::assert_rel_below;
 use num_complex::Complex64;
 use omp::hydro::bem::{
     BemConfig, WettedMesh, compute_hydrostatics, morison_cylinder_force_per_length, newman_qtf_slow_drift,
@@ -103,10 +104,10 @@ fn floating_hemisphere_hydrostatics_hulme_haskind_and_drift() {
     let v_exact = (2.0 / 3.0) * PI * r.powi(3);
     let awp_exact = PI * r * r;
     let c33_exact = rho * g * awp_exact;
-    assert!((hydro.displaced_volume - v_exact).abs() / v_exact < 0.025);
-    assert!((hydro.waterplane_area - awp_exact).abs() / awp_exact < 0.025);
+    assert_rel_below(hydro.displaced_volume, v_exact, 0.025, "displaced volume");
+    assert_rel_below(hydro.waterplane_area, awp_exact, 0.025, "waterplane area");
     assert!((hydro.center_of_buoyancy[2] - (-0.375 * r)).abs() < 0.04);
-    assert!((hydro.c33 - c33_exact).abs() / c33_exact < 0.025);
+    assert_rel_below(hydro.c33, c33_exact, 0.025, "c33");
     assert!((hydro.gm_transverse - 1.0).abs() < 0.03);
 
     // 2. Large-angle GZ(phi) on half-submerged sphere with CoG at z = -1 m => GZ = GM * sin(phi) = sin(phi)
@@ -170,12 +171,7 @@ fn floating_hemisphere_hydrostatics_hulme_haskind_and_drift() {
     for idx in [2usize, 3] {
         let pt = &res.points[idx];
         let b33_hk = (pt.omega.powi(3) / (2.0 * rho * g.powi(3))) * pt.excitation_haskind[2].norm_sqr();
-        assert!(
-            (pt.damping[2][2] - b33_hk).abs() / b33_hk < 0.025,
-            "Haskind B33 mismatch: bem={} vs hk={}",
-            pt.damping[2][2],
-            b33_hk
-        );
+        assert_rel_below(pt.damping[2][2], b33_hk, 0.025, "Haskind B33: bem vs hk");
         let diff_exc =
             (pt.excitation_haskind[2] - pt.excitation_direct[2]).norm() / pt.excitation_haskind[2].norm().max(1.0);
         assert!(diff_exc < 0.03, "Haskind vs direct diffraction mismatch = {diff_exc}");
@@ -217,10 +213,7 @@ fn vertical_cylinder_maccamy_fuchs_diffraction_and_havelock_mean_drift() {
     let fx_mf_exact = (4.0 * rho * g / (k * k * hankel2_prime(1, ka).norm())) * (1.0 - (-k * draft).exp());
     let fx_bem = pt.excitation_haskind[0].norm();
     // 6% tolerance covers flat-panel polygonalization (20 azimuthal segments) of the circular wall.
-    assert!(
-        (fx_bem - fx_mf_exact).abs() / fx_mf_exact < 0.06,
-        "MacCamy-Fuchs surge excitation at ka=1.0: BEM {fx_bem:.1} N/m vs exact {fx_mf_exact:.1} N/m"
-    );
+    assert_rel_below(fx_bem, fx_mf_exact, 0.06, "MacCamy-Fuchs surge excitation at ka=1.0: BEM vs exact [N/m]");
 
     let mut sum_havelock = 0.0;
     for m in 0..10 {
@@ -232,10 +225,7 @@ fn vertical_cylinder_maccamy_fuchs_diffraction_and_havelock_mean_drift() {
     assert!((fd_nd_exact - 0.66493).abs() < 1e-4);
     let fd_nd_bem = pt.mean_drift_fixed_surge_sway_yaw[0] / (rho * g * a);
     // 10% tolerance covers 560-panel discretization and finite-draft truncation (exp(-kd) = 0.0067).
-    assert!(
-        (fd_nd_bem - fd_nd_exact).abs() / fd_nd_exact < 0.10,
-        "Havelock (1940) mean surge drift F_d/(rho*g*a*A^2) at ka=1.0: BEM {fd_nd_bem:.4} vs exact {fd_nd_exact:.4}"
-    );
+    assert_rel_below(fd_nd_bem, fd_nd_exact, 0.10, "Havelock (1940) mean surge drift F_d/(rho*g*a*A^2) at ka=1.0: BEM");
     // Symmetry: zero mean sway drift and zero mean yaw drift moment for head waves (beta = 0)
     assert!(pt.mean_drift_fixed_surge_sway_yaw[1].abs() < 1e-4 * pt.mean_drift_fixed_surge_sway_yaw[0]);
     assert!(pt.mean_drift_fixed_surge_sway_yaw[2].abs() < 1e-4 * a * pt.mean_drift_fixed_surge_sway_yaw[0]);
@@ -250,18 +240,8 @@ fn oc4_semisub_morison_and_catenary_mooring() {
     //   V    = pi * (3.25^2 * 20 + 3 * (6.0^2 * 14 + 12.0^2 * 6)) = 13556.76 m^3
     let awp_exact = PI * (3.25_f64.powi(2) + 3.0 * 6.0_f64.powi(2));
     let vol_exact = PI * (3.25_f64.powi(2) * 20.0 + 3.0 * (6.0_f64.powi(2) * 14.0 + 12.0_f64.powi(2) * 6.0));
-    assert!(
-        (hydro.waterplane_area - awp_exact).abs() / awp_exact < 0.015,
-        "OC4 Awp={} vs {}",
-        hydro.waterplane_area,
-        awp_exact
-    );
-    assert!(
-        (hydro.displaced_volume - vol_exact).abs() / vol_exact < 0.015,
-        "OC4 V={} vs {}",
-        hydro.displaced_volume,
-        vol_exact
-    );
+    assert_rel_below(hydro.waterplane_area, awp_exact, 0.015, "OC4 Awp");
+    assert_rel_below(hydro.displaced_volume, vol_exact, 0.015, "OC4 V");
     assert!(hydro.gm_transverse > 1.0);
 
     // Morison force orthogonal to member axis: parallel flow exerts 0 force; transverse checks u^2 + a
@@ -289,7 +269,7 @@ fn oc4_semisub_morison_and_catenary_mooring() {
         [0.0; 3],
     );
     let exact_perp = 0.5 * 1025.0 * 1.0 * 2.0 * 4.0 + 1025.0 * PI * 1.0 * 2.0;
-    assert!((f_perp[0] - exact_perp).abs() / exact_perp < 1e-12);
+    assert_rel_below(f_perp[0], exact_perp, 1e-12, "perpendicular force");
 
     // Grounded OC3-style catenary exact reconstruction: laid + a * acosh(1 + h/a) == x_span
     let w_sub = 777.07;

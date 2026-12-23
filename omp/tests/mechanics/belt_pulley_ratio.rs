@@ -7,6 +7,6 @@ use crate::common::*;
 fn belt_pulley_ratio() {
     let r = run(&demo_id("gears"), 0);
     let (wb, wc) = (last(&r, "GearB", "angular velocity z"), last(&r, "WheelC", "angular velocity z"));
-    assert!(rel(wb, -3.0) < 1e-3, "gear B: {wb}");
-    assert!(rel(wc, 0.2 / 0.15 * wb) < 1e-3, "wheel C: {wc} vs {}", 0.2 / 0.15 * wb);
+    assert_rel_below(wb, -3.0, 1e-3, "gear B");
+    assert_rel_below(wc, 0.2 / 0.15 * wb, 1e-3, "wheel C");
 }

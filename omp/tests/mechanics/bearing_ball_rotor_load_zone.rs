@@ -26,18 +26,18 @@ fn bearing_ball_rotor_load_zone() {
     };
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     let fr = pick("radial force Fr");
-    assert!(rel(mean(&fr), 981.0) < 0.01, "mean radial load {} N", mean(&fr));
+    assert_rel_below(mean(&fr), 981.0, 0.01, "mean radial load");
     let q = pick("max element load Qmax");
     let (qmax, qmin) = (q.iter().cloned().fold(f64::MIN, f64::max), q.iter().cloned().fold(f64::MAX, f64::min));
-    assert!(rel(qmax, 478.0) < 0.02, "Qmax peak {qmax} N vs 478.0");
-    assert!(rel(qmin, 432.6) < 0.02, "Qmax trough {qmin} N vs 432.6");
+    assert_rel_below(qmax, 478.0, 0.02, "Qmax peak");
+    assert_rel_below(qmin, 432.6, 0.02, "Qmax trough");
     let x = pick("radial displacement");
-    assert!(rel(mean(&x), 12.35e-6) < 0.02, "mean radial displacement {} m", mean(&x));
+    assert_rel_below(mean(&x), 12.35e-6, 0.02, "mean radial displacement");
     let ts: Vec<f64> = sel.iter().map(|&k| t[k]).collect();
     let fp = 1.0 / period(&ts, &x, 0.12);
-    assert!(rel(fp, 90.52) < 0.03, "displacement ripple at {fp} Hz vs the ball-pass frequency 90.5 Hz");
+    assert_rel_below(fp, 90.52, 0.03, "displacement ripple frequency vs the ball-pass frequency 90.5 Hz");
     assert!(pick("loaded elements").iter().all(|n| *n >= 3.0 && *n <= 5.0));
-    assert!(rel(mean(&pick("speed (rpm)")), 1500.0) < 1e-3);
+    assert_rel_below(mean(&pick("speed (rpm)")), 1500.0, 1e-3, "mean speed [rpm]");
     let l10h = r.metrics.iter().find(|m| m.0 == "LifeA" && m.1 == "L10h").map(|m| m.2).expect("L10h metric of LifeA");
-    assert!(rel(l10h, 317_770.0) < 0.03, "L10h = {l10h} h");
+    assert_rel_below(l10h, 317_770.0, 0.03, "L10h");
 }

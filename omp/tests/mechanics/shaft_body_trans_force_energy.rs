@@ -59,15 +59,7 @@ fn shaft_body_trans_force_energy() {
     let ke_b = last(&r, "Energy", "kinetic energy (bodies)");
     let ke_s = last(&r, "Energy", "kinetic energy (shafts)");
     let e_exact = 0.5 * (mass + ms) * v_exact * v_exact;
-    assert!(
-        rel(ke_b, 0.5 * mass * v_exact * v_exact) < 1e-3,
-        "body kinetic energy {ke_b} vs {}",
-        0.5 * mass * v_exact * v_exact
-    );
-    assert!(
-        rel(ke_s, 0.5 * ms * v_exact * v_exact) < 1e-3,
-        "shaft kinetic energy {ke_s} vs {}",
-        0.5 * ms * v_exact * v_exact
-    );
-    assert!(rel(work, e_exact) < 1e-3, "work of the force {work} J vs total kinetic energy {e_exact} J");
+    assert_rel_below(ke_b, 0.5 * mass * v_exact * v_exact, 1e-3, "body kinetic energy");
+    assert_rel_below(ke_s, 0.5 * ms * v_exact * v_exact, 1e-3, "shaft kinetic energy");
+    assert_rel_below(work, e_exact, 1e-3, "work of the force vs total kinetic energy");
 }

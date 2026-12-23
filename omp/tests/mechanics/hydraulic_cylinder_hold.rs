@@ -60,5 +60,5 @@ fn hydraulic_cylinder_hold() {
         m * g
     );
     let k = r.time.len() - 1;
-    assert!(rel(p1[k] * a1 - p2[k] * a2, m * g) < 1e-2, "p1·A1 − p2·A2 = {}", p1[k] * a1 - p2[k] * a2);
+    assert_rel_below(p1[k] * a1 - p2[k] * a2, m * g, 1e-2, "p1·A1 − p2·A2");
 }

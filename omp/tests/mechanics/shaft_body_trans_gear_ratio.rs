@@ -49,10 +49,10 @@ fn shaft_body_trans_gear_ratio() {
     let a = tau * alpha;
     let t_end = *r.time.last().unwrap();
     let v = last(&r, "Slide", "velocity x");
-    assert!(rel(v, a * t_end) < 1e-3, "body velocity {v} vs a·t = {}", a * t_end);
+    assert_rel_below(v, a * t_end, 1e-3, "body velocity vs a·t");
     let w = last(&r, "Pinion", "speed");
-    assert!(rel(w, alpha * t_end) < 1e-3, "pinion speed {w} vs α·t = {}", alpha * t_end);
-    assert!(rel(last(&r, "Rack", "speed"), v) < 1e-3, "rack shaft speed must equal the body velocity");
+    assert_rel_below(w, alpha * t_end, 1e-3, "pinion speed vs α·t");
+    assert_rel_below(last(&r, "Rack", "speed"), v, 1e-3, "rack shaft speed must equal the body velocity");
 
     // the lossless gear does no net work on its two shafts
     let (r1, r2) = (channel(&r, "Gear", "torque on input"), channel(&r, "Gear", "torque on output"));
@@ -73,9 +73,9 @@ fn shaft_body_trans_gear_ratio() {
     let pw = channel(&r, "Drive", "power");
     let work: f64 = pw.windows(2).zip(r.time.windows(2)).map(|(q, t)| 0.5 * (q[0] + q[1]) * (t[1] - t[0])).sum();
     let ke = last(&r, "Energy", "kinetic energy (bodies)") + last(&r, "Energy", "kinetic energy (shafts)");
-    assert!(rel(work, ke) < 2e-3, "work {work} J vs kinetic energy {ke} J");
+    assert_rel_below(work, ke, 2e-3, "work vs kinetic energy");
     let ke_exact = 0.5 * (j + tau * tau * (mass + ms)) * (alpha * t_end).powi(2);
-    assert!(rel(ke, ke_exact) < 2e-3, "kinetic energy {ke} J vs ½·J_eff·ω² = {ke_exact} J");
+    assert_rel_below(ke, ke_exact, 2e-3, "kinetic energy vs ½·J_eff·ω²");
 }
 
 #[test]
@@ -87,5 +87,5 @@ fn shaft_body_trans_force_is_torque_over_ratio() {
     let force = mass * acc;
     let f_exact = torque / tau;
     // the residual shaft inertias reduce the force by the factor M/(M + m_s + J/τ²) = 0.996, hence the 1 % tolerance
-    assert!(rel(force, f_exact) < 1e-2, "force on the body {force} N vs T/τ = {f_exact} N");
+    assert_rel_below(force, f_exact, 1e-2, "force on the body vs T/τ");
 }

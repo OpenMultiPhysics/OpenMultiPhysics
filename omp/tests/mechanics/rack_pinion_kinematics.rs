@@ -52,6 +52,6 @@ fn rack_pinion_kinematics() {
     // the pitch point of the pinion (below its center) moves along +x at ω·R
     let v = last(&r_, "Rack", "velocity x");
     let x = last(&r_, "Rack", "position x");
-    assert!(rel(v, w * r) < 5e-3, "rack speed {v} vs {}", w * r);
-    assert!(rel(x, w * r * 1.0) < 1e-2, "rack travel {x} vs {}", w * r);
+    assert_rel_below(v, w * r, 5e-3, "rack speed");
+    assert_rel_below(x, w * r * 1.0, 1e-2, "rack travel");
 }

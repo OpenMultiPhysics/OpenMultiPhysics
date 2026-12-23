@@ -41,8 +41,8 @@ fn shaft_body_rotation_reaction_on_shaft_sign() {
     let (acc_s, red) = (channel(&r, "Sh", "acceleration"), channel(&r, "Link", "reaction torque on shaft"));
     let acc_b = channel(&r, "Rotor", "angular acceleration z");
     for k in 1..r.time.len() {
-        assert!(rel(acc_s[k], alpha) < 1e-3, "t = {}: shaft acceleration {} vs {alpha}", r.time[k], acc_s[k]);
-        assert!(rel(acc_b[k], alpha) < 1e-3, "t = {}: body acceleration {} vs {alpha}", r.time[k], acc_b[k]);
+        assert_rel_below(acc_s[k], alpha, 1e-3, &format!("t = {}: shaft acceleration", r.time[k]));
+        assert_rel_below(acc_b[k], alpha, 1e-3, &format!("t = {}: body acceleration", r.time[k]));
         assert!(
             (red[k] + jb * alpha).abs() < 1e-3 * jb * alpha,
             "t = {}: reaction torque on the shaft {} N·m vs −J_b·α = {}",
@@ -85,8 +85,8 @@ fn shaft_body_trans_reaction_on_shaft_sign() {
     let (acc_s, red) = (channel(&r, "Sh", "acceleration"), channel(&r, "Link", "reaction force on shaft"));
     let acc_b = channel(&r, "Cart", "acceleration x");
     for k in 1..r.time.len() {
-        assert!(rel(acc_s[k], a) < 1e-3, "t = {}: shaft acceleration {} vs {a}", r.time[k], acc_s[k]);
-        assert!(rel(acc_b[k], a) < 1e-3, "t = {}: body acceleration {} vs {a}", r.time[k], acc_b[k]);
+        assert_rel_below(acc_s[k], a, 1e-3, &format!("t = {}: shaft acceleration", r.time[k]));
+        assert_rel_below(acc_b[k], a, 1e-3, &format!("t = {}: body acceleration", r.time[k]));
         assert!(
             (red[k] + mass * a).abs() < 1e-3 * mass * a,
             "t = {}: reaction force on the shaft {} N vs −M·a = {}",

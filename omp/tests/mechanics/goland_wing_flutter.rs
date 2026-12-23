@@ -31,6 +31,7 @@
 //!    due to the omitted 4.1 % modal overlap factor, and static torsional divergence speed `U_div`
 //!    exceeds `V_f` (`U_div = 252.6 m/s > V_f`).
 
+use crate::common::assert_rel_below;
 use omp::turbo::flutter::{
     TypicalSectionParams, solve_flutter_pk, solve_flutter_vg, static_divergence_speed, theodorsen_c,
 };
@@ -217,7 +218,7 @@ fn goland_wing_flutter_matches_goland_luke_1948() {
     );
     // Typical section matches exact gamma_12 = 1.0 limit (132.62 m/s, 71.48 rad/s) to < 0.5%,
     // and stays within 4% of the continuous cantilever benchmark (frequency within 1.5%).
-    assert!((vf_vg - 132.62).abs() / 132.62 < 0.005, "2-DOF V_f = {vf_vg:.2} m/s vs 132.62 m/s");
+    assert_rel_below(vf_vg, 132.62, 0.005, "2-DOF V_f");
     assert!(((wf_vg - WF_REF) / WF_REF).abs() < 0.02, "2-DOF omega_f = {wf_vg:.2} rad/s vs {WF_REF:.1} rad/s");
 
     // 3. Static torsional divergence must lie well above flutter speed for the Goland wing.

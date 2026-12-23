@@ -34,7 +34,7 @@ fn applied_torque_inertia_energy() {
     let pw = channel(&r, "Drive", "power");
     let ke = channel(&r, "Energy", "kinetic energy (shafts)");
     let ke_peak = ke.iter().cloned().fold(0.0, f64::max);
-    assert!(rel(ke_peak, 0.5 * j * (2.0 * t0 / (j * om)).powi(2)) < 1e-2, "peak kinetic energy {ke_peak} J");
+    assert_rel_below(ke_peak, 0.5 * j * (2.0 * t0 / (j * om)).powi(2), 1e-2, "peak kinetic energy");
     let mut work = 0.0;
     for k in 0..r.time.len() {
         let t = r.time[k];

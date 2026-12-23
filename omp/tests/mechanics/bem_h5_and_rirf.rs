@@ -182,7 +182,7 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
     assert_eq!(c_dims, vec![6, 6]);
     let c_hs = reader.read_f64_vec("/body1/hydro_coeffs/linear_restoring_stiffness").unwrap();
     let c33_dim = c_hs[2 * 6 + 2] * rho * g;
-    assert!((c33_dim - hydro.c33).abs() / hydro.c33 < 1e-12);
+    assert_rel_below(c33_dim, hydro.c33, 1e-12, "dimensional c33 vs hydro.c33");
 
     // Infinite-frequency and finite-frequency added mass A / rho & radiation damping B / rho
     let (_, ainf_dims, _, _) = reader.read_dataset_raw("/body1/hydro_coeffs/added_mass/inf_freq").unwrap();

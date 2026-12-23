@@ -37,13 +37,13 @@ fn spring_static_modal() {
         for nonlinear in [true, false] {
             p.study.static_nonlinear = nonlinear;
             let z = last(&run(&p, 0), "Rail", "relative displacement z (joint frame)");
-            assert!(rel(z, -m * p.study.gravity[2].abs() / k) < 1e-3, "{solver:?} sag {z}");
+            assert_rel_below(z, -m * p.study.gravity[2].abs() / k, 1e-3, &format!("{solver:?} sag"));
         }
         p.study.kind = StudyKind::Modal;
         p.study.n_modes = 1;
         let r = run(&p, 0);
         let f = (k / m).sqrt() / (2.0 * std::f64::consts::PI);
-        assert!(rel(r.modes[0].freq, f) < 1e-3, "{solver:?}: {} Hz vs {f}", r.modes[0].freq);
+        assert_rel_below(r.modes[0].freq, f, 1e-3, &format!("{solver:?}: first mode frequency [Hz]"));
     }
 
     let mut bld = B::new("torsion spring", "");
@@ -55,10 +55,10 @@ fn spring_static_modal() {
     let mut p = bld.p;
     p.study.t_end = 1.0;
     let a = last(&run(&p, 0), "Disc", "angle");
-    assert!(rel(a, 0.1) < 1e-3, "transient rest angle {a}");
+    assert_rel_below(a, 0.1, 1e-3, "transient rest angle");
     p.study.kind = StudyKind::Static;
     let a = last(&run(&p, 0), "Disc", "angle");
-    assert!(rel(a, 0.1) < 1e-3, "static angle {a}");
+    assert_rel_below(a, 0.1, 1e-3, "static angle");
     // damped modes of the one-DOF model, with more modes requested than it has: ω₀ = √(k/J),
     // ζ = c / (2 J ω₀)
     p.study.kind = StudyKind::Modal;
@@ -67,6 +67,6 @@ fn spring_static_modal() {
     let r = run(&p, 0);
     let w0 = (1000.0_f64 / 0.1).sqrt();
     assert_eq!(r.modes.len(), 1);
-    assert!(rel(r.modes[0].freq, w0 / (2.0 * std::f64::consts::PI)) < 1e-3, "{} Hz", r.modes[0].freq);
-    assert!(rel(r.modes[0].damping, 5.0 / (2.0 * 0.1 * w0)) < 1e-3, "damping ratio {}", r.modes[0].damping);
+    assert_rel_below(r.modes[0].freq, w0 / (2.0 * std::f64::consts::PI), 1e-3, "first mode frequency [Hz]");
+    assert_rel_below(r.modes[0].damping, 5.0 / (2.0 * 0.1 * w0), 1e-3, "damping ratio");
 }

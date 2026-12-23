@@ -25,10 +25,10 @@ fn screw_joint_lead() {
     let vz = channel(&r, "Nut", "velocity z");
     let k = r.time.len() - 1;
     assert!(z[k] < -1e-4, "the nut does not move: z = {}", z[k]);
-    assert!(
-        rel(vz[k].abs(), pitch * wz[k].abs() / (2.0 * std::f64::consts::PI)) < 1e-3,
-        "v = {} vs pitch·ω/2π = {}",
-        vz[k],
-        pitch * wz[k] / (2.0 * std::f64::consts::PI)
+    assert_rel_below(
+        vz[k].abs(),
+        pitch * wz[k].abs() / (2.0 * std::f64::consts::PI),
+        1e-3,
+        "screw speed vs pitch·ω/2π",
     );
 }

@@ -68,7 +68,7 @@ fn clearance_joint_concentric_start() {
     }
     let xmax = x.iter().cloned().fold(f64::MIN, f64::max);
     assert!(xmax < c * 1.01, "the pin leaves the hole: x max {xmax} m, clearance {c}");
-    assert!(rel(*x.last().unwrap(), c) < 0.01, "the pin stops at x = {} m, clearance {c}", x.last().unwrap());
+    assert_rel_below(*x.last().unwrap(), c, 0.01, "pin stop position x vs clearance");
 
     // drop onto the wall
     let (c, g) = (0.001, 9.81);
@@ -82,7 +82,7 @@ fn clearance_joint_concentric_start() {
             assert!((yv + 0.5 * g * t * t).abs() < 1e-5, "t = {t}: y = {yv} vs −g·t²/2 = {}", -0.5 * g * t * t);
         }
     }
-    assert!(rel(-*y.last().unwrap(), c) < 0.01, "the pin rests at y = {} m, clearance {c}", y.last().unwrap());
+    assert_rel_below(-*y.last().unwrap(), c, 0.01, "pin rest depth -y vs clearance");
     let weight = 7800.0 * std::f64::consts::PI * 0.01 * 0.01 * 0.1 * g;
-    assert!(rel(fy.last().unwrap().abs(), weight) < 0.01, "joint force {} N vs weight {weight}", fy.last().unwrap());
+    assert_rel_below(fy.last().unwrap().abs(), weight, 0.01, "joint force vs weight");
 }

@@ -2,6 +2,7 @@
 //! tooth-root bending stress, FZG Type-C back-to-back gear preset, Palmgren-Miner duty-cycle
 //! fatigue life via `omp::life`, and coupled gear + EM NVH Campbell order tracking.
 
+use crate::common::assert_rel_below;
 use omp::gears::involute::{InvoluteGearPair, solve_mesh_cycle};
 use omp::gears::iso6336::{
     RatingOptions, ev_helical_input_stage_preset, fzg_type_c_preset, gear_fatigue_life_from_duty, rate_gear_pair,
@@ -36,13 +37,11 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
     let rho_eq = (rho1 * rho2) / (rho1 + rho2);
     let p_hertz_single = (fn_load * e_star / (PI * spur.face_width_m * rho_eq)).sqrt();
     let expected_sigma_h = p_hertz_single * r1.z_eps;
-    let rel_err = (r1.sigma_h_pa - expected_sigma_h).abs() / expected_sigma_h;
-    assert!(
-        rel_err < 1e-6,
-        "Hertz contact stress must match analytical pitch-point Hertz pressure: got {:.3e}, expected {:.3e} (rel_err {:.2e})",
+    assert_rel_below(
         r1.sigma_h_pa,
         expected_sigma_h,
-        rel_err
+        1e-6,
+        "Hertz contact stress must match analytical pitch-point Hertz pressure",
     );
 
     // 2. Scaling laws at 4x torque: sigma_H scales by sqrt(4) = 2x, sigma_F scales by 4x
@@ -72,18 +71,8 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
         * zeps_analytic
         * ((ft_fzg / (d1_fzg * fzg.face_width_m)) * (u_fzg + 1.0) / u_fzg).sqrt();
     let sigma_h_analytic = sigma_h0_analytic * (r_fzg.k_a * r_fzg.k_v * r_fzg.k_h_beta * r_fzg.k_h_alpha).sqrt();
-    assert!(
-        (r_fzg.sigma_h0_pa - sigma_h0_analytic).abs() / sigma_h0_analytic < 1e-4,
-        "FZG stage 8 nominal sigma_H0 mismatch: got {:.3e}, analytic {:.3e}",
-        r_fzg.sigma_h0_pa,
-        sigma_h0_analytic
-    );
-    assert!(
-        (r_fzg.sigma_h_pa - sigma_h_analytic).abs() / sigma_h_analytic < 1e-2,
-        "FZG stage 8 design sigma_H mismatch: got {:.3e}, analytic {:.3e}",
-        r_fzg.sigma_h_pa,
-        sigma_h_analytic
-    );
+    assert_rel_below(r_fzg.sigma_h0_pa, sigma_h0_analytic, 1e-4, "FZG stage 8 nominal sigma_H0 mismatch");
+    assert_rel_below(r_fzg.sigma_h_pa, sigma_h_analytic, 1e-2, "FZG stage 8 design sigma_H mismatch");
     assert!(
         r_fzg.k_v >= 1.0 && r_fzg.k_v < 1.25 && r_fzg.sigma_h0_pa > 1.32e9 && r_fzg.sigma_h0_pa < 1.40e9,
         "FZG stage 8 nominal Hertz stress should be ~1.36 GPa with mild K_v: sigma_H0={:.3} GPa, K_v={:.3}",

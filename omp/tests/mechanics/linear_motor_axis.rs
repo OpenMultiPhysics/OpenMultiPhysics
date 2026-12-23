@@ -55,5 +55,5 @@ fn linear_motor_axis() {
         "force motor: ({x2}, {y2}) vs (1, {})",
         force / (2.0 * m)
     );
-    assert!(rel(last(&r, "Position", "position"), 0.3) < 1e-3, "motor position channel");
+    assert_rel_below(last(&r, "Position", "position"), 0.3, 1e-3, "motor position channel");
 }

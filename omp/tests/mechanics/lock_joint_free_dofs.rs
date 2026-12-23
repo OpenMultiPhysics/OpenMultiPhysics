@@ -85,8 +85,8 @@ fn lock_joint_translational_dofs() {
             };
             let f_exact = if free[k] { 0.0 } else { M * G[k] };
             let (tol_x, tol_v) = if free[k] { (3e-3 * x_exact, 3e-3 * v_exact) } else { (1e-6, 1e-6) };
-            assert!((pos - x_exact).abs() <= tol_x, "{kind}: position {} = {pos} vs {x_exact}", axes[k]);
-            assert!((vel - v_exact).abs() <= tol_v, "{kind}: velocity {} = {vel} vs {v_exact}", axes[k]);
+            close(pos, x_exact, tol_x, &format!("{kind}: position {}", axes[k]));
+            close(vel, v_exact, tol_v, &format!("{kind}: velocity {}", axes[k]));
             let f = last(&r, "J", &format!("reaction F{}", axes[k]));
             assert!(
                 (f - f_exact).abs() < 1e-3 * M * 5.0,
@@ -142,7 +142,7 @@ fn lock_joint_rotational_dofs() {
             let yaw = last(&r, "Blk", "orientation yaw (Z)");
             let t = *r.time.last().unwrap();
             let exact = (0.2 * t).to_degrees();
-            assert!(rel(yaw, exact) < 1e-3, "{kind}: yaw {yaw}° vs 0.2·t = {exact}°");
+            assert_rel_below(yaw, exact, 1e-3, &format!("{kind}: yaw vs 0.2·t [deg]"));
             for ax in ["roll (X)", "pitch (Y)"] {
                 let a = last(&r, "Blk", &format!("orientation {ax}"));
                 assert!(a.abs() < 1e-4, "{kind}: locked orientation {ax} = {a}°");

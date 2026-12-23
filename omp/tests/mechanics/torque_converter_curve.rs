@@ -66,13 +66,13 @@ fn torque_converter_curve() {
         let t_in_exact = -(W_IN / k).powi(2);
         let t_out_exact = tr * t_in_exact.abs();
         assert!((ratio - sr).abs() < 1e-6, "SR = {sr}: speed ratio {ratio}");
-        assert!(rel(t_in, t_in_exact) < 1e-3, "SR = {sr}: impeller torque {t_in} vs −(ω/K)² = {t_in_exact}");
-        assert!(rel(t_out, t_out_exact) < 1e-3, "SR = {sr}: turbine torque {t_out} vs TR·|T_in| = {t_out_exact}");
+        assert_rel_below(t_in, t_in_exact, 1e-3, &format!("SR = {sr}: impeller torque vs −(ω/K)²"));
+        assert_rel_below(t_out, t_out_exact, 1e-3, &format!("SR = {sr}: turbine torque vs TR·|T_in|"));
         // power: the converter dissipates, η = TR·SR < 1
         let p_in = -t_in * W_IN;
         let p_out = t_out * sr * W_IN;
         if sr > 0.0 {
-            assert!(rel(p_out / p_in, tr * sr) < 1e-3, "SR = {sr}: efficiency {} vs TR·SR = {}", p_out / p_in, tr * sr);
+            assert_rel_below(p_out / p_in, tr * sr, 1e-3, &format!("SR = {sr}: efficiency vs TR·SR"));
         }
         assert!(p_out < p_in, "SR = {sr}: output power {p_out} W exceeds input power {p_in} W");
     }

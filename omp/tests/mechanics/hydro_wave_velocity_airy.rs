@@ -134,9 +134,6 @@ fn hydro_wave_velocity_airy() {
     // Deep-water Airy amplitude at mean sphere depth z_0 = -2 m: omega A cosh(k(h + z_0))/sinh(kh) = 2.276 m/s.
     // 3% tolerance covers Wheeler-stretching and heave-excursion modulation of the fundamental (measured 0.73% / 1.0%).
     let airy_amp = omega * a * (k * (depth - 2.0)).cosh() / (k * depth).sinh();
-    assert!(
-        rel(amp_u, airy_amp) < 0.03,
-        "horizontal velocity amplitude {amp_u:.4} m/s vs linear Airy {airy_amp:.4} m/s"
-    );
-    assert!(rel(amp_w, amp_u) < 0.03, "vertical amplitude {amp_w:.4} m/s vs horizontal {amp_u:.4} m/s (deep water: equal)");
+    assert_rel_below(amp_u, airy_amp, 0.03, "horizontal velocity amplitude vs linear Airy");
+    assert_rel_below(amp_w, amp_u, 0.03, "vertical amplitude vs horizontal (deep water: equal)");
 }

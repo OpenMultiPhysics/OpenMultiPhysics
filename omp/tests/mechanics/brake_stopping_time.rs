@@ -18,7 +18,7 @@ fn brake_stopping_time() {
     let r = run(&p, 0);
     let w = channel(&r, "Disc", "speed");
     let at = |t: f64| r.time.iter().position(|x| *x >= t - 1e-9).unwrap();
-    assert!(rel(w[at(2.0)], w0 - tb / j * 2.0) < 1e-2, "speed at 2 s: {}", w[at(2.0)]);
+    assert_rel_below(w[at(2.0)], w0 - tb / j * 2.0, 1e-2, "speed at 2 s");
     assert!(
         w[at(4.5)].abs() < 1e-3 && w.last().unwrap().abs() < 1e-3,
         "stopped at J·ω0/T = 4 s: {}",
@@ -35,7 +35,7 @@ fn brake_stopping_time() {
     let at = |t: f64| r.time.iter().position(|x| *x >= t - 1e-9).unwrap();
     // impulse of the brake up to t ≥ 0.55 s: 30·0.05/2 + 30·(t − 0.55)
     let exact = 20.0 - (30.0 * 0.025 + 30.0 * (1.0 - 0.55)) / jw;
-    assert!(rel(wz[at(1.0)], exact) < 2e-2, "wheel speed at 1 s: {} vs {exact}", wz[at(1.0)]);
+    assert_rel_below(wz[at(1.0)], exact, 2e-2, "wheel speed at 1 s");
     let stop = 0.55 + (20.0 * jw - 0.75) / 30.0;
     // ChLinkLockBrake holds the stopped wheel with a small creep (≈ 0.03 rad/s, 0.15 % of ω0)
     assert!(wz[at(stop + 0.1)].abs() < 0.05, "wheel stopped at {stop} s: {}", wz[at(stop + 0.1)]);

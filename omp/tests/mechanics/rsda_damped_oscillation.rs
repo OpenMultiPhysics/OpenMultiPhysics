@@ -63,7 +63,7 @@ fn rsda_damped_oscillation() {
     assert!(cross.len() >= 5, "too few zero crossings: {cross:?}");
     let half = std::f64::consts::PI / wd;
     for w in cross.windows(2) {
-        assert!(rel(w[1] - w[0], half) < 5e-3, "half period {} s vs π/ω_d = {half} s", w[1] - w[0]);
+        assert_rel_below(w[1] - w[0], half, 5e-3, "half period vs π/ω_d");
     }
     let mut peaks = vec![];
     let mut lo = 0.0;
@@ -75,11 +75,11 @@ fn rsda_damped_oscillation() {
     }
     let ratio = (zeta * wn * half).exp();
     for w in peaks.windows(2) {
-        assert!(rel(w[0] / w[1], ratio) < 1e-2, "peak ratio {} vs exp(ζ·ω_n·π/ω_d) = {ratio}", w[0] / w[1]);
+        assert_rel_below(w[0] / w[1], ratio, 1e-2, "peak ratio vs exp(ζ·ω_n·π/ω_d)");
     }
     let tp = (wd / (zeta * wn)).atan() / wd;
     let first = w0 / wd * (-zeta * wn * tp).exp() * (wd * tp).sin();
-    assert!(rel(peaks[0], first) < 1e-2, "first peak {} rad vs {first}", peaks[0]);
+    assert_rel_below(peaks[0], first, 1e-2, "first peak");
 
     // the torque channel is the law T = −k·θ − c·θ̇
     for i in 0..th.len() {

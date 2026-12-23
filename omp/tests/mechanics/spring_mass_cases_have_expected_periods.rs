@@ -42,9 +42,11 @@ fn spring_mass_cases_have_expected_periods() {
         let per = period_about(&r.time, &z, 0.6, z_eq);
         let wd = (k / m - (c_demo / (2.0 * m)).powi(2)).sqrt();
         let t_d = std::f64::consts::TAU / wd;
-        assert!(
-            rel(per, t_d) < 5e-3,
-            "damped case {case} (k={k}, c={c_demo}): period {per:.6} s vs exact T_d {t_d:.6} s (limit 0.5%)"
+        assert_rel_below(
+            per,
+            t_d,
+            5e-3,
+            &format!("damped case {case} (k={k}, c={c_demo}): period vs exact T_d (limit 0.5%)"),
         );
     }
 
@@ -56,7 +58,7 @@ fn spring_mass_cases_have_expected_periods() {
     let z_eq_0 = -l0 - m * g / 2000.0;
     let per_u = period_about(&r_u.time, &z_u, 0.6, z_eq_0);
     let t_u = std::f64::consts::TAU * (m / 2000.0_f64).sqrt();
-    assert!(rel(per_u, t_u) < 5e-3, "undamped (k=2000, c=0): period {per_u:.6} s vs exact T_u {t_u:.6} s (limit 0.5%)");
+    assert_rel_below(per_u, t_u, 5e-3, "undamped (k=2000, c=0): period vs exact T_u (limit 0.5%)");
 
     // 3. Strongly damped variant (c = 100 N*s/m, k = 2000 N/m, zeta = 0.3536): T_d exceeds T_u by +6.90%
     let mut p_heavy = p.clone();
@@ -65,10 +67,7 @@ fn spring_mass_cases_have_expected_periods() {
     let z_h = channel(&r_h, "Mass", "position z");
     let per_h = period_about(&r_h.time, &z_h, 0.6, z_eq_0);
     let t_d_heavy = std::f64::consts::TAU / (2000.0 / m - (100.0 / (2.0 * m)).powi(2)).sqrt();
-    assert!(
-        rel(per_h, t_d_heavy) < 5e-3,
-        "strongly damped (k=2000, c=100): period {per_h:.6} s vs exact T_d {t_d_heavy:.6} s (limit 0.5%)"
-    );
+    assert_rel_below(per_h, t_d_heavy, 5e-3, "strongly damped (k=2000, c=100): period vs exact T_d (limit 0.5%)");
     assert!(
         rel(per_h, t_u) > 0.05,
         "damped period {per_h:.6} s must clearly separate from undamped T_u {t_u:.6} s (+6.9% theoretical shift)"

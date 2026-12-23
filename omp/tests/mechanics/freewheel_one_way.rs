@@ -25,5 +25,5 @@ fn freewheel_one_way() {
     // linear brake coast-down from peak speed 2*pi rad/s at tmax/J = 0.05/0.2 = 0.25 rad/s^2 over 4 s
     let w_end = *w.last().unwrap();
     let w_exact = 2.0 * std::f64::consts::PI - 0.25 * 4.0;
-    assert!(rel(w_end, w_exact) < 1e-3, "coast-down end speed {w_end} rad/s vs exact {w_exact} rad/s");
+    assert_rel_below(w_end, w_exact, 1e-3, "coast-down end speed");
 }

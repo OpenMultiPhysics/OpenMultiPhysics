@@ -44,7 +44,7 @@ fn spring_energy_conservation() {
     let drift = total.iter().fold(0.0f64, |a, e| a.max((e - total[0]).abs()));
     assert!(drift < 5e-3 * scale, "total energy drifts by {drift} J (scale {scale} J)");
     let emax = elastic.iter().cloned().fold(0.0, f64::max);
-    assert!(rel(emax, scale) < 1e-2, "max elastic energy {emax} vs {scale}");
+    assert_rel_below(emax, scale, 1e-2, "max elastic energy");
     for i in 0..r.time.len() {
         assert!(
             (elastic[i] - 0.5 * k * defl[i] * defl[i]).abs() < 1e-9 * scale.max(1.0),

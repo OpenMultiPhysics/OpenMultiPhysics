@@ -56,16 +56,16 @@ fn motor_driveline_inertia() {
     let t = *r.time.last().unwrap();
     let (a_r, a_s) = (torque / (jr + jsr), -torque / (js + jss));
     let (w_r, w_s) = (last(&r, "Rotor", "angular velocity z"), last(&r, "Stator", "angular velocity z"));
-    assert!(rel(w_r, a_r * t) < 1e-3, "rotor speed {w_r} rad/s vs T·t/(J_r + j_r) = {}", a_r * t);
-    assert!(rel(w_s, a_s * t) < 1e-3, "stator speed {w_s} rad/s vs −T·t/(J_s + j_s) = {}", a_s * t);
+    assert_rel_below(w_r, a_r * t, 1e-3, "rotor speed vs T·t/(J_r + j_r)");
+    assert_rel_below(w_s, a_s * t, 1e-3, "stator speed vs −T·t/(J_s + j_s)");
     // shafts follow their bodies
-    assert!(rel(last(&r, "RotorShaft", "speed"), w_r) < 1e-6, "rotor shaft speed vs rotor");
-    assert!(rel(last(&r, "StatorShaft", "speed"), w_s) < 1e-6, "stator shaft speed vs stator");
+    assert_rel_below(last(&r, "RotorShaft", "speed"), w_r, 1e-6, "rotor shaft speed vs rotor");
+    assert_rel_below(last(&r, "StatorShaft", "speed"), w_s, 1e-6, "stator shaft speed vs stator");
     // motor channels: relative speed and angle
     let w_rel = last(&r, "Drive", "speed");
-    assert!(rel(w_rel, (a_r - a_s) * t) < 1e-3, "motor speed {w_rel} rad/s vs {}", (a_r - a_s) * t);
+    assert_rel_below(w_rel, (a_r - a_s) * t, 1e-3, "motor speed");
     let ang = last(&r, "Drive", "angle");
-    assert!(rel(ang, 0.5 * (a_r - a_s) * t * t) < 3e-3, "motor angle {ang} rad vs {}", 0.5 * (a_r - a_s) * t * t);
+    assert_rel_below(ang, 0.5 * (a_r - a_s) * t * t, 3e-3, "motor angle");
     // angular momentum of the free pair (bodies + the shafts tied to them) is zero
     let l = (jr + jsr) * w_r + (js + jss) * w_s;
     assert!(l.abs() < 1e-3 * (jr + jsr) * w_r.abs(), "angular momentum {l} kg·m²/s");
@@ -98,8 +98,8 @@ fn motor_driveline_lin_inertia() {
     let r = run(&p, 0);
     let t = *r.time.last().unwrap();
     let v = last(&r, "Slider", "velocity z");
-    assert!(rel(v, a * t) < 1e-3, "slider velocity {v} m/s vs F·t/(M + m_s) = {}", a * t);
-    assert!(rel(last(&r, "SliderShaft", "speed"), v) < 1e-6, "slider shaft speed vs slider velocity");
+    assert_rel_below(v, a * t, 1e-3, "slider velocity vs F·t/(M + m_s)");
+    assert_rel_below(last(&r, "SliderShaft", "speed"), v, 1e-6, "slider shaft speed vs slider velocity");
     let fm = last(&r, "Drive", "force");
-    assert!(rel(fm, mass * a) < 1e-3, "motor force {fm} N vs M·a = {}", mass * a);
+    assert_rel_below(fm, mass * a, 1e-3, "motor force vs M·a");
 }

@@ -48,11 +48,11 @@ fn joint_constraint_violation() {
         let all = channel(&r, "Energy", "max. constraint violation (all links)");
         // the only link of the model: the system maximum is the joint's value
         for (a, b) in joint.iter().zip(&all) {
-            assert!((a - b).abs() <= 1e-12 + 1e-9 * a.abs(), "joint {a} vs system {b}");
+            close(*a, *b, 1e-12 + 1e-9 * a.abs(), "joint vs system");
         }
         // the pendulum swung through the bottom with the speed expected from energy conservation
         let w = channel(&r, "Link", "angular speed |ω|").iter().cloned().fold(0.0, f64::max);
-        assert!(rel(w * w, omega2) < 0.03, "peak ω² {} vs m·g·L/I = {omega2}", w * w);
+        assert_rel_below(w * w, omega2, 0.03, "peak ω² vs m·g·L/I");
         let v = joint.iter().cloned().fold(0.0, f64::max);
         let bound = 0.5 * omega2 * L * dt * dt;
         assert!(v <= bound && v >= 0.25 * bound, "dt {dt}: worst violation {v} m vs ½·ω²·L·dt² = {bound} m");

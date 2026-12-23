@@ -39,12 +39,12 @@ fn damped_oscillator() {
     let zeta = c / (2.0 * (k * m).sqrt());
     let wd = wn * (1.0 - zeta * zeta).sqrt();
     let t_num = period(&r.time, &z, 0.0);
-    assert!(rel(t_num, 2.0 * std::f64::consts::PI / wd) < 5e-3, "period {t_num}");
+    assert_rel_below(t_num, 2.0 * std::f64::consts::PI / wd, 5e-3, "period");
     // successive positive peaks of the deviation from the rest length (z = −0.5)
     let dev: Vec<f64> = z.iter().map(|v| v + 0.5).collect();
     let peaks: Vec<f64> = dev.windows(3).filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > 0.0).map(|w| w[1]).collect();
     assert!(peaks.len() >= 4, "{peaks:?}");
     let dec = (peaks[0] / peaks[3]).ln() / 3.0;
     let dec_exact = 2.0 * std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt();
-    assert!(rel(dec, dec_exact) < 0.03, "log decrement {dec} vs {dec_exact}");
+    assert_rel_below(dec, dec_exact, 0.03, "log decrement");
 }

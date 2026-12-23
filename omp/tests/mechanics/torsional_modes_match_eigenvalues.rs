@@ -9,6 +9,6 @@ fn torsional_modes_match_eigenvalues() {
     let exact = [12.86481405, 31.9231094, 50.09404289];
     assert_eq!(r.modes.len(), 3);
     for (m, e) in r.modes.iter().zip(exact) {
-        assert!((m.freq - e).abs() / e < 1e-6, "{} vs {e}", m.freq);
+        assert_rel_below(m.freq, e, 1e-6, "mode frequency");
     }
 }

@@ -48,5 +48,5 @@ fn torque_free_precession() {
         phi.push(prev + d);
     }
     let rate = (phi.last().unwrap() - phi[0]) / res.time.last().unwrap();
-    assert!(rel(rate.abs(), hn / i1) < 1e-2, "precession {rate} rad/s vs {}", hn / i1);
+    assert_rel_below(rate.abs(), hn / i1, 1e-2, "precession");
 }

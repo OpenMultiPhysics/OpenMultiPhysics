@@ -51,10 +51,10 @@ fn frequency_response_sdof() {
         let w = 2.0 * std::f64::consts::PI * f;
         let den = num_complex::Complex64::new(k - m * w * w, k * eta + c * w);
         let x = num_complex::Complex64::from_polar(f0, 30f64.to_radians()) / den;
-        assert!(rel(amp.data[i], x.norm()) < 1e-3, "{f} Hz: |X| {} vs {}", amp.data[i], x.norm());
+        assert_rel_below(amp.data[i], x.norm(), 1e-3, &format!("{f} Hz: |X|"));
         let dph = (ph.data[i] - x.arg().to_degrees() + 540.0) % 360.0 - 180.0;
         assert!(dph.abs() < 0.2, "{f} Hz: phase {} vs {}", ph.data[i], x.arg().to_degrees());
-        assert!(rel(acc.data[i], w * w * x.norm()) < 1e-3);
+        assert_rel_below(acc.data[i], w * w * x.norm(), 1e-3, &format!("{f} Hz: acceleration amplitude vs ω²·|X|"));
     }
     // one operating deflection shape at the resonance f_n = √(k/m)/(2π) ≈ 10.07 Hz
     let fn_exact = (k / m).sqrt() / (2.0 * std::f64::consts::PI);

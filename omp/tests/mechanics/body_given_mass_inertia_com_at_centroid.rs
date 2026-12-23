@@ -65,8 +65,8 @@ fn swing_period(hinge_axis: [f64; 3], rot: [f64; 3], channel_name: &str, ic: f64
 fn body_given_mass_inertia_com_at_centroid() {
     // hinge along y: the inertia about the axis is I_yy
     let (t, exact) = swing_period([0.0, 1.0, 0.0], [0.0, 3.0, 0.0], "angular velocity y", 0.05);
-    assert!(rel(t, exact) < 5e-3, "hinge along y: period {t} s vs {exact} s (I_c = I_yy = 0.05)");
+    assert_rel_below(t, exact, 5e-3, "hinge along y: period (I_c = I_yy = 0.05)");
     // hinge along x: the inertia about the axis is I_xx (no reordering of the principal axes)
     let (t, exact) = swing_period([1.0, 0.0, 0.0], [3.0, 0.0, 0.0], "angular velocity x", 0.12);
-    assert!(rel(t, exact) < 5e-3, "hinge along x: period {t} s vs {exact} s (I_c = I_xx = 0.12)");
+    assert_rel_below(t, exact, 5e-3, "hinge along x: period (I_c = I_xx = 0.12)");
 }

@@ -72,5 +72,5 @@ fn prescribed_motion_world_axes() {
     let fx = channel(&r, "Motion", "reaction |F|");
     let peak = fx.iter().skip(10).fold(0.0f64, |a, x| a.max(*x));
     let w = 2.0 * std::f64::consts::PI * fr;
-    assert!(rel(peak, m * amp * w * w) < 1e-2, "reaction amplitude {peak} vs {}", m * amp * w * w);
+    assert_rel_below(peak, m * amp * w * w, 1e-2, "reaction amplitude");
 }

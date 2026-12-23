@@ -39,6 +39,6 @@ fn bushing_static_deflection() {
     let r = run(&p, 0);
     let dz = last(&r, "Block", "position z") - 1.0;
     let yaw = last(&r, "Block", "orientation yaw (Z)").to_radians();
-    assert!(rel(dz, -m * g / kz) < 1e-2, "sag {dz} vs {}", -m * g / kz);
-    assert!(rel(yaw, t / krz) < 1e-2, "twist {yaw} rad vs {}", t / krz);
+    assert_rel_below(dz, -m * g / kz, 1e-2, "sag");
+    assert_rel_below(yaw, t / krz, 1e-2, "twist");
 }

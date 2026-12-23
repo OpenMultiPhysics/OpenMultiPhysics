@@ -57,10 +57,7 @@ fn jeffcott_rotor_standalone_critical_speed_whirl_and_unbalance() {
     let r = run(&bld.p, 0);
     let n_cr_sim = metric(&r, "RD", "first critical speed");
     measure("jeffcott_first_critical_rpm", n_cr_sim, rpm_cr);
-    assert!(
-        rel(n_cr_sim, rpm_cr) < 0.02,
-        "Jeffcott critical speed {n_cr_sim:.1} rpm vs Euler-Bernoulli {rpm_cr:.1} rpm"
-    );
+    assert_rel_below(n_cr_sim, rpm_cr, 0.02, "Jeffcott critical speed rpm vs Euler-Bernoulli rpm");
 
     // 2. Rigid-shaft Jeffcott rotor with isotropic damped bearings: exact unbalance response A(r).
     let k_b = 5.0e4_f64; // two bearings -> total 1e5 N/m

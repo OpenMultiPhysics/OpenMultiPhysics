@@ -57,8 +57,8 @@ fn force_point_moves_with_translating_body_by_default() {
     let wx = last(&r, "Cube", "angular velocity x");
     let wy = last(&r, "Cube", "angular velocity y");
     let wz = last(&r, "Cube", "angular velocity z");
-    assert!(rel(x, 3.0) < 1e-3, "x(1 s) = {x} m vs 3.0 m");
-    assert!(rel(z, 5.0) < 1e-3, "z(1 s) = {z} m vs 5.0 m");
+    assert_rel_below(x, 3.0, 1e-3, "x(1 s)");
+    assert_rel_below(z, 5.0, 1e-3, "z(1 s)");
     assert!(
         wx.abs() < 1e-6 && wy.abs() < 1e-6 && wz.abs() < 1e-6,
         "spurious rotation under body-attached global force: omega = ({wx}, {wy}, {wz}) rad/s"
@@ -70,5 +70,5 @@ fn force_point_space_fixed_opt_in_applies_eulerian_torque() {
     let r = run_translating_body(true);
     let wy = last(&r, "Cube", "angular velocity y");
     // tau_y(t) = ((1,0,0) - (1 + 2t, 0, z)) x (0,0,10) = (0, +20 t, 0) => omega_y(1) = 10 rad/s
-    assert!(rel(wy, 10.0) < 2e-2, "space-fixed omega_y(1 s) = {wy} rad/s vs 10.0 rad/s");
+    assert_rel_below(wy, 10.0, 2e-2, "space-fixed omega_y(1 s)");
 }

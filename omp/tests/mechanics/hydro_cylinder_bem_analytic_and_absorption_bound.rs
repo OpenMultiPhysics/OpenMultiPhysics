@@ -86,10 +86,10 @@ fn floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction() {
          z_B={:.3} (exact {:.3}), BM={:.4} (exact {bm_exact:.4})",
         hydro.displaced_volume, hydro.c33, hydro.center_of_buoyancy[2], -0.5 * draft, hydro.gm_transverse
     );
-    assert!(rel(hydro.displaced_volume, v_exact) < 0.02);
-    assert!(rel(hydro.c33, c33_exact) < 0.02);
+    assert_rel_below(hydro.displaced_volume, v_exact, 0.02, "displaced volume");
+    assert_rel_below(hydro.c33, c33_exact, 0.02, "c33");
     assert!((hydro.center_of_buoyancy[2] - (-0.5 * draft)).abs() < 0.05);
-    assert!(rel(hydro.gm_transverse, bm_exact) < 0.04);
+    assert_rel_below(hydro.gm_transverse, bm_exact, 0.04, "transverse metacentric height GM");
 
     // 2. Frequency-domain added mass, damping, and Haskind/direct excitation on coarse & fine meshes
     let omegas = vec![0.5, 1.0, 1.5, 2.0, f64::INFINITY];
@@ -119,11 +119,7 @@ fn floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction() {
         let b33 = pf.damping[2][2];
         assert!(a11 > 0.0 && a33 > 0.0, "positive added mass required at w={w}");
         // Mesh convergence between 16x4x6 and 24x6x10 panels (< 8% on added mass)
-        assert!(
-            rel(a33, pc.added_mass[2][2]) < 0.08,
-            "A33 mesh convergence at w={w}: coarse={:.0}, fine={a33:.0}",
-            pc.added_mass[2][2]
-        );
+        assert_rel_below(a33, pc.added_mass[2][2], 0.08, &format!("A33 mesh convergence at w={w}: fine vs coarse"));
         if w.is_finite() {
             assert!(b11 >= 0.0 && b33 >= 0.0, "non-negative damping at w={w}: b11={b11}, b33={b33}");
             // Haskind vs direct excitation agreement in heave and surge
@@ -137,8 +133,8 @@ fn floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction() {
                 a11 / m_disp,
                 a33 / m_disp
             );
-            assert!(rel(f1_h, f1_d) < 0.08, "w={w}: surge Haskind {f1_h:.0} vs direct {f1_d:.0}");
-            assert!(rel(f3_h, f3_d) < 0.08, "w={w}: heave Haskind {f3_h:.0} vs direct {f3_d:.0}");
+            assert_rel_below(f1_h, f1_d, 0.08, &format!("w={w}: surge Haskind vs direct"));
+            assert_rel_below(f3_h, f3_d, 0.08, &format!("w={w}: heave Haskind vs direct"));
 
             // MacCamy-Fuchs surge diffraction force for a deep-water truncated cylinder at k*draft >= 0.8:
             //   |F_x / A| = 4 rho g / (k^2 |H_1'(k R)|) * (1 - exp(-k * draft))
@@ -147,10 +143,7 @@ fn floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction() {
                 let fx_mf = 4.0 * rho * g / (k * k * hankel2_prime(1, k * r).norm()) * (1.0 - (-k * draft).exp());
                 // Truncated cylinder bottom end effect shifts MacCamy-Fuchs (infinite-draft pile)
                 // by ~5-15% at draft/R = 2.
-                assert!(
-                    rel(f1_d, fx_mf) < 0.22,
-                    "w={w}: surge excitation {f1_d:.0} N/m vs MacCamy-Fuchs {fx_mf:.0} N/m"
-                );
+                assert_rel_below(f1_d, fx_mf, 0.22, &format!("w={w}: surge excitation vs MacCamy-Fuchs [N/m]"));
             }
         }
     }

@@ -54,15 +54,12 @@ fn particle_cloud_free_fall_and_weight() {
     for t in [0.05, 0.10, 0.15] {
         let k = at(t);
         let exact = 0.5 * m * (G * r.time[k]).powi(2);
-        assert!(
-            rel(ke[k], exact) < 1e-3,
-            "t = {t} s: kinetic energy {} J vs ½·m·(g·t)² = {exact} J (m = {m} kg)",
-            ke[k]
-        );
-        assert!(
-            rel(pe[0] - pe[k], exact) < 1.5 * p.study.dt / t + 1e-3,
-            "t = {t} s: gravitational energy fell by {} J vs {exact} J",
-            pe[0] - pe[k]
+        assert_rel_below(ke[k], exact, 1e-3, &format!("t = {t} s: kinetic energy vs ½·m·(g·t)² (m = {m} kg)"));
+        assert_rel_below(
+            pe[0] - pe[k],
+            exact,
+            1.5 * p.study.dt / t + 1e-3,
+            &format!("t = {t} s: gravitational energy fell by"),
         );
         assert!(
             (tot[k] - tot[0]).abs() < 5e-3 * tot[0],
@@ -76,5 +73,5 @@ fn particle_cloud_free_fall_and_weight() {
     let (i0, i1) = (at(1.0), at(1.5));
     let mean = -fz[i0..=i1].iter().sum::<f64>() / (i1 - i0 + 1) as f64;
     let weight = m * G;
-    assert!(rel(mean, weight) < 0.02, "mean floor force over 1.0 .. 1.5 s = {mean} N vs weight m·g = {weight} N");
+    assert_rel_below(mean, weight, 0.02, "mean floor force over 1.0 .. 1.5 s vs weight m·g");
 }

@@ -67,14 +67,14 @@ fn ellipsoid_mass_inertia() {
 
     // mass: ½·m·v²
     let ke = ke0(&ellipsoid(s, rho, [0.0; 3], [2.0, 0.0, 0.0], [0.0; 3]));
-    assert!(rel(ke, 0.5 * m * 4.0) < 1e-6, "translational energy {ke} J vs ½·m·v² = {} J (m = {m} kg)", 2.0 * m);
+    assert_rel_below(ke, 0.5 * m * 4.0, 1e-6, &format!("translational energy vs ½·m·v² (m = {m} kg)"));
 
     // principal moments: spin about each body axis
     for k in 0..3 {
         let mut w = [0.0; 3];
         w[k] = 10.0;
         let ke = ke0(&ellipsoid(s, rho, [0.0; 3], [0.0; 3], w));
-        assert!(rel(ke, 0.5 * j[k] * 100.0) < 1e-6, "axis {k}: rotational energy {ke} J vs ½·I·ω² = {} J", 50.0 * j[k]);
+        assert_rel_below(ke, 0.5 * j[k] * 100.0, 1e-6, &format!("axis {k}: rotational energy vs ½·I·ω²"));
     }
 
     // rotated body, general spin: ½·ωᵀ·R·J·Rᵀ·ω
@@ -83,7 +83,7 @@ fn ellipsoid_mass_inertia() {
     let wb: Vec<f64> = (0..3).map(|i| (0..3).map(|k| r[k][i] * w[k]).sum()).collect();
     let exact = 0.5 * (0..3).map(|i| j[i] * wb[i] * wb[i]).sum::<f64>();
     let ke = ke0(&ellipsoid(s, rho, rot, [0.0; 3], w));
-    assert!(rel(ke, exact) < 1e-6, "rotated body: rotational energy {ke} J vs {exact} J");
+    assert_rel_below(ke, exact, 1e-6, "rotated body: rotational energy");
 
     // torque-free precession of a prolate ellipsoid tilted 10° about X, spun about the world Z axis
     let sp = [0.03, 0.03, 0.06];
@@ -103,11 +103,7 @@ fn ellipsoid_mass_inertia() {
     let wx = channel(&r, "E", "angular velocity x");
     let wn = channel(&r, "E", "angular speed |ω|");
     let t_p = period(&r.time, &wx, 0.0);
-    assert!(
-        rel(2.0 * pi / t_p, omega_p) < 0.01,
-        "precession rate {} rad/s vs |L|/I₁ = {omega_p} rad/s",
-        2.0 * pi / t_p
-    );
+    assert_rel_below(2.0 * pi / t_p, omega_p, 0.01, "precession rate vs |L|/I₁");
     let drift = wn.iter().map(|x| (x - w0).abs()).fold(0.0, f64::max);
     assert!(drift < 1e-3 * w0, "|ω| drifts by {drift} rad/s (torque-free spin)");
 
@@ -121,11 +117,7 @@ fn ellipsoid_mass_inertia() {
     let wx = channel(&r, "E", "angular velocity x");
     let wn = channel(&r, "E", "angular speed |ω|");
     let t_p = period(&r.time, &wx, 0.0);
-    assert!(
-        rel(2.0 * pi / t_p, omega_p) < 0.01,
-        "linearized Euler: precession rate {} rad/s vs |L|/I₁ = {omega_p} rad/s",
-        2.0 * pi / t_p
-    );
+    assert_rel_below(2.0 * pi / t_p, omega_p, 0.01, "linearized Euler: precession rate vs |L|/I₁");
     let drift = wn.iter().map(|x| (x - w0).abs()).fold(0.0, f64::max);
     assert!(drift < 1e-3 * w0, "linearized Euler: |ω| drifts by {drift} rad/s over 2 s (torque-free spin)");
 }

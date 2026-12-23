@@ -76,6 +76,7 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
 
 // Chrono::Sensor dynamic IMU and GPS tracking
 mod merged_sensor_imu_gps_tracking {
+    use crate::common::assert_rel_below;
     use omp::chrono::{BodySpec, Sim, sensor_available};
 
     #[test]
@@ -187,12 +188,7 @@ mod merged_sensor_imu_gps_tracking {
         assert!((t_gps - 0.2).abs() < 0.025, "final GPS timestamp {t_gps:.4} s not near t_end = 0.2 s");
         let alt_drop = gps0[2] - gps_end[2];
         let drop_exact = 0.5 * g * t_gps * t_gps;
-        let rel_err = (alt_drop - drop_exact).abs() / drop_exact;
-        assert!(
-            rel_err < 0.02,
-            "GPS altitude drop {alt_drop:.6} m vs 0.5*g*t^2 = {drop_exact:.6} m at t={t_gps:.4} s (rel err {:.2}%)",
-            100.0 * rel_err
-        );
+        assert_rel_below(alt_drop, drop_exact, 0.02, &format!("GPS altitude drop vs 0.5*g*t^2 at t={t_gps:.4} s"));
         assert!(
             (gps_end[0] - gps_ref[1]).abs() < 1e-5 && (gps_end[1] - gps_ref[0]).abs() < 1e-5,
             "GPS lat/lon drifted during vertical fall: ({:.6}, {:.6}) vs ref ({:.6}, {:.6})",

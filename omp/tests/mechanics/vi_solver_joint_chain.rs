@@ -39,7 +39,7 @@ fn vi_solver_joint_chain() {
         p.study.solver = Some(solver);
         let f = channel(&run(&p, 0), "J0", "reaction |F|");
         for (a, b) in f.iter().zip(&reference).skip(1) {
-            assert!(rel(*a, *b) < 1e-2, "{solver:?}: {a} vs {b}");
+            assert_rel_below(*a, *b, 1e-2, &format!("{solver:?}"));
         }
     }
 }

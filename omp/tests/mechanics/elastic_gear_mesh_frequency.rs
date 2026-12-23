@@ -41,11 +41,11 @@ fn elastic_gear_mesh_frequency() {
     assert!(cross.len() >= 10, "too few oscillations: {} crossings", cross.len());
     let half = std::f64::consts::PI / wm;
     for w in cross.windows(2) {
-        assert!(rel(w[1] - w[0], half) < 2e-3, "half period {} s vs π/ω_m = {half} s", w[1] - w[0]);
+        assert_rel_below(w[1] - w[0], half, 2e-3, "half period vs π/ω_m");
     }
     let fmax = fm.iter().fold(0.0f64, |a, x| a.max(x.abs()));
     let f_exact = k * ra * w0 / wm;
-    assert!(rel(fmax, f_exact) < 2e-3, "peak contact force {fmax} N vs k·r_A·ω₀/ω_m = {f_exact} N");
+    assert_rel_below(fmax, f_exact, 2e-3, "peak contact force vs k·r_A·ω₀/ω_m");
 
     // energy conservation and the torque pair
     let e0 = 0.5 * ja * w0 * w0;

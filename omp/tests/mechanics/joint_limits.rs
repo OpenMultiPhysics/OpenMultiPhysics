@@ -23,15 +23,15 @@ fn joint_limits() {
         let r = run(&p, 0);
         let q = channel(&r, "Rail", "relative displacement z (joint frame)");
         assert!(q.iter().all(|v| *v > -1e-3 && *v < 0.501), "{solver:?}: leaves the range");
-        assert!(rel(*q.last().unwrap(), 0.5) < 1e-3, "{solver:?}: rest at {:?}", q.last());
+        assert_rel_below(*q.last().unwrap(), 0.5, 1e-3, &format!("{solver:?}: rest position"));
         let f = last(&r, "Rail", "reaction |F|");
-        assert!(rel(f, 5.0 * g) < 1e-2, "{solver:?}: reaction {f}");
+        assert_rel_below(f, 5.0 * g, 1e-2, &format!("{solver:?}: reaction"));
 
         // pendulum limited to ±0.785 rad
         let mut p = demo_id("rev_limits");
         p.study.solver = Some(solver);
         let r = run(&p, 0);
         let a = last(&r, "LimitedHinge", "relative rotation z (joint frame)");
-        assert!(rel(a, 0.785) < 1e-3, "{solver:?}: rest at {a} rad");
+        assert_rel_below(a, 0.785, 1e-3, &format!("{solver:?}: rest at"));
     }
 }

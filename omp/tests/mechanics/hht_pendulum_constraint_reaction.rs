@@ -35,7 +35,7 @@ fn hht_pendulum_constraint_reaction() {
         let res = run(&p, 0);
         let f = channel(&res, "Hinge", "reaction |F|");
         let peak = f.iter().cloned().fold(0.0, f64::max);
-        assert!(rel(peak, n_exact) < 5e-3, "{integrator:?}: peak hinge force {peak} N vs {n_exact}");
+        assert_rel_below(peak, n_exact, 5e-3, &format!("{integrator:?}: peak hinge force"));
         let cv = channel(&res, "Hinge", "constraint violation").iter().cloned().fold(0.0, f64::max);
         assert!(cv < 1e-9, "{integrator:?}: constraint violation {cv} m");
     }

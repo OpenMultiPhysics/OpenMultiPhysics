@@ -18,16 +18,16 @@ fn bearing_journal_ocvirk() {
     let r = run(&demo_id("bearing_journal_rotor"), 0);
     for b in ["JournalA", "JournalB"] {
         let eps = last(&r, b, "eccentricity ratio");
-        assert!(rel(eps, 0.6729) < 0.01, "{b}: ε = {eps}");
+        assert_rel_below(eps, 0.6729, 0.01, &format!("{b}: ε"));
         let phi = last(&r, b, "attitude angle");
-        assert!(rel(phi, 40.80) < 0.01, "{b}: attitude {phi} deg");
+        assert_rel_below(phi, 40.80, 0.01, &format!("{b}: attitude"));
         let h = last(&r, b, "min film thickness");
-        assert!(rel(h, 16.35e-6) < 0.02, "{b}: h_min = {h}");
+        assert_rel_below(h, 16.35e-6, 0.02, &format!("{b}: h_min"));
         let s = last(&r, b, "Sommerfeld number");
-        assert!(rel(s, 0.1593) < 0.01, "{b}: S = {s}");
+        assert_rel_below(s, 0.1593, 0.01, &format!("{b}: S"));
         let fr = last(&r, b, "radial force Fr");
-        assert!(rel(fr, 981.0) < 0.01, "{b}: film force {fr} N");
+        assert_rel_below(fr, 981.0, 0.01, &format!("{b}: film force"));
         let tq = last(&r, b, "friction torque");
-        assert!(rel(tq, 0.2193) < 0.01, "{b}: friction torque {tq} N m");
+        assert_rel_below(tq, 0.2193, 0.01, &format!("{b}: friction torque"));
     }
 }

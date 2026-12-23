@@ -19,10 +19,10 @@ fn bolt_pretension_joint_diagram() {
     let t = r.time.clone();
     let fb = channel(&r, "Pretension", "bolt force");
     let i = index_at_time(&t, 0.19);
-    assert!(rel(fb[i], 1e4) < 0.03, "bolt force after locking {}", fb[i]);
+    assert_rel_below(fb[i], 1e4, 0.03, "bolt force after locking");
     let fb_end = last(&r, "Pretension", "bolt force");
-    assert!(rel(fb_end, 1.1e4) < 0.03, "bolt force under the external load {fb_end}");
+    assert_rel_below(fb_end, 1.1e4, 0.03, "bolt force under the external load");
     // the member spring is compressed: positive force (a stretched spring reports a negative force)
     let fm_end = last(&r, "Members", "force");
-    assert!(rel(fm_end, 6e3) < 0.03, "member force {fm_end}");
+    assert_rel_below(fm_end, 6e3, 0.03, "member force");
 }

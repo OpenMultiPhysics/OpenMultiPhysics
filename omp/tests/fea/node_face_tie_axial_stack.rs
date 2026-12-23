@@ -76,14 +76,10 @@ fn node_face_tie_axial_stack() {
     let u_if_top_side = last(&r, "Top block", "bottom mean displacement z");
     let u_top = last(&r, "Top block", "top mean displacement z");
     let fz = last(&r, "Clamp", "reaction Fz");
-    assert!(rel(u_if, eps * 0.2) < 0.01, "interface (base block side): u_z = {u_if} m vs ε·0.2 = {}", eps * 0.2);
-    assert!(
-        rel(u_if_top_side, eps * 0.2) < 0.01,
-        "interface (top block side): u_z = {u_if_top_side} m vs ε·0.2 = {}",
-        eps * 0.2
-    );
-    assert!(rel(u_top, eps * 0.35) < 0.01, "top face: u_z = {u_top} m vs ε·0.35 = {}", eps * 0.35);
-    assert!(rel(fz.abs(), force) < 1e-3, "clamp reaction Fz = {fz} N vs -{force} N");
+    assert_rel_below(u_if, eps * 0.2, 0.01, "interface (base block side): u_z vs ε·0.2");
+    assert_rel_below(u_if_top_side, eps * 0.2, 0.01, "interface (top block side): u_z vs ε·0.2");
+    assert_rel_below(u_top, eps * 0.35, 0.01, "top face: u_z vs ε·0.35");
+    assert_rel_below(fz.abs(), force, 1e-3, "clamp reaction |Fz| vs applied force");
 }
 
 #[test]
@@ -97,7 +93,7 @@ fn tied_blocks_example_transmits_load() {
         .map(|c| c.comp.clone())
         .expect("support with reaction channels");
     let fx = last(&r, &sup, "reaction Fx");
-    assert!(rel(fx.abs(), push) < 0.01, "clamp reaction Fx = {fx} N vs the {push} N push");
+    assert_rel_below(fx.abs(), push, 0.01, "clamp reaction Fx vs the push");
     let (ux_low, ux_up) =
         (last(&r, "Base block", "top mean displacement x"), last(&r, "Top block", "bottom mean displacement x"));
     assert!(

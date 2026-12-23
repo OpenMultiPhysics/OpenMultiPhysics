@@ -191,7 +191,7 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
     let abd = compute_abd(&layup).expect("compute_abd");
     let h = 4.0 * t_p;
     let d11_exact = (h.powi(3) / 12.0) * (7.0 / 8.0 * e1 + 1.0 / 8.0 * e2);
-    assert!(rel(abd.d[0][0], d11_exact) < 1e-12, "CLT D11 mismatch: got {:.9} vs exact {:.9}", abd.d[0][0], d11_exact);
+    assert_rel_below(abd.d[0][0], d11_exact, 1e-12, "CLT D11 mismatch");
 
     // Pack 4 plies into stride-15 flat array for Sim::fe_shell_laminate_add:
     // [t, ortho, E, nu, Ex, Ey, nuxy, Gxy, Gxz, Gyz, rho, damp, theta_deg, yield_s, hard_H]
@@ -210,11 +210,7 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
         assert_eq!(n_layers_4x1, 4, "{label} (4x1): fe_shell_num_layers = {n_layers_4x1}, expected 4");
         measure(&format!("tip_4x1_{label}"), w_4x1, w_clt);
         let tol_4x1 = if code == 20 { 0.025 } else { 0.16 };
-        assert!(
-            rel(w_4x1, w_clt) < tol_4x1,
-            "{label} (4x1): tip deflection {w_4x1:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
-            100.0 * rel(w_4x1, w_clt)
-        );
+        assert_rel_below(w_4x1, w_clt, tol_4x1, &format!("{label} (4x1): tip deflection vs CLT"));
 
         // 2. Refined 12x2 mesh: tight agreement with CLT D11 and mesh convergence (observed -0.17 % for 4-node
         // Reissner, +4.8 % for the rotation-free BST triangle).
@@ -222,16 +218,12 @@ fn chrono_multiplying_reissner_and_bst_add_layer() {
         assert_eq!(n_layers_12x2, 4, "{label} (12x2): fe_shell_num_layers = {n_layers_12x2}, expected 4");
         measure(&format!("tip_12x2_{label}"), w_12x2, w_clt);
         let tol_12x2 = if code == 20 { 0.003 } else { 0.06 };
-        assert!(
-            rel(w_12x2, w_clt) < tol_12x2,
-            "{label} (12x2): tip deflection {w_12x2:.6e} m vs CLT {w_clt:.6e} m (rel err {:.2}%)",
-            100.0 * rel(w_12x2, w_clt)
-        );
-        assert!(
-            rel(w_12x2, w_clt) < 0.5 * rel(w_4x1, w_clt),
-            "{label}: expected mesh convergence from 4x1 ({:.2}%) to 12x2 ({:.2}%)",
-            100.0 * rel(w_4x1, w_clt),
-            100.0 * rel(w_12x2, w_clt)
+        assert_rel_below(w_12x2, w_clt, tol_12x2, &format!("{label} (12x2): tip deflection vs CLT"));
+        assert_rel_below(
+            w_12x2,
+            w_clt,
+            0.5 * rel(w_4x1, w_clt),
+            &format!("{label}: expected mesh convergence from 4x1 to 12x2"),
         );
     }
 }
@@ -268,33 +260,16 @@ fn chrono_shell_j2_plasticity_return_mapping() {
             .expect("elastic shell_plasticity_eval");
         assert!(!yld_el, "{name} elastic: unexpected yielding");
         assert_eq!(eqp_el, 0.0, "{name} elastic: eq_p = {eqp_el}, expected 0.0");
-        assert!(
-            rel(st_el[0], n11_el_exact) < 1e-10,
-            "{name} elastic N11: got {:.6e} vs exact {:.6e}",
-            st_el[0],
-            n11_el_exact
-        );
+        assert_rel_below(st_el[0], n11_el_exact, 1e-10, &format!("{name} elastic N11"));
         assert!(st_el[1].abs() < 1e-6 * n11_el_exact, "{name} elastic N22: got {:.6e}, expected 0", st_el[1]);
 
         // Plastic uniaxial check
         let (yld_pl, st_pl, eqp_pl) = shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 0.0, strain_pl)
             .expect("plastic shell_plasticity_eval");
         assert!(yld_pl, "{name} plastic: expected yielding at eps11 = 3*eps_y");
-        assert!(
-            rel(st_pl[0], n11_pl_exact) < 1e-6,
-            "{name} plastic N11: got {:.9e} vs exact {:.9e} (rel err {:.3e})",
-            st_pl[0],
-            n11_pl_exact,
-            rel(st_pl[0], n11_pl_exact)
-        );
+        assert_rel_below(st_pl[0], n11_pl_exact, 1e-6, &format!("{name} plastic N11"));
         assert!(st_pl[1].abs() < 1e-6 * n11_pl_exact, "{name} plastic N22: got {:.6e}, expected ~0", st_pl[1]);
-        assert!(
-            rel(eqp_pl, eq_p_exact) < 1e-6,
-            "{name} plastic eq_p: got {:.9e} vs exact {:.9e} (rel err {:.3e})",
-            eqp_pl,
-            eq_p_exact,
-            rel(eqp_pl, eq_p_exact)
-        );
+        assert_rel_below(eqp_pl, eq_p_exact, 1e-6, &format!("{name} plastic eq_p"));
 
         // 90-degree rotated ply check: uniaxial loading along axis 2 gives identical N22 and eq_p
         let strain_rot = [eps22_pl, eps11_pl, 0.0, 0.0, 0.0, 0.0];
@@ -302,18 +277,8 @@ fn chrono_shell_j2_plasticity_return_mapping() {
             shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 90.0, strain_rot)
                 .expect("rotated plastic shell_plasticity_eval");
         assert!(yld_rot, "{name} 90-deg plastic: expected yielding");
-        assert!(
-            rel(st_rot[1], n11_pl_exact) < 1e-6,
-            "{name} 90-deg plastic N22: got {:.9e} vs exact {:.9e}",
-            st_rot[1],
-            n11_pl_exact
-        );
-        assert!(
-            rel(eqp_rot, eq_p_exact) < 1e-6,
-            "{name} 90-deg plastic eq_p: got {:.9e} vs exact {:.9e}",
-            eqp_rot,
-            eq_p_exact
-        );
+        assert_rel_below(st_rot[1], n11_pl_exact, 1e-6, &format!("{name} 90-deg plastic N22"));
+        assert_rel_below(eqp_rot, eq_p_exact, 1e-6, &format!("{name} 90-deg plastic eq_p"));
     }
 }
 
@@ -326,7 +291,7 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
     assert_eq!(qi_angles, vec![0.0, 45.0, -45.0, 90.0, 90.0, -45.0, 45.0, 0.0], "unexpected expanded ply angles");
     assert!((qi.total_thickness() - 1.0e-3).abs() < 1e-15, "total thickness {} vs 1e-3", qi.total_thickness());
     let qi_abd = compute_abd(&qi).expect("QI ABD");
-    assert!(rel(qi_abd.ex, qi_abd.ey) < 1e-12, "quasi-isotropic Ex={} vs Ey={}", qi_abd.ex, qi_abd.ey);
+    assert_rel_below(qi_abd.ex, qi_abd.ey, 1e-12, "quasi-isotropic Ex vs Ey");
     for i in 0..3 {
         for j in 0..3 {
             assert!(qi_abd.b[i][j].abs() < 1e-9, "symmetric layup B[{i}][{j}] = {} != 0", qi_abd.b[i][j]);
@@ -361,10 +326,10 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
     let d22_exact = (0.248e-9 * q22 + 0.002e-9 * q11) / 3.0;
     let d12_exact = 0.250e-9 * q12 / 3.0;
 
-    assert!(rel(abd.a[0][0], a11_exact) < 1e-12, "A11 {} vs {a11_exact}", abd.a[0][0]);
-    assert!(rel(abd.d[0][0], d11_exact) < 1e-12, "D11 {} vs {d11_exact}", abd.d[0][0]);
-    assert!(rel(abd.d[1][1], d22_exact) < 1e-12, "D22 {} vs {d22_exact}", abd.d[1][1]);
-    assert!(rel(abd.d[0][1], d12_exact) < 1e-12, "D12 {} vs {d12_exact}", abd.d[0][1]);
+    assert_rel_below(abd.a[0][0], a11_exact, 1e-12, "A11");
+    assert_rel_below(abd.d[0][0], d11_exact, 1e-12, "D11");
+    assert_rel_below(abd.d[1][1], d22_exact, 1e-12, "D22");
+    assert_rel_below(abd.d[0][1], d12_exact, 1e-12, "D12");
 
     // Combined in-plane + bending load: verify exact integral equilibrium N = int sigma dz, M = int sigma*z dz
     let n_load = [50_000.0, -10_000.0, 5_000.0];
@@ -385,18 +350,8 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
         }
     }
     for c in 0..3 {
-        assert!(
-            rel(n_int[c], n_load[c]) < 1e-10,
-            "equilibrium N[{c}]: integrated {:.6} vs applied {:.6}",
-            n_int[c],
-            n_load[c]
-        );
-        assert!(
-            rel(m_int[c], m_load[c]) < 1e-10,
-            "equilibrium M[{c}]: integrated {:.6} vs applied {:.6}",
-            m_int[c],
-            m_load[c]
-        );
+        assert_rel_below(n_int[c], n_load[c], 1e-10, &format!("equilibrium N[{c}]: integrated vs applied"));
+        assert_rel_below(m_int[c], m_load[c], 1e-10, &format!("equilibrium M[{c}]: integrated vs applied"));
     }
 
     // 3. Failure envelopes on AS4/3501-6: Tsai-Wu, Hashin, Puck, Max Stress, Max Strain
@@ -456,11 +411,11 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
     ] {
         let f1 = first_ply_failure(&r1, &cp_abd, crit).expect("FPF 1");
         let f2 = first_ply_failure(&r2, &cp_abd, crit).expect("FPF 2");
-        assert!(
-            rel(f1.load_factor, 2.0 * f2.load_factor) < 1e-10,
-            "{crit:?}: load_factor(1x) = {} vs 2*load_factor(2x) = {}",
+        assert_rel_below(
             f1.load_factor,
-            2.0 * f2.load_factor
+            2.0 * f2.load_factor,
+            1e-10,
+            &format!("{crit:?}: load_factor(1x) vs 2*load_factor(2x)"),
         );
     }
 }

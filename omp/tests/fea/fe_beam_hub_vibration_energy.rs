@@ -92,9 +92,9 @@ fn newmark_beam_hub_conserves_energy() {
     let v: Vec<f64> = channel(&r, "Hub", "velocity z").iter().map(|v| v.abs()).collect();
     let t_end = *r.time.last().unwrap();
     let xmax = x.iter().cloned().fold(0.0, f64::max);
-    assert!(rel(xmax, 2.0 * xs) < 0.01, "largest displacement {xmax} m vs 2·F/k = {} m", 2.0 * xs);
+    assert_rel_below(xmax, 2.0 * xs, 0.01, "largest displacement vs 2·F/k");
     let t_sim = period(&r.time, &x, 0.0);
-    assert!(rel(t_sim, t_period) < 0.01, "period {t_sim} s vs 2π·sqrt(m_eff/k) = {t_period} s");
+    assert_rel_below(t_sim, t_period, 0.01, "period vs 2π·sqrt(m_eff/k)");
     let (first, t_first) = peak(&r.time, &v, 0.0, t_period);
     let (late, t_late) = peak(&r.time, &v, t_end - t_period, t_end);
     // Exact Newmark (γ = 0.6, β = 0.32) spectral radius per step for an undamped oscillator:
@@ -104,11 +104,13 @@ fn newmark_beam_hub_conserves_energy() {
     let rho = ((1.0 + (beta - gamma + 0.5) * om2) / (1.0 + beta * om2)).sqrt();
     let expected_ratio = rho.powf((t_late - t_first) / dt);
     let ratio = late / first;
-    assert!(
-        rel(ratio, expected_ratio) < 0.015,
-        "peak-speed ratio late/first = {ratio:.5} (t = {t_first:.3}..{t_late:.3} s) vs exact Newmark (0.6, 0.32) |λ|^N = {expected_ratio:.5}"
+    assert_rel_below(
+        ratio,
+        expected_ratio,
+        0.015,
+        &format!("peak-speed ratio late/first (t = {t_first:.3}..{t_late:.3} s) vs exact Newmark (0.6, 0.32) |λ|^N"),
     );
-    assert!(rel(first, w * xs) < 0.015, "peak speed {first} m/s vs ω·x_s = {} m/s", w * xs);
+    assert_rel_below(first, w * xs, 0.015, "peak speed vs ω·x_s");
 }
 
 #[test]
@@ -124,6 +126,6 @@ fn default_integrator_numerical_damping_matches_backward_euler() {
     for (t0, t1, tol) in [(0.10, 0.22, 0.005), (1.30, 1.60, 0.01)] {
         let (xp, tp) = peak(&r.time, &x, t0, t1);
         let exact = xs * (1.0 + (-0.5 * w2 * dt * tp).exp());
-        assert!(rel(xp, exact) < tol, "peak {xp} m at t = {tp} s vs x_s·(1 + exp(-ω²·dt·t/2)) = {exact} m");
+        assert_rel_below(xp, exact, tol, &format!("peak at t = {tp} s vs x_s·(1 + exp(-ω²·dt·t/2))"));
     }
 }

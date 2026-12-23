@@ -55,7 +55,7 @@ fn beam_iga_frequency_convergence() {
     let mut freqs = Vec::new();
     for n_el in [4usize, 8, 16] {
         let (f1, f2) = iga_first_pair(n_el);
-        assert!(rel(f1, f2) < 1e-5, "IGA {n_el} spans: bending pair {f1} / {f2} Hz not degenerate");
+        assert_rel_below(f1, f2, 1e-5, &format!("IGA {n_el} spans: bending pair f1 vs f2 not degenerate"));
         freqs.push(f1);
     }
     let errs: Vec<f64> = freqs.iter().map(|f| f / f_exact - 1.0).collect();

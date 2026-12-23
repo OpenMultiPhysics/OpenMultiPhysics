@@ -27,5 +27,5 @@ fn bst_plate_cantilever_strip() {
     let exact = pz * l.powi(3) / (3.0 * bst_plate_stiffness(0.0) * bw);
     let z = -last(&r, "Plate", "tip mean displacement z");
     println!("cantilever strip: tip deflection {z:.6e} ({:.4}× beam theory)", z / exact);
-    assert!(rel(z, exact) < 0.03, "{z:.6e} vs {exact:.6e}");
+    assert_rel_below(z, exact, 0.03, "strip tip deflection");
 }

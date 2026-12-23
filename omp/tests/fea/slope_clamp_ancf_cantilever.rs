@@ -59,9 +59,9 @@ fn slope_clamp_holds_cable_slope_under_tip_load() {
     let p = 3.0 * ei * delta / L.powi(3);
     let r = clamped_cable("slope_clamp", &[], Some(p));
     let z = last(&r, "Cable", "end B displacement z");
-    assert!(rel(-z, delta) < 0.01, "tip deflection {} m vs P·L³/(3EI) = {delta} m", -z);
+    assert_rel_below(-z, delta, 0.01, "tip deflection vs P·L³/(3EI)");
     let fz = last(&r, "Pin", "reaction Fz");
-    assert!(rel(fz, p) < 0.01, "root reaction Fz = {fz} N vs the tip load {p} N");
+    assert_rel_below(fz, p, 0.01, "root reaction Fz vs the tip load");
 }
 
 #[test]
@@ -73,6 +73,6 @@ fn slope_clamp_absolute_direction_rotates_the_cable() {
     let (x_exact, z_exact) = (L * (theta.cos() - 1.0), L * theta.sin());
     measure("slope_clamp_absolute_tip_z", z, z_exact);
     measure("slope_clamp_absolute_tip_x", x, x_exact);
-    assert!(rel(z, z_exact) < 0.005, "tip z displacement {z} m vs L·sin θ = {z_exact} m");
+    assert_rel_below(z, z_exact, 0.005, "tip z displacement vs L·sin θ");
     assert!((x - x_exact).abs() < 5e-5, "tip x displacement {x} m vs L·(cos θ - 1) = {x_exact} m");
 }

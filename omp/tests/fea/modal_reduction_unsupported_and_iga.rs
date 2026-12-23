@@ -64,16 +64,10 @@ fn modal_reduction_unsupported_and_iga() {
     let (rr, rf) = (run(&reduced, 0), run(&full, 0));
     assert!(rr.modes.len() >= 4 && rf.modes.len() >= 4, "{} reduced / {} full modes", rr.modes.len(), rf.modes.len());
     for k in 0..4 {
-        assert!(
-            rel(rr.modes[k].freq, rf.modes[k].freq) < 2e-3,
-            "mode {}: {} (reduced) vs {} Hz (full)",
-            k + 1,
-            rr.modes[k].freq,
-            rf.modes[k].freq
-        );
+        assert_rel_below(rr.modes[k].freq, rf.modes[k].freq, 2e-3, &format!("mode {}: reduced vs full", k + 1));
     }
     let (e, rho, l) = (1e9f64, 1000.0f64, 10.0f64);
     let (i_, a) = (0.2 * 0.1f64.powi(3) / 12.0, 0.1 * 0.2);
     let f1 = 1.87510407f64.powi(2) / (2.0 * std::f64::consts::PI) * (e * i_ / (rho * a * l.powi(4))).sqrt();
-    assert!(rel(rr.modes[0].freq, f1) < 2e-3, "first bending mode {} Hz vs Euler-Bernoulli {f1}", rr.modes[0].freq);
+    assert_rel_below(rr.modes[0].freq, f1, 2e-3, "first bending mode vs Euler-Bernoulli");
 }

@@ -35,7 +35,7 @@ fn num(m: &BTreeMap<String, Value>, k: &str) -> f64 {
 fn johnson_cook_steel_gives_the_j2_flow_curve() {
     let m = applied("steel_s355", "Elastoplastic J2 (multiphysics)");
     let (sy, h, sinf, delta) = (num(&m, "sy"), num(&m, "h_iso"), num(&m, "sigma_inf"), num(&m, "voce_delta"));
-    assert!(rel(sy, 355e6) < 1e-9, "sy = {sy}");
+    assert_rel_below(sy, 355e6, 1e-9, "sy");
     assert_eq!(num(&m, "h_kin"), 0.0);
     assert!(sinf >= sy && delta >= 0.0 && h >= 0.0);
     // linear and saturating hardening fitted together: the relative error of the flow stress stays below
@@ -44,7 +44,7 @@ fn johnson_cook_steel_gives_the_j2_flow_curve() {
     for ep in [0.01, 0.02, 0.05, 0.1, 0.2, 0.3] {
         let part = sy + h * ep + (sinf - sy) * (1.0 - (-delta * ep).exp());
         let jc = 355e6 + 510e6 * ep.powf(0.26);
-        assert!(rel(part, jc) < 0.06, "plastic strain {ep}: part {part} vs Johnson-Cook {jc}");
+        assert_rel_below(part, jc, 0.06, &format!("plastic strain {ep}: part vs Johnson-Cook"));
     }
 }
 
@@ -52,7 +52,7 @@ fn johnson_cook_steel_gives_the_j2_flow_curve() {
 fn mooney_rivlin_preset_feeds_mooney_rivlin_and_ogden() {
     let mr = applied("natural_rubber_mr", "Hyperelastic Mooney-Rivlin (multiphysics)");
     assert!(rel(num(&mr, "c10"), 0.1667e6) < 1e-12 && rel(num(&mr, "c01"), 0.0333e6) < 1e-12);
-    assert!(rel(num(&mr, "kappa"), 200e6) < 1e-12);
+    assert_rel_below(num(&mr, "kappa"), 200e6, 1e-12, "kappa");
 
     let og = applied("natural_rubber_mr", "Hyperelastic Ogden (multiphysics)");
     assert!(rel(num(&og, "ogden_mu1"), 2.0 * 0.1667e6) < 1e-12 && num(&og, "ogden_a1") == 2.0);
@@ -60,22 +60,22 @@ fn mooney_rivlin_preset_feeds_mooney_rivlin_and_ogden() {
     assert_eq!(num(&og, "ogden_mu3"), 0.0);
     // the unused third term has mu = 0 (the exponent is left at the part's default)
     let g0 = 0.5 * (num(&og, "ogden_mu1") * num(&og, "ogden_a1") + num(&og, "ogden_mu2") * num(&og, "ogden_a2"));
-    assert!(rel(g0, 2.0 * (0.1667e6 + 0.0333e6)) < 1e-12, "initial shear modulus {g0}");
+    assert_rel_below(g0, 2.0 * (0.1667e6 + 0.0333e6), 1e-12, "initial shear modulus");
 }
 
 #[test]
 fn ogden_preset_feeds_ogden_and_mooney_rivlin() {
     let og = applied("natural_rubber_ogden", "Hyperelastic Ogden (multiphysics)");
     for (k, (mu, a)) in [(0.63e6, 1.3), (1.2e3, 5.0), (-1.0e4, -2.0)].into_iter().enumerate() {
-        assert!(rel(num(&og, &format!("ogden_mu{}", k + 1)), mu) < 1e-12);
-        assert!(rel(num(&og, &format!("ogden_a{}", k + 1)), a) < 1e-12);
+        assert_rel_below(num(&og, &format!("ogden_mu{}", k + 1)), mu, 1e-12, &format!("ogden_mu{}", k + 1));
+        assert_rel_below(num(&og, &format!("ogden_a{}", k + 1)), a, 1e-12, &format!("ogden_a{}", k + 1));
     }
-    assert!(rel(num(&og, "kappa"), 200e6) < 1e-12);
+    assert_rel_below(num(&og, "kappa"), 200e6, 1e-12, "kappa");
     let g0 = 0.5 * (0.63e6 * 1.3 + 1.2e3 * 5.0 + 1.0e4 * 2.0);
-    assert!(rel(g0, 0.4225e6) < 1e-9, "{g0}");
+    assert_rel_below(g0, 0.4225e6, 1e-9, "initial shear modulus");
 
     let mr = applied("natural_rubber_ogden", "Hyperelastic Mooney-Rivlin (multiphysics)");
-    assert!(rel(num(&mr, "c10"), 0.5 * g0) < 1e-12);
+    assert_rel_below(num(&mr, "c10"), 0.5 * g0, 1e-12, "c10 vs g0/2");
     assert_eq!(num(&mr, "c01"), 0.0);
-    assert!(rel(num(&mr, "kappa"), 200e6) < 1e-12);
+    assert_rel_below(num(&mr, "kappa"), 200e6, 1e-12, "kappa");
 }

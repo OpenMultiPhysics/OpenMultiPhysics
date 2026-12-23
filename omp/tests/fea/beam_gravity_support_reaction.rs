@@ -70,9 +70,5 @@ fn ancf_beam_support_reaction_carries_the_full_weight() {
     let weight = RHO * W * W * L * G;
     let r = weight_reaction("ANCF beam 3243");
     let fz = last(&r, "Root", "reaction Fz");
-    assert!(
-        rel(fz, weight) < 0.01,
-        "ANCF beam 3243: support force Fz = {fz:.4} N vs m·g = {weight:.4} N ({:.2} % off)",
-        100.0 * (fz / weight - 1.0)
-    );
+    assert_rel_below(fz, weight, 0.01, "ANCF beam 3243: support force Fz vs m·g");
 }

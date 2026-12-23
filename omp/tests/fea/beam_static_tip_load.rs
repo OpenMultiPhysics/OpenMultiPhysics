@@ -48,7 +48,7 @@ fn beam_static_tip_load() {
     for (kind, key, el) in rows {
         let z = tip_z(kind, key, el, 0.1);
         measure(&format!("beam_tip_{}", el.replace([' ', '(', ')'], "_")), -z, exact);
-        assert!(rel(-z, exact) < 2e-3, "{el}: {} vs {exact}", -z);
+        assert_rel_below(-z, exact, 2e-3, &format!("{el}: tip deflection vs closed form"));
     }
     // Continuum ANCF 3243/3333 exhibit mild curvature/shear stiffening (~0.2%) on coarse 10-element meshes; verify O(h^2) convergence.
     let ancf_rows = [("fe_line", "element", "ANCF beam 3243"), ("fe_line", "element", "ANCF beam 3333")];

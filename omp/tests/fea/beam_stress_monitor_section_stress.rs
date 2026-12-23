@@ -76,15 +76,15 @@ fn beam_stress_monitor_section_stress() {
     // pure axial force: N/A, independent of the sign of N
     for fx in [n_axial, -n_axial] {
         let s = peak_stress(fx, 0.0, 0.0, 0.1, false, false);
-        assert!(rel(s, sigma_n) < 1e-3, "axial force {fx} N: peak stress {s} Pa vs N/A = {sigma_n} Pa");
+        assert_rel_below(s, sigma_n, 1e-3, &format!("axial force {fx} N: peak stress vs N/A"));
     }
 
     // pure end moment: M·c/I, exact at nodal cuts for either sign and all mesh sizes
     for h in [0.1, 0.05, 0.025] {
         let (sp, sn) =
             (peak_stress(0.0, 0.0, m_bend, h, false, false), peak_stress(0.0, 0.0, -m_bend, h, false, false));
-        assert!(rel(sp, sn) < 1e-5, "h = {h}: +M gives {sp} Pa, -M gives {sn} Pa (the monitor reports |N/A ± M·c/I|)");
-        assert!(rel(sp, sigma_m) < 1e-3, "h = {h}: pure moment peak stress {sp} Pa vs M·c/I = {sigma_m} Pa");
+        assert_rel_below(sp, sn, 1e-5, &format!("h = {h}: +M vs -M peak stress (the monitor reports |N/A ± M·c/I|)"));
+        assert_rel_below(sp, sigma_m, 1e-3, &format!("h = {h}: pure moment peak stress vs M·c/I"));
     }
 
     // tip load: peak stress at clamped root (either end A or end B), mesh-independent
@@ -92,9 +92,11 @@ fn beam_stress_monitor_section_stress() {
         for h in [0.2, 0.1] {
             for fy in [f_tip, -f_tip] {
                 let s = peak_stress(0.0, fy, 0.0, h, clamp_b, false);
-                assert!(
-                    rel(s, sigma_m) < 1e-3,
-                    "clamp_b={clamp_b}, h={h}, fy={fy}: root stress {s} Pa vs P·L·c/I = {sigma_m} Pa"
+                assert_rel_below(
+                    s,
+                    sigma_m,
+                    1e-3,
+                    &format!("clamp_b={clamp_b}, h={h}, fy={fy}: root stress vs P·L·c/I"),
                 );
             }
         }
@@ -113,18 +115,11 @@ fn beam_stress_monitor_section_stress() {
         "tension stiffening must reduce nonlinear combined stress ({s_comb} Pa) below linear ({} Pa)",
         sigma_n + sigma_m
     );
-    assert!(
-        rel(s_comb, sigma_comb_nl) < 1e-3,
-        "nonlinear combined stress {s_comb} Pa vs beam-column analytic {sigma_comb_nl} Pa"
-    );
+    assert_rel_below(s_comb, sigma_comb_nl, 1e-3, "nonlinear combined stress vs beam-column");
 
     // linear static combined check (40 MPa) and linear static tip shear check (30 MPa)
     let s_comb_lin = peak_stress(n_axial, f_tip, 0.0, 0.1, false, true);
-    assert!(
-        rel(s_comb_lin, sigma_n + sigma_m) < 1e-3,
-        "linear combined stress {s_comb_lin} Pa vs {} Pa",
-        sigma_n + sigma_m
-    );
+    assert_rel_below(s_comb_lin, sigma_n + sigma_m, 1e-3, "linear combined stress");
     let s_lin = peak_stress(0.0, f_tip, 0.0, 0.1, false, true);
-    assert!(rel(s_lin, sigma_m) < 1e-3, "linear static root stress {s_lin} Pa vs {sigma_m} Pa");
+    assert_rel_below(s_lin, sigma_m, 1e-3, "linear static root stress");
 }

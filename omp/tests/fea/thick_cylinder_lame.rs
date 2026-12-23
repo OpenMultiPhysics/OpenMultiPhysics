@@ -98,11 +98,7 @@ fn thick_cylinder_lame() {
             100.0 * (fx / (pr * ri * l) - 1.0),
             100.0 * (got / exact - 1.0)
         );
-        assert!(
-            rel(fx, pr * ri * l) < 1e-4,
-            "{element}: pressure resultant {fx:.4e} N vs p·ri·l = {:.4e} N",
-            pr * ri * l
-        );
-        assert!(rel(got, exact) < u_tol, "{element}: u(ri) = {got:.5e} vs Lamé {exact:.5e} m (tol {u_tol})");
+        assert_rel_below(fx, pr * ri * l, 1e-4, &format!("{element}: pressure resultant vs p·ri·l"));
+        assert_rel_below(got, exact, u_tol, &format!("{element}: u(ri) vs Lamé (tol {u_tol})"));
     }
 }

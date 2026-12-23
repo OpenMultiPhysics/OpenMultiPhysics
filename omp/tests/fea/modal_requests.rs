@@ -38,7 +38,7 @@ fn check(m: usize, k: f64, c: f64, grounded: bool, damped: bool, ask: usize, exp
             assert!(mode.freq < 1e-3, "rigid mode at {} Hz", mode.freq);
             continue;
         }
-        assert!(rel(mode.freq, w / (2.0 * PI)) < 1e-4, "mode {j} (damped {damped}, asked {ask}): {} Hz", mode.freq);
+        assert_rel_below(mode.freq, w / (2.0 * PI), 1e-4, &format!("mode {j} (damped {damped}, asked {ask})"));
         if damped {
             assert!((mode.damping - c * w / (2.0 * k)).abs() < 1e-4, "mode {j}: damping ratio {}", mode.damping);
         }

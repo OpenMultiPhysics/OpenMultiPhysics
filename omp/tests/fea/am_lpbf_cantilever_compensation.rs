@@ -2,6 +2,7 @@
 //! $w_{\text{tip}} = -\frac{3 \varepsilon^*_x L^2}{4 H}$ (Euler–Bernoulli) and geometric
 //! pre-distortion compensation convergence.
 
+use crate::common::assert_rel_below;
 use omp::am::{InherentStrain, Lpbf2dSolver, Lpbf3dMesh, Lpbf3dSolver, LpbfMaterial};
 use omp::pde::solid::{ElemKind, Mesh2d, PlaneKind, mesh2d::uniform};
 
@@ -55,11 +56,7 @@ fn lpbf_cantilever_bending_and_predistortion_compensation() {
     let w_fem = res.u_released[2 * tip_idx + 1];
     // Euler-Bernoulli curvature: kappa = -1.5 * eps_top / H => w_tip = 0.5 * kappa * L^2 = 1.5 mm
     let w_analytic = 0.5 * (-1.5 * eps_top / h) * l * l;
-    let rel_err = (w_fem - w_analytic).abs() / w_analytic;
-    assert!(
-        rel_err < 0.015,
-        "Q8 cantilever tip deflection {w_fem:.6e} m vs Euler-Bernoulli {w_analytic:.6e} m (rel_err={rel_err:.4})"
-    );
+    assert_rel_below(w_fem, w_analytic, 0.015, "Q8 cantilever tip deflection vs Euler-Bernoulli");
 
     // Pre-distortion compensation must drop shape error by > 1000x within 4 iterations
     let (_comp_nodes, hist) = solver.compensate_geometry(5, 1.0, 1e-8).expect("compensation");

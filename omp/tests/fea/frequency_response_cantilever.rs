@@ -27,7 +27,7 @@ fn frequency_response_cantilever() {
         .expect("tip spectrum");
     let stat = p0 * l.powi(3) / (3.0 * ei) / (1.0 + eta * eta).sqrt();
     // quasi-static at 5 % of f1: dynamic amplification 1/(1 − 0.05²) ≈ 1.0025
-    assert!(rel(amp.data[0], stat) < 0.01, "{} vs {stat}", amp.data[0]);
+    assert_rel_below(amp.data[0], stat, 0.01, "quasi-static response amplitude");
     let (kmax, _) = amp.data.iter().enumerate().fold((0, 0.0), |a, (i, v)| if *v > a.1 { (i, *v) } else { a });
     let df = (p.study.f_max - p.study.f_min) / (p.study.n_freq - 1) as f64;
     assert!((amp.freq[kmax] - f1).abs() < 0.01 * f1 + df, "peak at {} Hz, f1 = {f1}", amp.freq[kmax]);

@@ -14,7 +14,7 @@ fn bst_plate_clamped_square() {
     let exact = 0.00126 * q * a.powi(4) / bst_plate_stiffness(0.3);
     let w = last(&r, "Plate", "part max displacement |u|");
     println!("clamped square plate: w = {w:.6e} ({:.4}× plate theory)", w / exact);
-    assert!(rel(w, exact) < 0.03, "{w:.6e} vs {exact:.6e}");
+    assert_rel_below(w, exact, 0.03, "centre deflection");
     let reaction = last(&r, "Support", "reaction Fz");
-    assert!(rel(reaction, q * a * a) < 1e-6, "reaction {reaction:.9e}");
+    assert_rel_below(reaction, q * a * a, 1e-6, "reaction");
 }

@@ -23,7 +23,7 @@
 //! active and verified against the Johnson & Cook (1983) / Johnson & Holmquist (1988) OFHC copper
 //! measurements alongside the Wilkins & Guinan (1973) dimensionless scaling law and energy balance.
 
-use crate::common::measure;
+use crate::common::{assert_rel_below, measure};
 use omp::impact::crush::{TaylorImpactConfig, simulate_taylor_anvil_impact};
 use omp::impact::johnson_cook::JohnsonCookParams;
 
@@ -73,8 +73,7 @@ fn taylor_bar_wilkins_guinan_scaling_and_energy_balance() {
             res.wilkins_length_ratio_lf_l0
         );
         // 1D Taylor ODE and Wilkins-Guinan closed form agree within 5 % across 130..190 m/s.
-        let diff = (res.length_ratio_lf_l0 - wg_exact).abs() / wg_exact;
-        assert!(diff < 0.05, "V0={v0}: Taylor ODE {} vs Wilkins-Guinan {wg_exact} ({:.2}%)", res.length_ratio_lf_l0, diff * 100.0);
+        assert_rel_below(res.length_ratio_lf_l0, wg_exact, 0.05, &format!("V0={v0}: Taylor ODE vs Wilkins-Guinan"));
 
         prev_lf = res.length_ratio_lf_l0;
         prev_rf = res.mushroom_diameter_ratio;
@@ -90,7 +89,6 @@ fn taylor_bar_ofhc_copper_johnson_cook_1983_1d() {
     let mut prev_rf = 1.0_f64;
     for &(v0, lf_exp, rf_exp) in &OFHC_COPPER_EXP {
         let res = simulate_taylor_anvil_impact(&cu_config(v0), 2000);
-        let lf_err = (res.length_ratio_lf_l0 - lf_exp).abs() / lf_exp;
         println!(
             "OFHC Cu 1D V0={v0:5.1} m/s: Lf/L0={:.4} vs exp {lf_exp:.3} ({:+.2}%), Rf/R0={:.4} (exp {rf_exp:.2})",
             res.length_ratio_lf_l0,
@@ -99,9 +97,8 @@ fn taylor_bar_ofhc_copper_johnson_cook_1983_1d() {
         );
         measure(&format!("taylor1d_lf_{v0:.0}"), res.length_ratio_lf_l0, lf_exp);
         measure(&format!("taylor1d_rf_{v0:.0}"), res.mushroom_diameter_ratio, rf_exp);
-        assert!(lf_err < 0.025, "V0={v0} m/s: Lf/L0 = {:.4} vs exp {lf_exp:.3} (rel_err = {lf_err:.4})", res.length_ratio_lf_l0);
-        let rf_err = (res.mushroom_diameter_ratio - rf_exp).abs() / rf_exp;
-        assert!(rf_err < 0.15, "V0={v0} m/s: Rf/R0 = {:.4} vs exp {rf_exp:.2} (rel_err = {rf_err:.4})", res.mushroom_diameter_ratio);
+        assert_rel_below(res.length_ratio_lf_l0, lf_exp, 0.025, &format!("V0={v0} m/s: Lf/L0 vs experiment"));
+        assert_rel_below(res.mushroom_diameter_ratio, rf_exp, 0.15, &format!("V0={v0} m/s: Rf/R0 vs experiment"));
         assert!(res.mushroom_diameter_ratio > prev_rf, "Rf/R0 must increase with velocity");
         prev_rf = res.mushroom_diameter_ratio;
     }
@@ -317,8 +314,6 @@ fn taylor_bar_ofhc_copper_johnson_cook_1983_3d_fe() {
     let max_ep = eps_p.iter().copied().fold(0.0_f64, f64::max);
     let lf_ratio = min_top_z / l0;
     let rf_ratio = max_base_r / r0;
-    let lf_err = (lf_ratio - lf_exp).abs() / lf_exp;
-    let rf_err = (rf_ratio - rf_exp).abs() / rf_exp;
     println!(
         "OFHC Cu 3D FE (Hex8 O-grid {n_elems} elems, V0={v0:.0} m/s): Lf/L0={lf_ratio:.4} vs {lf_exp:.3} ({:+.2}%), \
          Rf/R0={rf_ratio:.4} vs {rf_exp:.2} ({:+.2}%), max_eps_p={max_ep:.3}",
@@ -326,6 +321,6 @@ fn taylor_bar_ofhc_copper_johnson_cook_1983_3d_fe() {
         (rf_ratio / rf_exp - 1.0) * 100.0,
     );
     assert!(max_ep > 0.2, "expected significant plastic deformation near anvil, got max_eps_p={max_ep:.3}");
-    assert!(lf_err < 0.10, "3D Taylor bar Lf/L0 = {lf_ratio:.4} vs exp {lf_exp:.3} ({:.2}%)", lf_err * 100.0);
-    assert!(rf_err < 0.10, "3D Taylor bar Rf/R0 = {rf_ratio:.4} vs exp {rf_exp:.2} ({:.2}%)", rf_err * 100.0);
+    assert_rel_below(lf_ratio, lf_exp, 0.10, "3D Taylor bar Lf/L0 vs experiment");
+    assert_rel_below(rf_ratio, rf_exp, 0.10, "3D Taylor bar Rf/R0 vs experiment");
 }

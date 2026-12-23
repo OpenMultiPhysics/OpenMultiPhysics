@@ -30,7 +30,7 @@ fn shell_surface_mesh_contact_rests_at_the_swept_radius_and_carries_the_weight()
     let free_fall = -0.5 * g * t * t;
     measure("shell_surface_free_fall_dz", dz[i], free_fall);
     // first-order Euler step: +0.2 % observed
-    assert!(rel(dz[i], free_fall) < 5e-3, "{option}: dz({t:.2} s) = {} vs free fall {free_fall}", dz[i]);
+    assert_rel_below(dz[i], free_fall, 5e-3, &format!("{option}: dz({t:.2} s) vs free fall"));
 
     let z_rest = z0 + dz.last().unwrap();
     measure("shell_surface_rest_height", z_rest, r_c);
@@ -41,7 +41,7 @@ fn shell_surface_mesh_contact_rests_at_the_swept_radius_and_carries_the_weight()
 
     let fn_sum = last(&r, "Panel", "FE contact normal force (sum)");
     measure("shell_surface_contact_force_over_weight", fn_sum, weight);
-    assert!(rel(fn_sum, weight) < 0.03, "{option}: contact force {fn_sum} N vs the weight {weight} N");
+    assert_rel_below(fn_sum, weight, 0.03, &format!("{option}: contact force vs the weight"));
 }
 
 /// A beam of two elements above two fixed spheres under the middle of each element; `option` is the contact surface of
@@ -109,7 +109,7 @@ fn segment_contact_carries_a_beam_between_the_nodes_and_node_cloud_contact_lets_
     measure("segments_contact_force_over_weight", fn_sum, mass * g);
     measure("segments_rest_drop_over_gap", -dz, gap);
     // static equilibrium of the settled beam (observed 1e-5), bound 1e-3 for the residual oscillation at 0.5 s
-    assert!(rel(fn_sum, mass * g) < 1e-3, "{option}: contact force {fn_sum} N vs the weight {} N", mass * g);
+    assert_rel_below(fn_sum, mass * g, 1e-3, &format!("{option}: contact force vs the weight"));
     // the swept surface rests on the sphere tops: the beam drops by the release gap plus the penalty penetration
     // (0.12 mm observed, 0.5 mm bound) and no more
     assert!(
@@ -126,7 +126,7 @@ fn segment_contact_carries_a_beam_between_the_nodes_and_node_cloud_contact_lets_
     measure("node_cloud_free_fall_dz", dz, free_fall);
     assert_eq!(last(&r, "Beam", "FE contact normal force (sum)"), 0.0, "{option}: the nodes must not touch the spheres");
     // linearized Euler step: dt / t = 4e-4 deeper than the free fall
-    assert!(rel(dz, free_fall) < 1e-3, "{option}: dz = {dz} m vs free fall {free_fall} m");
+    assert_rel_below(dz, free_fall, 1e-3, &format!("{option}: dz vs free fall"));
 }
 
 #[test]

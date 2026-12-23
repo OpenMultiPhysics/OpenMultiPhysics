@@ -67,9 +67,11 @@ fn ancf_hexa_3813_cantilever() {
                     "{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m ({:+.3} %), lateral {y:.2e} m",
                     100.0 * (z / exact - 1.0)
                 );
-                assert!(
-                    rel(z, exact) < tol,
-                    "{element}, ν = {nu}, size {size}: tip deflection {z:.5e} m vs Timoshenko {exact:.5e} m"
+                assert_rel_below(
+                    z,
+                    exact,
+                    tol,
+                    &format!("{element}, ν = {nu}, size {size}: tip deflection vs Timoshenko"),
                 );
                 // the load is in the symmetry plane of the bar
                 assert!(y.abs() < 1e-4 * z, "{element}: lateral tip displacement {y:.3e} m for a deflection {z:.3e} m");

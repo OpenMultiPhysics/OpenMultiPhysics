@@ -67,7 +67,7 @@ fn beam_sleeve_carries_the_weight_of_a_balanced_beam() {
     let f = channel(&r, "Sleeve", "reaction |F|");
     let tail = &f[f.len() - 10..];
     let mean = tail.iter().sum::<f64>() / tail.len() as f64;
-    assert!(rel(mean, weight) < 0.01, "sleeve force |F| = {mean} N (mean of the last 0.1 s) vs m·g = {weight} N");
+    assert_rel_below(mean, weight, 0.01, "sleeve force |F| (mean of the last 0.1 s) vs m·g");
     assert!(fx.abs() < 1e-3 * weight && fy.abs() < 1e-3 * weight, "horizontal sleeve force ({fx}, {fy}) N");
     assert!(ty.abs() < 1e-3 * weight, "sleeve moment Ty = {ty} N·m of a beam balanced on its centre");
 }
@@ -77,7 +77,7 @@ fn beam_sleeve_lets_the_beam_slide_freely() {
     let (v, t_end) = (0.2, 0.1);
     let r = sleeved_beam(false, v, 1e-4, t_end);
     let x = last(&r, "Beam", "all nodes mean displacement x");
-    assert!(rel(x, v * t_end) < 0.005, "mean x displacement {x} m vs v·t = {} m", v * t_end);
+    assert_rel_below(x, v * t_end, 0.005, "mean x displacement vs v·t");
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn beam_sleeve_nonlinear_static_reaction_is_mesh_independent() {
         let (fx, fy, f_mag) =
             (last(&r, "Sleeve", "reaction Fx"), last(&r, "Sleeve", "reaction Fy"), last(&r, "Sleeve", "reaction |F|"));
         let ty = last(&r, "Sleeve", "reaction Ty");
-        assert!(rel(f_mag, weight) < 1e-3, "h = {h}: sleeve |F| = {f_mag} N vs m·g = {weight} N");
+        assert_rel_below(f_mag, weight, 1e-3, &format!("h = {h}: sleeve |F| vs m·g"));
         assert!(fx.abs() < 1e-3 * weight && fy.abs() < 1e-3 * weight, "h = {h}: horizontal force ({fx}, {fy}) N");
         assert!(ty.abs() < 1e-3 * weight, "h = {h}: sleeve moment Ty = {ty} N·m");
     }

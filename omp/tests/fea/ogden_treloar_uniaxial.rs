@@ -39,5 +39,5 @@ fn ogden_treloar_strip_uniaxial() {
     let r = run(&pr, 0);
     let ux = last(&r, "Strip", "tip mean displacement x");
     let exact = (lam - 1.0) * 0.1;
-    assert!(rel(ux, exact) < 0.02, "tip displacement {ux} vs {exact}");
+    assert_rel_below(ux, exact, 0.02, "tip displacement");
 }

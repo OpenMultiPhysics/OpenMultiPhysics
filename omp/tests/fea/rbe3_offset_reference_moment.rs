@@ -42,9 +42,9 @@ fn rbe3_offset_reference_transfers_force_and_couple() {
         last(&r, "RBE3", "reaction Ty"),
         last(&r, "RBE3", "reaction Tz"),
     );
-    assert!(rel(fz, P) < 1e-3, "force through the coupling {fz} N vs {P} N");
-    assert!(rel(tx, P * d) < 1e-3, "torque about x {tx} N m vs F d = {}", P * d);
-    assert!(rel(ty, -P * a) < 1e-3, "torque about y {ty} N m vs -F a = {}", -P * a);
+    assert_rel_below(fz, P, 1e-3, "force through the coupling");
+    assert_rel_below(tx, P * d, 1e-3, "torque about x vs F d");
+    assert_rel_below(ty, -P * a, 1e-3, "torque about y vs -F a");
     assert!(tz.abs() < 1e-2 * P * a.hypot(d), "torque about z {tz} N m");
     // the support carries the whole force
     let support = r
@@ -53,14 +53,14 @@ fn rbe3_offset_reference_transfers_force_and_couple() {
         .find(|c| c.name == "reaction Fz" && c.comp.starts_with("Support"))
         .map(|c| c.comp.clone())
         .expect("support channel");
-    assert!(rel(last(&r, &support, "reaction Fz"), P) < 1e-3, "support reaction vs the load");
+    assert_rel_below(last(&r, &support, "reaction Fz"), P, 1e-3, "support reaction vs the load");
 
     // mirrored offset: both torques change sign
     let m = offset_run(-a, -d);
     let (mtx, mty) = (last(&m, "RBE3", "reaction Tx"), last(&m, "RBE3", "reaction Ty"));
-    assert!(rel(mtx, -P * d) < 1e-3, "mirrored torque about x {mtx} N m vs {}", -P * d);
-    assert!(rel(mty, P * a) < 1e-3, "mirrored torque about y {mty} N m vs {}", P * a);
-    assert!(rel(last(&m, "RBE3", "reaction Fz"), P) < 1e-3, "mirrored force");
+    assert_rel_below(mtx, -P * d, 1e-3, "mirrored torque about x");
+    assert_rel_below(mty, P * a, 1e-3, "mirrored torque about y");
+    assert_rel_below(last(&m, "RBE3", "reaction Fz"), P, 1e-3, "mirrored force");
 
     // reference at the centroid: no couple
     let c = offset_run(0.0, 0.0);
@@ -78,10 +78,10 @@ fn rbe3_offset_reference_bends_the_beam_by_the_couple() {
     let sag = H / 2.0 - last(&r, "Reference", "position z");
     let with_moment = P * (L.powi(3) / 3.0 + a * L * L + a * a * L) / (e * i);
     let without_moment = P * L.powi(3) / (3.0 * e * i);
-    assert!(rel(sag, with_moment) < 0.06, "sag of the reference {sag} m vs beam with the couple {with_moment} m");
+    assert_rel_below(sag, with_moment, 0.06, "sag of the reference vs beam with the couple");
     assert!(
         sag > 1.5 * without_moment,
         "sag {sag} m is no larger than the tip-force deflection {without_moment} m: the couple is missing"
     );
-    assert!(rel(last(&r, "RBE3", "reaction Ty"), -P * a) < 1e-3, "torque about y");
+    assert_rel_below(last(&r, "RBE3", "reaction Ty"), -P * a, 1e-3, "torque about y");
 }

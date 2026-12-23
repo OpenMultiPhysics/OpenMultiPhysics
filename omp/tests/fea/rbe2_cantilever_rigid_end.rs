@@ -84,9 +84,9 @@ fn rbe2_cantilever_is_rigid_and_stiffer_than_rbe3() {
     let (z2, fz2, viol2) = solid_cantilever("fe_rbe2");
     let (z3, _, _) = solid_cantilever("fe_rbe3");
     assert!(z2.abs() <= z3.abs(), "RBE2 must not be softer than RBE3: {z2} vs {z3}");
-    assert!(rel(-z2, exact) < 0.06, "RBE2 tip {} vs Timoshenko beam {exact}", -z2);
-    assert!(rel(-z3, exact) < 0.06, "RBE3 tip {} vs Timoshenko beam {exact}", -z3);
-    assert!(rel(fz2.abs(), p) < 1e-3, "RBE2 reaction {fz2} N vs the load {p} N");
+    assert_rel_below(-z2, exact, 0.06, "RBE2 tip vs Timoshenko beam");
+    assert_rel_below(-z3, exact, 0.06, "RBE3 tip vs Timoshenko beam");
+    assert_rel_below(fz2.abs(), p, 1e-3, "RBE2 reaction vs the load");
     assert!(viol2.abs() < 1e-6, "RBE2 constraint violation {viol2} m");
 }
 
@@ -148,23 +148,11 @@ fn rbe2_cm_mask_selects_clamped_or_pinned_edge() {
     let (w, l) = (1e3 * 0.1, 1.0f64);
     // cm = 123456: clamped-clamped
     let (fz, my, _) = strip("123456");
-    assert!(rel(fz.abs(), 0.5 * w * l) < 0.01, "cm 123456: reaction force {fz} N vs wL/2 = {} N", 0.5 * w * l);
-    assert!(
-        rel(my.abs(), w * l * l / 12.0) < 0.01,
-        "cm 123456: reaction moment {my} N m vs wL^2/12 = {} N m",
-        w * l * l / 12.0
-    );
+    assert_rel_below(fz.abs(), 0.5 * w * l, 0.01, "cm 123456: reaction force vs wL/2");
+    assert_rel_below(my.abs(), w * l * l / 12.0, 0.01, "cm 123456: reaction moment vs wL^2/12");
     // cm = 123: translations tied, rotations free: clamped-pinned
     let (fz, my, my_root) = strip("123");
-    assert!(
-        rel(fz.abs(), 3.0 * w * l / 8.0) < 0.01,
-        "cm 123: reaction force {fz} N vs 3wL/8 = {} N",
-        3.0 * w * l / 8.0
-    );
+    assert_rel_below(fz.abs(), 3.0 * w * l / 8.0, 0.01, "cm 123: reaction force vs 3wL/8");
     assert!(my.abs() < 1e-3 * w * l * l / 12.0, "cm 123: the free rotation transmits a moment {my} N m");
-    assert!(
-        rel(my_root.abs(), w * l * l / 8.0) < 0.01,
-        "cm 123: root moment {my_root} N m vs wL^2/8 = {} N m",
-        w * l * l / 8.0
-    );
+    assert_rel_below(my_root.abs(), w * l * l / 8.0, 0.01, "cm 123: root moment vs wL^2/8");
 }

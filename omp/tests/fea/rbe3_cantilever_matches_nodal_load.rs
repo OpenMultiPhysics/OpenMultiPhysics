@@ -78,6 +78,6 @@ fn rbe3_cantilever_matches_nodal_load() {
     // mass of the reference body, so it is no second-order effect of the rotation constraint. It has the size of the
     // accuracy of the constraint force of the same solve: the coupling reaction reads 999.99 N for the 1 kN load (1e-5
     // low) while the support reads 1000.00 N. The tolerance is that 1e-5 solve accuracy, 2e-5.
-    assert!(rel(z_rbe3, z_direct) < 2e-5, "RBE3 {z_rbe3} vs nodal forces {z_direct}");
-    assert!(rel(-z_rbe3, exact) < 0.06, "{} vs beam {exact}", -z_rbe3);
+    assert_rel_below(z_rbe3, z_direct, 2e-5, "RBE3 vs nodal forces");
+    assert_rel_below(-z_rbe3, exact, 0.06, "vs beam");
 }

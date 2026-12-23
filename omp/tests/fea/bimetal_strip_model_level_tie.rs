@@ -166,8 +166,8 @@ fn check_bilayers(nonlinear: bool) {
         );
         measure(&format!("tip_n{}_{}", (e_bot / e_top) as i32, if nonlinear { "nl" } else { "lin" }), w_bot, delta);
         assert!(w_bot > 0.0, "the lower layer expands more, the strip must curve up: tip {w_bot:.6e} m");
-        assert!(rel(w_bot, delta) < 0.05, "E1/E2 = {}: tip {w_bot:.6e} m vs Timoshenko {delta:.6e} m", e_bot / e_top);
-        assert!(rel(w_top, w_bot) < 0.02, "tied sides disagree: {w_top:.6e} m vs {w_bot:.6e} m");
+        assert_rel_below(w_bot, delta, 0.05, &format!("E1/E2 = {}: tip vs Timoshenko", e_bot / e_top));
+        assert_rel_below(w_top, w_bot, 0.02, "tied sides disagree");
     }
 }
 

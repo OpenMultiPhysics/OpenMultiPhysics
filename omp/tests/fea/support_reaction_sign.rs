@@ -72,14 +72,14 @@ fn support_reaction_sign() {
     p.study.t_end = 0.5;
     let r = run(&p, 0);
     let fz = last(&r, "Clamp", "reaction Fz");
-    assert!(rel(fz, m * g) < 1e-3, "rigid support: Fz = {fz} vs +{}", m * g);
+    assert_rel_below(fz, m * g, 1e-3, "rigid support: Fz vs +m·g");
     let fz = last(&r, "Roller", "reaction Fz");
-    assert!(rel(fz, m * g) < 1e-3, "roller: Fz = {fz} vs +{}", m * g);
+    assert_rel_below(fz, m * g, 1e-3, "roller: Fz vs +m·g");
     let (x, z) = (last(&r, "Slider", "position x"), last(&r, "Slider", "position z"));
     assert!(
         rel(x - 1.0, 0.25) < 1e-3 && (z - 1.0).abs() < 1e-6,
         "roller: moves along world X ({x}) at constant height ({z})"
     );
     let fz = last(&r, "Root", "reaction Fz");
-    assert!(rel(fz, m_beam * g) < 0.02, "FE support: Fz = {fz:.4} N vs +m·g = {:.4} N", m_beam * g);
+    assert_rel_below(fz, m_beam * g, 0.02, "FE support: Fz vs +m·g");
 }

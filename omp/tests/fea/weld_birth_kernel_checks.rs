@@ -32,7 +32,7 @@
 //! * J. Goldak, A. Chakravarti, M. Bibby, "A new finite element model for welding heat sources",
 //!   *Metallurgical Transactions B* 15B:299–305, 1984.
 
-use crate::common::{measure, rel};
+use crate::common::{assert_rel_below, measure, rel};
 use omp::am::weld_birth::{
     WeldBirthSolver, WeldHeatSource, WeldMaterial, WeldMesh3d, WeldProcessConfig,
 };
@@ -235,11 +235,7 @@ fn weld_birth_deposited_energy_per_unit_length_matches_eta_p_over_v() {
         }
     }
     let q_eff = eta * power_w;
-    assert!(
-        rel(q_int, q_eff) < 2.0e-3,
-        "Goldak half-space integral {q_int:.3} W vs eta*P = {q_eff:.3} W (rel = {:.3e})",
-        rel(q_int, q_eff)
-    );
+    assert_rel_below(q_int, q_eff, 2.0e-3, "Goldak half-space integral vs eta*P");
 
     // 2. Full staggered element-birth solve with adiabatic surfaces and volumetric quadrature
     //    normalization: total deposited energy per unit length equals eta * P / v and first-law
@@ -285,17 +281,9 @@ fn weld_birth_deposited_energy_per_unit_length_matches_eta_p_over_v() {
     source.normalize_volumetric = true;
     let res = solve_pass(source);
 
-    assert!(
-        rel(res.path_length_m, path_len) < 1e-12,
-        "path_length_m = {:.6} vs expected {path_len:.6}",
-        res.path_length_m
-    );
+    assert_rel_below(res.path_length_m, path_len, 1e-12, "path_length_m");
     let e_per_len = res.energy_input_j / res.path_length_m;
-    assert!(
-        rel(e_per_len, expected_e_per_len) < 1e-6,
-        "deposited energy per unit length = {e_per_len:.3} J/m vs eta*P/v = {expected_e_per_len:.3} J/m (rel = {:.3e})",
-        rel(e_per_len, expected_e_per_len)
-    );
+    assert_rel_below(e_per_len, expected_e_per_len, 1e-6, "deposited energy per unit length [J/m] vs eta*P/v");
     assert!(
         res.energy_loss_j.abs() < 1e-9,
         "expected zero heat loss under adiabatic BCs, got {:.3e} J",
@@ -308,11 +296,5 @@ fn weld_birth_deposited_energy_per_unit_length_matches_eta_p_over_v() {
         res.energy_input_j,
         res.energy_stored_j
     );
-    assert!(
-        rel(res.energy_stored_j, eta * power_w * t_weld) < 1e-3,
-        "stored enthalpy {:.2} J vs eta*P*t = {:.2} J (rel = {:.3e})",
-        res.energy_stored_j,
-        eta * power_w * t_weld,
-        rel(res.energy_stored_j, eta * power_w * t_weld)
-    );
+    assert_rel_below(res.energy_stored_j, eta * power_w * t_weld, 1e-3, "stored enthalpy vs eta*P*t");
 }

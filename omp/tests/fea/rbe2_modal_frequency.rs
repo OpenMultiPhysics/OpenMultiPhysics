@@ -41,13 +41,13 @@ fn rbe2_tip_mass_modal_frequency() {
         assert!(r.modes.len() >= 2, "modes {}", r.modes.len());
         let (f1, f2) = (r.modes[0].freq, r.modes[1].freq);
         let exact = f1_beam(m);
-        assert!(rel(f1, exact) < 0.03, "m = {m} kg: first mode {f1} Hz vs Rayleigh beam {exact} Hz");
-        assert!(rel(f2, f1) < 1e-3, "m = {m} kg: the bending pair is not degenerate: {f1} Hz, {f2} Hz");
+        assert_rel_below(f1, exact, 0.03, &format!("m = {m} kg: first mode vs Rayleigh beam"));
+        assert_rel_below(f2, f1, 1e-3, &format!("m = {m} kg: the bending pair is not degenerate"));
         f.push(f1);
     }
     let m_eff = |m: f64| m + 33.0 / 140.0 * RHO * H * H * L;
     let ratio = (m_eff(20.0) / m_eff(5.0)).sqrt();
-    assert!(rel(f[1] / f[0], ratio) < 0.01, "frequency ratio {} vs sqrt(M20 / M5) = {ratio}", f[1] / f[0]);
+    assert_rel_below(f[1] / f[0], ratio, 0.01, "frequency ratio vs sqrt(M20 / M5)");
 }
 
 #[test]
@@ -71,8 +71,8 @@ fn rbe2_tip_mass_frequency_response() {
         }
         let w = 2.0 * std::f64::consts::PI * fr;
         let exact = 1.0 / (k - m * w * w);
-        assert!(rel(*a, exact) < 0.06, "{fr} Hz: amplitude {a} m/N vs {exact}");
+        assert_rel_below(*a, exact, 0.06, &format!("{fr} Hz: amplitude [m/N]"));
     }
     let (kmax, _) = amp.data.iter().enumerate().fold((0, 0.0), |acc, (k, v)| if *v > acc.1 { (k, *v) } else { acc });
-    assert!((amp.freq[kmax] - f_modal).abs() <= df, "peak at {} Hz, first mode at {f_modal} Hz", amp.freq[kmax]);
+    close(amp.freq[kmax], f_modal, df, "peak frequency vs first mode");
 }

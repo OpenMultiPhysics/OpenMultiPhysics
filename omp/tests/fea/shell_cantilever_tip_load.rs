@@ -47,6 +47,6 @@ fn shell_cantilever_tip_load() {
         let r = run(&pr, 0);
         let z = last(&r, "Plate", "tip mean displacement z");
         measure(&format!("shell_tip_{}", el.replace([' ', '(', ')'], "_")), -z, exact);
-        assert!(rel(-z, exact) < 0.03, "{el}: {} vs {exact}", -z);
+        assert_rel_below(-z, exact, 0.03, &format!("{el}: tip deflection vs closed form"));
     }
 }

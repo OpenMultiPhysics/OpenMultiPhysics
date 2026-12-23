@@ -78,13 +78,8 @@ fn neo_hookean_uniaxial_closed_form() {
             100.0 * (lam / exact - 1.0),
             mu * (lam * lam - 1.0 / lam)
         );
-        assert!(rel(lam, exact) < 1e-3, "P = {p}: stretch {lam} vs {exact}");
+        assert_rel_below(lam, exact, 1e-3, &format!("P = {p}: stretch"));
         // the Cauchy stress of the measured stretch is the nominal stress times the stretch (area contraction)
-        assert!(
-            rel(mu * (lam * lam - 1.0 / lam), p * lam) < 3e-3,
-            "P = {p}: Cauchy stress {} Pa vs P·λ = {} Pa",
-            mu * (lam * lam - 1.0 / lam),
-            p * lam
-        );
+        assert_rel_below(mu * (lam * lam - 1.0 / lam), p * lam, 3e-3, &format!("P = {p}: Cauchy stress vs P·λ"));
     }
 }

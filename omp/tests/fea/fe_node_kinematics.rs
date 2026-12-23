@@ -36,6 +36,6 @@ fn fe_node_kinematics() {
         ("a_z", last(&r, "Beam", "end B acceleration z"), g),
         ("|a|", last(&r, "Beam", "end B acceleration |a|"), g.abs()),
     ] {
-        assert!(rel(got, exact) < 0.02, "{what}: {got} vs {exact}");
+        assert_rel_below(got, exact, 0.02, &format!("{what}: vs exact"));
     }
 }

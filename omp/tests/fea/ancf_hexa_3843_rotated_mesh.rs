@@ -127,7 +127,7 @@ fn ancf_hexa_3843_rotated_mesh() {
     let identity = rotation(0.0, 0.0);
     let aligned = tip_displacement(&identity, "aligned");
     let w = -aligned[2];
-    assert!(rel(w, exact) < 0.03, "aligned bar: tip deflection {w} m vs Timoshenko {exact} m");
+    assert_rel_below(w, exact, 0.03, "aligned bar: tip deflection vs Timoshenko");
 
     let q = rotation(30.0, 25.0);
     let rotated = tip_displacement(&q, "rotated");

@@ -68,11 +68,11 @@ fn plate_uniform_pressure() {
     let d = E * H.powi(3) / (12.0 * (1.0 - NU * NU));
     let w_exact = 0.00126 * Q * A.powi(4) / d;
     let w_got = last(&r_clamped, "Panel", "center displacement z").abs();
-    assert!(rel(w_got, w_exact) < 0.03, "clamped centre deflection {w_got:.6e} vs {w_exact:.6e}");
+    assert_rel_below(w_got, w_exact, 0.03, "clamped centre deflection");
 
     // 2. Simply supported plate: peak surface bending stress (Timoshenko & Woinowsky-Krieger, Table 8)
     let r_pinned = run_square_plate(false, 20.0);
     let s_exact = 6.0 * 0.0479 * Q * A * A / (H * H);
     let s_got = last(&r_pinned, "Panel", "max principal stress");
-    assert!(rel(s_got, s_exact) < 0.02, "simply supported max principal {s_got:.6e} vs {s_exact:.6e}");
+    assert_rel_below(s_got, s_exact, 0.02, "simply supported max principal");
 }

@@ -47,6 +47,6 @@ fn solid_cantilever_tip_load() {
         static_study(&mut pr);
         let r = run(&pr, 0);
         let z = last(&r, "Bar", "tip mean displacement z");
-        assert!(rel(-z, exact) < tol, "{el}: {} vs {exact}", -z);
+        assert_rel_below(-z, exact, tol, &format!("{el}: tip deflection vs closed form"));
     }
 }

@@ -147,8 +147,8 @@ fn lee_frame_arc_length_snap_through_and_snap_back() {
     assert!(err40 < err20, "limit load error must decrease on mesh refinement: {err20:.4} -> {err40:.4}");
     // 2 % tolerance (observed 0.17 % at 40 elements; discrete arc-length step samples within ~0.2 % of exact peak).
     assert!(err40 < 0.02, "Lee frame 40-elem limit load {p40:.5} vs {P_CR_REF} (rel_err = {err40:.4})");
-    assert!(rel(m40, P_CR_REF) < 0.02, "limit load factor metric {m40:.5} vs {P_CR_REF}");
-    assert!(rel(m20, p20) < 1e-6, "study metric {m20} should match path limit load {p20}");
+    assert_rel_below(m40, P_CR_REF, 0.02, "limit load factor metric");
+    assert_rel_below(m20, p20, 1e-6, "study metric should match path limit load");
 
     // Must traverse the negative-load unstable branch (snap-through) and exhibit vertical
     // displacement reversal (snap-back) before recovering to lambda_end = 2.5.

@@ -81,10 +81,7 @@ fn parabolic_fe_projection_recovers_exact_z4_defocus_and_focal_shift() {
     for &(u, v) in &[(0.0, 0.0), (0.007, -0.005), (-0.011, 0.008), (0.014, 0.0)] {
         let exact = a0 + tu * u + tv * v + a2 * (u * u + v * v);
         let (got, _, _) = grid.eval_with_grad(u, v);
-        assert!(
-            (got - exact).abs() <= bilinear_bound,
-            "FeSagGrid bilinear sag error at ({u}, {v}): got {got}, exact {exact}, bound {bilinear_bound}"
-        );
+        close(got, exact, bilinear_bound, &format!("FeSagGrid bilinear sag error at ({u}, {v})"));
     }
 
     // Parabolic mirror f = 1.0 m (R = -2.0 m, conic = -1) with axisymmetric parabolic FE sag u_z = a2 * r^2.
@@ -213,21 +210,8 @@ fn parabolic_fe_projection_recovers_exact_z4_defocus_and_focal_shift() {
     let z4_exact = (a2 * r_ap * r_ap) / (3.0_f64.sqrt() * lam);
     let df_exact = (4.0 * f_nom * f_nom * a2) / (1.0 - 4.0 * f_nom * a2);
 
-    let z4_rel_err = (report.deformed.defocus_z4_waves - z4_exact).abs() / z4_exact.abs();
-    let df_rel_err = (report.focal_shift_m - df_exact).abs() / df_exact.abs();
-
-    assert!(
-        z4_rel_err < 1e-4,
-        "Zernike Z4 rel err = {z4_rel_err:.4e} (got {} vs exact {} waves)",
-        report.deformed.defocus_z4_waves,
-        z4_exact
-    );
-    assert!(
-        df_rel_err < 1e-4,
-        "focal shift rel err = {df_rel_err:.4e} (got {} vs exact {} m)",
-        report.focal_shift_m,
-        df_exact
-    );
+    assert_rel_below(report.deformed.defocus_z4_waves, z4_exact, 1e-4, "Zernike Z4 defocus [waves]");
+    assert_rel_below(report.focal_shift_m, df_exact, 1e-4, "focal shift [m]");
     assert!(
         report.nominal.rms_wfe_waves < 1e-6 && report.deformed.rms_wfe_waves > 0.05,
         "expected pure parabolic FE perturbation to introduce measurable WFE"

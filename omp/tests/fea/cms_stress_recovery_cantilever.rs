@@ -26,16 +26,16 @@ fn cms_stress_recovery_cantilever() {
     let m_root = p * l;
     for (what, r) in [("full", &rf), ("reduced", &rr)] {
         let z = last(r, "Beam", "end B displacement z");
-        assert!(rel(-z, tip) < 0.01, "{what}: tip deflection {} vs {tip}", -z);
+        assert_rel_below(-z, tip, 0.01, &format!("{what}: tip deflection"));
         let my = last(r, "Beam", "section bending moment My (peak)").abs();
-        assert!(rel(my, m_root) < 0.01, "{what}: root moment {my} vs {m_root}");
+        assert_rel_below(my, m_root, 0.01, &format!("{what}: root moment"));
         let sigma = my * (0.5 * w) / i_;
-        assert!(rel(sigma, 6.0 * p * l / w.powi(3)) < 0.01, "{what}: root stress {sigma}");
+        assert_rel_below(sigma, 6.0 * p * l / w.powi(3), 0.01, &format!("{what}: root stress"));
     }
     let (mf, mr) =
         (last(&rf, "Beam", "section bending moment My (peak)"), last(&rr, "Beam", "section bending moment My (peak)"));
-    assert!(rel(mr, mf) < 0.01, "reduced {mr} vs full {mf} N m");
+    assert_rel_below(mr, mf, 0.01, "reduced vs full");
     let (vf, vr) =
         (last(&rf, "Beam", "section shear force Vz (peak)"), last(&rr, "Beam", "section shear force Vz (peak)"));
-    assert!(rel(vr, vf) < 0.01, "shear: reduced {vr} vs full {vf} N");
+    assert_rel_below(vr, vf, 0.01, "shear: reduced vs full");
 }

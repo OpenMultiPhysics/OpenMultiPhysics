@@ -98,11 +98,7 @@ fn drucker_prager_triaxial_yield_matches_cone() {
         let sy = SY[case];
         let e_el = axial_strain(case, 0.99 * sy);
         let pred = 0.99 * sy / E;
-        assert!(
-            rel(e_el, pred) < 0.01,
-            "case {case}: below yield strain {e_el:.6e} should be sigma/E = {pred:.6e} (err {:.3} %)",
-            100.0 * rel(e_el, pred)
-        );
+        assert_rel_below(e_el, pred, 0.01, &format!("case {case}: below-yield strain vs sigma/E"));
         let e_eff = 0.99 * sy / e_el;
         let (f1, f2) = (1.01, 1.03);
         let e1 = axial_strain(case, f1 * sy);
@@ -112,11 +108,7 @@ fn drucker_prager_triaxial_yield_matches_cone() {
         assert!(p1 > 5e-4 && p2 > 2.5 * p1, "case {case}: plastic strain {p1:.3e} at 1.01 sy, {p2:.3e} at 1.03 sy");
         let est = (f1 - p1 / (p2 - p1) * (f2 - f1)) * sy;
         yields[case] = est;
-        assert!(
-            rel(est, sy) < 0.01,
-            "case {case}: extrapolated yield {est:.1} Pa, closed form {sy:.1} Pa (err {:.3} %)",
-            100.0 * rel(est, sy)
-        );
+        assert_rel_below(est, sy, 0.01, &format!("case {case}: extrapolated yield stress vs closed form"));
         // Exact analytical Kirchhoff + constant-force post-yield slope check
         let (_, k0) = kirchhoff_exact(case, 0.0, 1e6);
         let (_, k_el) = kirchhoff_exact(case, 0.99 * sy, 1e6);
@@ -125,10 +117,11 @@ fn drucker_prager_triaxial_yield_matches_cone() {
         let (_, k2) = kirchhoff_exact(case, f2 * sy, 1e6);
         let slope_ref = ((k2 - k0 - f2 * sy / e_eff_ref) - (k1 - k0 - f1 * sy / e_eff_ref)) / ((f2 - f1) * sy);
         let slope_sim = (p2 - p1) / ((f2 - f1) * sy);
-        assert!(
-            rel(slope_sim, slope_ref) < 0.02,
-            "case {case}: post-yield slope {slope_sim:.5e} Pa^-1 vs exact Kirchhoff {slope_ref:.5e} Pa^-1 (err {:.2} %)",
-            100.0 * rel(slope_sim, slope_ref)
+        assert_rel_below(
+            slope_sim,
+            slope_ref,
+            0.02,
+            &format!("case {case}: post-yield slope [1/Pa] vs exact Kirchhoff"),
         );
     }
     assert!(yields[0] < yields[1] && yields[1] < yields[2], "yield ranking J2 < compression < shear: {yields:?}");
@@ -141,12 +134,6 @@ fn drucker_prager_triaxial_demo_displacements() {
         let r = run(&p, case);
         let uz = last(&r, "Soil", "z1 mean displacement z");
         let (uz_ref, _) = kirchhoff_exact(case, 3.4e5, 1e7);
-        assert!(
-            rel(uz, uz_ref) < 0.02,
-            "case {case}: demo top displacement {:.4} mm vs exact Kirchhoff {:.4} mm (err {:.2} %)",
-            uz * 1e3,
-            uz_ref * 1e3,
-            100.0 * rel(uz, uz_ref)
-        );
+        assert_rel_below(uz, uz_ref, 0.02, &format!("case {case}: demo top displacement vs exact Kirchhoff"));
     }
 }

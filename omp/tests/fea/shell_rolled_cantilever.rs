@@ -114,7 +114,7 @@ fn shell_rolled_cantilever_static_arclength() {
     let x = last(&r, "Strip", "tip mean displacement x");
     let z = last(&r, "Strip", "tip mean displacement z");
     println!("static arc-length: lambda = {lambda:.5}, tip displacement ({x:+.5}, {z:+.5}) m");
-    assert!(rel(lambda, 1.0) < 1e-4, "arc-length stalled at lambda = {lambda} < 1.0");
+    assert_rel_below(lambda, 1.0, 1e-4, "arc-length stalled below lambda = 1.0");
     assert!((x + l).abs() < 0.01 * l, "arc-length tip x {x} m vs {} m", -l);
     assert!(z.abs() < 0.01 * l, "arc-length tip z {z} m vs 0");
 }

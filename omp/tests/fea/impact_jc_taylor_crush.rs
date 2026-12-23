@@ -14,6 +14,7 @@
 //!   with these inputs); the comparison against the published Taylor-bar experiments is in
 //!   `taylor_bar_published_data.rs`.
 
+use crate::common::assert_rel_below;
 use omp::impact::crush::{
     CrashSledConfig, TaylorImpactConfig, simulate_crash_tube_impact, simulate_taylor_anvil_impact,
 };
@@ -39,13 +40,7 @@ fn johnson_cook_adiabatic_heating_and_rate_hardening() {
         // Analytical flow stress spot check on last isothermal step
         let ep_f = *trace_fast_iso.plastic_strain.last().unwrap();
         let expected = mat.flow_stress(ep_f, 2000.0, mat.t_ref_k);
-        assert!(
-            (sig_fast_iso - expected).abs() / expected < 1e-4,
-            "{}: radial return {} vs analytical {}",
-            mat.name,
-            sig_fast_iso,
-            expected
-        );
+        assert_rel_below(sig_fast_iso, expected, 1e-4, &format!("{}: radial return vs analytical", mat.name));
     }
 }
 
@@ -98,16 +93,12 @@ fn taylor_anvil_calibration_and_abramowicz_jones_crush_energy() {
     assert!((sigma_0 - 355.843e6).abs() < 2.0e3, "sigma_0 = {sigma_0} vs 355.843e6 Pa");
     let expected_pm = 13.055 * sigma_0 * t_wall * t_wall * (c_side / t_wall).cbrt();
     assert!((expected_pm - 92_178.9).abs() < 1.0, "hand value {expected_pm} vs 92 178.9 N");
-    assert!(
-        (res.static_mean_force_n - expected_pm).abs() / expected_pm < 1e-6,
-        "A-J mean force {} vs closed form {expected_pm}",
-        res.static_mean_force_n
-    );
+    assert_rel_below(res.static_mean_force_n, expected_pm, 1e-6, "A-J mean force vs closed form");
 
     // Sled kinetic energy 0.5 * 350 kg * (15.5 m/s)^2 and specific energy absorption E_abs / (rho * A * stroke) with
     // A = 4 c t = 8e-4 m^2, rho = 2700 kg/m^3, written out independently.
     let ke0 = 0.5 * 350.0 * 15.5 * 15.5;
-    assert!((res.initial_ke_j - ke0).abs() / ke0 < 1e-12, "KE0 {} vs {ke0}", res.initial_ke_j);
+    assert_rel_below(res.initial_ke_j, ke0, 1e-12, "KE0");
     let m_crushed = 2700.0 * (4.0 * c_side * t_wall) * res.max_crush_stroke_m;
     assert!(
         (res.sea_j_per_kg - res.absorbed_energy_j / m_crushed).abs() / res.sea_j_per_kg < 1e-9,

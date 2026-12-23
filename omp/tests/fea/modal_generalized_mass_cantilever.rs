@@ -69,21 +69,20 @@ fn cantilever_generalized_modal_masses() {
     // With the consistent cubic-Hermitian mass matrix and Chrono's artificial rotary inertia disabled,
     // the 20-element Euler-Bernoulli cantilever matches the continuous closed form within 1e-5
     // (8.1798997 Hz vs 8.1798987 Hz, ~1.3e-7 relative error).
-    assert!(rel(modes[0].0, f1) < 1e-5, "first bending frequency {} Hz vs {} Hz", modes[0].0, f1);
+    assert_rel_below(modes[0].0, f1, 1e-5, "first bending frequency");
     let slope_max = 2.753008;
     let m_bend = mass / (slope_max * slope_max);
-    assert!(
-        rel(gm[0], m_bend) < 0.02,
-        "bending mode generalized mass {:.4} kg vs {:.4} kg (shape scaled by the largest coordinate including rotations; {:.4} kg would be a displacement-only scaling)",
+    assert_rel_below(
         gm[0],
         m_bend,
-        mass / 4.0
+        0.02,
+        "bending mode generalized mass (shape scaled by the largest coordinate including rotations)",
     );
 
     // axial mode: the mode with the largest effective mass along x
     let k = (0..eff.len()).max_by(|&a, &b| eff[a][0].total_cmp(&eff[b][0])).unwrap();
     let f_ax = (e / rho).sqrt() / (4.0 * l);
-    assert!(rel(modes[k].0, f_ax) < 1e-3, "axial mode {} Hz vs {} Hz", modes[k].0, f_ax);
-    assert!(rel(eff[k][0], 8.0 / std::f64::consts::PI.powi(2) * mass) < 0.02, "axial effective mass {} kg", eff[k][0]);
-    assert!(rel(gm[k], mass / 2.0) < 0.015, "axial mode generalized mass {:.4} kg vs {:.4} kg", gm[k], mass / 2.0);
+    assert_rel_below(modes[k].0, f_ax, 1e-3, "axial mode");
+    assert_rel_below(eff[k][0], 8.0 / std::f64::consts::PI.powi(2) * mass, 0.02, "axial effective mass");
+    assert_rel_below(gm[k], mass / 2.0, 0.015, "axial mode generalized mass");
 }

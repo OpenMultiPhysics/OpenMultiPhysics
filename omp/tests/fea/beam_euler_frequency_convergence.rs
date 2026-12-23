@@ -57,7 +57,7 @@ fn beam_euler_frequency_convergence() {
     let mut f = vec![];
     for n_el in [4usize, 8, 16] {
         let (f1, f2) = bending_frequencies(n_el);
-        assert!(rel(f1, f2) < 1e-6, "{n_el} elements: the bending pair {f1} / {f2} Hz is not degenerate");
+        assert_rel_below(f1, f2, 1e-6, &format!("{n_el} elements: the bending pair f1 vs f2 is not degenerate"));
         f.push(f1);
     }
     let err: Vec<f64> = f.iter().map(|v| v / f_exact - 1.0).collect();
@@ -73,5 +73,5 @@ fn beam_euler_frequency_convergence() {
     );
     assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "error not decreasing: {err:?}");
     assert!(p01 >= 1.9 && p12 >= 1.9, "observed order {p01:.2} / {p12:.2} below 1.9 (errors {err:?})");
-    assert!(rel(limit, f_exact) < 1e-4, "extrapolated f1 = {limit:.6} Hz vs closed form {f_exact:.6} Hz");
+    assert_rel_below(limit, f_exact, 1e-4, "extrapolated f1 vs closed form");
 }

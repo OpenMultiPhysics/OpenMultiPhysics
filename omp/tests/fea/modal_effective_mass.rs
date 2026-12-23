@@ -38,10 +38,11 @@ fn modal_effective_mass() {
     // the first two modes are the first bending modes about the two section axes
     for j in [1usize, 2] {
         let m: f64 = r.modes[..2].iter().map(|m| m.eff_mass[j]).sum();
-        assert!(
-            rel(m / mass, 0.613) < 0.02,
-            "axis {j}: first bending mode effective mass {:.4} of the beam mass",
-            m / mass
+        assert_rel_below(
+            m / mass,
+            0.613,
+            0.02,
+            &format!("axis {j}: first bending mode effective mass of the beam mass"),
         );
     }
 
@@ -74,6 +75,6 @@ fn modal_effective_mass() {
     p.study.n_modes = 1;
     let r = run(&p, 0);
     let me = r.modes[0].eff_mass;
-    assert!(rel(me[2], m) < 0.02, "spring-mass effective mass z {}", me[2]);
+    assert_rel_below(me[2], m, 0.02, "spring-mass effective mass z");
     assert!(me[0].abs() < 1e-6 * m && me[1].abs() < 1e-6 * m, "spring-mass effective mass x/y {me:?}");
 }

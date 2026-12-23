@@ -54,8 +54,8 @@ fn ancf_body_attached_cantilever_no_rigid_modes() {
         let f2 = r.modes[1].freq;
         println!("{element} body-attached cantilever: f1 = {f1:.5} Hz, f2 = {f2:.5} Hz vs exact {f_exact:.5} Hz");
         assert!(f1 > 0.5 * f_exact, "{element}: spurious rigid-body mode at {f1:.6} Hz (expected {f_exact:.4} Hz)");
-        assert!(rel(f1, f_exact) < 0.03, "{element}: f1 = {f1:.5} Hz vs cantilever closed form {f_exact:.5} Hz");
-        assert!(rel(f1, f2) < 1e-4, "{element}: bending pair {f1:.5} / {f2:.5} Hz not degenerate");
+        assert_rel_below(f1, f_exact, 0.03, &format!("{element}: f1 vs cantilever closed form"));
+        assert_rel_below(f1, f2, 1e-4, &format!("{element}: bending pair f1 vs f2 not degenerate"));
     }
 }
 
@@ -106,7 +106,7 @@ fn ancf_pinned_pinned_twist_locked_no_rigid_modes() {
         let f2 = r.modes[1].freq;
         println!("{element} pinned-pinned: f1 = {f1:.5} Hz, f2 = {f2:.5} Hz vs exact {f_ss:.5} Hz");
         assert!(f1 > 0.5 * f_ss, "{element}: spurious rigid twist/body mode at {f1:.6} Hz (expected {f_ss:.4} Hz)");
-        assert!(rel(f1, f_ss) < 0.03, "{element}: f1 = {f1:.5} Hz vs simply-supported closed form {f_ss:.5} Hz");
-        assert!(rel(f1, f2) < 1e-4, "{element}: bending pair {f1:.5} / {f2:.5} Hz not degenerate");
+        assert_rel_below(f1, f_ss, 0.03, &format!("{element}: f1 vs simply-supported closed form"));
+        assert_rel_below(f1, f2, 1e-4, &format!("{element}: bending pair f1 vs f2 not degenerate"));
     }
 }

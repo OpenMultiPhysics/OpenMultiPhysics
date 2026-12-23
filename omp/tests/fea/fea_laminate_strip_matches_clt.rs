@@ -32,7 +32,7 @@ fn laminate_strip_matches_clt() {
 
     let r = run(&pr, 0);
     let z = -last(&r, "Strip", "tip mean displacement z");
-    assert!(rel(z, exact) < 0.005, "tip deflection {z} vs CLT {exact}");
+    assert_rel_below(z, exact, 0.005, "tip deflection vs CLT");
 }
 
 #[test]

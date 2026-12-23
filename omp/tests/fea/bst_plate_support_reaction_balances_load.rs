@@ -16,6 +16,6 @@ fn bst_plate_support_reaction_balances_load() {
     let load = last(&r, "Load", "resultant force z");
     let reaction = last(&r, "Support", "reaction Fz");
     println!("load {load:.9e} N, reaction {reaction:.9e} N");
-    assert!(rel(load, -q * a * a) < 1e-9, "applied load {load}");
+    assert_rel_below(load, -q * a * a, 1e-9, "applied load");
     assert!((reaction + load).abs() < 1e-6 * load.abs(), "reaction {reaction:.9e} vs load {load:.9e}");
 }

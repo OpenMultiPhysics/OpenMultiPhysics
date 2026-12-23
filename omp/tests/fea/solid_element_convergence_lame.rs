@@ -178,10 +178,7 @@ fn solid_element_convergence_lame() {
         let mut ur = vec![];
         for (nr, nt) in [(2, 3), (4, 6), (8, 12)] {
             let (u_r, fx) = bore_displacement(element, kind, nr, nt);
-            assert!(
-                rel(fx, fx_exact) < 1e-4,
-                "{element} nr = {nr}: pressure resultant {fx:.5e} N vs p·ri·L = {fx_exact:.5e} N"
-            );
+            assert_rel_below(fx, fx_exact, 1e-4, &format!("{element} nr = {nr}: pressure resultant vs p·ri·L"));
             ur.push(u_r);
         }
         let (min_order, rich_div) = match kind {
@@ -209,6 +206,6 @@ fn solid_element_convergence_lame() {
             "{element}: observed order {p01:.2} / {p12:.2} below {min_order} (errors {err:?})"
         );
         assert!(err[2].abs() < 0.005, "{element}: error {:+.5} at the finest mesh", err[2]);
-        assert!(rel(limit, exact) < 1e-3, "{element}: extrapolated u(ri) = {limit:.5e} vs Lamé {exact:.5e} m");
+        assert_rel_below(limit, exact, 1e-3, &format!("{element}: extrapolated u(ri) vs Lamé"));
     }
 }

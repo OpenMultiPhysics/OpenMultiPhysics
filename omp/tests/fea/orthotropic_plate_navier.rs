@@ -151,12 +151,12 @@ fn orthotropic_plate_navier_ancf3423() {
     // 2 % tolerance covers bilinear shell discretization and slight FSDT/CPT shear correction difference (0.2 %).
     assert!(err_10 < 0.02, "10x8 centre deflection {w_10:.6e} vs Navier FSDT {w_fsdt:.6e}");
     assert!(err_20 < 0.02, "20x16 centre deflection {w_20:.6e} vs Navier FSDT {w_fsdt:.6e}");
-    assert!(rel(w_20, w_cpt) < 0.02, "20x16 centre deflection {w_20:.6e} vs Navier CPT {w_cpt:.6e}");
+    assert_rel_below(w_20, w_cpt, 0.02, "20x16 centre deflection vs Navier CPT");
 }
 
 #[test]
 fn orthotropic_plate_navier_reissner4() {
     let (_, w_fsdt) = navier_orthotropic_center();
     let w_20 = run_orthotropic_plate("Reissner shell (4-node)", 20, true);
-    assert!(rel(w_20, w_fsdt) < 0.02, "Reissner 4-node 20x16: {w_20:.6e} vs Navier FSDT {w_fsdt:.6e}");
+    assert_rel_below(w_20, w_fsdt, 0.02, "Reissner 4-node 20x16: vs Navier FSDT");
 }

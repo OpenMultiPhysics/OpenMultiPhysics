@@ -148,16 +148,16 @@ fn elastic_bar_impact_contact_time_and_wave_stress() {
     measure("bar_impact_sigma_fine", sig_f, sigma_exact);
     measure("bar_impact_impulse_fine", j_f, j_exact);
     // Contact duration converges under mesh/step/stiffness refinement within 3 %.
-    assert!(rel(tc_f, tc_exact) < rel(tc_c, tc_exact), "contact time error did not decrease on refinement");
-    assert!(rel(tc_c, tc_exact) < 0.03, "coarse tc = {:.4} ms vs {:.4} ms", tc_c * 1e3, tc_exact * 1e3);
-    assert!(rel(tc_f, tc_exact) < 0.03, "fine tc = {:.4} ms vs {:.4} ms", tc_f * 1e3, tc_exact * 1e3);
+    assert_rel_below(tc_f, tc_exact, rel(tc_c, tc_exact), "contact time error did not decrease on refinement");
+    assert_rel_below(tc_c, tc_exact, 0.03, "coarse contact time [s]");
+    assert_rel_below(tc_f, tc_exact, 0.03, "fine contact time [s]");
 
     // Compressive wave stress within 5 % (both contact plateau and internal bar-mean stress peak).
-    assert!(rel(sig_c, sigma_exact) < 0.05, "coarse sigma_plat = {:.3} MPa vs {:.3} MPa", sig_c / 1e6, sigma_exact / 1e6);
-    assert!(rel(sig_f, sigma_exact) < 0.05, "fine sigma_plat = {:.3} MPa vs {:.3} MPa", sig_f / 1e6, sigma_exact / 1e6);
-    assert!(rel(vm_f, sigma_exact) < 0.05, "fine bar peak mean stress = {:.3} MPa vs {:.3} MPa", vm_f / 1e6, sigma_exact / 1e6);
+    assert_rel_below(sig_c, sigma_exact, 0.05, "coarse plateau stress [Pa]");
+    assert_rel_below(sig_f, sigma_exact, 0.05, "fine plateau stress [Pa]");
+    assert_rel_below(vm_f, sigma_exact, 0.05, "fine bar peak mean stress [Pa]");
 
     // Elastic rebound momentum balance: impulse J = 2 m v_0 within 2 %.
-    assert!(rel(j_c, j_exact) < 0.02, "coarse impulse {j_c:.4} vs {j_exact:.4} N*s");
-    assert!(rel(j_f, j_exact) < 0.02, "fine impulse {j_f:.4} vs {j_exact:.4} N*s");
+    assert_rel_below(j_c, j_exact, 0.02, "coarse impulse [N*s]");
+    assert_rel_below(j_f, j_exact, 0.02, "fine impulse [N*s]");
 }

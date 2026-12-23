@@ -141,8 +141,8 @@ fn thermal_buckling_column_pinned_pinned() {
         rel(dt_vlasov, dt_cr) * 100.0,
         rel(dt_tri6, dt_cr) * 100.0
     );
-    assert!(rel(dt_vlasov, dt_cr) < 0.005, "Vlasov pinned-pinned {dt_vlasov:.5} K vs {dt_cr:.5} K");
-    assert!(rel(dt_tri6, dt_cr) < 0.01, "Tri6 pinned-pinned {dt_tri6:.5} K vs {dt_cr:.5} K");
+    assert_rel_below(dt_vlasov, dt_cr, 0.005, "Vlasov pinned-pinned");
+    assert_rel_below(dt_tri6, dt_cr, 0.01, "Tri6 pinned-pinned");
 }
 
 #[test]
@@ -157,6 +157,6 @@ fn thermal_buckling_column_clamped_clamped() {
         rel(dt_vlasov, dt_cr) * 100.0,
         rel(dt_tri6, dt_cr) * 100.0
     );
-    assert!(rel(dt_vlasov, dt_cr) < 0.005, "Vlasov clamped-clamped {dt_vlasov:.5} K vs {dt_cr:.5} K");
-    assert!(rel(dt_tri6, dt_cr) < 0.01, "Tri6 clamped-clamped {dt_tri6:.5} K vs {dt_cr:.5} K");
+    assert_rel_below(dt_vlasov, dt_cr, 0.005, "Vlasov clamped-clamped");
+    assert_rel_below(dt_tri6, dt_cr, 0.01, "Tri6 clamped-clamped");
 }

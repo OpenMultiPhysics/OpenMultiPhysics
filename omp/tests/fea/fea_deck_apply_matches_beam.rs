@@ -102,7 +102,7 @@ fn deck_import_example_matches_the_beam_and_reapplies_cleanly() {
     let z = -last(&res, "Deck part", "deck_load_force_2 mean displacement z");
     let root = last(&res, "Deck part", "deck_spc_spc_1_123 mean displacement |u|");
     assert!(root < 1e-3 * exact, "clamped root moved by {root}");
-    assert!(rel(z, exact) < 0.06, "tip deflection {z} vs beam {exact}");
+    assert_rel_below(z, exact, 0.06, "tip deflection vs beam");
 }
 
 #[test]

@@ -64,6 +64,6 @@ fn mooney_rivlin_strip_uniaxial() {
         let r = run(&pr, 0);
         let ux = last(&r, "Strip", "tip mean displacement x");
         let exact = (stretch(p, c10, c01) - 1.0) * l;
-        assert!(rel(ux, exact) < 0.02, "P = {p}: {ux} vs {exact}");
+        assert_rel_below(ux, exact, 0.02, &format!("P = {p}"));
     }
 }

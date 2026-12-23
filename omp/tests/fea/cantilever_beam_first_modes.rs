@@ -11,6 +11,6 @@ fn cantilever_beam_first_modes() {
     };
     let weak = f(0.3, 0.05);
     let strong = f(0.05, 0.3);
-    assert!((r.modes[0].freq - weak).abs() / weak < 5e-4, "{} vs {weak}", r.modes[0].freq);
-    assert!((r.modes[1].freq - strong).abs() / strong < 5e-4, "{} vs {strong}", r.modes[1].freq);
+    assert_rel_below(r.modes[0].freq, weak, 5e-4, "weak-axis first bending frequency");
+    assert_rel_below(r.modes[1].freq, strong, 5e-4, "strong-axis first bending frequency");
 }

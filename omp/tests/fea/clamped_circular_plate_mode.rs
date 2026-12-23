@@ -68,6 +68,6 @@ fn clamped_circular_plate_mode() {
     let f = plate(0.02, true).modes[0].freq;
     let w = -last(&plate(0.02, false), "Plate", "center displacement z");
     println!("f01 {f:.3} Hz vs {f_ex:.3}; w {w:.5e} vs {w_ex:.5e}");
-    assert!(rel(f, f_ex) < 0.03, "{f:.3} Hz vs {f_ex:.3} Hz");
-    assert!(rel(w, w_ex) < 0.05, "w = {w:.5e} vs {w_ex:.5e} m");
+    assert_rel_below(f, f_ex, 0.03, "fundamental frequency [Hz]");
+    assert_rel_below(w, w_ex, 0.05, "w");
 }

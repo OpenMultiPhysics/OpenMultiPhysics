@@ -35,8 +35,18 @@ fn elastic_block_keeps_degenerate_bending_pairs() {
     let p_coarse = demo("Elastic block");
     let r_coarse = run(&p_coarse, 0);
     assert!(r_coarse.modes.len() >= 4);
-    assert!(rel(r_coarse.modes[0].freq, r_coarse.modes[1].freq) < 1e-6);
-    assert!(rel(r_coarse.modes[2].freq, r_coarse.modes[3].freq) < 1e-6);
+    assert_rel_below(
+        r_coarse.modes[0].freq,
+        r_coarse.modes[1].freq,
+        1e-6,
+        "coarse mesh: degenerate bending pair 1 vs 2",
+    );
+    assert_rel_below(
+        r_coarse.modes[2].freq,
+        r_coarse.modes[3].freq,
+        1e-6,
+        "coarse mesh: degenerate bending pair 3 vs 4",
+    );
     let f_coarse = r_coarse.modes[0].freq;
     assert!(
         f_coarse > f_timo && f_coarse < 1.09 * f_timo,
@@ -53,13 +63,9 @@ fn elastic_block_keeps_degenerate_bending_pairs() {
     }
     let r_fine = run(&p_fine, 0);
     assert!(r_fine.modes.len() >= 4);
-    assert!(rel(r_fine.modes[0].freq, r_fine.modes[1].freq) < 1e-6);
-    assert!(rel(r_fine.modes[2].freq, r_fine.modes[3].freq) < 1e-6);
+    assert_rel_below(r_fine.modes[0].freq, r_fine.modes[1].freq, 1e-6, "fine mesh: degenerate bending pair 1 vs 2");
+    assert_rel_below(r_fine.modes[2].freq, r_fine.modes[3].freq, 1e-6, "fine mesh: degenerate bending pair 3 vs 4");
     let f_fine = r_fine.modes[0].freq;
     assert!(f_fine < f_coarse, "refinement must reduce locking: {f_fine:.4} Hz vs {f_coarse:.4} Hz");
-    assert!(
-        rel(f_fine, f_timo) < 0.03,
-        "refined Hex8 f1 = {f_fine:.4} Hz vs Timoshenko {f_timo:.4} Hz ({:.2} % off)",
-        100.0 * rel(f_fine, f_timo)
-    );
+    assert_rel_below(f_fine, f_timo, 0.03, "refined Hex8 f1 vs Timoshenko");
 }

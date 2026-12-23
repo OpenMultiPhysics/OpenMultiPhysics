@@ -214,14 +214,14 @@ fn scordelis_lo_roof() {
     let w3423_c = run_sl("ANCF shell 3423 (4-node)", 8);
     let w3423_f = run_sl("ANCF shell 3423 (4-node)", 16);
     println!("Scordelis-Lo ANCF 3423: 8x8 = {w3423_c:.5}, 16x16 = {w3423_f:.5} (ref {target})");
-    assert!(rel(w3423_f, target) < rel(w3423_c, target), "ANCF 3423 error did not decrease");
+    assert_rel_below(w3423_f, target, rel(w3423_c, target), "ANCF 3423 error did not decrease");
     assert_rel_close(w3423_f, target, 0.02, "Scordelis-Lo ANCF 3423 finest");
 
     // ANCF shell 3833 (8-node): 8x8 -> 16x16, observed 0.2859 (-5.5 %) -> 0.2957 (-2.2 %).
     let w3833_c = run_sl("ANCF shell 3833 (8-node)", 8);
     let w3833_f = run_sl("ANCF shell 3833 (8-node)", 16);
     println!("Scordelis-Lo ANCF 3833: 8x8 = {w3833_c:.5}, 16x16 = {w3833_f:.5} (ref {target})");
-    assert!(rel(w3833_f, target) < rel(w3833_c, target), "ANCF 3833 error did not decrease");
+    assert_rel_below(w3833_f, target, rel(w3833_c, target), "ANCF 3833 error did not decrease");
     // 3 % tolerance: 16x16 mesh of tri_to_quad split elements converges monotonically from below.
     assert_rel_close(w3833_f, target, 0.03, "Scordelis-Lo ANCF 3833 finest");
 
@@ -368,7 +368,7 @@ fn pinched_hemisphere() {
     let bst_o1 = run_open18("BST thin shell (triangle)", 8, 32);
     let bst_o2 = run_open18("BST thin shell (triangle)", 12, 48);
     println!("Pinched hemisphere (18 deg hole) BST: 8x32={bst_o1:.5}, 12x48={bst_o2:.5} (ref {target_open18})");
-    assert!(rel(bst_o2, target_open18) < rel(bst_o1, target_open18), "BST 18-deg hemisphere error did not decrease");
+    assert_rel_below(bst_o2, target_open18, rel(bst_o1, target_open18), "BST 18-deg hemisphere error did not decrease");
     assert_rel_close(bst_o2, target_open18, 0.02, "Open 18-deg pinched hemisphere BST 12x48");
 }
 

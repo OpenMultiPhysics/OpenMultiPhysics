@@ -10,6 +10,7 @@
 //! - K. Maleckis et al., *J. Mech. Behav. Biomed. Mater.* 75, 160–168 (2017) (vascular stent
 //!   radial contact pressure p_r = F_rad / (pi D L) and RRF > COF deployment hysteresis).
 
+use crate::common::{assert_rel_below, close};
 use crate::support::{curve, metric, single_comp_project};
 use omp::soft::cavity_link::{SOFT_NITINOL_STENT, defs, run_standalone, validate};
 use std::f64::consts::PI;
@@ -105,19 +106,17 @@ fn soft_nitinol_stent_crimp_deploy_hysteresis() {
     let (_, xi_peak_ref) = ni_load(eps_peak);
     let sig_load_ref = ni_load(loop_c.x[load_idx]).0;
     let sig_unload_ref = ni_unload(loop_c.x[unload_idx], xi_peak_ref);
-    assert!(
-        (sig_load_3pct - sig_load_ref).abs() / sig_load_ref < 1e-4,
-        "loading stress at eps = {:.5}: {:.3} MPa vs closed form {:.3} MPa",
-        loop_c.x[load_idx],
-        sig_load_3pct * 1e-6,
-        sig_load_ref * 1e-6
+    assert_rel_below(
+        sig_load_3pct,
+        sig_load_ref,
+        1e-4,
+        &format!("loading stress at eps = {:.5} vs closed form", loop_c.x[load_idx]),
     );
-    assert!(
-        (sig_unload_3pct - sig_unload_ref).abs() / sig_unload_ref < 1e-4,
-        "unloading stress at eps = {:.5}: {:.3} MPa vs closed form {:.3} MPa",
-        loop_c.x[unload_idx],
-        sig_unload_3pct * 1e-6,
-        sig_unload_ref * 1e-6
+    assert_rel_below(
+        sig_unload_3pct,
+        sig_unload_ref,
+        1e-4,
+        &format!("unloading stress at eps = {:.5} vs closed form", loop_c.x[unload_idx]),
     );
 
     // 2. Independent thermodynamic loop-area identity: W_diss == oint sigma d(eps) integrated directly
@@ -152,12 +151,11 @@ fn soft_nitinol_stent_crimp_deploy_hysteresis() {
     let l_stent = 0.025;
     for i in 0..cof.x.len() {
         let p_expected = cof.y[i] / (PI * cof.x[i] * l_stent);
-        assert!(
-            (p_cof.y[i] - p_expected).abs() <= 1e-6 * p_expected.abs().max(1.0),
-            "radial pressure at D={:.4} m: {:.2} Pa vs F/(pi D L)={:.2} Pa",
-            cof.x[i],
+        close(
             p_cof.y[i],
-            p_expected
+            p_expected,
+            1e-6 * p_expected.abs().max(1.0),
+            &format!("radial pressure at D={:.4} m vs F/(pi D L)", cof.x[i]),
         );
     }
 
@@ -176,6 +174,7 @@ fn soft_nitinol_stent_crimp_deploy_hysteresis() {
 
 // Merged from fea/soft_pneumatic_nitinol_fsi.rs
 mod merged_nitinol_and_womersley {
+    use crate::common::assert_rel_below;
     use num_complex::Complex64;
     use omp::soft::nitinol::{NitinolParams, NitinolStent, simulate_uniaxial_cycle};
     use omp::soft::pulsatile_fsi::{ArterialSegmentFsi, womersley_harmonic};
@@ -204,30 +203,14 @@ mod merged_nitinol_and_womersley {
         assert!((sig_at[10] - 53.0e9 * eps_at[10]).abs() / sig_at[10] < 1e-6);
         assert!(xi_at[10] < 1e-12);
         // Forward transformation plateau at eps = 4.25% (step 100): sigma in (520, 600) MPa (~556.6 MPa)
-        assert!(
-            (sig_at[100] - 556.57e6).abs() / 556.57e6 < 2e-3,
-            "Auricchio-Taylor 1997 forward plateau at 4.25% strain: {:.2} MPa vs 556.57 MPa",
-            sig_at[100] * 1e-6
-        );
+        assert_rel_below(sig_at[100], 556.57e6, 2e-3, "Auricchio-Taylor 1997 forward plateau at 4.25% strain");
         // Fully transformed martensite peak at eps = 8.5% (step 200): sigma = E * (0.085 - 0.07) = 795 MPa
         assert!((xi_at[200] - 1.0).abs() < 1e-12);
-        assert!(
-            (sig_at[200] - 795.0e6).abs() / 795.0e6 < 1e-6,
-            "Auricchio-Taylor 1997 peak stress {:.2} MPa vs 795.0 MPa",
-            sig_at[200] * 1e-6
-        );
+        assert_rel_below(sig_at[200], 795.0e6, 1e-6, "Auricchio-Taylor 1997 peak stress");
         // Reverse unloading plateau at eps = 4.25% (step 300): sigma in (200, 300) MPa (~253.9 MPa)
-        assert!(
-            (sig_at[300] - 253.87e6).abs() / 253.87e6 < 2e-3,
-            "Auricchio-Taylor 1997 reverse plateau at 4.25% strain: {:.2} MPa vs 253.87 MPa",
-            sig_at[300] * 1e-6
-        );
+        assert_rel_below(sig_at[300], 253.87e6, 2e-3, "Auricchio-Taylor 1997 reverse plateau at 4.25% strain");
         // Complete thermodynamic loop dissipation W_diss = 21.70 MJ/m^3
-        assert!(
-            (w_at - 21.70e6).abs() / 21.70e6 < 1e-3,
-            "Auricchio-Taylor 1997 loop dissipation {:.4} MJ/m^3 vs exact 21.70 MJ/m^3",
-            w_at * 1e-6
-        );
+        assert_rel_below(w_at, 21.70e6, 1e-3, "Auricchio-Taylor 1997 loop dissipation vs exact 21.70 MJ/m^3");
         assert!(xi_at.last().unwrap().abs() < 1e-12 && sig_at.last().unwrap().abs() < 1e-3);
 
         // 2. Medical-grade NiTi at 37 C (Duerig, Pelton & Stockel 1999, Mater. Sci. Eng. A 273-275, Fig. 2):
@@ -291,18 +274,8 @@ mod merged_nitinol_and_womersley {
             (sig_load - 374.859e6).abs() < 2.0e3 && (sig_unload - 177.170e6).abs() < 2.0e3,
             "hand values {sig_load} / {sig_unload} vs 374.859 / 177.170 MPa"
         );
-        assert!(
-            (sig[55] - sig_load).abs() / sig_load < 1e-4,
-            "loading plateau at 3.025 % strain {:.3} MPa vs closed form {:.3} MPa",
-            sig[55] * 1e-6,
-            sig_load * 1e-6
-        );
-        assert!(
-            (sig[145] - sig_unload).abs() / sig_unload < 1e-4,
-            "unloading plateau at 3.025 % strain {:.3} MPa vs closed form {:.3} MPa",
-            sig[145] * 1e-6,
-            sig_unload * 1e-6
-        );
+        assert_rel_below(sig[55], sig_load, 1e-4, "loading plateau at 3.025 % strain vs closed form");
+        assert_rel_below(sig[145], sig_unload, 1e-4, "unloading plateau at 3.025 % strain vs closed form");
         // Dissipated energy: fine midpoint integral of the closed-form loop. The model integrates with the trapezoid rule
         // on 100 steps per half cycle (about 2e-4 relative below the fine value, computed by hand), so 2e-3 is a
         // discretisation bound, not a fit.
@@ -325,12 +298,7 @@ mod merged_nitinol_and_womersley {
         let h = 0.055 / n_int as f64;
         let w_exact: f64 = (0..n_int).map(|i| (sig_fwd((i as f64 + 0.5) * h) - sig_rev((i as f64 + 0.5) * h)) * h).sum();
         assert!((w_exact - 9.3481e6).abs() < 2.0e3, "hand W_diss {w_exact} vs 9.3481e6");
-        assert!(
-            (w_diss - w_exact).abs() / w_exact < 2e-3,
-            "W_diss {:.4} MJ/m^3 vs closed-form loop area {:.4} MJ/m^3",
-            w_diss * 1e-6,
-            w_exact * 1e-6
-        );
+        assert_rel_below(w_diss, w_exact, 2e-3, "W_diss vs closed-form loop area");
 
         // Self-expanding Nitinol stent radial forces: RRF (loading) > COF (unloading) > 0 (ordering only: the ring-strut
         // model has no closed-form force reference here)
@@ -355,7 +323,12 @@ mod merged_nitinol_and_womersley {
         assert!((wom_low.amplitude_ratio_to_poiseuille - 1.0).abs() < 1e-4);
 
         let q_poiseuille = std::f64::consts::PI * r.powi(4) / (8.0 * mu) * 500.0;
-        assert!((wom_low.flow_phasor_m3_s.re - q_poiseuille).abs() / q_poiseuille < 1e-4);
+        assert_rel_below(
+            wom_low.flow_phasor_m3_s.re,
+            q_poiseuille,
+            1e-4,
+            "low-Womersley flow phasor vs Hagen-Poiseuille",
+        );
 
         // Physiologic heart rate: alpha ~ 4-5 has inertia lag and reduced amplitude ratio
         let wom_hr = womersley_harmonic(r, 2.0 * std::f64::consts::PI * 1.167, rho, mu, grad_p);

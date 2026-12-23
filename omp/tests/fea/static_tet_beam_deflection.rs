@@ -33,11 +33,7 @@ fn static_tet_beam_deflection() {
     }
     let r_t10 = run(&p_t10, 0);
     let d_t10 = last(&r_t10, "Bar", "tip mean displacement z");
-    assert!(
-        rel(d_t10, exact) < 0.05,
-        "Tetra 10 tip deflection {d_t10:.6e} m vs Timoshenko {exact:.6e} m ({:.2} % off)",
-        100.0 * rel(d_t10, exact)
-    );
+    assert_rel_below(d_t10, exact, 0.05, "Tetra 10 tip deflection vs Timoshenko");
     assert!(
         (d_t10 - exact).abs() < (d_t4 - exact).abs(),
         "Tetra 10 ({d_t10:.6e}) should be closer to beam theory ({exact:.6e}) than Tetra 4 ({d_t4:.6e})"

@@ -24,7 +24,7 @@ fn support_reaction_sign_roller() {
     let load = 1e4;
     let r = run(&p, 0);
     let applied = last(&r, "Load", "applied force");
-    assert!(rel(applied, load) < 1e-9, "applied load {applied} N");
+    assert_rel_below(applied, load, 1e-9, "applied load");
     // the pin at the left joint is the Fixed Support that is neither the roller nor the in-plane guide
     let pin = p
         .components

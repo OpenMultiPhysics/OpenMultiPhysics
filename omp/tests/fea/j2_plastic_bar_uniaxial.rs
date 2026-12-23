@@ -80,9 +80,9 @@ fn plastic_bar(traction: f64) -> (f64, f64) {
         let (_, ep_exact) = uniaxial_closed_form(traction);
         let lam_g = 1.0 + u_gauge / l_mid;
         let ep_gauge = 0.5 * (lam_g * lam_g - 1.0) - (traction / lam_g) / 200e9;
-        assert!(rel(ep_gauge, ep_exact) < 0.01, "gauge plastic strain {ep_gauge} vs {ep_exact}");
+        assert_rel_below(ep_gauge, ep_exact, 0.01, "gauge plastic strain");
         let ep_mean = last(&r, "Bar", "equivalent plastic strain mean");
-        assert!(rel(ep_mean, ep_exact) < 0.02, "mean equivalent plastic strain {ep_mean} vs {ep_exact}");
+        assert_rel_below(ep_mean, ep_exact, 0.02, "mean equivalent plastic strain");
     }
     (u_tip, u_gauge)
 }
@@ -94,14 +94,14 @@ fn j2_plastic_bar_uniaxial() {
 
     let p = 0.8 * sy;
     let (ux, ug) = plastic_bar(p);
-    assert!(rel(ug, p * l_gauge / e) < 0.005, "elastic gauge: {ug} vs {}", p * l_gauge / e);
-    assert!(rel(ux, p * l / e) < 0.02, "elastic tip: {ux} vs {}", p * l / e);
+    assert_rel_below(ug, p * l_gauge / e, 0.005, "elastic gauge");
+    assert_rel_below(ux, p * l / e, 0.02, "elastic tip");
 
     let p = 1.2 * sy;
     let (ux, ug) = plastic_bar(p);
     let (lam, _) = uniaxial_closed_form(p);
     let exact_gauge = l_gauge * (lam - 1.0);
     let exact = l * (lam - 1.0);
-    assert!(rel(ug, exact_gauge) < 0.005, "plastic gauge: {ug} vs {exact_gauge}");
+    assert_rel_below(ug, exact_gauge, 0.005, "plastic gauge");
     assert!(ux < 1.005 * exact && ux > 0.97 * exact, "plastic tip: {ux} vs {exact}");
 }

@@ -41,7 +41,7 @@ fn clamped_support_reaction_moment() {
     let fz = last(&r, "Clamp", "reaction Fz");
     let my = last(&r, "Clamp", "reaction Ty");
     let (mx, mz) = (last(&r, "Clamp", "reaction Tx"), last(&r, "Clamp", "reaction Tz"));
-    assert!(rel(fz, p) < 1e-3, "Fz = {fz} vs {p}");
-    assert!(rel(my, -p * l) < 1e-2, "My = {my} vs {}", -p * l);
+    assert_rel_below(fz, p, 1e-3, "Fz");
+    assert_rel_below(my, -p * l, 1e-2, "My");
     assert!(mx.abs() < 1e-3 * p * l && mz.abs() < 1e-3 * p * l, "Mx = {mx}, Mz = {mz}");
 }

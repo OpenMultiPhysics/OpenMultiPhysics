@@ -109,10 +109,10 @@ fn nastran_cantilever_import() {
     });
     let native = solve(solid_box([0.0; 3], [l, h, h], areas()));
     let _ = std::fs::remove_file(&path);
-    assert!(rel(imported, native) < 0.01, "imported {imported} vs meshed {native}");
+    assert_rel_below(imported, native, 0.01, "imported vs meshed");
     let e = mat.e;
     let i_ = h.powi(4) / 12.0;
     let g = e / 2.0;
     let exact = p * l.powi(3) / (3.0 * e * i_) + p * l / (5.0 / 6.0 * g * h * h);
-    assert!(rel(imported, exact) < 0.06, "imported {imported} vs Timoshenko {exact}");
+    assert_rel_below(imported, exact, 0.06, "imported vs Timoshenko");
 }

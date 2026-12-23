@@ -2,6 +2,7 @@
 //! thermal focus shift & athermalization, Zernike Z_0..Z_15 exact defocus Z_4 recovery,
 //! Marechal Strehl, and 2D FFT diffraction-limited MTF verification.
 
+use crate::common::assert_rel_below;
 use omp::optics::mtf::{MtfOptions, athermalize_defocus, compute_mtf, diffraction_limited_mtf};
 use omp::optics::raytrace::{OpticalMaterial, OpticalSurface, OpticalSystem, PupilSample, thin_lens_focal_length};
 use omp::optics::zernike::{ZernikeConvention, eval_zernike, fit_zernike, marechal_strehl};
@@ -27,7 +28,7 @@ fn thin_lens_paraxial_focus_and_thermal_shift() {
     );
 
     let (efl_nom, _bfl_nom) = sys.paraxial_efl_bfl(lam, t_nom).expect("ABCD paraxial");
-    assert!((efl_nom - f_thin).abs() / f_thin < 2e-3, "thin lens formula mismatch: efl={efl_nom}, thin={f_thin}");
+    assert_rel_below(efl_nom, f_thin, 2e-3, "thin lens formula: efl vs thin");
 
     // Check ZnSe LWIR refractive index literature value at 10.6 um
     let n_znse = OpticalMaterial::ZnSe.refractive_index(10.6e-6, 293.15);
@@ -101,7 +102,7 @@ fn fft_mtf_matches_diffraction_limit_and_cutoff() {
     };
     let res = compute_mtf(opts, |_, _| 0.0).expect("DL MTF");
     let expected_cutoff = 1.0 / (opts.wavelength_m * opts.f_number);
-    assert!((res.cutoff_cycles_per_m - expected_cutoff).abs() / expected_cutoff < 1e-12);
+    assert_rel_below(res.cutoff_cycles_per_m, expected_cutoff, 1e-12, "diffraction cutoff frequency");
     assert!((res.strehl_psf - 1.0).abs() < 1e-10);
 
     let mut max_err = 0.0_f64;

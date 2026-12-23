@@ -53,6 +53,6 @@ fn bst_plate_bending_stress() {
     let s_exact = 6.0 * 0.0479 * q * a * a / (h * h);
     let s = last(&r, "Plate", "max principal stress");
     println!("w = {w:.6e} ({:.4}× plate theory), max principal stress {s:.6e} ({:.4}×)", w / w_exact, s / s_exact);
-    assert!(rel(w, w_exact) < 0.02, "centre deflection {w:.6e} vs {w_exact:.6e}");
-    assert!(rel(s, s_exact) < 0.02, "max principal stress {s:.6e} vs {s_exact:.6e}");
+    assert_rel_below(w, w_exact, 0.02, "centre deflection");
+    assert_rel_below(s, s_exact, 0.02, "max principal stress");
 }

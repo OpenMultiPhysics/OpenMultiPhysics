@@ -90,35 +90,23 @@ fn herting_modal_reduction_matches_full_and_craig_bampton() {
 
     // Two identical beams x two bending planes => modes 0..4 are f1, modes 4..8 are f2.
     for m in 0..4 {
-        assert!(
-            rel(r_h.modes[m].freq, f1_eb) < 1e-3,
-            "beam f1 mode {}: {:.4} Hz vs Euler-Bernoulli {f1_eb:.4} Hz",
-            m + 1,
-            r_h.modes[m].freq
-        );
+        assert_rel_below(r_h.modes[m].freq, f1_eb, 1e-3, &format!("beam f1 mode {}: vs Euler-Bernoulli", m + 1));
         // With consistent cubic-Hermitian mass enabled for both full and reduced Euler beams,
         // Herting reduction matches the full beam closely on f1.
-        assert!(
-            rel(r_h.modes[m].freq, r_h.modes[0].freq) < 2e-4,
-            "Herting vs full f1 spread: mode {} = {:.6} vs mode 1 = {:.6} Hz",
-            m + 1,
+        assert_rel_below(
             r_h.modes[m].freq,
-            r_h.modes[0].freq
+            r_h.modes[0].freq,
+            2e-4,
+            &format!("Herting vs full f1 spread: mode {} vs mode 1", m + 1),
         );
     }
     for m in 4..8 {
-        assert!(
-            rel(r_h.modes[m].freq, f2_eb) < 2e-3,
-            "beam f2 mode {}: {:.4} Hz vs Euler-Bernoulli {f2_eb:.4} Hz",
-            m + 1,
-            r_h.modes[m].freq
-        );
-        assert!(
-            rel(r_h.modes[m].freq, r_h.modes[4].freq) < 5e-4,
-            "Herting vs full f2 spread: mode {} = {:.6} vs mode 5 = {:.6} Hz",
-            m + 1,
+        assert_rel_below(r_h.modes[m].freq, f2_eb, 2e-3, &format!("beam f2 mode {}: vs Euler-Bernoulli", m + 1));
+        assert_rel_below(
             r_h.modes[m].freq,
-            r_h.modes[4].freq
+            r_h.modes[4].freq,
+            5e-4,
+            &format!("Herting vs full f2 spread: mode {} vs mode 5", m + 1),
         );
     }
 
@@ -128,12 +116,11 @@ fn herting_modal_reduction_matches_full_and_craig_bampton() {
     bh.params.insert("reduction".into(), ch("Craig-Bampton"));
     let r_cb = run(&p_cb, 0);
     for m in 0..8 {
-        assert!(
-            rel(r_h.modes[m].freq, r_cb.modes[m].freq) < 1e-3,
-            "beam mode {}: Herting {:.6} Hz vs Craig-Bampton {:.6} Hz",
-            m + 1,
+        assert_rel_below(
             r_h.modes[m].freq,
-            r_cb.modes[m].freq
+            r_cb.modes[m].freq,
+            1e-3,
+            &format!("beam mode {}: Herting vs Craig-Bampton", m + 1),
         );
     }
 
@@ -146,32 +133,23 @@ fn herting_modal_reduction_matches_full_and_craig_bampton() {
     let d_plate = ep * hp.powi(3) / (12.0 * (1.0 - nup * nup));
     let f1_leissa = (0.56 / (lp * lp)) * (d_plate / (rhop * hp)).sqrt();
     // 4% tolerance for Mindlin-Reissner shear deformation + 12x8 mesh vs Leissa thin-plate formula.
-    assert!(
-        rel(r_sh.modes[0].freq, f1_leissa) < 0.04,
-        "shell f1 {:.4} Hz vs Leissa Kirchhoff {f1_leissa:.4} Hz",
-        r_sh.modes[0].freq
-    );
+    assert_rel_below(r_sh.modes[0].freq, f1_leissa, 0.04, "shell f1 vs Leissa Kirchhoff");
     // Each of the first 5 modes appears as a (full, Herting) pair.
     for pair in 0..5 {
         let fa = r_sh.modes[2 * pair].freq;
         let fb = r_sh.modes[2 * pair + 1].freq;
-        assert!(
-            rel(fa, fb) < 5e-3,
-            "shell pair {}: full vs Herting mismatch ({fa:.4} vs {fb:.4} Hz)",
-            pair + 1
-        );
+        assert_rel_below(fa, fb, 5e-3, &format!("shell pair {}: full vs Herting", pair + 1));
     }
     let mut p_sh_cb = p_sh.clone();
     let ph = p_sh_cb.components.iter_mut().find(|c| c.name == "Plate Herting").expect("Plate Herting");
     ph.params.insert("reduction".into(), ch("Craig-Bampton"));
     let r_sh_cb = run(&p_sh_cb, 0);
     for pair in 0..5 {
-        assert!(
-            rel(r_sh.modes[2 * pair].freq, r_sh_cb.modes[2 * pair].freq) < 5e-3,
-            "shell pair {}: Herting {:.4} Hz vs Craig-Bampton {:.4} Hz",
-            pair + 1,
+        assert_rel_below(
             r_sh.modes[2 * pair].freq,
-            r_sh_cb.modes[2 * pair].freq
+            r_sh_cb.modes[2 * pair].freq,
+            5e-3,
+            &format!("shell pair {}: Herting vs Craig-Bampton", pair + 1),
         );
     }
 
@@ -248,15 +226,12 @@ fn solid_2d_q4_plane_strain_and_edge_crack_plane_stress() {
     // (32 x 20 mesh: K_t 3.1544 plane stress, 3.2270 plane strain, ratio 1.0230; converged value 3.0861). It is not an
     // element defect: the exact equivalence (plane strain (E, nu) == plane stress (E / (1 - nu^2), nu / (1 - nu))) is
     // checked below on the same mesh.
-    assert!(rel(kt_q8_ps, kt_heywood) < 0.03, "Q8 plane stress K_t = {kt_q8_ps:.4} vs Heywood {kt_heywood:.4}");
-    assert!(rel(kt_q8_pe, kt_heywood) < 0.03, "Q8 plane strain K_t = {kt_q8_pe:.4} vs Heywood {kt_heywood:.4}");
-    assert!(rel(kt_q4_ps, kt_heywood) < 0.05, "Q4 plane stress K_t = {kt_q4_ps:.4} vs Heywood {kt_heywood:.4}");
-    assert!(rel(kt_q4_pe, kt_heywood) < 0.08, "Q4 plane strain K_t = {kt_q4_pe:.4} vs Heywood {kt_heywood:.4}");
+    assert_rel_below(kt_q8_ps, kt_heywood, 0.03, "Q8 plane stress K_t vs Heywood");
+    assert_rel_below(kt_q8_pe, kt_heywood, 0.03, "Q8 plane strain K_t vs Heywood");
+    assert_rel_below(kt_q4_ps, kt_heywood, 0.05, "Q4 plane stress K_t vs Heywood");
+    assert_rel_below(kt_q4_pe, kt_heywood, 0.08, "Q4 plane strain K_t vs Heywood");
     // Michell (1899): Q8 plane stress and plane strain K_t agree to < 0.5%.
-    assert!(
-        rel(kt_q8_pe, kt_q8_ps) < 0.005,
-        "Michell invariance: Q8 K_t plane strain {kt_q8_pe:.4} vs plane stress {kt_q8_ps:.4}"
-    );
+    assert_rel_below(kt_q8_pe, kt_q8_ps, 0.005, "Michell invariance: Q8 K_t plane strain vs plane stress");
     // Exact plane equivalence on the same Q4 mesh: plane strain with (E, nu) is the plane-stress problem with
     // E' = E / (1 - nu^2), nu' = nu / (1 - nu). Same stiffness matrix up to rounding, so K_t and u_x agree to 1e-6.
     let mut p_eq = p_hole.clone();
@@ -270,29 +245,15 @@ fn solid_2d_q4_plane_strain_and_edge_crack_plane_stress() {
     let ux_q4_pe_abs = metric_of(&r_q4_pe, "Plate", "outer-edge mean u_x");
     measure("q4_plane_equiv_kt", kt_q4_eq, kt_q4_pe);
     measure("q4_plane_equiv_ux", ux_q4_eq, ux_q4_pe_abs);
-    assert!(
-        rel(kt_q4_eq, kt_q4_pe) < 1e-6,
-        "Q4 plane-stress (E', nu') K_t = {kt_q4_eq:.8} vs plane strain (E, nu) {kt_q4_pe:.8}"
-    );
-    assert!(
-        rel(ux_q4_eq, ux_q4_pe_abs) < 1e-6,
-        "Q4 plane-stress (E', nu') outer u_x = {ux_q4_eq:.8e} vs plane strain (E, nu) {ux_q4_pe_abs:.8e}"
-    );
+    assert_rel_below(kt_q4_eq, kt_q4_pe, 1e-6, "Q4 plane-stress (E', nu') K_t vs plane strain (E, nu)");
+    assert_rel_below(ux_q4_eq, ux_q4_pe_abs, 1e-6, "Q4 plane-stress (E', nu') outer u_x vs plane strain (E, nu)");
     // Elastic strain energy & displacement scale by (1 - nu^2) = 0.91 in plane strain vs plane stress.
     let se_q8_ps = metric_of(&r_q8_ps, "Plate", "strain energy (quarter)");
     let se_q8_pe = metric_of(&r_q8_pe, "Plate", "strain energy (quarter)");
-    assert!(
-        rel(se_q8_pe / se_q8_ps, one_minus_nu2) < 0.02,
-        "Q8 strain energy ratio PE/PS = {:.5} vs 1 - nu^2 = {one_minus_nu2:.5}",
-        se_q8_pe / se_q8_ps
-    );
+    assert_rel_below(se_q8_pe / se_q8_ps, one_minus_nu2, 0.02, "Q8 strain energy ratio PE/PS vs 1 - nu^2");
     let ux_q4_ps = metric_of(&r_q4_ps, "Plate", "outer-edge mean u_x");
     let ux_q4_pe = metric_of(&r_q4_pe, "Plate", "outer-edge mean u_x");
-    assert!(
-        rel(ux_q4_pe / ux_q4_ps, one_minus_nu2) < 0.04,
-        "Q4 outer u_x ratio PE/PS = {:.5} vs 1 - nu^2 = {one_minus_nu2:.5}",
-        ux_q4_pe / ux_q4_ps
-    );
+    assert_rel_below(ux_q4_pe / ux_q4_ps, one_minus_nu2, 0.04, "Q4 outer u_x ratio PE/PS vs 1 - nu^2");
 
     // 2. Single-edge crack in plane stress and plane strain (`solid_edge_crack_plane_stress_and_strain_cases`)
     let p_crack = demo_id("solid_edge_crack_plane_stress_and_strain_cases");
@@ -313,18 +274,14 @@ fn solid_2d_q4_plane_strain_and_edge_crack_plane_stress() {
         let j_ps = metric_of(&r_ps, "Edge-cracked panel", "J integral");
         let dom_dep = metric_of(&r_ps, "Edge-cracked panel", "domain dependence of K_I (max − min) / mean");
 
-        assert!(rel(k1_ps, k_tada) < 0.01, "a={a_len} plane stress K_I = {k1_ps:.4e} vs Tada {k_tada:.4e}");
-        assert!(rel(kj_ps, k_tada) < 0.01, "a={a_len} plane stress K_J = {kj_ps:.4e} vs Tada {k_tada:.4e}");
+        assert_rel_below(k1_ps, k_tada, 0.01, &format!("a={a_len} plane stress K_I vs Tada"));
+        assert_rel_below(kj_ps, k_tada, 0.01, &format!("a={a_len} plane stress K_J vs Tada"));
         assert!(k2_ps.abs() < 1e-3 * k_tada, "a={a_len} mode-I symmetry requires K_II ~ 0, got {k2_ps:.3e}");
         assert!(dom_dep < 1e-3, "a={a_len} J-domain path dependence {dom_dep:.3e} >= 1e-3");
-        assert!(rel(k1_ps, k1_pe) < 1e-3, "a={a_len} K_I plane stress {k1_ps:.4e} vs plane strain {k1_pe:.4e}");
-        assert!(
-            rel(j_ps / j_pe, j_ratio_exact) < 2e-3,
-            "a={a_len} J_ps / J_pe = {:.5} vs 1/(1 - nu^2) = {j_ratio_exact:.5}",
-            j_ps / j_pe
-        );
+        assert_rel_below(k1_ps, k1_pe, 1e-3, &format!("a={a_len} K_I plane stress vs plane strain"));
+        assert_rel_below(j_ps / j_pe, j_ratio_exact, 2e-3, &format!("a={a_len} J_ps / J_pe vs 1/(1 - nu^2)"));
         let j_ps_exact = k_tada * k_tada / e_al;
-        assert!(rel(j_ps, j_ps_exact) < 0.015, "a={a_len} J_ps = {j_ps:.4e} vs K^2/E = {j_ps_exact:.4e}");
+        assert_rel_below(j_ps, j_ps_exact, 0.015, &format!("a={a_len} J_ps vs K^2/E"));
     }
 }
 
@@ -429,7 +386,7 @@ fn weld_process_materials_clamps_and_tet4() {
         measure(&format!("weld_clamp_{tok}_distortion_over_cantilever"), dist / d_cant, 1.0);
         measure(&format!("weld_clamp_{tok}_plastic_over_cantilever"), eps_p / ep_cant, 1.0);
         // The restraint acts on the mechanics only: the thermal field of the one-way coupled model is identical.
-        assert!(rel(t_peak, t_cant) < 1e-9, "{option}: peak temperature {t_peak} K differs from the cantilever {t_cant} K");
+        assert_rel_below(t_peak, t_cant, 1e-9, &format!("{option}: peak temperature differs from the cantilever"));
         // Added restraint reduces the free distortion ...
         assert!(dist > 0.0 && dist < d_cant, "{option}: distortion ({dist:.4e} m) must be smaller than Cantilever ({d_cant:.4e} m)");
         // ... and the thermal strain it blocks goes into plastic strain (observed 7.0x for Ends clamped, 4.0x for Four corners pinned).
@@ -469,10 +426,7 @@ fn weld_process_materials_clamps_and_tet4() {
     assert!(e_tet < 1e-4, "Tet4 thermal energy balance error {e_tet:.4} >= 1e-4");
     measure("weld_tet4_vs_hex8_tmax", t_tet, t_hex);
     // 20% tolerance accounts for 1-point Tet4 vs 2x2x2 Hex8 spatial quadrature of the Goldak ellipsoid.
-    assert!(
-        rel(t_tet, t_hex) < 0.20,
-        "Tet4 peak temperature {t_tet:.1} K diverges from Hex8 {t_hex:.1} K"
-    );
+    assert_rel_below(t_tet, t_hex, 0.20, "Tet4 peak temperature diverges from Hex8");
 }
 
 #[test]
@@ -521,9 +475,11 @@ fn am_lpbf_alloys_planes_and_specimen_options() {
     for &(mat_name, _, vm, ratio) in &vm_by_alloy {
         measure(&format!("lpbf_vm_over_e_{}", mat_name.replace(' ', "_")), ratio, ratio_ref);
         // 12% band accounts for Poisson ratio differences (nu in [0.29, 0.34]) across alloys.
-        assert!(
-            rel(ratio, ratio_ref) < 0.12,
-            "{mat_name}: normalized stress vm/E = {ratio:.4e} vs Inconel 718 {ratio_ref:.4e} (vm={vm:.3e} Pa)"
+        assert_rel_below(
+            ratio,
+            ratio_ref,
+            0.12,
+            &format!("{mat_name}: normalized stress vm/E vs Inconel 718 (vm={vm:.3e} Pa)"),
         );
     }
     assert!(
@@ -554,7 +510,7 @@ fn am_lpbf_alloys_planes_and_specimen_options() {
     );
     // The inherent strain bends the overhang by a curvature set by the strain gradient, not by the modulus: plane strain
     // rescales every modulus by 1 / (1 - nu^2) and so leaves the springback nearly unchanged (observed 0.96 %, 2 % bound).
-    assert!(rel(disp_pe, disp_ps) < 0.02, "springback differs between the plane options: {disp_pe:.4e} vs {disp_ps:.4e} m");
+    assert_rel_below(disp_pe, disp_ps, 0.02, "springback differs between the plane options");
 
     // 3. Solid prism specimen (anchored across entire base) distorts less than released cantilever overhang.
     let (kind, key, option) = ("am_lpbf", "specimen", "Solid prism");
@@ -608,10 +564,7 @@ fn am_quench_steel_presets_skin_depth_and_hardness() {
         // Exact cold electromagnetic skin depth delta = sqrt(2 / (omega * mu_0 * mu_r(T0) * sigma(T0)))
         let delta_exact = mat.skin_depth(freq_hz, t_init, 0.0);
         measure(&format!("quench_delta_cold_{}", grade.replace(' ', "_")), delta_cold, delta_exact);
-        assert!(
-            rel(delta_cold, delta_exact) < 1e-6,
-            "{grade}: delta_cold = {delta_cold:.6e} m vs exact {delta_exact:.6e} m"
-        );
+        assert_rel_below(delta_cold, delta_exact, 1e-6, &format!("{grade}: delta_cold"));
         // Above Curie temperature mu_r drops to 1, increasing skin depth by > 5x.
         assert!(
             delta_hot > 5.0 * delta_cold,

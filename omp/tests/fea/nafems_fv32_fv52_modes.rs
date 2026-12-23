@@ -269,8 +269,8 @@ fn nafems_fv52_thick_square_plate() {
     measure("fv52_edge_ss_fine", edge_f, target_soft);
     measure("fv52_edge_ss_finest", edge_ff, target_soft);
     println!("FV52 bottom-edge supported Hexa 20: {edge_c:.3} / {edge_f:.3} / {edge_ff:.3} Hz at 1.25 / 0.625 / 0.3125 m");
-    assert!(rel(edge_c, target_soft) < 0.025, "FV52 edge SS coarse: {edge_c:.3} Hz vs {target_soft:.3} Hz");
-    assert!(rel(edge_f, target_soft) < 0.025, "FV52 edge SS fine: {edge_f:.3} Hz vs {target_soft:.3} Hz");
+    assert_rel_below(edge_c, target_soft, 0.025, "FV52 edge SS coarse");
+    assert_rel_below(edge_f, target_soft, 0.025, "FV52 edge SS fine");
     assert!(edge_c < soft_c && edge_f < soft_f, "edge-only support must not be stiffer than side-face support");
 
     // 2. Hard 3D simple support (u_z = 0 and tangential in-plane displacement = 0 on side faces).
@@ -278,7 +278,7 @@ fn nafems_fv52_thick_square_plate() {
     // 2D Mindlin plate approximation (45.897 Hz at kappa = pi^2/12).
     let target_hard_mindlin = 45.897_f64;
     let mindlin_exact = mindlin_square_f11(10.0, 1.0, E_MOD, NU, RHO, std::f64::consts::PI.powi(2) / 12.0);
-    assert!(rel(mindlin_exact, target_hard_mindlin) < 1e-4, "Mindlin formula sanity: {mindlin_exact:.4} vs {target_hard_mindlin}");
+    assert_rel_below(mindlin_exact, target_hard_mindlin, 1e-4, "Mindlin formula sanity");
     let target_hard_3d = srinivas_3d_square_f11(10.0, 1.0, E_MOD, NU, RHO);
     let hard_c = run_fv52_quarter_hex20(1.25, Support::Hard)[0];
     let hard_f = run_fv52_quarter_hex20(0.625, Support::Hard)[0];

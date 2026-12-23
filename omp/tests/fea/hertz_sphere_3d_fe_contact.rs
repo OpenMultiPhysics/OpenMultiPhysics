@@ -305,11 +305,13 @@ fn hertz_sphere_3d_fe_surface_contact() {
 
     // 5 % tolerance at the fine mesh: accounts for Hexa 8 centroidal stress sampling near the
     // contact pole, discrete node spacing across the contact boundary, and ~2 % finite cap height.
-    assert!(
-        rel(f.peak_p0, p0_f) < rel(c.peak_p0, p0_c),
-        "peak contact pressure error did not improve under refinement"
+    assert_rel_below(
+        f.peak_p0,
+        p0_f,
+        rel(c.peak_p0, p0_c),
+        "peak contact pressure error did not improve under refinement",
     );
-    assert!(rel(f.peak_p0, p0_f) < 0.05, "p0 = {:.4} MPa vs Hertz {:.4} MPa", f.peak_p0 / 1e6, p0_f / 1e6);
-    assert!(rel(f.approach, d_f) < 0.05, "delta = {:.3} mm vs Hertz {:.3} mm", f.approach * 1e3, d_f * 1e3);
-    assert!(rel(f.contact_radius, a_f) < 0.05, "a = {:.2} mm vs Hertz {:.2} mm", f.contact_radius * 1e3, a_f * 1e3);
+    assert_rel_below(f.peak_p0, p0_f, 0.05, "peak contact pressure p0 vs Hertz");
+    assert_rel_below(f.approach, d_f, 0.05, "approach delta vs Hertz");
+    assert_rel_below(f.contact_radius, a_f, 0.05, "contact radius a vs Hertz");
 }

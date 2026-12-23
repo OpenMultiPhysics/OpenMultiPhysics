@@ -17,6 +17,7 @@
 //! the incompressible neo-Hookean wall) `= 2.0856e-3 N m^2`, giving `kappa(2 kPa) = 0.9494 1/m` before the
 //! neo-Hookean softening (the nonlinear solve gives 0.95273 1/m, 0.36 % higher).
 
+use crate::common::assert_rel_below;
 use crate::support::{channel, curve, metric, single_comp_project};
 use omp::model::Value;
 use omp::soft::cavity_link::{PNEU_MODES, PneumaticCavityDriver, SOFT_PNEUMATIC, defs, run_standalone, validate};
@@ -57,7 +58,7 @@ fn soft_pneumatic_actuator_and_coupled_cavity_driver() {
     let p_end = metric(&r_tr, "SoftFinger", "final gauge pressure");
     let f_blk_exact = p_end * 1.8e-4 * 0.0055 / 0.10;
     let f_blk = metric(&r_tr, "SoftFinger", "final blocked force");
-    assert!((f_blk - f_blk_exact).abs() / f_blk_exact < 1e-12, "blocked force {f_blk} != {f_blk_exact}");
+    assert_rel_below(f_blk, f_blk_exact, 1e-12, "blocked force");
 
     // 2. Quasi-static pressure sweep mode
     let p_sw =
@@ -86,11 +87,7 @@ fn soft_pneumatic_actuator_and_coupled_cavity_driver() {
         assert!((drv.shell_follower_traction() - st.gauge_pressure_pa).abs() < 1e-12);
     }
     let m_expected = m0 + mdot * 0.5;
-    assert!(
-        (drv.state.gas_mass_kg - m_expected).abs() / m_expected < 1e-12,
-        "gas mass conservation error: {} vs {m_expected}",
-        drv.state.gas_mass_kg
-    );
+    assert_rel_below(drv.state.gas_mass_kg, m_expected, 1e-12, "gas mass conservation error");
     assert!(drv.state.gauge_pressure_pa > 0.0 && drv.state.curvature_inv_m > 0.0);
 }
 
@@ -130,20 +127,13 @@ fn pneumatic_curvature_matches_independent_moment_balance() {
     // Hand values from the header derivation (bisection in python3 with the same moment law).
     for (p, kappa_hand) in [(2_000.0_f64, 0.952_727_f64), (20_000.0, 9.803_220)] {
         let k_ref = independent_curvature(p);
-        assert!(
-            (k_ref - kappa_hand).abs() / kappa_hand < 1e-5,
-            "P = {p}: independent curvature {k_ref} vs hand value {kappa_hand}"
-        );
+        assert_rel_below(k_ref, kappa_hand, 1e-5, &format!("P = {p}: independent curvature vs hand value"));
         let eq = act.solve_equilibrium(p).expect("pneumatic equilibrium");
         // Newton residual < 1e-11 N m on moments of 2e-3..2e-2 N m, and 3-point Gauss across the wall (exact for the
         // polynomial part, < 1e-6 relative for the lam^-2 part): 1e-4 relative is conservative.
-        assert!(
-            (eq.curvature_inv_m - k_ref).abs() / k_ref < 1e-4,
-            "P = {p}: model curvature {} vs moment balance {k_ref}",
-            eq.curvature_inv_m
-        );
+        assert_rel_below(eq.curvature_inv_m, k_ref, 1e-4, &format!("P = {p}: model curvature vs moment balance"));
         let theta = k_ref * length;
-        assert!((eq.tip_angle_rad - theta).abs() / theta < 1e-4, "tip angle {} vs kappa L = {theta}", eq.tip_angle_rad);
+        assert_rel_below(eq.tip_angle_rad, theta, 1e-4, "tip angle vs kappa L");
         // Constant-curvature arc tip position (x, y) = (sin(theta) / kappa, (1 - cos(theta)) / kappa).
         let (x_tip, y_tip) = (theta.sin() / k_ref, (1.0 - theta.cos()) / k_ref);
         assert!((eq.tip_pos_m[0] - x_tip).abs() < 1e-6, "tip x {} vs {x_tip}", eq.tip_pos_m[0]);
@@ -155,7 +145,7 @@ fn pneumatic_curvature_matches_independent_moment_balance() {
     assert!((ei_eff - 2.0856e-3).abs() < 1e-6, "EI_eff = {ei_eff}");
     let k_lin = 2_000.0 * 1.8e-4 * 0.0055 / ei_eff;
     let k_model = act.solve_equilibrium(2_000.0).unwrap().curvature_inv_m;
-    assert!((k_model - k_lin).abs() / k_lin < 5e-3, "linear closed form {k_lin} vs model {k_model}");
+    assert_rel_below(k_model, k_lin, 5e-3, "linear closed form vs model");
 }
 
 
@@ -175,6 +165,7 @@ mod merged_options_soft {
     // quadrature of the `lam^-2` part < 1e-6 relative). The sweep ends at the supply pressure `p_supply` (2 kPa here).
     // `mu = 150 kPa` reproduces the "Dragon Skin 10" preset, a softer wall (45 kPa, the "Ecoflex" modulus) bends more.
 
+    use crate::common::assert_rel_below;
     use crate::support::{curve, single_comp_project};
     use omp::demos::n;
     use omp::model::Value;
@@ -238,9 +229,12 @@ mod merged_options_soft {
             let k_model = sweep_curvature(option, Some(mu), p);
             let k_ref = independent_curvature(p, mu);
             crate::common::measure(&format!("soft_custom_mu{mu}_kappa"), k_model, k_ref);
-            assert!(
-                (k_model - k_ref).abs() / k_ref < 1e-7, // 4e-9 observed
-                "{key} = {option}, mu = {mu}: curvature {k_model} 1/m against the moment balance {k_ref} 1/m"
+            // 4e-9 observed
+            assert_rel_below(
+                k_model,
+                k_ref,
+                1e-7,
+                &format!("{key} = {option}, mu = {mu}: curvature vs the moment balance"),
             );
             got.push(k_model);
         }
@@ -248,11 +242,7 @@ mod merged_options_soft {
         assert!(got[1] > got[0] && got[0] > got[2], "curvature must fall with the shear modulus: {got:?}");
         // mu = 150 kPa is the Dragon Skin 10 preset
         let k_preset = sweep_curvature("Dragon Skin 10 (150 kPa)", None, p);
-        assert!(
-            (k_preset - got[0]).abs() / got[0] < 1e-9,
-            "the custom wall with mu = 150 kPa ({}) must equal the Dragon Skin 10 preset ({k_preset})",
-            got[0]
-        );
+        assert_rel_below(k_preset, got[0], 1e-9, "custom wall with mu = 150 kPa vs the Dragon Skin 10 preset");
     }
 }
 

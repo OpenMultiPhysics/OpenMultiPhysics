@@ -9,5 +9,5 @@ fn elastica_reference() {
     assert!((d - 0.3017).abs() < 5e-4 && (s - 0.0564).abs() < 5e-4, "{d} {s}");
     // small loads: Euler-Bernoulli δ/L = α/3
     let (d, _) = elastica_tip(1e-3);
-    assert!(rel(d, 1e-3 / 3.0) < 1e-3, "{d}");
+    assert_rel_below(d, 1e-3 / 3.0, 1e-3, "small-load tip deflection vs alpha/3");
 }

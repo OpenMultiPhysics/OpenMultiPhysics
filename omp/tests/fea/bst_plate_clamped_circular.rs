@@ -35,5 +35,5 @@ fn bst_plate_clamped_circular() {
     let exact = q * ra.powi(4) / (64.0 * bst_plate_stiffness(0.3));
     let w = last(&r, "Plate", "part max displacement |u|");
     println!("clamped circular plate: w = {w:.6e} ({:.4}× plate theory)", w / exact);
-    assert!(rel(w, exact) < 0.015, "{w:.6e} vs {exact:.6e}");
+    assert_rel_below(w, exact, 0.015, "centre deflection");
 }

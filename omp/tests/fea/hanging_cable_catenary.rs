@@ -90,7 +90,7 @@ fn hanging_cable_catenary() {
     let r = run(&p, 0);
 
     let sag = -(z_mid0 + last(&r, "Cable", "mid displacement z"));
-    assert!(rel(sag, exact_sag) < 0.005, "sag {sag:.5} m vs catenary {exact_sag:.5} m (start {:.5} m)", -z_mid0);
+    assert_rel_below(sag, exact_sag, 0.005, &format!("sag vs catenary (start {:.5} m)", -z_mid0));
 
     // Verify full catenary shape z(x) = a·(cosh((x − S/2)/a) − cosh(S/(2a))) across all five probes.
     for (name, idx) in probes {

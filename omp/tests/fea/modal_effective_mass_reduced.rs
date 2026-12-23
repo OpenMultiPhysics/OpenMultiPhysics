@@ -17,13 +17,7 @@ fn modal_effective_mass_reduced() {
     let n = 4.min(rr.modes.len()).min(rf.modes.len());
     assert!(n >= 4, "{} reduced / {} full modes", rr.modes.len(), rf.modes.len());
     for k in 0..n {
-        assert!(
-            rel(rr.modes[k].freq, rf.modes[k].freq) < 0.02,
-            "mode {}: {} vs {} Hz",
-            k + 1,
-            rr.modes[k].freq,
-            rf.modes[k].freq
-        );
+        assert_rel_below(rr.modes[k].freq, rf.modes[k].freq, 0.02, &format!("mode {}", k + 1));
         for j in 0..3 {
             let (a, b) = (rr.modes[k].eff_mass[j], rf.modes[k].eff_mass[j]);
             assert!(

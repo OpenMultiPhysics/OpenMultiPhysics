@@ -8,7 +8,7 @@
 //! 5. a STEP assembly is held together until its contents are unlocked;
 //! 6. a CAD parameter moves the joints that depend on it.
 
-use crate::common::rel;
+use crate::common::assert_rel_below;
 use omp::geom::CadDocument;
 use omp::geom::solidcraft_bridge::convert_cad_document_with_notes;
 use omp::geom::sync::sync_cad_documents_for_case;
@@ -231,7 +231,7 @@ fn gears_racks_and_screws_keep_their_ratio() {
         spin(&mut p, "Small body", [0.0, 0.0, 10.0]);
         let r = run(&mut p, [0.0; 3], 0.5, 2e-4);
         let got = last(&r, "Large body", "angular velocity z") / last(&r, "Small body", "angular velocity z");
-        assert!(rel(got, ratio) < 1e-3, "internal {internal}, reverse {reverse}: {got}");
+        assert_rel_below(got, ratio, 1e-3, &format!("internal {internal}, reverse {reverse}: angular velocity ratio"));
     }
     for (side, reverse, radius) in [(-1.0, false, 0.02), (1.0, false, 0.02), (-1.0, true, -0.02)] {
         let mut h = SolidCraftHost::new("asm");
@@ -245,7 +245,12 @@ fn gears_racks_and_screws_keep_their_ratio() {
         spin(&mut p, "Pinion body", [0.0, 0.0, 10.0]);
         let r = run(&mut p, [0.0; 3], 0.1, 2e-4);
         let got = last(&r, "Rack body", "velocity x") / last(&r, "Pinion body", "angular velocity z");
-        assert!(rel(got, radius) < 2e-3, "side {side}, reverse {reverse}: {got} m/rad");
+        assert_rel_below(
+            got,
+            radius,
+            2e-3,
+            &format!("side {side}, reverse {reverse}: rack speed per pinion angle [m/rad]"),
+        );
     }
     let mut h = SolidCraftHost::new("asm");
     block(&mut h, "Base", [0.0, 0.0, -20.0], [60.0, 60.0, 10.0]);
@@ -255,7 +260,7 @@ fn gears_racks_and_screws_keep_their_ratio() {
     let mut p = model(&mut h);
     let r = run(&mut p, [0.0, 0.0, -9.81], 0.2, 1e-4);
     let lead = last(&r, "Nut body", "velocity z") / last(&r, "Nut body", "angular velocity z");
-    assert!(rel(lead, 0.005 / std::f64::consts::TAU) < 1e-3, "{lead} m/rad");
+    assert_rel_below(lead, 0.005 / std::f64::consts::TAU, 1e-3, "screw lead [m/rad]");
 }
 
 /// Base, and the sub-assembly Unit (house, rotor on a pin, loose lid) twice: `Unit:1` mounted, `Unit:2` on a rail.

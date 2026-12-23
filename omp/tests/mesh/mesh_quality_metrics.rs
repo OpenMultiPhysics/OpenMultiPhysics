@@ -14,10 +14,6 @@ use std::f64::consts::PI;
 
 const S3: f64 = 1.732_050_807_568_877_2;
 
-fn close(a: f64, b: f64, tol: f64, what: &str) {
-    assert!((a - b).abs() <= tol, "{what}: {a} vs {b}");
-}
-
 #[test]
 fn quality_of_triangles() {
     let eq = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, S3 / 2.0, 0.0]];

@@ -7,10 +7,6 @@ use crate::common::*;
 use omp::fe::inflation::{InflationSpec, extrude_surface_prisms, inflate};
 use omp::fe::quality::mesh_elem_qualities;
 
-fn close(a: f64, b: f64, tol: f64, what: &str) {
-    assert!((a - b).abs() <= tol, "{what}: {a} vs {b}");
-}
-
 /// Structured Quad4 mesh of [0,lx] x [0,ly].
 fn quad_grid(nx: usize, ny: usize, lx: f64, ly: f64) -> fe::Mesh {
     let mut nodes = vec![];

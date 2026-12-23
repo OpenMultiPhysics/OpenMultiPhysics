@@ -97,6 +97,20 @@ pub fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     );
 }
 
+/// Asserts that `got` and `expected` are finite and that the relative error |got − expected| / |expected| (no floor:
+/// an `expected` of zero never meets it) is strictly below `tol`.
+pub fn assert_rel_below(got: f64, expected: f64, tol: f64, label: &str) {
+    let err = rel(got, expected);
+    let ok = got.is_finite() && expected.is_finite() && err < tol;
+    if omp::telemetry::active() {
+        omp::telemetry::record_comparison(label, got, expected, tol, "rel", ok);
+    }
+    assert!(
+        ok,
+        "{label}: got = {got:.12e}, expected = {expected:.12e}, rel_err = {err:.3e} >= {tol:.1e}",
+    );
+}
+
 // ---- mesher helpers ----
 pub fn part(dim: PartDim, features: Vec<Feature>) -> FePart {
     FePart { dim, features, plane: Plane::default(), areas: vec![] }

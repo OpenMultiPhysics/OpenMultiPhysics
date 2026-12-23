@@ -15,10 +15,6 @@ use omp::fe::amr::{
 };
 use omp::fe::quality::mesh_elem_qualities;
 
-fn close(a: f64, b: f64, tol: f64, what: &str) {
-    assert!((a - b).abs() <= tol, "{what}: {a} vs {b}");
-}
-
 /// L-shaped triangle mesh: the square [-1,1]^2 without the quadrant x > 0, y < 0, lattice spacing 1/n.
 fn l_mesh(n: usize) -> fe::Mesh {
     let m = 2 * n;

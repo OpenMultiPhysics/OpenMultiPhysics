@@ -175,7 +175,7 @@ fn geom_interface_persistence() {
 
             let r_plane = by_name("plane_x0");
             let area_plane: f64 = r_plane.facets.iter().map(|&fi| facet_area(&mesh, &rb_facets[fi])).sum();
-            assert!(rel(area_plane, 0.09) < 1e-6, "{shape:?} size={size}: plane_x0 area {area_plane} vs 0.09");
+            assert_rel_below(area_plane, 0.09, 1e-6, &format!("{shape:?} size={size}: plane_x0 area"));
             assert!(
                 r_plane.nodes.len() >= min_face_nodes,
                 "{shape:?} size={size}: plane_x0 nodes {}",
@@ -188,7 +188,7 @@ fn geom_interface_persistence() {
 
             let r_cad = by_name("cad_x1");
             let area_cad: f64 = r_cad.facets.iter().map(|&fi| facet_area(&mesh, &rb_facets[fi])).sum();
-            assert!(rel(area_cad, 0.09) < 1e-6, "{shape:?} size={size}: cad_x1 area {area_cad} vs 0.09");
+            assert_rel_below(area_cad, 0.09, 1e-6, &format!("{shape:?} size={size}: cad_x1 area"));
             assert!(r_cad.nodes.len() >= min_face_nodes, "{shape:?} size={size}: cad_x1 nodes {}", r_cad.nodes.len());
             for &nid in &r_cad.nodes {
                 let p = mesh.nodes[nid as usize];
@@ -197,7 +197,7 @@ fn geom_interface_persistence() {
 
             let r_tan = by_name("tangent_z1");
             let area_tan: f64 = r_tan.facets.iter().map(|&fi| facet_area(&mesh, &rb_facets[fi])).sum();
-            assert!(rel(area_tan, 0.12) < 1e-6, "{shape:?} size={size}: tangent_z1 area {area_tan} vs 0.12");
+            assert_rel_below(area_tan, 0.12, 1e-6, &format!("{shape:?} size={size}: tangent_z1 area"));
             assert!(
                 r_tan.nodes.len() >= min_face_nodes,
                 "{shape:?} size={size}: tangent_z1 nodes {}",
@@ -224,7 +224,7 @@ fn geom_interface_persistence() {
                     "{shape:?} size={size}: edge_y0_z1 node {p:?} off edge (y=0, z=0.3)"
                 );
             }
-            assert!((x_max - x_min - 0.4).abs() <= tol, "{shape:?} size={size}: edge span {} vs 0.4", x_max - x_min);
+            close(x_max - x_min, 0.4, tol, &format!("{shape:?} size={size}: edge span"));
 
             for r in &resolved {
                 assert!(
@@ -331,7 +331,7 @@ fn geom_interface_multiregion_selectors() {
     // and EVERY facet must belong to region 1 with OUTWARD normal (dot(normal, centroid) > 0).
     let r_core = res3.iter().find(|r| r.name == "core_boundary").unwrap();
     let core_area: f64 = r_core.facets.iter().map(|&fi| facet_area(&m3, &rb3[fi])).sum();
-    assert!(rel(core_area, 6.0 * 0.16 * 0.16) < 1e-6, "core_boundary area {core_area}");
+    assert_rel_below(core_area, 6.0 * 0.16 * 0.16, 1e-6, "core_boundary area");
     assert_eq!(r_core.nodes.len(), 5 * 5 * 5 - 3 * 3 * 3, "expected 98 boundary nodes on 4x4x4 core surface");
     for &fi in &r_core.facets {
         let bf = &rb3[fi];
@@ -344,7 +344,7 @@ fn geom_interface_multiregion_selectors() {
     // Plane selector on x = 0.08 internal interface: area = 0.16 * 0.16 = 0.0256 m^2
     let r_plane = res3.iter().find(|r| r.name == "core_plane_x_pos").unwrap();
     let plane_area: f64 = r_plane.facets.iter().map(|&fi| facet_area(&m3, &rb3[fi])).sum();
-    assert!(rel(plane_area, 0.16 * 0.16) < 1e-6, "core_plane_x_pos area {plane_area}");
+    assert_rel_below(plane_area, 0.16 * 0.16, 1e-6, "core_plane_x_pos area");
     assert_eq!(r_plane.nodes.len(), 25);
 
     // Box selector with surface_only = false must include strictly interior nodes (e.g. [0,0,0])

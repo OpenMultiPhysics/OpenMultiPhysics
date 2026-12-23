@@ -52,7 +52,7 @@ fn mesh_boundary_not_jagged() {
         small.warnings
     );
     assert!(small.warnings.iter().any(|w| w.contains("refined automatically")), "{:?}", small.warnings);
-    assert!(rel(v, exact) < 0.25 * (0.25 - exact) / exact, "small hole not in the mesh: volume {v} vs {exact}");
+    assert_rel_below(v, exact, 0.25 * (0.25 - exact) / exact, "small hole not in the mesh: volume");
     // hexahedra: a plate thinner than the hexahedral core needs is refused with the reason; at a
     // quarter of the thickness the boundary nodes lie on the surface
     let hex = |h: f64| MeshParams { shape: ElemShape::Hex8, size: h, min_size: h, growth: 1.3 };

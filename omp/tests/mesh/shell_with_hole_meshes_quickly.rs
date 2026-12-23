@@ -17,5 +17,5 @@ fn shell_with_hole_meshes_quickly() {
     assert!(t.elapsed().as_secs_f64() < 5.0);
     let area: f64 = (0..m.elems.len()).map(|e| m.elem_area(e)).sum();
     let exact = 0.08 - std::f64::consts::PI * 0.0025;
-    assert!((area - exact).abs() / exact < 0.03, "area {area} vs {exact}");
+    assert_rel_below(area, exact, 0.03, "meshed area");
 }

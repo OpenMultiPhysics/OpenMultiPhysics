@@ -103,7 +103,7 @@ fn mesh2d_outline_conforming() {
             assert!(d < 1e-12, "{name} {shape:?}: boundary node {d:.3e} off the outline");
             assert_eq!(bad, 0, "{name} {shape:?}: inverted elements");
             assert!(m.face_patch.iter().all(|k| *k != u32::MAX), "{name} {shape:?}: boundary edge across a corner");
-            assert!(rel(a, exact) < 0.005, "{name} {shape:?}: area {a} vs {exact}");
+            assert_rel_below(a, exact, 0.005, &format!("{name} {shape:?}: area"));
         }
     }
     // the hole edges by a brush of one element size

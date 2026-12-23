@@ -11,7 +11,7 @@
 //!    T(π/2) = 2π·√(I₀/(m·g·d))·(2/π)·K(sin(π/4)).
 //! 4. MCP `cad_brep_command` end-to-end execution.
 
-use crate::common::{period, rel};
+use crate::common::{assert_rel_below, period, rel};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project};
 use omp::geom::solidcraft_bridge::{
     apply_casesetup_to_solidcraft, body_to_evaluated_solid, body_to_geometry_asset,
@@ -93,11 +93,11 @@ fn solidcraft_brep_parametric_rebuild_and_exact_mass_properties() {
     assert!(host.can_undo());
     host.undo().expect("undo");
     let bodies_undo = host.bodies_si();
-    assert!((bodies_undo[0].volume_m3 - v_exact_0).abs() / v_exact_0 < 1e-4, "undo should restore original volume");
+    assert_rel_below(bodies_undo[0].volume_m3, v_exact_0, 1e-4, "undo should restore original volume");
     assert!(host.can_redo());
     host.redo().expect("redo");
     let bodies_redo = host.bodies_si();
-    assert!((bodies_redo[0].volume_m3 - v_exact_1).abs() / v_exact_1 < 1e-4, "redo should restore updated volume");
+    assert_rel_below(bodies_redo[0].volume_m3, v_exact_1, 1e-4, "redo should restore updated volume");
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn solidcraft_step_roundtrip_and_persistent_geometry_asset() {
     host.add_box_si(0.08, 0.05, 0.03, [0.0, 0.0, 0.0], "new").expect("box");
     let v_orig = host.bodies_si()[0].volume_m3;
     let v_exact = 0.08 * 0.05 * 0.03;
-    assert!((v_orig - v_exact).abs() / v_exact < 1e-4);
+    assert_rel_below(v_orig, v_exact, 1e-4, "box volume");
 
     let tmp_path = std::env::temp_dir().join(format!("omp_sc_step_rt_{}.step", std::process::id()));
     let pstr = tmp_path.to_string_lossy().to_string();
@@ -121,12 +121,7 @@ fn solidcraft_step_roundtrip_and_persistent_geometry_asset() {
     let mut host2 = SolidCraftHost::from_design_json(asm.solidcraft_json.as_deref().unwrap()).expect("reload doc");
     let bodies2 = host2.bodies_si();
     assert_eq!(bodies2.len(), 1);
-    assert!(
-        (bodies2[0].volume_m3 - v_exact).abs() / v_exact < 1e-3,
-        "STEP roundtrip volume mismatch: got {:.8e}, expected {:.8e}",
-        bodies2[0].volume_m3,
-        v_exact
-    );
+    assert_rel_below(bodies2[0].volume_m3, v_exact, 1e-3, "STEP roundtrip volume");
 
     // Persistent CadFace selectors on OMP GeometryAsset
     let asset = body_to_geometry_asset(&bodies2[0], Some("steel_s355"));
@@ -226,10 +221,7 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
         Some(omp::model::Value::Num(m)) => *m,
         other => panic!("unexpected mass param: {other:?}"),
     };
-    assert!(
-        (mass_val - expected_mass).abs() / expected_mass < 1e-3,
-        "converted mass {mass_val:.6} kg != analytical {expected_mass:.6} kg"
-    );
+    assert_rel_below(mass_val, expected_mass, 1e-3, "converted mass [kg]");
 
     project.study.kind = StudyKind::Transient;
     project.study.integrator = Integrator::Hht;
@@ -261,10 +253,7 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
     let io_over_m = (bar_l * bar_l + bar_w * bar_w) / 12.0 + d_com * d_com;
     let w_peak = wz.iter().copied().map(f64::abs).fold(0.0f64, f64::max);
     let w_exact = (2.0 * g * d_com / io_over_m).sqrt();
-    assert!(
-        rel(w_peak, w_exact) < 0.02,
-        "compound pendulum peak angular speed {w_peak:.4} rad/s vs exact {w_exact:.4} rad/s"
-    );
+    assert_rel_below(w_peak, w_exact, 0.02, "compound pendulum peak angular speed [rad/s]");
     let t0 = 2.0 * std::f64::consts::PI * (io_over_m / (g * d_com)).sqrt();
     let (mut agm_a, mut agm_b) = (1.0f64, std::f64::consts::FRAC_PI_4.cos());
     for _ in 0..20 {
@@ -301,7 +290,7 @@ fn solidcraft_mcp_cad_command_executes_brep_features() {
     let v1: serde_json::Value = serde_json::from_str(&r1).expect("valid JSON");
     let vol = v1["bodies"][0]["volume_m3"].as_f64().unwrap_or(0.0);
     let expected = 0.05 * 0.04 * 0.03;
-    assert!((vol - expected).abs() / expected < 1e-4, "MCP solid.box volume {vol} != {expected}");
+    assert_rel_below(vol, expected, 1e-4, "MCP solid.box volume");
 
     // The pre-rename tool name stays accepted as a deprecated alias.
     let r2 = call_tool(

@@ -30,20 +30,12 @@ fn csg_bracket_choice_param_tet4_and_hex8_equilibrium() {
     let r_tet = run_case(&p, 0, &AtomicBool::new(false), &mut |_| {});
     assert!(r_tet.error.is_none(), "Case 0 (Tetra 4) failed: {:?}", r_tet.error);
     let f_tet = last(&r_tet, "Support1", "reaction |F|");
-    assert!(
-        rel(f_tet, exact_reaction) < 1e-3,
-        "Case 0 (Tetra 4) Support1 | reaction |F|: got {f_tet:.6} N vs exact {exact_reaction:.6} N (rel err {:.4}%)",
-        rel(f_tet, exact_reaction) * 100.0
-    );
+    assert_rel_below(f_tet, exact_reaction, 1e-3, "Case 0 (Tetra 4) Support1 | reaction |F| [N]");
 
     let r_hex = run_case(&p, 1, &AtomicBool::new(false), &mut |_| {});
     assert!(r_hex.error.is_none(), "Case 1 (Hexa 8) failed: {:?}", r_hex.error);
     let f_hex = last(&r_hex, "Support1", "reaction |F|");
-    assert!(
-        rel(f_hex, exact_reaction) < 1e-3,
-        "Case 1 (Hexa 8) Support1 | reaction |F|: got {f_hex:.6} N vs exact {exact_reaction:.6} N (rel err {:.4}%)",
-        rel(f_hex, exact_reaction) * 100.0
-    );
+    assert_rel_below(f_hex, exact_reaction, 1e-3, "Case 1 (Hexa 8) Support1 | reaction |F| [N]");
 
     // Confirm the two cases actually assembled distinct Tet4 and Hex8 discretizations.
     assert_ne!(

@@ -60,19 +60,9 @@ fn make_asset(name: &str, feats: Vec<(BoolOpOrMod, GeomOp)>) -> GeometryAsset {
 
 fn check_props(label: &str, p: &CadMassProps, exp_v: f64, exp_c: [f64; 3], exp_i: [f64; 6], tols: [f64; 3]) {
     let [v_rel, c_abs, i_rel] = tols;
-    assert!(
-        rel(p.volume, exp_v) <= v_rel,
-        "{label}: volume {} vs expected {exp_v} (rel {:.4e} > {v_rel})",
-        p.volume,
-        rel(p.volume, exp_v)
-    );
+    assert_rel_close(p.volume, exp_v, v_rel, &format!("{label}: volume"));
     for k in 0..3 {
-        assert!(
-            (p.centroid[k] - exp_c[k]).abs() <= c_abs,
-            "{label}: centroid[{k}] {} vs expected {}",
-            p.centroid[k],
-            exp_c[k]
-        );
+        close(p.centroid[k], exp_c[k], c_abs, &format!("{label}: centroid[{k}]"));
     }
     let scale = exp_i[0].abs().max(exp_i[1].abs()).max(exp_i[2].abs()).max(1e-12);
     for k in 0..6 {

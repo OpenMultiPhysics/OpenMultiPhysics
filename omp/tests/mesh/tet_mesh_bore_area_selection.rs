@@ -81,10 +81,15 @@ fn tet_mesh_bore_area_selection() {
                     "{shape:?} h {h}: vector area {va:?}"
                 );
                 if shape == ElemShape::Tet10 {
-                    assert!(rel(area, exact) < 1e-5, "h {h}: curved bore area off by {:.2e}", rel(area, exact));
+                    assert_rel_below(area, exact, 1e-5, &format!("h {h}: curved bore area"));
                 }
                 if brush == 1.0 {
-                    assert!(rel(flat, exact) < last_flat, "{shape:?} h {h}: flat bore area does not converge");
+                    assert_rel_below(
+                        flat,
+                        exact,
+                        last_flat,
+                        &format!("{shape:?} h {h}: flat bore area does not converge"),
+                    );
                     last_flat = rel(flat, exact);
                 }
             }

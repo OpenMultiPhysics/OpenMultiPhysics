@@ -22,7 +22,7 @@ fn tet_mesh_of_csg_is_valid() {
         vol += v;
     }
     let exact = 0.2 * 0.1 * 0.1 - std::f64::consts::PI * 0.03f64.powi(2) * 0.1;
-    assert!((vol - exact).abs() / exact < 0.015, "volume {vol} vs {exact}");
+    assert_rel_below(vol, exact, 0.015, "CSG tet mesh volume");
     // the hole surface is resolved: boundary nodes lie on the geometry
     let solid = fe::geom::Solid::new(&p.features).unwrap();
     let worst =

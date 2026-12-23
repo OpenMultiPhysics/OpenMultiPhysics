@@ -7,10 +7,6 @@ use crate::common::*;
 use omp::fe::quality::mesh_elem_qualities;
 use omp::fe::sweep::{SweepPath, layer_fractions, sweep, sweep_between};
 
-fn close(a: f64, b: f64, tol: f64, what: &str) {
-    assert!((a - b).abs() <= tol, "{what}: {a} vs {b}");
-}
-
 /// Structured Quad4 mesh of [x0,x1] x [y0,y1] in the plane z = 0.
 fn quad_grid(nx: usize, ny: usize, x0: f64, x1: f64, y0: f64, y1: f64) -> fe::Mesh {
     let mut nodes = vec![];
@@ -96,7 +92,7 @@ fn sweep_by_revolution_matches_pappus() {
     let straight = n as f64 * 0.5 * dth.sin() * 0.5 * (4.0 - 1.0);
     close(volume(&m), straight, 1e-12, "straight-sided cells");
     let pappus = 0.5 * 1.5 * std::f64::consts::FRAC_PI_2;
-    assert!((volume(&m) - pappus).abs() / pappus < 0.01, "{} vs Pappus {pappus}", volume(&m));
+    assert_rel_below(volume(&m), pappus, 0.01, "swept volume vs Pappus");
     // the end section is the rotated start section (x -> z)
     let last = &m.nodes[n * prof.nodes.len()..];
     for (p, q) in prof.nodes.iter().zip(last) {
@@ -142,7 +138,7 @@ fn sweep_between_surfaces_and_along_a_polyline() {
     let m = sweep(&thin, &bent, 16, 1.0).unwrap();
     let len = 0.1 + 0.1 * 2f64.sqrt();
     let v = volume(&m);
-    assert!((v - 0.1 * 0.04 * len).abs() / (0.1 * 0.04 * len) < 0.03, "bend volume {v} vs {}", 0.1 * 0.04 * len);
+    assert_rel_below(v, 0.1 * 0.04 * len, 0.03, "bend volume");
     // the last section is perpendicular to the last segment direction (1, 0, 1)/sqrt2
     let nb = thin.nodes.len();
     let c0 = m.nodes[16 * nb + 12]; // some node of the last level

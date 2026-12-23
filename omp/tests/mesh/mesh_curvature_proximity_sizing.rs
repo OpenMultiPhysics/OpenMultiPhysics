@@ -11,10 +11,6 @@ use crate::common::*;
 use omp::fe::sizing::{BoundaryGeom, Singular, SizeField, SizingSpec, build_size_field, resample_curve};
 use std::f64::consts::PI;
 
-fn close(a: f64, b: f64, tol: f64, what: &str) {
-    assert!((a - b).abs() <= tol, "{what}: {a} vs {b}");
-}
-
 fn polygon(m: usize, r: f64) -> Vec<[f64; 3]> {
     (0..m)
         .map(|i| [r * (2.0 * PI * i as f64 / m as f64).cos(), r * (2.0 * PI * i as f64 / m as f64).sin(), 0.0])

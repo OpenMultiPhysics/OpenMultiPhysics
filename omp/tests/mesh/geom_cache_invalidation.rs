@@ -109,8 +109,8 @@ fn geom_cache_invalidates_on_case_sweep() {
 
     let p0 = eval_preview(&bar, &env0, None).unwrap();
     let m0 = mesh_asset(&bar, &env0).unwrap();
-    assert!(rel(p0.props.volume, 0.004) < 1e-6, "case 0 preview vol {}", p0.props.volume);
-    assert!(rel(hex_mesh_volume(&m0), 0.004) < 1e-9, "case 0 mesh vol");
+    assert_rel_below(p0.props.volume, 0.004, 1e-6, "case 0 preview vol");
+    assert_rel_below(hex_mesh_volume(&m0), 0.004, 1e-9, "case 0 mesh vol");
     assert!((m0.bbox().hi[0] - 0.4).abs() < 1e-9);
 
     // Before meshing case 1, mesh_asset_ready for env1 must be a cache miss
@@ -118,8 +118,8 @@ fn geom_cache_invalidates_on_case_sweep() {
 
     let p1 = eval_preview(&bar, &env1, None).unwrap();
     let m1 = mesh_asset(&bar, &env1).unwrap();
-    assert!(rel(p1.props.volume, 0.008) < 1e-6, "case 1 preview vol {}", p1.props.volume);
-    assert!(rel(hex_mesh_volume(&m1), 0.008) < 1e-9, "case 1 mesh vol");
+    assert_rel_below(p1.props.volume, 0.008, 1e-6, "case 1 preview vol");
+    assert_rel_below(hex_mesh_volume(&m1), 0.008, 1e-9, "case 1 mesh vol");
     assert!((m1.bbox().hi[0] - 0.8).abs() < 1e-9);
     assert!(m1.elems.len() > m0.elems.len());
 
@@ -212,9 +212,9 @@ fn geom_cache_invalidates_on_case_sweep() {
     let iz = w.powi(4) / 12.0;
     let exp0 = f_tip * 0.4f64.powi(3) / (3.0 * e_mod * iz);
     let exp1 = f_tip * 0.8f64.powi(3) / (3.0 * e_mod * iz);
-    assert!(rel(uz0, exp0) < 0.01, "case 0 tip deflection {uz0} vs {exp0}");
-    assert!(rel(uz1, exp1) < 0.01, "case 1 tip deflection {uz1} vs {exp1}");
-    assert!(rel(uz1 / uz0, 8.0) < 0.01, "L^3 scaling ratio {} vs 8.0", uz1 / uz0);
+    assert_rel_below(uz0, exp0, 0.01, "case 0 tip deflection");
+    assert_rel_below(uz1, exp1, 0.01, "case 1 tip deflection");
+    assert_rel_below(uz1 / uz0, 8.0, 0.01, "L^3 scaling ratio");
 }
 
 #[test]
@@ -295,8 +295,8 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
     let prev1 = eval_preview(&assets[1], &env, Some(&assets)).unwrap();
     let mesh1 = mesh_asset_with_assets(&assets[1], &env, Some(&assets), None).unwrap();
     let v_tol1 = if prev1.used_occt { 1e-6 } else { 0.06 };
-    assert!(rel(prev1.props.volume, 0.02) < v_tol1, "initial preview vol {}", prev1.props.volume);
-    assert!(rel(tet_mesh_volume(&mesh1), 0.02) < 0.02, "initial mesh vol {}", tet_mesh_volume(&mesh1));
+    assert_rel_below(prev1.props.volume, 0.02, v_tol1, "initial preview vol");
+    assert_rel_below(tet_mesh_volume(&mesh1), 0.02, 0.02, "initial mesh vol");
     assert!((mesh1.bbox().hi[0] - 0.1).abs() < 1e-4);
 
     // 2. Mutate ONLY the 2D profile asset (0.2 x 0.2 -> 0.4 x 0.2, V = 0.04 m^3)
@@ -311,8 +311,8 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
     );
     let prev2 = eval_preview(&assets[1], &env, Some(&assets)).unwrap();
     let mesh2 = mesh_asset_with_assets(&assets[1], &env, Some(&assets), None).unwrap();
-    assert!(rel(prev2.props.volume, 0.04) < v_tol1, "mutated preview vol {}", prev2.props.volume);
-    assert!(rel(tet_mesh_volume(&mesh2), 0.04) < 0.02, "mutated mesh vol {}", tet_mesh_volume(&mesh2));
+    assert_rel_below(prev2.props.volume, 0.04, v_tol1, "mutated preview vol");
+    assert_rel_below(tet_mesh_volume(&mesh2), 0.04, 0.02, "mutated mesh vol");
     assert!((mesh2.bbox().hi[0] - 0.2).abs() < 1e-4, "expected x_max=0.2, got {}", mesh2.bbox().hi[0]);
 
     // 3. Parameter [W] referenced ONLY inside the 2D profile asset
@@ -345,7 +345,7 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
         "sweeping profile-only param [W] must miss mesh cache"
     );
     let mb = mesh_asset_with_assets(&assets[1], &env_b, Some(&assets), None).unwrap();
-    assert!(rel(tet_mesh_volume(&ma), 0.02) < 0.02, "W=0.2 mesh vol {}", tet_mesh_volume(&ma));
-    assert!(rel(tet_mesh_volume(&mb), 0.05) < 0.02, "W=0.5 mesh vol {}", tet_mesh_volume(&mb));
+    assert_rel_below(tet_mesh_volume(&ma), 0.02, 0.02, "W=0.2 mesh vol");
+    assert_rel_below(tet_mesh_volume(&mb), 0.05, 0.02, "W=0.5 mesh vol");
     assert!((mb.bbox().hi[0] - 0.25).abs() < 1e-4);
 }

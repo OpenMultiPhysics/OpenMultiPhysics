@@ -156,7 +156,7 @@ fn check(name: &str, p: &FePart, mp: MeshParams, surf: &dyn Fn([f64; 3]) -> Vec<
     assert_eq!(span, 0, "{name}: boundary faces across a sharp edge");
     assert!(st.min_q > 0.1, "{name}: sliver, quality {:.4}", st.min_q);
     assert!(st.min_det > 0.05, "{name}: distorted quadratic element, det J/6V = {:.4}", st.min_det);
-    assert!(rel(vol, exact_vol) < vol_tol, "{name}: volume {vol:.6e} vs {exact_vol:.6e}");
+    assert_rel_below(vol, exact_vol, vol_tol, &format!("{name}: volume"));
 }
 
 #[test]

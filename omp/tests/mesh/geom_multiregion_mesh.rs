@@ -67,15 +67,12 @@ fn check_2d_conformity_n(
         sum_abs += a.abs();
         areas[r] += a;
     }
-    assert!(
-        (sum_abs - sum_signed).abs() <= 1e-12 * sum_abs,
-        "{label}: Σ|A|={sum_abs} != ΣA={sum_signed} (inverted elements)"
-    );
+    close(sum_abs, sum_signed, 1e-12 * sum_abs, &format!("{label}: Σ|A| vs ΣA (inverted elements)"));
     for (r, &exp_a) in exp_areas.iter().enumerate() {
-        assert!(rel(areas[r], exp_a) <= area_rel, "{label}: region {r} area {} vs {exp_a}", areas[r]);
+        assert_rel_close(areas[r], exp_a, area_rel, &format!("{label}: region {r} area"));
     }
     let exp_total: f64 = exp_areas.iter().sum();
-    assert!(rel(sum_signed, exp_total) <= 1e-3, "{label}: total area {sum_signed} vs {exp_total}");
+    assert_rel_close(sum_signed, exp_total, 1e-3, &format!("{label}: total area"));
 
     // Check every element edge for manifoldness, outer boundary cracks, and zero hanging nodes
     let lin = m.shape.linear();
@@ -188,15 +185,12 @@ fn check_3d_conformity_n(
         sum_abs += v.abs();
         vols[r] += v;
     }
-    assert!(
-        (sum_abs - sum_signed).abs() <= 1e-12 * sum_abs,
-        "{label}: Σ|v|={sum_abs} != Σv={sum_signed} (inverted elements)"
-    );
+    close(sum_abs, sum_signed, 1e-12 * sum_abs, &format!("{label}: Σ|v| vs Σv (inverted elements)"));
     for (r, &exp_v) in exp_vols.iter().enumerate() {
-        assert!(rel(vols[r], exp_v) <= vol_rel, "{label}: region {r} vol {} vs {exp_v}", vols[r]);
+        assert_rel_close(vols[r], exp_v, vol_rel, &format!("{label}: region {r} vol"));
     }
     let exp_total: f64 = exp_vols.iter().sum();
-    assert!(rel(sum_signed, exp_total) <= 1e-2, "{label}: total vol {sum_signed} vs {exp_total}");
+    assert_rel_close(sum_signed, exp_total, 1e-2, &format!("{label}: total vol"));
 
     // Check every element face for manifoldness, zero cracks, and identical shared node IDs
     let lin = m.shape.linear();

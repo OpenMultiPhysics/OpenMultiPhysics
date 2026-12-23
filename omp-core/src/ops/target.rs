@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 pub struct Target {
     pub project: Project,
     pub results: Vec<CaseResult>,
+    /// the optimization / DOE and Monte Carlo results stored in the file
+    pub opt: Option<crate::opt::OptimizationResult>,
+    pub mc: Option<crate::opt::MonteCarloResult>,
 }
 
 /// Loads a model file, an example number or an example id.

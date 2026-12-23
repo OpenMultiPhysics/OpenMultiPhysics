@@ -107,7 +107,7 @@ pub(super) fn load_target(arg: &str) -> Result<omp_core::ops::target::Target, St
     let loaded = load(arg, &mut notes);
     eprint!("{notes}");
     loaded
-        .map(|l| omp_core::ops::target::Target { project: l.project, results: l.results })
+        .map(|l| omp_core::ops::target::Target { project: l.project, results: l.results, opt: l.opt, mc: l.mc })
         .map_err(|e| e.message)
 }
 

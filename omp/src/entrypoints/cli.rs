@@ -20,7 +20,7 @@
 use crate::demos::demos;
 use crate::export;
 use crate::model::{Project, StudyKind};
-use crate::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
+use crate::opt::{MonteCarloResult, OptimizationResult};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -636,7 +636,7 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" | "plc" | "reliability" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "plc" | "reliability" | "doe" | "opt" | "mc" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "post" => Some(post_usage().to_string()),
@@ -674,107 +674,6 @@ fn load_full_or_exit(arg: Option<&String>) -> LoadedModel {
 /// Loads the example / model named on the command line, or says why not and exits.
 fn load_or_exit(arg: Option<&String>) -> Project {
     load_full_or_exit(arg).project
-}
-
-struct StudyCliArgs {
-    target: String,
-    out_path: Option<String>,
-    json: bool,
-}
-
-fn parse_study_args(cmd: &str, args: &[String]) -> StudyCliArgs {
-    let mut target: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut json = false;
-    let mut i = 2;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--json" {
-            json = true;
-        } else if a == "--out" {
-            let Some(v) = args.get(i + 1) else {
-                eprintln!("error: --out needs a file name");
-                std::process::exit(1);
-            };
-            out_path = Some(v.clone());
-            i += 1;
-        } else if a.starts_with('-') {
-            eprintln!("error: unknown option '{a}' for `{cmd}`");
-            std::process::exit(1);
-        } else if target.is_none() {
-            target = Some(a.clone());
-        } else {
-            eprintln!("error: unexpected argument '{a}'");
-            std::process::exit(1);
-        }
-        i += 1;
-    }
-    let Some(target) = target else {
-        eprintln!("usage: omp-cli {cmd} <model.json|demo_id> [--out <file.ompr>] [--json]");
-        std::process::exit(1);
-    };
-    StudyCliArgs { target, out_path, json }
-}
-
-fn validate_study_or_exit(p: &Project, json_mode: bool) {
-    let issues = crate::subassembly::validate(p);
-    let mut has_err = false;
-    for iss in &issues {
-        if iss.error {
-            has_err = true;
-            eprintln!("ERROR   {}", iss.text(p));
-        } else if !json_mode {
-            eprintln!("warning {}", iss.text(p));
-        }
-    }
-    if has_err {
-        std::process::exit(2);
-    }
-}
-
-fn run_opt_study(p: &Project, is_doe: bool, json_mode: bool) -> OptimizationResult {
-    let cancel = AtomicBool::new(false);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let res = std::thread::scope(|s| {
-        let cancel = &cancel;
-        let handle = s.spawn(move || {
-            if is_doe {
-                crate::opt::run_doe(p, cancel, Some(&tx))
-            } else {
-                crate::opt::run_optimization(p, cancel, Some(&tx))
-            }
-        });
-        for msg in rx {
-            if !json_mode && let OptMsg::Progress { done, total, best, stage } = msg {
-                let best_s = best.map(|b| format!(" | best = {b:.6e}")).unwrap_or_default();
-                println!("   [{stage}] {done}/{total}{best_s}");
-            }
-        }
-        handle.join().unwrap_or_else(|_| Err("optimization thread panicked".into()))
-    });
-    res.unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    })
-}
-
-fn run_mc_study(p: &Project, json_mode: bool) -> MonteCarloResult {
-    let cancel = AtomicBool::new(false);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let res = std::thread::scope(|s| {
-        let cancel = &cancel;
-        let handle = s.spawn(move || crate::opt::run_monte_carlo(p, cancel, Some(&tx)));
-        for msg in rx {
-            if !json_mode && let McMsg::Progress { done, total, stage } = msg {
-                println!("   [{stage}] {done}/{total}");
-            }
-        }
-        handle.join().unwrap_or_else(|_| Err("Monte Carlo thread panicked".into()))
-    });
-    res.unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    })
 }
 
 fn fmt_compact(v: f64) -> String {
@@ -989,135 +888,6 @@ fn print_show_case(p: &Project, c: &crate::run::CaseResult) {
             }
         }
         println!("    note: {}", crate::attest::DISCLAIMER);
-    }
-}
-
-fn print_opt_summary(title: &str, res: &OptimizationResult) {
-    let ok_count = res.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
-    let feas_count = res.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok) && c.feasible).count();
-    let fail_count = res.candidates.len().saturating_sub(ok_count);
-    println!("== {title} | method: {} | {:.2} s wall", res.method_used, res.wall_time);
-    println!(
-        "   evaluations: {} total ({ok_count} ok, {fail_count} failed), {feas_count} feasible, {} Pareto",
-        res.candidates.len(),
-        res.pareto_indices.len()
-    );
-    if let Some(reason) = &res.stopped_reason {
-        println!("   stopped early: {reason}");
-    }
-    if let Some(idx) = res.best_index
-        && let Some(best) = res.candidates.get(idx)
-    {
-        let status = if best.feasible {
-            "feasible".to_string()
-        } else {
-            format!("infeasible, max_violation = {:.4e}", best.max_violation)
-        };
-        println!("   best candidate #{} ({status}):", best.id);
-        for (i, &val) in best.params.iter().enumerate() {
-            let name = res.var_names.get(i).map(|s| s.as_str()).unwrap_or("var");
-            let unit = res.var_units.get(i).map(|s| s.as_str()).unwrap_or("");
-            if unit.is_empty() {
-                println!("      param  {name:<24} = {val:.6e}");
-            } else {
-                println!("      param  {name:<24} = {val:.6e} {unit}");
-            }
-        }
-        for (i, &val) in best.objectives.iter().enumerate() {
-            let name = res.obj_names.get(i).map(|s| s.as_str()).unwrap_or("obj");
-            let unit = res.obj_units.get(i).map(|s| s.as_str()).unwrap_or("");
-            if unit.is_empty() {
-                println!("      obj    {name:<24} = {val:.6e}");
-            } else {
-                println!("      obj    {name:<24} = {val:.6e} {unit}");
-            }
-        }
-        for (i, &val) in best.constraints.iter().enumerate() {
-            let name = res.con_names.get(i).map(|s| s.as_str()).unwrap_or("con");
-            println!("      con    {name:<24} = {val:+.6e} (margin <= 0)");
-        }
-    } else {
-        println!("   best candidate: none");
-    }
-    if !res.surrogate_diag.is_empty() {
-        println!("   surrogate diagnostics:");
-        for d in &res.surrogate_diag {
-            let warn = d.warning.as_deref().map(|w| format!(" [{w}]")).unwrap_or_default();
-            println!(
-                "      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}",
-                d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse
-            );
-        }
-    }
-}
-
-fn print_mc_summary(title: &str, res: &MonteCarloResult) {
-    println!("== {title} | Monte Carlo UQ | {:.2} s wall", res.wall_time);
-    println!("   samples: {} total ({} feasible, {} failed)", res.samples_x.len(), res.n_feasible, res.n_failed);
-    println!(
-        "   Pf = {:.4}% ({:.4e}), 95% CI [{:.4}%, {:.4}%], reliability beta = {:.4}",
-        res.pf * 100.0,
-        res.pf,
-        res.pf_ci95[0] * 100.0,
-        res.pf_ci95[1] * 100.0,
-        res.reliability_beta
-    );
-    if let Some(pf_p) = res.pf_pessimistic {
-        println!("   Pf (pessimistic, counting failed runs) = {:.4}% ({:.4e})", pf_p * 100.0, pf_p);
-    }
-    if let Some(reason) = &res.stopped_reason {
-        println!("   stopped early: {reason}");
-    }
-    for s in &res.stats {
-        let unit_s = if s.unit.is_empty() { String::new() } else { format!(" [{}]", s.unit) };
-        println!("   output {}{unit_s} (n={}):", s.name, s.n);
-        println!(
-            "      mean = {:.6e} +/- {:.6e} (skew = {:.3}, kurt = {:.3})",
-            s.mean, s.std, s.skewness, s.excess_kurtosis
-        );
-        println!(
-            "      quantiles: min={:.4e}  P5={:.4e}  P50={:.4e}  P95={:.4e}  max={:.4e}",
-            s.min, s.p5, s.p50, s.p95, s.max
-        );
-        if s.lsl.is_some() || s.usl.is_some() || s.cp.is_some() || s.cpk.is_some() {
-            let lsl = s.lsl.map(|v| format!("{v:.4e}")).unwrap_or_else(|| "-".into());
-            let usl = s.usl.map(|v| format!("{v:.4e}")).unwrap_or_else(|| "-".into());
-            let cp = s.cp.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into());
-            let cpk = s.cpk.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into());
-            println!("      capability: LSL={lsl}, USL={usl}, Cp={cp}, Cpk={cpk}");
-        }
-        if !s.sensitivities.is_empty() {
-            let mut ranked: Vec<_> = s.sensitivities.iter().collect();
-            ranked.sort_by(|a, b| {
-                b.sobol_total
-                    .abs()
-                    .total_cmp(&a.sobol_total.abs())
-                    .then_with(|| b.pearson_r.abs().total_cmp(&a.pearson_r.abs()))
-            });
-            println!("      sensitivity ranking:");
-            for (rank, v) in ranked.iter().enumerate() {
-                println!(
-                    "        {:>2}. {:<20} S_i={:+.4}  S_Ti={:.4}  r={:+.4}  rho={:+.4}  PRCC={:+.4}",
-                    rank + 1,
-                    v.var_name,
-                    v.sobol_first,
-                    v.sobol_total,
-                    v.pearson_r,
-                    v.spearman_rho,
-                    v.prcc
-                );
-            }
-        }
-    }
-    if !res.surrogate_diag.is_empty() {
-        println!("   surrogate diagnostics:");
-        for d in &res.surrogate_diag {
-            let warn = d.warning.as_deref().map(|w| format!(" [{w}]")).unwrap_or_default();
-            println!(
-                "      {:<24} ({:?}, n={}): Q2_LOO = {:.4}, NRMSE = {:.4}{warn}",
-                d.output_name, d.kind, d.n_train, d.q2_loo, d.nrmse
-            );
-        }
     }
 }
 
@@ -2618,84 +2388,8 @@ pub fn main() {
                 std::process::exit(2);
             }
         }
-        Some(cmd @ ("doe" | "opt")) => {
-            let is_doe = cmd == "doe";
-            let cli = parse_study_args(cmd, &args);
-            let loaded = load_full_or_exit(Some(&cli.target));
-            let p = &loaded.project;
-            validate_study_or_exit(p, cli.json);
-            if p.opt.is_none() {
-                eprintln!("error: model '{}' has no optimization/DOE setup (`opt` is not configured)", p.name);
-                std::process::exit(1);
-            }
-            if !cli.json {
-                println!("== {} ({})", p.name, if is_doe { "DOE" } else { "Optimization" });
-            }
-            let opt_res = run_opt_study(p, is_doe, cli.json);
-            if let Some(out_path) = &cli.out_path {
-                let existing_results = (!loaded.results.is_empty()).then_some(loaded.results.as_slice());
-                if let Err(e) = crate::run::save_file_full(
-                    Path::new(out_path),
-                    p,
-                    existing_results,
-                    Some(&opt_res),
-                    loaded.mc_result.as_ref(),
-                ) {
-                    eprintln!("error: failed to save '{}': {e}", out_path);
-                    std::process::exit(1);
-                }
-                if !cli.json {
-                    println!("saved model and {} results to {out_path}", if is_doe { "DOE" } else { "optimization" });
-                }
-            }
-            if cli.json {
-                let s = serde_json::to_string(&opt_res).unwrap_or_else(|e| {
-                    eprintln!("error: cannot serialize optimization result: {e}");
-                    std::process::exit(1);
-                });
-                println!("{s}");
-            } else {
-                print_opt_summary(&p.name, &opt_res);
-            }
-        }
-        Some("mc") => {
-            let cli = parse_study_args("mc", &args);
-            let loaded = load_full_or_exit(Some(&cli.target));
-            let p = &loaded.project;
-            validate_study_or_exit(p, cli.json);
-            if p.mc.is_none() {
-                eprintln!("error: model '{}' has no Monte Carlo setup (`mc` is not configured)", p.name);
-                std::process::exit(1);
-            }
-            if !cli.json {
-                println!("== {} (Monte Carlo)", p.name);
-            }
-            let mc_res = run_mc_study(p, cli.json);
-            if let Some(out_path) = &cli.out_path {
-                let existing_results = (!loaded.results.is_empty()).then_some(loaded.results.as_slice());
-                if let Err(e) = crate::run::save_file_full(
-                    Path::new(out_path),
-                    p,
-                    existing_results,
-                    loaded.opt_result.as_ref(),
-                    Some(&mc_res),
-                ) {
-                    eprintln!("error: failed to save '{}': {e}", out_path);
-                    std::process::exit(1);
-                }
-                if !cli.json {
-                    println!("saved model and Monte Carlo results to {out_path}");
-                }
-            }
-            if cli.json {
-                let s = serde_json::to_string(&mc_res).unwrap_or_else(|e| {
-                    eprintln!("error: cannot serialize Monte Carlo result: {e}");
-                    std::process::exit(1);
-                });
-                println!("{s}");
-            } else {
-                print_mc_summary(&p.name, &mc_res);
-            }
+        Some(command @ ("doe" | "opt" | "mc")) => {
+            std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias(command, &args[2..])))
         }
         Some("audio") => {
             let Some(arg) = args.get(2) else {
@@ -2975,10 +2669,10 @@ pub fn main() {
                     print_show_case(&p, c);
                 }
                 if let Some(opt) = &opt_res {
-                    print_opt_summary("optimization/DOE", opt);
+                    print!("{}", omp_core::ops::study::opt_summary_text("optimization/DOE", opt));
                 }
                 if let Some(mc) = &mc_res {
-                    print_mc_summary("Monte Carlo", mc);
+                    print!("{}", omp_core::ops::study::mc_summary_text("Monte Carlo", mc));
                 }
             }
             Err(e) => {

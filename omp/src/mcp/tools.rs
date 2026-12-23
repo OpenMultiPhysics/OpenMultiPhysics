@@ -167,6 +167,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     // command-line-only operations come after every MCP tool
     omp_core::ops::life::entries,
     omp_core::ops::plc::entries,
+    omp_core::ops::study::entries,
 ];
 
 fn build_table() -> Registry {

@@ -9,6 +9,7 @@
 //! * [`cli`]: command-line parsing against a schema, generated help and listings
 //! * [`export`]: the export family (`export_results`, `export_fmu`)
 //! * [`life`], [`plc`]: the reliability and PLC reports of the command line
+//! * [`study`]: the studies a model carries (DOE, optimization, Monte Carlo) as the command line runs them
 //! * [`target`]: the loader of the models and examples those reports read
 
 pub mod args;
@@ -20,6 +21,7 @@ pub mod life;
 pub mod plc;
 pub mod registry;
 pub mod schema;
+pub mod study;
 pub mod target;
 
 pub use ctx::{Access, Ctx, EditFn, Local};

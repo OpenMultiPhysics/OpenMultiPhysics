@@ -563,6 +563,12 @@ fn defs_main() -> Vec<CompDef> {
     }]
 }
 
+/// Complex field values where JSON `null` (a NaN when saved) reads back as NaN.
+fn nan_pairs32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<[f32; 2]>>, D::Error> {
+    let v: Vec<Vec<[Option<f32>; 2]>> = serde::Deserialize::deserialize(d)?;
+    Ok(v.into_iter().map(|f| f.into_iter().map(|p| [p[0].unwrap_or(f32::NAN), p[1].unwrap_or(f32::NAN)]).collect()).collect())
+}
+
 /// A complex field (e.g. acoustic pressure) on cut planes and boundary surfaces at a set of
 /// frequencies, for the 3D field viewer. Generic: any analysis can produce one.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -580,6 +586,7 @@ pub struct FieldResult {
     /// probes / sources
     pub points: Vec<[f32; 3]>,
     /// values[frequency][vertex] = (Re, Im); NaN outside the domain
+    #[serde(deserialize_with = "nan_pairs32")]
     pub values: Vec<Vec<[f32; 2]>>,
     /// evaluator of the field at new points (new slices); kept in memory only
     #[serde(skip)]
@@ -2475,5 +2482,20 @@ pub fn run_with_options(
             }
             Ok((out, field))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FieldResult;
+
+    #[test]
+    fn stored_field_values_outside_the_domain_read_back_as_nan() {
+        let field = FieldResult { freqs: vec![100.0], values: vec![vec![[1.5, -2.0], [f32::NAN, f32::NAN]]], ..Default::default() };
+        let text = serde_json::to_string(&field).unwrap();
+        assert!(text.contains("[null,null]"), "a NaN is stored as null: {text}");
+        let back: FieldResult = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.values[0][0], [1.5, -2.0]);
+        assert!(back.values[0][1][0].is_nan() && back.values[0][1][1].is_nan());
     }
 }

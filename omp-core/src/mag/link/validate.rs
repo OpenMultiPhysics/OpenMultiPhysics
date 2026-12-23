@@ -1,5 +1,4 @@
-use super::build::{find_uf, parse_bh_fn, parse_regions_json};
-use crate::comp_types::Domain;
+use super::build::{is_reluctance_kind, magnetic_nets, parse_bh_fn, parse_regions_json};
 use crate::fe::geom::Region;
 use crate::issue::Issue;
 use crate::library;
@@ -7,7 +6,7 @@ use crate::mag::materials::MagMaterial;
 use crate::mag::{MU0, is_magnetic};
 use crate::model::{FnSpec, Project, StudyKind};
 use crate::params::P;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // ===================================================================================================
 // Validation Checks (called from validate.rs)
@@ -26,35 +25,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     };
 
     // Build magnetic net connectivity
-    let mut keys = Vec::new();
-    for c in &comps {
-        for iface in library::interfaces_of(c) {
-            if iface.domain == Domain::Magnetic {
-                keys.push((c.id, iface.name.clone()));
-            }
-        }
-    }
-    let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
-    let mut parent: Vec<usize> = (0..keys.len()).collect();
-    for con in &p.connections {
-        if let (Some(&ia), Some(&ib)) =
-            (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
-        {
-            let ra = find_uf(&mut parent, ia);
-            let rb = find_uf(&mut parent, ib);
-            parent[ra] = rb;
-        }
-    }
-    let mut net_members: HashMap<usize, Vec<(u32, String)>> = HashMap::new();
-    let mut net_of: HashMap<(u32, String), usize> = HashMap::new();
-    for (i, k) in keys.iter().enumerate() {
-        let r = find_uf(&mut parent, i);
-        net_members.entry(r).or_default().push(k.clone());
-        net_of.insert(k.clone(), r);
-    }
+    let nets = magnetic_nets(p);
+    let net_of = &nets.net_of;
+    let net_members = &nets.members;
 
     // Disallow mixing 0D reluctance components and FE domain pins on the same magnetic node
-    for members in net_members.values() {
+    for members in net_members {
         let has_fe_dom = members.iter().any(|(cid, _)| {
             p.comp(*cid).is_some_and(|c| {
                 matches!(
@@ -69,14 +45,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 )
             })
         });
-        let has_0d = members.iter().any(|(cid, _)| {
-            p.comp(*cid).is_some_and(|c| {
-                matches!(
-                    c.kind.as_str(),
-                    "mag_ground" | "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe"
-                )
-            })
-        });
+        let has_0d = members.iter().any(|(cid, _)| p.comp(*cid).is_some_and(|c| is_reluctance_kind(&c.kind)));
         if has_fe_dom && has_0d {
             err(
                 out,
@@ -87,36 +56,24 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     }
 
     // Check every 0D island has at least one mag_ground
-    let tier0: Vec<&crate::model::Component> = comps
-        .iter()
-        .copied()
-        .filter(|c| {
-            matches!(
-                c.kind.as_str(),
-                "mag_ground" | "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe"
-            )
-        })
-        .collect();
+    let tier0: Vec<&crate::model::Component> = comps.iter().copied().filter(|c| is_reluctance_kind(&c.kind)).collect();
     if !tier0.is_empty() {
-        let mut net_ids: Vec<usize> = net_members.keys().copied().collect();
-        net_ids.sort_unstable();
-        let net_pos: HashMap<usize, usize> = net_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        let mut isl_p: Vec<usize> = (0..net_ids.len()).collect();
+        let mut branch_nets: Vec<(usize, usize)> = vec![];
         for c in &tier0 {
             if c.kind != "mag_ground"
                 && let (Some(&na), Some(&nb)) = (net_of.get(&(c.id, "a".into())), net_of.get(&(c.id, "b".into())))
             {
-                let ra = find_uf(&mut isl_p, net_pos[&na]);
-                let rb = find_uf(&mut isl_p, net_pos[&nb]);
-                isl_p[ra] = rb;
+                branch_nets.push((na, nb));
             }
         }
+        let islands = nets.join(branch_nets);
+        // per island: its first reluctance component and whether it has a reference; reported in net order
         let mut has_ground: HashMap<usize, bool> = HashMap::new();
-        let mut rep_comp: HashMap<usize, u32> = HashMap::new();
+        let mut rep_comp: BTreeMap<usize, u32> = BTreeMap::new();
         for c in &tier0 {
             let iface = if c.kind == "mag_ground" { "m" } else { "a" };
             if let Some(&nid) = net_of.get(&(c.id, iface.into())) {
-                let r = find_uf(&mut isl_p, net_pos[&nid]);
+                let r = islands.of(nid);
                 rep_comp.entry(r).or_insert(c.id);
                 if c.kind == "mag_ground" {
                     has_ground.insert(r, true);
@@ -135,7 +92,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in &comps {
         if matches!(c.kind.as_str(), "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d")
             && let Some(&nid) = net_of.get(&(c.id, "domain".into()))
-            && let Some(members) = net_members.get(&nid)
+            && let Some(members) = net_members.get(nid)
         {
             let kids = members.iter().filter(|(cid, _)| *cid != c.id).filter_map(|(cid, _)| p.comp(*cid)).collect();
             dom_children.insert(c.id, kids);
@@ -151,7 +108,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
     for c in &comps {
         if matches!(c.kind.as_str(), "mag_winding" | "mag_magnet" | "mag_motion_link" | "mag_field_probe")
             && let Some(&nid) = net_of.get(&(c.id, "domain".into()))
-            && let Some(members) = net_members.get(&nid)
+            && let Some(members) = net_members.get(nid)
         {
             let doms: HashSet<u32> = members
                 .iter()
@@ -168,7 +125,7 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
         if c.kind == "mag_motion_link" {
             let q = P { comp: c, project: p, case: 0 };
             let links_in_domain =
-                net_of.get(&(c.id, "domain".into())).and_then(|nid| net_members.get(nid)).map_or(1, |m| {
+                net_of.get(&(c.id, "domain".into())).and_then(|nid| net_members.get(*nid)).map_or(1, |m| {
                     m.iter().filter(|(cid, _)| p.comp(*cid).is_some_and(|x| x.kind == "mag_motion_link")).count()
                 });
             // The reaction goes to ground unless a stator is wired. Warn when the rotor body hangs on a joint or
@@ -593,5 +550,118 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             "Modal study skips magnetics solves (except pre-stressed static Maxwell loads when pre-load is enabled)"
                 .into(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::build::random_mag_project;
+    use super::*;
+
+    const ISLAND_TEXT: &str = "0D reluctance island has no Magnetic Reference (mag_ground)";
+
+    /// Former island check, verbatim apart from returning the components it reports (in its own order).
+    fn legacy_floating_islands(p: &Project) -> Vec<u32> {
+        fn find_uf(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let comps: Vec<&crate::model::Component> = p.components.iter().filter(|c| is_magnetic(&c.kind)).collect();
+        let mut keys = Vec::new();
+        for c in &comps {
+            for iface in library::interfaces_of(c) {
+                if iface.domain == crate::comp_types::Domain::Magnetic {
+                    keys.push((c.id, iface.name.clone()));
+                }
+            }
+        }
+        let idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        for con in &p.connections {
+            if let (Some(&ia), Some(&ib)) =
+                (idx.get(&(con.a.comp, con.a.interface.clone())), idx.get(&(con.b.comp, con.b.interface.clone())))
+            {
+                let ra = find_uf(&mut parent, ia);
+                let rb = find_uf(&mut parent, ib);
+                parent[ra] = rb;
+            }
+        }
+        let mut net_members: HashMap<usize, Vec<(u32, String)>> = HashMap::new();
+        let mut net_of: HashMap<(u32, String), usize> = HashMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            let r = find_uf(&mut parent, i);
+            net_members.entry(r).or_default().push(k.clone());
+            net_of.insert(k.clone(), r);
+        }
+        let tier0: Vec<&crate::model::Component> = comps
+            .iter()
+            .copied()
+            .filter(|c| {
+                matches!(
+                    c.kind.as_str(),
+                    "mag_ground" | "mag_mmf" | "mag_reluctance" | "mag_core" | "mag_pm" | "mag_flux_probe"
+                )
+            })
+            .collect();
+        let mut found = vec![];
+        if !tier0.is_empty() {
+            let mut net_ids: Vec<usize> = net_members.keys().copied().collect();
+            net_ids.sort_unstable();
+            let net_pos: HashMap<usize, usize> = net_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            let mut isl_p: Vec<usize> = (0..net_ids.len()).collect();
+            for c in &tier0 {
+                if c.kind != "mag_ground"
+                    && let (Some(&na), Some(&nb)) = (net_of.get(&(c.id, "a".into())), net_of.get(&(c.id, "b".into())))
+                {
+                    let ra = find_uf(&mut isl_p, net_pos[&na]);
+                    let rb = find_uf(&mut isl_p, net_pos[&nb]);
+                    isl_p[ra] = rb;
+                }
+            }
+            let mut has_ground: HashMap<usize, bool> = HashMap::new();
+            let mut rep_comp: HashMap<usize, u32> = HashMap::new();
+            for c in &tier0 {
+                let iface = if c.kind == "mag_ground" { "m" } else { "a" };
+                if let Some(&nid) = net_of.get(&(c.id, iface.into())) {
+                    let r = find_uf(&mut isl_p, net_pos[&nid]);
+                    rep_comp.entry(r).or_insert(c.id);
+                    if c.kind == "mag_ground" {
+                        has_ground.insert(r, true);
+                    }
+                }
+            }
+            for (r, cid) in rep_comp {
+                if !has_ground.get(&r).copied().unwrap_or(false) {
+                    found.push(cid);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn island_check_reports_the_former_components_in_a_fixed_order() {
+        let zero_d = ["mag_ground", "mag_mmf", "mag_reluctance", "mag_reluctance", "mag_core", "mag_pm", "mag_flux_probe"];
+        let mut reported = 0;
+        for seed in 0..400u64 {
+            let p = random_mag_project(seed, &zero_d);
+            let mut before = legacy_floating_islands(&p);
+            let mut out = vec![];
+            validate(&p, &mut out);
+            let now: Vec<u32> = out.iter().filter(|i| i.msg == ISLAND_TEXT).filter_map(|i| i.comp).collect();
+            let mut again = vec![];
+            validate(&p, &mut again);
+            let repeated: Vec<u32> = again.iter().filter(|i| i.msg == ISLAND_TEXT).filter_map(|i| i.comp).collect();
+            assert_eq!(now, repeated, "seed {seed}: the order is fixed");
+            let mut sorted = now.clone();
+            before.sort_unstable();
+            sorted.sort_unstable();
+            assert_eq!(sorted, before, "seed {seed}");
+            reported += now.len();
+        }
+        assert!(reported > 20, "{reported}");
     }
 }

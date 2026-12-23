@@ -1,11 +1,9 @@
 use super::build::{
-    build_domain_mesh, compute_pm_dir_2d, find_uf, outer_boundary_nodes, parse_pm_spec, parse_regions_json,
+    build_domain_mesh, compute_pm_dir_2d, magnetic_nets, outer_boundary_nodes, parse_pm_spec, parse_regions_json,
     resolve_region_list, split_sliding_meshes,
 };
 use super::{MachineLut, default_core_loss_speed_exp};
-use crate::comp_types::Domain;
 use crate::fe::ElemShape;
-use crate::library;
 use crate::mag::fem2d::{Bc2D, Fem2dModel, Fem2dSolution, RegionProp2D, Winding2D};
 use crate::mag::force::{arkkio_torque_2d, mst_circle_2d};
 use crate::mag::is_magnetic;
@@ -163,37 +161,12 @@ pub(super) fn dq_to_phase_currents(id: f64, iq: f64, n_w: usize, th_e: f64, seq_
 }
 
 pub(super) fn magnetic_domain_children(project: &Project, domain_id: u32) -> Vec<&crate::model::Component> {
-    let mag_comps: Vec<&crate::model::Component> = project.components.iter().filter(|c| is_magnetic(&c.kind)).collect();
-    let mut keys: Vec<(u32, String)> = Vec::new();
-    for c in &mag_comps {
-        for iface in library::interfaces_of(c) {
-            if iface.domain == Domain::Magnetic {
-                keys.push((c.id, iface.name.clone()));
-            }
-        }
-    }
-    let key_idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
-    let mut parent: Vec<usize> = (0..keys.len()).collect();
-    for con in &project.connections {
-        if let (Some(&ia), Some(&ib)) =
-            (key_idx.get(&(con.a.comp, con.a.interface.clone())), key_idx.get(&(con.b.comp, con.b.interface.clone())))
-        {
-            let ra = find_uf(&mut parent, ia);
-            let rb = find_uf(&mut parent, ib);
-            parent[ra] = rb;
-        }
-    }
-    let Some(&dom_idx) = key_idx.get(&(domain_id, "domain".to_string())) else {
+    let nets = magnetic_nets(project);
+    let Some(dom_net) = nets.net(domain_id, "domain") else {
         return Vec::new();
     };
-    let dom_root = find_uf(&mut parent, dom_idx);
-    let mut child_ids = HashSet::new();
-    for (i, (cid, _)) in keys.iter().enumerate() {
-        if *cid != domain_id && find_uf(&mut parent, i) == dom_root {
-            child_ids.insert(*cid);
-        }
-    }
-    mag_comps.into_iter().filter(|c| child_ids.contains(&c.id)).collect()
+    let child_ids: HashSet<u32> = nets.members[dom_net].iter().map(|m| m.0).filter(|&cid| cid != domain_id).collect();
+    project.components.iter().filter(|c| is_magnetic(&c.kind) && child_ids.contains(&c.id)).collect()
 }
 
 /// Pure-Rust parallel `(i_d, i_q, theta_mech)` FEA sweep of a `mag_domain_2d` sliding-band motor
@@ -681,4 +654,73 @@ pub fn bake_sliding_motor_lut(
         rms_rel_error,
         check_points: pairs.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::build::{TEST_KINDS, random_mag_project};
+    use super::*;
+    use crate::comp_types::Domain;
+    use crate::library;
+
+    /// Former child look-up of a magnetic domain, verbatim.
+    fn legacy_children(project: &Project, domain_id: u32) -> Vec<u32> {
+        fn find_uf(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let mag_comps: Vec<&crate::model::Component> =
+            project.components.iter().filter(|c| is_magnetic(&c.kind)).collect();
+        let mut keys: Vec<(u32, String)> = Vec::new();
+        for c in &mag_comps {
+            for iface in library::interfaces_of(c) {
+                if iface.domain == Domain::Magnetic {
+                    keys.push((c.id, iface.name.clone()));
+                }
+            }
+        }
+        let key_idx: HashMap<(u32, String), usize> = keys.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut parent: Vec<usize> = (0..keys.len()).collect();
+        for con in &project.connections {
+            if let (Some(&ia), Some(&ib)) = (
+                key_idx.get(&(con.a.comp, con.a.interface.clone())),
+                key_idx.get(&(con.b.comp, con.b.interface.clone())),
+            ) {
+                let ra = find_uf(&mut parent, ia);
+                let rb = find_uf(&mut parent, ib);
+                parent[ra] = rb;
+            }
+        }
+        let Some(&dom_idx) = key_idx.get(&(domain_id, "domain".to_string())) else {
+            return Vec::new();
+        };
+        let dom_root = find_uf(&mut parent, dom_idx);
+        let mut child_ids = HashSet::new();
+        for (i, (cid, _)) in keys.iter().enumerate() {
+            if *cid != domain_id && find_uf(&mut parent, i) == dom_root {
+                child_ids.insert(*cid);
+            }
+        }
+        mag_comps.into_iter().filter(|c| child_ids.contains(&c.id)).map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn domain_children_match_the_former_look_up_on_generated_graphs() {
+        let mut with_children = 0;
+        for seed in 0..400u64 {
+            let p = random_mag_project(seed, TEST_KINDS);
+            for c in &p.components {
+                let now: Vec<u32> = magnetic_domain_children(&p, c.id).iter().map(|k| k.id).collect();
+                let before = legacy_children(&p, c.id);
+                assert_eq!(now, before, "seed {seed} component {}", c.id);
+                if !now.is_empty() {
+                    with_children += 1;
+                }
+            }
+        }
+        assert!(with_children > 5, "{with_children}");
+    }
 }

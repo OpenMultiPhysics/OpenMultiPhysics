@@ -93,8 +93,8 @@ fn enumerate_cuda_devices(out: &mut Vec<DeviceInfo>) {
             };
             let max_workgroups_per_dim =
                 query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X)
-                    .min(query_grid_dim(cudarc::driver::sys::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y))
-                    .min(query_grid_dim(cudarc::driver::sys::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z));
+                    .min(query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y))
+                    .min(query_grid_dim(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z));
 
             // Query total memory via `cuMemGetInfo` (binding primary ctx transiently via
             // `CudaContext::new`), falling back to `cuDeviceTotalMem_v2` if context creation fails.

@@ -57,12 +57,12 @@ fn stirred_reactor_temperature_follows_the_energy_balance() {
     assert!((1650.0..1800.0).contains(&t_theory), "theory {t_theory} K");
 
     let t = last(&r, "Reactor", "temperature");
-    assert!(rel(t, t_theory) < 0.015, "reactor temperature {t} K vs energy balance {t_theory} K");
+    assert_rel_below(t, t_theory, 0.015, "reactor temperature vs energy balance");
     // well below the 2 380 K flame temperature, nearly complete burning
     assert!(last(&r, "Reactor", "X H2O") > 0.33 && last(&r, "Reactor", "X H2") < 0.01);
     // wall heat flow (into the shell: negative from the gas) and heat release
     let q_wall = -last(&r, "Reactor", "wall heat flow");
-    assert!(rel(q_wall, q_theory) < 0.05, "wall heat {q_wall} W vs {q_theory} W");
+    assert_rel_below(q_wall, q_theory, 0.05, "wall heat");
     let lhv_h2 = mech.lhv(mech.index("H2").unwrap());
     let q_chem = mdot * y_f[mech.index("H2").unwrap()] * lhv_h2;
     let hrr = last(&r, "Reactor", "heat release rate");
@@ -70,9 +70,9 @@ fn stirred_reactor_temperature_follows_the_energy_balance() {
     // the gas network conserves energy: what enters with the feed minus the wall heat leaves with the exhaust
     // (the enthalpy flow into the network from the boundary is the negative of that)
     let h_out = last(&r, "Exhaust", "enthalpy flow into network");
-    assert!(rel(h_out, q_wall - mdot * h_f) < 0.03, "exhaust enthalpy flow {h_out} W vs wall heat {q_wall} W");
+    assert_rel_below(h_out, q_wall - mdot * h_f, 0.03, "exhaust enthalpy flow vs wall heat [W]");
     // the exhaust gas has the temperature of the reactor; the boundary temperature is the atmosphere's
     let t_out = last(&r, "Exhaust", "outflow temperature");
-    assert!(rel(t_out, t) < 0.01, "outflow temperature {t_out} K vs reactor {t} K");
+    assert_rel_below(t_out, t, 0.01, "outflow temperature vs reactor");
     assert!((last(&r, "Exhaust", "boundary temperature") - 300.0).abs() < 1e-9);
 }

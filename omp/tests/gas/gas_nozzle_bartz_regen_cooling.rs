@@ -128,10 +128,7 @@ fn gas_nozzle_bartz_regen_cooling_and_step_halving() {
         * (d_t / r_c).powf(0.1)
         * sigma;
     measure("bartz_hg_throat", hg, hg_hand);
-    assert!(
-        rel(hg, hg_hand) < 0.015,
-        "Bartz throat film coefficient {hg:.1} vs hand evaluation {hg_hand:.1} W/(m²·K)"
-    );
+    assert_rel_below(hg, hg_hand, 0.015, "Bartz throat film coefficient vs hand evaluation [W/(m²·K)]");
 
     // Note: wall heat flow on Nozzle is Q_wall > 0 from gas into wall/coolant
     let qw = channel(&r_cool_f, "Nozzle", "wall heat flow");
@@ -159,9 +156,11 @@ fn gas_nozzle_bartz_regen_cooling_and_step_halving() {
     }
     let e_stored = 200.0 * (tw_end - t_liner[1]);
     measure("liner_energy_balance", e_stored + e_cool_out, e_wall_in);
-    assert!(
-        rel(e_stored + e_cool_out, e_wall_in) < 0.02,
-        "thermal energy balance: stored {e_stored:.2} J + coolant {e_cool_out:.2} J vs Bartz Q_in {e_wall_in:.2} J"
+    assert_rel_below(
+        e_stored + e_cool_out,
+        e_wall_in,
+        0.02,
+        "thermal energy balance: stored + coolant vs Bartz Q_in [J]",
     );
 
     // Gas exit stagnation enthalpy drops relative to adiabatic baseline

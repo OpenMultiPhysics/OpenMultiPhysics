@@ -157,31 +157,16 @@ fn rayleigh_heat_choking_m03_and_m05() {
         );
 
         // Total-temperature choking ratio matches Rayleigh formula (2 % accommodates real-gas cp(T) and exit half-cell)
-        assert!(
-            rel(ratio_got, ratio_ideal) < 0.02,
-            "Rayleigh {label}: T0_in/T0_out = {ratio_got:.5} vs ideal (gamma=1.4) {ratio_ideal:.5}"
+        assert_rel_below(ratio_got, ratio_ideal, 0.02, &format!("Rayleigh {label}: T0_in/T0_out vs ideal (gamma=1.4)"));
+        assert_rel_below(ratio_got, ratio_eff, 0.015, &format!("Rayleigh {label}: T0_in/T0_out vs g_eff"));
+        assert_rel_below(t0_a / t0_b, station_ratio_exact, 0.02, &format!("Rayleigh {label}: cell-to-cell T0_a/T0_b"));
+        assert_rel_below(pb / pa, p_ratio_exact, 0.015, &format!("Rayleigh {label}: static pressure ratio p_b/p_a"));
+        assert_rel_below(
+            imp_a,
+            imp_b,
+            5e-3,
+            &format!("Rayleigh {label}: impulse conservation p + rho*u^2, a vs b [Pa]"),
         );
-        assert!(
-            rel(ratio_got, ratio_eff) < 0.015,
-            "Rayleigh {label}: T0_in/T0_out = {ratio_got:.5} vs g_eff {ratio_eff:.5}"
-        );
-        assert!(
-            rel(t0_a / t0_b, station_ratio_exact) < 0.02,
-            "Rayleigh {label}: cell-to-cell T0_a/T0_b = {:.5} vs {station_ratio_exact:.5}",
-            t0_a / t0_b
-        );
-        assert!(
-            rel(pb / pa, p_ratio_exact) < 0.015,
-            "Rayleigh {label}: static pressure ratio p_b/p_a = {:.5} vs {p_ratio_exact:.5}",
-            pb / pa
-        );
-        assert!(
-            rel(imp_a, imp_b) < 5e-3,
-            "Rayleigh {label}: impulse conservation p + rho*u^2: a={imp_a:.2} Pa vs b={imp_b:.2} Pa"
-        );
-        assert!(
-            rel(mdot_a, mdot_b) < 2e-3,
-            "Rayleigh {label}: mass conservation: mdot_a={mdot_a:.5} vs mdot_b={mdot_b:.5}"
-        );
+        assert_rel_below(mdot_a, mdot_b, 2e-3, &format!("Rayleigh {label}: mass conservation, mdot_a vs mdot_b"));
     }
 }

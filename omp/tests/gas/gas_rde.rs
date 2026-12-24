@@ -25,7 +25,7 @@ fn rde_wave_runs_at_the_chapman_jouguet_speed() {
         let chem = omp::gas::chem::Chem::new(mech.clone(), true).unwrap();
         let (cj_eq, is_eq) = chem.cj_speed(&y, 300.0, 2e5).unwrap();
         assert!(is_eq, "Cantera is linked: expected equilibrium CJ speed");
-        assert!(rel(cj_eq, 1980.0) < 0.02, "equilibrium CJ speed {cj_eq:.1} m/s vs 1980 m/s");
+        assert_rel_below(cj_eq, 1980.0, 0.02, "equilibrium CJ speed");
         measure("wave_speed_vs_cj_eq", wave, cj_eq);
         assert!(
             (0.80 * cj_eq..=1.02 * cj_eq).contains(&wave),

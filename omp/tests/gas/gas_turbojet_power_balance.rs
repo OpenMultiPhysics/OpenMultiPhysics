@@ -15,5 +15,5 @@ fn steady_spool_balances_turbine_and_compressor_power() {
     let p_acc = 1.5e-4 * dwdt * w[n - 1];
     // the reported powers are the values of the last rate evaluation of the step (the shaft sees step means)
     assert!((pt - pc - p_acc).abs() < 0.03 * pt, "turbine {pt} W vs compressor {pc} W + spool {p_acc} W");
-    assert!(rel(pt, pc) < 0.03, "turbine {pt} W vs compressor {pc} W");
+    assert_rel_below(pt, pc, 0.03, "turbine vs compressor");
 }

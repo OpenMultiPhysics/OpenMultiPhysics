@@ -73,32 +73,20 @@ fn frozen_air_properties_match_the_tables_and_thermodynamic_identities() {
     ];
     for (tk, cp_t, k_t) in table {
         let j = at(tk);
-        assert!(rel(cp[j], 1e3 * cp_t) < 5e-3, "cp({tk} K) = {} J/kg·K vs table {} J/kg·K", cp[j], 1e3 * cp_t);
-        assert!(rel(g[j], k_t) < 3e-3, "γ({tk} K) = {} vs table {k_t}", g[j]);
+        assert_rel_below(cp[j], 1e3 * cp_t, 5e-3, &format!("cp({tk} K) vs table [J/kg·K]"));
+        assert_rel_below(g[j], k_t, 3e-3, &format!("γ({tk} K) vs table"));
     }
-    assert!(rel(a[at(300.0)], 347.2) < 3e-3, "sound speed at 300 K {} m/s vs 347.2 m/s", a[at(300.0)]);
+    assert_rel_below(a[at(300.0)], 347.2, 3e-3, "sound speed at 300 K");
     for x in &w {
         assert!((x - 28.96).abs() < 0.05, "mean molar mass {x} kg/kmol");
     }
     // identities
     for j in 0..t.len() {
-        assert!(
-            rel(rho[j], P * w[j] / (RU * t[j])) < 1e-6,
-            "ρ({} K) = {} vs p·W/(R_u·T) = {}",
-            t[j],
-            rho[j],
-            P * w[j] / (RU * t[j])
-        );
-        assert!(
-            rel(cp[j] - cv[j], RU / w[j]) < 1e-6,
-            "cp − cv at {} K = {} vs R_u/W = {}",
-            t[j],
-            cp[j] - cv[j],
-            RU / w[j]
-        );
-        assert!(rel(g[j], cp[j] / cv[j]) < 1e-6, "γ at {} K = {} vs cp/cv = {}", t[j], g[j], cp[j] / cv[j]);
+        assert_rel_below(rho[j], P * w[j] / (RU * t[j]), 1e-6, &format!("ρ({} K) vs p·W/(R_u·T)", t[j]));
+        assert_rel_below(cp[j] - cv[j], RU / w[j], 1e-6, &format!("cp − cv at {} K vs R_u/W", t[j]));
+        assert_rel_below(g[j], cp[j] / cv[j], 1e-6, &format!("γ at {} K vs cp/cv", t[j]));
         let a_ref = (g[j] * RU / w[j] * t[j]).sqrt();
-        assert!(rel(a[j], a_ref) < 1e-6, "a({} K) = {} vs √(γRT) = {a_ref}", t[j], a[j]);
+        assert_rel_below(a[j], a_ref, 1e-6, &format!("a({} K) vs √(γRT)", t[j]));
     }
     // dh/dT = cp (h in kJ/kg) and Δs = cp·ln(T₂/T₁) (s in kJ/kg·K) over 50 K
     for j in 1..t.len() - 1 {
@@ -106,7 +94,7 @@ fn frozen_air_properties_match_the_tables_and_thermodynamic_identities() {
         let dh = 1e3 * (h[j + 1] - h[j - 1]) / dt;
         let ds = 1e3 * (s[j + 1] - s[j - 1]);
         let ds_ref = cp[j] * (t[j + 1] / t[j - 1]).ln();
-        assert!(rel(dh, cp[j]) < 3e-4, "dh/dT at {} K = {dh} vs cp = {}", t[j], cp[j]);
-        assert!(rel(ds, ds_ref) < 3e-4, "Δs around {} K = {ds} vs cp·ln(T2/T1) = {ds_ref}", t[j]);
+        assert_rel_below(dh, cp[j], 3e-4, &format!("dh/dT at {} K vs cp", t[j]));
+        assert_rel_below(ds, ds_ref, 3e-4, &format!("Δs around {} K vs cp·ln(T2/T1)", t[j]));
     }
 }

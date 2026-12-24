@@ -42,7 +42,7 @@ fn three_d_nozzle_without_asymmetry_matches_two_d_and_has_no_side_force() {
         ("exit momentum efficiency Σṁu_x / Σṁ|u|", 2e-3),
     ] {
         let (a, b) = (m3(name), m2(name));
-        assert!(rel(a, b) < tol, "{name}: 3D {a} vs 2D {b}");
+        assert_rel_below(a, b, tol, &format!("{name}: 3D vs 2D"));
     }
     // both stay near the quasi-1D divergence-loss band (the 3D run is not just equal to a wrong 2D run)
     let ratio = m3("thrust coefficient ratio (multi-D / quasi-1D)");

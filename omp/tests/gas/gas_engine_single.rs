@@ -33,7 +33,7 @@ fn single_cylinder_si_engine() {
     let w = metric(&r, "Cylinder", "indicated work per cycle");
     let pw = metric(&r, "Cylinder", "indicated power");
     let vd = 0.25 * std::f64::consts::PI * 0.086f64.powi(2) * 0.086;
-    assert!(rel(w, imep * 1e5 * vd) < 1e-3, "work {w} vs IMEP·Vd {}", imep * 1e5 * vd);
+    assert_rel_below(w, imep * 1e5 * vd, 1e-3, "work vs IMEP·Vd");
     measure("indicated_power_w", pw, f64::NAN);
     assert!(pw > 8e3 && pw < 20e3, "indicated power {pw} W");
     // peak pressure: tens of bar, a few to ~30° after TDC

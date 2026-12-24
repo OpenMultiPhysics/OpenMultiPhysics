@@ -65,5 +65,5 @@ fn gas_spring_frequency() {
     assert!(amp > 500.0, "the piston does not oscillate (pressure swing {amp} Pa)");
     let t = period(&r.time, &pc, 0.0);
     let wn = 2.0 * std::f64::consts::PI / t;
-    assert!(rel(wn, w) < 0.02, "ω = {wn} rad/s vs √(γpA²/(mV)) = {w} rad/s");
+    assert_rel_below(wn, w, 0.02, "ω vs √(γpA²/(mV))");
 }

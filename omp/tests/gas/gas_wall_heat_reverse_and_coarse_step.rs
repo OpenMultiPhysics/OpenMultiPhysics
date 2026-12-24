@@ -98,7 +98,7 @@ fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech,
     let o = run_case(kind, tg0, tw0, dt);
     let mix = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let m = P0 * V / (mix.r * tg0);
-    assert!(rel(o.mass0, m) < 1e-9, "{label}: initial mass {} kg vs ideal gas {m} kg", o.mass0);
+    assert_rel_below(o.mass0, m, 1e-9, &format!("{label}: initial mass vs ideal gas"));
     // heat the gas gained against the heat the node lost
     let q_total = (m * (mix.e(tg0) - mix.e(*o.tg.last().unwrap()))).abs();
     assert!(q_total > 5e3, "{label}: only {q_total} J exchanged");

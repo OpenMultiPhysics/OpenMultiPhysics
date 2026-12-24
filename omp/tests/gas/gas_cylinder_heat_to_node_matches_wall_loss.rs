@@ -30,10 +30,11 @@ fn cylinder_wall_loss_is_the_heat_gained_by_the_liner_node() {
     let q_gas: f64 = q.iter().skip(1).map(|x| x * dt).sum();
     let q_node = c * (tw[tw.len() - 1] - tw[0]);
     assert!(q_gas > 20.0, "the cylinder lost only {q_gas} J in 10 cycles");
-    assert!(
-        rel(q_node, q_gas) < 5e-3,
-        "node gained {q_node} J (C ΔT, ΔT = {} K), cylinder wall loss integrates to {q_gas} J",
-        tw[tw.len() - 1] - tw[0]
+    assert_rel_below(
+        q_node,
+        q_gas,
+        5e-3,
+        &format!("node gained (C ΔT, ΔT = {} K) vs cylinder wall loss [J]", tw[tw.len() - 1] - tw[0]),
     );
 
     // direction and cycle by cycle: the heat of each cycle (0.04 s) is positive and the liner warms
@@ -45,6 +46,6 @@ fn cylinder_wall_loss_is_the_heat_gained_by_the_liner_node() {
         let dt_w = tw[b] - prev_t;
         prev_t = tw[b];
         assert!(heat > 0.0 && dt_w > 0.0, "cycle {k}: gas heat loss {heat} J, liner temperature change {dt_w} K");
-        assert!(rel(c * dt_w, heat) < 0.05, "cycle {k}: liner gained {} J vs cylinder loss {heat} J", c * dt_w);
+        assert_rel_below(c * dt_w, heat, 0.05, &format!("cycle {k}: liner gained vs cylinder loss"));
     }
 }

@@ -105,5 +105,5 @@ fn motored_cylinder_shaft_energy_is_the_pv_work_and_balances_heat_loss_and_inter
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let du = m[i1] * (air.e(tg[i1]) - air.e(tg[i0]));
     assert!(q_loss > 0.0, "heat loss {q_loss} J");
-    assert!(rel(e_motor, q_loss + du) < 0.03, "motor energy {e_motor} J vs Q_loss + ΔU = {q_loss} + {du} J");
+    assert_rel_below(e_motor, q_loss + du, 0.03, &format!("motor energy vs Q_loss + ΔU = {q_loss} + {du} J"));
 }

@@ -127,7 +127,7 @@ fn cam_valve_follows_the_profile_and_check_valve_blocks_reverse_flow() {
     assert!(ang.len() > 1000 && ang.len() == md.len(), "{} samples", ang.len());
     // the shaft is driven at 2000 rpm: two 720° cycles in 0.12 s
     let turned = ang[ang.len() - 1].to_degrees();
-    assert!(rel(turned, 360.0 * RPM / 60.0 * 0.12) < 1e-3, "shaft turned {turned}°");
+    assert_rel_below(turned, 360.0 * RPM / 60.0 * 0.12, 1e-3, "shaft turned [°]");
     let (mut worst, mut n_open, mut n_closed) = (0.0f64, 0, 0);
     // sample 0 is the state before the first step
     for k in 1..md.len() {
@@ -149,7 +149,7 @@ fn cam_valve_follows_the_profile_and_check_valve_blocks_reverse_flow() {
         100.0 * worst
     );
     let peak = md.iter().cloned().fold(f64::MIN, f64::max);
-    assert!(rel(peak, m_full) < 0.03, "peak flow {peak} kg/s vs {m_full} kg/s");
+    assert_rel_below(peak, m_full, 0.03, "peak flow [kg/s]");
 
     // one-way valve: no flow against the check direction, full flow in reverse without it
     let blocked = last(&run(&check_model(true), 0), "Valve", "mass flow");

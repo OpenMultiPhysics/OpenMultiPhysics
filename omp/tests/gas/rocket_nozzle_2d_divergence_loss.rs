@@ -39,11 +39,11 @@ fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
 
     // momentum efficiency of the exit flow = λ of the exit angle (radial exit flow): 0.9933 measured vs 0.99352
     let eff = m("exit momentum efficiency Σṁu_x / Σṁ|u|");
-    assert!(rel(eff, lambda) < 2e-3, "exit momentum efficiency {eff} vs ½(1 + cos θ_e) = {lambda}");
+    assert_rel_below(eff, lambda, 2e-3, "exit momentum efficiency vs ½(1 + cos θ_e)");
 
     // momentum balance: hardware thrust = exit-plane thrust (steady flow; a small unsteady storage term remains)
     let (f_hw, f_ex) = (m("thrust (final, transient)"), m("thrust (exit momentum) (final, transient)"));
-    assert!(rel(f_hw, f_ex) < 3e-3, "hardware thrust {f_hw} N vs exit-plane thrust {f_ex} N");
+    assert_rel_below(f_hw, f_ex, 3e-3, "hardware thrust vs exit-plane thrust");
 
     // thrust coefficient against the ideal-rocket equations with the frozen chamber γ
     let (g, eps, pb) = (1.198f64, 40.0f64, 1197.0f64);
@@ -70,17 +70,17 @@ fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
     assert!((me - 4.228).abs() < 0.01 && (cf_ideal - 1.8795).abs() < 0.003, "ideal rocket M_e {me}, C_F {cf_ideal}");
     // Variable γ(T) of the real mixture lowers the 1D value by 1.3 % (1.855), the divergence loss by another 1.3 %.
     let cf = m("thrust coefficient (final, transient)");
-    assert!(rel(cf, cf_ideal) < 4e-2, "C_F {cf} vs ideal rocket {cf_ideal}");
+    assert_rel_below(cf, cf_ideal, 4e-2, "C_F vs ideal rocket");
     // and its Isp = C_F c* / g0 identity (thrust over ṁ g0)
     let (isp, cstar) = (m("specific impulse (final, transient)"), m("characteristic velocity c* (final, transient)"));
-    assert!(rel(isp, cf * cstar / 9.80665) < 5e-3, "Isp {isp} s vs C_F c*/g0 = {}", cf * cstar / 9.80665);
+    assert_rel_below(isp, cf * cstar / 9.80665, 5e-3, "Isp vs C_F c*/g0");
 
     // choked throat: the 2D sonic line of the 1.5 r_t throat arc passes slightly more mass than the 1D estimate
     // (c* is 0.4–0.6 % above the quasi-1D value on 80×12 … 120×30 cells)
     let cstar_1d = pc * std::f64::consts::PI * 0.025f64.powi(2) / m("quasi-1D steady: mass flow");
-    assert!(rel(cstar, cstar_1d) < 1.5e-2, "c* {cstar} m/s vs quasi-1D {cstar_1d} m/s");
+    assert_rel_below(cstar, cstar_1d, 1.5e-2, "c* vs quasi-1D");
 
     // supersonic exit at the quasi-1D exit Mach number (area-weighted mean over the exit plane, 0.5 % higher on 80×12)
     let (me2, me1) = (m("exit Mach number (final, transient)"), m("quasi-1D steady: exit Mach number (shock-free)"));
-    assert!(rel(me2, me1) < 2e-2, "exit Mach number {me2} vs quasi-1D {me1}");
+    assert_rel_below(me2, me1, 2e-2, "exit Mach number vs quasi-1D");
 }

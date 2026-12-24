@@ -61,7 +61,7 @@ fn parallel_cantera_cases_reach_their_uv_equilibrium() {
         let mut ye = y0.clone();
         chem.equilibrate_uv(t0, rho, &mut ye).unwrap();
         let t_eq = mech.mix(&ye).t_from_e(e0, 2800.0);
-        assert!(rel(tf, t_eq) < 0.02, "T0 = {t0} K: final temperature {tf} K vs UV equilibrium {t_eq} K");
+        assert_rel_below(tf, t_eq, 0.02, &format!("T0 = {t0} K: final temperature vs UV equilibrium"));
         finals.push(tf);
     }
     assert!(finals.windows(2).all(|w| w[1] > w[0]), "final temperature must rise with the initial one: {finals:?}");

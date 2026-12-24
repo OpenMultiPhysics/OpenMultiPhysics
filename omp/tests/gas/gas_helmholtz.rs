@@ -22,5 +22,5 @@ fn helmholtz_ringing_frequency() {
     let t = period(&r.time, &pc, 0.0);
     let f = 1.0 / t;
     // the bare 1D gas_pipe neck has no end correction (L_eff = L)
-    assert!(rel(f, f_th) < 0.02, "ringing at {f} Hz vs Helmholtz {f_th} Hz (L = {l} m)");
+    assert_rel_below(f, f_th, 0.02, &format!("ringing frequency vs Helmholtz [Hz] (L = {l} m)"));
 }

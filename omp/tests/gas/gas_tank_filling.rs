@@ -34,12 +34,17 @@ fn tank_filling_follows_the_first_law() {
     for k in (0..r.time.len()).step_by(10) {
         let e = (m0 * mix.e(t0) + (m[k] - m0) * mix.h(t_in)) / m[k];
         let te = mix.t_from_e(e, t[k]);
-        assert!(rel(t[k], te) < 0.003, "t = {}: T = {} K vs first law {te} K", r.time[k], t[k]);
-        assert!(rel(p[k], m[k] * mix.r * t[k] / v) < 1e-6);
+        assert_rel_below(t[k], te, 0.003, &format!("t = {}: T vs first law", r.time[k]));
+        assert_rel_below(
+            p[k],
+            m[k] * mix.r * t[k] / v,
+            1e-6,
+            &format!("t = {}: p vs ideal gas m R T / V [Pa]", r.time[k]),
+        );
     }
     // filled: the pressure reaches the supply, the gas is hot (γ·T_in for an empty tank, a little less here)
     let pf = *p.last().unwrap();
-    assert!(rel(pf, p_in) < 0.01, "final pressure {pf} Pa");
+    assert_rel_below(pf, p_in, 0.01, "final pressure");
     let tf = *t.last().unwrap();
     assert!(tf > 400.0 && tf < 1.4 * t_in, "final temperature {tf} K");
 }

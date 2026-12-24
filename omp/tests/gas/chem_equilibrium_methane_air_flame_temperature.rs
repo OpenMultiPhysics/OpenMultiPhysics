@@ -102,7 +102,7 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
             + xs("O", k))
             / (2.0 * xs("N2", k) + xs("NO", k));
         let on_ref = 4.0 / 15.04;
-        assert!(rel(on, on_ref) < 2e-4, "φ = {phi}: O/N = {on} vs {on_ref}");
+        assert_rel_below(on, on_ref, 2e-4, &format!("φ = {phi}: O/N"));
         // first law with the NASA polynomials of the solver
         let mut xv = vec![0.0; mech.n()];
         for s in SPECIES {

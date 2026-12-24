@@ -39,7 +39,7 @@ fn piston_body_matches_crank_kinematics() {
     let r0 = run(&p0, 0);
     let (pk3, pk0) = (metric(&r3, "Cylinder", "peak pressure"), metric(&r0, "Cylinder", "peak pressure"));
     assert!(pk0 > 30.0, "peak pressure {pk0} bar");
-    assert!(rel(pk3, pk0) < 0.05, "peak pressure 3D {pk3} vs 0D {pk0} bar");
+    assert_rel_below(pk3, pk0, 0.05, "peak pressure 3D vs 0D bar");
     let (i3, i0) =
         (metric(&r3, "Cylinder", "IMEP (net, last cycle)"), metric(&r0, "Cylinder", "IMEP (net, last cycle)"));
     assert!(i0 > 5.0 && rel(i3, i0) < 0.05, "IMEP 3D {i3} vs 0D {i0} bar");
@@ -50,7 +50,7 @@ fn piston_body_matches_crank_kinematics() {
     let v = channel(&r3, "Cylinder", "volume");
     let (vmin, vmax) = v.iter().fold((f64::MAX, f64::MIN), |a, x| (a.0.min(*x), a.1.max(*x)));
     let vd = 0.25 * std::f64::consts::PI * 0.086f64.powi(2) * 0.086;
-    assert!(rel(vmax - vmin, vd) < 0.05, "swept volume {} vs {vd}", vmax - vmin);
+    assert_rel_below(vmax - vmin, vd, 0.05, "swept volume");
     // the block on its mounts feels the gas force and the inertia of the piston and rod
     let vz = channel(&r3, "Block", "velocity z");
     let vzmax = vz.iter().fold(0.0f64, |a, x| a.max(x.abs()));

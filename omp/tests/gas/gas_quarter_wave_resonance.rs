@@ -73,16 +73,16 @@ fn quarter_wave_branch_blocks_the_duct_at_c_over_4l() {
     let r = run(&model(l), 0);
     let f1 = c / (4.0 * l);
     let (fp1, tl1) = notch(&r, 0.75 * f1, 1.25 * f1);
-    assert!(rel(fp1, f1) < 0.015, "first notch at {fp1} Hz vs c/(4L) = {f1} Hz");
+    assert_rel_below(fp1, f1, 0.015, "first notch vs c/(4L) [Hz]");
     assert!(tl1 > 20.0, "TL at the first notch {tl1} dB");
     let f3 = 3.0 * f1;
     let (fp3, tl3) = notch(&r, 0.8 * f3, 1.15 * f3);
-    assert!(rel(fp3, f3) < 0.015, "second notch at {fp3} Hz vs 3c/(4L) = {f3} Hz");
+    assert_rel_below(fp3, f3, 0.015, "second notch vs 3c/(4L) [Hz]");
     assert!(tl3 > 20.0, "TL at the second notch {tl3} dB");
     // half the length: twice the frequency
     let r2 = run(&model(0.5 * l), 0);
     let (fq, tlq) = notch(&r2, 0.75 * 2.0 * f1, 1.25 * 2.0 * f1);
-    assert!(rel(fq, 2.0 * f1) < 0.015, "notch of the half-length branch at {fq} Hz vs {} Hz", 2.0 * f1);
-    assert!(rel(fq / fp1, 2.0) < 0.01, "frequency ratio {} vs 2", fq / fp1);
+    assert_rel_below(fq, 2.0 * f1, 0.015, "notch of the half-length branch [Hz]");
+    assert_rel_below(fq / fp1, 2.0, 0.01, "frequency ratio");
     assert!(tlq > 20.0, "TL at the notch of the short branch {tlq} dB");
 }

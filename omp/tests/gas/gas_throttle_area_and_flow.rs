@@ -84,13 +84,10 @@ fn throttle_area_and_mass_flow_follow_the_plate_geometry() {
             let r = run_at(pos, p_supply);
             let (ang, ar) = (last(&r, "Throttle", "plate angle"), last(&r, "Throttle", "flow area"));
             assert!((ang - angle).abs() < 1e-6, "position {pos} %: plate angle {ang}° vs {angle}°");
-            assert!(rel(ar, area) < 1e-6, "position {pos} %: flow area {ar} m² vs {area} m²");
+            assert_rel_below(ar, area, 1e-6, &format!("position {pos} %: flow area [m²]"));
             let md = last(&r, "Throttle", "mass flow");
             let md_ref = CD * area * p_supply / (mix.r * T0).sqrt() * psi(PB / p_supply);
-            assert!(
-                rel(md, md_ref) < 3e-3,
-                "position {pos} %, supply {p_supply} Pa: mass flow {md} kg/s vs {md_ref} kg/s"
-            );
+            assert_rel_below(md, md_ref, 3e-3, &format!("position {pos} %, supply {p_supply} Pa: mass flow [kg/s]"));
             // opening the throttle raises the flow
             assert!(
                 md > prev[k],

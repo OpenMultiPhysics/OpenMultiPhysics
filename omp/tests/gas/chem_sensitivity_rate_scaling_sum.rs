@@ -18,6 +18,7 @@
 //!
 //! Skipped without Cantera. Run: about 0.5 s in release mode.
 
+use crate::common::close;
 use omp::chem::{KineticsGas, ReactorMode};
 use omp::gas::cantera::Gas;
 use omp::gas::thermo;
@@ -53,12 +54,6 @@ fn ignition_sensitivities_sum_to_the_logarithmic_time_derivative() {
     let ref_y = t * (hist.y[2][i_h2o] - hist.y[0][i_h2o]) / (2.0 * h) / hist.y[1][i_h2o];
 
     assert!(ref_t > 0.1 && ref_y > 1.0, "the reference sums are not significant: T {ref_t}, H2O {ref_y}");
-    assert!(
-        (sum_t - ref_t).abs() <= 0.05 * ref_t,
-        "sum of S_T over all reactions {sum_t:.5} vs t (dT/dt) / T = {ref_t:.5} at t = {t:.3e} s"
-    );
-    assert!(
-        (sum_y - ref_y).abs() <= 0.05 * ref_y,
-        "sum of S_H2O over all reactions {sum_y:.5} vs t (dY/dt) / Y = {ref_y:.5} at t = {t:.3e} s"
-    );
+    close(sum_t, ref_t, 0.05 * ref_t, &format!("sum of S_T over all reactions vs t (dT/dt) / T at t = {t:.3e} s"));
+    close(sum_y, ref_y, 0.05 * ref_y, &format!("sum of S_H2O over all reactions vs t (dY/dt) / Y at t = {t:.3e} s"));
 }

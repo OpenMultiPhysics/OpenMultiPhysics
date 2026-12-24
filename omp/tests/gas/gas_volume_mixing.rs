@@ -64,14 +64,14 @@ fn closed_system_conserves_mass_species_and_energy() {
     let k_end = r.time.len() - 1;
     for k in [k_end / 4, k_end / 2, k_end] {
         let (m, nn, u) = tot(k);
-        assert!(rel(m, m0) < 1e-6, "t = {}: mass {m} vs {m0} kg", r.time[k]);
-        assert!(rel(nn, n0) < 1e-4, "t = {}: N2 mass {nn} vs {n0} kg", r.time[k]);
+        assert_rel_below(m, m0, 1e-6, &format!("t = {}: mass", r.time[k]));
+        assert_rel_below(nn, n0, 1e-4, &format!("t = {}: N2 mass", r.time[k]));
         // e includes the formation enthalpy of CO2 (large and negative): compare against the sensible scale
         let scale = m0 * 300.0 * 1000.0;
         assert!((u - u0).abs() < 1e-4 * scale, "t = {}: internal energy {u} vs {u0} J", r.time[k]);
     }
     let (p1, p2) = (last(&r, "V1", "pressure"), last(&r, "V2", "pressure"));
-    assert!(rel(p1, p2) < 1e-3, "end pressures {p1} / {p2} Pa");
+    assert_rel_below(p1, p2, 1e-3, "end pressures [Pa]");
     // pressure of the ideal-gas mixture at rest: p = Σ m_i·R_i·T_i / V_total would hold for a common T; here only
     // the total mass and energy are fixed, so check the equal pressures lie between the initial ones
     assert!(p1 > 1e5 && p1 < 1e6);

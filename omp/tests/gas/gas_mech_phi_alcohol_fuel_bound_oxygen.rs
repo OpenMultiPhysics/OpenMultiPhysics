@@ -19,15 +19,15 @@ fn methanol_air_equivalence_ratio_excludes_fuel_bound_oxygen() {
     for phi in [0.6, 1.0, 1.5, 2.0] {
         let y = mech.fuel_air("CH3OH:1", "O2:1, N2:3.76", phi).unwrap();
         let got = mech.phi(&y);
-        assert!(rel(got, phi) < 1e-9, "unburned methanol–air: phi {got} vs {phi}");
+        assert_rel_below(got, phi, 1e-9, "unburned methanol–air: phi");
         // hand count: 1 kmol CH3OH with n = 1.5/phi kmol O2: demand (4 − 1), supply 2n
         let n = 1.5 / phi;
         let x = mech.y_to_x(&y);
         let (xf, xo2) = (x[mech.index("CH3OH").unwrap()], x[mech.index("O2").unwrap()]);
-        assert!(rel(xo2 / xf, n) < 1e-9, "O2 to fuel mole ratio {} vs {n}", xo2 / xf);
+        assert_rel_below(xo2 / xf, n, 1e-9, "O2 to fuel mole ratio");
         // the same mixture after complete combustion: φ from the elements and the fuel stream
         let burned = mech.complete_combustion(&y).unwrap();
         let gb = mech.phi_stream(&burned, &fuel);
-        assert!(rel(gb, phi) < 1e-9, "burned methanol–air: phi_stream {gb} vs {phi}");
+        assert_rel_below(gb, phi, 1e-9, "burned methanol–air: phi_stream");
     }
 }

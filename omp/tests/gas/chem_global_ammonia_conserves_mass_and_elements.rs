@@ -32,20 +32,15 @@ fn one_step_ammonia_combustion_conserves_mass_and_elements() {
     let burned = (y0[nh3] - y[nh3]) / mech.species[nh3].w; // kmol per kg
     assert!(y[nh3] < 1e-3 * y0[nh3], "NH3 not consumed: {} of {}", y[nh3], y0[nh3]);
     // species budget per kmol of NH3 burned
-    assert!(rel((y0[o2] - y[o2]) / mech.species[o2].w, 0.75 * burned) < 1e-9, "O2 consumed");
-    assert!(rel((y[h2o] - y0[h2o]) / mech.species[h2o].w, 1.5 * burned) < 1e-9, "H2O formed");
-    assert!(
-        rel((y[n2] - y0[n2]) / mech.species[n2].w, 0.5 * burned) < 1e-9,
-        "N2 formed: {} vs {}",
-        (y[n2] - y0[n2]) / mech.species[n2].w,
-        0.5 * burned
-    );
+    assert_rel_below((y0[o2] - y[o2]) / mech.species[o2].w, 0.75 * burned, 1e-9, "O2 consumed");
+    assert_rel_below((y[h2o] - y0[h2o]) / mech.species[h2o].w, 1.5 * burned, 1e-9, "H2O formed");
+    assert_rel_below((y[n2] - y0[n2]) / mech.species[n2].w, 0.5 * burned, 1e-9, "N2 formed");
     // mass and elements
     let sum: f64 = y.iter().sum();
     assert!((sum - 1.0).abs() < 1e-10, "mass fractions sum to {sum}");
     let (ea, eb) = (mech.elements(&y0), mech.elements(&y));
     for el in ["N", "H", "O"] {
-        assert!(rel(eb[el], ea[el]) < 1e-10, "element {el}: {} vs {} kmol/kg", eb[el], ea[el]);
+        assert_rel_below(eb[el], ea[el], 1e-10, &format!("element {el} [kmol/kg]"));
     }
 }
 
@@ -60,11 +55,11 @@ fn mass_budget_burn_of_ammonia_conserves_mass_and_nitrogen() {
     ms[o2] = 2.0; // 0.75 kmol O2 per kmol NH3 is 1.41 kg per kg of fuel: oxygen is in excess
     let total0: f64 = ms.iter().sum();
     let burned = chem.burn(&mut ms, nh3, 0.6);
-    assert!(rel(burned, 0.6) < 1e-12, "burned mass {burned}");
+    assert_rel_below(burned, 0.6, 1e-12, "burned mass");
     let kmol = 0.6 / mech.species[nh3].w;
-    assert!(rel(ms[n2], 0.5 * kmol * mech.species[n2].w) < 1e-10, "N2 mass {} kg", ms[n2]);
-    assert!(rel(ms[h2o], 1.5 * kmol * mech.species[h2o].w) < 1e-10, "H2O mass {} kg", ms[h2o]);
-    assert!(rel(2.0 - ms[o2], 0.75 * kmol * mech.species[o2].w) < 1e-10, "O2 consumed {} kg", 2.0 - ms[o2]);
+    assert_rel_below(ms[n2], 0.5 * kmol * mech.species[n2].w, 1e-10, "N2 mass");
+    assert_rel_below(ms[h2o], 1.5 * kmol * mech.species[h2o].w, 1e-10, "H2O mass");
+    assert_rel_below(2.0 - ms[o2], 0.75 * kmol * mech.species[o2].w, 1e-10, "O2 consumed");
     let total: f64 = ms.iter().sum();
-    assert!(rel(total, total0) < 1e-10, "mass {total} vs {total0} kg");
+    assert_rel_below(total, total0, 1e-10, "mass");
 }

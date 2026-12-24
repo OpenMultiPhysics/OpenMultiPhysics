@@ -43,7 +43,7 @@ fn burner_flame_fed_at_rho_u_s_l_reaches_the_adiabatic_temperature() {
     let (t_ad, y_eq) = gas.equilibrate("HP", t_u, p, &y_u).expect("HP equilibrium");
     let i_h2o = kg.species_index("H2O").expect("H2O");
     assert!(s_l > 1.5 && s_l < 3.0, "S_L = {s_l} m/s of stoichiometric H2/air at 300 K (measured: about 2.1 - 2.5)");
-    assert!(rel(t_ad, 2388.0) < 0.01, "T_ad = {t_ad} K of stoichiometric H2/air from 300 K (2388 K)");
+    assert_rel_below(t_ad, 2388.0, 0.01, "T_ad of stoichiometric H2/air from 300 K [K]");
 
     let solve = |frac: f64| {
         kg.burner_flame(t_u, p, &y_u, frac * rho_u * s_l, length, 512)
@@ -53,19 +53,14 @@ fn burner_flame_fed_at_rho_u_s_l_reaches_the_adiabatic_temperature() {
     let t_out = *bf.t.last().unwrap();
     let y_out = bf.y.last().unwrap();
     assert!((bf.t[0] - t_u).abs() < 1.0, "burner temperature {} K vs {t_u} K", bf.t[0]);
-    assert!(
-        rel(t_out, t_ad) < 0.01,
-        "burned-gas temperature {t_out:.1} K vs T_ad = {t_ad:.1} K (rel {:.2} %) for a feed of rho_u S_L = {:.4} kg/(m2 s)",
-        100.0 * rel(t_out, t_ad),
-        rho_u * s_l
+    assert_rel_below(
+        t_out,
+        t_ad,
+        0.01,
+        &format!("burned-gas temperature vs T_ad [K] for a feed of rho_u S_L = {:.4} kg/(m2 s)", rho_u * s_l),
     );
     assert!(bf.t_max <= t_ad + 1.0, "peak temperature {} K exceeds T_ad = {t_ad} K", bf.t_max);
-    assert!(
-        rel(y_out[i_h2o], y_eq[i_h2o]) < 0.02,
-        "outlet Y_H2O = {:.5} vs equilibrium {:.5}",
-        y_out[i_h2o],
-        y_eq[i_h2o]
-    );
+    assert_rel_below(y_out[i_h2o], y_eq[i_h2o], 0.02, "outlet Y_H2O vs equilibrium");
     assert!(
         bf.z_peak_hrr < 0.1 * length,
         "heat release peaks at {} m, far from the burner (domain {length} m)",

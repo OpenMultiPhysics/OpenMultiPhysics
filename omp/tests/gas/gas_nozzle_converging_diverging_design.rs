@@ -8,6 +8,7 @@
 //! nozzle's. Tolerances: 2 % on the mass flow and exit Mach number and 3 % on the thrust (the product of the mass flow
 //! and exit velocity errors) at t = 20 ms; the thrust must exceed the converging nozzle's by 1 %, half of the expected rise.
 
+use crate::common::assert_rel_below;
 use crate::common::gas_nozzle::*;
 use crate::common::*;
 
@@ -21,13 +22,13 @@ fn converging_diverging_nozzle_at_design_area_ratio() {
     let res = run(&model(AT * ar), 0);
     let md = last(&res, "Nozzle", "mass flow");
     let md_ideal = CD * AT * P0 * (g / (rg * T0)).sqrt() * (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
-    assert!(rel(md, md_ideal) < 0.02, "mass flow {md} vs {md_ideal}");
-    assert!(rel(last(&res, "Nozzle", "exit Mach number"), me) < 0.02, "exit Mach number");
+    assert_rel_below(md, md_ideal, 0.02, "mass flow");
+    assert_rel_below(last(&res, "Nozzle", "exit Mach number"), me, 0.02, "exit Mach number");
     // perfectly expanded: p_e = p_b, thrust = ṁ·u_e
     let te = T0 / (1.0 + 0.5 * (g - 1.0) * me * me);
     let ue = me * (g * rg * te).sqrt();
     let thrust = last(&res, "Nozzle", "thrust");
-    assert!(rel(thrust, md * ue) < 0.03, "thrust {thrust} vs {}", md * ue);
+    assert_rel_below(thrust, md * ue, 0.03, "thrust");
     // the diverging section raises the thrust (by ≈ 2 % here) above the converging nozzle's
     let conv = last(&run(&model(AT), 0), "Nozzle", "thrust");
     assert!(thrust > 1.01 * conv, "con-di {thrust} N vs converging {conv} N");

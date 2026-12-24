@@ -79,7 +79,7 @@ fn ignition_study_reactor_and_equilibrium_agree() {
     let tau_cv = metric(&r, "Ign CV", "τ_ign at the first temperature");
     let t_ign = metric(&r, "Reactor", "t_ign (steepest T rise)");
     assert!(tau_cp > 1e-5 && tau_cp < 1e-3, "constant-pressure delay {tau_cp} s");
-    assert!(rel(tau_cp, t_ign) < 0.02, "ignition-study delay {tau_cp} s vs reactor t_ign {t_ign} s");
+    assert_rel_below(tau_cp, t_ign, 0.02, "ignition-study delay vs reactor t_ign");
     assert!(
         tau_cv > 1e-5 && tau_cv < tau_cp,
         "constant-volume delay {tau_cv} s should be shorter than the constant-pressure {tau_cp} s"
@@ -89,9 +89,5 @@ fn ignition_study_reactor_and_equilibrium_agree() {
     let t_eq = metric(&r, "Equilibrium", "T_eq");
     assert!(t_eq > 2600.0 && t_eq < 2800.0, "HP equilibrium temperature {t_eq} K");
     assert!((t_final - t_eq).abs() < 0.5, "reactor temperature after 20 ms {t_final} K vs HP equilibrium {t_eq} K");
-    assert!(
-        rel(metric(&r, "Reactor", "p_final"), 101325.0) < 1e-6,
-        "reactor pressure {} Pa",
-        metric(&r, "Reactor", "p_final")
-    );
+    assert_rel_below(metric(&r, "Reactor", "p_final"), 101325.0, 1e-6, "reactor pressure");
 }

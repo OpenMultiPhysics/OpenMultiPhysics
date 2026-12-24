@@ -157,7 +157,7 @@ fn cantera_steady_psr_and_tear_stream_network() {
     let y_sum: f64 = psr.y_out.iter().sum();
     assert!((y_sum - 1.0).abs() < 1e-7, "PSR outlet mass fractions sum to {y_sum}");
     let mdot_expected = psr.rho_out * psr.volume / psr.tau_res;
-    assert!(rel(psr.mdot, mdot_expected) < 1e-12, "PSR mdot consistency");
+    assert_rel_below(psr.mdot, mdot_expected, 1e-12, "PSR mdot consistency");
 
     // Adiabatic first-law enthalpy conservation: h_out == h_in (relative to ~2.8 MJ/kg combustion enthalpy).
     let h_in = gri.props(t_in, p_atm, &y_in).unwrap().h;
@@ -254,11 +254,7 @@ fn cantera_shock_tube_and_1d_flames_with_flamelet_lut() {
         .expect("Gas::ignition_delay")
         .expect("reference ignition delay at 1150 K");
     measure("shock_tube_tau_vs_ignition_delay", tau_st, tau_ref);
-    assert!(
-        rel(tau_st, tau_ref) < 0.05,
-        "shock_tube tau_ign = {tau_st:.6e} s vs Gas::ignition_delay = {tau_ref:.6e} s (rel err {:.2}%)",
-        100.0 * rel(tau_st, tau_ref)
-    );
+    assert_rel_below(tau_st, tau_ref, 0.05, "shock_tube tau_ign vs Gas::ignition_delay [s]");
     assert!(
         *st.temp.last().unwrap() > 2500.0 && *st.p.last().unwrap() > 1.8 * p_atm,
         "expected strong CV shock-tube temperature & pressure rise, got T_end={}, p_end={}",
@@ -349,8 +345,10 @@ fn cantera_shock_tube_and_1d_flames_with_flamelet_lut() {
     let y_h2o_st = lut_h2o.eval_1d(z_st).unwrap();
     let y_h2o_eq = y_eq_st[kg.species_index("H2O").expect("H2O species index")];
     measure("counterflow_yh2o_vs_equilibrium_zst", y_h2o_st, y_h2o_eq);
-    assert!(
-        rel(y_h2o_st, y_h2o_eq) < 0.05,
-        "H2O mass fraction at Z_st = {y_h2o_st} vs HP equilibrium of the stoichiometric mixture {y_h2o_eq}"
+    assert_rel_below(
+        y_h2o_st,
+        y_h2o_eq,
+        0.05,
+        "H2O mass fraction at Z_st vs HP equilibrium of the stoichiometric mixture",
     );
 }

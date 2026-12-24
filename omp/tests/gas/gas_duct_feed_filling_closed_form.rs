@@ -76,7 +76,7 @@ fn duct_fill_through_the_injector_slot_follows_the_choked_rate_and_first_law() {
     let inj = channel(&r, "Duct", "injected mass flow");
     let k = inj.len() - 1;
     for x in &inj[k / 3..] {
-        assert!(rel(*x, md) < 2e-3, "injected mass flow {x} kg/s vs choked value {md} kg/s");
+        assert_rel_below(*x, md, 2e-3, "injected mass flow vs choked value [kg/s]");
     }
     // closed-volume first law at three times
     let (pm, ta) = (channel(&r, "Duct", "pressure mid"), channel(&r, "Duct", "temperature a"));
@@ -87,8 +87,8 @@ fn duct_fill_through_the_injector_slot_follows_the_choked_rate_and_first_law() {
         let u = m0 * air.e(T0) + md * t_chk * air.h(T0);
         let t_ref = air.t_from_e(u / m, 330.0);
         let p_ref = m * air.r * t_ref / vol;
-        assert!(rel(ta[j], t_ref) < 2e-3, "t = {t_chk} s: temperature {} K vs first law {t_ref} K", ta[j]);
-        assert!(rel(pm[j], p_ref) < 2e-3, "t = {t_chk} s: pressure {} Pa vs first law {p_ref} Pa", pm[j]);
+        assert_rel_below(ta[j], t_ref, 2e-3, &format!("t = {t_chk} s: temperature vs first law"));
+        assert_rel_below(pm[j], p_ref, 2e-3, &format!("t = {t_chk} s: pressure vs first law"));
     }
     assert!(pm[k] < 0.528 * P_FEED, "the slot left the choked regime: {} Pa", pm[k]);
 }

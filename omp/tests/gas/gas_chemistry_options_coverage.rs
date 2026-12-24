@@ -113,10 +113,10 @@ fn chem_components_burner_flame_psr_and_reflected_shock() {
     let yh2o_prof = curve(&rb_full, "Burner", "Y_H2O");
     let i_h2o = mech.index("H2O").expect("H2O");
 
-    assert!(rel(t_max_full, t_ad) < 0.015, "burner T_max {t_max_full:.1} K vs T_ad {t_ad:.1} K");
+    assert_rel_below(t_max_full, t_ad, 0.015, "burner T_max vs T_ad");
     assert!(t_max_full <= t_ad + 2.0, "burner T_max {t_max_full:.1} K must not exceed T_ad {t_ad:.1} K");
     assert!(z_peak < 0.1 * len, "burner flame peak HRR at z = {z_peak:.4} m (domain {len} m)");
-    assert!(rel(*yh2o_prof.y.last().unwrap(), y_eq_hp[i_h2o]) < 0.03, "burner exit Y_H2O vs equilibrium");
+    assert_rel_below(*yh2o_prof.y.last().unwrap(), y_eq_hp[i_h2o], 0.03, "burner exit Y_H2O vs equilibrium");
     assert!(
         *t_prof_half.y.last().unwrap() < *t_prof_full.y.last().unwrap() - 50.0,
         "half-flux burner must lose more heat to burner: {:.1} vs {:.1} K",
@@ -156,7 +156,7 @@ fn chem_components_burner_flame_psr_and_reflected_shock() {
     let t_psr_ad = metric(&r_psr_ad, "PSR", "T_psr");
     let t_psr_cool = metric(&r_psr_cool, "PSR", "T_psr");
     let mdot_cool = metric(&r_psr_cool, "PSR", "m_dot");
-    assert!(rel(t_psr_ad, t_ad) < 0.03, "adiabatic PSR T = {t_psr_ad:.1} K vs T_ad = {t_ad:.1} K");
+    assert_rel_below(t_psr_ad, t_ad, 0.03, "adiabatic PSR T vs T_ad");
     assert!(metric(&r_psr_ad, "PSR", "HRR_psr") > 0.0 && mdot_cool > 0.0);
     assert!(t_psr_cool < t_psr_ad - 20.0, "cooled PSR ({t_psr_cool:.1} K) must be cooler than adiabatic ({t_psr_ad:.1} K)");
 
@@ -217,8 +217,8 @@ fn chem_components_burner_flame_psr_and_reflected_shock() {
     let rho5 = gas.props(t5, p5, &y_stoich).expect("rho5").rho;
     let (t_eq_uv, y_eq_uv) = gas.equilibrate("UV", t5, rho5, &y_stoich).expect("UV eq");
     let p_eq_uv = rho5 * mech.mix(&y_eq_uv).r * t_eq_uv;
-    assert!(rel(t_shock_end, t_eq_uv) < 0.02, "shock final T {t_shock_end:.1} K vs UV eq {t_eq_uv:.1} K");
-    assert!(rel(p_shock_end, p_eq_uv) < 0.02, "shock final p {p_shock_end:.0} Pa vs UV eq {p_eq_uv:.0} Pa");
+    assert_rel_below(t_shock_end, t_eq_uv, 0.02, "shock final T vs UV eq");
+    assert_rel_below(p_shock_end, p_eq_uv, 0.02, "shock final p vs UV eq");
 }
 
 #[test]
@@ -252,9 +252,9 @@ fn gas_mechanisms_air_ndodecane_and_custom_file() {
         let gamma = curve(&r, "AirProps", "γ (frozen)");
         let rho = curve(&r, "AirProps", "ρ");
         // Dry air at 300 K, 1 atm (NIST / Incropera & DeWitt): rho ≈ 1.177 kg/m^3, cp ≈ 1006 J/(kg K), gamma ≈ 1.400.
-        assert!(rel(rho.y[0], 1.177) < 0.01, "air.yaml rho(300 K) = {:.4}", rho.y[0]);
-        assert!(rel(cp.y[0], 1006.0) < 0.015, "air.yaml cp(300 K) = {:.1}", cp.y[0]);
-        assert!(rel(gamma.y[0], 1.400) < 0.01, "air.yaml gamma(300 K) = {:.4}", gamma.y[0]);
+        assert_rel_below(rho.y[0], 1.177, 0.01, "air.yaml rho(300 K)");
+        assert_rel_below(cp.y[0], 1006.0, 0.015, "air.yaml cp(300 K)");
+        assert_rel_below(gamma.y[0], 1.400, 0.01, "air.yaml gamma(300 K)");
         assert!(cp.y[1] > 1100.0 && gamma.y[1] < 1.35, "air.yaml at 1000 K: cp={:.1}, gamma={:.4}", cp.y[1], gamma.y[1]);
     }
 
@@ -444,10 +444,7 @@ fn gas_onestep_and_detailed_chemistry_across_volume_combustor_pipe_duct() {
         let p_end = last(&r, "Vol", "pressure");
         let x_h2o = last(&r, "Vol", "X H2O");
         if tag == "one_step" {
-            assert!(
-                rel(t_end, t_uv_complete) < 0.02,
-                "gas_volume one_step T = {t_end:.1} K vs exact UV complete-combustion {t_uv_complete:.1} K"
-            );
+            assert_rel_below(t_end, t_uv_complete, 0.02, "gas_volume one_step T vs exact UV complete-combustion");
         } else {
             measure("volume_detailed_t_vs_uv_equilibrium", t_end, t_uv_eq);
             // 1e-5: one millisecond after the ignition at 1200 K the stoichiometric hydrogen mixture has reached its UV
@@ -522,10 +519,11 @@ fn gas_onestep_and_detailed_chemistry_across_volume_combustor_pipe_duct() {
         measure(&format!("combustor_{tag}_hrr_vs_fuel_lhv"), hrr, 5.0e-5 * 119.96e6);
         measure(&format!("combustor_{tag}_t"), t_end, f64::NAN);
         assert!(t_end > 1500.0, "gas_combustor {tag} did not burn: T = {t_end:.1} K");
-        assert!(
-            rel(hrr, 5.0e-5 * 119.96e6) < 0.05,
-            "gas_combustor {tag} heat release rate {hrr:.1} W vs theoretical {:.1} W",
-            5.0e-5 * 119.96e6
+        assert_rel_below(
+            hrr,
+            5.0e-5 * 119.96e6,
+            0.05,
+            &format!("gas_combustor {tag} heat release rate vs theoretical"),
         );
         assert!(x_h2o > 0.05, "gas_combustor {tag} X_H2O = {x_h2o:.4} too low");
     }
@@ -835,7 +833,7 @@ mod merged_options_chem {
             let rho_ref = rho_ideal(m_ref);
             measure(&format!("rho_{}", opt.split_whitespace().next().unwrap()), rho, rho_ref);
             // the IUPAC molar masses used here are the ones of the mechanism files (observed 2e-11)
-            assert!(rel(rho, rho_ref) < 1e-8, "{kind} {opt}: rho = {rho:.5} kg/m3 vs p M / R T = {rho_ref:.5} (M = {m_ref:.4})");
+            assert_rel_below(rho, rho_ref, 1e-8, &format!("{kind} {opt}: rho vs p M / R T [kg/m3] (M = {m_ref:.4})"));
         }
     }
 
@@ -856,9 +854,9 @@ mod merged_options_chem {
             measure(&format!("rho_{}", opt.split('.').next().unwrap()), rho, rho_ideal(m_air));
             measure(&format!("cp_{}", opt.split('.').next().unwrap()), cp, cp_ref);
             // 1e-3: observed 4.5e-4 for the dodecane preset (its phase is not a bare ideal gas), 2e-11 for the others
-            assert!(rel(rho, rho_ideal(m_air)) < 1e-3, "{kind} {opt}: rho = {rho:.5} vs {:.5}", rho_ideal(m_air));
+            assert_rel_below(rho, rho_ideal(m_air), 1e-3, &format!("{kind} {opt}: rho"));
             // observed -0.14 % (air, h2o2) and -0.02 % (dodecane) against the JANAF molar heat capacities
-            assert!(rel(cp, cp_ref) < 0.003, "{kind} {opt}: cp = {cp:.1} J/(kg K) vs JANAF {cp_ref:.1}");
+            assert_rel_below(cp, cp_ref, 0.003, &format!("{kind} {opt}: cp vs JANAF [J/(kg K)]"));
         }
         // Custom mechanism file (the same h2o2.yaml): identical to the preset
         let preset = props300(&[
@@ -904,8 +902,8 @@ mod merged_options_chem {
             };
             let (mu, lam) = transport300(&params);
             measure(&format!("mu_{}", opt.split_whitespace().next().unwrap()), mu, mu_ref);
-            assert!(rel(mu, mu_ref) < 1e-3, "{kind} {opt}: mu = {mu:.5e} vs mole recipe {mu_ref:.5e}");
-            assert!(rel(lam, lam_ref) < 1e-3, "{kind} {opt}: lambda = {lam:.5e} vs mole recipe {lam_ref:.5e}");
+            assert_rel_below(mu, mu_ref, 1e-3, &format!("{kind} {opt}: mu vs mole recipe"));
+            assert_rel_below(lam, lam_ref, 1e-3, &format!("{kind} {opt}: lambda vs mole recipe"));
         }
         // the same numbers read as masses are a different (hydrogen-rich) gas
         let (mu_naive, _) = transport300(&[("comp", ch("Mass fractions")), ("x", txt(H2_AIR_MOLE))]);
@@ -935,8 +933,8 @@ mod merged_options_chem {
             measure(&format!("mu_{}", opt.split('.').next().unwrap()), mu, 184.6e-7);
             measure(&format!("lam_{}", opt.split('.').next().unwrap()), lam, 26.3e-3);
             // kinetic-theory transport with Lennard-Jones data against the table: observed +0.92 % on mu, +0.71 % on lambda
-            assert!(rel(mu, 184.6e-7) < 0.02, "{kind} {opt}: mu = {mu:.4e} Pa s vs table 1.846e-5");
-            assert!(rel(lam, 26.3e-3) < 0.015, "{kind} {opt}: lambda = {lam:.4e} W/(m K) vs table 2.63e-2");
+            assert_rel_below(mu, 184.6e-7, 0.02, &format!("{kind} {opt}: mu vs table 1.846e-5 [Pa s]"));
+            assert_rel_below(lam, 26.3e-3, 0.015, &format!("{kind} {opt}: lambda vs table 2.63e-2 [W/(m K)]"));
         }
         // Custom mechanism file (the same h2o2.yaml): identical to the preset
         for (kind, key, opt) in [("chem_transport", "mech", "Custom mechanism file")] {
@@ -1087,7 +1085,7 @@ mod merged_options_chem {
             let (t_ref, _) = gas.equilibrate("HP", 300.0, 101_325.0, &y).expect("HP equilibrium");
             measure("t_ad_dodecane", t, t_ref);
             // the preset uses the ideal-gas phase and reproduces the direct equilibrium exactly (0 observed): 1e-6
-            assert!(rel(t, t_ref) < 1e-6, "{kind} {opt}: T_ad = {t:.1} K vs direct ideal-gas HP {t_ref:.1} K");
+            assert_rel_below(t, t_ref, 1e-6, &format!("{kind} {opt}: T_ad vs direct ideal-gas HP"));
         }
     }
 
@@ -1132,7 +1130,7 @@ mod merged_options_chem {
             let xe = mech.y_to_x(&ye);
             let k_co = mech.index("CO").expect("CO");
             measure("xco_2500_direct", x_co.y[2], xe[k_co]);
-            assert!(rel(x_co.y[2], xe[k_co]) < 1e-6, "X_CO(2500 K) = {:.5e} vs direct TP equilibrium {:.5e}", x_co.y[2], xe[k_co]);
+            assert_rel_below(x_co.y[2], xe[k_co], 1e-6, "X_CO(2500 K) vs direct TP equilibrium");
         }
     }
 
@@ -1163,7 +1161,7 @@ mod merged_options_chem {
             measure(&format!("t_final_{}", opt.split_whitespace().next().unwrap()), t, t_eq);
             // 0.5 K: the reactor is relaxed after 20 ms; the mass recipe rounds the molar masses (about 0.3 K)
             assert!((t - t_eq).abs() < 1.0, "{kind} {opt}: T_final = {t:.2} K vs HP equilibrium {t_eq:.2} K");
-            assert!(rel(p, 101_325.0) < 1e-6, "{kind} {opt}: p_final = {p:.1} Pa");
+            assert_rel_below(p, 101_325.0, 1e-6, &format!("{kind} {opt}: p_final"));
         }
         // complete-combustion products do not react: T stays 1100 K, mole fraction of H2O 2 / 5.76
         for (kind, key, opt) in [("chem_reactor", "comp", "Burned fuel–air mixture (complete combustion)")] {
@@ -1254,7 +1252,7 @@ mod merged_options_chem {
             let (t_ad_psr, t_cool) = (metric(&ad, "C", "T_psr"), metric(&cool, "C", "T_psr"));
             measure("t_psr_adiabatic", t_ad_psr, t_ad);
             // 3 %: finite residence time and the 10-species mechanism against the equilibrium
-            assert!(rel(t_ad_psr, t_ad) < 0.03, "adiabatic PSR {t_ad_psr:.1} K vs HP equilibrium {t_ad:.1} K");
+            assert_rel_below(t_ad_psr, t_ad, 0.03, "adiabatic PSR vs HP equilibrium");
             assert!(metric(&ad, "C", "HRR_psr") > 0.0 && metric(&cool, "C", "m_dot") > 0.0);
             assert!(t_cool < t_ad_psr - 20.0, "wall heat loss must cool the PSR: {t_cool:.1} vs {t_ad_psr:.1} K");
         }
@@ -1355,7 +1353,7 @@ mod merged_options_chem {
         for (kind, key, opt) in [("chem_ignition", "mech", "Custom mechanism file")] {
             let _ = kind;
             let tau = h2(vec![(key, ch(opt)), ("file", txt("h2o2.yaml"))]);
-            assert!(rel(tau, tau_preset) < 1e-9, "{opt}: tau = {tau:.6e} s vs preset {tau_preset:.6e} s");
+            assert_rel_below(tau, tau_preset, 1e-9, &format!("{opt}: tau vs preset"));
         }
     }
 
@@ -1397,12 +1395,12 @@ mod merged_options_chem {
             let (ref_1000, ref_1400) = (direct(1000.0), direct(1400.0));
             measure("tau_1000", tau.y[0], ref_1000);
             measure("tau_1400", tau.y[1], ref_1400);
-            assert!(rel(tau.y[0], ref_1000) < 1e-6, "tau(1000 K) = {:.6e} s vs direct Cantera {ref_1000:.6e} s", tau.y[0]);
-            assert!(rel(tau.y[1], ref_1400) < 1e-6, "tau(1400 K) = {:.6e} s vs direct Cantera {ref_1400:.6e} s", tau.y[1]);
+            assert_rel_below(tau.y[0], ref_1000, 1e-6, "tau(1000 K) vs direct Cantera");
+            assert_rel_below(tau.y[1], ref_1400, 1e-6, "tau(1400 K) vs direct Cantera");
             // apparent activation energy of the two delays, E_a = R ln(tau_1 / tau_2) / (1/T_1 - 1/T_2)
             let ea_ref = R_GAS * (ref_1000 / ref_1400).ln() / (1.0 / 1000.0 - 1.0 / 1400.0) * 1e-3;
             measure("e_a_apparent_kj_mol", metric(&r, "C", "E_a (apparent)"), ea_ref);
-            assert!(rel(metric(&r, "C", "E_a (apparent)"), ea_ref) < 1e-4, "apparent activation energy {} kJ/mol vs {ea_ref}", metric(&r, "C", "E_a (apparent)"));
+            assert_rel_below(metric(&r, "C", "E_a (apparent)"), ea_ref, 1e-4, "apparent activation energy [kJ/mol]");
             assert!(tau.y[1] < tau.y[0], "tau(1400 K) = {:.3e} s must be shorter than tau(1000 K) = {:.3e} s", tau.y[1], tau.y[0]);
             assert!(tau.y[1] > 1e-6 && tau.y[1] < 5e-3, "tau(1400 K) = {:.3e} s", tau.y[1]);
             assert!(metric(&r, "C", "E_a (apparent)") > 20.0, "apparent activation energy {} kJ/mol", metric(&r, "C", "E_a (apparent)"));
@@ -1444,7 +1442,7 @@ mod merged_options_chem {
         for (kind, key, opt) in [("chem_flame", "flame_mode", "Burner-stabilized premixed (1D profile)")] {
             let (t_full, t_half) = (burner(rho_u * s_l), burner(0.5 * rho_u * s_l));
             measure("burner_t_max_full", t_full, t_ad);
-            assert!(rel(t_full, t_ad) < 0.015, "{kind} {opt}: T_max = {t_full:.1} K vs T_ad = {t_ad:.1} K");
+            assert_rel_below(t_full, t_ad, 0.015, &format!("{kind} {opt}: T_max vs T_ad"));
             assert!(t_full <= t_ad + 2.0, "{kind} {opt}: T_max {t_full:.1} K above T_ad {t_ad:.1} K");
             assert!(t_half < t_full - 50.0, "{kind} {opt}: half-flux T_max {t_half:.1} K vs full flux {t_full:.1} K");
         }
@@ -1559,7 +1557,7 @@ mod merged_options_chem {
             let sl = sl_of(vec![(key, ch(opt)), ("file", txt("h2o2.yaml"))]);
             measure("sl_custom_file", sl, preset);
             assert!(sl > 1.8 && sl < 2.8, "{kind} {opt}: S_L = {sl:.3} m/s, expected 2.1 - 2.4 m/s");
-            assert!(rel(sl, preset) < 1e-9, "{kind} {opt}: S_L = {sl:.6} m/s vs preset {preset:.6} m/s");
+            assert_rel_below(sl, preset, 1e-9, &format!("{kind} {opt}: S_L vs preset"));
         }
     }
 
@@ -1600,7 +1598,7 @@ mod merged_options_chem {
                 let j = temps.len() - 1 - k;
                 let inv = 1000.0 / t;
                 assert!((tau_arr.x[j] - inv).abs() < 1e-9, "Arrhenius axis: x[{j}] = {} vs 1000/T = {inv}", tau_arr.x[j]);
-                assert!(rel(tau.y[k], tau_arr.y[j]) < 1e-9, "same delay on both axes: {} vs {}", tau.y[k], tau_arr.y[j]);
+                assert_rel_below(tau.y[k], tau_arr.y[j], 1e-9, "same delay on both axes");
             }
             assert!(tau.y[0] > tau.y[1] && tau.y[1] > tau.y[2], "delay must fall with temperature: {:?}", tau.y);
         }

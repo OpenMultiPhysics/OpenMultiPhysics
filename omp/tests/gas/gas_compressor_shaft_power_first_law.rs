@@ -100,28 +100,20 @@ fn compressor_power_is_the_enthalpy_rise_and_the_load_of_the_shaft() {
     assert!(md > 0.1 && pw > 1e3, "no flow: ṁ = {md} kg/s, P = {pw} W");
     // first law of the plenum
     let dh = mix.h(t2) - mix.h(T_AMB);
-    assert!(rel(pw, md * dh) < 5e-3, "compressor power {pw} W vs ṁ·Δh = {} W", md * dh);
+    assert_rel_below(pw, md * dh, 5e-3, "compressor power vs ṁ·Δh");
     // the motor holds the speed against the compressor: positive torque, torque·ω = P
     let tq = last(&r, "Drive", "motor torque");
     assert!(tq > 0.0, "motor torque {tq} N·m (the compressor is a load)");
-    assert!(rel(tq * w, pw) < 2e-3, "motor torque·ω = {} W vs compressor power {pw} W", tq * w);
-    assert!(
-        rel(last(&r, "Drive", "power"), pw) < 2e-3,
-        "motor power {} W vs compressor power {pw} W",
-        last(&r, "Drive", "power")
-    );
+    assert_rel_below(tq * w, pw, 2e-3, "motor torque·ω vs compressor power");
+    assert_rel_below(last(&r, "Drive", "power"), pw, 2e-3, "motor power vs compressor power");
     // delivered pressure ratio is the plenum pressure over the inlet total pressure
     let pr = last(&r, "Compressor", "pressure ratio");
-    assert!(
-        rel(pr, last(&r, "Plenum", "pressure") / P_AMB) < 1e-3,
-        "pressure ratio {pr} vs {}",
-        last(&r, "Plenum", "pressure") / P_AMB
-    );
+    assert_rel_below(pr, last(&r, "Plenum", "pressure") / P_AMB, 1e-3, "pressure ratio");
     // flow coefficient and efficiency island
     let rho_in = P_AMB / (mix.r * T_AMB);
     let phi_ref = md / (rho_in * AREA * w * R_TIP);
     let phi = last(&r, "Compressor", "flow coefficient");
-    assert!(rel(phi, phi_ref) < 1e-3, "flow coefficient {phi} vs ṁ/(ρ·A·U) = {phi_ref}");
+    assert_rel_below(phi, phi_ref, 1e-3, "flow coefficient vs ṁ/(ρ·A·U)");
     let eta_ref = (ETA_MAX * (1.0 - ((phi_ref - PHI_OPT) / PHI_W).powi(2))).clamp(0.3, ETA_MAX);
     let eta = last(&r, "Compressor", "efficiency");
     assert!((eta - eta_ref).abs() < 1e-3, "efficiency {eta} vs island formula {eta_ref}");
@@ -135,12 +127,7 @@ fn compressor_temperature_ratio_follows_reported_pressure_ratio_and_efficiency()
     // η = Δh_s/Δh at the delivered pressure ratio: h(T_2) = h(T_1) + (h(T_2s) − h(T_1))/η
     let dh_s = mix.h(mix.t_isentropic(T_AMB, P_AMB, P_AMB * pr)) - mix.h(T_AMB);
     let t2_ref = mix.t_from_h(mix.h(T_AMB) + dh_s / eta, T_AMB * 1.2);
-    assert!(
-        rel(t2, t2_ref) < 5e-3,
-        "plenum temperature {t2} K vs T_1 + Δh_s(PR = {pr})/η, η = {eta}: {t2_ref} K (T_2/T_1 = {} vs {})",
-        t2 / T_AMB,
-        t2_ref / T_AMB
-    );
+    assert_rel_below(t2, t2_ref, 5e-3, &format!("plenum temperature vs T_1 + Δh_s(PR = {pr})/η, η = {eta} [K]"));
 }
 
 #[test]
@@ -191,7 +178,7 @@ fn compressor_flywheel_coastdown_power_matches_kinetic_energy_loss_without_dropo
         assert!(pw[k] > 1000.0, "sample {k} (t = {:.4} s): compressor power dropout ({} W)", r.time[k], pw[k]);
     }
     let e_pw: f64 = (1..pw.len()).map(|k| pw[k] * (r.time[k] - r.time[k - 1])).sum();
-    assert!(rel(e_pw, e_fw) < 5e-3, "integrated compressor power {e_pw:.1} J vs flywheel energy lost {e_fw:.1} J");
+    assert_rel_below(e_pw, e_fw, 5e-3, "integrated compressor power vs flywheel energy lost");
 
     // Coarse 5 ms macro step: global Lipschitz step control must prevent overshoot across the
     // Moore–Greitzer stationary points (s = ±1) so mass flow stays positive and ΔE matches dt = 1 ms.
@@ -205,8 +192,8 @@ fn compressor_flywheel_coastdown_power_matches_kinetic_energy_loss_without_dropo
         assert!(pwc[k] > 1000.0, "coarse dt sample {k} (t = {:.4} s): power dropout ({} W)", rc.time[k], pwc[k]);
     }
     let e_pwc: f64 = (1..pwc.len()).map(|k| pwc[k] * (rc.time[k] - rc.time[k - 1])).sum();
-    assert!(rel(e_pwc, e_fwc) < 5e-3, "coarse dt integrated power {e_pwc:.1} J vs flywheel energy lost {e_fwc:.1} J");
-    assert!(rel(e_fwc, e_fw) < 5e-3, "coarse dt flywheel energy lost {e_fwc:.1} J drifted from 1 ms value {e_fw:.1} J");
+    assert_rel_below(e_pwc, e_fwc, 5e-3, "coarse dt integrated power vs flywheel energy lost");
+    assert_rel_below(e_fwc, e_fw, 5e-3, "coarse dt flywheel energy lost drifted from 1 ms value");
 }
 
 #[test]
@@ -272,9 +259,11 @@ fn compressor_free_casing_power_closes_net_mechanical_energy_balance() {
     let e_pw: f64 = (1..pw.len()).map(|k| pw[k] * (r.time[k] - r.time[k - 1])).sum();
     let e_gas: f64 = (1..pw.len()).map(|k| (-h_out[k] - h_in[k]) * (r.time[k] - r.time[k - 1])).sum();
     assert!(e_fr > 20.0, "casing kinetic energy gain too small to discriminate ω_rel: {e_fr:.2} J");
-    assert!(
-        rel(e_pw, e_net) < 3e-3,
-        "integrated compressor power {e_pw:.2} J vs net mechanical ΔKE {e_net:.2} J (flywheel {e_fw:.2} J − casing {e_fr:.2} J)"
+    assert_rel_below(
+        e_pw,
+        e_net,
+        3e-3,
+        &format!("integrated compressor power vs net mechanical ΔKE (flywheel {e_fw:.2} J − casing {e_fr:.2} J)"),
     );
-    assert!(rel(e_gas, e_pw) < 1e-3, "gas enthalpy rise {e_gas:.2} J vs integrated compressor power {e_pw:.2} J");
+    assert_rel_below(e_gas, e_pw, 1e-3, "gas enthalpy rise vs integrated compressor power");
 }

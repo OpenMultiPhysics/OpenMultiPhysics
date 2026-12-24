@@ -16,7 +16,7 @@ fn organ_pipe_period_is_2l_over_c() {
     assert!(amp > 100.0, "the burst should excite the pipe: peak-to-peak {amp} Pa");
     // free ringing after the burst (3 cycles ≈ 17 ms)
     let t = period(&r.time, &y03, 0.03);
-    assert!(rel(t, 2.0 * l / c) < 0.025, "period {t} s vs 2L/c = {} s", 2.0 * l / c);
+    assert_rel_below(t, 2.0 * l / c, 0.025, "period vs 2L/c");
     // the middle of the pipe is a pressure node of the fundamental: much smaller signal there
     let y05 = channel(&r, "Pipe", "pressure @ 0.5 m");
     let amp05 = y05.iter().cloned().fold(f64::MIN, f64::max) - y05.iter().cloned().fold(f64::MAX, f64::min);

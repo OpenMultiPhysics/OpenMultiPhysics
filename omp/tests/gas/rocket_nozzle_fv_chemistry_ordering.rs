@@ -79,5 +79,5 @@ fn isp_frozen_below_finite_rate_below_equilibrium() {
     // the finite-rate flow cannot beat the equilibrium one of the quasi-1D analysis (which has no divergence loss)
     assert!(kn.isp < eq.isp_1d, "finite-rate Isp {} s above the quasi-1D equilibrium {} s", kn.isp, eq.isp_1d);
     let (gain_2d, gain_1d) = (eq.isp / fr.isp, eq.isp_1d / fr.isp_1d);
-    assert!(rel(gain_2d, gain_1d) < 5e-3, "equilibrium / frozen Isp: 2D {gain_2d}, quasi-1D {gain_1d}");
+    assert_rel_below(gain_2d, gain_1d, 5e-3, "equilibrium / frozen Isp: 2D vs quasi-1D");
 }

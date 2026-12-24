@@ -25,7 +25,7 @@ fn ignition_delay_window_respects_t_max() {
     assert!(tau > 1e-6 && tau < 2e-3, "ignition delay {tau} s");
 
     let wide = gas.ignition_delay(t, p, &y, 3.0 * tau).unwrap().expect("window of 3 tau contains the ignition");
-    assert!(rel(wide, tau) < 0.01, "delay {wide} s with t_max = 3 tau vs {tau} s");
+    assert_rel_below(wide, tau, 0.01, "delay with t_max = 3 tau");
 
     let short = gas.ignition_delay(t, p, &y, 0.5 * tau).unwrap();
     assert!(short.is_none_or(|d| d <= 0.5 * tau), "delay {short:?} s reported beyond t_max = {} s", 0.5 * tau);

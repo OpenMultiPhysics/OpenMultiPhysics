@@ -61,16 +61,13 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
         let mp = map[j] * 1e5;
         let m_ref = ve(rpm[j]) * (1.0 - 0.55 * (1.0 - mp / 101325.0).clamp(0.0, 1.0)) * mp * VD / (air.r * tm[j]) * fa;
         let m = fuel[j] * 1e-6;
-        assert!(
-            rel(m, m_ref) < 1e-3,
-            "t = {} s: ECU fuel {:.4} mg vs speed-density {:.4} mg (MAP {mp:.0} Pa, T {} K, {} rpm)",
-            t[j],
-            1e6 * m,
-            1e6 * m_ref,
-            tm[j],
-            rpm[j]
+        assert_rel_below(
+            m,
+            m_ref,
+            1e-3,
+            &format!("t = {} s: ECU fuel vs speed-density [kg] (MAP {mp:.0} Pa, T {} K, {} rpm)", t[j], tm[j], rpm[j]),
         );
-        assert!(rel(pw[j], m / RATE * 1e3) < 1e-6, "pulse width {} ms vs fuel/rate {} ms", pw[j], m / RATE * 1e3);
+        assert_rel_below(pw[j], m / RATE * 1e3, 1e-6, "pulse width ms vs fuel/rate ms");
     }
     assert!((rpm[k - 1] - 3000.0).abs() < 1.0, "engine speed {} rpm", rpm[k - 1]);
     // spark advance of the case reaches the cylinder
@@ -115,12 +112,11 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
             ang[*e]
         );
         let dose: f64 = (*a..*e).map(|j| 0.5 * (rate_ch[j] + rate_ch[j + 1]) * (t[j + 1] - t[j])).sum();
-        assert!(
-            rel(dose, m_cmd) < 0.015,
-            "pulse at t = {} s delivers {:.4} mg vs commanded {:.4} mg",
-            t[*a],
-            1e6 * dose,
-            1e6 * m_cmd
+        assert_rel_below(
+            dose,
+            m_cmd,
+            0.015,
+            &format!("pulse at t = {} s delivers {:.4} mg vs commanded {:.4} mg", t[*a], 1e6 * dose, 1e6 * m_cmd),
         );
     }
 }

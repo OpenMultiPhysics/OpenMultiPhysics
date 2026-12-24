@@ -58,8 +58,8 @@ fn rocket_nozzle_altitude_matches_steady_and_ideal_rocket() {
     let eps = 40.0;
     let pb_ref = 1197.0;
     let (mt, me) = (last(&r, "Nozzle", "mass flow (throat)"), last(&r, "Nozzle", "mass flow (exit)"));
-    assert!(rel(mt, mdot) < 1e-2, "throat mass flow {mt} kg/s vs injected {mdot}");
-    assert!(rel(me, mdot) < 1e-2, "exit mass flow {me} kg/s vs injected {mdot}");
+    assert_rel_below(mt, mdot, 1e-2, "throat mass flow vs injected [kg/s]");
+    assert_rel_below(me, mdot, 1e-2, "exit mass flow vs injected [kg/s]");
 
     let at = std::f64::consts::PI * 0.025f64.powi(2);
     let pc = last(&r, "Nozzle", "chamber pressure");
@@ -81,24 +81,24 @@ fn rocket_nozzle_altitude_matches_steady_and_ideal_rocket() {
     let cs_eq = metric(&r, "Nozzle (shifting equilibrium)", "characteristic velocity c*");
     let cs_fr = metric(&r, "Nozzle (frozen)", "characteristic velocity c*");
     let cs_id = metric(&r, "Nozzle", "ideal rocket: c*");
-    assert!(rel(cs_id, cstar_sb) < 5e-3, "solver ideal c* {cs_id} vs Sutton & Biblarz {cstar_sb} m/s");
-    assert!(rel(cs_fr, cstar_sb) < 1e-2, "frozen c* {cs_fr} vs Sutton & Biblarz {cstar_sb} m/s");
-    assert!(rel(cs, cs_eq) < 1.5e-2, "c* transient {cs} vs steady equilibrium {cs_eq} m/s");
+    assert_rel_below(cs_id, cstar_sb, 5e-3, "solver ideal c* vs Sutton & Biblarz");
+    assert_rel_below(cs_fr, cstar_sb, 1e-2, "frozen c* vs Sutton & Biblarz");
+    assert_rel_below(cs, cs_eq, 1.5e-2, "c* transient vs steady equilibrium");
     assert!(
         cs_eq > cs_fr && cs > cstar_sb && rel(cs, cstar_sb) < 4e-2,
         "c* transient {cs}, eq {cs_eq}, frozen {cs_fr}, Sutton & Biblarz {cstar_sb}"
     );
     // Chamber pressure from choked-flow relation p_c = ṁ·c*/A_t
-    assert!(rel(pc, mdot * cs_eq / at) < 2e-2, "chamber pressure {pc} Pa vs ṁ·c*/A_t {}", mdot * cs_eq / at);
+    assert_rel_below(pc, mdot * cs_eq / at, 2e-2, "chamber pressure vs ṁ·c*/A_t");
 
     // Thrust coefficient C_F: transient FV, steady equilibrium, steady frozen, and solver ideal metric vs independent C_F,SB
     let cf = last(&r, "Nozzle", "thrust coefficient");
     let cf_eq = metric(&r, "Nozzle (shifting equilibrium)", "thrust coefficient (back pressure)");
     let cf_fr = metric(&r, "Nozzle (frozen)", "thrust coefficient (back pressure)");
     let cf_id = metric(&r, "Nozzle", "ideal rocket: C_F (back pressure)");
-    assert!(rel(cf_id, cf_sb) < 5e-3, "solver ideal C_F {cf_id} vs Sutton & Biblarz {cf_sb}");
-    assert!(rel(cf_fr, cf_sb) < 2e-2, "frozen C_F {cf_fr} vs Sutton & Biblarz {cf_sb}");
-    assert!(rel(cf, cf_eq) < 3e-2, "C_F transient {cf} vs steady equilibrium {cf_eq}");
+    assert_rel_below(cf_id, cf_sb, 5e-3, "solver ideal C_F vs Sutton & Biblarz");
+    assert_rel_below(cf_fr, cf_sb, 2e-2, "frozen C_F vs Sutton & Biblarz");
+    assert_rel_below(cf, cf_eq, 3e-2, "C_F transient vs steady equilibrium");
     assert!(
         cf_eq > cf_fr && cf > 0.99 * cf_sb && rel(cf, cf_sb) < 6e-2,
         "C_F transient {cf}, eq {cf_eq}, frozen {cf_fr}, Sutton & Biblarz {cf_sb}"
@@ -111,5 +111,5 @@ fn rocket_nozzle_altitude_matches_steady_and_ideal_rocket() {
     let (ue, pe, pb) =
         (last(&r, "Nozzle", "exit velocity"), last(&r, "Nozzle", "exit pressure"), last(&r, "Nozzle", "back pressure"));
     let f = last(&r, "Nozzle", "thrust");
-    assert!(rel(f, me * ue + (pe - pb) * eps * at) < 2e-2, "thrust {f} N");
+    assert_rel_below(f, me * ue + (pe - pb) * eps * at, 2e-2, "thrust");
 }

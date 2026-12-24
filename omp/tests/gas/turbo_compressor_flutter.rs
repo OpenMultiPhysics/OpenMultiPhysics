@@ -1,6 +1,7 @@
 //! Turbomachinery & aeroelasticity verification: zero-leakage isentropic p*V^gamma = const,
 //! clearance leakage drop in eta_vol, Theodorsen C(k) limits, V-g/p-k flutter, and divergence speed.
 
+use crate::common::assert_rel_below;
 use omp::turbo::flutter::{
     TypicalSectionParams, solve_flutter_pk, solve_flutter_vg, static_divergence_speed, theodorsen_c,
 };
@@ -73,7 +74,12 @@ fn theodorsen_c_limits_vg_pk_flutter_and_divergence_speed() {
     let expected_u_div =
         (k_alpha / (std::f64::consts::PI * params.air_density_kg_m3 * params.semi_chord_b_m.powi(2) * e_qc)).sqrt();
     let u_div = static_divergence_speed(&params);
-    assert!((u_div - expected_u_div).abs() / expected_u_div < 1e-12);
+    assert_rel_below(
+        u_div,
+        expected_u_div,
+        1e-12,
+        "static divergence speed vs closed form sqrt(k_alpha / (π ρ b² e_qc))",
+    );
     assert!((u_div - 72.1688).abs() < 1e-2);
 
     // V-g vs p-k flutter speed & frequency agreement
@@ -130,30 +136,12 @@ fn theodorsen_c_limits_vg_pk_flutter_and_divergence_speed() {
     let wf_goland_pk = pk_g.flutter_frequency_rad_s.expect("Goland p-k flutter freq");
 
     // 0.5% check against exact 2-DOF Theodorsen determinant root (covers dk = 0.005 / dU = 2 m/s interpolation).
-    assert!(
-        (uf_goland_vg - 132.54).abs() / 132.54 < 0.005,
-        "Goland section 2-DOF V-g flutter speed {uf_goland_vg:.2} m/s vs exact 2-DOF 132.54 m/s"
-    );
-    assert!(
-        (wf_goland_vg - 71.46).abs() / 71.46 < 0.005,
-        "Goland section 2-DOF V-g flutter freq {wf_goland_vg:.2} rad/s vs exact 2-DOF 71.46 rad/s"
-    );
-    assert!(
-        (uf_goland_pk - 132.54).abs() / 132.54 < 0.005,
-        "Goland section 2-DOF p-k flutter speed {uf_goland_pk:.2} m/s vs exact 2-DOF 132.54 m/s"
-    );
-    assert!(
-        (wf_goland_pk - 71.46).abs() / 71.46 < 0.005,
-        "Goland section 2-DOF p-k flutter freq {wf_goland_pk:.2} rad/s vs exact 2-DOF 71.46 rad/s"
-    );
+    assert_rel_below(uf_goland_vg, 132.54, 0.005, "Goland section 2-DOF V-g flutter speed vs exact 2-DOF 132.54 m/s");
+    assert_rel_below(wf_goland_vg, 71.46, 0.005, "Goland section 2-DOF V-g flutter freq vs exact 2-DOF 71.46 rad/s");
+    assert_rel_below(uf_goland_pk, 132.54, 0.005, "Goland section 2-DOF p-k flutter speed vs exact 2-DOF 132.54 m/s");
+    assert_rel_below(wf_goland_pk, 71.46, 0.005, "Goland section 2-DOF p-k flutter freq vs exact 2-DOF 71.46 rad/s");
     assert!((uf_goland_vg - uf_goland_pk).abs() / uf_goland_vg < 5e-3, "Goland V-g {uf_goland_vg} vs p-k {uf_goland_pk}");
     // Continuous-beam Goland & Luke (1948) cross-check (5% band covers the exact -3.4% mode-overlap shift).
-    assert!(
-        (uf_goland_vg - 137.2).abs() / 137.2 < 0.05,
-        "Goland-Luke (1948) V-g flutter speed {uf_goland_vg:.2} m/s vs continuous-beam 137.2 m/s"
-    );
-    assert!(
-        (wf_goland_vg - 70.7).abs() / 70.7 < 0.03,
-        "Goland-Luke (1948) V-g flutter freq {wf_goland_vg:.2} rad/s vs continuous-beam 70.7 rad/s"
-    );
+    assert_rel_below(uf_goland_vg, 137.2, 0.05, "Goland-Luke (1948) V-g flutter speed vs continuous-beam 137.2 m/s");
+    assert_rel_below(wf_goland_vg, 70.7, 0.03, "Goland-Luke (1948) V-g flutter freq vs continuous-beam 70.7 rad/s");
 }

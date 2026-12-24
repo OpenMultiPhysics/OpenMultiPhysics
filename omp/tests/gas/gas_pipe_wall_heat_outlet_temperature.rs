@@ -74,12 +74,14 @@ fn case(t_wall: f64) {
     // energy balance across the interface
     let q_node = last(&r, "Wall", "heat flow in");
     let q_gas = mb * (air.h(t0_out) - air.h(T_IN));
-    assert!(
-        rel(q_node, q_gas) < 5e-3,
-        "T_w = {t_wall} K: wall node gives {q_node} W, gas gains {q_gas} W (T0_out = {t0_out} K)"
+    assert_rel_below(
+        q_node,
+        q_gas,
+        5e-3,
+        &format!("T_w = {t_wall} K: wall node heat vs gas heat gain [W] (T0_out = {t0_out} K)"),
     );
     assert_eq!(q_node > 0.0, t_wall > T_IN, "T_w = {t_wall} K: direction of the heat flow {q_node} W");
-    assert!(rel(last(&r, "Wall", "heat flow out"), -q_node) < 1e-9, "heat flow out and in of the wall node");
+    assert_rel_below(last(&r, "Wall", "heat flow out"), -q_node, 1e-9, "heat flow out and in of the wall node");
 }
 
 #[test]

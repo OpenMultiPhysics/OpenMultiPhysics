@@ -58,7 +58,7 @@ fn motored_cylinder_polytropic_compression() {
     let pmax = p.iter().cloned().fold(f64::MIN, f64::max);
     let tmax = t.iter().cloned().fold(f64::MIN, f64::max);
     // pressure at the start: the initial state at BDC
-    assert!(rel(p[0], P0) < 1e-3, "p(0) = {}", p[0]);
+    assert_rel_below(p[0], P0, 1e-3, "p(0)");
 
     // Exact variable-γ isentropic compression from NASA-7 polynomials:
     // s(T, v) = s0(T) − R·ln(R·T/(v·p_ref)) = const => s0(T2) − R·ln(T2) = s0(T0) − R·ln(T0) + R·ln(CR)
@@ -80,18 +80,20 @@ fn motored_cylinder_polytropic_compression() {
     assert!((pr_exact - 24.2413).abs() < 0.02, "reference variable-γ p2/p1 = {pr_exact:.4} vs 24.2413");
 
     let ratio = pmax / P0;
-    assert!(rel(ratio, pr_exact) < 0.01, "pmax/p0 = {ratio:.4} vs exact variable-γ isentropic {pr_exact:.4}");
+    assert_rel_below(ratio, pr_exact, 0.01, "pmax/p0 vs exact variable-γ isentropic");
     let tr = tmax / T0;
     let tr_exact = t2_exact / T0;
-    assert!(
-        rel(tr, tr_exact) < 0.01,
-        "Tmax/T0 = {tr:.4} vs exact variable-γ isentropic {tr_exact:.4} (Tmax = {tmax:.2} K vs {t2_exact:.2} K)"
+    assert_rel_below(
+        tr,
+        tr_exact,
+        0.01,
+        &format!("Tmax/T0 vs exact variable-γ isentropic (Tmax = {tmax:.2} K vs {t2_exact:.2} K)"),
     );
     // the compression is reversible: after a whole number of cycles the state returns to the initial one
-    assert!(rel(*p.last().unwrap(), P0) < 0.01, "p(end) = {}", p.last().unwrap());
+    assert_rel_below(*p.last().unwrap(), P0, 0.01, "p(end)");
     // energy conservation: net indicated work over the last complete cycle ≈ 0
     let imep = metric(&r, "Cylinder", "IMEP (net, last cycle)");
     assert!(imep.abs() < 0.05, "IMEP {imep} bar");
     let pk = metric(&r, "Cylinder", "peak pressure") * 1e5;
-    assert!(rel(pk, pmax) < 0.01, "peak pressure metric {pk} vs {pmax}");
+    assert_rel_below(pk, pmax, 0.01, "peak pressure metric");
 }

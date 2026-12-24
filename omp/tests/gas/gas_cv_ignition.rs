@@ -29,7 +29,7 @@ fn constant_volume_ignition_reaches_uv_equilibrium_temperature() {
     chem.equilibrate_uv(t0, rho, &mut ye).unwrap();
     let t_eq = mech.mix(&ye).t_from_e(e0, 2800.0);
     let tf = *t.last().unwrap();
-    assert!(rel(tf, t_eq) < 0.02, "final temperature {tf} K vs UV equilibrium {t_eq} K");
+    assert_rel_below(tf, t_eq, 0.02, "final temperature vs UV equilibrium");
     // pressure ratio of the closed vessel follows the temperature and the mole change
     let pf = last(&r, "Reactor", "pressure");
     assert!(pf > 2.0 * p0 && pf < 3.2 * p0, "final pressure {pf} Pa");

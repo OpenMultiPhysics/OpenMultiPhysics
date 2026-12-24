@@ -83,10 +83,10 @@ fn microphone_radiates_a_monopole_with_the_1_over_r_law_ground_image_and_delay()
     let ((p1, c1), (p2, c2), (p3, _)) = (peak_and_crossings(&r1), peak_and_crossings(&r2), peak_and_crossings(&r3));
     // monopole amplitude
     let a1 = rho0 * Q0 * w / (4.0 * std::f64::consts::PI * 0.5);
-    assert!(rel(p1, a1) < 0.01, "amplitude at 0.5 m {p1} Pa vs ρ0·q0·ω/(4π r) = {a1} Pa");
+    assert_rel_below(p1, a1, 0.01, "amplitude at 0.5 m vs ρ0·q0·ω/(4π r)");
     // 1/r law and half space
-    assert!(rel(p1 / p2, 2.0) < 5e-3, "amplitude ratio 0.5 m / 1 m = {} vs 2", p1 / p2);
-    assert!(rel(p3 / p1, 2.0) < 5e-3, "half-space / free-space amplitude = {} vs 2", p3 / p1);
+    assert_rel_below(p1 / p2, 2.0, 5e-3, "amplitude ratio 0.5 m / 1 m");
+    assert_rel_below(p3 / p1, 2.0, 5e-3, "half-space / free-space amplitude");
     // retarded time
     assert!(c1.len() >= 4 && c2.len() >= 4, "crossings: {} and {}", c1.len(), c2.len());
     let (l1, l2) = (lag(&c1, 0.5, c), lag(&c2, 1.0, c));

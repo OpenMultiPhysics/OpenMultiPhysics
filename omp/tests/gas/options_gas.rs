@@ -123,12 +123,12 @@ fn check_composition_mode(kind: &str, opt: &str) {
     assert!(t_ref > 2400.0, "{kind}: the fuel-air reference must ignite, T = {t_ref:.1} K");
     if opt == "Burned fuel–air mixture" {
         assert!((t - 1200.0).abs() < 2.0, "{kind} burned: T = {t:.2} K must stay at 1200 K");
-        assert!(rel(p, 101_325.0) < 2e-3, "{kind} burned: p = {p:.0} Pa must stay at 1 atm");
+        assert_rel_below(p, 101_325.0, 2e-3, &format!("{kind} burned: p must stay at 1 atm [Pa]"));
     } else {
         // The mass-fraction text carries 8 digits, which moves the ignited temperature by 1.9e-5 (observed); the
         // tolerance is about five times that.
-        assert!(rel(t, t_ref) < 1e-4, "{kind} {opt}: T = {t:.1} K vs fuel-air {t_ref:.1} K");
-        assert!(rel(p, p_ref) < 1e-4, "{kind} {opt}: p = {p:.0} Pa vs fuel-air {p_ref:.0} Pa");
+        assert_rel_below(t, t_ref, 1e-4, &format!("{kind} {opt}: T vs fuel-air"));
+        assert_rel_below(p, p_ref, 1e-4, &format!("{kind} {opt}: p vs fuel-air"));
     }
 }
 
@@ -169,7 +169,7 @@ fn closed_reactor_fuel_air_mixture_composition_burns_to_the_complete_combustion_
         let (t, p) = closed_state(&closed_reactor(kind, opt, "Global one-step (Westbrook–Dryer)"), kind);
         crate::common::measure(&format!("closed_reactor_fuel_air_t_{kind}"), t, t_complete);
         // 1e-6: the end state is reached well within 1 ms (below 1e-9 observed for the duct and the pipe)
-        assert!(rel(t, t_complete) < 1e-6, "{kind} {opt}: T = {t:.3} K vs complete combustion {t_complete:.3} K");
+        assert_rel_below(t, t_complete, 1e-6, &format!("{kind} {opt}: T vs complete combustion"));
         assert!(p > 2.0e5, "{kind} {opt}: constant-volume pressure rise too small, p = {p:.0} Pa");
     }
 }
@@ -212,7 +212,7 @@ fn closed_reactor_one_step_calibrated_and_detailed_chemistry_ignite() {
         crate::common::measure(&format!("closed_reactor_chem_t_{kind}_{}", opt.len()), t, t_ref);
         assert!(p > 2.0e5, "{kind} {opt}: pressure rise too small, p = {p:.0} Pa");
         // 1e-6: the end states are reached well within 1 ms; observed 5e-9 (detailed) and below 1e-9 (one-step).
-        assert!(rel(t, t_ref) < 1e-6, "{kind} {opt}: T = {t:.3} K vs reference {t_ref:.3} K");
+        assert_rel_below(t, t_ref, 1e-6, &format!("{kind} {opt}: T vs reference"));
     }
 }
 
@@ -239,7 +239,7 @@ fn volume_one_step_and_equilibrium_chemistry_reach_their_constant_volume_states(
         // 1e-6: both models reach the end state within the first millisecond; observed 1e-12 and 6e-11.
         let (t_ref, tol) = if opt.starts_with("Equilibrium") { (t_eq, 1e-6) } else { (t_complete, 1e-6) };
         crate::common::measure(&format!("volume_chem_t_{}", opt.len()), t, t_ref);
-        assert!(rel(t, t_ref) < tol, "{opt}: T = {t:.1} K vs {t_ref:.1} K");
+        assert_rel_below(t, t_ref, tol, &format!("{opt}: T"));
         assert!(p > 2.0e5, "{opt}: constant-volume pressure rise too small, p = {p:.0} Pa");
         if opt.starts_with("Equilibrium") {
             assert!(t < t_complete - 200.0, "{opt}: dissociation must keep T = {t:.1} K below complete combustion {t_complete:.1} K");
@@ -315,10 +315,10 @@ fn flowing_combustor_burns_the_injected_fuel_with_either_chemistry_model() {
         assert!(t > 1500.0, "{opt}: did not burn, T = {t:.1} K");
         assert!(x_h2o > 0.05, "{opt}: X_H2O = {x_h2o:.4}");
         // Steady state: the heat release has settled over the last quarter of the run.
-        assert!(rel(hrr, hrr_75) < 0.02, "{opt}: heat release not steady, {hrr_75:.0} W at 75 % of the run vs {hrr:.0} W");
+        assert_rel_below(hrr, hrr_75, 0.02, &format!("{opt}: heat release at 75 % of the run vs end [W]"));
         // All the injected fuel burns at steady state: the heat release equals the fuel enthalpy flow (the product
         // dissociation at about 2200 K takes a few percent; the measured value is printed for the final bound).
-        assert!(rel(hrr, m_fuel * lhv) < 0.1, "{opt}: heat release {hrr:.0} W vs fuel flow x LHV {:.0} W", m_fuel * lhv);
+        assert_rel_below(hrr, m_fuel * lhv, 0.1, &format!("{opt}: heat release vs fuel flow x LHV"));
     }
 }
 
@@ -373,7 +373,7 @@ fn ambient_mass_fraction_composition_fills_a_flow_through_volume() {
         assert!(x_start < 0.25, "the volume starts as air, X_O2 = {x_start:.3}");
         // 1.5e-5: 1.5 s is 15 residence times, e^-15 = 3e-7, and the mole fraction of the end state is 7.6e-6 below the
         // reservoir mixture (observed).
-        assert!(rel(x_end, x_o2) < 1.5e-5, "volume X_O2 = {x_end:.4} vs reservoir mixture {x_o2:.4}");
+        assert_rel_below(x_end, x_o2, 1.5e-5, "volume X_O2 vs reservoir mixture");
     }
 }
 
@@ -437,8 +437,8 @@ fn ambient_burned_composition_fills_a_flow_through_volume_with_the_combustion_pr
         crate::common::measure("ambient_burned_x_n2", xn, x_n2);
         // 1e-5: residual air 1.5e-8 after 18 time constants, so the bound is set by the composition itself (a wrong
         // burned mixture, e.g. missing the N2 share, would miss by 1e-1)
-        assert!(rel(xh, x_h2o) < 1e-5, "{kind} {opt}: volume X_H2O = {xh:.5} vs products {x_h2o:.5}");
-        assert!(rel(xn, x_n2) < 1e-5, "{kind} {opt}: volume X_N2 = {xn:.5} vs products {x_n2:.5}");
+        assert_rel_below(xh, x_h2o, 1e-5, &format!("{kind} {opt}: volume X_H2O vs products"));
+        assert_rel_below(xn, x_n2, 1e-5, &format!("{kind} {opt}: volume X_N2 vs products"));
         assert!(xo < 1e-6 && xf < 1e-6, "{kind} {opt}: no oxygen or fuel in the products, X_O2 = {xo:.2e}, X_H2 = {xf:.2e}");
     }
 }
@@ -521,7 +521,7 @@ fn cylinder_peak_vs_reference(opt: &str, ratio_air: f64, ratio_burned: f64) {
     crate::common::measure(&format!("cylinder_pmax_{}", opt.len()), p_max, expected);
     // 3e-6: the 20 us integration step and the 100 us output samples at TDC give -1.5e-6 and -1.4e-6 (observed) for the
     // mass- and mole-fraction rows and -1.2e-6 for the burned mixture; the maximum of the sampled pressure is flat near TDC.
-    assert!(rel(p_max, expected) < 3e-6, "{opt}: peak pressure {p_max:.0} Pa vs adiabatic compression {expected:.0} Pa");
+    assert_rel_below(p_max, expected, 3e-6, &format!("{opt}: peak pressure vs adiabatic compression"));
 }
 
 fn cylinder_compression_ratios() -> (f64, f64) {
@@ -651,7 +651,7 @@ fn rotary_rotor_initial_composition_changes_the_expansion_minimum_through_gamma(
         crate::common::measure(&format!("rotor_peak_over_p0_{}", opt.len()), peak_over_p0, 1.0);
         // Output samples every 100 us (1.8 deg of e-shaft) around the flat minimum and the 20 us step: +2.9e-5 observed
         // (air and the mixture in both composition modes), bound 1e-4.
-        assert!(rel(p_min, expected) < 1e-4, "{opt}: minimum pressure {p_min:.0} Pa vs isentropic expansion {expected:.0} Pa");
+        assert_rel_below(p_min, expected, 1e-4, &format!("{opt}: minimum pressure vs isentropic expansion"));
         // The chamber is back at the initial state at the next TDC; observed +1.2e-4 for air.
         assert!((peak_over_p0 - 1.0).abs() < 3e-4, "{opt}: peak pressure / p0 = {peak_over_p0:.6}");
     }
@@ -664,7 +664,7 @@ fn rotary_rotor_burned_composition_expands_with_the_gamma_of_the_products() {
         let (p_min, _, expected) = rotor_min_pressure_vs_reference(opt, None);
         crate::common::measure("rotor_pmin_burned", p_min, expected);
         // +2.6e-5 observed (sampling of the flat minimum and the 20 us step), bound 1e-4
-        assert!(rel(p_min, expected) < 1e-4, "{opt}: minimum pressure {p_min:.0} Pa vs isentropic expansion {expected:.0} Pa");
+        assert_rel_below(p_min, expected, 1e-4, &format!("{opt}: minimum pressure vs isentropic expansion"));
     }
 }
 
@@ -739,8 +739,8 @@ fn duct_constant_darcy_factor_sets_the_flow_for_a_given_pressure_difference() {
         let u = (dp / ((fd * l / d + 1.0) * 0.5 * rho)).sqrt();
         let md = last(&r, "Duct", "mass flow a");
         crate::common::measure("duct_darcy_mass_flow", md, rho * u * area);
-        assert!(rel(md, rho * u * area) < 5e-3, "mass flow {md} kg/s vs {} kg/s (u = {u} m/s)", rho * u * area);
-        assert!(rel(last(&r, "Duct", "mass flow b"), md) < 0.005, "steady flow: the same mass leaves at b");
+        assert_rel_below(md, rho * u * area, 5e-3, &format!("mass flow vs ρ·u·A [kg/s] (u = {u} m/s)"));
+        assert_rel_below(last(&r, "Duct", "mass flow b"), md, 0.005, "steady flow: the same mass leaves at b");
     }
 }
 
@@ -814,7 +814,7 @@ fn nozzle_3d_model_without_asymmetry_reproduces_the_2d_solution() {
             metric(&r2, "Nozzle", "thrust coefficient (final, transient)"),
         );
         crate::common::measure("nozzle3d_cf", c3, c2);
-        assert!(rel(c3, c2) < 4e-3, "C_F: 3D {c3} vs 2D {c2}");
+        assert_rel_below(c3, c2, 4e-3, "C_F: 3D vs 2D");
         let thrust = metric(&r3, "Nozzle", "thrust (final, transient)");
         let side = metric(&r3, "Nozzle", "side force (final, transient)");
         assert!(thrust > 1e3, "thrust {thrust} N");
@@ -926,7 +926,7 @@ fn nozzle_double_flux_contacts_keep_the_integral_thrust_of_the_conservative_sche
             let (a, b) = (metric(&dflux, "Nozzle", name), metric(&cons, "Nozzle", name));
             crate::common::measure(&format!("nozzle_double_flux_{}", name.len()), a, b);
             assert!(a.is_finite() && b > 0.0, "{name}: {a} / {b}");
-            assert!(rel(a, b) < 3e-2, "{name}: double flux {a} vs conservative {b}");
+            assert_rel_below(a, b, 3e-2, &format!("{name}: double flux vs conservative"));
         }
     }
 }

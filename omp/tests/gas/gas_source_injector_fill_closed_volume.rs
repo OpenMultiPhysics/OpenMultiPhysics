@@ -59,18 +59,13 @@ fn volume_velocity_source_fills_a_closed_volume_exponentially() {
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let g = 0.5 * (air.gamma(t[0]) + air.gamma(t[k]));
     let grow = (q * tt / v).exp();
-    assert!(rel(m[k] / m[0], grow) < 1e-3, "mass ratio {} vs exp(q·t/V) = {grow}", m[k] / m[0]);
-    assert!(rel(p[k] / p[0], grow.powf(g)) < 3e-3, "pressure ratio {} vs exp(γ·q·t/V) = {}", p[k] / p[0], grow.powf(g));
-    assert!(
-        rel(t[k] / t[0], grow.powf(g - 1.0)) < 3e-3,
-        "temperature ratio {} vs exp((γ−1)·q·t/V) = {}",
-        t[k] / t[0],
-        grow.powf(g - 1.0)
-    );
+    assert_rel_below(m[k] / m[0], grow, 1e-3, "mass ratio vs exp(q·t/V)");
+    assert_rel_below(p[k] / p[0], grow.powf(g), 3e-3, "pressure ratio vs exp(γ·q·t/V)");
+    assert_rel_below(t[k] / t[0], grow.powf(g - 1.0), 3e-3, "temperature ratio vs exp((γ−1)·q·t/V)");
     // mass flow of the source is ρ·q and integrates to the mass gain
-    assert!(rel(md[k], m[k] * q / v) < 2e-3, "source mass flow {} kg/s vs ρ·q = {} kg/s", md[k], m[k] * q / v);
+    assert_rel_below(md[k], m[k] * q / v, 2e-3, "source mass flow vs ρ·q [kg/s]");
     let dm: f64 = (0..k).map(|i| 0.5 * (md[i] + md[i + 1]) * (r.time[i + 1] - r.time[i])).sum();
-    assert!(rel(dm, m[k] - m[0]) < 2e-3, "∫ṁ dt = {dm} kg vs mass gain {} kg", m[k] - m[0]);
+    assert_rel_below(dm, m[k] - m[0], 2e-3, "∫ṁ dt vs mass gain");
 }
 
 #[test]
@@ -124,23 +119,15 @@ fn injector_fills_a_closed_volume_with_the_energy_balance_of_its_stream() {
     let x = mech.y_to_x(&y_f);
     let x_co2 = x[mech.index("CO2").unwrap()];
 
-    assert!(
-        rel(last(&r, "Supply", "injected mass"), m_inj) < 1e-6,
-        "injected mass {} kg vs {m_inj} kg",
-        last(&r, "Supply", "injected mass")
-    );
-    assert!(
-        rel(last(&r, "Supply", "mass flow"), md) < 1e-6,
-        "injector mass flow {} kg/s",
-        last(&r, "Supply", "mass flow")
-    );
+    assert_rel_below(last(&r, "Supply", "injected mass"), m_inj, 1e-6, "injected mass");
+    assert_rel_below(last(&r, "Supply", "mass flow"), md, 1e-6, "injector mass flow [kg/s]");
     let m = channel(&r, "Tank", "mass");
     let k = m.len() - 1;
-    assert!(rel(m[k] - m[0], m_inj) < 1e-6, "mass gain {} kg vs {m_inj} kg", m[k] - m[0]);
+    assert_rel_below(m[k] - m[0], m_inj, 1e-6, "mass gain");
     let (t, p, xc) = (last(&r, "Tank", "temperature"), last(&r, "Tank", "pressure"), last(&r, "Tank", "X CO2"));
-    assert!(rel(t, t_ref) < 1e-3, "final temperature {t} K vs energy balance {t_ref} K");
-    assert!(rel(p, p_ref) < 1e-3, "final pressure {p} Pa vs {p_ref} Pa");
-    assert!(rel(xc, x_co2) < 1e-3, "CO2 mole fraction {xc} vs {x_co2}");
+    assert_rel_below(t, t_ref, 1e-3, "final temperature vs energy balance");
+    assert_rel_below(p, p_ref, 1e-3, "final pressure");
+    assert_rel_below(xc, x_co2, 1e-3, "CO2 mole fraction");
     // the injected CO2 and the compression heat the gas, but not beyond the injection temperature plus the compression heat
     assert!(t > t0 && t < t_inj + 100.0, "T = {t} K");
 }

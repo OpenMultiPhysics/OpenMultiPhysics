@@ -26,6 +26,7 @@
 //! Tolerances: all references are closed form and the model evaluates the same relations, with the reservoir states
 //! quasi-steady after 20 ms: 1 % on the mass flow, exit Mach number, exit velocity and thrust.
 
+use crate::common::assert_rel_below;
 use crate::common::gas_nozzle::*;
 use crate::common::*;
 
@@ -85,22 +86,9 @@ fn lumped_nozzle_stays_choked_and_recovers_through_a_normal_shock() {
     let te = T0 / (1.0 + a_h * me * me);
     let md = pb / (rg * te) * me * (g * rg * te).sqrt() * AT * AR;
     let r = run_at(pb);
-    assert!(
-        rel(last(&r, "Nozzle", "exit Mach number"), me) < 0.01,
-        "subsonic: exit Mach number {} vs {me}",
-        last(&r, "Nozzle", "exit Mach number")
-    );
-    assert!(
-        rel(last(&r, "Nozzle", "mass flow"), md) < 0.01,
-        "subsonic: mass flow {} vs {md}",
-        last(&r, "Nozzle", "mass flow")
-    );
-    assert!(
-        rel(last(&r, "Nozzle", "thrust"), md * ue_of(me)) < 0.01,
-        "subsonic: thrust {} vs {}",
-        last(&r, "Nozzle", "thrust"),
-        md * ue_of(me)
-    );
+    assert_rel_below(last(&r, "Nozzle", "exit Mach number"), me, 0.01, "subsonic: exit Mach number");
+    assert_rel_below(last(&r, "Nozzle", "mass flow"), md, 0.01, "subsonic: mass flow");
+    assert_rel_below(last(&r, "Nozzle", "thrust"), md * ue_of(me), 0.01, "subsonic: thrust");
     assert!(md < md_choked, "subsonic flow {md} below choked {md_choked}");
 
     // 2) normal shock in the diverging section: choked mass flow, subsonic exit at pb
@@ -116,47 +104,22 @@ fn lumped_nozzle_stays_choked_and_recovers_through_a_normal_shock() {
     let me = me_of(ms);
     assert!(me < 1.0, "subsonic exit behind the shock: {me}");
     let r = run_at(pb);
-    assert!(
-        rel(last(&r, "Nozzle", "mass flow"), md_choked) < 0.01,
-        "shock regime: mass flow {} vs choked {md_choked}",
-        last(&r, "Nozzle", "mass flow")
+    assert_rel_below(last(&r, "Nozzle", "mass flow"), md_choked, 0.01, "shock regime: mass flow vs choked");
+    assert_rel_below(
+        last(&r, "Nozzle", "exit Mach number"),
+        me,
+        0.01,
+        &format!("shock regime: exit Mach number(shock at M = {ms})"),
     );
-    assert!(
-        rel(last(&r, "Nozzle", "exit Mach number"), me) < 0.01,
-        "shock regime: exit Mach number {} vs {me} (shock at M = {ms})",
-        last(&r, "Nozzle", "exit Mach number")
-    );
-    assert!(
-        rel(last(&r, "Nozzle", "exit velocity"), ue_of(me)) < 0.01,
-        "shock regime: exit velocity {} vs {}",
-        last(&r, "Nozzle", "exit velocity"),
-        ue_of(me)
-    );
-    assert!(
-        rel(last(&r, "Nozzle", "thrust"), md_choked * ue_of(me)) < 0.01,
-        "shock regime: thrust {} vs {}",
-        last(&r, "Nozzle", "thrust"),
-        md_choked * ue_of(me)
-    );
+    assert_rel_below(last(&r, "Nozzle", "exit velocity"), ue_of(me), 0.01, "shock regime: exit velocity");
+    assert_rel_below(last(&r, "Nozzle", "thrust"), md_choked * ue_of(me), 0.01, "shock regime: thrust");
 
     // 3) over-expanded: choked, supersonic exit at p_s, thrust with the pressure term
     let pb = 0.3 * P0;
     assert!(pb < p_s2e);
     let r = run_at(pb);
-    assert!(
-        rel(last(&r, "Nozzle", "mass flow"), md_choked) < 0.01,
-        "over-expanded: mass flow {} vs choked {md_choked}",
-        last(&r, "Nozzle", "mass flow")
-    );
-    assert!(
-        rel(last(&r, "Nozzle", "exit Mach number"), m_sup) < 0.01,
-        "over-expanded: exit Mach number {} vs {m_sup}",
-        last(&r, "Nozzle", "exit Mach number")
-    );
+    assert_rel_below(last(&r, "Nozzle", "mass flow"), md_choked, 0.01, "over-expanded: mass flow vs choked");
+    assert_rel_below(last(&r, "Nozzle", "exit Mach number"), m_sup, 0.01, "over-expanded: exit Mach number");
     let thrust = md_choked * ue_of(m_sup) + (p_s - pb) * AT * AR;
-    assert!(
-        rel(last(&r, "Nozzle", "thrust"), thrust) < 0.01,
-        "over-expanded: thrust {} vs {thrust}",
-        last(&r, "Nozzle", "thrust")
-    );
+    assert_rel_below(last(&r, "Nozzle", "thrust"), thrust, 0.01, "over-expanded: thrust");
 }

@@ -72,13 +72,10 @@ fn fired_closed_cylinder_does_the_fuel_air_cycle_work() {
     let t3 = mb.t_from_e(mu.e(t2), 2500.0);
     let t4 = isentrope(&mb, t3, -CR.ln());
     let w_th = m * (mu.e(t1) - mu.e(t2) + mb.e(t3) - mb.e(t4));
-    assert!(
-        rel(w_sim, w_th) < 0.02,
-        "work {w_sim} J vs fuel–air cycle {w_th} J (T2 {t2:.0} K, T3 {t3:.0} K, T4 {t4:.0} K)"
-    );
+    assert_rel_below(w_sim, w_th, 0.02, &format!("work vs fuel–air cycle (T2 {t2:.0} K, T3 {t3:.0} K, T4 {t4:.0} K)"));
     // peak temperature of the constant-volume burn
     let tmax = channel(&r, "Cylinder", "temperature").into_iter().fold(0.0, f64::max);
-    assert!(rel(tmax, t3) < 0.02, "peak temperature {tmax} K vs {t3} K");
+    assert_rel_below(tmax, t3, 0.02, "peak temperature");
     // efficiency against the fuel energy, below the air-standard Otto limit
     let eta = w_sim / (m * mech.fuel_energy(&yu));
     let otto = 1.0 - CR.powf(1.0 - 1.4);

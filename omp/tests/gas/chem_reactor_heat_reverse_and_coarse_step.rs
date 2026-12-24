@@ -82,8 +82,8 @@ fn check(tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str
     let o = run_case(tg0, tw0, dt);
     let mix = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
     let m = o.rho0 * VOL;
-    assert!(rel(m, P0 * VOL / (mix.r * tg0)) < 1e-6, "{label}: mass {m} kg");
-    assert!(rel(o.tg[0], tg0) < 1e-9, "{label}: initial T {} K", o.tg[0]);
+    assert_rel_below(m, P0 * VOL / (mix.r * tg0), 1e-6, &format!("{label}: mass"));
+    assert_rel_below(o.tg[0], tg0, 1e-9, &format!("{label}: initial T"));
     let q_ref = HA * (tw0 - tg0);
     assert!(
         o.q[1] * q_ref > 0.0 && rel(o.q[1], q_ref) < 0.1,
@@ -117,8 +117,8 @@ fn check(tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech, label: &str
     assert!((tgf - twf).abs() < 0.5, "{label}: not settled: {tgf} / {twf} K");
     // mass and mole fractions of the recorded species agree
     let want_y = 32.0 / (32.0 + 3.76 * 28.014);
-    assert!(rel(o.yo2_end, want_y) < 2e-3, "{label}: Y_O2 = {} vs {want_y}", o.yo2_end);
-    assert!(rel(o.xo2_end, 1.0 / 4.76) < 1e-3, "{label}: X_O2 = {} vs {}", o.xo2_end, 1.0 / 4.76);
+    assert_rel_below(o.yo2_end, want_y, 2e-3, &format!("{label}: Y_O2"));
+    assert_rel_below(o.xo2_end, 1.0 / 4.76, 1e-3, &format!("{label}: X_O2"));
     o
 }
 

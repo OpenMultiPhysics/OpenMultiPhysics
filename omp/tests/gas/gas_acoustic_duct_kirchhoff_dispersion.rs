@@ -58,11 +58,7 @@ fn duct_attenuates_and_slows_the_wave_like_zwikker_kosten() {
     let s = solve(&net, &[f]).unwrap();
     let ratio = spec(&s, "duct", "pressure b amplitude")[0] / spec(&s, "duct", "pressure a amplitude")[0];
     let exact = (-alpha(w) * l).exp();
-    assert!(
-        rel(ratio, exact) < 1e-4,
-        "matched duct: |p_b/p_a| = {ratio} vs exp(−αL) = {exact} (αL = {})",
-        alpha(w) * l
-    );
+    assert_rel_below(ratio, exact, 1e-4, &format!("matched duct: |p_b/p_a| vs exp(−αL) (αL = {})", alpha(w) * l));
 
     // dispersion: first resonance of a closed duct below c/(2L)
     let l = 1.0;

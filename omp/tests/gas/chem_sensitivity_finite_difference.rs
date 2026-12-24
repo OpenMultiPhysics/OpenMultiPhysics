@@ -21,6 +21,7 @@
 //!
 //! Skipped without Cantera, and when the mechanism file is not found in the data folder. Run: about 1 s in release mode.
 
+use crate::common::close;
 use omp::chem::{KineticsGas, ReactorMode};
 use omp::gas::cantera::Gas;
 use omp::gas::thermo;
@@ -159,15 +160,17 @@ fn ignition_sensitivities_match_central_finite_differences_of_the_rate_constants
         let sy_fd = (yp - ym) / (2.0 * DELTA * y_base);
         let st = r.value;
         let sy = sens.sens_y[r.index];
-        assert!(
-            (st - st_fd).abs() <= 0.05 * st_fd.abs(),
-            "S_T of '{}': CVODES {st:.5} vs finite difference {st_fd:.5} (t = {t_eval:.3e} s)",
-            r.equation
+        close(
+            st,
+            st_fd,
+            0.05 * st_fd.abs(),
+            &format!("S_T of '{}': CVODES vs finite difference (t = {t_eval:.3e} s)", r.equation),
         );
-        assert!(
-            (sy - sy_fd).abs() <= 0.05 * sy_fd.abs(),
-            "S_H2O of '{}': CVODES {sy:.5} vs finite difference {sy_fd:.5} (t = {t_eval:.3e} s)",
-            r.equation
+        close(
+            sy,
+            sy_fd,
+            0.05 * sy_fd.abs(),
+            &format!("S_H2O of '{}': CVODES vs finite difference (t = {t_eval:.3e} s)", r.equation),
         );
     }
 }

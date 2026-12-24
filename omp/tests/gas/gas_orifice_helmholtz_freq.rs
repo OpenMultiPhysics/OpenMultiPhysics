@@ -39,7 +39,7 @@ fn orifice_resonator_and_open_tube_resonances() {
     let a = std::f64::consts::PI * 0.25 * d * d;
     let f0 = c / (2.0 * std::f64::consts::PI) * (a / (v * 0.85 * d)).sqrt();
     let fp = peak(&r, "Cavity", "pressure amplitude");
-    assert!(rel(fp, f0) < 0.02, "resonator peak at {fp} Hz vs {f0} Hz (l_eff = 0.85·d)");
+    assert_rel_below(fp, f0, 0.02, "resonator peak frequency vs Helmholtz (l_eff = 0.85·d) [Hz]");
 
     // ---- closed–open tube
     let (l, dp) = (1.0, 0.05);
@@ -76,5 +76,5 @@ fn orifice_resonator_and_open_tube_resonances() {
     let r = run(&b.p, 0);
     let f1 = c / (4.0 * (l + 0.6133 * 0.5 * dp));
     let fp = peak(&r, "Tube", "pressure a amplitude");
-    assert!(rel(fp, f1) < 0.005, "open tube peak at {fp} Hz vs c/(4(L + 0.6133a)) = {f1} Hz");
+    assert_rel_below(fp, f1, 0.005, "open tube peak vs c/(4(L + 0.6133a)) [Hz]");
 }

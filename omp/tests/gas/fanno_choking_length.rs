@@ -133,31 +133,13 @@ fn fanno_choking_length_m03_and_m05() {
             fl_a - fl_b
         );
 
-        assert!(
-            rel(ma, m_target) < 0.015,
-            "Fanno M_target={m_target}: inlet Mach {ma:.5} vs {m_target:.5} (rel {:.3e})",
-            rel(ma, m_target)
-        );
-        assert!(
-            rel(fl_a, fl_d_target) < 0.025,
-            "Fanno M_target={m_target}: fL*(M_a)/D = {fl_a:.4} vs {fl_d_target:.4} (rel {:.3e})",
-            rel(fl_a, fl_d_target)
-        );
-        assert!(
-            rel(fl_a - fl_b, fl_cc_exact) < 0.02,
-            "Fanno M_target={m_target}: cell-center Δ(fL*/D) = {:.4} vs {fl_cc_exact:.4}",
-            fl_a - fl_b
-        );
-        assert!(
-            rel(p_ratio_got, p_ratio_exact) < 0.02,
-            "Fanno M_target={m_target}: p_a/p_b = {p_ratio_got:.4} vs {p_ratio_exact:.4}"
-        );
+        assert_rel_below(ma, m_target, 0.015, &format!("Fanno M_target={m_target}: inlet Mach number"));
+        assert_rel_below(fl_a, fl_d_target, 0.025, &format!("Fanno M_target={m_target}: fL*(M_a)/D"));
+        assert_rel_below(fl_a - fl_b, fl_cc_exact, 0.02, &format!("Fanno M_target={m_target}: cell-center Δ(fL*/D)"));
+        assert_rel_below(p_ratio_got, p_ratio_exact, 0.02, &format!("Fanno M_target={m_target}: p_a/p_b"));
         assert!(mb > 0.75, "Fanno M_target={m_target}: exit cell should approach sonic choking, got M_b = {mb:.4}");
-        assert!(rel(mdot_a, mdot_b) < 2e-3, "mass conservation: mdot_a={mdot_a:.5} vs mdot_b={mdot_b:.5}");
-        assert!(
-            rel(t0_out, 300.0) < 0.015,
-            "adiabatic Fanno stagnation temperature: T0_out={t0_out:.2} K vs 300.0 K"
-        );
+        assert_rel_below(mdot_a, mdot_b, 2e-3, "mass conservation: mdot_a vs mdot_b");
+        assert_rel_below(t0_out, 300.0, 0.015, "adiabatic Fanno stagnation temperature: T0_out");
     }
 
     // Two-grid check at M = 0.5 (40 vs 80 cells): finer mesh resolves sonic exit more closely

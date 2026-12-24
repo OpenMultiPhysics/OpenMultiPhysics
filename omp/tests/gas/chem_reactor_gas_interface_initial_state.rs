@@ -55,14 +55,9 @@ fn reactor_takes_its_initial_state_from_the_wired_gas_reservoir() {
     let (t, p, rho) = (channel(&res, "Reactor", "T"), channel(&res, "Reactor", "p"), channel(&res, "Reactor", "rho"));
     let mech = omp::gas::thermo::load("h2o2.yaml", "").unwrap();
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
-    assert!(rel(t[0], T_RES) < 1e-9, "initial T = {} K vs reservoir {T_RES} K", t[0]);
-    assert!(rel(p[0], P_RES) < 1e-6, "initial p = {} Pa vs reservoir {P_RES} Pa", p[0]);
-    assert!(
-        rel(rho[0], P_RES / (air.r * T_RES)) < 1e-6,
-        "density {} kg/m³ vs p / (R T) = {}",
-        rho[0],
-        P_RES / (air.r * T_RES)
-    );
+    assert_rel_below(t[0], T_RES, 1e-9, "initial T vs reservoir");
+    assert_rel_below(p[0], P_RES, 1e-6, "initial p vs reservoir");
+    assert_rel_below(rho[0], P_RES / (air.r * T_RES), 1e-6, "density vs p / (R T) [kg/m³]");
     for k in 0..t.len() {
         assert!(
             rel(t[k], T_RES) < 1e-4 && rel(p[k], P_RES) < 1e-4,

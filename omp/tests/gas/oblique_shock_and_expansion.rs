@@ -26,6 +26,7 @@
 //! preservation across the Prandtl–Meyer fan (second-order FV discretization + slight shock smearing
 //! over 2–3 cells + air `gamma(T)` variation of ~0.1 % between 240 K and 330 K).
 
+use crate::common::assert_rel_below;
 use omp::gas::nozzle_fv::grid::{BND, Bc, Grid, IDX, NBR, V3, add, cross, dot, norm, scale, sub};
 use omp::gas::nozzle_fv::solver::{Acc, Ambient, Inflow, Solver};
 use omp::gas::thermo;
@@ -460,14 +461,8 @@ fn oblique_shock_compression_ramp_m2_10deg() {
     let m2 = m_sum / cnt as f64;
     let flow_ang = ang_sum / cnt as f64;
 
-    assert!(
-        ((p2_p1 - p2_p1_ref) / p2_p1_ref).abs() < 0.02,
-        "oblique shock p2/p1 = {p2_p1:.4} vs exact {p2_p1_ref:.4}"
-    );
-    assert!(
-        ((m2 - m2_ref) / m2_ref).abs() < 0.02,
-        "oblique shock M2 = {m2:.4} vs exact {m2_ref:.4}"
-    );
+    assert_rel_below(p2_p1, p2_p1_ref, 0.02, "oblique shock p2/p1 vs exact");
+    assert_rel_below(m2, m2_ref, 0.02, "oblique shock M2 vs exact");
     assert!(
         (flow_ang - THETA_DEG).abs() < 0.4,
         "post-shock flow turning angle = {flow_ang:.3} deg vs {THETA_DEG:.1} deg"
@@ -493,10 +488,7 @@ fn oblique_shock_compression_ramp_m2_10deg() {
     let (xb, yb) = shock_y_at(ni * 85 / 100);
     let beta_num = (yb - ya).atan2(xb - xa).to_degrees();
     let beta_deg = beta_ref.to_degrees();
-    assert!(
-        ((beta_num - beta_deg) / beta_deg).abs() < 0.02,
-        "oblique shock wave angle beta = {beta_num:.2} deg vs exact {beta_deg:.2} deg"
-    );
+    assert_rel_below(beta_num, beta_deg, 0.02, "oblique shock wave angle beta vs exact");
 }
 
 #[test]
@@ -524,14 +516,8 @@ fn prandtl_meyer_expansion_corner_m2_neg10deg() {
     let m2 = m_sum / cnt as f64;
     let flow_ang = ang_sum / cnt as f64;
 
-    assert!(
-        ((m2 - m2_ref) / m2_ref).abs() < 0.02,
-        "Prandtl-Meyer M2 = {m2:.4} vs exact {m2_ref:.4}"
-    );
-    assert!(
-        ((p2_p1 - p2_p1_ref) / p2_p1_ref).abs() < 0.02,
-        "Prandtl-Meyer p2/p1 = {p2_p1:.4} vs exact {p2_p1_ref:.4}"
-    );
+    assert_rel_below(m2, m2_ref, 0.02, "Prandtl-Meyer M2 vs exact");
+    assert_rel_below(p2_p1, p2_p1_ref, 0.02, "Prandtl-Meyer p2/p1 vs exact");
     assert!(
         (flow_ang + THETA_DEG).abs() < 0.4,
         "expanded flow turning angle = {flow_ang:.3} deg vs -{THETA_DEG:.1} deg"

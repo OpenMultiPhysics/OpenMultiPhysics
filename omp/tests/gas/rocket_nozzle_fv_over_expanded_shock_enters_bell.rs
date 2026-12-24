@@ -59,12 +59,7 @@ fn back_pressure_above_exit_shock_pressure_puts_shock_into_the_bell() {
     let low = nozzle(2.5e5, 3e-3);
     assert_eq!(low.shock_x, 0.0, "shock position {} m at 2.5 bar", low.shock_x);
     assert_eq!(low.shock_ar, 0.0, "shock area ratio {} at 2.5 bar", low.shock_ar);
-    assert!(
-        rel(low.m_exit, low.m_exit_free) < 2e-2,
-        "exit Mach number {} at 2.5 bar vs shock-free {}",
-        low.m_exit,
-        low.m_exit_free
-    );
+    assert_rel_below(low.m_exit, low.m_exit_free, 2e-2, "exit Mach number at 2.5 bar vs shock-free");
 
     // above it (and, before the fix, below 2 M_e² p_e = 5.2 bar for 4 bar): a shock stands in the divergent section
     let mid = nozzle(4e5, 6e-3);

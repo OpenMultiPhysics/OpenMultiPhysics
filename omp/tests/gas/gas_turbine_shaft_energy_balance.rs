@@ -86,27 +86,27 @@ fn turbine_power_balances_the_shaft_and_the_enthalpy_flows() {
     let k = w.len() - 1;
     // choked flow and pressure ratio
     let md = last(&r, "Turbine", "mass flow");
-    assert!(rel(md, mdot_ref) < 3e-3, "mass flow {md} kg/s vs choked-nozzle value {mdot_ref} kg/s");
+    assert_rel_below(md, mdot_ref, 3e-3, "mass flow vs choked-nozzle value [kg/s]");
     let pr = last(&r, "Turbine", "pressure ratio");
-    assert!(rel(pr, P0 / PB) < 1e-6, "pressure ratio {pr} vs {}", P0 / PB);
+    assert_rel_below(pr, P0 / PB, 1e-6, "pressure ratio");
     // efficiency over the blade-speed ratio and shaft power
     let eta = last(&r, "Turbine", "efficiency");
     assert!((eta - eta_of(w[k])).abs() < 1e-3, "efficiency {eta} vs island formula {} at {} rad/s", eta_of(w[k]), w[k]);
     let p = last(&r, "Turbine", "power");
-    assert!(rel(p, power_of(w[k])) < 5e-3, "power {p} W vs ṁ·η·Δh_s = {} W", power_of(w[k]));
+    assert_rel_below(p, power_of(w[k]), 5e-3, "power vs ṁ·η·Δh_s");
     // the rotor speeds up (sign of the torque) monotonically
     assert!(w[k] > W0 + 50.0, "speed {} rad/s did not rise above {W0}", w[k]);
     assert!(w.windows(2).all(|x| x[1] >= x[0] - 1e-9), "speed is not monotonic: {w:?}");
     // energy balance over the run
     let de = 0.5 * J * (w[k] * w[k] - W0 * W0);
     let e_ref: f64 = (0..k).map(|i| 0.5 * (power_of(w[i]) + power_of(w[i + 1])) * (r.time[i + 1] - r.time[i])).sum();
-    assert!(rel(de, e_ref) < 1e-2, "kinetic energy gain {de} J vs ∫P dt = {e_ref} J");
+    assert_rel_below(de, e_ref, 1e-2, "kinetic energy gain vs ∫P dt");
     // instantaneous balance J·ω·dω/dt = P
     let acc = last(&r, "Spool", "acceleration");
     assert!(acc > 0.0, "acceleration {acc} rad/s²");
-    assert!(rel(J * w[k] * acc, p) < 1e-2, "J·ω·α = {} W vs turbine power {p} W", J * w[k] * acc);
+    assert_rel_below(J * w[k] * acc, p, 1e-2, "J·ω·α vs turbine power");
     // first law over the gas path: the reservoirs' enthalpy flows add up to the shaft power
     let hs = last(&r, "Supply", "enthalpy flow into network");
     let he = last(&r, "Exhaust", "enthalpy flow into network");
-    assert!(rel(hs + he, p) < 1e-2, "enthalpy balance {} W vs shaft power {p} W", hs + he);
+    assert_rel_below(hs + he, p, 1e-2, "enthalpy balance vs shaft power");
 }

@@ -58,15 +58,12 @@ fn hcci_auto_ignition() {
     let x_h2o_max = xh2o.iter().copied().fold(f64::MIN, f64::max);
     let x_o2_min = xo2.iter().copied().fold(f64::MAX, f64::min);
 
-    assert!(
-        rel(x_c3_max, x_c3h8_stoich) < 0.01,
-        "initial X_C3H8 = {x_c3_max:.6} vs exact stoich {x_c3h8_stoich:.6}"
-    );
+    assert_rel_below(x_c3_max, x_c3h8_stoich, 0.01, "initial X_C3H8 vs exact stoich");
     assert!(x_c3_min < 1e-4 * x_c3_max, "propane must oxidize nearly completely: min X_C3H8 = {x_c3_min:.3e}");
     // 2% tolerance covers minor CO/NOx/radical dissociation and residual-gas dilution
-    assert!(rel(x_co2_max, x_co2_stoich) < 0.02, "peak X_CO2 = {x_co2_max:.6} vs stoich {x_co2_stoich:.6}");
-    assert!(rel(x_h2o_max, x_h2o_stoich) < 0.02, "peak X_H2O = {x_h2o_max:.6} vs stoich {x_h2o_stoich:.6}");
-    assert!(rel(x_o2_min, x_o2_stoich) < 0.02, "burned X_O2 = {x_o2_min:.6} vs stoich {x_o2_stoich:.6}");
+    assert_rel_below(x_co2_max, x_co2_stoich, 0.02, "peak X_CO2 vs stoich");
+    assert_rel_below(x_h2o_max, x_h2o_stoich, 0.02, "peak X_H2O vs stoich");
+    assert_rel_below(x_o2_min, x_o2_stoich, 0.02, "burned X_O2 vs stoich");
 
     // 2. Polytropic compression to TDC before ignition (last complete cycle, t >= 0.10 s)
     let temp = channel(&r, "Cylinder", "temperature");
@@ -84,14 +81,8 @@ fn hcci_auto_ignition() {
     let p_ign = press_bar[i_ign];
     let t_tdc_ref = t_bdc * 18.0_f64.powf(0.32); // real-gas lean propane-air gamma_eff ~ 1.32
     // 5% tolerance covers Woschni wall heat transfer and temperature-dependent gamma(T)
-    assert!(
-        rel(t_ign, t_tdc_ref) < 0.05,
-        "pre-ignition compression T = {t_ign:.1} K vs polytropic CR=18 estimate {t_tdc_ref:.1} K"
-    );
-    assert!(
-        (p_ign - 45.0).abs() / 45.0 < 0.08,
-        "pre-ignition TDC pressure {p_ign:.2} bar vs polytropic ~45 bar"
-    );
+    assert_rel_below(t_ign, t_tdc_ref, 0.05, "pre-ignition compression T vs polytropic CR=18 estimate");
+    assert_rel_below(p_ign, 45.0, 0.08, "pre-ignition TDC pressure vs polytropic ~45 bar [bar]");
 
     // 3. Constant-volume combustion temperature & ideal-gas pressure rise closure
     let tmax = temp[i_peak_t];
@@ -102,10 +93,7 @@ fn hcci_auto_ignition() {
     let pmax = metric(&r, "Cylinder", "peak pressure");
     let p_cv_ref = p_ign * (n_prod / n_reac) * (tmax / t_ign);
     // 10% tolerance accounts for finite crank rotation (~2.9 deg ATDC) and wall heat loss during burn
-    assert!(
-        rel(pmax, p_cv_ref) < 0.10,
-        "peak pressure {pmax:.2} bar vs constant-volume ideal-gas closure {p_cv_ref:.2} bar"
-    );
+    assert_rel_below(pmax, p_cv_ref, 0.10, "peak pressure vs constant-volume ideal-gas closure [bar]");
 
     // 4. Combustion efficiency, HCCI phasing, Otto efficiency ceiling, and IMEP-work identity
     let q_rel = metric(&r, "Cylinder", "fuel energy released per cycle");
@@ -130,6 +118,6 @@ fn hcci_auto_ignition() {
     let imep_bar = metric(&r, "Cylinder", "IMEP (net, last cycle)");
     let work_j = metric(&r, "Cylinder", "indicated work per cycle");
     let v_disp = 0.25 * PI * 0.086_f64.powi(2) * 0.086;
-    assert!(rel(imep_pa * v_disp, work_j) < 1e-3, "IMEP*V_d = {:.3} J vs work {work_j:.3} J", imep_pa * v_disp);
+    assert_rel_below(imep_pa * v_disp, work_j, 1e-3, "IMEP*V_d vs work");
     assert!(imep_bar > 2.5 && imep_bar < 5.0, "HCCI net IMEP {imep_bar:.3} bar outside [2.5, 5.0] bar");
 }

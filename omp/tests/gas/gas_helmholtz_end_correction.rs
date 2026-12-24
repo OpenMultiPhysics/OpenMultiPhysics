@@ -61,13 +61,9 @@ fn helmholtz_frequency_with_and_without_neck_end_corrections() {
     let f_th = |l_eff: f64| c / (2.0 * std::f64::consts::PI) * (a / l_eff * (1.0 / V + 1.0 / V_R)).sqrt();
     let l_on = NECK_L + (0.85 + 0.61) * r_neck;
     let (f_on, f_off) = (ring_frequency(true), ring_frequency(false));
-    assert!(rel(f_on, f_th(l_on)) < 0.02, "with end corrections: {f_on} Hz vs {} Hz (L_eff = {l_on} m)", f_th(l_on));
-    assert!(
-        rel(f_off, f_th(NECK_L)) < 0.02,
-        "without end corrections: {f_off} Hz vs {} Hz (L_eff = {NECK_L} m)",
-        f_th(NECK_L)
-    );
+    assert_rel_below(f_on, f_th(l_on), 0.02, &format!("with end corrections [Hz] (L_eff = {l_on} m)"));
+    assert_rel_below(f_off, f_th(NECK_L), 0.02, &format!("without end corrections [Hz] (L_eff = {NECK_L} m)"));
     let ratio = f_off / f_on;
     let ratio_ref = (l_on / NECK_L).sqrt();
-    assert!(rel(ratio, ratio_ref) < 0.015, "f_off/f_on = {ratio} vs √(L_eff/L) = {ratio_ref}");
+    assert_rel_below(ratio, ratio_ref, 0.015, "f_off/f_on vs √(L_eff/L)");
 }

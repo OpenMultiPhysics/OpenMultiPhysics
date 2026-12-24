@@ -60,7 +60,7 @@ fn pipe_flow_with_friction_and_exit_loss() {
     let u = (dp / ((fd * l / d + 1.0) * 0.5 * rho)).sqrt();
     let area = 0.25 * std::f64::consts::PI * d * d;
     let md = last(&r, "Pipe", "mass flow a");
-    assert!(rel(md, rho * u * area) < 0.03, "mass flow {md} kg/s vs {} kg/s (u = {u} m/s)", rho * u * area);
+    assert_rel_below(md, rho * u * area, 0.03, &format!("mass flow vs ρ·u·A [kg/s] (u = {u} m/s)"));
     // steady: the same flow leaves at end b
-    assert!(rel(last(&r, "Pipe", "mass flow b"), md) < 0.005);
+    assert_rel_below(last(&r, "Pipe", "mass flow b"), md, 0.005, "mass flow at end b vs end a [kg/s]");
 }

@@ -45,8 +45,8 @@ fn reflected_shock_pressure_at_a_closed_end() {
     let p2 = 0.5 * (lo + hi);
     // the shock leaves the wall at ≈ 270 m/s: the probe 0.1 m from the wall is behind it after ≈ 0.4 ms
     let pr = last(&r, "Pipe", "pressure @ 0.9 m");
-    assert!(rel(pr, p2) < 0.015, "pressure behind the reflected shock {pr} Pa vs {p2} Pa");
-    assert!(rel(last(&r, "Pipe", "pressure b"), p2) < 0.015, "wall pressure {} Pa", last(&r, "Pipe", "pressure b"));
+    assert_rel_below(pr, p2, 0.015, "pressure behind the reflected shock");
+    assert_rel_below(last(&r, "Pipe", "pressure b"), p2, 0.015, "wall pressure");
     assert!(
         last(&r, "Pipe", "velocity b").abs() < 5.0,
         "gas at the wall at rest: {} m/s",

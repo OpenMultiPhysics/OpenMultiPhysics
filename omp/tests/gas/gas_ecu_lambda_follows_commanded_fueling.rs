@@ -49,16 +49,18 @@ fn commanded_equivalence_ratio_scales_the_fuel_of_the_charge_and_the_lambda_read
         f_lean > 5.0 && l_lean > 0.5 && e_lean > 100.0,
         "lean run: fuel {f_lean} mg, lambda {l_lean}, supplied energy {e_lean} J"
     );
-    assert!(
-        rel(f_rich / f_lean, 1.1 / 0.9) < 0.015,
-        "ECU fuel per cycle {f_lean} → {f_rich} mg, ratio {} vs 1.1/0.9",
-        f_rich / f_lean
+    assert_rel_below(
+        f_rich / f_lean,
+        1.1 / 0.9,
+        0.015,
+        &format!("ECU fuel per cycle {f_lean} → {f_rich} mg, ratio vs 1.1/0.9"),
     );
-    assert!(rel(l_lean / l_rich, 1.1 / 0.9) < 0.03, "lambda {l_lean} → {l_rich}, ratio {} vs 1.1/0.9", l_lean / l_rich);
-    assert!(
-        rel(e_rich / e_lean, 1.1 / 0.9) < 0.02,
-        "fuel energy of the charge {e_lean} → {e_rich} J, ratio {} vs 1.1/0.9",
-        e_rich / e_lean
+    assert_rel_below(l_lean / l_rich, 1.1 / 0.9, 0.03, &format!("lambda {l_lean} → {l_rich}, ratio vs 1.1/0.9"));
+    assert_rel_below(
+        e_rich / e_lean,
+        1.1 / 0.9,
+        0.02,
+        &format!("fuel energy of the charge {e_lean} → {e_rich} J, ratio vs 1.1/0.9"),
     );
     assert!(
         l_lean * 0.9 > 0.85 && l_lean * 0.9 < 1.15 && l_rich * 1.1 > 0.85 && l_rich * 1.1 < 1.15,

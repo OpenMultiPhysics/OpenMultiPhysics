@@ -60,10 +60,10 @@ fn air_transport_properties_match_the_table_and_the_prandtl_identity() {
     assert_eq!(t.len(), 8);
     for k in 0..8 {
         assert!((t[k] - table_t[k]).abs() < 1e-6, "sweep point {} K vs {} K", t[k], table_t[k]);
-        assert!(rel(mu[k], table_mu[k]) < 0.02, "μ({} K) = {:.4e} Pa·s vs table {:.4e}", t[k], mu[k], table_mu[k]);
-        assert!(rel(lam[k], table_lam[k]) < 0.05, "λ({} K) = {:.4e} W/m·K vs table {:.4e}", t[k], lam[k], table_lam[k]);
-        assert!(rel(pr[k], table_pr[k]) < 0.05, "Pr({} K) = {:.4} vs table {}", t[k], pr[k], table_pr[k]);
-        assert!(rel(nu[k] / al[k], pr[k]) < 1e-6, "ν/α at {} K = {} vs Pr = {}", t[k], nu[k] / al[k], pr[k]);
+        assert_rel_below(mu[k], table_mu[k], 0.02, &format!("μ({} K) vs table [Pa·s]", t[k]));
+        assert_rel_below(lam[k], table_lam[k], 0.05, &format!("λ({} K) vs table [W/m·K]", t[k]));
+        assert_rel_below(pr[k], table_pr[k], 0.05, &format!("Pr({} K) vs table", t[k]));
+        assert_rel_below(nu[k] / al[k], pr[k], 1e-6, &format!("ν/α at {} K vs Pr", t[k]));
     }
     // μ ∝ T^n: least-squares slope of ln μ over ln T
     let (lx, ly): (Vec<f64>, Vec<f64>) = t.iter().zip(&mu).map(|(a, b)| (a.ln(), b.ln())).unzip();

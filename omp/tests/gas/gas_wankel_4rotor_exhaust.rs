@@ -72,12 +72,11 @@ fn wankel_4rotor_tuned_exhaust_wot_sweep_orders_and_dyno_law() {
     let t_dyno = channel(&r, "WaterBrakeDyno", "applied torque");
     let i_peak = rpm.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
     let expected_t = -3.5e-4 * omega[i_peak] * omega[i_peak].abs();
-    assert!(
-        rel(t_dyno[i_peak], expected_t) < 0.02,
-        "dyno torque {:.2} N·m vs quadratic law {:.2} N·m at {:.0} rpm",
+    assert_rel_below(
         t_dyno[i_peak],
         expected_t,
-        rpm[i_peak]
+        0.02,
+        &format!("dyno torque vs quadratic law at {:.0} rpm", rpm[i_peak]),
     );
 
     // Housing thermal node absorbs Woschni wall heat
@@ -117,8 +116,10 @@ fn wankel_4rotor_tuned_exhaust_wot_sweep_orders_and_dyno_law() {
             best_f = f;
         }
     }
-    assert!(
-        rel(best_f, f_4th) < 0.06,
-        "dominant WOT exhaust tone {best_f:.1} Hz vs 4th-order fundamental 4*RPM/60 = {f_4th:.1} Hz (mean RPM {rpm_win:.0})"
+    assert_rel_below(
+        best_f,
+        f_4th,
+        0.06,
+        &format!("dominant WOT exhaust tone vs 4th-order fundamental 4*RPM/60 [Hz] (mean RPM {rpm_win:.0})"),
     );
 }

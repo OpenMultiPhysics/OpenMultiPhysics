@@ -20,7 +20,8 @@ use std::collections::BTreeMap;
 ///   screens each activated layer against the 40 µm powder layer (`recoater_collision_risk = 1` if
 ///   upward curl reaches or exceeds 40 µm).
 /// - Fixed-point geometric pre-distortion compensation (4 iterations, α = 1.0): converges
-///   `compensated_max_error` down by > 2 orders of magnitude relative to uncompensated `max_displacement`.
+///   `compensated_max_error` down by > 2 orders of magnitude relative to uncompensated `max_displacement`
+///   (a linear model without scatter; hardware improves shape error by a much smaller factor).
 pub fn build() -> Project {
     let mut b = B::new(
         "LPBF metal printer - layer-birth inherent strain, recoater clearance & compensation (cases)",
@@ -36,7 +37,9 @@ pub fn build() -> Project {
          Case 1 (preheated low-stress scan ε*_xx = −0.002). Analytic checks (Keller & Ploshikhin \
          2014; Liang et al. 2018): released distortion and von Mises stress scale by 2.5× between \
          cases, `recoater_min_clearance = 40 µm − recoater_max_upward` directly flags blade-crash \
-         margin, and 4 compensation iterations reduce `compensated_max_error` by > 100×.",
+         margin, and 4 compensation iterations reduce `compensated_max_error` by > 100×. That is the fixed point \
+         of a linear model without process scatter; a real machine typically improves shape error only by a \
+         small factor (of order 2 to 5).",
     );
 
     if let Some(ti) = find_builtin_material("ti_6al_4v") {

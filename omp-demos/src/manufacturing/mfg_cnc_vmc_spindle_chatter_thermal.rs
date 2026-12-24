@@ -3,15 +3,59 @@ use omp_core::geom::asset_kit::build_kit_asset;
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
 use omp_cad::{SizePreset, Transform3D};
 use std::collections::BTreeMap;
+use BoolOpOrMod::{Subtract, Union};
+
+/// Al 6061 block with the slot the end mill has cut from its +X edge and two step clamps that hold it on the table.
+/// Body frame at the block centre; the tool enters the slot `8 mm` below the top face.
+fn workpiece_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let cyl = |x: f64, y: f64, z0: f64, z1: f64, r: f64| GeomOp::Cylinder {
+        a: pv3([x, y, z0]),
+        b: pv3([x, y, z1]),
+        radius: pnum(r),
+    };
+    let mut ops = vec![
+        ("Block", Union, bx([0.0, 0.0, 0.0], [0.24, 0.14, 0.060])),
+        ("Milled slot", Subtract, bx([0.055, 0.0, 0.032], [0.134, 0.026, 0.02])),
+        ("Slot end", Subtract, cyl(-0.012, 0.0, 0.022, 0.042, 0.013)),
+    ];
+    for (side, y) in [(1.0, 0.045), (-1.0, -0.045)] {
+        ops.push(("Clamp heel", Union, bx([side * 0.1525, y, 0.0], [0.025, 0.03, 0.06])));
+        ops.push(("Clamp bar", Union, bx([side * 0.135, y, 0.036], [0.06, 0.03, 0.013])));
+        ops.push(("Clamp bolt", Union, cyl(side * 0.132, y, 0.035, 0.062, 0.008)));
+    }
+    cad_csg("WorkpieceBlock", ops)
+}
+
+/// Four-flute end mill in its collet nut: 24 mm diameter, 90 mm long, centred on the body frame.
+fn end_mill_asset() -> GeometryAsset {
+    let cyl = |x: f64, y: f64, z0: f64, z1: f64, r: f64| GeomOp::Cylinder {
+        a: pv3([x, y, z0]),
+        b: pv3([x, y, z1]),
+        radius: pnum(r),
+    };
+    let mut ops = vec![
+        ("Cutter body", Union, cyl(0.0, 0.0, -0.045, 0.045, 0.012)),
+        ("Collet nut", Union, cyl(0.0, 0.0, 0.027, 0.045, 0.021)),
+    ];
+    for (x, y) in [(0.0125, 0.0), (0.0, 0.0125), (-0.0125, 0.0), (0.0, -0.0125)] {
+        ops.push(("Flute", Subtract, cyl(x, y, -0.046, -0.004, 0.0048)));
+    }
+    cad_csg("SpindleTip", ops)
+}
 
 /// 3-axis CNC vertical machining center (`cnc_vertical_machining_centre` FabKit OpenUSD
 /// SimReady rigid-body/joint hierarchy, with offline fallback to `cnc_vmc_3axis`) combining:
 /// 1. 2-DOF spindle tool-tip dynamics with mechanistic Kienzle cutting force and exact
 ///    tooth-passing regenerative delay (`ctl_delay`) + out-of-cut saturation (`ctl_saturate`),
 ///    comparing Case 0 (stable cut a_p = 1.0 mm < a_lim) vs Case 1 (chatter a_p = 3.0 mm > a_lim).
-/// 2. X-axis ballscrew servo feed tracking (`ctl_pid` + `motor_lin`) driving the real FabKit
+/// 2. X-axis ballscrew PD servo feed tracking (`ctl_pid` + `motor_lin`) driving the real FabKit
 ///    `Table` (28.45 kg) along its `Saddle` prismatic guideway while the real `Spindle` spins at
-///    5172 rpm (541.6 rad/s).
+///    the case speed `omega_s` (5172 rpm, or 3774 rpm in case 2).
 /// 3. Live speed- and cutting-force-driven spindle bearing friction thermal-growth network
 ///    (`SpindleSpeedSens` + `CutForceMag` -> `BearingPowerCalc` -> `BearingHeatAct` -> `BearingLoss`
 ///    -> `SpindleHousing` -> `CoolantJacket`). The housing temperature is fed back through
@@ -31,53 +75,47 @@ use std::collections::BTreeMap;
 ///     x_ss = a·K_f·h_0 / k_x = 5.0 µm and y_ss = a·K_t·h_0 / k_y = 12.5 µm (h_0 = 0.10 mm/tooth).
 ///   * Case 1 (a_p = 3.0 mm > 1.66 mm, a·K_f = 7.5×10⁵ N/m): regenerative instability grows at
 ///     f_c ≈ 262 Hz into an out-of-cut chatter limit cycle (> 100 µm peak-to-peak).
+///   * Case 2 (a_p = 3.0 mm, 3774 rpm: tooth passing 251.6 Hz = f_nx): the first stability pocket;
+///     the cut stays stable at three times the depth of case 0.
 /// - Spindle bearing contact thermal-growth network: live Palmgren-type friction power
 ///   P_brg = |ω|·(0.28 + 0.0006·√(F_x² + F_y²)) gives ~177 W during the Case 0 stable cut (F_r ≈ 79 N,
 ///   ΔT(0.15 s) ≈ 9.4 K, ΔT_ss ≈ 9.9 K for C = 0.90 J/K, h·A = 18 W/K, τ = 0.050 s) and spikes
 ///   significantly higher during Case 1 chatter.
-/// - X-axis ballscrew PID servo tracks a 0 -> 12.0 mm feed ramp (0..0.07 s) and settles cleanly to
-///   12.00 mm during the 0.07..0.15 s hold (`|err| < 0.1 mm`).
+/// - X-axis ballscrew PD servo (no integral action, which overshot by 1 mm) tracks a 0 -> 12.0 mm
+///   feed ramp (0..0.07 s) and settles to 12.00 mm (`|err| < 0.1 mm` from 0.12 s).
 pub fn build() -> Project {
     // Spindle speed, flute count and the exact tooth-passing delay tau = 60 / (rpm * flutes).
-    let spindle_rpm = 5172.0_f64;
     let flutes = 4.0_f64;
-    let spindle_w = spindle_rpm * std::f64::consts::TAU / 60.0;
-    let tau_tooth = 60.0 / (spindle_rpm * flutes);
+    let rpm_to_rad_s = std::f64::consts::TAU / 60.0;
+    // Spindle speed of the nominal case; the third case runs at the first stability pocket (3774 rpm).
+    let spindle_w = 5172.0 * rpm_to_rad_s;
     // Thermal growth of the spindle nose: dZ = alpha * L * (T_brg - T_0) added to the axial depth of cut.
     let alpha_l = 12.0e-6 * 0.30;
     let mut b = B::new(
         "CNC VMC spindle regenerative chatter, ballscrew servo & thermal growth (cases)",
-        "Multiphysics 3-axis CNC vertical machining center built on the articulated FabKit \
-         `cnc_vertical_machining_centre` OpenUSD SimReady rigid-body hierarchy (offline fallback: \
-         parametric `cnc_vmc_3axis`). Top lane: mechanistic Altintas–Budak / Kienzle regenerative \
-         chatter feedback loop (`TipXSens` -> `ToothDelay` τ = 60/(rpm·flutes) = 2.90 ms for 4 flutes at 5172 rpm -> \
-         `ChipThick` h(t) = h_0 − x(t) + x(t−τ) -> `CutEngage` max(0, h) -> `CutForceX`/`CutForceY` \
-         -> `CutLoadX`/`CutLoadY`) acting on a 2-DOF flexible carbide endmill `SpindleTip` \
-         (springs and planar guide mounted on the FabKit `SpindleHead`; the cutting force F = K·(a_p + dZ)·h \
-         includes the spindle thermal growth dZ = α·L·(T_housing − T_0), α = 12e-6 /K, L = 0.30 m, \
-         i.e. ≈ 34 µm after 0.15 s in Case 0) \
-         (m = 2.0 kg, k_x = 5.0 MN/m, k_y = 6.0 MN/m, ζ = 0.04, f_nx = 251.6 Hz) seated directly \
-         beneath the raised FabKit `Spindle` nose (541.6 rad/s = 5172 rpm) and engaging an Al 6061 \
-         `WorkpieceBlock` clamped to `Table`. Middle lane: X-axis ballscrew PID servo (`FeedMotor` \
-         + `FeedPid`) tracking a 0 -> 12.0 mm feed ramp (0..0.07 s) and settling cleanly at 12.0 mm \
-         by t = 0.15 s directly on `Table` (28.45 kg). Bottom lane: live spindle bearing friction \
-         power P_brg = |ω|·(0.28 + 0.0006·√(F_x² + F_y²)) driven from live spindle speed and \
-         resultant cutting force (`SpindleSpeedSens` + `CutForceMag` -> `BearingPowerCalc` -> \
-         `BearingHeatAct` -> `BearingLoss`) warming the local bearing-race thermal mass \
-         `SpindleHousing` (C = 0.90 J/K) against jacket coolant (h·A = 18 W/K, τ = 0.050 s); its \
-         temperature is read back by `HousingTempSens` into the cutting-force gain. The \
-         surrounding VMC enclosure and locked column/saddle axes serve as moving kinematic scenery \
-         around the active Table servo and 2-DOF SpindleTip chatter assembly. Analytic checks \
-         (Altintas & Budak 1995): critical axial depth of cut is a_lim = 2·k_x·ζ·(1+ζ)/K_f = 1.66 mm \
-         (K_f = 250 MPa, K_t = 750 MPa). Case 0 (a_p = 1.0 mm < a_lim) decays to steady deflection \
-         x_ss = 5.0 µm (≈ 5.2 µm with the thermal growth), y_ss = 12.5 µm (P_brg ≈ 177 W, ΔT(0.15 s) ≈ 9.4 K); Case 1 (a_p = 3.0 mm > a_lim) \
-         erupts into self-excited regenerative chatter near f_c ≈ 262 Hz with elevated bearing heat.",
+        "At what depth of cut and spindle speed does a milling cut start to chatter, and how much does the \
+         warming spindle deepen the cut? Three cases show a stable cut, chatter, and a stable cut three times \
+         as deep at a better speed (`SpindleTip | position x`, `SpindleHousing | temperature`). Model: a \
+         flexible end mill `SpindleTip` (m = 2.0 kg, k_x = 5.0 MN/m, k_y = 6.0 MN/m, ζ = 0.04, \
+         f_nx = 251.6 Hz) under the FabKit `cnc_vertical_machining_centre` spindle (offline fallback: \
+         parametric `cnc_vmc_3axis`), with the Altintas–Budak / Kienzle regenerative loop `TipXSens` -> \
+         `ToothDelay` τ = 60/(rpm·4 flutes) -> `ChipThick` h = h₀ − x(t) + x(t−τ) -> `CutForceX`/`CutForceY` \
+         (K_f = 250 MPa, K_t = 750 MPa); an X ballscrew PD servo moves `Table` 12 mm in 0.07 s (settles \
+         within 0.1 mm by 0.12 s); bearing friction P = |ω|·(0.28 + 0.0006·√(F_x² + F_y²)) heats \
+         `SpindleHousing`, cooled with h·A = 18 W/K, and its growth dZ = α·L·(T − T₀) (α = 12e-6 /K, \
+         L = 0.30 m) is added to a_p. The housing heat capacity (0.90 J/K) is about 1000 times smaller \
+         than a real housing so that the thermal steady state is reached within the run: read the growth \
+         (≈ 34 µm in case 0) as the steady value. Analytic checks (Altintas & Budak 1995): smallest critical \
+         depth a_lim = 2·k_x·ζ·(1+ζ)/K_f = 1.66 mm. Case 0 (1.0 mm, 5172 rpm) settles to x = 5.0 µm \
+         (run 5.5 µm with growth), y = 12.5 µm (run 12.9 µm), P ≈ 178 W, ΔT ≈ 9.4 K. Case 1 (3.0 mm) \
+         chatters near 262 Hz with more than 1 mm peak to peak. Case 2 (3.0 mm, 3774 rpm: tooth passing \
+         251.6 Hz = f_nx, so successive chip waves are in phase) stays stable with x ≈ 15 µm and y ≈ 38 µm.",
     );
 
     b.note(
         40.0,
         -40.0,
-        "Top: 2-DOF spindle regenerative chatter (a_lim = 1.66 mm; Case 0 stable 1 mm vs Case 1 chatter 3 mm). Mid: ballscrew X-servo. Bot: spindle thermal growth.",
+        "Top: 2-DOF spindle regenerative chatter (a_lim = 1.66 mm; 1 mm stable, 3 mm chatter, 3 mm stable at 3774 rpm). Mid: ballscrew X-servo. Bot: spindle thermal growth.",
     );
 
     // Try merging the real FabKit OpenUSD SimReady 3-axis VMC rigid-body & joint hierarchy.
@@ -126,9 +164,13 @@ pub fn build() -> Project {
         }
 
         // Spin real FabKit Spindle at 5172 rpm (541.6 rad/s) with matching initial angvel.
-        fk.set_motor(&mut b.p, "Spindle", "Speed", FnSpec::Const { v: spindle_w });
+        if let Some(cid) = fk.set_motor(&mut b.p, "Spindle", "Speed", FnSpec::Const { v: spindle_w })
+            && let Some(c) = b.p.comp_mut(cid)
+        {
+            c.fn_exprs.insert("fn.const.v".into(), "omega_s".into());
+        }
         if let Some(sp_id) = fk.body("Spindle") {
-            b.p.set(sp_id, "angvel", v3(0.0, 0.0, spindle_w));
+            b.p.set(sp_id, "angvel", Value::Param("0; 0; omega_s".into()));
         }
 
         // Mount an Al 6061-T6 WorkpieceBlock flush on Table top (Z = [1.012, 1.072] m).
@@ -139,13 +181,14 @@ pub fn build() -> Project {
                 460.0,
                 560.0,
                 &[
-                    ("mass_mode", ch("Given mass and inertia")),
+                    ("mass_mode", ch("Given mass, COM and inertia")),
                     ("mass", n(2.5)),
+                    ("com", v3(0.0, 0.0, 0.0)),
                     ("inertia", v3(0.01, 0.01, 0.015)),
                     ("pos", v3(0.0, 0.0, 1.042)),
                 ],
             );
-            b.set_geom(wp, box_asset("WorkpieceBlock", [0.0; 3], [0.24, 0.14, 0.060], [0.0; 3]));
+            b.set_geom(wp, workpiece_asset());
             if let Some(c) = b.p.comp_mut(wp) {
                 c.material = Some("al_6061_t6".into());
             }
@@ -177,12 +220,16 @@ pub fn build() -> Project {
         "SpindleTip",
         460.0,
         260.0,
+        // mass 2.0 kg with the inertia of a 24 mm x 90 mm cylinder, centred on the frame
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(2.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(1.422e-3, 1.422e-3, 1.44e-4)),
             ("pos", v3(tip_pos[0], tip_pos[1], tip_pos[2])),
         ],
     );
-    b.set_geom(tip, cyl_asset("SpindleTip", [0.0, 0.0, -0.045], [0.0, 0.0, 0.045], 0.012));
+    b.set_geom(tip, end_mill_asset());
     if let Some(c) = b.p.comp_mut(tip) {
         c.material = Some("steel_aisi304".into());
     }
@@ -285,7 +332,7 @@ pub fn build() -> Project {
         "ToothDelay",
         240.0,
         10.0,
-        &[("tau", n(tau_tooth)), ("y0", n(0.0))],
+        &[("tau", Value::Param(format!("2 * pi / ({flutes} * omega_s)"))), ("y0", n(0.0))],
     );
     let chip = b.add(
         "ctl_sum",
@@ -413,8 +460,8 @@ pub fn build() -> Project {
                 ("sp", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.07, 0.012], [0.15, 0.012]] })),
                 ("target", txt("FeedMotor | fn")),
                 ("kp", n(3.2e5 * mass_scale)),
-                ("ki", n(1.6e6 * mass_scale)),
-                ("kd", n(4.5e3 * mass_scale)),
+                ("ki", n(0.0)),
+                ("kd", n(6.5e3 * mass_scale)),
                 ("kd_tau", n(5.0e-4)),
                 ("u_min", n(-6000.0)),
                 ("u_max", n(6000.0)),
@@ -457,8 +504,8 @@ pub fn build() -> Project {
                 ("sp", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.07, 0.012], [0.15, 0.012]] })),
                 ("target", txt("TableDrive | fn")),
                 ("kp", n(3.2e5)),
-                ("ki", n(1.6e6)),
-                ("kd", n(4.5e3)),
+                ("ki", n(0.0)),
+                ("kd", n(6.5e3)),
                 ("kd_tau", n(5.0e-4)),
                 ("u_min", n(-6000.0)),
                 ("u_max", n(6000.0)),
@@ -481,8 +528,12 @@ pub fn build() -> Project {
     let speed_meas = if fabkit.as_ref().and_then(|fk| fk.body("Spindle")).is_some() {
         "Spindle | angular velocity z"
     } else {
-        let sp_sh = b.add("shaft", "SpindleShaft", 80.0, 560.0, &[("inertia", n(0.005)), ("speed0", n(spindle_w))]);
+        let speed0 = ("speed0", Value::Param("omega_s".into()));
+        let sp_sh = b.add("shaft", "SpindleShaft", 80.0, 560.0, &[("inertia", n(0.005)), speed0]);
         let sp_drv = b.add("motor_speed", "SpindleDrive", 80.0, 660.0, &[("speed", fc(spindle_w))]);
+        if let Some(c) = b.p.comp_mut(sp_drv) {
+            c.fn_exprs.insert("speed.const.v".into(), "omega_s".into());
+        }
         b.con(sp_drv, "out", sp_sh, "shaft");
         "SpindleShaft | speed"
     };
@@ -491,7 +542,12 @@ pub fn build() -> Project {
         "SpindleSpeedSens",
         860.0,
         240.0,
-        &[("meas", txt(speed_meas)), ("scale", n(1.0)), ("offset", n(0.0)), ("default_val", n(spindle_w))],
+        &[
+            ("meas", txt(speed_meas)),
+            ("scale", n(1.0)),
+            ("offset", n(0.0)),
+            ("default_val", Value::Param("omega_s".into())),
+        ],
     );
     let cut_mag = b.add("ctl_math", "CutForceMag", 860.0, 340.0, &[("op", ch("Hypot"))]);
     let brg_pwr = b.add(
@@ -539,15 +595,24 @@ pub fn build() -> Project {
     b.con(jacket, "surface", housing, "node");
 
     b.p.cases.cases = vec![
-        Case::new("Stable cut (a_p = 1.0 mm < a_lim = 1.66 mm)"),
-        Case::new("Regenerative chatter (a_p = 3.0 mm > a_lim)"),
+        Case::new("Stable cut (5172 rpm, a_p = 1.0 mm < a_lim = 1.66 mm)"),
+        Case::new("Regenerative chatter (5172 rpm, a_p = 3.0 mm > a_lim)"),
+        Case::new("Stability pocket (3774 rpm, a_p = 3.0 mm)"),
     ];
-    b.p.cases.params = vec![CaseParam {
-        name: "a_p".into(),
-        unit: "m".into(),
-        description: "axial depth of cut a_p (cutting force F = K * (a_p + thermal growth) * h)".into(),
-        values: vec![1.0e-3, 3.0e-3],
-    }];
+    b.p.cases.params = vec![
+        CaseParam {
+            name: "a_p".into(),
+            unit: "m".into(),
+            description: "axial depth of cut a_p (cutting force F = K * (a_p + thermal growth) * h)".into(),
+            values: vec![1.0e-3, 3.0e-3, 3.0e-3],
+        },
+        CaseParam {
+            name: "omega_s".into(),
+            unit: "rad/s".into(),
+            description: "spindle speed (sets the tooth-passing delay 2 pi / (4 omega_s))".into(),
+            values: vec![spindle_w, spindle_w, 3774.0 * rpm_to_rad_s],
+        },
+    ];
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

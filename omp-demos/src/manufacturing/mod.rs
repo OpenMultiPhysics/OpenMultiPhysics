@@ -6,7 +6,7 @@ crate::demo_group! {
     mfg_bolted_flange_step_assembly: "3D", "Manufacturing", "Bolted raised-face pipe flange - pretension and joint diagram", "";
     mfg_cnc_vmc_spindle_chatter_thermal: "0D+3D", "Manufacturing", "CNC VMC spindle regenerative chatter, ballscrew servo & thermal growth (cases)", "", Advanced;
     mfg_cnc_lathe_turning_forces: "0D+1D+3D", "Manufacturing", "CNC slant-bed lathe - Kienzle turning forces, shaft deflection & spindle power", "";
-    mfg_mpm_orthogonal_chip_cutting: "3D", "Manufacturing", "MPM orthogonal metal cutting - chip formation and Merchant shear-plane force", "", Advanced;
+    mfg_mpm_orthogonal_chip_cutting: "3D", "Manufacturing", "MPM orthogonal chip cutting of a soft model material - Merchant shear-plane estimate", "", Advanced;
     mfg_fibre_laser_cutting_distortion: "3D", "Manufacturing", "Fiber laser sheet cutting - Gaussian HAZ width and thermal warpage (cases)", "";
     mfg_waam_robot_cell_deposition: "3D", "Manufacturing", "WAAM robotic multi-pass deposition - interpass cooling and distortion (cases)", "", Advanced;
     mfg_lpbf_metal_printer_multiphysics: "3D", "Manufacturing", "LPBF metal printer - layer-birth inherent strain, recoater clearance & compensation (cases)", "", Advanced;

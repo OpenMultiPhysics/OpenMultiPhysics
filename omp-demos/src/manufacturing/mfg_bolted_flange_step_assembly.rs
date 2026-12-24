@@ -1,8 +1,58 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 use omp_core::geom::asset_kit::build_kit_asset;
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
 use omp_cad::{SizePreset, Transform3D};
 use std::collections::BTreeMap;
+
+/// Width across flats of the M16-class hex nuts drawn on the stud.
+const NUT_AF: f64 = 0.027;
+
+/// A hexagonal prism of width `NUT_AF` across flats about the axis through `(x, y)`, from `z0` to `z1`,
+/// as three rectangles turned by 60 degrees.
+fn hex_prism(x: f64, y: f64, z0: f64, z1: f64) -> [GeomOp; 3] {
+    [0.0, 60.0, 120.0].map(|turn| GeomOp::Box {
+        center: pv3([x, y, 0.5 * (z0 + z1)]),
+        size: pv3([NUT_AF / 3f64.sqrt(), NUT_AF, z1 - z0]),
+        rot_deg: pv3([0.0, 0.0, turn]),
+    })
+}
+
+fn disc(x: f64, y: f64, z0: f64, z1: f64, r: f64) -> GeomOp {
+    GeomOp::Cylinder { a: pv3([x, y, z0]), b: pv3([x, y, z1]), radius: pnum(r) }
+}
+
+/// Upper washer, nut and thread protrusion cap on the end of the stud. Body frame at the stud end `z = 0.080`;
+/// the washer sits on the pipe flange face 21 mm below it.
+fn upper_nut_asset() -> GeometryAsset {
+    let mut ops = vec![("Washer", Union, disc(0.0, 0.0, -0.021, -0.018, 0.017))];
+    for hex in hex_prism(0.0, 0.0, -0.019, 0.0) {
+        ops.push(("Hex nut", Union, hex));
+    }
+    ops.push(("Stud bore", Subtract, disc(0.0, 0.0, -0.022, 0.0, 0.0102)));
+    ops.push(("End cap", Union, disc(0.0, 0.0, 0.0, 0.006, 0.0125)));
+    cad_csg("FlangeHub", ops)
+}
+
+/// Weld-neck mating flange with its eight bolt holes, and the washer and nut under the stud's hole (at +X).
+/// Body frame 13 mm below the joint face; the bolt circle radius is 62 mm.
+fn mating_flange_asset() -> GeometryAsset {
+    let mut ops = vec![
+        ("Flange plate", Union, disc(0.0, 0.0, -0.005, 0.013, 0.078)),
+        ("Weld neck", Union, disc(0.0, 0.0, -0.037, -0.004, 0.044)),
+        ("Pipe bore", Subtract, disc(0.0, 0.0, -0.04, 0.015, 0.030)),
+    ];
+    for k in 0..8 {
+        let phi = f64::from(k) * std::f64::consts::FRAC_PI_4;
+        ops.push(("Bolt hole", Subtract, disc(0.062 * phi.cos(), 0.062 * phi.sin(), -0.01, 0.02, 0.0102)));
+    }
+    ops.push(("Lower washer", Union, disc(0.062, 0.0, -0.008, -0.005, 0.017)));
+    for hex in hex_prism(0.062, 0.0, -0.027, -0.007) {
+        ops.push(("Lower nut", Union, hex));
+    }
+    ops.push(("Lower nut bore", Subtract, disc(0.062, 0.0, -0.03, 0.0, 0.0102)));
+    cad_csg("LowerMatingFlange", ops)
+}
 
 /// Raised-face bolted pipe flange directly aligned with the FabKit OpenUSD SimReady
 /// `kit_pipe_with_flanges` spool (offline fallback: parametric `bolted_pipe_flange` CAD assembly),
@@ -135,13 +185,16 @@ pub fn build() -> Project {
         "FlangeHub",
         780.0,
         260.0,
+        // mass 2.5 kg with the inertia of a 28 mm x 14 mm disc, centred 1 mm above the stud end
         &[
-            ("mass_mode", ch("Given mass (scaled inertia)")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(2.5)),
+            ("com", v3(0.0, 0.0, 0.001)),
+            ("inertia", v3(1.633e-4, 1.633e-4, 2.45e-4)),
             ("pos", v3(0.007, 0.007, 0.080)),
         ],
     );
-    b.set_geom(hub, cyl_asset("FlangeHub", [0.0, 0.0, -0.006], [0.0, 0.0, 0.008], 0.014));
+    b.set_geom(hub, upper_nut_asset());
     if let Some(c) = b.p.comp_mut(hub) {
         c.material = Some("steel_aisi304".into());
     }
@@ -221,10 +274,7 @@ pub fn build() -> Project {
                 ("pos", v3(-0.055, 0.007, 0.027)),
             ],
         );
-        b.set_geom(
-            mating,
-            cyl_asset("LowerMatingFlange", [0.0, 0.0, -0.013], [0.0, 0.0, 0.013], 0.078),
-        );
+        b.set_geom(mating, mating_flange_asset());
         if let Some(c) = b.p.comp_mut(mating) {
             c.material = Some("steel_s355".into());
         }

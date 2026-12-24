@@ -1,19 +1,11 @@
-//! Flagship Virtual Robotic Welding & Manufacturing Cell (`0D+3D`, `Manufacturing`, `Flagship`).
+//! Flagship virtual robot welding cell (`0D+3D`, `Manufacturing`, `Flagship`).
 //!
-//! Unites 7 real downloaded FabKit OpenUSD SimReady `UsdPhysics` articulated rigid-body & joint
-//! hierarchies (`merge_fabkit_into_project`, with seamless offline parametric CAD fallback when the
-//! local FabKit cache is absent), collision-free 3D overhead dress-pack cable auto-routing
-//! (`route_cable_around_assembly`), Vertex Block Descent deformable cloth uncovering (`vbd_body`),
-//! 6-axis articulated welding robot & 2-station turntable positioner dynamics (`Cell_`), 3D
-//! moving-Goldak thermal welding FEA (`fe_solid` + `heat_source_moving`, nominal vs. mid-seam
-//! arc-loss cases), IEC 61131-3 SFC PLC sequencing with two-channel safety interlock (`ctl_plc`
-//! bound via `bind_plc_io_profile`), synthetic FE-thermal camera + calibrated weld quality
-//! metrology (`sens_camera` + `ctl_vision_measure`), planar-constrained Lifting AMR (`Amr_`,
-//! ~250 kg) with corridor waypoint PD control, 3D floor LiDAR (`sens_lidar`) and 720-ray PL-ICP
-//! scan-matching localization (`ctl_lidar_localize`), MDR accumulation conveyor (`Mdr_`) & vision
-//! inspection reject pusher (`Vis_`), and a dropped M12 steel fastener bolt contact impact source
-//! (`sensor_contact` feeding `omp::audio::synthesize_case_impact_wav`) inside one native
-//! OpenMultiPhysics project.
+//! One 2 s co-simulation of a two-station arc welding cell: seven downloaded FabKit OpenUSD machines
+//! (parametric CAD stand-ins when the local cache is absent), an auto-routed overhead cable, a cloth cover
+//! pulled off the workpiece, a PLC sequence with two-channel safety inputs, a moving heat source on a thin
+//! steel plate (continuous pass against a pass with the arc off for 0.2 s), a thermal-image inspection that
+//! passes the first and rejects the second, a mobile transfer robot localised by its LiDAR, a conveyor with a
+//! reject pusher, and a dropped bolt whose contact force can drive an impact sound.
 //!
 //! FabKit OpenUSD SimReady assets are licensed under CC BY 4.0 (attribution: FabKit).
 use crate::prelude::*;
@@ -29,15 +21,15 @@ use std::collections::BTreeMap;
 // Physical constants (SI)
 const G: f64 = 9.81;
 
-// S355 steel weld plate (100 x 40 x 20 mm -> exact 10 x 4 x 2 = 80 Hex8 elements at h = 10 mm)
-// Seated directly atop Cell_FixtureA (X = [-1.080, 0.240], Y = [-0.111, 0.229], Z_top = 1.021 m)
+// S355 steel weld plate (100 x 40 x 6 mm sheet, 20 x 8 x 1 Hex8 elements at h = 5 mm), on a 14 mm
+// backing block atop Cell_FixtureA (X = [-1.080, 0.240], Y = [-0.111, 0.229], Z_top = 1.021 m)
 // directly beneath the articulated Cell_RobotToolFlange welding trajectory (X = -0.452 -> -0.388).
 const PLATE_LX: f64 = 0.100;
 const PLATE_LY: f64 = 0.040;
-const PLATE_LZ: f64 = 0.020;
+const PLATE_LZ: f64 = 0.006;
 const PLATE_X0: f64 = -0.438;
 const PLATE_YC: f64 = 0.101;
-const PLATE_Z0: f64 = 1.021;
+const PLATE_Z0: f64 = 1.035;
 const PLATE_RHO: f64 = 7850.0;
 const PLATE_K: f64 = 42.0;
 const PLATE_CP: f64 = 500.0;
@@ -233,117 +225,53 @@ fn dress_pack_cable_spec() -> CableRouteSpec {
     }
 }
 
-/// Virtual Robotic Welding & Manufacturing Cell Flagship (`0D+3D`, `Manufacturing`, `Flagship`).
+/// Hand checks (Goldak et al., Metallurgical Transactions B 15, 1984, for the double-ellipsoid source):
 ///
-/// Analytic & engineering verification checks (Goldak et al. 1984; Rosenthal 1946; Chen et al.
-/// 2024; Chen & Medioni 1992; Censi 2008; ISO 10218-2 / ISO 13849-1 / ISO 3691-4 / IEC 61131-3):
-/// 1. **Dropped M12 steel fastener bolt (`Bolt` + `BoltContact` -> impact audio WAV source):**
-///    Released at $t_{\text{drop}} = 0.600\text{ s}$ from clearance $h = 0.450\text{ m}$ above
-///    `FixtureFloor` ($g = 9.81\text{ m/s}^2$, $m = 0.085\text{ kg}$, $e = 0.40$):
-///    - Free-fall duration $\Delta t_{\text{fall}} = \sqrt{2h/g} = 0.3029\text{ s}$,
-///    - First impact time $t_{\text{imp}} = t_{\text{drop}} + \sqrt{2h/g} = 0.9029\text{ s}$,
-///    - Impact speed $v_{\text{imp}} = \sqrt{2gh} = 2.971\text{ m/s}$,
-///    - Rebound height $h_1 = e^2 h = 0.072\text{ m}$ and second impact near $t_2 \approx 1.145\text{ s}$,
-///    - `BoltContact | fn` produces crisp impulses well above the 5 N default threshold of
-///      `omp::audio::synthesize_case_impact_wav`.
-/// 2. **Moving-Goldak 3D thermal welding FEA (`WeldPlate`, 10×4×2 = 80 Hex8, S355 steel):**
-///    - Plate mass $m = \rho L_x L_y L_z = 0.628\text{ kg}$, heat capacity $C_{\text{th}} = m c_p = 314.0\text{ J/K}$.
-///    - Effective arc power $Q_{\text{eff}} = \eta P = 0.85 \times 4800 = 4080\text{ W}$ at
-///      $v = 0.080\text{ m/s}$ (linear heat input $E_l = \eta P / v = 51.0\text{ kJ/m}$).
-///    - **Case 0 (Nominal continuous weld):** $\Delta t_{\text{arc}} = 0.80\text{ s}$ over 64 mm
-///      seam ($E_{\text{in},0} = \eta P \Delta t = 3264\text{ J}$, adiabatic bulk rise
-///      $\Delta \bar{T}_0 = 10.4\text{ K}$, strong localized weld-track heating; `Vis_RejectPusher`
-///      stays retracted at `0.0 m`).
-///    - **Case 1 (Mid-seam arc-loss fault, $P = 0$ over $t \in [1.00, 1.20]\text{ s}$):**
-///      $\Delta t_{\text{arc},1} \approx 0.58\text{ s}$ ($E_{\text{in},1} \approx 2366\text{ J}$,
-///      ~28% energy drop), lower peak/mean temperature, cold mid-seam gap, and `Vis_RejectPusher`
-///      actuates `+0.35 m` during `1.55..1.85 s` to eject the defective part.
-/// 3. **IEC 61131-3 SFC PLC sequence & 7 FabKit OpenUSD machines (`CellPLC`, 10 ms scan, `safety_gate = true`):**
-///    - Deterministic step progression: Step 0 `TarpUncover` ($0\text{–}0.40\text{ s}$) ->
-///      Step 1 `IndexPositioner` ($0.40\text{–}0.70\text{ s}$, `Cell_FixtureB` indexed at
-///      $\pi/3\text{ rad/s}$ by $\Delta\theta = 18.0^\circ$ through the PLC AO `pos_table_speed`; the
-///      robot lower arm / housing / wrist descend onto the seam by prescribed steps) -> Step 2
-///      `WeldPass` ($0.70\text{–}1.50\text{ s}$, PLC AO `arm_shoulder_speed` = 0.07 rad/s drives
-///      `Cell_RobotTurret` through $0.056\text{ rad}$, `cell_WLD_ARC_CMD = 1`) -> Step 3 `VisionInspect`
-///      ($1.50\text{–}1.80\text{ s}$) -> Step 4 `Complete` ($1.80\text{–}2.00\text{ s}$,
-///      `cycle_complete = 1`), with `safety_ok = 1`. The door input is the measured
-///      `Cell_ServiceAccessDoor_2 | angle` (closed below 0.05 rad), the arc power seen by the plate is
-///      read back as `arc_power_fb` (`WeldArc | heat power`); E-stop / light-curtain contacts are
-///      healthy-contact inputs that the `faults` injection can trip into `SafeStop`.
-///    - The moving Goldak arc power table is a pre-scheduled time function aligned with Step 2 (the
-///      moving-source solver is not a PLC-drivable target), so `cell_WLD_ARC_CMD` and the andon / fume
-///      outputs are logged status signals, and `reject_stroke` is the case-defined disposition of the
-///      part (the vision verdict is evaluated after the run and cannot gate a live actuator).
-///    - Downstream `Mdr_` accumulation conveyor advances `Mdr_ProductBox_01` $+0.35\text{ m}$ (prescribed
-///      position) with all six `Mdr_ZoneCard_01..06_RollerDrive` motors spinning at $6.0\text{ rad/s}$
-///      beside the flush-mated `Vis_` vision inspection tunnel.
-/// 4. **VBD cloth tarp uncover, synthetic FE thermal vision, and Lifting AMR 720-ray LiDAR localization:**
-///    - `Tarp` (6×6 cells = 49-vertex cloth resting on the plate top, $m = 0.0706\text{ kg}$) is dragged
-///      clear of the weld zone by `PullBar` (+0.30 m stroke during $0.05\text{–}0.40\text{ s}$, friction 1.0,
-///      `Tarp | com_x` advances from -0.388 m to about +0.016 m (+0.40 m, left edge beyond the plate)
-///      from 0.45 m past 0.70 m).
-///    - `WeldCam` (64×48 RGBA, 2.5 Hz free-running, `render_fe_thermal = true`, `store_raw = true`,
-///      colormap 293..520 K, $d_{\text{cam}} = 0.250\text{ m}$, $\theta_h = 36^\circ$, scale
-///      $s = 2.538\text{ mm/px}$) feeds `WeldVision` (`ctl_vision_measure`, `ThermalHotspot`, ROI on the
-///      plate) whose per-frame `measured_length_mm` / `gap_count` channels are evaluated after the run
-///      (the final-frame metrics at t = 2.0 s see the cooled track, so read the per-frame series; the
-///      torch above the seam and other scene parts also reach the ROI, so the length is a scene
-///      measurement, not a calibrated weld verdict).
-///    - Real FabKit `Amr_LiftingAmr` (~250 kg total mass, planar-constrained on $Z = 0$) tracks a
-///      smooth unobstructed front-aisle waypoint from $(-2.20, -3.10)$ to $(-0.80, -3.10)\text{ m}$
-///      under critically damped PD control ($\omega_n = 4.0\text{ rad/s}$, $\zeta = 0.9$,
-///      $K_p = 4000\text{ N/m}$, $K_d = 1800\text{ N}\cdot\text{s/m}$) with rolling drive wheels
-///      (`Amr_DriveWheel_01/02`, $r = 0.090\text{ m}$, wheel angle prescribed in rolling sync). `AmrLidar` ranges the cell safety fence
-///      and low-profile aisle bollards cleanly as `AmrLocalize` (`ctl_lidar_localize`, 720 rays,
-///      360° PL-ICP) maintains sub-15 mm localization accuracy with 0.85 m fence clearance.
+/// 1. **Heat input.** Effective power `eta P = 0.85 * 4800 = 4080 W` for 0.80 s gives 3264 J; with the arc
+///    off from 1.0 to 1.2 s (0.58 s on) 2366 J. The plate holds `7850 * 0.1 * 0.04 * 0.006 = 0.188 kg`
+///    (94.2 J/K), so the adiabatic mean rise is 34.6 K and 25.1 K; the run, with convection to the air and
+///    the fixture, ends at 33 K and 22 K. The peak of about 650 K is a heating pass well below melting; one
+///    element through the thickness does not resolve a weld pool.
+/// 2. **Inspection.** The overhead thermal camera (64 x 48 pixels, 0.25 m above the plate, 36 deg, colour
+///    scale 293 to 420 K) is evaluated on the plate only. Continuous pass: one hot track of 64 mm (the seam is
+///    64 mm), no gap, accepted. Arc loss: two separate spots, one gap, rejected. The verdict is computed
+///    after the run, so the reject pusher stroke (0 or 0.35 m) is scripted per case to agree with it.
+/// 3. **Dropped M12 bolt.** Released at 0.600 s from 0.45 m: impact at `0.600 + sqrt(2 h / g) = 0.903 s`
+///    with `sqrt(2 g h) = 2.97 m/s`.
+/// 4. **PLC sequence.** Tarp uncover (0 to 0.4 s), positioner index (to 0.7 s), weld pass (to 1.5 s),
+///    inspection (to 1.8 s), complete; the door input is the measured door angle. The heat source runs on a
+///    time table aligned with the weld step, not on a PLC output.
+/// 5. **Mobile robot.** About 1.3 m along the front aisle under PD control; 720-ray LiDAR scan matching keeps
+///    the position error below 10 mm (odometry alone drifts to 21 mm).
 pub fn build() -> Project {
     let dt_fall = (2.0 * BOLT_DROP_H / G).sqrt();
     let t_imp = BOLT_T_DROP + dt_fall;
     let v_imp = (2.0 * G * BOLT_DROP_H).sqrt();
-    let t_imp2 = t_imp + 2.0 * BOLT_REST * dt_fall;
 
-    let plate_mass = PLATE_RHO * PLATE_LX * PLATE_LY * PLATE_LZ;
-    let plate_cth = plate_mass * PLATE_CP;
+    let plate_cth = PLATE_RHO * PLATE_LX * PLATE_LY * PLATE_LZ * PLATE_CP;
     let q_eff = ARC_ETA * ARC_POWER_NOM;
     let e_in_nom = q_eff * ARC_DT_NOM;
     let e_in_drop = q_eff * (ARC_DT_NOM - ARC_DT_DROP);
     let dt_bulk_nom = e_in_nom / plate_cth;
-    let cam_scale_mm_px =
-        1000.0 * 2.0 * CAM_DIST_M * (0.5 * CAM_FOV_DEG).to_radians().tan() / 64.0;
+    let dt_bulk_drop = e_in_drop / plate_cth;
 
     let desc = format!(
-        "Flagship virtual robotic welding and manufacturing cell uniting seven real FabKit OpenUSD \
-         SimReady UsdPhysics hierarchies (robotic_arc_welding_cell_two_station, \
-         kit_sheet_metal_enclosure, andon_stack_light, kit_hmi_panel, mdr_accumulation_conveyor, \
-         vision_inspection_tunnel, and lifting_amr, with automatic offline parametric CAD fallback) \
-         and an auto-routed overhead dress-pack cable harness across seven live multiphysics lanes \
-         (t_end = 2.0 s, dt = 10 ms): (1) IEC 61131-3 SFC PLC supervisor (CellPLC, 10 ms scan, \
-         safety_gate = true, bound via bind_plc_io_profile) sequencing TarpUncover -> IndexPositioner \
-         -> WeldPass -> VisionInspect -> Complete with two-channel E-stop/door interlocks; (2) VBD \
-         cloth tarp uncover (Tarp, 6x6-cell woven cover resting on the weld plate, dragged +0.40 m clear by \
-         PullBar during 0.05..0.40 s); (3) real 6-axis welding robot (`Cell_RobotTurret..RobotToolFlange` lowering \
-         onto `Cell_FixtureA` and tracking the 64 mm weld seam during WeldPass) & 2-station positioner \
-         (`Cell_FixtureB` indexing on the load side) plus live MDR conveyor (`Mdr_ProductBox_01` + \
-         6 roller drives) and vision tunnel reject pusher (`Vis_RejectPusher`, stroke set per case); (4) 3D \
-         moving-Goldak thermal welding FEA (`WeldPlate` seated on `Cell_FixtureA`, 10x4x2 = 80 Hex8 \
-         S355 steel elements, Q_eff = eta*P = {q_eff:.0} W at v = 80 mm/s, Case 0 nominal continuous \
-         64 mm seam vs Case 1 mid-seam arc-loss fault); (5) synthetic overhead FE-thermal camera \
-         (WeldCam, 64x48, 2.5 Hz, render_fe_thermal = true, store_raw = true, pinhole scale \
-         {cam_scale_mm_px:.2} mm/px) + weld-plate ROI colour/thermal segmentation (WeldVision, ThermalHotspot; per-frame length and gap channels, no live actuator gating); \
-         (6) planar-constrained 250 kg Lifting AMR (Amr_LiftingAmr, staged at Y = -3.10 m with \
-         0.85 m clearance south of the welding cell, critically damped corridor PD control, rolling \
-         drive wheels) carrying 3D floor LiDAR (AmrLidar) and 720-ray PL-ICP scan-matching localizer \
-         (AmrLocalize); (7) dropped ISO M12 steel fastener bolt (Bolt, m = {BOLT_MASS:.3} kg, \
-         h = {BOLT_DROP_H:.2} m, e = {BOLT_REST:.2}) released at t_drop = {BOLT_T_DROP:.2} s onto \
-         FixtureFloor with BoltContact (sensor_contact) producing crisp fn impulses for \
-         omp::audio::synthesize_case_impact_wav. Analytic checks: bolt hits FixtureFloor at \
-         t_imp = t_drop + sqrt(2*h/g) = {t_imp:.3} s with v_imp = {v_imp:.3} m/s (second bounce \
-         near t_2 = {t_imp2:.3} s); nominal weld energy E_in = {e_in_nom:.0} J (adiabatic bulk rise \
-         {dt_bulk_nom:.1} K) vs arc-loss fault E_in = {e_in_drop:.0} J (~28% drop, Vis_RejectPusher \
-         strokes +0.35 m in Case 1); CellPLC steps 0 -> 1 -> 2 -> 3 -> 4 with safety_ok = 1 (door angle read from the model; arc power table scheduled to Step 2 and read back as arc_power_fb); \
-         Amr_LiftingAmr transits +1.40 m cleanly along the front aisle with 0.85 m fence clearance \
-         under sub-15 mm PL-ICP localization. The surrounding cell robot, positioner, enclosure, \
-         and conveyor hardware act as synchronized moving scenery alongside the FE weld plate."
+        "Do the sequence, the seam heating, the thermal-image inspection and the transfer robot of a robot \
+welding cell work together? A 2 s run (dt = 10 ms) in two cases: a continuous pass, and a pass with the arc off \
+from 1.0 to 1.2 s. The inspection accepts the first (one hot track of 64 mm) and rejects the second (two \
+separate spots).\n\n\
+Weld: a 100 x 40 x 6 mm structural steel plate with a moving double-ellipsoid heat source (Goldak 1984), \
+{q_eff:.0} W into the plate at 80 mm/s over a 64 mm seam: {e_in_nom:.0} J against {e_in_drop:.0} J with the arc \
+loss (adiabatic mean rise {dt_bulk_nom:.1} K and {dt_bulk_drop:.1} K; the run ends at 33 K and 22 K). The peak \
+of about 650 K is a heating pass below melting; the 5 mm mesh with one layer is not a weld-pool model. An \
+overhead thermal camera (colour scale 293 to 420 K) is evaluated on the plate after the run, so the reject \
+pusher stroke is scripted per case to agree with the verdict.\n\n\
+Around the weld: a PLC sequence (uncover, index, weld, inspect, complete) with two-channel emergency-stop and \
+door inputs; a cloth cover dragged off the plate in the first 0.4 s; the robot arm, positioner and conveyor \
+moving; a mobile transfer robot of about 250 kg whose LiDAR scan matching holds its position error below 10 mm \
+over 1.3 m; and an M12 bolt dropped from {BOLT_DROP_H:.2} m that hits the floor at {t_imp:.3} s with \
+{v_imp:.2} m/s (its contact force can drive an impact sound).\n\n\
+FabKit OpenUSD SimReady assets: CC BY 4.0 (attribution: FabKit)."
     );
 
     let mut b = B::new(
@@ -361,6 +289,17 @@ pub fn build() -> Project {
         "weld_robot_orange",
         "Industrial Safety-Orange Robot Enamel",
         MaterialAppearance { color: [232, 92, 24, 255], metallic: 0.25, roughness: 0.28, ..Default::default() },
+    );
+    b.add_pbr_material("safety_orange",
+        "weld_cell_guarding",
+        "Translucent Guarding Panel",
+        MaterialAppearance {
+            color: [150, 160, 172, 255],
+            metallic: 0.2,
+            roughness: 0.5,
+            opacity: 0.18,
+            ..Default::default()
+        },
     );
     b.add_pbr_material("cu_c11000",
         "weld_torch_copper",
@@ -386,7 +325,8 @@ pub fn build() -> Project {
     b.note(
         40.0,
         20.0,
-        "Flagship Virtual Welding Cell: 7 FabKit OpenUSD Machines (Cell_, Cab_, Andon_, Hmi_, Mdr_, Vis_, Amr_) + PLC SFC Supervisor + VBD Tarp Uncover + Moving-Goldak Thermal FEA (Case 0 Nominal vs Case 1 Arc-Loss) + Thermal Vision + 720-Ray AMR LiDAR Localization + M12 Bolt Impact Audio.",
+        "Robot welding cell, 2 s: continuous pass against arc loss from 1.0 to 1.2 s. Thermal-image inspection \
+accepts the first and rejects the second; the reject pusher stroke is scripted per case to agree.",
     );
 
     // Shared inertial world ground (wired to Tarp rail, AMR floor plane/actuators, and fallback robot)
@@ -1204,11 +1144,11 @@ pub fn build() -> Project {
                     [0.0, 0.0, 1.0],
                 ),
             ],
-            0.010,
+            0.005,
         ),
         ElemShape::Hex8,
-        0.010,
-        0.010,
+        0.005,
+        0.005,
         1.3,
     );
 
@@ -1240,8 +1180,8 @@ pub fn build() -> Project {
             ("start_pos", v3(PLATE_X0 + 0.018 - ARC_SPEED * 0.70, PLATE_YC, PLATE_Z0 + PLATE_LZ)),
             ("end_pos", v3(PLATE_X0 + 0.082, PLATE_YC, PLATE_Z0 + PLATE_LZ)),
             ("up", v3(0.0, 0.0, 1.0)),
-            ("a", n(0.012)),
-            ("b", n(0.010)),
+            ("a", n(0.010)),
+            ("b", n(0.006)),
             ("c_f", n(0.008)),
             ("c_r", n(0.016)),
             ("f_f", n(0.6)),
@@ -1280,7 +1220,7 @@ pub fn build() -> Project {
         430.0,
         &[
             ("mass", n(1.2)),
-            ("pos", v3(-0.65, PLATE_YC, PLATE_Z0 + 0.045)),
+            ("pos", v3(-0.65, PLATE_YC, PLATE_Z0 + PLATE_LZ + 0.025)),
             ("collide", yes()),
             ("friction", n(0.65)),
             ("restitution", n(0.05)),
@@ -1299,7 +1239,7 @@ pub fn build() -> Project {
         "TarpRail",
         260.0,
         395.0,
-        &[("pos", v3(-0.65, PLATE_YC, PLATE_Z0 + 0.045)), ("axis", v3(1.0, 0.0, 0.0))],
+        &[("pos", v3(-0.65, PLATE_YC, PLATE_Z0 + PLATE_LZ + 0.025)), ("axis", v3(1.0, 0.0, 0.0))],
     );
     let tarp_drive = b.add(
         "motor_lin",
@@ -1309,7 +1249,7 @@ pub fn build() -> Project {
         &[
             ("mode", ch("Position")),
             ("guide", ch("Free")),
-            ("pos", v3(-0.65, PLATE_YC, PLATE_Z0 + 0.045)),
+            ("pos", v3(-0.65, PLATE_YC, PLATE_Z0 + PLATE_LZ + 0.025)),
             ("axis", v3(1.0, 0.0, 0.0)),
             (
                 "fn",
@@ -1679,12 +1619,12 @@ pub fn build() -> Project {
             ("mass_mode", ch("Given mass and inertia")),
             ("mass", n(5.0)),
             ("inertia", v3(0.05, 0.05, 0.05)),
-            ("pos", v3(PLATE_X0 + 0.5 * PLATE_LX, PLATE_YC, PLATE_Z0 - 0.005)),
+            ("pos", v3(PLATE_X0 + 0.5 * PLATE_LX, PLATE_YC, PLATE_Z0 - 0.007)),
         ],
     );
     b.set_geom(
         fix_backing,
-        box_asset("FixtureBacking", [0.0; 3], [0.28, 0.22, 0.008], [0.0; 3]),
+        box_asset("FixtureBacking", [0.0; 3], [0.28, 0.22, 0.014], [0.0; 3]),
     );
     if let Some(c) = b.p.comp_mut(fix_backing) {
         c.material = Some("weld_brushed_s355".into());
@@ -1733,7 +1673,7 @@ pub fn build() -> Project {
             ("store_raw", yes()),
             ("render_fe_thermal", yes()),
             ("t_min_k", n(T_INIT_K)),
-            ("t_max_k", n(520.0)),
+            ("t_max_k", n(420.0)),
             ("offset", v3(0.0, 0.0, -0.05)),
             ("yaw", n(90.0)),
             ("pitch", n(90.0)),
@@ -1751,10 +1691,11 @@ pub fn build() -> Project {
             ("mode", ch("ThermalHotspot")),
             ("threshold", n(0.35)),
             ("min_blob_px", i(4)),
-            ("roi_u0", n(0.10)),
-            ("roi_v0", n(0.30)),
-            ("roi_u1", n(0.90)),
-            ("roi_v1", n(0.70)),
+            // inside the plate image: the white background would otherwise count as incandescent
+            ("roi_u0", n(0.21)),
+            ("roi_v0", n(0.35)),
+            ("roi_u1", n(0.79)),
+            ("roi_v1", n(0.65)),
             ("mm_per_px", n(0.0)),
             ("camera_distance_m", n(CAM_DIST_M)),
             ("fov_h_deg", n(CAM_FOV_DEG)),
@@ -1809,7 +1750,7 @@ pub fn build() -> Project {
             io_sig("tarp_com_x", PlcIoDir::Ai, PlcIoType::Real, "m", -0.388, "VBD cloth tarp X center of mass", "Tarp", "com_x"),
             io_sig("amr_x_fb", PlcIoDir::Ai, PlcIoType::Real, "m", AMR_START_POS[0], "Lifting AMR corridor X position feedback", &amr_root_name, "position x"),
             io_sig("mdr_box_y_fb", PlcIoDir::Ai, PlcIoType::Real, "m", 2.75, "MDR accumulation conveyor box Y position feedback", mdr_box_target, if mdr_box_target.is_empty() { "" } else { "position y" }),
-            io_sig("vis_reject_x_fb", PlcIoDir::Ai, PlcIoType::Real, "m", 0.0, "Vision tunnel defect reject pusher X position feedback", vis_reject_target, if vis_reject_target.is_empty() { "" } else { "position x" }),
+            io_sig("vis_reject_y_fb", PlcIoDir::Ai, PlcIoType::Real, "m", 2.54, "Vision tunnel defect reject pusher Y position feedback", vis_reject_target, if vis_reject_target.is_empty() { "" } else { "position y" }),
             io_sig("pos_table_speed", PlcIoDir::Ao, PlcIoType::Real, "rad/s", 0.0, "Rotary positioner angular speed command", &pos_drive_name, "fn"),
             io_sig("arm_shoulder_speed", PlcIoDir::Ao, PlcIoType::Real, "rad/s", 0.0, "Welding robot shoulder sweep speed command", &sh_drive_name, "fn"),
             io_sig("cycle_complete", PlcIoDir::Do, PlcIoType::Bool, "", 0.0, "Latched cell cycle complete status", "", ""),
@@ -1828,7 +1769,10 @@ pub fn build() -> Project {
             "Cell_RobotToolFlange" | "Cell_RobotToolFlange_2" => {
                 c.material = Some("weld_torch_copper".into());
             }
-            n if n.starts_with("Cell_Robot") => {
+            "Cell_RoboticArcWeldingCellTwoStation" => {
+                c.material = Some("weld_cell_guarding".into());
+            }
+            n if n.starts_with("Cell_Robot") && !n.starts_with("Cell_RoboticArcWeldingCell") => {
                 c.material = Some("weld_robot_orange".into());
             }
             "Cell_FixtureA" | "Cell_FixtureB" | "Cell_FixtureA_2" | "Cell_FixtureB_2"

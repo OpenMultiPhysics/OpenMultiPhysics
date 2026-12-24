@@ -37,7 +37,8 @@ pub fn build() -> Project {
          holding steady during welding before post-weld indexing; offline fallback: parametric \
          `weldment_tjoint` CAD assembly). A Goldak double-ellipsoid fillet weld (P = 2800 W, \
          η = 0.80, Q_eff = 2240 W, v = 8 mm/s) deposits a 6 × 3 mm S355 steel bead along a \
-         90 × 50 × 8 mm flange plate (flange plate only: the web plate is not meshed; the clamp \
+         90 × 50 × 8 mm flange plate (flange plate only: the web plate and the clamp jaw are \
+         drawn for orientation, not meshed or coupled; the clamp \
          restraint comes from the wired fixed supports: `FlangeClamp` pins the x = 0 end face, \
          `FarEndClamp` pins the x = 90 mm end face when `[far_clamp]` = 1). Parametric cases compare \
          clamping restraint via `[far_clamp]`: Case 0 (`far_clamp` = 0, cantilever clamped at \
@@ -98,6 +99,18 @@ pub fn build() -> Project {
     b.set_geom_mesh(plate, plate_geom, ElemShape::Tet4, 0.006, 0.003, 1.3);
     if let Some(c) = b.p.comp_mut(plate) {
         c.material = Some("steel_s355".into());
+    }
+
+    // Web of the T-joint and the jaw at the clamped end: drawn only, not meshed, no thermal or contact coupling.
+    for (name, col, center, size) in [
+        ("TJointWeb", 330.0, [0.045, 0.007, 0.028], [0.090, 0.008, 0.040]),
+        ("ClampJaw", 450.0, [-0.008, 0.0, 0.006], [0.016, 0.060, 0.012]),
+    ] {
+        let part = b.add("body", name, col, 60.0, &[("fixed", yes()), ("pos", v3(center[0], center[1], center[2]))]);
+        b.set_geom(part, box_asset(name, [0.0; 3], size, [0.0; 3]));
+        if let Some(c) = b.p.comp_mut(part) {
+            c.material = Some("steel_s355".into());
+        }
     }
 
     let clamp_bc = b.add(

@@ -1,9 +1,35 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 use omp_core::geom::asset_kit::build_kit_asset;
 use omp_core::geom::fabkit::{FabKitMergeOpts, has_fabkit_assets, merge_fabkit_into_project};
 use omp_core::plc::{IoBinding, IoDir, PlcType, bind_plc_io_profile, parse_io_map_param};
 use omp_cad::{SizePreset, Transform3D};
 use std::collections::BTreeMap;
+
+/// Module end plate on the tie rod: a square plate with the rod's clearance hole and a domed cap nut on top.
+/// Body frame at the rod end; the plate lies 6 mm below it.
+fn end_plate_asset() -> GeometryAsset {
+    let bx = |z0: f64, z1: f64, w: f64, turn: f64| GeomOp::Box {
+        center: pv3([0.0, 0.0, 0.5 * (z0 + z1)]),
+        size: pv3([w / 3f64.sqrt(), w, z1 - z0]),
+        rot_deg: pv3([0.0, 0.0, turn]),
+    };
+    let square = |z0: f64, z1: f64, w: f64| GeomOp::Box {
+        center: pv3([0.0, 0.0, 0.5 * (z0 + z1)]),
+        size: pv3([w, w, z1 - z0]),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let mut ops = vec![
+        ("End plate", Union, square(-0.006, 0.0, 0.048)),
+        ("Rod hole", Subtract, square(-0.008, 0.0, 0.0102)),
+    ];
+    for turn in [0.0, 60.0, 120.0] {
+        ops.push(("Cap nut", Union, bx(0.0, 0.008, 0.017, turn)));
+    }
+    let crown = GeomOp::Cylinder { a: pv3([0.0, 0.0, 0.008]), b: pv3([0.0, 0.0, 0.011]), radius: pnum(0.0065) };
+    ops.push(("Crown", Union, crown));
+    cad_csg("EndPlate", ops)
+}
 
 /// EV battery module compression & multi-spindle fastening station combining FabKit OpenUSD
 /// SimReady hierarchies (`module_compression_end_plate_station` +
@@ -16,6 +42,11 @@ use std::collections::BTreeMap;
 /// (`Gantry_HeadZ`, Pris Z `[-0.254, 0]`, PLC speed command stopped by the head position feedback at -0.24 m), and interlocks all 4 multi-spindle nutrunners (`Gantry_SpindleA_01/02`,
 /// `Gantry_SpindleB_01/02`). Falls back cleanly to parametric CAD kits + synthetic press/spindle
 /// when the FabKit cache is absent.
+///
+/// The sequence is time-compressed (an 80 ms dwell and about 0.5 s in all, where a station takes tens of seconds).
+/// The bolted joint clamps the metal end frame of the module (the path `ModuleFrameStack`, `k_c = 4 k_b`), not the
+/// soft cell stack (`CellStack`, 1.50 MN/m), which the press loads separately; the load factor 0.2 holds for such a
+/// stiff clamped path only.
 ///
 /// Analytic checks (Cannarella & Arnold 2014; VDI 2230 / VDI/VDE 2862):
 /// 1. Cell-stack servo compression press (`PressActuator` driving `Comp_PressPlate` against
@@ -41,7 +72,11 @@ use std::collections::BTreeMap;
 pub fn build() -> Project {
     let mut b = B::new(
         "EV battery module compression & fastening station - PLC interlock & bolt joint",
-        "EV battery module stack compression and multi-spindle fastening station \
+        "Which load does an end-plate tie rod see once a module is pressed and its cells swell? A PLC \
+         presses the cell stack, tightens the bolts and then adds the swelling force; the plots give the bolt \
+         tension and the residual clamp force. The sequence is time-compressed (80 ms dwell, about 0.5 s in all). \
+         The pretensioned joint clamps the metal end frame (stiffness k_c), not the soft cell stack. \
+         EV battery module stack compression and multi-spindle fastening station \
          (`module_compression_end_plate_station` + `battery_pack_multi_spindle_fastening_gantry` \
          FabKit OpenUSD SimReady hierarchies; offline fallback: parametric kits) combining an \
          IEC 61131-3 compression-then-fasten PLC interlock (`StationPLC`, ST + `TON` dwell timer, \
@@ -684,18 +719,21 @@ END_PROGRAM
     b.con(preload, "a", lower, "cut");
     b.con(preload, "b", upper, "cut");
 
+    // mass 2.0 kg with the inertia of a 30 mm x 14 mm disc, centred 1 mm above the rod end
     let end_plate = b.add(
         "body",
         "EndPlate",
         780.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass (scaled inertia)")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(2.0)),
+            ("com", v3(0.0, 0.0, 0.001)),
+            ("inertia", v3(1.452e-4, 1.452e-4, 2.25e-4)),
             ("pos", v3(bcx, bcy, bz0 + 0.100)),
         ],
     );
-    b.set_geom(end_plate, cyl_asset("EndPlate", [0.0, 0.0, -0.006], [0.0, 0.0, 0.008], 0.015));
+    b.set_geom(end_plate, end_plate_asset());
     if let Some(c) = b.p.comp_mut(end_plate) {
         c.material = Some("steel_aisi304".into());
     }

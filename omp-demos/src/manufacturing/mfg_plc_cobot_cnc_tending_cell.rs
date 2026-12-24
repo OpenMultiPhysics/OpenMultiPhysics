@@ -4,6 +4,118 @@ use omp_core::geom::fabkit::{FabKitMergeOpts, has_fabkit_assets, merge_fabkit_in
 use omp_core::plc::{IoBinding, IoDir, PlcType, bind_plc_io_profile, parse_io_map_param};
 use omp_cad::{SizePreset, Transform3D};
 use std::collections::BTreeMap;
+use BoolOpOrMod::{Subtract, Union};
+
+/// Welded cobot riser of the given outer size: base and top plates, square tube legs, side rails and cross ties.
+/// Body frame at the centre of the box it fills.
+pub(super) fn cobot_riser_asset(size: [f64; 3]) -> GeometryAsset {
+    let [sx, sy, h] = size;
+    let along_x = sx >= sy;
+    let (long, short) = if along_x { (sx, sy) } else { (sy, sx) };
+    // box with its centre at (a along the long side, b across it, z) and size (la, lb, lz)
+    let bx = |a: f64, b: f64, z: f64, la: f64, lb: f64, lz: f64| {
+        let (center, size) = if along_x { ([a, b, z], [la, lb, lz]) } else { ([b, a, z], [lb, la, lz]) };
+        GeomOp::Box { center: pv3(center), size: pv3(size), rot_deg: pv3([0.0; 3]) }
+    };
+    let top = 0.5 * h - 0.0125;
+    let base = -0.5 * h + 0.0075;
+    let mut ops = vec![
+        ("Base plate", bx(0.0, 0.0, base, long, short, 0.015)),
+        ("Top plate", bx(0.0, 0.0, top, long, short, 0.025)),
+    ];
+    let b0 = 0.5 * short - 0.05;
+    for b in [-b0, b0] {
+        for a in [-0.5 * long + 0.05, 0.0, 0.5 * long - 0.05] {
+            ops.push(("Leg", bx(a, b, 0.0, 0.07, 0.07, h - 0.03)));
+        }
+        ops.push(("Side rail", bx(0.0, b, -0.1 * h, long - 0.1, 0.04, 0.05)));
+    }
+    for a in [-0.5 * long + 0.05, 0.0, 0.5 * long - 0.05] {
+        ops.push(("Cross tie", bx(a, 0.0, -0.1 * h, 0.04, 2.0 * b0, 0.05)));
+    }
+    cad_union("CobotPedestal", ops)
+}
+
+/// Machined aluminium workpiece: block with a shallow pocket and four drilled holes. Body frame at the block centre.
+fn billet_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let mut ops = vec![
+        ("Block", Union, bx([0.0; 3], [0.18, 0.14, 0.07])),
+        ("Pocket", Subtract, bx([0.0, 0.0, 0.03], [0.10, 0.07, 0.022])),
+    ];
+    for (x, y) in [(-0.068, -0.05), (0.068, -0.05), (-0.068, 0.05), (0.068, 0.05)] {
+        let hole = GeomOp::Cylinder { a: pv3([x, y, 0.012]), b: pv3([x, y, 0.04]), radius: pnum(0.008) };
+        ops.push(("Hole", Subtract, hole));
+    }
+    cad_csg("WorkpieceBillet", ops)
+}
+
+/// Vise jaw with a grooved gripping face toward +Y and two cap screws on top. Body frame at the jaw centre.
+fn vise_jaw_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let mut ops = vec![("Jaw", Union, bx([0.0; 3], [0.18, 0.04, 0.06]))];
+    for z in [-0.015, 0.0, 0.015] {
+        ops.push(("Grip groove", Subtract, bx([0.0, 0.02, z], [0.19, 0.006, 0.004])));
+    }
+    for x in [-0.055, 0.055] {
+        let screw = GeomOp::Cylinder { a: pv3([x, -0.004, 0.029]), b: pv3([x, -0.004, 0.04]), radius: pnum(0.009) };
+        ops.push(("Cap screw", Union, screw));
+    }
+    cad_csg("ViseJaw", ops)
+}
+
+/// Fixed half of the vise on the table: fixed jaw behind the workpiece and two guide ways for the moving jaw.
+/// Body frame on the table top, under the workpiece centre.
+fn vise_bed_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    cad_union(
+        "ViseBed",
+        vec![
+            ("Fixed jaw", bx([0.0, 0.09, 0.03], [0.18, 0.04, 0.06])),
+            ("Guide way 1", bx([-0.0975, -0.025, 0.01], [0.015, 0.27, 0.02])),
+            ("Guide way 2", bx([0.0975, -0.025, 0.01], [0.015, 0.27, 0.02])),
+            ("Jaw end 1", bx([-0.0975, 0.09, 0.02], [0.015, 0.04, 0.04])),
+            ("Jaw end 2", bx([0.0975, 0.09, 0.02], [0.015, 0.04, 0.04])),
+        ],
+    )
+}
+
+/// Two-finger parallel gripper on the cobot flange, pointing along +Y, with the flange face at the body frame.
+fn cobot_gripper_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let cyl = |y0: f64, y1: f64, r: f64| GeomOp::Cylinder {
+        a: pv3([0.0, y0, 0.0]),
+        b: pv3([0.0, y1, 0.0]),
+        radius: pnum(r),
+    };
+    let mut ops = vec![
+        ("Mounting flange", cyl(0.0, 0.014, 0.048)),
+        ("Neck", cyl(0.012, 0.032, 0.036)),
+        ("Actuator housing", bx([0.0, 0.055, 0.0], [0.2, 0.05, 0.07])),
+        ("Guide rail", bx([0.0, 0.082, 0.0], [0.22, 0.008, 0.02])),
+    ];
+    for x in [-0.06, 0.06] {
+        ops.push(("Finger carriage", bx([x, 0.092, 0.0], [0.03, 0.016, 0.034])));
+        ops.push(("Finger", bx([x, 0.125, 0.0], [0.014, 0.055, 0.024])));
+    }
+    cad_union("CobotGripper", ops)
+}
 
 /// PLC-orchestrated 6-axis collaborative robot (`cobot_6axis`) tending a 3-axis CNC vertical
 /// machining center (`cnc_vertical_machining_centre`) via an IEC 61131-3 Sequential Function Chart (SFC).
@@ -28,9 +140,9 @@ use std::collections::BTreeMap;
 ///   VMC enclosure and doors throughout.
 /// - Door-closed decision: the PLC combines the measured door position (`door_pos_fb`, `DoorDrive |
 ///   position >= 0.45 m`) with the guard-lock contact (`DoorInterlock`, a fault injector that is 1
-///   until `t = 2.2 s` and then `1 - door_fault`). The cobot has no gripper in this model: the
-///   billet is fixed to the table (`BilletFixture`) and no part is transferred; `ArmSwing` only
-///   moves the arm between the load and unload poses.
+///   until `t = 2.2 s` and then `1 - door_fault`). The cobot's gripper is drawn only
+///   (10 g, no grasp contact): the billet stays fixed to the table (`BilletFixture`), no part is
+///   transferred, and `ArmSwing` only moves the arm between the load and unload poses.
 /// - Case 1 (guard-lock contact opened mid-cut at `t = 2.20 s`, `door_fault = 1`): highest-priority
 ///   SFC transition `3 -> 7 (SafeHalt)` fires within 1 PLC scan (`t <= 2.21 s`), dropping
 ///   `CellPLC | safety_ok` from `1.0 -> 0.0` and halting `SpindleMotor` (`omega = 0.0 rad/s`).
@@ -48,8 +160,8 @@ pub fn build() -> Project {
          (Step 0 Load -> Step 1 DoorClose -> Step 2 Clamp -> Step 3 MachineCycle -> Step 4 Unclamp \
          -> Step 5 DoorOpen -> Step 6 Unload -> Step 8 Complete, plus Step 7 SafeHalt) drives \
          `ArmSwing`, `DoorDrive`, `ClampDrive`, and `SpindleMotor` (door-closed = measured door \
-         position >= 0.45 m AND a healthy guard-lock contact; the cobot has no gripper in this \
-         model, so the billet stays clamped on the table and no part is transferred). Parametric \
+         position >= 0.45 m AND a healthy guard-lock contact; the two-finger gripper is \
+         drawn only, so the billet stays clamped in the vise on the table and no part is transferred). Parametric \
          cases compare Case 0 (normal 4.7 s tending cycle) against Case 1 (guard-lock contact \
          opened mid-cut at t = 2.20 s, injected by `DoorInterlock`). Analytic checks: Case 0 completes all steps with `safety_ok = 1`, \
          `Vmc_DoorLeft` starts open and closes +0.48 m in Step 1 before machining, `ViseJaw` \
@@ -125,8 +237,8 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 2. Chrono 3D Tending Cell Actuators (FabKit or Offline Fallback)
     if let (Some(cobot), Some(vmc)) = (cobot_fk, vmc_fk) {
-        // Steel floor pedestal supporting Cobot_Cobot6axis from z = 0 to z = 0.35 m.
-        crate::robot_kit::add_pedestal(
+        // Steel floor riser supporting Cobot_Cobot6axis from z = 0 to z = 0.35 m.
+        let pedestal = crate::robot_kit::add_pedestal(
             &mut b,
             "CobotPedestal",
             [80.0, 420.0],
@@ -136,6 +248,39 @@ pub fn build() -> Project {
             [10.0, 10.0, 10.0],
             "steel_s355",
         );
+        b.set_geom(pedestal, cobot_riser_asset([1.74, 0.46, 0.35]));
+
+        // Two-finger gripper on the tool flange (10 g, so the arm's loads are unchanged).
+        if let (Some(flange), Some(p)) = (cobot.body("ToolFlange"), cobot.body_pos(&b.p, "ToolFlange")) {
+            // flange face of the kit part: 118 mm along +Y from the tool-flange frame
+            let face = [p[0], p[1] + 0.118, p[2]];
+            let gripper = b.add(
+                "body",
+                "CobotGripper",
+                940.0,
+                200.0,
+                &[
+                    ("mass_mode", ch("Given mass, COM and inertia")),
+                    ("mass", n(0.01)),
+                    ("com", v3(0.0, 0.052, 0.0)),
+                    ("inertia", v3(1.0e-5, 1.0e-5, 1.0e-5)),
+                    ("pos", v3(face[0], face[1], face[2])),
+                ],
+            );
+            b.set_geom(gripper, cobot_gripper_asset());
+            if let Some(c) = b.p.comp_mut(gripper) {
+                c.material = Some("al_6061_t6".into());
+            }
+            let mount = b.add(
+                "fixed_joint",
+                "GripperMount",
+                1100.0,
+                200.0,
+                &[("loc_mode", ch("Absolute")), ("pos", v3(face[0], face[1], face[2]))],
+            );
+            b.con(mount, "A", gripper, "frame");
+            b.con(mount, "B", flange, "frame");
+        }
 
         // Keep the `CobotArm` component name on the swinging upper arm link (~5.2 kg) so
         // mass-perturbation checks target the real FabKit swinging cobot assembly.
@@ -239,13 +384,14 @@ pub fn build() -> Project {
                 940.0,
                 420.0,
                 &[
-                    ("mass_mode", ch("Given mass and inertia")),
+                    ("mass_mode", ch("Given mass, COM and inertia")),
                     ("mass", n(4.8)),
+                    ("com", v3(0.0, 0.0, 0.0)),
                     ("inertia", v3(0.015, 0.015, 0.020)),
                     ("pos", v3(0.329, -0.242, 1.047)),
                 ],
             );
-            b.set_geom(billet, box_asset("WorkpieceBillet", [0.0; 3], [0.18, 0.14, 0.07], [0.0; 3]));
+            b.set_geom(billet, billet_asset());
             if let Some(c) = b.p.comp_mut(billet) {
                 c.material = Some("al_6061_t6".into());
             }
@@ -265,13 +411,26 @@ pub fn build() -> Project {
                 1120.0,
                 420.0,
                 &[
-                    ("mass_mode", ch("Given mass and inertia")),
+                    ("mass_mode", ch("Given mass, COM and inertia")),
                     ("mass", n(3.5)),
+                    ("com", v3(0.0, 0.0, 0.0)),
                     ("inertia", v3(0.010, 0.010, 0.012)),
                     ("pos", v3(0.329, -0.362, 1.042)),
                 ],
             );
-            b.set_geom(vise_jaw, box_asset("ViseJaw", [0.0; 3], [0.18, 0.04, 0.06], [0.0; 3]));
+            b.set_geom(vise_jaw, vise_jaw_asset());
+            // Drawn only (fixed, no contact): the fixed jaw and ways under the clamped workpiece.
+            let vise_bed = b.add(
+                "body",
+                "ViseBed",
+                1300.0,
+                420.0,
+                &[("fixed", yes()), ("mass", n(1.0)), ("pos", v3(0.329, -0.242, 1.012)), ("collide", no())],
+            );
+            b.set_geom(vise_bed, vise_bed_asset());
+            if let Some(c) = b.p.comp_mut(vise_bed) {
+                c.material = Some("steel_s355".into());
+            }
             if let Some(c) = b.p.comp_mut(vise_jaw) {
                 c.material = Some("steel_s355".into());
             }

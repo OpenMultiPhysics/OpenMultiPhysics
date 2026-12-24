@@ -24,8 +24,13 @@
 //!    Rigid-body statics about the pedestal anchor gives dwell overturning moment
 //!    `M_tip = sin(q_reach) * 9.81 * (32*0.40 + 18*1.15 + 1.50*m_pay) N*m`:
 //!    Case 0 (`18 kg, pi/2`) -> `593.505 N*m`; Case 1 (`10 kg, 1.05 rad`) -> `412.707 N*m`.
-//!    Constrained optimum for `J = t_move - 0.8*sin(q_reach)` subject to `M_tip <= 550 N*m`
-//!    (`q_reach <= asin(550/593.505) = 1.185 rad`, `t_move >= 0.40 s`) is `J* = -0.3414 s`.
+//!    Over the move the shoulder follows the sine-step (cycloidal) profile `q = Q (s - sin(2 pi s) / (2 pi))`,
+//!    `s = t / t_move`, so with `S = sum m r = 32*0.40 + 18*1.15 + 1.50*m_pay`, `I = sum (m r^2 + I_cm)` and the
+//!    shoulder height `H0 = 0.70 m` the anchor moment is
+//!    `T = S g sin q - (I + H0 S cos q) q'' + H0 S sin q q'^2` (angular momentum about the anchor).
+//!    Peak `|T|`: 658.8 N*m (18 kg, pi/2, 3.5 s), 475.2 N*m (10 kg, 1.05 rad, 2.5 s).
+//!    Optimum of `J = t_move - 0.8*sin(q_reach)` subject to `max |T| <= M_stab = 240*9.81*0.28 = 659.23 N*m` and
+//!    `q_reach >= 1.05 rad`: on the reach bound, `t_move = 1.9756 s` (bisection on the formula), `J* = 1.2816 s`.
 
 use crate::common::*;
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case};
@@ -399,6 +404,23 @@ fn cad_workcell_and_dfm_kpi_expressions_evaluate_accurately() {
     );
 }
 
+/// Largest anchor moment `|T|` over a sine-step move from upright to `q_reach` in `t_move` (module doc formula).
+fn workcell_peak_moment(m_pay: f64, q_reach: f64, t_move: f64) -> f64 {
+    use std::f64::consts::TAU;
+    let (g, h0) = (9.81, 0.70);
+    let s_m = 32.0 * 0.40 + 18.0 * 1.15 + m_pay * 1.50;
+    let inertia = 32.0 * 0.40 * 0.40 + 1.75 + 18.0 * 1.15 * 1.15 + 0.75 + m_pay * 1.50 * 1.50 + 0.06;
+    (0..=20_000)
+        .map(|k| {
+            let s = k as f64 / 20_000.0;
+            let q = q_reach * (s - (TAU * s).sin() / TAU);
+            let qd = q_reach / t_move * (1.0 - (TAU * s).cos());
+            let qdd = TAU * q_reach / (t_move * t_move) * (TAU * s).sin();
+            (s_m * g * q.sin() - (inertia + h0 * s_m * q.cos()) * qdd + h0 * s_m * q.sin() * qd * qd).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
 #[test]
 fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
     let mut p = demo_id("mfg_workcell_reach_tipping_opt");
@@ -407,9 +429,8 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
     let errs = validation_errors(&p);
     assert!(errs.is_empty(), "mfg_workcell_reach_tipping_opt validation errors: {errs:?}");
 
-    // Use a 1.5 s horizon with dt = 5 ms so even t_move = 1.20 s has a 0.30 s static dwell while
-    // keeping test runtime under a few seconds.
-    p.study.t_end = 1.5;
+    // 4.5 s covers the longest move (t_move <= 4.0 s) plus a dwell; dt = 5 ms keeps the runtime short.
+    p.study.t_end = 4.5;
     p.study.dt = 5.0e-3;
     p.study.out_dt = 2.5e-2;
 
@@ -420,9 +441,16 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
     let m_tip_1_exact = 1.05_f64.sin() * 9.81 * (32.0 * 0.40 + 18.0 * 1.15 + 10.0 * 1.50); // 412.707 N*m
     let m_tip_0 = last(&r0, "PedestalAnchor", "reaction |T|");
     let m_tip_1 = last(&r1, "PedestalAnchor", "reaction |T|");
-    // 2% tolerance allows minor residual dwell vibration after the 0.8 s step move.
+    // 2% tolerance allows minor residual dwell vibration after the step move.
     assert_rel_close(m_tip_0, m_tip_0_exact, 0.02, "Case 0 dwell overturning moment");
     assert_rel_close(m_tip_1, m_tip_1_exact, 0.02, "Case 1 dwell overturning moment");
+
+    // Peak over the move against the closed form; 1 % covers the 25 ms output sampling and the 5 ms step.
+    let moves = [(&r0, 18.0, std::f64::consts::FRAC_PI_2, 3.5), (&r1, 10.0, 1.05, 2.5)];
+    for (case, (r, m_pay, q, t_move)) in moves.into_iter().enumerate() {
+        let peak = channel(r, "PedestalAnchor", "reaction |T|").iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert_rel_close(peak, workcell_peak_moment(m_pay, q, t_move), 0.01, &format!("Case {case} peak moment"));
+    }
 
     // Verify embedded SimReady assembly CAD KPI metrics are recorded and finite.
     let asm_mass = cad_total_mass(&r0, None).expect("workcell CAD total_mass metric");
@@ -436,8 +464,8 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
 
     // 3. Fast constrained Bayesian optimization run verifying feasibility and convergence.
     let opt = p.opt.as_mut().expect("demo must have OptSetup");
-    opt.settings.doe_samples = 6;
-    opt.settings.max_evals = 14;
+    opt.settings.doe_samples = 8;
+    opt.settings.max_evals = 20;
     opt.settings.seed = 42;
     opt.settings.deterministic = true;
 
@@ -458,21 +486,33 @@ fn mfg_workcell_reach_tipping_opt_demo_is_valid_and_converges() {
         "overturning moment constraint margin must be <= 0, got {}",
         best.constraints[0]
     );
-    // sin(asin(550 / 593.505)) = 550 / 593.505, so J* = 0.40 - 0.8 * 550 / 593.505 = -0.3414 s exactly.
-    let j_star = 0.40 - 0.8 * 550.0 / m_tip_0_exact;
+    // Reach bound q_reach >= 1.05 rad is active; the shortest move whose peak |T| (module doc formula) stays at
+    // M_stab there is found by bisection on t_move.
+    let m_stab = 240.0 * 9.81 * 0.28;
+    let (mut lo, mut hi) = (1.0_f64, 4.0_f64);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if workcell_peak_moment(18.0, 1.05, mid) > m_stab {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t_star = hi; // 1.9756 s
+    let j_star = t_star - 0.8 * 1.05_f64.sin(); // 1.2816 s
     measure("workcell_best_J", best.objectives[0], j_star);
     measure("workcell_best_constraint", best.constraints[0], 0.0);
     for (k, v) in best.params.iter().enumerate() {
         measure(&format!("workcell_best_param{k}"), *v, f64::NAN);
     }
-    // A feasible design cannot beat the constrained optimum J* = -0.3414 s (nominal start +0.087 s), so J - J* >= 0 up to
-    // rounding. After 14 evaluations the search stopped 0.0119 s (3.5 %) above J*, with t_move on its 0.40 s bound and
-    // q_reach = 1.148 rad against the 1.185 rad limit (overturning margin -8.8 N*m); the bound is 2x that gap.
+    // A feasible design can beat J* only by the time-step error of the simulated peak; 20 evaluations stop a few
+    // milliseconds above it.
     let gap = best.objectives[0] - j_star;
     assert!(
-        (-1e-6..0.025).contains(&gap),
-        "optimized workcell objective J = {:.4} s, expected within 0.025 s above the analytic optimum {j_star:.4} s",
+        (-0.005..0.03).contains(&gap),
+        "optimized workcell objective J = {:.4} s vs analytic optimum {j_star:.4} s",
         best.objectives[0]
     );
-    assert!((best.params[1] - 0.40).abs() < 1e-3, "t_move = {} s, expected on its 0.40 s lower bound", best.params[1]);
+    assert!((best.params[0] - 1.05).abs() < 0.02, "q_reach = {} rad, expected on its 1.05 rad bound", best.params[0]);
+    assert!((best.params[1] - t_star).abs() < 0.05, "t_move = {} s, expected {t_star:.4} s", best.params[1]);
 }

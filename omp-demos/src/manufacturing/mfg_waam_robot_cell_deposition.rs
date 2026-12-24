@@ -37,7 +37,8 @@ pub fn build() -> Project {
          The cell is positioned so `PositionerTable` supports the 100 × 40 × 8 mm 316L substrate \
          at z = 0 while `Turret`, `LowerArm`, `UpperArm`, and `Forearm` sweep smoothly through \
          Pass 1 forward (x = 10 → 90 mm, 0–8 s), interpass dwell (8–12 s, arc off), and Pass 2 \
-         reverse (x = 90 → 10 mm, 12–20 s) at P = 2600 W, η = 0.80, v = 10 mm/s (linear heat \
+         reverse (x = 90 → 10 mm, 12–20 s; the 4 s dwell is compressed, practice waits far longer between \
+         passes) at P = 2600 W, η = 0.80, v = 10 mm/s (linear heat \
          input E_l = 208 kJ/m, active path length 160 mm), with `SafetyGate`, `PositionerTilt`, \
          and `PositionerTable` held closed/steady. Parametric cases compare Case 0 (hot \
          continuous stacking: T_0 = 523 K, low fixture chill h = 60 W/(m²·K)) against Case 1 \

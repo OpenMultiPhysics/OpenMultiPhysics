@@ -27,6 +27,11 @@ pub struct Ctx<'a> {
     pub opt_mc_changed: bool,
     /// the model was written to `path` (it is no longer "unsaved")
     pub saved_now: bool,
+    /// the call is one command run by a user on their own machine, not a tool call that reached the process through the
+    /// MCP server or the app bridge; set by the command-line runner only, never by an argument of the call. Operations
+    /// use it to keep file reads that a remote caller could abuse (texture files outside the model folder) for the
+    /// callers that are not local users.
+    pub local_user: bool,
     /// the per-session state of the front end (see [`Extensions`]); `None`: the one of the process
     pub ext: Option<std::sync::Arc<Extensions>>,
 }
@@ -56,6 +61,7 @@ impl<'a> Ctx<'a> {
             results_changed: false,
             opt_mc_changed: false,
             saved_now: false,
+            local_user: false,
             ext: None,
         }
     }
@@ -138,6 +144,8 @@ impl Ctx<'_> {
 pub struct Local {
     state: std::sync::Arc<Mutex<LocalState>>,
     ext: std::sync::Arc<Extensions>,
+    /// the session of one command run by a user on their own machine (see [`Ctx::local_user`])
+    local_user: bool,
     /// the named sessions of the process; only the default session has it
     hub: Option<std::sync::Arc<super::session::Hub>>,
     /// the name shown in job lists ("" for the default session)
@@ -184,6 +192,7 @@ impl Local {
                 design_log: vec![],
             })),
             ext: Default::default(),
+            local_user: false,
             hub,
             label: label.into(),
         }
@@ -255,6 +264,7 @@ impl Access for Local {
             &mut st.design_log,
         );
         c.ext = Some(self.ext.clone());
+        c.local_user = self.local_user;
         f(&mut c)
     }
 
@@ -262,6 +272,7 @@ impl Access for Local {
         Some(std::sync::Arc::new(Local {
             state: self.state.clone(),
             ext: self.ext.clone(),
+            local_user: self.local_user,
             hub: self.hub.clone(),
             label: self.label.clone(),
         }))
@@ -286,11 +297,25 @@ impl Access for Local {
 
 impl Clone for Local {
     fn clone(&self) -> Self {
-        Local { state: self.state.clone(), ext: self.ext.clone(), hub: self.hub.clone(), label: self.label.clone() }
+        Local {
+            state: self.state.clone(),
+            ext: self.ext.clone(),
+            local_user: self.local_user,
+            hub: self.hub.clone(),
+            label: self.label.clone(),
+        }
     }
 }
 
 impl Local {
+    /// Marks the session as the one of a command run by a user on their own machine (`omp-cli`): operations may then
+    /// read files the user names that a tool call from a remote or agent caller may not (see [`Ctx::local_user`]).
+    /// Sessions of the MCP server and of the app bridge never carry it.
+    pub fn for_local_user(mut self) -> Self {
+        self.local_user = true;
+        self
+    }
+
     /// A session that starts with this model (and its stored results), as when a file is opened.
     pub fn with_state(
         project: Project,

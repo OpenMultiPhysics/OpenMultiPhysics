@@ -112,7 +112,7 @@ pub(super) fn load_target(arg: &str) -> Result<omp_core::ops::target::Target, St
 }
 
 /// Runs `cases` of `p` (as `omp-cli run` does) and returns the results in case order.
-fn run_cases(p: &Project, cases: &[usize]) -> Vec<CaseResult> {
+pub(super) fn run_cases(p: &Project, cases: &[usize]) -> Vec<CaseResult> {
     let cancel = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut all = vec![];
@@ -174,7 +174,7 @@ fn open_session(needs: Needs, args: &Json, opts: &CallOptions, err: &mut String)
             }
         }
     }
-    Ok(Local::with_state(loaded.project, loaded.path, loaded.results, loaded.opt, loaded.mc))
+    Ok(Local::with_state(loaded.project, loaded.path, loaded.results, loaded.opt, loaded.mc).for_local_user())
 }
 
 /// Writes the session back for `--save`.
@@ -398,7 +398,7 @@ pub fn export_loaded(
     model_file: Option<&Path>,
     args: &Json,
 ) -> Result<String, String> {
-    let local = Local::with_state(project.clone(), model_file.map(Path::to_path_buf), results.to_vec(), None, None);
+    let local = Local::with_state(project.clone(), model_file.map(Path::to_path_buf), results.to_vec(), None, None).for_local_user();
     tools::registry()
         .call(&local, "export_results", args, &Arc::new(AtomicBool::new(false)), Frontend::Cli)
         .map_err(|e| e.message)

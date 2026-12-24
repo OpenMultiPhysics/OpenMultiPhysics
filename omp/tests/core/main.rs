@@ -57,6 +57,7 @@ mod model_check_rule_matrix;
 mod model_check_unknown_attribute_suggestion;
 mod numerical_artifact_warnings;
 mod ops_export_parity;
+mod ops_export_usd_parity;
 mod ops_pcb_parity;
 mod ops_plc_parity;
 mod ops_reliability_parity;

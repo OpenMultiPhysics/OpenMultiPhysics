@@ -880,7 +880,7 @@ pub(super) fn export_usda(c: &Ctx, path: &Path, a: &Json) -> Result<String, Stri
             .and_then(|p| p.parent())
             .filter(|d| !d.as_os_str().is_empty())
             .map(|d| d.to_path_buf()),
-        confine_textures: true,
+        confine_textures: !c.local_user,
         lights: b_arg(a, "lights")?.unwrap_or(true),
         ..Default::default()
     };

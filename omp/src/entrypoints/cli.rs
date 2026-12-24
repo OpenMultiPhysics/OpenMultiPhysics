@@ -206,7 +206,7 @@ const COMMANDS: &[CommandHelp] = &[
         name: "export-usd",
         synopsis: r#"<model> --out <file.usda> [options]"#,
         purpose: r#"OpenUSD (.usda) export of the 3D scene"#,
-        long: r#"  export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--run]
+        long: r#"  export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--physics | --physics-only] [--run]
                                          OpenUSD (.usda) export of the 3D scene: meshes with time-sampled points and vertex colors, spheres, lines,
                                          UsdPreviewSurface materials (+ textures copied to textures/), camera and lights; for Omniverse, Blender, Houdini"#,
     },
@@ -662,7 +662,7 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "export-usd" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "post" => Some(post_usage().to_string()),
@@ -1101,7 +1101,7 @@ fn parse_scorecard_args(args: &[String]) -> ScorecardCliArgs {
 }
 
 /// `WxH` of `--size`.
-fn parse_size(s: &str) -> Option<(usize, usize)> {
+pub(crate) fn parse_size(s: &str) -> Option<(usize, usize)> {
     let (w, h) = s.split_once(['x', 'X'])?;
     let (w, h) = (w.parse::<usize>().ok()?, h.parse::<usize>().ok()?);
     (w > 0 && h > 0).then_some((w, h))
@@ -1541,8 +1541,8 @@ pub fn main() {
         println!("{}", cad_usage());
         return;
     }
-    if args.get(1).is_some_and(|a| a == "export-fmu") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
-        println!("{}", crate::mcp::cli_call::alias_help("export-fmu").unwrap_or_default());
+    if args.get(1).is_some_and(|a| a == "export-fmu" || a == "export-usd") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+        println!("{}", crate::mcp::cli_call::alias_help(&args[1]).unwrap_or_default());
         return;
     }
     if args
@@ -1969,99 +1969,7 @@ pub fn main() {
             }
         }
         Some("render") => render_command(&args),
-        Some("export-usd") => {
-            use crate::render::export::{CameraParams, CameraSpec, FrameSel, StillRequest, StillSource};
-            const USAGE: &str = "usage: omp-cli export-usd <example | model.json | results.ompr> --out <file.usda> [--frames all|last|N|first:last[:step]] [--size WxH] [--camera <file.json | '{...}'>] [--fps N] [--no-lights] [--physics | --physics-only] [--run]";
-            fn die(msg: &str) -> ! {
-                eprintln!("error: {msg}");
-                std::process::exit(1)
-            }
-            let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
-            let has = |n: &str| args.iter().any(|a| a == n);
-            let (Some(out), Some(name)) = (flag("--out"), args.get(2).filter(|a| !a.starts_with("--")).cloned()) else {
-                eprintln!("{USAGE}");
-                std::process::exit(1);
-            };
-            let (width, height) = match flag("--size") {
-                Some(sz) => {
-                    parse_size(&sz).unwrap_or_else(|| die(&format!("--size expects WxH, e.g. 1920x1080 (got '{sz}')")))
-                }
-                None => (1280, 720),
-            };
-            let camera = flag("--camera")
-                .map_or(CameraSpec::Fit, |c| CameraSpec::Custom(CameraParams::parse(&c).unwrap_or_else(|e| die(&e))));
-            let fps = flag("--fps").map(|v| {
-                v.parse::<f64>()
-                    .ok()
-                    .filter(|f| *f > 0.0 && f.is_finite())
-                    .unwrap_or_else(|| die(&format!("--fps expects a number > 0 (got '{v}')")))
-            });
-            let loaded = load_full_or_exit(Some(&name));
-            if has("--physics-only") {
-                let report = crate::usd_export::export_usd_physics_project(&loaded.project, Path::new(&out))
-                    .unwrap_or_else(|e| die(&e));
-                for w in &report.warnings {
-                    eprintln!("warning: {w}");
-                }
-                println!("wrote {} ({} physics prims)", out, report.prims);
-                return;
-            }
-            let mut results = loaded.results;
-            if results.is_empty() && has("--run") {
-                results = run_cases_collect(&loaded.project, &[0], |_, _| {});
-                if let Some(e) = results.first().and_then(|r| r.error.as_ref()) {
-                    eprintln!("warning: the run reported an error: {e}");
-                }
-            }
-            let src = match results.iter().find(|r| {
-                r.frame_count() > 0
-                    || crate::mag::viz::has_mag3d_frames(&r.mag_3d)
-                    || r.cfd.as_ref().is_some_and(|c| !c.domains.is_empty())
-            }) {
-                Some(r) => StillSource::from_result(&name, r).unwrap_or_else(|e| die(&e)),
-                None => StillSource::from_preview(&name, &loaded.project),
-            };
-            if src.visuals.is_empty() && !crate::mag::viz::has_mag3d_frames(&src.mag_3d) && !src.has_cfd() {
-                die("the model has no 3D visuals to export");
-            }
-            let frames = match flag("--frames") {
-                Some(f) => FrameSel::parse(&f).unwrap_or_else(|e| die(&e)),
-                None => FrameSel::All,
-            };
-            let opts = crate::usd_export::UsdOptions {
-                fps,
-                appearances: crate::materials::component_appearances(&loaded.project),
-                texture_dir: crate::render::export::model_dir(Path::new(&name)),
-                lights: !has("--no-lights"),
-                physics_project: if has("--physics") { Some(loaded.project.clone()) } else { None },
-                ..Default::default()
-            };
-            let req = StillRequest { width, height, camera, ..Default::default() };
-            let mut last = 0usize;
-            let report =
-                crate::usd_export::export_usda_with(&src, &frames, &req, Path::new(&out), &opts, &mut |done, total| {
-                    if done != last && (done % 10 == 0 || done == total) {
-                        eprintln!("export-usd: [{done}/{total}]");
-                        last = done;
-                    }
-                    true
-                })
-                .unwrap_or_else(|e| die(&e));
-            for w in &report.warnings {
-                eprintln!("warning: {w}");
-            }
-            println!(
-                "wrote {} ({} prims, {} time samples){}",
-                out,
-                report.prims,
-                report.time_samples,
-                if report.files.len() > 1 {
-                    format!(" + {} texture file(s)", report.files.len() - 1)
-                } else {
-                    String::new()
-                }
-            );
-        }
+        Some("export-usd") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("export-usd", &args[2..]))),
         Some("import-usd") => {
             const USAGE: &str = "usage: omp-cli import-usd <scene.usda> --out <model.json>";
             let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();

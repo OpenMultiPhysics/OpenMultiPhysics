@@ -196,7 +196,8 @@ pub fn parse_args(
                     _ => opts.save = Some(None),
                 }
             }
-            "--run" => opts.run = true,
+            // a command whose operation has a `run` switch of its own keeps `--run` for it
+            "--run" if !(alias.is_some() && props.contains_key("run")) => opts.run = true,
             "--no-run" => opts.no_run = true,
             "--quiet" | "-q" => opts.quiet = true,
             _ if tok.starts_with('-') && tok.len() > 1 => {

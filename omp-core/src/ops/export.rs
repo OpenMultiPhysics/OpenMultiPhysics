@@ -209,7 +209,8 @@ pub fn export_results(c: &Ctx<'_>, a: &Json) -> Result<String, String> {
                     .and_then(|p| p.parent())
                     .filter(|d| !d.as_os_str().is_empty())
                     .map(|d| d.to_path_buf()),
-                confine_textures: true,
+                // a remote or agent caller may read texture files only from the model folder
+                confine_textures: !c.local_user,
             };
             if fmt == ExportFormat::Glb {
                 let mode_index = u_arg(a, "mode")?;
@@ -401,7 +402,7 @@ static EXPORT_FMU_CLI: CliMeta = CliMeta {
 pub fn entries() -> Vec<OpEntry> {
     use Effect::*;
     vec![
-        OpEntry::read_ctx("export_results", Files, "Export simulation results or circuit netlists directly to disk in scientific / EDA / 3D formats without truncation: CSV time-series / curves / spectra ('csv'), VTK UnstructuredGrid for ParaView / PyVista ('vtu'), compressed VTKHDF 2.1 HDF5 ('hdf5' / 'vtkhdf', .vtkhdf/.h5/.hdf5), Touchstone v1.1 RF/SI/PI network parameters ('touchstone', .s1p/.s2p), standard SPICE3 netlist ('spice', .cir; does not require running the study first), binary glTF 2.0 3D scene ('glb', .glb; KHR transmission / IOR / emissive strength and textures of the component materials), self-contained offline WebGL2 HTML 3D viewer ('html3d', .html), or animated OpenUSD text scene for Omniverse / Blender / Houdini ('usda', .usda; time-sampled meshes, UsdPreviewSurface materials, camera; also works for a model without results). Texture files of 'glb' / 'usda' must lie inside the model's folder. 'json' writes the model itself as a JSON file (no results needed). The formats csv, vtu, hdf5, touchstone, glb and html3d need results: a command line runs the study first when the input has none (--no-run forbids it).",
+        OpEntry::read_ctx("export_results", Files, "Export simulation results or circuit netlists directly to disk in scientific / EDA / 3D formats without truncation: CSV time-series / curves / spectra ('csv'), VTK UnstructuredGrid for ParaView / PyVista ('vtu'), compressed VTKHDF 2.1 HDF5 ('hdf5' / 'vtkhdf', .vtkhdf/.h5/.hdf5), Touchstone v1.1 RF/SI/PI network parameters ('touchstone', .s1p/.s2p), standard SPICE3 netlist ('spice', .cir; does not require running the study first), binary glTF 2.0 3D scene ('glb', .glb; KHR transmission / IOR / emissive strength and textures of the component materials), self-contained offline WebGL2 HTML 3D viewer ('html3d', .html), or animated OpenUSD text scene for Omniverse / Blender / Houdini ('usda', .usda; time-sampled meshes, UsdPreviewSurface materials, camera; also works for a model without results). Texture files of 'glb' / 'usda' must lie inside the model's folder when called as a tool (the command line reads any path). 'json' writes the model itself as a JSON file (no results needed). The formats csv, vtu, hdf5, touchstone, glb and html3d need results: a command line runs the study first when the input has none (--no-run forbids it).",
             crate::mcp_tool_args! {
                 req path: string => "destination file path (extension .csv, .vtu, .pvd, .vtkhdf, .h5, .hdf5, .s1p, .s2p, .cir, .glb, .html, .usda, or .json)",
                 format: string => "export format: 'csv', 'vtu', 'hdf5', 'touchstone', 'spice', 'glb', 'html3d', 'usda', or 'json' (the model itself) (optional: inferred from path extension)",

@@ -72,9 +72,12 @@ fn command(exe: &str, dir: &Path, args: &[&str]) -> Command {
     c
 }
 
-/// Runs `exe args...` in `dir` to the end (at most [`LIMIT`]).
-pub fn run_exe(exe: &str, dir: &Path, args: &[&str]) -> Out {
+/// Runs `exe args...` with an optional `OMP_MULTICALL` mode in `dir` to the end (at most [`LIMIT`]).
+pub fn run_exe_mode(exe: &str, mode: Option<&str>, dir: &Path, args: &[&str]) -> Out {
     let mut c = command(exe, dir, args);
+    if let Some(m) = mode {
+        c.env("OMP_MULTICALL", m);
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(c.output());
@@ -88,6 +91,11 @@ pub fn run_exe(exe: &str, dir: &Path, args: &[&str]) -> Out {
         stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
     }
+}
+
+/// Runs `exe args...` in `dir` to the end (at most [`LIMIT`]).
+pub fn run_exe(exe: &str, dir: &Path, args: &[&str]) -> Out {
+    run_exe_mode(exe, None, dir, args)
 }
 
 /// Runs `omp-cli args...` in `dir`.
@@ -149,10 +157,13 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Starts `exe args...` (the args must bind a loopback address, for example `--bind 127.0.0.1:0`) and waits until it
-    /// prints its `http://host:port` address on stderr.
-    pub fn start(exe: &str, args: &[&str]) -> Daemon {
+    /// Starts `exe args...` with an optional `OMP_MULTICALL` mode and waits until it prints its `http://host:port`
+    /// address on stderr.
+    pub fn start_mode(exe: &str, mode: Option<&str>, args: &[&str]) -> Daemon {
         let mut c = command(exe, &std::env::temp_dir(), args);
+        if let Some(m) = mode {
+            c.env("OMP_MULTICALL", m);
+        }
         let mut child = c
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -175,6 +186,12 @@ impl Daemon {
                 return Daemon { child, url };
             }
         }
+    }
+
+    /// Starts `exe args...` (the args must bind a loopback address, for example `--bind 127.0.0.1:0`) and waits until it
+    /// prints its `http://host:port` address on stderr.
+    pub fn start(exe: &str, args: &[&str]) -> Daemon {
+        Self::start_mode(exe, None, args)
     }
 }
 

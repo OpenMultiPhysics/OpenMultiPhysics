@@ -16,9 +16,9 @@ struct Out {
 
 /// Runs `omp-stream args...` to the end; at most 300 s.
 fn stream(args: &[&str]) -> Out {
-    let exe = env!("CARGO_BIN_EXE_omp-stream");
+    let exe = env!("CARGO_BIN_EXE_omp-cli");
     let mut c = Command::new(exe);
-    c.current_dir(std::env::temp_dir()).args(args).env_remove("OMP_MULTICALL").env("RUST_BACKTRACE", "0");
+    c.current_dir(std::env::temp_dir()).args(args).env("OMP_MULTICALL", "omp-stream").env("RUST_BACKTRACE", "0");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(c.output());

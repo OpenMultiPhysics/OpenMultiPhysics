@@ -9,10 +9,10 @@ use omp::cloud::client::{agent, http_request};
 use serde_json::Value as Json;
 use std::time::Duration;
 
-const WORKER: &str = env!("CARGO_BIN_EXE_omp-worker");
+const CLI: &str = env!("CARGO_BIN_EXE_omp-cli");
 
 fn worker(args: &[&str]) -> Out {
-    run_exe(WORKER, &std::env::temp_dir(), args)
+    run_exe_mode(CLI, Some("omp-worker"), &std::env::temp_dir(), args)
 }
 
 #[test]
@@ -34,8 +34,9 @@ fn bad_options_are_refused_with_the_usage() {
 
 #[test]
 fn jobs_token_and_queue_options_take_effect() {
-    let d = Daemon::start(
-        WORKER,
+    let d = Daemon::start_mode(
+        CLI,
+        Some("omp-worker"),
         &["--bind", "127.0.0.1:0", "--token", "cmd-token", "--jobs", "2", "--max-queue", "3", "--max-job-secs", "45"],
     );
     let a = agent(Duration::from_secs(60));

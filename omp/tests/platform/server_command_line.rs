@@ -8,10 +8,10 @@ use omp::cloud::client::{agent, http_request};
 use serde_json::{Value as Json, json};
 use std::time::Duration;
 
-const SERVER: &str = env!("CARGO_BIN_EXE_omp-server");
+const CLI: &str = env!("CARGO_BIN_EXE_omp-cli");
 
 fn server(args: &[&str]) -> Out {
-    run_exe(SERVER, &std::env::temp_dir(), args)
+    run_exe_mode(CLI, Some("omp-server"), &std::env::temp_dir(), args)
 }
 
 #[test]
@@ -29,8 +29,9 @@ fn bad_options_are_refused_with_the_usage() {
 
 #[test]
 fn token_and_session_limit_options_take_effect() {
-    let d = Daemon::start(
-        SERVER,
+    let d = Daemon::start_mode(
+        CLI,
+        Some("omp-server"),
         &["--bind", "127.0.0.1:0", "--token", "cmd-token", "--max-sessions", "1", "--max-runs", "1"],
     );
     let a = agent(Duration::from_secs(120));

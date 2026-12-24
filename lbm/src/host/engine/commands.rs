@@ -496,6 +496,7 @@ impl LbmEngine {
             ibb_stats: BTreeMap::new(),
             ibb_logged: false,
             level_req: Vec::new(),
+            level_follow_req: None,
             levels: Vec::new(),
             hydro_shift: 0.0,
         })

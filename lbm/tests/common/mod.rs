@@ -69,6 +69,24 @@ impl Lbm {
         }
     }
 
+    /// Sends `line` and returns its `ERR` reply (without the `@@OMP ` prefix). Panics when the command succeeds.
+    pub fn send_err(&mut self, line: &str) -> String {
+        self.stdin.write_all(line.as_bytes()).expect("write command");
+        self.stdin.write_all(b"\n").expect("write newline");
+        self.stdin.flush().expect("flush stdin");
+        loop {
+            let mut raw = Vec::new();
+            let n = self.stdout.read_until(b'\n', &mut raw).expect("read reply");
+            assert!(n > 0, "omp-lbm closed its output while answering `{line}`");
+            let text = String::from_utf8_lossy(&raw).trim_end_matches(['\r', '\n']).to_string();
+            let Some(body) = text.strip_prefix("@@OMP ") else { continue };
+            if body.starts_with("ERR") {
+                return body.to_string();
+            }
+            assert!(body != "END", "`{line}` succeeded, an ERR reply was expected");
+        }
+    }
+
     /// Ends the helper cleanly.
     pub fn quit(mut self) {
         let _ = self.stdin.write_all(b"QUIT\n");

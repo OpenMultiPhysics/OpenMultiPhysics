@@ -44,6 +44,22 @@ pub(super) struct LevelBox {
     pub hi: [u32; 3],
 }
 
+/// A level whose box follows one object (`LEVEL FOLLOW`).
+pub(super) struct LevelFollow {
+    pub(super) id: u16,
+    /// Position of the object at `START` and the shift of the box since then, in lattice cells.
+    c0: [f64; 3],
+    shift: [i64; 3],
+    /// Whether the box still follows the object (it stops for good when a shift is not possible).
+    pub(super) active: bool,
+    /// Shifts so far, and the change of the composite mass over all of them and over the last one.
+    pub(super) shifts: u64,
+    pub(super) dm: f64,
+    pub(super) dm_last: f64,
+    /// Wall time spent in the shifts (seconds).
+    pub(super) secs: f64,
+}
+
 /// One active level and its transfer lists.
 pub(super) struct RefineLevel {
     pub(super) bx: LevelBox,
@@ -73,6 +89,9 @@ pub(super) struct RefineLevel {
     pub(super) f_rec_saved: [f32; 3],
     /// `detached` at `SAVE` (`RESTORE` needs the same set).
     pub(super) detached_saved: Vec<u16>,
+    /// The object the box follows, and the box at `SAVE` (`RESTORE` needs the same box).
+    pub(super) follow: Option<LevelFollow>,
+    pub(super) bx_saved: LevelBox,
     /// Mass bookkeeping (one entry per restricted cell): the level's gain against the lattice's transfer during
     /// the step (`dm`), the representation difference after the restriction (`d_rest`), its sum (`d_prev`, one
     /// value), the last correction and its running sum (`mass_acc`, two values, coarse density units), the fine
@@ -349,6 +368,103 @@ impl RefineLevel {
     }
 }
 
+/// Fine cells of the ghost layer of a level of `nf` fine cells: the outermost layer on every axis it does not span.
+fn level_ghost_cells(span: [bool; 3], nf: [u32; 3]) -> Vec<[u32; 3]> {
+    let mut cells = Vec::new();
+    for fz in 0..nf[2] {
+        for fy in 0..nf[1] {
+            for fx in 0..nf[0] {
+                let fl = [fx, fy, fz];
+                if (0..3).any(|a| !span[a] && (fl[a] == 0 || fl[a] + 1 == nf[a])) {
+                    cells.push(fl);
+                }
+            }
+        }
+    }
+    cells
+}
+
+/// Fine cells next to the ghost layer (interior, not solid in `flags`), which take the mass correction.
+fn level_ring_cells(span: [bool; 3], nf: [u32; 3], flags: &[u32]) -> Vec<u32> {
+    let gw = span.map(|s| u32::from(!s));
+    let mut ring = Vec::new();
+    for fz in 0..nf[2] {
+        for fy in 0..nf[1] {
+            for fx in 0..nf[0] {
+                let fl = [fx, fy, fz];
+                let interior = (0..3).all(|a| span[a] || (fl[a] >= gw[a] && fl[a] + gw[a] < nf[a]));
+                let next = (0..3).any(|a| !span[a] && (fl[a] == gw[a] || fl[a] + gw[a] + 1 == nf[a]));
+                let c = (fz * nf[1] + fy) * nf[0] + fx;
+                if interior && next && flags[c as usize] & MASK_BOUNDARY != CELL_SOLID {
+                    ring.push(c);
+                }
+            }
+        }
+    }
+    ring
+}
+
+impl LbmEngine {
+    /// Ghost-reconstruction entries (`LEVEL_GHOST_STRIDE` words each: fine cell, parent and its two neighbours per
+    /// axis as indices into the snapshot list, child side bits) of the fine cells `cells` of a level with box `bx`,
+    /// and the snapshot list: the lattice cells they read, in order of first use.
+    fn level_ghost_entries(
+        &self,
+        bx: &LevelBox,
+        span: [bool; 3],
+        nf: [u32; 3],
+        cells: &[[u32; 3]],
+    ) -> (Vec<u32>, Vec<u32>) {
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let two_d = n[2] == 1;
+        let gw = span.map(|s| u32::from(!s));
+        let wrap = |a: usize, p: i64| -> u32 { p.rem_euclid(n[a] as i64) as u32 };
+        let cidx = |p: [u32; 3]| (p[2] * n[1] + p[1]) * n[0] + p[0];
+        let mut snap_idx = std::collections::HashMap::new();
+        let mut snap_cells: Vec<u32> = Vec::new();
+        let mut look = |p: [u32; 3]| -> u32 {
+            let c = cidx(p);
+            *snap_idx.entry(c).or_insert_with(|| {
+                snap_cells.push(c);
+                (snap_cells.len() - 1) as u32
+            })
+        };
+        let mut ghost = Vec::with_capacity(cells.len() * LEVEL_GHOST_STRIDE);
+        for &fl in cells {
+            // global fine coordinate, parent coarse cell and child side
+            let mut parent = [0_u32; 3];
+            let mut sign = 0_u32;
+            for a in 0..3 {
+                if a == 2 && two_d {
+                    continue;
+                }
+                let gf = fl[a] as i64 - gw[a] as i64 + 2 * if span[a] { 0 } else { bx.lo[a] as i64 };
+                parent[a] = wrap(a, gf.div_euclid(2));
+                if gf.rem_euclid(2) == 1 {
+                    sign |= 1 << a;
+                }
+            }
+            let fcell = (fl[2] * nf[1] + fl[1]) * nf[0] + fl[0];
+            let mut e = [fcell, look(parent), 0, 0, 0, 0, 0, 0, sign];
+            for a in 0..3 {
+                let (m, p) = if a == 2 && two_d {
+                    (parent, parent)
+                } else {
+                    let mut m = parent;
+                    let mut p = parent;
+                    m[a] = wrap(a, parent[a] as i64 - 1);
+                    p[a] = wrap(a, parent[a] as i64 + 1);
+                    (m, p)
+                };
+                e[2 + 2 * a] = look(m);
+                e[3 + 2 * a] = look(p);
+            }
+            ghost.extend_from_slice(&e);
+        }
+        (snap_cells, ghost)
+    }
+}
+
 impl LbmEngine {
     /// `LEVEL x0 y0 z0 x1 y1 z1` (before `START`): refines the coarse box `[x0, x1) x [y0, y1) x [z0, z1)` by a
     /// factor of two; `LEVEL clear` removes the requested levels.
@@ -358,6 +474,28 @@ impl LbmEngine {
         }
         if tokens.len() == 2 && tokens[1] == "clear" {
             self.level_req.clear();
+            self.level_follow_req = None;
+            return Ok(());
+        }
+        if tokens.len() >= 2 && tokens[1] == "FOLLOW" {
+            if tokens.len() != 3 {
+                return Err(format!("LEVEL FOLLOW expects 1 argument (object id), got {}", tokens.len() - 2));
+            }
+            if self.level_req.is_empty() {
+                return Err("LEVEL FOLLOW: no LEVEL box requested (LEVEL x0 y0 z0 x1 y1 z1 first)".to_string());
+            }
+            let id = tokens[2].parse::<u16>().map_err(|_| format!("LEVEL FOLLOW: '{}' is not an object id", tokens[2]))?;
+            if !self.objects.contains_key(&id) {
+                return Err(format!("LEVEL FOLLOW: object {id} is not defined (OBJECT first)"));
+            }
+            let bx = self.level_req[0];
+            let inside = |c: [f32; 3]| (0..3).all(|a| c[a] >= bx.lo[a] as f32 && c[a] < bx.hi[a] as f32);
+            if let Some((j, _)) = self.objects.iter().find(|(j, o)| **j != id && o.posed && inside(o.c0)) {
+                return Err(format!(
+                    "LEVEL FOLLOW: object {j} lies in the level box (a following level holds only the object it follows)"
+                ));
+            }
+            self.level_follow_req = Some(id);
             return Ok(());
         }
         if tokens.len() != 7 {
@@ -515,6 +653,9 @@ impl LbmEngine {
             self.levels.push(lv);
         }
         self.level_mass_init()?;
+        if let Some(id) = self.level_follow_req {
+            self.level_follow_setup(id);
+        }
         // the curved-wall mass correction of the lattice leaves the cells under the levels to them
         self.ibb_dirty = true;
         let cells: u64 = self.levels.iter().map(|l| l.ibox.cells() as u64).sum();
@@ -624,75 +765,15 @@ impl LbmEngine {
         fine.cfg.tau0 = 2.0 * self.cfg.tau0 - 0.5;
         fine.cfg.f_vol = [0.5 * fv[0], 0.5 * fv[1], 0.5 * fv[2]];
 
-        // coarse cells read by the ghost reconstruction: two rings outside the level and its outermost layer
-        let rng = |a: usize| g[a].map_or((0, n[a]), |(_, _)| (bx.lo[a] - 2, bx.hi[a] + 2));
-        let (rx, ry, rz) = (rng(0), rng(1), rng(2));
-        let deep = |a: usize, p: u32| span[a] || (p > bx.lo[a] && p + 1 < bx.hi[a]);
-        let mut snap_idx = std::collections::HashMap::new();
-        let mut snap_cells = Vec::new();
-        for z in rz.0..rz.1 {
-            for y in ry.0..ry.1 {
-                for x in rx.0..rx.1 {
-                    if deep(0, x) && deep(1, y) && deep(2, z) {
-                        continue;
-                    }
-                    let c = (z * n[1] + y) * n[0] + x;
-                    snap_idx.insert(c, snap_cells.len() as u32);
-                    snap_cells.push(c);
-                }
-            }
-        }
-        let wrap = |a: usize, p: i64| -> u32 { p.rem_euclid(n[a] as i64) as u32 };
-        let mut ghost = Vec::new();
-        for fz in 0..nf[2] {
-            for fy in 0..nf[1] {
-                for fx in 0..nf[0] {
-                    let fl = [fx, fy, fz];
-                    if !(0..3).any(|a| !span[a] && (fl[a] == 0 || fl[a] + 1 == nf[a])) {
-                        continue;
-                    }
-                    // global fine coordinate, parent coarse cell and child side
-                    let mut parent = [0_u32; 3];
-                    let mut sign = 0_u32;
-                    for a in 0..3 {
-                        if a == 2 && two_d {
-                            continue;
-                        }
-                        let gf = fl[a] as i64 - gw[a] as i64 + 2 * if span[a] { 0 } else { bx.lo[a] as i64 };
-                        parent[a] = wrap(a, gf.div_euclid(2));
-                        if gf.rem_euclid(2) == 1 {
-                            sign |= 1 << a;
-                        }
-                    }
-                    let cidx = |p: [u32; 3]| (p[2] * n[1] + p[1]) * n[0] + p[0];
-                    let look = |p: [u32; 3]| {
-                        snap_idx.get(&cidx(p)).copied().ok_or_else(|| "LEVEL: internal ghost stencil error".to_string())
-                    };
-                    let fcell = (fz * nf[1] + fy) * nf[0] + fx;
-                    let mut e = [fcell, look(parent)?, 0, 0, 0, 0, 0, 0, sign];
-                    for a in 0..3 {
-                        let (m, p) = if a == 2 && two_d {
-                            (parent, parent)
-                        } else {
-                            let mut m = parent;
-                            let mut p = parent;
-                            m[a] = wrap(a, parent[a] as i64 - 1);
-                            p[a] = wrap(a, parent[a] as i64 + 1);
-                            (m, p)
-                        };
-                        e[2 + 2 * a] = look(m)?;
-                        e[3 + 2 * a] = look(p)?;
-                    }
-                    ghost.extend_from_slice(&e);
-                }
-            }
-        }
+        // fine cells of the ghost layer and the coarse cells their reconstruction reads
+        let (snap_cells, ghost) = self.level_ghost_entries(&bx, span, nf, &level_ghost_cells(span, nf));
         // moving objects are simulated on the level only: off the lattice, whose cells under them become fluid
         let detached: Vec<u16> = objs.iter().copied().filter(|id| self.objects[id].moving()).collect();
         for &id in &detached {
             self.unplace_object(id)?;
         }
         let mut restrict = self.level_restrict_cells(&bx, span, nf);
+        let (mut snap_cells, mut ghost) = (snap_cells, ghost);
         debug_assert_eq!(ghost.len() % LEVEL_GHOST_STRIDE, 0);
         let client = &self.client;
         let n_snap = snap_cells.len() as u32;
@@ -710,20 +791,7 @@ impl LbmEngine {
             restrict.resize(2, 0);
         }
         // fine cells next to the ghost layer (interior, non-solid): they take the mass correction
-        let mut ring = Vec::new();
-        for fz in 0..nf[2] {
-            for fy in 0..nf[1] {
-                for fx in 0..nf[0] {
-                    let fl = [fx, fy, fz];
-                    let interior = (0..3).all(|a| span[a] || (fl[a] >= gw[a] && fl[a] + gw[a] < nf[a]));
-                    let next = (0..3).any(|a| !span[a] && (fl[a] == gw[a] || fl[a] + gw[a] + 1 == nf[a]));
-                    let c = (fz * nf[1] + fy) * nf[0] + fx;
-                    if interior && next && fine.host_flags[c as usize] & MASK_BOUNDARY != CELL_SOLID {
-                        ring.push(c);
-                    }
-                }
-            }
-        }
+        let ring = level_ring_cells(span, nf, &fine.host_flags);
         let ibox = InteriorBox {
             hx: gw[0],
             hy: gw[1],
@@ -751,6 +819,8 @@ impl LbmEngine {
             f_rec: [0.0; 3],
             f_rec_saved: [0.0; 3],
             detached_saved: Vec::new(),
+            follow: None,
+            bx_saved: bx,
             dm: HostStaging::upload_slice(client, &vec![0.0_f32; n_restrict.max(1) as usize]),
             d_rest: HostStaging::upload_slice(client, &vec![0.0_f32; n_restrict.max(1) as usize]),
             d_prev: HostStaging::upload_slice(client, &[0.0_f32]),
@@ -839,7 +909,6 @@ impl LbmEngine {
     /// added to the object's force sum as on the lattice. Returns the reason to switch the refinement off when an
     /// object came closer to a level face than the margin.
     pub(super) fn level_move_objects(&mut self) -> Result<Option<String>, String> {
-        let mut why = None;
         let client = self.client.clone();
         for lv in &mut self.levels {
             if lv.detached.is_empty() {
@@ -878,13 +947,366 @@ impl LbmEngine {
                 d[0] -= (fine.move_dm / nch) as f32;
                 lv.d_prev = HostStaging::upload_slice(&client, &d[..1]);
             }
-            if why.is_none() {
-                if let Some(&id) = ids.iter().find(|&&id| !lv.fine_deep(id)) {
-                    why = Some(format!("object {id} came closer than {LEVEL_MARGIN} cells to a face of its level"));
+        }
+        for li in 0..self.levels.len() {
+            self.level_follow_step(li)?;
+        }
+        let why = self.levels.iter().filter(|lv| !lv.detached.is_empty()).find_map(|lv| {
+            lv.fine.objects.iter().filter(|(_, o)| o.posed && o.moving()).map(|(&id, _)| id).find(|&id| !lv.fine_deep(id))
+        });
+        Ok(why.map(|id| format!("object {id} came closer than {LEVEL_MARGIN} cells to a face of its level")))
+    }
+
+    /// `LEVEL FOLLOW` at `START`: the level follows the object if it is the only object on the level (one `stderr`
+    /// line otherwise).
+    fn level_follow_setup(&mut self, id: u16) {
+        let Some(lv) = self.levels.first() else {
+            return;
+        };
+        let why = if !lv.objs.contains(&id) {
+            Some("the object does not lie on the level".to_string())
+        } else {
+            lv.objs.iter().find(|&&j| j != id).map(|j| format!("object {j} also lies on the level"))
+        };
+        if let Some(why) = why {
+            eprintln!("omp-lbm: refinement: level does not follow object {id}: {why}");
+            return;
+        }
+        let (c, _) = self.objects[&id].pose_at(self.t);
+        self.levels[0].follow = Some(LevelFollow {
+            id,
+            c0: c.map(f64::from),
+            shift: [0; 3],
+            active: true,
+            shifts: 0,
+            dm: 0.0,
+            dm_last: 0.0,
+            secs: 0.0,
+        });
+        eprintln!("omp-lbm: refinement: level follows object {id}");
+    }
+
+    /// After the objects of the levels moved: shifts a following level by whole lattice cells once its object has
+    /// moved at least one cell on an axis from where the box was last placed about it (the remainder stays, so the
+    /// box does not move back and forth). A shift that is not possible stops the following for good (one `stderr`
+    /// line); the box then stays where it is.
+    fn level_follow_step(&mut self, li: usize) -> Result<(), String> {
+        let Some(f) = self.levels[li].follow.as_ref().filter(|f| f.active) else {
+            return Ok(());
+        };
+        let id = f.id;
+        let Some(o) = self.objects.get(&id) else {
+            return Ok(());
+        };
+        let (c, _) = o.pose_at(self.t);
+        let span = self.levels[li].span;
+        let two_d = self.cfg.nz == 1;
+        let mut d = [0_i64; 3];
+        for a in 0..3 {
+            if span[a] || (a == 2 && two_d) {
+                continue;
+            }
+            let off = f64::from(c[a]) - f.c0[a] - f.shift[a] as f64;
+            if off.abs() >= 1.0 {
+                d[a] = off.trunc() as i64;
+            }
+        }
+        if d == [0; 3] {
+            return Ok(());
+        }
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let old = self.levels[li].bx;
+        let mut bx = old;
+        let mut outside = false;
+        for a in 0..3 {
+            let (lo, hi) = (old.lo[a] as i64 + d[a], old.hi[a] as i64 + d[a]);
+            outside |= lo < 0 || hi > n[a] as i64;
+            bx.lo[a] = lo.max(0) as u32;
+            bx.hi[a] = hi.max(0) as u32;
+        }
+        let why = if outside {
+            Some("the box would leave the lattice".to_string())
+        } else {
+            // the followed object moves on the level only, so every object the lattice finds there is another one
+            match self.level_objects(&bx) {
+                Err(why) => Some(why),
+                Ok(ids) if !ids.is_empty() => Some(format!("object {} would lie on the level", ids[0])),
+                Ok(_) => self.level_geometry_error(&bx),
+            }
+        };
+        if let Some(why) = why {
+            eprintln!("omp-lbm: refinement: level stopped following object {id}: {why}");
+            if let Some(f) = self.levels[li].follow.as_mut() {
+                f.active = false;
+            }
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let dm = self.level_shift(li, bx)?;
+        let secs = t0.elapsed().as_secs_f64();
+        let f = self.levels[li].follow.as_mut().expect("following level");
+        f.secs += secs;
+        for a in 0..3 {
+            f.shift[a] += d[a];
+        }
+        f.shifts += 1;
+        f.dm += dm;
+        f.dm_last = dm;
+        Ok(())
+    }
+
+    /// Composite mass of the lattice cells in `[lo, hi)`: the lattice cells outside level `li` plus the level's
+    /// interior over `2^D`.
+    fn level_window_mass(&mut self, li: usize, lo: [u32; 3], hi: [u32; 3]) -> Result<f64, String> {
+        let bx = self.levels[li].bx;
+        let coarse = self.fluid_mass(Some((lo, hi)), &[bx])?;
+        let d = if self.cfg.nz == 1 { 4.0 } else { 8.0 };
+        let lv = &mut self.levels[li];
+        let ib = lv.ibox;
+        let interior = ([ib.hx, ib.hy, ib.hz], [ib.hx + ib.inx, ib.hy + ib.iny, ib.hz + ib.inz]);
+        Ok(coarse + lv.fine.fluid_mass(Some(interior), &[])? / d)
+    }
+
+    /// Moves level `li` to the box `bx` (the same size, shifted by whole lattice cells on the axes it does not span)
+    /// at the end of a lattice step, after the restriction:
+    /// * the level's populations, flags and objects move with the box by twice the shift in level cells;
+    /// * the lattice cells the box leaves keep the restricted level solution of the step, and continue as lattice
+    ///   cells;
+    /// * the level cells the box newly covers (and the former outermost layer, which held ghost data) are filled
+    ///   from the lattice like the ghost layer, `f^eq + (1 - 1/tau_f) s f^neq` rebuilt from the lattice cells around
+    ///   their parent (Dupuis & Chopard, Phys. Rev. E 67, 066707, 2003; Lagrava et al., J. Comput. Phys. 231, 4808,
+    ///   2012), the post-collision state that the level stores between steps;
+    /// * the transfer lists and the mass bookkeeping are rebuilt for the new box.
+    /// Returns the change of the composite mass over the union of both boxes.
+    fn level_shift(&mut self, li: usize, bx: LevelBox) -> Result<f64, String> {
+        let old = self.levels[li].bx;
+        let span = self.levels[li].span;
+        let lo = [0, 1, 2].map(|a| old.lo[a].min(bx.lo[a]));
+        let hi = [0, 1, 2].map(|a| old.hi[a].max(bx.hi[a]));
+        let m0 = self.level_window_mass(li, lo, hi)?;
+        // representation difference after the restriction (and after the moves of this step) of the lattice cells
+        // the box leaves: it leaves the bookkeeping with them
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let in_box = |b: &LevelBox, c: u32| {
+            let p = [c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1])];
+            (0..3).all(|a| span[a] || (p[a] >= b.lo[a] && p[a] < b.hi[a]))
+        };
+        let client = self.client.clone();
+        let mut d_prev = {
+            let lv = &self.levels[li];
+            let nr = lv.n_restrict as usize;
+            let list = HostStaging::read_typed::<u32>(&client, lv.restrict.clone())?;
+            let d_rest = HostStaging::read_typed::<f32>(&client, lv.d_rest.clone())?;
+            let mut d = f64::from(HostStaging::read_typed::<f32>(&client, lv.d_prev.clone())?[0]);
+            for k in 0..nr {
+                if !in_box(&bx, list[2 * k]) {
+                    d -= f64::from(d_rest[k]);
+                }
+            }
+            d
+        };
+        let two_d = self.cfg.nz == 1;
+        let dd: [i64; 3] =
+            [0, 1, 2].map(|a| if a == 2 && two_d { 0 } else { 2 * (bx.lo[a] as i64 - old.lo[a] as i64) });
+        {
+            let lv = &mut self.levels[li];
+            if lv.fine_steps > 0 {
+                lv.fine.fold_rest_accumulator(lv.fine_steps)?;
+                lv.fine_steps = 0;
+            }
+            let fc = lv.fine.cfg;
+            let nf = [fc.nx as i64, fc.ny as i64, fc.nz as i64];
+            let gw = span.map(|s| i64::from(!s));
+            // flags and owners stay with the position in the ghost layer and where the content comes from it (the
+            // boundary flags of the level's own faces)
+            let inner = |p: [i64; 3]| (0..3).all(|a| span[a] || (p[a] >= gw[a] && p[a] + gw[a] < nf[a]));
+            let mut keep = Vec::with_capacity((nf[0] * nf[1] * nf[2]) as usize);
+            for fz in 0..nf[2] {
+                for fy in 0..nf[1] {
+                    for fx in 0..nf[0] {
+                        let p = [fx, fy, fz];
+                        keep.push(!inner(p) || !inner([0, 1, 2].map(|a| p[a] + dd[a])));
+                    }
+                }
+            }
+            lv.fine.level_translate(dd, &keep)?;
+            lv.bx = bx;
+        }
+        let fc = self.levels[li].fine.cfg;
+        let nf = [fc.nx, fc.ny, fc.nz];
+        let gw = span.map(|s| i64::from(!s));
+        // level cells whose content before the shift was not interior level data
+        let mut fill = Vec::new();
+        for fz in 0..nf[2] {
+            for fy in 0..nf[1] {
+                for fx in 0..nf[0] {
+                    let fl = [fx, fy, fz];
+                    let stale = (0..3).any(|a| {
+                        let o = fl[a] as i64 + dd[a];
+                        dd[a] != 0 && (o < gw[a] || o + gw[a] >= nf[a] as i64)
+                    });
+                    if stale {
+                        fill.push(fl);
+                    }
                 }
             }
         }
-        Ok(why)
+        let (snap_cells, entries) = self.level_ghost_entries(&bx, span, nf, &fill);
+        let mut ccfg = self.cfg;
+        let acc = self.startup.acc_applied;
+        for a in 0..3 {
+            ccfg.f_vol[a] += acc[a];
+        }
+        let gpu = self.gpu.as_ref().ok_or("LEVEL: missing GPU buffers")?;
+        if !fill.is_empty() {
+            let n_snap = snap_cells.len() as u32;
+            let snap = HostStaging::upload_slice(&client, &vec![0.0_f32; snap_cells.len() * level_snap_stride(ccfg.q())]);
+            let cells = HostStaging::upload_slice(&client, &snap_cells);
+            let ghost = HostStaging::upload_slice(&client, &entries);
+            let n_fill = fill.len() as u32;
+            let fine = &*self.levels[li].fine;
+            let fg = fine.gpu.as_ref().ok_or("LEVEL: missing level GPU buffers")?;
+            // the ghost kernel at step `t` writes the populations that step `t + 1` loads: here the next step's
+            let (fcfg, tf, t) = (fine.cfg, fine.t_flow.saturating_sub(1), self.t_flow);
+            run_kernel("launch_level_fill", || {
+                launch_level_snapshot(&client, ccfg, t, &gpu.fi, &cells, n_snap, &snap);
+                launch_level_ghost(&client, fcfg, tf, &fg.fi, &ghost, n_fill, &snap, &snap, n_snap, 0.0);
+            })?;
+        }
+        self.level_relist(li)?;
+        // the cells the box newly covers enter the bookkeeping with their representation difference; the rest of
+        // it (the volume change of this step's moves included) carries on, so a shift neither removes nor adds
+        // mass through the correction
+        let fresh: Vec<u32> = self
+            .level_restrict_cells(&bx, span, nf)
+            .chunks_exact(2)
+            .filter(|e| !in_box(&old, e[0]))
+            .flatten()
+            .copied()
+            .collect();
+        if !fresh.is_empty() {
+            let nn = (fresh.len() / 2) as u32;
+            let list = HostStaging::upload_slice(&client, &fresh);
+            let dm = HostStaging::upload_slice(&client, &vec![0.0_f32; nn as usize]);
+            let gpu = self.gpu.as_ref().ok_or("LEVEL: missing GPU buffers")?;
+            let fine = &*self.levels[li].fine;
+            let fg = fine.gpu.as_ref().ok_or("LEVEL: missing level GPU buffers")?;
+            let (ccfg, fcfg, t, tf) = (self.cfg, fine.cfg, self.t_flow, fine.t_flow);
+            run_kernel("launch_level_mass_delta(shift)", || {
+                launch_level_mass_delta(&client, ccfg, fcfg, t, tf, &gpu.fi, &fg.fi, &fg.flags, &list, &dm, nn);
+            })?;
+            d_prev -= HostStaging::read_typed::<f32>(&client, dm)?.iter().map(|&v| f64::from(v)).sum::<f64>();
+        }
+        self.levels[li].d_prev = HostStaging::upload_slice(&client, &[d_prev as f32]);
+        let m1 = self.level_window_mass(li, lo, hi)?;
+        Ok(m1 - m0)
+    }
+
+    /// Rebuilds the transfer lists of level `li` for its current box and resets its mass correction buffers.
+    fn level_relist(&mut self, li: usize) -> Result<(), String> {
+        let (bx, span) = (self.levels[li].bx, self.levels[li].span);
+        let fc = self.levels[li].fine.cfg;
+        let nf = [fc.nx, fc.ny, fc.nz];
+        let (mut snap_cells, mut ghost) = self.level_ghost_entries(&bx, span, nf, &level_ghost_cells(span, nf));
+        let mut restrict = self.level_restrict_cells(&bx, span, nf);
+        let ring = level_ring_cells(span, nf, &self.levels[li].fine.host_flags);
+        let client = self.client.clone();
+        let q = self.cfg.q();
+        let lv = &mut self.levels[li];
+        lv.n_snap = snap_cells.len() as u32;
+        lv.n_ghost = (ghost.len() / LEVEL_GHOST_STRIDE) as u32;
+        lv.n_restrict = (restrict.len() / 2) as u32;
+        let zeros = vec![0.0_f32; snap_cells.len().max(1) * level_snap_stride(q)];
+        if snap_cells.is_empty() {
+            snap_cells.push(0);
+        }
+        if ghost.is_empty() {
+            ghost.resize(LEVEL_GHOST_STRIDE, 0);
+        }
+        if restrict.is_empty() {
+            restrict.resize(2, 0);
+        }
+        lv.snap_cells = HostStaging::upload_slice(&client, &snap_cells);
+        lv.snap = [HostStaging::upload_slice(&client, &zeros), HostStaging::upload_slice(&client, &zeros)];
+        lv.ghost = HostStaging::upload_slice(&client, &ghost);
+        lv.restrict = HostStaging::upload_slice(&client, &restrict);
+        lv.dm = HostStaging::upload_slice(&client, &vec![0.0_f32; lv.n_restrict.max(1) as usize]);
+        lv.d_rest = HostStaging::upload_slice(&client, &vec![0.0_f32; lv.n_restrict.max(1) as usize]);
+        lv.n_ring = ring.len() as u32;
+        lv.ring_app = HostStaging::upload_slice(&client, &vec![0.0_f32; ring.len().max(1)]);
+        lv.ring = HostStaging::upload_slice(&client, if ring.is_empty() { &[0_u32][..] } else { &ring[..] });
+        Ok(())
+    }
+
+    /// Moves the content of this (level) lattice by `dd` cells towards lower indices: cell `x` takes what cell
+    /// `x + dd` held (populations, densities and velocities; cells without a source keep theirs and are overwritten
+    /// by the caller; flags and owners except where `keep` is set), and the objects move with it.
+    fn level_translate(&mut self, dd: [i64; 3], keep: &[bool]) -> Result<(), String> {
+        let n = [self.cfg.nx as i64, self.cfg.ny as i64, self.cfg.nz as i64];
+        let nc = self.n_cells();
+        let lin = dd[0] + n[0] * (dd[1] + n[1] * dd[2]);
+        let src: Vec<usize> = (0..nc)
+            .map(|c| {
+                let p = [c as i64 % n[0], (c as i64 / n[0]) % n[1], c as i64 / (n[0] * n[1])];
+                let o = [0, 1, 2].map(|a| p[a] + dd[a]);
+                if (0..3).all(|a| o[a] >= 0 && o[a] < n[a]) { (c as i64 + lin) as usize } else { c }
+            })
+            .collect();
+        fn remap<T: Copy>(v: &[T], nc: usize, src: &[usize]) -> Vec<T> {
+            let mut out = v.to_vec();
+            for comp in 0..v.len() / nc {
+                let base = comp * nc;
+                for (c, &s) in src.iter().enumerate() {
+                    out[base + c] = v[base + s];
+                }
+            }
+            out
+        }
+        let client = self.client.clone();
+        let gpu = self.gpu.as_ref().ok_or("LEVEL: missing level GPU buffers")?;
+        let fi = HostStaging::read_sync(&client, gpu.fi.clone())?;
+        let fi: Vec<u8> = if self.cfg.fp16s {
+            bytemuck::cast_slice(&remap(bytemuck::cast_slice::<u8, u16>(&fi), nc, &src)).to_vec()
+        } else {
+            bytemuck::cast_slice(&remap(bytemuck::cast_slice::<u8, u32>(&fi), nc, &src)).to_vec()
+        };
+        HostStaging::write_bytes(&client, &gpu.fi, &fi);
+        for h in [Some(&gpu.rho), Some(&gpu.u), gpu.f_field.as_ref()].into_iter().flatten() {
+            let v = HostStaging::read_typed::<u32>(&client, h.clone())?;
+            HostStaging::write_bytes(&client, h, bytemuck::cast_slice(&remap(&v, nc, &src)));
+        }
+        let src_flags: Vec<usize> = src.iter().enumerate().map(|(c, &s)| if keep[c] { c } else { s }).collect();
+        self.host_flags = remap(&self.host_flags, nc, &src_flags);
+        self.host_owner = remap(&self.host_owner, nc, &src_flags);
+        HostStaging::write_bytes(&client, &gpu.flags, bytemuck::cast_slice(&self.host_flags));
+        let shift_cell = |c: &mut u32| *c = (*c as i64 - lin) as u32;
+        for o in self.objects.values_mut() {
+            if !o.posed {
+                continue;
+            }
+            for a in 0..3 {
+                o.c0[a] -= dd[a] as f32;
+            }
+            if let Some(v) = o.vox.as_mut() {
+                for a in 0..3 {
+                    v.c[a] -= dd[a] as f32;
+                    v.pmin[a] -= dd[a] as f32;
+                    v.pmax[a] -= dd[a] as f32;
+                }
+            }
+            o.cells.iter_mut().for_each(shift_cell);
+            o.force_cells.iter_mut().for_each(shift_cell);
+            for l in &mut o.ibb_links {
+                shift_cell(&mut l.fluid_cell);
+                shift_cell(&mut l.solid_cell);
+            }
+        }
+        self.ibb_dirty = true;
+        self.rest_dirty = true;
+        self.mov_dirty = true;
+        self.probes_dirty = true;
+        self.t_eval = None;
+        Ok(())
     }
 
     /// Switches the refinement off (one `stderr` line): the objects that moved on a level go back onto the
@@ -1253,6 +1675,17 @@ impl LbmEngine {
                 b.hi[2],
                 ib.cells()
             ));
+            if let Some(f) = lv.follow.as_ref() {
+                lines.push(format!(
+                    "LEVELFOLLOW {k} {} {} {} {:.6e} {:.6e} {:.6e}",
+                    f.id,
+                    u8::from(f.active),
+                    f.shifts,
+                    f.dm,
+                    f.dm_last,
+                    f.secs
+                ));
+            }
         }
         lines.insert(0, format!("LEVELS {} {total:.9e}", self.levels.len()));
         Ok(lines)

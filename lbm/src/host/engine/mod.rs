@@ -453,6 +453,8 @@ pub struct LbmEngine {
     ibb_logged: bool,
     /// Refinement boxes requested with `LEVEL` (built at `START`).
     level_req: Vec<refine::LevelBox>,
+    /// Object that the requested level follows (`LEVEL FOLLOW`).
+    level_follow_req: Option<u16>,
     /// Active refinement levels (empty when none was requested or the refinement is off).
     levels: Vec<refine::RefineLevel>,
     /// Density added to the hydrostatic start of a level, so that its profile continues the lattice's.

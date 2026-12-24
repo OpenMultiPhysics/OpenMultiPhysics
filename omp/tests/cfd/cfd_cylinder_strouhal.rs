@@ -36,7 +36,7 @@
 //!    the interpolated wall at 16 cells/D in C_d (+0.9 %).
 //! 4. Grid refinement (`refinement_box_matches_the_lattice_twice_as_fine`): the example as it is, with its default
 //!    box of half the cell size around the cylinder (32 x 33 base cells), gives the values of 32 cells/D everywhere
-//!    (St 0.1698 against 0.1700, C_d 1.4078 against 1.4084) with 1.03 times the cells of the 16-cell lattice. Legs 1 and
+//!    (St 0.1698 against 0.1700, C_d 1.4080 against 1.4084) with 1.03 times the cells of the 16-cell lattice. Legs 1 and
 //!    3 study the base lattice and run with grid refinement off.
 //! The D3Q27 test (`d3q27_lattice_with_periodic_span_matches_the_2d_lattice`) runs the same box (24 D x 16 D, cylinder
 //! 6 D from the inlet, 16 cells/D) on the 3D lattice with a periodic span of half a diameter and on the 2D lattice. The
@@ -162,7 +162,7 @@ fn refinement_box_matches_the_lattice_twice_as_fine() {
     measure("refined_16_vs_uniform_32_strouhal", s.st, s32.st);
     measure("refined_16_vs_uniform_32_mean_cd", s.cd, s32.cd);
     report("refined_16_cells_per_d", &s);
-    // Observed: refined St 0.1698 and C_d 1.4078, uniform 32 cells/D 0.1700 and 1.4084 (-0.14 % and -0.04 %), uniform
+    // Observed: refined St 0.1698 and C_d 1.4080, uniform 32 cells/D 0.1700 and 1.4084 (-0.13 % and -0.03 %), uniform
     // 16 cells/D 0.1689 and 1.4176. The limits are 0.5 % and 0.3 %, and the box must take at least two thirds of the
     // distance between the two uniform lattices.
     assert_rel_below(s.st, s32.st, 0.005, "St with the box vs 32 cells/D everywhere");

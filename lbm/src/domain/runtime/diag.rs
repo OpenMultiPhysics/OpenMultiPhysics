@@ -429,6 +429,7 @@ impl MultiDomainRuntime {
         scalars: &ScalarsState,
         t: u64,
         t_flow: u64,
+        linked_solid: Option<&[bool]>,
     ) -> Result<(Vec<f64>, Option<Vec<f64>>), String> {
         if !fs {
             self.post_step_update_split(
@@ -466,6 +467,21 @@ impl MultiDomainRuntime {
         let mut per_dom_hydro = Vec::with_capacity(self.subs.len());
         for (sid, sub) in self.subs.iter().enumerate() {
             let mass_slice = fs.then(|| f32::from_bytes(&raw_mass[sid]));
+            // Padded local cell -> global cell, for the solid cells of objects with curved-wall links.
+            let g = self.grid.global;
+            let spec = &sub.spec;
+            let to_global = move |nl: usize| -> usize {
+                let px = spec.padded[0] as usize;
+                let py = spec.padded[1] as usize;
+                let l = [nl % px, (nl / px) % py, nl / (px * py)];
+                let mut c = [0_usize; 3];
+                for a in 0..3 {
+                    let v = spec.origin[a] as i64 + l[a] as i64 - spec.halo[a] as i64;
+                    c[a] = v.rem_euclid(g[a] as i64) as usize;
+                }
+                (c[2] * g[1] as usize + c[1]) * g[0] as usize + c[0]
+            };
+            let skip = linked_solid.map(|m| move |nl: usize| m[to_global(nl)]);
             let h = host_compute_pool_budget_box(
                 sub.ccfg,
                 sub.ibox,
@@ -475,6 +491,7 @@ impl MultiDomainRuntime {
                 f32::from_bytes(&raw_rh[sid]),
                 f32::from_bytes(&raw_u[sid]),
                 mass_slice,
+                skip.as_ref().map(|f| f as &dyn Fn(usize) -> bool),
             );
             per_dom_hydro.push(h.to_vec());
         }
@@ -608,6 +625,7 @@ impl MultiDomainRuntime {
             scalars,
             t,
             t,
+            None,
         )
     }
 }

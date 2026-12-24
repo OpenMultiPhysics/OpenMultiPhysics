@@ -1000,6 +1000,9 @@ impl LbmEngine {
         // Covered / uncovered cells carry the moving-wall term once, with or without curved-wall links
         // (free-surface and compressible lattices keep their own refill).
         let flip_fix = !self.fs && !self.comp.enabled;
+        // On curved-wall links the populations sent into the wall are reflected within the step, so
+        // the pool counts no populations inside solid cells (halfway objects hold them for one step).
+        let transit = !(self.ibb_enabled && !self.fs && !self.comp.enabled && !self.ibb_obj_off.contains(&id));
         let tcfg = self.thermal_cfg();
         let thermal = self.thermal;
         let fs_on = self.fs;
@@ -1013,7 +1016,7 @@ impl LbmEngine {
         let mut phi_g_full = Vec::new();
         let mut mass_g_full = Vec::new();
         let (pb, tb, u_cl, u_buf_single, mut phi_cl, mut mass_cl) = if let Some(ref multi) = self.multi {
-            let snap = multi.snapshot_pool_before_move(&self.clients, self.alpha, thermal, t_flow, &cl)?;
+            let snap = multi.snapshot_pool_before_move(&self.clients, self.alpha, thermal, t_flow, &cl, transit)?;
             let pb = snap.pb.clone();
             let tb = snap.tb.clone();
             let u_cl = snap.u_cl.clone();
@@ -1075,7 +1078,7 @@ impl LbmEngine {
             let fs_phi = if fs_on { gpu.fs.as_ref().map(|f| &f.phi) } else { None };
             run_kernel("launch_pool_cells(before)", || {
                 launch_pool_cells_ext(
-                    client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.u, fs_phi, &d_cl, nb as u32, &d_pool,
+                    client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.u, fs_phi, &d_cl, nb as u32, &d_pool, transit,
                 );
             })?;
             if let Some(ref dt_h) = d_tpool {
@@ -1133,7 +1136,7 @@ impl LbmEngine {
             let fs_phi = if fs_on { gpu.fs.as_ref().map(|f| &f.phi) } else { None };
             run_kernel("launch_pool_cells(before)", || {
                 launch_pool_cells_ext(
-                    client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.u, fs_phi, &d_cl, nb as u32, &d_pool,
+                    client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.u, fs_phi, &d_cl, nb as u32, &d_pool, transit,
                 );
             })?;
             let d_tpool = if thermal {
@@ -1872,7 +1875,7 @@ impl LbmEngine {
                 let fs_phi = if self.fs { gpu.fs.as_ref().map(|f| &f.phi) } else { None };
                 run_kernel("launch_pool_cells(after)", || {
                     launch_pool_cells_ext(
-                        client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.u, fs_phi, &d_cl, nb as u32, &d_pool,
+                        client, cfg, t_flow, &gpu.fi, &gpu.flags, &gpu.u, fs_phi, &d_cl, nb as u32, &d_pool, transit,
                     );
                 })?;
                 if let Some(ref dt) = d_tpool {
@@ -2151,6 +2154,28 @@ impl LbmEngine {
         self.ibb_dirty = true;
     }
 
+    /// Global mask of the solid cells of objects with curved-wall links (`None` without links): the
+    /// populations inside them are not counted by `BUDGET` (see `host_compute_pool_budget_box`).
+    pub(super) fn ibb_solid_mask(&mut self) -> Result<Option<Vec<bool>>, String> {
+        if !self.ibb_enabled || self.fs || self.comp.enabled || !self.started {
+            return Ok(None);
+        }
+        if self.ibb_dirty {
+            self.sync_ibb_links_gpu()?;
+        }
+        let mut mask: Option<Vec<bool>> = None;
+        for (id, obj) in &self.objects {
+            if obj.ibb_links.is_empty() || self.ibb_obj_off.contains(id) {
+                continue;
+            }
+            let m = mask.get_or_insert_with(|| vec![false; self.host_flags.len()]);
+            for &c in &obj.cells {
+                m[c as usize] = true;
+            }
+        }
+        Ok(mask)
+    }
+
     /// Recomputes sub-grid curved-wall links for placed objects and uploads all hit links
     /// to `gpu.ibb_links` when `self.ibb_enabled` (non-FS, non-compressible), skipping objects
     /// excluded with `IBB OBJ id 0`. Records per-object link and fallback counts.
@@ -2216,6 +2241,19 @@ impl LbmEngine {
             };
             let (mut n_obj, mut n_fb) = (0_u32, 0_u32);
             for l in &links {
+                // A link without a geometric hit (voxelized and exact surface differ by rounding) becomes a
+                // halfway link, so every link of the object reflects within the step as the force and the pool
+                // assume. It is not counted in the link statistics.
+                if (l.dir_and_flag & 0x100_u32) == 0
+                    && is_fluid_or_moving(self.host_flags[l.fluid_cell as usize])
+                    && self.host_owner[l.solid_cell as usize] == id
+                {
+                    packed.push(l.fluid_cell);
+                    packed.push(l.solid_cell);
+                    packed.push(l.dir_and_flag | 0x100_u32);
+                    packed.push(0.5_f32.to_bits());
+                    continue;
+                }
                 if (l.dir_and_flag & 0x100_u32) != 0
                     && is_fluid_or_moving(self.host_flags[l.fluid_cell as usize])
                     && self.host_owner[l.solid_cell as usize] == id

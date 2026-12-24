@@ -3873,7 +3873,7 @@ pub fn host_compute_pool_budget(
     u: &[f32],
     _f_field: &[f32],
 ) -> [f64; 8] {
-    host_compute_pool_budget_box(cfg, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz), t, fi_bytes, flags, rho, u, None)
+    host_compute_pool_budget_box(cfg, InteriorBox::full(cfg.nx, cfg.ny, cfg.nz), t, fi_bytes, flags, rho, u, None, None)
 }
 
 /// Computes `[fluid_mass, fluid_px, fluid_py, fluid_pz, pool_mass, pool_px, pool_py, pool_pz]`
@@ -3881,6 +3881,11 @@ pub fn host_compute_pool_budget(
 ///
 /// When `fs_mass` is `Some`, uses free-surface VOF cell masses (`mass[n]` for `FS_INTERFACE`,
 /// `rho[n]` for bulk liquid) and skips `FS_GAS` cells.
+///
+/// A solid cell adds the populations its fluid neighbors sent into it, as the bounce-back they turn
+/// into one step later, unless `no_transit` holds for it: on curved-wall links the populations sent into
+/// the wall are reflected within the step, so the copy left in the solid cell is never read again.
+#[allow(clippy::too_many_arguments)]
 pub fn host_compute_pool_budget_box(
     cfg: CoreLaunchCfg,
     ibox: InteriorBox,
@@ -3890,6 +3895,7 @@ pub fn host_compute_pool_budget_box(
     rho: &[f32],
     u: &[f32],
     fs_mass: Option<&[f32]>,
+    no_transit: Option<&dyn Fn(usize) -> bool>,
 ) -> [f64; 8] {
     let n_cells = cfg.cells();
     let q = cfg.q();
@@ -3985,7 +3991,7 @@ pub fn host_compute_pool_budget_box(
                         pool_py += (c[i][1] as f64) * f;
                         pool_pz += (c[i][2] as f64) * f;
                     }
-                } else {
+                } else if !no_transit.is_some_and(|skip| skip(n)) {
                     let uwx = u[n] as f64;
                     let uwy = u[n_cells + n] as f64;
                     let uwz = u[2 * n_cells + n] as f64;

@@ -2371,6 +2371,7 @@ impl LbmEngine {
         if !self.started {
             return Err("BUDGET needs START first".to_string());
         }
+        let linked = self.ibb_solid_mask()?;
         if self.multi.is_some() {
             let has_moving_thermal = !self.frozen_flow && self.has_moving_thermal_boundary();
             let mut multi = self.multi.take().unwrap();
@@ -2387,6 +2388,7 @@ impl LbmEngine {
                 &self.scalars,
                 self.t,
                 self.t_flow,
+                linked.as_deref(),
             );
             self.multi = Some(multi);
             let (vals, scal_budget) = res?;
@@ -2443,6 +2445,7 @@ impl LbmEngine {
         } else {
             None
         };
+        let skip = linked.as_deref().map(|m| move |n: usize| m[n]);
         let mut vals = host_compute_pool_budget_box(
             cfg,
             InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
@@ -2452,6 +2455,7 @@ impl LbmEngine {
             &rho,
             &u,
             fs_mass.as_deref(),
+            skip.as_ref().map(|f| f as &dyn Fn(usize) -> bool),
         )
         .to_vec();
 

@@ -32,6 +32,8 @@ pub struct MovePoolSnapshot {
     pub d_cl_subs: Vec<Option<Handle>>,
     pub d_pool_subs: Vec<Option<Handle>>,
     pub d_tpool_subs: Vec<Option<Handle>>,
+    /// Solid cells count the populations inside them (halfway objects); see `pool_cells_kernel`.
+    pub transit: bool,
 }
 
 impl MultiDomainRuntime {
@@ -836,6 +838,7 @@ impl MultiDomainRuntime {
         thermal: bool,
         t: u64,
         cl: &[u32],
+        transit: bool,
     ) -> Result<MovePoolSnapshot, String> {
         let g_dims = self.grid.global;
         let grouped = group_global_cells_by_sub(&self.grid, cl);
@@ -861,7 +864,7 @@ impl MultiDomainRuntime {
             let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
             run_kernel("launch_pool_cells(before_sub)", || {
                 launch_pool_cells_ext(
-                    client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.u, fs_phi, &d_cl, nl as u32, &d_pool,
+                    client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.u, fs_phi, &d_cl, nl as u32, &d_pool, transit,
                 );
             })?;
             let d_tp = if thermal {
@@ -899,7 +902,7 @@ impl MultiDomainRuntime {
         }
         let _ = g_dims;
 
-        Ok(MovePoolSnapshot { grouped, pb, tb, u_cl, d_cl_subs, d_pool_subs, d_tpool_subs })
+        Ok(MovePoolSnapshot { grouped, pb, tb, u_cl, d_cl_subs, d_pool_subs, d_tpool_subs, transit })
     }
 
     pub fn apply_move_and_pool_after(
@@ -1217,7 +1220,9 @@ impl MultiDomainRuntime {
             let nl = entries.len() as u32;
             let fs_phi = sub.fs.as_ref().map(|f| &f.phi);
             run_kernel("launch_pool_cells(after_sub)", || {
-                launch_pool_cells_ext(client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.u, fs_phi, d_cl, nl, d_pool);
+                launch_pool_cells_ext(
+                    client, sub.ccfg, t, &sub.fi, &sub.flags, &sub.u, fs_phi, d_cl, nl, d_pool, snap.transit,
+                );
             })?;
             if let Some(ref d_tp) = snap.d_tpool_subs[sid] {
                 let gi = sub.gi.as_ref().expect("thermal gi");

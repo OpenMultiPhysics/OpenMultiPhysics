@@ -516,6 +516,12 @@ pub fn force_cells_kernel<F: Float>(
 /// - `CELL_SOLID` cells count only links to fluid cells or interface cells with `phi > 0`;
 /// - the momentum uses the shifted populations (`f_sh`), so the reference pressure never produces
 ///   an impulse on partially wetted cells. The mass stays absolute.
+///
+/// A `CELL_SOLID` cell counts the populations its fluid neighbors sent into it, as the bounce-back
+/// they turn into at the next-but-one step (the in-place streaming leaves them in the solid cell for
+/// one step). Without `transit` it counts nothing: on curved-wall links the populations sent into the
+/// wall are reflected within the same step (the fluid cell already holds the reflection), so the copy
+/// left in the solid cell is never read again.
 #[cube(launch_unchecked)]
 pub fn pool_cells_kernel<F: Float>(
     fi: &[F],
@@ -531,6 +537,7 @@ pub fn pool_cells_kernel<F: Float>(
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
     #[comptime] fs: bool,
+    #[comptime] transit: bool,
 ) {
     let n_listed = cells.len();
     let n_cells_tot = flags.len();
@@ -596,7 +603,7 @@ pub fn pool_cells_kernel<F: Float>(
                 py += cy * f_mom;
                 pz += cz * f_mom;
             }
-        } else if bo == comptime!(CELL_SOLID) {
+        } else if comptime!(transit) && bo == comptime!(CELL_SOLID) {
             let j = lattice_neighbor_indices_linear(cn, nx, ny, nz, lattice);
             let uwx = u[cn];
             let uwy = u[n_cells_tot + cn];
@@ -1481,10 +1488,12 @@ pub fn launch_pool_cells(
     n_cells: u32,
     out_pool: &Handle,
 ) {
-    launch_pool_cells_ext(client, cfg, t, fi, flags, u, None, cells, n_cells, out_pool);
+    launch_pool_cells_ext(client, cfg, t, fi, flags, u, None, cells, n_cells, out_pool, true);
 }
 
-/// Like [`launch_pool_cells`]; with `fs_phi` set, only wetted free-surface links contribute.
+/// Like [`launch_pool_cells`]; with `fs_phi` set, only wetted free-surface links contribute. Without
+/// `transit`, solid cells count nothing (curved-wall links, see [`pool_cells_kernel`]).
+#[allow(clippy::too_many_arguments)]
 pub fn launch_pool_cells_ext(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -1496,6 +1505,7 @@ pub fn launch_pool_cells_ext(
     cells: &Handle,
     n_cells: u32,
     out_pool: &Handle,
+    transit: bool,
 ) {
     let n_tot = cfg.cells();
     if n_tot == 0 || n_cells == 0 {
@@ -1530,6 +1540,7 @@ pub fn launch_pool_cells_ext(
                 fp16s_flag,
                 parity,
                 fs_on,
+                transit,
             );
         });
     }

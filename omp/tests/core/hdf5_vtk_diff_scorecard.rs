@@ -162,6 +162,7 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
 
 #[test]
 fn scorecard_electrical_subset_passes() {
+    omp::init_runtime();
     let opts = ScorecardOptions { domains: vec!["electrical".into()], timeout_s: 60.0 };
     let report = run_scorecard(&opts, |_| {});
     assert_eq!(report.total, 2, "expected 2 electrical benchmarks (el_rc_step, el_rlc_ac), got {}", report.total);

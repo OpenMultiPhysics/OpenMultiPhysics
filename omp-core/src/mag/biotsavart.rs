@@ -17,42 +17,9 @@
 
 use rayon::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
-
-/// 3D vector helper: subtraction `a - b`.
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-/// 3D vector helper: addition `a + b`.
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-/// 3D vector helper: scale `s * a`.
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-/// 3D dot product.
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// 3D cross product.
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-/// Euclidean norm.
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
+use crate::math::{
+    v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_scale as scale3, v3_sub as sub3,
+};
 
 /// Normalize vector; returns `Err` if zero length.
 fn unit3(a: [f64; 3]) -> Result<[f64; 3], String> {

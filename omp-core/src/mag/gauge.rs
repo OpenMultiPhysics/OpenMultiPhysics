@@ -16,29 +16,10 @@ use crate::mag::fem3d_scalar::tet4_grad_vol;
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{MatMut, Side};
 use std::collections::{HashMap, VecDeque};
+use crate::math::{v3_add as add3, v3_dot as dot3, v3_scale as scale3, v3_sub as sub3};
 
 /// Local edge vertex pairs of a `Tet4` element (matching `ElemShape::Tet10.mid_edges()`).
 pub const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
 
 /// Canonical edge topology and element-edge incidence for a `Tet4` (or corner-extracted) mesh.
 #[derive(Clone, Debug)]

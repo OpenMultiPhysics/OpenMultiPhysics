@@ -38,30 +38,15 @@ use crate::scene::NodeSet;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
+pub(super) use crate::math::{v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_sub as sub3};
 
 // ===================================================================================================
 // Utility & Parsing Helpers
 // ===================================================================================================
 
-pub(super) fn norm3(a: [f64; 3]) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
 pub(super) fn unit3(a: [f64; 3]) -> [f64; 3] {
     let n = norm3(a);
     if n > 1e-18 { [a[0] / n, a[1] / n, a[2] / n] } else { [0.0, 0.0, 1.0] }
-}
-
-pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-pub(super) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 /// Whether the model has a connection on interface `iface` of component `comp`. The interface maps handed to

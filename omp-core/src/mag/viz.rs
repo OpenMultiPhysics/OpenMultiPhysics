@@ -12,6 +12,7 @@ use super::materials::BhCurve;
 use crate::cfd::viz::{QField, packed};
 use crate::wbm_link::FieldResult;
 use serde::{Deserialize, Serialize};
+use crate::math::v3_cross as cross3;
 
 /// Category of a magnetic sub-domain region for display styling and material outlines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -278,10 +279,6 @@ fn is_default_axis_z(v: &[f64; 3]) -> bool {
 
 fn is_zero_v3(v: &[f64; 3]) -> bool {
     *v == [0.0, 0.0, 0.0]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn norm_or3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {

@@ -18,21 +18,7 @@
 
 use super::force::EmLoad;
 use std::f64::consts::TAU;
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
+use crate::math::{qmul, v3_cross as cross3, v3_dot as dot3, v3_sub as sub3};
 
 /// Reaction of a wrench: the opposite force and torque about the same point.
 pub fn reaction(w: EmLoad) -> EmLoad {
@@ -54,16 +40,6 @@ pub fn moment_about(w: EmLoad, from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
 /// Torque [N·m] on a shaft that turns about the unit vector `axis`.
 pub fn shaft_torque(w: EmLoad, axis: [f64; 3]) -> f64 {
     dot3(w.torque, axis)
-}
-
-/// Quaternion product `a * b`, scalar part first.
-fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
 }
 
 /// Rotation angle [rad] of the orientation `q` about the world unit vector `axis`, measured from the

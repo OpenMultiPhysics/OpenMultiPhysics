@@ -129,21 +129,21 @@ fn bad_input_fails_with_the_reason_on_stderr() {
     let f = saved_results("modal_herting_vs_full");
     let g = saved_results("fea_basic");
     let cases: Vec<(Vec<&str>, i32, &str)> = vec![
-        (vec!["post"], 1, "error: --mode <mac|clt|expr> is required"),
+        (vec!["post"], 2, "post_report: missing required argument 'mode'"),
         (vec!["post", "--mode", "foo"], 1, "error: unknown --mode 'foo' (use mac, clt, or expr)"),
-        (vec!["post", "--mode", "mac"], 1, "error: `post --mode mac` requires an input <file.ompr>"),
-        (vec!["post", "--mode", "expr", "--expr", "x"], 1, "error: `post --mode expr` requires an input <file.ompr>"),
+        (vec!["post", "--mode", "mac"], 2, "give the model"),
+        (vec!["post", "--mode", "expr", "--expr", "x"], 2, "give the model"),
         (vec!["post", s(&g), "--mode", "expr"], 1, "error: `post --mode expr` requires --expr <expression>"),
         (vec!["post", s(&g), "--mode", "expr", "--expr", "nonsense+1"], 1, "error: unknown mesh field 'nonsense'"),
         (vec!["post", s(&f), "--mode", "mac", "--case-a", "9"], 1, "error: no results for case 9 (available cases: 0)"),
         (vec!["post", s(&g), "--mode", "mac"], 1, "error: no modal mode shapes found in selected case(s)"),
-        (vec!["post", "--mode", "clt", "--material", "foo"], 1, "error: unknown --material 'foo'"),
-        (vec!["post", "--mode", "clt", "--criterion", "foo"], 1, "error: unknown --criterion 'foo'"),
+        (vec!["post", "--mode", "clt", "--material", "foo"], 1, "unknown ply material preset 'foo'"),
+        (vec!["post", "--mode", "clt", "--criterion", "foo"], 1, "unknown failure criterion 'foo'"),
         (vec!["post", "--mode", "clt", "--stackup", "xx"], 1, "error: stackup notation 'xx' missing opening '['"),
-        (vec!["post", "--mode", "clt", "--nx", "abc"], 1, "error: --nx expects a finite number (got 'abc')"),
-        (vec!["post", "no_such_file.ompr", "--mode", "mac"], 1, "cannot load 'no_such_file.ompr'"),
-        (vec!["post", "--mode"], 1, "error: --mode requires a value"),
-        (vec!["post", "--mode", "mac", "--bogus"], 1, "unknown option '--bogus'"),
+        (vec!["post", "--mode", "clt", "--nx", "abc"], 2, "argument 'nx' must be of type number"),
+        (vec!["post", "no_such_file.ompr", "--mode", "mac"], 3, "cannot load 'no_such_file.ompr'"),
+        (vec!["post", "--mode"], 2, "--mode requires a value"),
+        (vec!["post", "--mode", "mac", "--bogus"], 2, "unknown option '--bogus'"),
     ];
     for (args, code, needle) in cases {
         let o = run(&args);
@@ -151,4 +151,29 @@ fn bad_input_fails_with_the_reason_on_stderr() {
         assert!(o.stderr.contains(needle), "{args:?}\nwanted {needle:?}\n{}", o.stderr);
         assert!(o.stdout.is_empty(), "{args:?}: {}", o.stdout);
     }
+}
+
+#[test]
+fn the_command_is_the_alias_of_an_operation_that_is_callable_but_not_listed() {
+    assert!(!omp::mcp::tools::tool_defs().iter().any(|t| t.name == "post_report"));
+    assert!(omp::mcp::tools::registry().callable_defs().iter().any(|t| t.name == "post_report"));
+    assert!(omp::mcp::tools::registry().alias("post").is_some());
+    let help = run(&["post", "--help"]);
+    assert_eq!(help.code, 0);
+    assert!(help.stdout.contains("usage: omp-cli post") && help.stdout.contains("stackup"), "{}", help.stdout);
+}
+
+#[test]
+fn the_frame_of_the_expression_text_is_the_frame_that_was_used() {
+    let f = saved_results("fea_basic");
+    let last = run(&["post", s(&f), "--mode", "expr", "--expr", "x"]);
+    assert_eq!(last.code, 0, "{}{}", last.stdout, last.stderr);
+    let json_last = run(&["post", s(&f), "--mode", "expr", "--expr", "x", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&json_last.stdout).expect("JSON");
+    let n = v["frame"].as_u64().expect("frame index");
+    assert!(n > 0, "the default is the last frame of an FE run with several frames: {v}");
+    assert!(last.stdout.starts_with(&format!("Mesh expression 'x' (frame {n}, 1025 entities)")), "{}", last.stdout);
+    let first = run(&["post", s(&f), "--mode", "expr", "--expr", "x", "--frame", "0", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&first.stdout).expect("JSON");
+    assert_eq!(v["frame"], 0);
 }

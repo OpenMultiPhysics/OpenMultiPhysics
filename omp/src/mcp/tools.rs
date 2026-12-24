@@ -170,6 +170,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::environment::entries,
     super::usd::entries,
     super::psycho::entries,
+    super::post_report::entries,
     // command-line-only operations come after every MCP tool
     omp_core::ops::life::entries,
     omp_core::ops::plc::entries,

@@ -167,7 +167,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
     ]
 }
 
-fn extract_mesh_fields_from_case(
+pub(super) fn extract_mesh_fields_from_case(
     r: &CaseResult,
     frame_opt: Option<usize>,
 ) -> Result<BTreeMap<String, Vec<f64>>, String> {
@@ -229,6 +229,41 @@ fn extract_mesh_fields_from_case(
         return Err("snapshot contains neither FE nodes nor elemental stresses".into());
     }
     Ok(fields)
+}
+
+/// The ply material of a `material` argument: a preset name or a `PlyMaterial` object (default carbon / epoxy).
+pub(super) fn ply_material_of(v: Option<&Json>) -> Result<PlyMaterial, String> {
+    Ok(match v {
+        None => PlyMaterial::carbon_epoxy_as4_3501_6(),
+        Some(Json::String(s)) => match norm(s).as_str() {
+            "carbonepoxy" | "carbon" | "as435016" | "cfrp" => PlyMaterial::carbon_epoxy_as4_3501_6(),
+            "eglass" | "eglassepoxy" | "glass" | "gfrp" => PlyMaterial::e_glass_epoxy(),
+            "nafemsr0031" | "nafems" => PlyMaterial::nafems_r0031(),
+            other => {
+                return Err(format!(
+                    "unknown ply material preset '{other}'; use carbon_epoxy, e_glass, nafems_r0031, or a PlyMaterial object"
+                ));
+            }
+        },
+        Some(v) => serde_json::from_value::<PlyMaterial>(v.clone()).map_err(|e| format!("invalid PlyMaterial object: {e}"))?,
+    })
+}
+
+/// The first-ply failure criterion of a `criterion` argument (default Tsai-Wu).
+pub(super) fn criterion_of(name: Option<&str>) -> Result<FailureCriterion, String> {
+    Ok(match norm(name.unwrap_or("tsai_wu")).as_str() {
+        "tsaiwu" => FailureCriterion::TsaiWu,
+        "tsaihill" => FailureCriterion::TsaiHill,
+        "hashin" => FailureCriterion::Hashin,
+        "puck" => FailureCriterion::Puck,
+        "maxstress" => FailureCriterion::MaxStress,
+        "maxstrain" => FailureCriterion::MaxStrain,
+        other => {
+            return Err(format!(
+                "unknown failure criterion '{other}'; use tsai_wu, tsai_hill, hashin, puck, max_stress, or max_strain"
+            ));
+        }
+    })
 }
 
 pub(super) fn post_structural(c: &Ctx, a: &Json) -> Result<String, String> {
@@ -580,36 +615,10 @@ pub(super) fn post_structural(c: &Ctx, a: &Json) -> Result<String, String> {
         "cltlaminate" | "clt" | "laminate" => {
             let stackup = s_arg(a, "stackup").ok_or("clt_laminate requires 'stackup' (e.g. '[0/45/-45/90]s')")?;
             let ply_t = f_arg(a, "ply_thickness")?.unwrap_or(0.125e-3);
-            let mat = match arg(a, "material") {
-                None => PlyMaterial::carbon_epoxy_as4_3501_6(),
-                Some(Json::String(s)) => match norm(s).as_str() {
-                    "carbonepoxy" | "carbon" | "as435016" | "cfrp" => PlyMaterial::carbon_epoxy_as4_3501_6(),
-                    "eglass" | "eglassepoxy" | "glass" | "gfrp" => PlyMaterial::e_glass_epoxy(),
-                    "nafemsr0031" | "nafems" => PlyMaterial::nafems_r0031(),
-                    other => {
-                        return Err(format!(
-                            "unknown ply material preset '{other}'; use carbon_epoxy, e_glass, nafems_r0031, or a PlyMaterial object"
-                        ));
-                    }
-                },
-                Some(v) => serde_json::from_value::<PlyMaterial>(v.clone())
-                    .map_err(|e| format!("invalid PlyMaterial object: {e}"))?,
-            };
+            let mat = ply_material_of(arg(a, "material"))?;
             let layup = parse_stackup_notation(stackup, ply_t, &mat)?;
             let abd = compute_abd(&layup)?;
-            let crit = match norm(s_arg(a, "criterion").unwrap_or("tsai_wu")).as_str() {
-                "tsaiwu" => FailureCriterion::TsaiWu,
-                "tsaihill" => FailureCriterion::TsaiHill,
-                "hashin" => FailureCriterion::Hashin,
-                "puck" => FailureCriterion::Puck,
-                "maxstress" => FailureCriterion::MaxStress,
-                "maxstrain" => FailureCriterion::MaxStrain,
-                other => {
-                    return Err(format!(
-                        "unknown failure criterion '{other}'; use tsai_wu, tsai_hill, hashin, puck, max_stress, or max_strain"
-                    ));
-                }
-            };
+            let crit = criterion_of(s_arg(a, "criterion"))?;
             let has_explicit_load = arg(a, "n_force").is_some() || arg(a, "m_moment").is_some();
             let has_case_ref = arg(a, "case").is_some() || arg(a, "part").is_some();
             let out = if !has_explicit_load && has_case_ref {

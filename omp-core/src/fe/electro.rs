@@ -20,6 +20,9 @@ use crate::scene::NodeSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use crate::math::{
+    m3_mul_v as mat3_mul_vec, qconj as quat_conj, qmul as quat_mul, v3_cross as cross3, v3_dot as dot3, v3_sub as sub3,
+};
 
 /// Vacuum permittivity [F/m] (CODATA 2018).
 pub const EPS0: f64 = 8.8541878128e-12;
@@ -50,14 +53,6 @@ pub struct Core {
     /// CSR position of entry (a, b) of element e: `pos[e][4 a + b]`
     pos: Vec<[usize; 16]>,
     diag: Vec<usize>,
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 impl Core {
@@ -232,7 +227,7 @@ impl Core {
         }
         let minv: Vec<f64> =
             (0..n).map(|i| if fixed[i] || k[self.diag[i]] <= 0.0 { 0.0 } else { 1.0 / k[self.diag[i]] }).collect();
-        let norm = |v: &[f64]| v.iter().map(|a| a * a).sum::<f64>().sqrt();
+        use crate::math::l2_norm as norm;
         // reference: the right-hand side of the free rows including the imposed values
         let r0 = norm(&r).max(1e-300);
         if norm(&r) == 0.0 {
@@ -520,23 +515,6 @@ pub struct Builder {
     pub regions: Vec<String>,
 }
 
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn quat_conj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
-}
-
-fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
-}
-
 fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if n <= 1e-15 {
@@ -547,14 +525,6 @@ fn quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
         [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
         [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
-    ]
-}
-
-fn mat3_mul_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
 }
 
@@ -1168,7 +1138,7 @@ pub fn reduce_port(
     const MAX_BASIS: usize = 160;
     let n = core.n;
     let ne = xs.len();
-    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    use crate::math::dot_slices as dot;
     // drive F and the instantaneous conductance
     let mut fcols: Vec<Vec<f64>> = Vec::with_capacity(ne);
     let mut g_inf = vec![vec![0.0; ne]; ne];

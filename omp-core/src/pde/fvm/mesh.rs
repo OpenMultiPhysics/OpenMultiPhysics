@@ -21,6 +21,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+pub use crate::math::{
+    v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_scale as scale, v3_sub as sub,
+};
 
 static NEXT_MESH_TOPO_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -29,31 +32,6 @@ fn next_mesh_topo_id() -> u64 {
 }
 
 pub type V3 = [f64; 3];
-
-#[inline]
-pub fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-#[inline]
-pub fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-#[inline]
-pub fn scale(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-#[inline]
-pub fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-#[inline]
-pub fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-#[inline]
-pub fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 
 /// Cell shapes accepted by [`MeshBuilder`]. Polygons are 2D cells (any vertex count ≥ 3, either
 /// orientation); the 3D shapes use the usual VTK / Gmsh node orderings; `Poly` is a general

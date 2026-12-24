@@ -21,6 +21,7 @@
 
 use super::geom::{V3, add, cross, dist, dot, norm, scale, sub, unit};
 use super::{ElemShape, Mesh, tet_volume};
+use crate::math::m3_mul_v as mat_vec;
 use serde::{Deserialize, Serialize};
 
 /// Path of a sweep.
@@ -91,14 +92,6 @@ fn mat_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
         }
     }
     m
-}
-
-fn mat_vec(a: [[f64; 3]; 3], v: V3) -> V3 {
-    [
-        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
-        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
-        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
-    ]
 }
 
 /// Point and tangent of a polyline at the arc length `s` (tangent: linear between the vertex tangents).

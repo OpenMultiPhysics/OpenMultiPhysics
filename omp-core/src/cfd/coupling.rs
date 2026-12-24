@@ -15,6 +15,7 @@
 //! feedback of the scheme. β, C and κ are calibrated against the LBM helper (`omp-lbm`; sudden start of a sphere and of a circular cylinder).
 
 use super::geom::{Tri, V3, add, cross, dot, norm, scale, sub};
+pub use crate::math::l2_norm as l2;
 use std::f64::consts::PI;
 
 /// Fluid the immersed-boundary forcing band (trilinear kernel, 2 forcing passes) carries at once, per unit wetted
@@ -598,11 +599,6 @@ pub fn least_squares(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
         c[*j] = y[t];
     }
     c
-}
-
-/// Euclidean norm.
-pub fn l2(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
 /// Estimates the linearized aerodynamic drag impedance `d_imp` [N·s/m] for Robin-stabilized

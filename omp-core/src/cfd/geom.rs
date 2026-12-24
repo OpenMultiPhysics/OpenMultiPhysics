@@ -2,50 +2,23 @@
 //! coordinates [m], from primitives, NACA airfoils, a parametric propeller or STL files.
 
 use std::f64::consts::PI;
+pub use crate::math::{
+    qconj, qmul, v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_scale as scale, v3_sub as sub,
+};
 
 pub type V3 = [f64; 3];
 pub type Tri = [V3; 3];
 
-pub fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-pub fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-pub fn scale(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-pub fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-pub fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-pub fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 pub fn unit(a: V3) -> V3 {
     let l = norm(a);
     if l > 1e-300 { scale(a, 1.0 / l) } else { [0.0, 0.0, 1.0] }
 }
 
-/// Quaternion (w, x, y, z) product a·b.
-pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
-}
 /// Rotates `v` by the unit quaternion `q`.
 pub fn qrot(q: [f64; 4], v: V3) -> V3 {
     let u = [q[1], q[2], q[3]];
     let t = scale(cross(u, v), 2.0);
     add(add(v, scale(t, q[0])), cross(u, t))
-}
-pub fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
 }
 /// Rotation by `angle` about the unit axis `a`.
 pub fn qaxis(a: V3, angle: f64) -> [f64; 4] {

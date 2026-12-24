@@ -19,6 +19,9 @@
 
 use crate::gas::nozzle::Contour;
 use std::f64::consts::PI;
+pub use crate::math::{
+    v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_scale as scale, v3_sub as sub,
+};
 
 /// Boundary condition of a boundary face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,31 +51,6 @@ pub struct Ext {
 }
 
 pub type V3 = [f64; 3];
-
-#[inline]
-pub fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-#[inline]
-pub fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-#[inline]
-pub fn scale(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-#[inline]
-pub fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-#[inline]
-pub fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-#[inline]
-pub fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 
 /// Polygon face: area vector (½ Σ (p_k − c) × (p_{k+1} − c), c the vertex mean), fan center and
 /// area-weighted centroid.

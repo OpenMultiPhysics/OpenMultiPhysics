@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub(super) use crate::math::l2_norm;
 use crate::topopt::driver::LuCache;
 use crate::topopt::mma::{BetaSchedule, MaterialLaw};
 
@@ -835,11 +836,6 @@ pub(super) fn smooth_abs_and_deriv(x: f64, eps: f64) -> (f64, f64) {
 pub(super) fn ddn_outlet_vel_and_deriv(vel: f64, sign_out: f64, eps: f64) -> (f64, f64) {
     let (s, ds) = smooth_abs_and_deriv(sign_out * vel, eps);
     (0.75 * vel + 0.25 * sign_out * s, 0.75 + 0.25 * ds)
-}
-
-#[inline]
-pub(super) fn l2_norm(v: &[f64]) -> f64 {
-    v.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
 pub(super) const LU_ERR_MSG: &str = "non-finite solution from sparse LU solve";

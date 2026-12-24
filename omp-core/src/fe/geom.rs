@@ -6,27 +6,12 @@ use super::cache::KeyedOnce;
 use super::patch::PatchInfo;
 use super::{BoolOp, Feature, Shape};
 use std::sync::{Arc, OnceLock};
+pub use crate::math::{
+    m3_mul_v as mat_vec, v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_scale as scale, v3_sub as sub,
+};
 
 pub type V3 = [f64; 3];
 
-pub fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-pub fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-pub fn scale(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-pub fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-pub fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-pub fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 pub fn unit(a: V3) -> V3 {
     let l = norm(a);
     if l < 1e-300 { [0.0, 0.0, 1.0] } else { scale(a, 1.0 / l) }
@@ -54,9 +39,6 @@ pub fn matmul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
         }
     }
     r
-}
-pub fn mat_vec(m: [[f64; 3]; 3], v: V3) -> V3 {
-    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
 pub fn mat_t_vec(m: [[f64; 3]; 3], v: V3) -> V3 {
     [

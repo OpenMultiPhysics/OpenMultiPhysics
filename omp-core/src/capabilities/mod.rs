@@ -550,6 +550,14 @@ fn probe_ffmpeg() -> Group {
     Group::new(vec![e])
 }
 
+/// A dynamic-loader error without the list of paths it tried (macOS prints every candidate, a few kB for one library).
+fn short_load_error(e: &str) -> String {
+    match e.find(": tried:") {
+        Some(i) => format!("{} (not found in the {} locations the loader tried)", &e[..i], e[i..].matches("(no such file").count()),
+        None => e.to_string(),
+    }
+}
+
 /// ONNX Runtime: the pure-Rust CPU path and every execution provider the loaded runtime offers.
 fn probe_onnx() -> Group {
     let info = crate::opt::probe_npu_runtime();
@@ -576,7 +584,13 @@ fn probe_onnx() -> Group {
         e.version = info.runtime_version.clone().filter(|_| e.available);
         e.path = info.library_path.clone().filter(|_| e.available);
         if !e.available {
-            e.reason = Some(info.error.clone().unwrap_or_else(|| "ONNX Runtime does not offer this provider".to_string()));
+            // the full loader message is in the group's `error`, once; each provider gets its first clause
+            e.reason = Some(
+                info.error
+                    .as_deref()
+                    .map(short_load_error)
+                    .unwrap_or_else(|| "ONNX Runtime does not offer this provider".to_string()),
+            );
         } else if !e.selected {
             e.reason = Some(format!("{} is selected", info.selected_provider));
         }

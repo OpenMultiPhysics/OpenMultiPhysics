@@ -443,6 +443,8 @@ pub struct LbmEngine {
     level_req: Vec<refine::LevelBox>,
     /// Active refinement levels (empty when none was requested or the refinement is off).
     levels: Vec<refine::RefineLevel>,
+    /// Density added to the hydrostatic start of a level, so that its profile continues the lattice's.
+    hydro_shift: f32,
 }
 
 impl LbmEngine {

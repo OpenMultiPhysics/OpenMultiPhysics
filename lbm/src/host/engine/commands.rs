@@ -492,6 +492,7 @@ impl LbmEngine {
             ibb_logged: false,
             level_req: Vec::new(),
             levels: Vec::new(),
+            hydro_shift: 0.0,
         })
     }
 

@@ -199,6 +199,7 @@ impl LbmEngine {
         self.startup.done_saved = self.startup.done;
         let mut total_bytes = total_bytes;
         for lv in &mut self.levels {
+            lv.f_rec_saved = lv.f_rec;
             total_bytes += lv.fine.save_state(&["SAVE"])?;
         }
         Ok(total_bytes)
@@ -246,6 +247,7 @@ impl LbmEngine {
         self.saved = Some(saved);
         res?;
         for lv in &mut self.levels {
+            lv.f_rec = lv.f_rec_saved;
             lv.fine.restore_state(&["RESTORE"])?;
         }
         Ok(())

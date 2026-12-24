@@ -7,9 +7,10 @@
 //! under the level; its cells there hold the restricted fine solution after every step, so field output, `BUDGET`
 //! and a level switched off at any time continue from a complete coarse state.
 //!
-//! Supported: isothermal hydrodynamics (BGK or Smagorinsky), the uniform volume force, single domain, one level per
-//! lattice, static objects that lie at least three coarse cells inside the level (simulated on the level), and
-//! otherwise no solid, wall, inlet or outlet cell within three coarse cells of the level. Everything else switches the refinement off with one
+//! Supported: isothermal hydrodynamics (BGK or Smagorinsky), the uniform volume force, the startup ramp (its frame
+//! acceleration is a uniform force) and the hydrostatic start, single domain, one level per lattice, static objects
+//! that lie at least three coarse cells inside the level (simulated on the level), and otherwise no solid, wall,
+//! inlet or outlet cell within three coarse cells of the level. Everything else switches the refinement off with one
 //! `stderr` line and the run continues on the coarse lattice.
 
 use cubecl::prelude::*;
@@ -20,13 +21,15 @@ use crate::flags::{CELL_FLUID, CELL_SOLID, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::periodic_axis;
 use crate::host::probes::{PROBE_STENCIL, finish_probe_gather, probe_gather_len};
+use crate::host::startup::StartupState;
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, launch_collide_and_stream_mhd_opt_sub, launch_macroscopic_update_mhd_opt,
     launch_probe_sample,
 };
 use crate::kernels::voxel::{launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb};
 use crate::kernels::refine::{
-    LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_restrict, launch_level_snapshot, level_snap_stride,
+    LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_restrict, launch_level_shift, launch_level_snapshot,
+    level_snap_stride,
 };
 
 /// Coarse cells between a level and the nearest cell that is not plain fluid.
@@ -57,6 +60,10 @@ pub(super) struct RefineLevel {
     pub(super) objs: Vec<u16>,
     /// Fine steps accumulated in the level's force accumulator since the last fold.
     fine_steps: u64,
+    /// Uniform force of the level that its populations are matched to (zero at `START`, where both levels start
+    /// from the same raw momentum), and its value at `SAVE`.
+    pub(super) f_rec: [f32; 3],
+    pub(super) f_rec_saved: [f32; 3],
 }
 
 impl RefineLevel {
@@ -109,8 +116,19 @@ impl RefineLevel {
     ) -> Result<(), String> {
         self.snapshot(client, ccfg, cfi, t_next, 1)?;
         let fine = &mut *self.fine;
+        // acoustic scaling: the uniform force density of the level is half that of the lattice
+        let f_new = ccfg.f_vol.map(|f| 0.5 * f);
+        fine.cfg.f_vol = f_new;
         let fcfg = fine.cfg;
         let fg = fine.gpu.as_ref().ok_or("STEP: missing level GPU buffers")?;
+        if f_new != self.f_rec {
+            // a force change moves the Guo velocity of each level by half its own change; shift the level by the
+            // difference so that both keep the same velocity (at START, the force itself)
+            let dj = [0, 1, 2].map(|a| 0.5 * (f_new[a] - self.f_rec[a]));
+            let tf = fine.t_flow;
+            run_kernel("launch_level_shift", || launch_level_shift(client, fcfg, tf, &fg.fi, &fg.flags, dj))?;
+            self.f_rec = f_new;
+        }
         for k in 0..2_u32 {
             let tf = fine.t_flow;
             let alpha = 0.5 * k as f32;
@@ -264,9 +282,6 @@ impl LbmEngine {
         if let Some((_, why)) = fixed.iter().find(|(on, _)| *on) {
             return Some((*why).to_string());
         }
-        if self.startup.ramp > 0 || self.startup.hydro {
-            return Some("startup ramp or hydrostatic start".to_string());
-        }
         if let Some((&id, _)) = self.objects.iter().find(|(_, o)| o.posed && o.moving()) {
             return Some(format!("object {id} moves (levels that follow bodies are not supported yet)"));
         }
@@ -411,8 +426,25 @@ impl LbmEngine {
         );
         let toks: Vec<&str> = init.split_whitespace().collect();
         let mut fine = Box::new(LbmEngine::init(&toks).map_err(|e| format!("LEVEL: {e}"))?);
-        fine.init_u = self.init_u;
+        // with a startup ramp the level starts at rest like the lattice; the ramp's frame acceleration reaches it
+        // through the uniform force of every step
+        fine.init_u = if self.startup.ramps_farfield() { [0.0; 3] } else { self.init_u };
         fine.init_rho = self.init_rho;
+        if self.startup.hydro {
+            // hydrostatic start: the level's own profile about its centre plus the constant that makes it continue
+            // the lattice's profile, 3 f . (X - N/2) at the coarse position X of every fine cell centre
+            fine.startup = StartupState { hydro: true, ..StartupState::default() };
+            let mut shift = 0.0_f64;
+            for a in 0..3 {
+                if a == 2 && two_d {
+                    continue;
+                }
+                let lo = if span[a] { 0.0 } else { bx.lo[a] as f64 };
+                let d = lo - 0.5 * gw[a] as f64 + 0.25 * nf[a] as f64 - 0.5 * n[a] as f64;
+                shift += 3.0 * fv[a] as f64 * d;
+            }
+            fine.hydro_shift = shift as f32;
+        }
         fine.probe_linear = self.probe_linear;
         fine.ibb_obj_off = self.ibb_obj_off.clone();
         let objs = self.level_objects(&bx)?;
@@ -578,6 +610,8 @@ impl LbmEngine {
             fine,
             objs,
             fine_steps: 0,
+            f_rec: [0.0; 3],
+            f_rec_saved: [0.0; 3],
         })
     }
 

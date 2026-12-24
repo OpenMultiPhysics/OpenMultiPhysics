@@ -3,12 +3,11 @@
 //!
 //! Cases and measured values (protocol client, D2Q9, FP32, curved walls):
 //! * Schaefer-Turek 2D-1 (Re = 20, channel 4.1 D x 22 D, cylinder at (2 D, 2 D) above the lower wall, parabolic
-//!   inflow of mean lattice velocity 0.02, peak 0.03, raised with `FARFIELD` over four acoustic transits of the
-//!   channel length by a quintic smooth step, then three flow-through times): reference C_D = 5.5795,
-//!   C_L = 0.010619 (Schaefer & Turek, *Notes Numer. Fluid Mech.* 52, 1996). Uniform lattice D = 10: C_D = 5.7028
-//!   (+2.21 %), C_L = 0.01494; with a level over [6, 65) x [4, 39) around the cylinder and its near wake (D = 20 on
-//!   the level): C_D = 5.5956 (+0.29 %), C_L = 0.01254; uniform lattice D = 20: C_D = 5.6206 (+0.74 %),
-//!   C_L = 0.01193. After ten
+//!   inflow of mean lattice velocity 0.02, peak 0.03, raised by `STARTUP ramp` over four acoustic transits of the
+//!   channel length, then three flow-through times): reference C_D = 5.5795, C_L = 0.010619 (Schaefer & Turek,
+//!   *Notes Numer. Fluid Mech.* 52, 1996). Uniform lattice D = 10: C_D = 5.7024 (+2.20 %), C_L = 0.01498; with a
+//!   level over [6, 65) x [4, 39) around the cylinder and its near wake (D = 20 on the level): C_D = 5.5952
+//!   (+0.28 %), C_L = 0.01258; uniform lattice D = 20: C_D = 5.6092 (+0.53 %), C_L = 0.01199. After ten
 //!   flow-through times the values settle at +2.17 %, +0.25 % and +0.59 %; the residual of the fine lattice is the
 //!   compressibility error of the lattice Mach number (about +0.5 % at a peak of 0.03).
 //! * Inclined channel (walls at atan(1/2) to the lattice, body-force Poiseuille flow, tau = 0.8) with a level
@@ -17,11 +16,11 @@
 //!   relaxation time (tau = 1.1: 1.020e-2, 2.674e-3, 7.026e-4). Staircase walls: first order.
 //!
 //! Tolerances: level C_D within 0.6 % of the reference and its distance to the fine lattice below 0.4 of the coarse
-//! lattice's (measured 0.20); C_L of the level closer to the fine lattice than the coarse one; inclined channel
+//! lattice's (measured 0.15); C_L of the level closer to the fine lattice than the coarse one; inclined channel
 //! orders 2 +/- 0.25 and the finest error below 9e-4.
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
-//! failure. Run: about 30 s in release mode.
+//! failure. Run: about 15 s in release mode.
 
 mod common;
 
@@ -37,10 +36,13 @@ fn schaefer_turek(d: usize, level: Option<[usize; 4]>) -> (f64, f64) {
     let nu = um * d as f64 / 20.0;
     let mut cli = Lbm::spawn();
     cli.send(&format!("INIT {nx} {ny} 1 {nu:.8e} 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb=1"));
-    cli.send("BOUNDARY x0 parabolic 0 0 0 1 1");
+    // parabolic inflow of mean velocity um, raised by the startup ramp over four acoustic transits of the channel
+    cli.send(&format!("BOUNDARY x0 parabolic {um:.8e} 0 0 1 1"));
     cli.send("BOUNDARY x1 outlet 0 0 0 1 1");
     cli.send("BOUNDARY y0 wall 0 0 0 1 1");
     cli.send("BOUNDARY y1 wall 0 0 0 1 1");
+    let ramp = (4.0 * nx as f64 * 3.0_f64.sqrt()) as u64;
+    cli.send(&format!("STARTUP ramp={ramp}"));
     let c = (2 * d + 1) as f64;
     cli.send_header_payload("OBJECT 0 poly 0", "POLY 720", &circle_poly(d as f64 / 2.0, 720));
     cli.send(&format!("POSE 0 {c} {c} 0.5 1 0 0 0 0 0 0 0 0 0"));
@@ -48,18 +50,8 @@ fn schaefer_turek(d: usize, level: Option<[usize; 4]>) -> (f64, f64) {
         cli.send(&format!("LEVEL {x0} {y0} 0 {x1} {y1} 1"));
     }
     cli.send("START");
-    // parabolic inflow (mean velocity given) raised over four acoustic transits of the channel
-    let ramp = (4.0 * nx as f64 * 3.0_f64.sqrt()) as u64;
-    let chunk = (ramp / 50).max(1);
-    let mut t = 0;
-    while t < ramp {
-        let s = ((t + chunk) as f64 / ramp as f64).min(1.0);
-        let f = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
-        cli.send(&format!("FARFIELD {:.8e} 0 0", um * f));
-        cli.send(&format!("STEP {chunk} {chunk} 0"));
-        t += chunk;
-    }
-    let total = (3.0 * nx as f64 / um) as u64;
+    // the ramp, then three flow-through times
+    let total = ramp + (3.0 * nx as f64 / um) as u64;
     let block = 2000;
     let mut reply = Vec::new();
     let mut done = 0;

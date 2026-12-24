@@ -15,11 +15,17 @@
 //!   periodic x axis over the middle half of the gap, against the Fourier series at t = 0.1 H^2 / nu: max error / U
 //!   2.79e-3, 6.46e-4, 1.71e-4 at H = 16, 32, 64 (orders 2.11, 1.92), below the uniform lattice (3.64e-3, 9.17e-4,
 //!   2.37e-4);
+//! * uniform acceleration across the level (48 x 48 periodic box): constant force (2.5e-4, 1e-4) from rest, max
+//!   deviation from uniform 1.4e-6 / 3.8e-6 after 100 / 200 steps; `STARTUP ramp=400` towards INITFLOW
+//!   (0.05, 0.02[, 0.01]) at most 2.8e-6 (D2Q9) and 3.4e-6 (D3Q19) during and after the ramp;
+//! * hydrostatic start (`STARTUP hydro=1`) between walls with a level off the centre: max |u| after 50 steps
+//!   1.49e-4 against 1.42e-4 without the level (the residual of the start itself);
 //! * a lattice the levels do not support (thermal, a level closer than three cells to a wall) runs without them
 //!   (`LEVELS 0`); `SAVE` / `RESTORE` include the level (probes after a restore equal a straight run bit for bit).
 //!
 //! Tolerances: uniform state 6e-6 (rest: exact); jump order >= 1.8 and error <= 1.02 x uniform; mass drift per step
 //! below 1e-7 with a ratio >= 6 from H = 16 to 32; Couette error <= uniform and order >= 1.8 from H = 16 to 64.
+//! Uniform acceleration 6e-6; hydrostatic start 1.2 x the lattice without the level + 1e-5.
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
 //! failure. Run: about 40 s in release mode.
@@ -266,4 +272,98 @@ fn refine_fallbacks_and_save() {
         (0..3).map(|i| probe(&reply, i)).collect::<Vec<_>>()
     };
     assert_eq!(run(false), run(true), "probes after RESTORE differ from a straight run");
+}
+
+/// Max deviation of the probes from their mean over a periodic box with a level, at each of the `checks` steps:
+/// `force` is the `INIT` volume force, `startup` an optional `STARTUP` line and `u0` the `INITFLOW` velocity.
+fn acceleration_deviation(
+    three_d: bool,
+    force: [f64; 3],
+    startup: Option<&str>,
+    u0: [f64; 3],
+    checks: &[u64],
+) -> Vec<f64> {
+    let (n, nz) = (48, if three_d { 24 } else { 1 });
+    let lattice = if three_d { "D3Q19" } else { "D2Q9" };
+    let mut cli = Lbm::spawn();
+    cli.send(&format!(
+        "INIT {n} {n} {nz} 0.02 {:e} {:e} {:e} 0 0 -1 lattice={lattice} fp=FP32 thermal=0 les=0",
+        force[0], force[1], force[2]
+    ));
+    cli.send(&format!("INITFLOW {} {} {} 1", u0[0], u0[1], u0[2]));
+    if let Some(s) = startup {
+        cli.send(s);
+    }
+    let (z0, z1) = if three_d { (6, 18) } else { (0, 1) };
+    cli.send(&format!("LEVEL 12 10 {z0} 30 36 {z1}"));
+    let zc = if three_d { 12.3 } else { 0.5 };
+    let pts: Vec<[f64; 3]> =
+        (0..16).flat_map(|j| (0..16).map(move |i| [3.0 * i as f64 + 0.5, 3.0 * j as f64 + 0.5, zc])).collect();
+    let flat: Vec<f32> = pts.iter().flat_map(|p| p.iter().map(|&v| v as f32)).collect();
+    cli.send_payload(&format!("PROBES {}", pts.len()), &flat);
+    cli.send("START");
+    let mut t = 0;
+    let mut dev = Vec::new();
+    for &c in checks {
+        let reply = cli.send(&format!("STEP {} {} 0", c - t, c - t));
+        t = c;
+        let p: Vec<[f64; 4]> = (0..pts.len()).map(|i| probe(&reply, i)).collect();
+        let mean: [f64; 4] = [0, 1, 2, 3].map(|k| p.iter().map(|v| v[k]).sum::<f64>() / p.len() as f64);
+        dev.push(p.iter().flat_map(|v| (0..4).map(move |k| (v[k] - mean[k]).abs())).fold(0.0, f64::max));
+    }
+    assert_eq!(levels_line(&cli.send("LEVEL STATS")).0, 1, "the level must be active");
+    cli.quit();
+    dev
+}
+
+#[test]
+fn refine_uniform_acceleration() {
+    if !require_device("refine_uniform_acceleration") {
+        return;
+    }
+    // a fluid accelerated uniformly (constant INIT force, or the frame acceleration of the startup ramp towards
+    // INITFLOW) stays uniform across the level to FP32 rounding
+    let constant = acceleration_deviation(false, [2.5e-4, 1e-4, 0.0], None, [0.0; 3], &[100, 200]);
+    let ramp2 =
+        acceleration_deviation(false, [0.0; 3], Some("STARTUP ramp=400"), [0.05, 0.02, 0.0], &[100, 200, 300, 800]);
+    let ramp3 =
+        acceleration_deviation(true, [0.0; 3], Some("STARTUP ramp=400"), [0.05, 0.02, 0.01], &[100, 200, 300, 800]);
+    eprintln!("uniform acceleration: constant force {constant:?}, ramp 2D {ramp2:?}, ramp 3D {ramp3:?}");
+    for d in constant.iter().chain(&ramp2).chain(&ramp3) {
+        assert!(*d < 6e-6, "uniform acceleration not kept across the level: {constant:?} {ramp2:?} {ramp3:?}");
+    }
+}
+
+#[test]
+fn refine_hydrostatic_start() {
+    if !require_device("refine_hydrostatic_start") {
+        return;
+    }
+    // fluid at rest under a vertical force between two walls, started hydrostatic, with a level off the centre (the
+    // level's profile continues the lattice's): the residual flow is that of the lattice without the level
+    let run = |level: bool| {
+        let mut cli = Lbm::spawn();
+        cli.send("INIT 48 48 1 0.05 0 -1e-4 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 les=0");
+        cli.send("BOUNDARY y0 wall 0 0 0 1 1");
+        cli.send("BOUNDARY y1 wall 0 0 0 1 1");
+        cli.send("STARTUP hydro=1");
+        if level {
+            cli.send("LEVEL 12 6 0 30 26 1");
+        }
+        let pts: Vec<f32> = (0..15)
+            .flat_map(|j| (0..16).flat_map(move |i| [3.0 * i as f32 + 0.5, 3.0 * j as f32 + 2.5, 0.5]))
+            .collect();
+        cli.send_payload("PROBES 240", &pts);
+        cli.send("START");
+        let reply = cli.send("STEP 50 50 0");
+        assert_eq!(levels_line(&cli.send("LEVEL STATS")).0, usize::from(level), "level state");
+        cli.quit();
+        (0..240).map(|i| probe(&reply, i)).map(|p| p[1].abs().max(p[2].abs())).fold(0.0, f64::max)
+    };
+    let (plain, refined) = (run(false), run(true));
+    eprintln!("hydrostatic start: max |u| after 50 steps {plain:.3e} without, {refined:.3e} with the level");
+    assert!(
+        refined < 1.2 * plain + 1e-5,
+        "the level disturbs the hydrostatic start: {refined:.3e} against {plain:.3e}"
+    );
 }

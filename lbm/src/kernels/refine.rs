@@ -407,6 +407,57 @@ pub fn level_restrict_kernel<F: Float>(
     }
 }
 
+/// Adds the momentum `(dx, dy, dz)` to the pre-collision populations (load parity `parity`) of the cells
+/// `offset .. offset + n` of a level that are not solid, as `3 w_i c_i . dj` (mass and higher moments unchanged).
+/// Used when the uniform force changes: the Guo velocity `u = (j + F/2) / rho` of each level then moves by half its
+/// own force change, `dF_c / 2` on the coarse lattice and `dF_c / 4` on the level; the shift `dF_c / 4` keeps the
+/// two levels at the same velocity.
+#[cube(launch_unchecked)]
+pub fn level_shift_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    offset: u32,
+    n: u32,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let k = ABSOLUTE_POS;
+    if k >= n as usize {
+        terminate!();
+    }
+    let c = offset as usize + k;
+    if (flags[c] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+        terminate!();
+    }
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let n_cells = nx_u * ny_u * (nz as usize);
+    let x = (c % nx_u) as u32;
+    let y = ((c / nx_u) % ny_u) as u32;
+    let z = (c / (nx_u * ny_u)) as u32;
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+    let q = comptime!(lattice_q(lattice));
+    #[unroll]
+    for i in 0usize..q {
+        let cx = comptime!(lattice_cx(lattice, i) as f32);
+        let cy = comptime!(lattice_cy(lattice, i) as f32);
+        let cz = comptime!(lattice_cz(lattice, i) as f32);
+        let w = comptime!(lattice_w(lattice, i));
+        let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, parity));
+        let at = src_cell + slot * n_cells;
+        let v = decode_ddf_elem::<F>(fi[at], fp16s);
+        fi[at] = encode_ddf_elem::<F>(v + comptime!(3.0_f32 * w) * (cx * dx + cy * dy + cz * dz), fp16s);
+    }
+}
+
 #[inline]
 fn list_dispatch(m: u32) -> (CubeCount, CubeDim) {
     (CubeCount::Static(m.div_ceil(128).max(1), 1, 1), CubeDim::new_1d(128))
@@ -555,3 +606,38 @@ pub fn launch_level_restrict(
     }
 }
 
+/// Launches [`level_shift_kernel`] on every cell of a level at its step `t` (in chunks within the dispatch limit).
+pub fn launch_level_shift(client: &Client, cfg: CoreLaunchCfg, t: u64, fi: &Handle, flags: &Handle, dj: [f32; 3]) {
+    let q = cfg.q();
+    let n_cells = cfg.cells();
+    let parity = (t & 1) != 0;
+    const CHUNK: usize = 65_535 * 128;
+    let mut offset = 0_usize;
+    while offset < n_cells {
+        let n = (n_cells - offset).min(CHUNK) as u32;
+        let (count, dim) = list_dispatch(n);
+        unsafe {
+            crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+                level_shift_kernel::launch_unchecked::<F>(
+                    client,
+                    count,
+                    dim,
+                    BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                    BufferArg::from_raw_parts(flags.clone(), n_cells),
+                    offset as u32,
+                    n,
+                    dj[0],
+                    dj[1],
+                    dj[2],
+                    cfg.nx,
+                    cfg.ny,
+                    cfg.nz,
+                    cfg.lattice_code(),
+                    fp16s_flag,
+                    parity,
+                );
+            });
+        }
+        offset += n as usize;
+    }
+}

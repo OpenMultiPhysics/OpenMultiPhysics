@@ -209,6 +209,13 @@ impl LbmEngine {
             let f = self.cfg.f_vol;
             if f[0] != 0.0 || f[1] != 0.0 || f[2] != 0.0 {
                 hydrostatic_single_phase([self.cfg.nx, self.cfg.ny, self.cfg.nz], &self.host_flags, f, &mut rho);
+                if self.hydro_shift != 0.0 {
+                    for (r, &fl) in rho.iter_mut().zip(&self.host_flags) {
+                        if (fl & MASK_BOUNDARY) != CELL_SOLID {
+                            *r += self.hydro_shift;
+                        }
+                    }
+                }
             }
         }
         self.rebuild_porous_table_and_flags(false)?;
@@ -865,8 +872,15 @@ impl LbmEngine {
                             let client = &self.client;
                             let t_cur = self.t_flow;
                             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                            // the levels see the uniform force of the lattice including the startup frame
+                            // acceleration held in `f_field`
+                            let mut lcfg = cfg;
+                            let acc = self.startup.acc_applied;
+                            for a in 0..3 {
+                                lcfg.f_vol[a] += acc[a];
+                            }
                             for lv in &self.levels {
-                                lv.snapshot(client, cfg, &gpu.fi, t_cur, 0)?;
+                                lv.snapshot(client, lcfg, &gpu.fi, t_cur, 0)?;
                             }
                             if thermal {
                                 let gi = gpu.gi.as_ref().expect("thermal gi");
@@ -930,7 +944,7 @@ impl LbmEngine {
                                 }
                             }
                             for lv in &mut self.levels {
-                                lv.advance(client, cfg, &gpu.fi, t_cur + 1)?;
+                                lv.advance(client, lcfg, &gpu.fi, t_cur + 1)?;
                             }
                         }
                         self.t += 1;

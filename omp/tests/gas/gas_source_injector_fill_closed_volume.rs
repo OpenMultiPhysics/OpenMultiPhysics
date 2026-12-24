@@ -53,7 +53,7 @@ fn volume_velocity_source_fills_a_closed_volume_exponentially() {
     );
     let k = m.len() - 1;
     let tt = r.time[k];
-    assert!((tt - t_end).abs() < 1e-9);
+    assert_abs_below(tt, t_end, 1e-9, "time reached vs t_end");
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     // γ of air at the mean temperature of the fill
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());

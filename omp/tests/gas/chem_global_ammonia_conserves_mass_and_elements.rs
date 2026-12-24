@@ -37,7 +37,7 @@ fn one_step_ammonia_combustion_conserves_mass_and_elements() {
     assert_rel_below((y[n2] - y0[n2]) / mech.species[n2].w, 0.5 * burned, 1e-9, "N2 formed");
     // mass and elements
     let sum: f64 = y.iter().sum();
-    assert!((sum - 1.0).abs() < 1e-10, "mass fractions sum to {sum}");
+    assert_abs_below(sum, 1.0, 1e-10, "mass fractions sum to");
     let (ea, eb) = (mech.elements(&y0), mech.elements(&y));
     for el in ["N", "H", "O"] {
         assert_rel_below(eb[el], ea[el], 1e-10, &format!("element {el} [kmol/kg]"));

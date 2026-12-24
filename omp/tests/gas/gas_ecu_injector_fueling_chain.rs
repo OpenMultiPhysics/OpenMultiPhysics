@@ -69,7 +69,7 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
         );
         assert_rel_below(pw[j], m / RATE * 1e3, 1e-6, "pulse width ms vs fuel/rate ms");
     }
-    assert!((rpm[k - 1] - 3000.0).abs() < 1.0, "engine speed {} rpm", rpm[k - 1]);
+    assert_abs_below(rpm[k - 1], 3000.0, 1.0, "engine speed [rpm]");
     // spark advance of the case reaches the cylinder
     assert!(
         (last(&r, "ECU", "spark advance") - 20.0).abs() < 1e-9
@@ -99,12 +99,7 @@ fn ecu_fuel_command_pulse_width_and_pulse_timing_follow_speed_density_and_the_in
         let m_cmd = fuel[*a] * 1e-6; // commanded mass latched at the start of the pulse
         let w_deg = rpm[*a] * 6.0;
         let start_ref = EOI - m_cmd / RATE * w_deg;
-        assert!(
-            (ang[*a] - start_ref).abs() < 1.0,
-            "pulse starts at {}° vs eoi − m/ṁ·ω = {start_ref}° (t = {} s)",
-            ang[*a],
-            t[*a]
-        );
+        assert_abs_below(ang[*a], start_ref, 1.0, &format!("pulse start angle vs eoi − m/ṁ·ω [°] (t = {} s)", t[*a]));
         assert!(
             (ang[*e - 1] - EOI).abs() < 1.0 && (ang[*e] - EOI).abs() < 1.5,
             "pulse ends at {}° / {}° vs eoi = {EOI}°",

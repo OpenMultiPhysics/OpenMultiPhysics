@@ -17,6 +17,7 @@
 //! maximum error of 8.8e-6 in the mass fractions (the mean fraction is 0.0143, the decaying part 1.2e-3 at the
 //! first species); 3e-5 leaves a factor 3 over that. Mass is conserved to round-off (the fractions are normalized).
 
+use crate::common::assert_abs_below;
 use omp::gas::nozzle_fv::kinetics::{Kinetics, Scratch};
 
 const N: usize = 70;
@@ -80,7 +81,7 @@ fn species_jacobian_is_kept_for_mechanisms_above_64_species() {
         exact[0]
     );
     let sum: f64 = y.iter().sum();
-    assert!((sum - 1.0).abs() < 1e-12, "mass fractions sum to {sum}");
+    assert_abs_below(sum, 1.0, 1e-12, "mass fractions sum to");
     assert!(y.iter().all(|v| *v >= 0.0), "negative mass fraction");
     assert!(steps < 1500, "{steps} steps: the species Jacobian is not used (an explicit scheme needs > 3900)");
 }

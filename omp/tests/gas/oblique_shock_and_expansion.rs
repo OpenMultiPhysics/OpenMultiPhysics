@@ -26,7 +26,7 @@
 //! preservation across the Prandtl–Meyer fan (second-order FV discretization + slight shock smearing
 //! over 2–3 cells + air `gamma(T)` variation of ~0.1 % between 240 K and 330 K).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::gas::nozzle_fv::grid::{BND, Bc, Grid, IDX, NBR, V3, add, cross, dot, norm, scale, sub};
 use omp::gas::nozzle_fv::solver::{Acc, Ambient, Inflow, Solver};
 use omp::gas::thermo;
@@ -438,9 +438,9 @@ fn solve_supersonic_turn(turn_deg: f64) -> (Solver, f64, f64) {
 #[test]
 fn oblique_shock_compression_ramp_m2_10deg() {
     let (beta_ref, p2_p1_ref, m2_ref) = exact_oblique_shock(M1, THETA_DEG.to_radians(), GAMMA);
-    assert!((beta_ref.to_degrees() - 39.3139).abs() < 0.01, "beta = {:.4} deg", beta_ref.to_degrees());
-    assert!((p2_p1_ref - 1.7066).abs() < 5e-4, "p2/p1 = {p2_p1_ref:.5}");
-    assert!((m2_ref - 1.6405).abs() < 5e-4, "M2 = {m2_ref:.5}");
+    assert_abs_below(beta_ref.to_degrees(), 39.3139, 0.01, "beta");
+    assert_abs_below(p2_p1_ref, 1.7066, 5e-4, "p2/p1");
+    assert_abs_below(m2_ref, 1.6405, 5e-4, "M2");
 
     let (s, p1, _g) = solve_supersonic_turn(THETA_DEG);
     let (ni, nj) = (s.g.ni, s.g.nj);
@@ -463,10 +463,7 @@ fn oblique_shock_compression_ramp_m2_10deg() {
 
     assert_rel_below(p2_p1, p2_p1_ref, 0.02, "oblique shock p2/p1 vs exact");
     assert_rel_below(m2, m2_ref, 0.02, "oblique shock M2 vs exact");
-    assert!(
-        (flow_ang - THETA_DEG).abs() < 0.4,
-        "post-shock flow turning angle = {flow_ang:.3} deg vs {THETA_DEG:.1} deg"
-    );
+    assert_abs_below(flow_ang, THETA_DEG, 0.4, "post-shock flow turning angle [deg]");
 
     // Extract oblique shock wave angle beta from midpoint pressure rise (p_mid = 0.5*(p1 + p2))
     // across two downstream axial stations x_a ~ 0.55 m and x_b ~ 0.85 m.
@@ -494,8 +491,8 @@ fn oblique_shock_compression_ramp_m2_10deg() {
 #[test]
 fn prandtl_meyer_expansion_corner_m2_neg10deg() {
     let (m2_ref, p2_p1_ref) = exact_prandtl_meyer(M1, THETA_DEG.to_radians(), GAMMA);
-    assert!((m2_ref - 2.3849).abs() < 5e-4, "expansion M2 = {m2_ref:.5}");
-    assert!((p2_p1_ref - 0.5480).abs() < 5e-4, "expansion p2/p1 = {p2_p1_ref:.5}");
+    assert_abs_below(m2_ref, 2.3849, 5e-4, "expansion M2");
+    assert_abs_below(p2_p1_ref, 0.5480, 5e-4, "expansion p2/p1");
 
     let (s, p1, g) = solve_supersonic_turn(-THETA_DEG);
     let (ni, nj) = (s.g.ni, s.g.nj);
@@ -518,16 +515,15 @@ fn prandtl_meyer_expansion_corner_m2_neg10deg() {
 
     assert_rel_below(m2, m2_ref, 0.02, "Prandtl-Meyer M2 vs exact");
     assert_rel_below(p2_p1, p2_p1_ref, 0.02, "Prandtl-Meyer p2/p1 vs exact");
-    assert!(
-        (flow_ang + THETA_DEG).abs() < 0.4,
-        "expanded flow turning angle = {flow_ang:.3} deg vs -{THETA_DEG:.1} deg"
+    assert_abs_below(
+        flow_ang + THETA_DEG,
+        0.0,
+        0.4,
+        &format!("expanded flow turning angle [deg] (expected −{THETA_DEG:.1})"),
     );
 
     // Isentropic total-pressure conservation across the expansion fan: p02 / p01 == 1.
     let p0_ratio = p2_p1
         * ((1.0 + 0.5 * (g - 1.0) * m2 * m2) / (1.0 + 0.5 * (g - 1.0) * M1 * M1)).powf(g / (g - 1.0));
-    assert!(
-        (p0_ratio - 1.0).abs() < 0.02,
-        "Prandtl-Meyer total pressure ratio p02/p01 = {p0_ratio:.4} (isentropic exact = 1.0)"
-    );
+    assert_abs_below(p0_ratio, 1.0, 0.02, "Prandtl-Meyer total pressure ratio p02/p01 (isentropic exact = 1.0)");
 }

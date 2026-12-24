@@ -89,9 +89,11 @@ fn duct_attenuates_and_slows_the_wave_like_zwikker_kosten() {
     }
     let f_ref = 0.5 * (lo + hi);
     let f_lossless = C0 / (2.0 * l);
-    assert!(
-        (f_peak - f_ref).abs() < 0.1,
-        "resonance at {f_peak} Hz vs Zwikker–Kosten {f_ref} Hz (lossless {f_lossless} Hz)"
+    assert_abs_below(
+        f_peak,
+        f_ref,
+        0.1,
+        &format!("resonance frequency vs Zwikker–Kosten [Hz] (lossless {f_lossless} Hz)"),
     );
     assert!(f_lossless - f_peak > 1.5, "resonance {f_peak} Hz is not shifted below the lossless {f_lossless} Hz");
 }

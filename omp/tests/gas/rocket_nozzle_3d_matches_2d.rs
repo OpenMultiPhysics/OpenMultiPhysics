@@ -51,16 +51,8 @@ fn three_d_nozzle_without_asymmetry_matches_two_d_and_has_no_side_force() {
     // symmetry: no transverse force or moment, in the metrics and at every output time
     let thrust = m3("thrust (final, transient)");
     let r_t = 0.025;
-    assert!(
-        m3("side force (final, transient)").abs() < 1e-6 * thrust,
-        "side force {} N",
-        m3("side force (final, transient)")
-    );
-    assert!(
-        m3("side moment (throat) (final, transient)").abs() < 1e-6 * thrust * r_t,
-        "side moment {} N·m",
-        m3("side moment (throat) (final, transient)")
-    );
+    assert_abs_below(m3("side force (final, transient)"), 0.0, 1e-6 * thrust, "side force");
+    assert_abs_below(m3("side moment (throat) (final, transient)"), 0.0, 1e-6 * thrust * r_t, "side moment");
     let side = channel(&r3, "Nozzle", "side force");
     let worst = side.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     assert!(worst < 1e-6 * thrust, "largest side force over the run {worst} N");

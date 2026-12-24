@@ -106,8 +106,8 @@ fn fanno_choking_length_m03_and_m05() {
     // Sanity-check exact reference values at gamma = 1.4
     let fl_03 = fanno_fl_over_d(0.3, GAMMA);
     let fl_05 = fanno_fl_over_d(0.5, GAMMA);
-    assert!((fl_03 - 5.299).abs() < 1e-3, "exact fL*/D(0.3) = {fl_03:.6}");
-    assert!((fl_05 - 1.0691).abs() < 1e-4, "exact fL*/D(0.5) = {fl_05:.6}");
+    assert_abs_below(fl_03, 5.299, 1e-3, "exact fL*/D(0.3)");
+    assert_abs_below(fl_05, 1.0691, 1e-4, "exact fL*/D(0.5)");
 
     // Case 1: M = 0.3 (f L*/D = 5.299) and Case 2: M = 0.5 (f L*/D = 1.0691) on 80 cells
     for (m_target, t_end) in [(0.3_f64, 0.25_f64), (0.5_f64, 0.08_f64)] {

@@ -95,5 +95,5 @@ fn microphone_radiates_a_monopole_with_the_1_over_r_law_ground_image_and_delay()
     }
     let dt_meas = (c2[c2.len() - 1] - c1[c1.len() - 1]).rem_euclid(1.0 / F);
     let dt_ref = 0.5 / c;
-    assert!((dt_meas - dt_ref).abs() < 2e-5, "delay between 1 m and 0.5 m {dt_meas} s vs Δr/c = {dt_ref} s");
+    assert_abs_below(dt_meas, dt_ref, 2e-5, "delay between 1 m and 0.5 m vs Δr/c [s]");
 }

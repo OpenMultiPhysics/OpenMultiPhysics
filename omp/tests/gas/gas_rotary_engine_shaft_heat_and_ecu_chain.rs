@@ -38,7 +38,7 @@ fn rotor_shaft_wall_heat_and_fueling_chain_are_consistent() {
     let w = 3000.0 * std::f64::consts::PI / 30.0;
     let k_end = t.len() - 1;
     assert!(t[k_end] > 0.39, "run ended at {} s", t[k_end]);
-    assert!((last(&r, "Rotor1", "rpm") - 3000.0).abs() < 1.0, "rotor speed {} rpm", last(&r, "Rotor1", "rpm"));
+    assert_abs_below(last(&r, "Rotor1", "rpm"), 3000.0, 1.0, "rotor speed [rpm]");
 
     // work, IMEP and swept volume
     let (imep, work) = (metric(&r, "Rotor1", "IMEP (last cycle)"), metric(&r, "Rotor1", "indicated work per cycle"));
@@ -99,9 +99,9 @@ fn rotor_shaft_wall_heat_and_fueling_chain_are_consistent() {
     // lambda sensor in the exhaust and trapped charge equivalence ratio track stoichiometric target
     let lam = channel(&r, "ECU", "lambda (exhaust)");
     let lam_mean = mean(&lam);
-    assert!((lam_mean - 1.0).abs() < 0.08, "exhaust lambda sensor reads {lam_mean} (expected 1.0 ± 0.08)");
+    assert_abs_below(lam_mean, 1.0, 0.08, "exhaust lambda sensor reading (expected 1.0 ± 0.08)");
     let phi_ch = last(&r, "Rotor1", "charge equivalence ratio");
-    assert!((phi_ch - 1.0).abs() < 0.05, "trapped charge equivalence ratio {phi_ch} (expected 1.0 ± 0.05)");
+    assert_abs_below(phi_ch, 1.0, 0.05, "trapped charge equivalence ratio (expected 1.0 ± 0.05)");
 }
 
 #[test]

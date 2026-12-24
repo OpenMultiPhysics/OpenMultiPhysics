@@ -106,10 +106,11 @@ fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech,
     for k in 1..o.time.len() {
         let q_gas = m * (mix.e(o.tg[k]) - mix.e(tg0));
         let q_node = C * (tw0 - o.tw[k]);
-        assert!(
-            (q_gas - q_node).abs() < tol,
-            "{label}, t = {}: gas gained {q_gas} J, node lost {q_node} J (bound {tol} J)",
-            o.time[k]
+        assert_abs_below(
+            q_gas,
+            q_node,
+            tol,
+            &format!("{label}, t = {}: gas gained vs node lost [J] (bound {tol} J)", o.time[k]),
         );
     }
     // direction and size of the wall heat flow of the combustor at the start
@@ -134,7 +135,7 @@ fn check(kind: &str, tg0: f64, tw0: f64, dt: f64, mech: &omp::gas::thermo::Mech,
         rel(tgf, tf) < 3e-3 && rel(twf, tf) < 3e-3,
         "{label}: final T gas {tgf} K, node {twf} K vs energy balance {tf} K"
     );
-    assert!((tgf - twf).abs() < 0.5, "{label}: not settled: {tgf} / {twf} K");
+    assert_abs_below(tgf, twf, 0.5, &format!("{label}: settled gas vs node temperature [K]"));
     o
 }
 
@@ -149,19 +150,17 @@ fn wall_heat_balances_in_both_directions_and_at_a_coarse_step() {
             assert_eq!(fine.time.len(), coarse.time.len(), "{kind}: output counts");
             let d0 = (tw0 - tg0).abs();
             for k in 0..fine.time.len() {
-                assert!(
-                    (fine.tg[k] - coarse.tg[k]).abs() < 0.02 * d0,
-                    "{kind}, {dir}, t = {}: gas {} K (dt) vs {} K (8 dt)",
-                    fine.time[k],
+                assert_abs_below(
                     fine.tg[k],
-                    coarse.tg[k]
+                    coarse.tg[k],
+                    0.02 * d0,
+                    &format!("{kind}, {dir}, t = {}: gas T, dt vs 8 dt [K]", fine.time[k]),
                 );
-                assert!(
-                    (fine.tw[k] - coarse.tw[k]).abs() < 0.02 * d0,
-                    "{kind}, {dir}, t = {}: node {} K (dt) vs {} K (8 dt)",
-                    fine.time[k],
+                assert_abs_below(
                     fine.tw[k],
-                    coarse.tw[k]
+                    coarse.tw[k],
+                    0.02 * d0,
+                    &format!("{kind}, {dir}, t = {}: node T, dt vs 8 dt [K]", fine.time[k]),
                 );
             }
         }

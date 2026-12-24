@@ -38,11 +38,11 @@ fn nozzle_start_up_from_rest_conserves_mass() {
     let r = run(&p, 1);
 
     let bal = metric(&r, "Nozzle", "mass balance error (relative to the inflow)");
-    assert!(bal.abs() < 1e-6, "solver mass balance error {bal} of the inflow");
+    assert_abs_below(bal, 0.0, 1e-6, "solver mass balance error of the inflow");
 
     let t = &r.time;
     let t_end = *t.last().unwrap();
-    assert!((t_end - 3e-3).abs() < 1e-9, "run ended at {t_end} s");
+    assert_abs_below(t_end, 3e-3, 1e-9, "run end time [s]");
     let (mdot, t_ramp) = (5.824, 5e-4);
     let injected = mdot * (t_end - 0.5 * t_ramp);
     let held = channel(&r, "Nozzle", "mass in nozzle");
@@ -59,13 +59,12 @@ fn nozzle_start_up_from_rest_conserves_mass() {
     );
 
     let nozzle_balance = (m_in - d_noz - m_out) / injected;
-    assert!(
-        nozzle_balance.abs() < 1e-3,
-        "nozzle: ∫inlet {m_in} − Δheld {d_noz} − ∫exit {m_out} kg = {nozzle_balance} of the injected mass"
-    );
+    assert_abs_below(nozzle_balance, 0.0, 1e-3, "nozzle balance ∫inlet − Δheld − ∫exit, fraction of the injected mass");
     let network_balance = (injected - d_ch - d_noz - m_out) / injected;
-    assert!(
-        network_balance.abs() < 1e-2,
-        "network: injected {injected} kg vs Δchamber {d_ch} + Δnozzle {d_noz} + ∫exit {m_out} kg ({network_balance})"
+    assert_abs_below(
+        network_balance,
+        0.0,
+        1e-2,
+        "network balance: injected vs Δchamber + Δnozzle + ∫exit, fraction of the injected mass",
     );
 }

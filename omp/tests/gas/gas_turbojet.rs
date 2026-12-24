@@ -24,7 +24,7 @@ fn turbojet_runs_up_to_a_steady_spool_speed() {
     let (lo, hi) = tail.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, v| (a.0.min(*v), a.1.max(*v)));
     assert!((hi - lo) / final_rpm < 0.03, "spool speed still changing: {lo} … {hi} rpm");
     // the engine runs on its own: the starter has been off for a long time
-    assert!(last(&r, "Starter", "applied torque").abs() < 1e-9);
+    assert_abs_below(last(&r, "Starter", "applied torque"), 0.0, 1e-9, "Starter applied torque");
     let thrust = last(&r, "Nozzle", "thrust");
     measure("thrust", thrust, f64::NAN);
     assert!(thrust > 50.0 && thrust < 400.0, "thrust {thrust} N");

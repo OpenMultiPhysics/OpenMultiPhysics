@@ -29,11 +29,7 @@ fn run_phi(phi: f64) -> (f64, f64, f64) {
         let y = channel(&r, comp, name);
         y[k0..].iter().sum::<f64>() / (y.len() - k0) as f64
     };
-    assert!(
-        (last(&r, "ECU", "engine speed (rpm)") - 3000.0).abs() < 1.0,
-        "engine speed {}",
-        last(&r, "ECU", "engine speed (rpm)")
-    );
+    assert_abs_below(last(&r, "ECU", "engine speed (rpm)"), 3000.0, 1.0, "engine speed [rpm]");
     (
         mean("ECU", "fuel per cycle"),
         mean("ECU", "lambda (exhaust)"),

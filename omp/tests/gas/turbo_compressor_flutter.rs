@@ -1,7 +1,7 @@
 //! Turbomachinery & aeroelasticity verification: zero-leakage isentropic p*V^gamma = const,
 //! clearance leakage drop in eta_vol, Theodorsen C(k) limits, V-g/p-k flutter, and divergence speed.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::turbo::flutter::{
     TypicalSectionParams, solve_flutter_pk, solve_flutter_vg, static_divergence_speed, theodorsen_c,
 };
@@ -80,7 +80,7 @@ fn theodorsen_c_limits_vg_pk_flutter_and_divergence_speed() {
         1e-12,
         "static divergence speed vs closed form sqrt(k_alpha / (π ρ b² e_qc))",
     );
-    assert!((u_div - 72.1688).abs() < 1e-2);
+    assert_abs_below(u_div, 72.1688, 1e-2, "u_div");
 
     // V-g vs p-k flutter speed & frequency agreement
     let ks: Vec<f64> = (8..=150).map(|i| 0.015 * i as f64).collect();
@@ -93,8 +93,8 @@ fn theodorsen_c_limits_vg_pk_flutter_and_divergence_speed() {
     let uf_pk = pk.flutter_speed_m_s.expect("p-k flutter speed");
     let wf_pk = pk.flutter_frequency_rad_s.expect("p-k flutter freq");
 
-    assert!((uf_vg - 50.91).abs() < 0.2, "V-g U_F={uf_vg}");
-    assert!((wf_vg - 33.94).abs() < 0.2, "V-g omega_F={wf_vg}");
+    assert_abs_below(uf_vg, 50.91, 0.2, "V-g U_F");
+    assert_abs_below(wf_vg, 33.94, 0.2, "V-g omega_F");
     assert!((uf_vg - uf_pk).abs() / uf_vg < 5e-3, "V-g {uf_vg} vs p-k {uf_pk}");
     assert!((wf_vg - wf_pk).abs() / wf_vg < 5e-3, "V-g {wf_vg} vs p-k {wf_pk}");
 

@@ -74,5 +74,5 @@ fn stirred_reactor_temperature_follows_the_energy_balance() {
     // the exhaust gas has the temperature of the reactor; the boundary temperature is the atmosphere's
     let t_out = last(&r, "Exhaust", "outflow temperature");
     assert_rel_below(t_out, t, 0.01, "outflow temperature vs reactor");
-    assert!((last(&r, "Exhaust", "boundary temperature") - 300.0).abs() < 1e-9);
+    assert_abs_below(last(&r, "Exhaust", "boundary temperature"), 300.0, 1e-9, "Exhaust boundary temperature");
 }

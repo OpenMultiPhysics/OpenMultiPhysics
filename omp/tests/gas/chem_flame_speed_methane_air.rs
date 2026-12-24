@@ -31,5 +31,5 @@ fn stoichiometric_methane_air_flame_speed() {
     // Observed 0.3808 m/s (+0.2 % from the GRI-Mech value 0.38); 1 % = ±0.0038 m/s, inside the measured spread.
     assert_rel_below(sl, 0.38, 0.01, "flame speed vs 0.38 m/s of CH4–air at φ = 1 (GRI-Mech 3.0, 1 %)");
     let phi = metric(&r, "CH4-air", "φ at S_L,max");
-    assert!((phi - 1.0).abs() < 1e-9, "φ of the sweep point {phi}");
+    assert_abs_below(phi, 1.0, 1e-9, "φ of the sweep point");
 }

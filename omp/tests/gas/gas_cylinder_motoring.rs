@@ -76,8 +76,8 @@ fn motored_cylinder_polytropic_compression() {
     }
     let t2_exact = 0.5 * (lo + hi);
     let pr_exact = CR * (t2_exact / T0);
-    assert!((t2_exact - 727.24).abs() < 0.2, "reference variable-γ T2 = {t2_exact:.2} K vs 727.24 K");
-    assert!((pr_exact - 24.2413).abs() < 0.02, "reference variable-γ p2/p1 = {pr_exact:.4} vs 24.2413");
+    assert_abs_below(t2_exact, 727.24, 0.2, "reference variable-γ T2 [K]");
+    assert_abs_below(pr_exact, 24.2413, 0.02, "reference variable-γ p2/p1");
 
     let ratio = pmax / P0;
     assert_rel_below(ratio, pr_exact, 0.01, "pmax/p0 vs exact variable-γ isentropic");
@@ -93,7 +93,7 @@ fn motored_cylinder_polytropic_compression() {
     assert_rel_below(*p.last().unwrap(), P0, 0.01, "p(end)");
     // energy conservation: net indicated work over the last complete cycle ≈ 0
     let imep = metric(&r, "Cylinder", "IMEP (net, last cycle)");
-    assert!(imep.abs() < 0.05, "IMEP {imep} bar");
+    assert_abs_below(imep, 0.0, 0.05, "IMEP [bar]");
     let pk = metric(&r, "Cylinder", "peak pressure") * 1e5;
     assert_rel_below(pk, pmax, 0.01, "peak pressure metric");
 }

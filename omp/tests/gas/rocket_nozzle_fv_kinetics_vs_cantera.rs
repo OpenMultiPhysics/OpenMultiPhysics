@@ -38,9 +38,9 @@ fn native_kinetics_match_cantera_constant_volume_reactor() {
     let t_ct = number_after(line, "(Cantera ", " K, start");
     let dy = number_after(line, "largest mass-fraction difference ", " (");
     // the chamber gas quenched to 70 % of 3595 K
-    assert!((t_start - 0.7 * 3595.0).abs() < 1.0, "start temperature {t_start} K");
+    assert_abs_below(t_start, 0.7 * 3595.0, 1.0, "start temperature [K]");
     // recombination of the radicals heats the quenched gas by several hundred kelvin: the check is not trivial
     assert!(t_ct - t_start > 300.0, "Cantera reactor T {t_ct} K from {t_start} K: no reaction");
-    assert!((t_nat - t_ct).abs() < 1.0, "native T {t_nat} K vs Cantera {t_ct} K");
+    assert_abs_below(t_nat, t_ct, 1.0, "native T vs Cantera");
     assert!(dy < 1e-5, "largest mass-fraction difference {dy} vs Cantera");
 }

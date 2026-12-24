@@ -116,7 +116,7 @@ fn compressor_power_is_the_enthalpy_rise_and_the_load_of_the_shaft() {
     assert_rel_below(phi, phi_ref, 1e-3, "flow coefficient vs ṁ/(ρ·A·U)");
     let eta_ref = (ETA_MAX * (1.0 - ((phi_ref - PHI_OPT) / PHI_W).powi(2))).clamp(0.3, ETA_MAX);
     let eta = last(&r, "Compressor", "efficiency");
-    assert!((eta - eta_ref).abs() < 1e-3, "efficiency {eta} vs island formula {eta_ref}");
+    assert_abs_below(eta, eta_ref, 1e-3, "efficiency vs island formula");
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn compressor_free_casing_power_closes_net_mechanical_energy_balance() {
     let exchanged = jb * wb_end.abs();
     assert!(exchanged > 0.5, "casing momentum exchange too small: {exchanged}");
     let l_end = jf * (wf_end - w0) + jb * wb_end;
-    assert!(l_end.abs() < 2e-3 * exchanged, "angular momentum drift {l_end} vs exchanged {exchanged}");
+    assert_abs_below(l_end, 0.0, 2e-3 * exchanged, "angular momentum drift vs exchanged");
     // Net mechanical energy lost equals integrated compressor power and gas enthalpy gain
     let e_fw = 0.5 * jf * (w0 * w0 - wf_end * wf_end);
     let e_fr = 0.5 * jb * (wb_end * wb_end);

@@ -30,7 +30,7 @@ fn muffler_transmission_loss_matches_expansion_chamber_formula() {
     assert!(worst < 0.5, "largest deviation from the formula below 450 Hz: {worst} dB");
     // first passband: TL peaks at 10·log10(1 + ¼(m − 1/m)²) ≈ 13.17 dB around f = c/(4L) ≈ 290 Hz
     let tl_peak_exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2)).log10();
-    assert!((tl_max - tl_peak_exact).abs() < 0.6, "peak TL {tl_max} dB vs analytic {tl_peak_exact:.2} dB");
+    assert_abs_below(tl_max, tl_peak_exact, 0.6, "peak TL vs analytic [dB]");
     // chamber half-wave resonance (c/(2L) ≈ 578 Hz): TL close to zero
     let (fmin, tlmin) = sp
         .freq

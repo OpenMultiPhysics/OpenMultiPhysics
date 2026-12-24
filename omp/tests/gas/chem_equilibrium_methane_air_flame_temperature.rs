@@ -66,16 +66,11 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
 
     // textbook flame temperature at φ = 1 and the maximum
     let k1 = phis.iter().position(|p| (p - 1.0).abs() < 1e-9).expect("φ = 1 in the sweep");
-    assert!((t_eq[k1] - 2225.0).abs() < 10.0, "T_ad(φ = 1) = {} K vs 2226 K", t_eq[k1]);
+    assert_abs_below(t_eq[k1], 2225.0, 10.0, "T_ad(φ = 1) [K]");
     let kmax = (0..t_eq.len()).fold(0, |b, k| if t_eq[k] > t_eq[b] { k } else { b });
     assert!(phis[kmax] >= 1.0 - 1e-9 && phis[kmax] <= 1.1 + 1e-9, "T_max at φ = {}", phis[kmax]);
-    assert!((t_eq[kmax] - 2232.0).abs() < 10.0, "T_max = {} K vs 2232 K", t_eq[kmax]);
-    assert!(
-        (metric(&r, "Flame", "T_max") - t_eq[kmax]).abs() < 1e-9,
-        "T_max metric {} vs curve {}",
-        metric(&r, "Flame", "T_max"),
-        t_eq[kmax]
-    );
+    assert_abs_below(t_eq[kmax], 2232.0, 10.0, "T_max [K]");
+    assert_abs_below(metric(&r, "Flame", "T_max"), t_eq[kmax], 1e-9, "T_max metric vs curve [K]");
     // a single maximum
     for k in 0..kmax {
         assert!(t_eq[k + 1] > t_eq[k], "T_ad not rising at φ = {}: {} -> {}", phis[k], t_eq[k], t_eq[k + 1]);
@@ -90,9 +85,9 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
     let xs = |s: &str, k: usize| x[SPECIES.iter().position(|q| *q == s).unwrap()][k];
     for (k, phi) in phis.iter().enumerate() {
         let tot: f64 = SPECIES.iter().map(|s| xs(s, k)).sum();
-        assert!((tot - 1.0).abs() < 1e-4, "φ = {phi}: the listed species add up to {tot}");
+        assert_abs_below(tot, 1.0, 1e-4, &format!("φ = {phi}: sum of the listed species"));
         let hc = (2.0 * xs("H2O", k) + 2.0 * xs("H2", k) + xs("OH", k) + xs("H", k)) / (xs("CO2", k) + xs("CO", k));
-        assert!((hc / 4.0 - 1.0).abs() < 2e-4, "φ = {phi}: H/C = {hc} vs 4");
+        assert_abs_below(hc / 4.0, 1.0, 2e-4, &format!("φ = {phi}: H/C ratio"));
         let on = (2.0 * xs("CO2", k)
             + xs("H2O", k)
             + xs("CO", k)
@@ -110,6 +105,6 @@ fn methane_air_equilibrium_flame_temperature_curve_matches_textbook_and_conserve
         }
         let h_prod = mech.mix(&mech.x_to_y(&xv)).h(t_eq[k]);
         let h_react = mech.mix(&mech.fuel_air("CH4", "O2:1, N2:3.76", *phi).unwrap()).h(300.0);
-        assert!((h_prod - h_react).abs() < 200.0, "φ = {phi}: h(T_eq) − h_reactants = {} J/kg", h_prod - h_react);
+        assert_abs_below(h_prod, h_react, 200.0, &format!("φ = {phi}: h(T_eq) − h_reactants [J/kg]"));
     }
 }

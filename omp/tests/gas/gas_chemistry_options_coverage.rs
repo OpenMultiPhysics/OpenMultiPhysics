@@ -686,7 +686,7 @@ fn gas_pipe_dittus_boelter_wall_heat_option() {
     // Adiabatic baseline stays at inlet stagnation temperature T_IN.
     let r_ad = run_pipe_heat(PIPE_HEAT[0], 400.0);
     let t0_ad = last(&r_ad, "Exhaust", "outflow temperature");
-    assert!((t0_ad - T_IN).abs() < 0.5, "adiabatic pipe exit T0 = {t0_ad:.2} K vs T_in = {T_IN} K");
+    assert_abs_below(t0_ad, T_IN, 0.5, "adiabatic pipe exit T0 vs T_in [K]");
 
     // Hot wall (400 K) and cold wall (250 K) match Dittus–Boelter exponential NTU formula.
     for t_wall in [400.0_f64, 250.0] {
@@ -703,9 +703,11 @@ fn gas_pipe_dittus_boelter_wall_heat_option() {
         let ntu = h * std::f64::consts::PI * D * L / (mb * cp);
         let t_ref = t_wall - (t_wall - T_IN) * (-ntu).exp();
         assert!(re > 4000.0, "T_wall = {t_wall} K: turbulent Re = {re:.0} expected > 4000");
-        assert!(
-            (t0_out - t_ref).abs() < 1.5,
-            "Dittus-Boelter T_wall = {t_wall} K: T0_out = {t0_out:.2} K vs analytic {t_ref:.2} K (NTU = {ntu:.3}, Re = {re:.0})"
+        assert_abs_below(
+            t0_out,
+            t_ref,
+            1.5,
+            &format!("Dittus-Boelter T_wall = {t_wall} K: T0_out vs analytic [K] (NTU = {ntu:.3}, Re = {re:.0})"),
         );
     }
 }
@@ -1030,7 +1032,7 @@ mod merged_options_chem {
         ] {
             let (t, _) = eq_hp(&[(key, ch(opt)), ("x", txt(&spec))], "CO2, H2O");
             measure(&format!("t_ad_{}", opt.split_whitespace().next().unwrap()), t, 2226.0);
-            assert!((t - 2226.0).abs() < 10.0, "{kind} {opt}: T_ad = {t:.1} K vs 2226 K (Turns)");
+            assert_abs_below(t, 2226.0, 10.0, &format!("{kind} {opt}: T_ad vs 2226 K (Turns) [K]"));
         }
         // the mass numbers read as moles are another mixture
         let (t_naive, _) = eq_hp(&[("comp", ch("Mole fractions")), ("x", txt(&ch4_air_mass()))], "CO2, H2O");
@@ -1039,9 +1041,9 @@ mod merged_options_chem {
         for (kind, key, opt) in [("chem_equilibrium", "comp", "Burned fuel–air mixture (complete combustion)")] {
             let (t, x) = eq_hp(&[(key, ch(opt)), ("fuel", txt("CH4")), ("phi", n(1.0))], "CO2, H2O, N2");
             measure("t_burned", t, 300.0);
-            assert!((t - 300.0).abs() < 0.5, "{kind} {opt}: T = {t:.2} K must stay 300 K");
+            assert_abs_below(t, 300.0, 0.5, &format!("{kind} {opt}: T must stay at 300 K"));
             for (name, got, want) in [("CO2", x[0], 1.0 / 10.52), ("H2O", x[1], 2.0 / 10.52), ("N2", x[2], 7.52 / 10.52)] {
-                assert!((got - want).abs() < 2e-4, "{kind} {opt}: X_{name} = {got:.5} vs {want:.5}");
+                assert_abs_below(got, want, 2e-4, &format!("{kind} {opt}: X_{name}"));
             }
         }
     }
@@ -1057,7 +1059,7 @@ mod merged_options_chem {
                 &[(key, ch(opt)), ("comp", ch("Air (oxidizer)")), ("oxidizer", txt("O2:1, N2:3.76"))],
                 "O2, N2",
             );
-            assert!((t - 300.0).abs() < 0.5, "{kind} {opt}: T = {t:.2} K");
+            assert_abs_below(t, 300.0, 0.5, &format!("{kind} {opt}: T [K]"));
             assert!((x[0] - 1.0 / 4.76).abs() < 1e-6 && (x[1] - 3.76 / 4.76).abs() < 1e-6, "{kind} {opt}: X = {x:?}");
         }
         // Custom mechanism file (the same h2o2.yaml): the stoichiometric H2-air flame temperature of the preset
@@ -1121,7 +1123,7 @@ mod merged_options_chem {
             assert!(x_co.y[2] > x_co.y[0] * 10.0, "X_CO(2500 K) = {:.4e} must exceed X_CO(1500 K) = {:.4e}", x_co.y[2], x_co.y[0]);
             assert!(x_co2.y[2] < x_co2.y[0], "X_CO2 must fall with temperature: {:?}", x_co2.y);
             // TP: no heat release, the nitrogen content is the inert 7.52 / 10.52 of the reactants (to the NO formed)
-            assert!((x_co.y[0] + x_co2.y[0] - 1.0 / 10.52).abs() < 2e-3, "C balance at 1500 K");
+            assert_abs_below(x_co.y[0] + x_co2.y[0], 1.0 / 10.52, 2e-3, "C balance at 1500 K");
             // direct Cantera TP equilibrium at 2500 K as the route-independent reference
             let mech = thermo::load("gri30.yaml", "").expect("gri30");
             let gas = Gas::new("gri30.yaml", "").expect("Cantera gri30");
@@ -1160,7 +1162,7 @@ mod merged_options_chem {
             let (t, p) = reactor_final(&[(key, ch(opt)), ("x", txt(&spec)), species.clone()]);
             measure(&format!("t_final_{}", opt.split_whitespace().next().unwrap()), t, t_eq);
             // 0.5 K: the reactor is relaxed after 20 ms; the mass recipe rounds the molar masses (about 0.3 K)
-            assert!((t - t_eq).abs() < 1.0, "{kind} {opt}: T_final = {t:.2} K vs HP equilibrium {t_eq:.2} K");
+            assert_abs_below(t, t_eq, 1.0, &format!("{kind} {opt}: T_final vs HP equilibrium [K]"));
             assert_rel_below(p, 101_325.0, 1e-6, &format!("{kind} {opt}: p_final"));
         }
         // complete-combustion products do not react: T stays 1100 K, mole fraction of H2O 2 / 5.76
@@ -1180,8 +1182,8 @@ mod merged_options_chem {
             );
             let t = metric(&r, "C", "T_final");
             measure("t_final_burned", t, 1100.0);
-            assert!((t - 1100.0).abs() < 1.0, "{kind} {opt}: T_final = {t:.2} K must stay 1100 K");
-            assert!((last(&r, "C", "X_H2O") - 2.0 / 5.76).abs() < 2e-4, "{kind} {opt}: X_H2O = {}", last(&r, "C", "X_H2O"));
+            assert_abs_below(t, 1100.0, 1.0, &format!("{kind} {opt}: T_final must stay at 1100 K"));
+            assert_abs_below(last(&r, "C", "X_H2O"), 2.0 / 5.76, 2e-4, &format!("{kind} {opt}: X_H2O"));
         }
     }
 
@@ -1210,7 +1212,7 @@ mod merged_options_chem {
             let t = metric(&r, "C", "T_final");
             measure(&format!("t_final_{}", opt.split('.').next().unwrap()), t, 1100.0);
             // no reaction path without fuel: the temperature is the initial one to the ODE rounding (5e-12 K observed)
-            assert!((t - 1100.0).abs() < 1e-6, "{kind} {opt}: T_final = {t:.3} K must stay 1100 K");
+            assert_abs_below(t, 1100.0, 1e-6, &format!("{kind} {opt}: T_final must stay at 1100 K"));
         }
         // Custom mechanism file (the same h2o2.yaml): the H2-air reactor ends at the state of the preset
         let h2_state = |extra: Vec<(&str, Value)>| -> (f64, f64) {
@@ -1287,7 +1289,7 @@ mod merged_options_chem {
             let t = metric(&r, "C", "T_final");
             measure("t_final_nDodecane", t, 1100.0);
             // no reaction path without fuel: the temperature is the initial one to the ODE rounding (5e-12 K observed)
-            assert!((t - 1100.0).abs() < 1e-6, "{kind} {opt}: T_final = {t:.3} K must stay 1100 K");
+            assert_abs_below(t, 1100.0, 1e-6, &format!("{kind} {opt}: T_final must stay at 1100 K"));
         }
     }
 
@@ -1505,7 +1507,7 @@ mod merged_options_chem {
             assert_eq!(sl.y.len(), 2, "both pressures need a flame: {:?}", sl.y);
             measure("sl_1atm", sl.y[0], 0.38);
             measure("sl_5atm_ratio", sl.y[1] / sl.y[0], f64::NAN);
-            assert!((sl.y[0] - 0.38).abs() < 0.02, "{kind} {opt}: S_L(1 atm) = {:.4} m/s vs 0.38", sl.y[0]);
+            assert_abs_below(sl.y[0], 0.38, 0.02, &format!("{kind} {opt}: S_L(1 atm) [m/s]"));
             let ratio = sl.y[1] / sl.y[0];
             assert!(ratio > 0.32 && ratio < 0.62, "{kind} {opt}: S_L(5 atm) / S_L(1 atm) = {ratio:.3} (exponent -0.3 .. -0.7)");
         }
@@ -1594,10 +1596,10 @@ mod merged_options_chem {
             assert_eq!(tau.x.len(), 3, "{kind} {key} {opt}: x = {:?}", tau.x);
             for (k, t) in temps.iter().enumerate() {
                 measure(&format!("ignition_axis_x_{k}"), tau.x[k], *t);
-                assert!((tau.x[k] - t).abs() < 1e-9, "{kind} {opt}: x[{k}] = {} vs {t} K", tau.x[k]);
+                assert_abs_below(tau.x[k], *t, 1e-9, &format!("{kind} {opt}: x[{k}] [K]"));
                 let j = temps.len() - 1 - k;
                 let inv = 1000.0 / t;
-                assert!((tau_arr.x[j] - inv).abs() < 1e-9, "Arrhenius axis: x[{j}] = {} vs 1000/T = {inv}", tau_arr.x[j]);
+                assert_abs_below(tau_arr.x[j], inv, 1e-9, &format!("Arrhenius axis: x[{j}] vs 1000/T"));
                 assert_rel_below(tau.y[k], tau_arr.y[j], 1e-9, "same delay on both axes");
             }
             assert!(tau.y[0] > tau.y[1] && tau.y[1] > tau.y[2], "delay must fall with temperature: {:?}", tau.y);

@@ -91,7 +91,7 @@ fn turbine_power_balances_the_shaft_and_the_enthalpy_flows() {
     assert_rel_below(pr, P0 / PB, 1e-6, "pressure ratio");
     // efficiency over the blade-speed ratio and shaft power
     let eta = last(&r, "Turbine", "efficiency");
-    assert!((eta - eta_of(w[k])).abs() < 1e-3, "efficiency {eta} vs island formula {} at {} rad/s", eta_of(w[k]), w[k]);
+    assert_abs_below(eta, eta_of(w[k]), 1e-3, &format!("efficiency vs island formula at {} rad/s", w[k]));
     let p = last(&r, "Turbine", "power");
     assert_rel_below(p, power_of(w[k]), 5e-3, "power vs ṁ·η·Δh_s");
     // the rotor speeds up (sign of the torque) monotonically

@@ -95,11 +95,11 @@ fn motored_cylinder_shaft_energy_is_the_pv_work_and_balances_heat_loss_and_inter
     assert!(w_comp > 300.0, "compression work {w_comp} J");
 
     assert!(e_motor > 0.0, "net motor energy {e_motor} J: the motor must cover the heat loss");
-    assert!(
-        (e_motor + w_pv).abs() < 0.01 * w_comp,
-        "motor energy {e_motor} J vs −∮p dV = {} J (1 % of the compression work {w_comp} J is {} J)",
-        -w_pv,
-        0.01 * w_comp
+    assert_abs_below(
+        e_motor + w_pv,
+        0.0,
+        0.01 * w_comp,
+        &format!("motor energy + ∮p dV residual [J] (1 % of the compression work {w_comp} J)"),
     );
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());

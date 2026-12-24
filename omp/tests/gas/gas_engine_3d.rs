@@ -45,7 +45,7 @@ fn piston_body_matches_crank_kinematics() {
     assert!(i0 > 5.0 && rel(i3, i0) < 0.05, "IMEP 3D {i3} vs 0D {i0} bar");
     let (a3, a0) =
         (metric(&r3, "Cylinder", "angle of peak pressure"), metric(&r0, "Cylinder", "angle of peak pressure"));
-    assert!((a3 - a0).abs() < 3.0, "peak angle 3D {a3} vs 0D {a0}");
+    assert_abs_below(a3, a0, 3.0, "peak angle 3D vs 0D");
     // the piston body drives the volume: the cylinder volume swings between the clearance and clearance + swept volume
     let v = channel(&r3, "Cylinder", "volume");
     let (vmin, vmax) = v.iter().fold((f64::MAX, f64::MIN), |a, x| (a.0.min(*x), a.1.max(*x)));

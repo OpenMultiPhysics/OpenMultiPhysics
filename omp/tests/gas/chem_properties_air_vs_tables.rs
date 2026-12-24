@@ -78,7 +78,7 @@ fn frozen_air_properties_match_the_tables_and_thermodynamic_identities() {
     }
     assert_rel_below(a[at(300.0)], 347.2, 3e-3, "sound speed at 300 K");
     for x in &w {
-        assert!((x - 28.96).abs() < 0.05, "mean molar mass {x} kg/kmol");
+        assert_abs_below(*x, 28.96, 0.05, "mean molar mass [kg/kmol]");
     }
     // identities
     for j in 0..t.len() {

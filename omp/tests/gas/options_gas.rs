@@ -122,7 +122,7 @@ fn check_composition_mode(kind: &str, opt: &str) {
     crate::common::measure(&format!("closed_reactor_t_{kind}_{}", opt.replace([' ', '–'], "_")), t, t_ref);
     assert!(t_ref > 2400.0, "{kind}: the fuel-air reference must ignite, T = {t_ref:.1} K");
     if opt == "Burned fuel–air mixture" {
-        assert!((t - 1200.0).abs() < 2.0, "{kind} burned: T = {t:.2} K must stay at 1200 K");
+        assert_abs_below(t, 1200.0, 2.0, &format!("{kind} burned: T must stay at 1200 K"));
         assert_rel_below(p, 101_325.0, 2e-3, &format!("{kind} burned: p must stay at 1 atm [Pa]"));
     } else {
         // The mass-fraction text carries 8 digits, which moves the ignited temperature by 1.9e-5 (observed); the
@@ -653,7 +653,7 @@ fn rotary_rotor_initial_composition_changes_the_expansion_minimum_through_gamma(
         // (air and the mixture in both composition modes), bound 1e-4.
         assert_rel_below(p_min, expected, 1e-4, &format!("{opt}: minimum pressure vs isentropic expansion"));
         // The chamber is back at the initial state at the next TDC; observed +1.2e-4 for air.
-        assert!((peak_over_p0 - 1.0).abs() < 3e-4, "{opt}: peak pressure / p0 = {peak_over_p0:.6}");
+        assert_abs_below(peak_over_p0, 1.0, 3e-4, &format!("{opt}: peak pressure / p0"));
     }
 }
 
@@ -785,9 +785,11 @@ fn duct_dittus_boelter_wall_heat_matches_the_ntu_formula() {
             assert!(re > 4000.0, "T_wall = {t_wall} K: Re = {re:.0}");
             // 1.2 K: the film-temperature property evaluation of the closed form against the cell-wise model
             // (+0.70 K and +0.65 K observed).
-            assert!(
-                (t0_out - t_ref).abs() < 1.2,
-                "T_wall = {t_wall} K: T0_out = {t0_out:.2} K vs NTU formula {t_ref:.2} K (NTU = {ntu:.3}, Re = {re:.0})"
+            assert_abs_below(
+                t0_out,
+                t_ref,
+                1.2,
+                &format!("T_wall = {t_wall} K: T0_out vs NTU formula [K] (NTU = {ntu:.3}, Re = {re:.0})"),
             );
         }
     }
@@ -818,7 +820,7 @@ fn nozzle_3d_model_without_asymmetry_reproduces_the_2d_solution() {
         let thrust = metric(&r3, "Nozzle", "thrust (final, transient)");
         let side = metric(&r3, "Nozzle", "side force (final, transient)");
         assert!(thrust > 1e3, "thrust {thrust} N");
-        assert!(side.abs() < 1e-6 * thrust, "axisymmetric flow must have no side force: {side} N of {thrust} N");
+        assert_abs_below(side, 0.0, 1e-6 * thrust, &format!("axisymmetric flow side force [N] (thrust {thrust} N)"));
     }
 }
 
@@ -862,7 +864,7 @@ fn nozzle_external_region_cross_flow_loads_the_nozzle_sideways() {
         assert!(f1 > 0.01 * q_a && f1 < 5.0e5 * a_e, "side force {f1} N, q A_e = {q_a} N, p_b A_e = {} N", 5.0e5 * a_e);
         assert!(max_abs(&windy, "side force (normal direction)") < 1e-6 * f1, "force normal to the cross-flow plane");
         let bal = metric(&windy, "Nozzle", "mass balance error (relative to the inflow)");
-        assert!(bal.abs() < 1e-6, "mass balance error {bal}");
+        assert_abs_below(bal, 0.0, 1e-6, "mass balance error");
     }
 }
 
@@ -890,9 +892,9 @@ fn nozzle_finite_rate_kinetics_match_the_cantera_constant_volume_reactor() {
         let t_nat = number_after("20 µs): T ", " K (Cantera");
         let t_ct = number_after("(Cantera ", " K, start");
         let dy = number_after("largest mass-fraction difference ", " (");
-        assert!((t_start - 0.7 * 3595.0).abs() < 1.0, "start temperature {t_start} K");
+        assert_abs_below(t_start, 0.7 * 3595.0, 1.0, "start temperature [K]");
         assert!(t_ct - t_start > 300.0, "Cantera reactor T {t_ct} K from {t_start} K: no reaction");
-        assert!((t_nat - t_ct).abs() < 1.0, "native T {t_nat} K vs Cantera {t_ct} K");
+        assert_abs_below(t_nat, t_ct, 1.0, "native T vs Cantera");
         assert!(dy < 1e-5, "largest mass-fraction difference {dy} vs Cantera");
     }
 }

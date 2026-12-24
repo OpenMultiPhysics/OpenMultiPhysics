@@ -59,7 +59,7 @@ fn air_transport_properties_match_the_table_and_the_prandtl_identity() {
     let table_pr = [0.707, 0.690, 0.684, 0.685, 0.695, 0.709, 0.720, 0.726];
     assert_eq!(t.len(), 8);
     for k in 0..8 {
-        assert!((t[k] - table_t[k]).abs() < 1e-6, "sweep point {} K vs {} K", t[k], table_t[k]);
+        assert_abs_below(t[k], table_t[k], 1e-6, "sweep point temperature [K]");
         assert_rel_below(mu[k], table_mu[k], 0.02, &format!("μ({} K) vs table [Pa·s]", t[k]));
         assert_rel_below(lam[k], table_lam[k], 0.05, &format!("λ({} K) vs table [W/m·K]", t[k]));
         assert_rel_below(pr[k], table_pr[k], 0.05, &format!("Pr({} K) vs table", t[k]));

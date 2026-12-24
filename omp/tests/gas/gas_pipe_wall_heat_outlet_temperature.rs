@@ -55,15 +55,14 @@ fn case(t_wall: f64) {
     let ntu = h * std::f64::consts::PI * D * L / (mb * cp);
     let t_ref = t_wall - (t_wall - T_IN) * (-ntu).exp();
     assert!(re > 4000.0, "T_w = {t_wall} K: Re = {re} (turbulent correlation)");
-    assert!(
-        (t0_out - t_ref).abs() < 1.0,
-        "T_w = {t_wall} K: stagnation exit {t0_out} K vs T_w − (T_w − T_in) e^−NTU = {t_ref} K (NTU = {ntu}, Re = {re}, h = {h} W/(m² K))"
+    assert_abs_below(
+        t0_out,
+        t_ref,
+        1.0,
+        &format!("T_w = {t_wall} K: stagnation exit T [K] vs NTU formula (NTU = {ntu}, Re = {re}, h = {h})"),
     );
     let t0_from_static = tb_out + 0.5 * ub * ub / air.cp(tb_out);
-    assert!(
-        (t0_from_static - t0_out).abs() < 0.2,
-        "T_w = {t_wall} K: T_b + u_b²/(2 cp) = {t0_from_static} K vs T0_out = {t0_out} K"
-    );
+    assert_abs_below(t0_from_static, t0_out, 0.2, &format!("T_w = {t_wall} K: T_b + u_b²/(2 cp) vs T0_out [K]"));
     // between the inlet and the wall temperature
     let (lo, hi) = (T_IN.min(t_wall), T_IN.max(t_wall));
     assert!(

@@ -63,7 +63,7 @@ fn cross_flow_loads_the_nozzle_sideways_and_no_cross_flow_does_not() {
     let f1 = max_abs(&windy, "side force");
     let (rho, a_e) = (5.0e5 * 0.02897 / (8.314 * 300.0), std::f64::consts::PI * 0.025f64.powi(2) * 40.0);
     let q_a = 0.5 * rho * 150.0f64.powi(2) * a_e;
-    assert!((q_a - 5.1e3).abs() < 0.2e3, "q·A_e = {q_a} N");
+    assert_abs_below(q_a, 5.1e3, 0.2e3, "q·A_e [N]");
     assert!(f1 > 10.0 * f0.max(1e-6), "side force with cross flow {f1} N vs {f0} N without");
     assert!(f1 > 0.01 * q_a && f1 < 5.0e5 * a_e, "side force {f1} N, q·A_e = {q_a} N, p_b·A_e = {} N", 5.0e5 * a_e);
     // mirror symmetry about the plane of the cross flow: the normal component stays at round-off
@@ -72,6 +72,6 @@ fn cross_flow_loads_the_nozzle_sideways_and_no_cross_flow_does_not() {
     assert!(max_abs(&windy, "side moment (throat)") > 0.0, "side moment");
     for (name, r) in [("calm", &calm), ("cross flow", &windy)] {
         let bal = metric(r, "Nozzle", "mass balance error (relative to the inflow)");
-        assert!(bal.abs() < 1e-6, "{name}: mass balance error {bal}");
+        assert_abs_below(bal, 0.0, 1e-6, &format!("{name}: mass balance error"));
     }
 }

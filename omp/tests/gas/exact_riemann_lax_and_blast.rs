@@ -265,8 +265,8 @@ fn run_shock_tube_case(
 fn lax_shock_tube_plateau_and_l1_convergence() {
     // 1. Verify exact gamma = 1.4 Lax Riemann reference (Toro 2009, Table 4.1) and check air plateau.
     let ref_lax_air = ExactRiemann::new(0.445, 0.698, 3.528, 0.5, 0.0, 0.571, 1.4);
-    assert!((ref_lax_air.p_star - 2.4661).abs() < 5e-4, "exact Lax p* = {:.5}", ref_lax_air.p_star);
-    assert!((ref_lax_air.u_star - 1.5287).abs() < 5e-4, "exact Lax u* = {:.5}", ref_lax_air.u_star);
+    assert_abs_below(ref_lax_air.p_star, 2.4661, 5e-4, "exact Lax p*");
+    assert_abs_below(ref_lax_air.u_star, 1.5287, 5e-4, "exact Lax u*");
 
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let mix_air = mech.mix(&mech.y_of_x("O2:1, N2:3.76").unwrap());
@@ -368,8 +368,8 @@ fn lax_shock_tube_plateau_and_l1_convergence() {
 fn woodward_colella_blast_left_half_plateau_and_l1_convergence() {
     // 1. Verify exact gamma = 1.4 Toro Test 3 (p_L/p_R = 1e5) and calorically perfect gamma = 5/3 blast states.
     let ref_wc_14 = ExactRiemann::new(1.0, 0.0, 1000.0, 1.0, 0.0, 0.01, 1.4);
-    assert!((ref_wc_14.p_star - 460.89).abs() < 0.05, "exact blast (g=1.4) p* = {:.4}", ref_wc_14.p_star);
-    assert!((ref_wc_14.u_star - 19.597).abs() < 5e-3, "exact blast (g=1.4) u* = {:.4}", ref_wc_14.u_star);
+    assert_abs_below(ref_wc_14.p_star, 460.89, 0.05, "exact blast (g=1.4) p*");
+    assert_abs_below(ref_wc_14.u_star, 19.597, 5e-3, "exact blast (g=1.4) u*");
 
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     // Use monatomic Argon (AR:1, exact constant gamma = 5/3) so T_R = 65 K .. T_L = 6500 K stays

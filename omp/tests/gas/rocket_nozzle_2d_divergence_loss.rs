@@ -32,7 +32,7 @@ fn bell_nozzle_divergence_loss_matches_exit_angle_and_ideal_rocket() {
     // divergence loss: C_F below the quasi-1D value, near the exit-angle factor of the wall
     let ratio = m("thrust coefficient ratio (multi-D / quasi-1D)");
     let lambda = 0.5 * (1.0 + m("exit wall angle").to_radians().cos());
-    assert!((lambda - 0.99352).abs() < 1e-4, "divergence factor of the exit wall angle {lambda}");
+    assert_abs_below(lambda, 0.99352, 1e-4, "divergence factor of the exit wall angle");
     // The bell flow is not a uniform source flow and the grid is coarse: ratio 0.9871 (80×12), 0.9915 (48×8 … 60×10),
     // 0.9886 (120×30) are spread by ±0.3 % around 0.989; the band is the exit factor minus 1 % up to 1.
     assert!(ratio < 1.0 && ratio > lambda - 0.01, "C_F ratio 2D / quasi-1D {ratio}, exit-angle factor {lambda}");

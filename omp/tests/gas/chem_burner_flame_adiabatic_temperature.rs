@@ -52,7 +52,7 @@ fn burner_flame_fed_at_rho_u_s_l_reaches_the_adiabatic_temperature() {
     let bf = solve(1.0);
     let t_out = *bf.t.last().unwrap();
     let y_out = bf.y.last().unwrap();
-    assert!((bf.t[0] - t_u).abs() < 1.0, "burner temperature {} K vs {t_u} K", bf.t[0]);
+    assert_abs_below(bf.t[0], t_u, 1.0, "burner temperature vs unburned [K]");
     assert_rel_below(
         t_out,
         t_ad,

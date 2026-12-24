@@ -88,6 +88,6 @@ fn ignition_study_reactor_and_equilibrium_agree() {
     let t_final = metric(&r, "Reactor", "T_final");
     let t_eq = metric(&r, "Equilibrium", "T_eq");
     assert!(t_eq > 2600.0 && t_eq < 2800.0, "HP equilibrium temperature {t_eq} K");
-    assert!((t_final - t_eq).abs() < 0.5, "reactor temperature after 20 ms {t_final} K vs HP equilibrium {t_eq} K");
+    assert_abs_below(t_final, t_eq, 0.5, "reactor temperature after 20 ms vs HP equilibrium [K]");
     assert_rel_below(metric(&r, "Reactor", "p_final"), 101325.0, 1e-6, "reactor pressure");
 }

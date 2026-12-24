@@ -99,8 +99,8 @@ fn rayleigh_heat_choking_m03_and_m05() {
     // Sanity-check exact reference values at gamma = 1.4
     let r_03 = rayleigh_t0_over_t0star(0.3, GAMMA);
     let r_05 = rayleigh_t0_over_t0star(0.5, GAMMA);
-    assert!((r_03 - 0.3469).abs() < 1e-4, "exact T0/T0*(0.3) = {r_03:.6}");
-    assert!((r_05 - 0.6914).abs() < 1e-4, "exact T0/T0*(0.5) = {r_05:.6}");
+    assert_abs_below(r_03, 0.3469, 1e-4, "exact T0/T0*(0.3)");
+    assert_abs_below(r_05, 0.6914, 1e-4, "exact T0/T0*(0.5)");
 
     let t0_in = 200.0;
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();

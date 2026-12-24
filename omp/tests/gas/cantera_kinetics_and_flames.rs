@@ -155,7 +155,7 @@ fn cantera_steady_psr_and_tear_stream_network() {
         psr.t_out
     );
     let y_sum: f64 = psr.y_out.iter().sum();
-    assert!((y_sum - 1.0).abs() < 1e-7, "PSR outlet mass fractions sum to {y_sum}");
+    assert_abs_below(y_sum, 1.0, 1e-7, "PSR outlet mass fraction sum");
     let mdot_expected = psr.rho_out * psr.volume / psr.tau_res;
     assert_rel_below(psr.mdot, mdot_expected, 1e-12, "PSR mdot consistency");
 
@@ -267,7 +267,7 @@ fn cantera_shock_tube_and_1d_flames_with_flamelet_lut() {
     let bf =
         kg.burner_flame(t_burner, p_atm, &y_stoich, 0.40, 0.03, 512).expect("KineticsGas::burner_flame on h2o2.yaml");
     assert!(bf.z.len() >= 10, "burner flame grid too coarse: {} pts", bf.z.len());
-    assert!((bf.t[0] - t_burner).abs() < 1.0, "burner inlet T(0) = {} K vs T_burner = {t_burner} K", bf.t[0]);
+    assert_abs_below(bf.t[0], t_burner, 1.0, "burner inlet T(0) vs T_burner [K]");
     // The burner can only remove enthalpy from the flame: T_burner < T_max <= T_ad of the feed (HP equilibrium of the
     // 373 K stoichiometric mixture). The feed (0.40 kg/(m^2 s)) is far below rho_u S_L, so the flame sits close to the
     // burner and loses a large part of its enthalpy to it: the first run gave 1908 K against T_ad = 2425 K (-21 %).
@@ -315,7 +315,7 @@ fn cantera_shock_tube_and_1d_flames_with_flamelet_lut() {
     // Z_st = -beta_ox/(beta_fuel - beta_ox). Fuel (50/50 mole H2/N2): Y_H2 = 0.067133, beta_fuel = 0.0333000 mol/g;
     // air (O2:1, N2:3.76 mole): Y_O2 = 0.232999, beta_ox = -0.0145634 mol/g; Z_st = 0.0145634/0.0478634 = 0.30427
     // (atomic weights H 1.008, O 15.999, N 14.007; tolerance 1e-3 covers the atomic-weight table).
-    assert!((z_st - 0.30427).abs() < 1e-3, "H2/N2-air Bilger Z_st = {z_st} vs closed form 0.30427");
+    assert_abs_below(z_st, 0.30427, 1e-3, "H2/N2-air Bilger Z_st vs closed form 0.30427");
 
     // Export TableAsset T(Z) and Y_H2O(Z) and validate monotonicity/interpolation properties.
     let lut_t = export_flamelet_lut(&cf, "h2_flamelet_T");
@@ -329,8 +329,8 @@ fn cantera_shock_tube_and_1d_flames_with_flamelet_lut() {
     let t_ox_end = lut_t.eval_1d(0.0).unwrap();
     let t_fuel_end = lut_t.eval_1d(1.0).unwrap();
     let t_at_zst = lut_t.eval_1d(z_st).unwrap();
-    assert!((t_ox_end - 300.0).abs() < 5.0, "flamelet T(Z=0) = {t_ox_end} K vs 300 K");
-    assert!((t_fuel_end - 300.0).abs() < 5.0, "flamelet T(Z=1) = {t_fuel_end} K vs 300 K");
+    assert_abs_below(t_ox_end, 300.0, 5.0, "flamelet T(Z=0)");
+    assert_abs_below(t_fuel_end, 300.0, 5.0, "flamelet T(Z=1)");
     measure("flamelet_t_at_zst_vs_tmax", t_at_zst, cf.t_max);
     // Observed T(Z_st) 0.05 % below the peak: the peak sits at the stoichiometric mixture fraction; 0.2 %.
     assert!(

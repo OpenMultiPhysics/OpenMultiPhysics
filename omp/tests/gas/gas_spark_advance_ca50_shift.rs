@@ -31,10 +31,11 @@ fn spark_advance_moves_ca50_one_for_one_and_imep_peaks_at_mbt() {
     let mut imep = vec![];
     for (c, adv) in ADV.iter().enumerate() {
         let r = run(&p, c);
-        assert!(
-            (metric(&r, "Cylinder1", "spark advance (final)") - adv).abs() < 1e-9,
-            "case {c}: spark advance metric {}",
-            metric(&r, "Cylinder1", "spark advance (final)")
+        assert_abs_below(
+            metric(&r, "Cylinder1", "spark advance (final)"),
+            *adv,
+            1e-9,
+            &format!("case {c}: spark advance metric"),
         );
         assert!(metric(&r, "Cylinder1", "misfires") < 0.5, "case {c}: misfires");
         ca50.push(metric(&r, "Cylinder1", "CA50"));
@@ -44,13 +45,11 @@ fn spark_advance_moves_ca50_one_for_one_and_imep_peaks_at_mbt() {
     }
     for k in 0..5 {
         let shift = ca50[k] - ca50[k + 1];
-        assert!(
-            (shift - 10.0).abs() < 1.0,
-            "CA50 {}° -> {}° for the advance {}° -> {}°: shift {shift}° vs 10°",
-            ca50[k],
-            ca50[k + 1],
-            ADV[k],
-            ADV[k + 1]
+        assert_abs_below(
+            shift,
+            10.0,
+            1.0,
+            &format!("CA50 {}° -> {}° for the advance {}° -> {}°: shift [°]", ca50[k], ca50[k + 1], ADV[k], ADV[k + 1]),
         );
         assert!(
             pk[k + 1] > pk[k],

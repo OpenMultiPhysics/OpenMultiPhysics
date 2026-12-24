@@ -136,7 +136,7 @@ fn cam_valve_follows_the_profile_and_check_valve_blocks_reverse_flow() {
         worst = worst.max((md[k] - fr * m_full).abs() / m_full);
         if th.abs() > 65.0 {
             n_closed += 1;
-            assert!(md[k].abs() < 1e-9, "valve closed at {th}° but ṁ = {} kg/s", md[k]);
+            assert_abs_below(md[k], 0.0, 1e-9, &format!("valve closed at {th}°: mass flow [kg/s]"));
         } else if th.abs() < 30.0 {
             n_open += 1;
             assert!(md[k] > 0.4 * m_full, "valve open at {th}° but ṁ = {} kg/s (full open {m_full} kg/s)", md[k]);
@@ -153,7 +153,7 @@ fn cam_valve_follows_the_profile_and_check_valve_blocks_reverse_flow() {
 
     // one-way valve: no flow against the check direction, full flow in reverse without it
     let blocked = last(&run(&check_model(true), 0), "Valve", "mass flow");
-    assert!(blocked.abs() < 1e-9, "check valve passes {blocked} kg/s against its direction");
+    assert_abs_below(blocked, 0.0, 1e-9, "check valve flow against its direction [kg/s]");
     let reverse = last(&run(&check_model(false), 0), "Valve", "mass flow");
     assert!(
         reverse < 0.0 && rel(-reverse, m_full) < 3e-3,

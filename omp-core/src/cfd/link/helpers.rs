@@ -421,6 +421,22 @@ pub(in crate::cfd) fn asset_to_cfd_geom(
     dim3: bool,
     tilt_q: Option<[f64; 4]>,
 ) -> Result<(Vec<Tri>, Vec<[f64; 2]>, Option<(Corr, f64)>), String> {
+    asset_to_cfd_geom_dx(project, case, asset, dim3, tilt_q, None)
+}
+
+/// `asset_to_cfd_geom` for a lattice of cell size `dx` [m]: the spheres, cylinders and circles are tessellated with
+/// a chord sagitta of at most 0.005 cells (`geom::round_segments`; at least 96 segments, a sphere at most 512 around
+/// its equator, about 260 000 triangles). `None` (views and seeding, no lattice): the coarse default tessellation
+/// (sphere 24 rings, cylinder 48 and circle 96 segments). Other round shapes (an ellipsoid, shapes of a CAD asset)
+/// come from the geometry preview mesh with its own tolerance.
+pub(in crate::cfd) fn asset_to_cfd_geom_dx(
+    project: &Project,
+    case: usize,
+    asset: &crate::geom::GeometryAsset,
+    dim3: bool,
+    tilt_q: Option<[f64; 4]>,
+    dx: Option<f64>,
+) -> Result<(Vec<Tri>, Vec<[f64; 2]>, Option<(Corr, f64)>), String> {
     use crate::geom::GeomDim;
     use crate::geom::eval::EvaluatedPrimitive;
     let env = crate::geom::eval::case_env(&project.cases, case);
@@ -442,7 +458,9 @@ pub(in crate::cfd) fn asset_to_cfd_geom(
                 return Ok((m, vec![], corr_hint));
             }
             Some(EvaluatedPrimitive::Sphere { center, radius }) => {
-                let m = geom::sphere_mesh(radius, 24).into_iter().map(|t| t.map(|p| add(center, p))).collect();
+                // `sphere_mesh` takes half of the equator's segments as its argument
+                let n = dx.map_or(24, |dx| geom::round_segments(radius, dx, geom::SPHERE_SEGMENTS_MAX).div_ceil(2));
+                let m = geom::sphere_mesh(radius, n).into_iter().map(|t| t.map(|p| add(center, p))).collect();
                 return Ok((m, vec![], corr_hint));
             }
             Some(EvaluatedPrimitive::Cylinder { a, b, radius }) => {
@@ -451,7 +469,8 @@ pub(in crate::cfd) fn asset_to_cfd_geom(
                 if len > 1e-12 {
                     let ctr = scale(add(a, b), 0.5);
                     let q = geom::q_from_z(ax);
-                    let m = geom::cylinder_mesh(radius, len, 48)
+                    let n = dx.map_or(48, |dx| geom::round_segments(radius, dx, geom::ROUND_SEGMENTS_MAX));
+                    let m = geom::cylinder_mesh(radius, len, n)
                         .into_iter()
                         .map(|t| t.map(|p| add(ctr, qrot(q, p))))
                         .collect();
@@ -476,12 +495,13 @@ pub(in crate::cfd) fn asset_to_cfd_geom(
         };
         [r[0], r[1]]
     };
-    // Single union Circle uses 96 segments before region(auto_tol()) (50-gon has 0.26% area deficit).
+    // Single union Circle uses at least 96 segments before region(auto_tol()) (50-gon has 0.26% area deficit).
     if asset.dim == GeomDim::D2
         && let Some(EvaluatedPrimitive::Circle { center, radius }) = single
     {
+        let n = dx.map_or(96, |dx| geom::round_segments(radius, dx, geom::ROUND_SEGMENTS_MAX));
         let poly: Vec<[f64; 2]> =
-            geom::circle(radius, 96).into_iter().map(|p| map_2d([center[0] + p[0], center[1] + p[1]])).collect();
+            geom::circle(radius, n).into_iter().map(|p| map_2d([center[0] + p[0], center[1] + p[1]])).collect();
         return Ok((vec![], poly, corr_hint));
     }
     let outcome = crate::geom::eval::eval_asset_cached(asset, &env, Some(&project.geometries))?;

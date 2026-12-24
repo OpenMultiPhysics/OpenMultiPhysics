@@ -87,6 +87,29 @@ pub fn box_mesh(s: V3) -> Vec<Tri> {
     m
 }
 
+/// Largest chord sagitta of a round outline on the lattice, in cells.
+pub const SAGITTA_CELLS: f64 = 0.005;
+/// Fewest segments of a round outline built for a lattice, and most for a circle or cylinder / for a sphere.
+pub const ROUND_SEGMENTS_MIN: usize = 96;
+pub const ROUND_SEGMENTS_MAX: usize = 4096;
+pub const SPHERE_SEGMENTS_MAX: usize = 512;
+
+/// Segments `n` of a regular polygon of radius `r` [m] whose chord sagitta `r·(1 − cos(π/n))` is at most
+/// `SAGITTA_CELLS` cells of size `dx` [m], within `[ROUND_SEGMENTS_MIN, cap]`. A coarser polygon (48 segments)
+/// scatters the drag of a cylinder by up to ±0.7 % with the resolution and the orientation of its facets once the
+/// walls are interpolated; from 96 segments on the scatter is 0.02 %. For a sphere the segments are those around the
+/// equator (`sphere_mesh` takes half of them as its `n`; it has about `n²` triangles at this count).
+pub fn round_segments(r: f64, dx: f64, cap: usize) -> usize {
+    let cap = cap.max(ROUND_SEGMENTS_MIN);
+    if !(r > 0.0 && dx > 0.0) {
+        return ROUND_SEGMENTS_MIN;
+    }
+    let x = (SAGITTA_CELLS * dx / r).min(1.0);
+    let n = (PI / (1.0 - x).acos()).ceil();
+    (n as usize).clamp(ROUND_SEGMENTS_MIN, cap)
+}
+
+/// Sphere of `n` rings between the poles and `2n` segments around the equator.
 pub fn sphere_mesh(r: f64, n: usize) -> Vec<Tri> {
     let (nt, np) = (n.max(6), 2 * n.max(6));
     let pt = |i: usize, j: usize| {
@@ -161,6 +184,23 @@ pub fn propeller(
     ccw: bool,
     t_min: f64,
 ) -> Vec<Tri> {
+    propeller_on_lattice(blades, d, hub, c_root, c_tip, pitch, tc, ccw, t_min, None)
+}
+
+/// `propeller` with the segments of the hub cylinder chosen for a lattice of cell size `dx` [m] (`round_segments`;
+/// `None`: 32).
+pub fn propeller_on_lattice(
+    blades: usize,
+    d: f64,
+    hub: f64,
+    c_root: f64,
+    c_tip: f64,
+    pitch: f64,
+    tc: f64,
+    ccw: bool,
+    t_min: f64,
+    dx: Option<f64>,
+) -> Vec<Tri> {
     let d = d.max(1e-9);
     let rt = 0.5 * d;
     let rh = (0.5 * hub).clamp(0.02 * rt, 0.6 * rt);
@@ -224,7 +264,7 @@ pub fn propeller(
     let hz = (1.55 * c_root * beta_root.sin().abs() + (tc * c_root).max(t_min) * beta_root.cos())
         .max(0.5 * rh)
         .max(0.35 * c_root);
-    m.extend(cylinder_mesh(rh, hz, 32));
+    m.extend(cylinder_mesh(rh, hz, dx.map_or(32, |dx| round_segments(rh, dx, ROUND_SEGMENTS_MAX))));
     if !ccw {
         m = m
             .into_iter()
@@ -382,6 +422,18 @@ pub fn poly_width(p: &[[f64; 2]], d: [f64; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn round_segments_follow_the_sagitta() {
+        // 24 cells per diameter: R = 12 dx, sagitta limit 0.005 dx
+        let n = round_segments(12.0, 1.0, ROUND_SEGMENTS_MAX);
+        assert!(12.0 * (1.0 - (PI / n as f64).cos()) <= SAGITTA_CELLS + 1e-12);
+        assert!(12.0 * (1.0 - (PI / (n - 1) as f64).cos()) > SAGITTA_CELLS);
+        assert!(n >= 109 && n <= 110, "{n}");
+        // coarse cylinders keep the floor, huge ones the cap
+        assert_eq!(round_segments(2.0, 1.0, ROUND_SEGMENTS_MAX), ROUND_SEGMENTS_MIN);
+        assert_eq!(round_segments(1e6, 1.0, SPHERE_SEGMENTS_MAX), SPHERE_SEGMENTS_MAX);
+        assert_eq!(round_segments(0.0, 1.0, ROUND_SEGMENTS_MAX), ROUND_SEGMENTS_MIN);
+    }
     #[test]
     fn closed_meshes() {
         let b = box_mesh([1.0, 2.0, 3.0]);

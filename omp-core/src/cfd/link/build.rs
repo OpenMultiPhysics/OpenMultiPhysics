@@ -3,7 +3,7 @@ use super::coupling_math::{
     needs_2d_stabilizer, regime_switch_close, regime_switch_sides, resolve_init_fp_with_comp,
 };
 use super::helpers::{
-    asset_to_cfd_geom, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
+    asset_to_cfd_geom, asset_to_cfd_geom_dx, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
 };
 use super::validate::gravity_confined;
@@ -1426,7 +1426,7 @@ pub(crate) fn build(
                             return Err(mctx("liquid sphere/circle radius must be positive".into()));
                         }
                         if dim3 {
-                            let mesh = geom::sphere_mesh(rad, 24);
+                            let mesh = geom::sphere_mesh(rad, geom::round_segments(rad, dx, geom::SPHERE_SEGMENTS_MAX).div_ceil(2));
                             let flat: Vec<f32> = mesh
                                 .iter()
                                 .flat_map(|t| {
@@ -1440,7 +1440,7 @@ pub(crate) fn build(
                             dom.helper.send("FILL mesh", None).map_err(mctx)?;
                             dom.helper.call(&format!("MESH {}", mesh.len()), Some(&flat), T_CMD).map_err(mctx)?;
                         } else {
-                            let poly = geom::circle(rad, 96);
+                            let poly = geom::circle(rad, geom::round_segments(rad, dx, geom::ROUND_SEGMENTS_MAX));
                             let flat: Vec<f32> = poly
                                 .iter()
                                 .flat_map(|p| {
@@ -1465,7 +1465,7 @@ pub(crate) fn build(
                         let asset = project
                             .geometry(gr.asset_id)
                             .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
-                        let (mesh, poly, _) = asset_to_cfd_geom(project, case, asset, dim3, None).map_err(mctx)?;
+                        let (mesh, poly, _) = asset_to_cfd_geom_dx(project, case, asset, dim3, None, Some(dx)).map_err(mctx)?;
                         if dim3 {
                             if mesh.is_empty() {
                                 return Err(mctx("liquid Geometry Asset produced an empty mesh".into()));
@@ -2272,9 +2272,9 @@ pub(crate) fn build(
                                 let asset = project
                                     .geometry(gr.asset_id)
                                     .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
-                                mesh = asset_to_cfd_geom(project, case, asset, true, None).map_err(mctx)?.0;
+                                mesh = asset_to_cfd_geom_dx(project, case, asset, true, None, Some(dx)).map_err(mctx)?.0;
                             } else {
-                                mesh = geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, 0.0);
+                                mesh = geom::propeller_on_lattice(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, 0.0, Some(dx));
                             }
                             rotor_vis_mesh = mesh.clone();
                             let h = mp.num("spacing")?.clamp(0.2, 2.0) * dx;
@@ -2312,10 +2312,10 @@ pub(crate) fn build(
                                 let asset = project
                                     .geometry(gr.asset_id)
                                     .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
-                                mesh = asset_to_cfd_geom(project, case, asset, true, None).map_err(mctx)?.0;
+                                mesh = asset_to_cfd_geom_dx(project, case, asset, true, None, Some(dx)).map_err(mctx)?.0;
                                 rotor_vis_mesh = mesh.clone();
                             } else {
-                                mesh = geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, t_min);
+                                mesh = geom::propeller_on_lattice(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, t_min, Some(dx));
                                 // keep true geometric blade thickness (t_min = 0) for 3D visualization while solver uses thickened voxel mesh
                                 rotor_vis_mesh = geom::propeller(blades, dia, hubd, c_root, c_tip, pitch, tc, ccw, 0.0);
                             }
@@ -2455,7 +2455,7 @@ pub(crate) fn build(
                                 .geometry(gr.asset_id)
                                 .ok_or_else(|| mctx(format!("Geometry Asset #{} not found", gr.asset_id)))?;
                             let (m3, p2, corr_hint) =
-                                asset_to_cfd_geom(project, case, asset, dim3, None).map_err(mctx)?;
+                                asset_to_cfd_geom_dx(project, case, asset, dim3, None, Some(dx)).map_err(mctx)?;
                             mesh = m3;
                             poly = p2;
                             if let Some((corr, lc)) = corr_hint {
@@ -2494,7 +2494,7 @@ pub(crate) fn build(
                                     let bc_q = euler_quat(bp.vec3("rot")?);
                                     let qt = (!dim3).then(|| qmul(qaxis([0.0, 0.0, 1.0], -body_yaw), bc_q));
                                     let (m3, p2, corr_hint) =
-                                        asset_to_cfd_geom(project, case, asset, dim3, qt).map_err(mctx)?;
+                                        asset_to_cfd_geom_dx(project, case, asset, dim3, qt, Some(dx)).map_err(mctx)?;
                                     if dim3 {
                                         // Transform every vertex from bc's local frame into primary body b's local frame:
                                         //   p_world   = bc_pos + qrot(bc_q, p)

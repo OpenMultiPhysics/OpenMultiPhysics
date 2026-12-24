@@ -131,10 +131,7 @@ fn frozen_flow_keeps_velocity_stationary_and_advances_thermal_field() {
     let temp = channel(&r_fr, "Wake", "temperature");
     let t_before = temp[i_freeze];
     let t_end = *temp.last().unwrap();
-    assert!(
-        (t_before - 300.0).abs() < 1e-2,
-        "wake temperature before heating should be T0 = 300 K, got {t_before:.4} K"
-    );
+    assert_abs_below(t_before, 300.0, 1e-2, "wake temperature before heating should be T0 = 300 K");
     assert!(t_end > 305.0, "thermal wake did not advance under frozen flow: T(t_end) = {t_end:.3} K");
     for (ti, &tv) in r_fr.time.iter().zip(&temp) {
         assert!(

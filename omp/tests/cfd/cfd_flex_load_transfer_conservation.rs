@@ -22,6 +22,7 @@
 //!   definition.
 //! * `distribute` (the resultant of the simplified coupling spread over the nodes) returns the resultant it was given.
 
+use crate::common::assert_abs_below;
 use omp::assemble::NodeSet;
 use omp::cfd::fsi::{Anchor, Flex, FlexKind, Markers};
 use omp::cfd::geom::{V3, add, cross, norm, qaxis, qrot, scale, sub};
@@ -128,7 +129,7 @@ fn assert_vec(got: V3, want: V3, tol: f64, label: &str) {
 fn markers_cover_the_cube_surface() {
     let (_, m) = cube_flex();
     let area: f64 = m.area.iter().sum();
-    assert!((area - 6.0 * A * A).abs() < 1e-12, "marker area {area} vs {}", 6.0 * A * A);
+    assert_abs_below(area, 6.0 * A * A, 1e-12, "marker area");
 }
 
 #[test]

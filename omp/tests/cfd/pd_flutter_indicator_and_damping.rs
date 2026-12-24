@@ -8,7 +8,7 @@
 //! 3. Aero-elastic flutter damping ratio extraction (`LogDecrement` and `HilbertEnvelope`) on
 //!    offset modal/wing deflection series and interpolated critical flutter airspeed $U_f$.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::cfd::geom;
 use omp::cfd::pd_flutter::*;
 use omp::cfd::viz::FieldFrame;
@@ -162,11 +162,7 @@ fn flutter_damping_ratio_and_critical_airspeed_extraction() {
         let a0 = if zeta_true >= 0.0 { 0.015 } else { 0.0015 };
         let x: Vec<f64> = t.iter().map(|&ti| x_static + a0 * (-sig * ti).exp() * (wd * ti + 0.35).cos()).collect();
         let res = extract_flutter_damping(&t, &x, FlutterMethod::AutoBest).unwrap();
-        assert!(
-            (res.equilibrium_offset - x_static).abs() < 1e-5,
-            "U={u_air}: x_eq={} vs {x_static}",
-            res.equilibrium_offset
-        );
+        assert_abs_below(res.equilibrium_offset, x_static, 1e-5, &format!("U={u_air}: equilibrium offset x_eq"));
         assert!(
             (res.damping_ratio_log - zeta_true).abs() < 5e-4,
             "U={u_air}: zeta_log={} vs {zeta_true}",
@@ -187,5 +183,5 @@ fn flutter_damping_ratio_and_critical_airspeed_extraction() {
 
     // Critical airspeed between (22, +0.035) and (28, -0.025) = 22 + 6 * 0.035 / 0.060 = 25.50 m/s
     let u_crit = critical_flutter_speed(&sweep).expect("flutter crossing expected");
-    assert!((u_crit - 25.50).abs() < 0.05, "critical flutter speed {u_crit} vs 25.50 m/s");
+    assert_abs_below(u_crit, 25.50, 0.05, "critical flutter speed [m/s]");
 }

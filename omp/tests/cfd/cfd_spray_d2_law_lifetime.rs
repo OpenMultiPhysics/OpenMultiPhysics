@@ -11,6 +11,7 @@
 //!   (279.93 K from `k_g(T_g − T) = ρ_g D_v L_v ln(1 + B_M(T))`, numpy bisection; tolerance 0.1 K at t = 1 s ≈ 7.5 heat-up
 //!   times `ρ_l c_l d²/(12 k_g) = 0.13 s`), and between 1 s and 2 s its `d²` shrinks with `K(T_wb) = 1.874e-9 m²/s` (3 %).
 
+use crate::common::assert_abs_below;
 use omp::cfd::spray::*;
 
 fn cfg(evaporation: Evaporation, gas: Gas, t_end: f64) -> SprayConfig {
@@ -76,14 +77,14 @@ fn spray_d2_law_lifetime_and_wet_bulb() {
 
     // lumped temperature: wet-bulb
     let t_wb = wet_bulb_temperature(&liq, &gas);
-    assert!((t_wb - 279.928).abs() < 0.01, "wet-bulb temperature {t_wb} K");
+    assert_abs_below(t_wb, 279.928, 0.01, "wet-bulb temperature [K]");
     let big = Droplet::new([0.0; 3], [0.0; 3], 100.0e-6, 300.0, 1.0);
     let c1 = SprayConfig { dt_max: 0.02, d_min: 1e-9, ..cfg(Evaporation::Lumped, gas, 1.0) };
     let c2 = SprayConfig { t_end: 2.0, ..c1 };
     let r1 = simulate(&field, &c1, vec![big.clone()], vec![]);
     let r2 = simulate(&field, &c2, vec![big], vec![]);
     let (a, b) = (&r1.droplets[0], &r2.droplets[0]);
-    assert!((a.t - t_wb).abs() < 0.1, "droplet temperature {} K vs wet bulb {t_wb} K", a.t);
+    assert_abs_below(a.t, t_wb, 0.1, "droplet temperature vs wet bulb [K]");
     let slope = (a.d * a.d - b.d * b.d) / 1.0;
     let k_wb = 1.874_24e-9;
     assert!((slope - k_wb).abs() < 0.03 * k_wb, "d² slope {slope} vs K(T_wb) = {k_wb}");

@@ -10,6 +10,7 @@
 //! * Submerged cube in hydrostatic pressure: the net force is the buoyancy `ρ g V = 9810 N` upwards (Archimedes), the
 //!   horizontal components vanish.
 
+use crate::common::assert_abs_below;
 use omp::cfd::vof_fe::*;
 
 const RHO: f64 = 1000.0;
@@ -37,7 +38,7 @@ fn vof_fe_hydrostatic_wall_force() {
     let h = 2.0;
     // fluid at x > 0: the right-hand normal u × v = ŷ × ẑ = +x̂ points into the fluid
     let wall = FeSurface::rectangle([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 3.0], 4, 30);
-    assert!((wall.area() - 3.0).abs() < 1e-12);
+    assert_abs_below(wall.area(), 3.0, 1e-12, "wall area");
     let samples = wall_samples(h, 1.0);
     let loads = map_pressure_to_nodes(&wall, &samples, &MapOptions::default()).unwrap();
     let expect = RHO * G * h * h * 1.0 / 2.0;
@@ -50,14 +51,14 @@ fn vof_fe_hydrostatic_wall_force() {
     assert!((loads.pressure_force - expect).abs() < 1e-4 * expect, "pressure force {}", loads.pressure_force);
     // the nodal forces add up to the total and nodes above the free surface carry nothing
     let sum: f64 = loads.force.iter().map(|f| f[0]).sum();
-    assert!((sum - loads.total[0]).abs() < 1e-9 * expect);
+    assert_abs_below(sum, loads.total[0], 1e-9 * expect, "sum of nodal forces vs total force x");
     for (n, f) in wall.nodes.iter().zip(&loads.force) {
         if n[2] > h + 0.15 {
-            assert!(f[0].abs() < 1e-6 * expect, "dry node z = {} has force {}", n[2], f[0]);
+            assert_abs_below(f[0], 0.0, 1e-6 * expect, &format!("force on the dry node at z = {} [N]", n[2]));
         }
     }
     assert!((loads.p_max - RHO * G * h).abs() < 0.02 * RHO * G * h, "peak pressure {}", loads.p_max);
-    assert!((loads.scale - 1.0).abs() < 1e-15);
+    assert_abs_below(loads.scale, 1.0, 1e-15, "load scale factor");
 }
 
 #[test]
@@ -73,17 +74,12 @@ fn vof_fe_conservative_scaling() {
         "scaled pressure force {} vs source {src}",
         cons.pressure_force
     );
-    assert!((cons.total[0] / plain.total[0] - cons.scale).abs() < 1e-9, "total scales with the factor");
+    assert_abs_below(cons.total[0] / plain.total[0], cons.scale, 1e-9, "total scales with the factor");
     // the scale is the source integral over the mapped one. The sample patch is larger than the wall (1.12 m x 2.06 m of wet
     // samples against 1 m x 2 m: +12 % width, +3 % depth in the triangular profile) and each sample area is 10 % too big:
     // 1.1 * 1.12 * 2.06^2 / 2^2 = 1.307
-    assert!(
-        (cons.scale - src / plain.pressure_force).abs() < 1e-9,
-        "scale {} vs {}",
-        cons.scale,
-        src / plain.pressure_force
-    );
-    assert!((cons.scale - 1.307).abs() < 0.005, "scale {}", cons.scale);
+    assert_abs_below(cons.scale, src / plain.pressure_force, 1e-9, "scale factor vs source over plain pressure force");
+    assert_abs_below(cons.scale, 1.307, 0.005, "scale factor");
     // without areas the conservative option is refused
     let mut bad = wall_samples(h, 1.0);
     bad.area = None;
@@ -128,12 +124,12 @@ fn cube_samples(p_of: impl Fn([f64; 3]) -> f64) -> WallSamples {
 #[test]
 fn vof_fe_closed_cube_uniform_pressure_has_no_net_force() {
     let cube = cube_surface();
-    assert!((cube.area() - 6.0).abs() < 1e-12);
+    assert_abs_below(cube.area(), 6.0, 1e-12, "cube area");
     let loads = map_pressure_to_nodes(&cube, &cube_samples(|_| 1000.0), &MapOptions::default()).unwrap();
     for c in 0..3 {
-        assert!(loads.total[c].abs() < 1e-6, "net force component {c} = {}", loads.total[c]);
+        assert_abs_below(loads.total[c], 0.0, 1e-6, &format!("net force component {c}"));
     }
-    assert!((loads.pressure_force - 6000.0).abs() < 1e-6, "∫p dA = {}", loads.pressure_force);
+    assert_abs_below(loads.pressure_force, 6000.0, 1e-6, "∫p dA");
 }
 
 #[test]

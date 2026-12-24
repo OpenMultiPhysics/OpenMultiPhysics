@@ -23,7 +23,7 @@ fn probe_pair_hydrostatic_decision() {
     // probe 0.11 m below its reference
     let dr = [0.0, -0.11, 0.0];
     let dp = probe_dp_hydro(rho, g, dr, false);
-    assert!((dp - rho * 9.81 * 0.11).abs() < 1e-9, "lattice without weight: added part {dp} Pa");
+    assert_abs_below(dp, rho * 9.81 * 0.11, 1e-9, "lattice without weight: added pressure [Pa]");
     assert!(dp > 0.0, "the lower probe sees the higher pressure");
     assert_eq!(probe_dp_hydro(rho, g, dr, true), 0.0, "lattice with weight: nothing added");
     // horizontal pair: no hydrostatic part either way
@@ -90,8 +90,10 @@ fn probe_pair_free_surface_counts_hydrostatics_once() {
     let dp_pair = last(&r, "Bottom", "pressure difference");
     let dp_gauge = last(&r, "Bottom", "gauge pressure") - last(&r, "Top", "gauge pressure");
     assert_rel_below(dp_pair, dp_exact, 0.05, "probe-pair Δp vs ρ·g·Δy");
-    assert!(
-        (dp_pair - dp_gauge).abs() < 1e-6 * dp_exact.max(1.0) + 1e-3,
-        "probe-pair Δp {dp_pair:.3} Pa differs from the gauge-pressure difference {dp_gauge:.3} Pa"
+    assert_abs_below(
+        dp_pair,
+        dp_gauge,
+        1e-6 * dp_exact.max(1.0) + 1e-3,
+        "probe-pair Δp vs gauge-pressure difference [Pa]",
     );
 }

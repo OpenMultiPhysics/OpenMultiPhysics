@@ -65,9 +65,9 @@ fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
         v[n0..].iter().sum::<f64>() / (v.len() - n0) as f64
     };
     let x_iso = mean("Isothermal", "H2 conversion");
-    assert!((x_iso - 0.646).abs() < 0.004, "isothermal conversion {x_iso} vs 1 − exp(−Da) = 0.646");
+    assert_abs_below(x_iso, 0.646, 0.004, "isothermal conversion vs 1 − exp(−Da)");
     let x_ad = mean("Adiabatic", "H2 conversion");
-    assert!((x_ad - 0.802).abs() < 0.004, "adiabatic conversion {x_ad} vs plug-flow ODE 0.802");
+    assert_abs_below(x_ad, 0.802, 0.004, "adiabatic conversion vs plug-flow ODE");
     for dom in ["Adiabatic", "Isothermal"] {
         let burned = mean(dom, "H2 burned");
         let h2_out = mean(dom, "H2 mass flow out of the box");
@@ -92,7 +92,7 @@ fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
     // 0.4067), 0.486 (adiabatic, ODE), +15.3 K (measured 765.33 K)
     let y0 = 2.806e-4;
     let y_iso = last(&r, "Isothermal probe", "Y_H2");
-    assert!((1.0 - y_iso / y0 - 0.405).abs() < 0.006, "isothermal mid-channel conversion {}", 1.0 - y_iso / y0);
+    assert_abs_below(1.0 - y_iso / y0, 0.405, 0.006, "isothermal mid-channel conversion");
     let t_ad = last(&r, "Adiabatic probe", "temperature");
-    assert!((t_ad - 765.3).abs() < 0.5, "adiabatic mid-channel temperature {t_ad} K vs 765.3 K");
+    assert_abs_below(t_ad, 765.3, 0.5, "adiabatic mid-channel temperature [K]");
 }

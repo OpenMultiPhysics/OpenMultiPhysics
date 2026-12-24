@@ -163,9 +163,10 @@ fn particle_cloud_two_way_conserves_fluid_and_particle_momentum() {
 
     // Closed-system total momentum conservation: P_fluid(end) + P_cloud(end) == P_fluid(0).
     let p_tot_end = p_fluid_end + p_cloud_end;
-    assert!(
-        (p_tot_end - p_fluid_init).abs() < 0.05 * j_drag,
-        "total momentum residual {:.6e} N·s exceeds 5% of transferred impulse {j_drag:.6e} N·s (P_f={p_fluid_end:.6e}, P_c={p_cloud_end:.6e}, P_0={p_fluid_init:.6e})",
-        p_tot_end - p_fluid_init
+    assert_abs_below(
+        p_tot_end,
+        p_fluid_init,
+        0.05 * j_drag,
+        &format!("total momentum vs initial [N·s]; transferred impulse {j_drag:.6e} N·s"),
     );
 }

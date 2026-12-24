@@ -118,7 +118,7 @@ fn particles_passive_follow_poiseuille() {
         let u_exact = u_center_exact * 4.0 * (yp / H_EFF) * (1.0 - yp / H_EFF);
         let vx = last(&r_part, name, "mean vx");
         let y_end = last(&r_part, name, "mean y");
-        assert!((y_end - y).abs() < 1.0e-5, "{name} drifted vertically: {y_end} vs {y}");
+        assert_abs_below(y_end, y, 1.0e-5, &format!("{name} vertical drift"));
         assert_rel_below(vx, u_exact, 0.03, &format!("{name} at y={y}: vx vs analytical parabolic"));
     }
 

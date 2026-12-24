@@ -300,7 +300,7 @@ fn live_electro_fe_drives_dep_particle_drift() {
     let dx2_c = last(&r2_c, "Particle", "mean x") - x_init;
     let dx2_f = last(&r2_f, "Particle", "mean x") - x_init;
 
-    assert!(dx0.abs() < 1e-10, "zero voltage must produce zero DEP drift, got {dx0:e}");
+    assert_abs_below(dx0, 0.0, 1e-10, "zero-voltage DEP drift");
     // High |E| is at the narrow tip electrode on the left (x = -1 mm), so pDEP pulls in -x direction
     assert!(dx1 < -1e-7, "expected negative x pDEP drift toward narrow tip electrode, got {dx1:e} m");
     let ratio = dx2_f / dx1;

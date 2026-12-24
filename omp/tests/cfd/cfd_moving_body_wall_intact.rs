@@ -7,6 +7,7 @@
 //! of the body's cells (the staircase of the body changes with its sub-cell position). Skipped without `omp-lbm`
 //! or a compute device.
 
+use crate::common::assert_abs_below;
 use omp::cfd::helper::{self, Helper};
 use std::time::Duration;
 
@@ -52,5 +53,5 @@ fn moving_body_along_a_wall_leaves_the_wall_intact() {
     let s1 = solid(&mut h);
     let body = s0 - walls;
     eprintln!("solid cells {s0} → {s1} (walls {walls}, body {body})");
-    assert!((s1 - s0).abs() < 0.1 * body, "solid cells {s0} → {s1}: the wall lost cells or the body changed");
+    assert_abs_below(s1, s0, 0.1 * body, "solid cell count before vs after: the wall lost cells or the body changed");
 }

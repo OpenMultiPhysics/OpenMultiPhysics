@@ -162,14 +162,9 @@ fn rotor_tones_in_wave_based_acoustics() {
         let fw = tones.src.harmonics(w, *x, 4, None);
         for m in 0..4 {
             let want = spl(fw[m].norm() / 2f64.sqrt());
-            assert!((wbm[k][m] - want).abs() < 0.5, "mic {k}, BPF{}: WBM {} dB vs FW-H {want} dB", m + 1, wbm[k][m]);
+            assert_abs_below(wbm[k][m], want, 0.5, &format!("mic {k}, BPF{}: WBM vs FW-H [dB]", m + 1));
             // the reference the analysis reports is the same FW-H level
-            assert!(
-                (direct[k][m] - want).abs() < 0.01,
-                "mic {k}, BPF{}: reported direct {} dB vs {want} dB",
-                m + 1,
-                direct[k][m]
-            );
+            assert_abs_below(direct[k][m], want, 0.01, &format!("mic {k}, BPF{}: reported direct vs FW-H [dB]", m + 1));
         }
     }
     // on the axis the steady tones vanish
@@ -177,7 +172,7 @@ fn rotor_tones_in_wave_based_acoustics() {
         assert!(wbm[3][m] < wbm[0][m] - 40.0, "BPF{}: axis {} dB, 100° {} dB", m + 1, wbm[3][m], wbm[0][m]);
     }
     // 1 m at 100°: BPF1 is Gutin's far-field value (57.6 dB for these loads) within the near-field and thickness corrections
-    assert!((wbm[0][0] - 57.6).abs() < 2.0, "BPF1 at 100°: {} dB", wbm[0][0]);
+    assert_abs_below(wbm[0][0], 57.6, 2.0, "BPF1 at 100° [dB]");
 
     // ---- rigid floor 1 m below the hub: the baffle is the mirror plane of the FW-H model
     let (p, ac) = model(Some(-1.0), [0.0, 0.5, -1.0], 0.03, mics);
@@ -187,12 +182,7 @@ fn rotor_tones_in_wave_based_acoustics() {
         let fw = tones.src.harmonics(w, *x, 4, Some(&mirror));
         for m in 0..4 {
             let want = spl(fw[m].norm() / 2f64.sqrt());
-            assert!(
-                (wbm[k][m] - want).abs() < 0.5,
-                "floor, mic {k}, BPF{}: WBM {} dB vs FW-H {want} dB",
-                m + 1,
-                wbm[k][m]
-            );
+            assert_abs_below(wbm[k][m], want, 0.5, &format!("floor, mic {k}, BPF{}: WBM vs FW-H [dB]", m + 1));
         }
     }
 

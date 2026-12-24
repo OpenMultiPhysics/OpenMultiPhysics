@@ -11,7 +11,7 @@
 //!   map equals `weight · V_Finnie(m, v, α)` (1e-12), one impact is counted per droplet in exactly one bin, the mass equals `weight·m`, and a
 //!   reflecting wall (`e_n = 0.5`, `e_t = 0.8`) returns the droplet with the restituted velocity; a sticking wall captures it.
 
-use crate::common::close;
+use crate::common::{assert_abs_below, close};
 use omp::cfd::spray::*;
 
 #[test]
@@ -30,18 +30,18 @@ fn erosion_models_angle_dependence_and_map() {
         a += 0.05;
     }
     let alpha_star = finnie_peak_angle(k).to_degrees();
-    assert!((alpha_star - 16.845).abs() < 1e-3, "α* = {alpha_star}");
-    assert!((best.0 - alpha_star).abs() < 0.1, "sweep maximum at {}°, expected {alpha_star}°", best.0);
+    assert_abs_below(alpha_star, 16.845, 1e-3, "α*");
+    assert_abs_below(best.0, alpha_star, 0.1, "angle of the sweep maximum vs α* [°]");
     assert!((best.1 - 0.151_388 * unit).abs() < 1e-5 * unit, "peak value {} vs {}", best.1 / unit, 0.151_388);
     assert!(vol(0.0).abs() < 1e-30 && vol(90.0).abs() < 1e-24 * unit, "V(0) = {}, V(90°) = {}", vol(0.0), vol(90.0));
     let crit = (k / 6.0f64).atan().to_degrees();
-    assert!((vol(crit - 1e-9) - vol(crit + 1e-9)).abs() < 1e-8 * unit, "continuity at {crit}°");
-    assert!((vol(45.0) / vol(alpha_star) - 0.5504).abs() < 2e-3, "V(45°)/V(α*) = {}", vol(45.0) / vol(alpha_star));
+    assert_abs_below(vol(crit - 1e-9), vol(crit + 1e-9), 1e-8 * unit, &format!("continuity at {crit}°"));
+    assert_abs_below(vol(45.0) / vol(alpha_star), 0.5504, 2e-3, "V(45°)/V(α*)");
 
     // Oka
     let oka = OkaParams::sand_on_metal(1.5);
-    assert!((oka.e90(104.0, 326.0e-6) - 61.913).abs() < 1e-3, "E90 = {}", oka.e90(104.0, 326.0e-6));
-    assert!((oka.g(std::f64::consts::FRAC_PI_2) - 1.0).abs() < 1e-12);
+    assert_abs_below(oka.e90(104.0, 326.0e-6), 61.913, 1e-3, "E90");
+    assert_abs_below(oka.g(std::f64::consts::FRAC_PI_2), 1.0, 1e-12, "Oka g(90°)");
     let mut gb = (0.0, 0.0);
     let mut a: f64 = 1.0;
     while a < 90.0 {
@@ -52,11 +52,11 @@ fn erosion_models_angle_dependence_and_map() {
         a += 0.25;
     }
     assert!(gb.0 > 25.0 && gb.0 < 38.0, "Oka maximum at {}°", gb.0);
-    assert!((gb.1 - 1.4884).abs() < 0.015, "g_max = {}", gb.1);
+    assert_abs_below(gb.1, 1.4884, 0.015, "g_max");
     // volume = E · m
     let (mm, vv, dd) = (2.0e-9, 80.0, 200.0e-6);
     let want = oka.g(0.5) * oka.e90(vv, dd) * mm * 1e-9;
-    assert!((oka.volume(mm, vv, dd, 0.5) - want).abs() < 1e-18, "Oka volume");
+    assert_abs_below(oka.volume(mm, vv, dd, 0.5), want, 1e-18, "Oka volume");
 
     // Lagrangian run
     let liq = Liquid::water();

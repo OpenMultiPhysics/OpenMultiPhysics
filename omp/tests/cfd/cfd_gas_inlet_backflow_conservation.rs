@@ -157,17 +157,13 @@ fn cfd_gas_inlet_conserves_mass_and_enthalpy_across_backflow_reversal() {
 
     // 3. Reverse flow is cleanly closed: zero backflow mass, zero inlet mass flow during reversal,
     //    and zero drift in gas-network total mass across the reversal window.
-    assert!(
-        backflow[i_end].abs() < 1e-12,
-        "uncompensated backflow mass must stay zero, got {:.3e} kg",
-        backflow[i_end]
-    );
+    assert_abs_below(backflow[i_end], 0.0, 1e-12, "uncompensated backflow mass [kg]");
     for k in i_rev0..=i_end {
-        assert!(
-            mdot_in[k].abs() < 1e-12,
-            "inlet mass flow during reversal at t = {:.3} s must be zero, got {:.3e} kg/s",
-            r.time[k],
-            mdot_in[k]
+        assert_abs_below(
+            mdot_in[k],
+            0.0,
+            1e-12,
+            &format!("inlet mass flow during reversal at t = {:.3} s [kg/s]", r.time[k]),
         );
     }
     let m_gas_rev0 = m_plenum[i_rev0] + m_lowp[i_rev0];
@@ -180,11 +176,11 @@ fn cfd_gas_inlet_conserves_mass_and_enthalpy_across_backflow_reversal() {
     // 4. Total system mass (CFD + gas network) conserved across forward + reversal phases.
     let m_tot0 = m_plenum[0] + m_lowp[0] + m_cfd[0];
     let m_tot_end = m_plenum[i_end] + m_lowp[i_end] + m_cfd[i_end];
-    assert!(
-        (m_tot_end - m_tot0).abs() < 0.05 * dm_gas_fwd,
-        "total mass (CFD + gas) drift {:.3e} kg exceeds 5% of transferred mass {:.3e} kg",
-        m_tot_end - m_tot0,
-        dm_gas_fwd
+    assert_abs_below(
+        m_tot_end,
+        m_tot0,
+        0.05 * dm_gas_fwd,
+        &format!("total mass (CFD + gas) drift [kg] vs 5% of transferred mass {:.3e} kg", dm_gas_fwd),
     );
 
     // 5. Total enthalpy / internal-energy invariant conserved across forward + reversal phases.

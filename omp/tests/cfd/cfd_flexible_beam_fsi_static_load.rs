@@ -132,9 +132,11 @@ fn clamped_plate_in_a_stream_bends_like_a_cantilever_under_the_lattice_force() {
     let delta_tip_load = f_drag * len.powi(3) / (3.0 * e_mod * i_sec);
     assert!(tip < delta_tip_load, "tip deflection {tip} m exceeds the limit {delta_tip_load} m of a load at the tip");
     measure("tip_vs_uniform_load_cantilever", tip, delta_uniform);
-    assert!(
-        (tip / delta_uniform - 1.0).abs() < 0.05,
-        "tip deflection {tip} m vs F L^3 / (8 E I) = {delta_uniform} m for the measured drag {f_drag} N"
+    assert_abs_below(
+        tip / delta_uniform,
+        1.0,
+        0.05,
+        &format!("tip deflection vs F L^3 / (8 E I) [m] for the measured drag {f_drag} N"),
     );
     assert!(tip / len < 5e-3, "outside the linear range: delta / L = {}", tip / len);
 }

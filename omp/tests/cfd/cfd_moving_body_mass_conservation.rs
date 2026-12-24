@@ -84,9 +84,9 @@ fn moving_body_keeps_mass_and_momentum_in_a_closed_box() {
             b.dm_pool,
             100.0 * b.dp_pool
         );
-        assert!(b.dm_pool.abs() < 0.02, "{label}: pool mass changed by {}", b.dm_pool);
-        assert!(b.dp_pool.abs() < 1e-3, "{label}: pool momentum vs force impulse residual {}", b.dp_pool);
-        assert!(b.dm_fluid.abs() < 0.01, "{label}: fluid mass changed by {} per cell travelled", b.dm_fluid);
-        assert!(b.dp_fluid.abs() < 0.01, "{label}: fluid momentum vs force impulse residual {}", b.dp_fluid);
+        assert_abs_below(b.dm_pool, 0.0, 0.02, &format!("{label}: pool mass change"));
+        assert_abs_below(b.dp_pool, 0.0, 1e-3, &format!("{label}: pool momentum vs force impulse residual"));
+        assert_abs_below(b.dm_fluid, 0.0, 0.01, &format!("{label}: fluid mass change per cell travelled"));
+        assert_abs_below(b.dp_fluid, 0.0, 0.01, &format!("{label}: fluid momentum vs force impulse residual"));
     }
 }

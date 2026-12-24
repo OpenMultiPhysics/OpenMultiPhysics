@@ -232,9 +232,11 @@ fn cfd_slosh_tank_wall_momentum_reaction_and_step_halving() {
         imp_tot += 0.5 * (f_net_0 + f_net_1) * dt_k;
     }
     let dp_tank = m_tank * (*vx_wet.last().unwrap() - v0);
-    assert!(
-        (dp_tank - imp_tot).abs() < 0.03 * m_tank * v0,
-        "tank impulse conservation: M*dv = {dp_tank:.5} N·s vs int(F_spr + F_wall) dt = {imp_tot:.5} N·s"
+    assert_abs_below(
+        dp_tank,
+        imp_tot,
+        0.03 * m_tank * v0,
+        "tank impulse conservation: M*dv vs int(F_spr + F_wall) dt [N·s]",
     );
 
     // 4. Step-halving convergence

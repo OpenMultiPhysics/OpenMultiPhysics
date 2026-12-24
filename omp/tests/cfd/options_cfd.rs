@@ -144,7 +144,12 @@ fn every_eroding_wall_face_takes_the_finnie_impact_of_a_parcel_flying_at_it() {
         // the same flight with the default eroding wall (y-) erodes nothing: the face really is the option
         let control = run(&steel_shot("y− face (lower y)", c, v), 0);
         let vol0 = last(&control, "Shot", "eroded volume");
-        assert!(vol0.abs() < 1e-30, "{option}: the parcel erodes {vol0:e} m³ when the eroding wall is the y- face");
+        assert_abs_below(
+            vol0,
+            0.0,
+            1e-30,
+            &format!("{option}: eroded parcel volume [m³] when the eroding wall is the y- face"),
+        );
     }
 }
 
@@ -283,7 +288,7 @@ fn lumped_droplet_heats_up_to_the_wet_bulb_temperature_and_evaporates_faster_tha
     let d2_iso = last(&iso, "Droplet", "mean d²");
     let t_end = *times.last().unwrap();
     let exact_iso = d0 * d0 - k_water(t_drop) * t_end;
-    assert!((d2_iso - exact_iso).abs() < 1e-3 * d0 * d0, "isothermal d² {d2_iso:e} vs {exact_iso:e}");
+    assert_abs_below(d2_iso, exact_iso, 1e-3 * d0 * d0, "isothermal d² [m²]");
     let (shrink_lumped, shrink_iso) = (d0 * d0 - last(&r, "Droplet", "mean d²"), d0 * d0 - d2_iso);
     // K grows with T: the warm droplet loses d² 1.78 times as fast as the one held at 300 K (RK4 reference)
     assert!(shrink_lumped > 1.5 * shrink_iso, "d² lost: lumped {shrink_lumped:e} vs isothermal {shrink_iso:e}");
@@ -316,7 +321,7 @@ fn particles_seeded_in_a_geometry_asset_fill_that_volume_uniformly() {
     set_attr(&mut p, kind, key, ch(option));
     transient(&mut p, 0.01, 0.002);
     let r = run(&p, 0);
-    assert!((last(&r, "Seeds", "active count") - count as f64).abs() < 0.5, "tracers lost");
+    assert_abs_below(last(&r, "Seeds", "active count"), count as f64, 0.5, "tracers lost");
     // the mean of N uniform points of a box of width w scatters with w / sqrt(12 N) (1.15e-3 m on the longest side);
     // 4.5 sigma bounds each coordinate of the seeding (the seed is fixed, so the run is repeatable); tracers in the
     // still fluid then stay within 1 mm of their seeds over the 10 ms
@@ -324,11 +329,11 @@ fn particles_seeded_in_a_geometry_asset_fill_that_volume_uniformly() {
         let sigma = size[axis] / (12.0 * count as f64).sqrt();
         let series = channel(&r, "Seeds", name);
         measure(&format!("seed_{name}_offset_over_sigma"), (series[0] - center[axis]) / sigma, 0.0);
-        assert!(
-            (series[0] - center[axis]).abs() < 4.5 * sigma,
-            "{name} = {} m at the start vs the centre {} m of the asset (sigma {sigma} m)",
+        assert_abs_below(
             series[0],
-            center[axis]
+            center[axis],
+            4.5 * sigma,
+            &format!("{name} at the start vs the centre of the asset [m] (sigma {sigma} m)"),
         );
         let drift = series.iter().map(|m| (m - series[0]).abs()).fold(0.0_f64, f64::max);
         measure(&format!("seed_{name}_drift_m"), drift, 0.0);
@@ -437,9 +442,11 @@ fn clamped_plate_with_the_detailed_coupling_bends_like_a_cantilever_under_the_la
     assert!(tip < delta_tip_load, "tip deflection {tip} m exceeds the limit {delta_tip_load} m of a load at the tip");
     measure("detailed_tip_vs_uniform_load_cantilever", tip, delta_uniform);
     // 5 %: -3.1 % observed (the fluid load is only roughly uniform along the plate)
-    assert!(
-        (tip / delta_uniform - 1.0).abs() < 0.05,
-        "tip deflection {tip} m vs F L^3 / (8 E I) = {delta_uniform} m for the measured drag {f_drag} N"
+    assert_abs_below(
+        tip / delta_uniform,
+        1.0,
+        0.05,
+        &format!("tip deflection vs F L^3 / (8 E I) [m] for the measured drag {f_drag} N"),
     );
     assert!(tip / len < 5e-3, "outside the linear range: delta / L = {}", tip / len);
 }

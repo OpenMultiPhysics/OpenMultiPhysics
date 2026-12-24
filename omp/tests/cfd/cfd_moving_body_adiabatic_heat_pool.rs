@@ -59,7 +59,7 @@ fn adiabatic_moving_body_keeps_the_heat_in_a_closed_box() {
     let (e1, tmin, tmax) = fluid_cells(&mut h);
     eprintln!("heat pool {:+.4}, fluid heat {e0:.3} → {e1:.3}, T {tmin:.4} … {tmax:.4}", b1[9] - b0[9]);
     assert!(e0 > 100.0, "the wall did not heat the fluid: {e0}");
-    assert!((b1[9] - b0[9]).abs() < 0.05, "heat pool changed by {}", b1[9] - b0[9]);
+    assert_abs_below(b1[9], b0[9], 0.05, "heat pool change");
     assert!((e1 - e0).abs() < 0.02 * e0, "fluid heat {e0} → {e1}");
     assert!(tmin > 0.95 && tmax < 1.5, "temperature {tmin} … {tmax} outside the fluid's 1 and the wall's 1.5");
 }

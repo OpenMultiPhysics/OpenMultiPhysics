@@ -8,6 +8,7 @@
 //! * 1/r decay: the ratio of the peaks at 30 m and 60 m is 2 (to 0.3 %); the waveform keeps its shape (the pulse is
 //!   not distorted by the surface integration: relative rms difference of the two normalized series below 1e-2).
 
+use crate::common::assert_abs_below;
 use omp::cfd::fwh::*;
 use std::f64::consts::PI;
 
@@ -55,13 +56,13 @@ fn fwh_pulse_retarded_time_amplitude_and_decay() {
         let (lo, hi) = res.valid[i];
         let (tp, pp) = peak(&t, &res.p[i], lo, hi);
         let t_exact = tau_pk + r / c0;
-        assert!((tp - t_exact).abs() < 0.15 * dt, "r = {r}: peak at {tp} s vs {t_exact} s (dt = {dt})");
+        assert_abs_below(tp, t_exact, 0.15 * dt, &format!("r = {r}: peak arrival time [s] (dt = {dt})"));
         let p_exact = rho0 * q0 * 0.857_763_884_960_707 / (sigma * 4.0 * PI * r);
         assert!((pp - p_exact).abs() < 5e-3 * p_exact, "r = {r}: peak {pp} Pa vs {p_exact} Pa");
         peaks.push((pp, i, lo, hi));
     }
     let ratio = peaks[0].0 / peaks[1].0;
-    assert!((ratio - 2.0).abs() < 6e-3, "amplitude ratio 30 m / 60 m = {ratio}");
+    assert_abs_below(ratio, 2.0, 6e-3, "amplitude ratio 30 m / 60 m");
     // waveform shape: compare the normalized series at the common retarded time (fractional sample shift, linear interpolation)
     let (s0, s1) = (res.valid_series(0), res.valid_series(1));
     let shift = (60.0 - 30.0) / c0 / dt;

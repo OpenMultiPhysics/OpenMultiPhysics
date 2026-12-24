@@ -93,7 +93,7 @@ fn droplet_d2_law_in_domain() {
     for (tk, dk) in t.iter().zip(&d2) {
         if *tk > 0.0 && *tk < 0.5 * t_life {
             let exact = d0 * d0 - k * tk;
-            assert!((dk - exact).abs() < 1e-3 * d0 * d0, "t = {tk}: d² = {dk:e} vs {exact:e} (K = {k:e} m²/s)");
+            assert_abs_below(*dk, exact, 1e-3 * d0 * d0, &format!("t = {tk}: d² [m²] (K = {k:e} m²/s)"));
         }
     }
     let first_dead =
@@ -103,5 +103,5 @@ fn droplet_d2_law_in_domain() {
         "droplet gone at {first_dead} s, lifetime d0²/K = {t_life} s"
     );
     let frac = last(&r, "Droplet", "evaporated mass fraction");
-    assert!((frac - 1.0).abs() < 1e-3, "evaporated mass fraction {frac}");
+    assert_abs_below(frac, 1.0, 1e-3, "evaporated mass fraction");
 }

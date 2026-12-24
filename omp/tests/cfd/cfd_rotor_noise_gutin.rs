@@ -24,11 +24,7 @@ fn rotor_noise_matches_gutin() {
     // Gutin, 1 m, 100° from the thrust axis, loads at 0.8 R
     let g = omp::cfd::acoustic::gutin(2, w, 0.127, t, q, 1.0, 100f64.to_radians(), 343.0, 2);
     let gutin1 = last(&r, "Prop", "SPL BPF1 Gutin (far field, free)");
-    assert!(
-        (gutin1 - omp::cfd::acoustic::spl(g[0])).abs() < 0.05,
-        "Gutin channel {gutin1} dB vs {} dB",
-        omp::cfd::acoustic::spl(g[0])
-    );
+    assert_abs_below(gutin1, omp::cfd::acoustic::spl(g[0]), 0.05, "Gutin channel vs SPL of the first tone [dB]");
     // Independent evaluation of Gutin's formula in SI form (Gutin 1936; Goldstein, Aeroacoustics 1976): for the loads
     // at r_e = 0.8 R (thrust T, drag torque Q), observer distance s and angle theta from the thrust axis, harmonic
     // mB of a B-bladed rotor: p_rms = mB w / (2 sqrt(2) pi c0 s) |-T cos(theta) + Q c0 / (w r_e^2)| |J_mB(mB w r_e
@@ -50,9 +46,11 @@ fn rotor_noise_matches_gutin() {
         * bessel_series(2, mb * w * re_load * theta.sin() / 343.0).abs();
     let spl_gutin = 20.0 * (p_gutin / 2e-5).log10();
     measure("gutin_channel_vs_independent_formula", gutin1, spl_gutin);
-    assert!(
-        (gutin1 - spl_gutin).abs() < 0.05,
-        "Gutin channel {gutin1} dB vs independent evaluation of the formula {spl_gutin:.3} dB (T = {t:.3} N, Q = {q:.5} N·m)"
+    assert_abs_below(
+        gutin1,
+        spl_gutin,
+        0.05,
+        &format!("Gutin channel vs independent evaluation of the formula [dB] (T = {t:.3} N, Q = {q:.5} N·m)"),
     );
     // T = 2.8 N, Q = 0.032 N·m give 57.6 dB
     assert!((55.0..60.0).contains(&gutin1), "Gutin BPF1 {gutin1} dB");
@@ -60,10 +58,10 @@ fn rotor_noise_matches_gutin() {
     let bpf2 = last(&r, "Prop", "SPL BPF2");
     measure("blade_element_vs_gutin_db", bpf1 - gutin1, 0.0);
     // Observed +0.92 dB between the SPL channel of the model and the Gutin value for the same thrust and torque; 1.5 dB.
-    assert!((bpf1 - gutin1).abs() < 1.5, "blade element model {bpf1} dB vs Gutin {gutin1} dB");
+    assert_abs_below(bpf1, gutin1, 1.5, "blade element model vs Gutin [dB]");
     assert!(bpf1 - bpf2 > 12.0, "harmonics fall slowly: {bpf1} dB, {bpf2} dB");
-    assert!((last(&r, "Prop", "tonal OASPL") - bpf1).abs() < 0.5);
+    assert_abs_below(last(&r, "Prop", "tonal OASPL"), bpf1, 0.5, "Prop tonal OASPL vs bpf1");
     // static thrust: η = T·V/P = 0 by definition, power loading T/P
-    assert!(last(&r, "Prop", "propulsive efficiency").abs() < 1e-3);
+    assert_abs_below(last(&r, "Prop", "propulsive efficiency"), 0.0, 1e-3, "Prop propulsive efficiency");
     assert_rel_below(last(&r, "Prop", "power loading"), t / power, 1e-6, "power loading vs thrust / power");
 }

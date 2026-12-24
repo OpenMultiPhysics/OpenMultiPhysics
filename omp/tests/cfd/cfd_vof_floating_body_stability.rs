@@ -147,10 +147,7 @@ fn vof_floating_body_period_two_loop_is_damped() {
         "4 ms floater: the force oscillation grows (detrended RMS {rms_early:.3} N -> {rms_late:.3} N)"
     );
     assert!(p2 < 4.0 * CELL_FORCE, "4 ms floater: period-2 force amplitude {p2:.3} N (W = {w:.2} N)");
-    assert!(
-        (mean - newton).abs() < 0.05 * w,
-        "4 ms floater: mean force {mean:.3} N vs m(g + dv/dt) = {newton:.3} N"
-    );
+    assert_abs_below(mean, newton, 0.05 * w, "4 ms floater: mean force vs m(g + dv/dt) [N]");
 }
 
 /// Pressure modes at low viscosity and short steps: the buoy of `cfd_floating_buoy_2d` released fully submerged,
@@ -206,14 +203,8 @@ fn vof_floating_body_pressure_modes_stay_damped() {
     measure("vof_buoy_nu003_y_end_minus_y_eq_cells", (y_end - y_eq) / DX, 0.0);
     assert!(rms_late <= 1.25 * rms_early, "nu = 0.003: the force oscillation grows ({rms_early:.3} -> {rms_late:.3} N)");
     assert!(dev < 0.25 * w, "nu = 0.003: force deviation {dev:.2} N (W = {w:.2} N)");
-    assert!(
-        (mean_end - newton_end).abs() < 0.05 * w,
-        "nu = 0.003: force balance at the end {mean_end:.3} N vs {newton_end:.3} N"
-    );
-    assert!(
-        (y_end - y_eq).abs() < 1.6 * DX,
-        "nu = 0.003: the buoy floats at y = {y_end:+.5} m, Archimedes gives {y_eq:+.5} m"
-    );
+    assert_abs_below(mean_end, newton_end, 0.05 * w, "nu = 0.003: force balance at the end [N]");
+    assert_abs_below(y_end, y_eq, 1.6 * DX, "nu = 0.003: buoy equilibrium height vs Archimedes [m]");
 
     // (b) the example's nu = 0.015 at 0.5 ms, rising
     let r = run(&buoy(0.015, 0.0005, 0.6, None, false), 0);
@@ -232,7 +223,7 @@ fn vof_floating_body_pressure_modes_stay_damped() {
     measure("vof_buoy_05ms_deviation_over_weight", dev / w, 0.0);
     assert!(rms_late <= 1.25 * rms_early, "0.5 ms: the force oscillation grows ({rms_early:.3} -> {rms_late:.3} N)");
     assert!(dev < 0.25 * w, "0.5 ms: force deviation {dev:.2} N (W = {w:.2} N)");
-    assert!((mean - newton).abs() < 0.05 * w, "0.5 ms: mean force {mean:.3} N vs {newton:.3} N");
+    assert_abs_below(mean, newton, 0.05 * w, "0.5 ms: mean force vs m(g + dv/dt) [N]");
 }
 
 /// Waterline flicker: the buoy of `cfd_floating_buoy_2d` (ν = 0.015 m²/s, Δt = 1 ms) piercing the surface at

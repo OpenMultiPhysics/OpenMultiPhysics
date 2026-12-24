@@ -434,9 +434,11 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
          rho_w g V = {f_buoy_exact:.3} N, \
          F_y range [{f_min:.2}, {f_max:.2}] N"
     );
-    assert!(
-        (fy_mean - f_newton).abs() < 0.05 * w_body,
-        "VOF force on the floating body {fy_mean:.3} N vs m(g + dv/dt) = {f_newton:.3} N (a = {accel:.3} m/s²)"
+    assert_abs_below(
+        fy_mean,
+        f_newton,
+        0.05 * w_body,
+        &format!("VOF force on the floating body vs m(g + dv/dt) [N] (a = {accel:.3} m/s²)"),
     );
     // The force must also be smooth. The rising body covers and uncovers cells of its staircase shape one at a
     // time; that volume change goes to the free surface. If it instead compressed the liquid around the body, every

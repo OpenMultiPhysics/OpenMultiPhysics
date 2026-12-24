@@ -98,6 +98,6 @@ fn five_moving_bodies_sharing_a_marker_keep_their_cells() {
         off <= 2.0,
         "solid cells differ by up to {off} from the staircase of the five circles (cells released or lost)"
     );
-    assert!(dm.abs() < 0.02, "pool mass changed by {dm}");
-    assert!(dp.abs() < 1e-3, "pool momentum vs force impulse residual {dp}");
+    assert_abs_below(dm, 0.0, 0.02, "pool mass change");
+    assert_abs_below(dp, 0.0, 1e-3, "pool momentum vs force impulse residual");
 }

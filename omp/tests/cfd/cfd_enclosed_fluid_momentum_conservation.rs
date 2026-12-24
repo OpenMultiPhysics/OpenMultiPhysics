@@ -141,9 +141,11 @@ fn enclosed_fluid_body_and_outer_fluid_keep_their_momentum() {
         eprintln!(
             "{label}: momentum of body + outer fluid changed by {d:+.2e} of the initial, enclosed volume {v_lo:.3} … {v_hi:.3} cells"
         );
-        assert!(
-            d.abs() < 1e-4,
-            "{label}: momentum of body + outer fluid changed by {d:e} of the initial (round-off ≈ 1e-5)"
+        assert_abs_below(
+            d,
+            0.0,
+            1e-4,
+            &format!("{label}: momentum of body + outer fluid vs initial (round-off ≈ 1e-5)"),
         );
         assert!(
             v_hi - v_lo < 1.0 && v_lo > 111.0 && v_hi < 114.0,

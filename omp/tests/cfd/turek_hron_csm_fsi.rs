@@ -333,5 +333,5 @@ fn turek_hron_fsi3() {
     assert_rel_close(fx, 10.9, 0.10, "Turek-Hron FSI3 tip u_x frequency [Hz]");
     assert_rel_close(uy_amp, 34.38, 0.10, "Turek-Hron FSI3 tip u_y amplitude [mm]");
     assert_rel_close(fy, 5.3, 0.10, "Turek-Hron FSI3 tip u_y frequency [Hz]");
-    assert!((uy_mean - 1.48).abs() < 3.5, "Turek-Hron FSI3 tip u_y mean {uy_mean:.2} mm vs 1.48 mm");
+    assert_abs_below(uy_mean, 1.48, 3.5, "Turek-Hron FSI3 tip u_y mean [mm]");
 }

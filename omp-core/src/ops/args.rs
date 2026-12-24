@@ -65,6 +65,28 @@ pub fn clip(s: &str, max: usize) -> String {
     format!("{cut}… [{} more characters]", s.chars().count() - max)
 }
 
+/// Default and largest page of a paged reply [characters]: with the footer it stays under the reply limit of the tools.
+pub const PAGE_CHARS: usize = 12_000;
+pub const PAGE_CHARS_MAX: usize = 13_000;
+
+/// `limit` characters of `text` from `offset`. A footer names the `offset` of the next page when more follows;
+/// `tool` is the operation to call again, with the same arguments.
+pub fn page(text: &str, offset: usize, limit: Option<usize>, tool: &str) -> Result<String, String> {
+    let total = text.chars().count();
+    if offset > 0 && offset >= total {
+        return Err(format!("offset {offset} is past the end of the reply ({total} characters); use offset 0 to {}", total.saturating_sub(1)));
+    }
+    let limit = limit.unwrap_or(PAGE_CHARS).clamp(1, PAGE_CHARS_MAX);
+    let mut out: String = text.chars().skip(offset).take(limit).collect();
+    let next = offset + out.chars().count();
+    if next < total {
+        out += &format!("\n[... {} more characters; call {tool} again with the same arguments and offset={next}]", total - next);
+    } else if offset > 0 {
+        out += &format!("\n[end of the reply: {total} characters]");
+    }
+    Ok(out)
+}
+
 pub fn arg<'a>(a: &'a Json, k: &str) -> Option<&'a Json> {
     a.get(k).filter(|v| !v.is_null())
 }

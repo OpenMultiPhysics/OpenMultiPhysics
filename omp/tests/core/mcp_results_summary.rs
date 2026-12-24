@@ -261,3 +261,39 @@ fn csv_export_parses_back_to_the_channel_data() {
     assert!(e.contains("no results for case 3") && e.contains("available cases: 0"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn get_results_pages_with_offset_and_limit_and_reassembles_the_reply() {
+    let l = run_rc();
+    ok(&l, "run_study", json!({}));
+    let whole = ok(&l, "get_results", json!({"max_channels": 200}));
+    assert!(whole.chars().count() > 400, "the summary is too short to page: {whole}");
+    assert!(!whole.contains("[... "), "a reply without paging arguments carries no page footer: {whole}");
+
+    // pages of 300 characters, followed through the offset named in the footer
+    let mut got = String::new();
+    let mut offset = 0usize;
+    for _ in 0..200 {
+        let page = ok(&l, "get_results", json!({"max_channels": 200, "limit": 300, "offset": offset}));
+        match page.rsplit_once("\n[... ") {
+            Some((body, foot)) => {
+                assert!(foot.contains("get_results again with the same arguments"), "{foot}");
+                let next: usize = foot.rsplit_once("offset=").unwrap().1.trim_end_matches(']').parse().unwrap();
+                assert_eq!(next, offset + body.chars().count());
+                got += body;
+                offset = next;
+            }
+            None => {
+                got += page.rsplit_once("\n[end of the reply").map_or(page.as_str(), |(b, _)| b);
+                break;
+            }
+        }
+    }
+    assert_eq!(got, whole);
+
+    // only a limit: the first page; an offset past the end names the length
+    let first = ok(&l, "get_results", json!({"max_channels": 200, "limit": 50}));
+    assert!(first.starts_with(&whole.chars().take(50).collect::<String>()) && first.contains("offset=50"), "{first}");
+    let e = call(&l, "get_results", json!({"max_channels": 200, "offset": 100000})).unwrap_err();
+    assert!(e.contains("past the end of the reply") && e.contains(&whole.chars().count().to_string()), "{e}");
+}

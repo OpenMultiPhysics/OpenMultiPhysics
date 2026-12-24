@@ -168,6 +168,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::sessions::entries,
     // callable by name and through omp_call, not on the tool list
     super::environment::entries,
+    super::usd::entries,
     // command-line-only operations come after every MCP tool
     omp_core::ops::life::entries,
     omp_core::ops::plc::entries,
@@ -413,12 +414,14 @@ fn core_entries() -> Vec<ToolEntry> {
                 timeout_s: number => "stop after this many seconds (default 900)",
             }, run_study)
             .with_trace_run(),
-        ToolEntry::read_ctx("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples).",
+        ToolEntry::read_ctx("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples). A long reply is read in pages with offset / limit (raise max_channels to list more channels).",
             crate::mcp_tool_args! {
                 case: integer => "case index (default: all)",
                 query: string => "filter channels / spectra by component or name text",
                 samples: integer => "return this many evenly spaced samples of each matching channel",
                 max_channels: integer => "most channels (default 24)",
+                offset: integer => "page the reply: first character to return (default: the whole reply, clipped at 14000 characters); a reply with more after the page ends with the offset of the next one",
+                limit: integer => "page the reply: most characters in the page (default 12000, at most 13000)",
             }, get_results),
         ToolEntry::read_ctx("fatigue_analysis", ReadOnly, "Fatigue life of any channel of the last run (or per-element FE stress-tensor fatigue map when method = 'fe_map' or 'part' is set). Channel mode treats the channel as a stress history [Pa] (stress = scale * channel + offset) and returns damage, life and cycle statistics via 'rainflow' (ASTM E1049 + S-N + Palmgren-Miner), 'dirlik', 'narrow_band', 'tovo_benasciutti' (spectral), or 'steinberg' (three-band random vibration). FE map mode ('fe_map') runs rainflow + Basquin/Miner with optional mean-stress correction per element over stored StressTensorFrames and identifies the critical element and [x, y, z] hot-spot.",
             crate::mcp_tool_args! {
@@ -3593,7 +3596,17 @@ fn save_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
 // running
 // ---------------------------------------------------------------------------------------------
 
+/// `get_results`: the whole text, or with `offset` / `limit` one page of it (the reply limit does not apply to a page).
 fn get_results(c: &Ctx, a: &Json) -> Result<String, String> {
+    let (offset, limit) = (u_arg(a, "offset")?, u_arg(a, "limit")?);
+    let text = get_results_text(c, a)?;
+    if offset.is_none() && limit.is_none() {
+        return Ok(text);
+    }
+    omp_core::ops::args::page(&text, offset.unwrap_or(0), limit, "get_results")
+}
+
+fn get_results_text(c: &Ctx, a: &Json) -> Result<String, String> {
     let q = s_arg(a, "query").unwrap_or("").to_string();
     let case = u_arg(a, "case")?;
     let n_cases = c.project.cases.cases.len();

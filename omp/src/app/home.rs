@@ -1,11 +1,12 @@
-//! Home page: a sidebar (back to the model, Start / Recent / Examples, file actions) and three
-//! pages: Start (new / open, the latest models, featured examples), Recent (every recent model)
-//! and Examples (the example library: physics and problem type filters, list and details).
+//! Home page: a sidebar (back to the model, Start / Recent / Examples / Tests, file actions) and four
+//! pages: Start (new / open, the latest models, featured examples), Recent (every recent model),
+//! Examples (the example library: physics and problem type filters, list and details) and Tests (the
+//! models of the integration tests, see `test_library`).
 
 use super::comp_library::{CompType, Entry as CompEntry, index as comp_index};
 use super::icons::{self, Icon, ui as ic};
 use super::titlebar::paint_logo;
-use super::{ExampleBrowser, OmpApp, ThumbWorker, draw_sketch, theme, viewkit};
+use super::{ExampleBrowser, OmpApp, ThumbWorker, draw_sketch, test_library, theme, viewkit};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
 };
@@ -22,6 +23,7 @@ pub enum HomeTab {
     Start,
     Recent,
     Examples,
+    Tests,
 }
 
 /// Examples shown on the Start page (in this order, those that exist).
@@ -42,7 +44,7 @@ pub(super) const FEATURED: &[&str] = &[
 const START_RECENT: usize = 5;
 
 /// Thumbnail aspect ratio (width / height) of the rendered example previews.
-const THUMB_ASPECT: f32 = 1.6;
+pub(super) const THUMB_ASPECT: f32 = 1.6;
 
 #[derive(Clone)]
 enum Go {
@@ -58,6 +60,7 @@ enum Go {
     Forget(PathBuf),
     ForgetMissing,
     Example(usize),
+    Test(usize),
 }
 
 impl OmpApp {
@@ -74,6 +77,10 @@ impl OmpApp {
         if self.home_tab != HomeTab::Recent {
             omp::demos::demo_physics_prefetch();
             demo_component_index_prefetch();
+            test_library::prefetch();
+            if test_library::count().is_none() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             self.drain_thumbs(&ctx, dark);
         }
         self.examples.thumb_wanted.clear();
@@ -113,6 +120,11 @@ impl OmpApp {
                         go = Some(Go::Example(i));
                     }
                 }
+                HomeTab::Tests => {
+                    if let Some(i) = self.tests_page(ui) {
+                        go = Some(Go::Test(i));
+                    }
+                }
             });
         self.sync_thumbs(&ctx, dark);
         match go {
@@ -131,6 +143,7 @@ impl OmpApp {
                 self.save_recent();
             }
             Some(Go::Example(i)) => self.open_example(i),
+            Some(Go::Test(i)) => self.open_test(i),
             None => {}
         }
     }
@@ -226,6 +239,7 @@ impl OmpApp {
             (HomeTab::Start, ic::HOME, "Start", None),
             (HomeTab::Recent, ic::RELOAD, "Recent", (n_recent > 0).then_some(n_recent)),
             (HomeTab::Examples, ic::LIBRARY, "Examples", Some(n_ex)),
+            (HomeTab::Tests, ic::CHECK, "Tests", test_library::count().filter(|n| *n > 0)),
         ] {
             let right = count.map(|c| c.to_string());
             if nav_item(ui, icon, label, right.as_deref(), self.home_tab == tab).clicked() {
@@ -457,38 +471,14 @@ impl OmpApp {
         let mut load = None;
         let dark = ui.visuals().dark_mode;
         let accent = theme::accent(dark);
-        // title and search (responsive: stacks below on narrow windows so subtitle and search never collide)
-        let narrow_hdr = ui.available_width() < 780.0;
-        if narrow_hdr {
-            ui.label(theme::semibold("Examples").size(26.0).color(theme::ink_primary(dark)));
-            ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").color(theme::ink_muted(dark)).size(13.5)).wrap());
-            ui.add_space(theme::SP_SM);
-            ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), theme::ctl_h()), |ui| {
-                viewkit::search_box(
-                    ui,
-                    egui::Id::unique("examples_search"),
-                    &mut self.examples.filter,
-                    "Search examples…",
-                    None,
-                );
-            });
-        } else {
-            ui.horizontal(|ui| {
-                let search_w = 280.0;
-                let title_w = (ui.available_width() - search_w - 16.0).max(200.0);
-                ui.allocate_ui(vec2(title_w, 56.0), |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(theme::semibold("Examples").size(26.0).color(theme::ink_primary(dark)));
-                        ui.add(egui::Label::new(RichText::new("Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.").color(theme::ink_muted(dark)).size(13.5)).wrap());
-                    });
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.allocate_ui(vec2(search_w, theme::ctl_h()), |ui| {
-                        viewkit::search_box(ui, egui::Id::unique("examples_search"), &mut self.examples.filter, "Search examples…", None);
-                    });
-                });
-            });
-        }
+        library_header(
+            ui,
+            "Examples",
+            "Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.",
+            egui::Id::unique("examples_search"),
+            "Search examples…",
+            &mut self.examples.filter,
+        );
         ui.add_space(14.0);
         let searching = !self.examples.filter.trim().is_empty();
         // tier 1: physics groups (an example belongs to every physics it simulates)
@@ -725,86 +715,69 @@ impl OmpApp {
             )
         });
         // details of the selected example on the right, the list on the left
-        let full = ui.available_width();
-        egui::Panel::right("ex_detail")
-            .default_size((full * 0.42).clamp(320.0, 560.0))
-            .size_range(280.0..=(full * 0.6).max(300.0))
-            .resizable(true)
-            .frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 0, top: 0, bottom: 0 }))
-            .show(ui, |ui| {
-                let Some(d) = demos.get(self.examples.selected) else { return };
-                let sel = self.examples.selected;
-                let (desc, nc, ncon): (std::borrow::Cow<'_, str>, usize, usize) =
-                    if let Some((raw_desc, nc, ncon)) = omp::demos::demo_summary_ready(sel) {
-                        (std::borrow::Cow::Borrowed(raw_desc), nc, ncon)
-                    } else {
-                        let (desc, nc, ncon) = self
-                            .examples
-                            .descriptions
-                            .entry(sel)
-                            .or_insert_with(|| {
-                                let p = omp::demos::build_raw(sel).unwrap_or_else(d.build);
-                                (p.description, p.components.len(), p.connections.len())
-                            })
-                            .clone();
-                        (std::borrow::Cow::Owned(desc), nc, ncon)
-                    };
-                egui::ScrollArea::vertical().id_salt("ex_detail").auto_shrink([false, false]).show(ui, |ui| {
-                    let wpx = ui.available_width();
-                    let (r, resp) = ui.allocate_exact_size(vec2(wpx, wpx / THUMB_ASPECT), Sense::click());
-                    paint_thumb(ui, &mut self.examples, sel, r, theme::r_md());
-                    if resp.on_hover_text("Double-click to open").double_clicked() {
-                        load = Some(sel);
-                    }
-                    ui.add_space(10.0);
-                    ui.label(theme::semibold(d.name).size(19.0).color(theme::ink_primary(dark)));
-                    ui.label(RichText::new(format!("{} · {} · {}", d.dim, d.topic, d.complexity.name())).color(theme::ink_muted(dark)));
-                    if let Some(v) = phys.and_then(|v| v.get(sel)) {
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for p in v {
-                                icons::show(ui, icons::physics(*p), 14.0, accent);
-                                ui.label(RichText::new(p.name()).color(accent));
-                                ui.add_space(8.0);
-                            }
-                        });
-                    }
-                    ui.add_space(10.0);
-                    let open_bg = theme::solid_accent_bg(dark);
-                    let open_ink = theme::on_solid(open_bg);
-                    let open_clicked = ui
-                        .scope(|ui| {
-                            ui.spacing_mut().button_padding = vec2(16.0, 8.0);
-                            let b = egui::Button::new((
-                                icons::atom_colored(ic::FOLDER_OPEN, 16.0, open_ink),
-                                theme::semibold("Open example").color(open_ink),
-                            ))
-                            .fill(open_bg)
-                            .corner_radius(theme::r_sm());
-                            ui.add(b).on_hover_text("Open the example in a new tab").clicked()
+        detail_panel("ex_detail", ui.available_width()).show(ui, |ui| {
+            let Some(d) = demos.get(self.examples.selected) else { return };
+            let sel = self.examples.selected;
+            let (desc, nc, ncon): (std::borrow::Cow<'_, str>, usize, usize) =
+                if let Some((raw_desc, nc, ncon)) = omp::demos::demo_summary_ready(sel) {
+                    (std::borrow::Cow::Borrowed(raw_desc), nc, ncon)
+                } else {
+                    let (desc, nc, ncon) = self
+                        .examples
+                        .descriptions
+                        .entry(sel)
+                        .or_insert_with(|| {
+                            let p = omp::demos::build_raw(sel).unwrap_or_else(d.build);
+                            (p.description, p.components.len(), p.connections.len())
                         })
-                        .inner;
-                    if open_clicked {
-                        load = Some(sel);
-                    }
-                    ui.add_space(10.0);
-                    if !d.chrono.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Based on Project Chrono's {}", d.chrono))
-                                .small()
-                                .color(theme::info(dark)),
-                        );
-                        ui.add_space(4.0);
-                    }
-                    // description: markdown, links go to the documentation (picked up by the app each frame)
-                    if let Some(link) = super::markdown::show(ui, ("ex_desc", sel), &desc) {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), link));
-                    }
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
-                    ui.add_space(16.0);
-                });
+                        .clone();
+                    (std::borrow::Cow::Owned(desc), nc, ncon)
+                };
+            egui::ScrollArea::vertical().id_salt("ex_detail").auto_shrink([false, false]).show(ui, |ui| {
+                let wpx = ui.available_width();
+                let (r, resp) = ui.allocate_exact_size(vec2(wpx, wpx / THUMB_ASPECT), Sense::click());
+                paint_thumb(ui, &mut self.examples, sel, r, theme::r_md());
+                if resp.on_hover_text("Double-click to open").double_clicked() {
+                    load = Some(sel);
+                }
+                ui.add_space(10.0);
+                ui.label(theme::semibold(d.name).size(19.0).color(theme::ink_primary(dark)));
+                ui.label(
+                    RichText::new(format!("{} · {} · {}", d.dim, d.topic, d.complexity.name()))
+                        .color(theme::ink_muted(dark)),
+                );
+                if let Some(v) = phys.and_then(|v| v.get(sel)) {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for p in v {
+                            icons::show(ui, icons::physics(*p), 14.0, accent);
+                            ui.label(RichText::new(p.name()).color(accent));
+                            ui.add_space(8.0);
+                        }
+                    });
+                }
+                ui.add_space(10.0);
+                if open_button(ui, "Open example", "Open the example in a new tab") {
+                    load = Some(sel);
+                }
+                ui.add_space(10.0);
+                if !d.chrono.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Based on Project Chrono's {}", d.chrono))
+                            .small()
+                            .color(theme::info(dark)),
+                    );
+                    ui.add_space(4.0);
+                }
+                // description: markdown, links go to the documentation (picked up by the app each frame)
+                if let Some(link) = super::markdown::show(ui, ("ex_desc", sel), &desc) {
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), link));
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
+                ui.add_space(16.0);
             });
+        });
         egui::ScrollArea::vertical().id_salt("ex_list").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let w = ui.available_width() - 6.0;
@@ -1154,8 +1127,89 @@ impl OmpApp {
 
 // ---- building blocks -----------------------------------------------------------------------
 
+/// Title, one-line explanation and search box of a model library page; the search box moves below
+/// the text on narrow windows, so that the two never collide.
+pub(super) fn library_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    sub: &str,
+    search_id: egui::Id,
+    hint: &str,
+    filter: &mut String,
+) {
+    let dark = ui.visuals().dark_mode;
+    let text = |ui: &mut egui::Ui| {
+        ui.label(theme::semibold(title).size(26.0).color(theme::ink_primary(dark)));
+        ui.add(egui::Label::new(RichText::new(sub).color(theme::ink_muted(dark)).size(13.5)).wrap());
+    };
+    if ui.available_width() < 780.0 {
+        text(ui);
+        ui.add_space(theme::SP_SM);
+        ui.allocate_ui(vec2(300.0_f32.min(ui.available_width()), theme::ctl_h()), |ui| {
+            viewkit::search_box(ui, search_id, filter, hint, None);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            let search_w = 280.0;
+            let title_w = (ui.available_width() - search_w - 16.0).max(200.0);
+            ui.allocate_ui(vec2(title_w, 56.0), |ui| {
+                ui.vertical(text);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.allocate_ui(vec2(search_w, theme::ctl_h()), |ui| {
+                    viewkit::search_box(ui, search_id, filter, hint, None);
+                });
+            });
+        });
+    }
+}
+
+/// Resizable details panel on the right of a model library of width `full`.
+pub(super) fn detail_panel(id: &'static str, full: f32) -> egui::Panel {
+    egui::Panel::right(id)
+        .default_size((full * 0.42).clamp(320.0, 560.0))
+        .size_range(280.0..=(full * 0.6).max(300.0))
+        .resizable(true)
+        .frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 0, top: 0, bottom: 0 }))
+}
+
+/// Primary "open" button of a details panel; true when clicked.
+pub(super) fn open_button(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let open_bg = theme::solid_accent_bg(dark);
+    let open_ink = theme::on_solid(open_bg);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(16.0, 8.0);
+        let b = egui::Button::new((
+            icons::atom_colored(ic::FOLDER_OPEN, 16.0, open_ink),
+            theme::semibold(label).color(open_ink),
+        ))
+        .fill(open_bg)
+        .corner_radius(theme::r_sm());
+        ui.add(b).on_hover_text(tip).clicked()
+    })
+    .inner
+}
+
+/// Background of a selected or hovered row of a model library list.
+pub(super) fn row_background(ui: &egui::Ui, rect: Rect, selected: bool, hovered: bool) {
+    let dark = ui.visuals().dark_mode;
+    let r = theme::r_md() as f32;
+    if selected {
+        ui.painter().rect(rect, r, theme::sel_bg(dark), Stroke::new(1.0, theme::sel_line(dark)), StrokeKind::Inside);
+    } else if hovered {
+        ui.painter().rect_filled(rect, r, theme::hover_fill(dark));
+    }
+}
+
 /// Text on one line, cut with "…" to `width`.
-fn one_line(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+pub(super) fn one_line(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.0));
     ui.painter().layout_job(job)
@@ -1667,7 +1721,7 @@ fn chip(ui: &mut egui::Ui, selected: bool, icon: Option<Icon>, text: &str) -> eg
 
 /// Paints the thumbnail of example `i` into `rect`: the 3D rendering, the model-map sketch of a
 /// model without 3D geometry, or a placeholder while it is rendered on demand.
-fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect, radius: u8) {
+pub(super) fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect, radius: u8) {
     let dark = ui.visuals().dark_mode;
     match (ex.thumbs.get(&i), ex.sketches.get(&i)) {
         (Some(Some(t)), _) => egui::Image::new(t).corner_radius(radius).paint_at(ui, rect),
@@ -1736,12 +1790,7 @@ fn example_row(
         return resp;
     }
     let dark = ui.visuals().dark_mode;
-    let r = theme::r_md() as f32;
-    if selected {
-        ui.painter().rect(rect, r, theme::sel_bg(dark), Stroke::new(1.0, theme::sel_line(dark)), StrokeKind::Inside);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, r, theme::hover_fill(dark));
-    }
+    row_background(ui, rect, selected, resp.hovered());
     let th = h - 12.0;
     let tr = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 6.0), vec2(th * THUMB_ASPECT, th));
     paint_thumb(ui, ex, i, tr, theme::r_sm());

@@ -123,6 +123,8 @@ pub mod layout;
 pub mod parts;
 /// Common imports shared by example models.
 pub(crate) mod prelude;
+/// Models of the integration tests.
+pub mod test_models;
 /// Acoustics (WBM) examples and their helpers.
 pub mod wbm;
 /// Flow layout engine of the example maps (lanes, sizes, line routing).

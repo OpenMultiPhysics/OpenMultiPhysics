@@ -248,13 +248,16 @@ pub fn level_ghost_kernel<F: Float>(
 
 /// Overwrites the pre-collision populations (load parity `parity_c`) of the listed coarse cells with the
 /// restriction of their 2^D fine children (load parity `parity_f`). `list` holds `(coarse cell, first child)`.
-/// Solid children are left out; a cell whose children are all solid gets the equilibrium at rest.
+/// Solid children are left out; a cell whose children are all solid gets the equilibrium at rest. `d_out[k]`
+/// receives the density of the coarse populations as stored (after rounding) minus the fine mass
+/// `sum(rho_child) / 2^D` of the cell.
 #[cube(launch_unchecked)]
 pub fn level_restrict_kernel<F: Float>(
     fc: &mut [F],
     ff: &[F],
     flags_f: &[u32],
     list: &[u32],
+    d_out: &mut [f32],
     n_list: u32,
     fx: f32,
     fy: f32,
@@ -368,6 +371,9 @@ pub fn level_restrict_kernel<F: Float>(
             count += 1.0_f32;
         }
     }
+    // representation difference of the cell's mass, density of the stored coarse populations against the fine
+    // mass of its children (density deviations; solid children count as zero mass)
+    let m_f = (s_rho + count - comptime!(nch as f32)) * comptime!(1.0_f32 / nch as f32);
     if count == 0.0_f32 {
         count = 1.0_f32;
         s_tau = tau0_f;
@@ -391,6 +397,7 @@ pub fn level_restrict_kernel<F: Float>(
     let y = ((n / nx_u) % ny_u) as u32;
     let z = (n / (nx_u * ny_u)) as u32;
     let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+    let mut rho_st = 0.0_f32;
     #[unroll]
     for i in 0usize..q {
         let cx = comptime!(lattice_cx(lattice, i) as f32);
@@ -403,8 +410,11 @@ pub fn level_restrict_kernel<F: Float>(
         let feq_i = calc_feq_shifted(drho, rho, ux, uy, uz, u2, w, cx, cy, cz);
         let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
         let slot = comptime!(esoteric_slot(i, parity_c));
-        fc[src_cell + slot * n_cells] = encode_ddf_elem::<F>(feq_i + fneq_c, fp16s);
+        let e = encode_ddf_elem::<F>(feq_i + fneq_c, fp16s);
+        fc[src_cell + slot * n_cells] = e;
+        rho_st += decode_ddf_elem::<F>(e, fp16s);
     }
+    d_out[k] = rho_st - m_f;
 }
 
 /// Adds the momentum `(dx, dy, dz)` to the pre-collision populations (load parity `parity`) of the cells
@@ -455,6 +465,208 @@ pub fn level_shift_kernel<F: Float>(
         let at = src_cell + slot * n_cells;
         let v = decode_ddf_elem::<F>(fi[at], fp16s);
         fi[at] = encode_ddf_elem::<F>(v + comptime!(3.0_f32 * w) * (cx * dx + cy * dy + cz * dz), fp16s);
+    }
+}
+
+/// Mass of the level against the lattice under it, per listed coarse cell (`list` as for the restriction):
+/// `dm[k] = sum(rho_child) / 2^D - rho_c` over the non-solid children (load parity `parity_f`) and the coarse
+/// cell (load parity `parity_c`). Before the restriction it is the mass the level gained over the step beyond
+/// what the lattice moved into the same cells.
+#[cube(launch_unchecked)]
+pub fn level_mass_delta_kernel<F: Float>(
+    fc: &[F],
+    ff: &[F],
+    flags_f: &[u32],
+    list: &[u32],
+    dm: &mut [f32],
+    n_list: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    nxf: u32,
+    nyf: u32,
+    nzf: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity_c: bool,
+    #[comptime] parity_f: bool,
+) {
+    let k = ABSOLUTE_POS;
+    if k >= n_list as usize {
+        terminate!();
+    }
+    let q = comptime!(lattice_q(lattice));
+    let nch = comptime!(if lattice == LATTICE_D2Q9 { 4usize } else { 8usize });
+    let nxf_u = nxf as usize;
+    let nyf_u = nyf as usize;
+    let nf_cells = nxf_u * nyf_u * (nzf as usize);
+    let base_f = list[2usize * k + 1usize] as usize;
+    // density deviations (populations are stored shifted by w_i) and the number of fluid children
+    let mut m_f = 0.0_f32;
+    let mut cnt = 0.0_f32;
+    #[unroll]
+    for ch in 0usize..nch {
+        let ox = comptime!(ch & 1usize);
+        let oy = comptime!((ch >> 1usize) & 1usize);
+        let oz = comptime!((ch >> 2usize) & 1usize);
+        let nf = base_f + ox + oy * nxf_u + oz * nxf_u * nyf_u;
+        if (flags_f[nf] & comptime!(MASK_BOUNDARY)) != comptime!(CELL_SOLID) {
+            let x = (nf % nxf_u) as u32;
+            let y = ((nf / nxf_u) % nyf_u) as u32;
+            let z = (nf / (nxf_u * nyf_u)) as u32;
+            let j = lattice_neighbor_indices(x, y, z, nxf, nyf, nzf, lattice);
+            let mut sum_f = 0.0_f32;
+            #[unroll]
+            for i in 0usize..q {
+                let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, parity_f));
+                sum_f += decode_ddf_elem::<F>(ff[src_cell + slot * nf_cells], fp16s);
+            }
+            m_f += sum_f;
+            cnt += 1.0_f32;
+        }
+    }
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let n_cells = nx_u * ny_u * (nz as usize);
+    let n = list[2usize * k] as usize;
+    let x = (n % nx_u) as u32;
+    let y = ((n / nx_u) % ny_u) as u32;
+    let z = (n / (nx_u * ny_u)) as u32;
+    let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+    let mut rho_c = 0.0_f32;
+    #[unroll]
+    for i in 0usize..q {
+        let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, parity_c));
+        rho_c += decode_ddf_elem::<F>(fc[src_cell + slot * n_cells], fp16s);
+    }
+    dm[k] = (m_f - rho_c * comptime!(nch as f32) + cnt - comptime!(nch as f32)) * comptime!(1.0_f32 / nch as f32);
+}
+
+/// Threads of the single cube that reduces the mass differences of a level (the reductions below assume 256).
+pub const LEVEL_MASS_UNITS: u32 = 256;
+
+/// Mass excess of a level over one coarse step (one cube): `C = sum(dm) + d_prev[0] + corr[0] + sum(app) / 2^D`,
+/// the level's gain over the lattice's transfer into it during the step, the representation difference of the
+/// cells under it at the end of the previous step, and what the previous correction `corr[0]` missed after
+/// rounding (`app`: the density each ring cell actually received). `corr[0]` receives `C` for
+/// [`level_ring_fix_kernel`], `corr[1]` accumulates it.
+#[cube(launch_unchecked)]
+pub fn level_mass_total_kernel(
+    dm: &[f32],
+    d_prev: &[f32],
+    app: &[f32],
+    corr: &mut [f32],
+    n_dm: u32,
+    n_app: u32,
+    inv_nch: f32,
+) {
+    let upos = UNIT_POS as usize;
+    let mut part = 0.0_f32;
+    let mut ii = upos;
+    while ii < n_dm as usize {
+        part += dm[ii];
+        ii += 256usize;
+    }
+    let mut part_a = 0.0_f32;
+    let mut ia = upos;
+    while ia < n_app as usize {
+        part_a += app[ia];
+        ia += 256usize;
+    }
+    let mut sh = Shared::<[f32]>::new_slice(256usize);
+    sh[upos] = part + part_a * inv_nch;
+    sync_cube();
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            let other = sh[upos + stride];
+            sh[upos] += other;
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    if UNIT_POS == 0u32 {
+        let total = sh[0usize] + d_prev[0usize] + corr[0usize];
+        let acc = corr[1usize];
+        corr[0usize] = total;
+        corr[1usize] = acc + total;
+    }
+}
+
+/// Takes the excess `C = corr[0]` out of the listed fine cells (the non-solid ring next to the ghost layer): adds
+/// `drho = -2^D C / n_ring` as `w_i * drho` to their pre-collision populations (load parity `parity_f`), which
+/// leaves their momentum and non-equilibrium part unchanged. `app[r]` receives the density change of ring cell `r`
+/// after rounding.
+#[cube(launch_unchecked)]
+pub fn level_ring_fix_kernel<F: Float>(
+    ff: &mut [F],
+    corr: &[f32],
+    ring: &[u32],
+    app: &mut [f32],
+    n_ring: u32,
+    nxf: u32,
+    nyf: u32,
+    nzf: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity_f: bool,
+) {
+    let r = ABSOLUTE_POS;
+    if r >= n_ring as usize {
+        terminate!();
+    }
+    let c0 = corr[0usize];
+    let drho = c0 * comptime!(if lattice == LATTICE_D2Q9 { -4.0_f32 } else { -8.0_f32 }) / (n_ring as f32);
+    let q = comptime!(lattice_q(lattice));
+    let nxf_u = nxf as usize;
+    let nyf_u = nyf as usize;
+    let nf_cells = nxf_u * nyf_u * (nzf as usize);
+    let c = ring[r] as usize;
+    let x = (c % nxf_u) as u32;
+    let y = ((c / nxf_u) % nyf_u) as u32;
+    let z = (c / (nxf_u * nyf_u)) as u32;
+    let j = lattice_neighbor_indices(x, y, z, nxf, nyf, nzf, lattice);
+    let mut got = 0.0_f32;
+    #[unroll]
+    for i in 0usize..q {
+        let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+        let slot = comptime!(esoteric_slot(i, parity_f));
+        let at = src_cell + slot * nf_cells;
+        let v = decode_ddf_elem::<F>(ff[at], fp16s);
+        let e = encode_ddf_elem::<F>(v + comptime!(lattice_w(lattice, i)) * drho, fp16s);
+        ff[at] = e;
+        got += decode_ddf_elem::<F>(e, fp16s) - v;
+    }
+    app[r] = got;
+}
+
+/// `out[0] = sign * sum(a[0..n))` (one cube).
+#[cube(launch_unchecked)]
+pub fn level_mass_sum_kernel(a: &[f32], out: &mut [f32], n: u32, sign: f32) {
+    let upos = UNIT_POS as usize;
+    let mut part = 0.0_f32;
+    let mut ii = upos;
+    while ii < n as usize {
+        part += a[ii];
+        ii += comptime!(LEVEL_MASS_UNITS as usize);
+    }
+    let mut sh = Shared::<[f32]>::new_slice(256usize);
+    sh[upos] = part;
+    sync_cube();
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            let other = sh[upos + stride];
+            sh[upos] += other;
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    let total = sh[0usize];
+    if UNIT_POS == 0u32 {
+        out[0usize] = sign * total;
     }
 }
 
@@ -568,6 +780,7 @@ pub fn launch_level_restrict(
     ff: &Handle,
     flags_f: &Handle,
     list: &Handle,
+    d_out: &Handle,
     n: u32,
 ) {
     if n == 0 {
@@ -585,6 +798,7 @@ pub fn launch_level_restrict(
                 BufferArg::from_raw_parts(ff.clone(), q * fcfg.cells()),
                 BufferArg::from_raw_parts(flags_f.clone(), fcfg.cells()),
                 BufferArg::from_raw_parts(list.clone(), 2 * n as usize),
+                BufferArg::from_raw_parts(d_out.clone(), n as usize),
                 n,
                 fcfg.f_vol[0],
                 fcfg.f_vol[1],
@@ -639,5 +853,140 @@ pub fn launch_level_shift(client: &Client, cfg: CoreLaunchCfg, t: u64, fi: &Hand
             });
         }
         offset += n as usize;
+    }
+}
+
+/// Launches [`level_mass_delta_kernel`] (coarse step `t_c`, fine step `t_f`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_level_mass_delta(
+    client: &Client,
+    ccfg: CoreLaunchCfg,
+    fcfg: CoreLaunchCfg,
+    t_c: u64,
+    t_f: u64,
+    fc: &Handle,
+    ff: &Handle,
+    flags_f: &Handle,
+    list: &Handle,
+    dm: &Handle,
+    n: u32,
+) {
+    if n == 0 {
+        return;
+    }
+    let q = ccfg.q();
+    let (count, dim) = list_dispatch(n);
+    unsafe {
+        crate::dispatch_fp!(ccfg.fp16s, |F, fp16s_flag| {
+            level_mass_delta_kernel::launch_unchecked::<F>(
+                client,
+                count,
+                dim,
+                BufferArg::from_raw_parts(fc.clone(), q * ccfg.cells()),
+                BufferArg::from_raw_parts(ff.clone(), q * fcfg.cells()),
+                BufferArg::from_raw_parts(flags_f.clone(), fcfg.cells()),
+                BufferArg::from_raw_parts(list.clone(), 2 * n as usize),
+                BufferArg::from_raw_parts(dm.clone(), n as usize),
+                n,
+                ccfg.nx,
+                ccfg.ny,
+                ccfg.nz,
+                fcfg.nx,
+                fcfg.ny,
+                fcfg.nz,
+                ccfg.lattice_code(),
+                fp16s_flag,
+                (t_c & 1) != 0,
+                (t_f & 1) != 0,
+            );
+        });
+    }
+}
+
+/// Launches [`level_mass_total_kernel`] (`corr` holds two floats: the last correction and its running sum; `app`
+/// the `n_app` ring densities of the last correction; `nch` children per coarse cell).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_level_mass_total(
+    client: &Client,
+    dm: &Handle,
+    n_dm: u32,
+    d_prev: &Handle,
+    app: &Handle,
+    n_app: u32,
+    corr: &Handle,
+    nch: u32,
+) {
+    if n_dm == 0 {
+        return;
+    }
+    unsafe {
+        level_mass_total_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(LEVEL_MASS_UNITS),
+            BufferArg::from_raw_parts(dm.clone(), n_dm as usize),
+            BufferArg::from_raw_parts(d_prev.clone(), 1),
+            BufferArg::from_raw_parts(app.clone(), n_app.max(1) as usize),
+            BufferArg::from_raw_parts(corr.clone(), 2),
+            n_dm,
+            n_app,
+            1.0 / nch as f32,
+        );
+    }
+}
+
+/// Launches [`level_ring_fix_kernel`] on the level at its step `t_f` (`corr` as for [`level_mass_total_kernel`]).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_level_ring_fix(
+    client: &Client,
+    fcfg: CoreLaunchCfg,
+    t_f: u64,
+    ff: &Handle,
+    corr: &Handle,
+    ring: &Handle,
+    app: &Handle,
+    n_ring: u32,
+) {
+    if n_ring == 0 {
+        return;
+    }
+    let (count, dim) = list_dispatch(n_ring);
+    unsafe {
+        crate::dispatch_fp!(fcfg.fp16s, |F, fp16s_flag| {
+            level_ring_fix_kernel::launch_unchecked::<F>(
+                client,
+                count,
+                dim,
+                BufferArg::from_raw_parts(ff.clone(), fcfg.q() * fcfg.cells()),
+                BufferArg::from_raw_parts(corr.clone(), 2),
+                BufferArg::from_raw_parts(ring.clone(), n_ring as usize),
+                BufferArg::from_raw_parts(app.clone(), n_ring as usize),
+                n_ring,
+                fcfg.nx,
+                fcfg.ny,
+                fcfg.nz,
+                fcfg.lattice_code(),
+                fp16s_flag,
+                (t_f & 1) != 0,
+            );
+        });
+    }
+}
+
+/// Launches [`level_mass_sum_kernel`]: `out[0] = sign * sum(a[0..n))`.
+pub fn launch_level_mass_sum(client: &Client, a: &Handle, n: u32, out: &Handle, sign: f32) {
+    if n == 0 {
+        return;
+    }
+    unsafe {
+        level_mass_sum_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(LEVEL_MASS_UNITS),
+            BufferArg::from_raw_parts(a.clone(), n as usize),
+            BufferArg::from_raw_parts(out.clone(), 1),
+            n,
+            sign,
+        );
     }
 }

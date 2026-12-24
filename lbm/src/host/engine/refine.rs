@@ -28,8 +28,8 @@ use crate::kernels::core::{
 };
 use crate::kernels::voxel::{launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb};
 use crate::kernels::refine::{
-    LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_restrict, launch_level_shift, launch_level_snapshot,
-    level_snap_stride,
+    LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_mass_delta, launch_level_mass_sum, launch_level_mass_total,
+    launch_level_restrict, launch_level_ring_fix, launch_level_shift, launch_level_snapshot, level_snap_stride,
 };
 
 /// Coarse cells between a level and the nearest cell that is not plain fluid.
@@ -64,6 +64,19 @@ pub(super) struct RefineLevel {
     /// from the same raw momentum), and its value at `SAVE`.
     pub(super) f_rec: [f32; 3],
     pub(super) f_rec_saved: [f32; 3],
+    /// Mass bookkeeping (one entry per restricted cell): the level's gain against the lattice's transfer during
+    /// the step (`dm`), the representation difference after the restriction (`d_rest`), its sum (`d_prev`, one
+    /// value), the last correction and its running sum (`mass_acc`, two values, coarse density units), the fine
+    /// ring cells that receive it and the density each actually received (`ring_app`); `mass_saved` holds
+    /// `mass_acc`, `d_prev` and `ring_app` at `SAVE`.
+    dm: Handle,
+    d_rest: Handle,
+    d_prev: Handle,
+    mass_acc: Handle,
+    ring: Handle,
+    ring_app: Handle,
+    n_ring: u32,
+    mass_saved: Option<Vec<f32>>,
 }
 
 impl RefineLevel {
@@ -207,19 +220,55 @@ impl RefineLevel {
             fine.t_flow += 1;
         }
         let tf = fine.t_flow;
+        let nr = self.n_restrict;
+        let fix = self.n_ring > 0;
         run_kernel("launch_level_restrict", || {
-            launch_level_restrict(
-                client,
-                ccfg,
-                fcfg,
-                t_next,
-                tf,
-                cfi,
-                &fg.fi,
-                &fg.flags,
-                &self.restrict,
-                self.n_restrict,
-            );
+            if fix {
+                // conservation: the level keeps only the mass the lattice moved into it over the step
+                let (rl, dm, dp, acc, ring) = (&self.restrict, &self.dm, &self.d_prev, &self.mass_acc, &self.ring);
+                let (app, n) = (&self.ring_app, self.n_ring);
+                launch_level_mass_delta(client, ccfg, fcfg, t_next, tf, cfi, &fg.fi, &fg.flags, rl, dm, nr);
+                launch_level_mass_total(client, dm, nr, dp, app, n, acc, if fcfg.nz == 1 { 4 } else { 8 });
+                launch_level_ring_fix(client, fcfg, tf, &fg.fi, acc, ring, app, n);
+            }
+            let (rl, dr) = (&self.restrict, &self.d_rest);
+            launch_level_restrict(client, ccfg, fcfg, t_next, tf, cfi, &fg.fi, &fg.flags, rl, dr, nr);
+            if fix {
+                launch_level_mass_sum(client, &self.d_rest, nr, &self.d_prev, 1.0);
+            }
+        })
+    }
+
+    /// Keeps the mass bookkeeping at `SAVE` (small read-backs).
+    pub(super) fn mass_save(&mut self, client: &Client) -> Result<(), String> {
+        let mut v = HostStaging::read_typed::<f32>(client, self.mass_acc.clone())?;
+        v.truncate(2);
+        v.push(HostStaging::read_typed::<f32>(client, self.d_prev.clone())?[0]);
+        v.extend(HostStaging::read_typed::<f32>(client, self.ring_app.clone())?);
+        self.mass_saved = Some(v);
+        Ok(())
+    }
+
+    /// Puts the mass bookkeeping of the `SAVE` back (`false` when there was none).
+    pub(super) fn mass_restore(&mut self, client: &Client) -> bool {
+        let Some(v) = self.mass_saved.as_ref() else {
+            return false;
+        };
+        self.mass_acc = HostStaging::upload_slice(client, &v[..2]);
+        self.d_prev = HostStaging::upload_slice(client, &v[2..3]);
+        self.ring_app = HostStaging::upload_slice(client, &v[3..]);
+        true
+    }
+
+    /// Representation difference of the cells under the level in the current state (at `START` and after
+    /// `RESTORE`): `d_prev = sum(rho_c - sum(rho_child) / 2^D)`.
+    pub(super) fn mass_init(&self, client: &Client, ccfg: CoreLaunchCfg, cfi: &Handle, t: u64) -> Result<(), String> {
+        let fine = &*self.fine;
+        let fg = fine.gpu.as_ref().ok_or("LEVEL: missing level GPU buffers")?;
+        let (fcfg, tf, nr) = (fine.cfg, fine.t_flow, self.n_restrict);
+        run_kernel("launch_level_mass_delta", || {
+            launch_level_mass_delta(client, ccfg, fcfg, t, tf, cfi, &fg.fi, &fg.flags, &self.restrict, &self.dm, nr);
+            launch_level_mass_sum(client, &self.dm, nr, &self.d_prev, -1.0);
         })
     }
 }
@@ -310,7 +359,8 @@ impl LbmEngine {
             }
             if !o.cells.iter().all(|&c| deep(coords(c))) {
                 return Err(format!(
-                    "object {id} crosses the level face (an object on a level keeps {LEVEL_MARGIN} cells from its faces)"
+                    "object {id} crosses the level face \
+                     (an object on a level keeps {LEVEL_MARGIN} cells from its faces)"
                 ));
             }
             ids.push(id);
@@ -383,6 +433,7 @@ impl LbmEngine {
             let lv = self.build_level(bx)?;
             self.levels.push(lv);
         }
+        self.level_mass_init()?;
         let cells: u64 = self.levels.iter().map(|l| l.ibox.cells() as u64).sum();
         eprintln!("omp-lbm: refinement: {} level(s), {cells} fine cells", self.levels.len());
         Ok(())
@@ -588,6 +639,21 @@ impl LbmEngine {
         if restrict.is_empty() {
             restrict.resize(2, 0);
         }
+        // fine cells next to the ghost layer (interior, non-solid): they take the mass correction
+        let mut ring = Vec::new();
+        for fz in 0..nf[2] {
+            for fy in 0..nf[1] {
+                for fx in 0..nf[0] {
+                    let fl = [fx, fy, fz];
+                    let interior = (0..3).all(|a| span[a] || (fl[a] >= gw[a] && fl[a] + gw[a] < nf[a]));
+                    let next = (0..3).any(|a| !span[a] && (fl[a] == gw[a] || fl[a] + gw[a] + 1 == nf[a]));
+                    let c = (fz * nf[1] + fy) * nf[0] + fx;
+                    if interior && next && fine.host_flags[c as usize] & MASK_BOUNDARY != CELL_SOLID {
+                        ring.push(c);
+                    }
+                }
+            }
+        }
         let ibox = InteriorBox {
             hx: gw[0],
             hy: gw[1],
@@ -612,7 +678,26 @@ impl LbmEngine {
             fine_steps: 0,
             f_rec: [0.0; 3],
             f_rec_saved: [0.0; 3],
+            dm: HostStaging::upload_slice(client, &vec![0.0_f32; n_restrict.max(1) as usize]),
+            d_rest: HostStaging::upload_slice(client, &vec![0.0_f32; n_restrict.max(1) as usize]),
+            d_prev: HostStaging::upload_slice(client, &[0.0_f32]),
+            mass_acc: HostStaging::upload_slice(client, &[0.0_f32; 2]),
+            n_ring: ring.len() as u32,
+            ring_app: HostStaging::upload_slice(client, &vec![0.0_f32; ring.len().max(1)]),
+            ring: HostStaging::upload_slice(client, if ring.is_empty() { &[0_u32][..] } else { &ring[..] }),
+            mass_saved: None,
         })
+    }
+
+    /// Mass bookkeeping of every level from the current state (at `START` and after `RESTORE`).
+    pub(super) fn level_mass_init(&mut self) -> Result<(), String> {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Ok(());
+        };
+        for lv in &self.levels {
+            lv.mass_init(&self.client, self.cfg, &gpu.fi, self.t_flow)?;
+        }
+        Ok(())
     }
 
     /// At every `STEP`: switches the refinement off (one `stderr` line) when the lattice gained a feature that the
@@ -702,7 +787,10 @@ impl LbmEngine {
     }
 
     /// Curved-wall link counts with the objects of the levels counted on their level.
-    pub(super) fn level_ibb_stats(&mut self, stats: &mut std::collections::BTreeMap<u16, (u32, u32)>) -> Result<(), String> {
+    pub(super) fn level_ibb_stats(
+        &mut self,
+        stats: &mut std::collections::BTreeMap<u16, (u32, u32)>,
+    ) -> Result<(), String> {
         for lv in &mut self.levels {
             if lv.objs.is_empty() {
                 continue;
@@ -875,9 +963,11 @@ impl LbmEngine {
             let interior = ([ib.hx, ib.hy, ib.hz], [ib.hx + ib.inx, ib.hy + ib.iny, ib.hz + ib.inz]);
             let m = lv.fine.fluid_mass(Some(interior), &[])? / d;
             total += m;
+            let removed =
+                if lv.n_ring > 0 { HostStaging::read_typed::<f32>(&self.client, lv.mass_acc.clone())?[1] } else { 0.0 };
             let b = lv.bx;
             lines.push(format!(
-                "LEVEL {k} {} {} {} {} {} {} {} {m:.9e}",
+                "LEVEL {k} {} {} {} {} {} {} {} {m:.9e} {removed:.6e}",
                 b.lo[0],
                 b.lo[1],
                 b.lo[2],

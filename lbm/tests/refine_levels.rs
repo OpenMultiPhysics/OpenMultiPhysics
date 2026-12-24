@@ -7,10 +7,16 @@
 //!   which a periodic box does not damp; D3Q19 with (0.05, 0.02, 0.01): 1.3e-6);
 //! * force-driven channel (tau = 0.8, centre velocity U = 0.1, walls on the y faces, periodic along x) with a
 //!   refined square in the middle: the steady velocity varies along a line across the level face by 3.90e-3 U
-//!   (width H = 16) and 9.76e-4 U (H = 32), second order; the error against the parabola is below that of the
-//!   uniform lattice (5.38e-3 against 5.94e-3, 1.22e-3 against 1.48e-3; it is the halfway-wall slip of BGK);
+//!   (width H = 16) and 9.76e-4 U (H = 32), second order; the error against the parabola is at or below that of
+//!   the uniform lattice (5.89e-3 against 5.94e-3, 1.45e-3 against 1.48e-3; it is the halfway-wall slip of BGK);
 //!   D3Q19 with the level spanning the periodic z axis gives the same jump (3.90e-3 at H = 16);
-//! * mass drift on that channel: -3.9e-8 (H = 16) and -4.7e-9 (H = 32) of the total mass per step (third order);
+//! * mass on that channel: the transfer between the levels loses -4.1e-8 (H = 16) and -4.7e-9 (H = 32) of the
+//!   total mass per step (third order), which the conservation correction puts back (`removed` of `LEVEL STATS`);
+//!   the composite mass then changes by -9e-12 and -7e-12 of itself per step from `START` (FP32 rounding; the
+//!   uniform lattice: 0 to 1e-11), D3Q19 -8e-12;
+//! * lid-driven cavity (64 x 64, lid 0.05, nu = 0.02) with a staircase cylinder on a level in its centre: the mass
+//!   changes per step by 1e-11 or less of itself after the start, with or without the level (the moving lid's own
+//!   rounding), against 1.4e-9 without the correction;
 //! * impulsively started Couette flow (moving wall at y = H + 1, U = 0.05, tau = 0.8) with a level that spans the
 //!   periodic x axis over the middle half of the gap, against the Fourier series at t = 0.1 H^2 / nu: max error / U
 //!   2.79e-3, 6.46e-4, 1.71e-4 at H = 16, 32, 64 (orders 2.11, 1.92), below the uniform lattice (3.64e-3, 9.17e-4,
@@ -23,8 +29,10 @@
 //! * a lattice the levels do not support (thermal, a level closer than three cells to a wall) runs without them
 //!   (`LEVELS 0`); `SAVE` / `RESTORE` include the level (probes after a restore equal a straight run bit for bit).
 //!
-//! Tolerances: uniform state 6e-6 (rest: exact); jump order >= 1.8 and error <= 1.02 x uniform; mass drift per step
-//! below 1e-7 with a ratio >= 6 from H = 16 to 32; Couette error <= uniform and order >= 1.8 from H = 16 to 64.
+//! Tolerances: uniform state 6e-6 (rest: exact); jump order >= 1.8 and error <= 1.02 x uniform; channel mass change
+//! below 5e-11 per step (5e-5 over 1e6 steps) with a correction of 2.5e-8 to 6e-8 per step at H = 16 that falls by
+//! at least 6 to H = 32; cavity mass change within 5e-11 per step of the lattice without the level; Couette error
+//! <= uniform and order >= 1.8 from H = 16 to 64.
 //! Uniform acceleration 6e-6; hydrostatic start 1.2 x the lattice without the level + 1e-5.
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
@@ -38,6 +46,15 @@ fn levels_line(reply: &[String]) -> (usize, f64) {
     let line = reply.iter().find(|l| l.starts_with("LEVELS ")).expect("LEVELS line");
     let v: Vec<&str> = line.split_whitespace().collect();
     (v[1].parse().expect("level count"), v[2].parse().expect("mass"))
+}
+
+/// `removed` of the first `LEVEL` line (0 without one).
+fn level_removed(reply: &[String]) -> f64 {
+    reply
+        .iter()
+        .find(|l| l.starts_with("LEVEL "))
+        .and_then(|l| l.split_whitespace().last().and_then(|v| v.parse().ok()))
+        .unwrap_or(0.0)
 }
 
 /// Max deviation of the probes from a uniform state `(1, u)` after `steps` steps.
@@ -86,6 +103,8 @@ struct Channel {
     err: f64,
     /// Relative change of the composite mass per step.
     drift: f64,
+    /// Mass taken out by the conservation correction, relative to the mass, per step.
+    removed: f64,
     active: bool,
 }
 
@@ -122,7 +141,8 @@ fn channel(h: usize, level: bool, three_d: bool) -> Channel {
         reply = cli.send(&format!("STEP {block} {block} 0"));
         done += block;
     }
-    let (_, m1) = levels_line(&cli.send("LEVEL STATS"));
+    let stats = cli.send("LEVEL STATS");
+    let (_, m1) = levels_line(&stats);
     cli.quit();
     let ua = |y: f64| g / (2.0 * nu) * (y - 1.0) * (h as f64 + 1.0 - y);
     let ux: Vec<f64> = (0..pts.len()).map(|i| probe(&reply, i)[1]).collect();
@@ -132,7 +152,8 @@ fn channel(h: usize, level: bool, three_d: bool) -> Channel {
         .fold(0.0, f64::max)
         / U;
     let err = pts.iter().zip(&ux).map(|(p, u)| (u - ua(p[1])).abs()).fold(0.0, f64::max) / U;
-    Channel { jump, err, drift: (m1 - m0) / m0 / done as f64, active: active == 1 }
+    let per = |m: f64| m / m0 / done as f64;
+    Channel { jump, err, drift: per(m1 - m0), removed: per(level_removed(&stats)), active: active == 1 }
 }
 
 #[test]
@@ -164,14 +185,47 @@ fn refine_poiseuille_patch() {
 }
 
 #[test]
-fn refine_mass_drift() {
-    if !require_device("refine_mass_drift") {
+fn refine_mass_conservation() {
+    if !require_device("refine_mass_conservation") {
         return;
     }
-    let (a, b) = (channel(16, true, false).drift, channel(32, true, false).drift);
-    eprintln!("mass drift per step: {a:+.2e} (H = 16), {b:+.2e} (H = 32)");
-    assert!(a.abs() < 1e-7 && b.abs() < 1e-7, "mass drift per step {a:.2e}, {b:.2e}");
-    assert!(a.abs() >= 6.0 * b.abs(), "mass drift does not converge: {a:.2e} -> {b:.2e}");
+    let (a, b) = (channel(16, true, false), channel(32, true, false));
+    eprintln!(
+        "channel mass change per step: {:+.2e} (H = 16), {:+.2e} (H = 32); correction {:+.2e}, {:+.2e}",
+        a.drift, b.drift, a.removed, b.removed
+    );
+    assert!(a.drift.abs() < 5e-11 && b.drift.abs() < 5e-11, "mass change per step {:.2e}, {:.2e}", a.drift, b.drift);
+    assert!(-6e-8 < a.removed && a.removed < -2.5e-8, "correction per step {:.2e} at H = 16", a.removed);
+    let (ra, rb) = (a.removed, b.removed);
+    assert!(ra.abs() >= 6.0 * rb.abs(), "transfer loss does not converge: {ra:.2e} -> {rb:.2e}");
+    let (uni, lev) = (cavity(false), cavity(true));
+    eprintln!("cavity mass change per step: {lev:+.2e} with the level, {uni:+.2e} without");
+    assert!((lev - uni).abs() < 5e-11, "cavity mass change per step {lev:.2e} against {uni:.2e} without the level");
+}
+
+/// Lid-driven cavity with a staircase cylinder in its centre, with or without a level around it: relative change of
+/// the composite mass per step over 30000 steps after 10000 steps of start-up.
+fn cavity(level: bool) -> f64 {
+    let n = 64;
+    let mut cli = Lbm::spawn();
+    cli.send(&format!("INIT {n} {n} 1 0.02 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb=0"));
+    for f in ["x0", "x1", "y0"] {
+        cli.send(&format!("BOUNDARY {f} wall 0 0 0 1 1"));
+    }
+    cli.send("BOUNDARY y1 wall 0.05 0 0 1 1");
+    cli.send_header_payload("OBJECT 0 poly 0", "POLY 256", &circle_poly(6.4, 256));
+    cli.send("POSE 0 32.13 31.79 0.5 1 0 0 0 0 0 0 0 0 0");
+    if level {
+        cli.send("LEVEL 16 16 0 48 48 1");
+    }
+    cli.send("START");
+    cli.send("STEP 10000 10000 0");
+    let (active, m0) = levels_line(&cli.send("LEVEL STATS"));
+    assert_eq!(active, usize::from(level), "level state");
+    cli.send("STEP 30000 30000 0");
+    let (_, m1) = levels_line(&cli.send("LEVEL STATS"));
+    cli.quit();
+    (m1 - m0) / m0 / 30000.0
 }
 
 /// Velocity of impulsively started Couette flow (wall at eta = 1 moving with `u`) at `eta = (y - 1) / h`.

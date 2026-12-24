@@ -4,44 +4,105 @@ use crate::prelude::*;
 use omp_core::geom::RegionTag;
 use omp_core::materials::MaterialAppearance;
 
-fn washer_cabinet_asset() -> GeometryAsset {
-    let mut asset = GeometryAsset {
-        name: "WasherCabinet".into(),
-        dim: GeomDim::D3,
-        regions: vec![
-            RegionTag { name: "washer_white_enamel".into(), color: Some([238, 240, 242]), note: "White-enamel outer steel appliance cabinet".into() },
-            RegionTag { name: "washer_porthole_glass".into(), color: Some([195, 222, 236]), note: "Translucent tempered glass loading door porthole".into() },
-            RegionTag { name: "cast_concrete_cw".into(), color: Some([144, 146, 142]), note: "Cast concrete balance counterweight surround".into() },
-            RegionTag { name: "rubber_bellows_boot".into(), color: Some([44, 46, 52]), note: "Dark molded rubber door bellows and damper boots".into() },
-        ],
-        ..Default::default()
-    };
-    let mut add = |fname: &str, region: &str, shape: GeomOp| {
-        let id = asset.alloc_feature_id();
-        asset.features.push(GeomFeature {
-            id,
-            name: fname.into(),
-            enabled: true,
-            op: BoolOpOrMod::Union,
-            region: Some(region.into()),
-            shape,
-        });
-    };
+fn tag(name: &str, color: [u8; 3]) -> RegionTag {
+    RegionTag { name: name.into(), color: Some(color), note: String::new() }
+}
 
-    // White-enamel open-front cabinet frame (clears the 25 mm resonance orbit and keeps the spinning drum, laundry, and dampers clearly visible)
-    add("CabinetBase", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, 0.0, -0.45]), size: pv3([0.74, 0.58, 0.04]), rot_deg: pv3([0.0; 3]) });
-    add("CabinetTop", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, 0.0, 0.43]), size: pv3([0.74, 0.58, 0.035]), rot_deg: pv3([0.0; 3]) });
-    add("CabinetPostFL", "washer_white_enamel", GeomOp::Box { center: pv3([-0.355, -0.275, -0.01]), size: pv3([0.03, 0.03, 0.86]), rot_deg: pv3([0.0; 3]) });
-    add("CabinetPostFR", "washer_white_enamel", GeomOp::Box { center: pv3([0.355, -0.275, -0.01]), size: pv3([0.03, 0.03, 0.86]), rot_deg: pv3([0.0; 3]) });
-    add("CabinetBack", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, 0.28, -0.01]), size: pv3([0.74, 0.025, 0.86]), rot_deg: pv3([0.0; 3]) });
-    add("ControlFascia", "washer_white_enamel", GeomOp::Box { center: pv3([0.0, -0.275, 0.355]), size: pv3([0.74, 0.035, 0.115]), rot_deg: pv3([0.0; 3]) });
-    // Front door rubber bezel ring (open porthole so the spinning stainless drum and blue laundry stay visible)
-    add("DoorRubberBoot", "rubber_bellows_boot", GeomOp::Torus { center: pv3([0.0, -0.20, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.245), minor: pnum(0.024) });
-    // Cast concrete counterweight collar frame & lower damper rubber boots (tucked inside cabinet footprint)
-    add("CounterweightRing", "cast_concrete_cw", GeomOp::Torus { center: pv3([0.0, -0.175, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.320), minor: pnum(0.026) });
-    add("DamperBootL", "rubber_bellows_boot", GeomOp::Cylinder { a: pv3([-0.33, 0.0, -0.35]), b: pv3([-0.26, 0.0, -0.28]), radius: pnum(0.026) });
-    add("DamperBootR", "rubber_bellows_boot", GeomOp::Cylinder { a: pv3([0.33, 0.0, -0.35]), b: pv3([0.26, 0.0, -0.28]), radius: pnum(0.026) });
+/// Asset from named features combined in order, each with the material region that colors it.
+fn assembly_asset(name: &str, regions: Vec<RegionTag>, shapes: Vec<(String, BoolOpOrMod, &str, GeomOp)>) -> GeometryAsset {
+    let mut asset = GeometryAsset { name: name.into(), dim: GeomDim::D3, regions, ..Default::default() };
+    for (fname, op, region, shape) in shapes {
+        let id = asset.alloc_feature_id();
+        asset.features.push(GeomFeature { id, name: fname, enabled: true, op, region: Some(region.into()), shape });
+    }
     asset
+}
+
+fn block(lo: [f64; 3], hi: [f64; 3]) -> GeomOp {
+    GeomOp::Box {
+        center: pv3([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]),
+        size: pv3([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]),
+        rot_deg: pv3([0.0; 3]),
+    }
+}
+
+fn rod(a: [f64; 3], b: [f64; 3], r: f64) -> GeomOp {
+    GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) }
+}
+
+/// Outer tub (axis along y): open-front shell around the drum with the front concrete ring, the top concrete block,
+/// the lugs of the springs and dampers and the direct-drive motor on the back.
+fn tub_asset() -> GeometryAsset {
+    use BoolOpOrMod::{Subtract, Union};
+    let (shell, concrete) = ("polymer_outer_tub", "cast_concrete_cw");
+    let mut shapes: Vec<(String, BoolOpOrMod, &str, GeomOp)> = vec![
+        ("Shell".into(), Union, shell, rod([0.0, -0.175, 0.0], [0.0, 0.175, 0.0], 0.272)),
+        ("Inside".into(), Subtract, shell, rod([0.0, -0.163, 0.0], [0.0, 0.168, 0.0], 0.262)),
+        ("Front opening".into(), Subtract, shell, rod([0.0, -0.18, 0.0], [0.0, -0.163, 0.0], 0.225)),
+        (
+            "Front counterweight".into(),
+            Union,
+            concrete,
+            GeomOp::Torus { center: pv3([0.0, -0.197, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.245), minor: pnum(0.022) },
+        ),
+        ("Top counterweight".into(), Union, concrete, block([-0.13, -0.11, 0.262], [0.13, 0.11, 0.335])),
+        ("Bearing housing".into(), Union, shell, rod([0.0, 0.175, 0.0], [0.0, 0.198, 0.0], 0.07)),
+        ("Motor stator".into(), Union, "washer_motor_dark", rod([0.0, 0.198, 0.0], [0.0, 0.215, 0.0], 0.14)),
+        ("Motor rotor".into(), Union, "drum_brushed_stainless", rod([0.0, 0.215, 0.0], [0.0, 0.238, 0.0], 0.155)),
+    ];
+    for (name, sx, sz) in [("upper left", -1.0, 1.0), ("upper right", 1.0, 1.0), ("lower left", -1.0, -1.0), ("lower right", 1.0, -1.0)] {
+        shapes.push((format!("Lug {name}"), Union, shell, rod([0.18 * sx, 0.0, 0.18 * sz], [0.212 * sx, 0.0, 0.212 * sz], 0.03)));
+    }
+    let regions = vec![
+        tag(shell, [112, 118, 126]),
+        tag(concrete, [144, 146, 142]),
+        tag("washer_motor_dark", [60, 62, 68]),
+        tag("drum_brushed_stainless", [204, 210, 216]),
+    ];
+    assembly_asset("Tub", regions, shapes)
+}
+
+/// Cabinet frame, drawn without its front cover, door and side panels. The spring and damper anchors (x = ±0.4,
+/// z = ±0.4) sit on brackets of the side rails.
+fn washer_cabinet_asset() -> GeometryAsset {
+    use BoolOpOrMod::Union;
+    let (paint, rubber) = ("washer_white_enamel", "rubber_bellows_boot");
+    let mut shapes: Vec<(String, BoolOpOrMod, &str, GeomOp)> = vec![
+        ("Base pan".into(), Union, paint, block([-0.43, -0.29, -0.47], [0.43, 0.29, -0.43])),
+        ("Top panel".into(), Union, paint, block([-0.43, -0.29, 0.412], [0.43, 0.29, 0.447])),
+        ("Back panel".into(), Union, paint, block([-0.43, 0.278, -0.43], [0.43, 0.29, 0.412])),
+        ("Control fascia".into(), Union, paint, block([-0.43, -0.29, 0.33], [0.43, -0.262, 0.412])),
+        ("Toe panel".into(), Union, paint, block([-0.43, -0.29, -0.43], [0.43, -0.278, -0.37])),
+    ];
+    for (side, sx) in [("left", -1.0_f64), ("right", 1.0)] {
+        for (end, sy) in [("front", -1.0_f64), ("rear", 1.0)] {
+            shapes.push((format!("Post {end} {side}"), Union, paint, block([sx * 0.415 - 0.015, sy * 0.275 - 0.015, -0.43], [sx * 0.415 + 0.015, sy * 0.275 + 0.015, 0.412])));
+            shapes.push((format!("Foot {end} {side}"), Union, rubber, rod([sx * 0.38, sy * 0.24, -0.5], [sx * 0.38, sy * 0.24, -0.47], 0.03)));
+        }
+        shapes.push((format!("Side rail {side}"), Union, paint, block([sx * 0.4225 - 0.0075, -0.02, -0.43], [sx * 0.4225 + 0.0075, 0.02, 0.412])));
+        for (level, sz) in [("upper", 1.0_f64), ("lower", -1.0)] {
+            shapes.push((format!("Anchor bracket {level} {side}"), Union, paint, block([sx * 0.4025 - 0.0125, -0.015, sz * 0.4 - 0.015], [sx * 0.4025 + 0.0125, 0.015, sz * 0.4 + 0.015])));
+        }
+        // housing of the friction damper, fixed to the cabinet
+        shapes.push((format!("Damper housing {side}"), Union, rubber, rod([sx * 0.4, 0.0, -0.4], [sx * 0.31, 0.0, -0.31], 0.022)));
+    }
+    let regions = vec![tag(paint, [238, 240, 242]), tag(rubber, [44, 46, 52])];
+    assembly_asset("WasherCabinet", regions, shapes)
+}
+
+/// The bunched laundry: a few folds of cloth within 63 mm of the body origin (the drum wall is 65 mm away).
+fn laundry_asset() -> GeometryAsset {
+    let fold = |c: [f64; 3], s: [f64; 3]| GeomOp::Ellipsoid { center: pv3(c), semi: pv3(s) };
+    cad_union(
+        "Laundry",
+        vec![
+            ("Core", GeomOp::Sphere { center: pv3([0.0; 3]), radius: pnum(0.045) }),
+            ("Fold 1", fold([0.0, 0.025, 0.02], [0.042, 0.055, 0.032])),
+            ("Fold 2", fold([-0.015, -0.02, -0.028], [0.05, 0.038, 0.03])),
+            ("Fold 3", fold([0.015, -0.035, 0.022], [0.035, 0.045, 0.03])),
+            ("Fold 4", fold([0.01, 0.03, -0.03], [0.035, 0.035, 0.028])),
+        ],
+    )
 }
 
 // Sizing (front loader, 7 kg load, 1200 rpm spin; the whole machine weighs about 65 kg with its cabinet,
@@ -62,11 +123,12 @@ fn washer_cabinet_asset() -> GeometryAsset {
 //    (a real cycle takes 30–60 s; the shorter ramp keeps the run short): J·α = 0.80·10.5 = 8.4 N·m,
 //    peak mechanical power ≈ 1.05 kW;
 //  * above resonance the tub moves on a circle of radius X = (m_u·e/M)·r²/√((1 − r²)² + (2ζr)²),
-//    r = ω/ω_n: 6.28 mm·44.5/43.6 = 6.42 mm at 1200 rpm (the mass-eccentricity limit m_u·e/M = 6.28 mm).
+//    r = ω/ω_n: 6.28 mm·44.5/43.6 = 6.42 mm at 1200 rpm (the mass-eccentricity limit m_u·e/M = 6.28 mm);
+//  * the force into the cabinet at speed is X·√(k² + (c·ω)²): 126, 185 and 330 N for c = 98, 195 and 390 N·s/m.
 pub fn build() -> Project {
     let mut b = B::new(
         "Washing machine spin cycle - unbalanced drum on a suspended tub",
-        "Appliance dynamics: a direct-drive PMSM (FOC speed control) ramps a front-loader drum (Ø 0.5 m) holding 7 kg of wet laundry, 1.5 kg of it bunched against the wall at 0.18 m (unbalance 0.27 kg·m), to 1200 rpm in 12 s. The 43 kg suspended assembly (tub with counterweights 28 kg, drum 8 kg, laundry 7 kg; 65 kg machine with its cabinet) hangs on two 45° springs and two 45° dampers (f_n = 3.0 Hz = 180 rpm, ζ = 0.12) and moves in the drum plane without rocking. Look at the tub displacement: it swells to a maximum of about 25 mm at about 2.5 s, just after the drum passes the 180 rpm resonance (the response lags the crossing) (the 1.5 kg bunch is about what a balance-detecting machine still lets through) and settles to a 6.42 mm circle at 1200 rpm: the forced response (m_u·e/M)·r²/√((1 − r²)² + (2ζr)²) = 6.4 mm, just above the mass-eccentricity limit m_u·e/M = 6.28 mm. The motor needs about 11 N·m (J·α = 8.4 N·m plus the 2.6 N·m gravity torque of the bunch, i_q ≈ 4.5 A) during the ramp and about ±2.6 N·m (±1.1 A) at constant speed while the bunch is lifted and lowered; the cabinet carries the 422 N weight of the suspended parts plus ≈ 190 N amplitude of dynamic force at full spin. (The peak values are predictions that the first run has to confirm; the 1200 rpm orbit is checked by the test.)",
+        "How far does the tub swing while the drum spins up with a severely unbalanced load, how much force reaches the cabinet, and what damping should the suspension have? A front loader (cabinet drawn without front cover and door) with the drum, its three lifters and a bunch of laundry inside the open tub. Model: a direct-drive PMSM (FOC speed control) ramps the drum (Ø 0.5 m) holding 7 kg of wet laundry, 1.5 kg of it bunched at 0.18 m (unbalance 0.27 kg·m, a rotating force of 4.3 kN at 1200 rpm), to 1200 rpm in 12 s. The 43 kg suspended assembly (tub with counterweights 28 kg, drum 8 kg, laundry 7 kg) hangs on two 45° springs and two 45° dampers (f_n = 3.0 Hz = 180 rpm) and moves in the drum plane without rocking. Cases: damper c = 195 (ζ = 0.12), 98 (ζ = 0.06) and 390 N·s/m (ζ = 0.24). The plots show the tub displacement swelling through resonance and settling to a small circle. Check: at speed the tub circles with (m_u·e/M)·r²/√((1 − r²)² + (2ζr)²) = 6.4 mm, just above the mass-eccentricity limit 6.28 mm, and the dynamic force on the cabinet is X·√(k² + (cω)²) = 185, 126 and 330 N for c = 195, 98 and 390 (run: 6.41 mm at 195, and 186, 127 and 330 N), while the largest swing through resonance, at about 2.5 s, is smaller the more damping there is: 25, 35 and 15 mm in the same order. The motor peaks at 13 to 14 N·m and the cabinet carries the 422 N weight of the suspended parts. This is the trade-off of the suspension: more damping calms the pass through resonance but passes more vibration on at spin speed.",
     );
     // electrical row
     let vdc = b.add("el_vsource", "Vdc", 60.0, 60.0, &[("dc", n(540.0))]);
@@ -81,13 +143,14 @@ pub fn build() -> Project {
     let sb = b.add("shaft_body", "DirectDrive", 660.0, 60.0, &[("axis", v3(0.0, 1.0, 0.0))]);
     // 3D mechanical row
     let cab = b.add("ground", "Cabinet", 510.0, 420.0, &[]);
-    let tub = b.add("body", "Tub", 660.0, 300.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(28.0))]);
-    b.set_geom(tub, cyl_asset("Tub", [0.0, -0.175, 0.0], [0.0, 0.175, 0.0], 0.3));
+    // the tub only translates: its given inertia (a 0.3 x 0.35 m cylinder) plays no part; the shapes are only drawn
+    let tub = b.add("body", "Tub", 660.0, 300.0, &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(28.0)), ("inertia", v3(0.91583, 1.26, 0.91583))]);
+    b.set_geom(tub, tub_asset());
     // drum body = 8 kg drum + 5.5 kg of evenly spread laundry; inertia of a ring-like drum (see the sizing above)
-    let drum = b.add("body", "Drum", 810.0, 180.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(13.5)), ("inertia", v3(0.35, 0.74, 0.35))]);
-    b.set_geom(drum, cyl_asset("Drum", [0.0, -0.15, 0.0], [0.0, 0.15, 0.0], 0.25));
-    let lump = b.add("body", "Laundry", 960.0, 180.0, &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(1.5)), ("pos", v3(0.18, 0.0, 0.0))]);
-    b.set_geom(lump, sphere_asset("Laundry", [0.0; 3], 0.07));
+    let drum = b.add("body", "Drum", 810.0, 180.0, &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(13.5)), ("inertia", v3(0.35, 0.74, 0.35))]);
+    // bunched laundry: inertia of a 1.5 kg sphere of 70 mm radius
+    let lump = b.add("body", "Laundry", 960.0, 180.0, &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(1.5)), ("inertia", v3(0.00294, 0.00294, 0.00294)), ("pos", v3(0.18, 0.0, 0.0))]);
+    b.set_geom(lump, laundry_asset());
 
     // PBR material appearances (existing body mass, inertia, suspension, and Case 0 physics strictly preserved)
     b.add_pbr_material(
@@ -121,30 +184,17 @@ pub fn build() -> Project {
         MaterialAppearance { color: [238, 240, 242, 255], metallic: 0.14, roughness: 0.28, ..Default::default() },
     );
     b.add_pbr_material(
-        "polycarbonate",
-        "washer_porthole_glass",
-        "Translucent Tempered Glass Porthole",
-        MaterialAppearance {
-            color: [195, 222, 236, 255],
-            metallic: 0.0,
-            roughness: 0.06,
-            opacity: 0.30,
-            transmission: 0.82,
-            ior: 1.50,
-            ..Default::default()
-        },
-    );
-    b.add_pbr_material(
         "abs",
         "laundry_cotton_blue",
         "Wet Cotton Laundry Bundle",
         MaterialAppearance { color: [82, 122, 168, 255], metallic: 0.0, roughness: 0.88, ..Default::default() },
     );
     b.p.comp_mut(drum).unwrap().material = Some("drum_brushed_stainless".into());
+    import_step(&mut b, drum, "washer_drum");
     b.p.comp_mut(tub).unwrap().material = Some("polymer_outer_tub".into());
     b.p.comp_mut(lump).unwrap().material = Some("laundry_cotton_blue".into());
 
-    // Stationary visual-only outer cabinet & glass porthole (fixed=true, collide=false: zero added DOFs or warnings)
+    // Stationary visual-only cabinet (fixed=true, collide=false: zero added DOFs or warnings)
     let cab_vis = b.add(
         "body",
         "WasherCabinet",
@@ -185,7 +235,7 @@ pub fn build() -> Project {
             name,
             x as f32,
             420.0,
-            &[("pt_mode", ch("Absolute")), ("pa", v3(0.15 * sx, 0.0, 0.15 * sz)), ("pb", v3(0.4 * sx, 0.0, 0.4 * sz)), ("k", n(kk)), ("c", n(cc)), ("l0", n(l0))],
+            &[("pt_mode", ch("Absolute")), ("pa", v3(0.15 * sx, 0.0, 0.15 * sz)), ("pb", v3(0.4 * sx, 0.0, 0.4 * sz)), ("k", n(kk)), ("c", if cc > 0.0 { Value::Param("c_damp".into()) } else { n(0.0) }), ("l0", n(l0))],
         );
         susp.push(id);
     }
@@ -221,5 +271,7 @@ pub fn build() -> Project {
     // 0.2 ms: one motor ↔ shaft exchange per step, 83 steps per period of the 60 Hz electrical frequency at 1200 rpm
     s.dt = 2e-4;
     s.out_dt = 2e-3;
+    b.p.cases.cases = vec![Case::new("c = 195 N s/m"), Case::new("c = 98 N s/m"), Case::new("c = 390 N s/m")];
+    b.p.cases.params = vec![CaseParam { name: "c_damp".into(), unit: "N·s/m".into(), description: "damping of each damper".into(), values: vec![195.0, 98.0, 390.0] }];
     b.p
 }

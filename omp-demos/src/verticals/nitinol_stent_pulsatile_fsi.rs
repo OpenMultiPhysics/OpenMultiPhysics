@@ -50,33 +50,34 @@ fn build_stent_lattice_asset() -> GeometryAsset {
 ///   Clausius-Clapeyron lowers all transformation thresholds by `C_M * dT = 105 MPa`
 ///   (`sigma_s^AM = 211.05 MPa`, `sigma_s^MA = 120.05 MPa`), reducing both Radial Resistive Force
 ///   (RRF during crimping) and Chronic Outward Force (COF during arterial expansion).
-/// - Superelastic biased stiffness: `COF < RRF` (`COF / RRF < 1`) at every deployed diameter,
-///   yielding gentle chronic arterial support combined with high radial crush resistance.
+/// - Superelastic biased stiffness: `COF < RRF` (`COF / RRF < 1`) at the same diameter: at half travel the run gives
+///   0.46 at 37 C and 0.26 at 22 C.
+///
+/// The absolute radial force of `soft_nitinol_stent` scales wrongly with the number of crowns (a ring under radial load
+/// has a hoop force `F / (2 pi)`, so the force for a given hinge moment does not grow with the crown count), so only
+/// stresses, strains, martensite fractions and force ratios are read from this example.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Superelastic Nitinol vascular stent - RRF/COF deployment hysteresis (37 C vs 22 C)",
-        "Self-expanding medical-grade Nitinol (NiTi) vascular stent radial crimping and arterial deployment \
-study (soft_nitinol_stent: nominal diameter D_nom = 8.0 mm, catheter crimp diameter D_crimp = 2.5 mm, \
-length L = 25 mm, 6 axial rings with 10 V-crowns per ring, strut 180 x 140 um, crown arm 1.8 mm, \
-E_A = 60 GPa, E_M = 28 GPa, max transformation strain eps_L = 5%). Through-thickness fiber integration \
-of the 1D Brinson / Auricchio incremental return-mapping SMA law computes Radial Resistive Force \
-(RRF, catheter crimping), Chronic Outward Force (COF, arterial deployment), radial contact pressure, \
-outer-fiber martensite fraction xi, and the uniaxial superelastic stress-strain hysteresis loop. \
-Cases compare Clausius-Clapeyron temperature sensitivity at physiological body temperature \
-(310.15 K / 37 C) vs room temperature (295.15 K / 22 C, both above A_f = 292 K for full superelastic \
-recovery); the case parameter temp_k sets the stent law temperature, the BodyTemp node and the StentLattice \
-reference temperature together. This is a Static (1D fiber) device study of the stent alone: there is no vessel \
-or blood-flow model, hence no pulsatile fluid-structure interaction. Analytic check (Brinson 1993; Duerig et al. 1999): with M_s = 265 K, A_s = 278 K, and \
-C_M = C_A = 7.0 MPa/K, forward/reverse plateau stresses shift exactly by 105 MPa between 310.15 K \
-(sigma_s^AM = 316.1 MPa, sigma_s^MA = 225.1 MPa) and 295.15 K (211.1 MPa / 120.1 MPa), producing \
-strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1.",
+        "Superelastic Nitinol stent - crimp and deployment hysteresis at 37 C and 22 C",
+        "Why does a self-expanding stent push outward on the artery more gently than it resists being squeezed, and \
+what does the temperature change? You see a laser-cut NiTi lattice (8 mm diameter, 25 mm long, 6 rings of 10 crowns) \
+and, for 37 C and 22 C, the stress-strain loop of the alloy, the martensite fraction in the crown hinges and the \
+stress on the lattice as it is crimped to 2.5 mm and released.\n\n\
+Model: the crown hinges are integrated through the strut thickness (180 x 140 um, arm 1.8 mm) with a 1D incremental \
+superelastic law after Brinson and Auricchio (E_A = 60 GPa, E_M = 28 GPa, transformation strain 5 %, A_f = 292 K, \
+7 MPa/K). One case parameter sets the temperature. It is a static study of the stent alone: no vessel and no blood \
+flow, hence no pulsatile fluid-structure interaction, and the drawn lattice is not solved.\n\n\
+Checks: the plateau stresses are C (T - M_s) and C (T - A_s), 316 and 225 MPa at 37 C and 211 and 120 MPa at 22 C, \
+shifted by exactly 105 MPa. At half travel the unloading force is 0.46 of the loading force at 37 C and 0.26 at 22 C. \
+Read the stress, strain and martensite results first. The radial force and pressure plots that the component also \
+draws are several times too high: use them only for the loop shape, each value relative to the peak of its plot.",
     );
 
-    // Authentic biomedical PBR material: polished superelastic Nitinol
+    // PBR material: polished superelastic Nitinol
     b.add_pbr_material(
         "nitinol_superelastic",
         "nitinol_stent_polished",
-        "Electropolished Medical-Grade Nitinol (NiTi)",
+        "Electropolished Nitinol (NiTi)",
         MaterialAppearance {
             color: [195, 206, 218, 255],
             metallic: 0.92,
@@ -85,7 +86,8 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
         },
     );
 
-    // Superelastic NiTi stent FE part bound to the 3D crown-lattice GeometryAsset
+    // Superelastic NiTi stent FE part bound to the 3D crown-lattice GeometryAsset. It is drawn, not solved: the element
+    // size only has to resolve the 0.14 x 0.18 mm struts so that the lattice shows
     let stent_part = b.add(
         "fe_solid",
         "StentLattice",
@@ -104,7 +106,7 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
             ("gravity", no()),
         ],
     );
-    b.set_geom_mesh(stent_part, build_stent_lattice_asset(), ElemShape::Tet4, 0.001, 0.0005, 1.3);
+    b.set_geom_mesh(stent_part, build_stent_lattice_asset(), ElemShape::Tet4, 0.0002, 0.0001, 1.3);
     if let Some(c) = b.p.comp_mut(stent_part) {
         c.material = Some("nitinol_stent_polished".into());
     }
@@ -150,7 +152,7 @@ strictly positive superelastic loop dissipation and biased stiffness COF/RRF < 1
     b.note(
         60.0,
         35.0,
-        "NiTi stent (8.0 -> 2.5 mm): StentLattice + BodyTemp (case temp_k) -> NitinolStent (+105 MPa shift 295->310 K; COF < RRF).",
+        "NiTi stent (8.0 -> 2.5 mm): StentLattice + BodyTemp (case temp_k) -> NitinolStent (+105 MPa shift 295->310 K).",
     );
 
     b.p.cases.cases = vec![

@@ -1,43 +1,43 @@
 use crate::prelude::*;
 
-/// Euro-7 exhaust aftertreatment monolith train (`echem_catalyst_brick`): DOC oxidation,
-/// NH3-SCR deNOx, and wall-flow DPF soot-cake pressure drop across an inlet light-off sweep.
+/// Exhaust aftertreatment monolith train (`echem_catalyst_brick`): DOC oxidation, NH3-SCR and wall-flow DPF
+/// soot-cake pressure drop over an inlet-temperature sweep.
 ///
 /// Analytic / literature checks:
-/// - Voltz et al. (1973) Langmuir–Hinshelwood CO oxidation lights off steeply around $T_{50,\text{CO}} \approx 440\text{–}490\,\text{K}$
-///   and approaches complete CO conversion ($> 95\%$) above $550\,\text{K}$.
-/// - Standard + fast $\text{NH}_3$-SCR (Nova & Tronconi 2014) achieves peak $\text{NO}_x$ reduction at
-///   $520\text{–}680\,\text{K}$ with near-stoichiometric $\text{NH}_3/\text{NO}_x = 1.0$.
-/// - Konstandopoulos & Johnson (1989) Darcy wall + soot-cake model scales $\Delta p_{\text{DPF}}$ linearly
-///   with exhaust dynamic viscosity $\mu(T)$ and soot-cake thickness $w_{\text{cake}}$: increasing initial
-///   DPF soot loading from $2\,\text{g}$ to $12\,\text{g}$ sharply increases backpressure at $T_{\max} = 760\,\text{K}$.
+/// - Voltz et al. (1973) Langmuir–Hinshelwood CO oxidation lights off steeply; T50 of CO about 511 K here, more
+///   than 98 % conversion above 550 K.
+/// - Konstandopoulos & Johnson (1989) Darcy wall + soot-cake model: the pressure drop rises with the gas viscosity
+///   and velocity (temperature) and with the soot load (2 g vs 12 g).
+///
+/// The SCR brick of the library (Nova & Tronconi 2014 reaction set) converts 87 % of the NOx already at 380 K and all
+/// of it from 396 K up, so its result is not a light-off prediction: no SCR window is claimed.
 pub fn build() -> Project {
     let mut b = B::new(
         "Exhaust aftertreatment train - DOC exotherm, SCR monolith and DPF pressure drop",
-        "1D Euro-7 exhaust aftertreatment light-off study (`echem_catalyst_brick`, mode = DOC + SCR + DPF Train): \
-         an integrated Diesel Oxidation Catalyst (Voltz 1973 Langmuir–Hinshelwood CO/HC oxidation), \
-         NH3-SCR monolith (standard, fast, and NO2-SCR kinetics with Temkin NH3 surface storage), and \
-         downstream wall-flow Diesel Particulate Filter (Konstandopoulos & Johnson 1989 Darcy wall + \
-         soot-cake pressure drop). Exhaust flow is 0.08 kg/s (1500 ppm CO, 400 ppm NO, 50 ppm NO2, \
-         450 ppm NH3 dosing) through 0.15 m × 0.015 m² monolith bricks swept from T_min = 380 K to \
-         T_max = 760 K (25 temperature points, 14 axial cells). Parametric cases compare a clean DPF \
-         (2 g soot loading) against a soot-loaded DPF (12 g soot loading). Analytic checks: CO lights \
-         off sharply above T50_CO ≈ 450–500 K (> 95% conversion at high temperature), NH3-SCR reaches \
-         strong deNOx conversion across 520–700 K, and Darcy DPF backpressure Δp_DPF increases \
-         monotonically with both temperature (gas viscosity/velocity) and soot-cake mass (12 g vs 2 g). \
-         This is a standalone Static sweep: the brick evaluates its own inlet-temperature sweep, so it has no upstream \
-         gas source, manifold or thermal node wired (those only act in a Transient gas network with the outlet wired).",
+        "At which exhaust temperature does the diesel oxidation catalyst light off, and how much back-pressure does \
+         soot add to the particulate filter? The plots show CO conversion, NOx conversion, DPF pressure drop and \
+         outlet gas temperature over the inlet temperature. Model (`echem_catalyst_brick`, mode = DOC + SCR + DPF \
+         Train): Langmuir-Hinshelwood CO/HC oxidation (Voltz 1973), NH3-SCR monolith with NH3 surface storage and a \
+         wall-flow filter (Konstandopoulos & Johnson 1989). Exhaust flow 0.08 kg/s (1500 ppm CO, 400 ppm NO, \
+         50 ppm NO2, 450 ppm NH3) through 0.15 m long, 0.015 m² bricks, inlet 380 to 760 K (25 points, 14 axial \
+         cells). Cases: filter with 2 g and with 12 g of soot. Results: CO reaches 50 % conversion at 511 K and \
+         exceeds 98 % above 550 K; the filter pressure drop at 760 K is 2.76 kPa with 2 g and 4.12 kPa with 12 g \
+         of soot (monolith 5.0 kPa, Hagen-Poiseuille estimate 4.9 kPa). The SCR brick converts 87 % of the NOx \
+         already at 380 K and all of it from 396 K up: its reaction rates are far faster than those of a real \
+         catalyst, so read the light-off from the oxidation catalyst only and no SCR temperature window. This is a \
+         standalone Static sweep: the brick evaluates its own inlet temperatures, so no gas source, manifold or \
+         thermal node is wired (those act in a Transient gas network). No emission limit is evaluated.",
     );
 
     b.note(
         60.0,
         35.0,
-        "Euro-7 DOC + NH3-SCR + DPF standalone light-off sweep (380-760 K inlet temperature, 0.08 kg/s, 2 g vs 12 g soot). The brick runs self-contained; its gas and thermal interfaces are left open (wire gas and gas_out into a Transient gas network for live flow).",
+        "DOC + NH3-SCR + DPF standalone light-off sweep (380-760 K inlet temperature, 0.08 kg/s, 2 g vs 12 g soot). The brick runs self-contained; its gas and thermal interfaces are left open (wire gas and gas_out into a Transient gas network for live flow).",
     );
 
     let brick = b.add(
         "echem_catalyst_brick",
-        "Euro7Aftertreatment",
+        "Aftertreatment",
         100.0,
         200.0,
         &[

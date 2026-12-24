@@ -568,6 +568,7 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("CounterweightGuide", 1430.0, 500.0).size("CounterweightGuide", 104.0, 64.0);
             h.at("Frame", 1620.0, 260.0).size("Frame", 48.0, 560.0);
             h.at("HoistwayRails", 1760.0, 260.0).size("HoistwayRails", 104.0, 56.0);
+            h.at("HoistMachine", 1760.0, 360.0).size("HoistMachine", 104.0, 56.0);
             h.at("Energy", 70.0, 520.0).size("Energy", 64.0, 52.0);
         }
         "app_washing_machine" => {

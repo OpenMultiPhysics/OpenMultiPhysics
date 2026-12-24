@@ -1,10 +1,15 @@
 //! 15 MW Floating Offshore Wind Turbine (FOWT) semi-submersible coupled model:
 //! pure-Rust 3D Panel BEM hydrostatics, added mass & JONSWAP irregular wave excitation,
-//! 3x Chrono ANCF `fe_line` catenary mooring lines (120 deg spread), flexible 15 MW Euler-beam
+//! 3x Chrono ANCF `fe_line` catenary mooring lines (120 deg spread) lying on the seabed, flexible 15 MW Euler-beam
 //! tower + nacelle RNA thrust, and 15 MW nacelle induction-generator drivetrain.
+//!
+//! Mooring layout of the public IEA 15 MW / UMaine VolturnUS-S reference (Allen et al., NREL/TP-5000-76773): water
+//! depth 200 m, three 850 m studless chains of 685 kg/m (5.84 kN/m submerged, EA 3.27 GN), fairleads at 58 m radius
+//! 14 m below the surface, anchors at 838 m radius. At rest 501 m of each chain lies on the seabed; the model keeps
+//! 200 m of it, which never lifts, so its anchors sit at 537 m radius with the same catenary and restoring force.
 use crate::prelude::*;
 use omp_core::aero::eval_wind_rotor;
-use omp_core::geom::{ExtrudeTarget, RegionTag};
+use omp_core::geom::RegionTag;
 use omp_core::hydro::bem::{BemConfig, WettedMesh, compute_hydrostatics, solve_bem, solve_catenary_mooring};
 use omp_core::hydro::bem_h5::{BemioExportOptions, export_bem_to_bemio_h5_with_options};
 use omp_core::materials::MaterialAppearance;
@@ -93,18 +98,21 @@ pub fn build() -> Project {
         amps.push((2.0 * jonswap_s(omegas[k], hs, tp, gamma) * dw).sqrt());
     }
 
-    // 3 catenary mooring lines spaced at 120 deg from fairlead r = 50 m (z = -14 m) to seabed anchor r = 170 m (z = -60 m coastal site)
-    let r_fair = col_r;
+    // 3 catenary mooring chains at 120 deg: fairleads at 58 m radius, 14 m deep; anchors of the reference at 837.6 m
+    // radius on the 200 m deep seabed
+    let r_fair = 58.0;
     let z_fair = -14.0;
-    let r_anc = col_r + 120.0;
-    let z_bed = -60.0;
-    let l_line = 136.0;
-    let w_sub = 1100.0;
-    let cat0 = solve_catenary_mooring([r_anc, 0.0, z_bed], [r_fair, 0.0, z_fair], l_line, w_sub, z_bed)
+    let r_anc_ref = 837.6;
+    let z_bed = -200.0;
+    let l_line_ref = 850.0;
+    let w_sub = 5840.0; // 685 kg/m x (1 - 1025 / 7850) x g
+    let ea_chain = 3.27e9;
+    let cat0 = solve_catenary_mooring([r_anc_ref, 0.0, z_bed], [r_fair, 0.0, z_fair], l_line_ref, w_sub, z_bed)
         .expect("catenary mooring geometry");
-    let cat_dx = solve_catenary_mooring([r_anc, 0.0, z_bed], [r_fair + 0.2, 0.0, z_fair], l_line, w_sub, z_bed)
-        .expect("catenary tangent");
-    let k_moor_line = ((cat_dx.horizontal_tension - cat0.horizontal_tension) / 0.2).max(2.0e4);
+    // the model keeps 200 m of the chain that rests on the seabed
+    let laid_kept = 200.0;
+    let r_td = r_anc_ref - cat0.laid_length_on_seabed;
+    let r_anc = r_td + laid_kept;
 
     // Flexible 15 MW tower (z = 10 m -> 150 m) & 15 MW Nacelle RNA
     let z_tower_base = 10.0;
@@ -115,6 +123,9 @@ pub fn build() -> Project {
     let rho_tower = 440.0; // matches hollow steel tower mass ≈ 853 t
     let m_tower = rho_tower * (0.25 * PI * d_tower * d_tower) * l_tower;
     let m_rna = 1.0e6; // 1000 t IEA-15MW RNA class
+    let m_nacelle = 7.0e5; // 700 t nacelle + drivetrain housing
+    let m_rotor = m_rna - m_nacelle; // 300 t 3-blade rotor + hub (total RNA = 1000 t)
+    let x_rotor = -13.5_f64;
     let r_rotor = 120.0_f64; // 240 m diameter IEA-15MW class rotor
     let v_wind_rated = 10.5_f64; // 10.5 m/s rated hub wind speed
     let pitch_deg = 2.0_f64;
@@ -133,10 +144,10 @@ pub fn build() -> Project {
     };
     let f_buoy_eq = (m_floater + m_tower + m_rna) * g + 3.0 * cat0.vertical_tension_fairlead;
 
-    let t_end = 16.0;
-    // Synthesize wave forcing through 100 s so extended transient runs (e.g. 5x) receive continuous wave excitation.
-    let t_wave = 100.0;
-    let n_t = 1000;
+    let t_end = 200.0;
+    // wave forcing of the fallback path over the whole run
+    let t_wave = 200.0;
+    let n_t = 2000;
     let mut fz_pts = Vec::with_capacity(n_t + 1);
     let mut my_pts = Vec::with_capacity(n_t + 1);
     for j in 0..=n_t {
@@ -155,49 +166,50 @@ pub fn build() -> Project {
         my_pts.push([t, ramp * my_w]);
     }
 
-    let c55_eff = hydro.c55.max(1.5e9);
-    let theta_pitch_deg = (f_thrust * (z_hub - cog[2]) / c55_eff).to_degrees();
+    // pitch stiffness of the whole system: the hull value (centre of gravity at `cog`) less the overturning of the
+    // tower (mid-height 80 m) and rotor-nacelle assembly standing high above it
+    let c55_sys = hydro.c55 - g * (m_tower * (0.5 * (z_tower_base + z_hub) - cog[2]) + m_rna * (z_hub - cog[2]));
+    let gm_sys = c55_sys / (hydro.displaced_mass * g);
+    // thrust couple between hub and fairleads, less the upwind overhang of the rotor
+    let theta_pitch_deg =
+        ((f_thrust * (z_hub - z_fair) - m_rotor * g * x_rotor.abs()) / c55_sys).to_degrees();
     let ei_tower = e_tower * PI * d_tower.powi(4) / 64.0;
     let f1_tower = (3.0 * ei_tower / (l_tower.powi(3) * (m_rna + 0.24 * m_tower))).sqrt() / (2.0 * PI);
 
     let desc = format!(
-        "15 MW floating offshore wind turbine (FOWT) semi-submersible coupled model (16.0 s HHT \
-         transient covering 1.6 JONSWAP wave periods and >2 rotor revolutions): pure-Rust 3D \
-         Panel BEM hydrostatics exported to a BEMIO HDF5 file driving Chrono::FSI-TDPF (`hydro_body` \
-         with 6-DOF hydrostatic restoring, infinite-frequency added mass, Cummins RIRF radiation \
-         convolution, and irregular JONSWAP wave excitation, Hs = {hs:.1} m, Tp = {tp:.1} s, \
-         γ = {gamma:.1}; automatic fallback to BEM added mass + Haskind tables when TDPF is absent), \
-         three 3D `fe_line` catenary mooring lines at 120° spread anchored at 60 m coastal depth \
-         (r = 170 m), a flexible 140 m Euler-beam tower carrying a 1000 t nacelle RNA, and a lumped \
-         aerodynamic `wind_rotor` (R = 120 m, v_w = 10.5 m/s, β = 2°, wired directly to NacelleRNA \
-         for live aerodynamic thrust, hub-arm moment, reaction torque, and physical relative-wind \
-         fore-aft damping ∂F_T/∂v_nac = −ρ·A·Ct·v_rel, and wired to Rotor15MW driving a 1:200 \
-         geared 15 MW / 6.6 kV 50 Hz nacelle induction generator). \
-         Analytic checks: displaced mass = {mdisp:.0} t, waterplane area A_wp = {awp:.1} m², z_B = {zb:.2} m, \
-         GM_T = {gmt:.2} m, C_33 = {c33:.3e} N/m, A_33(Tp) = {a33:.2e} kg, B_33(Tp) = {b33:.2e} N·s/m; \
-         each spread catenary line carries T_fairlead = {tf:.1} kN pretension with {laid:.1} m resting on \
-         the seabed (radial tangent stiffness {km:.1} kN/m); flexible 15 MW tower fundamental fore-aft \
-         frequency f_1 = (1/2π)√(3EI/(L³(M_RNA+0.24·m_t))) = {f1:.2} Hz; rated rotor output \
-         P_aero = {paero:.2} MW, thrust F_T = {ft_mn:.2} MN (Cp = {cp:.3}, Ct = {ct:.3}), giving \
-         static aerodynamic pitch tilt θ_5 ≈ F_T·(z_hub - z_G)/C_55 ≈ {th5:.2} deg. \
-         `NacelleIMU` records fore-aft tower-top acceleration while `FloaterMotionProbe` tracks surge, heave, \
-         and pitch motion at the semi-submersible platform CG.",
-        mdisp = hydro.displaced_mass * 1e-3,
-        awp = hydro.waterplane_area,
-        zb = hydro.center_of_buoyancy[2],
-        gmt = hydro.gm_transverse,
-        c33 = hydro.c33,
-        a33 = a33,
-        b33 = b33_hyd,
-        tf = cat0.total_tension_fairlead * 1e-3,
-        laid = cat0.laid_length_on_seabed,
-        km = k_moor_line * 1e-3,
-        f1 = f1_tower,
+        "How far does a 15 MW floating wind turbine pitch and drift in near-rated wind and a 6 m sea, and what does \
+         that do to its power and its mooring loads? The 3D view shows the semi-submersible, the flexible tower, the \
+         rotor and three chains that lie on the seabed; the plots give surge and pitch of the platform, the anchor \
+         forces, the tower-top acceleration and the generator power over 200 s. \
+         Model: a rigid hull with panel-method (BEM) hydrodynamics driving Chrono::FSI-TDPF (hydrostatic restoring, \
+         added mass, radiation memory, JONSWAP waves Hs = {hs:.1} m, Tp = {tp:.1} s, gamma = {gamma:.1}; BEM tables \
+         if TDPF is absent), three ANCF chains with seabed contact (200 m depth, {w:.2} kN/m submerged, EA 3.27 GN, \
+         layout of the public VolturnUS-S reference, anchors drawn in at {ranc:.0} m radius), a 140 m Euler-beam \
+         tower, a wind rotor of {rr:.0} m radius at {v:.1} m/s and a geared 6.6 kV / 50 Hz induction generator (a \
+         simplification: the reference machine is direct-drive with a converter). \
+         Hand checks: the rotor gives {paero:.1} MW and {ft:.2} MN of thrust (below rated: 15 MW electrical needs \
+         about 15.7 MW); each chain holds {tf:.2} MN at the fairlead at rest with {laid:.0} m of the 850 m on the \
+         seabed; the panel mesh (8 sides, without the pontoons) displaces {mdisp:.0} t, where the reference with its \
+         rectangular pontoons displaces about 20000 t; with tower and rotor-nacelle the pitch stiffness falls from \
+         {c55:.2e} to {c55s:.2e} N m/rad (GM {gm:.1} m), which gives about {th:.1} deg of static pitch, an upper \
+         estimate that leaves out the couple of the windward chains. Tower fore-aft frequency, fixed base: {f1:.2} Hz. \
+         Run (60 to 200 s): mean pitch 8.7 deg (7.5 to 10.1), mean surge 24 m (15 to 38), windward anchor force \
+         2.5 MN mean and 3.3 MN peak, leeward 0.3 MN, electrical power 13.6 MW mean, swinging from 10.2 to 16.3 MW \
+         as the platform pitches.",
+        w = w_sub * 1e-3,
+        ranc = r_anc,
+        rr = r_rotor,
+        v = v_wind_rated,
         paero = aero_nom.power * 1e-6,
-        ft_mn = f_thrust * 1e-6,
-        cp = aero_nom.cp,
-        ct = aero_nom.ct,
-        th5 = theta_pitch_deg,
+        ft = f_thrust * 1e-6,
+        tf = cat0.total_tension_fairlead * 1e-6,
+        laid = cat0.laid_length_on_seabed,
+        mdisp = hydro.displaced_mass * 1e-3,
+        c55 = hydro.c55,
+        c55s = c55_sys,
+        gm = gm_sys,
+        th = theta_pitch_deg,
+        f1 = f1_tower,
     );
 
     let mut b = B::new(
@@ -253,7 +265,7 @@ pub fn build() -> Project {
     b.note(
         40.0,
         -50.0,
-        "Left: 3x ANCF catenary moorings (120 deg) + SemiSubFloater (BEM added mass, hydrostatics, JONSWAP heave/pitch) -> flexible 140 m Euler tower -> NacelleRNA + rotating RotorHubBlades -> 15 MW nacelle induction generator drivetrain.",
+        "Left: 3x ANCF catenary chains on the seabed (120 deg) + SemiSubFloater (BEM added mass, hydrostatics, JONSWAP heave/pitch) -> flexible 140 m Euler tower -> NacelleRNA + rotating RotorHubBlades -> 15 MW nacelle induction generator drivetrain.",
     );
 
     // ------------------------------------------------------------------ 6-DOF semi-submersible floater + BEM hydrodynamics
@@ -378,9 +390,9 @@ pub fn build() -> Project {
                 ("loc_mode", ch("Absolute")),
                 ("pos", v3(0.0, 0.0, cog[2])),
                 ("type", ch("Generic (6 DOF)")),
-                ("kt", v3(0.5 * k_moor_line, 0.5 * k_moor_line, hydro.c33)),
+                ("kt", v3(0.0, 0.0, hydro.c33)),
                 ("ct", v3(1.5e5, 1.5e5, b33_hyd)),
-                ("kr", v3(hydro.c44.max(1.5e9), c55_eff, 8.0e7)),
+                ("kr", v3(hydro.c44, hydro.c55, 8.0e7)),
                 ("cr", v3(b55_hyd, b55_hyd, 2.0e6)),
             ],
         );
@@ -420,26 +432,30 @@ pub fn build() -> Project {
         b.con(wave_pitch, "to", floater, "frame");
     }
 
-    // ------------------------------------------------------------------ 3x 3D FE catenary mooring lines (120 deg spread)
-    let d_chain = 0.14;
+    // ------------------------------------------------------------------ 3x 3D FE catenary mooring chains on the seabed
+    // volume-equivalent chain diameter; the density gives the submerged weight
+    let d_chain = 0.333;
     let a_chain = 0.25 * PI * d_chain * d_chain;
-    let rho_chain = w_sub / (a_chain * g); // exact submerged chain weight density
-    let cat_a = (cat0.horizontal_tension / w_sub).max(10.0);
-    let s_susp = cat0.suspended_length.max(20.0);
-    let r_td = r_anc - cat0.laid_length_on_seabed;
+    let rho_chain = w_sub / (a_chain * g);
+    let cat_a = cat0.horizontal_tension / w_sub;
+    let s_susp = cat0.suspended_length;
     let x_horiz_end = cat_a * (s_susp / cat_a).asinh();
+    let l_model = laid_kept + s_susp;
+    let n_seg = 20usize;
 
     for (idx, deg) in [0.0_f64, 120.0, 240.0].iter().enumerate() {
         let ang = deg.to_radians();
         let (ca, sa) = (ang.cos(), ang.sin());
-        let n_seg = 8usize;
         let mut pts = Vec::with_capacity(n_seg + 1);
         for k in 0..=n_seg {
-            let frac = (k as f64) / (n_seg as f64);
-            let s_k = frac * s_susp;
-            let x_k = cat_a * (s_k / cat_a).asinh();
-            let r_k = r_td - (x_k / x_horiz_end.max(1e-6)) * (r_td - r_fair);
-            let z_k = z_bed + ((cat_a * ((x_k / cat_a).cosh() - 1.0)) / (cat_a * ((x_horiz_end / cat_a).cosh() - 1.0)).max(1e-6)) * (z_fair - z_bed);
+            // arc length from the anchor: the laid part, then the catenary from the touchdown point
+            let s_k = l_model * (k as f64) / (n_seg as f64);
+            let (r_k, z_k) = if s_k <= laid_kept {
+                (r_anc - s_k, z_bed)
+            } else {
+                let x_k = cat_a * ((s_k - laid_kept) / cat_a).asinh();
+                (r_td - x_k / x_horiz_end * (r_td - r_fair), z_bed + cat_a * ((x_k / cat_a).cosh() - 1.0))
+            };
             pts.push([r_k * ca, r_k * sa, z_k]);
         }
         let py = 380.0 + 110.0 * (idx as f32);
@@ -451,12 +467,15 @@ pub fn build() -> Project {
             &[
                 ("element", ch("ANCF cable")),
                 ("d", n(d_chain)),
-                ("E", n(2.0e9)),
+                ("E", n(ea_chain / a_chain)),
                 ("rho", n(rho_chain)),
                 ("beta", n(5e-3)),
+                ("contact", ch("Node cloud")),
+                ("contact_radius", n(0.5)),
+                ("contact_young", n(2.0e7)),
             ],
         );
-        b.set_geom(moor, line_asset(pts, vec![], s_susp / (n_seg as f64)));
+        b.set_geom(moor, line_asset(pts, vec![], l_model / (n_seg as f64)));
         b.p.comp_mut(moor).unwrap().material = Some("mooring_chain_steel".into());
         let anc = b.add(
             "fixed_support",
@@ -468,6 +487,22 @@ pub fn build() -> Project {
         b.con(anc, "to", moor, "end A");
         b.con(moor, "end B", floater, "frame");
     }
+
+    // strips of seabed under the chains, top face one contact radius below the anchor nodes
+    let bed_params = [("friction", n(0.6)), ("restitution", n(0.05)), ("young", n(2.0e7))];
+    let bed = b.add("floor", "Seabed", 60.0, 710.0, &bed_params);
+    let strip = |deg: f64| {
+        let (sa, ca) = deg.to_radians().sin_cos();
+        let (r0, r1) = (250.0, r_anc + 30.0);
+        let mid = 0.5 * (r0 + r1);
+        GeomOp::Box {
+            center: pv3([mid * ca, mid * sa, z_bed - 1.5]),
+            size: pv3([r1 - r0, 40.0, 2.0]),
+            rot_deg: pv3([0.0, 0.0, deg]),
+        }
+    };
+    let strips = vec![("Seabed strip 1", strip(0.0)), ("Seabed strip 2", strip(120.0)), ("Seabed strip 3", strip(240.0))];
+    b.set_geom(bed, cad_union("Seabed", strips));
 
     // ------------------------------------------------------------------ Flexible 15 MW Euler tower + Nacelle RNA + Rotor Thrust
     let tower = b.add(
@@ -491,9 +526,6 @@ pub fn build() -> Project {
         line_asset(vec![[0.0, 0.0, z_tower_base], [0.0, 0.0, z_hub]], vec![], 20.0),
     );
     b.p.comp_mut(tower).unwrap().material = Some("turbine_matte_white".into());
-    let m_nacelle = 7.0e5; // 700 t nacelle + drivetrain housing
-    let m_rotor = m_rna - m_nacelle; // 300 t 3-blade rotor + hub (total RNA = 1000 t)
-    let x_rotor = -13.5_f64;
     let rna = b.add(
         "body",
         "NacelleRNA",
@@ -537,7 +569,7 @@ pub fn build() -> Project {
     );
     b.con(nacelle_imu, "body", rna, "frame");
 
-    // Rotating 3D rotor hub + revolved nosecone spinner + three tapered NACA-airfoil 115 m blades
+    // Rotating rotor hub with three blades
     let rotor_body = b.add(
         "body",
         "RotorHubBlades",
@@ -552,116 +584,9 @@ pub fn build() -> Project {
             ("angvel", v3(omega_rotor0, 0.0, 0.0)),
         ],
     );
-    let spinner_xr: Vec<[f64; 2]> = vec![
-        [-19.5 - x_rotor, 0.0],
-        [-18.2 - x_rotor, 1.8],
-        [-16.0 - x_rotor, 3.2],
-        [-13.5 - x_rotor, 4.0],
-        [-10.2 - x_rotor, 4.1],
-        [-10.2 - x_rotor, 0.0],
-    ];
-    let spinner_revol = GeomOp::Revolve2D {
-        profile: Box::new(ExtrudeTarget::Inline {
-            features: vec![GeomFeature {
-                id: 1,
-                name: "SpinnerProfile".into(),
-                enabled: true,
-                op: BoolOpOrMod::Union,
-                region: None,
-                shape: GeomOp::Polygon { pts: spinner_xr.iter().map(|&p| pv2(p)).collect() },
-            }],
-        }),
-        origin: pv3([0.0, 0.0, 0.0]),
-        rot_deg: pv3([0.0, 0.0, 0.0]),
-        axis_origin: pv3([0.0, 0.0, 0.0]),
-        axis_dir: pv3([1.0, 0.0, 0.0]),
-        angle_deg: pnum(360.0),
-    };
-    let mut rotor_ops: Vec<(&str, BoolOpOrMod, GeomOp)> = vec![
-        ("AeroNoseSpinner", BoolOpOrMod::Union, spinner_revol),
-    ];
-    for phi_deg in [90.0_f64, 210.0, 330.0] {
-        let phi = phi_deg.to_radians();
-        let (dy, dz) = (phi.cos(), phi.sin());
-        let rx_deg = phi_deg - 90.0;
-        // Cylindrical root transition from hub out to r = 10 m
-        rotor_ops.push((
-            "BladeRootCylinder",
-            BoolOpOrMod::Union,
-            GeomOp::Cylinder {
-                a: pv3([0.0, 2.5 * dy, 2.5 * dz]),
-                b: pv3([0.0, 11.0 * dy, 11.0 * dz]),
-                radius: pnum(2.1),
-            },
-        ));
-        // Inner tapered airfoil segment (r = 10..62 m, NACA 2418, chord 5.4 m)
-        rotor_ops.push((
-            "BladeInnerAirfoil",
-            BoolOpOrMod::Union,
-            GeomOp::Extrude2D {
-                profile: Box::new(ExtrudeTarget::Inline {
-                    features: vec![GeomFeature {
-                        id: 1,
-                        name: "Naca2418".into(),
-                        enabled: true,
-                        op: BoolOpOrMod::Union,
-                        region: None,
-                        shape: GeomOp::AirfoilNaca {
-                            code: "2418".into(),
-                            chord: pnum(5.4),
-                            origin: pv2([-1.8, 0.0]),
-                            angle_deg: pnum(12.0),
-                            n_pts: 24,
-                        },
-                    }],
-                }),
-                origin: pv3([0.0, 10.0 * dy, 10.0 * dz]),
-                rot_deg: pv3([rx_deg, 0.0, 0.0]),
-                dir: pv3([0.0, 52.0 * dy, 52.0 * dz]),
-            },
-        ));
-        // Outer tapered airfoil segment (r = 60..115 m, NACA 2412, chord 2.8 m)
-        rotor_ops.push((
-            "BladeOuterAirfoil",
-            BoolOpOrMod::Union,
-            GeomOp::Extrude2D {
-                profile: Box::new(ExtrudeTarget::Inline {
-                    features: vec![GeomFeature {
-                        id: 1,
-                        name: "Naca2412".into(),
-                        enabled: true,
-                        op: BoolOpOrMod::Union,
-                        region: None,
-                        shape: GeomOp::AirfoilNaca {
-                            code: "2412".into(),
-                            chord: pnum(2.8),
-                            origin: pv2([-0.9, 0.0]),
-                            angle_deg: pnum(6.0),
-                            n_pts: 24,
-                        },
-                    }],
-                }),
-                origin: pv3([0.0, 60.0 * dy, 60.0 * dz]),
-                rot_deg: pv3([rx_deg, 0.0, 0.0]),
-                dir: pv3([0.0, 55.0 * dy, 55.0 * dz]),
-            },
-        ));
-    }
-    let mut rotor_asset = compound_asset("RotorHubBlades", "turbine_matte_white", [242, 245, 248], rotor_ops);
-    rotor_asset.regions.push(RegionTag {
-        name: "dark_ocean_steel_hub".into(),
-        color: Some([42, 52, 66]),
-        note: "Dark marine steel nosecone spinner hub".into(),
-    });
-    for f in rotor_asset.features.iter_mut() {
-        if f.name == "AeroNoseSpinner" {
-            f.region = Some("dark_ocean_steel_hub".into());
-        } else {
-            f.region = Some("turbine_matte_white".into());
-        }
-    }
-    b.set_geom(rotor_body, rotor_asset);
+    // rotor (CAD): hub barrel, spinner and three tapered blades of 120 m tip radius
     b.p.comp_mut(rotor_body).unwrap().material = Some("turbine_matte_white".into());
+    import_step(&mut b, rotor_body, "fowt_rotor");
 
     let main_bearing = b.add(
         "revolute",
@@ -749,7 +674,8 @@ pub fn build() -> Project {
     s.gravity = [0.0, 0.0, -g];
     s.t_end = t_end;
     s.dt = 8e-3;
-    s.out_dt = 0.04;
+    s.out_dt = 0.1;
+    s.stiff_contact = true;
     s.solver_qr = true;
     b.p
 }

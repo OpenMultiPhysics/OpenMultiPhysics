@@ -11,11 +11,27 @@ import itertools
 import json
 import sys
 import threading
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from . import _native
+
+if TYPE_CHECKING:
+    # typing only: the generated stub `_ops.pyi` declares every operation of the tool layer with its arguments
+    from ._ops import _OpsMixin as _OpsBase
+else:
+    _OpsBase = object
+
+_OPERATION_NAMES: Optional[FrozenSet[str]] = None
+
+
+def _operation_names() -> FrozenSet[str]:
+    """The names of the operations of the tool layer (read once from the native extension)."""
+    global _OPERATION_NAMES
+    if _OPERATION_NAMES is None:
+        _OPERATION_NAMES = frozenset(_native.Session().tool_names())
+    return _OPERATION_NAMES
 
 __all__ = [
     "Model",
@@ -453,7 +469,7 @@ class Results:
         self._s.save_results(str(path))
 
 
-class Model:
+class Model(_OpsBase):
     """An OpenMultiPhysics model: create it, edit components, parameters, connections, cases and the study, run it.
 
         m = Model("rc")
@@ -463,7 +479,9 @@ class Model:
         res = m.run()
 
     `call(tool, **arguments)` runs any tool of the model editor and returns its text; the methods below are shortcuts for
-    the common ones (`tools()` lists all of them, `tool_info(name)` documents one).
+    the common ones (`tools()` lists all of them, `tool_info(name)` documents one). Every other operation is also a
+    method with keyword arguments, `m.fatigue_analysis(channel="Beam|stress")` being `m.call("fatigue_analysis",
+    channel="Beam|stress")`; editors and type checkers see their arguments through the generated stub `_ops.pyi`.
     """
 
     def __init__(self, name: Optional[str] = None):
@@ -477,6 +495,32 @@ class Model:
         """Runs a tool of the model editor (None arguments are left out) and returns its text result."""
         args = {k: v for k, v in arguments.items() if v is not None}
         return self._s.call(tool, json.dumps(args, default=_jsonable))
+
+    def __getattr__(self, name: str) -> Any:
+        # reached only for names that are not attributes or methods of the class: an operation of the tool layer
+        # becomes a method that takes its arguments by keyword
+        if name.startswith("_") or name not in _operation_names():
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+
+        def operation(**arguments: Any) -> str:
+            return self.call(name, **arguments)
+
+        operation.__name__ = name
+        operation.__qualname__ = f"{type(self).__name__}.{name}"
+        operation.__doc__ = f"Runs the operation '{name}' (see Model.tool_info('{name}'))."
+        return operation
+
+    def __dir__(self) -> List[str]:
+        return sorted(set(super().__dir__()) | _operation_names())
+
+    def fork(self) -> "Model":
+        """An independent copy of the model (components, connections, cases, study); results are not copied.
+
+        Use it to try a change without touching the original, or to run variants side by side.
+        """
+        other = type(self)()
+        other.project = self.project
+        return other
 
     @staticmethod
     def tool_info(name: str) -> dict:

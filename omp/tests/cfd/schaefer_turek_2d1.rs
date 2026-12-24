@@ -27,13 +27,22 @@
 //!    the wall shear of the two channel walls (integrated from the wall-shear curve, 0.0183 N/m, 42 % above the plane
 //!    Poiseuille value 0.0129 N/m because of the blockage) plus the benchmark drag of the cylinder (0.0112 N/m); 15 %,
 //!    observed -9.2 %.
-//! 3. Lattice Boltzmann solver (`cfd_domain`, D2Q9, gated by `require_lbm()`) in a no-slip channel
-//!    with a 1.6 m upstream entry length, verifying steady `C_D`, `C_L` and `Δp`. The coefficients are normalised,
-//!    as the benchmark defines them, by the prescribed mean inflow velocity `U_mean = 0.2 m/s`. The far-field inflow
-//!    is uniform and not parabolic, so the flow is still developing at the cylinder (centerline velocity 0.279 m/s
-//!    0.4 m upstream against 0.30 m/s developed) and the results sit below the benchmark by that approach-speed
-//!    deficit; the tolerances account for it (see the comments at the assertions) and `Δp / C_D`, which does not
-//!    depend on the approach speed, is checked separately.
+//! 3. Lattice Boltzmann solver (`cfd_domain`, D2Q9, gated by `require_lbm()`) in the exact benchmark channel with the
+//!    parabolic inlet / pressure outlet faces of the domain (the inlet profile is `4 U_m y (H - y) / H^2`, checked at
+//!    three points 10 mm inside the inlet), no-slip walls and the cylinder as a precise-wall body, at 20 and 40 cells
+//!    across the cylinder, verifying steady `C_D`, `C_L` and `Δp` with the benchmark's own normalisation. Observed at 40
+//!    cells/D: C_D 5.675 (+1.7 %), C_L 0.01062 (0.0 %), Δp 0.1187 Pa (+1.0 %).
+//!
+//!    Where the former -10.5 % came from. The test used to drive the channel with a uniform inflow of 0.2 m/s through
+//!    far-field faces and a 1.6 m entry section. That inflow carries the right mean velocity but is not the benchmark's
+//!    profile: it had not developed into the parabola over the 1.6 m entry section, and the centerline velocity 0.4 m
+//!    upstream of the cylinder was 0.2794 m/s, 6.9 % below the parabola's 0.30 m/s, so the cylinder approached a flatter,
+//!    slower stream than the benchmark's. With that model (30 cells/D, precise walls) C_D = 4.9906 (-10.55 %),
+//!    C_L = 0.00896 (-15.6 %), Δp = 0.0978 Pa (-16.8 %); the drag normalised with the measured approach speed (2/3 of the
+//!    centerline velocity, 0.1863 m/s, instead of 0.2 m/s) is 5.754 (+3.1 %): the approach-speed deficit accounts for the
+//!    whole of the former -10.5 % (and slightly more: the lower effective Reynolds number, 18.6, raises C_D). The
+//!    `cfd_domain` choice "Parabolic inlet / pressure outlet" for
+//!    `bc_x` supplies the benchmark inflow, so the deficit does not need a tolerance any more.
 
 use crate::common::*;
 use omp::demos::{pnum, pv2};
@@ -286,15 +295,26 @@ fn schaefer_turek_2d1_fvm_component() {
     assert!(2.0 * w_bottom > w_plain, "wall shear {:.5} N/m below the plane Poiseuille value {w_plain:.5} N/m", 2.0 * w_bottom);
 }
 
-#[test]
-fn schaefer_turek_2d1_lbm() {
-    if !crate::common::require_lbm() {
-        return;
-    }
-    // Channel height H = 0.41 m with a 1.6 m upstream development section so uniform far-field inflow
-    // develops into Poiseuille flow before reaching the off-center cylinder at (0.0, -0.005) m.
-    // Domain: x in [-1.6, 2.0] (Lx = 3.6 m, center x = 0.2), y in [-0.205, 0.205] (H = 0.41 m).
-    // 1080 cells along Lx -> dx = 3.33 mm (30 cells/D, 123 cells/H).
+/// Results of the lattice Boltzmann model of the benchmark channel at `cells_per_h` cells across the height.
+struct StLbm {
+    cd: f64,
+    cl: f64,
+    dp: f64,
+    /// velocity x at x = 0.01 m from the inlet on the centerline and 0.1 m above and below it, with the parabolic inlet
+    /// profile at the same points
+    inlet: [(f64, f64); 3],
+}
+
+/// Benchmark 2D-1 on the lattice: the exact channel (2.2 m × 0.41 m, cylinder 0.2 m from the inlet and 5 mm below the
+/// centerline), the parabolic inlet / pressure outlet faces of the domain (`u_inf` is the mean velocity 0.2 m/s, the
+/// profile peaks at 1.5 times that) and no-slip walls, 30 s of flow (the drag has settled to 0.1 % by then).
+fn st_lbm_run(cells_per_h: usize) -> StLbm {
+    let dx = H / cells_per_h as f64;
+    let (l_up, l_down) = (CX, L - CX);
+    let lx = l_up + l_down;
+    let nx = (lx / dx).round() as i64;
+    let ly = (cells_per_h + 2) as f64 * dx; // two boundary wall rows -> exactly H of fluid
+    let cx_dom = 0.5 * (l_down - l_up); // the cylinder is the origin of the lattice frame
     let mut bld = B::new("Schaefer-Turek 2D-1 LBM", "");
     let dom = bld.add(
         "cfd_domain",
@@ -303,86 +323,116 @@ fn schaefer_turek_2d1_lbm() {
         240.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("cells", i(1080)),
+            ("cells", i(nx)),
             ("fluid", ch("Custom")),
             ("rho", n(RHO)),
             ("nu", n(MU / RHO)),
+            ("gravity", b(false)),
             ("u_inf", f(FnSpec::Const { v: U_MEAN })),
             ("dir", v3(1.0, 0.0, 0.0)),
-            ("bc_x", ch("Far field (free stream)")),
+            ("init_flow", b(true)),
+            ("bc_x", ch("Parabolic inlet / pressure outlet")),
             ("bc_y", ch("No-slip walls")),
-            ("u_ref", n(0.30)),
-            ("u_lat", n(0.05)),
+            ("u_ref", n(1.5 * U_MEAN)),
+            ("u_lat", n(0.06)),
+            ("t_ramp", n(0.5)),
             ("frame_px", i(32)),
         ],
     );
-    bld.set_geom(dom, rect_asset("Channel", [0.2, 0.0], [3.6, H], 0.0));
-
-    let cyl = bld.add("cfd_body", "Cylinder", 120.0, 100.0, &[("source", ch("Geometry asset"))]);
+    bld.set_geom(dom, rect_asset("Channel", [cx_dom, 0.0], [lx, ly], 0.0));
+    let cyl = bld.add(
+        "cfd_body",
+        "Cylinder",
+        120.0,
+        100.0,
+        &[
+            ("source", ch("Geometry asset")),
+            ("coupling", ch(omp::cfd::defs::COUPLINGS[0])),
+            ("gravity", b(false)),
+            ("loads", b(false)),
+            ("a_ref", n(D)),
+        ],
+    );
     bld.set_geom(cyl, circle_asset("Cylinder", [0.0, -0.005], R));
-
-    // Probes one cell outside the cylinder stagnation/base points + upstream centerline velocity probe
-    let p_front = bld.add("cfd_probe", "FrontProbe", 480.0, 80.0, &[("pos", v3(-0.053, -0.005, 0.0))]);
-    let p_back = bld.add("cfd_probe", "BackProbe", 480.0, 140.0, &[("pos", v3(0.053, -0.005, 0.0))]);
-    let p_up = bld.add("cfd_probe", "UpCenter", 480.0, 200.0, &[("pos", v3(-0.40, 0.0, 0.0))]);
-
     bld.con(cyl, "domain", dom, "objects");
-    bld.con(p_front, "domain", dom, "objects");
-    bld.con(p_back, "domain", dom, "objects");
-    bld.con(p_up, "domain", dom, "objects");
-
+    // pressure probes one cell outside the front and rear surface points; velocity probes 10 mm inside the inlet
+    let probes = [
+        ("FrontProbe", -(R + dx), -0.005),
+        ("BackProbe", R + dx, -0.005),
+        ("InCenter", -CX + 0.01, 0.0),
+        ("InUpper", -CX + 0.01, 0.1),
+        ("InLower", -CX + 0.01, -0.1),
+    ];
+    for (k, &(name, x, y)) in probes.iter().enumerate() {
+        let pr = bld.add("cfd_probe", name, 480.0, 80.0 + 60.0 * k as f32, &[("pos", v3(x, y, 0.0))]);
+        bld.con(pr, "domain", dom, "objects");
+    }
     let mut p = bld.p;
     p.study.kind = StudyKind::Transient;
     p.study.substeps.mode = SteppingMode::Fixed;
     p.study.gravity = [0.0; 3];
-    p.study.t_end = 12.0;
+    p.study.t_end = 30.0;
     p.study.dt = 0.05;
     p.study.out_dt = 1.0;
-
     let r = run(&p, 0);
-    let drag = last(&r, "Cylinder", "drag");
-    let lift = last(&r, "Cylinder", "lift");
-    let cd_nom = last(&r, "Cylinder", "drag coefficient C_d");
-    let cl_nom = last(&r, "Cylinder", "lift coefficient C_l");
-    let dp_raw = last(&r, "FrontProbe", "gauge pressure") - last(&r, "BackProbe", "gauge pressure");
-    let u_center = last(&r, "UpCenter", "velocity x");
-
-    // Coefficients as the benchmark defines them: normalised by the prescribed mean inflow velocity U_mean = 0.2 m/s
-    // (q = rho U_mean^2 D / 2), not by a velocity inferred from a probe. The far-field inflow is uniform, not the
-    // parabolic profile of the benchmark, and it develops over 1.2 m (about 12 D) of no-slip channel before the
-    // cylinder; the centerline probe 0.4 m upstream of the cylinder therefore reads below the developed 1.5 U_mean
-    // = 0.30 m/s, and the approach speed of the cylinder is lower than in the benchmark. `u_eff` is only a diagnostic.
-    let u_eff = (2.0 / 3.0) * u_center;
-    let re_eff = u_eff * D / (MU / RHO);
     let q_ref = 0.5 * RHO * U_MEAN * U_MEAN * D;
-    let cd = drag / q_ref;
-    let cl = lift / q_ref;
+    let parabola = |y: f64| {
+        let s = (0.5 * H + y) / H;
+        6.0 * U_MEAN * s * (1.0 - s)
+    };
+    StLbm {
+        cd: last(&r, "Cylinder", "drag") / q_ref,
+        cl: last(&r, "Cylinder", "lift") / q_ref,
+        dp: last(&r, "FrontProbe", "gauge pressure") - last(&r, "BackProbe", "gauge pressure"),
+        inlet: [
+            (last(&r, "InCenter", "velocity x"), parabola(0.0)),
+            (last(&r, "InUpper", "velocity x"), parabola(0.1)),
+            (last(&r, "InLower", "velocity x"), parabola(-0.1)),
+        ],
+    }
+}
 
-    println!(
-        "ST 2D-1 LBM: U_c={u_center:.4} m/s (2/3 U_c = {u_eff:.4}, Re_eff={re_eff:.2}), C_D={cd:.4} (ref {CD_REF:.4}, \
-         channel value {cd_nom:.4}), C_L={cl:.5} (ref {CL_REF:.5}, channel value {cl_nom:.5}), Δp={dp_raw:.5} (ref {DP_REF:.5})"
+#[test]
+fn schaefer_turek_2d1_lbm() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    // 20 and 40 cells across the cylinder (5 mm and 2.5 mm cells)
+    let coarse = st_lbm_run(82);
+    let fine = st_lbm_run(164);
+    for (label, s) in [("20_cells_per_d", &coarse), ("40_cells_per_d", &fine)] {
+        println!(
+            "ST 2D-1 LBM {label}: C_D={:.4} (ref {CD_REF:.4}), C_L={:.5} (ref {CL_REF:.5}), Δp={:.5} (ref {DP_REF:.5})",
+            s.cd, s.cl, s.dp
+        );
+        measure(&format!("lbm_cd_{label}"), s.cd, CD_REF);
+        measure(&format!("lbm_cl_{label}"), s.cl, CL_REF);
+        measure(&format!("lbm_dp_{label}"), s.dp, DP_REF);
+    }
+
+    // The inlet profile is the benchmark's, to within the discretization of the face (observed 0.2 %, 0.7 % and 0.8 %
+    // at the centerline and 0.1 m above and below at 40 cells/D, where the cylinder, 0.19 m downstream, has not yet
+    // slowed the stream: 2 %).
+    for (k, (u, u_par)) in fine.inlet.iter().enumerate() {
+        assert_rel_below(*u, *u_par, 0.02, &format!("inlet profile probe {k} (u {u:.4} m/s, parabola {u_par:.4} m/s)"));
+    }
+
+    // Benchmark values with the benchmark's inflow and normalisation (the prescribed U_mean = 0.2 m/s, per unit span).
+    // Observed at 20 / 40 / 60 cells/D (the last one made once): C_D 5.707 / 5.675 / 5.668 (+2.3 / +1.7 / +1.6 %),
+    // C_L 0.01091 / 0.01062 / 0.01059 (+2.7 / 0.0 / -0.3 %), Δp 0.1201 / 0.1187 / 0.1188 Pa (+2.2 / +1.0 / +1.1 %). The
+    // resolution pair changes C_D by 0.6 %; the +1.6 % that remains at 60 cells/D is not a resolution error (it is the same
+    // at 40 and 60 cells/D): it is the fixed-point error of this lattice (inlet and outlet faces, Mach number 0.06 in
+    // lattice units). Tolerances: 3 % on C_D and 2.5 % on Δp (1.8 and 2.5 times the observed deviations at 40 cells/D),
+    // 5 % on C_L (the lift is 0.2 % of the drag; 5e-4 absolute).
+    assert_rel_below(fine.cd, CD_REF, 0.03, "ST 2D-1 LBM C_D at 40 cells/D");
+    assert_rel_below(fine.cl, CL_REF, 0.05, "ST 2D-1 LBM C_L at 40 cells/D");
+    assert_rel_below(fine.dp, DP_REF, 0.025, "ST 2D-1 LBM Δp at 40 cells/D");
+    // the resolution pair: C_D changes by less than 1.5 % (observed 0.6 %) and does not move away from the benchmark
+    assert_rel_below(coarse.cd, fine.cd, 0.015, "ST 2D-1 LBM C_D at 20 vs 40 cells/D");
+    assert!(
+        (fine.cd - CD_REF).abs() <= (coarse.cd - CD_REF).abs(),
+        "C_D error grew with resolution: {} -> {}",
+        coarse.cd,
+        fine.cd
     );
-    measure("lbm_two_thirds_centerline_vs_umean", u_eff, U_MEAN);
-    measure("lbm_cd_prescribed_normalisation", cd, CD_REF);
-    measure("lbm_cl_prescribed_normalisation", cl, CL_REF);
-    measure("lbm_dp", dp_raw, DP_REF);
-    measure("lbm_cd_channel_value", cd_nom, CD_REF);
-
-    // The benchmark values are for a parabolic inflow. With the uniform far-field inflow of this model the centerline
-    // approach speed is measured at 0.279 m/s, 7 % below the developed 0.30 m/s, and the drag and the pressure
-    // difference of the creeping-to-laminar regime (Re 20) follow the approach speed roughly linearly. The 30-cell/D
-    // staircase bounce-back adds a few percent. Bands:
-    //  - C_D: 10 % (observed -9.1 %, the approach-speed deficit plus staircase);
-    //  - C_L: the lift is the small difference of two large forces, [0.006, 0.018] around 0.01062;
-    //  - delta p: 25 % (observed -17 %: the 7 % approach deficit plus the probes sitting 3 mm outside the benchmark
-    //    points and 5 mm off the axis);
-    //  - delta p / C_D, which removes the approach speed: 13 % (observed -8.7 %, the probe offsets and staircase).
-    assert!(u_center > 0.25 && u_center < 0.32, "centerline velocity 0.4 m upstream {u_center:.4} m/s");
-    assert_rel_below(cd, CD_REF, 0.10, &format!("ST 2D-1 LBM C_D (channel value {cd_nom:.4})"));
-    assert!((0.006..0.018).contains(&cl), "ST 2D-1 LBM C_L = {cl:.5} outside [0.006, 0.018] (ref {CL_REF:.5})");
-    assert_rel_below(dp_raw, DP_REF, 0.25, "ST 2D-1 LBM Δp");
-    let dp_over_cd = (dp_raw / q_ref) / cd;
-    let dp_over_cd_ref = (DP_REF / q_ref) / CD_REF;
-    measure("lbm_dp_over_cd", dp_over_cd, dp_over_cd_ref);
-    assert_rel_below(dp_over_cd, dp_over_cd_ref, 0.13, "ST 2D-1 LBM (Δp/q)/C_D vs benchmark");
 }

@@ -10,7 +10,7 @@
 //!    for a test (29 s), agrees with the 32-cell one. The values are
 //!      cells/D          16       24       32       48
 //!      St             0.1689   0.1699   0.1700   0.1699   (0.1700 is taken as the grid-converged value)
-//!      mean C_d       1.4176   1.4119   1.4075   1.4033   (second-order Richardson from 24 and 32: 1.402)
+//!      mean C_d       1.4176   1.4122   1.4084   1.4033   (second-order Richardson from 24 and 32: 1.404)
 //!    so the grid-converged reference is St = 0.1700 and C_d = 1.405 (the 32-cell value; the spread among the 32/48-cell
 //!    values and the choice of the averaging window is 0.4 %). This is a self-convergence reference, not a literature
 //!    value: no published value exists for these boundaries at this blockage (see 2.).
@@ -25,7 +25,7 @@
 //!    and compares with that band widened by 1.5 % (the residual confinement of the fixed free-stream faces at 64 D,
 //!    0.2-0.3 % in St and C_d between 32 D and 64 D at 16 cells/D; the discretization error of 24 cells/D, 0.1 % in St
 //!    and 0.3 % in C_d against 32 cells; and the 0.3 % that the averaging window moves C_d). Observed: St 0.1677 (+1 % above
-//!    the upper end of the band), C_d 1.3901 (+0.05 % above it). The paper's A = 16 D row is the same blockage as the
+//!    the upper end of the band), C_d 1.3904 (+0.07 % above it). The paper's A = 16 D row is the same blockage as the
 //!    example, but with symmetry planes instead of fixed free-stream faces (a stronger constraint on the flow), and it
 //!    sits 1.6-3.5 % (St) and 0.1-1.5 % (C_d) below the converged values of leg 1 (the two formulations); it is printed
 //!    (`measure`), not asserted.
@@ -33,11 +33,15 @@
 //!    half-way bounce-back wall is first order: the error against the leg-1 reference falls with the resolution
 //!    (St -1.6 / -1.0 / -0.6 %, C_d +3.5 / +2.7 / +1.5 % at 16 / 24 / 32 cells/D, observed) and is about four times that of
 //!    the interpolated wall at 16 cells/D in C_d (+0.9 %).
-//! The D3Q27 test compares the 3D lattice with the 2D reference at the same blockage and resolution (the flow is two
-//! dimensional at Re = 100 in a span of half a diameter): St 0.1729 (+1.7 %), C_d 1.478 (+5.2 %) at 16 cells/D; at 24 and
-//! 32 cells/D (made once, too slow for a test) St 0.1740 and 0.1746, C_d 1.472 and 1.458 (+2.7 % and +3.8 % at 32): the 3D
-//! lattice settles about 3 to 4 % above the 2D lattice, not explained by the grid. The tolerances (4 % in St, 8 % in C_d) cover the
-//! observed differences at 16 cells/D with a margin of a factor 2.4 and 1.5; the difference itself is open.
+//! The D3Q27 test (`d3q27_lattice_with_periodic_span_matches_the_2d_lattice`) runs the same box (24 D x 16 D, cylinder
+//! 6 D from the inlet, 16 cells/D) on the 3D lattice with a periodic span of half a diameter and on the 2D lattice. The
+//! flow is two dimensional at Re = 100, so the two lattices must agree. Observed: St 0.17356 against 0.17359 and C_d
+//! 1.47000 against 1.46987 (1e-4 apart); the limits are 0.3 % in both. Three things have to hold for that, and each one
+//! alone moves a value by 0.4 to 4 %: the same box (6 D instead of the example's 10 D upstream raises St by 2.8 % and
+//! C_d by 3.7 % at this resolution on both lattices; the last assertion checks the sign against the references), no
+//! subgrid viscosity (the cell Reynolds number is about 6, where the automatic setting leaves the model off
+//! on the 3D lattice as well; with it St falls by 0.4 % and C_d rises by 0.5 %), and a cylinder surface tessellated
+//! finer than the lattice (a 48-sided prism moves C_d by up to 0.7 % with its orientation).
 //! Skipped when `omp-lbm` is not installed or finds no compute device.
 
 use crate::common::*;
@@ -128,7 +132,7 @@ fn grid_convergence_with_precise_walls() {
     assert_rel_below(s16.cd, CD_REF, 0.02, "mean C_d at 16 cells/D vs grid-converged");
     assert_rel_below(s24.cd, CD_REF, 0.015, "mean C_d at 24 cells/D vs grid-converged");
     assert_rel_below(s32.cd, CD_REF, 0.015, "mean C_d at 32 cells/D vs grid-converged");
-    // the error falls with the resolution (observed |16-32| St 0.0011, C_d 0.0101; |24-32| St 0.0001, C_d 0.0044)
+    // the error falls with the resolution (observed |16-32| St 0.0011, C_d 0.0092; |24-32| St 0.0001, C_d 0.0038)
     assert!((s24.st - s32.st).abs() < (s16.st - s32.st).abs(), "St: {} {} {}", s16.st, s24.st, s32.st);
     assert!((s24.cd - s32.cd).abs() < (s16.cd - s32.cd).abs(), "C_d: {} {} {}", s16.cd, s24.cd, s32.cd);
 }
@@ -214,50 +218,60 @@ fn staircase_walls_converge_to_the_same_values_at_first_order() {
     );
 }
 
-#[test]
-fn d3q27_lattice_with_periodic_span_matches_the_2d_reference() {
-    if !crate::common::require_lbm() {
-        return;
-    }
-    // 24 D × 16 D × 0.5 D box = 384 × 256 × 8 cells (16 cells/D, 1/16 blockage), periodic along z, D = 16 mm
+/// The Re = 100 cylinder (D = 16 mm, 16 cells/D) in a 24 D × 16 D box with the cylinder 6 D behind the inflow face, on
+/// the 3D lattice with a periodic span of half a diameter (384 × 256 × 8 cells) or on the 2D lattice (384 × 256).
+fn short_box(three_d: bool) -> Shedding {
     let d = 0.016;
     let nu = 1.516e-5;
     let u_inf = 100.0 * nu / d; // Re = 100 -> 0.09475 m/s
-    let mut bld = B::new("Cylinder shedding D3Q27", "");
-    let dom3 = bld.add(
-        "cfd_domain",
-        "Tunnel",
-        0.0,
-        0.0,
-        &[
-            ("dim", ch("3D (D3Q27)")),
-            ("cells", i(384)), // 384 × 256 × 8 (dx = 0.001 m -> 16 cells/D, 1/16 blockage)
-            ("u_inf", f(FnSpec::Const { v: u_inf })),
-            ("dir", v3(1.0, 0.0, 0.0)),
-            ("u_lat", n(0.10)),
-            ("bc_x", ch("Far field (free stream)")),
-            ("bc_y", ch("Far field (free stream)")),
-            ("bc_z", ch("Periodic")),
-            ("frame_px", i(128)),
-            ("vol_cells", i(0)),
-        ],
-    );
-    bld.set_geom(dom3, box_asset("Tunnel", [0.0; 3], [0.384, 0.256, 0.008], [0.0; 3]));
+    let mut bld = B::new("Cylinder shedding in the short box", "");
+    let mut attrs = vec![
+        ("dim", ch(if three_d { "3D (D3Q27)" } else { "2D (D2Q9, x–y plane)" })),
+        ("cells", i(384)), // dx = 0.001 m -> 16 cells/D, 1/16 blockage
+        ("u_inf", f(FnSpec::Const { v: u_inf })),
+        ("dir", v3(1.0, 0.0, 0.0)),
+        ("u_lat", n(0.10)),
+        ("bc_x", ch("Far field (free stream)")),
+        ("bc_y", ch("Far field (free stream)")),
+        ("frame_px", i(128)),
+    ];
+    if three_d {
+        attrs.push(("bc_z", ch("Periodic")));
+        attrs.push(("vol_cells", i(0)));
+    }
+    let dom = bld.add("cfd_domain", "Tunnel", 0.0, 0.0, &attrs);
     let cyl = bld.add("cfd_body", "Cylinder", 100.0, 0.0, &[("source", ch("Geometry asset"))]);
-    bld.set_geom(cyl, cyl_asset("Cylinder", [-0.096, 0.0016, -0.004], [-0.096, 0.0016, 0.004], 0.5 * d));
-    bld.con(cyl, "domain", dom3, "objects");
-    let mut p3d = bld.p;
-    p3d.study.kind = StudyKind::Transient;
-    p3d.study.gravity = [0.0; 3];
+    if three_d {
+        bld.set_geom(dom, box_asset("Tunnel", [0.0; 3], [0.384, 0.256, 0.008], [0.0; 3]));
+        bld.set_geom(cyl, cyl_asset("Cylinder", [-0.096, 0.0016, -0.004], [-0.096, 0.0016, 0.004], 0.5 * d));
+    } else {
+        bld.set_geom(dom, rect_asset("Tunnel", [0.0, 0.0], [0.384, 0.256], 0.0));
+        bld.set_geom(cyl, circle_asset("Cylinder", [-0.096, 0.0016], 0.5 * d));
+    }
+    bld.con(cyl, "domain", dom, "objects");
+    let mut p = bld.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.gravity = [0.0; 3];
     // the lift grows from a small seed: its amplitude is saturated from about t = 12 s (checked to t = 30 s)
-    p3d.study.t_end = 20.0;
-    p3d.study.dt = 0.02;
-    p3d.study.out_dt = 0.02;
-    let s = shedding(&run(&p3d, 0), "force y", d, u_inf, 12.0);
-    report("d3q27_16_cells_per_d", &s);
-    assert!(s.cycles >= 6, "{} shedding cycles in the window", s.cycles);
-    // observed: St +1.7 %, C_d +5.2 % above the 2D reference (see the header: the 3D lattice sits about 3 % above at any
-    // resolution, open); 4 % and 8 % are 2.4 and 1.5 times the observed differences
-    assert_rel_below(s.st, ST_REF, 0.04, "D3Q27 St vs the 2D grid-converged value");
-    assert_rel_below(s.cd, CD_REF, 0.08, "D3Q27 mean C_d vs the 2D grid-converged value");
+    p.study.t_end = 20.0;
+    p.study.dt = 0.02;
+    p.study.out_dt = 0.02;
+    shedding(&run(&p, 0), "force y", d, u_inf, 12.0)
+}
+
+#[test]
+fn d3q27_lattice_with_periodic_span_matches_the_2d_lattice() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    let s3 = short_box(true);
+    let s2 = short_box(false);
+    measure("d3q27_vs_d2q9_strouhal", s3.st, s2.st);
+    measure("d3q27_vs_d2q9_mean_cd", s3.cd, s2.cd);
+    report("d2q9_short_box", &s2);
+    assert!(s3.cycles >= 6 && s2.cycles >= 6, "{} and {} shedding cycles in the window", s3.cycles, s2.cycles);
+    assert_rel_below(s3.st, s2.st, 0.003, "D3Q27 St vs D2Q9 in the same box");
+    assert_rel_below(s3.cd, s2.cd, 0.003, "D3Q27 mean C_d vs D2Q9 in the same box");
+    // the short box itself: 6 D instead of 10 D upstream raises both values against the example's tunnel
+    assert!(s2.st > ST_REF && s2.cd > CD_REF, "short-box St {} and C_d {} against {ST_REF} and {CD_REF}", s2.st, s2.cd);
 }

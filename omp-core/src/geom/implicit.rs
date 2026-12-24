@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{LN_2, PI, TAU};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+use crate::math::{v3_cross as cross3_v, v3_dot as dot3, v3_norm as norm3, v3_sub as sub3};
 
 // ============================================================================
 // Smooth boolean & Dual64 differentiable helpers
@@ -1171,11 +1172,6 @@ struct TriSdfBvh {
 }
 
 #[inline]
-fn cross3_v(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
 fn normalize3_v(a: V3, fallback: V3) -> V3 {
     let l = norm3(a);
     if l.is_finite() && l > 1e-24 { [a[0] / l, a[1] / l, a[2] / l] } else { fallback }
@@ -1646,21 +1642,6 @@ pub enum Implicit3D {
     /// Rotational periodicity (`n_sectors`) around Z plus bilateral mirror across the sector
     /// d-axis (`y = 0`), folding XY angle into `[0, pi / n_sectors]`.
     DihedralFold { inner: Box<Implicit3D>, n_sectors: usize },
-}
-
-#[inline]
-fn dot3(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn sub3(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn norm3(a: V3) -> f64 {
-    dot3(a, a).sqrt()
 }
 
 #[inline]

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
+use crate::math::{v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_sub as sub3};
 
 // ============================================================================
 // 2D Marching Squares & Contour Extraction
@@ -684,26 +685,6 @@ pub struct SurfaceMesh3D {
     pub verts: Vec<V3>,
     pub tris: Vec<[u32; 3]>,
     pub normals: Vec<V3>,
-}
-
-#[inline]
-fn sub3(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn cross3(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn dot3(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn norm3(a: V3) -> f64 {
-    dot3(a, a).sqrt()
 }
 
 impl SurfaceMesh3D {

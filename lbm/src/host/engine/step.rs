@@ -710,6 +710,7 @@ impl LbmEngine {
                 if !frozen && !self.fs && !self.comp.enabled && self.ibb_dirty {
                     self.sync_ibb_links_gpu()?;
                 }
+                self.level_prepare_block()?;
                 if any_rest && self.rest_dirty {
                     self.rebuild_rest_accumulator()?;
                 }
@@ -2233,6 +2234,7 @@ impl LbmEngine {
             (None, None)
         };
 
+        self.level_finish_forces()?;
         let forces =
             self.objects.iter().map(|(&id, o)| (id, o.last_f, o.last_tq, self.thermal_state.last_q(id))).collect();
 

@@ -8,14 +8,15 @@
 //! and a level switched off at any time continue from a complete coarse state.
 //!
 //! Supported: isothermal hydrodynamics (BGK or Smagorinsky), the uniform volume force, single domain, one level per
-//! lattice, no solid, wall, inlet or outlet cell within three coarse cells of the level. Everything else switches
-//! the refinement off with one `stderr` line and the run continues on the coarse lattice.
+//! lattice, static objects that lie at least three coarse cells inside the level (simulated on the level), and
+//! otherwise no solid, wall, inlet or outlet cell within three coarse cells of the level. Everything else switches the refinement off with one
+//! `stderr` line and the run continues on the coarse lattice.
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use super::{LbmEngine, run_kernel};
-use crate::flags::{CELL_FLUID, MASK_BOUNDARY};
+use crate::flags::{CELL_FLUID, CELL_SOLID, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
 use crate::host::objects::periodic_axis;
 use crate::host::probes::{PROBE_STENCIL, finish_probe_gather, probe_gather_len};
@@ -23,6 +24,7 @@ use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, launch_collide_and_stream_mhd_opt_sub, launch_macroscopic_update_mhd_opt,
     launch_probe_sample,
 };
+use crate::kernels::voxel::{launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb};
 use crate::kernels::refine::{
     LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_restrict, launch_level_snapshot, level_snap_stride,
 };
@@ -51,6 +53,10 @@ pub(super) struct RefineLevel {
     n_ghost: u32,
     restrict: Handle,
     n_restrict: u32,
+    /// Objects simulated on the level (ascending id); their forces come from the level.
+    pub(super) objs: Vec<u16>,
+    /// Fine steps accumulated in the level's force accumulator since the last fold.
+    fine_steps: u64,
 }
 
 impl RefineLevel {
@@ -136,13 +142,66 @@ impl RefineLevel {
                     fine.mhd,
                     self.ibox,
                 );
+                let links = fg.ibb_links.as_ref().filter(|_| fine.ibb_enabled && fg.ibb_link_count > 0);
+                if let Some(links) = links {
+                    launch_curved_wall_ibb(client, fcfg, tf + 1, &fg.fi, &fg.flags, &fg.u, links, fg.ibb_link_count);
+                }
+                if let Some(acc) = fine.rest_acc.as_ref().filter(|a| a.total_cells > 0) {
+                    if links.is_some() {
+                        launch_force_cells_ibb(
+                            client,
+                            fcfg,
+                            tf + 1,
+                            &fg.fi,
+                            &fg.flags,
+                            &fg.u,
+                            &acc.cells_handle,
+                            acc.total_cells,
+                            &acc.fx_handle,
+                            &acc.fy_handle,
+                            &acc.fz_handle,
+                            true,
+                            true,
+                        );
+                    } else {
+                        launch_force_cells_ext(
+                            client,
+                            fcfg,
+                            tf + 1,
+                            &fg.fi,
+                            &fg.flags,
+                            &fg.u,
+                            None,
+                            &acc.cells_handle,
+                            acc.total_cells,
+                            &acc.fx_handle,
+                            &acc.fy_handle,
+                            &acc.fz_handle,
+                            true,
+                        );
+                    }
+                }
             })?;
+            if fine.rest_acc.as_ref().is_some_and(|a| a.total_cells > 0) {
+                self.fine_steps += 1;
+            }
             fine.t += 1;
             fine.t_flow += 1;
         }
         let tf = fine.t_flow;
         run_kernel("launch_level_restrict", || {
-            launch_level_restrict(client, ccfg, fcfg, t_next, tf, cfi, &fg.fi, &self.restrict, self.n_restrict);
+            launch_level_restrict(
+                client,
+                ccfg,
+                fcfg,
+                t_next,
+                tf,
+                cfi,
+                &fg.fi,
+                &fg.flags,
+                &self.restrict,
+                self.n_restrict,
+            );
         })
     }
 }
@@ -211,22 +270,37 @@ impl LbmEngine {
         if let Some((&id, _)) = self.objects.iter().find(|(_, o)| o.posed && o.moving()) {
             return Some(format!("object {id} moves (levels that follow bodies are not supported yet)"));
         }
-        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
         for bx in self.level_req.iter() {
-            let g = self.level_grown(bx);
-            let inside = |c: usize| {
-                let p = [c as u32 % n[0], (c as u32 / n[0]) % n[1], c as u32 / (n[0] * n[1])];
-                (0..3).all(|a| g[a].is_none_or(|(lo, hi)| p[a] >= lo && p[a] < hi))
-            };
-            for (&id, o) in &self.objects {
-                if o.posed && o.cells.iter().any(|&c| inside(c as usize)) {
-                    return Some(format!(
-                        "object {id} within {LEVEL_MARGIN} cells of the level (objects on levels are not supported yet)"
-                    ));
-                }
+            if let Err(why) = self.level_objects(bx) {
+                return Some(why);
             }
         }
         None
+    }
+
+    /// Posed objects that the level `bx` simulates: every object with a cell within the margin of the box must lie
+    /// at least the margin inside it on the refined axes (`Err` names the first one that does not).
+    fn level_objects(&self, bx: &LevelBox) -> Result<Vec<u16>, String> {
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let g = self.level_grown(bx);
+        let coords = |c: u32| [c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1])];
+        let near = |p: [u32; 3]| (0..3).all(|a| g[a].is_none_or(|(lo, hi)| p[a] >= lo && p[a] < hi));
+        let deep = |p: [u32; 3]| {
+            (0..3).all(|a| g[a].is_none() || (p[a] >= bx.lo[a] + LEVEL_MARGIN && p[a] + LEVEL_MARGIN < bx.hi[a]))
+        };
+        let mut ids = Vec::new();
+        for (&id, o) in &self.objects {
+            if !o.posed || !o.cells.iter().any(|&c| near(coords(c))) {
+                continue;
+            }
+            if !o.cells.iter().all(|&c| deep(coords(c))) {
+                return Err(format!(
+                    "object {id} crosses the level face (an object on a level keeps {LEVEL_MARGIN} cells from its faces)"
+                ));
+            }
+            ids.push(id);
+        }
+        Ok(ids)
     }
 
     /// Box grown by the margin on the refined axes (`None`: spanned axis, every coordinate inside).
@@ -258,13 +332,15 @@ impl LbmEngine {
                 return Some(format!("level thinner than 2 cells on axis {a}"));
             }
         }
+        let objs = self.level_objects(bx).unwrap_or_default();
         let r = |a: usize| g[a].unwrap_or((0, n[a]));
         let (rx, ry, rz) = (r(0), r(1), r(2));
         for z in rz.0..rz.1 {
             for y in ry.0..ry.1 {
                 for x in rx.0..rx.1 {
                     let c = ((z * n[1] + y) * n[0] + x) as usize;
-                    if self.host_flags[c] & MASK_BOUNDARY != CELL_FLUID {
+                    let own = self.host_owner[c];
+                    if self.host_flags[c] & MASK_BOUNDARY != CELL_FLUID && !objs.contains(&own) {
                         return Some(format!(
                             "cell ({x}, {y}, {z}) within {LEVEL_MARGIN} cells of the level is not plain fluid \
                              (wall, inlet, outlet or solid)"
@@ -338,6 +414,41 @@ impl LbmEngine {
         fine.init_u = self.init_u;
         fine.init_rho = self.init_rho;
         fine.probe_linear = self.probe_linear;
+        fine.ibb_obj_off = self.ibb_obj_off.clone();
+        let objs = self.level_objects(&bx)?;
+        let to_fine = |a: usize, p: f32| {
+            if a == 2 && two_d {
+                p
+            } else if span[a] {
+                2.0 * p
+            } else {
+                2.0 * (p - bx.lo[a] as f32) + gw[a] as f32
+            }
+        };
+        for &id in &objs {
+            let o = &self.objects[&id];
+            let geom: Vec<f32> = o.geom.iter().map(|v| 2.0 * v).collect();
+            fine.set_object(i64::from(id), o.kind, i64::from(o.marker), geom).map_err(|e| format!("LEVEL: {e}"))?;
+            let (c, q) = o.pose_at(self.t);
+            let pose = format!(
+                "POSE {id} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                to_fine(0, c[0]),
+                to_fine(1, c[1]),
+                to_fine(2, c[2]),
+                q.w,
+                q.x,
+                q.y,
+                q.z,
+                o.v[0],
+                o.v[1],
+                o.v[2],
+                0.5 * o.w[0],
+                0.5 * o.w[1],
+                0.5 * o.w[2],
+            );
+            let toks: Vec<&str> = pose.split_whitespace().collect();
+            fine.set_pose(&toks).map_err(|e| format!("LEVEL: {e}"))?;
+        }
         fine.start().map_err(|e| format!("LEVEL: {e}"))?;
         // keep the exact fine relaxation time of the transfer (2 (tau_c - 1/2) + 1/2) and force halving
         fine.cfg.tau0 = 2.0 * self.cfg.tau0 - 0.5;
@@ -420,7 +531,11 @@ impl LbmEngine {
                             2 * (p[a] - if span[a] { 0 } else { bx.lo[a] }) + gw[a]
                         }
                     });
-                    restrict.push((z * n[1] + y) * n[0] + x);
+                    let c = (z * n[1] + y) * n[0] + x;
+                    if self.host_flags[c as usize] & MASK_BOUNDARY == CELL_SOLID {
+                        continue;
+                    }
+                    restrict.push(c);
                     restrict.push((f[2] * nf[1] + f[1]) * nf[0] + f[0]);
                 }
             }
@@ -428,7 +543,19 @@ impl LbmEngine {
         debug_assert_eq!(ghost.len() % LEVEL_GHOST_STRIDE, 0);
         let client = &self.client;
         let n_snap = snap_cells.len() as u32;
-        let zeros = vec![0.0_f32; snap_cells.len() * level_snap_stride(self.cfg.q())];
+        let n_ghost = (ghost.len() / LEVEL_GHOST_STRIDE) as u32;
+        let n_restrict = (restrict.len() / 2) as u32;
+        // every buffer holds at least one element (a level spanning every axis has no ghost layer)
+        let zeros = vec![0.0_f32; snap_cells.len().max(1) * level_snap_stride(self.cfg.q())];
+        if snap_cells.is_empty() {
+            snap_cells.push(0);
+        }
+        if ghost.is_empty() {
+            ghost.resize(LEVEL_GHOST_STRIDE, 0);
+        }
+        if restrict.is_empty() {
+            restrict.resize(2, 0);
+        }
         let ibox = InteriorBox {
             hx: gw[0],
             hy: gw[1],
@@ -444,11 +571,13 @@ impl LbmEngine {
             snap_cells: HostStaging::upload_slice(client, &snap_cells),
             n_snap,
             snap: [HostStaging::upload_slice(client, &zeros), HostStaging::upload_slice(client, &zeros)],
-            n_ghost: (ghost.len() / LEVEL_GHOST_STRIDE) as u32,
+            n_ghost,
             ghost: HostStaging::upload_slice(client, &ghost),
-            n_restrict: (restrict.len() / 2) as u32,
+            n_restrict,
             restrict: HostStaging::upload_slice(client, &restrict),
             fine,
+            objs,
+            fine_steps: 0,
         })
     }
 
@@ -458,10 +587,104 @@ impl LbmEngine {
         if self.levels.is_empty() {
             return;
         }
-        if let Some(why) = self.level_unsupported() {
+        let mut why = self.level_unsupported();
+        if why.is_none() {
+            for lv in &self.levels {
+                let now = self.level_objects(&lv.bx).unwrap_or_default();
+                if now != lv.objs {
+                    why = Some("an object entered or left the level after START".to_string());
+                    break;
+                }
+                for id in &lv.objs {
+                    let (co, fo) = (&self.objects[id], &lv.fine.objects[id]);
+                    if co.geom.len() != fo.geom.len() || co.kind != fo.kind || co.t_pose > 0 {
+                        why = Some(format!("object {id} on the level was changed or posed again after START"));
+                    }
+                }
+            }
+        }
+        if let Some(why) = why {
             eprintln!("omp-lbm: refinement off: {why}");
             self.levels.clear();
         }
+    }
+
+    /// At the start of every block of steps: rebuilds the curved-wall links and the force accumulator of the levels
+    /// that simulate objects when they are stale.
+    pub(super) fn level_prepare_block(&mut self) -> Result<(), String> {
+        for lv in &mut self.levels {
+            if lv.objs.is_empty() {
+                continue;
+            }
+            let fine = &mut *lv.fine;
+            if fine.ibb_dirty {
+                fine.sync_ibb_links_gpu()?;
+            }
+            if fine.rest_dirty || fine.rest_acc.is_none() {
+                fine.rebuild_rest_accumulator()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lattice-unit factors that map a force and a torque of a level to this lattice: forces scale with
+    /// `dx^(D+1) / dt^2` (per unit depth in 2D), torques with one more `dx`.
+    fn level_force_scale(&self) -> (f32, f32) {
+        if self.cfg.nz == 1 { (0.5, 0.25) } else { (0.25, 0.125) }
+    }
+
+    /// At the end of `STEP`: the forces and torques of the objects simulated on a level are the level's, mean over
+    /// its fine steps of the call (or instantaneous for `STEP 0`), in this lattice's units.
+    pub(super) fn level_finish_forces(&mut self) -> Result<(), String> {
+        let (sf, st) = self.level_force_scale();
+        for lv in &mut self.levels {
+            if lv.objs.is_empty() {
+                continue;
+            }
+            let fine = &mut *lv.fine;
+            if lv.fine_steps > 0 {
+                fine.fold_rest_accumulator(lv.fine_steps)?;
+                lv.fine_steps = 0;
+                for o in fine.objects.values_mut() {
+                    let nf = o.n_f.max(1) as f64;
+                    o.last_f = [0, 1, 2].map(|a| (o.s_f[a] / nf) as f32);
+                    o.last_tq = [0, 1, 2].map(|a| (o.s_t[a] / nf) as f32);
+                    o.s_f = [0.0; 3];
+                    o.s_t = [0.0; 3];
+                    o.n_f = 0;
+                }
+            } else if fine.t_eval != Some(fine.t) {
+                fine.evaluate_all_objects_instant()?;
+                fine.t_eval = Some(fine.t);
+            }
+            for &id in &lv.objs {
+                if let (Some(fo), Some(co)) = (fine.objects.get(&id), self.objects.get_mut(&id)) {
+                    co.last_f = fo.last_f.map(|v| v * sf);
+                    co.last_tq = fo.last_tq.map(|v| v * st);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Curved-wall link counts with the objects of the levels counted on their level.
+    pub(super) fn level_ibb_stats(&mut self, stats: &mut std::collections::BTreeMap<u16, (u32, u32)>) -> Result<(), String> {
+        for lv in &mut self.levels {
+            if lv.objs.is_empty() {
+                continue;
+            }
+            let fine = &mut *lv.fine;
+            if fine.ibb_dirty {
+                fine.sync_ibb_links_gpu()?;
+            }
+            for id in &lv.objs {
+                stats.remove(id);
+                if let Some(&v) = fine.ibb_stats.get(id) {
+                    stats.insert(*id, v);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Replaces the rows of the probes that lie inside a level by the values sampled on the level.

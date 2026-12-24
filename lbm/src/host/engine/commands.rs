@@ -962,13 +962,15 @@ impl LbmEngine {
         if self.started && self.ibb_dirty {
             self.sync_ibb_links_gpu()?;
         }
+        let mut stats = self.ibb_stats.clone();
+        self.level_ibb_stats(&mut stats)?;
         let (mut n, mut nf) = (0_u64, 0_u64);
-        for &(l, f) in self.ibb_stats.values() {
+        for &(l, f) in stats.values() {
             n += l as u64;
             nf += f as u64;
         }
         let mut out = vec![format!("IBB {n} {nf}")];
-        for (id, &(l, f)) in &self.ibb_stats {
+        for (id, &(l, f)) in &stats {
             out.push(format!("IBBOBJ {id} {l} {f}"));
         }
         Ok(out)

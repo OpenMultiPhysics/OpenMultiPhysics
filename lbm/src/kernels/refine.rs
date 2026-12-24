@@ -31,6 +31,7 @@ use crate::kernels::core::{
     lattice_cx, lattice_cy, lattice_cz, lattice_neighbor_indices, lattice_q, lattice_w, load_neighbor_idx,
     store_neighbor_idx,
 };
+use crate::flags::{CELL_SOLID, MASK_BOUNDARY};
 use crate::kernels::les;
 
 /// `f32` values per snapshot entry: `rho - 1, rho ux, rho uy, rho uz, tau, f_neq[0..q)` (the density deviation
@@ -247,10 +248,12 @@ pub fn level_ghost_kernel<F: Float>(
 
 /// Overwrites the pre-collision populations (load parity `parity_c`) of the listed coarse cells with the
 /// restriction of their 2^D fine children (load parity `parity_f`). `list` holds `(coarse cell, first child)`.
+/// Solid children are left out; a cell whose children are all solid gets the equilibrium at rest.
 #[cube(launch_unchecked)]
 pub fn level_restrict_kernel<F: Float>(
     fc: &mut [F],
     ff: &[F],
+    flags_f: &[u32],
     list: &[u32],
     n_list: u32,
     fx: f32,
@@ -291,77 +294,85 @@ pub fn level_restrict_kernel<F: Float>(
     let mut s_jy = 0.0_f32;
     let mut s_jz = 0.0_f32;
     let mut s_tau = 0.0_f32;
+    let mut count = 0.0_f32;
     #[unroll]
     for ch in 0usize..nch {
         let ox = comptime!(ch & 1usize);
         let oy = comptime!((ch >> 1usize) & 1usize);
         let oz = comptime!((ch >> 2usize) & 1usize);
         let nf = base_f + ox + oy * nxf_u + oz * nxf_u * nyf_u;
-        let x = (nf % nxf_u) as u32;
-        let y = ((nf / nxf_u) % nyf_u) as u32;
-        let z = (nf / (nxf_u * nyf_u)) as u32;
-        let j = lattice_neighbor_indices(x, y, z, nxf, nyf, nzf, lattice);
-        let mut sum_f = 0.0_f32;
-        let mut jx = 0.0_f32;
-        let mut jy = 0.0_f32;
-        let mut jz = 0.0_f32;
-        #[unroll]
-        for i in 0usize..q {
-            let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
-            let slot = comptime!(esoteric_slot(i, parity_f));
-            let v = decode_ddf_elem::<F>(ff[src_cell + slot * nf_cells], fp16s);
-            fl[i] = v;
-            sum_f += v;
-            jx += comptime!(lattice_cx(lattice, i) as f32) * v;
-            jy += comptime!(lattice_cy(lattice, i) as f32) * v;
-            jz += comptime!(lattice_cz(lattice, i) as f32) * v;
-        }
-        let rho = 1.0_f32 + sum_f;
-        let ux = (jx + 0.5_f32 * fx) / rho;
-        let uy = (jy + 0.5_f32 * fy) / rho;
-        let uz = (jz + 0.5_f32 * fz) / rho;
-        let u2 = ux * ux + uy * uy + uz * uz;
-        let mut pxx = 0.0_f32;
-        let mut pyy = 0.0_f32;
-        let mut pzz = 0.0_f32;
-        let mut pxy = 0.0_f32;
-        let mut pxz = 0.0_f32;
-        let mut pyz = 0.0_f32;
-        #[unroll]
-        for i in 0usize..q {
-            let cx = comptime!(lattice_cx(lattice, i) as f32);
-            let cy = comptime!(lattice_cy(lattice, i) as f32);
-            let cz = comptime!(lattice_cz(lattice, i) as f32);
-            let w = comptime!(lattice_w(lattice, i));
-            let fneq = fl[i] - calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
-            acc[i] += fneq;
-            if comptime!(les) {
-                pxx += cx * cx * fneq;
-                pyy += cy * cy * fneq;
-                pzz += cz * cz * fneq;
-                pxy += cx * cy * fneq;
-                pxz += cx * cz * fneq;
-                pyz += cy * cz * fneq;
+        if (flags_f[nf] & comptime!(MASK_BOUNDARY)) != comptime!(CELL_SOLID) {
+            let x = (nf % nxf_u) as u32;
+            let y = ((nf / nxf_u) % nyf_u) as u32;
+            let z = (nf / (nxf_u * nyf_u)) as u32;
+            let j = lattice_neighbor_indices(x, y, z, nxf, nyf, nzf, lattice);
+            let mut sum_f = 0.0_f32;
+            let mut jx = 0.0_f32;
+            let mut jy = 0.0_f32;
+            let mut jz = 0.0_f32;
+            #[unroll]
+            for i in 0usize..q {
+                let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+                let slot = comptime!(esoteric_slot(i, parity_f));
+                let v = decode_ddf_elem::<F>(ff[src_cell + slot * nf_cells], fp16s);
+                fl[i] = v;
+                sum_f += v;
+                jx += comptime!(lattice_cx(lattice, i) as f32) * v;
+                jy += comptime!(lattice_cy(lattice, i) as f32) * v;
+                jz += comptime!(lattice_cz(lattice, i) as f32) * v;
             }
+            let rho = 1.0_f32 + sum_f;
+            let ux = (jx + 0.5_f32 * fx) / rho;
+            let uy = (jy + 0.5_f32 * fy) / rho;
+            let uz = (jz + 0.5_f32 * fz) / rho;
+            let u2 = ux * ux + uy * uy + uz * uz;
+            let mut pxx = 0.0_f32;
+            let mut pyy = 0.0_f32;
+            let mut pzz = 0.0_f32;
+            let mut pxy = 0.0_f32;
+            let mut pxz = 0.0_f32;
+            let mut pyz = 0.0_f32;
+            #[unroll]
+            for i in 0usize..q {
+                let cx = comptime!(lattice_cx(lattice, i) as f32);
+                let cy = comptime!(lattice_cy(lattice, i) as f32);
+                let cz = comptime!(lattice_cz(lattice, i) as f32);
+                let w = comptime!(lattice_w(lattice, i));
+                let fneq = fl[i] - calc_feq_shifted(sum_f, rho, ux, uy, uz, u2, w, cx, cy, cz);
+                acc[i] += fneq;
+                if comptime!(les) {
+                    pxx += cx * cx * fneq;
+                    pyy += cy * cy * fneq;
+                    pzz += cz * cz * fneq;
+                    pxy += cx * cy * fneq;
+                    pxz += cx * cz * fneq;
+                    pyz += cy * cz * fneq;
+                }
+            }
+            let mut tau = tau0_f;
+            if comptime!(les) {
+                pxx += ux * fx;
+                pyy += uy * fy;
+                pzz += uz * fz;
+                pxy += 0.5_f32 * (ux * fy + uy * fx);
+                pxz += 0.5_f32 * (ux * fz + uz * fx);
+                pyz += 0.5_f32 * (uy * fz + uz * fy);
+                let norm = (pxx * pxx + pyy * pyy + pzz * pzz + 2.0_f32 * (pxy * pxy + pxz * pxz + pyz * pyz)).sqrt();
+                tau = les::tau_smagorinsky(tau0_f, rho, norm).clamp(0.51_f32, 5.0_f32);
+            }
+            s_rho += sum_f;
+            s_jx += jx + 0.5_f32 * fx;
+            s_jy += jy + 0.5_f32 * fy;
+            s_jz += jz + 0.5_f32 * fz;
+            s_tau += tau;
+            count += 1.0_f32;
         }
-        let mut tau = tau0_f;
-        if comptime!(les) {
-            pxx += ux * fx;
-            pyy += uy * fy;
-            pzz += uz * fz;
-            pxy += 0.5_f32 * (ux * fy + uy * fx);
-            pxz += 0.5_f32 * (ux * fz + uz * fx);
-            pyz += 0.5_f32 * (uy * fz + uz * fy);
-            let norm = (pxx * pxx + pyy * pyy + pzz * pzz + 2.0_f32 * (pxy * pxy + pxz * pxz + pyz * pyz)).sqrt();
-            tau = les::tau_smagorinsky(tau0_f, rho, norm).clamp(0.51_f32, 5.0_f32);
-        }
-        s_rho += sum_f;
-        s_jx += jx + 0.5_f32 * fx;
-        s_jy += jy + 0.5_f32 * fy;
-        s_jz += jz + 0.5_f32 * fz;
-        s_tau += tau;
     }
-    let inv = comptime!(1.0_f32 / nch as f32);
+    if count == 0.0_f32 {
+        count = 1.0_f32;
+        s_tau = tau0_f;
+    }
+    let inv = 1.0_f32 / count;
     let drho = s_rho * inv;
     let rho = 1.0_f32 + drho;
     let ux = s_jx * inv / rho;
@@ -504,6 +515,7 @@ pub fn launch_level_restrict(
     t_f: u64,
     fc: &Handle,
     ff: &Handle,
+    flags_f: &Handle,
     list: &Handle,
     n: u32,
 ) {
@@ -520,6 +532,7 @@ pub fn launch_level_restrict(
                 dim,
                 BufferArg::from_raw_parts(fc.clone(), q * ccfg.cells()),
                 BufferArg::from_raw_parts(ff.clone(), q * fcfg.cells()),
+                BufferArg::from_raw_parts(flags_f.clone(), fcfg.cells()),
                 BufferArg::from_raw_parts(list.clone(), 2 * n as usize),
                 n,
                 fcfg.f_vol[0],
@@ -541,3 +554,4 @@ pub fn launch_level_restrict(
         });
     }
 }
+

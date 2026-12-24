@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use crate::sph::grid::SpatialGrid;
 use crate::sph::kernel::{Kernel, KernelKind};
+use crate::math::{qmul, v3_cross as cross3, v3_dot as dot3};
 
 /// Target fluid+boundary neighbor-pair interactions per CPU thread in SPH steps.
 /// At ~36 neighbors/particle in 3D (~2,200 particles/thread) and ~20 in 2D (~4,000 particles/thread):
@@ -363,26 +364,6 @@ pub struct SphSolver {
 
     // Cached visualization splatting workspace
     splat_cache: Mutex<SplatCache>,
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
 }
 
 #[inline]

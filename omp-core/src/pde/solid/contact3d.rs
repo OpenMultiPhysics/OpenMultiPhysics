@@ -20,6 +20,9 @@
 
 use super::solid2d::Trips;
 use crate::pde::direct::{DirectSolver, Reduction};
+use crate::math::{
+    v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as len3, v3_scale as scale3, v3_sub as sub3,
+};
 
 /// A 3D boundary face on a contact surface (`Tri3` for `Tet4`, `Quad4` for `Hex8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,36 +101,6 @@ pub struct BondedContact3D {
     pub gps: Vec<MortarGp3d>,
     pub slave_nodes: Vec<usize>,
     pub total_area_m2: f64,
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
 }
 
 fn tri_frame(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<([f64; 3], [f64; 3], [f64; 3], [f64; 3])> {

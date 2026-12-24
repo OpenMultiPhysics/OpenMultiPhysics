@@ -12,6 +12,7 @@
 //!   Academic Press (1998).
 
 use std::f64::consts::PI;
+use crate::math::v3_dot as dot3;
 
 /// Optical glass / crystal dispersion & thermo-optic properties.
 #[derive(Debug, Clone, PartialEq)]
@@ -732,11 +733,6 @@ fn intersect_surface(ray: &Ray, s: &OpticalSurface) -> Option<(f64, [f64; 3], [f
     } else {
         None
     }
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]

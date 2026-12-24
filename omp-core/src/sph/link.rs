@@ -14,7 +14,7 @@ use crate::chrono::{FrameRef, Sim};
 use crate::exec::run_with_budget;
 use crate::geom::eval::{EvaluatedPrimitive, case_env, eval_asset_cached};
 use crate::issue::Issue;
-use crate::math::{euler_quat, qrot};
+use crate::math::{euler_quat, qconj, qrot, v3_norm as vec_norm};
 use crate::model::{Component, FnSpec, Project};
 use crate::params::P;
 use crate::sph::defs::{
@@ -94,14 +94,6 @@ fn normalize_akinci_boundary(
             slot.1 = (rho0 / w_sum.max(1e-12)).clamp(psi_lo, psi_hi);
         });
     });
-}
-
-fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
-}
-
-fn vec_norm(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 fn project_pose_to_2d(pos: [f64; 3], quat: [f64; 4], axes: [usize; 3]) -> ([f64; 3], [f64; 4]) {

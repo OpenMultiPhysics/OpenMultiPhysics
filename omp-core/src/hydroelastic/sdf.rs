@@ -27,38 +27,11 @@ use crate::fe::geom::closest_on_tri;
 use rayon::prelude::*;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
+pub use crate::math::{
+    qconj, qmul, v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_scale as scale3, v3_sub as sub3,
+};
 
 // ------------------------------------------------------------------ 3D vector & quaternion helpers
-
-#[inline]
-pub fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-pub fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-pub fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-pub fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
 
 /// Fast 2D Euclidean norm avoiding libm `hypot` PLT/DYLD-stub overhead at engineering scales.
 #[inline(always)]
@@ -73,25 +46,10 @@ pub fn unit3(a: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-pub fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
-}
-
-#[inline]
 pub fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let u = [q[1], q[2], q[3]];
     let t = scale3(cross3(u, v), 2.0);
     add3(add3(v, scale3(t, q[0])), cross3(u, t))
-}
-
-#[inline]
-pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
 }
 
 #[inline]

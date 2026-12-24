@@ -51,6 +51,7 @@ use faer::linalg::solvers::{Solve, SolveLstsq};
 use num_complex::Complex64;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+use crate::math::{v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_sub as sub3};
 
 const GRAVITY_DEFAULT: f64 = 9.80665;
 const RHO_SEA_DEFAULT: f64 = 1025.0;
@@ -1645,31 +1646,6 @@ fn clip_tri_z_le_zero(p: PanelTri, out: &mut Vec<PanelTri>) {
             }
         }
     }
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
 }
 
 #[inline]

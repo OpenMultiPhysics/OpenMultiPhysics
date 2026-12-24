@@ -997,7 +997,9 @@ impl LbmEngine {
 
         let move_res = (|| -> Result<(), String> {
         let cfg = self.cfg;
-        let flip_fix = self.ibb_enabled && !self.ibb_obj_off.contains(&id) && !self.fs && !self.comp.enabled;
+        // Covered / uncovered cells carry the moving-wall term once, with or without curved-wall links
+        // (free-surface and compressible lattices keep their own refill).
+        let flip_fix = !self.fs && !self.comp.enabled;
         let tcfg = self.thermal_cfg();
         let thermal = self.thermal;
         let fs_on = self.fs;

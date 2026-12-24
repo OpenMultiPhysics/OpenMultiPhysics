@@ -11,7 +11,8 @@
 //!      treatment) on `cases::flat_plate`.
 //! 3. **Fluent / CFX `VMFL023` (2D cylinder vortex shedding at Re = 100; gated on `require_lbm()`)**:
 //!    - Strouhal number: Fluent 0.178, CFX 0.167, literature target 0.165.
-//!    - Checked with the cylinder of `cfd_cylinder_2d` in a tunnel 64 D high (D2Q9 LBM, 24 cells per diameter).
+//!    - Checked with the cylinder of `cfd_cylinder_2d` in a tunnel 64 D high (D2Q9 LBM, 24 cells per diameter and the
+//!      default refinement box around the cylinder).
 //! 4. **Fluent `VMFL036` (sphere drag at Re = 100; gated on `require_lbm()` + `skip_if_slow`)**:
 //!    - Fluent C_D = 1.0875 (target 1.0895). Checked via 3D D3Q19 LBM (`cfd_domain`).
 //!
@@ -295,10 +296,11 @@ fn vmfl023_cylinder_re100_strouhal_lbm() {
     measure("strouhal_vs_cfx", st, v23.cfx_strouhal);
     measure("strouhal_vs_fluent", st, v23.fluent_strouhal);
     measure("strouhal_vs_target", st, v23.target_strouhal);
-    // Observed St 0.1676: +0.4 % against CFX (0.167), +1.6 % against the target (0.165) and -5.8 % against Fluent
-    // (0.178, not asserted: the published values themselves spread by 8 %). The shedding period is read from the lift
-    // signal after 4 s, which moves by a fraction of a percent with the lattice noise; limits 1 % (CFX, 2.6x) and 2.5 %
-    // (target, 1.6x). The example's own tunnel (16 D high) gives 0.1689 at 16 cells/D and 0.1700 when the grid is
+    // Observed St 0.1667 with the domain's default refinement box around the cylinder (48 cells/D inside it): -0.2 %
+    // against CFX (0.167), +1.0 % against the target (0.165) and -6.3 % against Fluent (0.178, not asserted: the
+    // published values themselves spread by 8 %); on the 24-cell lattice alone it was 0.1676 (+0.4 %, +1.6 %, -5.8 %).
+    // The shedding period is read from the lift signal after 4 s, which moves by a fraction of a percent with the
+    // lattice noise; limits 1 % (CFX) and 2.5 % (target). The example's own tunnel (16 D high) gives 0.1689 at 16 cells/D and 0.1700 when the grid is
     // refined, 1.1 to 1.8 % above CFX: its blockage, which the staircase wall of the former run happened to offset.
     assert!(rel(st, v23.cfx_strouhal) < 0.01, "St={st:.4} vs CFX {:.3}", v23.cfx_strouhal);
     assert!(rel(st, v23.target_strouhal) < 0.025, "St={st:.4} vs target {:.3}", v23.target_strouhal);
@@ -356,10 +358,11 @@ fn vmfl036_sphere_re100_3d_lbm() {
     );
     measure("sphere_cd_vs_fluent", cd_mean, v36.fluent_cd);
     measure("sphere_cd_vs_target", cd_mean, v36.target_cd);
-    // Observed +9.1 % (Fluent) and +8.9 % (target) with interpolated walls, a sphere tessellated to the lattice and no
-    // subgrid model (cell Reynolds number 8.3, where the automatic setting leaves it off); +10.9 % with the model on
-    // and a coarser sphere, +16.8 % with the staircase wall. The 15 % limit (1.6x) is the allowance for 12 cells/D and
-    // for the 6D cross-section with a prescribed-velocity far field, which confines the flow like a slip tunnel (area
-    // ratio 2.2 %, a few percent of drag); the two do not explain all of the 9 %.
-    assert!(rel(cd_mean, v36.fluent_cd) < 0.15, "sphere C_D={cd_mean:.4} vs Fluent {:.4}", v36.fluent_cd);
+    // Observed +5.1 % (Fluent) and +4.9 % (target) with the domain's default refinement box around the sphere (24
+    // cells/D inside it), interpolated walls, a sphere tessellated to the lattice and no subgrid model (cell Reynolds
+    // number 8.3, where the automatic setting leaves it off). On the 12-cell lattice alone: +9.1 %, +10.9 % with the
+    // model on and a coarser sphere, +16.8 % with the staircase wall. What remains is mostly the 6D cross-section with
+    // a prescribed-velocity far field, which confines the flow like a slip tunnel (area ratio 2.2 %, a few percent of
+    // drag). The limit is 8 % (1.6x).
+    assert!(rel(cd_mean, v36.fluent_cd) < 0.08, "sphere C_D={cd_mean:.4} vs Fluent {:.4}", v36.fluent_cd);
 }

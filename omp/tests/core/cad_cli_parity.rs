@@ -149,7 +149,7 @@ fn cad_runs_through_an_unlisted_operation_and_the_old_short_flag_still_works() {
     assert!(out.is_file());
     // the same report by operation name, and written to a file by --out
     let txt = d.join("report.txt");
-    let by_name = run(&["cad_report", &format!("path={}", s(&urdf)), "--out", s(&txt)]);
+    let by_name = run(&["call", "cad_report", &format!("path={}", s(&urdf)), "--out", s(&txt)]);
     assert_eq!(by_name.code, 0, "{}{}", by_name.stdout, by_name.stderr);
     assert!(std::fs::read_to_string(&txt).unwrap().starts_with("CAD Assembly 'arm' (urdf)"));
 }

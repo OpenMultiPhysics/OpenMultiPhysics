@@ -31,7 +31,8 @@ fn argument_checks_and_caps() {
     assert!(call(&l, "run_optimization", json!({"max_evals": 5000})).unwrap_err().contains("exceeds hard cap 2000"));
     ok(&l, "load_example", json!({"name": MC_MODEL}));
     assert!(call(&l, "run_monte_carlo", json!({"n_samples": 0})).unwrap_err().contains("'n_samples' must be >= 1"));
-    assert!(call(&l, "run_monte_carlo", json!({"n_samples": 5000})).unwrap_err().contains("exceeds cap 2000 for direct solver MC"));
+    // the cap depends on whether the study samples a surrogate or the solver; a count above both is refused
+    assert!(call(&l, "run_monte_carlo", json!({"n_samples": 1_000_000_000u64})).unwrap_err().contains("exceeds cap"));
 }
 
 #[test]

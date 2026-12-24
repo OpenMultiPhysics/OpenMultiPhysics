@@ -1,4 +1,4 @@
-use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling};
+use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling, needs_2d_stabilizer};
 use super::helpers::{
     connected_comp_ifaces, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, per_device_weight_shares,
@@ -504,6 +504,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     "Precise walls are off: voxelized walls are a staircase (first order; about 3 % drag error at 20 cells per diameter)".into(),
                 );
             }
+            if !dp.boolean("regime_blend") {
+                warn(
+                    out,
+                    c.id,
+                    "Smooth speed-regime transition is off: the solver switches abruptly at Ma 0.30 and 2D lattices near tau = 1/2 are not stabilized".into(),
+                );
+            }
             if !free_surface && !is_water && (mi.use_compressible || compressibility_is_forced_comp(&comp_mode)) && p_amb_raw <= 0.0 {
                 err(out, c.id, "ambient static pressure p_amb must be > 0 Pa in compressible mode".into());
             } else if mi.use_compressible && fluid_name == "Custom" && p_amb_raw > 0.0 {
@@ -752,12 +759,18 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 ),
                             );
                         }
+                        let stabilized = dp.boolean("regime_blend") && needs_2d_stabilizer(dim3, mi.use_compressible, tau);
                         if !mi.use_compressible && !dim3 && tau - 0.5 < 0.01 {
+                            let what = if stabilized {
+                                "the subgrid model is switched on as a numerical stabilizer (not a turbulence model); more cells or a smaller reference speed give a better resolved flow"
+                            } else {
+                                "the 2D lattice (no subgrid model) may oscillate or diverge; use more cells or a smaller reference speed"
+                            };
                             warn(
                                 out,
                                 c.id,
                                 format!(
-                                    "lattice relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may oscillate or diverge; use more cells or a smaller reference speed",
+                                    "lattice relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): {what}",
                                     fmt(tau),
                                     fmt(u_lat / nu_lat)
                                 ),

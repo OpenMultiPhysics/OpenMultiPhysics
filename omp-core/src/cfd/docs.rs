@@ -37,6 +37,9 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         ("cfd_domain", "precise_walls") => {
             "Interpolated bounce-back (Bouzidi, Firdaouss and Lallemand, Phys. Fluids 13, 2001) on voxelized solids: the wall sits at its true position inside the cell, second order (drag error about 1.1 % against about 2.8 % with staircase walls at 20 cells across a cylinder). Not available with free surface or the compressible lattice, not used by immersed-boundary objects; thermal walls stay staircase for temperature. Off: every object has half-way (staircase) walls and the model check warns; a body or rotor can also choose its own 'Wall'."
         }
+        ("cfd_domain", "regime_blend") => {
+            "Smooth speed-regime transition: a 2D incompressible lattice with τ − 1/2 < 0.005 switches the subgrid model on as a numerical stabilizer (not a turbulence model); the run log states the solver regime and warns within ±0.03 of Ma 0.30 and 1.20. Objects can leave their speed out of the regime-selecting Mach number with 'Sets the speed regime'. Off: abrupt switch at Ma 0.30, no 2D stabilizer, and the model check warns."
+        }
         ("cfd_domain", "rheology") => "Newtonian or Carreau–Yasuda shear-dependent viscosity model (`RHEOLOGY`).",
         ("cfd_domain", "device") => {
             "Compute device ID as listed in the run log ('omp-cli cfd-devices'). −1 picks the fastest GPU (preferring CUDA over wgpu when both exist)."

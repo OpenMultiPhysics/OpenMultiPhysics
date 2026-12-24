@@ -127,6 +127,9 @@ impl CfdRt {
             put(&d.comp, "LBM time steps", "-", d.steps as f64);
             put(&d.comp, "performance", "MLUPs", d.mlups);
             put(&d.comp, "total fluid mass", "kg", d.total_mass);
+            // solver regime (0 incompressible, 1 compressible) and the Mach number that selects it
+            put(&d.comp, "flow regime", "-", if d.compressible { 1.0 } else { 0.0 });
+            put(&d.comp, "regime Mach number", "-", d.ma_regime);
             if d.ibb_on {
                 put(&d.comp, "precise wall links", "-", d.ibb_links);
                 put(&d.comp, "wall fallback share", "%", d.wall_fallback_percent());

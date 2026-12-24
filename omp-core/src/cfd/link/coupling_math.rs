@@ -151,6 +151,80 @@ pub(super) fn helper_init_viscosity(nu_lat: f64, theta0: f64, compressible: bool
     if compressible { nu_lat / (3.0 * theta0.max(1e-12)) } else { nu_lat }
 }
 
+/// A flow speed [m/s] that selects the solver regime, with its source.
+///
+/// The reference Mach number `Ma_ref = U_ref/c₀` chooses between the incompressible lattice (`Ma < 0.30`) and the
+/// compressible one. The largest speed among the objects that set the regime counts; objects that opt out
+/// (`sets_regime` off) are recorded with their own speed so the run can warn when they would have crossed the threshold.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RegimeSpeed {
+    pub(super) speed: f64,
+    pub(super) who: String,
+    pub(super) excluded: Vec<(String, f64)>,
+}
+
+impl RegimeSpeed {
+    /// Registers the speed `v` of `who`: it enters the regime speed when `sets` holds, else only the exclusion list.
+    pub(super) fn add(&mut self, who: &str, v: f64, sets: bool) {
+        let v = v.abs();
+        if sets {
+            if self.who.is_empty() || v > self.speed {
+                self.speed = v;
+                self.who = who.to_string();
+            }
+        } else {
+            self.excluded.push((who.to_string(), v));
+        }
+    }
+}
+
+/// Mach numbers at which the solver changes: incompressible to compressible, transonic to supersonic.
+pub(super) const REGIME_SWITCHES: [f64; 2] = [0.30, 1.20];
+/// Distance in Mach number from a switch within which the run warns.
+pub(super) const REGIME_WARN_MARGIN: f64 = 0.03;
+
+/// The regime switch (one of [`REGIME_SWITCHES`]) nearest to `ma`, and the distance to it.
+pub(super) fn nearest_regime_switch(ma: f64) -> (f64, f64) {
+    let (mut best, mut dist) = (REGIME_SWITCHES[0], f64::INFINITY);
+    for &e in &REGIME_SWITCHES {
+        if (ma - e).abs() < dist {
+            best = e;
+            dist = (ma - e).abs();
+        }
+    }
+    (best, dist)
+}
+
+/// The regime switch that `ma` lies within [`REGIME_WARN_MARGIN`] of, if any.
+pub(super) fn regime_switch_close(ma: f64) -> Option<f64> {
+    let (e, d) = nearest_regime_switch(ma);
+    (d <= REGIME_WARN_MARGIN + 1e-12).then_some(e)
+}
+
+/// Names of the solvers on the two sides of a regime switch (below, above).
+pub(super) fn regime_switch_sides(switch: f64) -> (&'static str, &'static str) {
+    if switch < 0.5 {
+        ("incompressible LBM", "compressible ideal-gas LBM (transonic)")
+    } else {
+        ("compressible transonic", "compressible supersonic (D3Q27 upgrade, supersonic outflow, no startup ramp)")
+    }
+}
+
+/// Collision kernel the helper uses on the compressible lattice: the finite-volume MUSCL-HLLC mode for cold lattices
+/// (`θ₀ ≤ 0.08`), else the hybrid LBM with regularized projection.
+pub(super) fn compressible_kernel(theta0: f64) -> &'static str {
+    if theta0 <= 0.08 { "MUSCL-HLLC finite volume" } else { "hybrid LBM with regularized projection" }
+}
+
+/// Relaxation-time floor `τ − ½` below which a 2D incompressible lattice gets the subgrid model as a stabilizer (the 3D
+/// lattice always has it).
+pub(super) const TAU_FLOOR_2D: f64 = 0.005;
+
+/// Whether the 2D stability floor applies: 2D lattice, incompressible, `τ − ½ < 0.005`.
+pub(super) fn needs_2d_stabilizer(dim3: bool, compressible: bool, tau: f64) -> bool {
+    !dim3 && !compressible && tau - 0.5 < TAU_FLOOR_2D
+}
+
 /// Selects `omp-lbm` `INIT fp=` precision from the component choice, dimension, and strictly
 /// RT-gated fast mode. Explicit `FP32` locks always win; `rt_fast == false` preserves bit-identical
 /// defaults (`FP32` in 2D, `FP16S` in 3D); `rt_fast == true` auto-selects `FP16S` whenever `FP32`
@@ -1966,5 +2040,41 @@ mod interface_arithmetic_tests {
         // the plane Poiseuille mismatch of the old value: 3·θ₀ too small for θ₀ = 0.0376
         let old = helper_effective(0.01, 0.0376, true);
         assert!((old / 0.01 - 3.0 * 0.0376).abs() < 1e-12);
+    }
+
+    #[test]
+    fn regime_speed_takes_the_largest_setting_object_and_records_the_others() {
+        let mut r = RegimeSpeed::default();
+        r.add("free stream", 20.0, true);
+        r.add("Rotor", 90.0, true);
+        r.add("Jet", 250.0, false);
+        r.add("Body", 40.0, true);
+        assert_eq!(r.speed, 90.0);
+        assert_eq!(r.who, "Rotor");
+        assert_eq!(r.excluded, vec![("Jet".to_string(), 250.0)]);
+        // nothing sets it: zero speed, no source
+        let mut q = RegimeSpeed::default();
+        q.add("Jet", 250.0, false);
+        assert_eq!(q.speed, 0.0);
+        assert!(q.who.is_empty());
+    }
+
+    #[test]
+    fn regime_switch_margin_and_stabilizer_floor() {
+        assert_eq!(regime_switch_close(0.31), Some(0.30));
+        assert_eq!(regime_switch_close(0.27), Some(0.30));
+        assert_eq!(regime_switch_close(0.20), None);
+        assert_eq!(regime_switch_close(1.18), Some(1.20));
+        assert_eq!(regime_switch_close(0.75), None);
+        let (e, d) = nearest_regime_switch(0.25);
+        assert!((e - 0.30).abs() < 1e-12 && (d - 0.05).abs() < 1e-12);
+        assert_eq!(nearest_regime_switch(1.0).0, 1.20);
+        // 2D, incompressible, τ − 1/2 < 0.005 only
+        assert!(needs_2d_stabilizer(false, false, 0.5049));
+        assert!(!needs_2d_stabilizer(false, false, 0.5051));
+        assert!(!needs_2d_stabilizer(true, false, 0.5001));
+        assert!(!needs_2d_stabilizer(false, true, 0.5001));
+        assert_eq!(compressible_kernel(0.0376), "MUSCL-HLLC finite volume");
+        assert_eq!(compressible_kernel(0.2), "hybrid LBM with regularized projection");
     }
 }

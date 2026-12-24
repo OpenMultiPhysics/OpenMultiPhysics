@@ -654,6 +654,8 @@ struct Dom {
     t0_stag_k: f64,
     /// reference Mach number Ma_ref = U_ref / c₀ [-] and latest extrema across fluid cells / probes
     ma_ref: f64,
+    /// Mach number that selects the solver regime (the reference Mach number without the objects that opt out) [-]
+    ma_regime: f64,
     /// precise walls (interpolated bounce-back) are on in the helper, and the curved-wall link count and the links that
     /// fell back to the staircase (`IBB STATS`)
     ibb_on: bool,

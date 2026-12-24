@@ -160,6 +160,8 @@ define_params! {
             .help("LBM time steps between two placements of moving bodies and rotors inside a Run Setup step (propeller examples typically use 4). Bodies at rest (unwired, or wired to a body that holds still) are voxelized once, and the force of every body is averaged over every LBM step, so this setting does not change the force of a resting body."),
         precise_walls: boolean("Precise walls (interpolated bounce-back)", "Numerics", true)
             .help("Voxelized solids (bodies, resolved rotor blades) get walls at their true position inside the cell: the link between a fluid cell and a solid cell uses the distance to the exact surface (linear interpolated bounce-back of Bouzidi, Firdaouss and Lallemand, Phys. Fluids 13, 2001; the force on the solid is the momentum of the reflected populations), instead of a wall half-way along every link (voxel staircase, first order). Measured effect: with 20 cells across a cylinder the drag error drops from about 2.8 % to about 1.1 % (second order instead of first). Limits: not available with free surface or the compressible lattice (those keep staircase walls; the log says so), not for immersed-boundary objects (their markers are the wall), and thermal walls stay staircase for temperature. Needs a current omp-lbm helper (several GPUs only with the newest). Per object, 'Wall' of a body or rotor can switch it back to the staircase; with this off every object is a staircase and the model check warns."),
+        regime_blend: boolean("Smooth speed-regime transition", "Numerics", true)
+            .help("Stabilizes the changes of the flow solver with speed: a 2D lattice whose relaxation time comes close to 1/2 (τ − 1/2 < 0.005, high cell Reynolds number) switches the subgrid (Smagorinsky–Lilly) model on, as the 3D lattice always has it: a numerical stabilizer, not a turbulence model. The run log also states the speed regime (incompressible below Ma 0.30, compressible above, the reference Mach number and which object sets it) and warns when the reference Mach number is within ±0.03 of a switch (0.30 and 1.20), where a small change of the speed changes the solver. Per object, 'Sets the speed regime' can leave a fast object out of the Mach number that selects the regime. Off: the solver switches abruptly at Ma 0.30 and 2D lattices near τ = 1/2 are not stabilized (model check warning)."),
         precision: choice("Precision", "Numerics", PRECISIONS, PRECISIONS[0])
             .help("Distribution-function storage precision (`omp-lbm`): Automatic uses FP32 in 2D and FP16S (16-bit shifted) in 3D; FP32 avoids half-precision dynamic range limits at twice the DDF memory."),
         device: int("Compute device (−1: fastest)", "Numerics", -1)
@@ -235,6 +237,8 @@ define_params! {
             .help("Fraction of the new fluid loads applied at each exchange (the rest: the previous loads). 1 = no relaxation (recommended). Light structures in a dense fluid (water) make the staggered coupling unstable (added-mass effect): the run log estimates the added mass and says when; use the domain's 'Coupling iterations' (strong coupling) for them. Relaxation is no cure on the lattice: it holds only below 2/(1 + k₀/m) (k₀ the added mass the lattice delivers within one exchange), lags the loads and excites the box's acoustic modes. Not used with strong coupling."),
         u_max: num("Highest surface speed expected", "Coupling", "m/s", 0.0)
             .help("Fastest speed of the body's surface relative to the box (spinning FE blades: tip speed). It raises the domain's automatic reference speed (0: not considered)."),
+        sets_regime: boolean("Sets the speed regime", "Coupling", true)
+            .help("The highest surface speed above enters the reference Mach number that selects the flow solver of the domain (incompressible below Ma 0.30, compressible above). Off: this body's speed does not enter that Mach number (a slow bulk flow with one fast part keeps its solver), but it still sets the lattice velocity and time step as before; the run warns when the body's own Mach number exceeds 0.30 while it is left out. Needs 'Reference speed' automatic and the domain's 'Smooth speed-regime transition' on."),
         wall: choice("Wall", "Coupling", WALL_MODES, WALL_MODES[0])
             .when("coupling", &COUPLINGS[..1])
             .when("source", &BODY_SOURCES[..2])
@@ -290,6 +294,8 @@ define_params! {
             .help("Log-law slip velocity at the blade markers where the first cells are outside the viscous sublayer (see CFD Immersed Body)."),
         rpm_max: num("Top speed expected", "Drive", "rpm", 8000.0)
             .help("Sets the LBM time step (resolved blades: the blade tip speed; actuator disk: the slipstream speed); keep it above the highest speed reached."),
+        sets_regime: boolean("Sets the speed regime", "Drive", true)
+            .help("The tip speed (blade tip speed with the axial inflow for resolved and immersed-boundary blades, slipstream speed for the actuator disk) enters the reference Mach number that selects the flow solver of the domain. Off: it does not (the lattice velocity and time step still follow it); the run warns when the rotor's own tip Mach number exceeds 0.30 while it is left out. Needs 'Reference speed' automatic and the domain's 'Smooth speed-regime transition' on."),
         wall: choice("Wall", "Geometry", WALL_MODES, WALL_MODES[0])
             .when("model", &ROTOR_MODELS[1..2])
             .help("Wall of the voxelized blades: 'Domain setting' follows the domain's 'Precise walls' (on: interpolated bounce-back, second order), 'Precise (interpolated)' asks for it (the domain switch off wins and the run warns), 'Voxel staircase' keeps this rotor's blades with half-way walls (first order). Actuator disks and immersed-boundary blades do not use it."),
@@ -320,6 +326,9 @@ define_params! {
         momentum: boolean("Jet momentum", "Flow", true)
             .when("mode", &INLET_MODES[0..1])
             .help("The gas enters with the momentum ṁ·u of the jet (along the inward normal of the face); off: at rest (a diffuse source)."),
+        sets_regime: boolean("Sets the speed regime", "Flow", true)
+            .when("mode", &INLET_MODES[0..1])
+            .help("The jet speed ṁ/(ρ·A) of this inlet (only with its own mass flow, not when the gas network feeds it) enters the reference Mach number that selects the flow solver of the domain. Off: it does not (the lattice velocity and time step still follow it); the run warns when the jet's own Mach number exceeds 0.30 while it is left out. Needs 'Reference speed' automatic and the domain's 'Smooth speed-regime transition' on."),
         flow: func("Mass flow (gas interface open)", "Flow", "t [s]", "kg/s", FnSpec::Const { v: 1e-3 })
             .when("mode", &INLET_MODES[0..1])
             .help("Prescribed gas mass flow rate entering the domain over time when the 'gas' interface is unwired."),

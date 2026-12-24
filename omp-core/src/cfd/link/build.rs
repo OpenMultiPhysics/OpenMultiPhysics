@@ -1,4 +1,7 @@
-use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling, helper_init_viscosity, resolve_init_fp_with_comp};
+use super::coupling_math::{
+    MachRegimeInfo, RegimeSpeed, comp_lattice_scaling, compressible_kernel, helper_init_viscosity, nearest_regime_switch,
+    needs_2d_stabilizer, regime_switch_close, regime_switch_sides, resolve_init_fp_with_comp,
+};
 use super::helpers::{
     asset_to_cfd_geom, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
@@ -238,6 +241,11 @@ pub(crate) fn build(
             }
         };
         let body_detailed = |mp: &P| detailed(&fsi_mode, mp.choice("coupling") == COUPLINGS[1]);
+        // speed regime: the objects' speeds enter the Mach number that selects the solver unless they opt out
+        // ('Smooth speed-regime transition' off: every object counts, as before)
+        let regime_blend = dom_p.regime_blend;
+        let sets_regime = |mp: &P| !regime_blend || mp.boolean("sets_regime");
+        let mut reg = RegimeSpeed::default();
         // peak free-stream speed (also used to compute Ma_inf for supersonic outflow / startup ramp)
         let u_free_peak = {
             let ns = 2000;
@@ -255,6 +263,7 @@ pub(crate) fn build(
             let ns = 2000;
             let u_free = u_free_peak;
             u_ref = u_ref.max(u_free);
+            reg.add("the free stream", u_free, true);
             for m in members.iter().filter(|c| c.kind == "cfd_rotor") {
                 let mp = P { comp: m, project, case };
                 let r = 0.5 * mp.num("diameter")?;
@@ -268,19 +277,24 @@ pub(crate) fn build(
                         rpm = rpm.max(f.eval(st.t_end * i as f64 / ns as f64).abs());
                     }
                 }
-                if rotor_model(&mp) != ROTOR_MODELS[0] {
+                let u_rotor = if rotor_model(&mp) != ROTOR_MODELS[0] {
                     // resolved blades: the tip speed with the axial inflow
-                    u_ref = u_ref.max((rpm * PI / 30.0 * r).hypot(u_free));
+                    (rpm * PI / 30.0 * r).hypot(u_free)
                 } else {
                     // actuator disk: the slipstream (≈ twice the induced velocity of a hovering rotor, C_T ≈ 0.1)
-                    u_ref = u_ref.max(u_free + 0.6 * rpm / 60.0 * 2.0 * r);
-                }
+                    u_free + 0.6 * rpm / 60.0 * 2.0 * r
+                };
+                u_ref = u_ref.max(u_rotor);
+                reg.add(&m.name, u_rotor, sets_regime(&mp));
             }
             for m in members
                 .iter()
                 .filter(|c| c.kind == "cfd_body" && P { comp: c, project, case }.choice("source") != BODY_SOURCES[2])
             {
-                u_ref = u_ref.max(P { comp: m, project, case }.num("u_max")?.abs());
+                let mp = P { comp: m, project, case };
+                let u_body = mp.num("u_max")?.abs();
+                u_ref = u_ref.max(u_body);
+                reg.add(&m.name, u_body, sets_regime(&mp));
             }
             // the jets of inlets with their own mass flow, ṁ/(ρ·A) at the opening (inlets fed by the gas network: their flow
             // is not known before the run)
@@ -303,6 +317,7 @@ pub(crate) fn build(
                     md = md.max(f.eval(st.t_end * i as f64 / ns as f64).abs());
                 }
                 u_ref = u_ref.max(md / (rho * area));
+                reg.add(&m.name, md / (rho * area), sets_regime(&mp));
             }
             for m in members
                 .iter()
@@ -313,6 +328,7 @@ pub(crate) fn build(
                 let period = mp.num("wave_period")?;
                 if amp > 0.0 && period > 0.0 {
                     u_ref = u_ref.max(2.0 * PI * amp / period);
+                    reg.add(&m.name, 2.0 * PI * amp / period, true);
                 }
             }
             if let Some(m) = members.iter().find(|c| {
@@ -324,16 +340,21 @@ pub(crate) fn build(
             }
             if buoy {
                 u_ref = u_ref.max((norm(g_dom) * beta * dt_buoy * longest).sqrt());
+                reg.add("buoyancy", (norm(g_dom) * beta * dt_buoy * longest).sqrt(), true);
             }
             if free_surface && norm(g_dom) > 0.0 {
                 u_ref = u_ref.max((norm(g_dom) * longest).sqrt());
+                reg.add("gravity of the free surface", (norm(g_dom) * longest).sqrt(), true);
             }
             if u_ref <= 0.0 {
                 u_ref = 1.0;
+                reg.add("the default speed", 1.0, true);
                 cx.log.push(format!("{name}: no free stream, rotor, inlet or buoyancy sets the flow speed: reference speed 1 m/s (set 'Reference speed' for the flow you expect)"));
             }
+        } else {
+            reg.add("the given reference speed", u_ref, true);
         }
-        let mach_info = MachRegimeInfo::evaluate(
+        let mach_all = MachRegimeInfo::evaluate(
             &dom_p.fluid,
             &dom_p.compressibility,
             dom_p.gamma,
@@ -343,6 +364,25 @@ pub(crate) fn build(
             free_surface,
             rheo_cy,
         );
+        // the solver regime follows the speeds of the objects that set it; the lattice scaling keeps the whole reference
+        // speed. Without exclusions both Mach numbers are the same.
+        let mach_reg = if reg.speed < u_ref {
+            MachRegimeInfo::evaluate(
+                &dom_p.fluid,
+                &dom_p.compressibility,
+                dom_p.gamma,
+                t0,
+                cp,
+                reg.speed,
+                free_surface,
+                rheo_cy,
+            )
+        } else {
+            mach_all
+        };
+        let mut mach_info = mach_all;
+        mach_info.use_compressible = mach_reg.use_compressible;
+        mach_info.regime = mach_reg.regime;
         let use_comp = mach_info.use_compressible;
         let ma_inf = if mach_info.c0 > 0.0 { u_free_peak / mach_info.c0 } else { 0.0 };
         let p_amb = dom_p.p_amb;
@@ -455,6 +495,8 @@ pub(crate) fn build(
         let tau = if use_comp { nu_lat / theta0.max(1e-12) + 0.5 } else { 3.0 * nu_lat + 0.5 };
         // the viscosity argument of `INIT` in the helper's convention (τ₀ = 3·ν + ½, compressible μ₀ = (τ₀ − ½)·θ₀)
         let nu_init = helper_init_viscosity(nu_lat, theta0, use_comp);
+        // 2D stability floor: the subgrid model (on by default in 3D) near τ = ½
+        let stab_2d = regime_blend && needs_2d_stabilizer(dim3, use_comp, tau);
         let alpha = k / (rho * cp);
         let (alpha_lat, beta_lat) = if thermal_on_lbm { (alpha * dt / (dx * dx), beta * t_span) } else { (0.0, 0.0) };
         // `omp-lbm` relaxes its D2Q5/D3Q7 temperature DDFs with τ_T = 2·α + 1/2, where c_s² = 1/4 gives
@@ -488,7 +530,9 @@ pub(crate) fn build(
         if !use_comp && tau > 1.2 {
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is large: the walls of the single-relaxation-time lattice lose accuracy (wall shear and drag too low, about −13 % at τ = 1.5); use a smaller lattice velocity (τ ≈ 0.93 is best)", fmt(tau)));
         }
-        if !use_comp && !dim3 && tau - 0.5 < 0.01 {
+        if stab_2d {
+            cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the subgrid model (les=1) is switched on in the 2D lattice as a numerical stabilizer near τ = 1/2, not as a turbulence model", fmt(tau), fmt(u_lat / nu_lat)));
+        } else if !use_comp && !dim3 && tau - 0.5 < 0.01 {
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may become unstable; use more cells or a smaller reference speed", fmt(tau), fmt(u_lat / nu_lat)));
         }
         if !dim3 && thermal_on_lbm && 4.0 * alpha_lat < 0.005 {
@@ -497,6 +541,50 @@ pub(crate) fn build(
                 fmt(4.0 * alpha_lat + 0.5),
                 fmt(alpha_lat)
             ));
+        }
+        // speed regime: which solver the reference Mach number selects, and how close it is to a switch
+        let regime_switchable = !mach_info.is_water
+            && !free_surface
+            && !rheo_cy
+            && compressibility_is_auto(&dom_p.compressibility);
+        if regime_blend {
+            let ma_reg = mach_reg.ma_ref;
+            let (edge, margin) = nearest_regime_switch(ma_reg);
+            let solver = if use_comp {
+                format!("compressible ({})", compressible_kernel(theta0))
+            } else {
+                "incompressible LBM".to_string()
+            };
+            let who = if reg.who.is_empty() { "the free stream" } else { reg.who.as_str() };
+            cx.log.push(format!(
+                "{name}: flow regime: {solver}, Ma_ref = {} (set by {who}), threshold {}, margin {}{}",
+                fmt(ma_reg),
+                fmt(edge),
+                fmt(margin),
+                if regime_switchable { "" } else { " (the fluid or 'Compressibility' fixes the solver: no switch)" }
+            ));
+            if regime_switchable && let Some(e) = regime_switch_close(ma_reg) {
+                let (below, above) = regime_switch_sides(e);
+                cx.log.push(format!(
+                    "{name}: warning: the reference Mach number {} is within 0.03 of the regime switch at Ma {}: below it the solver is {below}, above it {above}; a small change of the speed changes the solver (set 'Reference speed' or 'Compressibility' to fix it)",
+                    fmt(ma_reg),
+                    fmt(e)
+                ));
+            }
+            if regime_switchable && mach_info.c0 > 0.0 {
+                for (obj, v) in &reg.excluded {
+                    let ma_own = v / mach_info.c0;
+                    if ma_own > 0.3 {
+                        cx.log.push(format!(
+                            "{name}: warning: {obj} reaches Ma {} (speed {} m/s) but 'Sets the speed regime' is off, so it is left out of the Mach number that selects the solver (Ma {}): the {} solver runs although this object flows at Ma above 0.30",
+                            fmt(ma_own),
+                            fmt(*v),
+                            fmt(ma_reg),
+                            if use_comp { "compressible" } else { "incompressible" }
+                        ));
+                    }
+                }
+            }
         }
         let follow = mech_interfaces.get(&(d.id, "follow".to_string())).and_then(|f| f.body_id()).filter(|b| *b >= 0);
         let (center, follow) = match follow {
@@ -574,6 +662,9 @@ pub(crate) fn build(
         }
         if free_surface {
             init_cmd.push_str(" fs=1");
+        }
+        if stab_2d {
+            init_cmd.push_str(" les=1");
         }
         // precise walls (interpolated bounce-back): `omp-lbm` with `ibb=2` takes it on `INIT` on one or several
         // sub-domains and switches single objects with `IBB OBJ`; a helper without that flag knows `IBB 1` on a single
@@ -1135,6 +1226,7 @@ pub(crate) fn build(
             theta_stag: mach_info.theta_stag,
             t0_stag_k: mach_info.t0_stag_k,
             ma_ref: mach_info.ma_ref,
+            ma_regime: mach_reg.ma_ref,
             ibb_on: false,
             ibb_links: 0.0,
             ibb_fallbacks: 0.0,

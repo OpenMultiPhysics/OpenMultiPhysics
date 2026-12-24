@@ -442,6 +442,8 @@ pub struct LbmEngine {
     /// Exchange pairs of the `slip` faces (`crate::kernels::slip`) and their number.
     slip_pairs: Option<Handle>,
     slip_n: u32,
+    /// Host copy of the exchange pairs, ordered by their first cell (to redo the pairs a move changes).
+    slip_host: Vec<u32>,
     /// Sum the per-link defect even where the correction does not run (level lattices: their mass bookkeeping).
     pub(super) ibb_track_defect: bool,
     /// State of the curved-wall mass correction at `SAVE`, and after `RESTORE` until the links are uploaded again.

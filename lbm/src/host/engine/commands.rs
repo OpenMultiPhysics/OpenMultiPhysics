@@ -490,6 +490,7 @@ impl LbmEngine {
             ibb_mass: true,
             slip_pairs: None,
             slip_n: 0,
+            slip_host: Vec::new(),
             ibb_track_defect: false,
             ibb_fix_saved: None,
             ibb_fix_pending: None,
@@ -718,6 +719,7 @@ impl LbmEngine {
         let slip = [0, 1, 2, 3, 4, 5].map(|f| self.face_active(f) && self.faces[f].kind == FaceType::Slip);
         self.slip_pairs = None;
         self.slip_n = 0;
+        self.slip_host = Vec::new();
         if !slip.iter().any(|&s| s) {
             return Ok(());
         }
@@ -743,6 +745,7 @@ impl LbmEngine {
             }
             self.slip_pairs = Some(h);
             self.slip_n = n as u32;
+            self.slip_host = pairs;
         }
         Ok(())
     }

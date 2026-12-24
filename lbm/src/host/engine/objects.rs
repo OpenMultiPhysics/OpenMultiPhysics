@@ -6,9 +6,11 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, EQUIL_EXTRA_MASK, EQUIL_FACE_SHIFT, EQUIL_FARFIELD,
+    CELL_EQUIL, CELL_FLUID, CELL_SLIP_LAYER, CELL_SOLID, CELL_TEMP_FIXED, EQUIL_EXTRA_MASK, EQUIL_FACE_SHIFT,
+    EQUIL_FARFIELD,
     EQUIL_PRESS_OUTLET, EQUIL_SUPERSONIC_OUTFLOW, EQUIL_VEL_INLET, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK,
-    MASK_BOUNDARY, OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_WALL_FACE, POROUS_MASK,
+    MASK_BOUNDARY, OWNER_FARFIELD_FACE, OWNER_MAX_OBJECT_ID, OWNER_NONE, OWNER_SLIP_FACE, OWNER_WALL_FACE,
+    POROUS_MASK,
     is_fluid_or_moving,
 };
 use crate::gpu::staging::HostStaging;
@@ -783,7 +785,8 @@ impl LbmEngine {
                 stolen.entry(prev_owner).or_default().insert(n);
             }
             self.host_owner[nu] = id;
-            self.host_flags[nu] = (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED)) | CELL_SOLID;
+            self.host_flags[nu] =
+                (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED | CELL_SLIP_LAYER)) | CELL_SOLID;
             cells.push(n);
             let (cx, cy, cz) = coords(n, self.cfg.nx, self.cfg.ny);
             if !on_closed_face(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, cx, cy, cz) {
@@ -1305,7 +1308,8 @@ impl LbmEngine {
                     self.host_flags[nu] =
                         (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED | FS_MASK)) | CELL_SOLID;
                 } else {
-                    self.host_flags[nu] = (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED)) | CELL_SOLID;
+                    self.host_flags[nu] =
+                        (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED | CELL_SLIP_LAYER)) | CELL_SOLID;
                 }
                 let (cx, cy, cz) = coords(n, cfg.nx, cfg.ny);
                 let u_new = wall_velocity_at(&self.faces, cfg.nx, cfg.ny, cfg.nz, cx, cy, cz, c_new, v_new, w_new);
@@ -1867,6 +1871,30 @@ impl LbmEngine {
                         })?;
                     }
                 }
+                if self.slip_pairs.is_some() {
+                    // Redo the slip-face exchange of the last step on the pairs whose cells changed: the populations
+                    // a refilled cell sent into a slip layer reach its mirror partners, a cell next to a covered one
+                    // gets its own back. The other pairs keep what the last step left (curved-wall mass corrections
+                    // included).
+                    let changed: Vec<u32> = evk.iter().map(|&k| cl[k]).collect();
+                    let dims = [cfg.nx, cfg.ny, cfg.nz];
+                    let sub = crate::kernels::slip::slip_pairs_touching(&self.slip_host, dims, &changed);
+                    let n_sub = sub.len() / crate::kernels::slip::SLIP_PAIR_STRIDE;
+                    if n_sub > 0 {
+                        let d_sub = HostStaging::upload_slice(client, &sub);
+                        run_kernel("launch_slip_exchange(move)", || {
+                            crate::kernels::slip::launch_slip_exchange(
+                                client,
+                                cfg,
+                                t_flow.wrapping_sub(1),
+                                &gpu.fi,
+                                &gpu.flags,
+                                &d_sub,
+                                n_sub as u32,
+                            );
+                        })?;
+                    }
+                }
                 run_kernel("launch_classify_moving_cells", || {
                     launch_classify_moving_cells(client, cfg, &gpu.flags, &gpu.u);
                 })?;
@@ -2376,7 +2404,7 @@ impl LbmEngine {
         for n in prev_keys {
             let nu = n as usize;
             if self.host_owner[nu] > OWNER_MAX_OBJECT_ID {
-                self.host_flags[nu] &= !(MASK_BOUNDARY | CELL_TEMP_FIXED);
+                self.host_flags[nu] &= !(MASK_BOUNDARY | CELL_TEMP_FIXED | CELL_SLIP_LAYER);
                 self.host_owner[nu] = OWNER_NONE;
             }
         }
@@ -2446,6 +2474,37 @@ impl LbmEngine {
                 continue;
             }
             let fc = self.faces[f];
+            if fc.kind == FaceType::Slip {
+                // a solid layer at rest that objects may cover; a wall layer of another face keeps the corner
+                for_face_layer(f, 0, nx, ny, nz, |nu| {
+                    let prev_owner = self.host_owner[nu];
+                    if prev_owner == OWNER_WALL_FACE {
+                        return;
+                    }
+                    let flag = CELL_SOLID | CELL_SLIP_LAYER;
+                    self.face_backup.insert(
+                        nu as u32,
+                        FaceCellBackup {
+                            owner_kind: OWNER_SLIP_FACE,
+                            flags: flag,
+                            rho: 1.0,
+                            u: [0.0; 3],
+                            temp: fc.temp,
+                        },
+                    );
+                    if prev_owner <= OWNER_MAX_OBJECT_ID {
+                        return;
+                    }
+                    self.host_owner[nu] = OWNER_SLIP_FACE;
+                    self.host_flags[nu] =
+                        (self.host_flags[nu] & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED)) | flag;
+                    rho[nu] = 1.0;
+                    u[nu] = 0.0;
+                    u[n_cells + nu] = 0.0;
+                    u[2 * n_cells + nu] = 0.0;
+                });
+                continue;
+            }
             for_face_layer(f, 0, nx, ny, nz, |nu| {
                 let prev_owner = self.host_owner[nu];
                 if prev_owner <= OWNER_MAX_OBJECT_ID {
@@ -2469,8 +2528,9 @@ impl LbmEngine {
                     },
                 );
                 self.host_owner[nu] = OWNER_WALL_FACE;
-                self.host_flags[nu] =
-                    (self.host_flags[nu] & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED)) | wall_flag;
+                self.host_flags[nu] = (self.host_flags[nu]
+                    & !(MASK_BOUNDARY | EQUIL_EXTRA_MASK | CELL_TEMP_FIXED | CELL_SLIP_LAYER))
+                    | wall_flag;
                 rho[nu] = 1.0;
                 u[nu] = fc.ux;
                 u[n_cells + nu] = fc.uy;

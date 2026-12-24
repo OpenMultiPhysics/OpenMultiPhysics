@@ -21,7 +21,8 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK, MASK_BOUNDARY,
+    CELL_EQUIL, CELL_FLUID, CELL_MOVING, CELL_SLIP_LAYER, CELL_SOLID, FS_FLUID, FS_GAS, FS_INTERFACE, FS_MASK,
+    MASK_BOUNDARY,
 };
 use crate::kernels::compressible::{comp_speed2, comp_w_theta};
 use crate::kernels::core::{
@@ -521,7 +522,8 @@ pub fn force_cells_kernel<F: Float>(
 /// they turn into at the next-but-one step (the in-place streaming leaves them in the solid cell for
 /// one step). Without `transit` it counts nothing: on curved-wall links the populations sent into the
 /// wall are reflected within the same step (the fluid cell already holds the reflection), so the copy
-/// left in the solid cell is never read again.
+/// left in the solid cell is never read again. The layer cells of a free-slip face (`CELL_SLIP_LAYER`) count
+/// nothing either: the slip exchange (`crate::kernels::slip`) has delivered what was sent into them.
 #[cube(launch_unchecked)]
 pub fn pool_cells_kernel<F: Float>(
     fi: &[F],
@@ -603,7 +605,10 @@ pub fn pool_cells_kernel<F: Float>(
                 py += cy * f_mom;
                 pz += cz * f_mom;
             }
-        } else if comptime!(transit) && bo == comptime!(CELL_SOLID) {
+        } else if comptime!(transit)
+            && bo == comptime!(CELL_SOLID)
+            && (flags[cn] & comptime!(CELL_SLIP_LAYER)) == 0u32
+        {
             let j = lattice_neighbor_indices_linear(cn, nx, ny, nz, lattice);
             let uwx = u[cn];
             let uwy = u[n_cells_tot + cn];
@@ -2061,7 +2066,9 @@ fn esoteric_slot_u32(i: u32, #[comptime] parity: bool) -> u32 {
 /// `q >= 1/2` interpolates between the two post-collision populations of `fluid_cell` and needs no
 /// second node. When `q < 1/2` and the second node is not fluid (a gap of one cell, a sharp edge),
 /// the link falls back to halfway bounce-back, which places the wall `1/2 - q` too far from the
-/// fluid cell on that link only.
+/// fluid cell on that link only. A second node in the layer of a free-slip face counts as fluid: the population it
+/// sends toward `fluid_cell` is the mirror image that the slip exchange (`crate::kernels::slip`), run before this
+/// kernel, has already placed in that slot.
 ///
 /// Runs at `parity = (t_cur + 1) & 1` right after `collide_and_stream_kernel(t_cur)` so all reads
 /// hit fluid-originating post-collision slots while writes hit only the solid-to-fluid incoming
@@ -2160,7 +2167,9 @@ pub fn curved_wall_ibb_kernel<F: Float>(
 
                 let xff = ((bz as usize) * ny_u + (by as usize)) * nx_u + (bx as usize);
                 let xff_bo = flags[xff] & comptime!(MASK_BOUNDARY);
-                let xff_fluid = xff_bo == comptime!(CELL_FLUID) || xff_bo == comptime!(CELL_MOVING);
+                let xff_fluid = xff_bo == comptime!(CELL_FLUID)
+                    || xff_bo == comptime!(CELL_MOVING)
+                    || (flags[xff] & comptime!(CELL_SLIP_LAYER)) != 0u32;
                 if q >= 0.5_f32 {
                     // Single-node branch: both populations live at `fluid_cell`.
                     let idx_in_xf_opp = if dir_odd { xf + slot_opp } else { xff + slot_opp };

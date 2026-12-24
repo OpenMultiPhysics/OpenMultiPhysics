@@ -5,7 +5,7 @@
 //! Krueger et al., *The Lattice Boltzmann Method*, Springer 2017, sec. 5.3.3). A symmetry plane through the middle of
 //! a plane Poiseuille channel leaves the half-channel solution equal to that half of the full channel; a uniform
 //! stream parallel to a slip face is an exact steady solution; a body cut by a symmetry plane feels half the drag of
-//! the whole body and no lift across the plane.
+//! the whole body and no lift across the plane, at rest and moving along the plane.
 //!
 //! Cases and measured values (protocol client, FP32):
 //! * Uniform stream u0 = 0.05 along x, periodic x. D2Q9 with slip y faces, 32 x 24, 1e4 steps: largest deviation of
@@ -17,11 +17,21 @@
 //!   one 2.7e-5 (H = 16) and 1.6e-5 (H = 32) of the centre velocity; error against the parabola: full 2.04e-3 and
 //!   5.76e-4, half 2.07e-3 and 5.92e-4 (the half channel has the error of the full channel with twice its cells).
 //! * Cylinder at Re 20 (D = 16, far-field inlet and outlet, 24 D x 8 D box with slip lateral faces): full C_D
-//!   2.50975 (curved walls), C_L 4e-9; far-field lateral faces instead of slip: C_D 2.52605 (+0.65 %).
+//!   2.50977 (curved walls), C_L 3e-7; far-field lateral faces instead of slip: C_D 2.52605 (+0.65 %). Half box
+//!   (4 D, the axis on the lower slip face): twice the half drag equals the full drag to 8e-8 (curved walls) and 4e-8
+//!   (staircase walls, C_D 2.55765), with the whole cylinder posed on the face or a half cylinder whose flat side lies
+//!   on it (the same bits).
+//! * Cylinder (D = 16) moving at 0.04 along a slip face through fluid at rest, closed box 256 x 128 (periodic x, slip
+//!   y) against its lower half 256 x 65, mean force over steps 3000 to 4000: twice the half force against the full
+//!   force -6.6e-4 (curved walls) and +7.1e-4 (staircase); half cylinder on the face -1.3e-3 and +7.1e-4. Change of
+//!   the mass: -9e-10 / -1.3e-9 (curved walls, full / twice the half) and -1.55e-7 / -1.55e-7 (staircase) of the
+//!   total. Each step on which a cell is covered or uncovered is identical to the full lattice except for where the
+//!   object's mass balance puts the mass error of the move (its neighbor sets differ next to the face).
 //!
 //! Tolerances: uniform stream within 2e-6 (u_x) and 1e-7 (u_y, u_z), mass change below 1e-6 of the total; half
 //! channel within 1e-4 of the full profile and its error within 10 % of the full channel's; cylinder lift below 1e-6
-//! and the far-field lateral faces raising C_D by 0.2 to 2 %.
+//! and the far-field lateral faces raising C_D by 0.2 to 2 %; half-box drag within 1e-4 of half the full drag;
+//! moving cylinder: mean force within 3e-3, mass change of the half box within 1e-7 of the total of the full one's.
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
 //! failure. Run: about 20 s in release mode.
@@ -134,12 +144,28 @@ fn slip_half_channel_equals_full_channel() {
     }
 }
 
-/// (C_D, C_L) of a Re 20 cylinder of 16 cells in a box `ny` high with lateral faces `lateral`, centre at `yc`.
-fn cylinder(ny: usize, lateral: &str, yc: f64) -> (f64, f64) {
+/// Lower half of a circle of radius `r` (`n` segments), its flat side on the local x axis.
+fn half_circle_poly(r: f64, n: usize) -> Vec<f32> {
+    (0..=n)
+        .flat_map(|k| {
+            let a = std::f64::consts::PI * (1.0 + k as f64 / n as f64);
+            [(r * a.cos()) as f32, (r * a.sin()) as f32]
+        })
+        .collect()
+}
+
+/// Polygon of a cylinder of radius `r`: the whole circle, or its lower half.
+fn cylinder_poly(r: f64, half_body: bool) -> Vec<f32> {
+    if half_body { half_circle_poly(r, 128) } else { circle_poly(r, 256) }
+}
+
+/// (C_D, C_L) of a Re 20 cylinder of 16 cells in a box `ny` high with lateral faces `lateral`, centre at `yc`
+/// (`half_body`: only its lower half).
+fn cylinder(ny: usize, lateral: &str, yc: f64, ibb: u32, half_body: bool) -> (f64, f64) {
     let (d, u, re) = (16.0_f64, 0.05_f64, 20.0_f64);
     let nu = u * d / re;
     let mut cli = Lbm::spawn();
-    cli.send(&format!("INIT 384 {ny} 1 {nu:.9e} 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb=1"));
+    cli.send(&format!("INIT 384 {ny} 1 {nu:.9e} 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb={ibb}"));
     for f in ["x0", "x1"] {
         cli.send(&format!("BOUNDARY {f} farfield {u:e} 0 0 1 1"));
     }
@@ -147,7 +173,8 @@ fn cylinder(ny: usize, lateral: &str, yc: f64) -> (f64, f64) {
     for f in ["y0", "y1"] {
         cli.send(&format!("BOUNDARY {f} {lateral} {ul:e} 0 0 1 1"));
     }
-    cli.send_header_payload("OBJECT 0 poly 0", "POLY 256", &circle_poly(d / 2.0, 256));
+    let poly = cylinder_poly(d / 2.0, half_body);
+    cli.send_header_payload("OBJECT 0 poly 0", &format!("POLY {}", poly.len() / 2), &poly);
     cli.send(&format!("POSE 0 128 {yc} 0.5 1 0 0 0 0 0 0 0 0 0"));
     cli.send(&format!("INITFLOW {u:e} 0 0 1"));
     cli.send("START");
@@ -162,27 +189,88 @@ fn slip_lateral_faces_of_a_cylinder_box() {
     if !require_device("slip_lateral_faces_of_a_cylinder_box") {
         return;
     }
-    let (cd, cl) = cylinder(128, "slip", 64.0);
-    let (cd_ff, _) = cylinder(128, "farfield", 64.0);
+    let (cd, cl) = cylinder(128, "slip", 64.0, 1, false);
+    let (cd_ff, _) = cylinder(128, "farfield", 64.0, 1, false);
     eprintln!("Re 20 cylinder: slip lateral faces C_D {cd:.5} C_L {cl:.2e}; far-field lateral faces C_D {cd_ff:.5}");
     assert!(cl.abs() < 1e-6, "lift {cl:.2e} of the symmetric cylinder between slip faces");
     let r = cd_ff / cd - 1.0;
     assert!(r > 0.002 && r < 0.02, "far-field lateral faces change C_D by {r:.3e} against slip faces");
 }
 
-/// A body cut by a slip face: half the drag of the whole body. Not met yet: the populations whose specular image
-/// ends in an object cell are bounced back in the face layer and are not counted in the object's force (half
-/// cylinder: 2 x C_D 2.454 against 2.510, -2.2 %).
+/// A body cut by a slip face has half the drag of the whole body: the cylinder posed on the face (its upper half in
+/// the face layer) and a half cylinder whose flat side lies on the face (continued into the layer as its mirror
+/// image), with curved and staircase walls.
 #[test]
-#[ignore = "objects touching a slip face: the reflected links do not reach the object (-2.2 % drag)"]
 fn slip_half_cylinder_has_half_the_drag() {
     if !require_device("slip_half_cylinder_has_half_the_drag") {
         return;
     }
-    let (full, _) = cylinder(128, "slip", 64.0);
-    let (half, _) = cylinder(65, "slip", 64.0);
-    eprintln!("Re 20 cylinder: full C_D {full:.5}, twice the half {:.5}", 2.0 * half);
-    assert!((2.0 * half / full - 1.0).abs() < 1e-3, "half-cylinder drag {half:.5} against the full {full:.5}");
+    for ibb in [1, 0] {
+        let (full, _) = cylinder(128, "slip", 64.0, ibb, false);
+        let (half, _) = cylinder(65, "slip", 64.0, ibb, false);
+        let (half_body, _) = cylinder(65, "slip", 64.0, ibb, true);
+        eprintln!(
+            "Re 20 cylinder, ibb={ibb}: full C_D {full:.5}, twice the half {:.5}, twice the half body {:.5}",
+            2.0 * half,
+            2.0 * half_body
+        );
+        for (what, h) in [("cylinder on the face", half), ("half cylinder", half_body)] {
+            let r = 2.0 * h / full - 1.0;
+            assert!(r.abs() < 1e-4, "ibb={ibb}, {what}: twice the half drag against the full drag {r:+.2e}");
+        }
+    }
+}
+
+/// Mean x force over steps 3000 to 4000, mass change and initial mass of a cylinder (D = 16) moving at 0.04 along x
+/// with its axis on the lower slip face of a closed box `ny` high (periodic x).
+fn moving_cylinder(ny: usize, ibb: u32, half_body: bool) -> (f64, f64, f64) {
+    let mut cli = Lbm::spawn();
+    cli.send(&format!("INIT 256 {ny} 1 4e-2 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb={ibb}"));
+    for f in ["x0", "x1"] {
+        cli.send(&format!("BOUNDARY {f} periodic 0 0 0 1 1"));
+    }
+    for f in ["y0", "y1"] {
+        cli.send(&format!("BOUNDARY {f} slip 0 0 0 1 1"));
+    }
+    let poly = cylinder_poly(8.0, half_body);
+    cli.send_header_payload("OBJECT 0 poly 0", &format!("POLY {}", poly.len() / 2), &poly);
+    cli.send("POSE 0 64.3 64 0.5 1 0 0 0 0.04 0 0 0 0 0");
+    cli.send("START");
+    let m0 = mass(&mut cli);
+    cli.send("STEP 3000 1 0");
+    let mut fx = 0.0;
+    for _ in 0..40 {
+        fx += force(&cli.send("STEP 25 25 0"), 0)[0] / 40.0;
+    }
+    let m1 = mass(&mut cli);
+    cli.quit();
+    (fx, m1 - m0, m0)
+}
+
+/// A cylinder moving along a slip face (its axis on the face) through fluid at rest: the half box has half the force
+/// and half the mass change of the whole box, with the whole cylinder or a half cylinder posed on the face, curved
+/// and staircase walls (objects are covered and uncovered next to the face).
+#[test]
+fn slip_moving_cylinder_along_the_face() {
+    if !require_device("slip_moving_cylinder_along_the_face") {
+        return;
+    }
+    for ibb in [1, 0] {
+        let (f_full, dm_full, m_full) = moving_cylinder(128, ibb, false);
+        for half_body in [false, true] {
+            let (f, dm, _) = moving_cylinder(65, ibb, half_body);
+            let r = 2.0 * f / f_full - 1.0;
+            let dmr = (2.0 * dm - dm_full) / m_full;
+            eprintln!(
+                "moving cylinder, ibb={ibb}, half body {half_body}: twice the half force against the full {r:+.2e}; \
+                 mass change full {:.2e}, twice the half {:.2e} of the total",
+                dm_full / m_full,
+                2.0 * dm / m_full
+            );
+            assert!(r.abs() < 3e-3, "ibb={ibb}, half body {half_body}: mean force {r:+.2e} against the full box");
+            assert!(dmr.abs() < 1e-7, "ibb={ibb}, half body {half_body}: mass change differs by {dmr:.2e}");
+        }
+    }
 }
 
 #[test]

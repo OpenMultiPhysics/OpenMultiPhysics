@@ -270,15 +270,89 @@ pub fn periodic_axis(faces: &[FaceConfig; 6], nz: u32, a: usize) -> bool {
     a < dim && faces[2 * a].kind == FaceType::Periodic && faces[2 * a + 1].kind == FaceType::Periodic
 }
 
+/// Per axis, `-1` / `+1` when cell `(x, y, z)` lies in the layer of a `slip` face on the low / high side of that
+/// axis, else `0`.
+pub fn slip_layer_sides(faces: &[FaceConfig; 6], nx: u32, ny: u32, nz: u32, x: u32, y: u32, z: u32) -> [i32; 3] {
+    let dims = [nx, ny, nz];
+    let p = [x, y, z];
+    let n_axes = if nz == 1 { 2 } else { 3 };
+    let mut out = [0; 3];
+    for a in 0..n_axes {
+        if dims[a] < 3 || periodic_axis(faces, nz, a) {
+            continue;
+        }
+        if p[a] == 0 && faces[2 * a].kind == FaceType::Slip {
+            out[a] = -1;
+        } else if p[a] == dims[a] - 1 && faces[2 * a + 1].kind == FaceType::Slip {
+            out[a] = 1;
+        }
+    }
+    out
+}
+
+/// Adds to the cells `inside` of an object their mirror images in the layers of the `slip` faces: the layer cell
+/// next to an object cell across a slip face (and, at an edge or a corner of slip faces, the images across two or
+/// three of them). In the mirrored problem the object continues there, so the fluid next to the face meets it as
+/// across the symmetry plane. Layer cells that also lie on a closed face (a corner with a `wall` face) are left out.
+pub fn add_slip_images(faces: &[FaceConfig; 6], nx: u32, ny: u32, nz: u32, inside: &mut HashSet<u32>) {
+    let dims = [nx, ny, nz];
+    let n_axes = if nz == 1 { 2 } else { 3 };
+    let mut toward = [[false; 2]; 3];
+    for a in 0..n_axes {
+        if dims[a] >= 3 && !periodic_axis(faces, nz, a) {
+            toward[a] = [faces[2 * a].kind == FaceType::Slip, faces[2 * a + 1].kind == FaceType::Slip];
+        }
+    }
+    if !toward.iter().any(|t| t[0] || t[1]) {
+        return;
+    }
+    let (sx, sy) = (nx as usize, ny as usize);
+    let mut images = Vec::new();
+    for &n in inside.iter() {
+        let (x, y, z) = coords(n, nx, ny);
+        let p = [x, y, z];
+        // per axis, the offset toward an adjacent slip layer (0: none)
+        let mut off = [0_i64; 3];
+        for a in 0..n_axes {
+            if toward[a][0] && p[a] == 1 {
+                off[a] = -1;
+            } else if toward[a][1] && p[a] == dims[a] - 2 {
+                off[a] = 1;
+            }
+        }
+        if off == [0; 3] {
+            continue;
+        }
+        for mask in 1..8_usize {
+            if (0..3).any(|a| mask & (1 << a) != 0 && off[a] == 0) {
+                continue;
+            }
+            let q: [u32; 3] =
+                std::array::from_fn(|a| if mask & (1 << a) != 0 { (p[a] as i64 + off[a]) as u32 } else { p[a] });
+            if on_closed_face(faces, nx, ny, nz, q[0], q[1], q[2]) {
+                continue;
+            }
+            images.push(((q[2] as usize * sy + q[1] as usize) * sx + q[0] as usize) as u32);
+        }
+    }
+    inside.extend(images);
+}
+
 #[inline]
 pub fn on_closed_face(faces: &[FaceConfig; 6], nx: u32, ny: u32, nz: u32, x: u32, y: u32, z: u32) -> bool {
-    if !periodic_axis(faces, nz, 0) && (x == 0 || x == nx - 1) {
-        return true;
-    }
-    if !periodic_axis(faces, nz, 1) && (y == 0 || y == ny - 1) {
-        return true;
-    }
-    nz > 1 && !periodic_axis(faces, nz, 2) && (z == 0 || z == nz - 1)
+    // an object cell in the layer of a slip face takes the populations of the fluid next to it, and the force
+    // they carry (the specular images of links into the object across the face)
+    let closed = |a: usize, v: u32, n: u32| {
+        let side = if v == 0 {
+            2 * a
+        } else if v == n - 1 {
+            2 * a + 1
+        } else {
+            return false;
+        };
+        !periodic_axis(faces, nz, a) && faces[side].kind != FaceType::Slip
+    };
+    closed(0, x, nx) || closed(1, y, ny) || (nz > 1 && closed(2, z, nz))
 }
 
 #[inline]
@@ -313,6 +387,14 @@ pub fn wall_velocity_at(
 ) -> [f32; 3] {
     if is_zero3(v) && is_zero3(w) {
         return [0.0; 3];
+    }
+    let sides = slip_layer_sides(faces, nx, ny, nz, x, y, z);
+    if sides != [0; 3] {
+        // a cell in a slip layer moves as the mirror image of the cell across the face
+        let m = [x, y, z];
+        let m: [u32; 3] = std::array::from_fn(|a| (m[a] as i64 - sides[a] as i64) as u32);
+        let u = wall_velocity_at(faces, nx, ny, nz, m[0], m[1], m[2], c, v, w);
+        return std::array::from_fn(|a| if sides[a] != 0 { -u[a] } else { u[a] });
     }
     let r = arm(faces, nx, ny, nz, x, y, z, c);
     let u = [
@@ -523,6 +605,7 @@ pub fn rasterize_inside_cells(
             }
         }
     }
+    add_slip_images(faces, nx, ny, nz, &mut inside);
 
     Ok(inside)
 }
@@ -783,8 +866,18 @@ pub fn compute_object_ibb_links(
                 continue;
             }
             let (fx, fy, fz) = coords(xf_cell, nx, ny);
-            let o = [fx as f64 + 0.5, fy as f64 + 0.5, if nz == 1 { 0.5 } else { fz as f64 + 0.5 }];
-            let d = [c[0] as f64, c[1] as f64, c[2] as f64];
+            let mut o = [fx as f64 + 0.5, fy as f64 + 0.5, if nz == 1 { 0.5 } else { fz as f64 + 0.5 }];
+            let mut d = [c[0] as f64, c[1] as f64, c[2] as f64];
+            // a link into a slip layer meets the object's mirror image there: the mirrored link meets the object
+            let sides = slip_layer_sides(faces, nx, ny, nz, sx, sy, sz);
+            let dims = [nx as f64, ny as f64, nz as f64];
+            for a in 0..3 {
+                if sides[a] != 0 {
+                    let plane = if sides[a] < 0 { 1.0 } else { dims[a] - 1.0 };
+                    o[a] = 2.0 * plane - o[a];
+                    d[a] = -d[a];
+                }
+            }
             raw_links.push((xf_cell, s_cell, dir_i as u32, o, d));
         }
     }

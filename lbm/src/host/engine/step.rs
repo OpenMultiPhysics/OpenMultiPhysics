@@ -10,8 +10,8 @@ use cubecl::server::Handle;
 
 use crate::domain::runtime::{MultiDomainRuntime, finalize_grid_for_start};
 use crate::flags::{
-    CELL_EQUIL, CELL_FLUID, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY, OWNER_MAX_OBJECT_ID, OWNER_NONE,
-    OWNER_WALL_FACE,
+    CELL_EQUIL, CELL_FLUID, CELL_SLIP_LAYER, CELL_SOLID, CELL_TEMP_FIXED, MASK_BOUNDARY, OWNER_MAX_OBJECT_ID,
+    OWNER_NONE, OWNER_WALL_FACE,
 };
 use crate::gpu::staging::HostStaging;
 use crate::host::freesurf::FsStepReport;
@@ -157,7 +157,8 @@ impl LbmEngine {
                     stolen.entry(prev_owner).or_default().insert(n);
                 }
                 self.host_owner[nu] = id;
-                self.host_flags[nu] = (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED)) | CELL_SOLID;
+                self.host_flags[nu] =
+                    (self.host_flags[nu] & !(MASK_BOUNDARY | CELL_TEMP_FIXED | CELL_SLIP_LAYER)) | CELL_SOLID;
                 rho[nu] = 1.0;
                 let (cx, cy, cz) = coords(n, self.cfg.nx, self.cfg.ny);
                 let uw = wall_velocity_at(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, cx, cy, cz, c0, v, w);

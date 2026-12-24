@@ -64,6 +64,10 @@ pub const EQUIL_FACE_MASK: u32 = 0x07 << EQUIL_FACE_SHIFT;
 /// Combined mask of `EQUIL_MODE_MASK | EQUIL_FACE_MASK`.
 pub const EQUIL_EXTRA_MASK: u32 = EQUIL_MODE_MASK | EQUIL_FACE_MASK;
 
+/// Cell of the face layer of a free-slip (`slip`) lattice face (with `CELL_SOLID`). An object cell in that layer does
+/// not carry it, so the specular exchange of the face leaves the populations sent into the object alone.
+pub const CELL_SLIP_LAYER: u32 = 1 << 10;
+
 /// Fixed-temperature Dirichlet thermal cell (`CELL_EQUIL|CELL_TEMP_FIXED`, `twall` layer, or `TWALL` shell).
 pub const CELL_TEMP_FIXED: u32 = 1 << 0;
 
@@ -96,6 +100,10 @@ pub const OWNER_WALL_FACE: u16 = 0xFFFE;
 
 /// `owner: Array<u16>` sentinel for domain `farfield` (`CELL_EQUIL`) face layers.
 pub const OWNER_FARFIELD_FACE: u16 = 0xFFFD;
+
+/// `owner: Array<u16>` sentinel for domain `slip` face layers (objects may cover them; a vacated cell returns to
+/// the layer).
+pub const OWNER_SLIP_FACE: u16 = 0xFFFC;
 
 /// Maximum valid object id (`0..=255`).
 pub const OWNER_MAX_OBJECT_ID: u16 = 255;

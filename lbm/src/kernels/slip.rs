@@ -14,14 +14,17 @@
 //! normal (`t = 0`) are reflected onto themselves (bounce-back).
 //!
 //! Where slip faces meet, a population is reflected on each of them (see [`slip_pairs`]). A pair is exchanged only
-//! when both cells are not solid (fluid, or far-field / inlet / outlet cells) and the cell between them is still the
-//! solid face layer; otherwise the population is bounced back, for example next to an object cell. A population sent
-//! into the layer of a `wall` face is bounced back. Neighbors wrap only across periodic axes.
+//! when both cells are not solid (fluid, or far-field / inlet / outlet cells) and the layer cells the two populations
+//! are sent into still belong to the face layer (`CELL_SLIP_LAYER`); where only one of them qualifies, its population
+//! is bounced back within the step. Objects continue into the layer as their mirror images (see
+//! `crate::host::objects::add_slip_images`): a population sent into such a cell meets the object there, with its
+//! curved-wall link and its share of the object's force, and is not exchanged. A population sent into the layer of a
+//! `wall` face is bounced back. Neighbors wrap only across periodic axes.
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::flags::{CELL_SOLID, MASK_BOUNDARY};
+use crate::flags::{CELL_SLIP_LAYER, CELL_SOLID, MASK_BOUNDARY};
 use crate::kernels::core::{CoreLaunchCfg, esoteric_slot, lattice_cx, lattice_cy, lattice_cz, lattice_q};
 
 /// `u32` entries per pair: cells `M`, `F`, their face-layer neighbors `GM`, `GF`, and the two stored-population
@@ -168,6 +171,46 @@ pub fn slip_pairs(cfg: CoreLaunchCfg, slip: [bool; 6], walled: [bool; 6], period
     out
 }
 
+/// The pairs of `pairs` (as built by [`slip_pairs`], ordered by their first cell) with a cell, or a face-layer cell
+/// they send into, among `changed`: those whose exchange a move of an object changes. Every cell of a pair lies within
+/// one cell of its first cell, so only the pairs that start next to a changed cell are looked at.
+pub fn slip_pairs_touching(pairs: &[u32], dims: [u32; 3], changed: &[u32]) -> Vec<u32> {
+    let n_pairs = pairs.len() / SLIP_PAIR_STRIDE;
+    let first = |p: usize| pairs[p * SLIP_PAIR_STRIDE];
+    let (sx, sy, sz) = (dims[0] as i64, dims[1] as i64, dims[2] as i64);
+    let reach_z = if sz > 1 { 1 } else { 0 };
+    let mut hit = std::collections::BTreeSet::new();
+    for &c in changed {
+        let (cx, cy, cz) = (c as i64 % sx, (c as i64 / sx) % sy, c as i64 / (sx * sy));
+        for dz in -reach_z..=reach_z {
+            for dy in -1..=1_i64 {
+                for dx in -1..=1_i64 {
+                    let m = (((cz + dz).rem_euclid(sz) * sy + (cy + dy).rem_euclid(sy)) * sx + (cx + dx).rem_euclid(sx))
+                        as u32;
+                    let (mut lo, mut hi) = (0, n_pairs);
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        if first(mid) < m { lo = mid + 1 } else { hi = mid }
+                    }
+                    for p in lo..n_pairs {
+                        if first(p) != m {
+                            break;
+                        }
+                        if pairs[p * SLIP_PAIR_STRIDE..p * SLIP_PAIR_STRIDE + 4].contains(&c) {
+                            hit.insert(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(hit.len() * SLIP_PAIR_STRIDE);
+    for p in hit {
+        out.extend_from_slice(&pairs[p * SLIP_PAIR_STRIDE..(p + 1) * SLIP_PAIR_STRIDE]);
+    }
+    out
+}
+
 /// After the collision of a step with parity `odd`: each population of a pair that was sent into the layer is placed
 /// where its partner cell reads it in the next step (one step, as across the symmetry plane of the mirrored problem);
 /// where the pair is not exchanged, where the cell itself reads it (bounce-back). Reads the slots of this step's
@@ -179,24 +222,25 @@ pub fn slip_exchange_kernel<F: Float>(fi: &mut [F], flags: &[u32], pairs: &[u32]
         let b = (p as usize) * comptime!(SLIP_PAIR_STRIDE);
         let solid = comptime!(CELL_SOLID);
         let mask = comptime!(MASK_BOUNDARY);
+        let layer = comptime!(CELL_SLIP_LAYER);
         let fm = flags[pairs[b] as usize] & mask;
         let ff = flags[pairs[b + 1usize] as usize] & mask;
-        let gm = flags[pairs[b + 2usize] as usize] & mask;
-        let gf = flags[pairs[b + 3usize] as usize] & mask;
+        let gm = flags[pairs[b + 2usize] as usize] & layer;
+        let gf = flags[pairs[b + 3usize] as usize] & layer;
         let (o, on) = if odd != 0u32 { (2usize, 0usize) } else { (0usize, 2usize) };
         // sent into the layer in this step, and received from it in the next one
         let ia = pairs[b + 4usize + o] as usize;
         let ib = pairs[b + 5usize + o] as usize;
         let ja = pairs[b + 4usize + on] as usize;
         let jb = pairs[b + 5usize + on] as usize;
-        if fm != solid && ff != solid && gm == solid && gf == solid {
+        if fm != solid && ff != solid && gm != 0u32 && gf != 0u32 {
             fi[jb] = fi[ia];
             fi[ja] = fi[ib];
         } else {
-            if fm != solid && gm == solid {
+            if fm != solid && gm != 0u32 {
                 fi[ja] = fi[ia];
             }
-            if ff != solid && gf == solid {
+            if ff != solid && gf != 0u32 {
                 fi[jb] = fi[ib];
             }
         }
@@ -281,6 +325,31 @@ mod tests {
             let walled = [false, false, false, false, true, true];
             let p = slip_pairs(c, [false, false, true, true, false, false], walled, [false; 3]);
             assert_disjoint(&p, &format!("{lat:?}, slip and wall"));
+        }
+    }
+
+    #[test]
+    fn pairs_touching_cells() {
+        let dims = [8, 7, 6];
+        let c = cfg(LatticeKind::D3Q19, dims[0], dims[1], dims[2]);
+        let p = slip_pairs(c, [false, false, true, true, true, true], [false; 6], [true, false, false]);
+        let firsts: Vec<u32> = p.chunks_exact(SLIP_PAIR_STRIDE).map(|r| r[0]).collect();
+        assert!(firsts.windows(2).all(|w| w[0] <= w[1]), "pairs not ordered by their first cell");
+        let lin = |x: u32, y: u32, z: u32| (z * dims[1] + y) * dims[0] + x;
+        // next to a face, in a face layer, at an edge of the layers, at the periodic seam, far from the faces
+        for (cell, any) in [
+            (lin(3, 1, 1), true),
+            (lin(5, 0, 2), true),
+            (lin(4, 0, 0), true),
+            (lin(0, 1, 3), true),
+            (lin(7, 5, 4), true),
+            (lin(3, 3, 3), false),
+        ] {
+            let got = slip_pairs_touching(&p, dims, &[cell]);
+            let want: Vec<u32> =
+                p.chunks_exact(SLIP_PAIR_STRIDE).filter(|r| r[..4].contains(&cell)).flatten().copied().collect();
+            assert_eq!(got, want, "pairs touching cell {cell}");
+            assert_eq!(!got.is_empty(), any, "cell {cell}");
         }
     }
 }

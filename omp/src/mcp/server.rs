@@ -180,7 +180,7 @@ fn compact_tool_list() -> Vec<Json> {
     list.push(json!({
         "name": "omp_call",
         "title": "omp call",
-        "description": "Invoke any OpenMultiPhysics tool by name (use omp_help to discover all tools and their schemas, e.g. CAD, PCB, ROM, optimization, rendering, export, subassemblies, materials, tables).",
+        "description": "Invoke any OpenMultiPhysics tool by name (use omp_help to discover all tools and their schemas, e.g. CAD, PCB, ROM, optimization, rendering, export, subassemblies, materials, tables). Also environment: what this machine and build can do (compute devices, Cantera, render back ends, helpers).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -205,7 +205,8 @@ fn handle_omp_help(args: &Json) -> Result<String, String> {
     }
     let filter = args.get("filter").and_then(Json::as_str).unwrap_or("").trim().to_lowercase();
     let mut lines = Vec::new();
-    for d in tools::tool_defs() {
+    // the listed tools and the operations that are only callable by name (environment)
+    for d in tools::registry().callable_defs() {
         if !filter.is_empty()
             && !d.name.to_lowercase().contains(&filter)
             && !d.description.to_lowercase().contains(&filter)

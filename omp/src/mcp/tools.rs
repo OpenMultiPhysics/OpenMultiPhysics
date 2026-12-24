@@ -165,6 +165,8 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::trace::entries,
     super::topopt::entries,
     omp_core::ops::job::entries,
+    // callable by name and through omp_call, not on the tool list
+    super::environment::entries,
     // command-line-only operations come after every MCP tool
     omp_core::ops::life::entries,
     omp_core::ops::plc::entries,

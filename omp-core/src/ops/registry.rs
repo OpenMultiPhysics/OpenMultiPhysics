@@ -297,6 +297,8 @@ pub struct OpEntry {
     pub cli: Option<&'static CliMeta>,
     /// reachable only from the command line (`omp-cli call`, aliases): not an MCP tool
     pub cli_only: bool,
+    /// callable by name (and through `omp_call`) but not on the MCP tool list
+    pub unlisted: bool,
 }
 
 type Schema = Json;
@@ -312,6 +314,7 @@ impl OpEntry {
             needs_for: None,
             cli: None,
             cli_only: false,
+            unlisted: false,
         }
     }
 
@@ -415,6 +418,13 @@ impl OpEntry {
         self
     }
 
+    /// Keeps the operation off the MCP tool list while it stays callable by name through MCP (and `omp_call`). Register
+    /// such operations after every listed tool and before the command-line-only ones.
+    pub fn unlisted(mut self) -> Self {
+        self.unlisted = true;
+        self
+    }
+
     /// Keeps the operation off the MCP tool list: it exists for the command line only. Register such operations after
     /// all MCP tools.
     pub fn command_line_only(mut self) -> Self {
@@ -441,6 +451,7 @@ pub struct OpMeta {
     pub needs_for: Option<fn(&Json) -> Needs>,
     pub cli: Option<&'static CliMeta>,
     pub cli_only: bool,
+    pub unlisted: bool,
 }
 
 impl OpMeta {
@@ -463,8 +474,10 @@ pub struct Registry {
     meta: Vec<OpMeta>,
     by_name: HashMap<&'static str, usize>,
     by_command: HashMap<&'static str, (usize, usize)>,
-    /// the first `mcp_count` operations are MCP tools; the command-line-only ones follow
+    /// the first `mcp_count` operations are the listed MCP tools; the unlisted ones follow (`callable_count` counts both),
+    /// then the command-line-only ones
     mcp_count: usize,
+    callable_count: usize,
 }
 
 impl Registry {
@@ -476,6 +489,7 @@ impl Registry {
         let mut by_name = HashMap::new();
         let mut by_command = HashMap::new();
         let mut mcp_count = 0;
+        let mut callable_count = 0;
         for module in modules {
             for entry in module() {
                 let idx = defs.len();
@@ -483,9 +497,17 @@ impl Registry {
                 assert!(prev.is_none(), "duplicate MCP tool registration '{}'", entry.def.name);
                 if entry.cli_only {
                     assert!(entry.cli.is_some(), "command-line-only operation '{}' needs command-line metadata", entry.def.name);
+                } else if entry.unlisted {
+                    assert!(callable_count == idx, "unlisted operation '{}' is registered after a command-line-only operation", entry.def.name);
+                    callable_count += 1;
                 } else {
-                    assert!(mcp_count == idx, "MCP tool '{}' is registered after a command-line-only operation", entry.def.name);
+                    assert!(
+                        mcp_count == idx,
+                        "MCP tool '{}' is registered after an unlisted or command-line-only operation",
+                        entry.def.name
+                    );
                     mcp_count += 1;
+                    callable_count += 1;
                 }
                 if let Some(cli) = entry.cli {
                     for (k, a) in cli.aliases.iter().enumerate() {
@@ -501,11 +523,12 @@ impl Registry {
                     needs_for: entry.needs_for,
                     cli: entry.cli,
                     cli_only: entry.cli_only,
+                    unlisted: entry.unlisted,
                 });
                 defs.push(entry.def);
             }
         }
-        Registry { defs, meta, by_name, by_command, mcp_count }
+        Registry { defs, meta, by_name, by_command, mcp_count, callable_count }
     }
 
     /// All operations, in registration order.
@@ -516,6 +539,11 @@ impl Registry {
     /// The MCP tools: every operation that is not command-line-only, in registration order.
     pub fn mcp_defs(&self) -> &[ToolDef] {
         &self.defs[..self.mcp_count]
+    }
+
+    /// The operations MCP can call by name: the listed tools and the unlisted ones.
+    pub fn callable_defs(&self) -> &[ToolDef] {
+        &self.defs[..self.callable_count]
     }
 
     pub fn meta(&self, idx: usize) -> &OpMeta {

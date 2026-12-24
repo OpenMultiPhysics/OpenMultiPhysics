@@ -33,6 +33,7 @@ mod mcp_cad_tools;
 mod mcp_connect_guidance_all_pairs;
 mod mcp_daq_import;
 mod mcp_efficiency_and_drive_cycle;
+mod mcp_environment;
 mod mcp_fatigue_analysis;
 mod mcp_full_workflow;
 mod mcp_jobs;

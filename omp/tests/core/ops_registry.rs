@@ -24,7 +24,8 @@ fn registry_and_tool_list_are_the_same_table_and_aliases_point_at_real_arguments
     assert_eq!(reg.mcp_defs().len(), tool_defs().len());
     assert!(reg.defs().len() > tool_defs().len(), "the command-line-only operations are registered");
     for (i, d) in reg.defs().iter().enumerate() {
-        assert_eq!(reg.meta(i).cli_only, i >= tool_defs().len(), "{} is in the wrong part of the table", d.name);
+        assert_eq!(reg.meta(i).cli_only, i >= reg.callable_defs().len(), "{} is in the wrong part of the table", d.name);
+        assert_eq!(reg.meta(i).unlisted, (tool_defs().len()..reg.callable_defs().len()).contains(&i), "{}: unlisted", d.name);
     }
     let mut seen = std::collections::BTreeSet::new();
     for d in reg.defs() {

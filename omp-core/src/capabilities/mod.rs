@@ -20,6 +20,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod summary;
+pub use summary::SUMMARY_SECTIONS;
+
 /// Schema identifier written to every report.
 pub const SCHEMA: &str = "omp-capabilities-v1";
 /// Integer form of [`SCHEMA`].

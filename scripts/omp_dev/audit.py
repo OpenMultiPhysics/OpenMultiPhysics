@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .build import cmd_build
+from .kernels import audit_kernels
 from .common import (
     AREA_MAP_BEGIN_MARKER,
     AREA_MAP_END_MARKER,
@@ -1580,6 +1581,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         getattr(args, "docs", False),
         getattr(args, "unsafe_audit", False),
         getattr(args, "libs", False),
+        getattr(args, "kernels", False),
     )
     run_all = not any(selectors)
     verbose = getattr(args, "verbose", False)
@@ -1660,6 +1662,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
             errors.extend(lib_errs)
         else:
             ok("LIB_SUBDIRS agree across omp/build.rs, omp-core/src/platform.rs and scripts/package.sh")
+
+    if run_all or getattr(args, "kernels", False):
+        k_errs, k_notes = audit_kernels()
+        if verbose:
+            for n in k_notes:
+                info(n)
+        if k_errs:
+            for e in k_errs:
+                fail(e)
+            errors.extend(k_errs)
+        else:
+            ok(f"No local copies of the shared numeric kernels of omp-core/src/math.rs ({len(k_notes)} exempt)")
 
     if run_all or getattr(args, "paths", False):
         missing_paths = audit_paths()

@@ -81,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--touched-since", metavar="MARKER", help="With --ratchets: report only files newer than the marker file (all when it does not exist)")
     p_aud.add_argument("--brief", action="store_true", help="With --ratchets: at most 12 lines")
     p_aud.add_argument("--libs", action="store_true", help="Check native-library folder lists (LIB_SUBDIRS) agree in omp/build.rs, platform.rs and package.sh")
+    p_aud.add_argument("--kernels", action="store_true", help="Report free functions that repeat a shared numeric kernel of omp-core/src/math.rs")
     p_aud.add_argument("--unsafe", dest="unsafe_audit", action="store_true", help="Run unsafe allow-list and // SAFETY: ratchet check")
     p_aud.add_argument("--write-unsafe-baseline", action="store_true", help="Write current unsafe allow-list counts to scripts/unsafe_baseline.json")
     p_aud.add_argument("--verbose", "-v", action="store_true", help="Print full lists without per-file truncation")

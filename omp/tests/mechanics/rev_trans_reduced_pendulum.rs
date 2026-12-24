@@ -58,14 +58,14 @@ fn rev_trans_reduced_pendulum() {
         let t = res.time[k];
         let idx = (t / 1e-3).round() as usize;
         let phi_ref = reference[idx].1.to_degrees();
-        assert!((pitch[k] - phi_ref).abs() < 0.1, "t = {t}: pendulum angle {}° vs reduced model {phi_ref}°", pitch[k]);
-        assert!((x[k] + 0.15).abs() < 1e-6, "t = {t}: centre of mass moved horizontally, x = {}", x[k]);
+        assert_abs_below(pitch[k], phi_ref, 0.1, &format!("t = {t}: pendulum angle vs reduced model [°]"));
+        assert_abs_below(x[k] + 0.15, 0.0, 1e-6, &format!("t = {t}: centre of mass horizontal displacement x [m]"));
         let z_exact = -r_cm * pitch[k].to_radians().cos();
-        assert!((z[k] - z_exact).abs() < 1e-4, "t = {t}: z = {} vs −r·cosφ = {z_exact}", z[k]);
+        assert_abs_below(z[k], z_exact, 1e-4, &format!("t = {t}: z vs −r·cosφ"));
         // the reaction is a result of the solves: from the first step on
         if k > 0 {
             let f_exact = -m * (g + az[k]);
-            assert!((fz[k] - f_exact).abs() < 0.3, "t = {t}: hinge force {} N vs −m·(g + z̈) = {f_exact}", fz[k]);
+            assert_abs_below(fz[k], f_exact, 0.3, &format!("t = {t}: hinge force vs −m·(g + z̈) [N]"));
         }
         swing = swing.max(pitch[k].abs());
     }

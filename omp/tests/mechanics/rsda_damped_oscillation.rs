@@ -84,7 +84,7 @@ fn rsda_damped_oscillation() {
     // the torque channel is the law T = −k·θ − c·θ̇
     for i in 0..th.len() {
         let t_law = -k * th[i] - c * om[i];
-        assert!((tq[i] - t_law).abs() < 1e-3 * k * first, "t = {}: torque {} vs −kθ − cθ̇ = {t_law}", r.time[i], tq[i]);
+        assert_abs_below(tq[i], t_law, 1e-3 * k * first, &format!("t = {}: torque vs −kθ − cθ̇", r.time[i]));
     }
 
     // energy balance: E(0) − E(t) = ∫ c·θ̇² dt

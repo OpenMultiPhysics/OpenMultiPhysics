@@ -93,6 +93,6 @@ fn feeder_at_zero_velocity_conveys_nothing() {
     for part in ["Part 1", "Part 2", "Part 3"] {
         let x = channel(&r, part, "position x");
         let dx = x.last().unwrap() - x[0];
-        assert!(dx.abs() < 1e-4, "{part} moved by {dx} m on a feeder at rest");
+        assert_abs_below(dx, 0.0, 1e-4, &format!("{part} displacement on a feeder at rest [m]"));
     }
 }

@@ -46,9 +46,9 @@ fn rev_sph_link_invariants() {
         let ax = rot_x_axis([qw[k], qx[k], qy[k], qz[k]]);
         let tip = [cx[k] + 0.2 * ax[0], cy[k] + 0.2 * ax[1], cz[k] + 0.2 * ax[2]];
         let d = ((px[k] - tip[0]).powi(2) + (py[k] - tip[1]).powi(2) + (pz[k] - tip[2]).powi(2)).sqrt();
-        assert!((d - len).abs() < 5e-4, "t = {}: rod length {d} m vs {len}", r.time[k]);
-        assert!(py[k].abs() < 1e-9, "t = {}: pendulum left the plane, y = {}", r.time[k], py[k]);
-        assert!((e[k] - e[0]).abs() < 5e-3 * scale, "t = {}: energy {} J vs {} J", r.time[k], e[k], e[0]);
+        assert_abs_below(d, len, 5e-4, &format!("t = {}: rod length [m]", r.time[k]));
+        assert_abs_below(py[k], 0.0, 1e-9, &format!("t = {}: pendulum left the plane, y [m]", r.time[k]));
+        assert_abs_below(e[k], e[0], 5e-3 * scale, &format!("t = {}: energy [J]", r.time[k]));
         swing = swing.max((pz[k] - pz[0]).abs());
     }
     assert!((e[0] + scale).abs() < 0.02 * scale, "initial energy {} J vs −m·g·L = {}", e[0], -scale);

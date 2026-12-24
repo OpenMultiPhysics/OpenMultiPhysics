@@ -100,7 +100,12 @@ fn hydro_wave_velocity_airy() {
             let exact_z = deta_dt * (k * (zs + depth)).sinh() / (k * depth).sinh();
             worst_z = worst_z.max((uz[i] - exact_z).abs());
         }
-        assert!(uy[i].abs() < 1e-6 * omega * a, "wave along +x has no y velocity: {} m/s at t = {}", uy[i], t[i]);
+        assert_abs_below(
+            uy[i],
+            0.0,
+            1e-6 * omega * a,
+            &format!("wave along +x has no y velocity [m/s] at t = {}", t[i]),
+        );
     }
     assert!(
         worst < 0.01 * omega * a,
@@ -119,16 +124,8 @@ fn hydro_wave_velocity_airy() {
     let (cw, sw) = project(t, &uz, omega, 25.0, 40.0);
     let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
     let (phi_e, phi_u, phi_w) = (phase_deg(ce, se), phase_deg(cu, su), phase_deg(cw, sw));
-    assert!(
-        wrap(phi_u - phi_e).abs() < 2.0,
-        "u_x phase relative to the elevation {} deg (expected 0)",
-        wrap(phi_u - phi_e)
-    );
-    assert!(
-        (wrap(phi_w - phi_e) - 90.0).abs() < 2.0,
-        "w phase relative to the elevation {} deg (expected +90)",
-        wrap(phi_w - phi_e)
-    );
+    assert_abs_below(wrap(phi_u - phi_e), 0.0, 2.0, "u_x phase relative to the elevation (expected 0) [°]");
+    assert_abs_below(wrap(phi_w - phi_e), 90.0, 2.0, "w phase relative to the elevation (expected +90) [°]");
     let amp_u = (cu * cu + su * su).sqrt();
     let amp_w = (cw * cw + sw * sw).sqrt();
     // Deep-water Airy amplitude at mean sphere depth z_0 = -2 m: omega A cosh(k(h + z_0))/sinh(kh) = 2.276 m/s.

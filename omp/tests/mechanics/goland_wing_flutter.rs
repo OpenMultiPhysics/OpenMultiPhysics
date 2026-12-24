@@ -31,7 +31,7 @@
 //!    due to the omitted 4.1 % modal overlap factor, and static torsional divergence speed `U_div`
 //!    exceeds `V_f` (`U_div = 252.6 m/s > V_f`).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::turbo::flutter::{
     TypicalSectionParams, solve_flutter_pk, solve_flutter_vg, static_divergence_speed, theodorsen_c,
 };
@@ -167,8 +167,8 @@ fn solve_galerkin_vg(p: &TypicalSectionParams, gamma_12: f64) -> (f64, f64) {
 fn goland_wing_flutter_matches_goland_luke_1948() {
     let omega_h = (1.875_104_068_711_961_1 / L_SPAN).powi(2) * (EI / M_SPAN).sqrt();
     let omega_a = (PI / (2.0 * L_SPAN)) * (GJ / I_THETA).sqrt();
-    assert!((omega_h - 49.49).abs() < 0.05, "omega_h = {omega_h:.3} rad/s");
-    assert!((omega_a - 87.14).abs() < 0.05, "omega_a = {omega_a:.3} rad/s");
+    assert_abs_below(omega_h, 49.49, 0.05, "omega_h");
+    assert_abs_below(omega_a, 87.14, 0.05, "omega_a");
 
     let params = TypicalSectionParams {
         semi_chord_b_m: SEMI_CHORD,
@@ -185,7 +185,7 @@ fn goland_wing_flutter_matches_goland_luke_1948() {
 
     // 1. 2-mode Galerkin cantilever Goland wing using `theodorsen_c` and exact modal overlap gamma_12.
     let gamma_12 = cantilever_bending_torsion_overlap();
-    assert!((gamma_12 - 0.9586).abs() < 5e-4, "gamma_12 = {gamma_12:.6}");
+    assert_abs_below(gamma_12, 0.9586, 5e-4, "gamma_12");
     let (vf_galerkin, wf_galerkin) = solve_galerkin_vg(&params, gamma_12);
     assert!(
         ((vf_galerkin - VF_REF) / VF_REF).abs() < 0.03,

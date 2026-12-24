@@ -27,7 +27,7 @@ fn spline_guides_on_moving_carriers() {
     let p = demo_id("traj_spline_carrier");
     let r = run(&p, 0);
     let t = *r.time.last().unwrap();
-    assert!((t - 1.0).abs() < 1e-9, "the example runs to 1 s, got {t}");
+    assert_abs_below(t, 1.0, 1e-9, "the example runs to 1 s [s]");
     let g = 9.81;
     let phi = 30.0f64.to_radians();
     let (m, big_m, mf, mc) = (1.0, 3.0, 1.0, 3.0);
@@ -46,7 +46,7 @@ fn spline_guides_on_moving_carriers() {
     // distance along the track: the horizontal motion of the bead relative to the wedge over cos(phi)
     let s = (xb - xw) / phi.cos();
     assert_rel_below(s, 0.5 * a_rel * t * t, 4e-3, "distance along the track vs a t^2/2");
-    assert!((zb + s * phi.sin()).abs() < 1e-3, "bead off the track: z = {zb} m vs {}", -s * phi.sin());
+    assert_abs_below(zb + s * phi.sin(), 0.0, 1e-3, "bead height z vs −s·sinφ [m]");
     // horizontal momentum and energy
     let (vbx, vbz) = (last(&r, "Bead", "velocity x"), last(&r, "Bead", "velocity z"));
     assert!(
@@ -58,28 +58,25 @@ fn spline_guides_on_moving_carriers() {
     assert!(e.abs() < 5e-3 * (m * g * zb).abs(), "energy {e} J against the potential energy released {} J", m * g * zb);
     // the joint force on the wedge: perpendicular to the track, N, and the only horizontal force on the wedge
     let (fx, fz) = (last(&r, "Track", "reaction Fx"), last(&r, "Track", "reaction Fz"));
-    assert!(
-        (fx * phi.cos() - fz * phi.sin()).abs() < 1e-3 * n_force,
-        "joint force ({fx}, {fz}) N has a component along the track"
-    );
+    assert_abs_below(fx * phi.cos(), fz * phi.sin(), 1e-3 * n_force, "joint force component along the track [N]");
     assert_rel_below(fx.hypot(fz), n_force, 2e-3, "joint force vs N");
     assert!(fx < 0.0 && fz < 0.0, "the bead presses the wedge back and down: ({fx}, {fz}) N");
-    assert!((fx - big_m * aw).abs() < 2e-3 * n_force, "joint force Fx = {fx} N vs M a_wedge = {}", big_m * aw);
-    assert!(last(&r, "Track", "constraint violation").abs() < 1e-5, "track constraint violation");
+    assert_abs_below(fx, big_m * aw, 2e-3 * n_force, "joint force Fx vs M a_wedge [N]");
+    assert_abs_below(last(&r, "Track", "constraint violation"), 0.0, 1e-5, "track constraint violation");
 
     // ---- 2. follower on the moving carrier
     let n = r.time.len();
     let (xf, xc) = (channel(&r, "Follower", "position x"), channel(&r, "Carrier", "position x"));
     let rel_x: Vec<f64> = xf.iter().zip(&xc).map(|(a, b)| a - b).collect();
-    assert!((rel_x[0] + 0.5).abs() < 1e-4, "start of the track: rel x = {} m", rel_x[0]);
-    assert!((rel_x[n - 1] - 0.5).abs() < 1e-4, "end of the track: rel x = {} m", rel_x[n - 1]);
+    assert_abs_below(rel_x[0] + 0.5, 0.0, 1e-4, "start of the track: rel x [m]");
+    assert_abs_below(rel_x[n - 1], 0.5, 1e-4, "end of the track: rel x [m]");
     for i in 0..n {
         let mirrored = rel_x[i] + rel_x[n - 1 - i];
-        assert!(
-            mirrored.abs() < 1e-4,
-            "rel x at t = {} s and {} s are not mirrored: sum {mirrored} m",
-            r.time[i],
-            r.time[n - 1 - i]
+        assert_abs_below(
+            mirrored,
+            0.0,
+            1e-4,
+            &format!("rel x at t = {} s and {} s is mirrored: sum [m]", r.time[i], r.time[n - 1 - i]),
         );
         if i > 0 {
             assert!(rel_x[i] > rel_x[i - 1], "the follower moves backwards at t = {} s", r.time[i]);
@@ -93,19 +90,13 @@ fn spline_guides_on_moving_carriers() {
     let fpath = channel(&r, "Path", "reaction Fx");
     let amax = af.iter().fold(0.0f64, |a, x| a.max(x.abs())) * mf;
     for i in 0..n {
-        assert!(
-            (mc * vc[i] + mf * vf[i]).abs() < 1e-6,
-            "momentum {} kg m/s at t = {} s",
-            mc * vc[i] + mf * vf[i],
-            r.time[i]
-        );
+        assert_abs_below(mc * vc[i] + mf * vf[i], 0.0, 1e-6, &format!("momentum at t = {} s [kg m/s]", r.time[i]));
         // force on the carrier = -m_follower * a_follower (the force on the follower is m a, the joint's action and reaction)
-        assert!(
-            (fpath[i] + mf * af[i]).abs() < 2e-3 * amax,
-            "joint force on the carrier {} N vs -m a = {} N at t = {} s",
-            fpath[i],
-            -mf * af[i],
-            r.time[i]
+        assert_abs_below(
+            fpath[i] + mf * af[i],
+            0.0,
+            2e-3 * amax,
+            &format!("joint force on the carrier vs -m a at t = {} s [N]", r.time[i]),
         );
     }
     // the carrier recoils: m_c * dx_c = -m_f * dx_f

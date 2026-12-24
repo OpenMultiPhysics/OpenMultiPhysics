@@ -91,8 +91,8 @@ fn run_flip_case(label: &str, integrator: Integrator, newmark_symp: bool) {
     let tau = (i1 * i2 * i3 / ((i2 - i1) * (2.0 * i3 * t_exact - l2_exact))).sqrt();
     let t_flip_exact = 2.0 * elliptic_k(m) * tau;
     let t_first_exact = 0.5 * t_flip_exact;
-    assert!((t_flip_exact - 20.75461).abs() < 1e-4, "analytic T_flip sanity: {t_flip_exact}");
-    assert!((t_first_exact - 10.37731).abs() < 1e-4, "analytic first crossing sanity: {t_first_exact}");
+    assert_abs_below(t_flip_exact, 20.75461, 1e-4, "analytic T_flip");
+    assert_abs_below(t_first_exact, 10.37731, 1e-4, "analytic first crossing");
 
     let mut bld = B::new("Intermediate-axis rotor", "");
     let rotor = bld.add(

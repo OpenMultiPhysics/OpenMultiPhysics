@@ -19,9 +19,11 @@ fn check_rotary(r: &CaseResult, fly: &str, frame: &str, jf: f64, jb: f64, w0: f6
     );
     for (k, (a, c)) in wf.iter().zip(&wb).enumerate() {
         let l = jf * (a - w0) + jb * c;
-        assert!(
-            l.abs() < 1e-3 * exchanged,
-            "{fly}/{frame} sample {k}: momentum {l} (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"
+        assert_abs_below(
+            l,
+            0.0,
+            1e-3 * exchanged,
+            &format!("{fly}/{frame} sample {k}: momentum (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"),
         );
     }
     let (a, c) = (*wf.last().unwrap(), *wb.last().unwrap());
@@ -43,7 +45,7 @@ fn housing_reaction_fluid_machines_conserve_momentum() {
     assert!(pmax > 5.0, "the cylinder exchanges no momentum with its housing: {pmax} kg·m/s");
     for (k, (a, c)) in vr.iter().zip(&vh).enumerate() {
         let l = 5.0 * a + 20.0 * c;
-        assert!(l.abs() < 1e-3 * pmax, "cylinder sample {k}: momentum {l} (rod {a} m/s, housing {c} m/s)");
+        assert_abs_below(l, 0.0, 1e-3 * pmax, &format!("cylinder sample {k}: momentum (rod {a} m/s, housing {c} m/s)"));
     }
     assert!(vr.last().unwrap() > &0.0 && vh.last().unwrap() < &0.0, "rod and housing must move apart");
     let force = channel(&r, "Cylinder", "hydraulic force");

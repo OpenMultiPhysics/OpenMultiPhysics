@@ -60,12 +60,11 @@ fn shaft_body_trans_gear_ratio() {
     let p_in = torque * w;
     for k in 1..r.time.len() {
         let net = r1[k] * w1[k] + r2[k] * w2[k];
-        assert!(
-            net.abs() < 1e-3 * p_in.max(1e-9),
-            "t = {}: gear net power {net} W (R1·ω1 = {}, R2·ω2 = {})",
-            r.time[k],
-            r1[k] * w1[k],
-            r2[k] * w2[k]
+        assert_abs_below(
+            net,
+            0.0,
+            1e-3 * p_in.max(1e-9),
+            &format!("t = {}: gear net power (R1·ω1 = {}, R2·ω2 = {}) [W]", r.time[k], r1[k] * w1[k], r2[k] * w2[k]),
         );
     }
 

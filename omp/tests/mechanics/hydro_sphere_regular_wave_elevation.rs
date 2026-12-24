@@ -18,9 +18,9 @@ fn sphere_in_regular_waves_follows_the_wave_period() {
     // steady part: after the 10 s ramp and the transient
     let late: Vec<f64> = t.iter().zip(&eta).filter(|(ti, _)| **ti > 25.0).map(|(_, e)| *e).collect();
     let amp = late.iter().cloned().fold(0.0f64, |a, e| a.max(e.abs()));
-    assert!((amp - 2.5).abs() < 0.05, "wave elevation amplitude {amp} vs H/2 = 2.5 m");
-    assert!((period(t, &eta, 25.0) - 5.0).abs() < 0.05, "wave period {}", period(t, &eta, 25.0));
-    assert!((period(t, &heave, 25.0) - 5.0).abs() < 0.15, "heave period {}", period(t, &heave, 25.0));
+    assert_abs_below(amp, 2.5, 0.05, "wave elevation amplitude vs H/2 = 2.5 m");
+    assert_abs_below(period(t, &eta, 25.0), 5.0, 0.05, "wave period");
+    assert_abs_below(period(t, &heave, 25.0), 5.0, 0.15, "heave period");
     let fz = channel(&r, "Waves", "hydro force z");
     assert!(fz.iter().any(|f| f.abs() > 1e3), "no hydrodynamic force was applied");
 }

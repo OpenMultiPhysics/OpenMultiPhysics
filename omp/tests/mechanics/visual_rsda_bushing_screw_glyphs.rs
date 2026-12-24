@@ -120,7 +120,7 @@ fn bushing_is_drawn_as_a_rubber_sleeve_between_the_block_and_ground() {
     assert_eq!(at.body, -1, "'B' is the ground: the outer sleeve is fixed");
     assert!(first.body >= 0, "'A' is the block: the inner sleeve moves with it");
     // both anchors are the same point of the reference pose: the ground anchor holds it in world coordinates
-    assert!((at.local[2] - 1.0).abs() < 1e-9, "outer sleeve at {:?}", at.local);
+    assert_abs_below(at.local[2], 1.0, 1e-9, &format!("outer sleeve at {:?}", at.local));
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn screw_is_drawn_as_a_threaded_rod_with_a_nut_of_the_given_pitch() {
         let Visual::Glyph { glyph, first, at, .. } = glyph_of(&p, sc) else { unreachable!() };
         assert_eq!(glyph.kind, GlyphKind::Screw);
         assert_eq!(glyph.axis, [0.0, 0.0, 1.0]);
-        assert!((glyph.pitch - pitch).abs() < 1e-15, "pitch {} vs {pitch}", glyph.pitch);
+        assert_abs_below(glyph.pitch, pitch, 1e-15, "glyph pitch");
         assert!(first.body >= 0 && at.body == -1, "nut on the body, rod on the ground");
     }
 }

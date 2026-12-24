@@ -123,6 +123,6 @@ fn force_components_give_the_three_axis_histories_of_a_point_mass() {
     let d = run(&p, 0);
     measure("force_default_vz", last(&d, "Mass", "velocity z"), t_end / m);
     assert_rel_close(last(&d, "Mass", "velocity z"), t_end / m, 1e-6, "default mode: vz = t / m (constant force, exact)");
-    assert!(last(&d, "Mass", "velocity x").abs() < 1e-9, "default mode: no x motion");
+    assert_abs_below(last(&d, "Mass", "velocity x"), 0.0, 1e-9, "default mode: no x motion");
     assert!(vx > 0.05, "components mode must move the mass along x ({vx} m/s)");
 }

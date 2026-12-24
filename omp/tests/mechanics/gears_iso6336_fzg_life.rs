@@ -2,7 +2,7 @@
 //! tooth-root bending stress, FZG Type-C back-to-back gear preset, Palmgren-Miner duty-cycle
 //! fatigue life via `omp::life`, and coupled gear + EM NVH Campbell order tracking.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::gears::involute::{InvoluteGearPair, solve_mesh_cycle};
 use omp::gears::iso6336::{
     RatingOptions, ev_helical_input_stage_preset, fzg_type_c_preset, gear_fatigue_life_from_duty, rate_gear_pair,
@@ -46,17 +46,18 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
 
     // 2. Scaling laws at 4x torque: sigma_H scales by sqrt(4) = 2x, sigma_F scales by 4x
     let r4 = rate_gear_pair(&spur, 4.0 * torque, 1500.0, opts_unit).expect("rate 4x torque");
-    assert!(((r4.sigma_h_pa / r1.sigma_h_pa) - 2.0).abs() < 1e-6);
-    assert!(((r4.bending_pinion.sigma_f_pa / r1.bending_pinion.sigma_f_pa) - 4.0).abs() < 1e-6);
+    assert_abs_below(r4.sigma_h_pa / r1.sigma_h_pa, 2.0, 1e-6, "r4.sigma_h_pa / r1.sigma_h_pa");
+    assert_abs_below(
+        r4.bending_pinion.sigma_f_pa / r1.bending_pinion.sigma_f_pa,
+        4.0,
+        1e-6,
+        "pinion bending stress ratio r4 / r1",
+    );
 
     // 3. FZG Type-C back-to-back test gear preset check (a_w = 91.5 mm)
     let fzg = fzg_type_c_preset();
     let gf = fzg.geometry().expect("FZG geometry");
-    assert!(
-        (gf.aw_m - 0.0915).abs() < 1.0e-4,
-        "FZG Type-C working center distance must be ~91.5 mm, got {:.3} mm",
-        gf.aw_m * 1e3
-    );
+    assert_abs_below(gf.aw_m, 0.0915, 1.0e-4, "FZG Type-C working center distance [mm]");
     // Independent open analytical Hertzian / ISO 6336 calculation at FZG load stage 8 (T1 = 239 N*m, 2174 rpm)
     let t_fzg = 239.0;
     let r_fzg = rate_gear_pair(&fzg, t_fzg, 2174.0, RatingOptions::default()).expect("rate FZG");
@@ -99,7 +100,12 @@ fn iso6336_hertz_identity_scaling_fzg_and_nvh_campbell() {
     let fat_opts = RatingOptions::default();
     let fat =
         gear_fatigue_life_from_duty(&ev_gear, &torque_hist, &speed_hist, dt, fat_opts).expect("gear fatigue life");
-    assert!((fat.pinion_cycles - ((n - 1) as f64) * (4500.0 / 60.0) * dt).abs() < 1e-9);
+    assert_abs_below(
+        fat.pinion_cycles,
+        ((n - 1) as f64) * (4500.0 / 60.0) * dt,
+        1e-9,
+        "fat.pinion_cycles vs ((n - 1) as f64) * (4500.0 / 60.0) * dt",
+    );
     let r_ref = rate_gear_pair(&ev_gear, 240.0, 4500.0, fat_opts).expect("ref EV gear rating");
 
     // Closed-form Basquin + Haibach Miner sum check: sum_i (dn_i / N_i). The S-N curve is a finite-life Basquin line

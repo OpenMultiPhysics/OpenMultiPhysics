@@ -17,6 +17,6 @@ fn free_fall_kinematics() {
     let x = last(&r, "Ball", "position x");
     let t = *r.time.last().unwrap();
     let ze = 10.0 - 0.5 * 9.81 * t * t;
-    assert!((z - ze).abs() < 2e-3, "z {z} vs {ze}");
-    assert!((x - 2.0 * t).abs() < 1e-6, "x {x} vs {}", 2.0 * t);
+    assert_abs_below(z, ze, 2e-3, "z");
+    assert_abs_below(x, 2.0 * t, 1e-6, "x");
 }

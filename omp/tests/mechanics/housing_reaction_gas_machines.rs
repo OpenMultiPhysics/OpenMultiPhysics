@@ -19,9 +19,11 @@ fn check(r: &CaseResult, fly: &str, frame: &str, jf: f64, jb: f64, w0: f64, min_
     );
     for (k, (a, c)) in wf.iter().zip(&wb).enumerate() {
         let l = jf * (a - w0) + jb * c;
-        assert!(
-            l.abs() < 1e-3 * exchanged,
-            "{fly}/{frame} sample {k}: momentum {l} (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"
+        assert_abs_below(
+            l,
+            0.0,
+            1e-3 * exchanged,
+            &format!("{fly}/{frame} sample {k}: momentum (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"),
         );
     }
     (*wf.last().unwrap(), *wb.last().unwrap())

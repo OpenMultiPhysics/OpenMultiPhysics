@@ -20,6 +20,6 @@ fn torsion_spring_phase_vi() {
         let a = last(&r, "Disc", "angle");
         let t = last(&r, "Spring", "torque");
         assert_rel_below(a, 0.1, 1e-3, &format!("{solver:?}: rest angle"));
-        assert!(t.abs() < 0.1, "{solver:?}: spring torque at rest {t}");
+        assert_abs_below(t, 0.0, 0.1, &format!("{solver:?}: spring torque at rest"));
     }
 }

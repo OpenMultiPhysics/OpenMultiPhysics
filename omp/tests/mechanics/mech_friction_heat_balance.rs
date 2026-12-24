@@ -74,7 +74,7 @@ fn flywheel_brake_heat_balance_fade_and_step_halving() {
     let err_coarse = (e_coarse - e0).abs();
     let err_fine = (e_fine - e0).abs();
 
-    assert!(last(&r_fine, "Flywheel", "speed").abs() < 1e-3, "flywheel must come to rest");
+    assert_abs_below(last(&r_fine, "Flywheel", "speed"), 0.0, 1e-3, "flywheel must come to rest");
     assert_rel_close(e_fine, e0, 0.01, "brake thermal mass energy vs ½·J·ω₀² (fine)");
     assert_rel_close(e_coarse, e0, 0.02, "brake thermal mass energy vs ½·J·ω₀² (coarse)");
 
@@ -102,7 +102,7 @@ fn flywheel_brake_heat_balance_fade_and_step_halving() {
     );
 
     // Energy conservation STILL holds once the faded brake stops the flywheel.
-    assert!(last(&r_fade, "Flywheel", "speed").abs() < 1e-3, "faded brake must still stop flywheel within 1 s");
+    assert_abs_below(last(&r_fade, "Flywheel", "speed"), 0.0, 1e-3, "faded brake must still stop flywheel within 1 s");
     let e_fade = c_th * (last(&r_fade, "BrakeDisc", "temperature") - t0_k);
     assert_rel_close(e_fade, e0, 0.015, "faded brake thermal mass energy vs ½·J·ω₀²");
 }

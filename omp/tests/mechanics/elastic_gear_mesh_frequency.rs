@@ -57,14 +57,13 @@ fn elastic_gear_mesh_frequency() {
         let e = 0.5 * ja * wa[i] * wa[i] + 0.5 * jb * wb[i] * wb[i] + 0.5 * fm[i] * fm[i] / k;
         assert!((e - e0).abs() < 2e-3 * e0, "t = {}: energy {e} J vs {e0} J", r.time[i]);
         let (qa, qb) = (ja * (wa[i] - w0) / ra, jb * wb[i] / rb);
-        assert!((qa - qb).abs() < 2e-3 * ja * w0 / ra, "t = {}: J_A·Δω_A/r_A = {qa} vs J_B·ω_B/r_B = {qb}", r.time[i]);
+        assert_abs_below(qa, qb, 2e-3 * ja * w0 / ra, &format!("t = {}: J_A·Δω_A/r_A vs J_B·ω_B/r_B", r.time[i]));
         // both equal ∓∫F dt
-        assert!(
-            (qa.abs() - impulse.abs()).abs() < 5e-3 * ja * w0 / ra,
-            "t = {}: |J_A·Δω_A/r_A| = {} vs |∫F dt| = {}",
-            r.time[i],
+        assert_abs_below(
             qa.abs(),
-            impulse.abs()
+            impulse.abs(),
+            5e-3 * ja * w0 / ra,
+            &format!("t = {}: |J_A·Δω_A/r_A| vs |∫F dt|", r.time[i]),
         );
     }
 }

@@ -88,10 +88,11 @@ fn lock_joint_translational_dofs() {
             close(pos, x_exact, tol_x, &format!("{kind}: position {}", axes[k]));
             close(vel, v_exact, tol_v, &format!("{kind}: velocity {}", axes[k]));
             let f = last(&r, "J", &format!("reaction F{}", axes[k]));
-            assert!(
-                (f - f_exact).abs() < 1e-3 * M * 5.0,
-                "{kind}: reaction F{} on the second part = {f} N vs m·(g − a) = {f_exact}",
-                axes[k]
+            assert_abs_below(
+                f,
+                f_exact,
+                1e-3 * M * 5.0,
+                &format!("{kind}: reaction F{} on the second part vs m·(g − a) [N]", axes[k]),
             );
         }
         let cv = last(&r, "J", "constraint violation");
@@ -101,7 +102,7 @@ fn lock_joint_translational_dofs() {
             let z = channel(&r, "Blk", "position z");
             for (tk, zk) in r.time.iter().zip(&z) {
                 if *tk >= 0.6 {
-                    assert!((zk - D_Z).abs() < 1e-6, "distance_z: z = {zk} at t = {tk}, expected {D_Z}");
+                    assert_abs_below(*zk, D_Z, 1e-6, &format!("distance_z: z at t = {tk}"));
                 }
             }
         }
@@ -130,11 +131,11 @@ fn lock_joint_rotational_dofs() {
         for k in 0..3 {
             let w = channel(&r, "Blk", &format!("angular velocity {}", axes[k]));
             for (tk, wk) in r.time.iter().zip(&w).skip(1) {
-                assert!(
-                    (wk - w_out[k]).abs() < 1e-6,
-                    "{kind} (ω₀ = {w_in:?}): ω_{} = {wk} rad/s at t = {tk}, expected {}",
-                    axes[k],
-                    w_out[k]
+                assert_abs_below(
+                    *wk,
+                    w_out[k],
+                    1e-6,
+                    &format!("{kind} (ω₀ = {w_in:?}): ω_{} at t = {tk} [rad/s]", axes[k]),
                 );
             }
         }
@@ -145,13 +146,13 @@ fn lock_joint_rotational_dofs() {
             assert_rel_below(yaw, exact, 1e-3, &format!("{kind}: yaw vs 0.2·t [deg]"));
             for ax in ["roll (X)", "pitch (Y)"] {
                 let a = last(&r, "Blk", &format!("orientation {ax}"));
-                assert!(a.abs() < 1e-4, "{kind}: locked orientation {ax} = {a}°");
+                assert_abs_below(a, 0.0, 1e-4, &format!("{kind}: locked orientation {ax} [°]"));
             }
         }
         if kind == "oldham" || kind == "align" {
             for ax in ["roll (X)", "pitch (Y)", "yaw (Z)"] {
                 let a = last(&r, "Blk", &format!("orientation {ax}"));
-                assert!(a.abs() < 1e-4, "{kind}: locked orientation {ax} = {a}°");
+                assert_abs_below(a, 0.0, 1e-4, &format!("{kind}: locked orientation {ax} [°]"));
             }
         }
     }

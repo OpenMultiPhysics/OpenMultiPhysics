@@ -11,7 +11,7 @@
 //!   (single-pair mesh stiffness c' ~ 11–14 N/(mm*um) at pitch point and cycle-mean c_gamma ~ 15–21
 //!   N/(mm*um) for standard solid steel spur gears, E = 206 GPa, nu = 0.30).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::gears::involute::{
     InvoluteGearPair, MicroGeometry, involute_flank_surface, involute_fn, involute_inv,
     single_pair_stiffness_per_width, solve_mesh_cycle,
@@ -23,7 +23,7 @@ fn involute_geometry_mesh_stiffness_ppte_and_crowning() {
     for deg in [14.5_f64, 20.0, 25.0, 30.0] {
         let a = deg.to_radians();
         let a_back = involute_inv(involute_fn(a));
-        assert!((a_back - a).abs() < 1e-11, "inv^-1(inv({deg} deg)) mismatch");
+        assert_abs_below(a_back, a, 1e-11, &format!("inv^-1(inv({deg} deg)) mismatch"));
     }
 
     // 2. Standard 20/40 spur gear (m = 3 mm, b = 30 mm, alpha = 20 deg, x = 0):
@@ -34,10 +34,10 @@ fn involute_geometry_mesh_stiffness_ppte_and_crowning() {
     //      eps_alpha = (sqrt(33^2 - r_b1^2) + sqrt(63^2 - r_b2^2) - 90*sin(20 deg)) / p_bt = 1.635186
     let spur = InvoluteGearPair::spur(20, 40, 3.0e-3, 30.0e-3);
     let g = spur.geometry().expect("valid spur geometry");
-    assert!((g.a0_m - 0.090).abs() < 1e-9);
-    assert!((g.aw_m - 0.090).abs() < 1e-9);
-    assert!((g.eps_alpha - 1.635_186).abs() < 1e-5, "eps_alpha = {:.6} vs exact 1.635186", g.eps_alpha);
-    assert!((g.eps_beta - 0.0).abs() < 1e-12);
+    assert_abs_below(g.a0_m, 0.090, 1e-9, "g.a0_m");
+    assert_abs_below(g.aw_m, 0.090, 1e-9, "g.aw_m");
+    assert_abs_below(g.eps_alpha, 1.635_186, 1e-5, "eps_alpha vs exact 1.635186");
+    assert_abs_below(g.eps_beta, 0.0, 1e-12, "|g.eps_beta|");
 
     // Published Weber-Banaschek + Sainsot-Velex-Duverger (2004) / Ma et al. (2014) steel spur gear
     // single-tooth-pair mesh stiffness benchmark (E = 206 GPa, nu = 0.30, solid rim):
@@ -71,7 +71,7 @@ fn involute_geometry_mesh_stiffness_ppte_and_crowning() {
         cycle_ideal.c_gamma_n_per_m2
     );
     assert!(cycle_ideal.ppte_m > 1.0e-6, "unmodified spur should show double/single mesh PPTE");
-    assert!((cycle_ideal.k_h_beta - 1.0).abs() < 0.05, "aligned spur K_Hbeta ~ 1.0, got {}", cycle_ideal.k_h_beta);
+    assert_abs_below(cycle_ideal.k_h_beta, 1.0, 0.05, "aligned spur K_Hbeta ~ 1.0");
 
     // 3. Optimal tip relief matching single-pair deflection reduces PPTE vs unmodified spur
     let mut spur_relieved = spur.clone();

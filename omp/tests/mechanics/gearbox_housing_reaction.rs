@@ -72,22 +72,15 @@ fn check_torques(r: &CaseResult, tau: f64) {
             w2[k],
             tau * W_IN
         );
-        assert!(
-            (r2[k] + T_LOAD).abs() < 1e-3 * scale,
-            "t = {}: torque on output {} vs −T_L = {}",
-            r.time[k],
-            r2[k],
-            -T_LOAD
-        );
-        assert!(
-            (r1[k] - tau * T_LOAD).abs() < 1e-3 * scale,
-            "t = {}: torque on input {} vs τ·T_L = {}",
-            r.time[k],
-            r1[k],
-            tau * T_LOAD
-        );
+        assert_abs_below(r2[k] + T_LOAD, 0.0, 1e-3 * scale, &format!("t = {}: torque on output vs −T_L", r.time[k]));
+        assert_abs_below(r1[k], tau * T_LOAD, 1e-3 * scale, &format!("t = {}: torque on input vs τ·T_L", r.time[k]));
         let net = r1[k] * w1[k] + r2[k] * w2[k];
-        assert!(net.abs() < 1e-3 * scale * W_IN, "t = {}: net power of the lossless gearbox {net} W", r.time[k]);
+        assert_abs_below(
+            net,
+            0.0,
+            1e-3 * scale * W_IN,
+            &format!("t = {}: net power of the lossless gearbox", r.time[k]),
+        );
     }
 }
 
@@ -101,7 +94,7 @@ fn gearbox_housing_reaction_parallel() {
         assert_rel_below(hx, expect, 1e-3, &format!("τ = {tau}: housing torque vs T_L·(1 − τ)"));
         for ax in ["y", "z"] {
             let h = last(&r, "Gb", &format!("reaction torque on housing {ax}"));
-            assert!(h.abs() < 1e-3, "τ = {tau}: housing torque {ax} = {h} N·m, expected 0");
+            assert_abs_below(h, 0.0, 1e-3, &format!("τ = {tau}: housing torque {ax} [N·m]"));
         }
         // the weld carries the housing torque
         let tw = last(&r, "Weld", "reaction |T|");
@@ -120,7 +113,7 @@ fn gearbox_housing_reaction_angled() {
     let hz = last(&r, "Gb", "reaction torque on housing z");
     assert!((hx - ex).abs() < 1e-3 * T_LOAD.abs(), "housing torque x {hx} N·m vs −τ·T_L = {ex}");
     assert!((hy - ey).abs() < 1e-3 * T_LOAD.abs(), "housing torque y {hy} N·m vs T_L = {ey}");
-    assert!(hz.abs() < 1e-3, "housing torque z {hz} N·m, expected 0");
+    assert_abs_below(hz, 0.0, 1e-3, "housing torque z [N·m]");
     let tw = last(&r, "Weld", "reaction |T|");
     assert_rel_below(tw, ex.hypot(ey), 1e-3, "weld torque");
 }

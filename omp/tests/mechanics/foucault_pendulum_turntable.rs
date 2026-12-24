@@ -133,11 +133,7 @@ fn foucault_pendulum_turntable() {
     // Confirm turntable itself turns at +Ω t
     let final_t = *res.time.last().unwrap();
     let final_yaw = *table_yaw_unwrapped.last().unwrap();
-    assert!(
-        (final_yaw - omega * final_t).abs() < 1e-4,
-        "turntable yaw {final_yaw:.6} rad vs Ω t = {:.6} rad",
-        omega * final_t
-    );
+    assert_abs_below(final_yaw, omega * final_t, 1e-4, "turntable yaw vs Ω t [rad]");
 
     // Collect turning points (local maxima of r² in rotating frame)
     let mut apsides: Vec<(f64, f64)> = Vec::new();
@@ -154,11 +150,11 @@ fn foucault_pendulum_turntable() {
     for (j, &(t, phi_r)) in apsides.iter().enumerate() {
         let expected = -omega * t + ((j + 1) as f64) * PI;
         let err = (phi_r - expected).sin().atan2((phi_r - expected).cos());
-        assert!(
-            err.abs() < 0.01 * (omega * t).max(0.1),
-            "apex {} at t = {t:.3} s: rotating-frame azimuth error {err:.6} rad exceeds 1 % of −Ω t = {:.4} rad",
-            j + 1,
-            -omega * t
+        assert_abs_below(
+            err,
+            0.0,
+            0.01 * (omega * t).max(0.1),
+            &format!("apex {} at t = {t:.3} s: rotating-frame azimuth error [rad]", j + 1),
         );
         // Unwrapped continuous plane angle φ_plane(t) ≈ −Ω t
         let plane_ang = -omega * t + err;

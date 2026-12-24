@@ -88,7 +88,7 @@ fn floating_cylinder_bem_hydrodynamics_and_maccamy_fuchs_diffraction() {
     );
     assert_rel_below(hydro.displaced_volume, v_exact, 0.02, "displaced volume");
     assert_rel_below(hydro.c33, c33_exact, 0.02, "c33");
-    assert!((hydro.center_of_buoyancy[2] - (-0.5 * draft)).abs() < 0.05);
+    assert_abs_below(hydro.center_of_buoyancy[2], -0.5 * draft, 0.05, "hydro.center_of_buoyancy[2] vs -0.5 * draft");
     assert_rel_below(hydro.gm_transverse, bm_exact, 0.04, "transverse metacentric height GM");
 
     // 2. Frequency-domain added mass, damping, and Haskind/direct excitation on coarse & fine meshes
@@ -182,10 +182,7 @@ fn rm3_wec_float_hydrodynamics_and_pto_damped_heave_rao() {
 
     // 1. Long-wave hydrostatic limit (omega = 0.25 rad/s, lambda = 986 m >> D = 20 m): |RAO_heave| -> 1.0
     let rao_long = res_free.points[0].rao[2].norm();
-    assert!(
-        (rao_long - 1.0).abs() < 0.08,
-        "RM3 float long-wave heave RAO = {rao_long:.4} vs hydrostatic limit 1.0"
-    );
+    assert_abs_below(rao_long, 1.0, 0.08, "RM3 float long-wave heave RAO vs hydrostatic limit 1.0");
 
     // 2. Compare free-floating vs PTO-damped heave RAO across wave frequencies:
     //    adding PTO damping must strictly reduce the heave RAO amplitude at every finite frequency

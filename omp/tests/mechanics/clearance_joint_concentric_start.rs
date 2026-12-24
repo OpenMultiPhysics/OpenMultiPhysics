@@ -63,7 +63,7 @@ fn clearance_joint_concentric_start() {
     assert!(x.iter().all(|v| v.is_finite()), "position x is not finite");
     for (t, xv) in r.time.iter().zip(&x) {
         if *t < 0.9 * c / v0 {
-            assert!((xv - v0 * t).abs() < 1e-5, "t = {t}: x = {xv} vs v·t = {}", v0 * t);
+            assert_abs_below(*xv, v0 * t, 1e-5, &format!("t = {t}: x vs v·t"));
         }
     }
     let xmax = x.iter().cloned().fold(f64::MIN, f64::max);
@@ -79,7 +79,7 @@ fn clearance_joint_concentric_start() {
     let t_hit = (2.0 * c / g).sqrt();
     for (t, yv) in r.time.iter().zip(&y) {
         if *t < 0.9 * t_hit {
-            assert!((yv + 0.5 * g * t * t).abs() < 1e-5, "t = {t}: y = {yv} vs −g·t²/2 = {}", -0.5 * g * t * t);
+            assert_abs_below(yv + 0.5 * g * t * t, 0.0, 1e-5, &format!("t = {t}: y vs −g·t²/2"));
         }
     }
     assert_rel_below(-*y.last().unwrap(), c, 0.01, "pin rest depth -y vs clearance");

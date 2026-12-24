@@ -44,14 +44,14 @@ fn shaft_body_trans_force_energy() {
     let v_exact = a * t_end;
     for (k, ax) in ["x", "y", "z"].iter().enumerate() {
         let v = last(&r, "Cart", &format!("velocity {ax}"));
-        assert!((v - d[k] * v_exact).abs() < 1e-3, "body velocity {ax}: {v} vs {}", d[k] * v_exact);
+        assert_abs_below(v, d[k] * v_exact, 1e-3, &format!("body velocity {ax}"));
         let x = last(&r, "Cart", &format!("position {ax}"));
         let x_exact = d[k] * 0.5 * a * t_end * t_end;
-        assert!((x - x_exact).abs() < 3e-3 * 0.5 * a * t_end * t_end, "body position {ax}: {x} vs {x_exact}");
+        assert_abs_below(x, x_exact, 3e-3 * 0.5 * a * t_end * t_end, &format!("body position {ax}"));
     }
     // the shaft coordinate rate is the speed along d
     let w = last(&r, "Rod", "speed");
-    assert!((w - v_exact).abs() < 1e-3, "shaft speed {w} vs body speed along d {v_exact}");
+    assert_abs_below(w, v_exact, 1e-3, "shaft speed vs body speed along d");
 
     // work of the force = kinetic energy of body + shaft (trapezoid of the power channel)
     let pw = channel(&r, "Drive", "power");

@@ -14,7 +14,7 @@
 //! - J. N. Newman, *Marine Hydrodynamics*, MIT Press, 1977 (long-wave hydrostatic heave RAO
 //!   |xi_3 / A| -> 1 and resonant single-DOF heave RAO response).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use num_complex::Complex64;
 use omp::hydro::bem::{
     BemConfig, WettedMesh, compute_hydrostatics, morison_cylinder_force_per_length, newman_qtf_slow_drift,
@@ -106,16 +106,16 @@ fn floating_hemisphere_hydrostatics_hulme_haskind_and_drift() {
     let c33_exact = rho * g * awp_exact;
     assert_rel_below(hydro.displaced_volume, v_exact, 0.025, "displaced volume");
     assert_rel_below(hydro.waterplane_area, awp_exact, 0.025, "waterplane area");
-    assert!((hydro.center_of_buoyancy[2] - (-0.375 * r)).abs() < 0.04);
+    assert_abs_below(hydro.center_of_buoyancy[2], -0.375 * r, 0.04, "hydro.center_of_buoyancy[2] vs -0.375 * r");
     assert_rel_below(hydro.c33, c33_exact, 0.025, "c33");
-    assert!((hydro.gm_transverse - 1.0).abs() < 0.03);
+    assert_abs_below(hydro.gm_transverse, 1.0, 0.03, "hydro.gm_transverse");
 
     // 2. Large-angle GZ(phi) on half-submerged sphere with CoG at z = -1 m => GZ = GM * sin(phi) = sin(phi)
     let full = WettedMesh::full_sphere(r, 12, 24);
     let gz = righting_curve_gz(&full, [0.0, 0.0, -1.0], &[15.0, 30.0, 45.0], rho, g);
     for pt in &gz {
         let exact_gz = 1.0 * pt.heel_deg.to_radians().sin();
-        assert!((pt.gz_m - exact_gz).abs() < 0.05, "GZ({}) = {} vs exact {}", pt.heel_deg, pt.gz_m, exact_gz);
+        assert_abs_below(pt.gz_m, exact_gz, 0.05, &format!("GZ({})", pt.heel_deg));
     }
 
     // 3. Hulme (1982) floating hemisphere limits, Haskind-Kochin damping identity, and heave RAO
@@ -136,15 +136,17 @@ fn floating_hemisphere_hydrostatics_hulme_haskind_and_drift() {
     let m_disp = rho * v_exact;
     let a33_0 = res.points[0].added_mass[2][2] / m_disp;
     let a33_inf = res.points[4].added_mass[2][2] / m_disp;
-    assert!((a33_0 - 0.830951).abs() < 0.025, "Hulme zero-freq A33/Mdisp = {a33_0} vs 0.830951");
-    assert!((a33_inf - 0.5).abs() < 0.02, "Hulme high-freq A33/Mdisp = {a33_inf} vs 0.5");
+    assert_abs_below(a33_0, 0.830951, 0.025, "Hulme zero-freq A33/Mdisp");
+    assert_abs_below(a33_inf, 0.5, 0.02, "Hulme high-freq A33/Mdisp");
 
     // Long-wave hydrostatic wave-following limit (ka = 0.04 << 1, Newman 1977 Ch. 6):
     // free-floating heave RAO |xi_3 / A| approaches 1.0 (at ka = 0.04, omega^2/omega_n^2 ~ 0.05 -> ~1.03)
     let rao_lo = res.points[1].rao[2].norm();
-    assert!(
-        (rao_lo - 1.0).abs() < 0.08,
-        "long-wave (ka=0.04) heave RAO |xi_3/A| = {rao_lo:.4} vs hydrostatic wave-following limit 1.0"
+    assert_abs_below(
+        rao_lo,
+        1.0,
+        0.08,
+        "long-wave (ka=0.04) heave RAO |xi_3/A| vs hydrostatic wave-following limit 1.0",
     );
 
     // Near-resonance heave RAO (ka = 1.0, where omega_n = sqrt(C_33/(M+A_33)) ~ 1.02*sqrt(g/R))
@@ -182,8 +184,8 @@ fn floating_hemisphere_hydrostatics_hulme_haskind_and_drift() {
     // Newman slow-drift QTF matrix symmetry
     let diag_fx: Vec<f64> = res.points[2..=3].iter().map(|p| p.mean_drift_fixed_surge_sway_yaw[0]).collect();
     let (arith, geom) = newman_qtf_slow_drift(&diag_fx);
-    assert!((arith[0][1] - arith[1][0]).abs() < 1e-12);
-    assert!((geom[0][1] - geom[1][0]).abs() < 1e-12);
+    assert_abs_below(arith[0][1], arith[1][0], 1e-12, "arith[0][1] vs arith[1][0]");
+    assert_abs_below(geom[0][1], geom[1][0], 1e-12, "geom[0][1] vs geom[1][0]");
 }
 
 #[test]
@@ -222,7 +224,7 @@ fn vertical_cylinder_maccamy_fuchs_diffraction_and_havelock_mean_drift() {
         sum_havelock += num / den;
     }
     let fd_nd_exact = (4.0 / (PI * PI * ka.powi(3))) * sum_havelock;
-    assert!((fd_nd_exact - 0.66493).abs() < 1e-4);
+    assert_abs_below(fd_nd_exact, 0.66493, 1e-4, "fd_nd_exact");
     let fd_nd_bem = pt.mean_drift_fixed_surge_sway_yaw[0] / (rho * g * a);
     // 10% tolerance covers 560-panel discretization and finite-draft truncation (exp(-kd) = 0.0067).
     assert_rel_below(fd_nd_bem, fd_nd_exact, 0.10, "Havelock (1940) mean surge drift F_d/(rho*g*a*A^2) at ka=1.0: BEM");
@@ -280,7 +282,7 @@ fn oc4_semisub_morison_and_catenary_mooring() {
     assert!(cat.laid_length_on_seabed > 50.0);
     let a = cat.horizontal_tension / w_sub;
     let x_rec = cat.laid_length_on_seabed + a * (1.0 + h / a).acosh();
-    assert!((x_rec - x_span).abs() < 1e-6, "reconstructed span {x_rec} vs {x_span}");
+    assert_abs_below(x_rec, x_span, 1e-6, "reconstructed span");
 
     // Taut / lifted-off catenary when x_span exceeds grounded liftoff limit (chord 901.36 m < 902.2 m)
     let cat_taut = solve_catenary_mooring([866.0, 0.0, -320.0], [0.0, 0.0, -70.0], 902.2, w_sub, -320.0).unwrap();

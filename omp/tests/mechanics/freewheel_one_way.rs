@@ -19,7 +19,7 @@ fn freewheel_one_way() {
     // overrunning (output faster than the input): no torque
     for k in 0..w.len() {
         if w[k] - wd[k] > 0.05 * peak {
-            assert!(t[k].abs() < 1e-2, "torque {} while overrunning at {} s", t[k], r.time[k]);
+            assert_abs_below(t[k], 0.0, 1e-2, &format!("torque while overrunning at {} s", r.time[k]));
         }
     }
     // linear brake coast-down from peak speed 2*pi rad/s at tmax/J = 0.05/0.2 = 0.25 rad/s^2 over 4 s

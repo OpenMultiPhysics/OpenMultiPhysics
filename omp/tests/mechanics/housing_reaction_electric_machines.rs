@@ -20,9 +20,11 @@ fn check_rotary(r: &CaseResult, fly: &str, frame: &str, jf: f64, jb: f64, w0: f6
     );
     for (k, (a, c)) in wf.iter().zip(&wb).enumerate() {
         let l = jf * (a - w0) + jb * c;
-        assert!(
-            l.abs() < 1e-3 * exchanged,
-            "{fly}/{frame} sample {k}: momentum {l} (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"
+        assert_abs_below(
+            l,
+            0.0,
+            1e-3 * exchanged,
+            &format!("{fly}/{frame} sample {k}: momentum (flywheel {a} rad/s, frame {c} rad/s, exchanged {exchanged})"),
         );
     }
     let (a, c) = (*wf.last().unwrap(), *wb.last().unwrap());
@@ -48,7 +50,12 @@ fn housing_reaction_electric_machines_conserve_momentum() {
     assert!(pmax > 5e-3, "the solenoid exchanges no momentum with the cart: {pmax} kg·m/s");
     for (k, (a, c)) in vp.iter().zip(&vc).enumerate() {
         let l = 0.05 * a + 0.5 * c;
-        assert!(l.abs() < 1e-3 * pmax, "solenoid sample {k}: momentum {l} (plunger {a} m/s, cart {c} m/s)");
+        assert_abs_below(
+            l,
+            0.0,
+            1e-3 * pmax,
+            &format!("solenoid sample {k}: momentum (plunger {a} m/s, cart {c} m/s)"),
+        );
     }
     assert!(vp.last().unwrap() * vc.last().unwrap() < 0.0, "plunger and cart move the same way");
 }

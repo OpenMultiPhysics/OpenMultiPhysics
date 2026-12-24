@@ -46,10 +46,11 @@ fn spring_energy_conservation() {
     let emax = elastic.iter().cloned().fold(0.0, f64::max);
     assert_rel_below(emax, scale, 1e-2, "max elastic energy");
     for i in 0..r.time.len() {
-        assert!(
-            (elastic[i] - 0.5 * k * defl[i] * defl[i]).abs() < 1e-9 * scale.max(1.0),
-            "elastic energy at {}",
-            r.time[i]
+        assert_abs_below(
+            elastic[i],
+            0.5 * k * defl[i] * defl[i],
+            1e-9 * scale.max(1.0),
+            &format!("elastic energy at {}", r.time[i]),
         );
     }
 }

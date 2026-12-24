@@ -40,15 +40,11 @@ fn applied_torque_inertia_energy() {
         let t = r.time[k];
         let w_exact = t0 / (j * om) * (1.0 - (om * t).cos());
         let th_exact = t0 / (j * om) * (t - (om * t).sin() / om);
-        assert!((w[k] - w_exact).abs() < t0 * 1e-3 / j, "t = {t}: speed {} vs {w_exact}", w[k]);
-        assert!((th[k] - th_exact).abs() < 1e-2, "t = {t}: angle {} vs {th_exact}", th[k]);
+        assert_abs_below(w[k], w_exact, t0 * 1e-3 / j, &format!("t = {t}: speed"));
+        assert_abs_below(th[k], th_exact, 1e-2, &format!("t = {t}: angle"));
         if k > 0 {
             work += 0.5 * (pw[k] + pw[k - 1]) * (r.time[k] - r.time[k - 1]);
         }
-        assert!(
-            (work - ke[k]).abs() < 1e-2 * ke_peak,
-            "t = {t}: work of the torque {work} J vs kinetic energy {} J",
-            ke[k]
-        );
+        assert_abs_below(work, ke[k], 1e-2 * ke_peak, &format!("t = {t}: work of the torque vs kinetic energy"));
     }
 }

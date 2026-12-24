@@ -65,7 +65,7 @@ fn housing_reaction_conserves_angular_momentum() {
     for (a, c) in wf.iter().zip(&wb) {
         // total angular momentum about the axis (the frame also carries the 1e-6 kg·m² reaction shaft)
         let l = JF * a + JB * c;
-        assert!(l.abs() < 1e-3 * JF * wmax, "angular momentum {l} (flywheel {a} rad/s, frame {c} rad/s)");
+        assert_abs_below(l, 0.0, 1e-3 * JF * wmax, &format!("angular momentum (flywheel {a} rad/s, frame {c} rad/s)"));
     }
     let (a, c) = (*wf.last().unwrap(), *wb.last().unwrap());
     assert_rel_below(c, -JF * a / JB, 1e-3, "frame vs −J_f·ω_f/J_b");

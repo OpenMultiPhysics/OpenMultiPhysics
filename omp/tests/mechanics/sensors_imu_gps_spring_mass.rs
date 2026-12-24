@@ -16,7 +16,7 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
     // the cart itself follows the analytic solution (small first-order error of the integrator)
     let (t, xc) = (&r.time, channel(&r, "Cart", "position x"));
     for (ti, xi) in t.iter().zip(&xc) {
-        assert!((xi - x(*ti)).abs() < 5e-3, "cart x {xi} vs {} at t = {ti}", x(*ti));
+        assert_abs_below(*xi, x(*ti), 5e-3, &format!("cart x at t = {ti}"));
     }
     // IMU: held samples with their time stamps
     let (st, ax, ay, az) = (
@@ -36,9 +36,9 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
             continue;
         }
         n += 1;
-        assert!((ax[i] + 25.0 * x(st[i])).abs() < 0.3, "a_x {} vs {} at t = {}", ax[i], -25.0 * x(st[i]), st[i]);
-        assert!(ay[i].abs() < 1e-3, "a_y {}", ay[i]);
-        assert!((az[i] - 9.81).abs() < 0.05, "a_z {} vs g", az[i]);
+        assert_abs_below(ax[i] + 25.0 * x(st[i]), 0.0, 0.3, &format!("a_x vs −25·x at t = {}", st[i]));
+        assert_abs_below(ay[i], 0.0, 1e-3, "a_y");
+        assert_abs_below(az[i], 9.81, 0.05, "a_z vs g");
         assert!(
             wx[i].abs() < 1e-4 && wy[i].abs() < 1e-4 && wz[i].abs() < 1e-4,
             "gyroscope {} {} {}",
@@ -63,12 +63,12 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
             continue;
         }
         m += 1;
-        assert!((east[i] - x(gt[i])).abs() < 5e-3, "east {} vs {} at t = {}", east[i], x(gt[i]), gt[i]);
-        assert!(north[i].abs() < 1e-6, "north {}", north[i]);
-        assert!((up[i] - 1.0).abs() < 1e-6, "up {}", up[i]);
+        assert_abs_below(east[i], x(gt[i]), 5e-3, &format!("east at t = {}", gt[i]));
+        assert_abs_below(north[i], 0.0, 1e-6, "north");
+        assert_abs_below(up[i], 1.0, 1e-6, "up");
         let lon_exact = -89.4 + (east[i] / (6_371_000.0 * 43.07f64.to_radians().cos())).to_degrees();
-        assert!((lon[i] - lon_exact).abs() < 1e-8, "longitude {} vs {lon_exact}", lon[i]);
-        assert!((lat[i] - 43.07).abs() < 1e-9, "latitude {}", lat[i]);
+        assert_abs_below(lon[i], lon_exact, 1e-8, "longitude");
+        assert_abs_below(lat[i], 43.07, 1e-9, "latitude");
     }
     assert!(m > 40, "the GPS delivered only {m} samples");
 }
@@ -76,7 +76,7 @@ fn imu_and_gps_read_a_spring_mass_oscillator() {
 
 // Chrono::Sensor dynamic IMU and GPS tracking
 mod merged_sensor_imu_gps_tracking {
-    use crate::common::assert_rel_below;
+    use crate::common::{assert_abs_below, assert_rel_below};
     use omp::chrono::{BodySpec, Sim, sensor_available};
 
     #[test]
@@ -139,12 +139,7 @@ mod merged_sensor_imu_gps_tracking {
 
         let gps0 = sim.sensor_get_gps(gps_fall).expect("sensor_get_gps initial").expect("initial GPS buffer at t=0");
         let expected_alt0 = gps_ref[2] + z0;
-        assert!(
-            (gps0[2] - expected_alt0).abs() < 1e-3,
-            "initial GPS altitude {:.4} m vs expected {:.4} m",
-            gps0[2],
-            expected_alt0
-        );
+        assert_abs_below(gps0[2], expected_alt0, 1e-3, "initial GPS altitude [m]");
 
         // Step 0.2 s at dt = 1 ms (200 steps -> 0.5% first-order Euler discretization bias on 0.5*g*t^2)
         let dt = 1e-3_f64;
@@ -185,7 +180,7 @@ mod merged_sensor_imu_gps_tracking {
         // 4. GPS altitude drops by 0.5 * g * t_gps^2
         let gps_end = sim.sensor_get_gps(gps_fall).expect("get final GPS").expect("final GPS sample");
         let t_gps = gps_end[3];
-        assert!((t_gps - 0.2).abs() < 0.025, "final GPS timestamp {t_gps:.4} s not near t_end = 0.2 s");
+        assert_abs_below(t_gps, 0.2, 0.025, "final GPS timestamp vs t_end = 0.2 s [s]");
         let alt_drop = gps0[2] - gps_end[2];
         let drop_exact = 0.5 * g * t_gps * t_gps;
         assert_rel_below(alt_drop, drop_exact, 0.02, &format!("GPS altitude drop vs 0.5*g*t^2 at t={t_gps:.4} s"));

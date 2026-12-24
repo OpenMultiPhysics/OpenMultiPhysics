@@ -284,7 +284,7 @@ fn mimic_joint_ratio_and_bilateral_reaction_torque() {
     assert_rel_close(wm, alpha_m * 0.6, 0.015, "mimic master angular velocity");
     assert_rel_close(ws, alpha_s * 0.6, 0.015, "mimic slave angular velocity");
     assert_rel_close(qs / qm, ratio, 0.01, "mimic coordinate ratio qs/qm");
-    assert!(err.abs() < 1e-3, "mimic steady tracking error {err} rad too large");
+    assert_abs_below(err, 0.0, 1e-3, "mimic steady tracking error [rad]");
 
     // Exact virtual-work bilateral reaction: master_reaction == -ratio * effort.
     assert_rel_close(mreac, -ratio * eff, 1e-9, "mimic bilateral virtual-work reaction");
@@ -542,7 +542,7 @@ fn plastic_bushing_caps_force_at_yield_and_retains_permanent_set() {
     // Bushing force must cap tightly at yield force (50 N) throughout overload.
     assert_rel_close(fx_peak, f_yield, 0.015, "plastic bushing peak force capped at yield");
     // After unloading, force relaxes to zero and permanent plastic set x_max − F_yield / k_t remains.
-    assert!(fx_end.abs() < 0.5, "unloaded bushing force should relax to ~0 N, got {fx_end:.3} N");
+    assert_abs_below(fx_end, 0.0, 0.5, "unloaded bushing force relaxes to ~0 [N]");
     let x_plastic_ref = x_max - x_yield;
     assert_rel_close(x_end, x_plastic_ref, 0.05, "residual permanent plastic set x_max - F_yield/k");
 }
@@ -642,7 +642,7 @@ fn tsda_nonlinear_table_energy_equals_integral_f_dx() {
     let u0 = eval_u(x0);
     // Analytic continuous integral ∫₀^{0.4} (100x + 1500x³) dx = 50(0.16) + 375(0.0256) = 8.0 + 9.6 = 17.6 J
     // (piecewise-linear table over 0.05 m bins is ~17.675 J).
-    assert!((u0 - 17.6).abs() < 0.2, "reference ∫F dx = {u0:.4} J");
+    assert_abs_below(u0, 17.6, 0.2, "reference ∫F dx [J]");
 
     // 1. Instantaneous force channel matches −F_table(deflection) across the oscillation.
     let mut ke_max = 0.0_f64;

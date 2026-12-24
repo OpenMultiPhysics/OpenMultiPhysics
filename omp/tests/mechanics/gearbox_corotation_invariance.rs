@@ -76,8 +76,8 @@ fn coasts(angled: bool) {
             "{kind}, t = {t}: housing angular velocity {wh:?} vs ({OMEGA}, 0, 0)"
         );
         let (a, b) = (channel(&r, "In", "speed")[k], channel(&r, "Out", "speed")[k]);
-        assert!((a - w_in).abs() < tol, "{kind}, t = {t}: input shaft speed {a} vs {w_in}");
-        assert!((b - w_out).abs() < tol, "{kind}, t = {t}: output shaft speed {b} vs {w_out}");
+        assert_abs_below(a, w_in, tol, &format!("{kind}, t = {t}: input shaft speed"));
+        assert_abs_below(b, w_out, tol, &format!("{kind}, t = {t}: output shaft speed"));
         for name in [
             "torque on input",
             "torque on output",
@@ -86,7 +86,7 @@ fn coasts(angled: bool) {
             "reaction torque on housing z",
         ] {
             let v = channel(&r, "Gb", name)[k];
-            assert!(v.abs() < tol, "{kind}, t = {t}: {name} = {v} N·m, expected 0");
+            assert_abs_below(v, 0.0, tol, &format!("{kind}, t = {t}: {name} [N·m]"));
         }
     }
 }

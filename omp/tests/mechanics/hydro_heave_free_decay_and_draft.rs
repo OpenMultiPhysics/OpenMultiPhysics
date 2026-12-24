@@ -57,18 +57,10 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
     let hydro = compute_hydrostatics(&hemi, cg, RHO, G);
     // panel hydrostatics against the closed forms (hemisphere: V = 2 pi R^3 / 3, waterplane pi R^2)
     let (v_exact, awp_exact) = (2.0 * PI * R.powi(3) / 3.0, PI * R * R);
-    assert!(
-        (hydro.displaced_volume / v_exact - 1.0).abs() < 0.06,
-        "panel volume {} vs {v_exact}",
-        hydro.displaced_volume
-    );
-    assert!(
-        (hydro.waterplane_area / awp_exact - 1.0).abs() < 0.06,
-        "panel waterplane {} vs {awp_exact}",
-        hydro.waterplane_area
-    );
+    assert_abs_below(hydro.displaced_volume / v_exact, 1.0, 0.06, "panel volume [m³]");
+    assert_abs_below(hydro.waterplane_area / awp_exact, 1.0, 0.06, "panel waterplane area [m²]");
     let (m, k) = (hydro.displaced_mass, hydro.c33);
-    assert!((k / (RHO * G * hydro.waterplane_area) - 1.0).abs() < 1e-9, "C33 = rho g A_wp");
+    assert_abs_below(k / (RHO * G * hydro.waterplane_area), 1.0, 1e-9, "C33 = rho g A_wp");
 
     let mut omegas: Vec<f64> = (1..=36).map(|k| k as f64 * 0.15).collect();
     omegas.push(f64::INFINITY);
@@ -161,7 +153,7 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
     let t = &r.time;
     let z = channel(&r, "Hemisphere", "position z");
     let h: Vec<f64> = z.iter().map(|v| v - Z_EQ).collect();
-    assert!((h[0] - RELEASE).abs() < 1e-6, "released at {} m above equilibrium", h[0]);
+    assert_abs_below(h[0], RELEASE, 1e-6, "release height above equilibrium [m]");
 
     // draft: the body comes to rest at its equilibrium
     let tail = h.iter().rev().take(40).fold(0.0_f64, |a, v| a.max(v.abs()));
@@ -176,16 +168,10 @@ fn hemisphere_heave_free_decay_matches_potential_flow_theory() {
     }
     assert!(cross.len() >= 4, "too few oscillations: {} upward crossings", cross.len());
     let t_meas = (cross[3] - cross[0]) / 3.0;
-    assert!(
-        (t_meas / t_d - 1.0).abs() < 0.03,
-        "damped period {t_meas:.3} s vs theory {t_d:.3} s (w_n = {wn:.4} rad/s, zeta = {zeta:.4})"
-    );
+    assert_abs_below(t_meas / t_d, 1.0, 0.03, &format!("damped period [s] (w_n = {wn:.4} rad/s, zeta = {zeta:.4})"));
     let peaks: Vec<f64> =
         (1..h.len() - 1).filter(|&k| h[k] > h[k - 1] && h[k] >= h[k + 1] && h[k] > 0.0).map(|k| h[k]).collect();
     assert!(peaks.len() >= 2, "expected at least two positive peaks");
     let ratio_meas = (peaks[1] / RELEASE).sqrt();
-    assert!(
-        (ratio_meas / ratio - 1.0).abs() < 0.08,
-        "decay ratio per cycle {ratio_meas:.4} vs {ratio:.4} (zeta = {zeta:.4})"
-    );
+    assert_abs_below(ratio_meas / ratio, 1.0, 0.08, &format!("decay ratio per cycle (zeta = {zeta:.4})"));
 }

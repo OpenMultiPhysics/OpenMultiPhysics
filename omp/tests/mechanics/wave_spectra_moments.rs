@@ -163,9 +163,11 @@ fn pierson_moskowitz_and_jonswap_spectral_moments() {
     let ratio_pm_trunc_ref = m2_ref / m0_ref;
     let ratio_pm_inf_ref = (1.0 / TP_TARGET).powi(2) * (5.0 * PI).sqrt() / 2.0;
     assert_rel_close(ratio_pm, ratio_pm_trunc_ref, 0.01, "PM band-limited m_2 / m_0");
-    assert!(
-        (ratio_pm / ratio_pm_inf_ref - 0.9258).abs() < 0.015,
-        "PM m_2/m_0 = {ratio_pm:.6} vs full-line {ratio_pm_inf_ref:.6} (expected 0.9258 truncation factor on [0.25, 4] f_p)"
+    assert_abs_below(
+        ratio_pm / ratio_pm_inf_ref,
+        0.9258,
+        0.015,
+        "PM m_2/m_0 vs full-line value (0.9258 truncation factor on [0.25, 4] f_p)",
     );
 
     // 2. JONSWAP spectrum (gamma = 3.3)

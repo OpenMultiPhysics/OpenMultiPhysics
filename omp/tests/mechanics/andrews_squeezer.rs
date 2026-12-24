@@ -378,15 +378,15 @@ fn extract_final_q(r: &CaseResult) -> [f64; 7] {
 fn andrews_squeezer_step_refinement() {
     let q_ref = reference_q_at_003();
     // Cross-check independent Lagrangian reference against converged 10-digit values
-    assert!((q_ref[0] - 15.81077119).abs() < 1e-6, "reference β(0.03) = {}", q_ref[0]);
-    assert!((q_ref[2] - 0.04082224).abs() < 1e-6, "reference γ(0.03) = {}", q_ref[2]);
+    assert_abs_below(q_ref[0], 15.81077119, 1e-6, "reference β(0.03)");
+    assert_abs_below(q_ref[2], 0.04082224, 1e-6, "reference γ(0.03)");
 
     let dts = [2.0e-5, 1.0e-5, 5.0e-6];
     let mut max_errs = Vec::with_capacity(dts.len());
     for &dt in &dts {
         let p = build_andrews_model(dt);
         let r = run(&p, 0);
-        assert!((*r.time.last().unwrap() - 0.03).abs() < 1e-9, "did not reach t = 0.03 s");
+        assert_abs_below(*r.time.last().unwrap(), 0.03, 1e-9, "final time vs 0.03 s [s]");
         let q_sim = extract_final_q(&r);
         let err_max = q_sim.iter().zip(&q_ref).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         max_errs.push((dt, err_max, q_sim));

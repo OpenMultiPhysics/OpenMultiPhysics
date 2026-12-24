@@ -56,7 +56,7 @@ fn prescribed_motion_world_axes() {
     ];
     let exact = [a.cos(), a.sin(), 0.0];
     for k in 0..3 {
-        assert!((tip[k] - exact[k]).abs() < 1e-6, "body x axis {tip:?} vs {exact:?}");
+        assert_abs_below(tip[k], exact[k], 1e-6, &format!("body x axis {tip:?} vs {exact:?}"));
     }
 
     // reaction amplitude of a sinusoidal motion

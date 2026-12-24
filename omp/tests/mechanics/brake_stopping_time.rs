@@ -38,5 +38,5 @@ fn brake_stopping_time() {
     assert_rel_below(wz[at(1.0)], exact, 2e-2, "wheel speed at 1 s");
     let stop = 0.55 + (20.0 * jw - 0.75) / 30.0;
     // ChLinkLockBrake holds the stopped wheel with a small creep (≈ 0.03 rad/s, 0.15 % of ω0)
-    assert!(wz[at(stop + 0.1)].abs() < 0.05, "wheel stopped at {stop} s: {}", wz[at(stop + 0.1)]);
+    assert_abs_below(wz[at(stop + 0.1)], 0.0, 0.05, &format!("wheel stopped at {stop} s"));
 }

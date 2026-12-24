@@ -88,7 +88,7 @@ fn mesh_body_local_force() {
     for i in 0..3 {
         let al = channel(&r, "Box", &format!("angular acceleration {}", ax[i]))[k];
         let ac = channel(&r, "Box", &format!("acceleration {}", ax[i]))[k];
-        assert!((al - alpha[i]).abs() < 1e-3 * amag, "angular acceleration {}: {al} vs {}", ax[i], alpha[i]);
-        assert!((ac - a_ref[i]).abs() < 1e-3 * rmag, "reference-point acceleration {}: {ac} vs {}", ax[i], a_ref[i]);
+        assert_abs_below(al, alpha[i], 1e-3 * amag, &format!("angular acceleration {}", ax[i]));
+        assert_abs_below(ac, a_ref[i], 1e-3 * rmag, &format!("reference-point acceleration {}", ax[i]));
     }
 }

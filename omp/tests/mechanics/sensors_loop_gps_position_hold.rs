@@ -43,7 +43,7 @@ fn gps_east_offset_loop_holds_the_cart_with_critical_damping() {
     let fo = channel(&r, "Drive", "force");
     let peak = fo.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
     assert_rel_close(peak, kk * r_set, 0.05, "peak actuator force K r");
-    assert!(fo.last().unwrap().abs() < 0.05, "final force {} N", fo.last().unwrap());
+    assert_abs_below(*fo.last().unwrap(), 0.0, 0.05, "final force [N]");
 
     // GPS readings at every sample
     let (st, east, north, up) = (

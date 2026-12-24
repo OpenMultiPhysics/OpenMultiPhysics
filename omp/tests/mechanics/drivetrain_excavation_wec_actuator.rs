@@ -12,7 +12,7 @@
 //!   (ISO 281 roller-bearing rating life L_10 = (C/P)^(10/3)).
 //! - W. Kruhöffer & J. Loos, *Tribol. Trans.* 60(3), 516–529, 2017 (WEC sliding energy density).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::drivetrain::actuator::{ActuatorReducer, MotorThermalModel, simulate_actuator_duty_cycle};
 use omp::drivetrain::excavation::{BladeTool, SoilProps, mckyes_ali_3d_force, simulate_dig_cycle};
 use omp::drivetrain::wind_wec::{
@@ -36,7 +36,7 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let kp = (45.0_f64 + 15.0).to_radians().tan().powi(2);
     let exact_2d = 0.5 * soil.unit_weight_n_m3() * wide.width_m * wide.depth_m.powi(2) * kp;
     assert_rel_below(res_2d.horizontal_draft_n, exact_2d, 1e-4, "2D passive horizontal draft");
-    assert!((res_2d.failure_angle_beta_deg - 30.0).abs() < 0.05);
+    assert_abs_below(res_2d.failure_angle_beta_deg, 30.0, 0.05, "res_2d.failure_angle_beta_deg");
 
     // Independent textbook benchmark 1: Coulomb (1776) passive earth-pressure coefficient with wall
     // friction (vertical wall alpha = 90 deg, horizontal backfill, phi = 30 deg, delta = 15 deg;
@@ -46,7 +46,7 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let del_r = 15.0_f64.to_radians();
     let kp_coulomb =
         phi_r.cos().powi(2) / (del_r.cos() * (1.0 - ((phi_r + del_r).sin() * phi_r.sin() / del_r.cos()).sqrt()).powi(2));
-    assert!((kp_coulomb - 4.97650).abs() < 1e-4);
+    assert_abs_below(kp_coulomb, 4.97650, 1e-4, "kp_coulomb");
     let soil_fric = SoilProps { delta_deg: 15.0, ..soil };
     let wall_1m = BladeTool { width_m: 1.0e6, depth_m: 1.0, rake_deg: 90.0, speed_mps: 0.0 };
     let res_coulomb = mckyes_ali_3d_force(&soil_fric, &wall_1m);
@@ -82,8 +82,18 @@ fn mckyes_ali_recovers_2d_rankine_and_3d_end_effects() {
     let expected_lift_j = 0.5 * (v_step2 * loam.rho_kg_m3 * loam.gravity_mps2 * 1.0) * 1.0;
     assert_rel_below(sum.cutting_energy_j, expected_cut_j, 1e-9, "cutting energy");
     assert_rel_below(sum.lifting_energy_j, expected_lift_j, 1e-9, "lifting energy");
-    assert!((sum.total_mechanical_energy_j - (expected_cut_j + expected_lift_j)).abs() < 1e-6);
-    assert!((sum.electrical_battery_energy_j - (expected_cut_j + expected_lift_j) / 0.80).abs() < 1e-6);
+    assert_abs_below(
+        sum.total_mechanical_energy_j,
+        expected_cut_j + expected_lift_j,
+        1e-6,
+        "sum.total_mechanical_energy_j vs expected_cut_j + expected_lift_j",
+    );
+    assert_abs_below(
+        sum.electrical_battery_energy_j,
+        (expected_cut_j + expected_lift_j) / 0.80,
+        1e-6,
+        "sum.electrical_battery_energy_j vs (expected_cut_j + expected_lift_j) / 0.80",
+    );
 }
 
 #[test]
@@ -104,7 +114,7 @@ fn kaimal_psd_integral_and_wec_sliding_energy() {
 
     // Synthesized wind record has mean near V_hub and bounded positive turbulence
     let ws = synthesize_kaimal_wind(&KaimalWindParams::default(), 60.0, 0.05);
-    assert!((ws.mean_mps - v_hub).abs() < 1.2);
+    assert_abs_below(ws.mean_mps, v_hub, 1.2, "ws.mean_mps vs v_hub");
     assert!(ws.std_mps > 0.3);
 
     // Independent Hertzian line-contact textbook benchmark (Johnson, Contact Mechanics, 1985, Eq. 4.39):
@@ -152,19 +162,19 @@ fn kaimal_psd_integral_and_wec_sliding_energy() {
 #[test]
 fn robotics_actuator_reflected_inertia_and_thermal_derating() {
     let red = ActuatorReducer::harmonic_80_to_1();
-    assert!((red.reflected_inertia_kg_m2() - (80.0 * 80.0 * red.j_motor_kg_m2 + red.j_gear_out_kg_m2)).abs() < 1e-12);
+    assert_abs_below(
+        red.reflected_inertia_kg_m2(),
+        80.0 * 80.0 * red.j_motor_kg_m2 + red.j_gear_out_kg_m2,
+        1e-12,
+        "reflected inertia [kg m²]",
+    );
 
     let th = MotorThermalModel::default();
     let (_tm_cont, to_cont) = th.continuous_torque_limit(&red);
     // Run steady continuous torque for 8000 s (> 12 * thermal time constants): winding temp converges to T_w,max
     let steady_traj: Vec<_> = (0..=4000).map(|k| (2.0 * k as f64, to_cont, 1.0)).collect();
     let (_, sum_cont) = simulate_actuator_duty_cycle(&red, &th, &steady_traj, th.t_amb_k);
-    assert!(
-        (sum_cont.final_winding_temp_k - th.t_winding_max_k).abs() < 0.05,
-        "steady continuous temp {} vs limit {}",
-        sum_cont.final_winding_temp_k,
-        th.t_winding_max_k
-    );
+    assert_abs_below(sum_cont.final_winding_temp_k, th.t_winding_max_k, 0.05, "steady continuous temp vs limit");
 
     // Intermittent burst exceeds continuous torque transiently yet stays feasible thermally
     let burst_traj: Vec<_> = (0..=200)

@@ -26,20 +26,16 @@ fn lin_actuator_prescribed_distance() {
         let t = r.time[k];
         let z_exact = 0.5 - amp * (w * t).sin();
         let a_exact = amp * w * w * (w * t).sin();
-        assert!((z[k] - z_exact).abs() < 1e-3, "t = {t}: z = {} vs {z_exact}", z[k]);
+        assert_abs_below(z[k], z_exact, 1e-3, &format!("t = {t}: z"));
         // accelerations and reactions are results of the solves, so they exist from the first step on
         if k > 0 {
-            assert!((az[k] - a_exact).abs() < 0.02 * amp * w * w, "t = {t}: z̈ = {} vs {a_exact}", az[k]);
+            assert_abs_below(az[k], a_exact, 0.02 * amp * w * w, &format!("t = {t}: z̈"));
             let f_exact = -m * (g + a_exact);
-            assert!(
-                (fz[k] - f_exact).abs() < 0.02 * m * g,
-                "t = {t}: actuator reaction {} N vs −m·(g + z̈) = {f_exact}",
-                fz[k]
-            );
+            assert_abs_below(fz[k], f_exact, 0.02 * m * g, &format!("t = {t}: actuator reaction vs −m·(g + z̈) [N]"));
         }
         assert!(cv[k] < 1e-4, "t = {t}: constraint violation {} m", cv[k]);
         zmin = zmin.min(z[k]);
         zmax = zmax.max(z[k]);
     }
-    assert!((zmax - zmin - 2.0 * amp).abs() < 2e-3, "stroke {} m vs {}", zmax - zmin, 2.0 * amp);
+    assert_abs_below(zmax - zmin, 2.0 * amp, 2e-3, "stroke [m]");
 }

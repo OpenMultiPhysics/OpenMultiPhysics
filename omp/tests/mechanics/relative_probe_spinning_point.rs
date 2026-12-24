@@ -74,7 +74,7 @@ fn relative_probe_spinning_point() {
             ("relative position z", pz[k], rel_x[2]),
             ("distance", dist[k], d),
         ] {
-            assert!((got - exact).abs() < 1e-4, "t = {t}: {name} = {got} vs {exact}");
+            assert_abs_below(got, exact, 1e-4, &format!("t = {t}: {name}"));
         }
         for (name, got, exact) in [
             ("relative velocity x", vx[k], rel_v[0]),
@@ -82,7 +82,7 @@ fn relative_probe_spinning_point() {
             ("relative velocity z", vz[k], rel_v[2]),
             ("distance rate", rate[k], dd),
         ] {
-            assert!((got - exact).abs() < 1e-4, "t = {t}: {name} = {got} vs {exact}");
+            assert_abs_below(got, exact, 1e-4, &format!("t = {t}: {name}"));
         }
     }
 }

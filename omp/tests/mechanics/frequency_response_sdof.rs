@@ -53,7 +53,7 @@ fn frequency_response_sdof() {
         let x = num_complex::Complex64::from_polar(f0, 30f64.to_radians()) / den;
         assert_rel_below(amp.data[i], x.norm(), 1e-3, &format!("{f} Hz: |X|"));
         let dph = (ph.data[i] - x.arg().to_degrees() + 540.0) % 360.0 - 180.0;
-        assert!(dph.abs() < 0.2, "{f} Hz: phase {} vs {}", ph.data[i], x.arg().to_degrees());
+        assert_abs_below(dph, 0.0, 0.2, &format!("{f} Hz: phase [°]"));
         assert_rel_below(acc.data[i], w * w * x.norm(), 1e-3, &format!("{f} Hz: acceleration amplitude vs ω²·|X|"));
     }
     // one operating deflection shape at the resonance f_n = √(k/m)/(2π) ≈ 10.07 Hz

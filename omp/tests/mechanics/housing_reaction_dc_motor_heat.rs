@@ -20,7 +20,12 @@ fn dc_motor_reaction_and_winding_heat() {
     assert!(exchanged > 0.3, "the frame takes no reaction: {exchanged} kg·m²/s");
     for (k, (a, c)) in wf.iter().zip(&wb).enumerate() {
         let l = jf * a + jb * c;
-        assert!(l.abs() < 1e-3 * exchanged, "sample {k}: angular momentum {l} (flywheel {a} rad/s, frame {c} rad/s)");
+        assert_abs_below(
+            l,
+            0.0,
+            1e-3 * exchanged,
+            &format!("sample {k}: angular momentum (flywheel {a} rad/s, frame {c} rad/s)"),
+        );
     }
     assert!(wf.last().unwrap() * wb.last().unwrap() < 0.0, "frame turns with the flywheel");
     // energy

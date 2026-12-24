@@ -147,8 +147,8 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
     let summary =
         export_bem_to_bemio_h5_with_options(&hemi, &bem_res, &hydro, tmp.path(), &opts).expect("export BEMIO h5");
     assert_eq!(summary.n_freqs, n_finite);
-    assert!((summary.rho - rho).abs() < 1e-9);
-    assert!((summary.g - g).abs() < 1e-9);
+    assert_abs_below(summary.rho, rho, 1e-9, "summary.rho vs rho");
+    assert_abs_below(summary.g, g, 1e-9, "summary.g vs g");
 
     let raw = std::fs::read(tmp.path()).expect("read generated h5 bytes");
     assert!(omp::hdf5::is_hdf5_bytes(&raw), "output lacks HDF5 signature");
@@ -156,7 +156,12 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
 
     // Simulation parameters
     assert_eq!(reader.read_f64_vec("/simulation_parameters/rho").unwrap(), vec![rho]);
-    assert!((reader.read_f64_vec("/simulation_parameters/g").unwrap()[0] - g).abs() < 1e-13);
+    assert_abs_below(
+        reader.read_f64_vec("/simulation_parameters/g").unwrap()[0],
+        g,
+        1e-13,
+        "gravity read from the file",
+    );
     assert_eq!(reader.read_f64_vec("/simulation_parameters/wave_dir").unwrap(), vec![0.0]);
     let (wd_dtype, _, wd_bytes, _) = reader.read_dataset_raw("/simulation_parameters/water_depth").unwrap();
     assert!(matches!(wd_dtype, DType::FixedStr { .. }));
@@ -168,7 +173,7 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
     assert_eq!(w_vec.len(), n_finite);
     assert_eq!(t_vec.len(), n_finite);
     for (&w, &p) in w_vec.iter().zip(t_vec.iter()) {
-        assert!((w * p - 2.0 * PI).abs() < 1e-12);
+        assert_abs_below(w * p, 2.0 * PI, 1e-12, "w * p vs 2π");
     }
 
     // Body properties
@@ -189,15 +194,20 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
     assert_eq!(ainf_dims, vec![6, 6]);
     let a_inf = reader.read_f64_vec("/body1/hydro_coeffs/added_mass/inf_freq").unwrap();
     let a33_inf_expected = bem_res.points.last().unwrap().added_mass[2][2] / rho;
-    assert!((a_inf[2 * 6 + 2] - a33_inf_expected).abs() < 1e-12);
+    assert_abs_below(a_inf[2 * 6 + 2], a33_inf_expected, 1e-12, "a_inf[2 * 6 + 2] vs a33_inf_expected");
     // Analytic infinite-frequency hemisphere heave added mass ratio A33(inf) / (rho * V) = 0.5
     let a33_ratio = a_inf[2 * 6 + 2] / hydro.displaced_volume;
-    assert!((a33_ratio - 0.5).abs() < 0.04, "A33_inf/(rho*V) = {a33_ratio} vs Hulme 0.5");
+    assert_abs_below(a33_ratio, 0.5, 0.04, "A33_inf/(rho*V) vs Hulme 0.5");
 
     let (_, aall_dims, _, _) = reader.read_dataset_raw("/body1/hydro_coeffs/added_mass/all").unwrap();
     assert_eq!(aall_dims, vec![6, 6, n_finite as u64]);
     let a_all = reader.read_f64_vec("/body1/hydro_coeffs/added_mass/all").unwrap();
-    assert!((a_all[(2 * 6 + 2) * n_finite] - bem_res.points[0].added_mass[2][2] / rho).abs() < 1e-12);
+    assert_abs_below(
+        a_all[(2 * 6 + 2) * n_finite],
+        bem_res.points[0].added_mass[2][2] / rho,
+        1e-12,
+        "a_all[(2 * 6 + 2) * n_finite] vs bem_res.points[0].added_mass[2][2] / rho",
+    );
 
     let (_, ball_dims, _, _) = reader.read_dataset_raw("/body1/hydro_coeffs/radiation_damping/all").unwrap();
     assert_eq!(ball_dims, vec![6, 6, n_finite as u64]);
@@ -220,8 +230,8 @@ fn bemio_h5_exporter_schema_and_hdf5_reader_verification() {
         let z_expected = bem_res.points[wi].excitation_haskind[2] / (rho * g);
         let z_got = Complex64::new(exc_re[idx], exc_im[idx]);
         assert!((z_got - z_expected).norm() < 1e-12);
-        assert!((exc_mag[idx] - z_expected.norm()).abs() < 1e-12);
-        assert!((exc_phase[idx] - z_expected.arg()).abs() < 1e-12);
+        assert_abs_below(exc_mag[idx], z_expected.norm(), 1e-12, "exc_mag[idx] vs z_expected.norm()");
+        assert_abs_below(exc_phase[idx], z_expected.arg(), 1e-12, "exc_phase[idx] vs z_expected.arg()");
     }
 
     let (_, firf_dims, _, _) =
@@ -325,12 +335,12 @@ fn exported_hemisphere_bemio_h5_simulates_end_to_end_in_hydro_body_tdpf() {
 
     let late_eta: Vec<f64> = t.iter().zip(&eta).filter(|(ti, _)| **ti > 20.0).map(|(_, v)| *v).collect();
     let wave_amp = late_eta.iter().fold(0.0_f64, |a, &e| a.max(e.abs()));
-    assert!((wave_amp - 2.5).abs() < 0.08, "regular wave elevation amplitude {wave_amp} vs 2.5 m");
+    assert_abs_below(wave_amp, 2.5, 0.08, "regular wave elevation amplitude");
     let p_wave = period(t, &eta, 20.0);
-    assert!((p_wave - 5.0).abs() < 0.1, "regular wave period {p_wave} s vs 5.0 s");
+    assert_abs_below(p_wave, 5.0, 0.1, "regular wave period");
 
     let p_heave = period(t, &heave, 20.0);
-    assert!((p_heave - 5.0).abs() < 0.2, "heave period {p_heave} s vs 5.0 s on BEM-exported BEMIO h5");
+    assert_abs_below(p_heave, 5.0, 0.2, "heave period vs 5.0 s on BEM-exported BEMIO h5");
     let late_heave_amp =
         t.iter().zip(&heave).filter(|(ti, _)| **ti > 20.0).map(|(_, v)| v.abs()).fold(0.0_f64, f64::max);
     // Closed-form heave response of the body to the regular wave: single-degree-of-freedom frequency-domain balance

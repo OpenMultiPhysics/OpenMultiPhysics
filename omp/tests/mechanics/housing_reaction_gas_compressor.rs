@@ -25,9 +25,14 @@ fn compressor_reaction_is_the_negative_shaft_torque() {
     assert!(tmax > 1.0, "peak casing torque {tmax} N·m");
     for k in 0..wf.len() {
         let l = jf * (wf[k] - w0) + jb * wb[k];
-        assert!(l.abs() < 1e-3 * exchanged, "sample {k}: angular momentum {l}");
+        assert_abs_below(l, 0.0, 1e-3 * exchanged, &format!("sample {k}: angular momentum"));
         let t = jf * af[k] + jb * ab[k];
-        assert!(t.abs() < 1e-3 * tmax, "sample {k}: shaft torque and reaction torque differ by {t} N·m (peak {tmax})");
+        assert_abs_below(
+            t,
+            0.0,
+            1e-3 * tmax,
+            &format!("sample {k}: shaft torque and reaction torque differ by (peak {tmax})"),
+        );
     }
     assert_rel_close(*wb.last().unwrap(), jf * dw / jb, 1e-3, "casing speed J_f·Δω/J_b");
 }

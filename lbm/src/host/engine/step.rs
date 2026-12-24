@@ -47,6 +47,8 @@ use crate::kernels::voxel::{
     launch_force_cells_ibb, launch_ibb_mass_fix,
 };
 
+use crate::kernels::slip::launch_slip_exchange;
+
 use super::state_io::{
     build_field_payload_ext, build_volume_payload_ext, for_face_layer, parse_i64, run_kernel, sample_probes_ext,
     strip_stolen_cells,
@@ -86,6 +88,9 @@ impl LbmEngine {
             &self.ibm,
         )?;
         let is_multi = self.grid.subdomains.len() > 1;
+        if is_multi && (0..6).any(|f| self.face_active(f) && self.faces[f].kind == FaceType::Slip) {
+            return Err("START: slip faces run on one device in this version (multi-domain lattice)".to_string());
+        }
 
         let n_cells = self.n_cells();
         let ddf_elem_bytes = if self.cfg.fp16s { 2_usize } else { 4_usize };
@@ -583,6 +588,7 @@ impl LbmEngine {
             + fs_bytes
             + sc_bytes) as u64;
         let total_memory_mb = total_bytes.div_ceil(1024 * 1024);
+        self.slip_upload(true)?;
         self.build_levels()?;
 
         Ok(StartInfo {
@@ -931,6 +937,12 @@ impl LbmEngine {
                                         porous,
                                         self.mhd,
                                     );
+                                })?;
+                            }
+                            if let Some(ref sp) = self.slip_pairs {
+                                let n_pairs = self.slip_n;
+                                run_kernel("launch_slip_exchange", || {
+                                    launch_slip_exchange(client, cfg, t_cur, &gpu.fi, &gpu.flags, sp, n_pairs);
                                 })?;
                             }
                             if self.ibb_enabled {
@@ -1318,6 +1330,10 @@ impl LbmEngine {
                                                 porous,
                                                 self.mhd,
                                             );
+                                        }
+                                        if let Some(ref sp) = self.slip_pairs {
+                                            let (t_s, n_pairs) = (self.t_flow + s, self.slip_n);
+                                            launch_slip_exchange(client, cfg, t_s, &gpu.fi, &gpu.flags, sp, n_pairs);
                                         }
                                         if self.ibb_enabled {
                                             if let Some(ref links_h) = gpu.ibb_links {

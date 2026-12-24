@@ -12,5 +12,6 @@ pub mod omp_scalars;
 pub mod omp_thermal;
 pub mod particles;
 pub mod selftest;
+pub mod slip;
 pub mod thermal;
 pub mod voxel;

@@ -2441,7 +2441,7 @@ impl LbmEngine {
             let is_wave = self.freesurf.wave_makers.iter().any(|w| w.face as usize == f);
             if !self.face_active(f)
                 || is_wave
-                || (self.faces[f].kind != FaceType::Wall && self.faces[f].kind != FaceType::Twall)
+                || !matches!(self.faces[f].kind, FaceType::Wall | FaceType::Twall | FaceType::Slip)
             {
                 continue;
             }

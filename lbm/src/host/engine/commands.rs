@@ -488,6 +488,8 @@ impl LbmEngine {
             ibb_enabled,
             ibb_dirty: false,
             ibb_mass: true,
+            slip_pairs: None,
+            slip_n: 0,
             ibb_track_defect: false,
             ibb_fix_saved: None,
             ibb_fix_pending: None,
@@ -518,12 +520,19 @@ impl LbmEngine {
             "parabolic" => FaceType::Parabolic,
             "outlet" => FaceType::Outlet,
             "supersonic_outflow" | "outflow" => FaceType::SupersonicOutflow,
+            "slip" => FaceType::Slip,
             other => {
                 return Err(format!(
-                    "BOUNDARY: unknown type {other} (expected periodic wall farfield twall parabolic outlet supersonic_outflow)"
+                    "BOUNDARY: unknown type {other} (expected periodic wall slip farfield twall parabolic outlet \
+                     supersonic_outflow)"
                 ));
             }
         };
+        if kind == FaceType::Slip {
+            if let Some(why) = self.slip_unsupported() {
+                return Err(format!("BOUNDARY: slip faces {why}"));
+            }
+        }
         if kind == FaceType::SupersonicOutflow && !self.comp.enabled {
             return Err("BOUNDARY: supersonic_outflow needs comp=1".to_string());
         }
@@ -547,6 +556,8 @@ impl LbmEngine {
         if self.cfg.nz == 1 {
             uz = 0.0;
         }
+        // a symmetry plane is at rest
+        let (ux, uy, uz) = if kind == FaceType::Slip { (0.0, 0.0, 0.0) } else { (ux, uy, uz) };
         self.faces[face_idx] = FaceConfig { kind, ux, uy, uz, rho, temp };
 
         if self.started && self.face_active(face_idx) {
@@ -679,7 +690,59 @@ impl LbmEngine {
             let (s_ff, acc) = (self.startup.s_applied, self.startup.acc_applied);
             self.startup_apply(s_ff, acc)?;
         }
+        if self.started {
+            self.slip_upload(false)?;
+        }
 
+        Ok(())
+    }
+
+    /// Why `slip` faces cannot run on this lattice, if they cannot.
+    pub(super) fn slip_unsupported(&self) -> Option<&'static str> {
+        if self.comp.enabled {
+            Some("are not supported with comp=1")
+        } else if self.fs {
+            Some("are not supported with free surface (fs=1)")
+        } else if !self.particles.is_empty() {
+            Some("are not supported with particle sets (PSEED)")
+        } else if self.started && self.multi.is_some() {
+            Some("run on one device in this version (multi-domain lattice)")
+        } else {
+            None
+        }
+    }
+
+    /// Builds and uploads the exchange pairs of the `slip` faces (none when no face is `slip`); with `seed` (at
+    /// `START`, after the lattice was seeded) also runs the start-up fill of [`crate::kernels::slip`].
+    pub(super) fn slip_upload(&mut self, seed: bool) -> Result<(), String> {
+        let slip = [0, 1, 2, 3, 4, 5].map(|f| self.face_active(f) && self.faces[f].kind == FaceType::Slip);
+        self.slip_pairs = None;
+        self.slip_n = 0;
+        if !slip.iter().any(|&s| s) {
+            return Ok(());
+        }
+        if let Some(why) = self.slip_unsupported() {
+            return Err(format!("START: slip faces {why}"));
+        }
+        let nz = self.cfg.nz;
+        let per = [0, 1, 2].map(|a| crate::host::objects::periodic_axis(&self.faces, nz, a));
+        let walled = [0, 1, 2, 3, 4, 5]
+            .map(|f| self.face_active(f) && matches!(self.faces[f].kind, FaceType::Wall | FaceType::Twall));
+        let pairs = crate::kernels::slip::slip_pairs(self.cfg, slip, walled, per);
+        let n = pairs.len() / crate::kernels::slip::SLIP_PAIR_STRIDE;
+        if n > 0 {
+            let h = HostStaging::upload_slice(&self.client, &pairs);
+            if seed {
+                if let Some(gpu) = self.gpu.as_ref() {
+                    let (client, cfg, t0) = (&self.client, self.cfg, self.t_flow);
+                    run_kernel("launch_slip_seed", || {
+                        crate::kernels::slip::launch_slip_seed(client, cfg, t0, &gpu.fi, &gpu.flags, &h, n as u32);
+                    })?;
+                }
+            }
+            self.slip_pairs = Some(h);
+            self.slip_n = n as u32;
+        }
         Ok(())
     }
 
@@ -2269,6 +2332,9 @@ impl LbmEngine {
 
     pub fn set_pseed(&mut self, tokens: &[&str], payload: Vec<f32>) -> Result<(), String> {
         let cmd = parse_pseed(tokens, self.fs)?;
+        if self.faces.iter().any(|f| f.kind == FaceType::Slip) {
+            return Err("PSEED: particle sets are not supported with slip faces".to_string());
+        }
         let prev_coupled = self.particles.sets.get(&cmd.id).is_some_and(|s| s.allocated && s.mode.is_coupled());
         let action = self.particles.upsert(&cmd, payload, self.cfg.nz, self.fs)?;
         if self.started {

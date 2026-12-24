@@ -51,6 +51,8 @@ pub enum FaceType {
     Parabolic,
     Outlet,
     SupersonicOutflow,
+    /// Free-slip (symmetry) face: a solid layer at rest whose returning populations are reflected specularly.
+    Slip,
 }
 
 impl FaceType {
@@ -437,6 +439,9 @@ pub struct LbmEngine {
     ibb_dirty: bool,
     /// Curved-wall mass correction on (`IBB MASS`; it runs in closed or periodic boxes only).
     pub(super) ibb_mass: bool,
+    /// Exchange pairs of the `slip` faces (`crate::kernels::slip`) and their number.
+    slip_pairs: Option<Handle>,
+    slip_n: u32,
     /// Sum the per-link defect even where the correction does not run (level lattices: their mass bookkeeping).
     pub(super) ibb_track_defect: bool,
     /// State of the curved-wall mass correction at `SAVE`, and after `RESTORE` until the links are uploaded again.

@@ -44,9 +44,9 @@ pub const LEGACY_FORMAT: &str = "omp-certify-1";
 /// Statement carried by every report that evaluates results against a criterion (packs, scorecard, report, MCP).
 pub const DISCLAIMER: &str = "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and Professional Engineer (PE) sign-off.";
 
-/// The environment variable that names the signing key file (`OMP_CERTIFY_KEY` is still read when it is not set).
+/// The environment variable that names the signing key file. The old name `OMP_CERTIFY_KEY` is ignored (with one warning).
 fn key_env() -> Option<std::ffi::OsString> {
-    std::env::var_os("OMP_ATTEST_KEY").or_else(|| std::env::var_os("OMP_CERTIFY_KEY"))
+    omp_env::value_os("OMP_ATTEST_KEY")
 }
 
 /// Display text of a stored verdict: the keys `meets` / `outside` / `info` / `n/a` of this version and the `PASS` /

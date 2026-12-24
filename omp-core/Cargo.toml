@@ -19,6 +19,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 image = { workspace = true, features = ["png", "jpeg", "hdr"] }
 num-complex.workspace = true
 rayon.workspace = true
+omp-env = { path = "../omp-env" }
 omp-sparse-accel = { path = "../omp-sparse-accel" }
 wbm = { path = "../wbm", default-features = false }
 mpm = { path = "../mpm", default-features = false }

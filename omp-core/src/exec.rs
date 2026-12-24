@@ -29,7 +29,7 @@ impl SphGpuMode {
 }
 
 /// Process-wide local hardware and compute defaults applied when not overridden by
-/// environment variables (`OMP_THREADS_OVERRIDE`, `OMP_USE_EFFICIENCY_CORES`,
+/// environment variables (`OMP_THREADS`, `OMP_USE_EFFICIENCY_CORES`,
 /// `OMP_MAX_PARALLEL_CASES`, `OMP_SPH_GPU`, `OMP_WBM_MAX_GB`).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -107,12 +107,11 @@ thread_local! {
 use crate::hostprobe::host::{hw_performance_cores, logical_cores};
 
 fn parse_env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok())
+    omp_env::value(name).and_then(|v| v.trim().parse::<usize>().ok())
 }
 
 fn parse_env_opt_bool(name: &str) -> Option<bool> {
-    std::env::var(name)
-        .ok()
+    omp_env::value(name)
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
@@ -207,11 +206,11 @@ fn resolve_threads_for(
 /// `items_per_thread`, bounded by [`thread_budget`] and [`performance_cores`].
 ///
 /// Returns `1` when `items_per_thread == 0` or `work_items < 2 * items_per_thread` so small
-/// workloads stay strictly serial without waking worker threads. Set `OMP_THREADS_OVERRIDE=<N>`
+/// workloads stay strictly serial without waking worker threads. Set `OMP_THREADS=<N>`
 /// (clamped to `>= 1`) to force a fixed thread count for tuning or diagnostics.
 pub fn threads_for(work_items: usize, items_per_thread: usize) -> usize {
     static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
-    let env_override = *OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS_OVERRIDE"));
+    let env_override = *OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS"));
     let cfg_cap = hardware_settings().default_threads;
     let override_threads = env_override.or_else(|| (cfg_cap > 0).then_some(cfg_cap));
     resolve_threads_for(work_items, items_per_thread, thread_budget(), performance_cores(), override_threads)
@@ -250,7 +249,7 @@ pub fn faer_par_for(dim: usize, nnz: usize) -> faer::Par {
     static SPARSE_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
     static THREADS_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
     let sparse_override = *SPARSE_OVERRIDE.get_or_init(|| parse_env_usize("OMP_SPARSE_PAR_THREADS"));
-    let threads_override = *THREADS_OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS_OVERRIDE"));
+    let threads_override = *THREADS_OVERRIDE.get_or_init(|| parse_env_usize("OMP_THREADS"));
     resolve_faer_par(dim, nnz, thread_budget(), performance_cores(), threads_override, sparse_override)
 }
 

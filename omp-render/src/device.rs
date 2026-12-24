@@ -1,7 +1,7 @@
 //! Headless wgpu device for the renderer (no window, no surface): used by `omp-cli render*`, the tests and the export
 //! of the desktop application.
 //!
-//! The backend follows `OMP_RENDERER` (or `WBM_RENDERER`) exactly as `wbm/src/gpu.rs` reads it: `wgpu` / `auto` /
+//! The backend follows `OMP_RENDERER` exactly as `wbm/src/gpu.rs` reads it: `wgpu` / `auto` /
 //! `default` (all backends, the instance's own environment handling such as `WGPU_BACKEND` applies), `dx12`,
 //! `vulkan`, `metal`, `gl` (that backend only), `glow` (the OpenGL renderer of eframe: it has no compute shaders, so
 //! no GPU renderer is created). Only the optional features and limits that the adapter reports are requested (see
@@ -43,9 +43,7 @@ impl std::error::Error for RenderDeviceError {}
 
 /// The renderer name the user asked for through the environment, lower case.
 pub fn requested_renderer() -> Option<String> {
-    ["OMP_RENDERER", "WBM_RENDERER"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
+    omp_env::value("OMP_RENDERER")
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
 }

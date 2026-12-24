@@ -9,6 +9,7 @@ build = "build.rs"
 [dependencies]
 faer.workspace = true
 num-complex.workspace = true
+omp-env = { path = "../omp-env" }
 rayon.workspace = true
 
 [build-dependencies]

@@ -856,7 +856,7 @@ impl OmpApp {
             shot: std::env::var("OMP_SCREENSHOT").ok().map(|p| (p, 0)),
             input_script: input_script::InputScript::from_env(),
             show_preview: std::env::var("OMP_PREVIEW").is_ok(),
-            show_geom_editor: std::env::var("OMP_GEOM_EDITOR").is_ok() || std::env::var("OMP_FE_EDITOR").is_ok(),
+            show_geom_editor: omp_env::present("OMP_GEOM_EDITOR"),
             show_script_window: false,
             script_cli_mode: false,
             script_status: String::new(),
@@ -944,7 +944,7 @@ impl OmpApp {
             }
             app.docs[0] = d;
         }
-        if let Ok(id) = std::env::var("OMP_GEOM_EDITOR").or_else(|_| std::env::var("OMP_FE_EDITOR")) {
+        if let Some(id) = omp_env::value("OMP_GEOM_EDITOR") {
             let d = &mut app.docs[0];
             if let Some(c) = d.project.components.iter().find(|c| c.name == id) {
                 d.geom_editor.selected_asset = c.geom.as_ref().map(|g| g.asset_id);

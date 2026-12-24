@@ -7,6 +7,7 @@ description = "OpenMultiPhysics wgpu 3D path tracer, denoiser, HUD compositor, a
 
 [dependencies]
 omp-core = { path = "../omp-core" }
+omp-env = { path = "../omp-env" }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 wbm = { path = "../wbm", default-features = false }

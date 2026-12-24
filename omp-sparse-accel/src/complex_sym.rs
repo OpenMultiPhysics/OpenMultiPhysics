@@ -253,7 +253,7 @@ fn factor_faer(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED.into());
     }
-    let timing = std::env::var("WBM_TIMING").is_ok();
+    let timing = omp_env::present("OMP_WBM_TIMING");
     let t0 = std::time::Instant::now();
     let lu = match Lu::try_new_with_symbolic(sym, a.as_ref()) {
         Ok(lu) => lu,
@@ -401,7 +401,7 @@ mod accel {
             let (colstarts, rowind, mut vals) = real_system_csc(n, trips)?;
             let n2 = 2 * n;
             let t0 = std::time::Instant::now();
-            let timing = std::env::var("WBM_TIMING").is_ok();
+            let timing = omp_env::present("OMP_WBM_TIMING");
             for pivoted in [false, true] {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(CANCELLED.into());

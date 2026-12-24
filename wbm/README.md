@@ -78,7 +78,7 @@ rebuilding its mesh, so sweeps with frequency-dependent patch velocities reuse m
 analysis. A patch may carry a velocity *vector* (`PatchBc::vel`): each voxel face then takes the
 vector's component along its own normal, which keeps the volume flux of a vibrating surface right
 on the voxel staircase (a uniform normal velocity over the staircase, whose area exceeds the true
-surface, overestimates it). `WBM_TIMING=1` prints the timing of each phase.
+surface, overestimates it). `OMP_WBM_TIMING=1` prints the timing of each phase.
 
 ## Validation (`wbm-cli validate`)
 

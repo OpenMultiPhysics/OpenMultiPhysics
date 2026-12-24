@@ -65,9 +65,7 @@ pub fn run() -> eframe::Result<()> {
 fn configure_renderer(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
     use eframe::egui_wgpu::WgpuSetup;
     use eframe::wgpu::{Backend, Backends, DeviceType};
-    let choice = ["OMP_RENDERER", "WBM_RENDERER"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
+    let choice = omp_env::value("OMP_RENDERER")
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
     let explicit = choice.as_deref().filter(|c| !matches!(*c, "wgpu" | "auto" | "default"));

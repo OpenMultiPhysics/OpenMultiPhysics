@@ -832,8 +832,7 @@ pub(super) fn auto_chrono_threads(project: &Project, multicore: bool, budget: us
     if project.study.threads > 0 {
         return project.study.threads.min(budget).max(1);
     }
-    if let Some(env_n) = std::env::var("OMP_THREADS_OVERRIDE")
-        .ok()
+    if let Some(env_n) = omp_env::value("OMP_THREADS")
         .or_else(|| std::env::var("OMP_NUM_THREADS").ok())
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)

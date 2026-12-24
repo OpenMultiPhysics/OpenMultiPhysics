@@ -686,7 +686,7 @@ fn solve_impl(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED.into());
     }
-    let timing = std::env::var("WBM_TIMING").is_ok();
+    let timing = omp_env::present("OMP_WBM_TIMING");
     let t0 = Instant::now();
     let fluid = &prep.model.fluid;
     let omega = 2.0 * PI * s.freq;

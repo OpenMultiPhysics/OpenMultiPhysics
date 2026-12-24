@@ -288,8 +288,8 @@ pub(super) fn show_contents(
                                     cfg.default_threads = 0;
                                 }
                             });
-                            if let Some(ev) = env_is_set("OMP_THREADS_OVERRIDE") {
-                                env_override_note(ui, "OMP_THREADS_OVERRIDE", &ev, dark);
+                            if let Some(ev) = env_is_set("OMP_THREADS") {
+                                env_override_note(ui, "OMP_THREADS", &ev, dark);
                             } else if let Some(ev) = env_is_set("OMP_NUM_THREADS") {
                                 env_override_note(ui, "OMP_NUM_THREADS", &ev, dark);
                             }

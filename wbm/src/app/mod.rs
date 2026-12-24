@@ -126,7 +126,7 @@ pub struct WbmApp {
     pub(crate) far_db: bool,
     pub(crate) dark: bool,
     pub(crate) ctx: egui::Context,
-    /// Automated UI smoke test (env `WBM_SELFTEST`): (example, stage, frames in stage).
+    /// Automated UI smoke test (env `OMP_WBM_SELFTEST`): (example, stage, frames in stage).
     pub(crate) selftest: Option<(usize, usize, usize)>,
 }
 
@@ -214,7 +214,7 @@ impl WbmApp {
             far_db: true,
             dark: true,
             ctx: cc.egui_ctx.clone(),
-            selftest: std::env::var("WBM_SELFTEST").ok().map(|_| (0, 0, 0)),
+            selftest: omp_env::present("OMP_WBM_SELFTEST").then_some((0, 0, 0)),
         };
         app.load_model(model, true);
         app

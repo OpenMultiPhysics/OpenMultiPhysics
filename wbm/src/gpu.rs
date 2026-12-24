@@ -7,7 +7,7 @@
 //! on many setups (hybrid Intel + NVIDIA laptops, Vulkan overlay layers, undecorated windows being
 //! resized). Windows therefore prefers DX12 and falls back to the others.
 //!
-//! `OMP_RENDERER` (or `WBM_RENDERER`) overrides the default: `wgpu` / `auto` (the platform
+//! `OMP_RENDERER` overrides the default: `wgpu` / `auto` (the platform
 //! default), `dx12`, `vulkan`, `metal`, `gl` (wgpu on that API only) or `glow` (the OpenGL
 //! renderer of eframe). Setting wgpu's own `WGPU_BACKEND` is honoured as well.
 //!
@@ -24,9 +24,7 @@ use std::sync::Arc;
 
 /// The renderer the user asked for through the environment, lower case.
 fn requested() -> Option<String> {
-    ["OMP_RENDERER", "WBM_RENDERER"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
+    omp_env::value("OMP_RENDERER")
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
 }

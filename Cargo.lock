@@ -6475,6 +6475,7 @@ dependencies = [
  "mpm",
  "num-complex",
  "omp-cad",
+ "omp-env",
  "omp-ipc",
  "omp-sparse-accel",
  "rand 0.9.5",
@@ -6571,6 +6572,7 @@ dependencies = [
  "obvhs",
  "omp-cad",
  "omp-core",
+ "omp-env",
  "pollster 1.0.3",
  "rayon",
  "serde",
@@ -6596,6 +6598,7 @@ dependencies = [
  "cc",
  "faer",
  "num-complex",
+ "omp-env",
  "rayon",
 ]
 
@@ -12066,6 +12069,7 @@ dependencies = [
  "faer",
  "image",
  "num-complex",
+ "omp-env",
  "omp-sparse-accel",
  "rayon",
  "rfd",

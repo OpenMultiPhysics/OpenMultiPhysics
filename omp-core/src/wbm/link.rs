@@ -1139,7 +1139,7 @@ fn solve_freqs(
         return Err(STOPPED.to_string());
     }
 
-    let timing = std::env::var("WBM_TIMING").is_ok();
+    let timing = omp_env::present("OMP_WBM_TIMING");
     let prep0 = prep_at(0);
     let f_max = fs.iter().copied().fold(0.0_f64, f64::max);
     let (nfe, n_wb, est_bytes) = est_solve_bytes(&prep0, f_max, n_trunc);

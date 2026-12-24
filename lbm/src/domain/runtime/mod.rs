@@ -161,6 +161,10 @@ pub struct SubDomainGpu {
     pub porous_tab: Option<Handle>,
     pub porous_len: usize,
     pub omega_t_frozen: Option<Handle>,
+    /// Packed curved-wall links owned by this sub-domain (`4 * ibb_link_count` `u32` words,
+    /// padded local indices; see `curved_wall_ibb_kernel`).
+    pub ibb_links: Option<Handle>,
+    pub ibb_link_count: u32,
 }
 
 /// Saved IBM partition metadata and force history for one `(id, ws)` entry (`SAVE`/`RESTORE`).
@@ -204,6 +208,8 @@ pub struct MultiDomainRuntime {
     pub migrated_ibm: BTreeMap<i32, (Vec<f32>, [f64; 6])>,
     pub mhd: MhdCfg,
     pub comp: CompressibleCfg,
+    /// Interpolated bounce-back active: links uploaded, and object forces evaluated per owned link.
+    pub ibb_on: bool,
 }
 
 #[inline]

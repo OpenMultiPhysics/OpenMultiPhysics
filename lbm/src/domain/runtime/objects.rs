@@ -15,8 +15,9 @@ use crate::kernels::freesurf::{launch_fs_interface_add_mass_sub, launch_fs_inter
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::{ThermalLaunchCfg, launch_thermal_apply_boundary_equil};
 use crate::kernels::voxel::{
-    launch_add_mass, launch_classify_moving_cells_sub, launch_force_cells_comp, launch_force_cells_ext,
-    launch_pool_cells_ext, launch_refill, launch_set_u_cells, launch_wall_dv,
+    launch_add_mass, launch_classify_moving_cells_sub, launch_cover_bounce, launch_curved_wall_ibb,
+    launch_force_cells_comp, launch_force_cells_ext, launch_force_cells_ibb_owned, launch_pool_cells_ext,
+    launch_refill_opts, launch_set_u_cells, launch_wall_dv,
 };
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -34,6 +35,101 @@ pub struct MovePoolSnapshot {
 }
 
 impl MultiDomainRuntime {
+    // ---- Curved-wall interpolated bounce-back links ---------------------------------------------
+
+    /// Drops all curved-wall links (`IBB 0`, free surface, compressible lattice).
+    pub fn clear_ibb_links(&mut self) {
+        self.ibb_on = false;
+        for sub in &mut self.subs {
+            sub.ibb_links = None;
+            sub.ibb_link_count = 0;
+        }
+    }
+
+    /// Distributes packed global curved-wall links `[fluid, solid, dir_and_flag, q_bits]` to the
+    /// sub-domain whose interior holds the fluid cell, in padded local indices. The solid cell and
+    /// the second fluid cell `fluid - c` are one cell away, so they lie in the same sub-domain's
+    /// interior or 1-cell halo (wrapped on unsplit periodic axes).
+    pub fn upload_ibb_links(&mut self, clients: &[Client], packed: &[u32]) -> Result<(), String> {
+        self.ibb_on = true;
+        let g = self.grid.global;
+        let Some(first) = self.subs.first() else {
+            return Ok(());
+        };
+        let vels = first.ccfg.lattice.velocities();
+        let mut per_sub: Vec<Vec<u32>> = vec![Vec::new(); self.subs.len()];
+        for l in packed.chunks_exact(4) {
+            let (gx, gy, gz) = coords(l[0], g[0], g[1]);
+            let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+            let spec = &self.subs[sid].spec;
+            let c = vels[(l[2] & 0xFF) as usize];
+            let mut ls = [0_u32; 3];
+            let mut ok = true;
+            for (a, (&lv, &cv)) in [lx, ly, lz].iter().zip(c.iter()).enumerate() {
+                let p = spec.padded[a] as i64;
+                let mut v = lv as i64 + cv as i64;
+                if spec.halo[a] == 0 {
+                    v = v.rem_euclid(p);
+                }
+                if v < 0 || v >= p {
+                    ok = false;
+                }
+                ls[a] = v as u32;
+            }
+            if !ok {
+                continue;
+            }
+            per_sub[sid].push(pad_local_idx(spec, lx, ly, lz));
+            per_sub[sid].push(pad_local_idx(spec, ls[0], ls[1], ls[2]));
+            per_sub[sid].push(l[2]);
+            per_sub[sid].push(l[3]);
+        }
+        for (sub, words) in self.subs.iter_mut().zip(per_sub) {
+            let n = (words.len() / 4) as u32;
+            if n == 0 {
+                sub.ibb_links = None;
+                sub.ibb_link_count = 0;
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            sub.ibb_links = Some(HostStaging::upload_slice(client, &words));
+            sub.ibb_link_count = n;
+        }
+        Ok(())
+    }
+
+    /// Applies the curved-wall correction on every sub-domain after the DDF halo exchange of the
+    /// step `t_cur` (populations at `t_cur + 1`).
+    pub fn apply_ibb_links(&self, clients: &[Client], t_cur: u64) -> Result<(), String> {
+        for sub in &self.subs {
+            let (Some(links), n) = (sub.ibb_links.as_ref(), sub.ibb_link_count) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let client = &clients[sub.spec.device_slot];
+            run_kernel("launch_curved_wall_ibb(sub)", || {
+                launch_curved_wall_ibb(client, sub.ccfg, t_cur + 1, &sub.fi, &sub.flags, &sub.u, links, n);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Padded local indices of `gc` for the force cell lists: the owner only, or with curved
+    /// walls every sub-domain whose interior or 1-cell halo holds it (links are counted where their
+    /// fluid cell is interior).
+    fn force_cell_targets(&self, gc: u32) -> Vec<(usize, u32)> {
+        let g = self.grid.global;
+        let (gx, gy, gz) = coords(gc, g[0], g[1]);
+        if self.ibb_on {
+            global_to_interior_and_halo1_subs(&self.grid, gx, gy, gz)
+        } else {
+            let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+            vec![(sid, pad_local_idx(&self.subs[sid].spec, lx, ly, lz))]
+        }
+    }
+
     // ---- Rigid / Resting Objects & Moving-Solid Re-voxelization -------------------------------
 
     pub fn evaluate_object_list(
@@ -53,10 +149,9 @@ impl MultiDomainRuntime {
             let obj = &objects[&id];
             let c_ref = obj.vox.as_ref().map_or(obj.c0, |v| v.c);
             for &gc in &obj.force_cells {
-                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
-                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
-                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
-                sub_lists[sid].push((id, gc, lc, c_ref));
+                for (sid, lc) in self.force_cell_targets(gc) {
+                    sub_lists[sid].push((id, gc, lc, c_ref));
+                }
             }
         }
 
@@ -85,6 +180,13 @@ impl MultiDomainRuntime {
                     launch_force_cells_comp(
                         client, sub.ccfg, t_now, &sub.fi, &sub.flags, &sub.u, &sub.rho, th, self.comp.theta0, &d_cells,
                         n as u32, &d_fx, &d_fy, &d_fz, false,
+                    );
+                })?;
+            } else if self.ibb_on {
+                run_kernel("launch_force_cells_ibb_owned(moving_sub)", || {
+                    launch_force_cells_ibb_owned(
+                        client, sub.ccfg, t_now, &sub.fi, &sub.flags, &sub.u, &d_cells, n as u32, &d_fx, &d_fy, &d_fz,
+                        false, sub.ibox,
                     );
                 })?;
             } else {
@@ -138,15 +240,13 @@ impl MultiDomainRuntime {
         wall_force: bool,
         host_owner: &[u16],
     ) {
-        let g_dims = self.grid.global;
         let mut per_sub_obj: Vec<BTreeMap<u16, Vec<(u32, u32)>>> = vec![BTreeMap::new(); self.subs.len()];
         for (&id, obj) in objects {
             if obj.posed && !obj.moving() && obj.vox.is_some() {
                 for &gc in &obj.force_cells {
-                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
-                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
-                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
-                    per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                    for (sid, lc) in self.force_cell_targets(gc) {
+                        per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                    }
                 }
             }
         }
@@ -154,10 +254,9 @@ impl MultiDomainRuntime {
             for (n, &own) in host_owner.iter().enumerate() {
                 if own == OWNER_WALL_FACE {
                     let gc = n as u32;
-                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
-                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
-                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
-                    per_sub_obj[sid].entry(OWNER_WALL_FACE).or_default().push((gc, lc));
+                    for (sid, lc) in self.force_cell_targets(gc) {
+                        per_sub_obj[sid].entry(OWNER_WALL_FACE).or_default().push((gc, lc));
+                    }
                 }
             }
         }
@@ -207,15 +306,13 @@ impl MultiDomainRuntime {
     }
 
     pub fn rebuild_moving_accumulator(&mut self, clients: &[Client], objects: &BTreeMap<u16, LbmObject>) {
-        let g_dims = self.grid.global;
         let mut per_sub_obj: Vec<BTreeMap<u16, Vec<(u32, u32)>>> = vec![BTreeMap::new(); self.subs.len()];
         for (&id, obj) in objects {
             if obj.vox.is_some() && obj.vox_moving() {
                 for &gc in &obj.force_cells {
-                    let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
-                    let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
-                    let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
-                    per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                    for (sid, lc) in self.force_cell_targets(gc) {
+                        per_sub_obj[sid].entry(id).or_default().push((gc, lc));
+                    }
                 }
             }
         }
@@ -293,6 +390,24 @@ impl MultiDomainRuntime {
                         &acc.fy_handle,
                         &acc.fz_handle,
                         accumulate,
+                    );
+                })?;
+            } else if self.ibb_on {
+                run_kernel("launch_force_cells_ibb_owned(mov_sub)", || {
+                    launch_force_cells_ibb_owned(
+                        client,
+                        sub.ccfg,
+                        t_now,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.u,
+                        &acc.cells_handle,
+                        acc.total_cells,
+                        &acc.fx_handle,
+                        &acc.fy_handle,
+                        &acc.fz_handle,
+                        accumulate,
+                        sub.ibox,
                     );
                 })?;
             } else {
@@ -413,6 +528,24 @@ impl MultiDomainRuntime {
                         &acc.fy_handle,
                         &acc.fz_handle,
                         true,
+                    );
+                })?;
+            } else if self.ibb_on {
+                run_kernel("launch_force_cells_ibb_owned(rest_sub)", || {
+                    launch_force_cells_ibb_owned(
+                        client,
+                        sub.ccfg,
+                        t_now,
+                        &sub.fi,
+                        &sub.flags,
+                        &sub.u,
+                        &acc.cells_handle,
+                        acc.total_cells,
+                        &acc.fx_handle,
+                        &acc.fy_handle,
+                        &acc.fz_handle,
+                        true,
+                        sub.ibox,
                     );
                 })?;
             } else {
@@ -789,6 +922,8 @@ impl MultiDomainRuntime {
         need_equil_restore: bool,
         wall_dv_cells: &[u32],
         wall_dv_du: &[f32],
+        covered_cells: &[u32],
+        flip_fix: bool,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let g_dims = self.grid.global;
         let h = self.grid.halo_width;
@@ -944,7 +1079,7 @@ impl MultiDomainRuntime {
                     let d_rr = HostStaging::upload_slice(client, &lrhos);
                     let d_ru = HostStaging::upload_slice(client, &lu);
                     run_kernel("launch_refill(sub)", || {
-                        launch_refill(
+                        launch_refill_opts(
                             client,
                             sub.ccfg,
                             t,
@@ -956,6 +1091,7 @@ impl MultiDomainRuntime {
                             &d_rr,
                             &d_ru,
                             lcells.len() as u32,
+                            flip_fix,
                         );
                     })?;
                     if thermal {
@@ -1023,6 +1159,24 @@ impl MultiDomainRuntime {
                         launch_wall_dv_thermal(client, tcfg, t, gi, &sub.flags, &d_wc, &d_du, lcells.len() as u32);
                     })?;
                 }
+            }
+        }
+
+        if flip_fix && !covered_cells.is_empty() {
+            let mut by_sub: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for &gc in covered_cells {
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                for (sid, lc) in global_to_interior_and_halo1_subs(&self.grid, gx, gy, gz) {
+                    by_sub.entry(sid).or_default().push(lc);
+                }
+            }
+            for (sid, lcells) in by_sub {
+                let sub = &self.subs[sid];
+                let client = &clients[sub.spec.device_slot];
+                let d_c = HostStaging::upload_slice(client, &lcells);
+                run_kernel("launch_cover_bounce(sub)", || {
+                    launch_cover_bounce(client, sub.ccfg, t, &sub.fi, &sub.flags, &d_c, lcells.len() as u32);
+                })?;
             }
         }
 

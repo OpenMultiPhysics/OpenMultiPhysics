@@ -382,6 +382,12 @@ pub fn force_cells_kernel<F: Float>(
     ny: u32,
     nz: u32,
     theta0: f32,
+    hx: u32,
+    hy: u32,
+    hz: u32,
+    inx: u32,
+    iny: u32,
+    inz: u32,
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
@@ -389,6 +395,7 @@ pub fn force_cells_kernel<F: Float>(
     #[comptime] fs: bool,
     #[comptime] comp: bool,
     #[comptime] ibb: bool,
+    #[comptime] owned: bool,
 ) {
     let n_listed = cells.len();
     let n_cells_tot = flags.len();
@@ -443,7 +450,23 @@ pub fn force_cells_kernel<F: Float>(
                     let d = comptime!(6.0_f32 * w) * cu;
                     if comptime!(ibb && !fs) {
                         let nb_bo = f_nb & comptime!(MASK_BOUNDARY);
-                        if nb_bo == comptime!(CELL_FLUID) || nb_bo == comptime!(CELL_MOVING) {
+                        // `owned`: count only links whose fluid cell lies in this sub-domain's interior
+                        // (each link is evaluated once, by the sub-domain that also corrects it).
+                        let mut in_box = true;
+                        if comptime!(owned) {
+                            let nbx = (nb % (nx as usize)) as u32;
+                            let nby = ((nb / (nx as usize)) % (ny as usize)) as u32;
+                            let nbz = (nb / ((nx as usize) * (ny as usize))) as u32;
+                            in_box = nbx >= hx
+                                && nbx < hx + inx
+                                && nby >= hy
+                                && nby < hy + iny
+                                && nbz >= hz
+                                && nbz < hz + inz;
+                        }
+                        if !in_box {
+                            // Link owned by the neighboring sub-domain.
+                        } else if nb_bo == comptime!(CELL_FLUID) || nb_bo == comptime!(CELL_MOVING) {
                             let slot_opp = comptime!(esoteric_slot(opposite(i), parity));
                             let f_stored = decode_ddf_elem::<F>(fi[src_cell + slot_opp * n_cells_tot], fp16s);
                             let f_refl = if nb_bo == comptime!(CELL_MOVING) { f_stored - d } else { f_stored };
@@ -1226,6 +1249,7 @@ pub fn launch_force_cells_ext(
         accumulate,
         false,
         false,
+        None,
     );
 }
 
@@ -1265,6 +1289,48 @@ pub fn launch_force_cells_ibb(
         accumulate,
         false,
         ibb,
+        None,
+    );
+}
+
+/// Like [`launch_force_cells_ibb`] on a padded sub-domain: `cells` may include solid cells of the
+/// halo, and only links whose fluid cell lies in `owned` (the sub-domain interior) are counted, so
+/// every link is evaluated by the sub-domain that owns and corrects it.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_force_cells_ibb_owned(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    u: &Handle,
+    cells: &Handle,
+    n_cells: u32,
+    out_fx: &Handle,
+    out_fy: &Handle,
+    out_fz: &Handle,
+    accumulate: bool,
+    owned: InteriorBox,
+) {
+    launch_force_cells_inner(
+        client,
+        cfg,
+        t,
+        fi,
+        flags,
+        u,
+        None,
+        None,
+        1.0_f32 / 3.0_f32,
+        cells,
+        n_cells,
+        out_fx,
+        out_fy,
+        out_fz,
+        accumulate,
+        false,
+        true,
+        Some(owned),
     );
 }
 
@@ -1307,6 +1373,7 @@ pub fn launch_force_cells_comp(
         accumulate,
         true,
         false,
+        None,
     );
 }
 
@@ -1329,6 +1396,7 @@ fn launch_force_cells_inner(
     accumulate: bool,
     comp: bool,
     ibb: bool,
+    owned_box: Option<InteriorBox>,
 ) {
     let n_tot = cfg.cells();
     if n_tot == 0 || n_cells == 0 {
@@ -1338,6 +1406,7 @@ fn launch_force_cells_inner(
     let lattice = cfg.lattice_code();
     let parity = (t & 1) != 0;
     let listed = n_cells as usize;
+    let ob = owned_box.unwrap_or(InteriorBox::full(cfg.nx, cfg.ny, cfg.nz));
     let (phi_handle, fs_on) = match phi_or_rho {
         Some(h) => (h, !comp),
         None => (u, false),
@@ -1364,6 +1433,12 @@ fn launch_force_cells_inner(
                 cfg.ny,
                 cfg.nz,
                 theta0,
+                ob.hx,
+                ob.hy,
+                ob.hz,
+                ob.inx,
+                ob.iny,
+                ob.inz,
                 lattice,
                 fp16s_flag,
                 parity,
@@ -1371,6 +1446,7 @@ fn launch_force_cells_inner(
                 fs_on,
                 comp,
                 ibb,
+                owned_box.is_some(),
             );
         });
     }

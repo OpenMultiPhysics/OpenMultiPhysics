@@ -702,14 +702,14 @@ impl LbmEngine {
                 if any_moving && thermal {
                     self.moving_heat_block(k)?;
                 }
+                if !frozen && !self.fs && !self.comp.enabled && self.ibb_dirty {
+                    self.sync_ibb_links_gpu()?;
+                }
                 if any_rest && self.rest_dirty {
                     self.rebuild_rest_accumulator()?;
                 }
                 if any_moving && self.mov_dirty {
                     self.rebuild_moving_accumulator()?;
-                }
-                if !frozen && !self.fs && !self.comp.enabled && self.multi.is_none() && self.ibb_dirty {
-                    self.sync_ibb_links_gpu()?;
                 }
 
                 let need_mhd_ind = !frozen && self.mhd.enabled && self.mhd.wall_c >= 0.0;

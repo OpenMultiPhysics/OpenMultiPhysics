@@ -635,7 +635,7 @@ impl MultiDomainRuntime {
                     None
                 };
                 let subs = &self.subs;
-                return self.exchanger.exchange_ddf_overlapped(
+                self.exchanger.exchange_ddf_overlapped(
                     clients,
                     &self.grid,
                     &fi_handles,
@@ -652,7 +652,8 @@ impl MultiDomainRuntime {
                         }
                         Ok(())
                     },
-                );
+                )?;
+                return self.apply_ibb_links(clients, t_cur);
             }
         }
 
@@ -660,7 +661,8 @@ impl MultiDomainRuntime {
         for sub in &self.subs {
             launch_box(sub, sub.ibox, mhd)?;
         }
-        self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, thermal, t_cur + 1)
+        self.swap_ddf_halos(clients, cfg.lattice, cfg.fp16s, cfg.nz > 1, thermal, t_cur + 1)?;
+        self.apply_ibb_links(clients, t_cur)
     }
 
     /// Runs one coupled collision + DDF halo exchange step at `t_cur` across all sub-domains.

@@ -1591,6 +1591,7 @@ impl LbmEngine {
 
         // 3. Apply flags, rho, T, u, refill, boundary equil, wall_dv, moving flags & 4. After pool.
         let (pa, ta) = if let Some(snap) = multi_snap {
+            let covered_multi: Vec<u32> = (0..nb).filter(|&k| covered_fluid_mask[k]).map(|k| cl[k]).collect();
             let mut multi = self.multi.take().unwrap();
             let res = multi.apply_move_and_pool_after(
                 &self.clients,
@@ -1611,6 +1612,8 @@ impl LbmEngine {
                 need_equil_restore,
                 &wall_dv_cells,
                 &wall_dv_du,
+                &covered_multi,
+                flip_fix,
             );
             let fs_res = if self.fs && !fs_entries.is_empty() {
                 multi.write_fs_phi_mass_entries(&self.clients, &fs_entries)
@@ -2147,15 +2150,15 @@ impl LbmEngine {
     }
 
     /// Recomputes sub-grid curved-wall links for placed objects and uploads all hit links
-    /// to `gpu.ibb_links` when `self.ibb_enabled` (single-domain, non-FS, non-compressible), skipping objects
+    /// to `gpu.ibb_links` when `self.ibb_enabled` (non-FS, non-compressible), skipping objects
     /// excluded with `IBB OBJ id 0`. Records per-object link and fallback counts.
     pub(super) fn sync_ibb_links_gpu(&mut self) -> Result<(), String> {
         if !self.ibb_dirty {
             return Ok(());
         }
         self.ibb_dirty = false;
-        if !self.ibb_enabled || self.fs || self.comp.enabled || self.multi.is_some() {
-            if self.ibb_enabled && !self.ibb_logged && (self.fs || self.comp.enabled) {
+        if !self.ibb_enabled || self.fs || self.comp.enabled {
+            if self.ibb_enabled && !self.ibb_logged {
                 eprintln!(
                     "omp-lbm: precise walls unavailable with the {} lattice: halfway bounce-back on all objects",
                     if self.fs { "free-surface" } else { "compressible" }
@@ -2166,9 +2169,16 @@ impl LbmEngine {
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.ibb_link_count = 0;
             }
+            if let Some(ref mut multi) = self.multi {
+                if multi.ibb_on {
+                    self.rest_dirty = true;
+                    self.mov_dirty = true;
+                }
+                multi.clear_ibb_links();
+            }
             return Ok(());
         }
-        if self.gpu.is_none() {
+        if self.gpu.is_none() && self.multi.is_none() {
             return Ok(());
         }
 
@@ -2250,6 +2260,14 @@ impl LbmEngine {
             self.ibb_logged = true;
         }
 
+        if let Some(ref mut multi) = self.multi {
+            if !multi.ibb_on {
+                // Force cell lists switch to per-link ownership (halo copies included).
+                self.rest_dirty = true;
+                self.mov_dirty = true;
+            }
+            return multi.upload_ibb_links(&self.clients, &packed);
+        }
         let n_links = (packed.len() / 4) as u32;
         if n_links == 0 {
             if let Some(gpu) = self.gpu.as_mut() {

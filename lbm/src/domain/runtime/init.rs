@@ -354,6 +354,8 @@ impl MultiDomainRuntime {
                     porous_tab: None,
                     porous_len: 0,
                     omega_t_frozen: None,
+                    ibb_links: None,
+                    ibb_link_count: 0,
                 }
             }))
             .map_err(|_| format!("START: GPU allocation panicked on sub-domain {}", spec.sid))?;
@@ -374,6 +376,7 @@ impl MultiDomainRuntime {
             migrated_ibm: BTreeMap::new(),
             mhd,
             comp,
+            ibb_on: false,
         };
 
         // Fill initial halos for macroscopic buffers before seed_equilibrium.

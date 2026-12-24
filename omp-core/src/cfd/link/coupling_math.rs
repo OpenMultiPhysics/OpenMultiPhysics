@@ -1231,6 +1231,42 @@ pub(super) fn stabilize_follow_wall_wrench(
     (f_stab, t_stab)
 }
 
+/// Automatic startup ramp of the lattice [LBM steps]: the longest of
+/// * one acoustic transit of the longest side of the box, `√3 · N_max` steps (the lattice sound speed is `1/√3` cell per
+///   step), and
+/// * for each axis with the channel boundary choice (velocity inlet at one face, pressure outlet at the other), two
+///   periods of its lowest acoustic mode, eight transits of that axis, `8 · √3 · N_axis` steps: a channel that reflects
+///   sound at both ends, closed at the inlet (velocity fixed) and open at the outlet (pressure fixed), is a quarter-wave
+///   resonator whose lowest mode has the period `T = 4 L / c_s` (four transits). The quintic smooth step carries the
+///   mode with the amplitude of the spectrum of its derivative `30 t² (1 − t)²` at the mode frequency, relative to an
+///   impulsive start: 0.46 for a ramp of one period, 0.12 for 1.5, 0.029 for two, 0.006 for three. One period leaves
+///   about half of the mode, two periods a few percent.
+///
+/// The result is limited to `cap` steps (a tenth of the run).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AutoRamp {
+    /// ramp length after the cap [steps]
+    pub(super) steps: u64,
+    /// ramp length of the rule, before the cap [steps]
+    pub(super) uncapped: u64,
+    /// the axis (0 = x) whose two periods (eight transits) give the ramp; `None`: one transit of the longest side
+    pub(super) channel_axis: Option<usize>,
+}
+
+pub(super) fn auto_ramp(n: [usize; 3], channel: [bool; 3], cap: f64) -> AutoRamp {
+    let transit = |cells: usize| 3.0_f64.sqrt() * cells as f64;
+    let n_long = n[0].max(n[1]).max(n[2]);
+    let mut best = (transit(n_long), None);
+    for a in 0..3 {
+        let two_periods = 8.0 * transit(n[a]);
+        if channel[a] && two_periods >= best.0 {
+            best = (two_periods, Some(a));
+        }
+    }
+    let uncapped = best.0.round().max(0.0);
+    AutoRamp { steps: uncapped.min(cap.max(0.0)) as u64, uncapped: uncapped as u64, channel_axis: best.1 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2124,5 +2160,33 @@ mod interface_arithmetic_tests {
         assert!(!needs_2d_stabilizer(false, true, 0.5001));
         assert_eq!(compressible_kernel(0.0376), "MUSCL-HLLC finite volume");
         assert_eq!(compressible_kernel(0.2), "hybrid LBM with regularized projection");
+    }
+
+    #[test]
+    fn automatic_ramp_is_one_transit_of_the_box_or_two_periods_of_a_channel_axis() {
+        // 100 x 40 cells without a channel: one transit of the longest side, sqrt(3) * 100 = 173.2 -> 173 steps
+        let a = auto_ramp([100, 40, 1], [false; 3], 1.0e9);
+        assert_eq!((a.steps, a.uncapped, a.channel_axis), (173, 173, None));
+        // a channel along x: two periods = 8 transits, 8 * sqrt(3) * 100 = 1385.6 -> 1386 steps
+        let b = auto_ramp([100, 40, 1], [true, false, false], 1.0e9);
+        assert_eq!((b.steps, b.channel_axis), (1386, Some(0)));
+        // a short channel axis (y, 8 * 1.732 * 40 = 554) is longer than one transit of x (173): y wins
+        let c = auto_ramp([100, 40, 1], [false, true, false], 1.0e9);
+        assert_eq!((c.steps, c.channel_axis), (554, Some(1)));
+        // a very short channel axis (8 * 1.732 * 20 = 277) does not shorten the ramp below one transit of the longest side (693)
+        let d = auto_ramp([400, 20, 1], [false, true, false], 1.0e9);
+        assert_eq!((d.steps, d.channel_axis), (693, None));
+        // two channel axes: the longest
+        let e = auto_ramp([100, 40, 60], [true, true, true], 1.0e9);
+        assert_eq!((e.steps, e.channel_axis), (1386, Some(0)));
+    }
+
+    #[test]
+    fn automatic_ramp_is_capped_and_reports_the_uncapped_length() {
+        // a tenth of a run of 5000 steps: 500 steps, the channel rule asks for 1386
+        let a = auto_ramp([100, 40, 1], [true, false, false], 500.0);
+        assert_eq!((a.steps, a.uncapped, a.channel_axis), (500, 1386, Some(0)));
+        // a run too short for any ramp
+        assert_eq!(auto_ramp([100, 40, 1], [true, false, false], 0.0).steps, 0);
     }
 }

@@ -518,6 +518,28 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     "Grid refinement is off: small objects and probes are resolved on the base cells only, so a finer resolution there needs a finer lattice everywhere".into(),
                 );
             }
+            // a channel (velocity inlet at one face, pressure outlet at the other) reflects sound at both ends: an impulsive
+            // start excites its lowest acoustic mode, a quarter-wave resonator
+            let channel: Vec<&str> = [("x", "bc_x"), ("y", "bc_y"), ("z", "bc_z")]
+                .iter()
+                .take(if dim3 { 3 } else { 2 })
+                .filter(|(_, k)| dp.choice(k) == BCS[3])
+                .map(|(a, _)| *a)
+                .collect();
+            if !channel.is_empty()
+                && dp.num("t_ramp").is_ok_and(|v| v == 0.0)
+                && u_inf_peak > 0.0
+                && !(mi.use_compressible && mi.ma_ref >= 1.20)
+            {
+                warn(
+                    out,
+                    c.id,
+                    format!(
+                        "Startup ramp is off on a domain with an inlet / outlet channel along {}: the impulsive start excites the lowest acoustic mode of the channel, a quarter-wave resonator with the period 4·L/c_s (four acoustic transits, 4·√3 × cells along the axis × LBM Δt; the run log gives the ramp), and the flow rings for many periods. Set 'Startup ramp time' to −1 (automatic: two periods, eight transits, which leaves a few percent of the mode; a ramp of one period leaves about half) or to at least two periods, or average the outputs over a multiple of the period",
+                        channel.join(", ")
+                    ),
+                );
+            }
             for (key, what) in [
                 ("refine_target", "Refinement target (cells across an object)"),
                 ("refine_margin", "Refinement box margin"),

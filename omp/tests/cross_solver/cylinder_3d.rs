@@ -19,7 +19,7 @@
 //! exactly, and the cylinder has interpolated walls (the default). Two resolutions are run, K = 41 and K = 82 (10 and
 //! 20 cells per diameter), for which the cylinder is symmetric on the lattice. Observed (precise walls / staircase):
 //!   K      C_D error          C_L (published 0.009401)   dp error
-//!   41     +4.3 % / +8.1 %    0.01290 / 0.01673          -0.6 % / -3.8 %
+//!   41     +4.4 % / +8.1 %    0.01290 / 0.01673          -0.6 % / -3.8 %
 //!   82     +2.4 % / +4.3 %    0.00985 / 0.01087          -1.1 % / +2.2 %
 //! and with precise walls at K = 49, 57, 66 (run once): C_D +3.6, +3.2, +2.8 %. The staircase column and the three
 //! single runs were made with the subgrid model on and probes that read the nearest cell; with those the precise-wall
@@ -152,7 +152,7 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
     }
     let data = load_dataset();
     let s3d = &data.steady_re20_3d1z;
-    // (cells across H, C_D limit, absolute C_L band, dp limit). Observed: C_D +4.3 % and +2.4 %, C_L 0.0035 and 0.0004
+    // (cells across H, C_D limit, absolute C_L band, dp limit). Observed: C_D +4.4 % and +2.4 %, C_L 0.0035 and 0.0004
     // above the published value, dp -0.6 % and -1.1 %; the C_D limits are 1.6 times the observed deviations, the C_L
     // bands 2 and 7 times (dp: 4 % at both, the probes sit 5 mm outside the surface).
     let mut cd_err = vec![];

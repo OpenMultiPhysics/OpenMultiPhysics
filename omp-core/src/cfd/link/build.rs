@@ -1,5 +1,5 @@
 use super::coupling_math::{
-    CELL_RE_RESOLVED, MachRegimeInfo, RegimeSpeed, comp_lattice_scaling, compressible_kernel, helper_init_viscosity,
+    CELL_RE_RESOLVED, auto_ramp, MachRegimeInfo, RegimeSpeed, comp_lattice_scaling, compressible_kernel, helper_init_viscosity,
     nearest_regime_switch, regime_switch_close, regime_switch_sides, resolve_init_fp_with_comp, subgrid_model,
 };
 use super::helpers::{
@@ -854,6 +854,16 @@ pub(crate) fn build(
         // of about ρ·c·U through the box, which the far-field faces reflect), and a fluid that carries its weight on the
         // lattice starts in hydrostatic equilibrium
         let t_ramp_in = dom_p.t_ramp;
+        // axes that are a channel (velocity inlet at one face, pressure outlet at the other): a quarter-wave resonator
+        let channel_axes: [bool; 3] = {
+            let mut c = [false; 3];
+            for &(_, k, bc) in bc_axes {
+                c[k] = bc == BCS[3];
+            }
+            c
+        };
+        let axis_name = |a: usize| ["x", "y", "z"][a];
+        let mut auto_rule = String::new();
         let ramp_steps: u64 = if t_ramp_in < 0.0 {
             if use_comp && ma_inf >= 1.20 {
                 cx.log.push(format!(
@@ -862,10 +872,28 @@ pub(crate) fn build(
                 ));
                 0
             } else {
-                // automatic: one acoustic transit of the longest side, L/c = √3·N·Δt, at most a tenth of the run
-                let n_long = n[0].max(n[1]).max(n[2]) as f64;
+                // automatic: one acoustic transit of the longest side, L/c = √3·N·Δt, or two periods of the lowest acoustic mode of a
+                // channel axis (eight transits, the period being four), the longer one, at most a tenth of the run
                 let cap = (0.1 * st.t_end / dt).floor().max(0.0);
-                (3.0_f64.sqrt() * n_long).round().min(cap) as u64
+                let ar = auto_ramp(n, channel_axes, cap);
+                match ar.channel_axis {
+                    Some(a) => {
+                        auto_rule = format!(
+                            "channel: two periods of the lowest acoustic mode of the {} axis (eight acoustic transits, 8·L/c_s)",
+                            axis_name(a)
+                        );
+                        if ar.steps < ar.uncapped {
+                            cx.log.push(format!(
+                                "{name}: warning: the startup ramp is capped at a tenth of the run ({} s); the channel rule (two periods of the lowest acoustic mode of the {} axis, eight acoustic transits) gives {} s, so that mode is only partly suppressed and the flow rings after the ramp: lengthen the run or average the outputs over a multiple of its period (four transits)",
+                                fmt(ar.steps as f64 * dt),
+                                axis_name(a),
+                                fmt(ar.uncapped as f64 * dt)
+                            ));
+                        }
+                    }
+                    None => auto_rule = "one acoustic transit of the box".into(),
+                }
+                ar.steps
             }
         } else {
             (t_ramp_in / dt).round().max(0.0) as u64
@@ -898,7 +926,7 @@ pub(crate) fn build(
             cx.log.push(format!(
                 "{name}: startup ramp {} s ({ramp_steps} LBM steps{}): {} rise smoothly from rest",
                 fmt(ramp_t),
-                if t_ramp_in < 0.0 { ", one acoustic transit of the box, automatic" } else { "" },
+                if t_ramp_in < 0.0 { format!(", automatic, {auto_rule}") } else { String::new() },
                 [
                     (ff_ramp, "the far field and the initial flow"),
                     (rotors, "the speeds of rotors with a prescribed speed"),
@@ -911,6 +939,21 @@ pub(crate) fn build(
                 .collect::<Vec<_>>()
                 .join(", ")
             ));
+            // a ramp of the user that is shorter than two periods of the lowest acoustic mode of a channel axis
+            if t_ramp_in > 0.0
+                && let Some((a, period)) = (0..3)
+                    .filter(|&a| channel_axes[a])
+                    .map(|a| (a, 8.0 * 3.0_f64.sqrt() * n[a] as f64 * dt))
+                    .max_by(|x, y| x.1.total_cmp(&y.1))
+                && ramp_t < period
+            {
+                cx.log.push(format!(
+                    "{name}: note: the startup ramp ({} s) is shorter than two periods of the lowest acoustic mode of the {} axis of the channel ({} s, eight acoustic transits): a ramp of one period leaves about half of the mode, two periods a few percent; average the outputs over a multiple of its period (four transits) or lengthen the ramp",
+                    fmt(ramp_t),
+                    axis_name(a),
+                    fmt(period)
+                ));
+            }
             if rotors && st.dt > 0.0 && ramp_t < 16.0 * st.dt {
                 cx.log.push(format!(
                     "{name}: note: the rotor speeds follow the startup ramp once per Run Setup step ({} s), which resolves the {} s ramp coarsely; a smaller step or a longer 'Startup ramp time' spins them up more smoothly",

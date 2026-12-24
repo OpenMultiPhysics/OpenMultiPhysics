@@ -49,13 +49,7 @@ fn pmsm_angle_follows_the_chrono_shaft() {
     let bound = a_max * dt * dt; // twice the prediction error ½·α·dt²
     let w_tol = a_max * dt; // speed: one step of the maximum acceleration
     for q in 0..am.len() {
-        assert!(
-            (am[q] - (as_[q] - a0)).abs() < bound,
-            "t = {}: machine angle {} vs shaft angle − 2 = {}",
-            r.time[q],
-            am[q],
-            as_[q] - a0
-        );
-        assert!((wm[q] - ws[q]).abs() < w_tol, "t = {}: machine speed {} vs shaft speed {}", r.time[q], wm[q], ws[q]);
+        assert_abs_below(am[q], as_[q] - a0, bound, &format!("t = {}: machine angle vs shaft angle − 2", r.time[q]));
+        assert_abs_below(wm[q], ws[q], w_tol, &format!("t = {}: machine speed vs shaft speed", r.time[q]));
     }
 }

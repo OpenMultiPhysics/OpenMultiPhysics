@@ -73,13 +73,9 @@ fn dc_drive_locked_rotor_current_step() {
         at(0.010)
     );
     assert!(worst < 1e-3 * imax, "deviation from the sampled-data model {worst} A");
-    assert!((at(0.003) - 7.9983).abs() < 0.01, "i(3 ms) = {} A", at(0.003));
-    assert!((at(0.010) - 8.0).abs() < 1e-3, "i(10 ms) = {} A (no L/R tail)", at(0.010));
-    assert!(
-        (last(&r, "DriveCtrl", "voltage command") - 4.0).abs() < 1e-3,
-        "steady voltage {} V vs R·i = 4 V",
-        last(&r, "DriveCtrl", "voltage command")
-    );
+    assert_abs_below(at(0.003), 7.9983, 0.01, "i(3 ms)");
+    assert_abs_below(at(0.010), 8.0, 1e-3, "i(10 ms) (no L/R tail) [A]");
+    assert_abs_below(last(&r, "DriveCtrl", "voltage command"), 4.0, 1e-3, "steady voltage vs R·i = 4 V");
     // limitation channels: the first samples are voltage limited, the speed loop sits at the current limit throughout
     assert!(vlim[1] >= 1.0 && vlim[2] >= 1.0, "voltage limited flags {:?}", &vlim[..4]);
     assert!(
@@ -88,9 +84,5 @@ fn dc_drive_locked_rotor_current_step() {
         vlim.last().unwrap(),
         clim.last()
     );
-    assert!(
-        (last(&r, "DriveCtrl", "modulation index") - 4.0 / 24.0).abs() < 1e-3,
-        "modulation index {}",
-        last(&r, "DriveCtrl", "modulation index")
-    );
+    assert_abs_below(last(&r, "DriveCtrl", "modulation index"), 4.0 / 24.0, 1e-3, "modulation index");
 }

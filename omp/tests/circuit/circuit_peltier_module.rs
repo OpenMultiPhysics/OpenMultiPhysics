@@ -51,7 +51,7 @@ fn peltier_cooler_and_generator() {
     let tc = last(&res, "TEC", "cold side temperature");
     let dt_max = TH - tc_min;
     assert_rel_below(TH - tc, dt_max, 0.01, "ΔT_max vs Z·Tc²/2");
-    assert!(last(&res, "TEC", "cooling power Q_c").abs() < 0.01 * K * dt_max, "Q_c at ΔT_max");
+    assert_abs_below(last(&res, "TEC", "cooling power Q_c"), 0.0, 0.01 * K * dt_max, "Q_c at ΔT_max");
 
     // heat load
     let (i, ql) = (3.0, 10.0);

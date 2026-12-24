@@ -107,7 +107,7 @@ fn echem_p2d_live_circuit_thermal_two_way_balance_and_step_halving() {
     let t_mass_end = last(&r_coarse, "CellMass", "temperature");
     let t_cell_end = last(&r_coarse, "P2DCell", "cell temperature");
     assert!(t_mass_end > 301.0, "expected significant CellMass heating above 298.15 K, got {t_mass_end} K");
-    assert!((t_mass_end - t_cell_end).abs() < 0.5, "P2D cell temp {t_cell_end} should track CellMass {t_mass_end}");
+    assert_abs_below(t_mass_end, t_cell_end, 0.5, "P2D cell temperature vs CellMass temperature");
 
     let r_imp_heated = last(&r_coarse, "P2DCell", "internal impedance");
     let r_imp_iso = last(&r_iso, "P2DCell", "internal impedance");

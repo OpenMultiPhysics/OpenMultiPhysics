@@ -46,7 +46,7 @@ fn battery_constant_current_discharge() {
     let q = cap * 3600.0;
     for (k, t) in res.time.iter().enumerate().skip(1) {
         let s = soc0 - i * t / q;
-        assert!((soc[k] / 100.0 - s).abs() < 1e-4, "SOC at {t} s: {} vs {s}", soc[k] / 100.0);
+        assert_abs_below(soc[k] / 100.0, s, 1e-4, &format!("SOC at {t} s"));
         let vx = ocv_fn.eval(s) - i * r0 - i * r1 * (1.0 - (-t / tau).exp());
         assert_rel_below(v[k], vx, 0.005, &format!("terminal voltage at {t} s"));
     }

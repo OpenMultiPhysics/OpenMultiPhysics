@@ -18,7 +18,7 @@ fn coupled_dc_motor_gearbox_time_constant() {
     let s2 = b.add("shaft", "LoadShaft", 0.0, 0.0, &[("inertia", n(j2))]);
     // viscous load: a second DC machine as eddy-current brake into a resistor, b = k2²/(R2 + R_L)
     let (k2, r2, rl): (f64, f64, f64) = (0.5, 0.5, 4.5);
-    assert!((k2 * k2 / (r2 + rl) - bl).abs() < 1e-12);
+    assert_abs_below(k2 * k2 / (r2 + rl), bl, 1e-12, "k2 * k2 / (r2 + rl) vs bl");
     let brake = b.add(
         "el_dc_motor",
         "Brake",

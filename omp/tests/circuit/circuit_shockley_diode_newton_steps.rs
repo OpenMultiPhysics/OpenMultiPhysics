@@ -49,7 +49,7 @@ fn shockley_diode_follows_the_exponential_through_voltage_steps() {
         let k = res.time.iter().position(|t| *t >= t_end - 1e-9).unwrap();
         let vx = solve_vd(v_src);
         let ix = (v_src - vx) / 100.0;
-        assert!((vd[k] - vx).abs() < 1e-6, "V = {v_src} V: diode voltage {} vs {vx}", vd[k]);
+        assert_abs_below(vd[k], vx, 1e-6, &format!("V = {v_src} V: diode voltage"));
         assert!((id[k] - ix).abs() < 1e-4 * ix + 1e-9, "V = {v_src} V: diode current {} vs {ix}", id[k]);
     }
     assert!(!res.log.iter().any(|l| l.contains("without full convergence")), "unconverged steps: {:?}", res.log);

@@ -30,7 +30,7 @@ fn static_circuit_and_heat_network_reach_the_self_heating_fixed_point() {
     let dt = (-1.0 + (1.0 + 4.0 * alpha * kk).sqrt()) / (2.0 * alpha);
     let r_x = r0 * (1.0 + alpha * dt);
     let tp = last(&r, "Plate", "temperature");
-    assert!((tp - (ta + dt)).abs() < 0.01, "plate {tp} K vs {} K", ta + dt);
+    assert_abs_below(tp, ta + dt, 0.01, "plate");
     assert_rel_below(last(&r, "H1", "resistance"), r_x, 1e-4, "resistance");
     assert_rel_below(last(&r, "H1", "power"), v * v / r_x, 1e-4, "power");
 }

@@ -20,13 +20,13 @@ fn dc_drive_is_off_until_enabled() {
     );
     // the speed reference is already ramping (≈ 1300 rpm at 0.5 s): nothing happens before the enable
     for k in 0..at(0.49) {
-        assert!(rpm[k].abs() < 0.5, "speed {} rpm at {} s", rpm[k], r.time[k]);
+        assert_abs_below(rpm[k], 0.0, 0.5, &format!("speed at {} s [rpm]", r.time[k]));
         assert!(iref[k] == 0.0, "current reference {} A at {} s", iref[k], r.time[k]);
-        assert!(i[k].abs() < 0.05, "current {} A at {} s", i[k], r.time[k]);
+        assert_abs_below(i[k], 0.0, 0.05, &format!("current at {} s [A]", r.time[k]));
     }
     // enabled: the drive catches up with the ramp at its current limit (≈ 1.15 s) and holds the 3000 rpm
     // plateau of the reference (1.05 … 1.4 s)
     let w = rpm[at(1.3)];
-    assert!((w - 3000.0).abs() < 10.0, "speed {w} rpm at 1.3 s");
+    assert_abs_below(w, 3000.0, 10.0, "speed at 1.3 s [rpm]");
     assert!(iref.iter().any(|a| a.abs() > 1.0), "the drive never delivers current");
 }

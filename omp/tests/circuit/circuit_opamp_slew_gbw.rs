@@ -53,7 +53,7 @@ fn opamp_gain_gbw_and_slew_rate() {
     let gain_exact = -(rf / ri) / (1.0 + (1.0 + rf / ri) / a0);
     for (&x, &y) in c_vout.x.iter().zip(&c_vout.y) {
         let exact = gain_exact * x;
-        assert!((y - exact).abs() < 1e-3, "DcSweep Vin={x}: Vout={y:.6} V vs {exact:.6} V");
+        assert_abs_below(y, exact, 1e-3, &format!("DcSweep Vin={x}: Vout"));
     }
 
     // 1b. AC Frequency sweep: check gain at f = f_{-3dB} = 1.0 MHz equals |G_dc| / sqrt(2)

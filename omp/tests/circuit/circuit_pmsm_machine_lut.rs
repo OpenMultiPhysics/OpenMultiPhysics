@@ -104,8 +104,8 @@ fn pmsm_linear_lut_matches_constant_parameters() {
     for k in 0..id_ch.len() {
         let pd_ref = psif + ld * id_ch[k];
         let pq_ref = lq * iq_ch[k];
-        assert!((pd_ch[k] - pd_ref).abs() < 1e-6, "frame {k}: psi_d={} vs {pd_ref}", pd_ch[k]);
-        assert!((pq_ch[k] - pq_ref).abs() < 1e-6, "frame {k}: psi_q={} vs {pq_ref}", pq_ch[k]);
+        assert_abs_below(pd_ch[k], pd_ref, 1e-6, &format!("frame {k}: psi_d"));
+        assert_abs_below(pq_ch[k], pq_ref, 1e-6, &format!("frame {k}: psi_q"));
     }
 }
 
@@ -218,7 +218,7 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     // 2. Component loss additivity at every frame
     for k in 0..p_tot.len() {
         let sum = p_cu[k] + p_core[k] + p_rot[k] + p_ac[k];
-        assert!((p_tot[k] - sum).abs() < 1e-9, "frame {k}: total loss {} != sum {sum}", p_tot[k]);
+        assert_abs_below(p_tot[k], sum, 1e-9, &format!("frame {k}: total loss != sum"));
     }
 
     // 3. Magnetic saturation under load (t = 0.2 s): psi_q noticeably below linear L_q * iq
@@ -227,18 +227,8 @@ fn pmsm_saturating_lut_losses_conserve_thermal_energy() {
     let pq_linear = lq * iq[k_load];
     assert!(pq[k_load] < 0.90 * pq_linear, "expected saturated psi_q={} < 0.90 * L_q*iq={pq_linear}", pq[k_load]);
     let samp_load = lut.eval(id[k_load], iq[k_load], 0.0);
-    assert!(
-        (pd[k_load] - samp_load.psi[0]).abs() < 1e-6,
-        "psi_d at t=0.2 s: {} vs LUT {}",
-        pd[k_load],
-        samp_load.psi[0]
-    );
-    assert!(
-        (pq[k_load] - samp_load.psi[1]).abs() < 1e-6,
-        "psi_q at t=0.2 s: {} vs LUT {}",
-        pq[k_load],
-        samp_load.psi[1]
-    );
+    assert_abs_below(pd[k_load], samp_load.psi[0], 1e-6, "psi_d at t=0.2 s vs LUT");
+    assert_abs_below(pq[k_load], samp_load.psi[1], 1e-6, "psi_q at t=0.2 s vs LUT");
 
     // 4. Analytic speed-law scaling during no-load coasting (t = 0.5 s, id ~ iq ~ 0)
     let w_end = *speed.last().unwrap();

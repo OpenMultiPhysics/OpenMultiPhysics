@@ -4,7 +4,7 @@
 //! Verifies zero validation issues, exact Nernst reversible potential, exact Springer Nafion
 //! proton conductivity, exact Faraday stoichiometric H2 mass flow, and polarization monotonicity.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use crate::support::{curve, metric, single_comp_project};
 use omp::electrochem::FARADAY;
 use omp::electrochem::comps::{FC_TECHS, FUEL_CELL, defs, run_standalone, validate};
@@ -36,7 +36,7 @@ fn echem_fuel_cell_pemfc_sofc_and_pemwe() {
     let ref_solver = FuelCellSolver::new(FuelCellConfig::pemfc_default());
     let e_nernst_ref = ref_solver.nernst_voltage();
     let e_nernst = metric(&r_pem, "PemStack", "Nernst reversible voltage");
-    assert!((e_nernst - e_nernst_ref).abs() < 1e-12, "PEMFC Nernst {e_nernst} != {e_nernst_ref}");
+    assert_abs_below(e_nernst, e_nernst_ref, 1e-12, "PEMFC Nernst potential [V]");
     let sigma_ref = springer_sigma_s_m(springer_lambda(1.0), 353.15);
     let sigma = metric(&r_pem, "PemStack", "electrolyte conductivity");
     assert_rel_below(sigma, sigma_ref, 1e-12, "Springer sigma");
@@ -45,7 +45,7 @@ fn echem_fuel_cell_pemfc_sofc_and_pemwe() {
     // i.e. 0.124468 S/cm = 12.4468 S/m.
     let lambda_1 = 0.043 + 17.81 - 39.85 + 36.0;
     let sigma_springer = (0.005_139 * lambda_1 - 0.003_26) * (1268.0_f64 * (1.0 / 303.0 - 1.0 / 353.15)).exp() * 100.0;
-    assert!((sigma_springer - 12.446_768).abs() < 1e-5, "closed-form Springer sigma {sigma_springer} S/m");
+    assert_abs_below(sigma_springer, 12.446_768, 1e-5, "closed-form Springer sigma [S/m]");
     assert_rel_below(sigma, sigma_springer, 1e-9, "component sigma vs Springer");
 
     // Exact Faraday H2 mass flow at mid-sweep current density (7550 A/m^2)
@@ -111,7 +111,7 @@ mod merged_echem_pemfc_pemwe_nernst {
     // PEMFC, SOFC, and PEMWE verification: Nernst reversible voltage, Springer (1991) Nafion
     // conductivity, Faraday $\text{H}_2$ rate, and 1D along-channel current distribution.
 
-    use crate::common::assert_rel_below;
+    use crate::common::{assert_abs_below, assert_rel_below};
     use omp::electrochem::{
         FARADAY, FuelCellChannel1d, FuelCellConfig, FuelCellSolver, R_GAS, springer_lambda, springer_sigma_s_m,
     };
@@ -126,11 +126,11 @@ mod merged_echem_pemfc_pemwe_nernst {
         let p_o2 = pem.p_cathode_pa * pem.y_o2 / 101_325.0;
         let e_exact = (1.229 - 0.85e-3 * (t - 298.15))
             + (R_GAS * t / (2.0 * FARADAY)) * (p_h2 * p_o2.sqrt() / pem.water_activity).ln();
-        assert!((e_rev - e_exact).abs() < 1e-9, "PEMFC Nernst {e_rev:.6} V vs analytic {e_exact:.6} V");
+        assert_abs_below(e_rev, e_exact, 1e-9, "PEMFC Nernst");
 
         // Springer (1991) membrane hydration check at a_w = 1.0 -> lambda = 14.003
         let lam = springer_lambda(1.0);
-        assert!((lam - 14.003).abs() < 1e-3, "Springer lambda(1.0) = {lam:.4}");
+        assert_abs_below(lam, 14.003, 1e-3, "Springer lambda(1.0)");
         let sig = springer_sigma_s_m(lam, 353.15);
         assert!(sig > 10.0 && sig < 18.0, "Springer Nafion conductivity at 80 C: {sig:.2} S/m");
 
@@ -154,7 +154,7 @@ mod merged_echem_pemfc_pemwe_nernst {
 
         let ch1d = FuelCellChannel1d::new(pem, 10);
         let ch_res = ch1d.solve_at_mean_current(8000.0);
-        assert!((ch_res.mean_j_a_m2 - 8000.0).abs() < 20.0);
+        assert_abs_below(ch_res.mean_j_a_m2, 8000.0, 20.0, "ch_res.mean_j_a_m2");
         assert!(
             ch_res.local_j_a_m2[0] > ch_res.local_j_a_m2[9],
             "reactant depletion along channel must lower downstream current density"

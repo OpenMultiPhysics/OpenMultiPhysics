@@ -22,7 +22,7 @@ fn pmsm_foc_drives_a_flywheel() {
     // current limit (12 A amplitude) and a zero steady-state torque
     let imax = channel(&r, "Motor", "current amplitude").iter().cloned().fold(0.0, f64::max);
     assert!(imax < 12.5, "current amplitude {imax}");
-    assert!(last(&r, "Motor", "electromagnetic torque").abs() < 0.5);
+    assert_abs_below(last(&r, "Motor", "electromagnetic torque"), 0.0, 0.5, "|Motor electromagnetic torque|");
     // the flywheel energy ½·J·ω² = kinetic energy of the body plus the shaft inertia (≥ the flywheel part)
     let w = last(&r, "Flywheel", "angular velocity z");
     let j_fw = 0.5 * 7800.0 * std::f64::consts::PI * 0.1f64.powi(2) * 0.04 * 0.1f64.powi(2);

@@ -11,7 +11,7 @@ fn dc_generator_braking() {
     let w = channel(&r, "Flywheel", "speed");
     for (t, wi) in r.time.iter().zip(&w) {
         let exact = 200.0 * (-t).exp();
-        assert!((wi - exact).abs() < 0.01 * 200.0, "t = {t}: {wi} vs {exact}");
+        assert_abs_below(*wi, exact, 0.01 * 200.0, &format!("t = {t}"));
     }
     let e = last(&r, "LoadCurrent", "energy");
     let expect = 0.8 * 0.5 * 2e-3 * 200.0f64.powi(2) * (1.0 - (-2.0f64 * 3.0).exp());

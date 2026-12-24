@@ -11,13 +11,13 @@ fn rlc_step_response() {
     let vc = channel(&res, "C1", "voltage");
     for (t, y) in res.time.iter().zip(&vc) {
         let exact = calc::rlc_step_capacitor_voltage(r_, l, c, v, *t);
-        assert!((y - exact).abs() < 0.05, "t = {t}: {y} vs {exact}");
+        assert_abs_below(*y, exact, 0.05, &format!("t = {t}"));
     }
     // overshoot exp(−πζ/√(1 − ζ²)) and ringing period 1/f_d
     let zeta = calc::rlc_series_zeta(r_, l, c);
     let overshoot = (-std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
     let peak = vc.iter().cloned().fold(0.0, f64::max);
-    assert!(((peak / v - 1.0) - overshoot).abs() < 0.01, "overshoot {} vs {overshoot}", peak / v - 1.0);
+    assert_abs_below(peak / v - 1.0, overshoot, 0.01, "overshoot");
     let fd = calc::rlc_damped_freq(r_, l, c);
     let t_num = period(&res.time, &vc, 1e-4);
     assert_rel_below(t_num, 1.0 / fd, 0.03, "period");

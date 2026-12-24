@@ -166,8 +166,5 @@ fn mosfet_ekv_iv_subthreshold_and_cmos_vtc() {
     pi.study.kind = StudyKind::Static;
     let ri = run(&pi, 0);
     let v_out_mid = last(&ri, "Vout", "voltage");
-    assert!(
-        (v_out_mid - 0.90).abs() < 0.005,
-        "Matched CMOS inverter Vout(0.90 V) = {v_out_mid:.4} V vs V_M = 0.9000 V"
-    );
+    assert_abs_below(v_out_mid, 0.90, 0.005, "Matched CMOS inverter Vout(0.90 V) vs V_M = 0.9000 V");
 }

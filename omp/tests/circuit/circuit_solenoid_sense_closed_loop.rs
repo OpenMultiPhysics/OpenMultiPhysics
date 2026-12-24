@@ -19,7 +19,7 @@ fn solenoid_sense_drives_closed_loop_position_regulation() {
 
     // Plunger settles cleanly to 2.0 mm setpoint (within 2 %) with negligible residual speed.
     assert_rel_close(x_end, 2.0e-3, 0.02, "solenoid closed-loop plunger position");
-    assert!(v_end.abs() < 0.02, "plunger should settle near rest, got v = {v_end:.4} m/s");
+    assert_abs_below(v_end, 0.0, 0.02, "plunger settles near rest, v [m/s]");
     // Electromagnetic pull balances k_spring * x_end = 1000 * 0.002 = 2.0 N.
     assert_rel_close(f_end, 1000.0 * x_end, 0.02, "steady-state force balances return spring");
     // Ohm's law at steady state: V = R * I with R = 4 Ohm, I ~ 1.1 A.

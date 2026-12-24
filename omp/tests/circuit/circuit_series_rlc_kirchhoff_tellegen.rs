@@ -43,20 +43,11 @@ fn series_rlc_obeys_kirchhoff_and_tellegen() {
     for q in 0..r.time.len() {
         let t = r.time[q];
         for (name, i) in [("R", ir[q]), ("L", il[q]), ("C", ic[q])] {
-            assert!((iv[q] - i).abs() < 1e-5 * i_scale, "t = {t}: KCL, i_V = {} A vs i_{name} = {i} A", iv[q]);
+            assert_abs_below(iv[q], i, 1e-5 * i_scale, &format!("t = {t}: KCL, i_V vs i_{name}"));
         }
-        assert!(
-            (vv[q] - (vr[q] + vl[q] + vc[q])).abs() < 1e-5 * amp,
-            "t = {t}: KVL, {} V vs {} V",
-            vv[q],
-            vr[q] + vl[q] + vc[q]
-        );
+        assert_abs_below(vv[q], vr[q] + vl[q] + vc[q], 1e-5 * amp, &format!("t = {t}: KVL"));
         let p_sum = vr[q] * ir[q] + vl[q] * il[q] + vc[q] * ic[q];
-        assert!(
-            (pv[q] - p_sum).abs() < 1e-4 * amp * i_scale,
-            "t = {t}: Tellegen, source {} W vs elements {p_sum} W",
-            pv[q]
-        );
+        assert_abs_below(pv[q], p_sum, 1e-4 * amp * i_scale, &format!("t = {t}: Tellegen, source vs elements"));
     }
     // energy balance
     let trap =

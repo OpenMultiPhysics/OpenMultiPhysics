@@ -58,7 +58,7 @@ fn averaged_half_bridge_charges_the_inductor_exponentially() {
     let tau = L / R;
     for (t, im) in r.time.iter().zip(&i) {
         let exact = i_end * (1.0 - (-t / tau).exp());
-        assert!((im - exact).abs() < 1e-3 * i_end, "t = {t}: {im} A vs {exact} A");
+        assert_abs_below(*im, exact, 1e-3 * i_end, &format!("t = {t}"));
     }
     let vo = last(&r, "Leg", "leg output voltage");
     assert_rel_below(vo, D * VDC, 1e-6, "leg output voltage");

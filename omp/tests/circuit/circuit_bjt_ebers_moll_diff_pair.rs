@@ -116,9 +116,11 @@ fn bjt_ebers_moll_and_diff_pair() {
     for ((&vid, &ic1), &ic2) in c1.x.iter().zip(&c1.y).zip(&c2.y) {
         let diff_sim = ic1 - ic2;
         let diff_exact = alpha_f * i_ee * (vid / (2.0 * vt)).tanh();
-        assert!(
-            (diff_sim - diff_exact).abs() < 0.01 * i_ee,
-            "Vid={vid:.3} V: Ic1-Ic2={diff_sim:.6e} A vs α·Iee·tanh(Vid/2Vt)={diff_exact:.6e} A"
+        assert_abs_below(
+            diff_sim,
+            diff_exact,
+            0.01 * i_ee,
+            &format!("Vid={vid:.3} V: Ic1−Ic2 vs α·Iee·tanh(Vid/2Vt) [A]"),
         );
     }
 

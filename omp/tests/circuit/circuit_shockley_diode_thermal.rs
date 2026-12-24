@@ -48,8 +48,8 @@ fn shockley_diode_tempco_and_thermal_energy() {
     let vd2 = run_at_temp(t2);
     let vd1_exact = n_em * thermal_voltage(t1) * (id_fixed / shockley_is_temp(is0, t1, 25.0, n_em, eg, xti) + 1.0).ln();
     let vd2_exact = n_em * thermal_voltage(t2) * (id_fixed / shockley_is_temp(is0, t2, 25.0, n_em, eg, xti) + 1.0).ln();
-    assert!((vd1 - vd1_exact).abs() < 1e-5, "T={t1}: Vd={vd1:.6} vs {vd1_exact:.6}");
-    assert!((vd2 - vd2_exact).abs() < 1e-5, "T={t2}: Vd={vd2:.6} vs {vd2_exact:.6}");
+    assert_abs_below(vd1, vd1_exact, 1e-5, &format!("T={t1}: Vd"));
+    assert_abs_below(vd2, vd2_exact, 1e-5, &format!("T={t2}: Vd"));
 
     let dv_dt = (vd2 - vd1) / (t2 - t1);
     assert!(

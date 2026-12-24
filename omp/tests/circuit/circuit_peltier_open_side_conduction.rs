@@ -40,11 +40,11 @@ fn peltier_with_open_cold_side_conducts_to_ambient() {
     );
     for q in 0..r.time.len() {
         let ex = ta + 100.0 * (-k * r.time[q] / c).exp();
-        assert!((th[q] - ex).abs() < 0.2, "t = {}: plate {} K vs {ex} K", r.time[q], th[q]);
-        assert!((tc[q] - ta).abs() < 1e-6, "cold side {} K vs ambient {ta} K", tc[q]);
+        assert_abs_below(th[q], ex, 0.2, &format!("t = {}: plate", r.time[q]));
+        assert_abs_below(tc[q], ta, 1e-6, "cold side vs ambient");
         if q > 0 {
             let qx = -k * (th[q] - ta);
-            assert!((qh[q] - qx).abs() < 0.01 * k * 100.0, "t = {}: Q_h {} W vs −K·ΔT = {qx} W", r.time[q], qh[q]);
+            assert_abs_below(qh[q], qx, 0.01 * k * 100.0, &format!("t = {}: Q_h vs −K·ΔT", r.time[q]));
         }
     }
 }

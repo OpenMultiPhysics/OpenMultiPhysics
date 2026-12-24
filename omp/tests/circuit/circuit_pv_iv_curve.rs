@@ -49,7 +49,7 @@ fn pv_module_iv_curve() {
     // every point on the implicit curve
     for k in (1..v.len()).step_by(97) {
         let ix = reference(v[k]);
-        assert!((i[k] - ix).abs() < 0.005 * ISC, "I({}) = {} vs {ix}", v[k], i[k]);
+        assert_abs_below(i[k], ix, 0.005 * ISC, &format!("I({})", v[k]));
     }
     let isc = i[1] + (i[2] - i[1]) * (0.0 - v[1]) / (v[2] - v[1]);
     assert_rel_below(isc, ISC, 0.005, "I_sc");

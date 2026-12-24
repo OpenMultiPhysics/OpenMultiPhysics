@@ -138,16 +138,8 @@ fn foc_locked_rotor_torque_steps() {
                 "MTPA point at 12 A: ({idr}, {iqr}) vs ({id_mtpa:.4}, {iq_mtpa:.4})"
             );
             assert!(cl == 1.0, "current limited flag {cl}");
-            assert!(
-                (last(&r, "FOC", "realizable torque") - t_mtpa).abs() < 0.01,
-                "realizable torque {} vs MTPA {t_mtpa:.4}",
-                last(&r, "FOC", "realizable torque")
-            );
-            assert!(
-                (last(&r, "Motor", "electromagnetic torque") - t_mtpa).abs() < 0.01,
-                "torque {} vs MTPA {t_mtpa:.4}",
-                last(&r, "Motor", "electromagnetic torque")
-            );
+            assert_abs_below(last(&r, "FOC", "realizable torque"), t_mtpa, 0.01, "realizable torque vs MTPA");
+            assert_abs_below(last(&r, "Motor", "electromagnetic torque"), t_mtpa, 0.01, "torque vs MTPA");
         } else {
             assert!(cl == 0.0, "{t_ref} N·m is within the current limit, flag {cl}");
             assert_rel_below(last(&r, "Motor", "electromagnetic torque"), t_ref, 5e-4, "torque");

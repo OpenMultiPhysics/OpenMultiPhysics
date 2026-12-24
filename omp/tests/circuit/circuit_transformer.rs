@@ -35,9 +35,9 @@ fn ideal_and_coupled_transformers() {
         channel(&r, "RL", "current"),
     );
     for q in 1..r.time.len() {
-        assert!((v2[q] - v1[q] / 4.0).abs() < 1e-6 * 325.0, "v2 {} vs {}", v2[q], v1[q] / 4.0);
-        assert!((i1[q] - i2[q] / 4.0).abs() < 1e-6 * 8.2, "i1 {} vs {}", i1[q], i2[q] / 4.0);
-        assert!((v1[q] * i1[q] - v2[q] * i2[q]).abs() < 1e-6 * 2700.0);
+        assert_abs_below(v2[q], v1[q] / 4.0, 1e-6 * 325.0, "v2");
+        assert_abs_below(i1[q], i2[q] / 4.0, 1e-6 * 8.2, "i1");
+        assert_abs_below(v1[q] * i1[q], v2[q] * i2[q], 1e-6 * 2700.0, "v1[q] * i1[q] vs v2[q] * i2[q]");
     }
     // coupled windings, AC sweep
     let (l1, nr, k, r1, r2, rload) = (1.0, 4.0, 0.995, 1.0, 0.1, 10.0);

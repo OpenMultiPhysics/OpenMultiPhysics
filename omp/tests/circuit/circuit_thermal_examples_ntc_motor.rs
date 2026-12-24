@@ -60,7 +60,7 @@ fn heat_examples_run_and_heat() {
     crate::common::measure("ntc_i_60s", *i.last().unwrap(), 0.98155);
     for (t_s, t_ref, tol) in [(1.0, 70.78, 5.5), (10.0, 92.47, 2.5), (60.0, 116.23, 0.3)] {
         let got = if t_s >= 60.0 { *tn.last().unwrap() } else { tn[at_n(t_s)] };
-        assert!((got - t_ref).abs() < tol, "NTC T at {t_s} s: {got:.2} °C vs ODE {t_ref:.2} °C (tol {tol} K)");
+        assert_abs_below(got, t_ref, tol, &format!("NTC T at {t_s} s: °C vs ODE °C (tol {tol} K)"));
     }
     assert_rel_below(*res.last().unwrap(), 1.1077, 0.005, "NTC resistance at 60 s vs ODE");
     assert_rel_below(*i.last().unwrap(), 0.98155, 0.003, "bus current at 60 s vs ODE");
@@ -79,7 +79,7 @@ fn heat_examples_run_and_heat() {
     assert!(at(59.9) > at(40.0) + 20.0);
     // Independent integration of the electro-thermal equations (see the file header), within 0.5 K.
     for (t_s, t_ref) in [(25.0, 76.17), (40.0, 37.93), (59.9, 73.61)] {
-        assert!((at(t_s) - t_ref).abs() < 0.5, "winding temperature at {t_s} s: {:.2} °C vs {t_ref:.2} °C", at(t_s));
+        assert_abs_below(at(t_s), t_ref, 0.5, &format!("winding temperature at {t_s} s: °C vs °C"));
     }
     // R_a(T) = 0.5 (1 + 0.0039 (T - 25)) at the last sample (the resistance channel is the temperature-corrected R_a).
     let r_end = last(&r, "Motor", "winding resistance");

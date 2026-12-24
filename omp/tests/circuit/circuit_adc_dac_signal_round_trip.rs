@@ -41,6 +41,6 @@ fn adc_dac_signal_round_trip() {
             v_out <= v_in + 1e-9 && v_in - v_out < lsb,
             "round trip at v_in = {v_in} V: v_out = {v_out} V is not within 1 LSB ({lsb} V)"
         );
-        assert!((v_out - expected * lsb).abs() < 2e-4, "v_out = {v_out} V vs code * LSB = {} V", expected * lsb);
+        assert_abs_below(v_out, expected * lsb, 2e-4, "v_out vs code * LSB [V]");
     }
 }

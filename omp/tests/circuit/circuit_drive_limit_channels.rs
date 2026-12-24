@@ -125,12 +125,11 @@ fn drive_limit_channels() {
     let (vd, vq, mi) =
         (channel(&r, "FOC", "vd command"), channel(&r, "FOC", "vq command"), channel(&r, "FOC", "modulation index"));
     for k in 0..r.time.len() {
-        assert!(
-            (mi[k] - vd[k].hypot(vq[k]) * 3f64.sqrt() / 540.0).abs() < 1e-9,
-            "t = {}: modulation index {} vs |v| {}",
-            r.time[k],
+        assert_abs_below(
             mi[k],
-            vd[k].hypot(vq[k])
+            vd[k].hypot(vq[k]) * 3f64.sqrt() / 540.0,
+            1e-9,
+            &format!("t = {}: modulation index vs |v|", r.time[k]),
         );
     }
     // steady voltage limitation: independent closed-form dq voltage-balance equilibrium
@@ -151,7 +150,7 @@ fn drive_limit_channels() {
         "modulation index {}, voltage demand / limit {vl} (eq {lambda_eq:.4}), flag {vf}, current limited {cl}, realizable torque {t_real}, motor torque {te} (eq {te_eq:.4}), requested {t_req}",
         mi.last().unwrap()
     );
-    assert!((mi.last().unwrap() - 0.95).abs() < 1e-9, "modulation index at the voltage limit {}", mi.last().unwrap());
+    assert_abs_below(*mi.last().unwrap(), 0.95, 1e-9, "modulation index at the voltage limit");
     assert!(
         rel(vl, lambda_eq) < 0.05 && vf == 1.0,
         "voltage demand / limit {vl} vs analytic {lambda_eq}, voltage limited flag {vf}"

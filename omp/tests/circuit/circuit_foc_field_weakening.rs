@@ -135,7 +135,7 @@ fn foc_field_weakening_envelope_and_zero_error() {
         last(&r, "FOC", "id field weakening"),
         last(&r, "FOC", "voltage demand / limit")
     );
-    assert!((fin - 4000.0).abs() < 0.05, "steady-state speed {fin} rpm vs 4000");
+    assert_abs_below(fin, 4000.0, 0.05, "steady-state speed [rpm]");
     assert!(
         last(&r, "FOC", "voltage demand / limit") < 0.951 && last(&r, "FOC", "voltage limited") == 0.0,
         "steady state voltage limited: demand / limit {}",
@@ -152,11 +152,7 @@ fn foc_field_weakening_envelope_and_zero_error() {
         if v_ss(mid, iq_ss(mid), we_ss) > v_fw { hi = mid } else { lo = mid }
     }
     let id_fw_eq = 0.5 * (lo + hi);
-    assert!(
-        (last(&r, "FOC", "id reference") - id_fw_eq).abs() < 0.05,
-        "weakening d current {} vs steady voltage eq {id_fw_eq:.4} A",
-        last(&r, "FOC", "id reference")
-    );
+    assert_abs_below(last(&r, "FOC", "id reference"), id_fw_eq, 0.05, "weakening d current vs steady voltage eq");
     let peak = rpm.iter().cloned().fold(f64::MIN, f64::max);
     assert!(peak < 4010.0, "overshoot: peak {peak} rpm");
 }

@@ -18,10 +18,10 @@ fn vhz_drive_outputs_nothing_until_enabled() {
     );
     for k in 0..at(0.99) {
         assert!(fs[k] == 0.0 && vs[k] == 0.0, "frequency {} Hz, voltage {} V at {} s", fs[k], vs[k], r.time[k]);
-        assert!(rpm[k].abs() < 0.5, "speed {} rpm at {} s", rpm[k], r.time[k]);
+        assert_abs_below(rpm[k], 0.0, 0.5, &format!("speed rpm at {} s", r.time[k]));
     }
     // enabled at 1 s: the ramp (50 Hz/s) starts from zero again and reaches 50 Hz at 2 s
     assert!(fs[at(1.5)] > 20.0 && fs[at(1.5)] < 30.0, "frequency {} Hz at 1.5 s", fs[at(1.5)]);
-    assert!((fs[at(2.4)] - 50.0).abs() < 0.5, "frequency {} Hz at 2.4 s", fs[at(2.4)]);
+    assert_abs_below(fs[at(2.4)], 50.0, 0.5, "frequency at 2.4 s");
     assert!(rpm[at(2.4)] > 1000.0, "speed {} rpm", rpm[at(2.4)]);
 }

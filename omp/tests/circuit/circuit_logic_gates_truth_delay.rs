@@ -132,7 +132,7 @@ fn logic_gates_schmitt_and_dff() {
             };
             let lo_val = channel(&r, op, "logic_out")[k];
             let exp_f = if expected { 1.0 } else { 0.0 };
-            assert!((lo_val - exp_f).abs() < 0.1, "Gate {op} at (A={va}, B={vb}): logic_out={lo_val} vs {exp_f}");
+            assert_abs_below(lo_val, exp_f, 0.1, &format!("Gate {op} at (A={va}, B={vb}): logic_out"));
         }
     }
 
@@ -199,8 +199,8 @@ fn logic_gates_schmitt_and_dff() {
     let i_fall = st_s.windows(2).position(|w| w[0] > 0.5 && w[1] < 0.5).expect("Schmitt falling");
     let i_rise =
         st_s.windows(2).enumerate().skip(i_fall + 1).find(|(_, w)| w[0] < 0.5 && w[1] > 0.5).expect("Schmitt rising").0;
-    assert!((vin_s[i_fall + 1] - 1.17).abs() < 0.03, "Schmitt V_T+={} vs 1.17 V", vin_s[i_fall + 1]);
-    assert!((vin_s[i_rise + 1] - 0.63).abs() < 0.03, "Schmitt V_T-={} vs 0.63 V", vin_s[i_rise + 1]);
+    assert_abs_below(vin_s[i_fall + 1], 1.17, 0.03, "Schmitt V_T+");
+    assert_abs_below(vin_s[i_rise + 1], 0.63, 0.03, "Schmitt V_T-");
 
     // 3. DFF rising-edge capture, async reset, and setup-time violation count
     let mut bd = B::new("dff_test", "");

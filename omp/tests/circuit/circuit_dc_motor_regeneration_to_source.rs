@@ -41,7 +41,7 @@ fn overdriven_dc_motor_returns_power_to_the_source() {
     let dw = w0 - w_inf;
     for (t, wm) in r.time.iter().zip(&w) {
         let exact = w_inf + dw * (-t / tau).exp();
-        assert!((wm - exact).abs() < 0.01 * dw, "t = {t}: speed {wm} rad/s vs {exact} rad/s");
+        assert_abs_below(*wm, exact, 0.01 * dw, &format!("t = {t}: speed"));
     }
     // signs of the flows: the armature current is negative from the start, the supply takes power back
     let (i_arm, p_el, p_cu, p_mech) = (

@@ -21,7 +21,7 @@ fn rlc_ac_sweep() {
     for (k, f) in amp.freq.iter().enumerate() {
         let h = calc::rlc_lowpass(*f, r_, l, c);
         assert_rel_below(amp.data[k], h.norm(), 1e-6, &format!("|H| at {f} Hz"));
-        assert!((ph.data[k] - h.arg().to_degrees()).abs() < 1e-3, "phase at {f} Hz");
+        assert_abs_below(ph.data[k], h.arg().to_degrees(), 1e-3, &format!("phase at {f} Hz"));
         let zx = calc::z_series_rlc(*f, r_, l, c).norm();
         assert_rel_below(z.data[k], zx, 1e-6, &format!("|Z| at {f} Hz"));
     }

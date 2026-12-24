@@ -10,7 +10,7 @@ fn rc_step_response() {
     let tau = 1e-3;
     for (t, vc) in r.time.iter().zip(&v) {
         let exact = 5.0 * (1.0 - (-t / tau).exp());
-        assert!((vc - exact).abs() < 0.01, "t = {t}: {vc} vs {exact}");
+        assert_abs_below(*vc, exact, 0.01, &format!("t = {t}"));
     }
     // energy stored 1/2 C V² at the end (5 τ)
     let e = last(&r, "C1", "energy");

@@ -15,7 +15,7 @@ fn resistor_heating_with_feedback_reaches_the_fixed_point() {
         let k = 24.0f64.powi(2) * r_th / 4.8;
         let dt = (-1.0 + (1.0 + 4.0 * alpha * k).sqrt()) / (2.0 * alpha);
         let t = last(&r, "H1", "temperature");
-        assert!((t - (25.0 + dt)).abs() < 0.5, "R_th = {r_th}: {t} vs {}", 25.0 + dt);
+        assert_abs_below(t, 25.0 + dt, 0.5, &format!("R_th = {r_th}"));
         let res = last(&r, "H1", "resistance");
         assert_rel_below(res, 4.8 * (1.0 + alpha * dt), 5e-3, "heater resistance vs 4.8 (1 + alpha dT)");
         // the power sags below the cold value because the resistance grew

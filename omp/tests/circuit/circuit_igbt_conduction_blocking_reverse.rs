@@ -85,7 +85,7 @@ fn igbt_conduction_reverse_diode_and_blocking() {
     // gate below the threshold blocks, above it saturates
     let (v4, i4) = (last(&r, "Q4", "voltage Vds"), last(&r, "Q4", "current"));
     assert_rel_below(v4, 100.0, 1e-4, "Q4 (gate 5.0 V): blocking voltage");
-    assert!(i4.abs() < 1e-6, "Q4 (gate 5.0 V): leakage {i4} A");
+    assert_abs_below(i4, 0.0, 1e-6, "Q4 (gate 5.0 V): leakage [A]");
     // Q5: I = (100 − V)/1k, V = 0.9 + 0.02·I  =>  I = 99.1/(1000 + 0.02)
     let i5_ref = 99.1 / 1000.02;
     let (v5, i5) = (last(&r, "Q5", "voltage Vds"), last(&r, "Q5", "current"));

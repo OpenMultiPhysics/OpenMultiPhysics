@@ -53,8 +53,8 @@ fn dc_ladder_meters_kirchhoff_and_tellegen() {
     // KCL at node A and KVL around the first mesh
     let (i1, i2, i3) = (last(&r, "R1", "current"), last(&r, "R2", "current"), last(&r, "R3", "current"));
     assert!(rel(i2, v_a / 200.0) < 1e-6 && rel(i3, v_a / 300.0) < 1e-6, "branch currents {i2} A, {i3} A");
-    assert!((i1 - i2 - i3).abs() < 1e-9, "KCL at A: {i1} − {i2} − {i3} = {}", i1 - i2 - i3);
-    assert!((last(&r, "V1", "voltage") - last(&r, "R1", "voltage") - last(&r, "Va", "voltage")).abs() < 1e-9, "KVL");
+    assert_abs_below(i1 - i2, i3, 1e-9, "KCL at A: i1 − i2 − i3 [A]");
+    assert_abs_below(last(&r, "V1", "voltage") - last(&r, "R1", "voltage"), last(&r, "Va", "voltage"), 1e-9, "KVL");
     assert_rel_below(last(&r, "V1", "current"), i1, 1e-9, "source current");
     // Tellegen: the source delivers what the resistors dissipate
     let p_src = last(&r, "V1", "power delivered");
@@ -100,11 +100,7 @@ fn sine_ladder_running_rms_mean_and_average_power() {
     let v_b_amp = amp * rb / (ra + rb);
     let i_amp = amp / (ra + rb);
     assert_rel_below(last(&r, "Vb", "RMS (running)"), v_b_amp / s2, 1e-3, "RMS voltage");
-    assert!(
-        last(&r, "Vb", "mean (running)").abs() < 1e-3 * v_b_amp,
-        "mean voltage {} V",
-        last(&r, "Vb", "mean (running)")
-    );
+    assert_abs_below(last(&r, "Vb", "mean (running)"), 0.0, 1e-3 * v_b_amp, "mean voltage");
     assert_rel_below(last(&r, "Ia", "RMS (running)"), i_amp / s2, 1e-3, "RMS current");
     let p_ref = 0.5 * amp * i_amp;
     assert_rel_below(last(&r, "Ia", "average power"), p_ref, 1e-3, "average power");
@@ -112,6 +108,6 @@ fn sine_ladder_running_rms_mean_and_average_power() {
     let vbs = channel(&r, "Vb", "voltage");
     for (t, v) in r.time.iter().zip(&vbs) {
         let exact = v_b_amp * (2.0 * std::f64::consts::PI * 50.0 * t).sin();
-        assert!((v - exact).abs() < 1e-3 * v_b_amp, "t = {t}: {v} V vs {exact} V");
+        assert_abs_below(*v, exact, 1e-3 * v_b_amp, &format!("t = {t}"));
     }
 }

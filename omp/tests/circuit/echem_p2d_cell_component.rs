@@ -91,7 +91,7 @@ mod merged_echem_p2d_faraday_conservation {
     // Newman P2D & SPMe Li-ion battery verification: Faraday lithium mass conservation across
     // anode, cathode, and electrolyte, and C-rate discharge voltage response.
 
-    use crate::common::assert_rel_below;
+    use crate::common::{assert_abs_below, assert_rel_below};
     use omp::electrochem::{FARADAY, LiIonCellParams, P2dBatterySolver, SpmeBatterySolver};
 
     #[test]
@@ -138,6 +138,6 @@ mod merged_echem_p2d_faraday_conservation {
         for _ in 0..n_steps {
             spme_v = spme.step(i_app, dt).voltage_v;
         }
-        assert!((spme_v - last.voltage_v).abs() < 0.05, "SPMe V={spme_v:.4} V diverged from P2D V={:.4} V", last.voltage_v);
+        assert_abs_below(spme_v, last.voltage_v, 0.05, "SPMe V vs P2D V [V]");
     }
 }

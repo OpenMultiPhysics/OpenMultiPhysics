@@ -109,9 +109,9 @@ fn shorted_secondary_shows_the_leakage_inductance() {
     for q in 0..r.time.len() {
         let t = r.time[q];
         let i1_ref = amp * (1.0 - (w * t).cos()) / (w * l_sc);
-        assert!((i1[q] - i1_ref).abs() < 1e-3 * i_pk, "t = {t}: i1 {} vs {i1_ref}", i1[q]);
-        assert!((i2[q] + (mm / L2) * i1[q]).abs() < 1e-3 * i_pk, "t = {t}: i2 {} vs {}", i2[q], -(mm / L2) * i1[q]);
+        assert_abs_below(i1[q], i1_ref, 1e-3 * i_pk, &format!("t = {t}: i1"));
+        assert_abs_below(i2[q] + (mm / L2) * i1[q], 0.0, 1e-3 * i_pk, &format!("t = {t}: i2 vs −(M/L2)·i1"));
         let e_ref = 0.5 * l_sc * i1_ref * i1_ref;
-        assert!((e[q] - e_ref).abs() < 2e-3 * 0.5 * l_sc * i_pk * i_pk, "t = {t}: energy {} vs {e_ref}", e[q]);
+        assert_abs_below(e[q], e_ref, 2e-3 * 0.5 * l_sc * i_pk * i_pk, &format!("t = {t}: energy"));
     }
 }

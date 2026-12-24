@@ -26,10 +26,10 @@ fn mosfet_ward_dutton_charge_conservation() {
                 for vb in [0.0, -0.5] {
                     let ev = params.eval([vd, vg, 0.0, vb], 25.0);
                     let q_sum: f64 = ev.q.iter().sum();
-                    assert!(q_sum.abs() < 1e-22, "Q_sum = {q_sum:.3e} C != 0 at v=[{vd},{vg},0,{vb}]");
+                    assert_abs_below(q_sum, 0.0, 1e-22, &format!("Q_sum [C] at v=[{vd},{vg},0,{vb}]"));
                     for col in 0..4 {
                         let c_col_sum: f64 = (0..4).map(|row| ev.cap[row][col]).sum();
-                        assert!(c_col_sum.abs() < 1e-20, "Cap col {col} sum = {c_col_sum:.3e} F != 0");
+                        assert_abs_below(c_col_sum, 0.0, 1e-20, &format!("Cap col {col} sum [F]"));
                     }
                 }
             }
@@ -86,7 +86,7 @@ fn mosfet_ward_dutton_charge_conservation() {
     // At t = 0 (dc_init = false), applying Vin = 1.2 V to Mpass drain during the initial
     // 25 ps companion solve induces ~-0.29 mV of drain-to-source capacitive charge coupling
     // into the 100 fF discharged capacitor (< 0.1% of the 1.2 V target swing).
-    assert!(v_ch[0].abs() < 1e-3, "Chold must start discharged near 0 V (|v0| < 1 mV), got {} V", v_ch[0]);
+    assert_abs_below(v_ch[0], 0.0, 1e-3, "Chold starts discharged near 0 V [V]");
     let v_hold = *v_ch.last().unwrap();
     let q_hold = c_hold * v_hold;
     let q_ref = c_hold * v_in;

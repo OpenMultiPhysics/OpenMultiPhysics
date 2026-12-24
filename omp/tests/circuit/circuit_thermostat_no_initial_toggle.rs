@@ -47,7 +47,7 @@ fn thermostat_does_not_count_the_initial_temperature_as_a_switching_operation() 
     assert!(k1 > 1, "contacts closed at sample {k1}: the initial state must be open");
     assert!(closed[..k1].iter().all(|x| *x < 0.5));
     let t_close = (c / g) * ((t0 - ta) / (t_lo - ta)).ln();
-    assert!((r.time[k1] - t_close).abs() < 1.0, "first closing at {} s vs {t_close} s", r.time[k1]);
+    assert_abs_below(r.time[k1], t_close, 1.0, "first closing time [s]");
     assert!(ops[..k1].iter().all(|x| *x == 0.0), "operations before the first closing: {:?}", &ops[..k1]);
     // from the first closing on, operations = contact changes in the record
     let changes = (k1..closed.len()).filter(|&k| (closed[k] > 0.5) != (closed[k - 1] > 0.5)).count();

@@ -33,7 +33,7 @@ fn pwl_diode_voltage_and_current_positive_in_conduction() {
     for (a, b2) in [("D1", "D4"), ("D2", "D3")] {
         let (ia, ib) = (ch(a, "current"), ch(b2, "current"));
         for k in 0..ia.len() {
-            assert!((ia[k] - ib[k]).abs() < 1e-3 * peak, "{a} {} A vs {b2} {} A at t = {}", ia[k], ib[k], r.time[k]);
+            assert_abs_below(ia[k], ib[k], 1e-3 * peak, &format!("{a} vs {b2} current at t = {} [A]", r.time[k]));
         }
     }
     assert!(peak > 120.0 && peak < 140.0, "first charging pulse {peak} A, the example description says ≈ 130 A");

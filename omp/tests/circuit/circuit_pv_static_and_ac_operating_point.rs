@@ -65,11 +65,11 @@ fn pv_dc_operating_point_and_small_signal_conductance() {
     let (amp, ph) = (find("current amplitude"), find("current phase"));
     for k in 0..amp.data.len() {
         assert_rel_below(amp.data[k], slope, 1e-4, &format!("{} Hz: |I| vs |dI/dV| = S", amp.freq[k]));
-        assert!(
-            (ph.data[k].abs() - 180.0).abs() < 1e-6,
-            "{} Hz: phase {}°, the current falls as the voltage rises",
-            amp.freq[k],
-            ph.data[k]
+        assert_abs_below(
+            ph.data[k].abs(),
+            180.0,
+            1e-6,
+            &format!("{} Hz: |phase| vs 180° (the current falls as the voltage rises) [°]", amp.freq[k]),
         );
     }
 }

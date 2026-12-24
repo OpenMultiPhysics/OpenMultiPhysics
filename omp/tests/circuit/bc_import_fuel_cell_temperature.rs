@@ -19,6 +19,7 @@
 //! a swapped sign cannot pass. A thermal node without a fixed temperature (`th_mass`) is not a boundary: the stack
 //! keeps its own `temp`.
 
+use crate::common::assert_abs_below;
 use crate::support::metric;
 use omp::demos::{B, f, n};
 use omp::electrochem::comps::{FUEL_CELL, run_standalone, validate};
@@ -66,19 +67,15 @@ fn fixed_temperature_boundary_sets_the_reversible_voltage_and_conductivity() {
     let (e1, s1) = nernst_and_sigma(&stack_with("th_temperature", "node", &[("T", f(FnSpec::Const { v: t1 }))]));
     let (e2, s2) = nernst_and_sigma(&stack_with("th_temperature", "node", &[("T", f(FnSpec::Const { v: t2 }))]));
     for (label, got, t) in [("313.15 K", e1, t1), ("373.15 K", e2, t2)] {
-        assert!((got - e_rev(t)).abs() < 1e-3, "E at {label}: got {got:.5} V, expected {:.5} V", e_rev(t));
+        assert_abs_below(got, e_rev(t), 1e-3, &format!("E at {label}"));
     }
     // the difference isolates the entropy term from the (unchanged) gas composition
     let d_e = e2 - e1;
-    assert!(
-        (d_e - (e_rev(t2) - e_rev(t1))).abs() < 1e-3,
-        "E(T2) - E(T1) = {d_e:.5} V, expected {:.5} V",
-        e_rev(t2) - e_rev(t1)
-    );
+    assert_abs_below(d_e, e_rev(t2) - e_rev(t1), 1e-3, "E(T2) - E(T1)");
     assert!(d_e < -0.04, "the reversible voltage must fall by about 0.85 mV/K, got {d_e:.5} V over 60 K");
     // the same temperature drives the conductivity
     let want = (1268.0 * (1.0 / t1 - 1.0 / t2)).exp();
-    assert!(((s2 / s1) / want - 1.0).abs() < 1e-6, "sigma ratio {} vs {want}", s2 / s1);
+    assert_abs_below((s2 / s1) / want, 1.0, 1e-6, &format!("sigma ratio {} vs {want}", s2 / s1));
 }
 
 #[test]
@@ -86,23 +83,19 @@ fn convection_boundary_imports_the_fluid_temperature() {
     // th_convection with its 'fluid' interface open carries the ambient fluid temperature Tf
     let tf = 333.15;
     let (e, s) = nernst_and_sigma(&stack_with("th_convection", "surface", &[("Tf", f(FnSpec::Const { v: tf }))]));
-    assert!((e - e_rev(tf)).abs() < 1e-3, "E at Tf = {tf} K: got {e:.5} V, expected {:.5} V", e_rev(tf));
+    assert_abs_below(e, e_rev(tf), 1e-3, &format!("E at Tf = {tf} K"));
     let (_, s_own) = nernst_and_sigma(&{
         let mut b = B::new("stack alone", "");
         b.add(FUEL_CELL, "Stack", 0.0, 0.0, &[("temp", n(353.15))]);
         b.p
     });
     let want = (1268.0 * (1.0 / 353.15 - 1.0 / tf)).exp();
-    assert!(((s / s_own) / want - 1.0).abs() < 1e-6, "sigma(Tf) / sigma(own) = {} vs {want}", s / s_own);
+    assert_abs_below((s / s_own) / want, 1.0, 1e-6, &format!("sigma(Tf) / sigma(own) = {} vs {want}", s / s_own));
 }
 
 #[test]
 fn thermal_node_without_a_fixed_temperature_is_not_a_boundary() {
     // a heat capacity is not a temperature boundary: the stack warns and keeps its own operating temperature
     let (e, _) = nernst_and_sigma_ex(&stack_with("th_mass", "node", &[("T0", n(300.0))]), true);
-    assert!(
-        (e - e_rev(353.15)).abs() < 1e-3,
-        "E with an unaccepted kind wired: got {e:.5} V, expected {:.5} V (own temperature)",
-        e_rev(353.15)
-    );
+    assert_abs_below(e, e_rev(353.15), 1e-3, "E with an unaccepted kind wired (own temperature) [V]");
 }

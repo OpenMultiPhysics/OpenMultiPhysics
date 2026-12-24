@@ -106,7 +106,7 @@ fn afe_reference_step_saturates_without_tail() {
     assert!(v_min < 740.0 && v_min > 725.0, "undershoot {v_min} V outside physical anti-windup band (725..740 V)");
     // Regression guard (origin: independent averaged sampled-data RK4 model of the 480 V / 60 Hz AFE with L = 1 mH,
     // C_dc = 2 mF, α_c = 400 Hz, α_v = 40 Hz, step 850 → 740 V; tolerance 1.5 V covers 10 kHz PWM switching ripple).
-    assert!((v_min - 733.1).abs() < 1.5, "undershoot to {v_min} V vs regression-guard averaged RK4 model 733.1 V");
+    assert_abs_below(v_min, 733.1, 1.5, "undershoot vs regression-guard averaged RK4 model [V]");
     // no slow tail, correct steady state
     let dev = (0..t.len()).filter(|k| t[*k] >= 0.08).map(|k| (v[k] - 740.0).abs()).fold(0.0, f64::max);
     assert!(dev < 0.2, "DC voltage off the reference by {dev} V after 80 ms");

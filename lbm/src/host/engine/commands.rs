@@ -735,8 +735,9 @@ impl LbmEngine {
             if seed {
                 if let Some(gpu) = self.gpu.as_ref() {
                     let (client, cfg, t0) = (&self.client, self.cfg, self.t_flow);
-                    run_kernel("launch_slip_seed", || {
-                        crate::kernels::slip::launch_slip_seed(client, cfg, t0, &gpu.fi, &gpu.flags, &h, n as u32);
+                    run_kernel("launch_slip_exchange(start)", || {
+                        let t = t0.wrapping_sub(1);
+                        crate::kernels::slip::launch_slip_exchange(client, cfg, t, &gpu.fi, &gpu.flags, &h, n as u32);
                     })?;
                 }
             }

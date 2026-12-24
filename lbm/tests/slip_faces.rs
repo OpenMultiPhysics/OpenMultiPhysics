@@ -9,13 +9,13 @@
 //!
 //! Cases and measured values (protocol client, FP32):
 //! * Uniform stream u0 = 0.05 along x, periodic x. D2Q9 with slip y faces, 32 x 24, 1e4 steps: largest deviation of
-//!   u_x 6.4e-7 (periodic box: 3e-9), |u_y| 3e-9, composite mass change 1.7e-7 of the total (periodic box 1.2e-7:
-//!   FP32 rounding of the density field); FP16S: identical to the periodic box. D3Q19 / D3Q27 with slip y and z faces
-//!   (edges), 32 x 24 x 16, 3000 steps: 1.8e-7 / 3.7e-8.
+//!   u_x 1.1e-6 (periodic box: 3e-9), |u_y| 3e-9, composite mass change below 1e-7 of the total (FP32 rounding of the
+//!   density field, as in a periodic box); FP16S: identical to the periodic box. D3Q19 / D3Q27 with slip y and z
+//!   faces (edges), 32 x 24 x 16, 3000 steps: 1e-8 / 5.8e-7 (periodic box: 1.9e-7 / 2e-8).
 //! * Half channel: body-force channel of width H with walls, against the lower half (H / 2 cells) with a wall and a
 //!   slip face on the centreline, tau = 0.8, 25 diffusion times. Largest difference of the half profile from the full
-//!   one 2.4e-5 (H = 16) and 3.2e-5 (H = 32) of the centre velocity; error against the parabola: full 2.04e-3 and
-//!   5.76e-4, half 2.07e-3 and 6.08e-4 (the half channel has the error of the full channel with twice its cells).
+//!   one 2.7e-5 (H = 16) and 1.6e-5 (H = 32) of the centre velocity; error against the parabola: full 2.04e-3 and
+//!   5.76e-4, half 2.07e-3 and 5.92e-4 (the half channel has the error of the full channel with twice its cells).
 //! * Cylinder at Re 20 (D = 16, far-field inlet and outlet, 24 D x 8 D box with slip lateral faces): full C_D
 //!   2.50975 (curved walls), C_L 4e-9; far-field lateral faces instead of slip: C_D 2.52605 (+0.65 %).
 //!

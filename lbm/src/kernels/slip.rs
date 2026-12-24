@@ -1,15 +1,17 @@
 //! Free-slip (symmetry) lattice faces by specular reflection.
 //!
-//! The outermost cell layer of a `slip` face is a solid layer at rest, like a `wall` face, so that a population sent
-//! into it comes back as by halfway bounce-back. After each collision the populations sent into that layer are
-//! exchanged pairwise so that each comes back mirrored instead of reversed: the population that cell `M` sends along
-//! `(t, +n)` (tangential part `t`, outward normal `n`) returns to `F = M + t` along `(t, -n)`, and the one that `F`
-//! sends along `(-t, +n)` returns to `M` along `(-t, -n)`. This is specular reflection on the plane half a cell
-//! outside the last fluid layer (Succi, *The Lattice Boltzmann Equation*, Oxford 2001, sec. 6.2; Krueger et al.,
-//! *The Lattice Boltzmann Method*, Springer 2017, sec. 5.3.3): zero normal velocity and zero shear stress on that
-//! plane. The exchange is a permutation of stored populations, so it conserves mass exactly; it keeps the tangential
-//! momentum, and it maps an equilibrium with zero normal velocity onto itself, so a uniform stream parallel to the
-//! face stays uniform. Populations along the normal (`t = 0`) are reflected onto themselves (bounce-back).
+//! The outermost cell layer of a `slip` face is a solid layer at rest, like a `wall` face. Right after each collision
+//! the populations sent into that layer are placed where the cells next to the layer read them in the next step,
+//! mirrored instead of reversed: the population that cell `M` sends along `(t, +n)` (tangential part `t`, outward
+//! normal `n`) arrives at `F = M + t` along `(t, -n)`, and the one that `F` sends along `(-t, +n)` arrives at `M` along
+//! `(-t, -n)`. This is specular reflection on the plane half a cell outside the last fluid layer (Succi, *The Lattice
+//! Boltzmann Equation*, Oxford 2001, sec. 6.2; Krueger et al., *The Lattice Boltzmann Method*, Springer 2017, sec.
+//! 5.3.3): zero normal velocity and zero shear stress on that plane. A population takes one step from cell to cell
+//! across the plane, as it does across the symmetry plane of the mirrored problem, so the lattice next to the face
+//! evolves as that half of the mirrored lattice, transients included. The exchange copies stored populations
+//! without arithmetic: it conserves mass exactly, keeps the tangential momentum and maps an equilibrium with zero
+//! normal velocity onto itself, so a uniform stream parallel to the face stays uniform. Populations along the
+//! normal (`t = 0`) are reflected onto themselves (bounce-back).
 //!
 //! Where slip faces meet, a population is reflected on each of them (see [`slip_pairs`]). A pair is exchanged only
 //! when both cells are not solid (fluid, or far-field / inlet / outlet cells) and the cell between them is still the
@@ -166,7 +168,10 @@ pub fn slip_pairs(cfg: CoreLaunchCfg, slip: [bool; 6], walled: [bool; 6], period
     out
 }
 
-/// Exchanges the stored populations of each pair whose cells are not solid and whose face-layer neighbors are.
+/// After the collision of a step with parity `odd`: each population of a pair that was sent into the layer is placed
+/// where its partner cell reads it in the next step (one step, as across the symmetry plane of the mirrored problem);
+/// where the pair is not exchanged, where the cell itself reads it (bounce-back). Reads the slots of this step's
+/// stores and writes those of the next step's loads, which no pair shares, so the pairs run in any order.
 #[cube(launch_unchecked)]
 pub fn slip_exchange_kernel<F: Float>(fi: &mut [F], flags: &[u32], pairs: &[u32], n_pairs: u32, stride: u32, odd: u32) {
     let mut p = ABSOLUTE_POS as u32;
@@ -178,93 +183,30 @@ pub fn slip_exchange_kernel<F: Float>(fi: &mut [F], flags: &[u32], pairs: &[u32]
         let ff = flags[pairs[b + 1usize] as usize] & mask;
         let gm = flags[pairs[b + 2usize] as usize] & mask;
         let gf = flags[pairs[b + 3usize] as usize] & mask;
-        if fm != solid && ff != solid && gm == solid && gf == solid {
-            let o = if odd != 0u32 { 2usize } else { 0usize };
-            let ia = pairs[b + 4usize + o] as usize;
-            let ib = pairs[b + 5usize + o] as usize;
-            let va = fi[ia];
-            fi[ia] = fi[ib];
-            fi[ib] = va;
-        }
-        p += stride;
-    }
-}
-
-/// Start-up fill: the lattice was seeded with the populations each cell sends out before the first step, the
-/// solid face layer with those of a fluid at rest. Every population that a cell receives from the face layer in the
-/// first step becomes the mirror image of what its partner sent (or its own, reversed, where the pair is not
-/// exchanged), and the populations sent into the layer are exchanged as after a collision. `odd`: parity of the step
-/// before the first one.
-#[cube(launch_unchecked)]
-pub fn slip_seed_kernel<F: Float>(fi: &mut [F], flags: &[u32], pairs: &[u32], n_pairs: u32, stride: u32, odd: u32) {
-    let mut p = ABSOLUTE_POS as u32;
-    while p < n_pairs {
-        let b = (p as usize) * comptime!(SLIP_PAIR_STRIDE);
-        let solid = comptime!(CELL_SOLID);
-        let mask = comptime!(MASK_BOUNDARY);
-        let fm = flags[pairs[b] as usize] & mask;
-        let ff = flags[pairs[b + 1usize] as usize] & mask;
-        let gm = flags[pairs[b + 2usize] as usize] & mask;
-        let gf = flags[pairs[b + 3usize] as usize] & mask;
         let (o, on) = if odd != 0u32 { (2usize, 0usize) } else { (0usize, 2usize) };
-        // sent into the layer in the step before the first one, and received from it in the first one
+        // sent into the layer in this step, and received from it in the next one
         let ia = pairs[b + 4usize + o] as usize;
         let ib = pairs[b + 5usize + o] as usize;
         let ja = pairs[b + 4usize + on] as usize;
         let jb = pairs[b + 5usize + on] as usize;
-        let va = fi[ia];
-        let vb = fi[ib];
         if fm != solid && ff != solid && gm == solid && gf == solid {
-            fi[jb] = va;
-            fi[ja] = vb;
-            fi[ia] = vb;
-            fi[ib] = va;
+            fi[jb] = fi[ia];
+            fi[ja] = fi[ib];
         } else {
             if fm != solid && gm == solid {
-                fi[ja] = va;
+                fi[ja] = fi[ia];
             }
             if ff != solid && gf == solid {
-                fi[jb] = vb;
+                fi[jb] = fi[ib];
             }
         }
         p += stride;
     }
 }
 
-/// Runs the start-up fill once after the lattice was seeded for step `t0`.
-pub fn launch_slip_seed(
-    client: &Client,
-    cfg: CoreLaunchCfg,
-    t0: u64,
-    fi: &Handle,
-    flags: &Handle,
-    pairs: &Handle,
-    n_pairs: u32,
-) {
-    if n_pairs == 0 {
-        return;
-    }
-    let groups = n_pairs.div_ceil(SLIP_WORKGROUP).clamp(1, SLIP_MAX_GROUPS);
-    let stride = groups * SLIP_WORKGROUP;
-    let (q, n_cells) = (cfg.q(), cfg.cells());
-    unsafe {
-        crate::dispatch_fp!(cfg.fp16s, |F| {
-            slip_seed_kernel::launch_unchecked::<F>(
-                client,
-                CubeCount::Static(groups, 1, 1),
-                CubeDim::new_1d(SLIP_WORKGROUP),
-                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
-                BufferArg::from_raw_parts(flags.clone(), n_cells),
-                BufferArg::from_raw_parts(pairs.clone(), n_pairs as usize * SLIP_PAIR_STRIDE),
-                n_pairs,
-                stride,
-                u32::from((t0.wrapping_add(1) & 1) != 0),
-            );
-        });
-    }
-}
-
-/// Runs the exchange after the collision of step `t` (the parity of that step).
+/// Runs the exchange after the collision of step `t` (the parity of that step). At `START`, called for the step
+/// before the first one, it turns the populations seeded in the layer (those of a fluid at rest) into the mirror
+/// images of what the adjacent cells were seeded to send.
 pub fn launch_slip_exchange(
     client: &Client,
     cfg: CoreLaunchCfg,

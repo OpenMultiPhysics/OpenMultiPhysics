@@ -31,7 +31,7 @@
 //!    parabolic inlet / pressure outlet faces of the domain (the inlet profile is `4 U_m y (H - y) / H^2`, checked at
 //!    three points 10 mm inside the inlet), no-slip walls and the cylinder as a precise-wall body, at 20 and 40 cells
 //!    across the cylinder, verifying steady `C_D`, `C_L` and `Δp` with the benchmark's own normalisation. Observed at 40
-//!    cells/D with the lattice velocity 0.03: C_D 5.609 (+0.5 %), C_L 0.01058 (-0.4 %), Δp 0.1172 Pa (-0.3 %).
+//!    cells/D with the lattice velocity 0.03: C_D 5.610 (+0.5 %), C_L 0.01061 (-0.1 %), Δp 0.1174 Pa (-0.1 %).
 //!
 //!    Lattice velocity and start-up ramp. The drag error of this weakly compressible lattice has a part that goes with
 //!    the square of the lattice velocity `u_lat` of the peak inflow speed (the lattice Mach number is 1.73 `u_lat`):
@@ -368,10 +368,13 @@ fn st_lbm_run(cells_per_h: usize, u_lat: f64) -> StLbm {
     );
     bld.set_geom(cyl, circle_asset("Cylinder", [0.0, -0.005], R));
     bld.con(cyl, "domain", dom, "objects");
-    // pressure probes one cell outside the front and rear surface points; velocity probes 10 mm inside the inlet
+    // pressure probes 1.5 and 3 cells outside the front and rear surface points (extrapolated to the surface below);
+    // velocity probes 10 mm inside the inlet
     let probes = [
-        ("FrontProbe", -(R + dx), -0.005),
-        ("BackProbe", R + dx, -0.005),
+        ("FrontProbe", -(R + 1.5 * dx), -0.005),
+        ("BackProbe", R + 1.5 * dx, -0.005),
+        ("FrontProbe2", -(R + 3.0 * dx), -0.005),
+        ("BackProbe2", R + 3.0 * dx, -0.005),
         ("InCenter", -CX + 0.01, 0.0),
         ("InUpper", -CX + 0.01, 0.1),
         ("InLower", -CX + 0.01, -0.1),
@@ -401,7 +404,11 @@ fn st_lbm_run(cells_per_h: usize, u_lat: f64) -> StLbm {
     StLbm {
         cd: tail("Cylinder", "drag") / q_ref,
         cl: tail("Cylinder", "lift") / q_ref,
-        dp: tail("FrontProbe", "gauge pressure") - tail("BackProbe", "gauge pressure"),
+        // The benchmark's pressure difference is between the surface points. Along the stagnation lines the pressure
+        // changes by about 2 % of the difference per cell (40 cells/D), so the two probe pairs are extrapolated
+        // linearly to the surface: 2 dp(1.5 cells) - dp(3 cells). Both pairs have only fluid cells in their stencil.
+        dp: 2.0 * (tail("FrontProbe", "gauge pressure") - tail("BackProbe", "gauge pressure"))
+            - (tail("FrontProbe2", "gauge pressure") - tail("BackProbe2", "gauge pressure")),
         inlet: [
             (tail("InCenter", "velocity x"), parabola(0.0)),
             (tail("InUpper", "velocity x"), parabola(0.1)),
@@ -437,17 +444,19 @@ fn schaefer_turek_2d1_lbm() {
     }
 
     // Benchmark values with the benchmark's inflow and normalisation (the prescribed U_mean = 0.2 m/s, per unit span).
-    // Observed at 20 / 40 cells/D: C_D 5.640 / 5.609 (+1.1 / +0.5 %), C_L 0.01100 / 0.01058 (+3.6 / -0.4 %), Δp 0.1200 /
-    // 0.1172 Pa (+2.1 / -0.3 %); 60 cells/D, made once: C_D +0.4 %. Tolerances at 40 cells/D: 1.2 % on C_D, 2 % on C_L
-    // (the lift is 0.2 % of the drag; 2e-4 absolute) and 1.5 % on Δp (the probes read the cell next to the surface);
-    // at 20 cells/D: 2 %, 6 % and 3.5 %. All are about twice the observed deviations.
+    // Observed at 20 / 40 cells/D: C_D 5.641 / 5.610 (+1.1 / +0.5 %), C_L 0.01095 / 0.01061 (+3.1 / -0.1 %), Δp 0.1156 /
+    // 0.1174 Pa (-1.6 / -0.1 %); 60 cells/D, made once: C_D +0.4 %. Tolerances at 40 cells/D: 1.2 % on C_D, 2 % on C_L
+    // (the lift is 0.2 % of the drag; 2e-4 absolute) and 1.5 % on Δp; at 20 cells/D: 2 %, 6 % and 3.5 %. C_D and C_L
+    // have about twice the observed deviation as margin. Δp is extrapolated to the surface from probes 1.5 and 3 cells
+    // away (single pairs read -2.6 and -5.2 % at 40 cells/D, -5.2 and -8.8 % at 20), which leaves the curvature of the
+    // pressure along the stagnation lines: small at 40 cells/D, -1.6 % at 20.
     assert_rel_below(fine.cd, CD_REF, 0.012, "ST 2D-1 LBM C_D at 40 cells/D");
     assert_rel_below(fine.cl, CL_REF, 0.02, "ST 2D-1 LBM C_L at 40 cells/D");
     assert_rel_below(fine.dp, DP_REF, 0.015, "ST 2D-1 LBM Δp at 40 cells/D");
     assert_rel_below(coarse.cd, CD_REF, 0.02, "ST 2D-1 LBM C_D at 20 cells/D");
     assert_rel_below(coarse.cl, CL_REF, 0.06, "ST 2D-1 LBM C_L at 20 cells/D");
     assert_rel_below(coarse.dp, DP_REF, 0.035, "ST 2D-1 LBM Δp at 20 cells/D");
-    // The lattice velocity: 0.06 instead of 0.03 adds 0.9 % of C_D (observed 5.661 against 5.609); from 0.03 to 0.015
+    // The lattice velocity: 0.06 instead of 0.03 adds 0.9 % of C_D (observed 5.661 against 5.610); from 0.03 to 0.015
     // (made once) the change is 0.2 %, a ratio of 4, as for an error in the square of the Mach number. The band is
     // 0.4 % to 1.6 % of the reference.
     let mach_part = (fast.cd - fine.cd) / CD_REF;

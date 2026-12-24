@@ -36,6 +36,7 @@ use omp::run::Snapshot;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 use std::sync::Mutex;
+use omp_core::math::{v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as len, v3_scale as scale, v3_sub as sub};
 
 /// Geometry and overlays contributed by magnetics to `View3D::DrawOpts`.
 #[derive(Default)]
@@ -3212,36 +3213,6 @@ fn mix_rgb(a: Color32, b: Color32, t: f32, alpha: u8) -> Color32 {
 }
 
 // ---- Geometry & linear-algebra helpers ----------------------------------------------------------
-
-#[inline]
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn len(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
 
 fn norm_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let l = len(a);

@@ -31,6 +31,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use omp_core::math::{v3_add as add, v3_cross as cross};
 
 // ---- quantities ---------------------------------------------------------------------------------------------------
 
@@ -1489,14 +1490,6 @@ fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 
 fn pose(p: &[f32; 7]) -> ([f64; 3], [f64; 4]) {
     ([p[0] as f64, p[1] as f64, p[2] as f64], [p[3] as f64, p[4] as f64, p[5] as f64, p[6] as f64])
-}
-
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn unit(a: [f64; 3]) -> [f64; 3] {

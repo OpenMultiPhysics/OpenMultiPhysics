@@ -24,6 +24,7 @@ use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use omp_core::math::{v3_cross, v3_dot, v3_norm as v3_len, v3_sub};
 
 /// Tool registrations contributed to [`super::tools::tool_defs`].
 pub(super) fn entries() -> Vec<ToolEntry> {
@@ -2756,26 +2757,6 @@ pub(super) struct EdgeTopologySummary {
     pub is_linear: bool,
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
-}
-
-#[inline]
-fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn v3_len(a: [f64; 3]) -> f64 {
-    v3_dot(a, a).sqrt()
 }
 
 #[inline]

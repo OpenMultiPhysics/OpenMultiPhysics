@@ -24,6 +24,7 @@ use super::view3d::View3D;
 use eframe::egui::{
     self, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2,
 };
+use omp_core::math::{v3_add as add, v3_dot as dot, v3_scale as scale, v3_sub as sub};
 
 /// Axis-aligned world bounds `(lo, hi)`.
 pub type Bounds = ([f64; 3], [f64; 3]);
@@ -69,18 +70,6 @@ impl NavState {
     pub fn claimed(&self) -> bool {
         self.claimed
     }
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
-    [a[0] * k, a[1] * k, a[2] * k]
 }
 
 /// Camera right, up and back (toward the viewer) axes in world space.
@@ -780,10 +769,6 @@ pub fn verts_bounds(verts: &[[f64; 3]]) -> Option<Bounds> {
         }
     }
     lo[0].is_finite().then_some((lo, hi))
-}
-
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[cfg(test)]

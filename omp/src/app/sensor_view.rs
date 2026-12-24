@@ -28,6 +28,7 @@ use omp::sensors::{
     VisionOverlayFrame,
 };
 use wbm::render::Colormap;
+use omp_core::math::{qmul as q_mul, v3_add as v_add};
 
 /// Colorbar legend tuple `(label, min, max)`, matching `super::view3d::DrawOpts::legend`.
 pub type Legend = (String, f32, f32);
@@ -2774,11 +2775,6 @@ fn this_color(c: LidarColorMode) -> LidarColorMode {
 }
 
 #[inline]
-fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
 fn q_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if !n.is_finite() || n < 1e-12 {
@@ -2792,16 +2788,6 @@ fn q_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
         v[0] + w * tx + (y * tz - z * ty),
         v[1] + w * ty + (z * tx - x * tz),
         v[2] + w * tz + (x * ty - y * tx),
-    ]
-}
-
-#[inline]
-fn q_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
     ]
 }
 

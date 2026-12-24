@@ -19,6 +19,7 @@
 //! (η = 2 %: branch +26 %).
 //! (Observed: compliance −0.12 %, peak −1.7 %, branch max 2.9 %, crack 53.4 vs 54.9 mm.)
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::czm::{
     BilinearLaw, CohesiveInterface, CzmOptions, dcb_chi, dcb_lefm_load, run_displacement_control,
 };
@@ -120,8 +121,8 @@ fn solid_czm_dcb_beam_theory() {
             s.cracked * 1e3
         );
     }
-    assert!((c_fe / c_th - 1.0).abs() < 0.02, "initial compliance");
-    assert!((p_peak_fe / p_peak_th - 1.0).abs() < 0.05, "peak load");
+    assert_abs_below(c_fe / c_th, 1.0, 0.02, "initial compliance");
+    assert_abs_below(p_peak_fe / p_peak_th, 1.0, 0.05, "peak load");
     assert!(branch < 0.04, "propagation branch");
-    assert!((a_fe - a_lefm).abs() < 3.0e-3, "crack length");
+    assert_abs_below(a_fe, a_lefm, 3.0e-3, "crack length");
 }

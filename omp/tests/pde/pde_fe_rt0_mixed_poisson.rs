@@ -8,6 +8,7 @@
 //! * local conservation: the net outflow of every cell equals ∫_T f evaluated with the same rule as the
 //!   load, to 1e-10 of the largest cell source.
 
+use crate::common::assert_abs_below;
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::mixed::{cell_outflow, mixed_errors, solve_mixed_poisson};
 use omp::pde::quad;
@@ -52,7 +53,7 @@ fn pde_fe_rt0_mixed_poisson() {
     println!(
         "u {u16:.3e} → {u32_:.3e} ({ru:.3}), σ {s16:.3e} → {s32:.3e} ({rs:.3}), centroid {c16:.3e} → {c32:.3e} ({rc:.3})"
     );
-    assert!((ru - 1.0).abs() < 0.1, "u rate {ru}");
-    assert!((rs - 1.0).abs() < 0.1, "σ rate {rs}");
-    assert!((rc - 2.0).abs() < 0.15, "centroid rate {rc}");
+    assert_abs_below(ru, 1.0, 0.1, "u rate");
+    assert_abs_below(rs, 1.0, 0.1, "σ rate");
+    assert_abs_below(rc, 2.0, 0.15, "centroid rate");
 }

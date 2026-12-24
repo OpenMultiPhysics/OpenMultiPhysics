@@ -16,6 +16,7 @@
 //! transparent remainder) must equal the weighted superposition of the gray solutions exactly (the
 //! RTE is linear), and the blackbody fraction must give the known F(2898 μm·K) = 0.2501.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{Mesh, V3, graded, structured_2d};
 use omp::pde::fvm::radiation_do::{DoSolver, Quadrature, RadBc, SIGMA_SB, Spectral, blackbody_fraction, directions};
 
@@ -85,10 +86,10 @@ fn fvm_do_gray_slab() {
     println!(
         "exact {exact:.6}, S8 limit {qn:.6}; q(100) = {q100:.6}, q(200) = {q200:.6}, order {order:.3}, balance {b100:.1e} {b200:.1e}"
     );
-    assert!((qn - 0.778540).abs() < 2e-6, "semi-discrete S8 value {qn}");
+    assert_abs_below(qn, 0.778540, 2e-6, "semi-discrete S8 value");
     assert!(order > 0.9 && order < 1.1, "spatial order {order}");
-    assert!((q200 - qn).abs() < 1.3e-3);
-    assert!((q200 / exact - 1.0).abs() < 6e-3);
+    assert_abs_below(q200, qn, 1.3e-3, "q200 vs qn");
+    assert_abs_below(q200 / exact, 1.0, 6e-3, "q200 / exact");
     assert!(b100 < 1e-9 && b200 < 1e-9, "energy balance");
 
     // WSGG superposition
@@ -101,9 +102,9 @@ fn fvm_do_gray_slab() {
     let (qa, _) = right_flux(60, Spectral::Gray { kappa: 0.5 });
     let (qb, _) = right_flux(60, Spectral::Gray { kappa: 2.0 });
     println!("WSGG {qw:.12} vs superposition {:.12}", 0.3 * qa + 0.4 * qb);
-    assert!((qw - (0.3 * qa + 0.4 * qb)).abs() < 1e-11);
+    assert_abs_below(qw, 0.3 * qa + 0.4 * qb, 1e-11, "qw vs 0.3 * qa + 0.4 * qb");
     assert!(bw < 1e-9);
     let f = blackbody_fraction(2897.77e-6);
-    assert!((f - 0.25005).abs() < 2e-4, "F(λT_max) = {f}");
+    assert_abs_below(f, 0.25005, 2e-4, "F(λT_max)");
     assert!((blackbody_fraction(1e-2) - 0.9142).abs() < 1e-3 && blackbody_fraction(1e-4) < 1e-20);
 }

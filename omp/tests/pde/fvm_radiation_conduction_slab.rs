@@ -19,6 +19,7 @@
 //! cold wall within 0.5 % (energy balance of the coupling), and the radiative power balance of the
 //! discrete-ordinates solve (Σ ∇·q V = Σ q_w A) to 10⁻⁶.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{Mesh, V3, graded, structured_2d};
 use omp::pde::fvm::radiation_do::{Quadrature, SIGMA_SB, Spectral};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
@@ -94,14 +95,15 @@ fn fvm_radiation_conduction_slab() {
         c_hot / eb1,
         q_cold / q_hot
     );
-    assert!((psi / PSI - 1.0).abs() < 0.02, "total heat flux Psi = {psi}, exact {PSI}");
-    assert!(
-        (r_hot / eb1 / PSI_RAD_HOT - 1.0).abs() < 0.03,
-        "radiative flux at the hot wall {}, exact {PSI_RAD_HOT}",
-        r_hot / eb1
+    assert_abs_below(psi / PSI, 1.0, 0.02, &format!("total heat flux Psi = {psi}, exact {PSI}"));
+    assert_abs_below(
+        r_hot / eb1 / PSI_RAD_HOT,
+        1.0,
+        0.03,
+        &format!("radiative flux at the hot wall {}, exact {PSI_RAD_HOT}", r_hot / eb1),
     );
-    assert!((t_mid / THETA_MID - 1.0).abs() < 0.005, "mid-plane temperature ratio {t_mid}, exact {THETA_MID}");
-    assert!((q_cold / q_hot - 1.0).abs() < 0.005, "energy balance: {q_hot} W/m² in, {q_cold} W/m² out");
+    assert_abs_below(t_mid / THETA_MID, 1.0, 0.005, &format!("mid-plane temperature ratio {t_mid}, exact {THETA_MID}"));
+    assert_abs_below(q_cold / q_hot, 1.0, 0.005, &format!("energy balance: {q_hot} W/m² in, {q_cold} W/m² out"));
     let r = s.radiation.as_ref().unwrap().last.as_ref().unwrap();
     assert!(r.converged, "radiation source iteration not converged");
     let bal = (r.power_medium - r.power_boundary).abs() / r.power_boundary.abs().max(1e-300);

@@ -19,6 +19,7 @@
 //!   flat cross-ply satisfies ε_Tx = N_Tx / (A11 + A12) exactly; draped shear induces non-zero N_Txy;
 //!   fishnet shear stays within 0.1 deg of the Chebyshev net.
 
+use crate::common::assert_abs_below;
 use omp::run::{CaseResult, run_case};
 use std::sync::atomic::AtomicBool;
 
@@ -43,13 +44,17 @@ fn solid_thermal_interface_wiring() {
     let (cold, hot) = (solve(0), solve(1));
     for c in COMPS {
         assert!(cold.metrics.iter().any(|m| m.0 == c), "component {c} produced no metrics");
-        assert!(
-            (metric(&cold, c, "operating temperature") - T_COLD).abs() < 1e-9,
-            "{c}: cold operating temperature mismatch"
+        assert_abs_below(
+            metric(&cold, c, "operating temperature"),
+            T_COLD,
+            1e-9,
+            &format!("{c}: cold operating temperature mismatch"),
         );
-        assert!(
-            (metric(&hot, c, "operating temperature") - T_HOT).abs() < 1e-9,
-            "{c}: hot operating temperature mismatch"
+        assert_abs_below(
+            metric(&hot, c, "operating temperature"),
+            T_HOT,
+            1e-9,
+            &format!("{c}: hot operating temperature mismatch"),
         );
     }
 
@@ -63,9 +68,11 @@ fn solid_thermal_interface_wiring() {
         (du_plate - du_plate_exact).abs() < 1e-5 * du_plate_exact,
         "Plate Δu_x = {du_plate:.6e} m vs α ΔT w = {du_plate_exact:.6e} m"
     );
-    assert!(
-        (metric(&hot, "Plate", "K_t (global)") - metric(&cold, "Plate", "K_t (global)")).abs() < 1e-9,
-        "Plate K_t must stay invariant under uniform free thermal expansion"
+    assert_abs_below(
+        metric(&hot, "Plate", "K_t (global)"),
+        metric(&cold, "Plate", "K_t (global)"),
+        1e-9,
+        "Plate K_t must stay invariant under uniform free thermal expansion",
     );
 
     // 2. solid_crack_2d: plane-strain thermal expansion Δu_y(h) = (1 + ν) α ΔT h, invariant K_I
@@ -89,17 +96,9 @@ fn solid_thermal_interface_wiring() {
     let s_hot = 1.0 - 5.0e-4 * (T_HOT - T_REF);
     let c_ratio =
         metric(&hot, "DCB specimen", "initial compliance") / metric(&cold, "DCB specimen", "initial compliance");
-    assert!(
-        (c_ratio - s_cold / s_hot).abs() < 1e-3,
-        "DCB compliance ratio hot/cold = {c_ratio:.6} vs s_cold/s_hot = {:.6}",
-        s_cold / s_hot
-    );
+    assert_abs_below(c_ratio, s_cold / s_hot, 1e-3, "DCB compliance ratio hot/cold vs s_cold/s_hot");
     let p_ratio = metric(&hot, "DCB specimen", "peak load") / metric(&cold, "DCB specimen", "peak load");
-    assert!(
-        (p_ratio - s_hot / s_cold).abs() < 2e-2,
-        "DCB peak load ratio hot/cold = {p_ratio:.6} vs s_hot/s_cold = {:.6}",
-        s_hot / s_cold
-    );
+    assert_abs_below(p_ratio, s_hot / s_cold, 2e-2, "DCB peak load ratio hot/cold vs s_hot/s_cold");
 
     // 4. solid_rve: Levin's exact 3D effective CTE identity, 3D Hill/Rosen-Hashin CCA reference,
     //    and linear scaling of thermal strain and clamped thermal stress with (T - T_ref)
@@ -132,14 +131,14 @@ fn solid_thermal_interface_wiring() {
     let eps1_c = metric(&cold, "RVE", "thermal strain ε_th1");
     let eps1_h = metric(&hot, "RVE", "thermal strain ε_th1");
     assert!(eps1_h > eps1_c && eps1_c > 0.0, "RVE thermal strain must grow with temperature ({eps1_c} -> {eps1_h})");
-    assert!((eps1_h / eps1_c - dt_ratio).abs() < 1e-10, "RVE ε_th1 ratio {} vs {dt_ratio}", eps1_h / eps1_c);
+    assert_abs_below(eps1_h / eps1_c, dt_ratio, 1e-10, "RVE ε_th1 ratio");
     let sig1_c = metric(&cold, "RVE", "clamped thermal stress σ_th1");
     let sig1_h = metric(&hot, "RVE", "clamped thermal stress σ_th1");
     assert!(
         sig1_h < sig1_c && sig1_c < 0.0,
         "RVE clamped thermal stress must be compressive on heating ({sig1_c} -> {sig1_h} Pa)"
     );
-    assert!((sig1_h / sig1_c - dt_ratio).abs() < 1e-10, "RVE σ_th1 ratio {} vs {dt_ratio}", sig1_h / sig1_c);
+    assert_abs_below(sig1_h / sig1_c, dt_ratio, 1e-10, "RVE σ_th1 ratio");
 
     // 5. solid_drape: CLT thermal resultants N_Tx, shear-induced N_Txy, and exact flat cross-ply strain
     let ntx_c = metric(&cold, "Dome ply", "N_Tx flat");
@@ -148,7 +147,7 @@ fn solid_thermal_interface_wiring() {
         ntx_h.abs() > ntx_c.abs() && ntx_c.abs() > 0.0,
         "Dome ply N_Tx flat must scale with ΔT ({ntx_c} -> {ntx_h} N/m)"
     );
-    assert!((ntx_h / ntx_c - dt_ratio).abs() < 1e-10, "Dome ply N_Tx ratio {} vs {dt_ratio}", ntx_h / ntx_c);
+    assert_abs_below(ntx_h / ntx_c, dt_ratio, 1e-10, "Dome ply N_Tx ratio");
     let eps_flat_h = metric(&hot, "Dome ply", "thermal strain ε_Tx flat");
     let a11_flat = metric(&hot, "Dome ply", "A11 flat");
     let a12_flat = metric(&hot, "Dome ply", "A12 flat");
@@ -166,16 +165,16 @@ fn solid_thermal_interface_wiring() {
     // Mechanical benchmarks remain satisfied at both temperatures
     for (label, r) in [("300 K", &cold), ("600 K", &hot)] {
         let kt_dev = metric(r, "Plate", "K_t deviation from Heywood (global)");
-        assert!(kt_dev.abs() < 0.06, "{label}: K_t deviates {kt_dev} from Heywood");
+        assert_abs_below(kt_dev, 0.0, 0.06, &format!("{label}: K_t deviates from Heywood"));
         let k_dev = metric(r, "Cracked panel", "K_I deviation from Tada");
-        assert!(k_dev.abs() < 5e-3, "{label}: K_I deviates {k_dev} from Tada");
+        assert_abs_below(k_dev, 0.0, 5e-3, &format!("{label}: K_I deviates from Tada"));
         let (c, c_bt) =
             (metric(r, "DCB specimen", "initial compliance"), metric(r, "DCB specimen", "beam-theory compliance"));
-        assert!((c / c_bt - 1.0).abs() < 0.02, "{label}: DCB compliance {c} vs beam theory {c_bt} m/N");
+        assert_abs_below(c / c_bt, 1.0, 0.02, &format!("{label}: DCB compliance {c} vs beam theory {c_bt} m/N"));
         let e1_dev = metric(r, "RVE", "E1 deviation from the rule of mixtures");
-        assert!(e1_dev.abs() < 3e-3, "{label}: E1 deviates {e1_dev} from the rule of mixtures");
+        assert_abs_below(e1_dev, 0.0, 3e-3, &format!("{label}: E1 deviates from the rule of mixtures"));
         let (k11, k11_rm) = (metric(r, "RVE", "k11"), metric(r, "RVE", "k11 rule of mixtures"));
-        assert!((k11 / k11_rm - 1.0).abs() < 1e-9, "{label}: k11 {k11} vs rule of mixtures {k11_rm}");
+        assert_abs_below(k11 / k11_rm, 1.0, 1e-9, &format!("{label}: k11 {k11} vs rule of mixtures {k11_rm}"));
         let shear = metric(r, "Dome ply", "max |γ − γ_Chebyshev| (K u v ≤ 1.2)");
         assert!(shear < 0.1, "{label}: shear deviates {shear} deg from the Chebyshev net");
     }

@@ -13,6 +13,7 @@
 //! shift; asserted bound 25 iterations. Carslaw & Jaeger (1959) §6.3: slab centre 323.486 K at
 //! 10 s and 303.404 K at 20 s, tolerance 0.02 K as in `pde_fe_component_heat_transient`.
 
+use crate::common::assert_abs_below;
 use omp::model::Value;
 use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
@@ -36,7 +37,7 @@ fn pde_field2d_linear_solver_choice() {
     let direct = with_solver("pde_coax_electrostatics", "Coax", "Direct (sparse LU)");
     let v_ref = metric(&direct, "V probe").expect("V probe");
     let q_ref = metric(&direct, "charge inner").expect("charge inner");
-    assert!((v_ref - 0.41446).abs() < 1e-4, "direct V probe {v_ref}");
+    assert_abs_below(v_ref, 0.41446, 1e-4, "direct V probe");
     assert!(metric(&direct, "linear solver iterations").is_none());
     for solver in ["CG + RS-AMG", "CG + SA-AMG"] {
         let r = with_solver("pde_coax_electrostatics", "Coax", solver);
@@ -44,7 +45,7 @@ fn pde_field2d_linear_solver_choice() {
         let q = metric(&r, "charge inner").unwrap();
         let its = metric(&r, "linear solver iterations").unwrap_or(0.0);
         println!("{solver}: V = {v:.9} V (direct {v_ref:.9}), Q = {q:.6e} C (direct {q_ref:.6e}), {its} iterations");
-        assert!((v - v_ref).abs() < 1e-8, "{solver}: V {v} vs {v_ref}");
+        assert_abs_below(v, v_ref, 1e-8, &format!("{solver}: V"));
         assert!(((q - q_ref) / q_ref).abs() < 1e-7, "{solver}: Q {q} vs {q_ref}");
         assert!(its >= 1.0 && its <= 25.0, "{solver}: {its} iterations (bound 25)");
     }
@@ -53,12 +54,12 @@ fn pde_field2d_linear_solver_choice() {
     let v = metric(&r, "V probe").unwrap();
     let its = metric(&r, "linear solver iterations").unwrap_or(0.0);
     println!("CG + Jacobi: V = {v:.9} V, {its} iterations");
-    assert!((v - v_ref).abs() < 1e-7, "Jacobi-CG: V {v} vs {v_ref}");
+    assert_abs_below(v, v_ref, 1e-7, "Jacobi-CG: V");
     assert!(its > 25.0, "Jacobi-CG should need more iterations than AMG-CG ({its})");
     // Auto keeps the direct solver below 150 000 DOFs: identical to the old default
     let auto = with_solver("pde_coax_electrostatics", "Coax", "Auto");
     assert!(metric(&auto, "linear solver iterations").is_none());
-    assert!((metric(&auto, "V probe").unwrap() - v_ref).abs() < 1e-12);
+    assert_abs_below(metric(&auto, "V probe").unwrap(), v_ref, 1e-12, "V probe (auto solver) vs v_ref");
 
     let r = with_solver("pde_heat_slab_cooling", "Bar", "CG + RS-AMG");
     let k = r.channels.iter().position(|c| c.comp == "Bar" && c.name == "T probe").expect("T probe");
@@ -66,7 +67,7 @@ fn pde_field2d_linear_solver_choice() {
         let i = r.time.iter().position(|&x| (x - time).abs() < 1e-6).unwrap_or_else(|| panic!("no sample at {time} s"));
         let v = r.data[k][i];
         println!("RS-AMG transient: T centre at {time} s = {v:.4} K (exact {exact})");
-        assert!((v - exact).abs() < 0.02);
+        assert_abs_below(v, exact, 0.02, "v vs exact");
     }
     assert!(r.log.iter().any(|l| l.contains("Krylov iterations")), "transient log lacks the iteration count");
 }

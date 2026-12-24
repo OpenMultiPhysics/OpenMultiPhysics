@@ -3,6 +3,7 @@
 //! p! q! r! / (p + q + r + 3)! (Stroud 1971). Tolerance 1e-13: the hard-coded Dunavant weights carry
 //! 15 significant digits.
 
+use crate::common::assert_abs_below;
 use omp::pde::quad::{segment, tetrahedron, triangle};
 
 fn fact(n: usize) -> f64 {
@@ -15,7 +16,7 @@ fn pde_fe_quadrature_exactness() {
         let q = segment(deg);
         for p in 0..=deg {
             let num: f64 = q.pts.iter().zip(&q.w).map(|(x, w)| w * x[0].powi(p as i32)).sum();
-            assert!((num - 1.0 / (p as f64 + 1.0)).abs() < 1e-14, "segment deg {deg} x^{p}");
+            assert_abs_below(num, 1.0 / (p as f64 + 1.0), 1e-14, &format!("segment deg {deg} x^{p}"));
         }
     }
     for deg in 1..=10 {
@@ -25,7 +26,7 @@ fn pde_fe_quadrature_exactness() {
             for r in 0..=(deg - p) {
                 let exact = fact(p) * fact(r) / fact(p + r + 2);
                 let num: f64 = q.pts.iter().zip(&q.w).map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32)).sum();
-                assert!((num - exact).abs() < 1e-13, "triangle deg {deg} x^{p} y^{r}: {num} vs {exact}");
+                assert_abs_below(num, exact, 1e-13, &format!("triangle deg {deg} x^{p} y^{r}"));
             }
         }
     }
@@ -42,7 +43,7 @@ fn pde_fe_quadrature_exactness() {
                         .zip(&q.w)
                         .map(|(x, w)| w * x[0].powi(p as i32) * x[1].powi(r as i32) * x[2].powi(s as i32))
                         .sum();
-                    assert!((num - exact).abs() < 1e-13, "tetrahedron deg {deg}: {num} vs {exact}");
+                    assert_abs_below(num, exact, 1e-13, &format!("tetrahedron deg {deg}"));
                 }
             }
         }

@@ -17,6 +17,7 @@
 //!   correlations of Thom et al. 1965 (10.19 K) and Jens & Lottes 1951 (10.51 K), whose scatter
 //!   against data is of the same order.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::wall_boiling::{BoilingFluid, RpiParams, jens_lottes_superheat, solve_heat_flux, thom_superheat};
 
 #[test]
@@ -28,7 +29,7 @@ fn fvm_rpi_wall_boiling_partition() {
     let pr = mu * fl.cp_l / fl.k_l;
     let hc = 0.023 * re.powf(0.8) * pr.powf(0.4) * fl.k_l / d;
     println!("h_c = {hc:.1} W/m²K");
-    assert!((hc - 10773.3).abs() < 1.0);
+    assert_abs_below(hc, 10773.3, 1.0, "hc");
     let par = RpiParams::default();
     let t_in = fl.t_sat - 60.0;
     let mut last_fe = -1.0;
@@ -48,7 +49,7 @@ fn fvm_rpi_wall_boiling_partition() {
             p.d_w * 1e3,
             p.mdot
         );
-        assert!((p.total() / q - 1.0).abs() < 1e-9, "partition does not close at z = {z}");
+        assert_abs_below(p.total() / q, 1.0, 1e-9, &format!("partition does not close at z = {z}"));
         if p.t_wall < fl.t_sat {
             assert!(!boiling, "boiling stopped downstream");
             assert!(p.q_evap == 0.0 && p.area_bubble == 0.0);
@@ -79,9 +80,11 @@ fn fvm_rpi_wall_boiling_partition() {
     let q_indep = hc * dt_sat * (1.0 - ab_sat)
         + hq_sat * dt_sat * ab_sat
         + (std::f64::consts::PI * dw_sat.powi(3) / 6.0) * fl.rho_v * fl.h_lv * f_sat * nw_sat;
-    assert!(
-        (q_indep / q - 1.0).abs() < 1e-9,
-        "independent Kurul–Podowski saturated closure mismatch: {q_indep} vs {q}"
+    assert_abs_below(
+        q_indep / q,
+        1.0,
+        1e-9,
+        &format!("independent Kurul–Podowski saturated closure mismatch: {q_indep} vs {q}"),
     );
     // Empirical nucleate-boiling correlations (Thom 1965, Jens–Lottes 1951) agree with the
     // mechanistic RPI closures within their ~30–35 % experimental correlation scatter.
@@ -91,5 +94,5 @@ fn fvm_rpi_wall_boiling_partition() {
     assert!((dt_sat / thom - 1.0).abs() < 0.30 && (dt_sat / jl - 1.0).abs() < 0.30);
     // Regression guard (not a reference): the closures are algebraic, the root is deterministic to the
     // bisection tolerance, so a 1 % pin on the recorded 7.84 K catches a changed closure constant.
-    assert!((dt_sat / 7.84 - 1.0).abs() < 0.01, "saturated superheat {dt_sat} moved from the recorded 7.84 K");
+    assert_abs_below(dt_sat / 7.84, 1.0, 0.01, &format!("saturated superheat {dt_sat} moved from the recorded 7.84 K"));
 }

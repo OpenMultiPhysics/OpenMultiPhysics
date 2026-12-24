@@ -48,7 +48,7 @@
 //!      conducting-wall pressure-drop amplification, and the $O(10^2\times)$ Hartmann contrast between
 //!      liquid-metal `NaK-78` and molten-salt `FLiBe`.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::demos::{B, b, ch, i, n, v3};
 use omp::electrochem::fuel_cell::{M_H2, springer_lambda, springer_sigma_s_m};
 use omp::electrochem::{FARADAY, R_GAS};
@@ -212,14 +212,13 @@ fn pde_field2d_flux_and_robin_every_side_manufactured() {
         let u_probe = metric(&r, "RectMMS", "u probe");
         let u_max = metric(&r, "RectMMS", "u max");
         let u_max_exact = 1.0 + 2.0 * lx + 0.8 * lx * lx; // attained at (lx, 0) = 4.552
-        assert!(
-            (u_probe - u_exact).abs() < 1e-9,
-            "{tag}: probe u = {u_probe:.12} vs exact {u_exact:.12} (P2 must be exact for quadratic u)"
+        assert_abs_below(
+            u_probe,
+            u_exact,
+            1e-9,
+            &format!("{tag}: probe u vs exact (P2 must be exact for quadratic u)"),
         );
-        assert!(
-            (u_max - u_max_exact).abs() < 1e-9,
-            "{tag}: u max = {u_max:.12} vs exact {u_max_exact:.12}"
-        );
+        assert_abs_below(u_max, u_max_exact, 1e-9, &format!("{tag}: u max"));
         // Individual nodal-residual boundary inflows share the 4 corner vertices between adjacent
         // sides (O(h) redistribution), while their sum equals the exact Gauss divergence integral
         // -\int f d\Omega = 9.60 to machine precision.
@@ -243,10 +242,7 @@ fn pde_field2d_flux_and_robin_every_side_manufactured() {
                 100.0 * tol_side
             );
         }
-        assert!(
-            (inflow_sum - inflow_total_exact).abs() < 1e-9,
-            "{tag}: total inflow sum = {inflow_sum:.12} vs exact {inflow_total_exact:.12}"
-        );
+        assert_abs_below(inflow_sum, inflow_total_exact, 1e-9, &format!("{tag}: total inflow sum"));
         let bal = metric(&r, "RectMMS", "balance error (relative)");
         assert!(bal < 1e-9, "{tag}: balance error {bal:.3e} >= 1e-9");
     }
@@ -305,10 +301,7 @@ fn pde_field2d_flux_and_robin_every_side_manufactured() {
         let r = run_ok(&p, tag);
         let u_got = metric(&r, "AnnMMS", "u probe");
         // Isoparametric P2 at h = 0.08 m reproduces ln(r) to < 2e-3.
-        assert!(
-            (u_got - u_ann_exact).abs() < 2e-3,
-            "{tag}: probe u({r_probe}) = {u_got:.6} vs exact {u_ann_exact:.6}"
-        );
+        assert_abs_below(u_got, u_ann_exact, 2e-3, &format!("{tag}: probe u({r_probe})"));
         let fl_in = metric(&r, "AnnMMS", "inflow inner");
         let fl_out = metric(&r, "AnnMMS", "inflow outer");
         assert!(
@@ -346,7 +339,7 @@ fn rf_waveguide_2d_tm_polarization_cutoff_and_fabry_perot() {
     let s11_air = metric(&r_air, "Tm1Air", "mid-band |S11|");
     let s21_air = metric(&r_air, "Tm1Air", "mid-band |S21|");
     assert!(s11_air < -35.0, "empty TM1 reflection {s11_air:.2} dB must be < -35 dB");
-    assert!(s21_air.abs() < 0.1, "empty TM1 transmission {s21_air:.4} dB must be within 0.1 dB of 0 dB");
+    assert_abs_below(s21_air, 0.0, 0.1, "empty TM1 transmission dB must be within 0.1 dB of 0 dB");
     assert!(
         r_air.pde_fields.iter().any(|f| f.comp == "Tm1Air" && f.field == "|H_z|")
             && r_air.pde_fields.iter().any(|f| f.comp == "Tm1Air" && f.field == "Re(H_z)"),
@@ -373,11 +366,7 @@ fn rf_waveguide_2d_tm_polarization_cutoff_and_fabry_perot() {
     let pass = curve(&r_slab, "Tm1Slab", "|S11|^2 + |S21|^2");
     for (&freq, &psum) in pass.x.iter().zip(&pass.y) {
         // 3% tolerance for Q4 dispersion + UPML reflection on 48x12 grid.
-        assert!(
-            (psum - 1.0).abs() < 0.03,
-            "TM1 slab passivity at {:.2} GHz: |S11|^2 + |S21|^2 = {psum:.5}",
-            freq * 1e-9
-        );
+        assert_abs_below(psum, 1.0, 0.03, &format!("TM1 slab passivity at {:.2} GHz: |S11|^2 + |S21|^2", freq * 1e-9));
     }
     let s21_err = metric(&r_slab, "Tm1Slab", "analytic |S21| error (mid-band)");
     assert!(s21_err < 0.03, "TM1 slab mid-band Fabry-Perot |S21| error {s21_err:.4} >= 0.03");
@@ -391,7 +380,7 @@ fn rf_waveguide_2d_tm_polarization_cutoff_and_fabry_perot() {
     let k0 = 2.0 * PI * f_evan / C0;
     let kc = PI / a;
     let alpha_exact = (kc * kc - k0 * k0).sqrt();
-    assert!(sol_evan.beta_0.re.abs() < 1e-12, "below cutoff Re(beta_0) must be 0, got {}", sol_evan.beta_0.re);
+    assert_abs_below(sol_evan.beta_0.re, 0.0, 1e-12, "below cutoff Re(beta_0) must be 0");
     assert_rel_below(sol_evan.beta_0.im.abs(), alpha_exact, 1e-12, "evanescent decay |Im(beta_0)|");
     // Measure modal field amplitude at y = 0 (cos(0) = 1 antinode for TM_1) at two axial slices past port 1.
     let nny = cfg.ny + 1;
@@ -481,10 +470,7 @@ fn echem_p2d_spme_agreement_and_lfp_preset() {
 
         let soc_p2d = metric(&r_p2d, "CellP2D", "final SOC");
         let soc_spme = metric(&r_spme, "CellSPMe", "final SOC");
-        assert!(
-            (soc_p2d - soc_spme).abs() < 1e-5,
-            "{chem} @ {c_rate}C: final SOC P2D {soc_p2d:.6} vs SPMe {soc_spme:.6}"
-        );
+        assert_abs_below(soc_p2d, soc_spme, 1e-5, &format!("{chem} @ {c_rate}C: final SOC P2D vs SPMe"));
         assert!(
             metric(&r_p2d, "CellP2D", "solid lithium balance error") < 1e-10,
             "{chem} @ {c_rate}C: P2D Li balance error too large"
@@ -537,7 +523,7 @@ fn echem_fuel_cell_sofc_and_pemwe_modes() {
         + (R_GAS * t_sofc / (2.0 * FARADAY))
             * ((pa_sofc * 0.85 / P_REF) * (pc_sofc * 0.21 / P_REF).sqrt() / (pa_sofc * aw_sofc / P_REF)).ln();
     let e_sofc = metric(&r_sofc, "SofcStack", "Nernst reversible voltage");
-    assert!((e_sofc - e_sofc_exact).abs() < 1e-10, "SOFC Nernst {e_sofc:.9} vs {e_sofc_exact:.9} V");
+    assert_abs_below(e_sofc, e_sofc_exact, 1e-10, "SOFC Nernst");
     // Bossel (1992) 8YSZ ionic conductivity correlation
     let sigma_ysz_exact = 3.34e4 * (-10_300.0 / t_sofc).exp();
     let sigma_sofc = metric(&r_sofc, "SofcStack", "electrolyte conductivity");
@@ -577,7 +563,7 @@ fn echem_fuel_cell_sofc_and_pemwe_modes() {
     let e_we_exact = (1.229 - 0.85e-3 * (t_we - 298.15))
         + (R_GAS * t_we / (2.0 * FARADAY)) * ((pc_we / P_REF) * (pa_we / P_REF).sqrt() / aw_we).ln();
     let e_we = metric(&r_we, "PemweStack", "Nernst reversible voltage");
-    assert!((e_we - e_we_exact).abs() < 1e-10, "PEMWE Nernst {e_we:.9} vs {e_we_exact:.9} V");
+    assert_abs_below(e_we, e_we_exact, 1e-10, "PEMWE Nernst");
     let sigma_we_exact = springer_sigma_s_m(springer_lambda(aw_we), t_we);
     let sigma_we = metric(&r_we, "PemweStack", "electrolyte conductivity");
     assert_rel_below(sigma_we, sigma_we_exact, 1e-12, "PEMWE Springer sigma [S/m]");

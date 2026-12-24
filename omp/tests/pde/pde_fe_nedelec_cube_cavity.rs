@@ -10,6 +10,7 @@
 //!   1.9632, 2.0102, 2.0102, 3.033, 3.033 × π² (prototype, 1e-3), i.e. closer to (2, 2, 2, 3, 3) than
 //!   at n = 4 (convergence, no spurious modes).
 
+use crate::common::assert_abs_below;
 use omp::pde::maxwell::{assemble_curl_curl, cavity_spectrum_dense, maxwell_eigen};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -29,7 +30,7 @@ fn pde_fe_nedelec_cube_cavity() {
     let first: Vec<f64> = vals[nzero..nzero + 5].iter().map(|v| v / (PI * PI)).collect();
     println!("n = 4: {first:?}");
     for (a, e) in first.iter().zip([1.9212, 2.0207, 2.0207, 3.063, 3.063]) {
-        assert!((a - e).abs() < 1e-3, "{a} vs prototype {e}");
+        assert_abs_below(*a, e, 1e-3, &format!("{a} vs prototype {e}"));
     }
     let m6 = SimplexMesh::brick([0.0; 3], [1.0; 3], [6, 6, 6]).unwrap();
     let sp6 = Space::new(&m6, SpaceKind::Nedelec1);
@@ -39,7 +40,7 @@ fn pde_fe_nedelec_cube_cavity() {
     println!("n = 6 (deflated subspace iteration, {} iterations): {v6:?}", r.iterations);
     let exact = [2.0, 2.0, 2.0, 3.0, 3.0];
     for ((a, p), e) in v6.iter().zip([1.9632, 2.0102, 2.0102, 3.033, 3.033]).zip(exact) {
-        assert!((a - p).abs() < 1e-3, "{a} vs prototype {p}");
+        assert_abs_below(*a, p, 1e-3, &format!("{a} vs prototype {p}"));
         assert!(*a > 1.0, "spurious mode {a}");
         let _ = e;
     }

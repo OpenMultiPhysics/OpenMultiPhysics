@@ -6,6 +6,7 @@
 //! within 0.25 of 3 (n = 4 is close to pre-asymptotic for P2 in 3D), and the P2 error at n = 8 below
 //! the P1 error at n = 16 (same DOF count).
 
+use crate::common::assert_abs_below;
 use omp::pde::assembly::{assemble_scalar, errors};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -31,7 +32,7 @@ fn pde_fe_tet_p1_p2_convergence() {
     let (a2, b2) = (solve(4, SpaceKind::P2), solve(8, SpaceKind::P2));
     let (r1, r2) = ((a1 / b1).log2(), (a2 / b2).log2());
     println!("Tet4: {a1:.3e} → {b1:.3e} rate {r1:.3}; Tet10: {a2:.3e} → {b2:.3e} rate {r2:.3}");
-    assert!((r1 - 2.0).abs() < 0.15, "P1 rate {r1}");
-    assert!((r2 - 3.0).abs() < 0.25, "P2 rate {r2}");
+    assert_abs_below(r1, 2.0, 0.15, "P1 rate");
+    assert_abs_below(r2, 3.0, 0.25, "P2 rate");
     assert!(b2 < b1, "P2 at n = 8 ({b2}) not better than P1 at n = 16 ({b1})");
 }

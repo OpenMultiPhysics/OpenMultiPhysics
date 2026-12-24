@@ -11,6 +11,7 @@
 //! (Prototype: coarse +2.69 %, submodel −0.10 %, fine vs Heywood +1.79 %; a submodel driven by the fine
 //! global solution reproduces it to 0.01 %, which checks the interpolation itself.)
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{BlendOptions, ElemKind, Mesh2d, graded, polyline_point, uniform};
 use omp::pde::solid::solid2d::{Solid2d, fix_nodes, solve_dirichlet};
@@ -90,9 +91,9 @@ fn solid_submodel_plate_hole() {
         ps,
         100.0 * (ps / pf - 1.0)
     );
-    assert!((ps / pf - 1.0).abs() < 0.005, "submodel vs fine global");
+    assert_abs_below(ps / pf, 1.0, 0.005, "submodel vs fine global");
     assert!((ps / pf - 1.0).abs() < 0.2 * (pc / pf - 1.0).abs(), "submodel must improve on the coarse model");
-    assert!((pf / sigma / kt - 1.0).abs() < 0.03, "fine global vs Heywood");
+    assert_abs_below(pf / sigma / kt, 1.0, 0.03, "fine global vs Heywood");
 }
 
 

@@ -17,6 +17,7 @@
 //!   c = 15) to 1e-9 K (same discrete system), and the model check must reject a nonlinear form (`u*u*v`) and an
 //!   unknown coefficient name, and the SIPG scheme in a Transient study.
 
+use crate::common::assert_abs_below;
 use omp::model::{StudyKind, Value};
 use omp::run::{CaseResult, run_case};
 use std::sync::atomic::AtomicBool;
@@ -61,8 +62,8 @@ fn pde_field2d_sipg_and_weak_form() {
     println!(
         "SIPG P2: T = {t:.5} K (exact {t_exact:.5}), top inflow {q:.3} W (exact {q_top:.3}), Σ inflow {sum:.3e} W, balance {bal:.2e}"
     );
-    assert!((t - t_exact).abs() < 0.01, "SIPG T probe {t}");
-    assert!((q / q_top - 1.0).abs() < 2e-3, "SIPG top inflow {q}");
+    assert_abs_below(t, t_exact, 0.01, "SIPG T probe");
+    assert_abs_below(q / q_top, 1.0, 2e-3, &format!("SIPG top inflow {q}"));
     assert!(sum.abs() < 1e-9 * q_top && bal < 1e-9, "SIPG conservation: Σ {sum}, balance {bal}");
     assert_eq!(metric(&r, "DOFs") as usize, 20 * 10 * 2 * 6, "broken P2 unknowns");
     assert!(
@@ -73,7 +74,7 @@ fn pde_field2d_sipg_and_weak_form() {
     let mut cg = sipg.clone();
     set(&mut cg, "Plate", &[("scheme", Value::Choice("Continuous Galerkin".into()))]);
     let t_cg = metric(&run(&cg), "T probe");
-    assert!((t_cg - t).abs() < 0.01, "CG {t_cg} vs SIPG {t}");
+    assert_abs_below(t_cg, t, 0.01, "CG vs SIPG");
 
     // P1 convergence of the SIPG scheme
     let mut err = Vec::new();
@@ -98,8 +99,8 @@ fn pde_field2d_sipg_and_weak_form() {
     let u = metric(&r, "u probe");
     let qb = metric(&r, "inflow bottom");
     println!("weak form: T = {u:.5} K (exact {t_w:.5}), bottom inflow {qb:.4} W (exact {q_bot:.4})");
-    assert!((u - t_w).abs() < 0.01, "weak-form probe {u}");
-    assert!((qb / q_bot - 1.0).abs() < 5e-3, "weak-form bottom inflow {qb}");
+    assert_abs_below(u, t_w, 0.01, "weak-form probe");
+    assert_abs_below(qb / q_bot, 1.0, 5e-3, &format!("weak-form bottom inflow {qb}"));
 
     // weak form = coefficient form on the same mesh
     let mut w = cg.clone();
@@ -112,7 +113,7 @@ fn pde_field2d_sipg_and_weak_form() {
         ],
     );
     let u_w = metric(&run(&w), "u probe");
-    assert!((u_w - t_cg).abs() < 1e-9, "weak form {u_w} vs coefficient form {t_cg}");
+    assert_abs_below(u_w, t_cg, 1e-9, "weak form vs coefficient form");
 
     // model check
     for (form, what) in [("u*u*v", "nonlinear"), ("k*dot(grad(u), grad(v))", "unknown name")] {

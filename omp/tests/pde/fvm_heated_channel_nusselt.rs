@@ -7,6 +7,7 @@
 //! Local Nu(x) = q_w D_h / (k (T_w − T_b)) with T_b the flux-weighted bulk temperature of the cell column
 //! at x. Prototype: 7.5414 (ny = 10), 7.5412 (ny = 20) at x = 1.5–1.8 m. Asserted: 1 % at x = 1.55 m.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases::{self, NU_PLATES_T};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
@@ -65,5 +66,5 @@ fn fvm_heated_channel_nusselt() {
     let q = qs.iter().sum::<f64>() / qs.len() as f64;
     let nu = q * 2.0 * h / (kth * (350.0 - tb));
     println!("{it} iterations: x {x0:.3} m, T_b {tb:.4} K, q_w {q:.4} W/m², Nu {nu:.4} (exact {NU_PLATES_T})");
-    assert!((nu / cases::NU_PLATES_T - 1.0).abs() < 0.01, "Nu {nu}");
+    assert_abs_below(nu / cases::NU_PLATES_T, 1.0, 0.01, &format!("Nu {nu}"));
 }

@@ -10,6 +10,7 @@
 //! 0.05 p0 inside |x| < 0.8 a. (Prototype: P = 4.26 MN/m, p0 error +0.20 %, last contact node at
 //! 0.619 mm vs a = 0.686 mm (inside one slave element), profile error 0.019 p0, 11 PDAS iterations.)
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::contact::{ContactMode, ContactOptions, LmBasis, Mortar2d, solve_contact};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{BlendOptions, ElemKind, Mesh2d, graded};
@@ -128,7 +129,7 @@ fn solid_hertz_cylinder_contact() {
         100.0 * (p0_fe / p0 - 1.0),
         st.iterations
     );
-    assert!((p0_fe / p0 - 1.0).abs() < 0.03, "peak pressure");
+    assert_abs_below(p0_fe / p0, 1.0, 0.03, "peak pressure");
     assert!((a_fe - a).abs() < h_el + 0.03 * a, "contact half-width {a_fe} vs {a}");
     assert!(prof < 0.05, "pressure profile");
 }

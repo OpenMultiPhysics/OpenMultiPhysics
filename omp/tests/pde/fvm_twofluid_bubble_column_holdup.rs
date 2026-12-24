@@ -15,6 +15,7 @@
 //! phase volume fractions summing to one within 10⁻⁸, gas and liquid outflow equal to the inflow
 //! within 10⁻⁶ relative (steady phase mass conservation), slip within 10⁻⁶ of the terminal velocity.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::linalg::SolverControl;
 use omp::pde::fvm::mesh::{V3, graded, structured_2d};
 use omp::pde::fvm::multiphase::{TfBc, TwoFluid, TwoFluidSettings, drift_flux_holdup};
@@ -54,7 +55,7 @@ fn fvm_twofluid_bubble_column_holdup() {
     let ur = set.terminal_slip();
     let a_ex = drift_flux_holdup(jc, jd, ur);
     println!("terminal slip {ur:.6} m/s, drift-flux hold-up {a_ex:.8}");
-    assert!((ur - 0.20823).abs() < 2e-4, "terminal slip {ur}");
+    assert_abs_below(ur, 0.20823, 2e-4, "terminal slip");
     let mut s = TwoFluid::new(mesh, set, bc, 1e-8, [0.0, jc, 0.0], [0.0, jc, 0.0]).unwrap();
     let dt = 0.025;
     let mut sum_err = 0.0f64;
@@ -82,8 +83,8 @@ fn fvm_twofluid_bubble_column_holdup() {
     println!(
         "hold-up {hold:.10} (exact {a_ex:.10}), slip {slip:.8}, gas in/out {gin:.6e}/{gout:.6e}, liquid {lin:.6e}/{lout:.6e}, |Σα − 1| ≤ {sum_err:.1e}"
     );
-    assert!((hold / a_ex - 1.0).abs() < 1e-6, "hold-up {hold} vs {a_ex}");
-    assert!((slip - ur).abs() < 1e-6, "slip {slip} vs {ur}");
+    assert_abs_below(hold / a_ex, 1.0, 1e-6, &format!("hold-up {hold} vs {a_ex}"));
+    assert_abs_below(slip, ur, 1e-6, "slip");
     assert!(sum_err < 1e-8);
     assert!((gin - jd * area).abs() < 1e-12 && (gout / gin - 1.0).abs() < 1e-6);
     assert!((lin - jc * area).abs() < 1e-12 && (lout / lin - 1.0).abs() < 1e-6);

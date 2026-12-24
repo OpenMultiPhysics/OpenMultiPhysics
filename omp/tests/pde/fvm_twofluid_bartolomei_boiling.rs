@@ -31,6 +31,7 @@
 //! conservation: mixture energy to 10⁻⁸ of wall heat, phase masses to 10⁻⁸, α_l + α_v = 1 to 10⁻⁸.
 //! Disabling bulk condensation must raise α(0.98 m) > 0.1 (verifying condensation controls onset).
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::linalg::SolverControl;
 use omp::pde::fvm::mesh::{V3, graded, structured_2d};
 use omp::pde::fvm::multiphase::{
@@ -216,12 +217,12 @@ fn fvm_twofluid_bartolomei_boiling() {
     assert!(r.max_energy_res < 1e-8, "mixture energy balance {}", r.max_energy_res);
     assert!(r.max_sum_err < 1e-8);
     assert!(r.steady_change < 1e-6, "not steady: {}", r.steady_change);
-    assert!((r.mass_out / r.mass_in - 1.0).abs() < 1e-8);
+    assert_abs_below(r.mass_out / r.mass_in, 1.0, 1e-8, "r.mass_out / r.mass_in");
     // Exit wall superheat: observed 8.01 K, inside the Thom (10.2 K) / RPI saturated-closure range of the
     // companion partition test; +-10 % of the recorded value (regression guard on the closures).
     assert!(r.t_wall_out > 7.2 && r.t_wall_out < 8.8, "saturated-boiling wall superheat {}", r.t_wall_out);
     // Exit liquid subcooling: observed +0.86 K (liquid enthalpy slightly above saturation at the exit).
-    assert!(r.t_liq_out.abs() < 1.3, "exit liquid temperature offset {}", r.t_liq_out);
+    assert_abs_below(r.t_liq_out, 0.0, 1.3, "exit liquid temperature offset");
 
     let nc = run(false);
     let a098 = interp(&nc.z, &nc.alpha, Z_EXP[0]);

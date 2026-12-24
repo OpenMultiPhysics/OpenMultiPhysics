@@ -10,6 +10,7 @@
 //! agree with it within 2 % for three integration domains. (Prototype: J −0.05 %, interaction
 //! −0.03 … −0.04 %.)
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::fracture::{CrackTip, domain_integrals, k_from_j, tada_center_crack};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{ElemKind, graded, spider_mesh};
@@ -42,8 +43,8 @@ fn solid_center_crack_ki_tada() {
             r.k1,
             100.0 * (r.k1 / k_ref - 1.0)
         );
-        assert!((kj / k_ref - 1.0).abs() < 0.02, "K from J");
-        assert!((r.k1 / k_ref - 1.0).abs() < 0.02, "K from interaction integral");
+        assert_abs_below(kj / k_ref, 1.0, 0.02, "K from J");
+        assert_abs_below(r.k1 / k_ref, 1.0, 0.02, "K from interaction integral");
     }
 }
 

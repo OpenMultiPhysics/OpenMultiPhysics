@@ -8,6 +8,7 @@
 //! u⁺(100) = 16.96 (16.43). Asserted: τ_w within 1 %, U_b⁺ within 3 % of the DNS (RANS model error of
 //! SST at this Re_τ is about 1 %), u⁺ within 5 % of the log law at y⁺ = 50 and 100.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{V3, graded, graded_two_sided, growth_for_first_cell, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
 
@@ -52,12 +53,12 @@ fn fvm_sst_channel_loglaw() {
     let faces: Vec<usize> = s.mesh.patches[w].faces().collect();
     let tau = faces.iter().map(|&f| s.wall_shear(f)[0].abs()).sum::<f64>() / faces.len() as f64;
     println!("{it} iterations: tau_w {tau:.4}, Ub+ {ub:.3} (DNS 17.55)");
-    assert!((tau - 1.0).abs() < 0.01, "wall shear {tau}");
-    assert!((ub / 17.55 - 1.0).abs() < 0.03, "bulk velocity {ub}");
+    assert_abs_below(tau, 1.0, 0.01, "wall shear");
+    assert_abs_below(ub / 17.55, 1.0, 0.03, &format!("bulk velocity {ub}"));
     for yp in [50.0, 100.0] {
         let u = s.sample(0, [0.2, yp * nu, 0.0]);
         let log = yp.ln() / 0.41 + 5.2;
         println!("y+ {yp}: u+ {u:.3}, log law {log:.3}");
-        assert!((u / log - 1.0).abs() < 0.05, "u+ at y+ {yp}: {u} vs {log}");
+        assert_abs_below(u / log, 1.0, 0.05, &format!("u+ at y+ {yp}: {u} vs {log}"));
     }
 }

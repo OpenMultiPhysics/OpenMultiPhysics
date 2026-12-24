@@ -16,6 +16,7 @@
 //! also checks that each wall uses its own emissivity: ε = 0.45 on both walls would give +16 %, 0.3 on
 //! both −29 %, 0.6 on both +71 %), conductive flux within 10⁻⁵, zero radiative source in the medium.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{Mesh, V3, graded, structured_2d};
 use omp::pde::fvm::radiation_do::{Quadrature, SIGMA_SB, Spectral};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
@@ -90,8 +91,18 @@ fn fvm_radiation_gray_plates() {
         "radiative {r_hot:.4} / {:.4} W/m² (exact {exact_r:.4}), conductive {c_hot:.6} / {:.6} W/m² (exact {exact_c})",
         -r_cold, -c_cold
     );
-    assert!((r_hot / exact_r - 1.0).abs() < 1e-6, "radiative flux from the hot plate {r_hot}, exact {exact_r}");
-    assert!((-r_cold / exact_r - 1.0).abs() < 1e-6, "radiative flux into the cold plate {}, exact {exact_r}", -r_cold);
+    assert_abs_below(
+        r_hot / exact_r,
+        1.0,
+        1e-6,
+        &format!("radiative flux from the hot plate {r_hot}, exact {exact_r}"),
+    );
+    assert_abs_below(
+        -r_cold / exact_r,
+        1.0,
+        1e-6,
+        &format!("radiative flux into the cold plate {}, exact {exact_r}", -r_cold),
+    );
     assert!(
         (c_hot / exact_c - 1.0).abs() < 1e-5 && (-c_cold / exact_c - 1.0).abs() < 1e-5,
         "conductive flux {c_hot} / {}, exact {exact_c}",

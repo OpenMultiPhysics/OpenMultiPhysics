@@ -8,6 +8,7 @@
 //! ny = 5, 10 (second order). Asserted: |error| < 1.6e-2 at ny = 10 and ratio > 3 (order > 1.6);
 //! per-cell mass imbalance below 1e-9.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{CellShape, MeshBuilder, V3, graded, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
@@ -82,7 +83,7 @@ fn run(ny: usize) -> (f64, f64) {
 fn fvm_poiseuille_triangles() {
     let (e1, _) = run(5);
     let (e2, imb) = run(10);
-    assert!(e2.abs() < 1.6e-2, "pressure gradient error {e2}");
+    assert_abs_below(e2, 0.0, 1.6e-2, "pressure gradient error");
     assert!(e1.abs() / e2.abs() > 3.0, "convergence ratio {}", e1.abs() / e2.abs());
     assert!(imb < 1e-9, "mass imbalance {imb}");
 }

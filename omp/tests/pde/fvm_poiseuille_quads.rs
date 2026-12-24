@@ -10,6 +10,7 @@
 //! Velocity profile at x = 1.5 m within 1 % of the centreline velocity at ny = 20. Mass: every cell
 //! balances to 1e-10 of its throughput after the final tight pressure solve.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
@@ -61,7 +62,7 @@ fn run(ny: usize) -> (f64, f64, f64) {
 fn fvm_poiseuille_quads() {
     let (e1, _, _) = run(10);
     let (e2, prof, imb) = run(20);
-    assert!(e2.abs() < 6e-3, "pressure gradient error {e2}");
+    assert_abs_below(e2, 0.0, 6e-3, "pressure gradient error");
     assert!(e1.abs() / e2.abs() > 3.3, "convergence ratio {}", e1.abs() / e2.abs());
     assert!(prof < 0.01, "profile error {prof}");
     assert!(imb < 1e-10, "mass imbalance {imb}");

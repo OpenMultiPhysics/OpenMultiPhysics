@@ -17,6 +17,7 @@
 //! vs Rayleigh; mesh study E2 = 12.66 / 11.62 / 11.83 / 12.23 GPa at 8³ / 16³ / 24³ / 32³ follows the
 //! voxel volume fraction 0.500 / 0.484 / 0.493 / 0.512.)
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::mat::{engineering_constants, iso3d};
 use omp::pde::solid::micromech::{
     eshelby_spheroid, halpin_tsai, inverse_rule_of_mixtures, layered_stiffness, mori_tanaka, rayleigh_square_array,
@@ -69,13 +70,13 @@ fn solid_rve_fibre_composite_bounds() {
     crate::common::measure("e2_vs_mori_tanaka", eng.e[1], mt.e[1]);
     crate::common::measure("e1_vs_rule_of_mixtures", eng.e[0], e1_rom);
     crate::common::measure("kt_vs_rayleigh", res.k[1][1], kt_ray);
-    assert!((vf - 0.5).abs() < 0.01);
-    assert!((eng.e[0] / e1_rom - 1.0).abs() < 2e-3, "E1 vs rule of mixtures");
+    assert_abs_below(vf, 0.5, 0.01, "vf");
+    assert_abs_below(eng.e[0] / e1_rom, 1.0, 2e-3, "E1 vs rule of mixtures");
     assert!(eng.e[1] > e2_reuss && eng.e[1] < e2_voigt, "E2 bounds");
     assert!(eng.e[1] > mt.e[1] && (eng.e[1] / e2_ht - 1.0).abs() < 0.065, "E2 vs MT / HT");
     assert!((eng.e[1] - eng.e[2]).abs() < 1e-6 * eng.e[1], "square-array symmetry E2 = E3");
-    assert!((res.k[0][0] / rule_of_mixtures(kf, km, vf) - 1.0).abs() < 1e-8, "axial conductivity");
-    assert!((res.k[1][1] / kt_ray - 1.0).abs() < 0.03, "transverse conductivity");
+    assert_abs_below(res.k[0][0] / rule_of_mixtures(kf, km, vf), 1.0, 1e-8, "axial conductivity");
+    assert_abs_below(res.k[1][1] / kt_ray, 1.0, 0.03, "transverse conductivity");
 
     // laminate: phase 1 for z < size/2, exact layered average
     let lam = VoxelRve::from_indicator(8, size, 1, &|x| x[2] < 0.5 * size);
@@ -89,8 +90,18 @@ fn solid_rve_fibre_composite_bounds() {
     }
     println!("laminate: max |C_FE − C_exact| / C11 = {err:.2e}, k_x = {:.5}, k_z = {:.5}", rl.k[0][0], rl.k[2][2]);
     assert!(err < 1e-8, "laminate stiffness");
-    assert!((rl.k[0][0] / rule_of_mixtures(kf, km, 0.5) - 1.0).abs() < 1e-8);
-    assert!((rl.k[2][2] / inverse_rule_of_mixtures(kf, km, 0.5) - 1.0).abs() < 1e-8);
+    assert_abs_below(
+        rl.k[0][0] / rule_of_mixtures(kf, km, 0.5),
+        1.0,
+        1e-8,
+        "axial conductivity vs rule of mixtures (vf 0.5)",
+    );
+    assert_abs_below(
+        rl.k[2][2] / inverse_rule_of_mixtures(kf, km, 0.5),
+        1.0,
+        1e-8,
+        "transverse conductivity vs inverse rule of mixtures",
+    );
 }
 
 
@@ -107,6 +118,7 @@ mod merged_solid_component_rve_fibre_composite {
     // Rayleigh's square-array formula; transverse isotropy C22 = C33, C55 = C66. Asserted: E1 0.2 %,
     // k11 1e-9, E2 7.5 % (observed +4.85 %), k22 2 % (observed +1.17 %), symmetry 1e-9.
 
+    use crate::common::assert_abs_below;
     use omp::run::run_case;
     use std::sync::atomic::AtomicBool;
 
@@ -128,7 +140,7 @@ mod merged_solid_component_rve_fibre_composite {
         crate::common::measure("e2_dev_halpin_tsai", d2, 0.0);
         crate::common::measure("k22_dev_rayleigh", dk, 0.0);
         assert!(d1.abs() < 2e-3 && d2.abs() < 0.075 && dk.abs() < 0.02);
-        assert!((m("k11") / m("k11 rule of mixtures") - 1.0).abs() < 1e-9);
+        assert_abs_below(m("k11") / m("k11 rule of mixtures"), 1.0, 1e-9, "k11 vs k11 rule of mixtures");
         assert!((m("C22") / m("C33") - 1.0).abs() < 1e-9 && (m("C55") / m("C66") - 1.0).abs() < 1e-9);
         assert!(
             r.pde_fields.iter().any(|x| x.comp == "Glass-epoxy RVE" && x.field == "inclusion phase (mid section)")

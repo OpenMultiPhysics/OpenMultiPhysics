@@ -17,6 +17,7 @@
 //! there is therefore required to be ≥ p + 1 − 0.25 (P2: 2.75, i.e. the prototype's 2.82 with a margin for the solver),
 //! far above the 2.5 of the regime's worst case.
 
+use crate::common::assert_abs_below;
 use omp::pde::dg::{SipgOptions, assemble_sipg, errors};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::weakform::{At, Bc, Coef, ScalarPde};
@@ -84,7 +85,7 @@ fn pde_dg_sipg_convergence() {
             if name == "poisson" {
                 let proto: &[f64] = if order == 1 { &proto_p1 } else { &proto_p2 };
                 for (e, p) in errs.iter().zip(proto) {
-                    assert!((e / p - 1.0).abs() < 0.02, "P{order}: error {e} vs prototype {p}");
+                    assert_abs_below(e / p, 1.0, 0.02, &format!("P{order}: error {e} vs prototype {p}"));
                 }
             }
         }

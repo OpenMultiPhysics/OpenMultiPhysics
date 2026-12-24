@@ -7,6 +7,7 @@
 //! greedy fit meets its tolerance with fewer centres than boundary nodes and the morphed mesh stays
 //! valid, and `rebuild` reproduces the moved geometry with the same patches.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{V3, graded, structured_2d, structured_3d};
 use omp::pde::fvm::morph::{RbfMorph, boundary_nodes, morph_points, patch_nodes, quality, rebuild};
 
@@ -140,5 +141,5 @@ fn fvm_rbf_morph_rigid_linear() {
     assert!(err < 1e-12);
     assert!((q3.min_volume_ratio - 1.0).abs() < 1e-10 && (q3.max_volume_ratio - 1.0).abs() < 1e-10);
     let (m3b, _) = rebuild(&mesh3, &pts3).unwrap();
-    assert!((m3b.volume() - 1.0).abs() < 1e-10);
+    assert_abs_below(m3b.volume(), 1.0, 1e-10, "m3b.volume()");
 }

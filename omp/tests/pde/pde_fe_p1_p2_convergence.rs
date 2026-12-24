@@ -8,6 +8,7 @@
 //! match the numpy prototype of the same discretization (P1: L2 4.823e-3, H1 2.052e-1; P2: L2
 //! 8.122e-5, H1 8.051e-3) to 1 %.
 
+use crate::common::assert_abs_below;
 use omp::pde::assembly::{assemble_scalar, errors};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -39,9 +40,9 @@ fn pde_fe_p1_p2_convergence() {
         let r0 = (a0 / b0).log2();
         let r1 = (a1 / b1).log2();
         println!("{kind:?}: L2 {a0:.4e} → {b0:.4e} (rate {r0:.3}), H1 {a1:.4e} → {b1:.4e} (rate {r1:.3})");
-        assert!((r0 - (p + 1.0)).abs() < 0.1, "{kind:?} L2 rate {r0}");
+        assert_abs_below(r0, p + 1.0, 0.1, &format!("{kind:?} L2 rate"));
         assert!((r1 - p).abs() < 0.1, "{kind:?} H1 rate {r1}");
-        assert!((a0 / l2_16 - 1.0).abs() < 0.01, "{kind:?} L2 error {a0} vs prototype {l2_16}");
-        assert!((a1 / h1_16 - 1.0).abs() < 0.01, "{kind:?} H1 error {a1} vs prototype {h1_16}");
+        assert_abs_below(a0 / l2_16, 1.0, 0.01, &format!("{kind:?} L2 error {a0} vs prototype {l2_16}"));
+        assert_abs_below(a1 / h1_16, 1.0, 0.01, &format!("{kind:?} H1 error {a1} vs prototype {h1_16}"));
     }
 }

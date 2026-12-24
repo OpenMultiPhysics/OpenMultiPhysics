@@ -6,6 +6,7 @@
 //! 1e-4 relative (prototype of the same discretization: largest error 6.4e-5 at (2,2)), f 1 = 0 to
 //! 1e-3 Hz (uniform-pressure mode), and the run must produce one field frame per mode.
 
+use crate::common::assert_abs_below;
 use omp::model::StudyKind;
 use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
@@ -25,7 +26,7 @@ fn pde_fe_component_room_modes() {
         let f = metric(&format!("f {}", i + 1));
         println!("f {} = {f:.4} Hz (exact {e})", i + 1);
         if *e == 0.0 {
-            assert!(f.abs() < 1e-3, "rigid-body mode {f}");
+            assert_abs_below(f, 0.0, 1e-3, "rigid-body mode");
         } else {
             // the analytic values are rounded to 1e-3 Hz
             assert!(((f - e) / e).abs() < 1e-4 + 1e-3 / e, "mode {}: {f} vs {e}", i + 1);

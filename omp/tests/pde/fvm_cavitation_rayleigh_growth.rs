@@ -15,6 +15,7 @@
 //! asserted < 5·10⁻⁴. Condensation above p_v from a vapour fraction: α decreases, and α = 0 stays
 //! 0 (no spurious vapour above the vapour pressure).
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cavitation::{CavFluid, CavModel, MixtureCavitation, schnerr_sauer_alpha};
 use omp::pde::fvm::mesh::{Mesh, V3, structured_2d};
 use omp::pde::fvm::ops::Bc;
@@ -49,7 +50,7 @@ fn fvm_cavitation_rayleigh_growth() {
     for a in [0.01, 0.2, 0.5, 0.8] {
         let r = (3.0 * a / (4.0 * std::f64::consts::PI * nb * (1.0 - a))).cbrt();
         let exact = 3.0 * a * (1.0 - a) * rdot / r;
-        assert!((ss.alpha_rate(&fl, a, p) / exact - 1.0).abs() < 1e-12);
+        assert_abs_below(ss.alpha_rate(&fl, a, p) / exact, 1.0, 1e-12, "ss.alpha_rate(&fl, a, p) / exact");
     }
     let e1 = integrate(ss, fl, a0, p, t, 1000) / a_ex - 1.0;
     let e2 = integrate(ss, fl, a0, p, t, 2000) / a_ex - 1.0;
@@ -57,7 +58,7 @@ fn fvm_cavitation_rayleigh_growth() {
         "Schnerr–Sauer: α₀ = {a0:.6}, exact {a_ex:.6}; errors {e1:.3e} (1000 steps), {e2:.3e} (2000), ratio {:.3}",
         e1 / e2
     );
-    assert!(e1.abs() < 7e-4);
+    assert_abs_below(e1, 0.0, 7e-4, "|e1|");
     assert!(e1 / e2 > 1.8 && e1 / e2 < 2.2, "first-order convergence");
 
     let zgb = CavModel::zwart_gerber_belamri();
@@ -74,8 +75,8 @@ fn fvm_cavitation_rayleigh_growth() {
     }
     let az = integrate(zgb, fl, 0.0, p, tz, 2000);
     println!("Zwart–Gerber–Belamri: RK4 {a:.6}, transport {az:.6}, error {:.2e}", az / a - 1.0);
-    assert!((a - 0.6342103).abs() < 1e-5);
-    assert!((az / a - 1.0).abs() < 5e-4);
+    assert_abs_below(a, 0.6342103, 1e-5, "a");
+    assert_abs_below(az / a, 1.0, 5e-4, "az / a");
 
     // condensation above the vapour pressure; no vapour from pure liquid
     let ac = integrate(CavModel::schnerr_sauer(), fl, 0.3, 1e5, 1e-5, 200);

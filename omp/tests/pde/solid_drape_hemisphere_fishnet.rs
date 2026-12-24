@@ -14,6 +14,7 @@
 //! (Prototype: 1737 draped nodes, max |γ − f| = 0.07° over 379 nodes with K u v ≤ 1.2, diagonal shear
 //! 48° at the last draped node, A12 of [0/90/90/0] AS4 grows 9× at γ = 48°.)
 
+use crate::common::assert_abs_below;
 use omp::comp::{LaminateLayup, PlyLayer, PlyMaterial, compute_abd};
 use omp::pde::solid::drape::{DrapeOptions, TriSurface, drape, draped_abd, map_to_elements, sphere_fishnet_shear};
 
@@ -45,7 +46,7 @@ fn solid_drape_hemisphere_fishnet() {
             let gs = net.shear(j, i).unwrap_or(f64::NAN);
             assert!((g - gs).abs() < 1e-6, "symmetry at ({i},{j})");
             let gq = net.shear(-i, j).unwrap_or(f64::NAN);
-            assert!((g.abs() - gq.abs()).abs() < 1e-6, "quadrant symmetry at ({i},{j})");
+            assert_abs_below(g.abs(), gq.abs(), 1e-6, &format!("quadrant symmetry at ({i},{j})"));
         }
     }
     for i in 1..n {
@@ -118,6 +119,7 @@ mod merged_solid_component_drape_hemisphere {
     // element is 1.505 times thicker and its in-plane coupling A12 grows from 2.8e6 to 25.1e6 N/m.
     // Asserted: Chebyshev 0.2°, coverage 1, max shear 40–55°, t ratio = 1 / cos γ within 1 %.
 
+    use crate::common::assert_abs_below;
     use omp::run::run_case;
     use std::sync::atomic::AtomicBool;
 
@@ -139,9 +141,9 @@ mod merged_solid_component_drape_hemisphere {
             1.0 / g.cos()
         );
         assert!(cheb < 0.2 && m("nodes compared with the Chebyshev net") > 100.0);
-        assert!((m("covered surface fraction") - 1.0).abs() < 1e-9);
+        assert_abs_below(m("covered surface fraction"), 1.0, 1e-9, "covered surface fraction");
         assert!((40.0..55.0).contains(&m("max shear angle")));
-        assert!((tr * g.cos() - 1.0).abs() < 0.01);
+        assert_abs_below(tr * g.cos(), 1.0, 0.01, "tr * g.cos()");
         assert!(m("A12 draped (most sheared)") > m("A12 flat"));
         let fr = r.pde_fields.iter().find(|x| x.comp == "Dome ply" && x.field == "shear angle γ").expect("field");
         assert!(fr.frames[0].values.iter().any(|v| v.is_finite()));

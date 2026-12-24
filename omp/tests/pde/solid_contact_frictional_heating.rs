@@ -14,6 +14,7 @@
 //!   (block: 50 W/(m·K), 7850 kg/m³, 460 J/(kg·K)) and bronze (base: 60, 8800, 380): f = 0.4868;
 //! * h = 5e4 W/(m²·K): heat crosses the interface from the hotter side, and the split differs from f.
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::contact::{ContactMode, ContactOptions, LmBasis, Mortar2d, effusivity_partition, solve_contact};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{ElemKind, Mesh2d, uniform};
@@ -63,7 +64,7 @@ fn solid_contact_frictional_heating() {
     );
     assert!((q_tot - q_expect).abs() < 1e-9 * q_expect, "frictional power μ v N");
     assert!((qn.iter().sum::<f64>() - q_expect).abs() < 1e-9 * q_expect, "loads add up to Q");
-    assert!((fs - 0.4868).abs() < 1e-4);
+    assert_abs_below(fs, 0.4868, 1e-4, "fs");
 
     let cond = Conduction2d::new(mesh.clone(), &[k2, k1], 1.0);
     let bot_n = mesh.nodes_where(at(0.0));
@@ -108,6 +109,7 @@ mod merged_solid_component_sliding_frictional_heating {
     // Blok partition f = e1 / (e1 + e2), e = √(k ρ c_p) = √(5 · 2500 · 1000) and √(50 · 7200 · 500), so
     // f = 0.20856; heat out of the two faces = Q (prototype: 14.7 + 145.3 W, imbalance 8e-14).
 
+    use crate::common::assert_abs_below;
     use omp::run::run_case;
     use std::sync::atomic::AtomicBool;
 
@@ -127,11 +129,11 @@ mod merged_solid_component_sliding_frictional_heating {
             m("heat partition into body 1"),
             m("energy balance (heat out − Q) / Q")
         );
-        assert!((m("T / N") - 0.4).abs() < 1e-9);
-        assert!((m("normal contact force N") - 4000.0).abs() < 1e-6 * 4000.0);
-        assert!((m("frictional power Q") / 160.0 - 1.0).abs() < 1e-9);
-        assert!((m("heat partition into body 1") - f).abs() < 1e-12);
-        assert!(m("energy balance (heat out − Q) / Q").abs() < 1e-9);
+        assert_abs_below(m("T / N"), 0.4, 1e-9, "friction coefficient T / N");
+        assert_abs_below(m("normal contact force N"), 4000.0, 1e-6 * 4000.0, "normal contact force [N]");
+        assert_abs_below(m("frictional power Q") / 160.0, 1.0, 1e-9, "frictional power Q vs 160");
+        assert_abs_below(m("heat partition into body 1"), f, 1e-12, "heat partition into body 1");
+        assert_abs_below(m("energy balance (heat out − Q) / Q"), 0.0, 1e-9, "energy balance (heat out − Q) / Q");
         assert!(m("max interface temperature (body 1)") > 300.0);
         let fr = r
             .pde_fields

@@ -9,6 +9,7 @@
 //! mechanical patch problem (uniform p). The electrical case uses the same interface with σ1, σ2 and
 //! an electrical contact conductance: the dissipated contact power must be I² R_c with R_c = 1/(h_e A).
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::contact::{ContactMode, ContactOptions, LmBasis, Mortar2d, cmy_conductance, solve_contact};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{ElemKind, Mesh2d, uniform};
@@ -72,7 +73,7 @@ fn solid_contact_tcc_ecc_series_resistance() {
     );
     // heat flows from the hot upper (slave) block to the lower one
     assert!((q_fe_area - q).abs() < 1e-8 * q, "interface heat flux");
-    assert!((jump - q / h_expect).abs() < 1e-8 * t1, "temperature jump");
+    assert_abs_below(jump, q / h_expect, 1e-8 * t1, "temperature jump");
 
     // ECC: σ1, σ2 (S/m), constant contact conductance h_e (S/m²), voltage V across the stack
     let (s1, s2, he, v) = (5.8e7f64, 3.5e7f64, 2.0e9f64, 1.0e-3f64);

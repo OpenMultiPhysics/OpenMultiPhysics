@@ -23,6 +23,7 @@
 //! * With low free-stream turbulence (`Tu = 1 %`), SST undergoes physical delayed self-transition downstream
 //!   of the leading edge, producing strictly lower `C_f` than the `Tu = 5 %` case at the same geometric `Re_x`.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
 
@@ -129,7 +130,7 @@ fn fvm_flat_plate_turbulent_cf() {
             cf_geko / ks_t_geko - 1.0,
             cf_geko / ks_x - 1.0,
         );
-        assert!((cf_geko / cf_sst - 1.0).abs() < 0.05, "GEKO {cf_geko} vs SST {cf_sst} at Re_x {re}");
+        assert_abs_below(cf_geko / cf_sst, 1.0, 0.05, &format!("GEKO {cf_geko} vs SST {cf_sst} at Re_x {re}"));
         if re >= 3e6 {
             assert!(
                 rt_sst > 3500.0 && rt_geko > 3500.0,
@@ -138,13 +139,17 @@ fn fvm_flat_plate_turbulent_cf() {
             // k-ω SST matches Kármán–Schoenherr Cf(Re_θ) and Cf(Re_x) within ±5% (NASA TMR SST-2003 sits at ~0.00287 at Re_x = 3e6).
             // Default 6-parameter GEKO (C_SEP = 1.75, Menter, Matyushenko & Lechner 2020; Menter & Matyushenko 2025)
             // sits ~2% below SST on a ZPG flat plate; check GEKO against SST (< 5%, above) and against Kármán–Schoenherr within ±8%.
-            assert!(
-                (cf_sst / ks_t_sst - 1.0).abs() < 0.05,
-                "SST Cf {cf_sst:.5} at Re_x {re:.0e} vs Kármán–Schoenherr Cf(Re_θ) {ks_t_sst:.5}"
+            assert_abs_below(
+                cf_sst / ks_t_sst,
+                1.0,
+                0.05,
+                &format!("SST Cf {cf_sst:.5} at Re_x {re:.0e} vs Kármán–Schoenherr Cf(Re_θ) {ks_t_sst:.5}"),
             );
-            assert!(
-                (cf_sst / ks_x - 1.0).abs() < 0.05,
-                "SST Cf {cf_sst:.5} at Re_x {re:.0e} vs Kármán–Schoenherr Cf(Re_x) {ks_x:.5}"
+            assert_abs_below(
+                cf_sst / ks_x,
+                1.0,
+                0.05,
+                &format!("SST Cf {cf_sst:.5} at Re_x {re:.0e} vs Kármán–Schoenherr Cf(Re_x) {ks_x:.5}"),
             );
             assert!(
                 (cf_geko / ks_t_geko - 1.0).abs() < 0.08 && (cf_geko / ks_x - 1.0).abs() < 0.08,
@@ -168,9 +173,11 @@ fn fvm_flat_plate_turbulent_cf() {
                 "expected delayed self-transition at Tu=1% to give lower Cf near leading edge (Re_x={re:.0e}): {a_low} vs {a_tripped}"
             );
         } else {
-            assert!(
-                (a_low / a_tripped - 1.0).abs() < 0.02,
-                "expected Tu=1% and Tu=5% to collapse in the fully developed turbulent region (Re_x={re:.0e}): {a_low} vs {a_tripped}"
+            assert_abs_below(
+                a_low / a_tripped,
+                1.0,
+                0.02,
+                &format!("Tu=1% and Tu=5% collapse in the fully developed turbulent region (Re_x={re:.0e})"),
             );
         }
         assert!(

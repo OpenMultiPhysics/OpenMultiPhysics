@@ -47,7 +47,7 @@ fn joule_heated_series_bar_matches_piecewise_parabolic_solution() {
         mean_rise[i] = t_i - (q_i * len[i] / 2.0 + f[i] * len[i] * len[i] / 6.0) / (k * area[i]);
         t_i -= (q_i * len[i] + f[i] * len[i] * len[i] / 2.0) / (k * area[i]);
     }
-    assert!(t_i.abs() < 1e-9, "closed form must close the path: T(L) - T(0) = {t_i}");
+    assert_abs_below(t_i, 0.0, 1e-9, "closed form must close the path: T(L) - T(0)");
 
     // omp::pde solution on a strip with 5 um cells (449 cells over 2245 um)
     let l_tot: f64 = len.iter().sum();

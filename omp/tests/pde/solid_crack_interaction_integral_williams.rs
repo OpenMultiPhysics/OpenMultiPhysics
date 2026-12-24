@@ -8,6 +8,7 @@
 //! 2 %, and the values must be domain independent (path independence) within 1 %.
 //! (Prototype: K_I +0.003 %, K_II +0.002 %, J +0.005 % on all three domains.)
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::fracture::{CrackTip, domain_integrals, williams};
 use omp::pde::solid::mat::{PlaneKind, e_prime, iso_plane, kolosov};
 use omp::pde::solid::mesh2d::{ElemKind, graded, spider_mesh};
@@ -62,9 +63,9 @@ fn solid_crack_interaction_integral_williams() {
             r.j,
             100.0 * (r.j / j_exact - 1.0)
         );
-        assert!((r.k1 / k1 - 1.0).abs() < 0.01, "K_I");
-        assert!((r.k2 / k2 - 1.0).abs() < 0.01, "K_II");
-        assert!((r.j / j_exact - 1.0).abs() < 0.02, "J");
+        assert_abs_below(r.k1 / k1, 1.0, 0.01, "K_I");
+        assert_abs_below(r.k2 / k2, 1.0, 0.01, "K_II");
+        assert_abs_below(r.j / j_exact, 1.0, 0.02, "J");
         ks.push(r.k1);
     }
     let spread = (ks.iter().cloned().fold(f64::MIN, f64::max) - ks.iter().cloned().fold(f64::MAX, f64::min)) / k1;

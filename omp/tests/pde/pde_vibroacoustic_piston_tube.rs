@@ -15,6 +15,7 @@
 //!    on the mesh), and the discrete power balance closes to round-off: ½Re(F v*) = structural loss + power into
 //!    the fluid, and the power into the fluid = power absorbed at the wall (both < 10⁻⁹ relative).
 
+use crate::common::assert_abs_below;
 use num_complex::Complex64 as C;
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -33,7 +34,7 @@ fn pde_vibroacoustic_piston_tube() {
         StructuralModes { omega: vec![(kp / mp).sqrt()], mass: vec![mp], shape: Arc::new(|_: usize, _: [f64; 3]| 1.0) };
     let mut cav = Cavity::new(&mesh, &space, rho, c, &[0], &modes, 4).unwrap(); // tag 0: x = 0
     let csum: f64 = cav.coupling[0].iter().sum();
-    assert!((csum - area).abs() < 1e-12, "∫ N_j over the piston = {csum}, area {area}");
+    assert_abs_below(csum, area, 1e-12, "∫ N_j over the piston vs area");
 
     // 1. coupled modes of the closed tube
     let exact = [98.9597, 175.9159, 342.2465, 511.4292];
@@ -41,7 +42,7 @@ fn pde_vibroacoustic_piston_tube() {
     let f = r.frequencies_hz();
     println!("coupled (residual) {:?}", &f[..5]);
     for (a, e) in f.iter().zip(exact) {
-        assert!((a / e - 1.0).abs() < 2e-4, "{a} Hz vs exact {e} Hz");
+        assert_abs_below(a / e, 1.0, 2e-4, &format!("{a} Hz vs exact {e} Hz"));
     }
     assert!(r.structural_fraction[0] > 0.5, "the first mode is piston dominated");
     let r0 = cav.coupled_modes(&modes, 10, false).unwrap();
@@ -67,11 +68,13 @@ fn pde_vibroacoustic_piston_tube() {
         );
         assert!(err < 1e-3, "f = {fhz} Hz: response error {err}");
         let scale = resp.power_in.abs();
-        assert!(
-            (resp.power_in - resp.power_structure - resp.power_to_fluid).abs() < 1e-9 * scale,
-            "structure power balance"
+        assert_abs_below(
+            resp.power_in - resp.power_structure,
+            resp.power_to_fluid,
+            1e-9 * scale,
+            "structure power balance",
         );
-        assert!((resp.power_to_fluid - resp.power_walls).abs() < 1e-9 * scale, "interface / wall power balance");
+        assert_abs_below(resp.power_to_fluid, resp.power_walls, 1e-9 * scale, "interface / wall power balance");
         assert!(resp.power_walls > 0.0);
     }
 }

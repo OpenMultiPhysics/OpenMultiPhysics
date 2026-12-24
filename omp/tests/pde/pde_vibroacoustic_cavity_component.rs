@@ -13,6 +13,7 @@
 //! (wall power = interface power + source power) to 1e-8 relative (both are algebraic identities of the
 //! discrete system). The part covers the whole interface face: coverage 1.
 
+use crate::common::assert_abs_below;
 use omp::pde::sparse::C64;
 use omp::pde::vibroacoustic_cavity::{Config, analyse};
 use omp::wbm_link::ModalSurface;
@@ -97,10 +98,10 @@ fn pde_vibroacoustic_cavity_component() {
     let stop = AtomicBool::new(false);
     let out = analyse(&config(), &surf, &stop, &mut |s| println!("{s}")).unwrap();
     println!("in vacuo {:?}\ncoupled {:?}\ncoverage {}", &out.f_vacuo[..5], &out.f_coupled[..6], out.coverage);
-    assert!((out.coverage - 1.0).abs() < 1e-9, "coverage {}", out.coverage);
+    assert_abs_below(out.coverage, 1.0, 1e-9, "coverage");
     let dowell = [51.676, 68.143, 82.861, 97.323, 112.170];
     for (x, y) in out.f_coupled.iter().zip(dowell) {
-        assert!((x / y - 1.0).abs() < 5e-3, "{x} Hz vs Dowell {y} Hz");
+        assert_abs_below(x / y, 1.0, 5e-3, &format!("{x} Hz vs Dowell {y} Hz"));
     }
     assert!(out.n_valid >= 5);
     assert!(out.balance_error < 1e-8, "force response power balance {}", out.balance_error);
@@ -150,6 +151,7 @@ mod merged_pde_vibroacoustic_plate_cavity {
     // Here: P2 tetrahedra on 10 × 8 × 2 Kuhn cubes, 12 cavity modes + residual correction; asserted within 0.3 % of the
     // modal-interaction reference, and Pretlove's single-mode estimate between the coupled modes that carry the (1,1) motion.
 
+    use crate::common::assert_abs_below;
     use omp::pde::mesh::SimplexMesh;
     use omp::pde::space::{Space, SpaceKind};
     use omp::pde::vibroacoustic::{Cavity, StructuralModes};
@@ -188,7 +190,7 @@ mod merged_pde_vibroacoustic_plate_cavity {
         println!("coupled [Hz] {:?}", &f[..6]);
         let dowell = [51.676, 68.143, 82.861, 97.323, 112.170, 145.605];
         for (x, y) in f.iter().zip(dowell) {
-            assert!((x / y - 1.0).abs() < 3e-3, "{x} Hz vs Dowell {y} Hz");
+            assert_abs_below(x / y, 1.0, 3e-3, &format!("{x} Hz vs Dowell {y} Hz"));
         }
         let phi_int = 4.0 * a * b / (PI * PI);
         let pretlove = (sm[0].2.powi(2) + rho * c * c * phi_int * phi_int / (a * b * d) / mm).sqrt() / (2.0 * PI);

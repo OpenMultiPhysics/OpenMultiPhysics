@@ -6,6 +6,7 @@
 //! Tolerances: probe value 1e-5 V (P2 error ~1e-6 at h = 0.05 mm), charges and capacitance 1e-4
 //! relative (prototype: 4e-6 already at h ≈ 0.1 mm), relative balance error below 1e-9.
 
+use crate::common::assert_abs_below;
 use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
 
@@ -33,7 +34,7 @@ fn pde_fe_component_coax_static() {
     let qo = metric("charge outer");
     let c = metric("capacitance");
     println!("V {v:.7} (exact {v_exact:.7}), Q {qi:.6e} / {qo:.6e}, C {c:.6e} (exact {c_exact:.6e})");
-    assert!((v - v_exact).abs() < 1e-5);
+    assert_abs_below(v, v_exact, 1e-5, "v vs v_exact");
     assert!(((qi - c_exact) / c_exact).abs() < 1e-4);
     assert!(((qo + c_exact) / c_exact).abs() < 1e-4);
     assert!(((c - c_exact) / c_exact).abs() < 1e-4);

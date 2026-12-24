@@ -10,6 +10,7 @@
 //!   nr = 16 (prototype: 4e-6 at nr = 10) and within 1 % for P1; inner and outer charges cancel to
 //!   round-off (no source).
 
+use crate::common::assert_abs_below;
 use omp::pde::assembly::{assemble_scalar, boundary_inflow, errors};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -45,8 +46,8 @@ fn pde_fe_tri6_vs_tri3_coax() {
     println!(
         "P1 {p1a:.3e} → {p1b:.3e} rate {r1:.3}; P2 {p2a:.3e} → {p2b:.3e} rate {r2:.3}; Q P1 {q1:.6} P2 {q2:.8} exact {q_exact:.8}"
     );
-    assert!((r1 - 2.0).abs() < 0.15, "P1 rate {r1}");
-    assert!((r2 - 3.0).abs() < 0.15, "P2 rate {r2}");
+    assert_abs_below(r1, 2.0, 0.15, "P1 rate");
+    assert_abs_below(r2, 3.0, 0.15, "P2 rate");
     assert!(p2a * 30.0 < p1a, "P2 {p2a} not 30× better than P1 {p1a}");
     assert!(((q2 - q_exact) / q_exact).abs() < 1e-5, "P2 charge {q2}");
     assert!(((q1 - q_exact) / q_exact).abs() < 1e-2, "P1 charge {q1}");

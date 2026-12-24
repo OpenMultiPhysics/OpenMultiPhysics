@@ -8,6 +8,7 @@
 //! rule over 1 s outputs, second order): 1 % of the change after the first 5 s (the first second
 //! carries the start-up discontinuity of the boundary temperature).
 
+use crate::common::assert_abs_below;
 use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
 
@@ -37,7 +38,7 @@ fn pde_fe_component_heat_transient() {
     for (time, exact) in [(10.0, 323.486), (20.0, 303.404), (30.0, 300.493)] {
         let v = at(time);
         println!("T centre at {time} s: {v:.4} K (exact {exact})");
-        assert!((v - exact).abs() < 0.02);
+        assert_abs_below(v, exact, 0.02, "v vs exact");
     }
     let e = ch("heat content (rel. 0 K)");
     let flows: Vec<Vec<f64>> = ["heat inflow left", "heat inflow right", "heat inflow bottom", "heat inflow top"]

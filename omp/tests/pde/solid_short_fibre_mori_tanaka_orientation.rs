@@ -13,6 +13,7 @@
 //!   of a single fibre in simple shear, tan φ = r⁻¹ tan(ψ0 − γ̇ r t/(r² + 1)) (Jeffery 1922), and with
 //!   C_I > 0 the trace of a stays 1 while the flow-direction component grows.
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::mat::{engineering_constants, iso3d};
 use omp::pde::solid::micromech::{
     Closure, closure, eshelby_spheroid, folgar_tucker, hashin_shtrikman, kg_from_enu, mori_tanaka, orientation_average,
@@ -74,7 +75,7 @@ fn solid_short_fibre_mori_tanaka_orientation() {
     let phi = (psi.tan() / r).atan();
     let a11 = phi.cos().powi(2);
     println!("Jeffery: a11 = {:.10} (analytic {a11:.10})", a[0][0]);
-    assert!((a[0][0] - a11).abs() < 1e-7);
+    assert_abs_below(a[0][0], a11, 1e-7, "a[0][0] vs a11");
     // Folgar–Tucker with rotary diffusion from the isotropic state
     let a = folgar_tucker(&a_iso, &l, 0.01, 20.0, Closure::Hybrid, 50.0, 5000);
     let tr = a[0][0] + a[1][1] + a[2][2];

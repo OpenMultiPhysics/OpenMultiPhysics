@@ -17,6 +17,7 @@
 //!   state reached (area under the traction–separation curve minus the recoverable ½ T w), and tends to
 //!   G_c W t = 0.1 J (energy balance), within 1e−6.
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::czm::{
     ArcLengthOptions, BilinearLaw, CohesiveInterface, CzmOptions, run_arc_length, run_displacement_control,
 };
@@ -116,12 +117,12 @@ fn solid_czm_arc_length_snapback() {
             if s.dissipation_control { "dissipation" } else { "force" }
         );
     }
-    assert!((peak / p_peak - 1.0).abs() < 1e-6, "peak load");
+    assert_abs_below(peak / p_peak, 1.0, 1e-6, "peak load");
     assert!(path_err < 1e-6, "equilibrium path");
     assert!(soft.len() >= 10, "softening branch resolved");
     assert!(soft.windows(2).all(|p| p[1].delta <= p[0].delta + 1e-12 * delta_peak), "snap-back: δ decreases");
     assert!(soft.iter().map(|s| s.delta).fold(f64::MAX, f64::min) < 0.3 * delta_peak);
-    assert!((last.dissipated - d_exact).abs() < 1e-6 * gc * area, "dissipated energy");
+    assert_abs_below(last.dissipated, d_exact, 1e-6 * gc * area, "dissipated energy");
     assert!((last.dissipated - gc * area).abs() < 2e-3 * gc * area, "energy balance G_c W t");
 
     // displacement control cannot follow the snap-back

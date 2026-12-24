@@ -9,6 +9,7 @@
 //! monotonic increase of x_r with C_SEP (1.0 < 1.75 < 2.5), and validation warnings when any of the 6 GEKO
 //! coefficients lies outside its recommended range.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases;
 use omp::pde::fvm::turb::geko_cmix_cor;
 use omp::pde::fvm::{FlowSolver, GekoCoeffs, Init, PatchBc, Settings, Thermal, TurbOptions, Turbulence, WallTreatment};
@@ -66,7 +67,7 @@ fn fvm_backward_step_geko() {
     // experiment sanity: within 12 % of 6.26 (default GEKO is -7.8 % on this mesh; SST is +4.0 %)
     assert!(xr > 0.88 * 6.26 && xr < 1.12 * 6.26, "reattachment {xr}");
     // regression guard (not a reference): the recorded default-GEKO value 5.77 h
-    assert!((xr / 5.77 - 1.0).abs() < 0.05, "GEKO reattachment {xr} moved from the recorded 5.77 h");
+    assert_abs_below(xr / 5.77, 1.0, 0.05, &format!("GEKO reattachment {xr} moved from the recorded 5.77 h"));
 
     // Monotonic C_SEP separation sensitivity: larger C_SEP separates earlier and reattaches further downstream.
     let (xr_lo, conv_lo, it_lo) =

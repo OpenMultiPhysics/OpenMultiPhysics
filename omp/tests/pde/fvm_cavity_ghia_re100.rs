@@ -8,6 +8,7 @@
 //! the remaining differences are the O(h²) error of the 64² mesh (32²: 0.0027 / 0.0072, so the
 //! comparison sits at the accuracy of the reference itself). Asserted: 0.01 (u) and 0.015 (v).
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases::{self, GHIA_RE100_U, GHIA_RE100_V};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
 
@@ -38,7 +39,7 @@ fn fvm_cavity_ghia_re100() {
     );
     assert!(eu < 0.01, "u deviation {eu}");
     assert!(ev < 0.015, "v deviation {ev}");
-    assert!((us[8] + 0.2109).abs() < 0.01);
+    assert_abs_below(us[8] + 0.2109, 0.0, 0.01, "|us[8] + 0.2109|");
 }
 
 

@@ -14,7 +14,7 @@
 //! derivative, Σ dJ/dx · ẋ against the one-pass directional derivative, and the chain rule through
 //! the RBF morph (`morph_gradient`).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::pde::fvm::adjoint::{AdjBc, AdjointProblem, Convection, Objective};
 use omp::pde::fvm::mesh::{V3, structured_2d};
 use omp::pde::fvm::morph::{boundary_nodes, morph_gradient, morph_points};
@@ -125,7 +125,7 @@ fn fvm_adjoint_fd_check() {
     println!("central FD dJ/da = {fd:.10} (h = {hh}), relative difference {rel:.2e}");
     // Regression guard (origin: independent dense-Jacobian Python prototype of the 30×10 linear-upwind discretization;
     // primary validation is the central finite-difference check immediately below)
-    assert!((d_dir - 0.40340394629).abs() < 1e-5, "adjoint gradient {d_dir} differs from regression-guard prototype");
+    assert_abs_below(d_dir, 0.40340394629, 1e-5, "adjoint gradient differs from regression-guard prototype");
     assert!(rel < 1e-4, "adjoint vs FD: {rel}");
     // surface sensitivity of the bottom wall exists and is finite
     let sb = pr.surface_sensitivity(&sens, mesh.patch("bottom").unwrap());

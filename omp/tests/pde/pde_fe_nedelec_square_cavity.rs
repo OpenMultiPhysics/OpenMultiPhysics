@@ -10,6 +10,7 @@
 //! * the iterative solver with gradient deflation (`maxwell_eigen`) returns the same first six
 //!   nonzero eigenvalues (no zero modes) to 1e-8 relative.
 
+use crate::common::assert_abs_below;
 use omp::pde::maxwell::{assemble_curl_curl, cavity_spectrum_dense, maxwell_eigen};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -33,10 +34,10 @@ fn pde_fe_nedelec_square_cavity() {
     let exact = [1.0, 1.0, 2.0, 4.0, 4.0, 5.0, 5.0, 8.0];
     assert_eq!(nonzero.len(), exact.len(), "spurious or missing modes below 8.5π²");
     for (a, e) in nonzero.iter().zip(exact) {
-        assert!((a / e - 1.0).abs() < 0.01, "{a} vs {e}");
+        assert_abs_below(a / e, 1.0, 0.01, &format!("{a} vs {e}"));
     }
     let r = maxwell_eigen(&m, &sys, None, 6, 1e-10).unwrap();
     for (a, b) in r.values.iter().zip(&nonzero) {
-        assert!((a / (PI * PI) / b - 1.0).abs() < 1e-8, "deflated {a} vs dense {b}");
+        assert_abs_below(a / (PI * PI) / b, 1.0, 1e-8, &format!("deflated {a} vs dense {b}"));
     }
 }

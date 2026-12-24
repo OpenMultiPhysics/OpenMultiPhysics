@@ -11,6 +11,7 @@
 //! secondary corner eddy (prototype: τ_x > 0 up to x = 1.16 h, sign change at 1.2 h); a corner eddy of order
 //! one step height is a normal feature of the step flow and of its RANS solutions, so that region is not probed.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
 
@@ -62,5 +63,5 @@ fn fvm_backward_step_sst() {
     // experiment sanity: within 10 % of 6.26 (the SST value is +4.0 % on this 3 170-cell mesh, a model-form offset)
     assert!(xr > 0.9 * 6.26 && xr < 1.1 * 6.26, "reattachment {xr}");
     // regression guard (not a reference): the SST result on this mesh, 6.510 h
-    assert!((xr / 6.51 - 1.0).abs() < 0.05, "SST reattachment {xr} moved from the recorded 6.51 h");
+    assert_abs_below(xr / 6.51, 1.0, 0.05, &format!("SST reattachment {xr} moved from the recorded 6.51 h"));
 }

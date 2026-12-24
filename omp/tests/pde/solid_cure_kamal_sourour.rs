@@ -8,6 +8,7 @@
 //!   1992): E(α = 0) = E0, E(α = 1) = E∞, ε_sh(1) = (1 − v_sh)^{1/3} − 1.
 //! * Adiabatic exotherm: the temperature rise equals (H_r/c_p) Δα exactly (energy balance).
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::cure::{
     KamalSourour, chile_modulus, dibenedetto_tg, integrate, nth_order_isothermal, shrinkage_strain,
 };
@@ -68,7 +69,7 @@ fn solid_cure_kamal_sourour() {
         assert!(e >= prev - 1e-6);
         prev = e;
     }
-    assert!((shrinkage_strain(1.0, 0.06) - (0.94f64.cbrt() - 1.0)).abs() < 1e-15);
+    assert_abs_below(shrinkage_strain(1.0, 0.06), 0.94f64.cbrt() - 1.0, 1e-15, "shrinkage strain vs 0.94^(1/3) − 1");
     let tg = dibenedetto_tg(fin, 270.0, 480.0, 0.45);
     assert!(tg > 270.0 && tg < 480.0);
 
@@ -77,7 +78,7 @@ fn solid_cure_kamal_sourour() {
     let ad = integrate(&ks, &|_| 380.0, 0.0, 1800.0, 20000, Some(dt_ad));
     let last = ad.last().unwrap();
     println!("adiabatic: α = {:.4}, T = {:.2} K (380 + {:.2})", last.alpha, last.temp, dt_ad * last.alpha);
-    assert!((last.temp - 380.0 - dt_ad * last.alpha).abs() < 1e-6);
+    assert_abs_below(last.temp - 380.0, dt_ad * last.alpha, 1e-6, "temperature rise vs dt_ad · alpha");
 }
 
 
@@ -94,6 +95,7 @@ mod merged_solid_component_cure_cycle {
     // 2e-15. Asserted: isothermal 1e-9, DiBenedetto and shrinkage 1e-9, gel before vitrification,
     // α > 0.99, 181 output samples per channel (60 s).
 
+    use crate::common::assert_abs_below;
     use omp::run::run_case;
     use std::sync::atomic::AtomicBool;
 
@@ -113,12 +115,17 @@ mod merged_solid_component_cure_cycle {
             m(c, "vitrification time (Tg = T)"),
             m(iso, "deviation from the closed form")
         );
-        assert!(m(iso, "deviation from the closed form").abs() < 1e-9);
+        assert_abs_below(m(iso, "deviation from the closed form"), 0.0, 1e-9, "deviation from the closed form");
         assert!(a > 0.99);
         assert!(m(c, "gel time (α = α_gel)") < m(c, "vitrification time (Tg = T)"));
         let tg = 258.0 + (483.0 - 258.0) * 0.4 * a / (1.0 - 0.6 * a);
         assert!((m(c, "final Tg") - tg).abs() < 1e-9 * tg);
-        assert!((m(c, "final shrinkage strain") - ((1.0 - 0.06 * a).cbrt() - 1.0)).abs() < 1e-12);
+        assert_abs_below(
+            m(c, "final shrinkage strain"),
+            (1.0 - 0.06 * a).cbrt() - 1.0,
+            1e-12,
+            "final shrinkage strain vs (1 − 0.06 a)^(1/3) − 1",
+        );
         assert_eq!(r.time.len(), 181);
         let k = r.channels.iter().position(|ch| ch.comp == c && ch.name == "degree of cure α").expect("channel");
         assert!(r.data[k].windows(2).all(|w| w[1] >= w[0] - 1e-12), "α must not decrease");

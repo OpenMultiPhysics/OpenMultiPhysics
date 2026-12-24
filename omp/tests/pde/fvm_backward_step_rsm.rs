@@ -15,6 +15,7 @@
 //! a lower stress under-relaxation (0.5, 0.3) or an implicit viscosity from the stresses does not remove
 //! it, 0.5 for the velocity does (about 1 500 iterations).
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::cases;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
 
@@ -87,7 +88,7 @@ fn fvm_backward_step_rsm() {
     // experiment sanity: within 10 % of 6.26 (RSM is -1.7 % on this mesh)
     assert!(xr > 0.9 * 6.26 && xr < 1.1 * 6.26, "reattachment {xr}");
     // regression guard (not a reference): the recorded RSM value 6.15 h
-    assert!((xr / 6.15 - 1.0).abs() < 0.05, "RSM reattachment {xr} moved from the recorded 6.15 h");
+    assert_abs_below(xr / 6.15, 1.0, 0.05, &format!("RSM reattachment {xr} moved from the recorded 6.15 h"));
     for i in 0..s.mesh.n_cells() {
         let (xx, yy, zz, xy) = (s.f.r[0][i], s.f.r[1][i], s.f.r[2][i], s.f.r[3][i]);
         assert!(

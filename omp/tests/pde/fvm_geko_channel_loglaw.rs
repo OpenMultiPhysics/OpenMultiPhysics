@@ -11,6 +11,7 @@
 //! of the log law at y⁺ = 50 and 100, invariance of U_b⁺ and τ_w when QCR2000 (C_CORNER) and curvature
 //! (C_CURV) are toggled in straight parallel channel flow, and log-law invariance across C_SEP.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{V3, graded, graded_two_sided, growth_for_first_cell, structured_2d};
 use omp::pde::fvm::turb::geko_cmix_cor;
 use omp::pde::fvm::{FlowSolver, GekoCoeffs, Init, PatchBc, Settings, Thermal, TurbOptions, Turbulence, WallTreatment};
@@ -71,25 +72,25 @@ fn fvm_geko_channel_loglaw() {
     let (ub_sst, ub) = (bulk(&sst), bulk(&s));
     let tau = mean_tau(&s);
     println!("GEKO: tau_w {tau:.4}, Ub+ {ub:.3} (SST {ub_sst:.3}, DNS 17.55)");
-    assert!((tau - 1.0).abs() < 0.01, "wall shear {tau}");
-    assert!((ub / 17.55 - 1.0).abs() < 0.05, "bulk velocity {ub}");
-    assert!((ub / ub_sst - 1.0).abs() < 0.03, "GEKO {ub} vs SST {ub_sst}");
+    assert_abs_below(tau, 1.0, 0.01, "wall shear");
+    assert_abs_below(ub / 17.55, 1.0, 0.05, &format!("bulk velocity {ub}"));
+    assert_abs_below(ub / ub_sst, 1.0, 0.03, &format!("GEKO {ub} vs SST {ub_sst}"));
     for yp in [50.0, 100.0] {
         let u = s.sample(0, [0.2, yp * nu, 0.0]);
         let log = yp.ln() / 0.41 + 5.2;
         println!("y+ {yp}: u+ {u:.3}, log law {log:.3}");
-        assert!((u / log - 1.0).abs() < 0.06, "u+ at y+ {yp}: {u} vs {log}");
+        assert_abs_below(u / log, 1.0, 0.06, &format!("u+ at y+ {yp}: {u} vs {log}"));
     }
 
     // QCR2000 (C_CORNER) and Smirnov–Menter curvature (C_CURV) must leave straight parallel channel flow unchanged.
     let s_off = channel(Turbulence::Geko, GekoCoeffs { c_corner: 0.0, c_curv: 0.0, ..GekoCoeffs::default() });
     let (ub_off, tau_off) = (bulk(&s_off), mean_tau(&s_off));
-    assert!((ub / ub_off - 1.0).abs() < 1e-3, "straight channel Ub+ changed with QCR/curv: {ub} vs {ub_off}");
-    assert!((tau - tau_off).abs() < 1e-3, "straight channel tau_w changed with QCR/curv: {tau} vs {tau_off}");
+    assert_abs_below(ub / ub_off, 1.0, 1e-3, &format!("straight channel Ub+ changed with QCR/curv: {ub} vs {ub_off}"));
+    assert_abs_below(tau, tau_off, 1e-3, "straight channel tau_w changed with QCR/curv");
 
     // Equilibrium log-law invariance when C_SEP changes to 1.0 with coupled C_MIX_cor(1.0) = 0.0.
     let s_csep1 =
         channel(Turbulence::Geko, GekoCoeffs { c_sep: 1.0, c_mix: geko_cmix_cor(1.0), ..GekoCoeffs::default() });
     let ub_csep1 = bulk(&s_csep1);
-    assert!((ub_csep1 / 17.55 - 1.0).abs() < 0.05, "C_SEP = 1.0 bulk velocity {ub_csep1}");
+    assert_abs_below(ub_csep1 / 17.55, 1.0, 0.05, &format!("C_SEP = 1.0 bulk velocity {ub_csep1}"));
 }

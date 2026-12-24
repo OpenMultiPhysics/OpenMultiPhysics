@@ -8,6 +8,7 @@
 //! ω_n = √(E h² / (12 ρ R⁴)) n (n² − 1)/√(n² + 1) (Love 1927; Blevins 1979, Table 12-1) within 3 %.
 //! (Prototype: max relative deviation 1.1e-10 over the first 24 elastic modes; n = 2 ring theory −0.39 %.)
 
+use crate::common::assert_abs_below;
 use omp::pde::eigen::sym_eigs;
 use omp::pde::solid::cyclic::{CyclicSymmetry, pair_sector_nodes, sector_modes};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
@@ -86,7 +87,7 @@ fn solid_cyclic_ring_sector_modes() {
     );
     assert!(ff[..3].iter().all(|f| *f < 1.0), "three rigid-body modes");
     assert!(worst < 1e-6, "sector harmonics must reproduce the full ring");
-    assert!((f_k2 / f2 - 1.0).abs() < 0.03, "n = 2 ring mode");
+    assert_abs_below(f_k2 / f2, 1.0, 0.03, "n = 2 ring mode");
 }
 
 

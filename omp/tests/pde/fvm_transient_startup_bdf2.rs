@@ -8,6 +8,7 @@
 //! the time error of BDF2 must drop by more than 3× from 10 to 20 steps (prototype: −3.6e-3 → −7e-4, ratio
 //! 5; Euler: ratio 2). Plus |error| < 3e-3 with 40 steps.
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{V3, graded, structured_2d};
 use omp::pde::fvm::ops::TimeScheme;
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
@@ -59,5 +60,5 @@ fn fvm_transient_startup_bdf2() {
     let r = (e10 - e40).abs() / (e20 - e40).abs();
     println!("time-error ratio (e10 − e40)/(e20 − e40) = {r:.2} (second order: 5, first order: 3)");
     assert!(r > 4.0, "BDF2 time order: ratio {r}");
-    assert!(e40.abs() < 3e-3, "error with 40 steps {e40}");
+    assert_abs_below(e40, 0.0, 3e-3, "error with 40 steps");
 }

@@ -10,6 +10,7 @@
 //! 4 %, u⁺ within 6 % of the log law, anisotropy within the bands below (the eddy-viscosity models give
 //! isotropic normal stresses 2k/3 instead).
 
+use crate::common::assert_abs_below;
 use omp::pde::fvm::mesh::{V3, graded, graded_two_sided, growth_for_first_cell, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal, Turbulence, WallTreatment};
 
@@ -53,20 +54,20 @@ fn fvm_rsm_channel_loglaw() {
     let faces: Vec<usize> = s.mesh.patches[w].faces().collect();
     let tau = faces.iter().map(|&f| s.wall_shear(f)[0].abs()).sum::<f64>() / faces.len() as f64;
     println!("{it} iterations: tau_w {tau:.4}, Ub+ {ub:.3} (DNS 17.55)");
-    assert!((tau - 1.0).abs() < 0.01, "wall shear {tau}");
-    assert!((ub / 17.55 - 1.0).abs() < 0.04, "bulk velocity {ub}");
+    assert_abs_below(tau, 1.0, 0.01, "wall shear");
+    assert_abs_below(ub / 17.55, 1.0, 0.04, &format!("bulk velocity {ub}"));
     for yp in [50.0, 100.0] {
         let u = s.sample(0, [0.2, yp * nu, 0.0]);
         let log = yp.ln() / 0.41 + 5.2;
         println!("y+ {yp}: u+ {u:.3}, log law {log:.3}");
-        assert!((u / log - 1.0).abs() < 0.06, "u+ at y+ {yp}: {u} vs {log}");
+        assert_abs_below(u / log, 1.0, 0.06, &format!("u+ at y+ {yp}: {u} vs {log}"));
     }
     // log-layer anisotropy at y+ = 100 (field indices 8.. = xx, yy, zz, xy)
     let x = [0.2, 100.0 * nu, 0.0];
     let k = s.sample(4, x);
     let (uu, vv, ww, uv) = (s.sample(8, x) / k, s.sample(9, x) / k, s.sample(10, x) / k, -s.sample(11, x) / k);
     println!("y+ 100: u'u'/k {uu:.3}, v'v'/k {vv:.3}, w'w'/k {ww:.3}, -u'v'/k {uv:.3}");
-    assert!((uu + vv + ww - 2.0).abs() < 0.02, "trace of R/k {}", uu + vv + ww);
+    assert_abs_below(uu + vv + ww, 2.0, 0.02, "trace of R/k");
     assert!(uu > 0.8 && uu < 1.2, "u'u'/k {uu}");
     assert!(vv > 0.3 && vv < 0.55, "v'v'/k {vv}");
     assert!(ww > 0.5 && ww < 0.8, "w'w'/k {ww}");

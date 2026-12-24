@@ -6,6 +6,7 @@
 //! → 1.271e-4, P2 3.419e-5 → 4.306e-6 → 5.407e-7 for n = 8, 16, 32). Checked: rates between n = 16
 //! and 32 within 0.1 of the design order, and the n = 16 errors within 1 % of the prototype.
 
+use crate::common::assert_abs_below;
 use omp::pde::assembly::{assemble_scalar, errors};
 use omp::pde::mesh::SimplexMesh;
 use omp::pde::space::{Space, SpaceKind};
@@ -41,7 +42,7 @@ fn pde_fe_robin_bc_convergence() {
         let b = solve(32, kind);
         let r = (a / b).log2();
         println!("{kind:?}: {a:.4e} → {b:.4e}, rate {r:.3}");
-        assert!((r - (p + 1.0)).abs() < 0.1, "{kind:?} rate {r}");
-        assert!((a / e16 - 1.0).abs() < 0.01, "{kind:?} error {a} vs prototype {e16}");
+        assert_abs_below(r, p + 1.0, 0.1, &format!("{kind:?} rate"));
+        assert_abs_below(a / e16, 1.0, 0.01, &format!("{kind:?} error {a} vs prototype {e16}"));
     }
 }

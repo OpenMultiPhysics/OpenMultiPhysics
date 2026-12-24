@@ -7,6 +7,7 @@
 //! equals μ times the normal force (= p L by vertical equilibrium) to round-off, opposing the drag
 //! (Wriggers 2006, "Computational Contact Mechanics", §5.2; Hüeber, Stadler & Wohlmuth 2008).
 
+use crate::common::assert_abs_below;
 use omp::pde::solid::contact::{ContactMode, ContactOptions, LmBasis, Mortar2d, solve_contact};
 use omp::pde::solid::mat::{PlaneKind, iso_plane};
 use omp::pde::solid::mesh2d::{ElemKind, Mesh2d, uniform};
@@ -62,16 +63,21 @@ fn solid_mortar_coulomb_friction_slip() {
             assert!(s2.active.iter().filter(|a| **a).count() >= slave.len() - 2, "contact must stay closed");
             assert!((0..slave.len()).all(|j| !s2.active[j] || !s2.stick[j]), "all contact nodes must slip");
             for j in 0..slave.len() {
-                assert!((s2.lambda_t[j].abs() - mu * s2.lambda_n[j]).abs() < 1e-8 * p, "Coulomb law at node {j}");
+                assert_abs_below(
+                    s2.lambda_t[j].abs(),
+                    mu * s2.lambda_n[j],
+                    1e-8 * p,
+                    &format!("Coulomb law at node {j}"),
+                );
             }
-            assert!((ft.abs() - mu * fn_).abs() < 1e-8 * p, "T = μN");
+            assert_abs_below(ft.abs(), mu * fn_, 1e-8 * p, "T = μN");
             // the upper (slave) body moves +x relative to the master: the friction force on the master,
             // Σ λτ,j A_j τ_j, points along +x and the one on the slave (its negative) opposes the drag
             let tx: f64 = (0..slave.len()).map(|j| s2.lambda_t[j] * mortar.area[j] * mortar.tangent[j][0]).sum();
             assert!(tx > 0.0, "friction must oppose the drag (force on master {tx})");
         } else {
             assert!(s2.stick.iter().all(|s| *s), "all nodes must stick");
-            assert!(ft.abs() < mu * fn_);
+            assert_abs_below(ft, 0.0, mu * fn_, "|ft|");
         }
     }
 }

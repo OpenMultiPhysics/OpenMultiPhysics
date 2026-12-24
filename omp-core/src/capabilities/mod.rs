@@ -233,21 +233,20 @@ pub struct EnvInfo {
     pub set: Vec<EnvSet>,
     /// Names that look like project names but are not known. Filled once the variable registry exists; empty before.
     pub unknown: Vec<String>,
-    /// Names set that are deprecated aliases. Filled once the variable registry exists; empty before.
+    /// Old names that are set. Their values are ignored (a warning names the current variable).
     pub deprecated_in_use: Vec<String>,
 }
 
 /// Variables whose value may appear in a report: plain configuration choices, never paths of the user or secrets.
 pub const PUBLIC_VALUE_VARS: &[&str] = &[
     "OMP_RENDERER",
-    "WBM_RENDERER",
     "OMP_PDE_BACKEND",
     "WBM_SPARSE",
     "OMP_PDE_GPU",
     "OMP_PDE_GPU_PRECISION",
     "OMP_SPH_GPU",
     "OMP_RASTER",
-    "OMP_THREADS_OVERRIDE",
+    "OMP_THREADS",
     "OMP_NUM_THREADS",
     "OMP_PERF_CORES",
     "OMP_USE_EFFICIENCY_CORES",
@@ -402,7 +401,7 @@ fn probe_host() -> Host {
 fn probe_threads() -> Threads {
     let hw = crate::exec::hardware_settings();
     let overrides = [
-        "OMP_THREADS_OVERRIDE",
+        "OMP_THREADS",
         "OMP_SPARSE_PAR_THREADS",
         "OMP_OPT_THREADS",
         "OMP_PERF_CORES",
@@ -784,7 +783,8 @@ fn probe_env() -> EnvInfo {
         })
         .collect();
     set.sort_by(|a, b| a.name.cmp(&b.name));
-    EnvInfo { set, unknown: Vec::new(), deprecated_in_use: Vec::new() }
+    let deprecated_in_use = set.iter().filter(|e| omp_env::find_alias(&e.name).is_some()).map(|e| e.name.clone()).collect();
+    EnvInfo { set, unknown: Vec::new(), deprecated_in_use }
 }
 
 /// Everything `omp-core` can probe itself. The groups `gpu_render` and `oidn` and `gpu_adapters` are added by

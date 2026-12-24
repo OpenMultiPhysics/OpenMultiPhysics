@@ -1,15 +1,16 @@
 //! The environment variables of OpenMultiPhysics, in one table.
 //!
 //! Every variable that the program, its helpers, the build scripts or the tooling read is an entry of [`VARS`]
-//! ([`table`]): name, scope, kind, group, purpose, default and documentation class. Old names of renamed or merged
-//! variables are entries of [`ALIASES`] with the release in which they start to warn and the release in which they stop
-//! being read. The crate has no dependency besides `std`, so helper processes and build scripts can use it.
+//! ([`table`]): name, scope, kind, group, purpose, default and documentation class. Old names of renamed variables are
+//! entries of [`ALIASES`]: an old name is never read, and when it is set the program warns once per process (on standard
+//! error) that it is ignored and names the variable to use. The crate has no dependency besides `std`, so helper processes
+//! and build scripts can use it.
 //!
-//! * [`Reader`] (and the free functions [`get`], [`flag`], [`int`], [`path`], [`is_set`]) read a variable by its entry:
-//!   the canonical name first, then its aliases; reading by an alias works and warns once per process. The reads are
-//!   recorded as names and set / unset only, never as values, so a secret is never held ([`snapshot`]).
+//! * [`Reader`] (and the free functions [`get`], [`flag`], [`int`], [`path`], [`is_set`] and the by-name forms [`value`],
+//!   [`value_os`], [`present`]) read a variable by its entry. The reads are recorded as names and set / unset only, never
+//!   as values, so a secret is never held ([`snapshot`]).
 //! * [`scan::scan_process_env`] compares the process environment with the table: set variables, unknown names with a
-//!   suggestion, aliases in use.
+//!   suggestion, old names in use.
 //! * [`build`] reads a variable from a build script and prints the matching `cargo:rerun-if-env-changed` lines.
 //!
 //! The `OMP_` prefix is also the prefix of the OpenMP standard. The names of the standard ([`EXTERNAL_STANDARD`]) are
@@ -22,8 +23,8 @@ pub mod access;
 pub mod scan;
 mod table;
 
-pub use access::{Found, ReadRecord, Reader};
-pub use scan::{Deprecated, EnvScan, Unknown, scan_names, scan_process_env, suggest};
+pub use access::{ReadRecord, Reader};
+pub use scan::{EnvScan, OldName, Unknown, scan_names, scan_process_env, suggest};
 pub use table::{ALIASES, VARS};
 
 /// Where a variable is read.
@@ -191,34 +192,24 @@ impl Var {
     }
 }
 
-/// An old name of a renamed or merged variable. Reading by the old name keeps working; from release `since` it warns once
-/// per process, from release `removed` it is no longer read. An empty `removed` means the name is kept for good.
+/// An old name of a renamed variable. It is not read any more: when it is set, the program warns once per process that it
+/// is ignored and names the variable to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Alias {
     pub name: &'static str,
     pub canonical: &'static str,
-    pub since: &'static str,
-    pub removed: &'static str,
 }
 
-pub const fn alias(name: &'static str, canonical: &'static str, since: &'static str, removed: &'static str) -> Alias {
-    Alias { name, canonical, since, removed }
+pub const fn alias(name: &'static str, canonical: &'static str) -> Alias {
+    Alias { name, canonical }
 }
 
 impl Alias {
-    /// Whether the old name is deprecated in release `current` (`MAJOR.MINOR[.PATCH]`).
-    pub fn deprecated_in(&self, current: &str) -> bool {
-        !self.removed.is_empty() && version_at_least(current, self.since)
-    }
-
-    /// Whether the old name is no longer read in release `current`.
-    pub fn removed_in(&self, current: &str) -> bool {
-        !self.removed.is_empty() && version_at_least(current, self.removed)
+    /// The warning given once per process when the old name is set.
+    pub fn warning(&self) -> String {
+        format!("omp: {} is an old name and its value is ignored; use {}", self.name, self.canonical)
     }
 }
-
-/// Names that were removed and are kept to give a message: `(name, release removed, replacement)`.
-pub const REMOVED: &[(&str, &str, &str)] = &[];
 
 /// The OpenMP standard variables. The OpenMP runtimes inside the process (Chrono Multicore, the Intel OpenMP runtime next to
 /// oneMKL, `libomp`) read them. No entry of [`VARS`] may carry one of these names.
@@ -260,11 +251,10 @@ pub fn find_alias(name: &str) -> Option<&'static Alias> {
     ALIASES.iter().find(|a| a.name == name)
 }
 
-/// Whether `name` is an entry, an alias, a removed name or an OpenMP standard name.
+/// Whether `name` is an entry, an old name or an OpenMP standard name.
 pub fn is_known(name: &str) -> bool {
     find(name).is_some()
         || find_alias(name).is_some()
-        || REMOVED.iter().any(|(n, _, _)| *n == name)
         || EXTERNAL_STANDARD.contains(&name)
 }
 
@@ -273,21 +263,29 @@ pub fn parse_flag(value: Option<&str>) -> bool {
     value.is_some_and(|v| ["1", "true", "yes", "on"].iter().any(|t| v.trim().eq_ignore_ascii_case(t)))
 }
 
-/// `current >= wanted`, comparing the first two numeric parts (`MAJOR.MINOR`); a part that is not a number counts as 0.
-pub fn version_at_least(current: &str, wanted: &str) -> bool {
-    fn parts(s: &str) -> (u64, u64) {
-        let mut it = s.trim().trim_start_matches('v').split('.').map(|p| {
-            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse::<u64>().unwrap_or(0)
-        });
-        (it.next().unwrap_or(0), it.next().unwrap_or(0))
-    }
-    parts(current) >= parts(wanted)
-}
-
 // ---- reading through the process-wide reader ----
 
-/// The value of `var`: the canonical name first, then its aliases. Records the read.
+/// The entry of `name`; panics for a name that is not an entry (a typo; the test that walks the source finds it).
+pub fn var(name: &str) -> &'static Var {
+    find(name).unwrap_or_else(|| panic!("{name} is not an entry of the omp-env table"))
+}
+
+/// The value of the entry `name` (see [`get`]).
+pub fn value(name: &str) -> Option<String> {
+    get(var(name))
+}
+
+/// The value of the entry `name` without a conversion to text, for paths that are not valid UTF-8.
+pub fn value_os(name: &str) -> Option<std::ffi::OsString> {
+    Reader::process().get_os(var(name))
+}
+
+/// Whether the entry `name` is set at all, even to an empty value (see [`is_set`]).
+pub fn present(name: &str) -> bool {
+    is_set(var(name))
+}
+
+/// The value of `var`, read by its own name only (an old name that is set gives the warning). Records the read.
 pub fn get(var: &Var) -> Option<String> {
     Reader::process().get(var)
 }
@@ -320,7 +318,7 @@ pub fn snapshot() -> Vec<ReadRecord> {
 pub mod build {
     use super::{Reader, Var};
 
-    /// The value of `var` (canonical name first, then aliases), after printing `cargo:rerun-if-env-changed` for the name
+    /// The value of `var`, after printing `cargo:rerun-if-env-changed` for the name
     /// and every alias, so the list of names a build script watches is the list it reads.
     pub fn get(var: &Var) -> Option<String> {
         watch(var);

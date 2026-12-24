@@ -46,9 +46,6 @@ fn aliases_point_at_entries_and_are_not_entries() {
         assert_ne!(a.name, a.canonical);
         assert!(names.insert(a.name), "alias {} is listed twice", a.name);
         assert!(find_alias(a.canonical).is_none(), "{} is an alias and a target (chain)", a.canonical);
-        if !a.removed.is_empty() {
-            assert!(version_at_least(a.removed, a.since), "alias {} is removed before it is deprecated", a.name);
-        }
     }
     for w in ALIASES.windows(2) {
         assert!(w[0].name < w[1].name, "aliases are sorted by name: {} / {}", w[0].name, w[1].name);
@@ -115,46 +112,60 @@ fn child_scrub_list_is_the_one_of_the_spawn_sites() {
 }
 
 #[test]
-fn an_alias_read_warns_once_and_works_as_before() {
+fn an_old_name_is_ignored_and_warns_once() {
     let (log, warn) = collector();
-    let r = Reader::from_pairs(&[("WBM_SPARSE", "faer")], "0.8.0", warn);
-    let v = var("OMP_LINALG_BACKEND");
-    let found = r.lookup(v).expect("the old name still works");
-    assert_eq!((found.value.as_str(), found.read_as, found.via_alias), ("faer", "WBM_SPARSE", true));
-    assert_eq!(r.get(v).as_deref(), Some("faer"));
-    assert_eq!(r.get(v).as_deref(), Some("faer"));
+    let r = Reader::from_pairs(&[("OMP_CERTIFY_KEY", "k")], warn);
+    let v = var("OMP_ATTEST_KEY");
+    assert_eq!(r.get(v), None, "the value of an old name is never used");
+    assert_eq!(r.get(v), None);
+    assert!(!r.is_set(v));
     let log = log.lock().unwrap();
-    assert_eq!(log.len(), 1, "one warning per process, got {log:?}");
-    assert!(log[0].contains("WBM_SPARSE is deprecated since 0.8 and will be ignored from 0.10; use OMP_LINALG_BACKEND"));
+    assert_eq!(log.len(), 1, "one warning per process and old name, got {log:?}");
+    assert_eq!(log[0], "omp: OMP_CERTIFY_KEY is an old name and its value is ignored; use OMP_ATTEST_KEY");
 }
 
 #[test]
-fn an_alias_is_silent_before_its_release() {
+fn the_canonical_name_is_used_and_the_old_name_still_warns() {
     let (log, warn) = collector();
-    let r = Reader::from_pairs(&[("OMP_THREADS_OVERRIDE", "6")], "0.7.1", warn);
-    assert_eq!(r.int(var("OMP_THREADS")), Some(6));
-    assert!(log.lock().unwrap().is_empty(), "no warning before the deprecation release");
+    let r = Reader::from_pairs(&[("OMP_ATTEST_KEY", "new"), ("OMP_CERTIFY_KEY", "old")], warn);
+    assert_eq!(r.get(var("OMP_ATTEST_KEY")).as_deref(), Some("new"));
+    assert_eq!(log.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn the_canonical_name_wins_when_an_alias_differs() {
+fn each_old_name_warns_separately_and_nothing_warns_without_one() {
     let (log, warn) = collector();
-    let r = Reader::from_pairs(
-        &[("OMP_LINALG_BACKEND", "mkl"), ("OMP_PDE_BACKEND", "faer"), ("WBM_SPARSE", "mkl")],
-        "0.8.0",
-        warn,
-    );
-    let v = var("OMP_LINALG_BACKEND");
-    let found = r.lookup(v).unwrap();
-    assert_eq!((found.value.as_str(), found.via_alias), ("mkl", false));
+    let r = Reader::from_pairs(&[("WBM_TIMING", "1"), ("OMP_WBM_SELFTEST", "1")], warn);
+    assert!(!r.is_set(var("OMP_WBM_TIMING")));
+    assert!(r.is_set(var("OMP_WBM_SELFTEST")));
+    assert!(!r.is_set(var("OMP_NO_MKL")));
     let log = log.lock().unwrap();
-    assert_eq!(log.len(), 1, "only the alias with a different value is reported: {log:?}");
-    assert!(log[0].contains("OMP_PDE_BACKEND") && log[0].contains("OMP_LINALG_BACKEND is used"));
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("WBM_TIMING") && log[0].contains("OMP_WBM_TIMING"));
+}
+
+#[test]
+fn an_alias_warning_names_the_current_variable() {
+    for a in ALIASES {
+        let w = a.warning();
+        assert!(w.starts_with("omp: ") && w.contains(a.name) && w.ends_with(a.canonical), "{w}");
+        assert!(w.contains("ignored"));
+    }
+}
+
+#[test]
+fn by_name_functions_agree_with_the_table() {
+    let name = "OMP_NO_SUCH_VARIABLE_IN_THE_ENVIRONMENT";
+    assert!(find(name).is_none());
+    assert_eq!(super::var("OMP_NO_MKL").name, "OMP_NO_MKL");
+    assert_eq!(present(name), false);
+    assert_eq!(value(name), None);
+    assert_eq!(value_os(name), None);
 }
 
 #[test]
 fn flag_parses_the_documented_spellings() {
-    let reader = |val: &str| Reader::from_pairs(&[("OMP_ALLOW_CAD_SCRIPTS", val)], "0.7.1", |_| {});
+    let reader = |val: &str| Reader::from_pairs(&[("OMP_ALLOW_CAD_SCRIPTS", val)], |_| {});
     let v = var("OMP_ALLOW_CAD_SCRIPTS");
     for on in ["1", "true", "TRUE", "yes", "On", " 1 "] {
         assert!(reader(on).flag(v), "{on:?} is on");
@@ -166,13 +177,13 @@ fn flag_parses_the_documented_spellings() {
     }
     assert!(!parse_flag(None));
     // a presence variable is on for any value
-    let p = Reader::from_pairs(&[("OMP_AUTORUN", "0")], "0.7.1", |_| {});
+    let p = Reader::from_pairs(&[("OMP_AUTORUN", "0")], |_| {});
     assert!(p.is_set(var("OMP_AUTORUN")));
 }
 
 #[test]
 fn path_treats_an_empty_value_as_unset() {
-    let r = Reader::from_pairs(&[("OMP_CONFIG_DIR", ""), ("OMP_FMU_DIR", "/x/y")], "0.7.1", |_| {});
+    let r = Reader::from_pairs(&[("OMP_CONFIG_DIR", ""), ("OMP_FMU_DIR", "/x/y")], |_| {});
     assert_eq!(r.path(var("OMP_CONFIG_DIR")), None);
     assert_eq!(r.path(var("OMP_FMU_DIR")), Some(std::path::PathBuf::from("/x/y")));
 }
@@ -181,15 +192,14 @@ fn path_treats_an_empty_value_as_unset() {
 fn secrets_never_appear_in_the_snapshot() {
     let r = Reader::from_pairs(
         &[("OMP_MCP_TOKEN", "hunter2-secret"), ("OMP_CERTIFY_KEY", "old-secret-key")],
-        "0.8.0",
         |_| {},
     );
     assert_eq!(r.get(var("OMP_MCP_TOKEN")).as_deref(), Some("hunter2-secret"), "the caller still gets the value");
-    assert_eq!(r.get(var("OMP_ATTEST_KEY")).as_deref(), Some("old-secret-key"));
+    assert_eq!(r.get(var("OMP_ATTEST_KEY")), None, "an old name is ignored");
     let text = format!("{:?}", r.snapshot());
     assert!(!text.contains("hunter2") && !text.contains("secret-key"), "snapshot leaks a value: {text}");
     let rec = r.snapshot().into_iter().find(|x| x.name == "OMP_ATTEST_KEY").unwrap();
-    assert!(rec.present && rec.via_alias && rec.read_as == "OMP_CERTIFY_KEY" && rec.count == 1);
+    assert!(!rec.present && rec.old_name_set && rec.count == 1);
 }
 
 #[test]
@@ -203,7 +213,7 @@ fn scan_finds_an_unknown_name_and_suggests_the_right_one() {
         "WBM_SPARSE",
         "OMP_REQUIRE_CANTERA",
     ];
-    let scan = scan_names(names, "0.8.0", &[]);
+    let scan = scan_names(names, &[]);
     let unknown: Vec<(&str, Option<&str>)> =
         scan.unknown.iter().map(|u| (u.name.as_str(), u.suggestion.as_deref())).collect();
     assert_eq!(
@@ -216,28 +226,29 @@ fn scan_finds_an_unknown_name_and_suggests_the_right_one() {
     );
     assert_eq!(scan.external_standard, ["OMP_NUM_THREADS"], "an OpenMP standard name is never unknown");
     let set: Vec<&str> = scan.set.iter().map(|v| v.name).collect();
-    assert_eq!(set, ["OMP_LINALG_BACKEND", "OMP_RENDERER", "OMP_REQUIRE_CANTERA", "OMP_THREADS"]);
-    let old: Vec<&str> = scan.deprecated_in_use.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(old, ["OMP_NUM_THREADS", "WBM_SPARSE"]);
-    let d = &scan.deprecated_in_use[1];
-    assert_eq!((d.replacement, d.active), ("OMP_LINALG_BACKEND", true));
-    assert!(d.message().contains("deprecated since 0.8, ignored from 0.10"));
+    assert_eq!(set, ["OMP_RENDERER", "OMP_REQUIRE_CANTERA", "WBM_SPARSE"]);
+    assert!(scan.old_names_in_use.is_empty());
 }
 
 #[test]
-fn scan_before_the_release_lists_old_names_without_calling_them_deprecated() {
-    let scan = scan_names(["OMP_THREADS_OVERRIDE"], "0.7.1", &[]);
+fn scan_lists_old_names_as_ignored_and_not_as_set() {
+    let scan = scan_names(["OMP_THREADS_OVERRIDE", "WBM_RENDERER"], &[]);
     assert!(scan.unknown.is_empty());
-    assert!(!scan.deprecated_in_use[0].active);
-    assert!(scan.deprecated_in_use[0].message().contains("will be deprecated in 0.8"));
+    assert!(scan.set.is_empty(), "an ignored name is not a set variable");
+    let old: Vec<(&str, &str)> = scan.old_names_in_use.iter().map(|o| (o.name.as_str(), o.replacement)).collect();
+    assert_eq!(old, [("OMP_THREADS_OVERRIDE", "OMP_THREADS"), ("WBM_RENDERER", "OMP_RENDERER")]);
+    assert_eq!(
+        scan.old_names_in_use[0].message(),
+        "OMP_THREADS_OVERRIDE is an old name and its value is ignored; use OMP_THREADS"
+    );
 }
 
 #[test]
 fn scan_accepts_derived_names_and_offers_them_as_suggestions() {
     let extra = vec!["OMP_REQUIRE_SPARSE_REAL".to_string()];
-    let ok = scan_names(["OMP_REQUIRE_SPARSE_REAL"], "0.8.0", &extra);
+    let ok = scan_names(["OMP_REQUIRE_SPARSE_REAL"], &extra);
     assert!(ok.unknown.is_empty());
-    let typo = scan_names(["OMP_REQUIRE_SPARSE_REEL"], "0.8.0", &extra);
+    let typo = scan_names(["OMP_REQUIRE_SPARSE_REEL"], &extra);
     assert_eq!(typo.unknown[0].suggestion.as_deref(), Some("OMP_REQUIRE_SPARSE_REAL"));
 }
 
@@ -254,15 +265,6 @@ fn distance_counts_single_edits() {
 fn known_names_cover_entries_aliases_and_the_standard() {
     assert!(is_known("OMP_RENDERER") && is_known("WBM_RENDERER") && is_known("OMP_NUM_THREADS"));
     assert!(!is_known("OMP_RENDERERS"));
-}
-
-#[test]
-fn versions_compare_by_major_and_minor() {
-    assert!(version_at_least("0.8.0", "0.8"));
-    assert!(version_at_least("0.10.1", "0.8"));
-    assert!(!version_at_least("0.7.9", "0.8"));
-    assert!(version_at_least("v1.0", "0.10"));
-    assert!(!version_at_least("garbage", "0.1"));
 }
 
 #[test]

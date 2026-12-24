@@ -1,7 +1,7 @@
 //! Comparing an environment with the table: which names are set, which are unknown (with the nearest known name), which
 //! old names are in use.
 
-use crate::{ALIASES, Alias, EXTERNAL_STANDARD, REMOVED, VARS, Var, find, find_alias};
+use crate::{ALIASES, EXTERNAL_STANDARD, VARS, Var, find, find_alias};
 use std::collections::BTreeSet;
 
 /// Only names with these prefixes are checked: the variables of other programs are none of our business.
@@ -15,27 +15,22 @@ pub struct Unknown {
     pub suggestion: Option<String>,
 }
 
-/// A set name that is an old name of another variable.
+/// A set name that is an old name of another variable: it is ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Deprecated {
+pub struct OldName {
     pub name: String,
+    /// the variable to use
     pub replacement: &'static str,
-    pub since: &'static str,
-    /// empty when the name is kept for good
-    pub removed: &'static str,
-    /// the release given to the scan has reached `since`
-    pub active: bool,
 }
 
 /// The result of a scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnvScan {
-    /// canonical names of the entries that are set (directly or by an alias), sorted
+    /// the entries that are set under their own name, sorted
     pub set: Vec<&'static Var>,
     pub unknown: Vec<Unknown>,
-    pub deprecated_in_use: Vec<Deprecated>,
-    /// names of removed variables that are set, with the release and the replacement
-    pub removed_in_use: Vec<(String, &'static str, &'static str)>,
+    /// old names that are set; their values are ignored
+    pub old_names_in_use: Vec<OldName>,
     /// OpenMP standard names that are set (never reported as unknown)
     pub external_standard: Vec<String>,
 }
@@ -79,9 +74,8 @@ fn checked(name: &str) -> bool {
 }
 
 /// Scans a list of variable names. `extra_known` are names derived at run time that are valid although they are not
-/// entries (for example `OMP_REQUIRE_<capability id>`); they are never unknown and are offered as suggestions. `current`
-/// is the release that decides whether an old name already counts as deprecated.
-pub fn scan_names<I, S>(names: I, current: &str, extra_known: &[String]) -> EnvScan
+/// entries (for example `OMP_REQUIRE_<capability id>`); they are never unknown and are offered as suggestions.
+pub fn scan_names<I, S>(names: I, extra_known: &[String]) -> EnvScan
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -101,12 +95,7 @@ where
         if let Some(v) = find(name) {
             set.insert(v.name);
         } else if let Some(a) = find_alias(name) {
-            record_alias(&mut scan, name, a, current);
-            if find(a.canonical).is_some() {
-                set.insert(a.canonical);
-            }
-        } else if let Some(&(_, rel, with)) = REMOVED.iter().find(|(n2, _, _)| *n2 == name) {
-            scan.removed_in_use.push((name.to_string(), rel, with));
+            scan.old_names_in_use.push(OldName { name: name.to_string(), replacement: a.canonical });
         } else if external || extra_known.iter().any(|k| k == name) {
             // an OpenMP standard name, or a name derived at run time: valid
         } else {
@@ -115,25 +104,15 @@ where
     }
     scan.set = set.into_iter().filter_map(find).collect();
     scan.unknown.sort_by(|a, b| a.name.cmp(&b.name));
-    scan.deprecated_in_use.sort_by(|a, b| a.name.cmp(&b.name));
+    scan.old_names_in_use.sort_by(|a, b| a.name.cmp(&b.name));
     scan.external_standard.sort();
     scan
-}
-
-fn record_alias(scan: &mut EnvScan, name: &str, a: &'static Alias, current: &str) {
-    scan.deprecated_in_use.push(Deprecated {
-        name: name.to_string(),
-        replacement: a.canonical,
-        since: a.since,
-        removed: a.removed,
-        active: a.deprecated_in(current),
-    });
 }
 
 /// Scans the environment of this process.
 pub fn scan_process_env(extra_known: &[String]) -> EnvScan {
     let names: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
-    scan_names(names, crate::CURRENT_VERSION, extra_known)
+    scan_names(names, extra_known)
 }
 
 impl Unknown {
@@ -146,16 +125,9 @@ impl Unknown {
     }
 }
 
-impl Deprecated {
-    /// `OMP_OLD is an old name of OMP_NEW (deprecated since 0.8, read until 0.10)`
+impl OldName {
+    /// `OMP_OLD is an old name and its value is ignored; use OMP_NEW`
     pub fn message(&self) -> String {
-        let tail = if self.removed.is_empty() {
-            "kept for good".to_string()
-        } else if self.active {
-            format!("deprecated since {}, ignored from {}", self.since, self.removed)
-        } else {
-            format!("will be deprecated in {}, ignored from {}", self.since, self.removed)
-        };
-        format!("{} is an old name of {} ({tail})", self.name, self.replacement)
+        format!("{} is an old name and its value is ignored; use {}", self.name, self.replacement)
     }
 }

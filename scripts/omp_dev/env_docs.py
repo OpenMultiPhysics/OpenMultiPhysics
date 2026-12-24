@@ -30,7 +30,7 @@ ENTRY = re.compile(
     + STRING.replace('(', '(?P<purpose>', 1)
     + r"\)(?P<tail>.*),\s*$"
 )
-ALIAS = re.compile(r'^\s+alias\("([A-Z0-9_]+)",\s*"([A-Z0-9_]+)",\s*"([^"]*)",\s*"([^"]*)"\),\s*$')
+ALIAS = re.compile(r'^\s+alias\("([A-Z0-9_]+)",\s*"([A-Z0-9_]+)"\),\s*$')
 KIND_WORD = {"Flag": "flag", "Presence": "presence", "Int": "integer", "Float": "number", "Str": "text", "Path": "path",
              "Secret": "secret", "Url": "url"}
 
@@ -60,7 +60,7 @@ def parse_table(text: str) -> tuple[list[dict], list[dict]]:
             continue
         a = ALIAS.match(line)
         if a:
-            aliases.append({"name": a.group(1), "canonical": a.group(2), "since": a.group(3), "removed": a.group(4)})
+            aliases.append({"name": a.group(1), "canonical": a.group(2)})
     return entries, aliases
 
 
@@ -86,8 +86,7 @@ def block(entries: list[dict], aliases: list[dict], by_scope: bool) -> str:
             purpose = e["purpose"]
             if old.get(e["name"]):
                 names = ", ".join(f"`{a['name']}`" for a in old[e["name"]])
-                since = old[e["name"]][0]["since"]
-                purpose += f" Old name{'s' if len(old[e['name']]) > 1 else ''}: {names} (still read; deprecated from release {since})."
+                purpose += f" Old name{'s' if len(old[e['name']]) > 1 else ''}: {names} (ignored, with a warning that names this variable)."
             default = "" if e["secret"] else e["default"]
             out.append(f"| `{e['name']}` | {cell(e['kind'])} | {cell(default)} | {cell(purpose)} |")
         out.append("")

@@ -191,16 +191,13 @@ fn the_openmp_standard_list_is_the_same_in_both_places() {
 #[test]
 fn the_names_whose_values_may_be_reported_are_marked_in_the_table() {
     use std::collections::BTreeSet;
+    // an OpenMP standard name (OMP_NUM_THREADS) is not an entry; an old name is never listed (its value is ignored)
     let listed: BTreeSet<&str> = omp::capabilities::PUBLIC_VALUE_VARS
         .iter()
+        .filter(|n| !omp_env::EXTERNAL_STANDARD.contains(*n))
         .map(|n| {
-            if let Some(v) = omp_env::find(n) {
-                v.name
-            } else if let Some(a) = omp_env::find_alias(n) {
-                a.canonical
-            } else {
-                panic!("{n} is in PUBLIC_VALUE_VARS but not in the registry")
-            }
+            assert!(omp_env::find_alias(n).is_none(), "{n} is an old name and cannot be a public value");
+            omp_env::find(n).unwrap_or_else(|| panic!("{n} is in PUBLIC_VALUE_VARS but not in the registry")).name
         })
         .collect();
     let marked: BTreeSet<&str> = omp_env::VARS.iter().filter(|v| v.public_value).map(|v| v.name).collect();

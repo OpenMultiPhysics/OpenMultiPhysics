@@ -15,6 +15,17 @@
 //! profile (`Parabolic inlet / pressure outlet`: the product of the two parabolas across the walled axes, unit mean,
 //! peak 2.25 U_mean = 0.45 m/s) and a pressure outlet, run for 25 s (2 flow-through times of the mean velocity) so
 //! that the last quarter is steady.
+//! The lattice has K cells across the channel height plus one wall row on each side, so that the fluid is H wide
+//! exactly, and the cylinder has interpolated walls (the default). Two resolutions are run, K = 41 and K = 82 (10 and
+//! 20 cells per diameter), for which the cylinder is symmetric on the lattice. Observed (precise walls / staircase):
+//!   K      C_D error          C_L (published 0.009401)   dp error
+//!   41     +4.8 % / +8.1 %    0.01351 / 0.01673          -0.2 % / -3.8 %
+//!   82     +2.5 % / +4.3 %    0.01007 / 0.01087          +2.1 % / +2.2 %
+//! and with precise walls at K = 49, 57, 66 (run once): C_D +3.6, +3.2, +2.8 %. The lift is 0.15 % of the drag; at
+//! K = 57 and 66, where the cylinder axis is not on a symmetry point of the lattice, the discrete shape is not
+//! symmetric and the lift is -0.027 and +0.057 (up to 0.8 % of the drag) while the drag stays on the trend, so the lift
+//! is only compared at the two symmetric resolutions. The former model (200 x 33 x 33 cells for the 0.41 m section, so
+//! that the wall positions were off by a fraction of a cell, 8 cells per diameter) gave C_D +9.7 % with staircase walls.
 //! Gated on `require_lbm()` and `skip_if_slow`.
 //!
 //! Reference provenance:
@@ -45,19 +56,19 @@ fn load_dataset() -> Cyl3dDataset {
     cross_solver::parse_typed("cylinder_3d", include_str!("data/cylinder_3d.json"))
 }
 
-#[test]
-fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
-    if skip_if_slow("cylinder_3d (DFG 3D-1Z 3D LBM)") || !require_lbm() {
-        return;
-    }
-    let data = load_dataset();
-    let s3d = &data.steady_re20_3d1z;
-
-    let (l, h, d) = (2.5, 0.41, 0.10);
+/// (C_D, C_L, dp [Pa]) of the 3D-1Z case with `k` cells across the channel height.
+fn run_3d1z(s3d: &Steady3dRef, k: i64) -> (f64, f64, f64) {
+    let (h, d) = (0.41, 0.10);
+    // K cells across the channel height, so that the fluid between the two wall rows is H wide exactly; the length is
+    // the whole number of cells nearest to 2.5 m (the cylinder keeps its 0.50 m from the inlet).
+    let dx = h / k as f64;
+    let nx = (2.5 / dx).round() as i64;
+    let l = nx as f64 * dx;
+    let hd = h + 2.0 * dx;
     let (rho, nu, u_mean) = (1.0, 1e-3, s3d.u_mean_m_s);
 
     // Build 3D square channel with 0.41 x 0.41 m cross-section, length 2.5 m, no-slip y/z walls,
-    // cylinder at x = -0.75 (0.50 m from inlet x = -1.25 m), y = -0.005 m (0.20 m from bottom y = -0.205 m).
+    // cylinder 0.50 m from the inlet, y = -0.005 m (0.20 m from the bottom wall at y = -0.205 m).
     let mut bld = B::new("DFG 3D-1Z cylinder Re=20", "");
     let dom = bld.add(
         "cfd_domain",
@@ -66,7 +77,7 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
         0.0,
         &[
             ("dim", ch("3D (D3Q19)")),
-            ("cells", i(200)), // dx = 0.0125 m -> 8 cells/D, 33 x 33 cross-section
+            ("cells", i(nx)), // dx = 0.0125 m -> 8 cells/D, 33 x 33 cross-section
             ("fluid", ch("Custom")),
             ("rho", n(rho)),
             ("nu", n(nu)),
@@ -81,7 +92,7 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
             ("vol_cells", i(0)),
         ],
     );
-    bld.set_geom(dom, box_asset("Channel3D", [0.0; 3], [l, h, h], [0.0; 3]));
+    bld.set_geom(dom, box_asset("Channel3D", [0.0; 3], [l, hd, hd], [0.0; 3]));
     let cyl = bld.add("cfd_body", "Cylinder", 100.0, 0.0, &[("source", ch("Geometry asset"))]);
     bld.set_geom(
         cyl,
@@ -90,7 +101,7 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
     bld.con(cyl, "domain", dom, "objects");
     // Pressure drop probes on the centre line z = 0 (mid height) and y = -0.005 (cylinder axis), at the front and rear
     // stagnation points of the benchmark (x = 0.45 and 0.55 m from the inlet, domain centre at x = 1.25 m). The probes sit
-    // 0.005 m outside the cylinder surface (0.4 cell) so that they are in fluid cells of the staircase voxelisation.
+    // 0.005 m outside the cylinder surface (half a cell at K = 41, one cell at K = 82) so that they are in fluid cells.
     let p_front = bld.add("cfd_probe", "FrontProbe", 100.0, 60.0, &[("pos", v3(-0.5 * l + 0.45 - 0.005, -0.005, 0.0))]);
     let p_back = bld.add("cfd_probe", "BackProbe", 100.0, 120.0, &[("pos", v3(-0.5 * l + 0.55 + 0.005, -0.005, 0.0))]);
     bld.con(p_front, "domain", dom, "objects");
@@ -115,38 +126,55 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
     let cd = fx_mean / q_ref;
     let cl = fy_mean / q_ref;
 
-    println!(
-        "DFG 3D-1Z (Re=20, 200x33x33 D3Q19): OMP C_D={cd:.4} (FeatFlow/CFX/OpenFOAM {:.4}, err {:.1}%), \
-         C_L={cl:.5} (ref {:.6})",
-        s3d.ref_cd,
-        100.0 * rel(cd, s3d.ref_cd),
-        s3d.ref_cl,
-    );
-
     // Pressure drop between the stagnation probes (time average of the last quarter, like the forces).
     let pf = channel(&r, "FrontProbe", "gauge pressure");
     let pb = channel(&r, "BackProbe", "gauge pressure");
     let m0 = pf.len() * 3 / 4;
     let dp = (pf[m0..].iter().sum::<f64>() - pb[m0..].iter().sum::<f64>()) / (pf.len() - m0) as f64;
-    measure("cd", cd, s3d.ref_cd);
-    measure("cl", cl, s3d.ref_cl);
-    measure("dp_pa", dp, s3d.ref_dp_pa);
-
-    // Observed with the published inlet profile: C_D +9.7 % (6.786 vs 6.185), C_L 0.0222 (0.0128 above the published
-    // 0.0094), dp +6.7 % (0.182 vs 0.171 Pa). The uniform inlet of the earlier run gave -13.6 %, +0.034 and -33 %; the
-    // entry-length mismatch is gone. Limits are about 1.5x the observed deviation.
-    // C_D: 15 %. The remainder is the 8 cells per diameter staircase voxelisation and the finite lattice Mach number.
-    assert!(
-        rel(cd, s3d.ref_cd) < 0.15,
-        "DFG 3D-1Z C_D = {cd:.4} vs FeatFlow/CFX/OpenFOAM {:.4}",
-        s3d.ref_cd
+    println!(
+        "DFG 3D-1Z (Re=20, D3Q19, {k} cells across H): OMP C_D={cd:.4} (FeatFlow/CFX/OpenFOAM {:.4}, err {:.1}%), \
+         C_L={cl:.5} (ref {:.6}), dp={dp:.4} Pa (ref {:.4})",
+        s3d.ref_cd,
+        100.0 * rel(cd, s3d.ref_cd),
+        s3d.ref_cl,
+        s3d.ref_dp_pa,
     );
-    // C_L is the small asymmetry of the off-centre cylinder (published 0.009401, 0.15 % of C_D). Its sensitivity to the
-    // offset is about 0.0094 / 0.005 m = 1.9 per metre; the 8-cell staircase puts the axis within half a cell (6 mm)
-    // of the intended position, which is up to 0.012, and the bounce-back wall position adds a similar amount.
-    // The band is absolute, 0.02 (1.6x the 0.0128 observed, 0.3 % of C_D).
-    assert!((cl - s3d.ref_cl).abs() < 0.02, "DFG 3D-1Z C_L = {cl:.5} vs published {:.6}", s3d.ref_cl);
-    // Pressure drop between the stagnation points: 10 % (probe offset 0.4 cell from the surface, staircase body, lattice
-    // pressure noise).
-    assert!(rel(dp, s3d.ref_dp_pa) < 0.10, "DFG 3D-1Z dp = {dp:.4} Pa vs published {:.4} Pa", s3d.ref_dp_pa);
+    (cd, cl, dp)
+}
+
+#[test]
+fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
+    if skip_if_slow("cylinder_3d (DFG 3D-1Z 3D LBM)") || !require_lbm() {
+        return;
+    }
+    let data = load_dataset();
+    let s3d = &data.steady_re20_3d1z;
+    // (cells across H, C_D limit, absolute C_L band, dp limit). Observed: C_D +4.8 % and +2.5 %, C_L 0.0041 and 0.0007
+    // above the published value, dp -0.2 % and +2.1 %; the limits are 1.5 to 2 times the observed deviations (dp: 4 % at
+    // both, the probes sit 5 mm outside the surface and read the nearest cell).
+    let mut cd_err = vec![];
+    for (k, cd_tol, cl_band, dp_tol) in [(41_i64, 0.07, 0.008, 0.04), (82, 0.04, 0.003, 0.04)] {
+        let (cd, cl, dp) = run_3d1z(s3d, k);
+        measure(&format!("cd_{k}_cells"), cd, s3d.ref_cd);
+        measure(&format!("cl_{k}_cells"), cl, s3d.ref_cl);
+        measure(&format!("dp_pa_{k}_cells"), dp, s3d.ref_dp_pa);
+        assert!(
+            rel(cd, s3d.ref_cd) < cd_tol,
+            "DFG 3D-1Z C_D = {cd:.4} vs FeatFlow/CFX/OpenFOAM {:.4} at {k} cells across H",
+            s3d.ref_cd
+        );
+        // C_L is the small asymmetry of the off-centre cylinder (0.15 % of C_D): an absolute band.
+        assert!(
+            (cl - s3d.ref_cl).abs() < cl_band,
+            "DFG 3D-1Z C_L = {cl:.5} vs published {:.6} at {k} cells across H",
+            s3d.ref_cl
+        );
+        assert!(
+            rel(dp, s3d.ref_dp_pa) < dp_tol,
+            "DFG 3D-1Z dp = {dp:.4} Pa vs published {:.4} Pa at {k} cells across H",
+            s3d.ref_dp_pa
+        );
+        cd_err.push(rel(cd, s3d.ref_cd));
+    }
+    assert!(cd_err[1] < cd_err[0], "the C_D deviation must fall with the resolution: {cd_err:?}");
 }

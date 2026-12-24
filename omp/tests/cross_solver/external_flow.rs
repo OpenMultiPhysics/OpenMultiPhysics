@@ -11,7 +11,7 @@
 //!      treatment) on `cases::flat_plate`.
 //! 3. **Fluent / CFX `VMFL023` (2D cylinder vortex shedding at Re = 100; gated on `require_lbm()`)**:
 //!    - Strouhal number: Fluent 0.178, CFX 0.167, literature target 0.165.
-//!    - Checked via `cfd_cylinder_2d` (D2Q9 LBM).
+//!    - Checked with the cylinder of `cfd_cylinder_2d` in a tunnel 64 D high (D2Q9 LBM, 24 cells per diameter).
 //! 4. **Fluent `VMFL036` (sphere drag at Re = 100; gated on `require_lbm()` + `skip_if_slow`)**:
 //!    - Fluent C_D = 1.0875 (target 1.0895). Checked via 3D D3Q19 LBM (`cfd_domain`).
 //!
@@ -255,16 +255,39 @@ fn vmfl023_cylinder_re100_strouhal_lbm() {
     let data = load_dataset();
     let v23 = &data.cases.vmfl023_cylinder_re100;
 
-    let mut p = demo_id("cfd_cylinder_2d");
-    let dom = p.components.iter().find(|c| c.kind == "cfd_domain").unwrap().id;
-    p.set(dom, "cells", i(640));
-    p.set(dom, "frame_px", i(32));
-    p.study.t_end = 8.0;
+    // The comparison values are for a cylinder in an unbounded stream (the target is the unconfined value of the
+    // literature), so the cylinder of the example `cfd_cylinder_2d` (D = 10 mm, U = 0.15 m/s) is put in a tunnel 64 D
+    // high instead of the example's 16 D: with its 1/16 blockage the grid-converged Strouhal number is 0.170.
+    let (d, u_inf) = (0.01, 0.15);
+    let mut bld = B::new("VMFL023 cylinder Re=100", "");
+    let dom = bld.add(
+        "cfd_domain",
+        "Wind tunnel",
+        320.0,
+        260.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("cells", i(1536)), // 40 D x 64 D at 24 cells/D
+            ("u_inf", f(FnSpec::Const { v: u_inf })),
+            ("dir", v3(1.0, 0.0, 0.0)),
+            ("frame_px", i(32)),
+        ],
+    );
+    bld.set_geom(dom, rect_asset("Wind tunnel", [0.0, 0.0], [40.0 * d, 64.0 * d], 0.0));
+    let cyl = bld.add("cfd_body", "Cylinder", 120.0, 100.0, &[("source", ch("Geometry asset"))]);
+    bld.set_geom(cyl, circle_asset("Cylinder", [-10.0 * d, 0.05 * d], 0.5 * d));
+    bld.con(cyl, "domain", dom, "objects");
+    let mut p = bld.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.gravity = [0.0; 3];
+    p.study.t_end = 10.0;
+    p.study.dt = 5e-3;
+    p.study.out_dt = 0.02;
     let r = run(&p, 0);
     let lift = channel(&r, "Cylinder", "lift");
     let n0 = r.time.iter().position(|t| *t >= 4.0).unwrap();
     let per = period(&r.time[n0..], &lift[n0..], r.time[n0]);
-    let st = 0.01 / (per * 0.15);
+    let st = d / (per * u_inf);
     println!(
         "VMFL023 cylinder Re=100: OMP D2Q9 St={st:.4} (CFX {:.3}, Fluent {:.3}, target {:.3})",
         v23.cfx_strouhal, v23.fluent_strouhal, v23.target_strouhal
@@ -272,10 +295,11 @@ fn vmfl023_cylinder_re100_strouhal_lbm() {
     measure("strouhal_vs_cfx", st, v23.cfx_strouhal);
     measure("strouhal_vs_fluent", st, v23.fluent_strouhal);
     measure("strouhal_vs_target", st, v23.target_strouhal);
-    // Observed +0.1 % against CFX (0.167), +1.3 % against the target (0.165) and -6.1 % against Fluent (0.178, not
-    // asserted: the published values themselves spread by 8 %). The shedding period is read from the lift signal after
-    // 4 s, which moves by a fraction of a percent with the lattice noise; limits 1 % (CFX) and 2.5 % (target, 1.9x)
-    // instead of the 10 % and 12 % that covered D/H = 1/16 blockage and the 16-cell staircase.
+    // Observed St 0.1676: +0.4 % against CFX (0.167), +1.6 % against the target (0.165) and -5.8 % against Fluent
+    // (0.178, not asserted: the published values themselves spread by 8 %). The shedding period is read from the lift
+    // signal after 4 s, which moves by a fraction of a percent with the lattice noise; limits 1 % (CFX, 2.6x) and 2.5 %
+    // (target, 1.6x). The example's own tunnel (16 D high) gives 0.1689 at 16 cells/D and 0.1700 when the grid is
+    // refined, 1.1 to 1.8 % above CFX: its blockage, which the staircase wall of the former run happened to offset.
     assert!(rel(st, v23.cfx_strouhal) < 0.01, "St={st:.4} vs CFX {:.3}", v23.cfx_strouhal);
     assert!(rel(st, v23.target_strouhal) < 0.025, "St={st:.4} vs target {:.3}", v23.target_strouhal);
 }
@@ -332,8 +356,9 @@ fn vmfl036_sphere_re100_3d_lbm() {
     );
     measure("sphere_cd_vs_fluent", cd_mean, v36.fluent_cd);
     measure("sphere_cd_vs_target", cd_mean, v36.target_cd);
-    // Observed +16.8 % (Fluent) and +16.6 % (target). The 18 % limit (not widened) is the allowance for the 12 cells/D
-    // staircase voxelisation and the 6D cross-section with a prescribed-velocity far field, which confines the flow like a
-    // slip tunnel (area ratio 2.2 %, a few percent of drag); the two do not explain all of the 17 %.
-    assert!(rel(cd_mean, v36.fluent_cd) < 0.18, "sphere C_D={cd_mean:.4} vs Fluent {:.4}", v36.fluent_cd);
+    // Observed +10.9 % (Fluent) and +10.7 % (target) with interpolated walls (+16.8 % with the staircase wall). The
+    // 15 % limit (1.4x) is the allowance for 12 cells/D and for the 6D cross-section with a prescribed-velocity far
+    // field, which confines the flow like a slip tunnel (area ratio 2.2 %, a few percent of drag); the two do not
+    // explain all of the 11 %.
+    assert!(rel(cd_mean, v36.fluent_cd) < 0.15, "sphere C_D={cd_mean:.4} vs Fluent {:.4}", v36.fluent_cd);
 }

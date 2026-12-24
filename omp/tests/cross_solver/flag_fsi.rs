@@ -181,14 +181,14 @@ fn comsol_oscillating_fsi_turek_hron_fsi3_lbm() {
     let bench = &ds.reference.turek_hron_fsi3;
 
     // Channel centered in OMP coordinates: x in [-L/2, L/2], y in [-H/2, H/2].
-    // Add 2 wall rows in y so the fluid interior matches H = 0.41 m (123 fluid cells at dx = 3.33 mm).
+    // Add 2 wall rows in y so the fluid interior matches H = 0.41 m (164 fluid cells at dx = 2.5 mm).
     let x0 = -0.5 * m.channel_length_m;
     let y0 = -0.5 * m.channel_height_m;
     let cyl_x = x0 + m.cylinder_center_m[0];
     let cyl_y = y0 + m.cylinder_center_m[1];
     let flag_x0 = cyl_x + m.cylinder_radius_m;
     let flag_x1 = flag_x0 + m.flag_length_m;
-    let nx = 750i64;
+    let nx = 1000i64;
     let dx = m.channel_length_m / nx as f64;
     let ly_dom = m.channel_height_m + 2.0 * dx;
     let e_eff = m.solid_e_pa / (1.0 - m.solid_nu * m.solid_nu);
@@ -201,7 +201,7 @@ fn comsol_oscillating_fsi_turek_hron_fsi3_lbm() {
         300.0,
         &[
             ("dim", ch("2D (D2Q9, x–y plane)")),
-            ("cells", i(nx)), // dx = 3.33 mm (30 cells across the cylinder diameter)
+            ("cells", i(nx)), // dx = 2.5 mm (40 cells across the cylinder diameter)
             ("fluid", ch("Custom")),
             ("rho", n(m.fluid_rho_kg_m3)),
             ("nu", n(m.fluid_mu_pa_s / m.fluid_rho_kg_m3)),
@@ -324,14 +324,22 @@ fn comsol_oscillating_fsi_turek_hron_fsi3_lbm() {
         tail_idx.iter().map(|&i| drag_cyl[i] + drag_flag[i]).sum::<f64>() / tail_idx.len() as f64;
     let freq_y = 1.0 / period(&r.time, &y_tip, t_start);
 
-    // 3.33 mm D2Q9 immersed boundary + Euler-beam surrogate against COMSOL ALE-FEM. Three runs of this model gave:
-    // frequency -1.7 % (all three), per-period tip amplitude 34.60 to 34.65 mm (+0.6 to +0.8 % of Turek-Hron's
-    // 34.38 mm, +8.1 to +8.3 % of COMSOL's 32.0 mm; the two published values differ by 7.4 %), mean axial shortening
-    // 0.33 to 0.34 mm beyond COMSOL's, total drag +8.8 to +8.9 %. The GPU force spreading of the immersed boundary is
-    // not bitwise reproducible; the amplitude moved by 0.2 % between the runs. At 5 mm cells the per-period amplitude
-    // was 3 % larger, the frequency -3.4 to -4.5 % and the drag +13 %. Limits: frequency 3 %, amplitude 3 % of
-    // Turek-Hron and 10 % of COMSOL, shortening 0.5 mm, drag 11 % (the drag of the 2D lattice at 30 cells per
-    // cylinder diameter; the flag is 6 cells thick).
+    // 2.5 mm D2Q9 lattice (40 cells across the cylinder, interpolated cylinder wall, the flag as an immersed boundary on
+    // an Euler-beam surrogate) against COMSOL ALE-FEM and the Turek-Hron benchmark; the two published tip amplitudes,
+    // 32.0 and 34.38 mm, differ by 7.4 %. Observed per-period tip amplitude with the cell size (precise / staircase
+    // cylinder wall):
+    //   dx [mm]     5.0            3.33            2.5
+    //   amplitude   30.13 / 35.6   31.76 / 34.61   32.89 / 34.06 mm   (35.6: from the 3 % noted for the former 5 mm run)
+    //   frequency   -3.7 %         -2.2 / -1.7 %   -1.9 / -1.5 %   (against 5.5 Hz)
+    //   drag        +6.5 / +13 %   +3.3 / +8.8 %   +3.1 / +5.8 %   (against COMSOL)
+    // The precise wall rises towards the published band and the staircase wall, whose cylinder is too wide by up to
+    // one cell, falls towards it; at 2.5 mm the two differ by 3.5 % and both lie between the two published values or
+    // within 3 % of one of them. The former run of this test (3.33 mm, staircase) was within 0.8 % of Turek-Hron, in
+    // part because the staircase drag excess (+8.8 %) raised the amplitude. At 2.5 mm with the precise wall two runs
+    // gave 32.89 and 32.90 mm (the GPU force spreading of the immersed boundary is not bitwise reproducible):
+    // -4.3 % of Turek-Hron and +2.8 % of COMSOL, frequency -1.9 %, mean axial shortening 0.015 mm beyond COMSOL's,
+    // total drag +3.1 %. Limits: frequency 3 %, amplitude 6 % of Turek-Hron and 5 % of COMSOL, shortening 0.2 mm,
+    // drag 6 % (the flag is 8 cells thick).
     measure("freq_y_hz_vs_comsol", freq_y, comsol.uy_freq_hz);
     measure("uy_amp_mm_vs_comsol", uy_amp, comsol.uy_amp_mm);
     measure("uy_amp_mm_vs_turek_hron", uy_amp, bench.uy_amp_mm);
@@ -339,13 +347,13 @@ fn comsol_oscillating_fsi_turek_hron_fsi3_lbm() {
     measure("drag_mean_n_per_m_vs_comsol", drag_mean, comsol.drag_mean_n_per_m);
     assert_rel_close(freq_y, comsol.uy_freq_hz, 0.03, "FSI3 flapping frequency vs COMSOL 6.4");
     assert!(
-        rel(uy_amp, comsol.uy_amp_mm) < 0.10,
+        rel(uy_amp, comsol.uy_amp_mm) < 0.05,
         "FSI3 tip y amplitude {uy_amp:.2} mm vs COMSOL {:.1} mm (Turek-Hron {:.2} mm)",
         comsol.uy_amp_mm,
         bench.uy_amp_mm
     );
     assert!(
-        rel(uy_amp, bench.uy_amp_mm) < 0.03,
+        rel(uy_amp, bench.uy_amp_mm) < 0.06,
         "FSI3 tip y amplitude {uy_amp:.2} mm vs Turek-Hron {:.2} mm (COMSOL {:.1} mm)",
         bench.uy_amp_mm,
         comsol.uy_amp_mm
@@ -357,14 +365,14 @@ fn comsol_oscillating_fsi_turek_hron_fsi3_lbm() {
         bench.uy_amp_mm
     );
     assert!(
-        ux_mean < 0.0 && (ux_mean - comsol.ux_mean_mm).abs() < 0.5,
+        ux_mean < 0.0 && (ux_mean - comsol.ux_mean_mm).abs() < 0.2,
         "FSI3 axial shortening {ux_mean:.2} mm vs COMSOL {:.1} mm (amp {:.1} mm @ {:.1} Hz)",
         comsol.ux_mean_mm,
         comsol.ux_amp_mm,
         comsol.ux_freq_hz
     );
     assert!(
-        rel(drag_mean, comsol.drag_mean_n_per_m) < 0.11,
+        rel(drag_mean, comsol.drag_mean_n_per_m) < 0.06,
         "FSI3 total drag {drag_mean:.1} N/m vs COMSOL {:.1} +- {:.1} N/m (lift amp {:.1} N/m, Turek-Hron drag {:.1} N/m)",
         comsol.drag_mean_n_per_m,
         comsol.drag_amp_n_per_m,

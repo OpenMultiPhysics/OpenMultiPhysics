@@ -320,8 +320,9 @@ struct StLbm {
 /// Benchmark 2D-1 on the lattice: the exact channel (2.2 m × 0.41 m, cylinder 0.2 m from the inlet and 5 mm below the
 /// centerline), the parabolic inlet / pressure outlet faces of the domain (`u_inf` is the mean velocity 0.2 m/s, the
 /// profile peaks at 1.5 times that) and no-slip walls, 30 s of flow with a 3 s ramp; the results are the means of
-/// the last eight outputs (23 to 30 s). `u_lat` is the lattice velocity of the peak inflow speed.
-fn st_lbm_run(cells_per_h: usize, u_lat: f64) -> StLbm {
+/// the last eight outputs (23 to 30 s). `u_lat` is the lattice velocity of the peak inflow speed; `refine` is the
+/// domain's grid refinement (a box of half the cell size around the cylinder).
+fn st_lbm_run(cells_per_h: usize, u_lat: f64, refine: bool) -> StLbm {
     let dx = H / cells_per_h as f64;
     let (l_up, l_down) = (CX, L - CX);
     let lx = l_up + l_down;
@@ -348,6 +349,7 @@ fn st_lbm_run(cells_per_h: usize, u_lat: f64) -> StLbm {
             ("bc_y", ch("No-slip walls")),
             ("u_ref", n(1.5 * U_MEAN)),
             ("u_lat", n(u_lat)),
+            ("refine", b(refine)),
             ("t_ramp", n(3.0)),
             ("frame_px", i(32)),
         ],
@@ -423,9 +425,10 @@ fn schaefer_turek_2d1_lbm() {
         return;
     }
     // 20 and 40 cells across the cylinder (5 mm and 2.5 mm cells) at the lattice velocity 0.03, and 40 cells at 0.06
-    let coarse = st_lbm_run(82, 0.03);
-    let fine = st_lbm_run(164, 0.03);
-    let fast = st_lbm_run(164, 0.06);
+    // (the resolution and Mach number study is on the base lattice: grid refinement off)
+    let coarse = st_lbm_run(82, 0.03, false);
+    let fine = st_lbm_run(164, 0.03, false);
+    let fast = st_lbm_run(164, 0.06, false);
     for (label, s) in [("20_cells_per_d", &coarse), ("40_cells_per_d", &fine), ("40_cells_per_d_u_lat_0p06", &fast)] {
         println!(
             "ST 2D-1 LBM {label}: C_D={:.4} (ref {CD_REF:.4}), C_L={:.5} (ref {CL_REF:.5}), Δp={:.5} (ref {DP_REF:.5})",
@@ -463,6 +466,22 @@ fn schaefer_turek_2d1_lbm() {
     assert!(
         mach_part > 0.004 && mach_part < 0.016,
         "C_D at u_lat 0.06 minus C_D at 0.03 is {mach_part:.4} of the reference, expected about 0.009"
+    );
+    // Grid refinement, the default of a domain: the 20-cell lattice with a box of half the cell size around the
+    // cylinder. Observed C_D +0.6 %, C_L -1.3 %, Δp -0.7 % (without the box +1.1 %, +3.1 %, -1.6 %; 40 cells/D
+    // everywhere +0.5 %, -0.1 %, -0.1 %). It has to meet the limits of the fine lattice in C_D and Δp, 3 % in C_L, and
+    // be closer to the benchmark than the same lattice without the box.
+    let boxed = st_lbm_run(82, 0.03, true);
+    measure("lbm_cd_20_cells_per_d_refined", boxed.cd, CD_REF);
+    measure("lbm_cl_20_cells_per_d_refined", boxed.cl, CL_REF);
+    measure("lbm_dp_20_cells_per_d_refined", boxed.dp, DP_REF);
+    assert_rel_below(boxed.cd, CD_REF, 0.012, "ST 2D-1 LBM C_D at 20 cells/D with a refinement box");
+    assert_rel_below(boxed.cl, CL_REF, 0.03, "ST 2D-1 LBM C_L at 20 cells/D with a refinement box");
+    assert_rel_below(boxed.dp, DP_REF, 0.015, "ST 2D-1 LBM Δp at 20 cells/D with a refinement box");
+    assert!(
+        (boxed.cd - CD_REF).abs() < (coarse.cd - CD_REF).abs() && (boxed.dp - DP_REF).abs() < (coarse.dp - DP_REF).abs(),
+        "the refinement box does not improve C_D ({} vs {}) and Δp ({} vs {}) at 20 cells/D",
+        boxed.cd, coarse.cd, boxed.dp, coarse.dp
     );
     // the resolution pair: C_D changes by less than 1.2 % (observed 0.6 %) and does not move away from the benchmark
     assert_rel_below(coarse.cd, fine.cd, 0.012, "ST 2D-1 LBM C_D at 20 vs 40 cells/D");

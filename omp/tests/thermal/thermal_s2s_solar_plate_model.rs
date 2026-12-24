@@ -20,7 +20,7 @@ fn s2s_solar_plate_model_equilibrium() {
     let q = last(&r, "Plate [s1] solar", "heat flow");
     assert!((q - q_abs).abs() < 1e-6 * q_abs, "absorbed solar power {q} W vs {q_abs}");
     let tl = *t.last().unwrap();
-    assert!((tl - t_eq).abs() < 0.15, "final temperature {tl} K vs equilibrium {t_eq} K");
+    assert_abs_below(tl, t_eq, 0.15, "final temperature vs equilibrium");
     assert!(t.windows(2).all(|w| w[1] >= w[0] - 1e-9), "monotonic warm-up");
-    assert!((t[0] - 293.15).abs() < 1.0, "start {}", t[0]);
+    assert_abs_below(t[0], 293.15, 1.0, "start");
 }

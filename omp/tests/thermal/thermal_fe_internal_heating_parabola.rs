@@ -180,11 +180,7 @@ fn thermal_fe_internal_heating_parabola() {
     let (mid, quarter) = bar(0.0125);
     let (rise_mid, rise_quarter) = (Q * l * l / (8.0 * K), 3.0 * Q * l * l / (32.0 * K));
     assert!(((mid - T0) - rise_mid).abs() < 1e-3 * rise_mid, "bar middle: {mid} K vs {} K", T0 + rise_mid);
-    assert!(
-        ((quarter - T0) - rise_quarter).abs() < 1e-3 * rise_mid,
-        "bar quarter point: {quarter} K vs {} K",
-        T0 + rise_quarter
-    );
+    assert_abs_below(quarter - T0, rise_quarter, 1e-3 * rise_mid, "bar quarter point temperature rise [K]");
 
     // 2. hollow cylinder
     let c = -Q / (4.0 * K) * (RO * RO - RI * RI) / (RO / RI).ln();
@@ -203,6 +199,6 @@ fn thermal_fe_internal_heating_parabola() {
     );
     assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "error not decreasing ({err:?})");
     assert!(p01 >= 1.8 && p12 >= 1.8, "observed order {p01:.2} / {p12:.2} below 1.8 (errors {err:?})");
-    assert!(err[2].abs() < 0.01, "error {:+.5} of the rise at the finest mesh", err[2]);
+    assert_abs_below(err[2], 0.0, 0.01, "error of the rise at the finest mesh");
     assert!(((limit - T0 - rise) / rise).abs() < 1e-3, "extrapolated {limit} K vs {} K", T0 + rise);
 }

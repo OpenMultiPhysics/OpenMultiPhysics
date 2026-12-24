@@ -70,8 +70,18 @@ fn thermal_two_node_eigenmodes() {
     let (t1, t2) = (channel(&r, "M1", "temperature"), channel(&r, "M2", "temperature"));
     for i in 0..r.time.len() {
         let (x1, x2) = exact(r.time[i], c1, c2, g1, g12, pw);
-        assert!((t1[i] - ta - x1).abs() < 0.03, "t = {}: node 1 {} K vs {} K", r.time[i], t1[i], ta + x1);
-        assert!((t2[i] - ta - x2).abs() < 0.03, "t = {}: node 2 {} K vs {} K", r.time[i], t2[i], ta + x2);
+        assert_abs_below(
+            t1[i] - ta,
+            x1,
+            0.03,
+            &format!("t = {}: node 1 temperature rise above ambient [K]", r.time[i]),
+        );
+        assert_abs_below(
+            t2[i] - ta,
+            x2,
+            0.03,
+            &format!("t = {}: node 2 temperature rise above ambient [K]", r.time[i]),
+        );
     }
     // slow eigenvalue from the tail
     let (a11, a12, a21, a22) = (-(g1 + g12) / c1, g12 / c1, g12 / c2, -g12 / c2);

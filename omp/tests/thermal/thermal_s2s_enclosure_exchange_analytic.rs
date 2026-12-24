@@ -10,6 +10,7 @@
 //! The formulas hold exactly for the radiosity equations, so the tolerances are those of the Newton iteration and
 //! of the dense solves (1e-9 relative).
 
+use crate::common::assert_abs_below;
 use omp::radiation::*;
 use omp::thermal_net::SIGMA;
 
@@ -58,7 +59,7 @@ fn s2s_enclosure_matches_classical_exchange_formulas() {
     let q_exact = (eb1 - eb2) / r_tot;
     close(q[0], q_exact, 1e-9, "reradiating enclosure Q1");
     close(q[1], -q_exact, 1e-9, "reradiating enclosure Q2");
-    assert!(q[2].abs() < 1e-9 * q_exact, "the reradiating surface exchanges no net heat: {}", q[2]);
+    assert_abs_below(q[2], 0.0, 1e-9 * q_exact, "the reradiating surface exchanges no net heat");
     let j1 = eb1 - q_exact * (1.0 - e1) / (e1 * area[0]);
     let j2 = eb2 + q_exact * (1.0 - e2) / (e2 * area[1]);
     let j3 = (j1 / r13 + j2 / r23) / (1.0 / r13 + 1.0 / r23);
@@ -73,7 +74,7 @@ fn s2s_enclosure_matches_classical_exchange_formulas() {
     let (_, qr) = enc.radiosity(&temps, 293.15).unwrap();
     let scale = qr.iter().fold(0.0f64, |a, b| a.max(b.abs()));
     for i in 0..6 {
-        assert!((qn[i] - qr[i]).abs() < 1e-9 * scale, "face {i}: network {} vs radiosity {}", qn[i], qr[i]);
+        assert_abs_below(qn[i], qr[i], 1e-9 * scale, &format!("face {i}: network vs radiosity"));
     }
-    assert!(qn.iter().sum::<f64>().abs() < 1e-9 * scale, "energy balance: {}", qn.iter().sum::<f64>());
+    assert_abs_below(qn.iter().sum::<f64>(), 0.0, 1e-9 * scale, "energy balance");
 }

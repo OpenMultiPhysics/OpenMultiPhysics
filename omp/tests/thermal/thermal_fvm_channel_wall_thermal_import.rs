@@ -38,9 +38,11 @@ fn thermal_fvm_channel_wall_thermal_import() {
         assert_rel_below(qf, 500.0 * 2.0 * l, 1e-4, &format!("{label}: heat-flux wall delivers vs q·2L"));
         assert_rel_below(last(r, "Heated wall", "inlet mass flow"), 0.1, 1e-6, &format!("{label}: mass flow"));
     }
-    assert!(
-        (q(&hot, "Heated wall") - q(&cold, "Heated wall")).abs() < 1e-6 * 2000.0,
-        "the heat-flux wall must not depend on the wall temperature case"
+    assert_abs_below(
+        q(&hot, "Heated wall"),
+        q(&cold, "Heated wall"),
+        1e-6 * 2000.0,
+        "the heat-flux wall must not depend on the wall temperature case",
     );
 }
 

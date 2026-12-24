@@ -33,14 +33,8 @@ fn constant_rate_follows_the_closed_form_at_a_coarse_step() {
     let (t, x, temp) = (&r.time, channel(&r, "Rx", "conversion"), channel(&r, "Mass", "temperature"));
     for i in 0..t.len() {
         let exact = 1.0 - (-k * t[i]).exp();
-        assert!((x[i] - exact).abs() < 1e-9, "t = {}: X = {} vs {exact}", t[i], x[i]);
-        assert!(
-            (temp[i] - (300.0 + q / c * exact)).abs() < 1e-6,
-            "t = {}: T = {} vs {}",
-            t[i],
-            temp[i],
-            300.0 + q / c * exact
-        );
+        assert_abs_below(x[i], exact, 1e-9, &format!("t = {}: X", t[i]));
+        assert_abs_below(temp[i], 300.0 + q / c * exact, 1e-6, &format!("t = {}: T", t[i]));
     }
 }
 
@@ -64,13 +58,7 @@ fn arrhenius_runaway_keeps_energy_balance_at_a_long_step() {
             h[i],
             q * x[i]
         );
-        assert!(
-            (temp[i] - (500.0 + q / c * x[i])).abs() < 1e-3,
-            "t = {}: T = {} vs {}",
-            r.time[i],
-            temp[i],
-            500.0 + q / c * x[i]
-        );
+        assert_abs_below(temp[i], 500.0 + q / c * x[i], 1e-3, &format!("t = {}: T", r.time[i]));
     }
     assert!(*x.last().unwrap() > 0.999, "reactant not burnt out: X = {}", x.last().unwrap());
 }

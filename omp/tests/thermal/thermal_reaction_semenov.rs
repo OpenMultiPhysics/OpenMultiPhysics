@@ -87,7 +87,7 @@ fn semenov_ignition_and_extinction() {
     assert!(x > 0.99, "conversion {x}");
     assert_rel_below(last(&r, "Reaction", "heat released"), Q * x, 1e-6, "heat released vs Q x conversion");
     let t_end = last(&r, "Mass", "temperature");
-    assert!((t_end - T0).abs() < 0.1, "end temperature {t_end} K vs T0 {T0} K");
+    assert_abs_below(t_end, T0, 0.1, "end temperature vs T0");
     // Exact pointwise first-law closure (< 1e-5*Q) + out_dt=1 s trapezoid cross-check (< 1% over sharp runaway spike)
     check_energy_balance(&r, 0.01, "supercritical");
 

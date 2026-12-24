@@ -114,7 +114,7 @@ fn perforated_tile_loss_coefficient_lies_in_idelchik_thick_edge_family() {
         let omb = 1.0 - f;
         let tau = (model * f * f - 0.5 * omb.powf(0.75) - omb * omb) / omb.powf(1.375);
         measure(&format!("tile_implied_tau_f{:.0}pct", f * 100.0), tau, 1.0);
-        assert!((tau - 1.0).abs() < 1e-9, "implied edge coefficient at f = {f}: {tau} instead of 1");
+        assert_abs_below(tau, 1.0, 1e-9, &format!("implied edge coefficient at f = {f}"));
         assert_rel_below(model, idelchik_thick_edge_k(f, 1.0), 1e-12, &format!("K({f}) vs tau = 1 form"));
     }
     // K falls with the open area and vanishes for a fully open tile
@@ -123,7 +123,7 @@ fn perforated_tile_loss_coefficient_lies_in_idelchik_thick_edge_family() {
         let (k0, k1) = (tile_loss_coeff(w[0]), tile_loss_coeff(w[1]));
         assert!(k1 < k0, "K must decrease with f: K({}) = {k0}, K({}) = {k1}", w[0], w[1]);
     }
-    assert!(tile_loss_coeff(1.0).abs() < 1e-12, "K(1) = {}", tile_loss_coeff(1.0));
+    assert_abs_below(tile_loss_coeff(1.0), 0.0, 1e-12, "K(1)");
 }
 
 #[test]
@@ -416,9 +416,11 @@ fn datacenter_rack_crac_and_tile_macros_run_cleanly() {
 
     assert_rel_below(t_sup_live, t_sup_exact, 2e-3, "CRAC supply temp");
     assert_rel_below(t_out_live, t_ret_exact, 2e-3, "rack exhaust temp");
-    assert!(
-        (t_in_live - t_sup_live).abs() < 1e-3,
-        "adiabatic perforated tile should preserve supply temp: intake {t_in_live} K vs supply {t_sup_live} K"
+    assert_abs_below(
+        t_in_live,
+        t_sup_live,
+        1e-3,
+        "adiabatic perforated tile should preserve supply temp: intake vs supply [K]",
     );
     assert_rel_below(dt_rack_live, delta_t_design, 2e-3, "rack air delta T vs design");
     assert_rel_below(t_srv_live, t_server_exact, 2e-3, "server chassis temp");
@@ -449,8 +451,8 @@ fn datacenter_rack_crac_and_tile_macros_run_cleanly() {
     assert_eq!(dist.len(), 3);
     let q_sum: f64 = dist.iter().map(|d| d.airflow_m3s).sum();
     let f_sum: f64 = dist.iter().map(|d| d.flow_fraction).sum();
-    assert!((q_sum - total_flow).abs() < 1e-12, "parallel tile flow conservation: {q_sum} vs {total_flow}");
-    assert!((f_sum - 1.0).abs() < 1e-12, "flow fractions sum to {f_sum} != 1");
+    assert_abs_below(q_sum, total_flow, 1e-12, "parallel tile flow conservation");
+    assert_abs_below(f_sum, 1.0, 1e-12, "flow fractions sum");
     for ((spec, &k_ref), (res, &c_ref)) in tiles.iter().zip(&k_exact).zip(dist.iter().zip(&cond_exact)) {
         let q_ref = total_flow * c_ref / sum_cond;
         let dp_ref = k_ref * 0.5 * AIR_RHO_STD * (res.airflow_m3s / spec.area).powi(2);
@@ -514,7 +516,7 @@ mod merged_delphi_star_option {
             let t_live = last(&res, "Pkg", "temperature");
             measure("delphi_star_junction_k", t_live, t_exact);
             // backward Euler with 0.05 s against a time constant of 0.45 s, 33 time constants: settled; the closed form is exact
-            assert!((t_live - t_exact).abs() < 1e-3, "{option}: junction {t_live} K against {t_exact} K");
+            assert_abs_below(t_live, t_exact, 1e-3, &format!("{option}: junction [K]"));
             // the first 2-resistor-like check of the star: the heat leaves through all six branches in proportion to 1 / R_k
             let q_sum: f64 = r.iter().zip(&t_k).map(|(r, t)| (t_live - t) / r).sum();
             assert!((q_sum - p_diss).abs() < 2e-3 * p_diss, "{option}: heat leaving {q_sum} W against P = {p_diss} W");

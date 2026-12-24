@@ -46,7 +46,12 @@ fn thermal_two_fe_parts_via_conduction() {
             let energy = (C_A * (ea - ta0) + C_B * (eb - tb0)) / (C_A + C_B);
             measure(&format!("pair_settled_error_k_case{case}_dt{dt}"), (ea - t_f).abs().max((eb - t_f).abs()), 0.0);
             measure(&format!("pair_energy_change_k_case{case}_dt{dt}"), energy, 0.0);
-            assert!(energy.abs() < tol, "{label}: energy of the pair changed by {energy} K (weighted mean)");
+            assert_abs_below(
+                energy,
+                0.0,
+                tol,
+                &format!("{label}: change of the weighted-mean temperature of the pair [K]"),
+            );
             // heat lost by one part = heat gained by the other, to the same tolerance
             let (lost, gained) =
                 if ta0 > tb0 { (C_A * (ta0 - ea), C_B * (eb - tb0)) } else { (C_B * (tb0 - eb), C_A * (ea - ta0)) };
@@ -57,9 +62,11 @@ fn thermal_two_fe_parts_via_conduction() {
             // link "heat transferred" integral matches the actual energy exchanged between the two FE parts
             let e_link = last(&r, "Link", "heat transferred");
             let e_signed = C_A * (ta0 - ea);
-            assert!(
-                (e_link - e_signed).abs() < tol * (C_A + C_B),
-                "{label}: link heat transferred {e_link} J vs PartA energy change {e_signed} J"
+            assert_abs_below(
+                e_link,
+                e_signed,
+                tol * (C_A + C_B),
+                &format!("{label}: link heat transferred vs PartA energy change"),
             );
             if dt == 100.0 {
                 let s = (ta0 - tb0).signum();

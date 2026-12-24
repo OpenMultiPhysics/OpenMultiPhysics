@@ -75,7 +75,7 @@ fn electrothermal_self_heating_nmos_npn_diode() {
     let dt_k = t_die_k - t_amb_k;
     assert!(dt_k > 10.0, "Expected substantial NMOS self-heating ΔT > 10 K, got {dt_k:.2} K");
     assert_rel_below(dt_k, p_hot_w * r_th, 1e-4, "NMOS steady energy balance: ΔT vs P·R_th");
-    assert!((tj_hot_c - (t_die_k - 273.15)).abs() < 1e-3);
+    assert_abs_below(tj_hot_c, t_die_k - 273.15, 1e-3, "tj_hot_c vs t_die_k - 273.15");
     assert!(
         (id_hot - id_iso).abs() / id_iso > 0.02,
         "Expected measurable electro-thermal Ids drift: hot={id_hot:.4e} A vs iso={id_iso:.4e} A"
@@ -97,7 +97,7 @@ fn electrothermal_self_heating_nmos_npn_diode() {
     p_tr.study.dt = 0.02;
     p_tr.study.out_dt = 0.5;
     let r_tr = run(&p_tr, 0);
-    assert!((last(&r_tr, "Die", "temperature") - t_die_k).abs() < 0.05);
+    assert_abs_below(last(&r_tr, "Die", "temperature"), t_die_k, 0.05, "Die temperature vs t_die_k");
 
     // 2. NPN BJT self-heating into th_mass + th_convection (R_th = 200 K/W)
     let r_th_bjt = 200.0;

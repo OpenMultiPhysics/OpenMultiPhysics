@@ -12,6 +12,7 @@
 //! for ice whose table entry has only four digits); the wet bulb is compared with the chart value to 0.3 K (the chart
 //! includes the enhancement factor, 0.4 % of W_sat, worth 0.05 K).
 
+use crate::common::assert_abs_below;
 use omp::psychro as ps;
 
 fn close(a: f64, b: f64, rel: f64, what: &str) {
@@ -33,10 +34,10 @@ fn psychrometric_points_match_ashrae() {
     close(w, 0.00988, 2e-3, "W(25 °C, 50 %) against the quoted value");
     close(ps::rh_from_w(t, w, p), rh, 1e-6, "relative humidity round trip");
     let dp = ps::dew_point(w, p);
-    assert!((dp - 273.15 - 13.86).abs() < 0.1, "dew point {} °C vs 13.86 °C", dp - 273.15);
+    assert_abs_below(dp - 273.15, 13.86, 0.1, "dew point vs 13.86 [°C]");
     assert!((ps::p_ws(dp) - pw).abs() < 1e-4 * pw, "p_ws(dew point) = p_w");
     let wb = ps::wet_bulb(t, w, p);
-    assert!((wb - 273.15 - 17.9).abs() < 0.3, "wet bulb {} °C vs 17.9 °C", wb - 273.15);
+    assert_abs_below(wb - 273.15, 17.9, 0.3, "wet bulb vs 17.9 [°C]");
     close(ps::enthalpy(t, w), 50_330.0, 1e-3, "enthalpy [J/kg]");
 
     // saturated air: all three temperatures coincide

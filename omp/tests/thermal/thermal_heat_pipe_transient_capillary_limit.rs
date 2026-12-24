@@ -35,11 +35,11 @@ fn heat_pipe_flow_never_exceeds_the_capillary_limit() {
     for i in 0..t.len() {
         assert!(q[i] <= q_max * (1.0 + 1e-9), "t = {}: pipe carries {} W above the limit {q_max} W", t[i], q[i]);
         if t[i] > 0.0 && t[i] <= 230.0 {
-            assert!((q[i] - q_max).abs() < 1e-6, "t = {}: {} W instead of the limit {q_max} W", t[i], q[i]);
+            assert_abs_below(q[i], q_max, 1e-6, &format!("t = {}: heat flow vs the limit [W]", t[i]));
         }
         if t[i] <= 240.0 {
             let exact = 330.0 - q_max / c * t[i];
-            assert!((temp[i] - exact).abs() < 1e-6, "t = {}: T = {} vs {exact}", t[i], temp[i]);
+            assert_abs_below(temp[i], exact, 1e-6, &format!("t = {}: T", t[i]));
         } else if t[i] >= 300.0 {
             let exact = 300.0 + 6.0 * (-(t[i] - 240.0) * g / c).exp();
             assert!(

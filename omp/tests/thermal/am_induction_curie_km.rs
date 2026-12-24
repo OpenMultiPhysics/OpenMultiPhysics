@@ -9,7 +9,7 @@
 //! * Koistinen–Marburger with `Ms = 593.15 K`, `beta = 0.011 /K`: `f_M(Ms - ln2 / beta) = 0.5` (T = 530.137 K) and
 //!   `f_M(293.15 K) = 1 - exp(-3.3) = 0.963117`.
 
-use crate::common::{assert_rel_below, measure};
+use crate::common::{assert_abs_below, assert_rel_below, measure};
 use omp::am::{CurieMaterial, InductionQuenchConfig, InductionQuenchSolver, koistinen_marburger, skin_depth};
 
 #[test]
@@ -55,10 +55,11 @@ fn curie_skin_depth_jump_and_koistinen_marburger() {
         t_peak > 1043.15 + 100.0 && t_peak < 1250.0,
         "peak surface temperature {t_peak:.1} K not between the Curie point + 100 K and the hand state 1250 K"
     );
-    assert!(
-        (res.delta_hot_m / d_peak - 1.0).abs() < 0.015,
-        "hot skin depth {:.4e} m vs the closed form {d_peak:.4e} m at the peak surface temperature {t_peak:.1} K",
-        res.delta_hot_m
+    assert_abs_below(
+        res.delta_hot_m / d_peak,
+        1.0,
+        0.015,
+        &format!("hot skin depth ratio to the closed form at the peak surface temperature {t_peak:.1} K"),
     );
     assert!(res.delta_hot_m < 2.709992e-3 * (1.0 + 1e-6), "hot skin depth above that of the 1250 K state");
     assert!(
@@ -77,23 +78,26 @@ fn curie_skin_depth_jump_and_koistinen_marburger() {
     assert!((mat.ms - 593.15).abs() < 1e-9 && (mat.km_beta - 0.011).abs() < 1e-12, "steel_1045 Ms / beta changed");
     let km_closed = |t: f64| if t >= mat.ms { 0.0 } else { 1.0 - (-mat.km_beta * (mat.ms - t)).exp() };
     let t_half = mat.ms - std::f64::consts::LN_2 / mat.km_beta;
-    assert!((koistinen_marburger(t_half, mat.ms, mat.km_beta) - 0.5).abs() < 1e-12, "f_M(Ms - ln2/beta) != 0.5");
-    assert!((koistinen_marburger(293.15, mat.ms, mat.km_beta) - 0.963117).abs() < 1e-6, "f_M(293.15 K) != 0.963117");
+    assert_abs_below(koistinen_marburger(t_half, mat.ms, mat.km_beta), 0.5, 1e-12, "f_M(Ms - ln2/beta) != 0.5");
+    assert_abs_below(koistinen_marburger(293.15, mat.ms, mat.km_beta), 0.963117, 1e-6, "f_M(293.15 K) != 0.963117");
     assert_eq!(koistinen_marburger(mat.ms + 10.0, mat.ms, mat.km_beta), 0.0, "no martensite above Ms");
     let km_exact = km_closed(t_surf_end);
-    assert!(
-        (fm_surf - km_exact).abs() < 1e-3,
-        "surface martensite fraction {fm_surf:.4} vs Koistinen-Marburger {km_exact:.4} at T={t_surf_end:.2} K"
+    assert_abs_below(
+        fm_surf,
+        km_exact,
+        1e-3,
+        &format!("surface martensite fraction vs Koistinen-Marburger at T={t_surf_end:.2} K"),
     );
     measure("induction_case_depth_fm50_mm", res.case_depth_m * 1e3, f64::NAN);
     measure("induction_case_depth_hrc50_mm", res.case_depth_hrc50_m * 1e3, f64::NAN);
     // Regression guard on the depth of the hardened case (no closed form: it follows the transient heat diffusion
     // and the austenitization of the layer): 3.55 mm observed for f_M >= 0.5, 2.44 mm for 50 HRC, 10 % bands
-    assert!((res.case_depth_m * 1e3 / 3.549 - 1.0).abs() < 0.10, "case depth {} mm", res.case_depth_m * 1e3);
-    assert!(
-        (res.case_depth_hrc50_m * 1e3 / 2.4385 - 1.0).abs() < 0.10,
-        "50 HRC case depth {} mm",
-        res.case_depth_hrc50_m * 1e3
+    assert_abs_below(res.case_depth_m * 1e3 / 3.549, 1.0, 0.10, &format!("case depth {} mm", res.case_depth_m * 1e3));
+    assert_abs_below(
+        res.case_depth_hrc50_m * 1e3 / 2.4385,
+        1.0,
+        0.10,
+        &format!("50 HRC case depth {} mm", res.case_depth_hrc50_m * 1e3),
     );
     assert!(res.case_depth_m > 5e-4, "expected positive hardened case depth, got {} m", res.case_depth_m);
     // A surface-hardened case is thinner than the radius (the core stays soft after a 3 s heat).

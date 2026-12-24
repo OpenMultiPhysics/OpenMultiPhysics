@@ -81,7 +81,7 @@ fn thermal_fe_semi_infinite_erf() {
     let alpha = K / (RHO * CP);
     let exact: Vec<f64> = XS.iter().map(|x| T0 + (TS - T0) * erfc(x / (2.0 * (alpha * T_END).sqrt()))).collect();
     // closed form sanity: x = 0.04 m is 0.8 penetration half-depths, erfc(0.8) = 0.25790
-    assert!((exact[0] - 325.7899).abs() < 1e-3, "erfc series: {} K", exact[0]);
+    assert_abs_below(exact[0], 325.7899, 1e-3, "erfc series");
     let mut err: Vec<Vec<f64>> = vec![vec![]; XS.len()];
     for (h, dt) in [(0.02, 25.0), (0.01, 6.25), (0.005, 1.5625)] {
         let t = bar_temperatures(h, dt);
@@ -98,6 +98,11 @@ fn thermal_fe_semi_infinite_erf() {
         );
         assert!(e[1].abs() < e[0].abs() && e[2].abs() < e[1].abs(), "x = {}: error not decreasing ({e:?})", XS[j]);
         assert!(p01 >= 1.8 && p12 >= 1.8, "x = {}: observed order {p01:.2} / {p12:.2} below 1.8 (errors {e:?})", XS[j]);
-        assert!(e[2].abs() < 2.5e-3, "x = {}: error {:+.5} of the temperature step at the finest mesh", XS[j], e[2]);
+        assert_abs_below(
+            e[2],
+            0.0,
+            2.5e-3,
+            &format!("x = {}: error of the temperature step at the finest mesh", XS[j]),
+        );
     }
 }

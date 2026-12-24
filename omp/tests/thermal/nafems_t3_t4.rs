@@ -177,7 +177,7 @@ fn run_t3(h: f64, dt: f64) -> f64 {
 #[test]
 fn nafems_t3_1d_transient_conduction() {
     let exact = nafems_t3_exact(0.08, 32.0);
-    assert!((exact - 36.60).abs() < 0.01, "analytic NAFEMS T3 check: {exact:.4} °C");
+    assert_abs_below(exact, 36.60, 0.01, "analytic NAFEMS T3 check [°C]");
 
     let t_coarse = run_t3(0.01, 0.5);
     let t_fine = run_t3(0.005, 0.25);
@@ -235,7 +235,7 @@ fn run_t4(h: f64) -> (f64, f64) {
 #[test]
 fn nafems_t4_2d_steady_convection_conduction() {
     let exact = nafems_t4_exact(0.6, 0.2);
-    assert!((exact - 18.25).abs() < 0.01, "analytic NAFEMS T4 check: {exact:.4} °C");
+    assert_abs_below(exact, 18.25, 0.01, "analytic NAFEMS T4 check [°C]");
 
     let (t_coarse, bal_c) = run_t4(0.08);
     let (t_fine, bal_f) = run_t4(0.04);
@@ -260,7 +260,7 @@ fn nafems_t2_1d_steady_radiation() {
         let res = k * (t0 - exact) / l - eps * SIGMA * (exact.powi(4) - tenv.powi(4));
         exact += res / (k / l + 4.0 * eps * SIGMA * exact.powi(3));
     }
-    assert!((exact - 927.0).abs() < 0.02, "analytic NAFEMS T2 check: {exact:.4} K");
+    assert_abs_below(exact, 927.0, 0.02, "analytic NAFEMS T2 check [K]");
     let q_exact = k * side * side * (exact - t0) / l; // negative: heat leaves the bar
 
     for size in [0.02_f64, 0.01_f64] {
@@ -312,7 +312,7 @@ fn nafems_t2_1d_steady_radiation() {
         let tl = last(&r, "Bar", "x1 temperature mean");
         let q = last(&r, "RadEnd", "heat flow into part");
         println!("NAFEMS T2 (h={size} m): T_L = {tl:.4} K (exact {exact:.4} K), Q = {q:.4} W (exact {q_exact:.4} W)");
-        assert!((tl - exact).abs() < 0.1, "T2 (h={size}): T_L = {tl:.4} K vs {exact:.4} K");
+        assert_abs_below(tl, exact, 0.1, &format!("T2 (h={size}): T_L [K]"));
         assert_rel_below(q, q_exact, 5e-3, &format!("T2 (h={size}): Q"));
     }
 }
@@ -361,7 +361,7 @@ fn run_axi(h: f64, dt: f64) -> f64 {
 #[test]
 fn nafems_axisymmetric_transient_cylinder() {
     let exact = nafems_axi_exact(0.1, 0.3, 190.0);
-    assert!((exact - 186.5).abs() < 0.05, "analytic NAFEMS axi check: {exact:.4} °C");
+    assert_abs_below(exact, 186.5, 0.05, "analytic NAFEMS axi check [°C]");
 
     let t_coarse = run_axi(0.05, 2.0);
     let t_fine = run_axi(0.025, 1.0);

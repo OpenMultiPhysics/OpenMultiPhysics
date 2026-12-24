@@ -9,6 +9,7 @@
 //!   lags by about `dt/(2τ) = 0.12 %`; tolerance 1 %.
 //! * End state: both plates reach 400 K.
 
+use crate::common::assert_abs_below;
 use omp::radiation::*;
 use omp::thermal_net::SIGMA;
 
@@ -18,7 +19,7 @@ fn s2s_transient_relaxes_with_the_linearised_time_constant() {
     let eps = 0.9;
     let enc = Enclosure::new(&vf, &[eps, eps]).unwrap();
     let k = 1.0 / (2.0 / eps - 1.0);
-    assert!((enc.k[1] - k).abs() < 1e-12, "exchange area {} vs {k}", enc.k[1]);
+    assert_abs_below(enc.k[1], k, 1e-12, "exchange area");
     let c = [500.0, 500.0];
     let tm: f64 = 400.0;
     let tau = c[0] / (8.0 * k * SIGMA * tm.powi(3));
@@ -33,7 +34,7 @@ fn s2s_transient_relaxes_with_the_linearised_time_constant() {
         t = tn;
         time += dt;
         let sum = c[0] * t[0] + c[1] * t[1];
-        assert!((sum - 500.0 * 800.0).abs() < 1e-6, "energy at t = {time}: {sum}");
+        assert_abs_below(sum, 500.0 * 800.0, 1e-6, &format!("energy at t = {time}"));
         if d_at_tau.is_none() && time >= tau {
             d_at_tau = Some((t[0] - t[1], time));
         }

@@ -62,7 +62,7 @@ fn thermal_coolant_chain_enthalpy_ordering() {
         h("Out") - h("Mid")
     );
     let net = last(&r, "Drain", "heat flow out") + last(&r, "Inlet", "heat flow out");
-    assert!((net - 1200.0).abs() < 1e-4, "net heat absorbed by the fixed temperatures {net} W vs 1200 W");
+    assert_abs_below(net, 1200.0, 1e-4, "net heat absorbed by the fixed temperatures");
     assert_rel_below(last(&r, "Out", "flow rate"), 6.0, 1e-9, "outlet flow rate");
 
     // ordering: no heat in M2 leaves M1 untouched

@@ -57,5 +57,5 @@ fn conduction_1d_exact() {
     let r = run(&p, 0);
     let tl = last(&r, "Bar", "x1 temperature mean");
     let exact = (k * t0 / l + h * tinf) / (k / l + h);
-    assert!((tl - exact).abs() < 0.005 * (t0 - tinf), "convecting end: {tl} K vs {exact} K");
+    assert_abs_below(tl, exact, 0.005 * (t0 - tinf), "convecting end");
 }

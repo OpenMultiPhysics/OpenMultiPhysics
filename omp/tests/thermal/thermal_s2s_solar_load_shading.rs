@@ -9,6 +9,7 @@
 //!   4e4 shadow rays per surface (edge-localized error well below 1 %): tolerance 1.5 %.
 //! * `scale_fn` scales a time function (the solar heat source of the thermal network): `0.5 · G(t)`.
 
+use crate::common::assert_abs_below;
 use omp::model::FnSpec;
 use omp::radiation::*;
 
@@ -42,5 +43,5 @@ fn s2s_solar_load_and_shading() {
 
     // time function scaling
     let f = scale_fn(&FnSpec::Ramp { y0: 100.0, slope: 2.0 }, 0.5);
-    assert!((f.eval(10.0) - 60.0).abs() < 1e-12, "{}", f.eval(10.0));
+    assert_abs_below(f.eval(10.0), 60.0, 1e-12, "f.eval(10.0)");
 }

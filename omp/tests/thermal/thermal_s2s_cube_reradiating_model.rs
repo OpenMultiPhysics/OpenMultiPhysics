@@ -17,11 +17,11 @@ fn s2s_cube_reradiating_model() {
     let r = run(&p, 0);
     let q_hot = -last(&r, "Face_x0_600K", "heat flow out");
     let q_cold = last(&r, "Face_x1_300K", "heat flow out");
-    assert!((q_hot - 3179.4146).abs() < 1e-5 * 3179.4146, "hot face {q_hot} W vs 3179.4146");
+    assert_abs_below(q_hot, 3179.4146, 1e-5 * 3179.4146, "hot face");
     assert!((q_cold - q_hot).abs() < 1e-6 * q_hot, "closed enclosure: {q_hot} W out, {q_cold} W in");
     let tr = (0.5 * (600f64.powi(4) + 300f64.powi(4))).powf(0.25);
     for face in ["y0", "y1", "z0", "z1"] {
         let t = last(&r, &format!("Cube [{face}]"), "temperature");
-        assert!((t - tr).abs() < 0.01, "wall {face}: {t} K vs {tr} K");
+        assert_abs_below(t, tr, 0.01, &format!("wall {face}"));
     }
 }

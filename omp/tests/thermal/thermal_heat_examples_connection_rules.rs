@@ -35,9 +35,9 @@ fn thermal_heat_examples_connection_rules() {
 
     let r = run(&demo_id("th_resistor_heatsink"), 0);
     let ths = last(&r, "HeatSink", "temperature (°C)");
-    assert!((ths - ths_eq_c).abs() < 0.3, "heat sink {ths} °C vs steady balance {ths_eq_c:.3} °C");
+    assert_abs_below(ths, ths_eq_c, 0.3, "heat sink vs steady balance [°C]");
     let tr = last(&r, "PowerResistor", "temperature");
-    assert!((tr - tr_eq_c).abs() < 0.3, "resistor {tr} °C vs steady balance {tr_eq_c:.3} °C");
+    assert_abs_below(tr, tr_eq_c, 0.3, "resistor vs steady balance [°C]");
     let q = last(&r, "AirCooling", "heat flow") + last(&r, "Radiation", "heat flow");
     assert_rel_below(q, last(&r, "PowerResistor", "power"), 0.02, "convective + radiative heat flow vs resistor power");
     assert_rel_below(q, q_eq, 0.02, "steady heat flow vs balance");

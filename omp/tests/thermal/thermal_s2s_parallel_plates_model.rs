@@ -19,8 +19,8 @@ fn s2s_parallel_plates_model_exchange() {
     let area = 1.0e4;
     let q1 = -last(&r, "Plate1_400K", "heat flow out") / area;
     let q2 = last(&r, "Plate2_300K", "heat flow out") / area;
-    assert!((q1 - 442.698).abs() < 1e-3 * 442.698, "plate 1: {q1} W/m² vs 442.698");
-    assert!((q2 - 439.901).abs() < 1e-3 * 439.901, "plate 2: {q2} W/m² vs 439.901");
+    assert_abs_below(q1, 442.698, 1e-3 * 442.698, "plate 1 [W/m²]");
+    assert_abs_below(q2, 439.901, 1e-3 * 439.901, "plate 2 [W/m²]");
     let ideal = 5.670_374_419e-8 * (400f64.powi(4) - 300f64.powi(4)) / (1.0 / 0.8 + 1.0 / 0.5 - 1.0);
     assert!(
         (q1 - ideal).abs() < 6e-3 * ideal && (q2 - ideal).abs() < 6e-3 * ideal,

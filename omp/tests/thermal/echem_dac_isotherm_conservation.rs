@@ -18,7 +18,7 @@
 //!   gives $0 \le E_{gas} \le u_p \rho c_p A (T_{des} - T_{ads}) t_{des}$. Hence
 //!   $E \le C_{bed} V (T_{des} - \bar T_{start}) + |\Delta H| n_{des}$ and the matching lower bound.
 
-use crate::common::measure;
+use crate::common::{assert_abs_below, measure};
 use omp::electrochem::{DacBedConfig, DacColumnSolver, IsothermModel, SorbentMaterial};
 
 const R_GAS: f64 = 8.314_462_618;
@@ -33,7 +33,7 @@ fn dac_isotherm_and_tsa_mass_conservation() {
     let q_hot = sorb_l.equilibrium_loading(p_co2, 373.15);
     let b_cold = sorb_l.affinity(298.15);
     let q_langmuir_exact = sorb_l.q_max_mol_kg * b_cold * p_co2 / (1.0 + b_cold * p_co2);
-    assert!((q_cold - q_langmuir_exact).abs() < 1e-12, "Langmuir loading {q_cold} vs exact {q_langmuir_exact}");
+    assert_abs_below(q_cold, q_langmuir_exact, 1e-12, "Langmuir loading");
     assert!(
         q_cold > 5.0 * q_hot,
         "Exothermic sorbent affinity must drop sharply on heating: cold={q_cold:.3}, hot={q_hot:.3}"
@@ -47,7 +47,7 @@ fn dac_isotherm_and_tsa_mass_conservation() {
     );
     // Toth loading at 298.15 K (exponent t = t0 = 0.45), hand-evaluated: 0.0936973 mol/kg.
     let q_toth = SorbentMaterial::amine_silica().equilibrium_loading(p_co2, 298.15);
-    assert!((q_toth - 0.0936973).abs() < 1e-7, "Toth loading {q_toth} vs hand value 0.0936973 mol/kg");
+    assert_abs_below(q_toth, 0.0936973, 1e-7, "Toth loading vs hand value 0.0936973 mol/kg");
 
     let mut col = DacColumnSolver::new(SorbentMaterial::amine_silica(), DacBedConfig::default(), 298.15);
     let cyc = col.run_tsa_cycle(1800.0, 900.0, 1.0, 0.40, 0.05, 400.0e-6, 298.15, 373.15);
@@ -154,10 +154,11 @@ fn dac_tsa_step_energy_and_inventory_balances() {
         "void gas {gas_end_ads_mol} mol above the feed value {gas_voids}"
     );
     // exact identity; the 1e-9 mol band is the Newton tolerance of the cell solve (1e-12 mol/m3/s) over 900 steps
-    assert!(
-        (des_out_mol - n_solid_des - (gas_end_ads_mol - gas_end_mol)).abs() < 1e-9,
-        "purge outflow {des_out_mol} mol vs solid inventory lost {n_solid_des} mol plus void gas lost {} mol",
-        gas_end_ads_mol - gas_end_mol
+    assert_abs_below(
+        des_out_mol - n_solid_des,
+        gas_end_ads_mol - gas_end_mol,
+        1e-9,
+        "purge outflow vs solid inventory lost plus void gas lost [mol]",
     );
     // The bed holds no more than the equilibrium capacity at the feed pressure and the coldest temperature.
     let capacity = rho_b * vol * sorb.equilibrium_loading(y * cfg.pressure_pa, t_ads_k);
@@ -228,7 +229,7 @@ mod merged_echem_dac_sorbent_component {
     //   upper C V (T_des - T_end_ads) + |dH| n_solid, lower C V (T_end - T_end_ads) + |dH| n_solid - u_p rho c_p A (T_des
     //   - T_ads) t_des (the purge gas can only add heat), with C = 447085 J/(m^3 K) and |dH| = 62 kJ/mol.
 
-    use crate::common::{assert_rel_below, measure};
+    use crate::common::{assert_abs_below, assert_rel_below, measure};
     use crate::support::{channel, curve, metric, single_comp_project};
     use omp::electrochem::comps::{DAC_ISOTHERMS, DAC_SORBENT, defs, run_standalone, validate};
     use omp::electrochem::dac::{DacBedConfig, DacColumnSolver, SorbentMaterial};
@@ -265,10 +266,11 @@ mod merged_echem_dac_sorbent_component {
         measure("bed_end_temperature_k", *t_ch.last().unwrap(), 354.3);
         // observed 0.68 K above the lumped estimate (0.2 %): the estimate takes the purge gas as leaving at the mean bed
         // temperature and ignores the heat of desorption (up to 1.4 K lower) and the axial lag of the sweep, so 1.5 K
-        assert!(
-            (*t_ch.last().unwrap() - 354.3).abs() < 1.5,
-            "bed end temperature {} K vs the lumped relaxation estimate 354.3 K",
-            t_ch.last().unwrap()
+        assert_abs_below(
+            *t_ch.last().unwrap(),
+            354.3,
+            1.5,
+            "bed end temperature vs the lumped relaxation estimate 354.3 K",
         );
         assert!(
             *t_ch.last().unwrap() > 350.0,
@@ -279,7 +281,7 @@ mod merged_echem_dac_sorbent_component {
 
         // Toth equilibrium loading at the 420 ppm feed (p = 42.5565 Pa, b p = 0.0510678, t = 0.45), hand value.
         let q_feed = metric(&r_toth, "DacToth", "equilibrium loading at feed");
-        assert!((q_feed - 0.0973985).abs() < 1e-6, "Toth loading at feed {q_feed} vs hand value 0.0973985 mol/kg");
+        assert_abs_below(q_feed, 0.0973985, 1e-6, "Toth loading at feed vs hand value 0.0973985 mol/kg");
         let peak = metric(&r_toth, "DacToth", "peak CO2 loading");
         assert!(peak <= q_feed * (1.0 + 1e-9), "peak loading {peak} above the equilibrium loading at the feed {q_feed}");
 
@@ -291,7 +293,7 @@ mod merged_echem_dac_sorbent_component {
         let des_mol = m_des / 0.044_009_5;
         let frac = metric(&r_toth, "DacToth", "CO2 captured fraction");
         measure("captured_fraction", frac, des_mol / fed);
-        assert!((frac - des_mol / fed).abs() < 1e-9, "captured fraction {frac} vs desorbed/fed = {}", des_mol / fed);
+        assert_abs_below(frac, des_mol / fed, 1e-9, "captured fraction vs desorbed/fed");
         let n_solid = rho_b * vol * (q_ch[59] - q_ch[119]);
         let gas_voids = 0.42 * vol * c_feed;
         // Replay with the column solver of the component (the defaults of the component are those of `DacBedConfig`, the
@@ -318,9 +320,11 @@ mod merged_echem_dac_sorbent_component {
             "component desorbed {des_mol} mol vs replay with the column solver {des_replay_mol} mol"
         );
         // exact identity; the 1e-9 mol band is the Newton tolerance of the cell solve accumulated over 120 steps
-        assert!(
-            (des_mol - n_solid - gas_lost).abs() < 1e-9,
-            "desorbed {des_mol} mol vs solid inventory lost {n_solid} mol plus void gas lost {gas_lost} mol"
+        assert_abs_below(
+            des_mol - n_solid,
+            gas_lost,
+            1e-9,
+            "desorbed vs solid inventory lost plus void gas lost [mol]",
         );
         let e_j = ste * 1.0e9 * (m_des / 1000.0);
         let e_up = c_bed * vol * (373.15 - t_ch[59]) + dh * n_solid;

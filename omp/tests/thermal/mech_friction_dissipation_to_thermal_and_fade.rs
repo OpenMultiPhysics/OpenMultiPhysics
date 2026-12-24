@@ -66,10 +66,11 @@ fn clutch_friction_dissipation_heats_thermal_mass_and_triggers_fade() {
     let tau_cold = last(&r, "Clutch", "transmitted torque");
     let tau_hot = last(&r_hot, "Clutch", "transmitted torque");
     measure("clutch_fade_ratio_at_400K", tau_hot.abs() / tau_cold.abs(), 0.50);
-    assert!(
-        (tau_hot.abs() / tau_cold.abs() - 0.50).abs() < 0.03,
-        "clutch fade ratio {:.4} vs expected 0.50 (cold={tau_cold:.2}, hot={tau_hot:.2})",
-        tau_hot.abs() / tau_cold.abs()
+    assert_abs_below(
+        tau_hot.abs() / tau_cold.abs(),
+        0.50,
+        0.03,
+        &format!("clutch fade ratio vs expected 0.50 (cold={tau_cold:.2}, hot={tau_hot:.2})"),
     );
 }
 

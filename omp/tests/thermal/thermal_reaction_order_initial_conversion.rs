@@ -38,14 +38,8 @@ fn reaction_order_two_closed_form() {
     let (x, temp) = (channel(&r, "Rx", "conversion"), channel(&r, "Mass", "temperature"));
     for i in 0..r.time.len() {
         let exact = 1.0 - (1.0 - x0) / (1.0 + (1.0 - x0) * k * r.time[i]);
-        assert!((x[i] - exact).abs() < 1e-9, "t = {}: X = {} vs {exact}", r.time[i], x[i]);
-        assert!(
-            (temp[i] - (300.0 + 5.0 * (exact - x0))).abs() < 1e-6,
-            "t = {}: T = {} K vs {} K",
-            r.time[i],
-            temp[i],
-            300.0 + 5.0 * (exact - x0)
-        );
+        assert_abs_below(x[i], exact, 1e-9, &format!("t = {}: X", r.time[i]));
+        assert_abs_below(temp[i], 300.0 + 5.0 * (exact - x0), 1e-6, &format!("t = {}: T", r.time[i]));
     }
     assert!(*x.last().unwrap() < 1.0, "second order never burns out: X = {}", x.last().unwrap());
 }
@@ -59,13 +53,8 @@ fn reaction_order_half_burns_out_in_finite_time() {
     for i in 0..r.time.len() {
         let t = r.time[i];
         let exact = if t >= t_star { 1.0 } else { 1.0 - ((1.0f64 - x0).sqrt() - 0.5 * k * t).powi(2) };
-        assert!((x[i] - exact).abs() < 1e-9, "t = {t}: X = {} vs {exact} (burn-out at {t_star} s)", x[i]);
-        assert!(
-            (temp[i] - (300.0 + 5.0 * (exact - x0))).abs() < 1e-6,
-            "t = {t}: T = {} K vs {} K",
-            temp[i],
-            300.0 + 5.0 * (exact - x0)
-        );
+        assert_abs_below(x[i], exact, 1e-9, &format!("t = {t}: X (burn-out at {t_star} s)"));
+        assert_abs_below(temp[i], 300.0 + 5.0 * (exact - x0), 1e-6, &format!("t = {t}: T"));
     }
-    assert!((last(&r, "Mass", "temperature") - 303.5).abs() < 1e-6);
+    assert_abs_below(last(&r, "Mass", "temperature"), 303.5, 1e-6, "Mass temperature");
 }

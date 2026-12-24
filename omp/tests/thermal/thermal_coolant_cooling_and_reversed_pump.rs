@@ -38,15 +38,14 @@ fn thermal_coolant_cooling_and_reversed_pump() {
     // first-order law, both directions
     for i in 0..n {
         let decay = 100.0 * (-r.time[i] / tau).exp();
-        assert!((tc[i] - (T_IN + decay)).abs() < 1.0, "Cool at t = {} s: {} K vs {} K", r.time[i], tc[i], T_IN + decay);
-        assert!((tw[i] - (T_IN - decay)).abs() < 1.0, "Warm at t = {} s: {} K vs {} K", r.time[i], tw[i], T_IN - decay);
+        assert_abs_below(tc[i], T_IN + decay, 1.0, &format!("Cool at t = {} s", r.time[i]));
+        assert_abs_below(tw[i], T_IN - decay, 1.0, &format!("Warm at t = {} s", r.time[i]));
         // mirror images
-        assert!(
-            ((tc[i] - T_IN) + (tw[i] - T_IN)).abs() < 1e-6,
-            "mirror at t = {} s: {} K and {} K",
-            r.time[i],
-            tc[i],
-            tw[i]
+        assert_abs_below(
+            (tc[i] - T_IN) + (tw[i] - T_IN),
+            0.0,
+            1e-6,
+            &format!("mirror at t = {} s: {} K and {} K", r.time[i], tc[i], tw[i]),
         );
     }
     let end = 100.0 * (-r.time[n - 1] / tau).exp();
@@ -77,11 +76,7 @@ fn thermal_coolant_cooling_and_reversed_pump() {
             integral += 0.5 * (t[i] + t[i - 1] - 2.0 * T_IN) * (r.time[i] - r.time[i - 1]);
         }
         let lost = C * (t[0] - t[n - 1]);
-        assert!(
-            (lost - G * integral).abs() < 0.01 * C * 100.0,
-            "{tag}: volume lost {lost} J, stream carried {} J",
-            G * integral
-        );
+        assert_abs_below(lost, G * integral, 0.01 * C * 100.0, &format!("{tag}: volume lost vs stream carried [J]"));
     }
     // sense of rotation: speed, torque and flow rate change sign; shaft power stays positive
     let (sc, sw) = (last(&r, "CoolPump", "speed"), last(&r, "WarmPump", "speed"));
@@ -186,7 +181,7 @@ fn reversed_pump_and_negative_th_flow_reverse_upwind_donor() {
     {
         let tv = last(&r, vol, "temperature");
         let end_exact = 400.0 - 80.0 * (-10.0 / (C / G)).exp();
-        assert!((tv - end_exact).abs() < 0.05, "{vol}: settled at {tv} K vs reversed-donor exact {end_exact} K");
+        assert_abs_below(tv, end_exact, 0.05, &format!("{vol}: settled vs reversed-donor exact [K]"));
         let q_flow = last(&r, link_in, "flow rate");
         assert_rel_below(q_flow, -6.0, 1e-3, &format!("{link_in}: flow [L/min] vs -6"));
         // Steady-state energy balance across the stream: Drain supplies G*(400 - 273.15), Inlet absorbs G*(T_vol - 273.15)

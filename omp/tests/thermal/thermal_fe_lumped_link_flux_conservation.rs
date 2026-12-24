@@ -67,14 +67,10 @@ fn thermal_fe_lumped_link_flux_conservation() {
         last(&r, "Bar", "x1 temperature mean"),
     );
     let t_exact_face = 300.0 + pw * l / (k * a);
-    assert!((t_cold - 300.0).abs() < 1e-6, "fixed face {t_cold} K");
-    assert!((t_face - t_exact_face).abs() < 0.05, "FE face next to the link {t_face} K vs {t_exact_face} K");
-    assert!((t_node - (t_exact_face + pw / g)).abs() < 0.05, "lumped node {t_node} K vs {} K", t_exact_face + pw / g);
-    assert!(
-        (last(&r, "Link", "temperature b") - t_face).abs() < 0.05,
-        "network end of the link {} K vs FE face {t_face} K",
-        last(&r, "Link", "temperature b")
-    );
+    assert_abs_below(t_cold, 300.0, 1e-6, "fixed face");
+    assert_abs_below(t_face, t_exact_face, 0.05, "FE face next to the link");
+    assert_abs_below(t_node, t_exact_face + pw / g, 0.05, "lumped node");
+    assert_abs_below(last(&r, "Link", "temperature b"), t_face, 0.05, "network end of the link vs FE face");
     let q_net = last(&r, "Link", "heat flow");
     let q_fe = k * a * (t_face - t_cold) / l;
     assert_rel_below(q_net, pw, 5e-3, "network flux");

@@ -78,9 +78,5 @@ fn thermal_pump_shaft_power_heats_fluid() {
     );
     // no fluid heating without heat_frac
     let r0 = run(&pump_model(0.0), 0);
-    assert!(
-        (last(&r0, "M", "temperature") - 300.0).abs() < 1e-6,
-        "heat_frac = 0: M = {} K",
-        last(&r0, "M", "temperature")
-    );
+    assert_abs_below(last(&r0, "M", "temperature"), 300.0, 1e-6, "heat_frac = 0: M");
 }

@@ -70,7 +70,7 @@ fn thermal_network_energy_audit() {
     p.study.out_dt = dt;
     assert!(validation_errors(&p).is_empty(), "{:?}", validation_errors(&p));
     let r = run(&p, 0);
-    assert!((r.time[1] - r.time[0] - dt).abs() < 1e-9, "one sample per step is needed");
+    assert_abs_below(r.time[1] - r.time[0], dt, 1e-9, "one sample per step is needed");
     let pw = channel(&r, "Q", "heat flow");
     let e_src: f64 = (1..r.time.len()).map(|i| pw[i] * (r.time[i] - r.time[i - 1])).sum();
     let (t1, t2) = (channel(&r, "M1", "temperature"), channel(&r, "M2", "temperature"));
@@ -85,7 +85,7 @@ fn thermal_network_energy_audit() {
         e("Rd")
     );
     assert!(e_src > 2e4, "source energy {e_src} J");
-    assert!((stored - balance).abs() < 1e-5 * e_src, "stored {stored} J vs sources − losses {balance} J");
+    assert_abs_below(stored, balance, 1e-5 * e_src, "stored vs sources − losses");
     // convection and radiation carried heat out of the network (both masses stay above their surroundings)
     assert!(e("Cv") > 0.0 && e("Rd") > 0.0, "convection {} J, radiation {} J", e("Cv"), e("Rd"));
 }

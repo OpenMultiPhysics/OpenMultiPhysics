@@ -11,7 +11,7 @@
 //! - J. H. Rushton, E. W. Costich & H. J. Everett, *Chem. Eng. Prog.* 46, 467–476, 1950;
 //!   A. W. Nienow, *Chem. Eng. Sci.* 52(15), 2557–2565, 1997 (Rushton N_p and blend time N*theta_95).
 
-use crate::common::{assert_rel_below, measure};
+use crate::common::{assert_abs_below, assert_rel_below, measure};
 use omp::biomed::bioheat::{
     BioheatBc, BioheatMaterial, BioheatProblem, TissueGeometry, compute_cem43_minutes, solve_bioheat_transient,
     steady_cylindrical_analytical,
@@ -40,7 +40,7 @@ fn dep_crossover_and_analytical_stokes_trajectory() {
     assert_eq!(xo.len(), 2, "single-shell cell should exhibit 2 crossover frequencies");
     for &f in &xo {
         let re = clausius_mossotti(&cell, &med, f).re;
-        assert!(re.abs() < 1e-6, "non-zero Re[f_CM] = {re} at crossover {f} Hz");
+        assert_abs_below(re, 0.0, 1e-6, &format!("Re[f_CM] at crossover {f} Hz"));
     }
     assert!(clausius_mossotti(&cell, &med, 0.2 * xo[0]).re < 0.0, "nDEP below f_xo1");
     assert!(clausius_mossotti(&cell, &med, 5.0 * xo[0]).re > 0.0, "pDEP above f_xo1");
@@ -162,16 +162,16 @@ fn bioheat_cylindrical_fvm_second_order_convergence_and_cem43() {
     // CEM43: 2 min at 45 C (R=0.5 => 2 * 0.5^(43-45) = 8.0 min) + 4 min at 42 C (R=0.25 => 4 * 0.25^(43-42) = 1.0 min)
     let cem_45 = compute_cem43_minutes(&[0.0, 120.0], &[318.15, 318.15]);
     let cem_42 = compute_cem43_minutes(&[0.0, 240.0], &[315.15, 315.15]);
-    assert!((cem_45 - 8.0).abs() < 1e-12);
-    assert!((cem_42 - 1.0).abs() < 1e-12);
+    assert_abs_below(cem_45, 8.0, 1e-12, "cem_45");
+    assert_abs_below(cem_42, 1.0, 1e-12, "cem_42");
 }
 
 #[test]
 fn bioreactor_kolmogorov_and_vant_riet_mass_transfer() {
     // Rushton et al. (1950) baffled 6-blade disc turbine: laminar N_p * Re ~ 70, turbulent N_p ~ 5.0
-    assert!((power_number_baffled(ImpellerType::Rushton6Blade, 1.0) - 70.0).abs() < 5.0);
+    assert_abs_below(power_number_baffled(ImpellerType::Rushton6Blade, 1.0), 70.0, 5.0, "baffled Rushton power number");
     let np_turb = power_number_baffled(ImpellerType::Rushton6Blade, 2.0e5);
-    assert!((np_turb - 5.0).abs() < 0.02);
+    assert_abs_below(np_turb, 5.0, 0.02, "np_turb");
 
     // Independent published van 't Riet (1979, Ind. Eng. Chem. Process Des. Dev. 18:357-364) and
     // Doran (Bioprocess Engineering Principles, Ch. 10) stirred-tank oxygen transfer benchmarks:

@@ -10,7 +10,7 @@
 //! 4 backward-Euler substeps each (80 substeps), whose error in the unconverted fraction R = exp(-x) is about
 //! R x^2 / 160, so the tolerance is twice that plus 0.01 % of the conversion.
 
-use crate::common::{assert_rel_below, close, measure};
+use crate::common::{assert_abs_below, assert_rel_below, close, measure};
 use omp::electrochem::{
     CatalystBrick, CatalystKind, DocKinetics, DpfConfig, ExhaustGas, MonolithGeometry, R_GAS, ScrKinetics, WallFlowDpf,
 };
@@ -72,7 +72,7 @@ fn doc_light_off_scr_reduction_and_dpf_darcy_cake() {
     // gas density rho = p M / (R T) = 101325 * 0.0289 / (8.314463 * 600) = 0.586988 kg/m3;
     // wall velocity v_w = (m_dot / rho) / A = 0.0255542 m/s; Sutherland viscosity of air
     // mu = 1.716e-5 (T / 273.15)^1.5 (273.15 + 110.4) / (T + 110.4) = 3.016209e-5 Pa s.
-    assert!((a_filt - 16.0 / 3.0).abs() < 1e-9, "filtration area {a_filt} vs 5.33333 m2");
+    assert_abs_below(a_filt, 16.0 / 3.0, 1e-9, "filtration area vs 5.33333 m2");
     assert_rel_below(mu_g, 3.016_209e-5, 1e-6, "viscosity vs Sutherland 3.016209e-5 Pa s");
     assert_rel_below(vw, 0.025_554_197, 1e-6, "wall velocity vs hand value 0.0255542 m/s");
     let dp_wall_exact = mu_g * vw * dpf_cfg.wall_thickness_m / dpf_cfg.wall_permeability_m2;
@@ -208,7 +208,7 @@ mod merged_echem_catalyst_brick_component {
     // Verifies zero validation issues, CO light-off S-curve (low conversion cold, > 90% hot),
     // NH3-SCR deNOx conversion, and exact analytical DPF filtration area & soot-cake thickness.
 
-    use crate::common::{assert_rel_below, measure};
+    use crate::common::{assert_abs_below, assert_rel_below, measure};
     use crate::support::{curve, metric, single_comp_project};
     use omp::electrochem::aftertreatment::DpfConfig;
     use omp::electrochem::comps::{CATALYST_BRICK, defs, run_standalone, validate};
@@ -239,7 +239,7 @@ mod merged_echem_catalyst_brick_component {
         let k = (1..co.y.len()).find(|&k| co.y[k - 1] < 0.5 && co.y[k] >= 0.5).expect("CO curve never crosses 50 %");
         let t50_curve = co.x[k - 1] + (0.5 - co.y[k - 1]) / (co.y[k] - co.y[k - 1]) * (co.x[k] - co.x[k - 1]);
         measure("co_t50_k", t50_co, t50_curve);
-        assert!((t50_co - t50_curve).abs() < 1e-6, "reported T50 {t50_co} K vs interpolation of the curve {t50_curve} K");
+        assert_abs_below(t50_co, t50_curve, 1e-6, "reported T50 vs interpolation of the curve");
         // Light-off is monotone: raising the inlet temperature never lowers the CO conversion of the DOC (Arrhenius rate,
         // and at high temperature the film mass transfer limit, which rises with T as well).
         for w in co.y.windows(2) {
@@ -248,7 +248,7 @@ mod merged_echem_catalyst_brick_component {
         // The 380 K point is the isothermal Voltz plug-flow conversion of the default exhaust and brick, 1.7154e-4 (the
         // reference of `doc_light_off_matches_isothermal_voltz_pfr`, solved by RK4 there); observed 1.7147e-4 here
         measure("co_conversion_cold_380k", co.y[0], 1.715394e-4);
-        assert!((co.y[0] / 1.715394e-4 - 1.0).abs() < 0.005, "cold CO conversion at 380 K {} vs 1.7154e-4", co.y[0]);
+        assert_abs_below(co.y[0] / 1.715394e-4, 1.0, 0.005, &format!("cold CO conversion at 380 K {}", co.y[0]));
 
         // SCR deNOx conversion active at elevated temperature
         let max_nox = metric(&r, "AftertreatmentTrain", "max NOx conversion");

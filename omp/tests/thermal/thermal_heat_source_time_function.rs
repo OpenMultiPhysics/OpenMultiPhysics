@@ -44,7 +44,7 @@ fn heat_source_ramp_response() {
     for i in 0..res.time.len() {
         let t = res.time[i];
         let exact = ta + r * s * (t - tau + tau * (-t / tau).exp());
-        assert!((temp[i] - exact).abs() < 0.05, "t = {t}: T = {} K vs {exact} K", temp[i]);
+        assert_abs_below(temp[i], exact, 0.05, &format!("t = {t}: T"));
     }
     let q_end = last(&res, "Q", "heat flow");
     assert_rel_below(q_end, s * 500.0, 1e-9, "source channel");
@@ -72,7 +72,7 @@ fn heat_source_sine_frequency_response() {
     let phase = (-cc).atan2(sc);
     let a_exact = r * p1 / (1.0 + (w * tau).powi(2)).sqrt();
     let phi_exact = (w * tau).atan();
-    assert!((mean - (ta + r * p0)).abs() < 0.05, "mean {mean} K vs {} K", ta + r * p0);
+    assert_abs_below(mean, ta + r * p0, 0.05, "mean");
     assert_rel_below(amp, a_exact, 5e-3, "amplitude");
-    assert!((phase - phi_exact).abs() < 0.01, "lag {phase} rad vs {phi_exact} rad");
+    assert_abs_below(phase, phi_exact, 0.01, "lag");
 }

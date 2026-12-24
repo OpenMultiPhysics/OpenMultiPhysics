@@ -57,12 +57,11 @@ fn thermal_network_heats_thermoelastic_bar() {
             let fb = channel(&r, "ClampB", "reaction Fx");
             // the two bars are thermally identical
             for i in 0..n {
-                assert!(
-                    (tm[i] - tm_c[i]).abs() < 1e-6,
-                    "{label}: bar mean temperatures {} vs {} K at t = {} s",
+                assert_abs_below(
                     tm[i],
                     tm_c[i],
-                    r.time[i]
+                    1e-6,
+                    &format!("{label}: bar mean temperatures at t = {} s [K]", r.time[i]),
                 );
             }
             // every sample: displacement and reaction follow the mean temperature rise of the part
@@ -70,48 +69,49 @@ fn thermal_network_heats_thermoelastic_bar() {
             for i in 0..n {
                 let d = tm[i] - T0;
                 let u_exact = ALPHA * L * d;
-                assert!(
-                    (ux[i] - u_exact).abs() < 0.01 * u_full,
-                    "{label}, t = {} s: free end {} m vs alpha L dT = {u_exact} m",
-                    r.time[i],
-                    ux[i]
+                assert_abs_below(
+                    ux[i],
+                    u_exact,
+                    0.01 * u_full,
+                    &format!("{label}, t = {} s: free end vs alpha L dT", r.time[i]),
                 );
                 let f_exact = E * AREA * ALPHA * d; // compression when heated: the support at x = 0 pushes the bar in +x
                 worst_u = worst_u.max((ux[i] - u_exact).abs() / u_full);
                 worst_f = worst_f.max((fa[i] - f_exact).abs() / f_full);
-                assert!(
-                    (fa[i] - f_exact).abs() < 0.01 * f_full,
-                    "{label}, t = {} s: support at x = 0 {} N vs E A alpha dT = {f_exact} N",
-                    r.time[i],
-                    fa[i]
-                );
-                assert!(
-                    (fa[i] + fb[i]).abs() < 1e-5 * f_full,
-                    "{label}, t = {} s: reactions {} N and {} N do not balance",
-                    r.time[i],
+                assert_abs_below(
                     fa[i],
-                    fb[i]
+                    f_exact,
+                    0.01 * f_full,
+                    &format!("{label}, t = {} s: support at x = 0 vs E A alpha dT", r.time[i]),
+                );
+                assert_abs_below(
+                    fa[i] + fb[i],
+                    0.0,
+                    1e-5 * f_full,
+                    &format!("{label}, t = {} s: reactions {} N and {} N do not balance", r.time[i], fa[i], fb[i]),
                 );
             }
             measure(&format!("bar_worst_displacement_error_over_full_case{case}_dt{dt}"), worst_u, 0.0);
             measure(&format!("bar_worst_reaction_error_over_full_case{case}_dt{dt}"), worst_f, 0.0);
             // end state: settled temperature, expansion, thermal stress, sign
             let (tn, tb) = (last(&r, "FreeNode", "temperature"), *tm.last().unwrap());
-            assert!((tb - (T0 + d_exact)).abs() < 0.1, "{label}: part settles at {tb} K vs {} K", T0 + d_exact);
-            assert!((tn - (T0 + d_exact)).abs() < 0.1, "{label}: node settles at {tn} K vs {} K", T0 + d_exact);
+            assert_abs_below(tb, T0 + d_exact, 0.1, &format!("{label}: part settles at"));
+            assert_abs_below(tn, T0 + d_exact, 0.1, &format!("{label}: node settles at"));
             // energy: what the node lost is what the part gained (equal capacities), and matches the link heat transferred
-            assert!(
-                ((tn - t_node0) + (tb - T0)).abs() < 0.1,
-                "{label}: node changed {} K, part {} K",
-                tn - t_node0,
-                tb - T0
+            assert_abs_below(
+                (tn - t_node0) + (tb - T0),
+                0.0,
+                0.1,
+                &format!("{label}: node changed {} K, part {} K", tn - t_node0, tb - T0),
             );
             let c_bar = 2700.0 * 900.0 * L * AREA;
             let e_bar = c_bar * (tb - T0);
             let e_link = last(&r, "FreeLink", "heat transferred");
-            assert!(
-                (e_link - e_bar).abs() < 0.1 * c_bar,
-                "{label}: FreeLink heat transferred {e_link} J vs bar energy change {e_bar} J"
+            assert_abs_below(
+                e_link,
+                e_bar,
+                0.1 * c_bar,
+                &format!("{label}: FreeLink heat transferred vs bar energy change"),
             );
             let u_end = *ux.last().unwrap();
             measure(&format!("bar_end_displacement_case{case}_dt{dt}"), u_end, ALPHA * L * d_exact);
@@ -130,10 +130,11 @@ fn thermal_network_heats_thermoelastic_bar() {
                 "{label}: heated bar is in compression (A pushes +x, B pushes -x), cooled bar in tension"
             );
             // the free bar carries no axial force
-            assert!(
-                last(&r, "FreeClamp", "reaction Fx").abs() < 1e-5 * f_full,
-                "{label}: free bar reaction {} N",
-                last(&r, "FreeClamp", "reaction Fx")
+            assert_abs_below(
+                last(&r, "FreeClamp", "reaction Fx"),
+                0.0,
+                1e-5 * f_full,
+                &format!("{label}: free bar reaction"),
             );
             finals.push((case, dt, u_end, f_end));
         }

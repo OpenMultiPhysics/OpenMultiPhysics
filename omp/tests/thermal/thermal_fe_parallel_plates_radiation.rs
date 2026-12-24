@@ -76,7 +76,7 @@ fn radiosity(t1: f64, t2: f64, t_env: f64, e1: f64, e2: f64, f: f64) -> [f64; 3]
 #[test]
 fn thermal_fe_parallel_plates_radiation() {
     let f12 = hottel(0.5, 0.5, 0.0005);
-    assert!((f12 - 0.99801).abs() < 2e-5, "view factor {f12}");
+    assert_abs_below(f12, 0.99801, 2e-5, "view factor");
     let mut q12 = vec![];
     for (case, (held1, held2)) in [(0usize, (400.0f64, 300.0f64)), (1, (300.0, 400.0))] {
         let mut q12_dt = vec![];

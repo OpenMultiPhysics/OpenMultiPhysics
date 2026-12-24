@@ -35,16 +35,15 @@ fn thermal_two_identical_units_one_node() {
     let (tau, rise_end) = (20.0, 20.0);
     for i in 0..n {
         let (d2, d1) = (t2[i] - 300.0, t1[i] - 300.0);
-        assert!((d2 - 2.0 * d1).abs() < 1e-6 * rise_end, "t = {} s: rise {d2} K vs 2 x {d1} K", r2.time[i]);
-        assert!(
-            (q2[i] - 2.0 * q1[i]).abs() < 1e-6 * 20.0,
-            "t = {} s: heat flow {} W vs 2 x {} W",
-            r2.time[i],
+        assert_abs_below(d2, 2.0 * d1, 1e-6 * rise_end, &format!("t = {} s: rise vs 2 x {d1} K", r2.time[i]));
+        assert_abs_below(
             q2[i],
-            q1[i]
+            2.0 * q1[i],
+            1e-6 * 20.0,
+            &format!("t = {} s: heat flow vs 2 x {} W", r2.time[i], q1[i]),
         );
         let exact = rise_end * (1.0 - (-r2.time[i] / tau).exp());
-        assert!((d2 - exact).abs() < 0.02 * rise_end, "t = {} s: rise {d2} K vs {exact} K", r2.time[i]);
+        assert_abs_below(d2, exact, 0.02 * rise_end, &format!("t = {} s: rise", r2.time[i]));
     }
     assert!(
         (t2[n - 1] - 300.0 - rise_end).abs() < 0.02 * rise_end,

@@ -68,8 +68,8 @@ fn fe_direct_fixed_temperature_and_heat_source_slab() {
     let r = run(&p, 0);
     let t_exact = 300.0 + pw * l / (k * a);
     let (t0, t1) = (last(&r, "Bar", "x0 temperature mean"), last(&r, "Bar", "x1 temperature mean"));
-    assert!((t0 - 300.0).abs() < 1e-6, "fixed face {t0} K");
-    assert!((t1 - t_exact).abs() < 0.02, "heated face {t1} K vs {t_exact} K");
+    assert_abs_below(t0, 300.0, 1e-6, "fixed face");
+    assert_abs_below(t1, t_exact, 0.02, "heated face");
     let (tmin, tmax) = (last(&r, "Bar", "part temperature min"), last(&r, "Bar", "part temperature max"));
     assert!((tmin - 300.0).abs() < 0.02 && (tmax - t_exact).abs() < 0.02, "profile extremes {tmin} K, {tmax} K");
     let q_fe = k * a * (tmax - tmin) / l;
@@ -99,6 +99,6 @@ fn fe_direct_heat_source_pulse_conserves_energy() {
     let exact = 300.0 + 4.0 * 100.0 / (1000.0 * 100.0 * 0.2 * 4e-4);
     for c in ["part temperature min", "part temperature max", "part temperature mean"] {
         let t = last(&r, "Bar", c);
-        assert!((t - exact).abs() < 1e-2, "{c}: {t} K vs {exact} K (400 J into 8 J/K)");
+        assert_abs_below(t, exact, 1e-2, &format!("{c} (400 J into 8 J/K) [K]"));
     }
 }

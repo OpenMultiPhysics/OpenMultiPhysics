@@ -8,6 +8,7 @@
 //! adjacent faces: C-14) to 4e-3 absolute (four standard errors). After `enforce_reciprocity(true)`
 //! reciprocity and summation hold to rounding error (1e-10).
 
+use crate::common::assert_abs_below;
 use omp::radiation::*;
 
 #[test]
@@ -17,18 +18,18 @@ fn s2s_view_factors_reciprocity_and_summation() {
     let mut vf = view_factors_raycast(&scene, 200_000);
     let exact = box_view_factors(l);
     for i in 0..6 {
-        assert!((vf.area[i] - exact.area[i]).abs() < 1e-12, "area {i}: {} vs {}", vf.area[i], exact.area[i]);
+        assert_abs_below(vf.area[i], exact.area[i], 1e-12, &format!("area {i}"));
         let s = vf.row_sum(i);
         assert!((s - 1.0).abs() < 2e-3 && vf.f_env[i] < 2e-3, "row {i}: sum {s}, env {}", vf.f_env[i]);
         for j in 0..6 {
             let (a, b) = (vf.get(i, j), exact.get(i, j));
-            assert!((a - b).abs() < 4e-3, "F[{i}][{j}] = {a} vs closed form {b}");
+            assert_abs_below(a, b, 4e-3, &format!("F[{i}][{j}] vs closed form"));
         }
     }
     // exact closed forms are themselves reciprocal and closed
     assert!(exact.reciprocity_error() < 1e-12, "closed forms: {}", exact.reciprocity_error());
     for i in 0..6 {
-        assert!((exact.row_sum(i) - 1.0).abs() < 1e-12, "closed form row {i}: {}", exact.row_sum(i));
+        assert_abs_below(exact.row_sum(i), 1.0, 1e-12, &format!("closed form row {i}"));
     }
     let raw_err = vf.reciprocity_error();
     assert!(raw_err < 1.5e-2, "raw reciprocity error {raw_err}");
@@ -36,9 +37,9 @@ fn s2s_view_factors_reciprocity_and_summation() {
     vf.enforce_reciprocity(true);
     assert!(vf.reciprocity_error() < 1e-10, "enforced reciprocity error {}", vf.reciprocity_error());
     for i in 0..6 {
-        assert!((vf.row_sum(i) - 1.0).abs() < 1e-10, "enforced row {i}: {}", vf.row_sum(i));
+        assert_abs_below(vf.row_sum(i), 1.0, 1e-10, &format!("enforced row {i}"));
         for j in 0..6 {
-            assert!((vf.get(i, j) - exact.get(i, j)).abs() < 4e-3, "enforced F[{i}][{j}]");
+            assert_abs_below(vf.get(i, j), exact.get(i, j), 4e-3, &format!("enforced F[{i}][{j}]"));
         }
     }
 }

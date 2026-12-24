@@ -28,8 +28,8 @@ use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_t
 use crate::kernels::thermal::launch_thermal_apply_boundary_equil;
 use crate::kernels::voxel::{
     launch_add_mass, launch_classify_moving_cells, launch_force_cells_comp, launch_force_cells_ext,
-    launch_force_cells_ibb, launch_force_reduce_objects, launch_pool_cells_ext, launch_refill, launch_set_u_cells,
-    launch_wall_dv,
+    launch_cover_bounce, launch_force_cells_ibb, launch_force_reduce_objects, launch_pool_cells_ext, launch_refill_opts,
+    launch_set_u_cells, launch_wall_dv,
 };
 
 use super::state_io::{
@@ -997,6 +997,7 @@ impl LbmEngine {
 
         let move_res = (|| -> Result<(), String> {
         let cfg = self.cfg;
+        let flip_fix = self.ibb_enabled && !self.ibb_obj_off.contains(&id) && !self.fs && !self.comp.enabled;
         let tcfg = self.thermal_cfg();
         let thermal = self.thermal;
         let fs_on = self.fs;
@@ -1760,7 +1761,7 @@ impl LbmEngine {
                         let d_rr = HostStaging::upload_slice(client, &refill_rhos);
                         let d_ru = HostStaging::upload_slice(client, &refill_u_old);
                         run_kernel("launch_refill", || {
-                            launch_refill(
+                            launch_refill_opts(
                                 client,
                                 cfg,
                                 t_flow,
@@ -1772,6 +1773,7 @@ impl LbmEngine {
                                 &d_rr,
                                 &d_ru,
                                 refill_cells.len() as u32,
+                                flip_fix,
                             );
                         })?;
                         if thermal {
@@ -1845,6 +1847,15 @@ impl LbmEngine {
                                 &d_du,
                                 wall_dv_cells.len() as u32,
                             );
+                        })?;
+                    }
+                }
+                if flip_fix {
+                    let covered: Vec<u32> = (0..nb).filter(|&k| covered_fluid_mask[k]).map(|k| cl[k]).collect();
+                    if !covered.is_empty() {
+                        let d_cov = HostStaging::upload_slice(client, &covered);
+                        run_kernel("launch_cover_bounce", || {
+                            launch_cover_bounce(client, cfg, t_flow, &gpu.fi, &gpu.flags, &d_cov, covered.len() as u32);
                         })?;
                     }
                 }

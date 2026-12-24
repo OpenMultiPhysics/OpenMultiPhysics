@@ -692,6 +692,13 @@ pub fn wall_dv_kernel<F: Float>(
 /// Refills newly uncovered fluid cells: sets `rho[cn] = refill_rho[k]`,
 /// `u[cn] = u_old`, and writes shifted equilibrium at outgoing slots (`store_ddf(..., t)`) and
 /// `CELL_SOLID`-adjacent incoming slots (`store_in_ddf(..., t)`).
+///
+/// With `wall_term`, the incoming slot from a still-solid neighbor `s` stores
+/// `f_eq,i - 6 w_i (c_i · u_s)`: the collision kernel adds the moving-wall bounce-back term
+/// `6 w_i (c_i · u_s)` to every population read from a `CELL_SOLID` neighbor of a `CELL_MOVING`
+/// cell, so the population then read is the equilibrium itself, which is the bounce-back value
+/// `f_ī^* + 6 w_i (c_i · u_s)` of a cell at rest relative to the wall (Ladd 1994). Without it, a
+/// moving wall adds that term a second time on every such link of every refilled cell.
 #[cube(launch_unchecked)]
 pub fn refill_apply_kernel<F: Float>(
     fi: &mut [F],
@@ -707,6 +714,7 @@ pub fn refill_apply_kernel<F: Float>(
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
+    #[comptime] wall_term: bool,
 ) {
     let n_listed = cells.len();
     let n_cells_tot = flags.len();
@@ -748,12 +756,100 @@ pub fn refill_apply_kernel<F: Float>(
                 let s = *Sequence::<usize>::index(&j, comptime!(opposite(i)));
                 if (flags[s] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
                     let dst_in = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
-                    fi[dst_in + slot * n_cells_tot] = encoded;
+                    if comptime!(wall_term) {
+                        let cu = cx * u[s] + cy * u[n_cells_tot + s] + cz * u[2usize * n_cells_tot + s];
+                        let f_in = feq_i - comptime!(6.0_f32 * w) * cu;
+                        fi[dst_in + slot * n_cells_tot] = encode_ddf_elem::<F>(f_in, fp16s);
+                    } else {
+                        fi[dst_in + slot * n_cells_tot] = encoded;
+                    }
                 }
             }
         }
 
         k += stride;
+    }
+}
+
+/// Bounce-back on the links of newly covered cells (fluid cells that became `CELL_SOLID` when
+/// an object moved), applied once at the placement.
+///
+/// The in-place streaming keeps, in the slot that a fluid neighbor `x = cn + c_i` reads along
+/// `c_i`, the population that `cn` sent while it was still fluid. Read at the next step as the
+/// bounce-back population of a now solid (and possibly moving) neighbor, that value is a fluid
+/// population that already carries the momentum of the flow at `cn`, and the moving-wall term is
+/// added on top of it. This kernel replaces it with the population `x` sent toward `cn` (stored in
+/// the slot `cn` would have read along `c_ī`), which is the halfway bounce-back value the in-place
+/// scheme gives on every later step.
+///
+/// Storage buffers: **3** (`fi`, `flags`, `cells`).
+#[cube(launch_unchecked)]
+pub fn cover_bounce_kernel<F: Float>(
+    fi: &mut [F],
+    flags: &[u32],
+    cells: &[u32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] parity: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = flags.len();
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let q = comptime!(lattice_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        if (flags[cn] & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID) {
+            let j = lattice_neighbor_indices_linear(cn, nx, ny, nz, lattice);
+            #[unroll]
+            for i in 1usize..q {
+                let x = *Sequence::<usize>::index(&j, i);
+                let x_bo = flags[x] & comptime!(MASK_BOUNDARY);
+                if x_bo == comptime!(CELL_FLUID) || x_bo == comptime!(CELL_MOVING) {
+                    // Slot read by `x` along `c_i` (from `cn`); since `x - c_i = cn`, odd `i` lives at `x`.
+                    let cell_a = if comptime!(i % 2 == 1) { x } else { cn };
+                    let idx_a = cell_a + comptime!(esoteric_slot(i, parity)) * n_cells_tot;
+                    // Slot `cn` reads along `c_ī` (from `x`): the population `x` sent toward `cn`.
+                    let ib = comptime!(opposite(i));
+                    let cell_b = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(opposite(i))));
+                    let idx_b = cell_b + comptime!(esoteric_slot(ib, parity)) * n_cells_tot;
+                    fi[idx_a] = fi[idx_b];
+                }
+            }
+        }
+        k += stride;
+    }
+}
+
+/// Applies [`cover_bounce_kernel`] at step `t` on the listed newly covered cells.
+pub fn launch_cover_bounce(client: &Client, cfg: CoreLaunchCfg, t: u64, fi: &Handle, flags: &Handle, cells: &Handle, n_cells: u32) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let (cube_count, cube_dim) = cell_list_dispatch(n_cells);
+    unsafe {
+        crate::dispatch_fp!(cfg.fp16s, |F| {
+            cover_bounce_kernel::launch_unchecked::<F>(
+                client,
+                cube_count,
+                cube_dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_tot),
+                BufferArg::from_raw_parts(flags.clone(), n_tot),
+                BufferArg::from_raw_parts(cells.clone(), n_cells as usize),
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                parity,
+            );
+        });
     }
 }
 
@@ -1419,6 +1515,26 @@ pub fn launch_refill(
     u_old_xyz: &Handle,
     n_cells: u32,
 ) {
+    launch_refill_opts(client, cfg, t, fi, flags, rho, u, cells, refill_rho, u_old_xyz, n_cells, false);
+}
+
+/// Like [`launch_refill`]; `wall_term` stores the incoming populations from solid neighbors
+/// net of the moving-wall term that the collision kernel adds (see [`refill_apply_kernel`]).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_refill_opts(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t: u64,
+    fi: &Handle,
+    flags: &Handle,
+    rho: &Handle,
+    u: &Handle,
+    cells: &Handle,
+    refill_rho: &Handle,
+    u_old_xyz: &Handle,
+    n_cells: u32,
+    wall_term: bool,
+) {
     let n_tot = cfg.cells();
     if n_tot == 0 || n_cells == 0 {
         return;
@@ -1448,6 +1564,7 @@ pub fn launch_refill(
                 lattice,
                 fp16s_flag,
                 parity,
+                wall_term,
             );
         });
     }

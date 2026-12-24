@@ -1,0 +1,1008 @@
+{
+  "schema_version": "omp-website-telemetry-v1",
+  "generated_at": "2026-12-22T20:47:47Z",
+  "omp_version": "0.7.1-rolling",
+  "chrono_version": "develop",
+  "provenance": {
+    "omp_version": "0.7.1-rolling",
+    "chrono_version": "develop",
+    "cantera_available": false,
+    "timestamp_utc": "2026-12-22T20:47:47Z",
+    "git_commit": "13a3e22",
+    "chrono_commit": "8ce6db065f"
+  },
+  "disclaimer": "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and Professional Engineer (PE) sign-off.",
+  "counts": {
+    "total": 5055,
+    "meets": 5050,
+    "outside": 5,
+    "skipped": 0,
+    "error": 0
+  },
+  "stats": {
+    "total_tests": 5055,
+    "meets": 5050,
+    "outside": 5,
+    "skipped": 0,
+    "error": 0,
+    "scorecard_count": 0,
+    "unit_test_count": 1135,
+    "integration_test_count": 3920,
+    "by_category": {
+      "cross_solver_agreement": 21,
+      "run": 541,
+      "structural_check": 2039,
+      "unit_test": 1135,
+      "validation": 1319
+    },
+    "comparisons_count": 32599,
+    "gpu_tests_count": 80,
+    "total_suite_wall_time_s": 2102.8919,
+    "total_record_wall_time_s": 8698.9446,
+    "total_cpu_time_s": 7332.3237,
+    "total_simulated_time_s": 1198946.857,
+    "max_peak_rss_bytes": 16155607040,
+    "domains_count": 57,
+    "suites_count": 45
+  },
+  "by_domain": {
+    "Acoustics": {
+      "meets": 85,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Acoustics (WBM)": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Applications": {
+      "meets": 19,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "CAD + Materials": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "CFD": {
+      "meets": 131,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Chemistry": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Circuits": {
+      "meets": 142,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Composites": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Contact": {
+      "meets": 30,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Continuum": {
+      "meets": 47,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Control": {
+      "meets": 61,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Core": {
+      "meets": 293,
+      "outside": 5,
+      "skipped": 0,
+      "error": 0
+    },
+    "Cross-Solver": {
+      "meets": 21,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "DAQ": {
+      "meets": 36,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Demos": {
+      "meets": 1543,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Electrical": {
+      "meets": 2,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Electronics": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Electrostatics": {
+      "meets": 16,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Explicit": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "FEA": {
+      "meets": 172,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "FEA / Beams": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "FEA / Solids": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "FMI": {
+      "meets": 33,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Fluids": {
+      "meets": 16,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Gas": {
+      "meets": 132,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Gas / Acoustics": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Hydraulics": {
+      "meets": 48,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Life": {
+      "meets": 81,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Magnetics": {
+      "meets": 68,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Mechanics": {
+      "meets": 145,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Mesh": {
+      "meets": 89,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Modal": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Optimization": {
+      "meets": 77,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "PCB": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "PDE": {
+      "meets": 118,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Platform": {
+      "meets": 25,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Post3D": {
+      "meets": 20,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Psychoacoustics": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "ROM": {
+      "meets": 34,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Refrigeration": {
+      "meets": 31,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Render": {
+      "meets": 55,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Solver": {
+      "meets": 66,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Stream": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Structural Post": {
+      "meets": 1,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Thermal": {
+      "meets": 95,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Topology Optimization": {
+      "meets": 44,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: lbm": {
+      "meets": 108,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: mpm": {
+      "meets": 13,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: omp": {
+      "meets": 217,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: omp-core": {
+      "meets": 748,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: omp-fmu": {
+      "meets": 2,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: omp-ipc": {
+      "meets": 3,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: omp-ui": {
+      "meets": 16,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: vbd": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Unit: wbm": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Valvetrain": {
+      "meets": 28,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    },
+    "Vehicle": {
+      "meets": 72,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0
+    }
+  },
+  "by_suite": {
+    "acoustics": {
+      "meets": 85,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Acoustics",
+      "wall_time_s": 114.153055,
+      "cpu_user_s": 672.648746,
+      "cpu_system_s": 36.360461,
+      "peak_rss_bytes": 6537363456,
+      "exit_code": 0
+    },
+    "apps": {
+      "meets": 19,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Applications",
+      "wall_time_s": 71.612151,
+      "cpu_user_s": 105.974344,
+      "cpu_system_s": 1.754835,
+      "peak_rss_bytes": 3662495744,
+      "exit_code": 0
+    },
+    "cfd": {
+      "meets": 131,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "CFD",
+      "wall_time_s": 190.349723,
+      "cpu_user_s": 490.828314,
+      "cpu_system_s": 326.947978,
+      "peak_rss_bytes": 3563569152,
+      "exit_code": 0
+    },
+    "circuit": {
+      "meets": 142,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Circuits",
+      "wall_time_s": 14.606309,
+      "cpu_user_s": 24.451707,
+      "cpu_system_s": 2.125828,
+      "peak_rss_bytes": 3560194048,
+      "exit_code": 0
+    },
+    "contact": {
+      "meets": 30,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Contact",
+      "wall_time_s": 126.200016,
+      "cpu_user_s": 70.626443,
+      "cpu_system_s": 122.838757,
+      "peak_rss_bytes": 3552247808,
+      "exit_code": 0
+    },
+    "continuum": {
+      "meets": 47,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Continuum",
+      "wall_time_s": 41.994583,
+      "cpu_user_s": 105.341396,
+      "cpu_system_s": 11.537695,
+      "peak_rss_bytes": 3555508224,
+      "exit_code": 0
+    },
+    "control": {
+      "meets": 61,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Control",
+      "wall_time_s": 7.724016,
+      "cpu_user_s": 12.317806,
+      "cpu_system_s": 1.82802,
+      "peak_rss_bytes": 3557113856,
+      "exit_code": 0
+    },
+    "core": {
+      "meets": 293,
+      "outside": 5,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Core",
+      "wall_time_s": 17.068406,
+      "cpu_user_s": 53.850425,
+      "cpu_system_s": 7.49461,
+      "peak_rss_bytes": 3696623616,
+      "exit_code": 101
+    },
+    "cross_solver": {
+      "meets": 21,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Cross-Solver",
+      "wall_time_s": 19.920764,
+      "cpu_user_s": 31.57966,
+      "cpu_system_s": 2.592462,
+      "peak_rss_bytes": 3577430016,
+      "exit_code": 101
+    },
+    "daq": {
+      "meets": 36,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "DAQ",
+      "wall_time_s": 6.542631,
+      "cpu_user_s": 6.36294,
+      "cpu_system_s": 1.298958,
+      "peak_rss_bytes": 3455860736,
+      "exit_code": 0
+    },
+    "demos": {
+      "meets": 1543,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Demos",
+      "wall_time_s": 300.049254,
+      "cpu_user_s": 7.901638,
+      "cpu_system_s": 1.302721,
+      "peak_rss_bytes": 3557277696,
+      "exit_code": 124
+    },
+    "electrostatics": {
+      "meets": 16,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Electrostatics",
+      "wall_time_s": 86.242906,
+      "cpu_user_s": 353.253566,
+      "cpu_system_s": 13.628837,
+      "peak_rss_bytes": 3555852288,
+      "exit_code": 0
+    },
+    "fea": {
+      "meets": 172,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "FEA",
+      "wall_time_s": 83.493957,
+      "cpu_user_s": 582.759514,
+      "cpu_system_s": 35.562511,
+      "peak_rss_bytes": 15442444288,
+      "exit_code": 0
+    },
+    "fluids": {
+      "meets": 16,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Fluids",
+      "wall_time_s": 10.922053,
+      "cpu_user_s": 9.418765,
+      "cpu_system_s": 2.021625,
+      "peak_rss_bytes": 3528212480,
+      "exit_code": 0
+    },
+    "fmi": {
+      "meets": 33,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "FMI",
+      "wall_time_s": 7.026432,
+      "cpu_user_s": 6.738783,
+      "cpu_system_s": 1.406394,
+      "peak_rss_bytes": 3561259008,
+      "exit_code": 0
+    },
+    "gas": {
+      "meets": 132,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Gas",
+      "wall_time_s": 72.446917,
+      "cpu_user_s": 473.362657,
+      "cpu_system_s": 78.852143,
+      "peak_rss_bytes": 3564732416,
+      "exit_code": 0
+    },
+    "hydraulics": {
+      "meets": 48,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Hydraulics",
+      "wall_time_s": 7.697369,
+      "cpu_user_s": 9.411532,
+      "cpu_system_s": 1.377081,
+      "peak_rss_bytes": 3555639296,
+      "exit_code": 0
+    },
+    "life": {
+      "meets": 81,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Life",
+      "wall_time_s": 8.100966,
+      "cpu_user_s": 10.827632,
+      "cpu_system_s": 1.46067,
+      "peak_rss_bytes": 3556818944,
+      "exit_code": 0
+    },
+    "magnetics": {
+      "meets": 66,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Magnetics",
+      "wall_time_s": 72.477449,
+      "cpu_user_s": 545.465814,
+      "cpu_system_s": 62.056788,
+      "peak_rss_bytes": 16155607040,
+      "exit_code": 0
+    },
+    "mechanics": {
+      "meets": 144,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Mechanics",
+      "wall_time_s": 29.794158,
+      "cpu_user_s": 101.20607,
+      "cpu_system_s": 62.530632,
+      "peak_rss_bytes": 3568910336,
+      "exit_code": 0
+    },
+    "mesh": {
+      "meets": 89,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Mesh",
+      "wall_time_s": 16.946009,
+      "cpu_user_s": 49.898856,
+      "cpu_system_s": 4.229611,
+      "peak_rss_bytes": 3677896704,
+      "exit_code": 0
+    },
+    "opt": {
+      "meets": 77,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Optimization",
+      "wall_time_s": 18.556509,
+      "cpu_user_s": 75.854091,
+      "cpu_system_s": 3.547778,
+      "peak_rss_bytes": 3671392256,
+      "exit_code": 0
+    },
+    "pcb": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "PCB",
+      "wall_time_s": 6.547387,
+      "cpu_user_s": 6.645858,
+      "cpu_system_s": 1.398386,
+      "peak_rss_bytes": 3485843456,
+      "exit_code": 0
+    },
+    "pde": {
+      "meets": 118,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "PDE",
+      "wall_time_s": 110.886402,
+      "cpu_user_s": 450.600553,
+      "cpu_system_s": 360.857498,
+      "peak_rss_bytes": 3742990336,
+      "exit_code": 0
+    },
+    "platform": {
+      "meets": 25,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Platform",
+      "wall_time_s": 17.005332,
+      "cpu_user_s": 35.313032,
+      "cpu_system_s": 4.647396,
+      "peak_rss_bytes": 3670261760,
+      "exit_code": 0
+    },
+    "post3d": {
+      "meets": 20,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Post3D",
+      "wall_time_s": 1.853902,
+      "cpu_user_s": 4.907341,
+      "cpu_system_s": 1.062091,
+      "peak_rss_bytes": 2762801152,
+      "exit_code": 0
+    },
+    "refrig": {
+      "meets": 30,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Refrigeration",
+      "wall_time_s": 9.655562,
+      "cpu_user_s": 26.432766,
+      "cpu_system_s": 3.716621,
+      "peak_rss_bytes": 3555360768,
+      "exit_code": 0
+    },
+    "render": {
+      "meets": 55,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Render",
+      "wall_time_s": 14.109185,
+      "cpu_user_s": 19.331569,
+      "cpu_system_s": 3.828666,
+      "peak_rss_bytes": 3613736960,
+      "exit_code": 0
+    },
+    "rom": {
+      "meets": 34,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "ROM",
+      "wall_time_s": 9.171147,
+      "cpu_user_s": 10.806401,
+      "cpu_system_s": 4.980116,
+      "peak_rss_bytes": 3556933632,
+      "exit_code": 0
+    },
+    "scorecard": {
+      "meets": 19,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "scorecard",
+      "domain": "Scorecard",
+      "wall_time_s": 9.278164,
+      "cpu_user_s": null,
+      "cpu_system_s": null,
+      "peak_rss_bytes": null,
+      "exit_code": 0
+    },
+    "solver": {
+      "meets": 66,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Solver",
+      "wall_time_s": 11.443875,
+      "cpu_user_s": 29.578931,
+      "cpu_system_s": 4.640963,
+      "peak_rss_bytes": 3668164608,
+      "exit_code": 0
+    },
+    "stream": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Stream",
+      "wall_time_s": 9.437171,
+      "cpu_user_s": 5.854358,
+      "cpu_system_s": 1.13964,
+      "peak_rss_bytes": 2747547648,
+      "exit_code": 0
+    },
+    "thermal": {
+      "meets": 94,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Thermal",
+      "wall_time_s": 22.513781,
+      "cpu_user_s": 53.186296,
+      "cpu_system_s": 5.567015,
+      "peak_rss_bytes": 3560882176,
+      "exit_code": 0
+    },
+    "topopt": {
+      "meets": 44,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Topology Optimization",
+      "wall_time_s": 93.70466,
+      "cpu_user_s": 683.839954,
+      "cpu_system_s": 40.987249,
+      "peak_rss_bytes": 5533990912,
+      "exit_code": 0
+    },
+    "unit:lbm": {
+      "meets": 108,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: lbm",
+      "wall_time_s": 0.548937,
+      "cpu_user_s": 0.169042,
+      "cpu_system_s": 0.140481,
+      "peak_rss_bytes": 201375744,
+      "exit_code": 0
+    },
+    "unit:mpm": {
+      "meets": 13,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: mpm",
+      "wall_time_s": 1.795472,
+      "cpu_user_s": 11.665007,
+      "cpu_system_s": 6.706322,
+      "peak_rss_bytes": 166985728,
+      "exit_code": 0
+    },
+    "unit:omp": {
+      "meets": 217,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: omp",
+      "wall_time_s": 17.132941,
+      "cpu_user_s": 27.482813,
+      "cpu_system_s": 4.897507,
+      "peak_rss_bytes": 3691626496,
+      "exit_code": 0
+    },
+    "unit:omp-core": {
+      "meets": 748,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: omp-core",
+      "wall_time_s": 76.243558,
+      "cpu_user_s": 454.126713,
+      "cpu_system_s": 50.284751,
+      "peak_rss_bytes": 8694611968,
+      "exit_code": 0
+    },
+    "unit:omp-fmu": {
+      "meets": 2,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: omp-fmu",
+      "wall_time_s": 56.695309,
+      "cpu_user_s": 398.907612,
+      "cpu_system_s": 9.59737,
+      "peak_rss_bytes": 8662040576,
+      "exit_code": 0
+    },
+    "unit:omp-ipc": {
+      "meets": 3,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: omp-ipc",
+      "wall_time_s": 0.305981,
+      "cpu_user_s": 0.098282,
+      "cpu_system_s": 0.056172,
+      "peak_rss_bytes": 167100416,
+      "exit_code": 0
+    },
+    "unit:omp-ui": {
+      "meets": 16,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: omp-ui",
+      "wall_time_s": 0.220765,
+      "cpu_user_s": 0.099024,
+      "cpu_system_s": 0.053589,
+      "peak_rss_bytes": 169984000,
+      "exit_code": 0
+    },
+    "unit:vbd": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: vbd",
+      "wall_time_s": 0.270854,
+      "cpu_user_s": 0.381649,
+      "cpu_system_s": 0.055421,
+      "peak_rss_bytes": 167559168,
+      "exit_code": 0
+    },
+    "unit:wbm": {
+      "meets": 14,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "unit",
+      "domain": "Unit: wbm",
+      "wall_time_s": 1.301739,
+      "cpu_user_s": 0.656206,
+      "cpu_system_s": 0.606362,
+      "peak_rss_bytes": 266485760,
+      "exit_code": 0
+    },
+    "valvetrain": {
+      "meets": 28,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Valvetrain",
+      "wall_time_s": 8.806703,
+      "cpu_user_s": 12.15885,
+      "cpu_system_s": 1.3965,
+      "peak_rss_bytes": 3559997440,
+      "exit_code": 0
+    },
+    "vehicle": {
+      "meets": 72,
+      "outside": 0,
+      "skipped": 0,
+      "error": 0,
+      "kind": "integration",
+      "domain": "Vehicle",
+      "wall_time_s": 300.037396,
+      "cpu_user_s": 9.268045,
+      "cpu_system_s": 1.356166,
+      "peak_rss_bytes": 3558260736,
+      "exit_code": 124
+    }
+  },
+  "environment": {
+    "os": "darwin",
+    "arch": "arm64",
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "cpu_brand": "Apple M4 Max",
+    "cpu_threads": 14,
+    "gpu_devices": [
+      {
+        "name": "Apple M4 Max",
+        "backend": "metal",
+        "runtime": "wgpu",
+        "is_gpu": true,
+        "vram_bytes": 30149705728,
+        "source": "cfd-devices"
+      }
+    ]
+  },
+  "codebase_stats": {
+    "domain_descriptors_count": 34,
+    "test_modules_count": 36,
+    "demo_domains_count": 22,
+    "mcp_tools_count": 157,
+    "ffi": {
+      "chrono_pde_rust_fns": 260,
+      "header_fns": 268,
+      "cantera_fns": 28,
+      "mismatched": 0
+    }
+  }
+}

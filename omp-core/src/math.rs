@@ -164,6 +164,32 @@ pub fn smoothstep(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Euclidean norm of a slice, `sqrt(sum x²)` accumulated in index order.
+#[inline]
+pub fn l2_norm(a: &[f64]) -> f64 {
+    a.iter().map(|&x| x * x).sum::<f64>().sqrt()
+}
+
+/// Sorts three values into descending order with a fixed compare-and-swap network.
+#[inline]
+pub fn sort_desc3(v: &mut [f64; 3]) {
+    if v[0] < v[1] {
+        v.swap(0, 1);
+    }
+    if v[1] < v[2] {
+        v.swap(1, 2);
+    }
+    if v[0] < v[1] {
+        v.swap(0, 1);
+    }
+}
+
+/// Product `m v` of a row-major 3x3 matrix and a 3D vector.
+#[inline]
+pub fn m3_mul_v(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [v3_dot(m[0], v), v3_dot(m[1], v), v3_dot(m[2], v)]
+}
+
 /// Default RGB visual palette color for index `i`.
 pub fn palette(i: usize) -> [u8; 3] {
     const P: [[u8; 3]; 8] = [
@@ -274,5 +300,33 @@ mod tests {
         assert_eq!(smoothstep(1.0), 1.0);
         assert_eq!(smoothstep(7.0), 1.0);
         assert!((smoothstep(0.25) + smoothstep(0.75) - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn l2_norm_sums_squares_in_index_order() {
+        assert_eq!(l2_norm(&[3.0, 4.0]), 5.0);
+        assert_eq!(l2_norm(&[]), 0.0);
+        assert_eq!(l2_norm(&[1.0, 2.0, 2.0]), 3.0);
+    }
+
+    #[test]
+    fn sort_desc3_orders_every_permutation() {
+        let vals = [1.0, 2.0, 3.0];
+        for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut v = [vals[perm[0]], vals[perm[1]], vals[perm[2]]];
+            sort_desc3(&mut v);
+            assert_eq!(v, [3.0, 2.0, 1.0]);
+        }
+        let mut ties = [2.0, 2.0, 1.0];
+        sort_desc3(&mut ties);
+        assert_eq!(ties, [2.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn m3_mul_v_applies_rows_to_the_vector() {
+        let m = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
+        assert_eq!(m3_mul_v(m, [1.0, 0.0, -1.0]), [-2.0, -2.0, -2.0]);
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_eq!(m3_mul_v(id, [0.3, -0.7, 5.0]), [0.3, -0.7, 5.0]);
     }
 }

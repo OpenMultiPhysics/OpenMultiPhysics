@@ -54,8 +54,10 @@ use std::f64::consts::PI;
 ///   cells the body passes are re-voxelized.
 pub fn build() -> Project {
     let mut b = B::new(
-        "2D buoyant cylinder heave (2-way VOF FSI)",
-        "Two-way Volume-of-Fluid (VOF) free-surface fluid–structure interaction of a buoyant horizontal rigid cylinder \
+        "2D buoyant cylinder rising under water (2-way VOF FSI)",
+        "How fast does a submerged buoyant cylinder rise when a heave damper brakes it in a liquid 15 000 times as \
+         viscous as water (ν = 0.015 m²/s, chosen for lattice stability: creeping flow, not a wave buoy in water)? \
+         Two-way Volume-of-Fluid (VOF) free-surface fluid–structure interaction of a horizontal rigid cylinder \
          (R = 0.035 m, D = 0.070 m = 14 Δx, span L = 1.0 m, ρ_b = 750 kg/m³, mass m = 2.886 kg, weight W = 28.32 N) \
          constrained to vertical heave by a Chrono prismatic joint and a linear power-take-off (PTO) heave damper \
          (c = 60 N·s/m, zero force at static equilibrium) in a closed 0.40 m × 0.32 m water tank \
@@ -67,7 +69,7 @@ pub fn build() -> Project {
          its pressure waves with a bulk viscosity, which keeps the loop stable from Δt = 0.5 to 4 ms (the run log names \
          the added-mass partitioned coupling where a step needs it). \
          Analytic checks: (1) full-submergence Archimedes buoyancy F_b = ρ_w·g·π·R²·L = 37.75 N exceeds weight \
-         W = 28.32 N by 9.44 N (the lattice gives 38.3 N on the held buoy); (2) the viscosity (ν = 0.015 m²/s) makes the \
+         W = 28.32 N by 9.44 N (the lattice gives 38.3 N on the held buoy); (2) the viscosity makes the \
          ascent creeping flow, so the rise is bounded by the viscous drag and the damper at v ≈ 0.023 m/s (not 0.16 m/s), \
          with the force balance 'Buoy FSI | force y' = W + c·v + m·dv/dt ≈ 29.7 N, and y = −0.0231 m at t = 0.8 s; (3) the floating \
          equilibrium at ρ_b/ρ_w = 0.75 is the submerged circular segment (α − sin α·cos α)/π = 0.75 (α = 113.9°), draft \

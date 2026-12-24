@@ -1,64 +1,28 @@
 //! 4-rotor 3D Quad-eVTOL electric propulsion & aero-acoustics: 800 V traction battery, 4x FOC
-//! PMSM drives, 4x 3D CFD actuator-disk rotors with rotor-wash motor cooling, permeable Farassat
-//! 1A FW-H far-field noise surface, and Brooks–Pope–Marcolini broadband EPNL / ISO 532-1 check.
+//! PMSM drives, 4x 3D CFD actuator-disk rotors with rotor-wash motor cooling and a permeable Farassat
+//! 1A FW-H far-field noise surface, in a 1200 rpm ground run (estimated at about a quarter of hover thrust).
 use crate::prelude::*;
-use omp_core::acoustics1d::bpm::{BpmAir, BpmObserver, BpmRotor, evaluate_flyover_epnl, evaluate_rotor_bpm};
 use omp_core::cfd::defs::PROBE_MODES;
 use omp_core::geom::ExtrudeTarget;
 use omp_core::materials::MaterialAppearance;
-use omp_core::psychoacoustics::FieldType;
 
 pub fn build() -> Project {
-    let air = BpmAir::default();
-    let obs = BpmObserver { distance_m: 50.0, theta_deg: 75.0, phi_deg: 90.0 };
-    let rotor_bpm = BpmRotor::default();
-    let omega_hover = 125.66; // 1200 rpm
-    let spec = evaluate_rotor_bpm(&rotor_bpm, omega_hover, 6.0, &obs, &air);
-    let zw = spec.zwicker_loudness(FieldType::Free);
-    let fly_samples: Vec<_> = (-10..=10)
-        .map(|k| {
-            let x = (k as f64) * 22.5; // 45 m/s at 0.5 s step
-            (omega_hover, 6.0, [0.0, 0.0, 1.2], [x, 0.0, 120.0], [45.0, 0.0, 0.0])
-        })
-        .collect();
-    let (_, epnl) = evaluate_flyover_epnl(&rotor_bpm, &fly_samples, 0.5, &air);
-
     let m_total = 480.0;
 
-    let desc = format!(
-        "Full 4-rotor 3D Quad-eVTOL aero-electro-thermal-acoustic model (Transient study, 0.40 s, \
-         HHT + omp-lbm 3D D3Q19). An 800 V Li-ion traction pack (216S2P, cooled via BatteryPackMass \
-         + PackAirCooling) feeds four three-phase SiC ESC inverters (averaged conduction + switching \
-         loss model wired via `heat` to the integrated nacelle pods) whose FOC controllers spin four \
-         direct-drive 24-pole PMSMs (p = 12, R_s = 0.15 Ω, α_r = +0.0039 /K, ψ_f = 0.18 Wb, stators wired to the \
-         480 kg 3D airframe and heat interfaces shared with ESC_1..4 and MotorHousing_1..4 rotor-wash \
-         convection so combined motor + ESC temperatures and resistances evolve live) up to 1200 rpm. Four 3-blade 1.50 m actuator-disk CFD rotors (two CW, \
-         two CCW at ±1.10 m arms) interact in a 6.4 x 6.4 x 6.0 m D3Q19 lattice (64 x 64 x 60 cells, \
-         dx = 0.10 m, 15 cells/diameter, which is coarse for the wash: the actuator disks and the wake are \
-         smeared over a few cells, and a finer lattice is limited by the run time; passive temperature field for propeller-wash cooling of all \
-         four motor housings; the airframe and the helipad deck are immersed walls, so the wash is stopped by the deck). Aerodynamic rotor torques load the motor shafts while total lift acts \
-         on the guided airframe resting on the helipad. Acoustics: each rotor computes compact FW-H \
-         blade-passing tones (BPF1 = 60 Hz, combined 'tonal OASPL (all rotors)' on Airspace), while \
-         a spherical permeable Farassat 1A FW-H surface (R = 2.55 m, enclosing all four rotor disks) \
-         propagates near-field pressure and wake fluctuations to three far-field observers (15 m \
-         sideline, 50 m beneath). \
-         Build-time reference estimate, not a result of this run and not shown in a result viewer (it is \
-         evaluated when the example is built, with the default rotor data of the Brooks–Pope–Marcolini \
-         broadband model (NASA RP-1218) at {om:.1} rad/s = 1200 rpm and 6 m/s inflow, not with this model's rotor \
-         and not from the simulated flow): at 50 m hover (75 deg elevation) OASPL = {oa:.2} dB, \
-         A-weighted = {la:.2} dBA, Zwicker loudness = {sone:.2} sone \
-         ({phon:.2} phon); a 45 m/s flyover at 120 m altitude gives EPNL = {epnl:.2} EPNdB \
-         (peak PNLTM = {pnltm:.2} TPNdB). The tonal levels computed by the run are the 'tonal OASPL' channels and the FW-H observers.",
-        om = omega_hover,
-        oa = spec.oaspl_db,
-        la = spec.oaspl_dba,
-        sone = zw.loudness_sone,
-        phon = zw.loudness_phon,
-        epnl = epnl.epnl_epndb,
-        pnltm = epnl.pnltm,
-    );
+    let desc = "What flow and tonal noise do the four rotors of a small electric vertical take-off aircraft make while \
+it runs up on the pad? You see the four rotor wakes hitting the airframe and deck, the pressure on an acoustic surface \
+around the rotors and at three observers, and the battery, inverter and motor currents and temperatures.\n\n\
+This is a ground run at 1200 rpm: a thrust of the order of 1 kN (estimate, T = C_T rho n² D⁴ with an assumed thrust \
+coefficient C_T of 0.10 to 0.12), about a quarter of the 4.7 kN that hover needs, so the aircraft stays on the pad. It is not a hover or flyover noise prediction.\n\n\
+Model: 800 V Li-ion pack (216S2P) with air cooling, four inverters with field-oriented speed control, four 24-pole \
+direct-drive PMSMs (0.15 ohm, 0.18 Wb), and four 3-blade 1.5 m actuator-disk rotors, two turning each way, at 1.1 m \
+arms, in a 6.4 x 6.4 x 6.0 m D3Q19 lattice (dx = 0.10 m, 15 cells per diameter, coarse for the wake). Airframe and \
+deck are immersed walls; motor housings are cooled by the local wash. Acoustics: compact FW-H blade-passing tones per \
+rotor and a permeable Farassat 1A surface (radius 2.55 m) with observers 15 m ahead and 15 m and 50 m to the side.\n\n\
+Checks: blade-passing frequency 3 x 1200 / 60 = 60 Hz, tip speed 94 m/s. The run lasts 0.4 s, far shorter than the \
+thermal time constants of the motors (600 J/K each), so the temperatures hardly move.";
 
-    let mut b = B::new("Quad-eVTOL 4-rotor 3D aero-acoustics, FW-H noise and motor wash cooling", &desc);
+    let mut b = B::new("Electric four-rotor aircraft ground run - rotor wakes and tonal noise", desc);
 
     // Authentic aviation PBR materials for Quad-eVTOL airframe, motor nacelles, rotors, and helipad
     b.add_pbr_material(
@@ -388,7 +352,7 @@ pub fn build() -> Project {
             ("pos", v3(0.0, 0.0, 0.0)),
             ("fwh_radius", n(2.55)),
             ("fwh_panels", i(6)),
-            ("fwh_observers", txt("15, 0, -5; 0, 15, -5; 0, 0, -50")),
+            ("fwh_observers", txt("15, 0, -5; 0, 15, -5; 0, 50, -5")),
             ("fwh_c0", n(343.0)),
             ("tau", n(0.05)),
         ],

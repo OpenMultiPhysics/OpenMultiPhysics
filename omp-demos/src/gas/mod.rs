@@ -27,7 +27,7 @@ crate::demo_group! {
     gas_engine_i4: "0D+1D", "Engines", "Inline-four engine - 4-into-1 exhaust manifold and muffler noise", "", Advanced;
     gas_engine_i4_ecu: "0D+1D", "Engines", "Inline-four with ECU - throttle, port injection, spark plugs (tip-in and rev)", "", Advanced;
     gas_engine_v8_ecu: "0D+1D", "Engines", "Cross-plane V8 with ECU - dual exhaust burble and throttle blip", "", Flagship;
-    gas_engine_wankel_4rotor: "0D+1D+3D", "Engines", "2.6 L 4-Rotor Race Wankel with 4-into-1 Tuned Exhaust - 9000 rpm scream & cutaway 3D", "", Flagship;
+    gas_engine_wankel_4rotor: "0D+1D+3D", "Engines", "Four-rotor Wankel race engine - 4-into-1 tuned exhaust, 9000 rpm pull and exhaust sound", "", Flagship;
     gas_spark_sweep: "0D+1D", "Engines", "Spark timing sweep - MBT, peak pressure and knock (cases)", "";
     gas_engine_3d: "0D+3D", "Engines", "Engine slider-crank in 3D - gas force on a Chrono piston", "";
     gas_hcci: "0D", "Engines", "HCCI engine with detailed Cantera chemistry", "";
@@ -47,8 +47,8 @@ crate::demo_group! {
     rocket_nozzle_2d_double_flux_contacts_cases: "0D+2D", "Propulsion", "Rocket nozzle 2D - contacts between gases, conservative against double flux (cases)", "", Advanced;
     rocket_nozzle_chemistry_models_cases: "1D", "Propulsion", "Rocket nozzle chemistry models - frozen, shifting equilibrium and finite-rate kinetics (cases)", "", Advanced;
     rocket_nozzle_conical_gas_compositions_cases: "0D+1D+2D", "Propulsion", "Conical nozzle on three gas compositions - fuel-air, burned and mass fractions, quasi-1D and 2D (cases)", "", Advanced;
-    rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "Gimballed rocket nozzle in 3D - side load from a cross flow", "", Flagship;
+    rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "3D rocket nozzle: side load on a gimballed engine", "", Flagship;
     gas_rotary_single_rotor_ecu: "0D+1D", "Engines", "Single-rotor Wankel engine - ECU fueling and ignition, eccentric shaft, wall heat node and lambda sensor", "", Advanced;
-    cryo_slosh_tvc_nozzle_3d: "0D+3D", "Propulsion", "3D VOF cryogenic propellant sloshing, PID TVC nozzle and space radiation", "", Flagship;
+    cryo_slosh_tvc_nozzle_3d: "0D+3D", "Propulsion", "Propellant sloshing and gimbal control - 3D VOF tank, PID nozzle and tank heating", "", Flagship;
     housing_cold_gas_thruster: "1D+3D", "Propulsion", "Cold-gas thruster on a free body - impulse of the nozzle mount", "";
 }

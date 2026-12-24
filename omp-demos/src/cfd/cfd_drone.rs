@@ -6,7 +6,18 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Electric quadcopter take-off - battery, ESCs, PMSMs, propellers, airframe, motor cooling (electric + mechanics + thermal + 3D CFD)",
-        "A 0.8 kg quadcopter on a vertical guide rail takes off. Electric: a 4S battery (an equivalent-circuit pack of 4 cells, 5 A·h, 30 mΩ, 14.9 V open circuit at 50 % state of charge; its terminal voltage sags to ≈ 12.2 V at the 92 A start-up peak and its state of charge falls by the delivered charge) feeds four three-phase ESCs (averaged inverters) whose field-oriented controllers ramp the motors to 6500 rpm in 0.12 s; the 920 KV outrunner PMSMs (7 pole pairs) draw the battery current. Mechanics: each motor drives its rotor shaft (propeller + bell inertia); the airframe is a Chrono body on a vertical prismatic guide, resting on a launch pad (contact) and loaded by gravity and by the propeller thrust. CFD: the four 10 × 4.5 in propellers (two clockwise, two counter-clockwise) are actuator disks (blade element theory with the inflow of the lattice) in an `omp-lbm` D3Q19 lattice (≈ 1.3 M cells, 32 cells per diameter) that moves with the airframe, so the far field sees the climb speed and the rotor wakes interact with the frame; their aerodynamic torque loads the motor shafts and their thrust lifts the frame; the frame, the launch pad and the motor housings are immersed bodies too. Thermal: the motor copper losses heat the motor housings (self-heating model on the heat interface), which are cooled by convection in the local propeller wash (correlation with the flow speed sampled by the CFD). Thrust ≈ 4 × 3.2 N > weight 7.8 N, so the drone climbs: see the frame height and speed, thrust, torque, electrical power, battery current (ammeter positive on discharge, from the battery through the ESCs) and voltage sag, motor temperatures and the rotor tones (Gutin) at 1.5 m. The motor stators are wired to the airframe ('housing' interface), so the airframe takes the reaction torques of the motors: here the guide rail holds the yaw (balanced by the two pairs of opposite rotors anyway); on a free airframe a speed difference between the pairs yaws the drone. Housing temperatures rise slowly (thermal time constants of minutes): in this 0.4 s run the motors warm by only ≈ 0.8 K (25 → 25.8 °C); extend the end time to see them settle. Run time about 2 minutes on the GPU (the launch pad as an immersed body about triples the time of the lattice).",
+        "Will a 1.2 kg quadcopter lift off its launch pad, and what does the take-off draw from its battery? You see the \
+airframe climb a vertical guide rail with four rotor wakes under it, and plots of height, thrust, torque, battery \
+current and voltage sag, motor temperatures and rotor tones at 1.5 m.\n\n\
+Model. Electric: a 4S pack (equivalent circuit, 5 A·h, 30 mΩ, 14.9 V open circuit at 50 % charge) feeds four averaged \
+inverters with field-oriented speed control of 920 rpm/V outrunner PMSMs (7 pole pairs), which ramp to 8000 rpm in \
+0.18 s. Mechanics: one shaft per rotor; the airframe is a rigid body on a vertical prismatic guide, resting on the pad \
+by contact; the motor reaction torques act on it. Flow: four 10 × 4.5 in propellers as blade-element actuator disks in \
+a D3Q19 lattice (about 1.3 M cells, 32 per diameter) that moves with the airframe; frame, pad and motor housings are \
+immersed bodies. Thermal: copper losses heat the motor housings, cooled by the local propeller wash.\n\n\
+Checks: the drone leaves the pad once the four thrusts exceed its weight of 11.8 N; the battery sags by its current \
+times 30 mΩ; the motor torque constant 1.5 × 7 × 0.99 mWb = 10.4 mN·m/A matches 920 rpm/V. The motors barely warm in \
+the 0.4 s run (their thermal time constant is minutes).",
     );
     // PBR materials for woven matte carbon airframe, vibrant launch pad, anodized motor bells, LiPo pack & high-vis orange/black propellers
     b.add_pbr_color("cfrp_t300_epoxy", "drone_carbon", "Woven Matte Carbon-Fiber Quadcopter Airframe", [34, 38, 44, 255], 0.22, 0.42);
@@ -17,7 +28,7 @@ pub fn build() -> Project {
     b.add_pbr_color("battery_cell_nmc", "drone_lipo_pack", "4S LiPo Battery Pack (Heat-Shrink Wrap)", [30, 62, 138, 255], 0.10, 0.46);
 
     let gnd = b.add("ground", "Ground", 60.0, 720.0, &[]);
-    // Exact original physical mass, COM & inertia preserved: m = 0.8 kg, box 0.14x0.14x0.04 m -> Ixx=Iyy=0.0014133, Izz=0.0026133 kg*m^2
+    // 1.2 kg: 4S 5 A·h pack about 0.5 kg, four motors 0.22 kg, speed controllers, propellers and a 450 mm frame
     let frame = b.add(
         "body",
         "Airframe",
@@ -25,50 +36,29 @@ pub fn build() -> Project {
         600.0,
         &[
             ("mass_mode", ch("Given mass, COM and inertia")),
-            ("mass", n(0.8)),
+            ("mass", n(1.2)),
             ("com", v3(0.0, 0.0, 0.0)),
-            ("inertia", v3(0.0014133, 0.0014133, 0.0026133)),
+            ("inertia", v3(0.00212, 0.00212, 0.00392)),
             ("pos", v3(0.0, 0.0, 0.0)),
             ("collide", Value::Bool(true)),
         ],
     );
     let arm = 0.16;
-    // Sleek multi-feature carbon-fiber quadcopter fuselage, tapered canopy, 4 X-arms, motor decks & landing skids (bottom flush at z = -0.020 m)
-    let mut frame_feats: Vec<(&str, GeomOp)> = vec![
-        ("CentralChassis", GeomOp::Box { center: pv3([0.0, 0.0, 0.006]), size: pv3([0.132, 0.096, 0.016]), rot_deg: pv3([0.0; 3]) }),
-        ("AeroCanopy", GeomOp::Ellipsoid { center: pv3([0.0, 0.0, 0.018]), semi: pv3([0.064, 0.046, 0.020]) }),
-        ("BatteryPack4S", GeomOp::Box { center: pv3([0.0, 0.0, -0.008]), size: pv3([0.098, 0.044, 0.018]), rot_deg: pv3([0.0; 3]) }),
-        ("CameraGimbal", GeomOp::Sphere { center: pv3([0.068, 0.0, 0.003]), radius: pnum(0.013) }),
-        ("LandingSkidLeft", GeomOp::Cylinder { a: pv3([-0.088, -0.056, -0.016]), b: pv3([0.088, -0.056, -0.016]), radius: pnum(0.004) }),
-        ("LandingSkidRight", GeomOp::Cylinder { a: pv3([-0.088, 0.056, -0.016]), b: pv3([0.088, 0.056, -0.016]), radius: pnum(0.004) }),
-        ("SkidStrutFL", GeomOp::Cylinder { a: pv3([0.048, -0.042, 0.002]), b: pv3([0.058, -0.056, -0.016]), radius: pnum(0.0035) }),
-        ("SkidStrutRL", GeomOp::Cylinder { a: pv3([-0.048, -0.042, 0.002]), b: pv3([-0.058, -0.056, -0.016]), radius: pnum(0.0035) }),
-        ("SkidStrutFR", GeomOp::Cylinder { a: pv3([0.048, 0.042, 0.002]), b: pv3([0.058, 0.056, -0.016]), radius: pnum(0.0035) }),
-        ("SkidStrutRR", GeomOp::Cylinder { a: pv3([-0.048, 0.042, 0.002]), b: pv3([-0.058, 0.056, -0.016]), radius: pnum(0.0035) }),
-    ];
-    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
-        let (mx, my) = (sx * arm, sy * arm);
-        frame_feats.push((
-            "CarbonArmBoom",
-            GeomOp::Cylinder { a: pv3([0.044 * sx, 0.040 * sy, 0.008]), b: pv3([mx, my, 0.020]), radius: pnum(0.008) },
-        ));
-        frame_feats.push((
-            "MotorMountDeck",
-            GeomOp::Cylinder { a: pv3([mx, my, 0.016]), b: pv3([mx, my, 0.024]), radius: pnum(0.019) },
-        ));
-    }
-    b.set_geom(frame, cad_union("Airframe", frame_feats));
+    // frame plate with four booms, speed controllers and motor seats, canopy, battery pack, antennas and landing gear
+    // (skid bottoms at z = -0.020 m), from the CAD part
     b.p.comp_mut(frame).unwrap().material = Some("drone_carbon".into());
+    import_step(&mut b, frame, "drone_airframe");
 
-    // the airframe rests on a launch pad (contact) until the thrust exceeds its weight (top deck flush at world z = -0.020 m)
-    let pad = b.add("body", "Launch pad", 300.0, 820.0, &[("pos", v3(0.0, 0.0, -0.03)), ("fixed", Value::Bool(true)), ("collide", Value::Bool(true))]);
+    // the airframe rests on a launch pad (contact) until the thrust exceeds its weight; the pad is set 4 mm below the
+    // skids, the contact envelope of the two mesh shapes, so that the airframe starts at rest
+    let pad = b.add("body", "Launch pad", 300.0, 820.0, &[("pos", v3(0.0, 0.0, -0.034)), ("fixed", Value::Bool(true)), ("collide", Value::Bool(true))]);
     let pad_feats = vec![
         ("HelipadDeck", GeomOp::Cylinder { a: pv3([0.0, 0.0, -0.010]), b: pv3([0.0, 0.0, 0.010]), radius: pnum(0.21) }),
         ("HelipadRim", GeomOp::Torus { center: pv3([0.0, 0.0, 0.004]), axis: pv3([0.0, 0.0, 1.0]), major: pnum(0.215), minor: pnum(0.006) }),
-        ("PadFoot1", GeomOp::Box { center: pv3([0.14, 0.14, -0.014]), size: pv3([0.04, 0.04, 0.008]), rot_deg: pv3([0.0; 3]) }),
-        ("PadFoot2", GeomOp::Box { center: pv3([-0.14, 0.14, -0.014]), size: pv3([0.04, 0.04, 0.008]), rot_deg: pv3([0.0; 3]) }),
-        ("PadFoot3", GeomOp::Box { center: pv3([-0.14, -0.14, -0.014]), size: pv3([0.04, 0.04, 0.008]), rot_deg: pv3([0.0; 3]) }),
-        ("PadFoot4", GeomOp::Box { center: pv3([0.14, -0.14, -0.014]), size: pv3([0.04, 0.04, 0.008]), rot_deg: pv3([0.0; 3]) }),
+        ("PadFoot1", GeomOp::Box { center: pv3([0.14, 0.14, -0.019]), size: pv3([0.03, 0.03, 0.022]), rot_deg: pv3([0.0; 3]) }),
+        ("PadFoot2", GeomOp::Box { center: pv3([-0.14, 0.14, -0.019]), size: pv3([0.03, 0.03, 0.022]), rot_deg: pv3([0.0; 3]) }),
+        ("PadFoot3", GeomOp::Box { center: pv3([-0.14, -0.14, -0.019]), size: pv3([0.03, 0.03, 0.022]), rot_deg: pv3([0.0; 3]) }),
+        ("PadFoot4", GeomOp::Box { center: pv3([0.14, -0.14, -0.019]), size: pv3([0.03, 0.03, 0.022]), rot_deg: pv3([0.0; 3]) }),
     ];
     b.set_geom(pad, cad_union("Launch pad", pad_feats));
     b.p.comp_mut(pad).unwrap().material = Some("drone_crimson_pad".into());
@@ -122,7 +112,7 @@ pub fn build() -> Project {
     let pad_flow = b.add("cfd_body", "Launch pad flow", 700.0, 820.0, &[("source", ch("Wired body"))]);
     b.con(pad_flow, "body", pad, "frame");
     b.con(pad_flow, "domain", dom, "objects");
-    let rpm = FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.12, y1: 6500.0 };
+    let rpm = FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.18, y1: 8000.0 };
     for k in 0..4 {
         let (sx, sy) = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][k];
         let (x, y) = (sx * arm, sy * arm);
@@ -167,7 +157,7 @@ pub fn build() -> Project {
                 ("sense", ch(if ccw { "Counter-clockwise about the thrust axis" } else { "Clockwise about the thrust axis" })),
                 ("pos", v3(x, y, 0.06)),
                 ("axis", v3(0.0, 0.0, 1.0)),
-                ("rpm_max", n(7000.0)),
+                ("rpm_max", n(8500.0)),
                 ("mic_dist", n(1.5)),
                 ("mic_angle", n(100.0)),
             ],

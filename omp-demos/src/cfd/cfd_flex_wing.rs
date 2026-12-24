@@ -2,6 +2,22 @@ use crate::prelude::*;
 use omp_core::fe::Plane;
 use omp_core::library::Domain;
 
+/// Root clamp of the wing: two jaws along the root chord (rotated with the 5° angle of attack), a post and a foot on the
+/// floor of the tunnel. Drawn only: the root itself is held by the FE support of the 'root' interface.
+fn clamp_asset() -> GeometryAsset {
+    let plate = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0, 0.0, -5.0]) };
+    let (cos, sin) = (5.0f64.to_radians().cos(), 5.0f64.to_radians().sin());
+    let at = |u: f64, z: f64| [u * cos, -u * sin, z];
+    cad_union(
+        "RootClamp",
+        vec![
+            ("Jaws", plate(at(0.05, -0.012), [0.116, 0.016, 0.024])),
+            ("Post", plate(at(0.05, -0.058), [0.030, 0.012, 0.070])),
+            ("Foot", plate(at(0.05, -0.096), [0.140, 0.060, 0.008])),
+        ],
+    )
+}
+
 /// Flexible cantilever wing (FE shell) in a 3D lattice Boltzmann flow: detailed (element-wise immersed boundary) fluid–structure coupling.
 pub fn build() -> Project {
     let mut b = B::new(
@@ -34,6 +50,8 @@ pub fn build() -> Project {
     wing_asset.plane = Plane { origin: [0.0; 3], rot: [90.0, 0.0, -5.0] };
     b.set_geom_mesh(wing, wing_asset, ElemShape::Quad4, 0.0125, 0.0125, 1.3);
     b.fix(wing, "root", 40.0, 260.0);
+    let clamp = b.add("body", "Root clamp", 40.0, 120.0, &[("fixed", yes())]);
+    b.set_geom(clamp, clamp_asset());
     let dom = b.add(
         "cfd_domain",
         "Wind tunnel",

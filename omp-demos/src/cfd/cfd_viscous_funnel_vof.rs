@@ -185,6 +185,10 @@ pub fn build() -> Project {
     );
     b.set_geom(charge, cone_asset("Viscous charge", [0.0, 0.0, z_exit], [0.0, 0.0, z_fill_top], r_a, r_b));
 
+    // ring stand holding the funnel and pedestal of the plate (drawn only, not part of the lattice)
+    let stand = b.add("body", "Ring stand", 300.0, 60.0, &[("fixed", yes())]);
+    import_step(&mut b, stand, "ring_stand_funnel");
+
     let spout_probe = b.add("cfd_probe", "Spout probe", 620.0, 120.0, &[("pos", v3(0.0, 0.0, 0.052))]);
     let plate_probe = b.add("cfd_probe", "Plate probe", 620.0, 240.0, &[("pos", v3(0.0, 0.0, 0.034))]);
     let spread_probe = b.add("cfd_probe", "Spread probe", 620.0, 360.0, &[("pos", v3(0.024, 0.0, 0.034))]);

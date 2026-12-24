@@ -125,6 +125,8 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("topopt_coldplate_cht", "one-way parameter-donor wire(s)"),
     ("topopt_coldplate_cht_3d", "one-way parameter-donor wire(s)"),
     ("topopt_compliant_gripper", "one-way parameter-donor wire(s)"),
+    // fully developed PbLi duct flow: the unresolved 2D cross-section profile is switched off, the 1D MHD relations give the results
+    ("fusion_pbli_mhd_blanket_cht", "solver is disabled ('solve_2d_profile' is off)"),
     ("topopt_ipm_motor_wltc", "one-way parameter-donor wire(s)"),
 ];
 

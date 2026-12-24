@@ -1,43 +1,41 @@
 use crate::prelude::*;
 use omp_core::materials::{MaterialAppearance, PropLaw, find_builtin_material};
 
-/// Liquid-metal Pb-17Li breeding blanket MHD duct conjugate heat transfer (`mhd_blanket_duct`)
-/// at $B = 5\,\text{T}$ ($Ha \approx 5300 \gg 100$) with 2D cross-section $(u, b_x)$ solver
-/// comparing insulating Shercliff walls ($c_H = 0$) against conducting Hunt walls ($c_H = 0.05$).
+/// Liquid-metal Pb-17Li breeding blanket MHD duct with conjugate heat transfer (`mhd_blanket_duct`) at `B = 5 T`
+/// (`Ha ~ 5400`), comparing insulating walls (`c_H = 0`, Shercliff 1953), a thin conducting wall (`c_H = 0.05`, Hunt
+/// 1965) and a bare steel wall (`c_H = 0.36`, about the 14 mm wall that is drawn).
 ///
-/// Analytic checks (Pb-17Li Jauch et al. 1986 correlations near $T_{\text{in}} = 600\,\text{K}$:
-/// $\rho \approx 9806\,\text{kg/m}^3$, $\mu \approx 1.93\times 10^{-3}\,\text{Pa}\cdot\text{s}$,
-/// $\sigma \approx 8.60\times 10^5\,\text{S/m}$, $c_p \approx 189.5\,\text{J/(kg}\cdot\text{K)}$):
-/// - Hartmann number $Ha = B a \sqrt{\sigma/\mu} \approx 5.0 \times 0.05 \times \sqrt{8.60\times 10^5 / 1.93\times 10^{-3}} \approx 5280$.
-/// - Total thermal load over $L = 2.0\,\text{m}$ ($A = 4ab = 0.01\,\text{m}^2$, $P_w = 4(a+b) = 0.40\,\text{m}$):
-///   $Q = (q''_w P_w + q''' A) L = (3.5\times 10^5 \times 0.40 + 2.0\times 10^6 \times 0.01) \times 2.0 = 320\,\text{kW}$.
-/// - Axial bulk enthalpy balance: $\Delta T_b = Q / (\dot{m} c_p) \approx 320\,000 / (20 \times 189.5) \approx 84.4\,\text{K}$
-///   ($T_{\text{out}} \approx 684\,\text{K}$).
-/// - Conducting Hartmann walls ($c_H = 0.05$, Hunt 1965) dramatically raise MHD pressure drop
-///   compared to electrically insulating Shercliff walls ($c_H = 0$) and form high-velocity side-wall
-///   Hunt jets (`2D peak-to-mean velocity` $> 1.5$).
+/// Analytic checks (Pb-17Li property correlations of Jauch et al. 1986 at the duct mid-point temperature):
+/// - Hartmann number `Ha = B a sqrt(sigma / mu)` with half width `a = 0.05 m`, about 5400.
+/// - Thermal load over `L = 2.0 m`: `Q = P_w,first + q''' A L = 70 kW + 2.0e6 * 0.01 * 2.0 = 110 kW`, where `70 kW` is
+///   `350 kW/m^2` on the one `0.1 m x 2 m` side that faces the plasma. The duct model spreads it over the wetted
+///   perimeter (`87.5 kW/m^2`).
+/// - Bulk enthalpy balance: `dT = Q / (m_dot c_p) = 110 000 / (20 * 189.5) = 29 K`, outlet `629 K`.
+///
+/// The 2D cross-section solver is off: its fixed uniform grid does not resolve the Hartmann layer (`a / Ha`, about
+/// `9 um`) or the side layers (about `0.7 mm`).
 pub fn build() -> Project {
     let mut b = B::new(
         "Liquid-metal blanket duct CHT - MHD pressure drop and heat removal",
-        "Magnetohydrodynamic (MHD) rectangular blanket cooling duct study (`mhd_blanket_duct`) for \
-         eutectic Pb-17Li liquid metal in a B = 5.0 T transverse magnetic field (L = 2.0 m, 2a × 2b = \
-         0.10 × 0.10 m, mass flow 20 kg/s, T_inlet = 600 K from CoolantInlet, first-wall surface heat flux \
-         q'' = 350 kW/m² from FirstWallFlux (280 kW over the 0.8 m² wetted wall), B = 5 T from TFCoils, \
-         bore dimensions from the PbLiChannel flow-domain geometry (not a CFD run), \
-         volumetric nuclear heating q''' = 2.0 MW/m³, 40 axial CHT cells, 2D coupled (u, b_x) quarter-duct \
-         FVM cross-section enabled). Parametric cases compare electrically insulating walls (Shercliff 1953, \
-         c_H = 0) against conducting Hartmann walls (Hunt 1965, c_H = 0.05). Analytic checks: at 600 K \
-         Pb-17Li (σ ≈ 8.6×10⁵ S/m, μ ≈ 1.93 mPa·s) yields Ha = B·a·√(σ/μ) ≈ 5300 at the inlet and ≈ 5660 at the duct \
-         mid-point where the duct solver evaluates it (>> 100); total heat \
-         removed Q = (q''·P_w + q'''·A)·L = 320 kW produces ΔT_bulk = Q/(ṁ·c_p) ≈ 84.4 K (T_out ≈ 684 K); \
-         conducting Hartmann walls (c_H = 0.05) increase Lorentz braking pressure drop by over an order of \
-         magnitude relative to insulating Shercliff walls and induce pronounced Hunt side-wall velocity jets.",
+        "How much pumping pressure does a magnetic field cost a liquid-metal cooled fusion blanket, and how much does an \
+insulating wall save? Three cases change only the electrical conductance of the duct wall; you see pressure drop, \
+pumping power and the coolant and wall temperatures along the duct.\n\n\
+Model: eutectic Pb-17Li at 20 kg/s and 600 K inlet in a 0.10 x 0.10 x 2.0 m duct in a 5 T transverse field \
+(Hartmann number about 5400), with 2.0 MW/m³ nuclear heating and 350 kW/m² on the side that faces the plasma \
+(70 kW, spread around the perimeter by this 1D axial model of 40 cells). Walls: insulating (Shercliff 1953), \
+conductance ratio 0.05 (about 2 mm of steel behind an imperfect insulator, Hunt 1965) and 0.36 (bare 14 mm steel \
+wall). The drawn duct and the magnet are schematic and supply dimensions and field.\n\n\
+Results: pressure drop 1.6 kPa insulating, 205 kPa at 0.05 and 340 kPa for the bare wall (pumping power 3 W to \
+700 W), which is the argument for an insulating insert. Outlet temperature 629 K and peak wall temperature 663 K in \
+all cases: the heat transfer model uses a fixed Nusselt number, so the field does not change the cooling here. \
+Checks: the outlet temperature follows Q / (m c_p) = 29 K above the inlet. Velocity profiles are not computed \
+(the layers at this field are far thinner than the cross-section grid).",
     );
 
     b.note(
         60.0,
         35.0,
-        "Pb-17Li blanket duct at B = 5 T (Ha ~ 5300): BlanketFirstWall + TFCoils + FirstWallFlux + CoolantInlet + PbLiChannel -> PbLiBlanketDuct.",
+        "Pb-17Li blanket duct at B = 5 T (Ha ~ 5400): BlanketFirstWall + TFCoils + FirstWallFlux + CoolantInlet + PbLiChannel -> PbLiBlanketDuct.",
     );
 
     // Register authentic PBR materials: semi-transparent cutaway RAFM blanket steel, Pb-17Li liquid metal & copper TF coils
@@ -169,7 +167,8 @@ pub fn build() -> Project {
         c.material = Some("pbli_liquid_metal".into());
     }
 
-    // 3. Copper B_z = 5 T transverse-field Helmholtz magnet coil pairs above & below the Hartmann walls
+    // 3. Schematic B_z = 5 T transverse-field coil pairs above and below the Hartmann walls (such small coils could not
+    // make this field; the magnet component only gives the duct its flux density)
     let tf_coils = b.add(
         "mag_magnet",
         "TFCoils",
@@ -228,13 +227,13 @@ pub fn build() -> Project {
         c.material = Some("cu_c11000".into());
     }
 
-    // 4. First-wall surface heat load (280 kW = 350 kW/m^2 * 0.40 m * 2.0 m) & 600 K coolant inlet temperature
+    // 4. First-wall surface heat load (70 kW = 350 kW/m^2 * 0.10 m * 2.0 m, one side) & 600 K coolant inlet temperature
     let fw_flux = b.add(
         "th_heat_source",
         "FirstWallFlux",
         280.0,
         345.0,
-        &[("P", fc(2.8e5))],
+        &[("P", fc(7.0e4))],
     );
     let inlet_temp = b.add(
         "th_temperature",
@@ -255,7 +254,7 @@ pub fn build() -> Project {
             ("mass_flow", n(20.0)),
             ("vol_heat", n(2.0e6)),
             ("n_axial", i(40)),
-            ("solve_2d_profile", yes()),
+            ("solve_2d_profile", no()),
         ],
     );
     if let Some(c) = b.p.comp_mut(duct) {
@@ -264,7 +263,7 @@ pub fn build() -> Project {
 
     // The duct reads its inputs from the wiring (and has no duplicate attributes): bore length / 2a / 2b from the
     // PbLiChannel bounding box (2.0 x 0.10 x 0.10 m), B from TFCoils (Br = 5 T), wall heat flux from FirstWallFlux
-    // (P / wetted area = 280 kW / 0.8 m^2 = 350 kW/m^2) and the inlet temperature from CoolantInlet (600 K).
+    // (P / wetted area = 70 kW / 0.8 m^2 = 87.5 kW/m^2) and the inlet temperature from CoolantInlet (600 K).
     // The Static study runs the duct solver only; PbLiChannel is not meshed or run as a CFD domain here.
     b.con(wall, "duct", duct, "duct");
     b.con(tf_coils, "domain", duct, "magnetic");
@@ -275,12 +274,13 @@ pub fn build() -> Project {
     b.p.cases.cases = vec![
         Case::new("Insulating walls (Shercliff, c_H = 0)"),
         Case::new("Conducting walls (Hunt, c_H = 0.05)"),
+        Case::new("Bare steel wall (c_H = 0.36)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "c_H".into(),
         unit: "-".into(),
         description: "Hartmann wall electrical conductance ratio".into(),
-        values: vec![0.0, 0.05],
+        values: vec![0.0, 0.05, 0.36],
     }];
 
     let s = &mut b.p.study;

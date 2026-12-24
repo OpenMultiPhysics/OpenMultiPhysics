@@ -225,39 +225,30 @@ pub fn build() -> Project {
             ("collide", no()),
         ],
     );
-    b.set_geom(
-        headplate,
-        GeometryAsset {
-            name: "StainlessHeadplateShaft".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Torus {
-                    center: pv3([0.0, 0.0, 0.254]),
-                    axis: pv3([0.0, 0.0, 1.0]),
-                    major: pnum(0.256),
-                    minor: pnum(0.014),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, -0.10]),
-                    b: pv3([0.0, 0.0, 0.34]),
-                    radius: pnum(0.014),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 0.255]),
-                    b: pv3([0.0, 0.0, 0.34]),
-                    radius: pnum(0.048),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    // head plate with bearing housing, gear motor, ports and clamp screws; the 28 mm drive shaft reaches z = -0.10 m
+    import_step(&mut b, headplate, "bioreactor_headplate");
     b.p.comp_mut(headplate).unwrap().material = Some("steel_aisi304".into());
     let head_mount = b.add("fixed_joint", "HeadplateMount", 950.0, 540.0, &[]);
     b.con(head_mount, "A", headplate, "frame");
     b.con(head_mount, "B", vessel_gnd, "frame");
 
+    // ring, three legs and feet under the glass vessel (below the flow domain, drawn only)
+    let legs = b.add("body", "TankLegs", 790.0, 540.0, &[("fixed", yes())]);
+    let cyl = |a: [f64; 3], b: [f64; 3], r: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) };
+    let mut leg_shapes: Vec<(String, BoolOpOrMod, GeomOp)> = vec![
+        ("Ring".into(), BoolOpOrMod::Union, cyl([0.0, 0.0, -0.280], [0.0, 0.0, -0.258], 0.265)),
+        ("Ring bore".into(), BoolOpOrMod::Subtract, cyl([0.0, 0.0, -0.290], [0.0, 0.0, -0.250], 0.215)),
+    ];
+    for (k, deg) in [90.0_f64, 210.0, 330.0].into_iter().enumerate() {
+        let (x, y) = (0.240 * deg.to_radians().cos(), 0.240 * deg.to_radians().sin());
+        leg_shapes.push((format!("Leg {}", k + 1), BoolOpOrMod::Union, cyl([x, y, -0.420], [x, y, -0.270], 0.018)));
+        leg_shapes.push((format!("Foot {}", k + 1), BoolOpOrMod::Union, cyl([x, y, -0.432], [x, y, -0.420], 0.035)));
+    }
+    b.set_geom(legs, cad_csg("TankLegs", leg_shapes.iter().map(|(name, op, shape)| (name.as_str(), *op, shape.clone())).collect()));
+    b.p.comp_mut(legs).unwrap().material = Some("steel_aisi304".into());
+
     // The drive shaft stands in the flow: 28 mm diameter = 1.8 lattice cells (dx = 0.50 m / 32 = 15.6 mm), a 2 x 2 voxel column, so it is an
-    // immersed wall that the tank flow goes around (the collar and the ring above z = 0.25 m lie outside the domain).
+    // immersed wall that the tank flow goes around (the head plate and drive above z = 0.25 m lie outside the domain).
     let shaft_flow = b.add("cfd_body", "ShaftFlow", 1180.0, 540.0, &[("source", ch("Wired body")), ("gravity", no())]);
     b.p.comp_mut(shaft_flow).unwrap().material = Some("steel_aisi304".into());
     b.con(shaft_flow, "body", headplate, "frame");

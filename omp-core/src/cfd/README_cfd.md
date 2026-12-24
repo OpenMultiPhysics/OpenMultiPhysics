@@ -60,6 +60,7 @@ A domain can transport up to 16 chemical species from the Gas Setup mechanism (`
 
 ### Lattice conventions and numerics switches
 
+* **Precise walls (`precise_walls`, default on):** the host sends `ibb=1` on `INIT` (helper flag `ibb=2`) so that voxelized solids use the linear interpolated bounce-back of Bouzidi, Firdaouss and Lallemand (Phys. Fluids 13, 2001) with the wall distance $q$ of every link taken from the exact surface; `IBB OBJ <id> 0` keeps single objects (`wall = Voxel staircase`, or every object when the domain switch is off) on half-way walls, and `IBB STATS` after `START` gives the channels `precise wall links` and `wall fallback share` (links without a second fluid cell, in percent). Free-surface and compressible lattices keep staircase walls (the run log says so once); a helper without `ibb=2` takes `IBB 1` on a single sub-domain only. Measured at 20 cells across a cylinder: drag error about 1.1 % against about 2.8 % with staircase walls.
 * **Compressible lattice viscosity:** the helper realizes the `INIT` viscosity argument $\nu_{arg}$ as $\tau_0 = 3\nu_{arg} + \tfrac12$ and $\mu_0 = (\tau_0 - \tfrac12)\theta_0$; the host's compressible relaxation time is $\tau = \nu_{lat}/\theta_0 + \tfrac12$, so it sends $\nu_{arg} = \nu_{lat}/(3\theta_0)$ (equal to $\nu_{lat}$ for $\theta_0 = \tfrac13$ and on the incompressible lattice).
 
 ### `omp-lbm` Protocol v3 extensions

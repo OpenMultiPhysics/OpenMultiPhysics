@@ -497,6 +497,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             let u_ref_given = dp.num("u_ref").ok().filter(|v| *v > 0.0);
             let u_ref_est = u_ref_given.unwrap_or(u_inf_peak);
             let mi = domain_mach_info(p, &dp, dim3, u_inf_peak);
+            if !dp.boolean("precise_walls") {
+                warn(
+                    out,
+                    c.id,
+                    "Precise walls are off: voxelized walls are a staircase (first order; about 3 % drag error at 20 cells per diameter)".into(),
+                );
+            }
             if !free_surface && !is_water && (mi.use_compressible || compressibility_is_forced_comp(&comp_mode)) && p_amb_raw <= 0.0 {
                 err(out, c.id, "ambient static pressure p_amb must be > 0 Pa in compressible mode".into());
             } else if mi.use_compressible && fluid_name == "Custom" && p_amb_raw > 0.0 {

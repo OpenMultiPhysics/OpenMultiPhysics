@@ -34,6 +34,9 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         ("cfd_domain", "frozen_flow_after") => {
             "Simulation time [s] (> 0) at which momentum LBM freezes (`FROZEN_FLOW 1`) to advance thermal/scalar/reaction transport 10–50× faster on the steady velocity field."
         }
+        ("cfd_domain", "precise_walls") => {
+            "Interpolated bounce-back (Bouzidi, Firdaouss and Lallemand, Phys. Fluids 13, 2001) on voxelized solids: the wall sits at its true position inside the cell, second order (drag error about 1.1 % against about 2.8 % with staircase walls at 20 cells across a cylinder). Not available with free surface or the compressible lattice, not used by immersed-boundary objects; thermal walls stay staircase for temperature. Off: every object has half-way (staircase) walls and the model check warns; a body or rotor can also choose its own 'Wall'."
+        }
         ("cfd_domain", "rheology") => "Newtonian or Carreau–Yasuda shear-dependent viscosity model (`RHEOLOGY`).",
         ("cfd_domain", "device") => {
             "Compute device ID as listed in the run log ('omp-cli cfd-devices'). −1 picks the fastest GPU (preferring CUDA over wgpu when both exist)."

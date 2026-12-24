@@ -13,8 +13,8 @@ use crate::biomed::dep::{DepMedium, DepParticle, EPS0, clausius_mossotti};
 use crate::cfd::defs::{
     BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES, HEAT_MODES,
     INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES, RHEOLOGIES,
-    ROTOR_MODELS, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp, detailed,
-    fluid_props, is_cfd, is_dim3,
+    ROTOR_MODELS, WALL_MODES, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp,
+    detailed, fluid_props, is_cfd, is_dim3, precise_wall, precise_wall_vetoed,
 };
 use crate::cfd::fsi::{self, Flex, FlexKind, mass_props};
 use crate::cfd::geom::{self, Tri, V3, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit};
@@ -575,6 +575,36 @@ pub(crate) fn build(
         if free_surface {
             init_cmd.push_str(" fs=1");
         }
+        // precise walls (interpolated bounce-back): `omp-lbm` with `ibb=2` takes it on `INIT` on one or several
+        // sub-domains and switches single objects with `IBB OBJ`; a helper without that flag knows `IBB 1` on a single
+        // sub-domain only (sent after `START`, once the sub-domains are known). Free surface and the compressible lattice
+        // keep staircase walls (the helper falls back by itself: say so once).
+        let ibb2 = ver.contains("ibb=2");
+        let ibb_legacy = !ibb2 && ver.contains("comp=1");
+        let mut ibb_on = false;
+        let mut ibb_after_start = false;
+        if dom_p.precise_walls {
+            let blocked = if free_surface {
+                Some("a free surface")
+            } else if use_comp {
+                Some("the compressible lattice")
+            } else {
+                None
+            };
+            if let Some(why) = blocked {
+                cx.log.push(format!("{name}: precise walls are not available with {why}: voxel staircase walls"));
+            } else if ibb2 {
+                init_cmd.push_str(" ibb=1");
+                ibb_on = true;
+            } else if ibb_legacy && dev_ids.len() <= 1 {
+                ibb_on = true;
+                ibb_after_start = true;
+            } else if ibb_legacy {
+                cx.log.push(format!("{name}: precise walls need a newer omp-lbm on several devices ({ver}): voxel staircase walls"));
+            } else {
+                cx.log.push(format!("{name}: omp-lbm has no precise walls ({ver}): voxel staircase walls"));
+            }
+        }
         if !dev_ids.is_empty() {
             let s = dev_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
             init_cmd.push_str(&format!(" devices={s}"));
@@ -1105,6 +1135,9 @@ pub(crate) fn build(
             theta_stag: mach_info.theta_stag,
             t0_stag_k: mach_info.t0_stag_k,
             ma_ref: mach_info.ma_ref,
+            ibb_on: false,
+            ibb_links: 0.0,
+            ibb_fallbacks: 0.0,
             ma_max: 0.0,
             rho_min: rho,
             rho_max: rho,
@@ -2981,9 +3014,23 @@ pub(crate) fn build(
                     // send the geometry (lattice units); an actuator disk acts through volume forces only, the markers of
                     // the detailed coupling are sent with every placement
                     let marker = id % 4;
+                    // wall of a voxelized solid: the domain's 'Precise walls' and the object's own 'Wall'
+                    let own_wall = mp.choice("wall");
                     if obj.rotor.as_ref().is_some_and(|r| r.act.is_some()) || obj.ibm.is_some() {
+                        if own_wall != WALL_MODES[0] {
+                            cx.log.push(format!("{mname}: 'Wall' is not used here: an immersed boundary or an actuator disk is not a voxelized solid"));
+                        }
                         dom.objs.push(obj);
                         continue;
+                    }
+                    if precise_wall_vetoed(dom_p.precise_walls, &own_wall) {
+                        cx.log.push(format!("{mname}: warning: 'Wall' = Precise (interpolated) is overridden by the domain's 'Precise walls' (off): voxel staircase walls"));
+                    } else if ibb_on && !precise_wall(dom_p.precise_walls, &own_wall) {
+                        if ibb2 {
+                            dom.helper.call(&format!("IBB OBJ {id} 0"), None, T_CMD).map_err(mctx)?;
+                        } else {
+                            cx.log.push(format!("{mname}: warning: this omp-lbm cannot switch single objects to the staircase: the object keeps precise walls"));
+                        }
                     }
                     if dim3 {
                         let flat: Vec<f32> = mesh
@@ -3337,6 +3384,24 @@ pub(crate) fn build(
         dom.place(&mut cx.sim, thermal.as_ref(), 0.0).map_err(ctx)?;
         let mem = dom.helper.call("START", None, T_INIT).map_err(ctx)?;
         let mem_mb = mem.first("STARTED").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0);
+        // a helper without per-object walls takes precise walls on a single sub-domain only
+        if ibb_after_start {
+            if mem.all("DOMAIN").len() > 1 {
+                ibb_on = false;
+                cx.log.push(format!("{name}: precise walls need a newer omp-lbm on several sub-domains ({ver}): voxel staircase walls"));
+            } else {
+                dom.helper.call("IBB 1", None, T_CMD).map_err(ctx)?;
+            }
+        }
+        dom.ibb_on = ibb_on;
+        if ibb_on {
+            dom.refresh_wall_stats().map_err(ctx)?;
+            cx.log.push(format!(
+                "{name}: precise walls: {} links, fallback {} %",
+                dom.ibb_links as u64,
+                fmt(dom.wall_fallback_percent())
+            ));
+        }
         let subdomains: Vec<SubdomainViz> = mem
             .all("DOMAIN")
             .into_iter()

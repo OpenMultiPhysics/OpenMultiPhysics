@@ -127,6 +127,10 @@ impl CfdRt {
             put(&d.comp, "LBM time steps", "-", d.steps as f64);
             put(&d.comp, "performance", "MLUPs", d.mlups);
             put(&d.comp, "total fluid mass", "kg", d.total_mass);
+            if d.ibb_on {
+                put(&d.comp, "precise wall links", "-", d.ibb_links);
+                put(&d.comp, "wall fallback share", "%", d.wall_fallback_percent());
+            }
             if d.record_stats {
                 put(&d.comp, "domain mean u_rms", "m/s", d.mean_u_rms);
                 put(&d.comp, "max. effective viscosity", "m²/s", d.max_nu_eff);

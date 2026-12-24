@@ -229,6 +229,22 @@ impl Dom {
         })
     }
 
+    /// Curved-wall links of the helper's current link set and the share of them that fell back to the staircase
+    /// (`IBB STATS`; not while a reply of the pipelined steps is outstanding).
+    pub(super) fn refresh_wall_stats(&mut self) -> Result<(), String> {
+        let r = self.helper.call("IBB STATS", None, T_CMD)?;
+        if let Some(f) = r.first("IBB") {
+            self.ibb_links = f.first().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            self.ibb_fallbacks = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        }
+        Ok(())
+    }
+
+    /// Fallback links in percent of all curved-wall links (0 without links).
+    pub(super) fn wall_fallback_percent(&self) -> f64 {
+        if self.ibb_links > 0.0 { 100.0 * self.ibb_fallbacks / self.ibb_links } else { 0.0 }
+    }
+
     pub(super) fn apply_pipelined_replies(&mut self, replies: &[Reply]) {
         for r in replies {
             // the size of a thermal shell (the coupling conductance of its wall layer)
@@ -1842,6 +1858,10 @@ impl Dom {
         let umax_fresh = !self.frozen_active && (field || self.step_calls < 4 || (self.step_calls % 8 == 0));
         self.process_step_reply(sim, thermal, r, t0_exch, dt_exch, dt_study, nsteps, field, u_world, g, false, None)?;
         self.update_auto_freeze(t0_exch, dt_exch, nsteps, umax_fresh)?;
+        // moving solids change the link set: refresh the wall statistics with the result frames
+        if field && self.ibb_on && self.has_moving_body() {
+            self.refresh_wall_stats().map_err(ctx)?;
+        }
         Ok(())
     }
 

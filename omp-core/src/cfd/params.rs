@@ -4,7 +4,7 @@
 use super::defs::{
     BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS,
     FSI_MODES, HEAT_MODES, INLET_MODES, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, PROBE_MODES,
-    RHEOLOGIES, ROTOR_MODELS, SENSES,
+    RHEOLOGIES, ROTOR_MODELS, SENSES, WALL_MODES,
 };
 use super::react::REACTIONS;
 use crate::define_params;
@@ -158,6 +158,8 @@ define_params! {
             .help("The far field, the initial flow ('Start with the free stream'), the speeds of rotors with a prescribed speed, the fan pressure rise of porous / fan zones and the own mass flow of gas inlets (when it does not start from zero) rise smoothly from rest over this time (quintic smooth step) instead of at once; a free stream U∞(t) that starts from zero and inlets fed by a gas network are not ramped. An impulsive start sends a pressure wave of about ρ·c·U (ten times the stagnation pressure and more at lattice Mach numbers) through the box, which the far-field faces reflect for many acoustic transits; the ramp accelerates the whole fluid uniformly, like a wind tunnel that spins up, so the pressure rises without overshoot. Automatic: one acoustic transit of the longest side of the box (√3 × cells × LBM Δt), at most a tenth of the run; the flow after the ramp is that of the impulsive start, delayed by about half the ramp. 0: impulsive start. A fluid that carries its weight on the lattice (free surface, or coupled particles in a box closed along gravity) also starts in hydrostatic equilibrium."),
         revox: int("Re-voxelize moving solids every", "Numerics", 4)
             .help("LBM time steps between two placements of moving bodies and rotors inside a Run Setup step (propeller examples typically use 4). Bodies at rest (unwired, or wired to a body that holds still) are voxelized once, and the force of every body is averaged over every LBM step, so this setting does not change the force of a resting body."),
+        precise_walls: boolean("Precise walls (interpolated bounce-back)", "Numerics", true)
+            .help("Voxelized solids (bodies, resolved rotor blades) get walls at their true position inside the cell: the link between a fluid cell and a solid cell uses the distance to the exact surface (linear interpolated bounce-back of Bouzidi, Firdaouss and Lallemand, Phys. Fluids 13, 2001; the force on the solid is the momentum of the reflected populations), instead of a wall half-way along every link (voxel staircase, first order). Measured effect: with 20 cells across a cylinder the drag error drops from about 2.8 % to about 1.1 % (second order instead of first). Limits: not available with free surface or the compressible lattice (those keep staircase walls; the log says so), not for immersed-boundary objects (their markers are the wall), and thermal walls stay staircase for temperature. Needs a current omp-lbm helper (several GPUs only with the newest). Per object, 'Wall' of a body or rotor can switch it back to the staircase; with this off every object is a staircase and the model check warns."),
         precision: choice("Precision", "Numerics", PRECISIONS, PRECISIONS[0])
             .help("Distribution-function storage precision (`omp-lbm`): Automatic uses FP32 in 2D and FP16S (16-bit shifted) in 3D; FP32 avoids half-precision dynamic range limits at twice the DDF memory."),
         device: int("Compute device (−1: fastest)", "Numerics", -1)
@@ -233,6 +235,10 @@ define_params! {
             .help("Fraction of the new fluid loads applied at each exchange (the rest: the previous loads). 1 = no relaxation (recommended). Light structures in a dense fluid (water) make the staggered coupling unstable (added-mass effect): the run log estimates the added mass and says when; use the domain's 'Coupling iterations' (strong coupling) for them. Relaxation is no cure on the lattice: it holds only below 2/(1 + k₀/m) (k₀ the added mass the lattice delivers within one exchange), lags the loads and excites the box's acoustic modes. Not used with strong coupling."),
         u_max: num("Highest surface speed expected", "Coupling", "m/s", 0.0)
             .help("Fastest speed of the body's surface relative to the box (spinning FE blades: tip speed). It raises the domain's automatic reference speed (0: not considered)."),
+        wall: choice("Wall", "Coupling", WALL_MODES, WALL_MODES[0])
+            .when("coupling", &COUPLINGS[..1])
+            .when("source", &BODY_SOURCES[..2])
+            .help("Wall of the voxelized shape: 'Domain setting' follows the domain's 'Precise walls' (on: interpolated bounce-back, the wall at its true position inside the cell, second order), 'Precise (interpolated)' asks for it even if the domain were set otherwise (the domain switch off wins and the run warns), 'Voxel staircase' keeps this object's wall half-way along the cell links (first order, exact mass). Not used by the detailed coupling (the immersed boundary markers are the wall)."),
         a_ref: num("Reference area for C_d, C_l (0: frontal)", "Coupling", "m²", 0.0)
             .help("2D: reference length (per unit depth)."),
         heat: choice("Heat transfer", "Thermal", HEAT_MODES, HEAT_MODES[0])
@@ -284,6 +290,9 @@ define_params! {
             .help("Log-law slip velocity at the blade markers where the first cells are outside the viscous sublayer (see CFD Immersed Body)."),
         rpm_max: num("Top speed expected", "Drive", "rpm", 8000.0)
             .help("Sets the LBM time step (resolved blades: the blade tip speed; actuator disk: the slipstream speed); keep it above the highest speed reached."),
+        wall: choice("Wall", "Geometry", WALL_MODES, WALL_MODES[0])
+            .when("model", &ROTOR_MODELS[1..2])
+            .help("Wall of the voxelized blades: 'Domain setting' follows the domain's 'Precise walls' (on: interpolated bounce-back, second order), 'Precise (interpolated)' asks for it (the domain switch off wins and the run warns), 'Voxel staircase' keeps this rotor's blades with half-way walls (first order). Actuator disks and immersed-boundary blades do not use it."),
         mic_dist: num("Microphone distance", "Noise", "m", 1.5)
             .help("Observer of the tonal rotor noise, at this distance from the hub (the rotor center, which for a rotor wired to a mount body is the body position plus the offset 'Position') in the plane of the thrust axis and the horizontal normal to it, on the side of (vertical z) × (thrust axis), e.g. +y for a thrust axis along +x: steady loading and thickness noise at the blade passing harmonics from the Ffowcs Williams–Hawkings equation with compact blade elements (actuator disk: one per annulus with its blade element loads; other models: thrust and torque at 0.8 R), near field included."),
         mic_angle: num("Microphone angle from the thrust axis", "Noise", "deg", 100.0)

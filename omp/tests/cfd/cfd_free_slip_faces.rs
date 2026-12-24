@@ -13,9 +13,13 @@
 //!    flow, so the two confine the flow differently by a fraction of the blockage (D/H = 1/16). Observed C_d 2.208 (free slip) and 2.201 (far
 //!    field), 0.28 % apart; limit 1 % between the two drag coefficients, both inside 1.9 to 2.4 (C_d ≈ 2.0 to 2.1 at Re = 20
 //!    in an unbounded stream, Tritton 1959; Dennis & Chang 1970; more with the blockage).
-//! 4. Model check: free-slip faces with a free surface, or on a lattice split over several devices, are errors that
+//! 4. A cylinder whose axis lies on a free-slip plane, in the half box, against the whole cylinder in the whole box
+//!    between two free-slip faces (no refinement box, which keeps 4 cells from the face): the half domain is the
+//!    mirror problem, so the half body has half the drag. Observed C_d 2.215721 (whole) and 1.107860 (half), twice
+//!    the half 3.8e-8 above the whole; limit 1e-4.
+//! 5. Model check: free-slip faces with a free surface, or on a lattice split over several devices, are errors that
 //!    name the faces; a plain domain with free-slip faces has none.
-//! Skipped without `omp-lbm` or a compute device (legs 1 to 3).
+//! Skipped without `omp-lbm` or a compute device (legs 1 to 4).
 
 use crate::common::*;
 use omp::validate::validate;
@@ -120,8 +124,9 @@ fn free_slip_faces_on_two_axes_keep_a_uniform_stream_at_their_edge() {
     assert!(vx.abs() < 1e-3 * u && vz.abs() < 1e-3 * u, "cross flow at the edge: {vx} and {vz} m/s");
 }
 
-/// Mean drag coefficient over the last 3 s of a cylinder (D = 10 mm) at Re = 20 in a box 40 D × 16 D.
-fn cylinder_cd(bc_y: &str) -> f64 {
+/// Mean drag coefficient over the last 3 s of a cylinder (D = 10 mm, axis at y = 0) at Re = 20 in a box 40 D long
+/// between y = `y[0]` and `y[1]` (16 cells across the cylinder), with or without the refinement box of the domain.
+fn cylinder_cd_in(bc_y: &str, y: [f64; 2], refine: bool) -> f64 {
     let (d, u) = (0.01, 20.0 * NU_AIR / 0.01);
     let mut bld = B::new("Cylinder between lateral faces", "");
     let dom = bld.add(
@@ -136,10 +141,11 @@ fn cylinder_cd(bc_y: &str) -> f64 {
             ("u_inf", f(FnSpec::Const { v: u })),
             ("dir", v3(1.0, 0.0, 0.0)),
             ("bc_y", ch(bc_y)),
+            ("refine", b(refine)),
             ("frame_px", i(16)),
         ],
     );
-    bld.set_geom(dom, rect_asset("Tunnel", [0.0, 0.0], [40.0 * d, 16.0 * d], 0.0));
+    bld.set_geom(dom, rect_asset("Tunnel", [0.0, 0.5 * (y[0] + y[1])], [40.0 * d, y[1] - y[0]], 0.0));
     let cyl = bld.add("cfd_body", "Cylinder", 0.0, 100.0, &[("source", ch("Geometry asset"))]);
     bld.set_geom(cyl, circle_asset("Cylinder", [-10.0 * d, 0.0], 0.5 * d));
     bld.con(cyl, "domain", dom, "objects");
@@ -149,13 +155,14 @@ fn cylinder_cd(bc_y: &str) -> f64 {
     p.study.t_end = 15.0;
     p.study.dt = 0.02;
     let r = run(&p, 0);
-    assert!(
-        !r.log.iter().any(|l| l.contains("within one cell of a free-slip")),
-        "the cylinder is 7.5 D from the faces, but the run log warns about a free-slip face"
-    );
     let cd = channel(&r, "Cylinder", "drag coefficient C_d");
     let k0 = r.time.iter().position(|t| *t >= 12.0).unwrap();
     cd[k0..].iter().sum::<f64>() / (cd.len() - k0) as f64
+}
+
+/// The same in the box 16 D high that the other legs use.
+fn cylinder_cd(bc_y: &str) -> f64 {
+    cylinder_cd_in(bc_y, [-0.08, 0.08], true)
 }
 
 #[test]
@@ -168,6 +175,22 @@ fn cylinder_drag_with_free_slip_and_with_far_field_lateral_faces() {
     measure("cd_free_slip_vs_far_field", slip, far);
     assert!((1.9..2.4).contains(&slip) && (1.9..2.4).contains(&far), "C_d {slip} (free slip), {far} (far field)");
     assert_rel_below(slip, far, 0.01, "C_d with free-slip vs far-field lateral faces");
+}
+
+#[test]
+fn cylinder_cut_by_a_free_slip_face_has_half_the_drag() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    // The free-slip plane lies one cell inside the face of the domain box (the outer cell layer is solid), so the half
+    // box starts one cell below the axis of the cylinder and has the 127 fluid layers of one half of the whole box.
+    let (d, dx) = (0.01, 0.4 / 640.0);
+    let whole = cylinder_cd_in(SLIP_Y.2, [-8.0 * d, 8.0 * d], false);
+    let half = cylinder_cd_in(SLIP_Y.2, [-dx, 8.0 * d], false);
+    println!("C_d at Re = 20 between free-slip faces: whole cylinder {whole:.6}, its half on the face {half:.6}");
+    measure("twice_half_cd_vs_whole", 2.0 * half, whole);
+    assert!((1.9..2.4).contains(&whole), "C_d {whole} of the whole cylinder");
+    assert_rel_below(2.0 * half, whole, 1e-4, "twice the drag of the half cylinder on a free-slip face vs the whole cylinder");
 }
 
 #[test]

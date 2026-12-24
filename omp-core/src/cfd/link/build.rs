@@ -3340,15 +3340,6 @@ pub(crate) fn build(
                             if !dim3 {
                                 (blo[2], bhi[2]) = (0.0, 1.0);
                             }
-                            // The helper reads the force on an object that touches or comes within one cell of a free-slip face
-                            // too low (it does not count the links mirrored into the object): warn until that is fixed there.
-                            for (k, (axis, bc)) in [("x", &dom_p.bc_x), ("y", &dom_p.bc_y), ("z", &dom_p.bc_z)].into_iter().enumerate() {
-                                if k < nd && bc == BCS[4] && (blo[k] < 1.0 || bhi[k] > n[k] as f64 - 1.0) {
-                                    cx.log.push(format!(
-                                        "{mname}: warning: the object comes within one cell of a free-slip {axis} face: the force on it is read too low there (about 2 % for a half cylinder on a symmetry plane); keep it at least one cell away from the face"
-                                    ));
-                                }
-                            }
                             let extent = (0..nd).map(|k| bhi[k] - blo[k]).fold(f64::INFINITY, f64::min);
                             let size = if m.kind == "cfd_rotor" { 2.0 * obj.reach / dx } else { extent };
                             // what the object may do, known before START: a body that is not fixed in space may turn (and move

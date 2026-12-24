@@ -60,7 +60,7 @@ mod merged_solid_component_centre_crack_tada {
     // K_I −0.04 %, K from J −0.05 %, spread over the domains 8.5e-5, K_II = 0 by symmetry. Asserted:
     // 0.5 %, 0.5 %, 1e-3 and |K_II| < 1e-6 K_I.
 
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

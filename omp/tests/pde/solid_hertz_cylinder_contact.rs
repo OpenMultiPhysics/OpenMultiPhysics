@@ -146,7 +146,7 @@ mod merged_solid_component_hertz_contact {
     // the last active node (0.619 mm vs 0.686 mm) undershoots, since p ∝ √(a² − x²) is below the
     // active threshold over the last element. Asserted: p0 within 1 %, half-width within 15 %.
 
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

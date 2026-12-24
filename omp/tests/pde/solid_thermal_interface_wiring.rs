@@ -20,7 +20,8 @@
 //!   fishnet shear stays within 0.1 deg of the Chebyshev net.
 
 use crate::common::assert_abs_below;
-use omp::run::{CaseResult, run_case};
+use crate::common::run_case;
+use omp::run::CaseResult;
 use std::sync::atomic::AtomicBool;
 
 const COMPS: [&str; 5] = ["Plate", "Cracked panel", "DCB specimen", "RVE", "Dome ply"];

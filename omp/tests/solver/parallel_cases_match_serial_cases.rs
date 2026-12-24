@@ -8,7 +8,7 @@
 //! The plan itself is checked by `case_plan_follows_cores_threads_and_limit` and `case_plan_spreads_cfd_cases_over_devices`.
 
 use crate::common::*;
-use omp::run::{RunMsg, run_cases};
+use omp::run::RunMsg;
 
 /// The text of a log line without its leading time stamp (`[HH:MM:SS.mmm] text`, or `[HH:MM:SS.mmm +  12.34 s] text` for
 /// the lines of a running case).

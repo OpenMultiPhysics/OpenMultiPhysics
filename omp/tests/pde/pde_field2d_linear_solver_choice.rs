@@ -14,8 +14,8 @@
 //! 10 s and 303.404 K at 20 s, tolerance 0.02 K as in `pde_fe_component_heat_transient`.
 
 use crate::common::assert_abs_below;
+use crate::common::run_case;
 use omp::model::Value;
-use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
 
 fn with_solver(id: &str, comp: &str, solver: &str) -> omp::run::CaseResult {

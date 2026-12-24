@@ -193,9 +193,9 @@ fn shaft_rom_is_passive_and_couples_without_energy_error() {
 
 #[test]
 fn shaft_rom_component_drives_a_chrono_shaft() {
+    use crate::common::run_case;
     use omp::demos::{B, ch, f, n, txt};
     use omp::model::{FnSpec, StudyKind};
-    use omp::run::run_case;
     use std::sync::atomic::AtomicBool;
     let sys = shaft_rom();
     let json = serde_json::to_string(&RomFile::System(sys)).unwrap();

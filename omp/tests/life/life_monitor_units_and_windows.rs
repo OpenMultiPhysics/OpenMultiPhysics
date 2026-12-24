@@ -40,7 +40,7 @@ use omp::life::monitor::{T_UNITS, WIRE_MODELS};
 use omp::life::presets::OPERATING_PRESETS;
 use omp::life::project::WINDOW_MODES;
 use omp::model::{Case, CaseParam, SteppingMode};
-use omp::run::{RunMsg, run_cases};
+use omp::run::RunMsg;
 
 fn txt(s: &str) -> Value {
     Value::Text(s.into())

@@ -158,7 +158,7 @@ fn wall_rom_implicit_coupling_is_stable_and_conserves_energy() {
 
 #[test]
 fn wall_rom_example_matches_the_full_wall() {
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
     let w = Wall::default();
     let d = omp::demos::demos().into_iter().find(|d| d.id == "rom_thermal_wall").expect("example rom_thermal_wall");

@@ -2014,7 +2014,8 @@ mod merged_options_life_mission {
     use crate::common::*;
     use super::life_common::*;
     use omp::model::{Case, CaseParam};
-    use omp::run::{RunMsg, run_cases};
+    use crate::common::run_cases;
+    use omp::run::RunMsg;
 
     /// Regime temperatures [degC] of the three cases.
     const REGIME_C: [f64; 3] = [60.0, 90.0, 120.0];

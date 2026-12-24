@@ -107,7 +107,7 @@ mod merged_solid_component_plate_hole_submodel {
     // 3.169 globally (+4.5 %, coarse ring at the hole) and 3.083 in the submodel (+1.7 %). Asserted:
     // global within 6 %, submodel within 2.5 % and closer to Heywood than the global model.
 
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

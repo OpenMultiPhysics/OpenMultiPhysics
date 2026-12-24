@@ -35,13 +35,13 @@
 //!      `q_w pi D L` to `1e-6`, discrete mixture energy residual `< 1e-7 * Q_wall`, and
 //!      `|alpha_c + alpha_d - 1| < 1e-8`.
 
-use crate::common::measure;
+use crate::common::{measure, run_case};
 use omp::demos::{B, b, ch, i, n, rect_asset, v3};
 use omp::model::{Project, SteppingMode, StudyKind, Value};
 use omp::pde::fvm::cases;
 use omp::pde::fvm::ops::ConvScheme;
 use omp::pde::fvm::{FlowSolver, Hybrid, Init, PatchBc, Settings, Sgs, Thermal, Turbulence, WallTreatment};
-use omp::run::{CaseResult, run_case};
+use omp::run::CaseResult;
 use std::sync::atomic::AtomicBool;
 
 fn run_ok(p: &Project) -> CaseResult {

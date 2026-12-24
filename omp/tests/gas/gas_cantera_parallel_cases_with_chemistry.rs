@@ -10,7 +10,7 @@
 
 use crate::common::*;
 use omp::gas::chem::Chem;
-use omp::run::{RunMsg, run_cases};
+use omp::run::RunMsg;
 
 #[test]
 fn parallel_cantera_cases_reach_their_uv_equilibrium() {

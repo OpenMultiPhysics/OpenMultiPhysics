@@ -54,7 +54,7 @@ mod merged_fvm_component_cavity_example {
     // 'converged' = 1; 'mass imbalance (max cell, relative)' below 1e-8; the Fields view gets speed,
     // u_x, u_y and pressure on the 65² mesh vertices.
 
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

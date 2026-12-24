@@ -133,7 +133,7 @@ mod merged_solid_component_enf_arc_length_snapback {
     // is 13 % below beam theory (shear compliance and the process zone ahead of the tip).
     // Asserted: snap-back depth > 1 %, branch < 4 %, 1 ≤ D / (G_c b Δa) < 1.15.
 
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

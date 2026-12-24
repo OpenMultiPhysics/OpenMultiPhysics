@@ -8,8 +8,8 @@
 //! T = 0.0737 q0 L^2 / k = 0.737 K at the centre. A module without `omp_source` and a module that does not exist are model
 //! errors (the message names `f_module`).
 
+use crate::common::run_case;
 use omp::model::{Project, StudyKind, Value};
-use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
 
 fn model(user: Option<(&str, &str)>) -> Project {

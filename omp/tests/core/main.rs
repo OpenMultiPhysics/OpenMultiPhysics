@@ -93,5 +93,6 @@ mod validation_signal_graph_rules;
 mod validation_small_domain_rules;
 mod validation_study_kind_rules_fluid_thermal;
 mod validation_valvetrain_rules;
+mod post_cli_parity;
 mod post_gltf_recorder_and_psycho;
 mod psycho_cli_parity;

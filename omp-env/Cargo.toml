@@ -1,0 +1,9 @@
+[package]
+name = "omp-env"
+version = "0.7.1"
+edition.workspace = true
+license.workspace = true
+description = "Registry of the environment variables of OpenMultiPhysics: one table, alias resolution, a scan for unknown names (std only)"
+
+[lints]
+workspace = true

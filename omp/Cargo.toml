@@ -15,6 +15,7 @@ cli-gui = ["gui"]
 
 [dependencies]
 omp-core = { path = "../omp-core" }
+omp-env = { path = "../omp-env" }
 omp-demos = { path = "../omp-demos", features = ["expected-values"] }
 omp-ui = { path = "../omp-ui", default-features = false }
 omp-cad = { path = "../cad" }

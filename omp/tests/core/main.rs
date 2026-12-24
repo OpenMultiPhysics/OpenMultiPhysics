@@ -15,6 +15,7 @@ mod describe_component_new_kinds_channels;
 mod docs_cross_references_and_equation_labels;
 mod efficiency_bounds_component_extremes;
 mod efficiency_bounds_heat_pump_second_law;
+mod env_registry_covers_source;
 mod every_choice_option_is_exercised_or_listed;
 mod example_parts_have_cad_designs;
 mod export_csv_columns_equal_channel_data;

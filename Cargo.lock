@@ -6430,6 +6430,7 @@ dependencies = [
  "omp-cad",
  "omp-core",
  "omp-demos",
+ "omp-env",
  "omp-render",
  "omp-ui",
  "pollster 1.0.3",
@@ -6526,6 +6527,10 @@ dependencies = [
  "solidcraft-embed",
  "wbm",
 ]
+
+[[package]]
+name = "omp-env"
+version = "0.7.1"
 
 [[package]]
 name = "omp-fmu"

@@ -353,6 +353,17 @@ const COMMANDS: &[CommandHelp] = &[
                                          exit codes: 0 no item fails its criterion, 1 at least one does, 2 usage, 3 write error"#,
     },
     CommandHelp {
+        name: "env",
+        synopsis: r#"list [--json] [--scope <s>] [--set-only] | check"#,
+        purpose: r#"environment variables of the program: the table, and a check for unknown or old names"#,
+        long: r#"  env list [--json] [--scope run|build|script|test|ci|internal] [--set-only]
+  env check [--json]
+                                         list prints every known variable with its scope, kind and state (a secret shows
+                                         only set / not set); check compares the OMP_ and WBM_ variables that are set with
+                                         the table and names unknown ones with the nearest known name
+                                         exit codes: 0 ok, 1 an unknown or deprecated name is set, 2 usage"#,
+    },
+    CommandHelp {
         name: "chem-sensitivity",
         synopsis: r#"<mech.yaml> [options]"#,
         purpose: r#"per-reaction CVODES normalized kinetic sensitivities"#,
@@ -2751,6 +2762,7 @@ pub fn main() {
             }
         },
         Some("conformance") => std::process::exit(crate::conformance::run_cli(&args[2..])),
+        Some("env") => std::process::exit(crate::env_cmd::run_cli(&args[2..])),
         Some("scorecard") => {
             let cli = parse_scorecard_args(&args);
             if cli.list {

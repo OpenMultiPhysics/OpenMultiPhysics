@@ -63,6 +63,7 @@ pub mod capabilities;
 pub mod conformance;
 pub mod diff;
 pub mod entrypoints;
+pub mod env_cmd;
 #[cfg(feature = "gui")]
 pub mod gui_entry;
 pub mod mcp;

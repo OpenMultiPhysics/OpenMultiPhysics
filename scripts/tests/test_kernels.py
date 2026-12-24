@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from omp_dev.kernels import audit_kernels, kernel_forms, scan_kernel_copies  # noqa: E402
+from omp_dev.kernels import audit_kernels, audit_union_find, kernel_forms, scan_kernel_copies, scan_union_find_copies  # noqa: E402
 
 MATH = """
 /// Dot product.
@@ -127,6 +127,69 @@ class TestKernelCopies(unittest.TestCase):
     def test_clean_tree_reports_nothing(self) -> None:
         errors, notes = audit_kernels(self._tree("fn f(a: f64) -> f64 {\n    a * 2.0\n}\n"))
         self.assertEqual((len(errors), notes), (1, []))  # only omp/src/view.rs
+
+
+UNION_FIND = """
+fn group(n: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    let mut p: Vec<usize> = (0..n).collect();
+    fn root_of(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for &(a, b) in edges {
+        let (ra, rb) = (root_of(&mut p, a), root_of(&mut p, b));
+        p[ra] = rb;
+    }
+    p
+}
+
+fn labels(parent: &mut [u32], mut i: u32) -> u32 {
+    while parent[i as usize] != i {
+        i = parent[i as usize];
+    }
+    i
+}
+
+// while p[x] != x { a comment is not code }
+fn not_a_walk(p: &[usize], x: usize, y: usize) -> usize {
+    let mut k = 0;
+    while p[x] != y {
+        k += 1;
+    }
+    k
+}
+"""
+
+
+class TestUnionFindCopies(unittest.TestCase):
+    def _tree(self) -> Path:
+        root = Path(tempfile.mkdtemp())
+        (root / "omp-core" / "src" / "fe").mkdir(parents=True)
+        (root / "omp-core" / "src" / "math.rs").write_text(MATH, encoding="utf-8")
+        (root / "omp-core" / "src" / "dsu.rs").write_text(UNION_FIND, encoding="utf-8")
+        (root / "omp-core" / "src" / "fe" / "patch.rs").write_text(UNION_FIND, encoding="utf-8")
+        (root / "omp-core" / "src" / "fe" / "mesh.rs").write_text(UNION_FIND, encoding="utf-8")
+        return root
+
+    def test_walks_are_found_with_their_function_and_line(self) -> None:
+        found = {(c["file"], c["name"]): c["line"] for c in scan_union_find_copies(self._tree())}
+        self.assertEqual(found[("omp-core/src/fe/mesh.rs", "root_of")], 5)
+        self.assertEqual(found[("omp-core/src/fe/mesh.rs", "labels")], 19)
+        self.assertNotIn(("omp-core/src/fe/mesh.rs", "not_a_walk"), found)
+
+    def test_the_shared_type_is_not_reported(self) -> None:
+        files = {c["file"] for c in scan_union_find_copies(self._tree())}
+        self.assertNotIn("omp-core/src/dsu.rs", files)
+
+    def test_only_listed_sites_are_kept(self) -> None:
+        errors, notes = audit_union_find(self._tree())
+        # No function of the sample is on the allow-list, in a listed file (fe/patch.rs) or elsewhere.
+        self.assertEqual((len(errors), notes), (4, []))
+        self.assertTrue(all("crate::dsu::Dsu" in e for e in errors))
+        self.assertEqual(audit_kernels(self._tree())[0], errors)
 
 
 if __name__ == "__main__":

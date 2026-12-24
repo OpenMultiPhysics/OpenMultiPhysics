@@ -3,6 +3,10 @@
 A free function elsewhere whose argument types, return type and body are those of a shared kernel
 (after renaming the parameters and removing whitespace) is reported, whatever its name is. A copy
 that has to stay is marked with a `// kernel-exempt: <reason>` comment on the line above it.
+
+The same check reports a local union-find: a loop that walks a parent array up to its root
+(`while p[x] != x { ... }`) outside `omp-core/src/dsu.rs`, which has the shared `Dsu`. The sites that
+deliberately keep their own are in `UNION_FIND_ALLOWED`, with the reason.
 """
 
 from __future__ import annotations
@@ -36,6 +40,29 @@ KERNEL_NAMES: tuple[str, ...] = (
 SCAN_ROOTS: tuple[str, ...] = ("omp-core/src", "omp/src", "omp-demos/src")
 
 EXEMPT_MARK = "kernel-exempt:"
+
+# Trees searched for a local union-find (the shared one is DSU_FILE).
+UNION_FIND_ROOTS: tuple[str, ...] = ("omp-core/src", "omp/src", "omp-render/src")
+DSU_FILE = "omp-core/src/dsu.rs"
+
+# (file, enclosing function) -> why this site keeps its own union-find instead of `Dsu`.
+_REFERENCE = "test reference: the former construction, kept verbatim as the independent side of the comparison"
+UNION_FIND_ALLOWED: dict[tuple[str, str], str] = {
+    ("omp-core/src/nets.rs", "find"): _REFERENCE,
+    ("omp-core/src/coupling_lint.rs", "find"): _REFERENCE,
+    ("omp-core/src/validate.rs", "find"): _REFERENCE,
+    ("omp-core/src/validate.rs", "root"): _REFERENCE + " (keys are component ids in a HashMap)",
+    ("omp-core/src/validate.rs", "uf_find"): _REFERENCE,
+    ("omp-core/src/circuit/link.rs", "find"): _REFERENCE,
+    ("omp-core/src/thermal/net.rs", "find"): _REFERENCE,
+    ("omp-core/src/mag/link/build.rs", "find_uf"): _REFERENCE,
+    ("omp-core/src/mag/link/lut_bake.rs", "find_uf"): _REFERENCE,
+    ("omp-core/src/mag/link/validate.rs", "find_uf"): _REFERENCE,
+    ("omp-core/src/mag/fem2d.rs", "find"): "carries the sign parity of every node to its root and links without compression",
+    ("omp-core/src/fe/patch.rs", "find"): "links the larger root below the smaller one (roots are the smallest member index)",
+    ("omp-core/src/fe/patch.rs", "segment_triangles"): "follows the chain of merged regions; the target of each merge is chosen by area, not by a union",
+    ("omp-core/src/fe/geom.rs", "merge_small_patches"): "follows the chain of merged patches; the target of each merge is chosen by shared boundary, not by a union",
+}
 
 # Longest body (characters without whitespace) that is still compared; every kernel is far shorter.
 _MAX_BODY = 400
@@ -219,7 +246,7 @@ def scan_kernel_copies(repo_root: Path | None = None, roots: tuple[str, ...] = S
 
 
 def audit_kernels(repo_root: Path | None = None) -> tuple[list[str], list[str]]:
-    """(errors, notes): one error per copy without an exemption, one note per exempt copy."""
+    """(errors, notes): one error per copy without an exemption, one note per exempt copy; includes the union-find check."""
     errors: list[str] = []
     notes: list[str] = []
     for c in scan_kernel_copies(repo_root):
@@ -232,5 +259,66 @@ def audit_kernels(repo_root: Path | None = None) -> tuple[list[str], list[str]]:
             errors.append(
                 f"{where}: `{c['name']}` repeats math::{c['kernel']}; import it "
                 f"(`use {crate}::math::{c['kernel']}{alias};`) or mark the function `// {EXEMPT_MARK} <reason>`"
+            )
+    uf_errors, uf_notes = audit_union_find(repo_root)
+    return errors + uf_errors, notes + uf_notes
+
+
+# `while p[x] != x {` and the spelling with a cast on the index (`p[x as usize] != x`) or a reference (`p[&i] != i`).
+_UF_WALK_RE = re.compile(r"\bwhile[ \t]+[A-Za-z_][\w.]*\[([^\]\n]+)\][ \t]*!=[ \t]*([A-Za-z_][\w.]*)(?:[ \t]+as[ \t]+\w+)?[ \t]*\{")
+_ENCLOSING_FN_RE = re.compile(r"\bfn[ \t]+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _uf_index(expr: str) -> str:
+    return re.sub(r"\s+as\s+\w+$", "", expr.strip().lstrip("&").strip())
+
+
+def scan_union_find_copies(repo_root: Path | None = None, roots: tuple[str, ...] = UNION_FIND_ROOTS) -> list[dict[str, object]]:
+    """Loops that walk a parent array to its root outside DSU_FILE: file, line, enclosing function, allow-list reason."""
+    root = repo_root or REPO_ROOT
+    found: list[dict[str, object]] = []
+    for sub in roots:
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if rel == DSU_FILE:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "while" not in text or "!=" not in text:
+                continue
+            code = strip_rust_comments_and_strings(text, keep_lines=True)
+            for m in _UF_WALK_RE.finditer(code):
+                if _uf_index(m.group(1)) != m.group(2):
+                    continue
+                fns = list(_ENCLOSING_FN_RE.finditer(code, 0, m.start()))
+                name = fns[-1].group(1) if fns else ""
+                found.append(
+                    {
+                        "file": rel,
+                        "line": code.count("\n", 0, m.start()) + 1,
+                        "name": name,
+                        "allowed": UNION_FIND_ALLOWED.get((rel, name)),
+                    }
+                )
+    return found
+
+
+def audit_union_find(repo_root: Path | None = None) -> tuple[list[str], list[str]]:
+    """(errors, notes): one error per local union-find that is not on the allow-list, one note per allowed one."""
+    errors: list[str] = []
+    notes: list[str] = []
+    for c in scan_union_find_copies(repo_root):
+        where = f"{c['file']}:{c['line']}"
+        if c["allowed"]:
+            notes.append(f"{where}: `{c['name']}` is a union-find of its own (kept: {c['allowed']})")
+        else:
+            errors.append(
+                f"{where}: `{c['name']}` walks a parent array to its root; use `crate::dsu::Dsu` "
+                f"(`omp_core::dsu::Dsu` outside omp-core) or add the site to UNION_FIND_ALLOWED in scripts/omp_dev/kernels.py with the reason"
             )
     return errors, notes

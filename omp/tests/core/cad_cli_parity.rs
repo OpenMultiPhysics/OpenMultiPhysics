@@ -3,6 +3,8 @@
 //! The tests run the command as a child process on two small files written here: a unit cube as ASCII STL, and a two-link
 //! arm as URDF (a 0.2 x 0.2 x 0.1 m base and a 0.05 x 0.05 x 0.4 m upper link on a revolute joint 0.1 m above the base origin; the
 //! link boxes overlap in the joint region, which the interference check reports as one clash).
+//! Errors print `error: <reason>` on stderr; a bad option or a missing argument exits 2, an unreadable or missing file 3,
+//! any other failure 1.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,6 +141,20 @@ fn convert_out_writes_a_model_with_the_bodies_and_the_joint() {
 }
 
 #[test]
+fn cad_runs_through_an_unlisted_operation_and_the_old_short_flag_still_works() {
+    let (d, _, urdf) = files("alias");
+    let out = d.join("short.omp.json");
+    let o = run(&["cad", s(&urdf), "-o", s(&out)]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(out.is_file());
+    // the same report by operation name, and written to a file by --out
+    let txt = d.join("report.txt");
+    let by_name = run(&["cad_report", &format!("path={}", s(&urdf)), "--out", s(&txt)]);
+    assert_eq!(by_name.code, 0, "{}{}", by_name.stdout, by_name.stderr);
+    assert!(std::fs::read_to_string(&txt).unwrap().starts_with("CAD Assembly 'arm' (urdf)"));
+}
+
+#[test]
 fn bad_input_fails_with_the_reason_on_stderr() {
     let (d, _, urdf) = files("bad");
     std::fs::write(d.join("x.dxf"), "x").unwrap();
@@ -147,20 +163,20 @@ fn bad_input_fails_with_the_reason_on_stderr() {
     let bad = d.join("bad.urdf");
     let blocked = d.join("no_such_folder").join("x.json");
     let cases: Vec<(Vec<&str>, i32, String)> = vec![
-        (vec!["cad"], 1, "usage: omp-cli cad".into()),
-        (vec!["cad", "nofile.stl"], 1, "error: file not found: nofile.stl".into()),
-        (vec!["cad", s(&urdf), "--density", "-3"], 1, "error: --density expects a positive finite number (got '-3')".into()),
-        (vec!["cad", s(&urdf), "--density"], 1, "error: --density requires a value".into()),
-        (vec!["cad", s(&urdf), "--bogus"], 1, "error: unknown option '--bogus' for `cad`".into()),
-        (vec!["cad", s(&urdf), "b"], 1, "error: unexpected argument 'b'".into()),
-        (vec!["cad", s(&dxf)], 1, "error: unsupported CAD format 'dxf'; supported: urdf, 3mf, stl, obj".into()),
-        (vec!["cad", s(&bad)], 1, format!("error: failed to import '{}': ", bad.display())),
-        (vec!["cad", s(&urdf), "--convert-out", s(&blocked)], 1, format!("error: cannot write '{}'", blocked.display())),
+        (vec!["cad"], 2, "missing required argument 'path'".into()),
+        (vec!["cad", "nofile.stl"], 3, "file nofile.stl does not exist".into()),
+        (vec!["cad", s(&urdf), "--density", "-3"], 1, "density must be a positive finite number [kg/m3] (got -3)".into()),
+        (vec!["cad", s(&urdf), "--density"], 2, "--density".into()),
+        (vec!["cad", s(&urdf), "--bogus"], 2, "unknown option '--bogus'".into()),
+        (vec!["cad", s(&urdf), "b"], 2, "unexpected argument 'b'".into()),
+        (vec!["cad", s(&dxf)], 1, "unsupported CAD assembly format 'dxf'; supported: step, stp, urdf, 3mf, stl, obj".into()),
+        (vec!["cad", s(&bad)], 1, format!("failed to import '{}': ", bad.display())),
+        (vec!["cad", s(&urdf), "--convert-out", s(&blocked)], 3, format!("cannot write '{}'", blocked.display())),
     ];
     for (args, code, needle) in cases {
         let o = run(&args);
         assert_eq!(o.code, code, "{args:?}\n{}{}", o.stdout, o.stderr);
-        assert!(o.stderr.contains(&needle), "{args:?}\nwanted {needle:?}\n{}", o.stderr);
+        assert!(o.stderr.contains("error: ") && o.stderr.contains(&needle), "{args:?}\nwanted {needle:?}\n{}", o.stderr);
         assert!(o.stdout.is_empty(), "{args:?}: {}", o.stdout);
     }
 }

@@ -2296,46 +2296,12 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
     if !path.is_file() {
         return Err(format!("file not found: {}", path.display()));
     }
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
     let ext = s_arg(a, "format")
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
         .unwrap_or_else(|| path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase());
     let fixed_single = b_arg(a, "fixed")?.unwrap_or(false);
 
-    let mut asm = match ext.as_str() {
-        "urdf" => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-            import_urdf(&text)?
-        }
-        "mjcf" => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-            mjcf_to_assembly(&import_mjcf_str(&text)?)
-        }
-        "xml" => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-            if is_mjcf_xml(&text) { mjcf_to_assembly(&import_mjcf_str(&text)?) } else { import_urdf(&text)? }
-        }
-        "3mf" => {
-            let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
-            import_3mf(&bytes)?
-        }
-        "stl" => {
-            let bytes = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
-            let solid = import_stl(&bytes)?;
-            wrap_solid_as_assembly(stem, solid, "stl_mesh", fixed_single)
-        }
-        "step" | "stp" => crate::geom::solidcraft_bridge::import_step_to_assembly(&path.to_string_lossy(), stem, None)?,
-        "obj" => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-            let solid = import_obj(&text)?;
-            wrap_solid_as_assembly(stem, solid, "obj_mesh", fixed_single)
-        }
-        other => {
-            return Err(format!(
-                "unsupported CAD assembly format '{other}'; supported: step, stp, urdf, 3mf, stl, obj"
-            ));
-        }
-    };
+    let mut asm = read_assembly(path, &ext, fixed_single)?;
 
     let wanted_name = s_arg(a, "name").unwrap_or(&asm.name);
     asm.name = unique_asm_name(p, wanted_name);
@@ -2380,6 +2346,30 @@ pub(super) fn cad_import_assembly(p: &mut Project, a: &Json) -> Result<String, S
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
 
+/// Reads one CAD / robotics file into an assembly. `ext` (lower case, no dot) picks the importer; a single mesh
+/// (STL, OBJ) becomes a one-part assembly whose instance is `fixed` as given.
+pub(super) fn read_assembly(path: &Path, ext: &str, fixed: bool) -> Result<AssemblyAsset, String> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
+    let text = || std::fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {e}", path.display()));
+    let bytes = || std::fs::read(path).map_err(|e| format!("cannot read '{}': {e}", path.display()));
+    let imported = match ext {
+        "urdf" => import_urdf(&text()?),
+        "mjcf" => import_mjcf_str(&text()?).map(|m| mjcf_to_assembly(&m)),
+        "xml" => {
+            let t = text()?;
+            if is_mjcf_xml(&t) { import_mjcf_str(&t).map(|m| mjcf_to_assembly(&m)) } else { import_urdf(&t) }
+        }
+        "3mf" => import_3mf(&bytes()?),
+        "stl" => import_stl(&bytes()?).map(|s| wrap_solid_as_assembly(stem, s, "stl_mesh", fixed)),
+        "step" | "stp" => crate::geom::solidcraft_bridge::import_step_to_assembly(&path.to_string_lossy(), stem, None),
+        "obj" => import_obj(&text()?).map(|s| wrap_solid_as_assembly(stem, s, "obj_mesh", fixed)),
+        other => {
+            return Err(format!("unsupported CAD assembly format '{other}'; supported: step, stp, urdf, 3mf, stl, obj"));
+        }
+    };
+    imported.map_err(|e| format!("failed to import '{}': {e}", path.display()))
+}
+
 fn wrap_solid_as_assembly(stem: &str, solid: EvaluatedSolid, tag: &str, fixed: bool) -> AssemblyAsset {
     let mut asm = AssemblyAsset::new(stem);
     let part = CadPart::from_solid(stem, stem, &solid, tag);
@@ -2396,18 +2386,18 @@ fn wrap_solid_as_assembly(stem: &str, solid: EvaluatedSolid, tag: &str, fixed: b
     asm
 }
 
-fn assembly_bbox(asm: &AssemblyAsset) -> ([f64; 3], [f64; 3]) {
-    let mut solids: HashMap<&str, EvaluatedSolid> = HashMap::new();
-    for pt in &asm.parts {
-        if let Ok(s) = evaluate_part_solid(pt) {
-            solids.insert(pt.id.as_str(), s);
-        }
-    }
+/// The parts of an assembly that evaluate to a solid, by part id; parts that fail to evaluate are left out.
+pub(super) fn evaluated_part_solids(asm: &AssemblyAsset) -> BTreeMap<String, EvaluatedSolid> {
+    asm.parts.iter().filter_map(|pt| evaluate_part_solid(pt).ok().map(|s| (pt.id.clone(), s))).collect()
+}
+
+/// World bounding box [m] of the placed instances; zeros when no instance has geometry.
+pub(super) fn instances_bbox(asm: &AssemblyAsset, solids: &BTreeMap<String, EvaluatedSolid>) -> ([f64; 3], [f64; 3]) {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut any = false;
     for inst in &asm.instances {
-        if let Some(s) = solids.get(inst.part_id.as_str()) {
+        if let Some(s) = solids.get(&inst.part_id) {
             for &v in &s.verts {
                 let w = inst.transform.transform_point(v);
                 any = true;
@@ -2419,6 +2409,10 @@ fn assembly_bbox(asm: &AssemblyAsset) -> ([f64; 3], [f64; 3]) {
         }
     }
     if any { (lo, hi) } else { ([0.0; 3], [0.0; 3]) }
+}
+
+fn assembly_bbox(asm: &AssemblyAsset) -> ([f64; 3], [f64; 3]) {
+    instances_bbox(asm, &evaluated_part_solids(asm))
 }
 
 pub(super) fn cad_define_joint(p: &mut Project, a: &Json) -> Result<String, String> {

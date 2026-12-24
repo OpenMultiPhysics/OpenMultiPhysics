@@ -14,6 +14,7 @@
 pub mod acp;
 pub mod attach;
 pub mod bridge;
+mod cad_report;
 mod cad_tools;
 pub mod channels;
 pub mod cli_call;

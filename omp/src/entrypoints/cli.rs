@@ -662,10 +662,9 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" | "export-usd" | "psycho" | "post" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "export-usd" | "psycho" | "post" | "cad" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
-        "cad" => Some(cad_usage().to_string()),
         "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
         "topopt" => Some(topopt_usage().to_string()),
         "attest" => Some(crate::attest::usage().to_string()),
@@ -1528,11 +1527,7 @@ pub fn main() {
         println!("{}", scorecard_usage());
         return;
     }
-    if args.get(1).is_some_and(|a| a == "cad") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
-        println!("{}", cad_usage());
-        return;
-    }
-    if args.get(1).is_some_and(|a| a == "export-fmu" || a == "export-usd" || a == "psycho" || a == "post") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+    if args.get(1).is_some_and(|a| a == "export-fmu" || a == "export-usd" || a == "psycho" || a == "post" || a == "cad") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         println!("{}", crate::mcp::cli_call::alias_help(&args[1]).unwrap_or_default());
         return;
     }
@@ -2804,7 +2799,7 @@ pub fn main() {
         },
         Some("post") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("post", &args[2..]))),
         Some("psycho") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("psycho", &args[2..]))),
-        Some("cad") => run_cad_cli(&args),
+        Some("cad") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("cad", &args[2..]))),
         Some("export-fmu") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("export-fmu", &args[2..]))),
         Some("call") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_call(&args[2..]))),
         Some("ops") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_ops(&args[2..]))),
@@ -3112,286 +3107,6 @@ fn run_studies_cli(args: &[String]) {
             }
         }
         _ => die(format!("unknown command '{cmd}'")),
-    }
-}
-
-fn cad_usage() -> &'static str {
-    "usage: omp-cli cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--density <kg/m3>] [--json]\n\
-     \n\
-     Imports a CAD/robotics assembly (URDF, 3MF, STL, OBJ), prints part/instance/joint counts and\n\
-     bounding box, and optionally runs Mate-to-Chrono migration, exact triangle-triangle\n\
-     interference detection, and conversion to an OpenMultiPhysics project file.\n\
-     \n\
-     Options:\n\
-       --migrate                    run Mate-to-Chrono Migration Wizard (OMP kinds, Grübler DOF M, warnings)\n\
-       --interference               run AABB + Möller triangle-triangle interference & clearance check\n\
-       --convert-out <out.omp.json> convert assembly to live OMP bodies/joints/motors and write JSON\n\
-       --density <kg/m3>            fallback density when converting parts without assigned material (default: 7850)\n\
-       --json                       emit structured JSON output"
-}
-
-fn run_cad_cli(args: &[String]) {
-    let mut input: Option<String> = None;
-    let mut do_migrate = false;
-    let mut do_interference = false;
-    let mut convert_out: Option<String> = None;
-    let mut density: f64 = 7850.0;
-    let mut json_out = false;
-
-    let need_val = |args: &[String], i: usize, flag: &str| -> String {
-        args.get(i + 1).cloned().unwrap_or_else(|| {
-            eprintln!("error: {flag} requires a value");
-            std::process::exit(1);
-        })
-    };
-
-    let mut i = 2;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--migrate" => do_migrate = true,
-            "--interference" => do_interference = true,
-            "--convert-out" | "-o" => {
-                convert_out = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--density" => {
-                let v = need_val(args, i, a);
-                density = v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).unwrap_or_else(|| {
-                    eprintln!("error: --density expects a positive finite number (got '{v}')");
-                    std::process::exit(1);
-                });
-                i += 1;
-            }
-            "--json" => json_out = true,
-            x if x.starts_with('-') => {
-                eprintln!("error: unknown option '{x}' for `cad`\n\n{}", cad_usage());
-                std::process::exit(1);
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_string());
-                } else {
-                    eprintln!("error: unexpected argument '{pos}'\n\n{}", cad_usage());
-                    std::process::exit(1);
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let inp = input.unwrap_or_else(|| {
-        eprintln!("{}", cad_usage());
-        std::process::exit(1);
-    });
-    let path = Path::new(&inp);
-    if !path.is_file() {
-        eprintln!("error: file not found: {}", path.display());
-        std::process::exit(1);
-    }
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-
-    let wrap_solid = |solid: omp_cad::EvaluatedSolid, tag: &str| -> omp_cad::AssemblyAsset {
-        let mut asm = omp_cad::AssemblyAsset::new(stem);
-        let part = omp_cad::CadPart::from_solid(stem, stem, &solid, tag);
-        asm.parts.push(part);
-        asm.instances.push(omp_cad::PartInstance {
-            id: stem.to_string(),
-            name: stem.to_string(),
-            part_id: stem.to_string(),
-            transform: omp_cad::Transform3D::identity(),
-            fixed: false,
-            material_override: None,
-            physics_role: omp_cad::PhysicsRole::RigidBody,
-        });
-        asm
-    };
-
-    let asm = match ext.as_str() {
-        "urdf" => {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read '{}': {e}", path.display());
-                std::process::exit(1);
-            });
-            omp_cad::import_urdf(&text)
-        }
-        "mjcf" => {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read '{}': {e}", path.display());
-                std::process::exit(1);
-            });
-            omp_cad::import_mjcf_str(&text).map(|m| omp_cad::mjcf_to_assembly(&m))
-        }
-        "xml" => {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read '{}': {e}", path.display());
-                std::process::exit(1);
-            });
-            if omp_cad::is_mjcf_xml(&text) {
-                omp_cad::import_mjcf_str(&text).map(|m| omp_cad::mjcf_to_assembly(&m))
-            } else {
-                omp_cad::import_urdf(&text)
-            }
-        }
-        "3mf" => {
-            let bytes = std::fs::read(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read '{}': {e}", path.display());
-                std::process::exit(1);
-            });
-            omp_cad::import_3mf(&bytes)
-        }
-        "stl" => {
-            let bytes = std::fs::read(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read '{}': {e}", path.display());
-                std::process::exit(1);
-            });
-            omp_cad::import_stl(&bytes).map(|s| wrap_solid(s, "stl_mesh"))
-        }
-        "obj" => {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read '{}': {e}", path.display());
-                std::process::exit(1);
-            });
-            omp_cad::import_obj(&text).map(|s| wrap_solid(s, "obj_mesh"))
-        }
-        other => {
-            eprintln!("error: unsupported CAD format '{other}'; supported: urdf, 3mf, stl, obj");
-            std::process::exit(1);
-        }
-    }
-    .unwrap_or_else(|e| {
-        eprintln!("error: failed to import '{}': {e}", path.display());
-        std::process::exit(1);
-    });
-
-    let mut solids = std::collections::BTreeMap::<String, omp_cad::EvaluatedSolid>::new();
-    let mut bmin = [f64::INFINITY; 3];
-    let mut bmax = [f64::NEG_INFINITY; 3];
-    let mut any_v = false;
-    for pt in &asm.parts {
-        if let Ok(s) = omp_cad::evaluate_part_solid(pt) {
-            solids.insert(pt.id.clone(), s);
-        }
-    }
-    for inst in &asm.instances {
-        if let Some(s) = solids.get(&inst.part_id) {
-            for &v in &s.verts {
-                let w = inst.transform.transform_point(v);
-                any_v = true;
-                for k in 0..3 {
-                    bmin[k] = bmin[k].min(w[k]);
-                    bmax[k] = bmax[k].max(w[k]);
-                }
-            }
-        }
-    }
-    if !any_v {
-        bmin = [0.0; 3];
-        bmax = [0.0; 3];
-    }
-
-    let mig_opt = do_migrate.then(|| omp_cad::migrate_joints(&asm));
-    let int_opt = do_interference.then(|| omp_cad::measure_interference(&asm, &solids));
-    let conv_opt = convert_out.as_ref().map(|out_path| {
-        let mut proj = Project::default();
-        proj.name = asm.name.clone();
-        proj.assemblies.push(asm.clone());
-        let summary = crate::mcp::tools::convert_assembly_to_project(&asm, &mut proj, density, false, true)
-            .unwrap_or_else(|e| {
-                eprintln!("error: conversion failed: {e}");
-                std::process::exit(1);
-            });
-        let text = serde_json::to_string_pretty(&proj).unwrap_or_else(|e| {
-            eprintln!("error: cannot serialize project: {e}");
-            std::process::exit(1);
-        });
-        if let Err(e) = std::fs::write(out_path, &text) {
-            eprintln!("error: cannot write '{out_path}': {e}");
-            std::process::exit(1);
-        }
-        (out_path.clone(), summary)
-    });
-
-    if json_out {
-        let mut map = serde_json::Map::new();
-        map.insert("assembly".into(), serde_json::json!(asm.name));
-        map.insert("parts".into(), serde_json::json!(asm.parts.len()));
-        map.insert("instances".into(), serde_json::json!(asm.instances.len()));
-        map.insert("joints".into(), serde_json::json!(asm.joints.len()));
-        map.insert("bbox".into(), serde_json::json!({"min": bmin, "max": bmax}));
-        if let Some(ref m) = mig_opt {
-            let val = serde_json::to_value(m).unwrap_or_else(|e| {
-                eprintln!("error: cannot serialize migration summary: {e}");
-                std::process::exit(1);
-            });
-            map.insert("migration".into(), val);
-        }
-        if let Some(ref pairs) = int_opt {
-            let val = serde_json::to_value(pairs).unwrap_or_else(|e| {
-                eprintln!("error: cannot serialize interference pairs: {e}");
-                std::process::exit(1);
-            });
-            map.insert("interference".into(), val);
-        }
-        if let Some((ref path_s, ref sum)) = conv_opt {
-            map.insert("converted_file".into(), serde_json::json!(path_s));
-            map.insert("conversion".into(), sum.clone());
-        }
-        let text = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|e| {
-            eprintln!("error: cannot serialize CAD report: {e}");
-            std::process::exit(1);
-        });
-        println!("{text}");
-    } else {
-        println!(
-            "CAD Assembly '{}' ({}): {} part(s), {} instance(s), {} joint(s)",
-            asm.name,
-            ext,
-            asm.parts.len(),
-            asm.instances.len(),
-            asm.joints.len()
-        );
-        println!(
-            "  BBox [m]: min=[{:.4}, {:.4}, {:.4}], max=[{:.4}, {:.4}, {:.4}]",
-            bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
-        );
-        if let Some(ref m) = mig_opt {
-            println!(
-                "  Mate migration: Grübler DOF M = {}, over_constrained = {}, mappings = {}, warnings = {}",
-                m.grubler_dof,
-                m.over_constrained,
-                m.mappings.len(),
-                m.warnings.len()
-            );
-            for w in &m.warnings {
-                println!("    warning: {w}");
-            }
-            for s in &m.suggestions {
-                println!("    suggestion: {} -> {}", s.issue, s.suggestion);
-            }
-        }
-        if let Some(ref pairs) = int_opt {
-            let hits: Vec<_> = pairs.iter().filter(|pr| pr.intersects).collect();
-            println!("  Interference: {} pair(s) checked, {} intersecting", pairs.len(), hits.len());
-            for pr in hits {
-                println!(
-                    "    CLASH {} <-> {}: penetration = {:.4e} m, intersecting_tri_pairs = {}",
-                    pr.instance_a, pr.instance_b, pr.penetration_depth, pr.intersecting_tri_pairs
-                );
-            }
-        }
-        if let Some((ref path_s, ref sum)) = conv_opt {
-            println!(
-                "  Converted model written to {}: {} bodies, {} joints, {} motors, {} connections (validation_errors={})",
-                path_s,
-                sum["bodies_created"],
-                sum["joints_created"],
-                sum["motors_created"],
-                sum["connections_created"],
-                sum["validation_errors"]
-            );
-        }
     }
 }
 

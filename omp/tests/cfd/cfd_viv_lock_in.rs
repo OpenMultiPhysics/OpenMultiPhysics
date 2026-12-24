@@ -5,11 +5,20 @@
 //! lock-in f/f_n ≈ 1 (Prasanth & Mittal 2008, "Vortex-induced vibrations of a circular cylinder at low Reynolds numbers";
 //! Placzek, Sigrist & Hamdouni 2009, "Numerical simulation of an oscillating cylinder in a cross-flow at low Reynolds
 //! number: forced and free oscillations"; the range quoted here is approximate), somewhat less with the mass-damping
-//! m*·ζ = 0.1 here. Measured (16 cells across, 6 % blockage): A/D = 0.437,
-//! f/f_n = 0.990, mean C_d = 2.09 (fixed cylinder 1.45). Before the moving-body re-placements were made conservative the
-//! amplitude was 0.38 D (a spurious damping of the momentum the fluid got without the body paying for it). Bands: A/D
-//! 0.40–0.62 (the literature range, kept; the measured amplitude sits in its lower part, as expected for the larger
-//! mass-damping product), f/f_n within 2 % (observed -1.0 %), the mean drag amplified above 1.8. Skipped without `omp-lbm` or a compute device.
+//! m*·ζ = 0.1 here and away from the peak of the response.
+//!
+//! Reference. No published value exists for exactly this case (6 % blockage, m*·ζ = 0.1, U* = 6), so the amplitude is
+//! compared with the grid-converged value of the model itself. With interpolated walls (the default) the amplitude is
+//!   cells/D        16       24       32
+//!   A/D          0.3965   0.4049   0.4079      (f/f_n 0.994 / 0.997 / 0.998, mean C_d 1.94 / 1.80 / 1.84)
+//! which converges at second order (the two differences have the ratio 2.8, as h² gives) to A/D = 0.412 (Richardson).
+//! With staircase walls the same runs give 0.452 / 0.436 / 0.440, without a trend: the staircase cylinder is wider by a
+//! fraction of a cell and its moving-wall force is less accurate, and the amplitude of a locked-in cylinder responds
+//! strongly to both. Re-voxelizing the body every 1, 2 or 4 lattice steps gives the same amplitude to four digits.
+//! History: 0.38 D before the moving-body re-placements were made conservative, 0.437 D with staircase walls after it.
+//! Limits: A/D within 6 % of 0.412 at the 16 cells/D of the example (observed -3.8 %) and inside the approximate
+//! literature range widened downwards, 0.35 to 0.62; f/f_n within 2 % (observed -0.6 %); the mean drag amplified above
+//! 1.8 (fixed cylinder 1.42). Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
 
@@ -38,7 +47,9 @@ fn spring_mounted_cylinder_locks_in() {
     measure("viv_amplitude_over_d", amp / d, 0.55);
     measure("viv_frequency_ratio", f / f_n, 1.0);
     measure("viv_mean_cd", cd_mean, 2.2);
-    assert!((0.40..0.62).contains(&(amp / d)), "amplitude A/D = {}", amp / d);
+    measure("viv_amplitude_over_d_vs_grid_converged", amp / d, 0.412);
+    assert_rel_below(amp / d, 0.412, 0.06, "amplitude A/D vs the grid-converged value of this model");
+    assert!((0.35..0.62).contains(&(amp / d)), "amplitude A/D = {} outside the literature range", amp / d);
     assert_rel_below(f, f_n, 0.02, "oscillation frequency vs natural frequency");
-    assert!(cd_mean > 1.8, "mean drag coefficient {cd_mean} (fixed cylinder ≈ 1.45)");
+    assert!(cd_mean > 1.8, "mean drag coefficient {cd_mean} (fixed cylinder ≈ 1.42)");
 }

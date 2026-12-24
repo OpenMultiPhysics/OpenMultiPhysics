@@ -3,7 +3,7 @@
 //! fixed free-stream faces, 1/16 blockage) and of the 3D lattice (D3Q27, periodic span of half a diameter).
 //!
 //! Reference. The cylinder is confined by the tunnel (fixed free-stream faces at D/H = 1/16), so the unconfined values of
-//! the literature do not apply to it directly; the tests therefore have three legs.
+//! the literature do not apply to it directly; the tests therefore have four legs.
 //! 1. Grid convergence at this blockage (`grid_convergence_with_precise_walls`): 16, 24 and 32 cells per diameter with
 //!    interpolated walls, each over 10 s; St from the upward zero crossings of the lift after t = 4 s, C_d averaged over
 //!    the whole shedding cycles between the first and the last of them (14 cycles). A 48-cell run, made once and too slow
@@ -24,8 +24,9 @@
 //!    St in [0.1624, 0.1661], C_d in [1.3698, 1.3894]. The test runs the same cylinder in a tunnel 64 D high (24 cells/D)
 //!    and compares with that band widened by 1.5 % (the residual confinement of the fixed free-stream faces at 64 D,
 //!    0.2-0.3 % in St and C_d between 32 D and 64 D at 16 cells/D; the discretization error of 24 cells/D, 0.1 % in St
-//!    and 0.3 % in C_d against 32 cells; and the 0.3 % that the averaging window moves C_d). Observed: St 0.1677 (+1 % above
-//!    the upper end of the band), C_d 1.3904 (+0.07 % above it). The paper's A = 16 D row is the same blockage as the
+//!    and 0.3 % in C_d against 32 cells; and the 0.3 % that the averaging window moves C_d). Observed with the default refinement box
+//!    (48 cells/D at the cylinder): St 0.1667 (+0.4 % above the upper end of the band), C_d 1.3745 (inside it); without
+//!    the box 0.1677 and 1.3904. The paper's A = 16 D row is the same blockage as the
 //!    example, but with symmetry planes instead of fixed free-stream faces (a stronger constraint on the flow), and it
 //!    sits 1.6-3.5 % (St) and 0.1-1.5 % (C_d) below the converged values of leg 1 (the two formulations); it is printed
 //!    (`measure`), not asserted.
@@ -33,6 +34,10 @@
 //!    half-way bounce-back wall is first order: the error against the leg-1 reference falls with the resolution
 //!    (St -1.6 / -1.0 / -0.6 %, C_d +3.5 / +2.7 / +1.5 % at 16 / 24 / 32 cells/D, observed) and is about four times that of
 //!    the interpolated wall at 16 cells/D in C_d (+0.9 %).
+//! 4. Grid refinement (`refinement_box_matches_the_lattice_twice_as_fine`): the example as it is, with its default
+//!    box of half the cell size around the cylinder (32 x 33 base cells), gives the values of 32 cells/D everywhere
+//!    (St 0.1698 against 0.1700, C_d 1.4082 against 1.4086) with 1.03 times the cells of the 16-cell lattice. Legs 1 and
+//!    3 study the base lattice and run with grid refinement off.
 //! The D3Q27 test (`d3q27_lattice_with_periodic_span_matches_the_2d_lattice`) runs the same box (24 D x 16 D, cylinder
 //! 6 D from the inlet, 16 cells/D) on the 3D lattice with a periodic span of half a diameter and on the 2D lattice. The
 //! flow is two dimensional at Re = 100, so the two lattices must agree. Observed: St 0.17356 against 0.17359 and C_d
@@ -85,11 +90,14 @@ fn shedding(r: &CaseResult, lift_ch: &str, d: f64, u_inf: f64, t_start: f64) -> 
 }
 
 /// The example `cfd_cylinder_2d` (D2Q9, 40 D × 16 D, 16 cells/D) at `cells_per_d` cells per diameter, run for 10 s.
-fn example_2d(cells_per_d: i64, precise: bool) -> CaseResult {
+/// `refine` is the domain's grid refinement (the example's default is on: a box of half the cell size around the
+/// cylinder); the legs that study the base lattice switch it off.
+fn example_2d(cells_per_d: i64, precise: bool, refine: bool) -> CaseResult {
     let mut p = demo_id("cfd_cylinder_2d");
     set_attr(&mut p, "cfd_domain", "cells", i(40 * cells_per_d)); // 0.4 m / dx
     set_attr(&mut p, "cfd_domain", "frame_px", i(32));
     set_attr(&mut p, "cfd_domain", "precise_walls", b(precise));
+    set_attr(&mut p, "cfd_domain", "refine", b(refine));
     p.study.t_end = 10.0;
     run(&p, 0)
 }
@@ -108,7 +116,7 @@ fn grid_convergence_with_precise_walls() {
     if !crate::common::require_lbm() {
         return;
     }
-    let runs: Vec<(i64, CaseResult)> = [16, 24, 32].iter().map(|&n| (n, example_2d(n, true))).collect();
+    let runs: Vec<(i64, CaseResult)> = [16, 24, 32].iter().map(|&n| (n, example_2d(n, true, false))).collect();
     let res: Vec<Shedding> = runs.iter().map(|(_, r)| shedding(r, "lift", D2, U2, 4.0)).collect();
     for ((n, r), s) in runs.iter().zip(&res) {
         report(&format!("precise_{n}_cells_per_d"), s);
@@ -135,6 +143,35 @@ fn grid_convergence_with_precise_walls() {
     // the error falls with the resolution (observed |16-32| St 0.0011, C_d 0.0092; |24-32| St 0.0001, C_d 0.0038)
     assert!((s24.st - s32.st).abs() < (s16.st - s32.st).abs(), "St: {} {} {}", s16.st, s24.st, s32.st);
     assert!((s24.cd - s32.cd).abs() < (s16.cd - s32.cd).abs(), "C_d: {} {} {}", s16.cd, s24.cd, s32.cd);
+}
+
+#[test]
+fn refinement_box_matches_the_lattice_twice_as_fine() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    // the example as it is (16 cells/D and the default box around the cylinder), against 16 and 32 cells/D everywhere
+    let refined = example_2d(16, true, true);
+    let (levels, fine_cells) = (last(&refined, "Wind tunnel", "refinement levels"), last(&refined, "Wind tunnel", "refined cells"));
+    assert_eq!(levels, 1.0, "refinement levels of the example");
+    // the box: the 16-cell cylinder and half a diameter around it, 32 x 33 base cells, four fine cells each
+    assert_eq!(fine_cells, 4224.0, "fine cells of the example's box");
+    let s = shedding(&refined, "lift", D2, U2, 4.0);
+    let s16 = shedding(&example_2d(16, true, false), "lift", D2, U2, 4.0);
+    let s32 = shedding(&example_2d(32, true, false), "lift", D2, U2, 4.0);
+    measure("refined_16_vs_uniform_32_strouhal", s.st, s32.st);
+    measure("refined_16_vs_uniform_32_mean_cd", s.cd, s32.cd);
+    report("refined_16_cells_per_d", &s);
+    // Observed: refined St 0.1698 and C_d 1.4082, uniform 32 cells/D 0.1700 and 1.4086 (-0.12 % and -0.03 %), uniform
+    // 16 cells/D 0.1689 and 1.4177. The limits are 0.5 % and 0.3 %, and the box must take at least two thirds of the
+    // distance between the two uniform lattices.
+    assert_rel_below(s.st, s32.st, 0.005, "St with the box vs 32 cells/D everywhere");
+    assert_rel_below(s.cd, s32.cd, 0.003, "mean C_d with the box vs 32 cells/D everywhere");
+    assert!(
+        (s.cd - s32.cd).abs() < (s16.cd - s32.cd).abs() / 3.0 && (s.st - s32.st).abs() < (s16.st - s32.st).abs() / 3.0,
+        "the box does not close the gap: St {} {} {}, C_d {} {} {} (16, refined, 32)",
+        s16.st, s.st, s32.st, s16.cd, s.cd, s32.cd
+    );
 }
 
 #[test]
@@ -193,9 +230,9 @@ fn staircase_walls_converge_to_the_same_values_at_first_order() {
     if !crate::common::require_lbm() {
         return;
     }
-    let precise16 = shedding(&example_2d(16, true), "lift", D2, U2, 4.0);
-    let r16 = example_2d(16, false);
-    let r24 = example_2d(24, false);
+    let precise16 = shedding(&example_2d(16, true, false), "lift", D2, U2, 4.0);
+    let r16 = example_2d(16, false, false);
+    let r24 = example_2d(24, false, false);
     // the model check warns, the channel of interpolated links is hidden: the staircase path is the one that runs
     assert!(links(&r16).unwrap_or(0.0) == 0.0 && links(&r24).unwrap_or(0.0) == 0.0, "precise wall links with the switch off");
     let (s16, s24) = (shedding(&r16, "lift", D2, U2, 4.0), shedding(&r24, "lift", D2, U2, 4.0));
@@ -234,6 +271,8 @@ fn short_box(three_d: bool) -> Shedding {
         ("bc_x", ch("Far field (free stream)")),
         ("bc_y", ch("Far field (free stream)")),
         ("frame_px", i(128)),
+        // the two lattices are compared cell for cell
+        ("refine", b(false)),
     ];
     if three_d {
         attrs.push(("bc_z", ch("Periodic")));

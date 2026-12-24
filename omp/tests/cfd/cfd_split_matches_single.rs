@@ -21,6 +21,8 @@ fn build_split_case(devices: &str) -> Project {
             ("u_lat", n(0.08)),
             ("devices", Value::Text(devices.into())),
             ("frame_px", i(96)),
+            // a lattice on several sub-domains is not refined, so the single lattice is not either
+            ("refine", b(false)),
         ],
     );
     bld.set_geom(dom, rect_asset("Tunnel", [0.0, 0.0], [0.24, 0.12], 0.0));

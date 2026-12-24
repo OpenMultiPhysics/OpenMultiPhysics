@@ -4,9 +4,10 @@
 //! The helper takes one refinement box per lattice, aligned to whole base cells (the 2D box spans `z = 0 .. 1`). It
 //! wants every cell within 3 cells of the box to be plain fluid; the layer of cells next to a wall, far-field, inlet
 //! or outlet face is flagged, so a box keeps 4 cells from a closed face (3 from a periodic one, whose faces carry no
-//! flags). The first protocol level also keeps every solid, inlet and wall cell 3 cells away from the box, so a box
-//! cannot hold an object; a later protocol level lets objects stand inside the box. This module decides from the
-//! geometry only; the model features that the helper refuses a level for (heat transfer, free surface, ...) are
+//! flags). A helper that announces objects on levels simulates static objects that lie wholly inside the box, 3 cells
+//! from its faces (it refuses a solid that the box cuts or that lies in the 3-cell band around it); an older helper
+//! keeps every solid, inlet and wall cell 3 cells away from the box, so a box cannot hold an object. This module decides
+//! from the geometry only; the model features that the helper refuses a level for (heat transfer, free surface, ...) are
 //! checked by the caller.
 //!
 //! Rules, all in base-lattice cells with `D` the number of lattice dimensions:
@@ -18,11 +19,12 @@
 //!   `max(refine_margin · refine_target / 2, 4)` cells.
 //! * Boxes are cut to whole cells and clipped to the face margin inside the domain faces; a box that no longer
 //!   holds its object or probe is dropped.
-//! * One box per lattice: the boxes are merged into their bounding box. While that box needs more fine cells
-//!   (`2^D` per base cell) than `refine_budget` times the base lattice or collides with an object the helper
-//!   cannot hold, the largest remaining box is dropped (one note each). A budget of 0 sends no box.
+//! * One box per lattice: the boxes are merged into their bounding box. A solid that the box cuts or that lies in its
+//!   band is held by growing the box (3 cells to spare, within the face margin); while the box needs more fine cells
+//!   (`2^D` per base cell) than `refine_budget` times the base lattice or a solid cannot be held, the largest
+//!   remaining box is dropped (one note each). A budget of 0 sends no box.
 
-/// Base cells of plain fluid the helper wants around a box (also the clearance of an object in the first protocol level).
+/// Base cells of plain fluid the helper wants around a box (also the clearance of an object from the box).
 pub(super) const MIN_CELLS: f64 = 3.0;
 /// Base cells between an object and the faces of its box: the helper's 3, and one more for the voxel footprint of the
 /// solid, which reaches about a cell beyond its bounding box.
@@ -86,8 +88,8 @@ pub(super) struct RefineSettings {
     pub(super) target: f64,
     pub(super) margin: f64,
     pub(super) budget: f64,
-    /// protocol level of the helper (`level=N` of HELLO): 0 none; the first level refines boxes without objects, later
-    /// ones may hold objects
+    /// protocol level of the helper (`level=N` of HELLO): 0 none, 1 keeps objects out of the box, from 2 static objects
+    /// stand inside it
     pub(super) level: u32,
     /// base cells between a box and the lattice faces per axis: 4 on closed faces (their cell layer is flagged), 3 on a
     /// periodic axis
@@ -172,19 +174,42 @@ fn bounding(boxes: &[Box3], s: &RefineSettings) -> Box3 {
     (lo, hi)
 }
 
-/// Whether the solid is a problem for the box: in the first protocol level any solid within 3 cells of it (the helper
-/// refuses), later levels only a solid that is cut by the box (partly inside, not 3 cells clear of its faces).
+/// The cells of a solid: its bounding box, one cell larger on every side (the voxel footprint).
+fn footprint(sd: &SolidBox) -> ([f64; 3], [f64; 3]) {
+    (sd.lo.map(|v| v - 1.0), sd.hi.map(|v| v + 1.0))
+}
+
+/// Whether the solid is a problem for the box. The helper wants every cell within 3 cells of the box (inside and
+/// outside its faces) to be plain fluid, except the cells of objects that lie inside the box with 3 cells to spare.
+/// With a helper that cannot hold objects any solid within 3 cells of the box is a problem; otherwise a solid that is
+/// not wholly inside (3 cells from the faces) is one when it touches the band of 3 cells around the box.
 fn collides(b: &Box3, sd: &SolidBox, s: &RefineSettings) -> bool {
     let k = axes(s);
-    // the voxel footprint of a solid reaches about one cell beyond its bounding box
-    let (slo, shi) = (sd.lo.map(|v| v - 1.0), sd.hi.map(|v| v + 1.0));
+    let (slo, shi) = footprint(sd);
     let overlaps = |g: f64| (0..k).all(|a| slo[a] < b.1[a] as f64 + g && shi[a] > b.0[a] as f64 - g);
     if s.level < 2 {
         overlaps(MIN_CELLS)
     } else {
         let inside = (0..k).all(|a| slo[a] >= b.0[a] as f64 + MIN_CELLS && shi[a] <= b.1[a] as f64 - MIN_CELLS);
-        overlaps(0.0) && !inside
+        overlaps(MIN_CELLS) && !inside
     }
+}
+
+/// The box `b` grown so that it holds the solid with 3 cells to spare; `None` when that reaches into the face margin of
+/// the lattice.
+fn grown_to_hold(b: &Box3, sd: &SolidBox, s: &RefineSettings) -> Option<Box3> {
+    let (slo, shi) = footprint(sd);
+    let (mut lo, mut hi) = (b.0, b.1);
+    for a in 0..axes(s) {
+        let l = (slo[a].floor() - MIN_CELLS).min(lo[a] as f64);
+        let h = (shi[a].ceil() + MIN_CELLS).max(hi[a] as f64);
+        if l < s.face[a] || h > s.n[a] as f64 - s.face[a] {
+            return None;
+        }
+        lo[a] = l as u32;
+        hi[a] = h as u32;
+    }
+    Some((lo, hi))
 }
 
 /// Chooses the box for the candidates `cands` among the solids `solids` (every voxelized solid of the domain).
@@ -216,7 +241,7 @@ pub(super) fn plan_refinement(cands: &[RefineCand], solids: &[SolidBox], s: &Ref
     }
     if !held_back.is_empty() {
         plan.notes.push(format!(
-            "no refinement box around {}: this omp-lbm refines boxes without objects only (boxes around objects need a later protocol level)",
+            "no refinement box around {}: this omp-lbm keeps objects out of a box (it refines around probes only)",
             held_back.join(", ")
         ));
     }
@@ -224,11 +249,24 @@ pub(super) fn plan_refinement(cands: &[RefineCand], solids: &[SolidBox], s: &Ref
     let budget_cells = s.budget * (s.n[0] * s.n[1] * s.n[2]) as f64;
     let mut last_drop = String::new();
     while !members.is_empty() {
-        let bb = bounding(&members.iter().map(|m| m.1).collect::<Vec<_>>(), s);
+        let mut bb = bounding(&members.iter().map(|m| m.1).collect::<Vec<_>>(), s);
+        let mut hit = solids.iter().find(|sd| collides(&bb, sd, s));
+        // a solid that the box cuts or that lies in its band: let the box hold it (levels that hold objects), one
+        // solid after the other
+        let mut grew: Vec<String> = vec![];
+        while let Some(sd) = hit {
+            if s.level < 2 || grew.len() > solids.len() {
+                break;
+            }
+            let Some(nb) = grown_to_hold(&bb, sd, s) else { break };
+            grew.push(format!("the refinement box grows to hold {} with 3 cells to spare", sd.name));
+            bb = nb;
+            hit = solids.iter().find(|sd| collides(&bb, sd, s));
+        }
         let fine = fine_cells(&bb, s);
-        let hit = solids.iter().find(|sd| collides(&bb, sd, s));
         if hit.is_none() && fine as f64 <= budget_cells {
             plan.bx = Some(bb);
+            plan.notes.extend(grew);
             plan.fine_cells = fine;
             plan.used = members.iter().map(|m| m.0.clone()).collect();
             return plan;
@@ -237,7 +275,10 @@ pub(super) fn plan_refinement(cands: &[RefineCand], solids: &[SolidBox], s: &Ref
         let (k, _) = members.iter().enumerate().max_by_key(|(_, m)| volume(&m.1, s)).expect("members is not empty");
         let (name, _) = members.remove(k);
         let why = match hit {
-            Some(sd) => format!("{} would stand in the box without being held by it", sd.name),
+            Some(sd) if s.level < 2 => {
+                format!("{} lies within 3 cells of the box, and this omp-lbm keeps objects out of it", sd.name)
+            }
+            Some(sd) => format!("{} would have to be held by the box, which then reaches into the margin to a lattice face", sd.name),
             None => format!(
                 "the boxes need {fine} fine cells, above the budget of {} (refinement budget × {} base cells)",
                 budget_cells.floor(),
@@ -252,7 +293,7 @@ pub(super) fn plan_refinement(cands: &[RefineCand], solids: &[SolidBox], s: &Ref
     } else if s.level == 0 {
         "this omp-lbm has no grid refinement".to_string()
     } else if last_drop.is_empty() && !held_back.is_empty() && plan.notes.len() == 1 {
-        "this omp-lbm refines boxes without objects only".to_string()
+        "this omp-lbm keeps objects out of a box (it refines around probes only)".to_string()
     } else {
         "every requested box was dropped (see the notes above)".to_string()
     };
@@ -314,7 +355,7 @@ mod tests {
         let p = plan_refinement(&[c.clone(), probe.clone()], &[solid.clone()], &st(1));
         // probe half-width max(0.5 * 40 / 2, 4) = 10
         assert_eq!(p.bx, Some(([110, 10, 0], [131, 31, 1])));
-        assert!(p.notes.iter().any(|n| n.contains("Cyl") && n.contains("without objects")), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("Cyl") && n.contains("keeps objects out")), "{:?}", p.notes);
         // the object alone: no box and a reason
         let q = plan_refinement(&[c], &[solid], &st(1));
         assert!(q.bx.is_none() && !q.reason.is_empty());
@@ -353,13 +394,47 @@ mod tests {
     }
 
     #[test]
-    fn solid_cut_by_the_box_blocks_it_in_a_later_level() {
+    fn box_grows_to_hold_a_solid_it_cuts_or_that_lies_in_its_band() {
         let c = body("Cyl", [60.0, 35.0, 0.0], [70.0, 45.0, 1.0], RefineChoice::Domain);
-        // a second solid that the box of Cyl (55..75 x 30..50) cuts through
-        let other = SolidBox { name: "Rod".into(), lo: [72.0, 20.0, 0.0], hi: [90.0, 40.0, 1.0] };
         let own = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi };
-        assert!(plan_refinement(&[c.clone()], &[own.clone(), other], &st(2)).bx.is_none());
+        // the box of Cyl is 55..75 x 30..50; a rod that it cuts through is held with 3 cells to spare
+        let rod = SolidBox { name: "Rod".into(), lo: [72.0, 20.0, 0.0], hi: [90.0, 40.0, 1.0] };
+        let p = plan_refinement(&[c.clone()], &[own.clone(), rod], &st(2));
+        assert_eq!(p.bx, Some(([55, 16, 0], [94, 50, 1])), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("grows to hold Rod")), "{:?}", p.notes);
+        // a post just outside the face, in the band of 3 cells: held as well
+        let post = SolidBox { name: "Post".into(), lo: [77.0, 38.0, 0.0], hi: [80.0, 42.0, 1.0] };
+        let q = plan_refinement(&[c.clone()], &[own.clone(), post], &st(2));
+        assert_eq!(q.bx, Some(([55, 30, 0], [84, 50, 1])), "{:?}", q.notes);
+        // a solid beyond the band does not matter
+        let far = SolidBox { name: "Far".into(), lo: [90.0, 38.0, 0.0], hi: [95.0, 42.0, 1.0] };
+        let r = plan_refinement(&[c], &[own, far], &st(2));
+        assert_eq!(r.bx, Some(([55, 30, 0], [75, 50, 1])));
+        assert!(r.notes.is_empty());
+    }
+
+    #[test]
+    fn solid_that_the_box_cannot_hold_drops_the_box() {
+        // Cyl near the right face: its box is 135..155; a wall block at 152..158 would need the box to reach 162,
+        // into the 4-cell margin of the lattice face (156)
+        let c = body("Cyl", [140.0, 35.0, 0.0], [150.0, 45.0, 1.0], RefineChoice::Domain);
+        let own = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi };
+        let wall = SolidBox { name: "Wall".into(), lo: [152.0, 35.0, 0.0], hi: [158.0, 45.0, 1.0] };
+        let p = plan_refinement(&[c.clone()], &[own.clone(), wall], &st(2));
+        assert!(p.bx.is_none());
+        assert!(p.notes.iter().any(|n| n.contains("Wall")), "{:?}", p.notes);
         assert!(plan_refinement(&[c], &[own], &st(2)).bx.is_some());
+        // the first protocol level never holds a solid: the box of a probe next to it is dropped
+        let probe = RefineCand {
+            name: "P".into(),
+            kind: CandKind::Probe,
+            choice: RefineChoice::Refine,
+            lo: [120.5, 20.5, 0.5],
+            hi: [120.5, 20.5, 0.5],
+            size: 0.0,
+        };
+        let block = SolidBox { name: "Block".into(), lo: [128.0, 15.0, 0.0], hi: [135.0, 25.0, 1.0] };
+        assert!(plan_refinement(&[probe], &[block], &st(1)).bx.is_none());
     }
 
     #[test]

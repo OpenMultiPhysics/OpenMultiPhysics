@@ -3608,11 +3608,13 @@ pub(crate) fn build(
                 Some("omp-lbm does not refine a lattice with actuator disks (they act through volume forces).")
             } else if frozen_flow_after > 0.0 {
                 Some("omp-lbm does not refine a lattice with frozen flow.")
-            } else if lattice_ramp > 0 || hydro || laplace {
-                // remove this blocker when omp-lbm refines under a startup ramp
-                Some("omp-lbm does not refine a lattice with a startup ramp or a hydrostatic start ('Startup ramp time' 0 and no body force remove them).")
+            } else if init_cmd.contains(" bulk=") {
+                Some("omp-lbm does not refine a lattice with a bulk viscosity other than BGK.")
+            } else if level_flag < 2 && (lattice_ramp > 0 || hydro || laplace) {
+                // a helper that holds objects on levels also runs levels through the startup ramp and the hydrostatic start
+                Some("This omp-lbm does not refine a lattice with a startup ramp or a hydrostatic start ('Startup ramp time' 0 and no body force remove them).")
             } else if dom.has_moving_body() {
-                Some("omp-lbm does not refine around moving solids yet.")
+                Some("omp-lbm does not refine a lattice with moving or turning solids (boxes that follow an object are not available yet).")
             } else if dev_ids.len() > 1 {
                 Some("omp-lbm does not refine a lattice on several devices.")
             } else {
@@ -3631,8 +3633,7 @@ pub(crate) fn build(
                 dim3,
             };
             let plan = plan_refinement(&ref_cands, &ref_solids, &rs);
-            // a box that follows a moving object needs a later protocol level; it is not sent before the protocol
-            // says how
+            // moving or turning solids get no box: the helper does not move objects on a level
             match (plan.bx, blocker) {
                 (_, Some(why)) => {
                     // log only when something asked for a box

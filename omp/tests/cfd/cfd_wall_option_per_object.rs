@@ -116,6 +116,8 @@ fn two_cylinders(wall_a: &str, wall_b: &str) -> Project {
             ("u_inf", f(FnSpec::Const { v: 0.15 })),
             ("dir", v3(1.0, 0.0, 0.0)),
             ("frame_px", i(32)),
+            // 16 cells/D at the walls: a refinement box would halve the difference between the two wall kinds
+            ("refine", b(false)),
         ],
     );
     bld.set_geom(dom, rect_asset("Wind tunnel", [0.0, 0.0], [0.4, 0.16], 0.0));

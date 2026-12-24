@@ -174,5 +174,7 @@ fn call_and_ops_commands_report_usage_errors_with_code_2() {
     let list: serde_json::Value = serde_json::from_str(&o.stdout).expect("ops --json is JSON");
     assert_eq!(list.as_array().unwrap().len(), registry().defs().len());
     let o = cli_call::run_ops(&words(&["--emit", "pyi"]));
-    assert!(o.stdout.contains("def export_results(self, path: str, *,"), "{}", o.stdout);
+    assert!(o.stdout.contains("def export_results(self, *, path: str,"), "{}", o.stdout);
+    // an operation without arguments has no bare `*`, which Python rejects before `**`
+    assert!(!o.stdout.contains("*, **extra"), "{}", o.stdout);
 }

@@ -1508,6 +1508,7 @@ pub fn main() {
     crate::platform::init(); // first: bundled libraries on the search path (Windows)
     wbm::sparse::init_runtime(); // before MKL loads: Intel OpenMP busy-wait
     crate::platform::preload();
+    omp_env::warn_old_names(); // once, on standard error: an old variable name that is set is ignored
     let raw_args: Vec<String> = std::env::args().collect();
     let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
     for (idx, a) in raw_args.into_iter().enumerate() {

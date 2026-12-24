@@ -65,6 +65,18 @@ impl Reader {
         }
     }
 
+    /// Warns about every old name of a run-time variable that is set, whether or not this run reads the variable. A
+    /// program calls it once at start, so the warning does not depend on the code path taken. Old names of build-time
+    /// variables are left to the build scripts.
+    pub fn warn_old_names(&self) {
+        for a in ALIASES.iter() {
+            let run_time = crate::find(a.canonical).is_some_and(|v| v.scope == crate::Scope::Run);
+            if run_time && (self.env)(a.name).is_some() {
+                self.warn_old_name(a);
+            }
+        }
+    }
+
     /// The raw value of `var`, read by its own name only. An old name of the entry that is set is not used; it gives the
     /// warning once per process.
     pub fn get_os(&self, var: &Var) -> Option<OsString> {

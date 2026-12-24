@@ -18,6 +18,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
+    for old in ["OMP_SPARSE_NO_MKL", "WBM_NO_MKL"] {
+        if env::var_os(old).is_some() {
+            println!("cargo:warning={old} is an old name and its value is ignored; use OMP_NO_MKL");
+        }
+    }
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os == "windows" {
         // An importer loads the library from `binaries/win64/` with the default DLL search order, which does not contain
@@ -57,8 +62,8 @@ fn main() {
     }
 }
 
-/// The switch that builds without oneMKL: `OMP_NO_MKL` (the old names `OMP_SPARSE_NO_MKL` and `WBM_NO_MKL` are ignored;
-/// a build script prints no runtime warning, and the old names still trigger a rebuild when they change).
+/// The switch that builds without oneMKL: `OMP_NO_MKL` (the old names `OMP_SPARSE_NO_MKL` and `WBM_NO_MKL` are ignored
+/// with a build warning; they still trigger a rebuild when they change).
 fn no_mkl() -> bool {
     env::var_os("OMP_NO_MKL").is_some()
 }

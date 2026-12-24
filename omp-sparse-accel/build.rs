@@ -16,6 +16,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OMP_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
+    for old in ["OMP_SPARSE_NO_MKL", "WBM_NO_MKL"] {
+        if env::var_os(old).is_some() {
+            println!("cargo:warning={old} is an old name and its value is ignored; use OMP_NO_MKL");
+        }
+    }
 
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

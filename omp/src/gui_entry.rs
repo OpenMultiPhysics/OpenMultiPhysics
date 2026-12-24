@@ -20,6 +20,7 @@ pub fn run() -> eframe::Result<()> {
     // before MKL / OpenMP start: the Intel OpenMP runtime must not busy-wait next to the other threads
     wbm::sparse::init_runtime();
     omp::platform::preload(); // Windows: load the delay-loaded DLLs now, with a clear message if one is missing
+    omp_env::warn_old_names(); // once, on standard error: an old variable name that is set is ignored
     // scripted scene check without a window (hashes and software renderings of every 3D example, see app/scene_baseline.rs)
     if let Some(dir) = std::env::var_os("OMP_SCENE_BASELINE") {
         if let Err(e) = app::run_scene_baseline(std::path::Path::new(&dir)) {

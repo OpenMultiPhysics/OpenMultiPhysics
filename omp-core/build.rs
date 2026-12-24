@@ -21,8 +21,8 @@ fn env_flag(name: &str) -> bool {
     env::var(name).is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"))
 }
 
-/// The switch that builds without oneMKL: `OMP_NO_MKL` (the old names `OMP_SPARSE_NO_MKL` and `WBM_NO_MKL` are ignored;
-/// a build script prints no runtime warning, and the old names still trigger a rebuild when they change).
+/// The switch that builds without oneMKL: `OMP_NO_MKL` (the old names `OMP_SPARSE_NO_MKL` and `WBM_NO_MKL` are ignored
+/// with a build warning; they still trigger a rebuild when they change).
 fn no_mkl() -> bool {
     env::var_os("OMP_NO_MKL").is_some()
 }
@@ -346,6 +346,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
+    for old in ["OMP_SPARSE_NO_MKL", "WBM_NO_MKL"] {
+        if env::var_os(old).is_some() {
+            println!("cargo:warning={old} is an old name and its value is ignored; use OMP_NO_MKL");
+        }
+    }
     let require_cantera = env_flag("OMP_REQUIRE_CANTERA");
     let bridge_src = root.join("omp/bridge");
     if let Ok(rd) = std::fs::read_dir(&bridge_src) {

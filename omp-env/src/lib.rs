@@ -314,6 +314,11 @@ pub fn snapshot() -> Vec<ReadRecord> {
     Reader::process().snapshot()
 }
 
+/// Warns once about every old name of a run-time variable that is set (see [`Reader::warn_old_names`]).
+pub fn warn_old_names() {
+    Reader::process().warn_old_names()
+}
+
 /// Reading from a build script.
 pub mod build {
     use super::{Reader, Var};

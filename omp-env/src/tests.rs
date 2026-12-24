@@ -155,12 +155,19 @@ fn an_alias_warning_names_the_current_variable() {
 
 #[test]
 fn by_name_functions_agree_with_the_table() {
-    let name = "OMP_NO_SUCH_VARIABLE_IN_THE_ENVIRONMENT";
-    assert!(find(name).is_none());
-    assert_eq!(super::var("OMP_NO_MKL").name, "OMP_NO_MKL");
-    assert_eq!(present(name), false);
-    assert_eq!(value(name), None);
-    assert_eq!(value_os(name), None);
+    // an entry that nothing sets in a test run; whatever its state, the by-name functions must agree with the process
+    let name = "OMP_ATTEST_KEY";
+    let os = std::env::var_os(name);
+    assert_eq!(super::var(name).name, name);
+    assert_eq!(present(name), os.is_some());
+    assert_eq!(value_os(name), os);
+    assert_eq!(value(name), os.map(|v| v.to_string_lossy().into_owned()));
+}
+
+#[test]
+#[should_panic(expected = "is not an entry of the omp-env table")]
+fn by_name_functions_refuse_a_name_that_is_not_an_entry() {
+    let _ = present("OMP_NO_SUCH_VARIABLE_IN_THE_ENVIRONMENT");
 }
 
 #[test]
@@ -301,3 +308,14 @@ fn a_name_that_is_not_read_yet_is_the_target_of_old_names_or_of_a_fallback() {
     }
 }
 
+#[test]
+fn the_start_up_check_warns_about_run_time_old_names_only() {
+    let (seen, sink) = collector();
+    let r = Reader::from_pairs(&[("OMP_THREADS_OVERRIDE", "2"), ("WBM_NO_MKL", "1"), ("OMP_THREADS", "4")], sink);
+    r.warn_old_names();
+    r.warn_old_names();
+    let _ = r.get(var("OMP_THREADS"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "one warning, for the run-time name only, given once: {seen:?}");
+    assert_eq!(seen[0], "omp: OMP_THREADS_OVERRIDE is an old name and its value is ignored; use OMP_THREADS");
+}

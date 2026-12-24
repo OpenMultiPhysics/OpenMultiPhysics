@@ -12,8 +12,16 @@ use crate::kernels::voxel::{IBB_Q_MIN, launch_rasterize_mesh_to_cells, launch_ra
 use crate::lattice::LatticeKind;
 
 /// Tiny fixed vertex jitter preventing co-planar mesh/polygon faces and edges from aligning
-/// with half-integer cell-center rays.
+/// with half-integer cell-center rays (voxelization only; wall distances use the exact geometry).
 const JITTER: [f32; 3] = [0.00314159_f32, 0.00271828_f32, 0.00141421_f32];
+
+/// Parameter tolerance of a regular link intersection (`t in [-T, 1 + T]`, then clamped to `[0, 1]`).
+const RAY_T_TIGHT: f64 = 1.0e-6;
+/// Widened parameter window for a fluid-solid pair whose exact surface crossing lies just outside the
+/// link because the voxelization used the jittered geometry: a node within `|JITTER|` (0.0045 cells) of
+/// the surface can be voxelized on the other side of the exact surface. Larger than `|JITTER|` with room
+/// for FP32 vertex rounding, small against a cell.
+const RAY_T_WIDE: f64 = 0.01;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quat {
@@ -529,9 +537,10 @@ fn cross64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-/// Möller–Trumbore ray-triangle intersection returning `t in [0, 1]` along `o + t * d`.
+/// Möller–Trumbore ray-triangle intersection returning the unclamped `t in [-tol, 1 + tol]` along
+/// `o + t * d`.
 #[inline]
-fn ray_tri_hit_t(o: [f64; 3], d: [f64; 3], v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]) -> Option<f64> {
+fn ray_tri_hit_t(o: [f64; 3], d: [f64; 3], v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], tol: f64) -> Option<f64> {
     let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
     let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
     let h = cross64(d, e2);
@@ -551,12 +560,12 @@ fn ray_tri_hit_t(o: [f64; 3], d: [f64; 3], v0: [f64; 3], v1: [f64; 3], v2: [f64;
         return None;
     }
     let t = f * dot64(e2, q);
-    (-1.0e-6..=1.0 + 1.0e-6).contains(&t).then(|| t.clamp(0.0, 1.0))
+    (-tol..=1.0 + tol).contains(&t).then_some(t)
 }
 
-/// 2D ray-segment intersection returning `t in [0, 1]` along `o + t * d`.
+/// 2D ray-segment intersection returning the unclamped `t in [-tol, 1 + tol]` along `o + t * d`.
 #[inline]
-fn ray_seg_hit_t(o: [f64; 2], d: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Option<f64> {
+fn ray_seg_hit_t(o: [f64; 2], d: [f64; 2], a: [f64; 2], b: [f64; 2], tol: f64) -> Option<f64> {
     let ex = b[0] - a[0];
     let ey = b[1] - a[1];
     let det = ex * d[1] - ey * d[0];
@@ -568,8 +577,41 @@ fn ray_seg_hit_t(o: [f64; 2], d: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Option<f
     let inv_det = 1.0 / det;
     let t = (ex * aoy - ey * aox) * inv_det;
     let s = (d[0] * aoy - d[1] * aox) * inv_det;
-    ((-1.0e-7..=1.0 + 1.0e-7).contains(&s) && (-1.0e-6..=1.0 + 1.0e-6).contains(&t))
-        .then(|| t.clamp(0.0, 1.0))
+    ((-1.0e-7..=1.0 + 1.0e-7).contains(&s) && (-tol..=1.0 + tol).contains(&t)).then_some(t)
+}
+
+/// Best crossing of a link among the candidate parameters `t` (each within `[-RAY_T_WIDE, 1 + RAY_T_WIDE]`):
+/// the smallest `t` inside `[-RAY_T_TIGHT, 1 + RAY_T_TIGHT]` (the wall nearest the fluid cell), otherwise the
+/// crossing nearest the link (voxelized and exact surface on different sides of a node).
+#[derive(Default)]
+struct LinkHit {
+    inside: Option<f64>,
+    near: Option<(f64, f64)>,
+}
+
+impl LinkHit {
+    #[inline]
+    fn add(&mut self, t: f64) {
+        if (-RAY_T_TIGHT..=1.0 + RAY_T_TIGHT).contains(&t) {
+            if self.inside.is_none_or(|cur| t < cur) {
+                self.inside = Some(t);
+            }
+        } else {
+            let dist = if t < 0.0 { -t } else { t - 1.0 };
+            if self.near.is_none_or(|(d, _)| dist < d) {
+                self.near = Some((dist, t));
+            }
+        }
+    }
+
+    /// `(flag bit, q)`: `q` in `[IBB_Q_MIN, 1]` with bit `0x100` for a crossing, `(0, 0.5)` without one.
+    #[inline]
+    fn q(&self) -> (u32, f32) {
+        match self.inside.or(self.near.map(|(_, t)| t)) {
+            Some(t) => (0x100_u32, (t.clamp(0.0, 1.0) as f32).clamp(IBB_Q_MIN, 1.0_f32)),
+            None => (0, 0.5_f32),
+        }
+    }
 }
 
 struct SpatialBins {
@@ -670,13 +712,38 @@ impl SpatialBins {
     }
 }
 
+/// `(flag bit, q)` of the link from the fluid-cell centre `o` along `d`, with `probe(o, d)` the crossings of the
+/// exact surface along `o + t d`. Without a crossing in or just beyond the link, a node that the voxelization put
+/// on the other side of the exact surface is recognised exactly: the jittered geometry classifies a point `p` as
+/// the exact geometry classifies `p - JITTER`, so the node is misclassified when the segment from `p` to
+/// `p - JITTER` crosses the exact surface. The wall then lies within `|JITTER|` of that node: `q = 1` at a solid
+/// node outside the surface (along a link nearly tangent to the surface the crossing can lie far beyond the
+/// node), `q = IBB_Q_MIN` at a fluid node inside it.
+fn link_q(probe: &impl Fn([f64; 3], [f64; 3]) -> LinkHit, o: [f64; 3], d: [f64; 3], two_d: bool) -> (u32, f32) {
+    let hit = probe(o, d);
+    if hit.inside.is_some() || hit.near.is_some() {
+        return hit.q();
+    }
+    let j = [-(JITTER[0] as f64), -(JITTER[1] as f64), if two_d { 0.0 } else { -(JITTER[2] as f64) }];
+    let solid = [o[0] + d[0], o[1] + d[1], o[2] + d[2]];
+    if probe(solid, j).inside.is_some() {
+        return (0x100_u32, 1.0_f32);
+    }
+    if probe(o, j).inside.is_some() {
+        return (0x100_u32, IBB_Q_MIN);
+    }
+    (0, 0.5_f32)
+}
+
 /// Computes exact sub-grid curved-wall links `(fluid_cell, solid_cell, dir_and_flag, q)` for all
 /// fluid cells adjacent to `obj_cells` along lattice links `1..Q` (Möller–Trumbore ray-triangle
 /// intersection in 3D, segment-ray intersection in 2D).
 ///
 /// Each returned link points from `fluid_cell` toward `solid_cell` along `dir = dir_and_flag & 0xFF`.
-/// Bit `0x100` marks a valid geometric hit, with `q` clamped to `[IBB_Q_MIN, 1]`; missing hits fall
-/// back to `q = 0.5` with bit `0x100` clear.
+/// Bit `0x100` marks a valid geometric hit, with `q` clamped to `[IBB_Q_MIN, 1]`. A pair whose exact crossing
+/// lies just outside the link (within `RAY_T_WIDE`, the voxelization used the jittered geometry) takes that
+/// crossing, clamped (`q = 1` for a node voxelized solid just outside the surface, `IBB_Q_MIN` for a fluid
+/// node just inside it); pairs without any crossing fall back to `q = 0.5` with bit `0x100` clear.
 pub fn compute_object_ibb_links(
     faces: &[FaceConfig; 6],
     nx: u32,
@@ -726,7 +793,8 @@ pub fn compute_object_ibb_links(
     }
     links.reserve(raw_links.len());
 
-    let eps = 1.0e-5_f64;
+    // the box of a link covers the widened parameter window (|d| <= sqrt(3))
+    let eps = 2.0 * RAY_T_WIDE;
     match geom {
         WorldGeom::Tris(tris) => {
             let mut prim_verts: Vec<[[f64; 3]; 3]> = Vec::with_capacity((tris.len() / 9) * shifts.len());
@@ -754,20 +822,18 @@ pub fn compute_object_ibb_links(
                 }
             }
             let bins = (prim_verts.len() > 64).then(|| SpatialBins::build(&aabbs, false));
-            for (xf, s_cell, dir_u, o, d) in raw_links {
+            let probe = |o: [f64; 3], d: [f64; 3]| {
                 let ra = [o[0].min(o[0] + d[0]) - eps, o[1].min(o[1] + d[1]) - eps, o[2].min(o[2] + d[2]) - eps];
                 let rb = [o[0].max(o[0] + d[0]) + eps, o[1].max(o[1] + d[1]) + eps, o[2].max(o[2] + d[2]) + eps];
-                let mut best: Option<f64> = None;
+                let mut best = LinkHit::default();
                 let mut test_tri = |idx: usize| {
                     let (a, b) = aabbs[idx];
                     if b[0] < ra[0] || a[0] > rb[0] || b[1] < ra[1] || a[1] > rb[1] || b[2] < ra[2] || a[2] > rb[2] {
                         return;
                     }
                     let [v0, v1, v2] = prim_verts[idx];
-                    if let Some(t_hit) = ray_tri_hit_t(o, d, v0, v1, v2) {
-                        if best.is_none_or(|cur| t_hit < cur) {
-                            best = Some(t_hit);
-                        }
+                    if let Some(t_hit) = ray_tri_hit_t(o, d, v0, v1, v2, RAY_T_WIDE) {
+                        best.add(t_hit);
                     }
                 };
                 if let Some(ref bgrid) = bins {
@@ -777,11 +843,11 @@ pub fn compute_object_ibb_links(
                         test_tri(idx);
                     }
                 }
-                let (flag, q) = match best {
-                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(IBB_Q_MIN, 1.0_f32)),
-                    None => (dir_u, 0.5_f32),
-                };
-                links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: flag, q });
+                best
+            };
+            for (xf, s_cell, dir_u, o, d) in raw_links {
+                let (bit, q) = link_q(&probe, o, d, false);
+                links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: dir_u | bit, q });
             }
         }
         WorldGeom::Poly(verts) => {
@@ -803,22 +869,20 @@ pub fn compute_object_ibb_links(
                 }
             }
             let bins = (segs.len() > 64).then(|| SpatialBins::build(&aabbs, true));
-            for (xf, s_cell, dir_u, o, d) in raw_links {
+            let probe = |o: [f64; 3], d: [f64; 3]| {
                 let o2 = [o[0], o[1]];
                 let d2 = [d[0], d[1]];
                 let ra = [o[0].min(o[0] + d[0]) - eps, o[1].min(o[1] + d[1]) - eps, 0.0];
                 let rb = [o[0].max(o[0] + d[0]) + eps, o[1].max(o[1] + d[1]) + eps, 1.0];
-                let mut best: Option<f64> = None;
+                let mut best = LinkHit::default();
                 let mut test_seg = |idx: usize| {
                     let (a, b) = aabbs[idx];
                     if b[0] < ra[0] || a[0] > rb[0] || b[1] < ra[1] || a[1] > rb[1] {
                         return;
                     }
                     let [p0, p1] = segs[idx];
-                    if let Some(t_hit) = ray_seg_hit_t(o2, d2, p0, p1) {
-                        if best.is_none_or(|cur| t_hit < cur) {
-                            best = Some(t_hit);
-                        }
+                    if let Some(t_hit) = ray_seg_hit_t(o2, d2, p0, p1, RAY_T_WIDE) {
+                        best.add(t_hit);
                     }
                 };
                 if let Some(ref bgrid) = bins {
@@ -828,11 +892,11 @@ pub fn compute_object_ibb_links(
                         test_seg(idx);
                     }
                 }
-                let (flag, q) = match best {
-                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(IBB_Q_MIN, 1.0_f32)),
-                    None => (dir_u, 0.5_f32),
-                };
-                links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: flag, q });
+                best
+            };
+            for (xf, s_cell, dir_u, o, d) in raw_links {
+                let (bit, q) = link_q(&probe, o, d, true);
+                links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: dir_u | bit, q });
             }
         }
     }
@@ -866,9 +930,9 @@ mod tests {
     #[test]
     fn ray_intersections_recover_subgrid_q_in_2d_and_3d() {
         // 2D vertical edge at x = 2.23, ray from fluid center (1.5, 1.5) to solid (2.5, 1.5)
-        let t2 = ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [2.23, 0.0], [2.23, 3.0]).unwrap();
+        let t2 = ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [2.23, 0.0], [2.23, 3.0], RAY_T_TIGHT).unwrap();
         assert!((t2 - 0.73).abs() < 1e-12);
-        assert!(ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [3.0, 0.0], [3.0, 3.0]).is_none());
+        assert!(ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [3.0, 0.0], [3.0, 3.0], RAY_T_WIDE).is_none());
 
         // 3D triangle plane at x = 1.77, ray from fluid center (1.5, 1.5, 1.5) to solid (2.5, 1.5, 1.5)
         let t3 = ray_tri_hit_t(
@@ -877,8 +941,28 @@ mod tests {
             [1.77, 0.0, 0.0],
             [1.77, 4.0, 0.0],
             [1.77, 0.0, 4.0],
+            RAY_T_TIGHT,
         )
         .unwrap();
         assert!((t3 - 0.27).abs() < 1e-12);
+    }
+
+    #[test]
+    fn link_crossing_just_outside_the_link_is_kept() {
+        // solid node 0.003 cells outside the exact surface (voxelized with the jittered geometry): the crossing
+        // at t = 1.003 is taken as q = 1; a fluid node 0.002 inside the surface gets IBB_Q_MIN
+        let mut h = LinkHit::default();
+        h.add(ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [2.503, 0.0], [2.503, 3.0], RAY_T_WIDE).unwrap());
+        assert_eq!(h.q(), (0x100, 1.0));
+        let mut h = LinkHit::default();
+        h.add(ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [1.498, 0.0], [1.498, 3.0], RAY_T_WIDE).unwrap());
+        assert_eq!(h.q(), (0x100, IBB_Q_MIN));
+        // a crossing inside the link wins over one just outside it; none at all stays a miss
+        let mut h = LinkHit::default();
+        h.add(1.004);
+        h.add(0.6);
+        assert_eq!(h.q(), (0x100, 0.6));
+        assert_eq!(LinkHit::default().q(), (0, 0.5));
+        assert!(ray_seg_hit_t([1.5, 1.5], [1.0, 0.0], [2.52, 0.0], [2.52, 3.0], RAY_T_WIDE).is_none());
     }
 }

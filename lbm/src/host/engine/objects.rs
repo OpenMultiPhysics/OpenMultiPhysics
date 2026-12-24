@@ -2241,9 +2241,10 @@ impl LbmEngine {
             };
             let (mut n_obj, mut n_fb) = (0_u32, 0_u32);
             for l in &links {
-                // A link without a geometric hit (voxelized and exact surface differ by rounding) becomes a
-                // halfway link, so every link of the object reflects within the step as the force and the pool
-                // assume. It is not counted in the link statistics.
+                // A link without any surface crossing, even in the widened window that covers the voxelization
+                // jitter (geometry thinner than a cell, an open mesh), becomes a halfway link, so every link of
+                // the object reflects within the step as the force and the pool assume; it counts as a link
+                // and as a fallback.
                 if (l.dir_and_flag & 0x100_u32) == 0
                     && is_fluid_or_moving(self.host_flags[l.fluid_cell as usize])
                     && self.host_owner[l.solid_cell as usize] == id
@@ -2252,6 +2253,8 @@ impl LbmEngine {
                     packed.push(l.solid_cell);
                     packed.push(l.dir_and_flag | 0x100_u32);
                     packed.push(0.5_f32.to_bits());
+                    n_obj += 1;
+                    n_fb += 1;
                     continue;
                 }
                 if (l.dir_and_flag & 0x100_u32) != 0

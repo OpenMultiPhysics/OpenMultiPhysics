@@ -60,6 +60,7 @@ pub mod platform {
 #[cfg(feature = "gui")]
 pub mod app;
 pub mod capabilities;
+pub mod conformance;
 pub mod diff;
 pub mod entrypoints;
 #[cfg(feature = "gui")]

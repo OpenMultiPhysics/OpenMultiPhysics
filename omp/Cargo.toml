@@ -15,7 +15,7 @@ cli-gui = ["gui"]
 
 [dependencies]
 omp-core = { path = "../omp-core" }
-omp-demos = { path = "../omp-demos" }
+omp-demos = { path = "../omp-demos", features = ["expected-values"] }
 omp-ui = { path = "../omp-ui", default-features = false }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }

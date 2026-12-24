@@ -13,6 +13,7 @@ mod cli_binary_run_show_errors;
 mod cli_run_save_failure;
 mod cli_support;
 mod cluster_slurm_script;
+mod conformance_report_schema_is_stable;
 mod pkg_publish_install_resolve;
 mod server_command_line;
 mod server_rest_loopback;

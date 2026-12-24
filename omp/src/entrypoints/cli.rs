@@ -339,6 +339,20 @@ const COMMANDS: &[CommandHelp] = &[
                                          public open V&V accuracy scorecard across 19 built-in analytic benchmarks"#,
     },
     CommandHelp {
+        name: "conformance",
+        synopsis: r#"run [--profile quick|package] [--out <file>]"#,
+        purpose: r#"local conformance run: V&V scorecard, example expected values, GPU self-tests, timing set"#,
+        long: r#"  conformance run [--profile quick|package] [--out <file>|-] [--budget-min N] [--no-gpu] [--no-timing] [--slow] [--only <text>] [--note <text>]
+  conformance profiles
+                                         checks this build on this machine against the open V&V benchmarks, the analytic or
+                                         published values of the examples, and the GPU helper self-tests, and writes one JSON
+                                         result file (omp-conformance-v1) with the capabilities report; each item meets its
+                                         criterion, does not meet it, or is skipped; wall times are information only
+                                         quick: capabilities and scorecard; package (default): everything, within --budget-min
+                                         (default 20); every model run is bounded to 5 minutes; --out - prints the JSON
+                                         exit codes: 0 no item fails its criterion, 1 at least one does, 2 usage, 3 write error"#,
+    },
+    CommandHelp {
         name: "chem-sensitivity",
         synopsis: r#"<mech.yaml> [options]"#,
         purpose: r#"per-reaction CVODES normalized kinetic sensitivities"#,
@@ -2736,6 +2750,7 @@ pub fn main() {
                 std::process::exit(1);
             }
         },
+        Some("conformance") => std::process::exit(crate::conformance::run_cli(&args[2..])),
         Some("scorecard") => {
             let cli = parse_scorecard_args(&args);
             if cli.list {

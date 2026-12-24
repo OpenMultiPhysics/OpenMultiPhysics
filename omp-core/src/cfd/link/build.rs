@@ -1,4 +1,4 @@
-use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling, resolve_init_fp_with_comp};
+use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling, helper_init_viscosity, resolve_init_fp_with_comp};
 use super::helpers::{
     asset_to_cfd_geom, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
@@ -453,6 +453,8 @@ pub(crate) fn build(
         };
         let nu_lat = nu * dt / (dx * dx);
         let tau = if use_comp { nu_lat / theta0.max(1e-12) + 0.5 } else { 3.0 * nu_lat + 0.5 };
+        // the viscosity argument of `INIT` in the helper's convention (τ₀ = 3·ν + ½, compressible μ₀ = (τ₀ − ½)·θ₀)
+        let nu_init = helper_init_viscosity(nu_lat, theta0, use_comp);
         let alpha = k / (rho * cp);
         let (alpha_lat, beta_lat) = if thermal_on_lbm { (alpha * dt / (dx * dx), beta * t_span) } else { (0.0, 0.0) };
         // `omp-lbm` relaxes its D2Q5/D3Q7 temperature DDFs with τ_T = 2·α + 1/2, where c_s² = 1/4 gives
@@ -553,7 +555,7 @@ pub(crate) fn build(
             n[0],
             n[1],
             n[2],
-            nu_lat,
+            nu_init,
             f_lat[0],
             f_lat[1],
             f_lat[2],

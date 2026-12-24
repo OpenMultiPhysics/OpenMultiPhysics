@@ -136,6 +136,21 @@ pub(super) fn comp_lattice_scaling(gamma: f64, ma_ref: f64, is_3d: bool, dx: f64
     CompLatticeScale { c0_lat, theta0, u_ref_lat, dt }
 }
 
+/// Kinematic viscosity [lattice units] to send on `INIT` so that `omp-lbm` realizes the viscosity `nu_lat = ν·Δt/Δx²`
+/// of the host's lattice scaling.
+///
+/// The helper takes the shear relaxation time at the reference state from the argument as `τ₀ = 3·ν_arg + ½` and, on the
+/// compressible lattice, the reference dynamic viscosity as `μ₀ = (τ₀ − ½)·θ₀`, so its effective lattice viscosity is
+/// `3·θ₀·ν_arg`. The host's relaxation time on that lattice is `τ = ν_lat/θ₀ + ½`; both agree for
+/// ```text
+/// ν_arg = ν_lat / (3·θ₀)        (compressible)
+/// ν_arg = ν_lat                 (incompressible: c_s² = ⅓, τ = 3·ν_lat + ½)
+/// ```
+/// With `θ₀ = ⅓` the two conventions coincide.
+pub(super) fn helper_init_viscosity(nu_lat: f64, theta0: f64, compressible: bool) -> f64 {
+    if compressible { nu_lat / (3.0 * theta0.max(1e-12)) } else { nu_lat }
+}
+
 /// Selects `omp-lbm` `INIT fp=` precision from the component choice, dimension, and strictly
 /// RT-gated fast mode. Explicit `FP32` locks always win; `rt_fast == false` preserves bit-identical
 /// defaults (`FP32` in 2D, `FP16S` in 3D); `rt_fast == true` auto-selects `FP16S` whenever `FP32`
@@ -1923,5 +1938,33 @@ mod interface_arithmetic_tests {
         assert_eq!(fs0, [1.0, 0.0, 0.0]);
         let (fs1, _) = stabilize_follow_wall_wrench([-3.0, 0.0, 0.0], [0.0; 3], &mut has, &mut f_app, &mut tq_app, 1.866, 0.5);
         assert!(fs1[0] > -3.0 && fs1[0] < 1.0);
+    }
+
+    #[test]
+    fn helper_viscosity_round_trip_gives_the_physical_viscosity() {
+        // the helper: τ₀ = 3·ν_arg + 1/2, μ₀ = (τ₀ − 1/2)·θ₀ (compressible), ν_eff = μ₀ (ρ₀ = 1)
+        let helper_effective = |nu_arg: f64, theta0: f64, comp: bool| {
+            let tau0 = 3.0 * nu_arg + 0.5;
+            if comp { (tau0 - 0.5) * theta0 } else { (tau0 - 0.5) / 3.0 }
+        };
+        for &theta0 in &[1.0 / 3.0, 0.0376] {
+            for &nu_lat in &[2e-4, 3.7e-3, 0.05, 0.2] {
+                let sent = helper_init_viscosity(nu_lat, theta0, true);
+                let eff = helper_effective(sent, theta0, true);
+                assert!((eff - nu_lat).abs() <= 1e-12 * nu_lat.max(1.0), "θ₀ = {theta0}, ν = {nu_lat}: {eff}");
+                // the host's own relaxation time ν_lat/θ₀ + 1/2 is the helper's τ₀
+                let tau_host = nu_lat / theta0 + 0.5;
+                assert!((3.0 * sent + 0.5 - tau_host).abs() < 1e-12 * tau_host);
+            }
+        }
+        // the incompressible lattice is untouched
+        assert_eq!(helper_init_viscosity(0.0123, 1.0 / 3.0, false), 0.0123);
+        let eff = helper_effective(helper_init_viscosity(0.0123, 1.0 / 3.0, false), 1.0 / 3.0, false);
+        assert!((eff - 0.0123).abs() < 1e-15);
+        // θ₀ = 1/3: both conventions coincide
+        assert!((helper_init_viscosity(0.0123, 1.0 / 3.0, true) - 0.0123).abs() < 1e-15);
+        // the plane Poiseuille mismatch of the old value: 3·θ₀ too small for θ₀ = 0.0376
+        let old = helper_effective(0.01, 0.0376, true);
+        assert!((old / 0.01 - 3.0 * 0.0376).abs() < 1e-12);
     }
 }

@@ -14,6 +14,7 @@ mod opt_analytic_benchmarks;
 mod opt_audit_regressions;
 mod opt_circuit_dc_ac_ad;
 mod opt_ev_charger_dab;
+mod opt_formula_2d_aero_porpoising;
 mod opt_formula_porpoising_suspension;
 mod opt_gas_acoustic_ad;
 mod opt_kpi_and_runner;

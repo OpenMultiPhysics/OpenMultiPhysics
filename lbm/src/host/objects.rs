@@ -8,7 +8,7 @@ use cubecl::prelude::*;
 use crate::flags::is_fluid_or_moving;
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::{FaceConfig, FaceType};
-use crate::kernels::voxel::{launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells};
+use crate::kernels::voxel::{IBB_Q_MIN, launch_rasterize_mesh_to_cells, launch_rasterize_poly_to_cells};
 use crate::lattice::LatticeKind;
 
 /// Tiny fixed vertex jitter preventing co-planar mesh/polygon faces and edges from aligning
@@ -121,7 +121,7 @@ pub enum ObjectGeomKind {
 /// along discrete velocity `dir = dir_and_flag & 0xFF` (`fluid_cell -> solid_cell`).
 ///
 /// Bit `0x100` in `dir_and_flag` flags an active geometric surface intersection; `q` stores the
-/// normalized wall distance in `[0.05, 0.99]` (`0.5` when no intersection was found).
+/// normalized wall distance in `[IBB_Q_MIN, 1]` (`0.5` when no intersection was found).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct CurvedWallLink {
@@ -675,7 +675,7 @@ impl SpatialBins {
 /// intersection in 3D, segment-ray intersection in 2D).
 ///
 /// Each returned link points from `fluid_cell` toward `solid_cell` along `dir = dir_and_flag & 0xFF`.
-/// Bit `0x100` marks a valid geometric hit, with `q` clamped to `[0.05, 0.99]`; missing hits fall
+/// Bit `0x100` marks a valid geometric hit, with `q` clamped to `[IBB_Q_MIN, 1]`; missing hits fall
 /// back to `q = 0.5` with bit `0x100` clear.
 pub fn compute_object_ibb_links(
     faces: &[FaceConfig; 6],
@@ -778,7 +778,7 @@ pub fn compute_object_ibb_links(
                     }
                 }
                 let (flag, q) = match best {
-                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(0.05_f32, 0.99_f32)),
+                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(IBB_Q_MIN, 1.0_f32)),
                     None => (dir_u, 0.5_f32),
                 };
                 links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: flag, q });
@@ -829,7 +829,7 @@ pub fn compute_object_ibb_links(
                     }
                 }
                 let (flag, q) = match best {
-                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(0.05_f32, 0.99_f32)),
+                    Some(t_hit) => (dir_u | 0x100_u32, (t_hit as f32).clamp(IBB_Q_MIN, 1.0_f32)),
                     None => (dir_u, 0.5_f32),
                 };
                 links.push(CurvedWallLink { fluid_cell: xf, solid_cell: s_cell, dir_and_flag: flag, q });

@@ -38,6 +38,9 @@ const POLY_WORKGROUP: u32 = 64;
 const CELL_WORKGROUP: u32 = 128;
 const CELL_MAX_GROUPS: u32 = 32768;
 
+/// Lower clamp of the curved-wall distance `q` (fraction of the link from the fluid cell to the wall).
+pub const IBB_Q_MIN: f32 = 1.0e-3;
+
 #[inline]
 fn cell_list_dispatch(n_cells: u32) -> (CubeCount, CubeDim) {
     let n_groups = n_cells.div_ceil(CELL_WORKGROUP).clamp(1, CELL_MAX_GROUPS);
@@ -1846,8 +1849,15 @@ fn esoteric_slot_u32(i: u32, #[comptime] parity: bool) -> u32 {
 ///
 /// Each packed 4-word entry in `links` stores `[fluid_cell, solid_cell, dir_and_flag, q_bits]`,
 /// where `dir = dir_and_flag & 0xFF` points from `fluid_cell` toward `solid_cell`, bit `0x100`
-/// flags an active geometric ray-surface intersection, and `q in [0.05, 0.99]` is the normalized
+/// flags an active geometric ray-surface intersection, and `q in [IBB_Q_MIN, 1]` is the normalized
 /// wall distance along `fluid_cell -> solid_cell`.
+///
+/// `q < 1/2` interpolates between the post-collision populations of `fluid_cell` and of the next
+/// fluid cell `fluid_cell - c` (no division by `q`, so the lower clamp only keeps `q > 0`);
+/// `q >= 1/2` interpolates between the two post-collision populations of `fluid_cell` and needs no
+/// second node. When `q < 1/2` and the second node is not fluid (a gap of one cell, a sharp edge),
+/// the link falls back to halfway bounce-back, which places the wall `1/2 - q` too far from the
+/// fluid cell on that link only.
 ///
 /// Runs at `parity = (t_cur + 1) & 1` right after `collide_and_stream_kernel(t_cur)` so all reads
 /// hit fluid-originating post-collision slots while writes hit only the solid-to-fluid incoming
@@ -1886,7 +1896,7 @@ pub fn curved_wall_ibb_kernel<F: Float>(
         let xf = links[base] as usize;
         let s = links[base + 1usize] as usize;
         let dir_flag = links[base + 2usize];
-        let q = f32::reinterpret(links[base + 3usize]).clamp(0.05_f32, 0.99_f32);
+        let q = f32::reinterpret(links[base + 3usize]).clamp(0.001_f32, 1.0_f32); // IBB_Q_MIN
         let dir = dir_flag & 0xFF_u32;
 
         if (dir_flag & 0x100_u32) != 0u32 && dir >= 1u32 && dir < (q_lat as u32) {
@@ -1939,12 +1949,11 @@ pub fn curved_wall_ibb_kernel<F: Float>(
 
                 let xff = ((bz as usize) * ny_u + (by as usize)) * nx_u + (bx as usize);
                 let xff_bo = flags[xff] & comptime!(MASK_BOUNDARY);
-                if xff_bo == comptime!(CELL_FLUID) || xff_bo == comptime!(CELL_MOVING) {
-                    let idx_out_xff = if dir_odd { xf + slot_dir } else { xff + slot_dir };
+                let xff_fluid = xff_bo == comptime!(CELL_FLUID) || xff_bo == comptime!(CELL_MOVING);
+                if q >= 0.5_f32 {
+                    // Single-node branch: both populations live at `fluid_cell`.
                     let idx_in_xf_opp = if dir_odd { xf + slot_opp } else { xff + slot_opp };
-
                     let f_out_xf = decode_ddf_elem::<F>(fi[idx_out_xf], fp16s);
-                    let f_out_xff = decode_ddf_elem::<F>(fi[idx_out_xff], fp16s);
                     let f_in_xf_opp = decode_ddf_elem::<F>(fi[idx_in_xf_opp], fp16s);
 
                     let mut delta_u = 0.0_f32;
@@ -1955,15 +1964,18 @@ pub fn curved_wall_ibb_kernel<F: Float>(
                         let cu = (cx_i as f32) * uwx + (cy_i as f32) * uwy + (cz_i as f32) * uwz;
                         delta_u = -6.0_f32 * w_d * cu;
                     }
-
-                    let f_corr = if q < 0.5_f32 {
-                        let two_q = 2.0_f32 * q;
-                        two_q * f_out_xf + (1.0_f32 - two_q) * f_out_xff
-                    } else {
-                        let inv_2q = 0.5_f32 / q;
-                        inv_2q * f_out_xf + (1.0_f32 - inv_2q) * f_in_xf_opp + (inv_2q - 1.0_f32) * delta_u
-                    };
-
+                    let inv_2q = 0.5_f32 / q;
+                    let f_corr =
+                        inv_2q * f_out_xf + (1.0_f32 - inv_2q) * f_in_xf_opp + (inv_2q - 1.0_f32) * delta_u;
+                    if (u32::reinterpret(f_corr) & 0x7FFF_FFFF_u32) < 0x7F80_0000_u32 {
+                        fi[idx_dst] = encode_ddf_elem::<F>(f_corr, fp16s);
+                    }
+                } else if xff_fluid {
+                    let idx_out_xff = if dir_odd { xf + slot_dir } else { xff + slot_dir };
+                    let f_out_xf = decode_ddf_elem::<F>(fi[idx_out_xf], fp16s);
+                    let f_out_xff = decode_ddf_elem::<F>(fi[idx_out_xff], fp16s);
+                    let two_q = 2.0_f32 * q;
+                    let f_corr = two_q * f_out_xf + (1.0_f32 - two_q) * f_out_xff;
                     if (u32::reinterpret(f_corr) & 0x7FFF_FFFF_u32) < 0x7F80_0000_u32 {
                         fi[idx_dst] = encode_ddf_elem::<F>(f_corr, fp16s);
                     }

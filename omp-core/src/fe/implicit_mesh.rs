@@ -1663,24 +1663,6 @@ pub fn mesh_implicit_multiregion_3d(
     Ok(mesh)
 }
 
-#[inline]
-fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
-    }
-    x
-}
-
-#[inline]
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra != rb {
-        parent[rb] = ra;
-    }
-}
-
 /// Canonical sorted face key and cyclic orientation parity (`true` iff `f` is an even
 /// permutation of its sorted ascending vertex triple).
 #[inline]
@@ -1823,12 +1805,12 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
         // Pass A: Remove tiny strictly disconnected floating islands (< 0.5% of total solid volume).
         {
             let ne = kept_elems.len();
-            let mut parent: Vec<usize> = (0..ne).collect();
+            let mut parent = crate::dsu::Dsu::new(ne);
             let mut node_owner: HashMap<u32, usize> = HashMap::with_capacity(mesh.nodes.len());
             for (ei, el) in kept_elems.iter().enumerate() {
                 for &nd in &el[..4] {
                     if let Some(&prev) = node_owner.get(&nd) {
-                        uf_union(&mut parent, prev, ei);
+                        parent.union(ei, prev);
                     } else {
                         node_owner.insert(nd, ei);
                     }
@@ -1837,7 +1819,7 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
             let mut comp_vol: HashMap<usize, f64> = HashMap::new();
             let mut total_vol = 0.0;
             for ei in 0..ne {
-                let r = uf_find(&mut parent, ei);
+                let r = parent.find(ei);
                 *comp_vol.entry(r).or_insert(0.0) += kept_vols[ei];
                 total_vol += kept_vols[ei];
             }
@@ -1849,7 +1831,7 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
                 let mut next_regs = Vec::with_capacity(ne);
                 let mut next_vols = Vec::with_capacity(ne);
                 for ei in 0..ne {
-                    let r = uf_find(&mut parent, ei);
+                    let r = parent.find(ei);
                     if r != main_root && comp_vol[&r] < vol_thresh {
                         dropped_floating += 1;
                     } else {
@@ -1870,12 +1852,12 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
         // (zero shared faces with the main body and < 0.5% of total solid volume).
         if kept_elems.len() > 2 {
             let ne = kept_elems.len();
-            let mut parent: Vec<usize> = (0..ne).collect();
+            let mut parent = crate::dsu::Dsu::new(ne);
             let mut face_owner: HashMap<[u32; 3], usize> = HashMap::with_capacity(ne * 2);
             for (ei, el) in kept_elems.iter().enumerate() {
                 for f in sorted_tet_faces(el) {
                     if let Some(&prev) = face_owner.get(&f) {
-                        uf_union(&mut parent, prev, ei);
+                        parent.union(ei, prev);
                     } else {
                         face_owner.insert(f, ei);
                     }
@@ -1885,7 +1867,7 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
             let mut fcomp_cnt: HashMap<usize, usize> = HashMap::new();
             let mut total_vol = 0.0;
             for ei in 0..ne {
-                let r = uf_find(&mut parent, ei);
+                let r = parent.find(ei);
                 *fcomp_vol.entry(r).or_insert(0.0) += kept_vols[ei];
                 *fcomp_cnt.entry(r).or_insert(0) += 1;
                 total_vol += kept_vols[ei];
@@ -1897,7 +1879,7 @@ fn sanitize_implicit_tet_mesh(mesh: &mut Mesh, is_single_region: bool) -> Result
                 let mut next_elems = Vec::with_capacity(ne);
                 let mut next_regs = Vec::with_capacity(ne);
                 for ei in 0..ne {
-                    let r = uf_find(&mut parent, ei);
+                    let r = parent.find(ei);
                     if r != main_root && fcomp_cnt[&r] <= 2 && fcomp_vol[&r] < vol_thresh {
                         dropped_floating += 1;
                     } else {

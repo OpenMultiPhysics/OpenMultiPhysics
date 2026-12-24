@@ -376,25 +376,14 @@ fn build_free_map(
     }
 
     if ground_unpinned {
-        let mut parent: Vec<usize> = (0..n_nodes).collect();
-        fn find(p: &mut [usize], mut x: usize) -> usize {
-            while p[x] != x {
-                p[x] = p[p[x]];
-                x = p[x];
-            }
-            x
-        }
+        let mut parent = crate::dsu::Dsu::new(n_nodes);
         let mut active = vec![false; n_nodes];
         for e in elems {
-            let r0 = find(&mut parent, e[0] as usize);
             active[e[0] as usize] = true;
             for &nd in &e[1..] {
                 let u = nd as usize;
                 active[u] = true;
-                let ru = find(&mut parent, u);
-                if ru != r0 {
-                    parent[ru] = r0;
-                }
+                parent.union(u, e[0] as usize);
             }
         }
         let mut comp_has_dir: HashMap<usize, bool> = HashMap::new();
@@ -404,7 +393,7 @@ fn build_free_map(
                 is_dir[i] = true; // unused isolated node
                 continue;
             }
-            let r = find(&mut parent, i);
+            let r = parent.find(i);
             comp_rep.entry(r).or_insert(i);
             let entry = comp_has_dir.entry(r).or_insert(false);
             if is_dir[i] {

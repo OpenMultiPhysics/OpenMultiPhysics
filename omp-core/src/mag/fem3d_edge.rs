@@ -1798,22 +1798,11 @@ fn prepare_conductor_voltage_map(
     }
 
     if ground_unpinned {
-        let mut parent: Vec<usize> = (0..n_nodes).collect();
-        fn find(p: &mut [usize], mut x: usize) -> usize {
-            while p[x] != x {
-                p[x] = p[p[x]];
-                x = p[x];
-            }
-            x
-        }
+        let mut parent = crate::dsu::Dsu::new(n_nodes);
         for ec in caches {
             if ec.sigma > 0.0 {
-                let r0 = find(&mut parent, ec.nodes[0]);
                 for &ni in &ec.nodes[1..] {
-                    let ri = find(&mut parent, ni);
-                    if ri != r0 {
-                        parent[ri] = r0;
-                    }
+                    parent.union(ni, ec.nodes[0]);
                 }
             }
         }
@@ -1823,7 +1812,7 @@ fn prepare_conductor_voltage_map(
             if !is_cond_node[i] {
                 continue;
             }
-            let r = find(&mut parent, i);
+            let r = parent.find(i);
             rep.entry(r).or_insert(i);
             let e = has_pin.entry(r).or_insert(false);
             if is_v_fixed_cond[i] {
@@ -2658,22 +2647,11 @@ impl EdgeTransientSolver {
             }
         }
         if cfg.ground_unpinned_conductors {
-            let mut parent: Vec<usize> = (0..n_nodes).collect();
-            fn find(p: &mut [usize], mut x: usize) -> usize {
-                while p[x] != x {
-                    p[x] = p[p[x]];
-                    x = p[x];
-                }
-                x
-            }
+            let mut parent = crate::dsu::Dsu::new(n_nodes);
             for &ei in &cond_elems {
                 let ec = &caches[ei];
-                let r0 = find(&mut parent, ec.nodes[0]);
                 for &ni in &ec.nodes[1..] {
-                    let ri = find(&mut parent, ni);
-                    if ri != r0 {
-                        parent[ri] = r0;
-                    }
+                    parent.union(ni, ec.nodes[0]);
                 }
             }
             let mut has_pin: HashMap<usize, bool> = HashMap::new();
@@ -2682,7 +2660,7 @@ impl EdgeTransientSolver {
                 if !is_cond_node[i] {
                     continue;
                 }
-                let r = find(&mut parent, i);
+                let r = parent.find(i);
                 rep.entry(r).or_insert(i);
                 let e = has_pin.entry(r).or_insert(false);
                 if is_v_fixed_cond[i] {

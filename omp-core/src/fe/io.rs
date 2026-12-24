@@ -97,25 +97,15 @@ pub fn read_surface_patches(path: &str, crease: f64) -> Result<ImportedSurface, 
 /// same file or with the chord deflection. (A face whose triangulation falls apart into pieces
 /// without shared vertices would count as several.)
 pub fn cad_face_ids(tris: &[[u32; 3]], nverts: usize) -> Vec<u32> {
-    fn find(p: &mut [u32], mut x: u32) -> u32 {
-        while p[x as usize] != x {
-            p[x as usize] = p[p[x as usize] as usize];
-            x = p[x as usize];
-        }
-        x
-    }
-    let mut parent: Vec<u32> = (0..nverts as u32).collect();
+    let mut parent = crate::dsu::Dsu::new(nverts);
     for t in tris {
-        let (a, b, c) = (find(&mut parent, t[0]), find(&mut parent, t[1]), find(&mut parent, t[2]));
-        parent[b as usize] = a;
-        let c = find(&mut parent, c);
-        let a = find(&mut parent, a);
-        parent[c as usize] = a;
+        parent.union(t[1] as usize, t[0] as usize);
+        parent.union(t[2] as usize, t[0] as usize);
     }
     let mut label: HashMap<u32, u32> = HashMap::new();
     tris.iter()
         .map(|t| {
-            let r = find(&mut parent, t[0]);
+            let r = parent.find(t[0] as usize) as u32;
             let n = label.len() as u32;
             *label.entry(r).or_insert(n)
         })

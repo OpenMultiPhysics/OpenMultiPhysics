@@ -214,14 +214,7 @@ pub fn build_spanning_tree_av(
         is_dir[i] = dirichlet_edges[i];
     }
 
-    let mut parent: Vec<usize> = (0..n_nodes).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut parent = crate::dsu::Dsu::new(n_nodes);
 
     // Pre-union fixed-V terminal nodes so no tree bridge freezes inter-terminal EMF.
     let mut first_v_fixed: Option<usize> = None;
@@ -230,11 +223,7 @@ pub fn build_spanning_tree_av(
             match first_v_fixed {
                 None => first_v_fixed = Some(ni),
                 Some(r0) => {
-                    let ra = find(&mut parent, r0);
-                    let rb = find(&mut parent, ni);
-                    if ra != rb {
-                        parent[rb] = ra;
-                    }
+                    parent.union(ni, r0);
                 }
             }
         }
@@ -264,10 +253,7 @@ pub fn build_spanning_tree_av(
             q.push_back(start);
             while let Some(u) = q.pop_front() {
                 for &(v, ei) in &adj_dir[u] {
-                    let ru = find(&mut parent, u);
-                    let rv = find(&mut parent, v);
-                    if ru != rv {
-                        parent[ru] = rv;
+                    if parent.union(u, v) {
                         is_tree_edge[ei] = true;
                         if !visited[v] {
                             visited[v] = true;
@@ -292,10 +278,7 @@ pub fn build_spanning_tree_av(
         }
         while let Some(u) = q.pop_front() {
             for &(v, ei) in &adj_int[u] {
-                let ru = find(&mut parent, u);
-                let rv = find(&mut parent, v);
-                if ru != rv {
-                    parent[ru] = rv;
+                if parent.union(u, v) {
                     is_tree_edge[ei] = true;
                     if !visited[v] {
                         visited[v] = true;

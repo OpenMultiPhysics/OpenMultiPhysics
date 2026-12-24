@@ -20,6 +20,7 @@ pub mod cli_call;
 pub mod config;
 mod daq;
 mod environment;
+mod psycho;
 mod usd;
 mod geom_tools;
 pub mod llm;

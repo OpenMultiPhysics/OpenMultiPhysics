@@ -662,11 +662,10 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" | "export-usd" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "export-usd" | "psycho" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "post" => Some(post_usage().to_string()),
-        "psycho" => Some(psycho_usage().to_string()),
         "cad" => Some(cad_usage().to_string()),
         "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
         "topopt" => Some(topopt_usage().to_string()),
@@ -1534,15 +1533,11 @@ pub fn main() {
         println!("{}", post_usage());
         return;
     }
-    if args.get(1).is_some_and(|a| a == "psycho") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
-        println!("{}", psycho_usage());
-        return;
-    }
     if args.get(1).is_some_and(|a| a == "cad") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         println!("{}", cad_usage());
         return;
     }
-    if args.get(1).is_some_and(|a| a == "export-fmu" || a == "export-usd") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
+    if args.get(1).is_some_and(|a| a == "export-fmu" || a == "export-usd" || a == "psycho") && args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         println!("{}", crate::mcp::cli_call::alias_help(&args[1]).unwrap_or_default());
         return;
     }
@@ -2813,7 +2808,7 @@ pub fn main() {
             }
         },
         Some("post") => run_post_cli(&args),
-        Some("psycho") => run_psycho_cli(&args),
+        Some("psycho") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("psycho", &args[2..]))),
         Some("cad") => run_cad_cli(&args),
         Some("export-fmu") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias("export-fmu", &args[2..]))),
         Some("call") => std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_call(&args[2..]))),
@@ -3246,245 +3241,6 @@ fn run_post_cli(args: &[String]) {
         other => {
             eprintln!("error: unknown --mode '{other}' (use mac, clt, or expr)\n\n{}", post_usage());
             std::process::exit(1);
-        }
-    }
-}
-
-fn psycho_usage() -> &'static str {
-    "usage: omp-cli psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json]\n\
-     \n\
-     Computes ISO 532-1 Zwicker loudness (sone/phon), DIN 45692 sharpness (acum), Daniel & Weber\n\
-     roughness (asper), Fastl & Zwicker fluctuation strength (vacil), ECMA-74 / tonal audibility / Aures\n\
-     tonality, and A/C/Z-weighted equivalent SPL on an acoustic channel.\n\
-     \n\
-     Options:\n\
-       --case <N>                case index (default: 0)\n\
-       --channel <comp|name>     audio track or channel substring selector (default: first acoustic track/Pa channel)\n\
-       --field <free|diffuse>    ISO 532-1 acoustic field incidence (default: free)\n\
-       --tv                      also compute time-varying loudness (N5, N50, N_max)\n\
-       --epnl                    also compute ICAO Annex 16 / FAR 36 EPNL [EPNdB]\n\
-       --json                    emit structured JSON output"
-}
-
-fn run_psycho_cli(args: &[String]) {
-    let mut input: Option<String> = None;
-    let mut case_idx: Option<usize> = None;
-    let mut channel: Option<String> = None;
-    let mut field_s = "free".to_string();
-    let mut tv = false;
-    let mut epnl = false;
-    let mut json_out = false;
-
-    let need_val = |args: &[String], i: usize, flag: &str| -> String {
-        args.get(i + 1).cloned().unwrap_or_else(|| {
-            eprintln!("error: {flag} requires a value");
-            std::process::exit(1);
-        })
-    };
-
-    let mut i = 2;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--case" => {
-                let v = need_val(args, i, a);
-                case_idx = Some(v.parse::<usize>().unwrap_or_else(|_| {
-                    eprintln!("error: --case expects a non-negative integer (got '{v}')");
-                    std::process::exit(1);
-                }));
-                i += 1;
-            }
-            "--channel" => {
-                channel = Some(need_val(args, i, a));
-                i += 1;
-            }
-            "--field" => {
-                field_s = need_val(args, i, a);
-                i += 1;
-            }
-            "--tv" => tv = true,
-            "--epnl" => epnl = true,
-            "--json" => json_out = true,
-            x if x.starts_with('-') => {
-                eprintln!("error: unknown option '{x}' for `psycho`\n\n{}", psycho_usage());
-                std::process::exit(1);
-            }
-            pos => {
-                if input.is_none() {
-                    input = Some(pos.to_string());
-                } else {
-                    eprintln!("error: unexpected argument '{pos}'\n\n{}", psycho_usage());
-                    std::process::exit(1);
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let inp = input.unwrap_or_else(|| {
-        eprintln!("{}", psycho_usage());
-        std::process::exit(1);
-    });
-    let field = match field_s.to_ascii_lowercase().as_str() {
-        "free" => crate::psychoacoustics::FieldType::Free,
-        "diffuse" => crate::psychoacoustics::FieldType::Diffuse,
-        other => {
-            eprintln!("error: unknown --field '{other}' (use free or diffuse)");
-            std::process::exit(1);
-        }
-    };
-
-    let loaded = load_full_or_exit(Some(&inp));
-    let mut results = loaded.results;
-    if results.is_empty() {
-        let p = &loaded.project;
-        let cases: Vec<usize> = match case_idx {
-            Some(c) if c < p.cases.cases.len() => vec![c],
-            _ => (0..p.cases.cases.len()).filter(|k| p.cases.cases[*k].active).collect(),
-        };
-        if !json_out {
-            eprintln!("no stored results in '{inp}'; running study ({} case(s))...", cases.len());
-        }
-        results = run_cases_collect(p, &cases, |_, _| {});
-    }
-
-    let r = export::select_case(&results, case_idx).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    });
-
-    let q = channel.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let (samples, fs, label) = if let Some(tr) = r.audio.iter().find(|tr| {
-        !tr.data.is_empty()
-            && tr.dt > 0.0
-            && match &q {
-                None => true,
-                Some(f) => {
-                    let full = format!("{} | {}", tr.comp, tr.name).to_lowercase();
-                    full.contains(f) || tr.comp.to_lowercase().contains(f) || tr.name.to_lowercase().contains(f)
-                }
-            }
-    }) {
-        (
-            tr.data.iter().map(|&v| v as f64).collect::<Vec<_>>(),
-            1.0 / tr.dt,
-            format!("{} | {} (audio track)", tr.comp, tr.name),
-        )
-    } else {
-        let n_t = r.sample_count();
-        if n_t < 4 {
-            eprintln!("error: case {} has no audio tracks and fewer than 4 time samples", r.case);
-            std::process::exit(1);
-        }
-        let dt_avg = (r.time_at(n_t - 1).unwrap_or(0.0) - r.time_at(0).unwrap_or(0.0)) / (n_t - 1) as f64;
-        if !(dt_avg > 0.0 && dt_avg.is_finite()) {
-            eprintln!("error: non-positive time step in case {}", r.case);
-            std::process::exit(1);
-        }
-        let pick = if let Some(ref f) = q {
-            r.channels.iter().enumerate().find_map(|(idx, ch)| {
-                let full = format!("{} | {}", ch.comp, ch.name).to_lowercase();
-                (r.channel_len(idx) >= 4
-                    && (full.contains(f) || ch.comp.to_lowercase().contains(f) || ch.name.to_lowercase().contains(f)))
-                .then_some(idx)
-            })
-        } else {
-            r.channels
-                .iter()
-                .enumerate()
-                .find_map(|(idx, ch)| {
-                    let nl = ch.name.to_lowercase();
-                    (r.channel_len(idx) >= 4
-                        && (ch.unit == "Pa" || nl.contains("pressure") || nl.contains("sound") || nl.contains("mic")))
-                    .then_some(idx)
-                })
-                .or_else(|| r.channels.iter().enumerate().find_map(|(idx, _)| (r.channel_len(idx) >= 4).then_some(idx)))
-        };
-        let Some(ci) = pick else {
-            eprintln!("error: no matching acoustic channel in case {}", r.case);
-            std::process::exit(1);
-        };
-        let raw = r.channel_cow(ci);
-        let mean = raw.iter().sum::<f64>() / raw.len() as f64;
-        let ch = &r.channels[ci];
-        (
-            raw.iter().map(|&v| v - mean).collect::<Vec<_>>(),
-            1.0 / dt_avg,
-            format!("{} | {} [{}]", ch.comp, ch.name, ch.unit),
-        )
-    };
-
-    let laeq = crate::psychoacoustics::equivalent_level(&samples, fs, crate::psychoacoustics::Weighting::A);
-    let lceq = crate::psychoacoustics::equivalent_level(&samples, fs, crate::psychoacoustics::Weighting::C);
-    let lzeq = crate::psychoacoustics::equivalent_level(&samples, fs, crate::psychoacoustics::Weighting::Z);
-    let loud = crate::psychoacoustics::zwicker_loudness(&samples, fs, field);
-    let sharp = crate::psychoacoustics::sharpness_from_specific(&loud.specific_loudness);
-    let rough = crate::psychoacoustics::roughness(&samples, fs);
-    let fluc = crate::psychoacoustics::fluctuation_strength(&samples, fs);
-    let ton = crate::psychoacoustics::analyze_tonality(&samples, fs);
-    let tv_res = tv.then(|| crate::psychoacoustics::loudness_time_varying(&samples, fs, field));
-    let ep_res = epnl.then(|| crate::psychoacoustics::compute_epnl(&samples, fs, 0.5));
-
-    if json_out {
-        let mut map = serde_json::Map::new();
-        map.insert("case".into(), serde_json::json!(r.case));
-        map.insert("channel".into(), serde_json::json!(label));
-        map.insert("sample_rate_hz".into(), serde_json::json!(fs));
-        map.insert("samples".into(), serde_json::json!(samples.len()));
-        map.insert("field".into(), serde_json::json!(field));
-        map.insert("laeq_dba".into(), serde_json::json!(laeq));
-        map.insert("lceq_dbc".into(), serde_json::json!(lceq));
-        map.insert("lzeq_db_spl".into(), serde_json::json!(lzeq));
-        map.insert("loudness_sone".into(), serde_json::json!(loud.loudness_sone));
-        map.insert("loudness_phon".into(), serde_json::json!(loud.loudness_phon));
-        map.insert("sharpness_acum".into(), serde_json::json!(sharp));
-        map.insert("roughness_asper".into(), serde_json::json!(rough));
-        map.insert("fluctuation_vacil".into(), serde_json::json!(fluc));
-        map.insert("tnr_db".into(), serde_json::json!(ton.tnr_db));
-        map.insert("pr_db".into(), serde_json::json!(ton.pr_db));
-        map.insert("prominent_tone".into(), serde_json::json!(ton.prominent));
-        map.insert("tone_freq_hz".into(), serde_json::json!(ton.tone_freq_hz));
-        map.insert("din_kt_db".into(), serde_json::json!(ton.din_kt_db));
-        map.insert("aures_tu".into(), serde_json::json!(ton.aures_tu));
-        if let Some(ref t) = tv_res {
-            map.insert(
-                "time_varying".into(),
-                serde_json::json!({"n5_sone": t.n5, "n50_sone": t.n50, "n_max_sone": t.n_max}),
-            );
-        }
-        if let Some(ref e) = ep_res {
-            map.insert("epnl_epndb".into(), serde_json::json!(e.epnl_epndb));
-        }
-        println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap());
-    } else {
-        println!(
-            "Psychoacoustics — {} (case {}, {:.1} Hz, {} samples, {:?} field):",
-            label,
-            r.case,
-            fs,
-            samples.len(),
-            field
-        );
-        println!("  SPL:         LAeq = {:.2} dBA, LCeq = {:.2} dBC, LZeq = {:.2} dB", laeq, lceq, lzeq);
-        println!("  Loudness:    {:.2} sone ({:.2} phon)", loud.loudness_sone, loud.loudness_phon);
-        println!("  Sharpness:   {:.3} acum", sharp);
-        println!("  Roughness:   {:.3} asper", rough);
-        println!("  Fluctuation: {:.3} vacil", fluc);
-        println!(
-            "  Tonality:    TNR = {:.2} dB, PR = {:.2} dB (prominent={}, f = {:.1} Hz), DIN K_T = {:.2} dB, Aures = {:.3} tu",
-            ton.tnr_db, ton.pr_db, ton.prominent, ton.tone_freq_hz, ton.din_kt_db, ton.aures_tu
-        );
-        if let Some(ref t) = tv_res {
-            println!(
-                "  Time-varying loudness: N5 = {:.2} sone, N50 = {:.2} sone, N_max = {:.2} sone",
-                t.n5, t.n50, t.n_max
-            );
-        }
-        if let Some(ref e) = ep_res {
-            println!(
-                "  EPNL:        {:.2} EPNdB (PNLTM = {:.2} PNdB, D = {:.2} dB)",
-                e.epnl_epndb, e.pnltm, e.duration_corr_d
-            );
         }
     }
 }

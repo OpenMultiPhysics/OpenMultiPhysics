@@ -792,7 +792,7 @@ pub(super) fn post_structural(c: &Ctx, a: &Json) -> Result<String, String> {
     }
 }
 
-fn extract_acoustic_signal(r: &CaseResult, filter: Option<&str>) -> Result<(Vec<f64>, f64, String), String> {
+pub(super) fn extract_acoustic_signal(r: &CaseResult, filter: Option<&str>) -> Result<(Vec<f64>, f64, String), String> {
     let q = filter.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
 
     // 1. Prefer high-rate step-recorded acoustic tracks (`r.audio`).
@@ -880,6 +880,47 @@ fn resample_channel_to_len(r: &CaseResult, filter: &str, target_len: usize, to_r
     Ok(out)
 }
 
+/// The acoustic field incidence of the `field` argument (`free`, the default, or `diffuse`).
+pub(super) fn field_of(a: &Json) -> Result<FieldType, String> {
+    match norm(s_arg(a, "field").unwrap_or("free")).as_str() {
+        "free" => Ok(FieldType::Free),
+        "diffuse" => Ok(FieldType::Diffuse),
+        other => Err(format!("unknown field '{other}'; use free or diffuse")),
+    }
+}
+
+/// The scalar metrics of one acoustic signal: equivalent levels, ISO 532-1 loudness, sharpness, roughness, fluctuation
+/// strength, tonality and, on request, time-varying loudness and EPNL. Shared by `analyze_psychoacoustics` (JSON) and
+/// `psycho_report` (the text of `omp-cli psycho`).
+pub(super) struct PsychoMetrics {
+    pub laeq: f64,
+    pub lceq: f64,
+    pub lzeq: f64,
+    pub loud: crate::psychoacoustics::LoudnessResult,
+    pub sharp: f64,
+    pub rough: f64,
+    pub fluc: f64,
+    pub ton: crate::psychoacoustics::TonalityResult,
+    pub tv: Option<crate::psychoacoustics::TimeVaryingLoudnessResult>,
+    pub ep: Option<crate::psychoacoustics::EpnlResult>,
+}
+
+pub(super) fn psycho_metrics(samples: &[f64], fs: f64, field: FieldType, tv: bool, epnl: bool) -> PsychoMetrics {
+    let loud = zwicker_loudness(samples, fs, field);
+    PsychoMetrics {
+        laeq: equivalent_level(samples, fs, Weighting::A),
+        lceq: equivalent_level(samples, fs, Weighting::C),
+        lzeq: equivalent_level(samples, fs, Weighting::Z),
+        sharp: sharpness_from_specific(&loud.specific_loudness),
+        rough: roughness(samples, fs),
+        fluc: fluctuation_strength(samples, fs),
+        ton: analyze_tonality(samples, fs),
+        tv: tv.then(|| loudness_time_varying(samples, fs, field)),
+        ep: epnl.then(|| compute_epnl(samples, fs, 0.5)),
+        loud,
+    }
+}
+
 pub(super) fn analyze_psychoacoustics(c: &Ctx, a: &Json) -> Result<String, String> {
     let ci = u_arg(a, "case")?;
     let r = crate::export::select_case(c.results, ci)?;
@@ -887,20 +928,11 @@ pub(super) fn analyze_psychoacoustics(c: &Ctx, a: &Json) -> Result<String, Strin
     if samples.len() < 16 {
         return Err(format!("signal '{label}' is too short ({} samples)", samples.len()));
     }
-    let field = match norm(s_arg(a, "field").unwrap_or("free")).as_str() {
-        "free" => FieldType::Free,
-        "diffuse" => FieldType::Diffuse,
-        other => return Err(format!("unknown field '{other}'; use free or diffuse")),
-    };
-
-    let laeq = equivalent_level(&samples, fs, Weighting::A);
-    let lceq = equivalent_level(&samples, fs, Weighting::C);
-    let lzeq = equivalent_level(&samples, fs, Weighting::Z);
-    let loud = zwicker_loudness(&samples, fs, field);
-    let sharp = sharpness_from_specific(&loud.specific_loudness);
-    let rough = roughness(&samples, fs);
-    let fluc = fluctuation_strength(&samples, fs);
-    let ton = analyze_tonality(&samples, fs);
+    let field = field_of(a)?;
+    let want_tv = b_arg(a, "time_varying")?.unwrap_or(false);
+    let want_epnl = b_arg(a, "epnl")?.unwrap_or(false);
+    let PsychoMetrics { laeq, lceq, lzeq, loud, sharp, rough, fluc, ton, tv, ep } =
+        psycho_metrics(&samples, fs, field, want_tv, want_epnl);
 
     let mut out = Map::new();
     out.insert("case".into(), json!(r.case));
@@ -930,8 +962,7 @@ pub(super) fn analyze_psychoacoustics(c: &Ctx, a: &Json) -> Result<String, Strin
         }),
     );
 
-    if b_arg(a, "time_varying")?.unwrap_or(false) {
-        let tv = loudness_time_varying(&samples, fs, field);
+    if let Some(tv) = tv {
         out.insert(
             "time_varying_loudness".into(),
             json!({
@@ -943,8 +974,7 @@ pub(super) fn analyze_psychoacoustics(c: &Ctx, a: &Json) -> Result<String, Strin
         );
     }
 
-    if b_arg(a, "epnl")?.unwrap_or(false) {
-        let ep = compute_epnl(&samples, fs, 0.5);
+    if let Some(ep) = ep {
         out.insert(
             "epnl".into(),
             json!({

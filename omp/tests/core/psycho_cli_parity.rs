@@ -57,10 +57,11 @@ fn channel_field_and_the_extra_metrics_change_the_text() {
 }
 
 #[test]
-fn json_form_has_the_flat_keys_and_prints_nothing_on_stderr() {
+fn json_form_has_the_flat_keys() {
     let o = run(&["psycho", "el_rc_step", "--json", "--tv", "--epnl", "--channel", "voltage"]);
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
-    assert_eq!(o.stderr, "", "the JSON form is quiet");
+    // the note about the study that was run is on stderr in every form
+    assert!(o.stderr.contains("running study (1 case(s))"), "{}", o.stderr);
     let v: serde_json::Value = serde_json::from_str(&o.stdout).expect("JSON");
     assert_eq!(v["case"], 0);
     assert_eq!(v["channel"], "V1 | voltage [V]");
@@ -82,28 +83,39 @@ fn json_form_has_the_flat_keys_and_prints_nothing_on_stderr() {
 }
 
 #[test]
-fn bad_input_fails_with_the_reason_on_stderr() {
+fn bad_input_fails_with_the_reason_on_stderr_and_the_table_exit_code() {
     let o = run(&["psycho", "el_rc_step", "--field", "bad"]);
     assert_eq!(o.code, 1, "{}", o.stderr);
-    assert!(o.stderr.contains("error: unknown --field 'bad' (use free or diffuse)"), "{}", o.stderr);
+    assert!(o.stderr.contains("error: unknown field 'bad'; use free or diffuse"), "{}", o.stderr);
 
     let o = run(&["psycho", "el_rc_step", "--channel", "nonexistent"]);
     assert_eq!(o.code, 1, "{}", o.stderr);
-    assert!(o.stderr.contains("error: no matching acoustic channel in case 0"), "{}", o.stderr);
+    assert!(o.stderr.contains("error: no matching acoustic channel (available: V1 | voltage [V]"), "{}", o.stderr);
 
+    // a case outside the model is refused before the study runs
     let o = run(&["psycho", "el_rc_step", "--case", "7"]);
-    assert_eq!(o.code, 1, "{}", o.stderr);
-    assert!(o.stderr.contains("error: no results for case 7 (available cases: 0)"), "{}", o.stderr);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("--case needs a case number 0..0"), "{}", o.stderr);
 
     let o = run(&["psycho", "no_such_model.json"]);
-    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert_eq!(o.code, 3, "{}", o.stderr);
     assert!(o.stderr.contains("cannot load 'no_such_model.json'"), "{}", o.stderr);
 
     let o = run(&["psycho", "el_rc_step", "--bogus"]);
-    assert_eq!(o.code, 1, "{}", o.stderr);
-    assert!(o.stderr.contains("unknown option '--bogus'") && o.stderr.contains("usage: omp-cli psycho"), "{}", o.stderr);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("unknown option '--bogus'"), "{}", o.stderr);
 
     let o = run(&["psycho"]);
-    assert_eq!(o.code, 1, "{}", o.stderr);
-    assert!(o.stderr.contains("usage: omp-cli psycho"), "{}", o.stderr);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("give the model"), "{}", o.stderr);
+}
+
+#[test]
+fn the_command_is_the_alias_of_an_operation_that_is_callable_but_not_listed() {
+    assert!(!omp::mcp::tools::tool_defs().iter().any(|t| t.name == "psycho_report"));
+    assert!(omp::mcp::tools::registry().callable_defs().iter().any(|t| t.name == "psycho_report"));
+    assert!(omp::mcp::tools::registry().alias("psycho").is_some());
+    let help = run(&["psycho", "--help"]);
+    assert_eq!(help.code, 0);
+    assert!(help.stdout.contains("usage: omp-cli psycho") && help.stdout.contains("channel"), "{}", help.stdout);
 }

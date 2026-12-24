@@ -3748,12 +3748,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defs_registers_four_tools_with_valid_schemas() {
+    fn defs_registers_five_tools_with_valid_schemas() {
         let ds = entries();
         let names: Vec<&str> = ds.iter().map(|d| d.def.name).collect();
         assert_eq!(
             names,
-            vec!["define_implicit_geometry", "check_implicit_dfm", "run_topopt_workflow", "export_implicit_cad",]
+            vec![
+                "define_implicit_geometry",
+                "check_implicit_dfm",
+                "run_topopt_workflow",
+                "export_implicit_cad",
+                "promote_topopt_result",
+            ]
         );
         for d in &ds {
             let mcp = d.def.mcp();

@@ -240,6 +240,7 @@ const NOT_NAMES: &[&str] = &[
     // phrases and helpers in prose, not tool names
     "add_1d",
     "add_2d",
+    "add_3d",
     "add_builtin",
     "add_contact_sensors",
     "add_custom",

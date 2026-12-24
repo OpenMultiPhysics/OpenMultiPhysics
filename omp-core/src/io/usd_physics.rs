@@ -481,7 +481,7 @@ fn eval_param_fn(proj: &crate::model::Project, comp: &crate::model::Component, k
 }
 
 #[derive(Clone, Debug)]
-enum ColliderShape {
+pub enum ColliderShape {
     Cube { center: [f64; 3], size: [f64; 3], rot: [f64; 4] },
     Sphere { center: [f64; 3], radius: f64 },
     Cylinder { center: [f64; 3], radius: f64, height: f64, axis: &'static str, rot: [f64; 4] },
@@ -578,7 +578,7 @@ fn world_aabb(
     (lo, hi)
 }
 
-fn collider_world_aabb(pos: [f64; 3], quat: [f64; 4], shape: Option<&ColliderShape>) -> ([f64; 3], [f64; 3]) {
+pub fn collider_world_aabb(pos: [f64; 3], quat: [f64; 4], shape: Option<&ColliderShape>) -> ([f64; 3], [f64; 3]) {
     let Some(shape) = shape else {
         return (pos, pos);
     };

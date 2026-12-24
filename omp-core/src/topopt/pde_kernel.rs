@@ -2846,7 +2846,7 @@ mod tests {
             let n = p.node_idx_3d(p.nx, iy, p.nz);
             load2[3 * n + 1] = 1.0 / (ny + 1) as f64;
         }
-        let am = LangelaarAmFilter::new_3d(p.nx, p.ny, p.nz, super::mma::BuildDirection::PosZ).unwrap();
+        let am = LangelaarAmFilter::new_3d(p.nx, p.ny, p.nz, crate::topopt::BuildDirection::PosZ).unwrap();
         let cfg = TopOptConfig {
             primary_load_weight: Some(1.0),
             extra_loads: vec![(load2, 0.7)],

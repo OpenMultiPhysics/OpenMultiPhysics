@@ -2557,6 +2557,7 @@ mod tests {
 
     #[test]
     fn collider_world_aabb_transforms_local_center_and_rotation() {
+        use omp_core::io::usd_physics::{ColliderShape, collider_world_aabb};
         // Box of size (2, 0.2, 0.2) offset by local center (1, 0, 0), rotated +90 deg about Z in body frame.
         let rot_z90 = crate::assemble::euler_quat([0.0, 0.0, 90.0]);
         let shape = ColliderShape::Cube { center: [1.0, 0.0, 0.0], size: [2.0, 0.2, 0.2], rot: rot_z90 };

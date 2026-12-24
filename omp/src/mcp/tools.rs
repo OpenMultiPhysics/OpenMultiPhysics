@@ -165,6 +165,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::trace::entries,
     super::topopt::entries,
     omp_core::ops::job::entries,
+    super::sessions::entries,
     // callable by name and through omp_call, not on the tool list
     super::environment::entries,
     // command-line-only operations come after every MCP tool
@@ -191,6 +192,35 @@ pub fn registry() -> &'static Registry {
 /// All tools, with their JSON schemas.
 pub fn tool_defs() -> &'static [ToolDef] {
     registry().mcp_defs()
+}
+
+static SCHEMA_ENVELOPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lists the reserved arguments `session` and `background` in the input schemas of `tools/list` (`omp-mcp
+/// --schema-envelope`). Off by default: they are accepted by every tool but cost about 8 % more eager schema text.
+pub fn set_schema_envelope(on: bool) {
+    SCHEMA_ENVELOPE.store(on, Ordering::Relaxed);
+}
+
+/// The `tools/list` entry of a tool, with the reserved arguments when [`set_schema_envelope`] asked for them.
+pub fn list_entry(d: &ToolDef) -> Json {
+    list_entry_with(d, SCHEMA_ENVELOPE.load(Ordering::Relaxed))
+}
+
+/// [`list_entry`] with the choice given.
+pub fn list_entry_with(d: &ToolDef, with_envelope: bool) -> Json {
+    let mut j = d.mcp();
+    if with_envelope
+        && let Some(props) = j["inputSchema"].get_mut("properties").and_then(Json::as_object_mut)
+    {
+        if !ignores_session(d.name) {
+            props.entry("session").or_insert(json!({"type": "string", "description": "named model session to work on (open_session returns its id); default: the default model"}));
+        }
+        if registry().background_ops().contains(&d.name) {
+            props.entry("background").or_insert(json!({"type": "boolean", "description": "true: start as a background job and return its id at once (job_status, job_result, job_cancel)"}));
+        }
+    }
+    j
 }
 
 pub fn tool_def(name: &str) -> Option<&'static ToolDef> {
@@ -619,29 +649,84 @@ impl Access for SharedAccess {
     fn session_id(&self) -> usize {
         self.0.session_id()
     }
+
+    fn extensions(&self) -> Option<Arc<omp_core::ops::Extensions>> {
+        self.0.extensions()
+    }
+
+    fn hub(&self) -> Option<Arc<omp_core::ops::session::Hub>> {
+        self.0.hub()
+    }
+
+    fn session_name(&self) -> String {
+        self.0.session_name()
+    }
 }
 
-/// Runs a tool and returns its text result, or the error text. Model edits go through `acc`.
+/// Operations that never work on a model of a session: they ignore the `session` argument (the session tools take the id as
+/// an explicit argument, the job tools read the table of the process, `environment` reads the machine, the trace tools one
+/// trace per process).
+fn ignores_session(name: &str) -> bool {
+    name.starts_with("job_") || name.starts_with("trace_") || name == "environment" || name.ends_with("_session") || name == "list_sessions"
+}
+
+/// Runs a tool and returns its text result, or the error text. Model edits go through `acc`. A call with the reserved
+/// argument `session` runs on that named session of the process (see [`omp_core::ops::session::Hub`]) instead of `acc`.
 pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let reg = registry();
     let prep = reg.prepare(name, args).map_err(|e| e.message)?;
-    if prep.envelope.session.is_some() {
-        return Err("the argument 'session' is not available in this version; leave it out".into());
-    }
     let def = &reg.defs()[prep.idx];
     let disp = reg.meta(prep.idx);
     if disp.cli_only {
         return Err(format!("'{}' is available on the command line only (omp-cli call {})", def.name, def.name));
     }
+    let routed: Option<(Local, String)> = match prep.envelope.session.as_deref() {
+        Some(key) if !ignores_session(def.name) => {
+            let Some(hub) = acc.hub() else {
+                return Err(format!(
+                    "named sessions are not available on this connection (the app's open model is the only one here); leave 'session' out or use omp-mcp --headless"
+                ));
+            };
+            let local = hub.get(key)?;
+            let label = hub_label(&hub, key);
+            Some((local, label))
+        }
+        _ => None,
+    };
+    let target: &dyn Access = match &routed {
+        Some((l, _)) => l,
+        None => acc,
+    };
     if prep.envelope.background == Some(true) {
-        return start_background(acc, prep.idx, prep.args);
+        return start_background(target, prep.idx, prep.args);
     }
     // a job of this session holds the model: refuse what would change or run it
-    if let Some(why) = busy_refusal(acc, def.name, def.effect) {
+    if let Some(why) = busy_refusal(target, def.name, def.effect) {
         return Err(why);
     }
     let args = prep.args;
-    invoke_traced(acc, prep.idx, &args, || reg.invoke(prep.idx, acc, &args, cancel))
+    let out = invoke_traced(target, prep.idx, &args, || reg.invoke(prep.idx, target, &args, cancel));
+    // with more than one session open the reply says which one it came from (an agent that forgot the argument would
+    // otherwise edit the default model unnoticed)
+    let marks = def.name == "model_summary" || matches!(def.effect, Effect::Edits | Effect::Replaces | Effect::Runs);
+    match (out, marks) {
+        (Ok(t), true) => {
+            let line = match &routed {
+                Some((_, label)) => Some(label.clone()),
+                None => acc.hub().filter(|h| h.count() > 0).map(|_| "default".to_string()),
+            };
+            Ok(match line {
+                Some(l) if !ignores_session(def.name) => format!("session: {l}\n{t}"),
+                _ => t,
+            })
+        }
+        (o, _) => o,
+    }
+}
+
+/// `s_k3f9qa` or `s_k3f9qa (name)` for the reply line of a call on a named session.
+fn hub_label(hub: &omp_core::ops::session::Hub, key: &str) -> String {
+    hub.label_of(key).unwrap_or_else(|| key.to_string())
 }
 
 /// The refusal of a foreground call while a job of the session of `acc` is queued or running: only calls that edit,
@@ -650,7 +735,10 @@ fn busy_refusal(acc: &dyn Access, name: &str, effect: Effect) -> Option<String> 
     if name.starts_with("job_") || !matches!(effect, Effect::Edits | Effect::Replaces | Effect::Runs) {
         return None;
     }
-    omp_core::ops::job::busy_error(omp_core::ops::job::global(), acc.session_id())
+    // the copy that `fork_default` offers is a copy of the default model, so only a busy default model is told about it
+    let named = !acc.session_name().is_empty();
+    let why = omp_core::ops::job::busy_error(omp_core::ops::job::global(), acc.session_id(), !named && acc.hub().is_some())?;
+    Some(if named { format!("{why}; the other sessions and the default model are not affected") } else { why })
 }
 
 /// Starts operation `idx` as a job on the session of `acc` and returns the reply with the job id.
@@ -666,11 +754,12 @@ fn start_background(acc: &dyn Access, idx: usize, args: Json) -> Result<String, 
     // the job thread records into the trace that is active now
     let trace = super::trace::active_trace_id();
     let owner = acc.session_id();
+    let session = acc.session_name();
     let runner: omp_core::ops::job::JobRunner = Box::new(move |ctl| {
         let _guard = trace.map(|tid| super::trace::enter_thread_trace(tid, None));
         invoke_traced(handle.as_ref(), idx, &args, || handler.invoke_ctl(handle.as_ref(), name, &args, effect, ctl))
     });
-    let id = omp_core::ops::job::global().submit(name, owner, runner)?;
+    let id = omp_core::ops::job::global().submit_in(name, owner, &session, runner)?;
     Ok(format!(
         "job {id} started: {name}. Poll with job_status {{job:\"{id}\"}}; result with job_result {{job:\"{id}\", wait_s:30}}; stop with job_cancel {{job:\"{id}\"}}. The model is busy until it ends: edits and runs are refused meanwhile."
     ))

@@ -30,6 +30,7 @@ mod platform;
 mod post_tools;
 pub mod prompt;
 mod render;
+mod sessions;
 pub mod schema_macro;
 pub mod server;
 pub mod setup;

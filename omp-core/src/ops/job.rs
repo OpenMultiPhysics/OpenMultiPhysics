@@ -102,6 +102,8 @@ struct Job {
     cancel_requested: bool,
     /// the model session the job works on
     owner: usize,
+    /// name of that session ("" for the default one), shown in the listings
+    session: String,
     /// the server loop whose call started the job (0: none), so that a loop that ends stops only its own jobs
     origin: u64,
     /// order of finishing (eviction drops the smallest first)
@@ -264,6 +266,11 @@ impl JobTable {
 
     /// Starts `runner` as a job of operation `tool` on the model session `owner` (or queues it) and returns its id.
     pub fn submit(&self, tool: &str, owner: usize, runner: JobRunner) -> Result<String, String> {
+        self.submit_in(tool, owner, "", runner)
+    }
+
+    /// [`JobTable::submit`] for a session with a name (shown in `job_status`).
+    pub fn submit_in(&self, tool: &str, owner: usize, session: &str, runner: JobRunner) -> Result<String, String> {
         let sh = &self.shared;
         let (id, start) = {
             let mut g = sh.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,6 +300,7 @@ impl JobTable {
                 cancel: cancel.clone(),
                 cancel_requested: false,
                 owner,
+                session: session.to_string(),
                 origin: ORIGIN.with(|o| o.get()),
                 done_seq: 0,
                 runner: None,
@@ -324,6 +332,7 @@ impl JobTable {
     fn describe(j: &Job) -> String {
         let now = Instant::now();
         let mut s = format!("job {}: {}, {}", j.id, j.tool, j.state.word());
+        let session = if j.session.is_empty() { "default" } else { j.session.as_str() };
         match (j.started, j.finished) {
             (Some(a), Some(b)) => s += &format!(", ran {}", secs(b.duration_since(a))),
             (Some(a), None) => s += &format!(", {} elapsed", secs(now.duration_since(a))),
@@ -331,6 +340,7 @@ impl JobTable {
             (None, None) => s += &format!(", waiting for {}", secs(now.duration_since(j.submitted))),
         }
         s.push('\n');
+        s += &format!("  session: {session}\n");
         match (&j.progress, j.state) {
             (Some((f, m)), JobState::Running) => {
                 s += &format!("  progress: {:.0} %{}\n", f * 100.0, if m.is_empty() { String::new() } else { format!(" ({m})") })
@@ -383,7 +393,7 @@ impl JobTable {
             None if g.jobs.is_empty() => Ok("no jobs".to_string()),
             None => {
                 let now = Instant::now();
-                let mut s = String::from("job   operation                state       time\n");
+                let mut s = String::from("job   operation                state       time         session\n");
                 for j in &g.jobs {
                     let t = match (j.started, j.finished) {
                         (Some(a), Some(b)) => secs(b.duration_since(a)),
@@ -391,7 +401,8 @@ impl JobTable {
                         (None, Some(_)) => "never started".to_string(),
                         (None, None) => format!("waiting {}", secs(now.duration_since(j.submitted))),
                     };
-                    s += &format!("{:<5} {:<24} {:<11} {t}\n", j.id, j.tool, j.state.word());
+                    let session = if j.session.is_empty() { "default" } else { j.session.as_str() };
+                    s += &format!("{:<5} {:<24} {:<11} {:<12} {session}\n", j.id, j.tool, j.state.word(), t);
                 }
                 Ok(s)
             }
@@ -566,11 +577,16 @@ pub fn global() -> &'static JobTable {
 
 /// The error a foreground call gets while a job of its session is queued or running: that call would change or run the
 /// model the job works on.
-pub fn busy_error(table: &JobTable, owner: usize) -> Option<String> {
+pub fn busy_error(table: &JobTable, owner: usize, sessions_available: bool) -> Option<String> {
     let (id, tool, state) = table.active_for(owner)?;
     let is = if state == JobState::Queued { "queued" } else { "running" };
     Some(format!(
-        "job {id} ({tool}) is {is} on this model; wait for it (job_result {{job: '{id}', wait_s: 60}}) or stop it (job_cancel {{job: '{id}'}}) before changing or running the model"
+        "job {id} ({tool}) is {is} on this model; wait for it (job_result {{job: '{id}', wait_s: 60}}) or stop it (job_cancel {{job: '{id}'}}) before changing or running the model{}",
+        if sessions_available {
+            "; or keep working on a copy: open_session {fork_default: true}, then pass the id it returns as 'session'"
+        } else {
+            ""
+        }
     ))
 }
 

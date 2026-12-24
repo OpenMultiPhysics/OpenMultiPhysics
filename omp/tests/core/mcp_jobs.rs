@@ -11,14 +11,12 @@ use omp::mcp::tools::Local;
 use omp_core::ops::job::{JobLimits, JobRunner, JobTable};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The tests that start jobs on the table of this process hold this: with one job running at a time, two of them would
-/// queue behind each other and their waits would depend on the order the tests run in.
+/// The tests that start jobs on the table of this process hold the guard that the other test files use too.
 fn table_guard() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    crate::common::job_table_guard()
 }
 
 /// A 100 V, 50 Hz sine across a 10 ohm resistor; `t_end` sets how long the run takes.
@@ -157,7 +155,7 @@ fn operations_that_cannot_run_in_the_background_refuse_it() {
     let l = sine_model(0.1);
     let e = call(&l, "model_summary", json!({"background": true})).unwrap_err();
     assert!(e.contains("cannot run in the background") && e.contains("run_study"), "{e}");
-    // `background: false` is the plain call; the reserved `session` stays unavailable
+    // `background: false` is the plain call; an unknown `session` is refused
     assert!(!ok(&l, "model_summary", json!({"background": false})).is_empty());
     assert!(call(&l, "model_summary", json!({"session": "a"})).is_err());
     // a one-shot command cannot hold a job

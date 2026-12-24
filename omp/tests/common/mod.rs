@@ -1294,9 +1294,9 @@ pub mod model_check {
     }
 }
 
-/// Held by a test for as long as it uses the PCB tools: they keep one board for the whole process, so two tests
-/// that import boards at the same time would read each other's board.
-pub fn pcb_session_guard() -> std::sync::MutexGuard<'static, ()> {
+/// Held by a test that starts jobs on the table of the process: one job runs at a time, so two such tests would queue
+/// behind each other and their waits would depend on the order the tests run in.
+pub fn job_table_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

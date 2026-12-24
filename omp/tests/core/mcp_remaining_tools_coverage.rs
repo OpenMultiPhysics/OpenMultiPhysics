@@ -29,7 +29,7 @@
 //!   coincident with anti-parallel normals (`dot = -1`).
 
 use crate::common::mcp::{call, json_of, ok};
-use crate::common::{measure, pcb_session_guard, rel};
+use crate::common::{measure, rel};
 use omp::mcp::tools::Local;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -273,7 +273,6 @@ fn hammerstad_jensen(w: f64, h: f64, t: f64, er: f64) -> (f64, f64) {
 ///   tool's mesh error).
 #[test]
 fn pcb_l1_cross_section_matches_microstrip_closed_form() {
-    let _board = pcb_session_guard();
     let l = Local::new();
     json_of(&l, "import_pcb", json!({"kicad_text": MINIMAL_KICAD8_PCB}));
     let kpis = json_of(&l, "pcb_kpis", json!({"fidelity": "L1"}));
@@ -298,7 +297,6 @@ fn pcb_l1_cross_section_matches_microstrip_closed_form() {
 
 #[test]
 fn pcb_kpis_optimize_pcb_and_export_pcb_changes_workflow() {
-    let _board = pcb_session_guard();
     let dir = temp_dir("pcb");
     let out_pcb = dir.join("patched.kicad_pcb");
     let l = Local::new();

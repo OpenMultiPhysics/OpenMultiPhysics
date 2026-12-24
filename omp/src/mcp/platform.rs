@@ -16,7 +16,7 @@ use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// A trained reduced-order model, as the tools use it (see [`ext::rom_train`]).
 pub trait RomHandle: Send + Sync {
@@ -156,9 +156,9 @@ mod ext {
 
 type RomStore = Mutex<BTreeMap<String, Arc<dyn RomHandle>>>;
 
-fn roms() -> &'static RomStore {
-    static R: OnceLock<RomStore> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(BTreeMap::new()))
+/// The stored reduced-order models of the session behind `acc` (each model session has its own).
+fn roms(acc: &dyn Access) -> Arc<RomStore> {
+    omp_core::ops::extensions_of(acc).get::<RomStore>()
 }
 
 /// Tool registrations contributed to [`super::tools::tool_defs`].
@@ -209,7 +209,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             train_rom,
         ),
-        ToolEntry::direct_args(
+        ToolEntry::direct_access(
             "predict_rom",
             ReadOnly,
             "Evaluate a trained ROM at a parameter point (milliseconds, no physics run). Returns the outputs and, when the ROM provides it, their standard deviation; warns when the point is outside the training bounds. ROM predictions are not simulation results: confirm a chosen design with run_study or promote_and_verify.",
@@ -242,7 +242,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             train_field_rom,
         ),
-        ToolEntry::direct_args(
+        ToolEntry::direct_access(
             "save_rom",
             Files,
             "Write a ROM trained with train_rom / train_field_rom to a .omprom file (gzip JSON). The file loads in a ctl_rom block (attribute 'file') and in the ROM explorer of the app. Give a path ending in .omprom (a path ending in .json writes plain JSON; without extension .omprom is appended).",
@@ -252,7 +252,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             save_rom,
         ),
-        ToolEntry::direct_args(
+        ToolEntry::direct_access(
             "export_rom",
             Files,
             "Export the POD decoder of a ROM (field = mean + Φ a, with the POD coefficients a [rank values] as input) as an embeddable model: 'c99' (one self-contained header, static arrays and an allocation-free {prefix}_decode function) or 'onnx' (ONNX graph with one Gemm, input 'a', output 'field'). Only the decoder is exported: the regression from the case parameters to a stays in the .omprom file (save_rom), so a runtime that must map parameters to coefficients keeps the .omprom (ctl_rom) or fits its own map.",
@@ -817,14 +817,15 @@ fn train_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
         d.param_names.join(", "),
         rom.bounds()
     );
-    roms().lock().unwrap_or_else(|e| e.into_inner()).insert(name, rom);
+    roms(acc).lock().unwrap_or_else(|e| e.into_inner()).insert(name, rom);
     Ok(msg)
 }
 
-fn predict_rom(a: &Json) -> Result<String, String> {
+fn predict_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").ok_or("'name' is required")?;
     let rom = {
-        let g = roms().lock().unwrap_or_else(|e| e.into_inner());
+        let store = roms(acc);
+        let g = store.lock().unwrap_or_else(|e| e.into_inner());
         g.get(name).cloned().ok_or_else(|| {
             format!(
                 "no ROM '{name}'; trained ROMs: {}",
@@ -1029,7 +1030,7 @@ fn train_field_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
             }),
         )?;
         let handle = slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("training produced no dynamic ROM")?;
-        roms().lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), Arc::new(handle));
+        roms(acc).lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), Arc::new(handle));
         return Ok(format!(
             "dynamic ROM '{name}' trained ({})\nnext: predict_rom (evaluate at t and inputs), save_rom (.omprom), export_rom (c99 / onnx step)\n",
             info.as_str().unwrap_or("")
@@ -1067,15 +1068,16 @@ fn train_field_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
         }),
     )?;
     let rom = slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("training produced no ROM")?;
-    roms().lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), Arc::new(rom));
+    roms(acc).lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), Arc::new(rom));
     Ok(format!(
         "field ROM '{name}' trained on {}\nnext: predict_rom (summary of a predicted field), save_rom (.omprom for ctl_rom and the ROM explorer), export_rom (c99 / onnx decoder)\n",
         info.as_str().unwrap_or("")
     ))
 }
 
-fn stored_rom(name: &str) -> Result<Arc<dyn RomHandle>, String> {
-    let g = roms().lock().unwrap_or_else(|e| e.into_inner());
+fn stored_rom(acc: &dyn Access, name: &str) -> Result<Arc<dyn RomHandle>, String> {
+    let store = roms(acc);
+    let g = store.lock().unwrap_or_else(|e| e.into_inner());
     g.get(name).cloned().ok_or_else(|| {
         format!(
             "no ROM '{name}'; trained ROMs: {}",
@@ -1088,10 +1090,10 @@ fn stored_rom(name: &str) -> Result<Arc<dyn RomHandle>, String> {
     })
 }
 
-fn save_rom(a: &Json) -> Result<String, String> {
+fn save_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").ok_or("'name' is required")?;
     let raw = s_arg(a, "path").ok_or("'path' is required (a .omprom file)")?;
-    let rom = stored_rom(name)?;
+    let rom = stored_rom(acc, name)?;
     let mut path = PathBuf::from(raw);
     if path.extension().is_none() {
         path.set_extension("omprom");
@@ -1119,10 +1121,10 @@ fn save_rom(a: &Json) -> Result<String, String> {
     Err("this ROM cannot be saved".into())
 }
 
-fn export_rom(a: &Json) -> Result<String, String> {
+fn export_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let name = s_arg(a, "name").ok_or("'name' is required")?;
     let raw = s_arg(a, "path").ok_or("'path' is required")?;
-    let rom = stored_rom(name)?;
+    let rom = stored_rom(acc, name)?;
     let format = s_arg(a, "format").ok_or("'format' is required: c99 or onnx")?.trim().to_ascii_lowercase();
     let path = PathBuf::from(raw);
     let (bytes, desc): (Vec<u8>, String) = if let Some(f) = rom.field() {

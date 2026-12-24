@@ -45,6 +45,7 @@ mod mcp_remaining_tools_coverage;
 mod mcp_render_report;
 mod mcp_results_summary;
 mod mcp_server_protocol;
+mod mcp_sessions;
 mod mcp_subassembly_tools;
 mod mcp_tool_names_are_stable;
 mod mcp_tools;

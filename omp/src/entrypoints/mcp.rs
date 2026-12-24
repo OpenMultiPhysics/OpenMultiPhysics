@@ -14,7 +14,7 @@ pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --compact         expose core tools with compact schemas + omp_help/omp_call (fits <16 KB eager MCP budgets)\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_MCP_COMPACT, OMP_CONFIG_DIR"
+            "omp-mcp: OpenMultiPhysics MCP server (stdio)\n\n  --headless        never connect to the running app; work on an in-memory model\n  --compact         expose core tools with compact schemas + omp_help/omp_call (fits <16 KB eager MCP budgets)\n  --connect PORT    connect to the app's MCP endpoint on this port (default: found automatically)\n  --schema-envelope list the reserved arguments `session` and `background` in the tool schemas (hidden by default)\n  --print-config    print setup instructions for MCP clients\n  --version\n\nEnvironment: OMP_MCP_PORT, OMP_MCP_TOKEN, OMP_MCP_COMPACT, OMP_CONFIG_DIR"
         );
         return;
     }
@@ -27,6 +27,7 @@ pub fn main() {
         return;
     }
     let headless = args.iter().any(|a| a == "--headless");
+    crate::mcp::tools::set_schema_envelope(args.iter().any(|a| a == "--schema-envelope"));
     let compact = args.iter().any(|a| a == "--compact")
         || std::env::var("OMP_MCP_COMPACT").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let explicit = args.iter().position(|a| a == "--connect").and_then(|i| args.get(i + 1)).map(|v| {

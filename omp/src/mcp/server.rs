@@ -264,7 +264,7 @@ fn handle_sync(msg: &Json, backend: &dyn Backend, compact: bool) -> Option<Json>
             let list = if compact {
                 compact_tool_list()
             } else {
-                tools::tool_defs().iter().map(|d| d.mcp()).collect::<Vec<_>>()
+                tools::tool_defs().iter().map(tools::list_entry).collect::<Vec<_>>()
             };
             result(id, json!({"tools": list}))
         }

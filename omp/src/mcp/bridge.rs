@@ -164,6 +164,20 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_
     if tool == "__ping" {
         return reply(&mut stream, json!({"ok": true, "text": "OpenMultiPhysics"}));
     }
+    // the open model as JSON, for `open_session { fork_default }` of a server that is connected to this app
+    if tool == "__model_json" {
+        let r = access.edit(
+            "model copy",
+            Box::new(|c| serde_json::to_string(&*c.project).map(Json::String).map_err(|e| e.to_string())),
+        );
+        return reply(
+            &mut stream,
+            match r {
+                Ok(t) => json!({"ok": true, "text": t.as_str().unwrap_or("")}),
+                Err(e) => json!({"ok": false, "error": e}),
+            },
+        );
+    }
     let args = req.get("args").cloned().unwrap_or(Json::Null);
 
     // If no in-app assistant trace is active, lazily start/reuse a bridge session trace for external MCP clients
@@ -368,8 +382,28 @@ impl Backend for Auto {
     fn call(&self, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
         // calls are not interleaved between the app and the local session
         // (the job tools only read the table of jobs: a wait for a running job must not hold up the other calls)
-        let _g = (!name.starts_with("job_")).then(|| self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+        // calls that carry `session`, and the session tools, work on the sessions of this process: they never reach the app
+        let own_session = args.get("session").and_then(Json::as_str).is_some_and(|s| !s.trim().is_empty())
+            || matches!(name, "open_session" | "list_sessions" | "close_session");
+        let _g = (!name.starts_with("job_") && !own_session).then(|| self.lock.lock().unwrap_or_else(|e| e.into_inner()));
         let mut note = None;
+        if own_session {
+            // sessions are always in-memory models of this process (the default one stays what it was)
+            if name == "open_session" && args.get("fork_default").and_then(Json::as_bool) == Some(true) && !self.headless {
+                if let Some((port, token)) = self.target() {
+                    match call_remote(port, &token, "__model_json", &Json::Null, cancel) {
+                        Ok(text) => {
+                            let project: crate::model::Project = serde_json::from_str(&text)
+                                .map_err(|e| format!("the app's model could not be read: {e}"))?;
+                            return super::sessions::open_session_with(&self.local.0, args, Some((project, None)));
+                        }
+                        Err(CallError::Failed(e)) => return Err(e),
+                        Err(CallError::NotRunning(_)) => {}
+                    }
+                }
+            }
+            return self.local.call(name, args, cancel);
+        }
         if !self.headless {
             match self.target() {
                 Some((port, token)) => match call_remote(port, &token, name, args, cancel) {

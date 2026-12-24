@@ -6,7 +6,7 @@
 //! synthetic reference boards) are stored in an in-memory session with an incremental
 //! [`crate::pcb::PcbCache`] so repeated L0/L1 evaluations reuse unchanged geometry hashes.
 
-use super::tools::{Ctx, Effect, ToolEntry, arg, b_arg, f_arg, s_arg, u_arg};
+use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, f_arg, s_arg, u_arg};
 use crate::pcb::board::BoardModel;
 use crate::pcb::cavity::CavitySpec;
 use crate::pcb::intent::{BoardType, DesignIntent};
@@ -18,7 +18,7 @@ use crate::pcb::si_pi::{PdnAcProblem, PdnDecap};
 use crate::pcb::{EvalOptions, EvalReport, Fidelity, PcbCache, evaluate_pcb, explain_kpi};
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct PcbSession {
@@ -30,16 +30,16 @@ struct PcbSession {
     last_eval: Option<EvalReport>,
 }
 
-fn session() -> &'static Mutex<PcbSession> {
-    static S: OnceLock<Mutex<PcbSession>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(PcbSession::default()))
+/// The PCB board of the session behind `acc` (each model session has its own).
+fn pcb_state(acc: &dyn Access) -> Arc<Mutex<PcbSession>> {
+    omp_core::ops::extensions_of(acc).get::<Mutex<PcbSession>>()
 }
 
 /// Tool registrations contributed to [`super::tools::tool_defs`].
 pub(super) fn entries() -> Vec<ToolEntry> {
     use Effect::*;
     vec![
-        ToolEntry::edit_args(
+        ToolEntry::direct_access(
             "import_pcb",
             Files,
             "Import a PCB layout from a KiCad 7-9 (.kicad_pcb) or open XML IPC-2581 (.xml/.cvg) file, inline KiCad text, or built-in synthetic benchmark ('sample_mixed_signal'). Optionally loads a DesignIntent JSON file or initializes a board-type checklist (general | mixed_signal | power | rf | high_speed). Returns stackup, net/footprint/track/via/zone counts, and geometry hash.",
@@ -53,7 +53,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             tool_import_pcb,
         ),
-        ToolEntry::edit_args(
+        ToolEntry::direct_access(
             "review_pcb",
             ReadOnly,
             "Run a severity-ranked physics review of the loaded PCB layout at fidelity L0 (closed-form rules, <10 ms), L1 (+ 2D cross-section quasi-TEM, plane IR drop, 2.5D thermal), L2 (+ PDN cavity + decap AC impedance), or L3 (+ Ott/Paul relative EMI screening). Lists violations ranked Critical->Info with KPI values, thresholds, coordinates, physics explanations, suggested fixes, unchecked design-intent items, and timing.",
@@ -65,7 +65,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             tool_review_pcb,
         ),
-        ToolEntry::edit_args(
+        ToolEntry::direct_access(
             "evaluate_pcb",
             ReadOnly,
             "Evaluate physics KPIs of the loaded PCB layout using the incremental geometry-hash cache. Supports fidelity L0, L1, L2, or L3 and optional net/rail filtering. Returns a structured summary with cache hit/miss counts and solver/wall time.",
@@ -77,7 +77,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             tool_evaluate_pcb,
         ),
-        ToolEntry::edit_args(
+        ToolEntry::direct_access(
             "pcb_kpis",
             ReadOnly,
             "Return compact JSON of the most recent PCB physics KPIs (fits comfortably within tool output limits). Runs L0 automatically if no evaluation has been run yet.",
@@ -95,7 +95,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             tool_explain_kpi,
         ),
-        ToolEntry::edit_args(
+        ToolEntry::direct_access(
             "optimize_pcb",
             Runs,
             "Optimize continuous/discrete PCB layout choices without altering routing connectivity: mode 'decap' (exact AC-adjoint continuous relaxation + discrete open-catalog MLCC selection to meet Z_target), 'trace_yield' (Monte Carlo fabrication tolerance UQ & impedance C_pk), or 'placement' (staged key-part Pareto front over dT_max, hot-loop L, analog-digital coupling, HPWL, and pin-escape).",
@@ -111,7 +111,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             },
             tool_optimize_pcb,
         ),
-        ToolEntry::edit_args(
+        ToolEntry::direct_access(
             "export_pcb_changes",
             Files,
             "Export targeted PCB part moves, rotations, and component value changes (never full re-routing) as a reviewable unified diff and optional updated .kicad_pcb file.",
@@ -136,21 +136,24 @@ pub(super) fn entries() -> Vec<ToolEntry> {
     ]
 }
 
-/// Standalone dispatch usable from direct integration tests.
+/// Standalone dispatch usable from direct integration tests: every call works on one process-wide session, so
+/// `import_pcb` then `evaluate_pcb` see the same board.
 pub fn call_standalone(name: &str, a: &Json) -> Option<Result<String, String>> {
+    static STANDALONE: std::sync::OnceLock<super::tools::Local> = std::sync::OnceLock::new();
+    let acc = STANDALONE.get_or_init(super::tools::Local::new);
     Some(match name {
-        "import_pcb" => tool_import_pcb(a),
-        "review_pcb" => tool_review_pcb(a),
-        "evaluate_pcb" => tool_evaluate_pcb(a),
-        "pcb_kpis" => tool_pcb_kpis(a),
+        "import_pcb" => tool_import_pcb(acc, a),
+        "review_pcb" => tool_review_pcb(acc, a),
+        "evaluate_pcb" => tool_evaluate_pcb(acc, a),
+        "pcb_kpis" => tool_pcb_kpis(acc, a),
         "explain_kpi" => tool_explain_kpi(a),
-        "optimize_pcb" => tool_optimize_pcb(a),
-        "export_pcb_changes" => tool_export_pcb_changes(a),
+        "optimize_pcb" => tool_optimize_pcb(acc, a),
+        "export_pcb_changes" => tool_export_pcb_changes(acc, a),
         _ => return None,
     })
 }
 
-fn tool_import_pcb(a: &Json) -> Result<String, String> {
+fn tool_import_pcb(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let mut source_path: Option<PathBuf> = None;
     let mut source_kicad_text: Option<String> = None;
 
@@ -204,7 +207,8 @@ fn tool_import_pcb(a: &Json) -> Result<String, String> {
         "unchecked_intent_count": intent.unchecked_items().len()
     });
 
-    let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
+    let st = pcb_state(acc);
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
     g.board = Some(board);
     g.source_path = source_path;
     g.source_kicad_text = source_kicad_text;
@@ -230,9 +234,10 @@ fn parse_eval_opts(a: &Json, default_fidelity: Fidelity) -> Result<EvalOptions, 
     Ok(EvalOptions { fidelity, nets: str_vec("nets"), rails: str_vec("rails"), wall_budget_s })
 }
 
-fn tool_review_pcb(a: &Json) -> Result<String, String> {
+fn tool_review_pcb(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let opts = parse_eval_opts(a, Fidelity::L1)?;
-    let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
+    let st = pcb_state(acc);
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
     let board = g.board.clone().ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
     let intent = g.intent.clone();
     let eval = evaluate_pcb(&board, &intent, &opts, &mut g.cache)?;
@@ -241,10 +246,11 @@ fn tool_review_pcb(a: &Json) -> Result<String, String> {
     Ok(rev.to_markdown())
 }
 
-fn tool_evaluate_pcb(a: &Json) -> Result<String, String> {
+fn tool_evaluate_pcb(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let opts = parse_eval_opts(a, Fidelity::L1)?;
     let clear = b_arg(a, "clear_cache")?.unwrap_or(false);
-    let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
+    let st = pcb_state(acc);
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
     if clear {
         g.cache.clear();
     }
@@ -256,8 +262,9 @@ fn tool_evaluate_pcb(a: &Json) -> Result<String, String> {
     serde_json::to_string_pretty(&compact).map_err(|e| e.to_string())
 }
 
-fn tool_pcb_kpis(a: &Json) -> Result<String, String> {
-    let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
+fn tool_pcb_kpis(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    let st = pcb_state(acc);
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
     let compact = if let Some(eval) = g.last_eval.as_ref() {
         compact_kpi_json(eval)
     } else {
@@ -277,14 +284,15 @@ fn tool_explain_kpi(a: &Json) -> Result<String, String> {
     Ok(explain_kpi(id))
 }
 
-fn tool_optimize_pcb(a: &Json) -> Result<String, String> {
+fn tool_optimize_pcb(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let mode = s_arg(a, "mode").unwrap_or("decap").to_ascii_lowercase();
     let max_evals = u_arg(a, "max_evals")?.unwrap_or(40).clamp(5, 500);
     let wall_budget_s = f_arg(a, "wall_budget_s")?.unwrap_or(15.0).max(0.5);
     let seed = u_arg(a, "seed")?.unwrap_or(42) as u64;
     let apply = b_arg(a, "apply")?.unwrap_or(false);
 
-    let mut g = session().lock().unwrap_or_else(|e| e.into_inner());
+    let st = pcb_state(acc);
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
     let board = g.board.clone().ok_or_else(|| "no PCB loaded; call import_pcb first".to_string())?;
 
     match mode.as_str() {
@@ -391,13 +399,14 @@ fn tool_optimize_pcb(a: &Json) -> Result<String, String> {
     }
 }
 
-fn tool_export_pcb_changes(a: &Json) -> Result<String, String> {
+fn tool_export_pcb_changes(acc: &dyn Access, a: &Json) -> Result<String, String> {
     let raw_changes = arg(a, "changes").ok_or("'changes' array is required")?;
     let changes: Vec<PartChange> =
         serde_json::from_value(raw_changes.clone()).map_err(|e| format!("invalid 'changes' list: {e}"))?;
     let out_path = s_arg(a, "out_path");
 
-    let g = session().lock().unwrap_or_else(|e| e.into_inner());
+    let st = pcb_state(acc);
+    let g = st.lock().unwrap_or_else(|e| e.into_inner());
     let src = g
         .source_kicad_text
         .as_deref()
@@ -482,7 +491,8 @@ fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let include_joule = b_arg(a, "include_joule_loss")?.unwrap_or(true);
 
     let (board, joule_w) = {
-        let s = session().lock().map_err(|_| "PCB session lock poisoned".to_string())?;
+        let st = omp_core::ops::Extensions::get::<Mutex<PcbSession>>(&c.extensions());
+        let s = st.lock().map_err(|_| "PCB session lock poisoned".to_string())?;
         let b = s.board.clone().ok_or("no PCB loaded; call import_pcb first")?;
         let jw = s.last_eval.as_ref().and_then(|e| e.l1_pdn_dc.as_ref()).map(|p| p.total_joule_w).unwrap_or(0.0);
         (b, jw)

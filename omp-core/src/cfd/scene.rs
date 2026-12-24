@@ -349,9 +349,11 @@ fn domain(
     // wall faces, lightly shaded
     let bcs = [dp.choice("bc_x"), dp.choice("bc_y"), if dim3 { dp.choice("bc_z") } else { String::new() }];
     for k in 0..(if dim3 { 3 } else { 2 }) {
-        if bcs[k] != BCS[2] {
+        if bcs[k] != BCS[2] && bcs[k] != BCS[4] {
             continue;
         }
+        // no-slip walls are grey-blue, free-slip (symmetry) faces a lighter green-grey
+        let tint = if bcs[k] == BCS[2] { [120, 130, 145, 38] } else { [120, 145, 130, 26] };
         let (b0, b1) = ((k + 1) % 3, (k + 2) % 3);
         for at in [lo[k], hi[k]] {
             let mut v = vec![];
@@ -362,7 +364,7 @@ fn domain(
                 p[b1] = lo[b1] + j * bsize[b1];
                 v.push(p);
             }
-            out.faces.push((v, vec![[0, 1, 2], [0, 2, 3]], vec![[120, 130, 145, 38]; 4]));
+            out.faces.push((v, vec![[0, 1, 2], [0, 2, 3]], vec![tint; 4]));
         }
     }
     // flow direction: an arrow at the upstream side of the box

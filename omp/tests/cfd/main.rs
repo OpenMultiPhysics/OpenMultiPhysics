@@ -1,6 +1,7 @@
 //! CFD (`omp-lbm`) and fluid-structure interaction integration tests.
 
 mod cfd_channel_startup_ramp;
+mod cfd_free_slip_faces;
 mod cfd_fwh_probe_quiescent_silent;
 mod cfd_fwh_stream_causal_monopole_dipole;
 mod cfd_spray_droplet_d2_law_in_domain;

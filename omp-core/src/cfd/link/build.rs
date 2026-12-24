@@ -807,6 +807,14 @@ pub(crate) fn build(
         let ff0 = scale(sub(scale(dir, u_inf.eval(0.0)), v_frame), dt / dx);
         let ff0 = if dim3 { ff0 } else { [ff0[0], ff0[1], 0.0] };
         let mut has_ff = false;
+        if [dom_p.bc_x.as_str(), dom_p.bc_y.as_str(), if dim3 { dom_p.bc_z.as_str() } else { "" }].contains(&BCS[4])
+            && !ver.contains("slip=1")
+        {
+            return Err(ctx(format!(
+                "this omp-lbm has no free-slip faces (slip=1 is missing in {ver}): rebuild omp-lbm, or set the faces that are '{}' to '{}'",
+                BCS[4], BCS[2]
+            )));
+        }
         let bc_axes: &[(&str, usize, &str)] = if dim3 {
             &[("x", 0, dom_p.bc_x.as_str()), ("y", 1, dom_p.bc_y.as_str()), ("z", 2, dom_p.bc_z.as_str())]
         } else {
@@ -827,6 +835,9 @@ pub(crate) fn build(
                     }
                 } else if bc == BCS[2] {
                     format!("BOUNDARY {face} wall 0 0 0 1 1")
+                } else if bc == BCS[4] {
+                    // symmetry plane: no flow through the face, no shear (the velocity arguments are ignored)
+                    format!("BOUNDARY {face} slip 0 0 0 1 1")
                 } else if bc == BCS[3] {
                     if side == inlet_side {
                         has_ff = true;
@@ -1247,10 +1258,12 @@ pub(crate) fn build(
             } else {
                 // Match VolFrame / 2D-plane fluid-cell mass by excluding 1-cell solid boundary
                 // layers on no-slip wall faces so t = 0 has no artificial step drop on frame 1.
-                let fx = if dom_p.bc_x == BCS[2] { n[0].saturating_sub(2) } else { n[0] };
-                let fy = if dom_p.bc_y == BCS[2] { n[1].saturating_sub(2) } else { n[1] };
+                // (a free-slip face carries the same solid layer at rest)
+                let layer = |bc: &str| bc == BCS[2] || bc == BCS[4];
+                let fx = if layer(&dom_p.bc_x) { n[0].saturating_sub(2) } else { n[0] };
+                let fy = if layer(&dom_p.bc_y) { n[1].saturating_sub(2) } else { n[1] };
                 let fz = if dim3 {
-                    if dom_p.bc_z == BCS[2] { n[2].saturating_sub(2) } else { n[2] }
+                    if layer(&dom_p.bc_z) { n[2].saturating_sub(2) } else { n[2] }
                 } else {
                     1
                 };
@@ -1646,7 +1659,9 @@ pub(crate) fn build(
                     } else {
                         None
                     };
-                    let noslip = [dom_p.bc_x == BCS[2], dom_p.bc_y == BCS[2], dom_p.bc_z == BCS[2]];
+                    // droplets are reflected or deposited at closed faces; a free-slip face is a closed face
+                    let closed = |bc: &str| bc == BCS[2] || bc == BCS[4];
+                    let noslip = [closed(&dom_p.bc_x), closed(&dom_p.bc_y), closed(&dom_p.bc_z)];
                     let size_b = [n[0] as f64 * dx, n[1] as f64 * dx, if dim3 { n[2] as f64 * dx } else { span }];
                     let sp_idx = dom.sprays.len();
                     let two_way_spray = pp.spray_two_way;
@@ -3324,6 +3339,15 @@ pub(crate) fn build(
                         if blo[0].is_finite() {
                             if !dim3 {
                                 (blo[2], bhi[2]) = (0.0, 1.0);
+                            }
+                            // The helper reads the force on an object that touches or comes within one cell of a free-slip face
+                            // too low (it does not count the links mirrored into the object): warn until that is fixed there.
+                            for (k, (axis, bc)) in [("x", &dom_p.bc_x), ("y", &dom_p.bc_y), ("z", &dom_p.bc_z)].into_iter().enumerate() {
+                                if k < nd && bc == BCS[4] && (blo[k] < 1.0 || bhi[k] > n[k] as f64 - 1.0) {
+                                    cx.log.push(format!(
+                                        "{mname}: warning: the object comes within one cell of a free-slip {axis} face: the force on it is read too low there (about 2 % for a half cylinder on a symmetry plane); keep it at least one cell away from the face"
+                                    ));
+                                }
                             }
                             let extent = (0..nd).map(|k| bhi[k] - blo[k]).fold(f64::INFINITY, f64::min);
                             let size = if m.kind == "cfd_rotor" { 2.0 * obj.reach / dx } else { extent };

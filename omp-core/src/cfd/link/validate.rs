@@ -23,9 +23,13 @@ pub fn device_info_list() -> &'static Option<Vec<DeviceInfo>> {
 }
 
 pub(super) fn gravity_confined(dp: &P, dim3: bool, g_dom: V3) -> bool {
-    (g_dom[0].abs() <= 1e-12 || dp.choice("bc_x") == BCS[2])
-        && (g_dom[1].abs() <= 1e-12 || dp.choice("bc_y") == BCS[2])
-        && (!dim3 || g_dom[2].abs() <= 1e-12 || dp.choice("bc_z") == BCS[2])
+    let closed = |key: &str| {
+        let bc = dp.choice(key);
+        bc == BCS[2] || bc == BCS[4]
+    };
+    (g_dom[0].abs() <= 1e-12 || closed("bc_x"))
+        && (g_dom[1].abs() <= 1e-12 || closed("bc_y"))
+        && (!dim3 || g_dom[2].abs() <= 1e-12 || closed("bc_z"))
 }
 
 /// Computes peak free-stream speed magnitude and unit direction for `cfd_domain` `c` in `case`.
@@ -421,12 +425,13 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         if (k == 2 && !dim3) || dir[k].abs() < 1e-6 {
                             continue;
                         }
-                        if get(c, key) == BCS[2] {
+                        if get(c, key) == BCS[2] || get(c, key) == BCS[4] {
+                            let kind = if get(c, key) == BCS[2] { "no-slip" } else { "free-slip" };
                             warn(
                                 out,
                                 c.id,
                                 format!(
-                                    "the free-stream direction has a component along {axis} ({}) but the {axis} faces are no-slip walls: the flow cannot enter or leave through them and piles up against them. Use far-field faces along the flow, or a direction along the walls",
+                                    "the free-stream direction has a component along {axis} ({}) but the {axis} faces are {kind} walls: the flow cannot enter or leave through them and piles up against them. Use far-field faces along the flow, or a direction along the walls",
                                     fmt(dir[k])
                                 ),
                             );
@@ -539,6 +544,32 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         channel.join(", ")
                     ),
                 );
+            }
+            // free-slip faces (symmetry planes) are not available with every lattice kind
+            let slip: Vec<&str> = [("x", "bc_x"), ("y", "bc_y"), ("z", "bc_z")]
+                .iter()
+                .take(if dim3 { 3 } else { 2 })
+                .filter(|(_, k)| dp.choice(k) == BCS[4])
+                .map(|(a, _)| *a)
+                .collect();
+            if !slip.is_empty() {
+                let faces = format!("the {} faces are '{}'", slip.join(", "), BCS[4]);
+                if free_surface {
+                    err(out, c.id, format!("{faces}, which the free-surface lattice does not support: set 'Free surface (VOF)' off, or the faces to '{}'", BCS[2]));
+                }
+                if mi.use_compressible {
+                    err(out, c.id, format!("{faces}, which the compressible lattice does not support: set 'Compressibility' to incompressible, or the faces to '{}'", BCS[2]));
+                }
+                if dev_ids.len() > 1 {
+                    err(out, c.id, format!("{faces}, which a lattice split over several devices does not support: set 'Devices (comma-separated ids, empty: single device)' to one device, or the faces to '{}'", BCS[2]));
+                }
+                for m in members.iter().filter(|m| m.kind == PARTICLES && get(m, "mode") != PARTICLE_MODES[2]) {
+                    err(
+                        out,
+                        m.id,
+                        format!("{} has free-slip faces, which lattice particle sets do not support: set the faces of the domain to something else, or remove the particle set", c.name),
+                    );
+                }
             }
             for (key, what) in [
                 ("refine_target", "Refinement target (cells across an object)"),

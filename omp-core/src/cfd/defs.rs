@@ -38,7 +38,13 @@ pub fn compressibility_is_forced_incomp(mode: &str) -> bool {
 pub fn compressibility_is_forced_comp(mode: &str) -> bool {
     mode == COMPRESSIBILITY_MODES[2]
 }
-pub const BCS: &[&str] = &["Far field (free stream)", "Periodic", "No-slip walls", "Parabolic inlet / pressure outlet"];
+pub const BCS: &[&str] = &[
+    "Far field (free stream)",
+    "Periodic",
+    "No-slip walls",
+    "Parabolic inlet / pressure outlet",
+    "Free-slip walls",
+];
 /// Choices of the removed attribute 'slice' (old models and example builders still name them; the result view chooses planes now).
 pub const SLICES: &[&str] = &["z (x–y plane)", "y (x–z plane)", "x (y–z plane)"];
 /// Source of a `cfd_body`'s geometry.
@@ -230,7 +236,7 @@ pub fn defs() -> Vec<CompDef> {
             "cfd_domain",
             "CFD Fluid Domain",
             "▦",
-            "Box of fluid simulated with the lattice Boltzmann method (`omp-lbm` on CubeCL wgpu / CUDA devices): 2D (x–y plane) or 3D, with bounds taken from its bound Geometry Asset. Automatically switches between low-Mach incompressible LBM (Ma < 0.3) and compressible calorically perfect ideal-gas LBM (`comp=1`, total energy and Sutherland viscosity) for transonic (0.3 ≤ Ma < 1.2), supersonic (1.2 ≤ Ma < 5.0), and hypersonic (Ma ≥ 5.0) gas flows. Immersed bodies, rotors, hot-gas inlets, liquid regions, particle sets and probes are wired to its objects interface (inlets may also wire directly to projected face/edge interfaces on its Geometry Asset). The free stream U∞(t) enters through far-field faces; with heat transfer on, the fluid carries a temperature field with Boussinesq buoyancy (or a passive temperature without buoyancy), and it can carry the mass fractions of chemical species and burn them (global one-step reactions per cell). Wire a body to 'follow' to move the box with it (a flying vehicle): the far field then sees the body's flight speed. Numerics: voxelized solids get precise (interpolated) walls by default; the option can be switched off. The speed-regime transition is smoothed by default (2D stabilizer near τ = 1/2, regime log and warnings); the option can be switched off.",
+            "Box of fluid simulated with the lattice Boltzmann method (`omp-lbm` on CubeCL wgpu / CUDA devices): 2D (x–y plane) or 3D, with bounds taken from its bound Geometry Asset. Automatically switches between low-Mach incompressible LBM (Ma < 0.3) and compressible calorically perfect ideal-gas LBM (`comp=1`, total energy and Sutherland viscosity) for transonic (0.3 ≤ Ma < 1.2), supersonic (1.2 ≤ Ma < 5.0), and hypersonic (Ma ≥ 5.0) gas flows. Immersed bodies, rotors, hot-gas inlets, liquid regions, particle sets and probes are wired to its objects interface (inlets may also wire directly to projected face/edge interfaces on its Geometry Asset). The free stream U∞(t) enters through far-field faces (each axis has its own face choice: far field, periodic, no-slip walls, a parabolic inlet with a pressure outlet, or free-slip walls, which are symmetry planes: no flow through the face and no shear, for a half domain cut by a symmetry plane or a wide channel; not with free surface, the compressible lattice, particle sets or several devices); with heat transfer on, the fluid carries a temperature field with Boussinesq buoyancy (or a passive temperature without buoyancy), and it can carry the mass fractions of chemical species and burn them (global one-step reactions per cell). Wire a body to 'follow' to move the box with it (a flying vehicle): the far field then sees the body's flight speed. Numerics: voxelized solids get precise (interpolated) walls by default; the option can be switched off. The speed-regime transition is smoothed by default (2D stabilizer near τ = 1/2, regime log and warnings); the option can be switched off.",
             vec![
                 interface("objects", Domain::Fluid, true, Side::Bottom),
                 interface("follow", Domain::Mech, false, Side::Left),

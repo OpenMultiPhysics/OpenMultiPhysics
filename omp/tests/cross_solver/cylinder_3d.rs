@@ -19,9 +19,12 @@
 //! exactly, and the cylinder has interpolated walls (the default). Two resolutions are run, K = 41 and K = 82 (10 and
 //! 20 cells per diameter), for which the cylinder is symmetric on the lattice. Observed (precise walls / staircase):
 //!   K      C_D error          C_L (published 0.009401)   dp error
-//!   41     +4.8 % / +8.1 %    0.01351 / 0.01673          -0.2 % / -3.8 %
-//!   82     +2.5 % / +4.3 %    0.01007 / 0.01087          +2.1 % / +2.2 %
-//! and with precise walls at K = 49, 57, 66 (run once): C_D +3.6, +3.2, +2.8 %. The lift is 0.15 % of the drag; at
+//!   41     +4.3 % / +8.1 %    0.01290 / 0.01673          -0.6 % / -3.8 %
+//!   82     +2.4 % / +4.3 %    0.00985 / 0.01087          -1.1 % / +2.2 %
+//! and with precise walls at K = 49, 57, 66 (run once): C_D +3.6, +3.2, +2.8 %. The staircase column and the three
+//! single runs were made with the subgrid model on and probes that read the nearest cell; with those the precise-wall
+//! rows were C_D +4.8 and +2.5 %, C_L 0.01351 and 0.01007, dp -0.2 and +2.1 %. The cell Reynolds number is 2 and 1
+//! here, so the automatic setting now runs without the model, and the probes interpolate between cell centres. The lift is 0.15 % of the drag; at
 //! K = 57 and 66, where the cylinder axis is not on a symmetry point of the lattice, the discrete shape is not
 //! symmetric and the lift is -0.027 and +0.057 (up to 0.8 % of the drag) while the drag stays on the trend, so the lift
 //! is only compared at the two symmetric resolutions. The former model (200 x 33 x 33 cells for the 0.41 m section, so
@@ -149,9 +152,9 @@ fn dfg_3d1z_cylinder_in_square_channel_re20_lbm() {
     }
     let data = load_dataset();
     let s3d = &data.steady_re20_3d1z;
-    // (cells across H, C_D limit, absolute C_L band, dp limit). Observed: C_D +4.8 % and +2.5 %, C_L 0.0041 and 0.0007
-    // above the published value, dp -0.2 % and +2.1 %; the limits are 1.5 to 2 times the observed deviations (dp: 4 % at
-    // both, the probes sit 5 mm outside the surface and read the nearest cell).
+    // (cells across H, C_D limit, absolute C_L band, dp limit). Observed: C_D +4.3 % and +2.4 %, C_L 0.0035 and 0.0004
+    // above the published value, dp -0.6 % and -1.1 %; the C_D limits are 1.6 times the observed deviations, the C_L
+    // bands 2 and 7 times (dp: 4 % at both, the probes sit 5 mm outside the surface).
     let mut cd_err = vec![];
     for (k, cd_tol, cl_band, dp_tol) in [(41_i64, 0.07, 0.008, 0.04), (82, 0.04, 0.003, 0.04)] {
         let (cd, cl, dp) = run_3d1z(s3d, k);

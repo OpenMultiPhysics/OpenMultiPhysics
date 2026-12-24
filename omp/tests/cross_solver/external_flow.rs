@@ -356,9 +356,10 @@ fn vmfl036_sphere_re100_3d_lbm() {
     );
     measure("sphere_cd_vs_fluent", cd_mean, v36.fluent_cd);
     measure("sphere_cd_vs_target", cd_mean, v36.target_cd);
-    // Observed +10.9 % (Fluent) and +10.7 % (target) with interpolated walls (+16.8 % with the staircase wall). The
-    // 15 % limit (1.4x) is the allowance for 12 cells/D and for the 6D cross-section with a prescribed-velocity far
-    // field, which confines the flow like a slip tunnel (area ratio 2.2 %, a few percent of drag); the two do not
-    // explain all of the 11 %.
+    // Observed +9.1 % (Fluent) and +8.9 % (target) with interpolated walls, a sphere tessellated to the lattice and no
+    // subgrid model (cell Reynolds number 8.3, where the automatic setting leaves it off); +10.9 % with the model on
+    // and a coarser sphere, +16.8 % with the staircase wall. The 15 % limit (1.6x) is the allowance for 12 cells/D and
+    // for the 6D cross-section with a prescribed-velocity far field, which confines the flow like a slip tunnel (area
+    // ratio 2.2 %, a few percent of drag); the two do not explain all of the 9 %.
     assert!(rel(cd_mean, v36.fluent_cd) < 0.15, "sphere C_D={cd_mean:.4} vs Fluent {:.4}", v36.fluent_cd);
 }

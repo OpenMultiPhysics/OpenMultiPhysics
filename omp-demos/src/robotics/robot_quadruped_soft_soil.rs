@@ -81,6 +81,67 @@ fn step_tables(phase_frac: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
     (hip, knee)
 }
 
+/// Body shell with a lid and a sensor head, and at each corner the drive of a hip axle that reaches the leg plane.
+fn torso_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Shell", block([0.0, 0.0, 0.0], [0.30, 0.13, 0.05])),
+        ("Belly", block([0.0, 0.0, 0.0], [0.19, 0.16, 0.06])),
+        ("Lid", block([-0.01, 0.0, 0.03], [0.21, 0.11, 0.012])),
+        ("Sensor head", block([0.153, 0.0, 0.0], [0.016, 0.06, 0.036])),
+    ];
+    let corners = [
+        ("Hip drive FL", "Hip axle FL", 1.0, 1.0),
+        ("Hip drive FR", "Hip axle FR", 1.0, -1.0),
+        ("Hip drive RL", "Hip axle RL", -1.0, 1.0),
+        ("Hip drive RR", "Hip axle RR", -1.0, -1.0),
+    ];
+    for (drive, axle, sx, sy) in corners {
+        let x = sx * LX_HIP;
+        shapes.push((drive, cyl([x, sy * 0.05, 0.0], [x, sy * 0.084, 0.0], 0.026)));
+        shapes.push((axle, cyl([x, sy * 0.08, 0.0], [x, sy * (LY_HIP + 0.008), 0.0], 0.012)));
+    }
+    cad_union("Torso", shapes)
+}
+
+/// Upper leg along local Z: hip drive at the top, a tapering beam and the knee fork at the bottom.
+fn thigh_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let h = 0.5 * L1;
+    cad_union(
+        "ThighLink",
+        vec![
+            ("Hip drive", cyl([0.0, -0.014, h], [0.0, 0.014, h], 0.019)),
+            (
+                "Beam",
+                GeomOp::Cone { a: pv3([0.0, 0.0, h]), b: pv3([0.0, 0.0, -h + 0.014]), ra: pnum(0.012), rb: pnum(0.009) },
+            ),
+            ("Fork cheek left", cyl([0.0, 0.0065, -h], [0.0, 0.012, -h], 0.012)),
+            ("Fork cheek right", cyl([0.0, -0.012, -h], [0.0, -0.0065, -h], 0.012)),
+            ("Fork bridge", cyl([0.0, -0.012, -h + 0.014], [0.0, 0.012, -h + 0.014], 0.007)),
+            ("Knee pin", cyl([0.0, -0.014, -h], [0.0, 0.014, -h], 0.004)),
+        ],
+    )
+}
+
+/// Lower leg along local Z: the knee eye at the top, a tapering tube and the ankle stub in the foot pad.
+fn shin_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let h = 0.5 * L2;
+    cad_union(
+        "ShinLink",
+        vec![
+            ("Knee eye", cyl([0.0, -0.006, h], [0.0, 0.006, h], 0.011)),
+            (
+                "Tube",
+                GeomOp::Cone { a: pv3([0.0, 0.0, h]), b: pv3([0.0, 0.0, -h]), ra: pnum(0.0095), rb: pnum(0.0065) },
+            ),
+            ("Ankle collar", cyl([0.0, 0.0, -h], [0.0, 0.0, -h + 0.014], 0.01)),
+        ],
+    )
+}
+
 /// Compact 8-DOF articulated quadruped standing and stepping on a 3D Drucker-Prager MPM
 /// granular sand bed (`mpm_domain`, Klar et al. 2016; Hu et al. 2018).
 ///
@@ -124,7 +185,7 @@ pub fn build() -> Project {
          (3) nominal pad bearing pressure (1.75 kPa in 4-foot stance, 3.50 kPa on a diagonal pair) \
          lies well below the Terzaghi sand bearing capacity (~11.2 kPa), keeping foot sinkage \
          strictly bounded in the upper sand bed (Torso | position z settles smoothly from \
-         {z_torso0:.3} m with bounded ~1-4 cm sinkage, feet well above tray floor z = 0 m).",
+         {z_torso0:.3} m with bounded ~1-4 cm sinkage, feet well above tray floor z = 0 m). The 0.04 m grid cells put only about two cells under a 0.08 x 0.07 m foot: read the sinkage as indicative.",
     );
 
     let mut b = B::new(
@@ -198,40 +259,18 @@ pub fn build() -> Project {
         280.0,
         360.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_TORSO)),
+            // of a 0.30 x 0.16 x 0.06 m box with two hip axles of 16 mm radius through its ends
+            ("inertia", v3(0.0063130813, 0.019388327, 0.024295642)),
             ("pos", v3(X_CENTER, Y_CENTER, z_torso0)),
         ],
     );
-    // Torso chassis + front/rear hip axle shafts extending to y = +-LY_HIP (closes 8 mm hip joint gaps)
-    b.set_geom(
-        torso,
-        GeometryAsset {
-            name: "Torso".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.30, 0.16, 0.06]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([LX_HIP, -LY_HIP - 0.008, 0.0]),
-                    b: pv3([LX_HIP, LY_HIP + 0.008, 0.0]),
-                    radius: pnum(0.016),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([-LX_HIP, -LY_HIP - 0.008, 0.0]),
-                    b: pv3([-LX_HIP, LY_HIP + 0.008, 0.0]),
-                    radius: pnum(0.016),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(torso, torso_asset());
     b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
 
-    let thigh_geom = b.add_geom(box_asset("ThighLink", [0.0; 3], [0.026, 0.024, L1], [0.0; 3]));
-    let shin_geom = b.add_geom(box_asset("ShinLink", [0.0; 3], [0.022, 0.022, L2], [0.0; 3]));
+    let thigh_geom = b.add_geom(thigh_asset());
+    let shin_geom = b.add_geom(shin_asset());
     let foot_geom = b.add_geom(box_asset(
         "FootPad",
         [0.0; 3],
@@ -274,7 +313,9 @@ pub fn build() -> Project {
             640.0,
             y0,
             &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(M_THIGH)),
+                ("inertia", box_inertia(M_THIGH, [0.026, 0.024, L1])),
                 ("pos", v3(thigh_com[0], thigh_com[1], thigh_com[2])),
                 ("rot", v3(0.0, -THETA0_DEG, 0.0)),
             ],
@@ -288,7 +329,9 @@ pub fn build() -> Project {
             980.0,
             y0,
             &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(M_SHIN)),
+                ("inertia", box_inertia(M_SHIN, [0.022, 0.022, L2])),
                 ("pos", v3(shin_com[0], shin_com[1], shin_com[2])),
                 ("rot", v3(0.0, THETA0_DEG, 0.0)),
             ],

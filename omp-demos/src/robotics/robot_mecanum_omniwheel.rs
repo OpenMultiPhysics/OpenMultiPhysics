@@ -45,6 +45,25 @@ fn wheel_speed_table(s_fwd: f64, s_lat: f64, s_yaw: f64) -> Vec<[f64; 2]> {
     ]
 }
 
+/// Narrow deck (half width 0.11 m, clear of the rollers) with a drive motor at each wheel, the two axles, a battery box
+/// and a scanner.
+fn chassis_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Deck", block([0.0, 0.0, 0.0], [0.46, 0.14, 0.07])),
+        ("Top plate", block([0.0, 0.0, 0.03], [0.34, 0.22, 0.01])),
+        ("Battery box", block([-0.06, 0.0, 0.052], [0.16, 0.13, 0.04])),
+        ("Scanner", cyl([0.11, 0.0, 0.03], [0.11, 0.0, 0.072], 0.04)),
+        ("Front axle", cyl([LX, -0.14, -0.04], [LX, 0.14, -0.04], 0.016)),
+        ("Rear axle", cyl([-LX, -0.14, -0.04], [-LX, 0.14, -0.04], 0.016)),
+    ];
+    for (name, x, s) in [("Motor FL", LX, 1.0), ("Motor FR", LX, -1.0), ("Motor RL", -LX, 1.0), ("Motor RR", -LX, -1.0)] {
+        shapes.push((name, cyl([x, s * 0.035, -0.032], [x, s * 0.108, -0.032], 0.03)));
+    }
+    cad_union("Chassis", shapes)
+}
+
 /// Four-wheel mecanum omnidirectional mobile robot demonstrating forward drive, lateral strafe,
 /// and zero-radius yaw spin on a frictional SMC floor.
 ///
@@ -109,38 +128,20 @@ pub fn build() -> Project {
         "Chassis",
         300.0,
         660.0,
-        &[("mass", n(M_CHASSIS)), ("pos", v3(0.0, 0.0, R_W + 0.04))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_CHASSIS)),
+            // of a 0.46 x 0.22 x 0.07 m deck with two axles 40 mm below its middle
+            ("com", v3(0.0, 0.0, -0.0019754816)),
+            ("inertia", v3(0.055882603, 0.22964164, 0.27418197)),
+            ("pos", v3(0.0, 0.0, R_W + 0.04)),
+        ],
     );
-    // Narrowed deck (half_y = 0.11 m < LY - R_W = 0.12 m -> zero corner clipping) + front/rear axle beams
-    b.set_geom(
-        chassis,
-        GeometryAsset {
-            name: "Chassis".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.46, 0.22, 0.07]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([LX, -0.14, -0.04]),
-                    b: pv3([LX, 0.14, -0.04]),
-                    radius: pnum(0.016),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([-LX, -0.14, -0.04]),
-                    b: pv3([-LX, 0.14, -0.04]),
-                    radius: pnum(0.016),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(chassis, chassis_asset());
     b.p.comp_mut(chassis).unwrap().material = Some("al_6061_t6".into());
 
-    // Inner metallic rim hub (R = 0.036 m, wider axial span +-0.082 m) avoids co-radial z-fighting with the R = 0.08 m rubber roller
-    let hub_geom = b.add_geom(cyl_asset("WheelHub", [0.0, -0.082, 0.0], [0.0, 0.082, 0.0], 0.036));
+    // wheel hubs: side plates around the roller sphere that stands for the ring of rollers (one part for all four)
+    let mut hub_geom = None;
     let roller_geom = b.add_geom(sphere_asset("ContactRoller", [0.0; 3], R_W));
 
     struct WheelCfg {
@@ -259,10 +260,26 @@ pub fn build() -> Project {
             &format!("{tag}_Hub"),
             740.0,
             y0,
-            &[("mass", n(M_HUB)), ("pos", v3(w.x, w.y, R_W))],
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_HUB)),
+                // of a solid cylinder about Y, r = 36 mm and 164 mm long
+                (
+                    "inertia",
+                    v3(
+                        M_HUB * (3.0 * 0.036 * 0.036 + 0.164 * 0.164) / 12.0,
+                        M_HUB * 0.036 * 0.036 / 2.0,
+                        M_HUB * (3.0 * 0.036 * 0.036 + 0.164 * 0.164) / 12.0,
+                    ),
+                ),
+                ("pos", v3(w.x, w.y, R_W)),
+            ],
         );
-        b.bind_geom(hub, hub_geom);
         b.p.comp_mut(hub).unwrap().material = Some("steel_aisi304".into());
+        match hub_geom {
+            Some(g) => b.bind_geom(hub, g),
+            None => hub_geom = Some(import_step(&mut b, hub, "mecanum_hub")),
+        }
 
         let hub_mot = b.add(
             "motor_rot",

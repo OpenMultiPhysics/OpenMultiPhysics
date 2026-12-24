@@ -1,5 +1,6 @@
 //! Planar 2R articulated arm performing hybrid force/motion polishing via `sensor_contact` + `ctl_osc`.
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 
 // Vertical-plane (XZ) 2R polishing arm with +Y revolute axes (positive q pitches downward from +X):
 // Shoulder at (0, 0, Z0 = 0.44 m); symmetric links L1 = L2 = 0.45 m.
@@ -20,6 +21,74 @@ const M2_ROD: f64 = 1.5;
 const M_TOOL: f64 = 0.5;
 const F_TARGET_Z: f64 = 15.0;
 const PLATE_MU: f64 = 0.10;
+
+/// Forged arm link along local X with its joint axes along Y: an eye at -l/2 that runs in the fork of the link before
+/// it, and a fork at +l/2 with its pin. `hh` is half the beam thickness, `w` half its in-plane depth, `r` the eye
+/// radius. Lengths in m.
+fn link_asset(name: &str, l: f64, hh: f64, w: f64, r: f64) -> GeometryAsset {
+    let (a, b) = (-0.5 * l, 0.5 * l);
+    let pin = |x: f64, y0: f64, y1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([x, y0, 0.0]),
+        b: pv3([x, y1, 0.0]),
+        radius: pnum(radius),
+    };
+    let block = |x0: f64, x1: f64, y0: f64, y1: f64, half: f64| GeomOp::Box {
+        center: pv3([0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.0]),
+        size: pv3([x1 - x0, y1 - y0, 2.0 * half]),
+        rot_deg: pv3([0.0; 3]),
+    };
+    cad_csg(
+        name,
+        vec![
+            ("Beam", Union, block(a + r + 0.004, b - r - 0.004, -hh, hh, w)),
+            ("Eye neck", Union, block(a, a + r + 0.008, -0.011, 0.011, 0.7 * r)),
+            ("Eye", Union, pin(a, -0.011, 0.011, r)),
+            ("Fork bridge", Union, block(b - r - 0.012, b - r - 0.003, -hh - 0.003, hh + 0.003, w)),
+            ("Fork cheek left", Union, block(b - r - 0.010, b, 0.013, 0.028, 0.8 * r)),
+            ("Fork cheek right", Union, block(b - r - 0.010, b, -0.028, -0.013, 0.8 * r)),
+            ("Fork eye left", Union, pin(b, 0.013, 0.028, r)),
+            ("Fork eye right", Union, pin(b, -0.028, -0.013, r)),
+            ("Fork pin", Union, pin(b, -0.033, 0.033, 0.0085)),
+            ("Eye bore", Subtract, pin(a, -0.02, 0.02, 0.009)),
+        ],
+    )
+}
+
+/// Column bolted to the table with the shoulder yoke at height [`Z0`].
+fn pedestal_asset() -> GeometryAsset {
+    let post = |z0: f64, z1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, z0]),
+        b: pv3([0.0, 0.0, z1]),
+        radius: pnum(radius),
+    };
+    let across = |y0: f64, y1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([0.0, y0, Z0]),
+        b: pv3([0.0, y1, Z0]),
+        radius: pnum(radius),
+    };
+    let cheek = |y: f64| GeomOp::Box {
+        center: pv3([0.0, y, Z0 - 0.028]),
+        size: pv3([0.054, 0.015, 0.056]),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let mut shapes = vec![
+        ("Base flange", Union, post(0.0, 0.016, 0.095)),
+        ("Column", Union, post(0.0, Z0 - 0.06, 0.055)),
+        ("Yoke floor", Union, post(Z0 - 0.065, Z0 - 0.045, 0.045)),
+        ("Yoke cheek left", Union, cheek(0.0205)),
+        ("Yoke cheek right", Union, cheek(-0.0205)),
+        ("Shoulder eye left", Union, across(0.013, 0.028, 0.031)),
+        ("Shoulder eye right", Union, across(-0.028, -0.013, 0.031)),
+        ("Shoulder pin", Union, across(-0.02, 0.02, 0.0088)),
+        ("Shoulder drive", Union, across(0.027, 0.062, 0.042)),
+    ];
+    for (name, x, y) in [("Bolt 1", 0.075, 0.0), ("Bolt 2", 0.0, 0.075), ("Bolt 3", -0.075, 0.0), ("Bolt 4", 0.0, -0.075)]
+    {
+        let head = GeomOp::Cylinder { a: pv3([x, y, 0.015]), b: pv3([x, y, 0.024]), radius: pnum(0.009) };
+        shapes.push((name, Union, head));
+    }
+    cad_csg("BasePedestal", shapes)
+}
 
 /// Operational-space hybrid force/motion polishing benchmark (`sensor_contact` wired into `ctl_osc`).
 ///
@@ -94,7 +163,7 @@ pub fn build() -> Project {
     // ------------------------------------------------------------------ 3D mechanics (bottom lane)
     let base = b.add("ground", "Base", 60.0, 440.0, &[]);
     let pedestal = b.add("body", "BasePedestal", 60.0, 540.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, Z0], 0.055));
+    b.set_geom(pedestal, pedestal_asset());
     b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
     let floor = b.add(
         "floor",
@@ -115,14 +184,14 @@ pub fn build() -> Project {
         300.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M1)),
             ("inertia", v3(i1_xx, i1_yy, i1_yy)),
             ("pos", v3(l1_com_x, 0.0, l1_com_z)),
             ("rot", v3(0.0, alpha1.to_degrees(), 0.0)),
         ],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
+    b.set_geom(link1, link_asset("Link1", L1, 0.022, 0.024, 0.03));
     b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
 
     let link2 = b.add(
@@ -131,14 +200,14 @@ pub fn build() -> Project {
         560.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M2_ROD)),
             ("inertia", v3(i2_rod_xx, i2_rod_yy, i2_rod_yy)),
             ("pos", v3(l2_com_x, 0.0, l2_com_z)),
             ("rot", v3(0.0, alpha12.to_degrees(), 0.0)),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.04, 0.04], [0.0; 3]));
+    b.set_geom(link2, link_asset("Link2", L2, 0.018, 0.018, 0.022));
     b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
 
     let tool = b.add(

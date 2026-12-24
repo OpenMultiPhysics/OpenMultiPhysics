@@ -52,28 +52,30 @@ pub fn build() -> Project {
         300.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M1)),
             ("inertia", v3(i1_xx, i1_yy, i1_yy)),
             ("pos", v3(l1_com.0, 0.0, l1_com.1)),
             ("rot", v3(0.0, A1_DEG, 0.0)),
         ],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.06, 0.06], [0.0; 3]));
+    b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link1, "arm_link_500y");
     let link2 = b.add(
         "body",
         "Link2",
         560.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M2)),
             ("inertia", v3(i2_xx, i2_yy, i2_yy)),
             ("pos", v3(l2_com.0, 0.0, l2_com.1)),
             ("rot", v3(0.0, A12_DEG, 0.0)),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.05, 0.05], [0.0; 3]));
+    b.p.comp_mut(link2).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link2, "arm_link_400y");
     let shoulder = b.add("motor_rot", "Shoulder", 180.0, 440.0, &[("mode", ch("Torque")), ("pos", v3(0.0, 0.0, Z0)), ("axis", v3(0.0, 1.0, 0.0)), ("guide", ch("Revolute")), ("fn", fc(0.0))]);
     let elbow = b.add("motor_rot", "Elbow", 430.0, 440.0, &[("mode", ch("Torque")), ("pos", v3(elbow_x, 0.0, elbow_z)), ("axis", v3(0.0, 1.0, 0.0)), ("guide", ch("Revolute")), ("fn", fc(0.0))]);
     let tcp = b.add("point_probe", "TcpProbe", 700.0, 540.0, &[("point", v3(0.5 * L2, 0.0, 0.0))]);

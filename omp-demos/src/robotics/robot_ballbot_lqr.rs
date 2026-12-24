@@ -1,5 +1,6 @@
 //! Two-axis ball-balancing inverted-pendulum robot (ballbot) stabilized by decoupled LQR state-space control and IMU feedback.
 use crate::prelude::*;
+use BoolOpOrMod::Union;
 use std::f64::consts::PI;
 
 // Ballbot plant parameters (SI, decoupled planar model following Nagarajan, Kantor & Hollis, IJRR 2014):
@@ -29,6 +30,44 @@ const D_VEL: f64 = 8.015377;
 const D_ANG: f64 = 43.655303;
 const D_RATE: f64 = 10.833620;
 const TAU_LIMIT: f64 = 15.0;
+
+/// Body shell with a sensor mast on a drive plate carrying three omni wheels, 120 degrees apart, that touch the ball
+/// 40 degrees below its top. The origin is the body's center of mass, `L_COM` above the ball center.
+fn body_asset() -> GeometryAsset {
+    let post = |z0: f64, z1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, z0]),
+        b: pv3([0.0, 0.0, z1]),
+        radius: pnum(radius),
+    };
+    let mut shapes = vec![
+        ("Drive plate", Union, post(-0.305, -0.27, 0.11)),
+        ("Lower deck", Union, post(-0.275, -0.255, 0.105)),
+        ("Shell", Union, post(-0.26, 0.17, 0.092)),
+        ("Waist ring", Union, post(-0.04, -0.02, 0.099)),
+        (
+            "Shoulder",
+            Union,
+            GeomOp::Cone { a: pv3([0.0, 0.0, 0.165]), b: pv3([0.0, 0.0, 0.22]), ra: pnum(0.095), rb: pnum(0.07) },
+        ),
+        ("Sensor head", Union, post(0.215, 0.26, 0.055)),
+    ];
+    let (rw, tilt) = (0.03, 40.0_f64.to_radians());
+    for (wheel, motor, deg) in
+        [("Wheel 1", "Motor 1", 0.0_f64), ("Wheel 2", "Motor 2", 120.0), ("Wheel 3", "Motor 3", 240.0)]
+    {
+        let (s, c) = deg.to_radians().sin_cos();
+        // contact normal and wheel axis (along the meridian of the ball)
+        let n = [tilt.sin() * c, tilt.sin() * s, tilt.cos()];
+        let a = [tilt.cos() * c, tilt.cos() * s, -tilt.sin()];
+        let at = |u: f64| {
+            let d = R_BALL + rw;
+            pv3([d * n[0] + u * a[0], d * n[1] + u * a[1], d * n[2] + u * a[2] - L_COM])
+        };
+        shapes.push((wheel, Union, GeomOp::Cylinder { a: at(-0.013), b: at(0.013), radius: pnum(rw) }));
+        shapes.push((motor, Union, GeomOp::Cylinder { a: at(-0.065), b: at(-0.01), radius: pnum(0.022) }));
+    }
+    cad_csg("Body", shapes)
+}
 
 /// Two-axis ballbot stabilized from simultaneous 5.0 deg pitch and 3.5 deg roll tilts via decoupled
 /// CARE LQR state-space controllers (`ctl_state_space`) and a torso IMU (`sens_imu`).
@@ -122,32 +161,7 @@ pub fn build() -> Project {
             ("rot", v3(ROLL0_DEG, PITCH0_DEG, 0.0)),
         ],
     );
-    // Lower drive-collar skirt bridging down onto the ball hemisphere (0 mm gap) + proportional body column
-    b.set_geom(
-        body,
-        GeometryAsset {
-            name: "Body".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, -0.355]),
-                    b: pv3([0.0, 0.0, -0.27]),
-                    radius: pnum(0.115),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, -0.27]),
-                    b: pv3([0.0, 0.0, 0.22]),
-                    radius: pnum(0.095),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 0.22]),
-                    b: pv3([0.0, 0.0, 0.26]),
-                    radius: pnum(0.080),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(body, body_asset());
     b.p.comp_mut(body).unwrap().material = Some("al_6061_t6".into());
 
     let gimbal = b.add("spherical", "Gimbal", 590.0, 480.0, &[("pos", v3(0.0, 0.0, R_BALL))]);

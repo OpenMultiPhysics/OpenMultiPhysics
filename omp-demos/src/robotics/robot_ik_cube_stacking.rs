@@ -35,6 +35,41 @@ const Z_TRANSIT: f64 = 0.160;
 const Z_PLACE: f64 = 0.082;
 const Z_RETREAT: f64 = 0.200;
 
+/// Bolted base column with the fork around the drum of the first joint.
+fn pedestal_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Flange", cyl([0.0, 0.0, 0.0], [0.0, 0.0, 0.016], 0.095)),
+        ("Column", cyl([0.0, 0.0, 0.014], [0.0, 0.0, Z_BASE - 0.045], 0.055)),
+        ("Fork bridge", cyl([0.0, 0.0, Z_BASE - 0.05], [0.0, 0.0, Z_BASE - 0.032], 0.062)),
+        ("Fork cheek left", block([0.0, 0.041, Z_BASE - 0.01], [0.064, 0.016, 0.06])),
+        ("Fork cheek right", block([0.0, -0.041, Z_BASE - 0.01], [0.064, 0.016, 0.06])),
+        ("Joint drive", cyl([0.0, 0.045, Z_BASE], [0.0, 0.085, Z_BASE], 0.032)),
+        ("Joint cap", cyl([0.0, -0.058, Z_BASE], [0.0, -0.045, Z_BASE], 0.022)),
+    ];
+    for (name, x, y) in [("Bolt 1", 0.056, 0.056), ("Bolt 2", -0.056, 0.056), ("Bolt 3", -0.056, -0.056), ("Bolt 4", 0.056, -0.056)]
+    {
+        shapes.push((name, cyl([x, y, 0.014], [x, y, 0.024], 0.008)));
+    }
+    cad_union("BasePedestal", shapes)
+}
+
+/// Wrist drum on the third joint, the gripper housing and the rail the two jaws slide on (rail face at z = +66 mm).
+fn palm_asset(name: &str) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    cad_union(
+        name,
+        vec![
+            ("Wrist drum", cyl([0.0, -0.026, -0.03], [0.0, 0.026, -0.03], 0.022)),
+            ("Neck", cyl([0.0, 0.0, -0.028], [0.0, 0.0, 0.0], 0.02)),
+            ("Housing", block([0.0, 0.0, 0.01], [0.056, 0.07, 0.044])),
+            ("Guide rail", block([0.0, 0.0, 0.048], [0.048, 0.13, 0.036])),
+        ],
+    )
+}
+
 /// Multi-phase cube stacking using `ctl_state_machine` + `ctl_ik` + SMC elastomer fingertip gripper.
 ///
 /// Analytic reference:
@@ -158,7 +193,7 @@ pub fn build() -> Project {
         690.0,
         &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))],
     );
-    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, Z_BASE], 0.075));
+    b.set_geom(pedestal, pedestal_asset());
     b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
     let floor = b.add(
         "floor",
@@ -190,33 +225,12 @@ pub fn build() -> Project {
                 ("rot", v3(0.0, link_pitch[k].to_degrees(), 0.0)),
             ],
         );
+        let mat = ["al_6061_t6", "steel_aisi304", "steel_s355"][k];
+        b.p.comp_mut(lid).unwrap().material = Some(mat.into());
         if k == 2 {
-            // Link3 palm + lower rail crossbar spanning down to z_loc = +0.066 (meets JawL/JawR tops with 0 mm air gap)
-            b.set_geom(
-                lid,
-                GeometryAsset {
-                    name: d.link.into(),
-                    dim: GeomDim::D3,
-                    features: vec![
-                        geom_union(GeomOp::Box {
-                            center: pv3([0.0, 0.0, 0.0]),
-                            size: pv3([0.056, 0.064, 0.060]),
-                            rot_deg: pv3([0.0; 3]),
-                        }),
-                        geom_union(GeomOp::Box {
-                            center: pv3([0.0, 0.0, 0.048]),
-                            size: pv3([0.048, 0.130, 0.036]),
-                            rot_deg: pv3([0.0; 3]),
-                        }),
-                    ],
-                    ..Default::default()
-                },
-            );
-            b.p.comp_mut(lid).unwrap().material = Some("steel_s355".into());
+            b.set_geom(lid, palm_asset(d.link));
         } else {
-            b.set_geom(lid, box_asset(d.link, [0.0; 3], [d.width, d.width, d.len], [0.0; 3]));
-            let mat = if k == 0 { "al_6061_t6" } else { "steel_aisi304" };
-            b.p.comp_mut(lid).unwrap().material = Some(mat.into());
+            import_step(&mut b, lid, ["tube_link_340", "tube_link_320"][k]);
         }
         let jid = b.add(
             "motor_rot",

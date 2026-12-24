@@ -81,6 +81,92 @@ fn squat_tables() -> (Vec<[f64; 2]>, Vec<[f64; 2]>, Vec<[f64; 2]>) {
     (hip, knee_crank, ankle_crank)
 }
 
+/// Test stand: a floor plate with bolt heads, the guide post with its rail and an end stop.
+fn stand_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Floor plate", block([0.04, 0.0, 0.015], [0.24, 0.24, 0.03])),
+        ("Post", block([0.0, 0.0, 0.48], [0.05, 0.06, 0.96])),
+        ("Guide rail", block([0.029, 0.0, 0.53], [0.01, 0.024, 0.82])),
+        ("End stop", block([0.008, 0.0, 0.968], [0.07, 0.08, 0.016])),
+    ];
+    for (name, x, y) in [("Bolt 1", -0.055, 0.095), ("Bolt 2", -0.055, -0.095), ("Bolt 3", 0.135, 0.095), ("Bolt 4", 0.135, -0.095)]
+    {
+        shapes.push((name, cyl([x, y, 0.028], [x, y, 0.04], 0.012)));
+    }
+    cad_union("TestStand", shapes)
+}
+
+/// Pelvis about the hip axis: the carriage on the test-stand post, a side arm and the hip drive beside the thigh.
+fn pelvis_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    cad_union(
+        "Pelvis",
+        vec![
+            ("Carriage", block([-0.18, 0.0, 0.0], [0.09, 0.11, 0.12])),
+            ("Side arm", block([-0.085, -0.064, 0.0], [0.17, 0.028, 0.075])),
+            ("Arm root", block([-0.145, -0.045, 0.0], [0.05, 0.04, 0.095])),
+            ("Hip drive", cyl([0.0, -0.092, 0.0], [0.0, -0.04, 0.0], 0.062)),
+            ("Drive cap", cyl([0.0, -0.104, 0.0], [0.0, -0.09, 0.0], 0.036)),
+        ],
+    )
+}
+
+/// Thigh along local Z (hip at +L/2): hip hub with the shaft of the knee drive, a tapered beam and the knee fork.
+fn thigh_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let h = 0.5 * L_LINK;
+    let beam = GeomOp::Cone { a: pv3([0.0, 0.0, h]), b: pv3([0.0, 0.0, -h + 0.045]), ra: pnum(0.028), rb: pnum(0.022) };
+    cad_union(
+        "Thigh",
+        vec![
+            ("Hip hub", cyl([0.0, -0.038, h], [0.0, 0.04, h], 0.034)),
+            ("Hip shaft", cyl([0.0, 0.0, h], [0.0, 0.058, h], 0.016)),
+            ("Beam", beam),
+            ("Fork bridge", cyl([0.0, -0.034, -h + 0.045], [0.0, 0.034, -h + 0.045], 0.018)),
+            ("Fork cheek left", cyl([0.0, 0.022, -h], [0.0, 0.034, -h], 0.028)),
+            ("Fork cheek right", cyl([0.0, -0.034, -h], [0.0, -0.022, -h], 0.028)),
+            ("Fork web left", cyl([0.0, 0.028, -h], [0.0, 0.028, -h + 0.05], 0.009)),
+            ("Fork web right", cyl([0.0, -0.028, -h], [0.0, -0.028, -h + 0.05], 0.009)),
+        ],
+    )
+}
+
+/// Shank along local Z (knee at +L/2): knee hub and pin, the knee follower horn ending at `horn`, a tapered beam and
+/// the ankle hub.
+fn shank_asset(horn: [f64; 3]) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let h = 0.5 * L_LINK;
+    let beam = GeomOp::Cone { a: pv3([0.0, 0.0, h]), b: pv3([0.0, 0.0, -h]), ra: pnum(0.024), rb: pnum(0.017) };
+    cad_union(
+        "Shank",
+        vec![
+            ("Knee hub", cyl([0.0, -0.02, h], [0.0, 0.02, h], 0.027)),
+            ("Knee pin", cyl([0.0, -0.058, h], [0.0, 0.058, h], 0.013)),
+            ("Beam", beam),
+            ("Knee horn", cyl([0.0, 0.05, h], horn, 0.012)),
+            ("Horn eye", cyl([horn[0], horn[1] - 0.011, horn[2]], [horn[0], horn[1] + 0.011, horn[2]], 0.016)),
+            ("Ankle hub", cyl([0.0, -0.022, -h], [0.0, 0.022, -h], 0.02)),
+        ],
+    )
+}
+
+/// Drive crank of length `len` along local X: the shaft hub at +len/2 and the pushrod eye at -len/2.
+fn crank_asset(name: &str, len: f64) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let h = 0.5 * len;
+    cad_union(
+        name,
+        vec![
+            ("Shaft hub", cyl([h, -0.012, 0.0], [h, 0.012, 0.0], 0.018)),
+            ("Web", GeomOp::Box { center: pv3([0.0; 3]), size: pv3([len, 0.012, 0.018]), rot_deg: pv3([0.0; 3]) }),
+            ("Pushrod eye", cyl([-h, -0.01, 0.0], [-h, 0.01, 0.0], 0.012)),
+        ],
+    )
+}
+
 /// Parallel closed-loop bipedal leg with pushrod knee and ankle four-bar mechanisms on a contact floor.
 ///
 /// Analytic checks:
@@ -133,7 +219,7 @@ pub fn build() -> Project {
          (AnkleDrive = {aa_deg:+.2} deg -> AnkleJoint = +18.00 deg); (2) Pelvis | position z descends from \
          {z0:.4} m to {z_hip_pk:.4} m (stroke {dz:.4} m) while Foot stays flat on the floor carrying ~{weight:.1} N; \
          (3) KneePushrod | constraint violation and AnklePushrod | constraint violation remain near FP64 machine \
-         precision (< 1e-11 m, zero loop-closure drift). Plot KneeDrive | angle vs. KneeJoint | relative rotation z, \
+         precision (< 1e-11 m, zero loop-closure drift). HipMotor shows a start-up torque in the first 5 ms (-458 N·m, later within ±17 N·m): plot torques from 0.05 s. Plot KneeDrive | angle vs. KneeJoint | relative rotation z, \
          Pelvis | position z, Foot | contact force z, and both pushrod constraint violation channels.",
         ak_deg = ak_pk.to_degrees(),
         aa_deg = aa_pk.to_degrees(),
@@ -162,26 +248,7 @@ pub fn build() -> Project {
 
     // Grounded vertical test-stand guide post behind the leg (touching Floor at z = 0)
     let stand = b.add("body", "TestStand", 80.0, 340.0, &[("fixed", yes()), ("pos", v3(-0.18, 0.0, 0.0))]);
-    b.set_geom(
-        stand,
-        GeometryAsset {
-            name: "TestStand".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.48]),
-                    size: pv3([0.05, 0.06, 0.96]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.04, 0.0, 0.015]),
-                    size: pv3([0.24, 0.24, 0.03]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(stand, stand_asset());
     b.p.comp_mut(stand).unwrap().material = Some("steel_s355".into());
 
     let pelvis = b.add(
@@ -189,28 +256,16 @@ pub fn build() -> Project {
         "Pelvis",
         280.0,
         140.0,
-        &[("mass", n(M_PELVIS)), ("pos", v3(hip_pos[0], hip_pos[1], hip_pos[2]))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_PELVIS)),
+            // of a 0.18 x 0.18 x 0.12 m box with a 0.16 x 0.09 x 0.08 m block reaching back to the post
+            ("com", v3(-0.019285718, 0.0, 0.0)),
+            ("inertia", v3(0.028123805, 0.045976869, 0.056424492)),
+            ("pos", v3(hip_pos[0], hip_pos[1], hip_pos[2])),
+        ],
     );
-    b.set_geom(
-        pelvis,
-        GeometryAsset {
-            name: "Pelvis".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.18, 0.18, 0.12]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([-0.10, 0.0, 0.0]),
-                    size: pv3([0.16, 0.09, 0.08]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(pelvis, pelvis_asset());
     b.p.comp_mut(pelvis).unwrap().material = Some("steel_aisi304".into());
 
     let guide = b.add(
@@ -221,7 +276,7 @@ pub fn build() -> Project {
         &[("pos", v3(hip_pos[0], hip_pos[1], hip_pos[2])), ("axis", v3(0.0, 0.0, 1.0))],
     );
 
-    // Thigh: starts +20 deg forward from -Z (rot_y = -20 deg); includes hip crank shaft boss to y = +0.055 m
+    // Thigh: starts +20 deg forward from -Z (rot_y = -20 deg)
     let thigh_com = [0.5 * (hip_pos[0] + knee_pos[0]), 0.0, 0.5 * (hip_pos[2] + knee_pos[2])];
     let thigh = b.add(
         "body",
@@ -229,35 +284,21 @@ pub fn build() -> Project {
         560.0,
         140.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_THIGH)),
+            // of a 60 x 60 x 400 mm beam with the crank shaft boss at its top
+            ("com", v3(0.0, 0.0009945943, 0.0059486536)),
+            ("inertia", v3(0.043337409, 0.043223499, 0.0018752674)),
+            ("inertia_xy", v3(0.0, 0.0, -0.00058251821)),
             ("pos", v3(thigh_com[0], thigh_com[1], thigh_com[2])),
             ("rot", v3(0.0, -TH0_DEG, 0.0)),
         ],
     );
-    b.set_geom(
-        thigh,
-        GeometryAsset {
-            name: "Thigh".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.06, 0.06, L_LINK]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 0.5 * L_LINK]),
-                    b: pv3([0.0, 0.058, 0.5 * L_LINK]),
-                    radius: pnum(0.018),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(thigh, thigh_asset());
     b.p.comp_mut(thigh).unwrap().material = Some("al_6061_t6".into());
 
-    // Shank: starts -20 deg backward from -Z (rot_y = +20 deg); includes ankle crank boss (y = -0.055 m)
-    // and knee follower horn bracket reaching kh_tip at local (-R_KH*cos 40, +0.05, 0.5*L - R_KH*sin 40).
+    // Shank: starts -20 deg backward from -Z (rot_y = +20 deg); its knee follower horn reaches
+    // kh_tip at local (-R_KH*cos 40, +0.05, 0.5*L - R_KH*sin 40).
     let shank_com = [0.5 * (knee_pos[0] + ankle_pos[0]), 0.0, 0.5 * (knee_pos[2] + ankle_pos[2])];
     let shank = b.add(
         "body",
@@ -265,38 +306,19 @@ pub fn build() -> Project {
         860.0,
         140.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_SHANK)),
+            // of a 50 x 50 x 400 mm beam with the knee pin and the follower horn
+            ("com", v3(-0.0021878931, 0.0021572322, 0.019884815)),
+            ("inertia", v3(0.031225202, 0.031108003, 0.0014030561)),
+            ("inertia_xy", v3(0.00020939686, 0.00056205503, -0.00059347912)),
             ("pos", v3(shank_com[0], shank_com[1], shank_com[2])),
             ("rot", v3(0.0, TH0_DEG, 0.0)),
         ],
     );
     let two_th0 = 2.0 * th0;
     let kh_loc = [-R_KH * two_th0.cos(), 0.05, 0.5 * L_LINK - R_KH * two_th0.sin()];
-    b.set_geom(
-        shank,
-        GeometryAsset {
-            name: "Shank".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.05, 0.05, L_LINK]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, -0.058, 0.5 * L_LINK]),
-                    b: pv3([0.0, 0.058, 0.5 * L_LINK]),
-                    radius: pnum(0.016),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.05, 0.5 * L_LINK]),
-                    b: pv3(kh_loc),
-                    radius: pnum(0.012),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(shank, shank_asset(kh_loc));
     b.p.comp_mut(shank).unwrap().material = Some("al_6061_t6".into());
 
     // Foot: flat sole resting on Floor (z in [0, H_FOOT]), plus elevated heel horn bracket reaching
@@ -382,12 +404,14 @@ pub fn build() -> Project {
         560.0,
         340.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_KCRANK)),
+            ("inertia", box_inertia(M_KCRANK, [R_KC, 0.02, 0.025])),
             ("pos", v3(kc_com[0], kc_com[1], kc_com[2])),
             ("rot", v3(0.0, -TH0_DEG, 0.0)),
         ],
     );
-    b.set_geom(k_crank, box_asset("KneeCrank", [0.0; 3], [R_KC, 0.02, 0.025], [0.0; 3]));
+    b.set_geom(k_crank, crank_asset("KneeCrank", R_KC));
     b.p.comp_mut(k_crank).unwrap().material = Some("brass_c360".into());
 
     let k_drive = b.add(
@@ -430,12 +454,14 @@ pub fn build() -> Project {
         860.0,
         340.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_ACRANK)),
+            ("inertia", box_inertia(M_ACRANK, [R_AC, 0.02, 0.022])),
             ("pos", v3(ac_com[0], ac_com[1], ac_com[2])),
             ("rot", v3(0.0, TH0_DEG, 0.0)),
         ],
     );
-    b.set_geom(a_crank, box_asset("AnkleCrank", [0.0; 3], [R_AC, 0.02, 0.022], [0.0; 3]));
+    b.set_geom(a_crank, crank_asset("AnkleCrank", R_AC));
     b.p.comp_mut(a_crank).unwrap().material = Some("brass_c360".into());
 
     let a_drive = b.add(

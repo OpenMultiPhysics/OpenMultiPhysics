@@ -1,5 +1,6 @@
 //! SCARA robot: two vertical-axis arms, a vertical quill and a tool rotation doing a pick-and-place cycle.
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 
 const A1: f64 = 0.25; // first arm [m]
 const A2: f64 = 0.225; // second arm [m]
@@ -60,6 +61,67 @@ fn trajectory() -> (Vec<f64>, Vec<[f64; 4]>) {
     (times, rows)
 }
 
+/// Fixed column: bolted floor flange, tube and the housing of the first joint drive.
+fn column_asset() -> GeometryAsset {
+    let post = |z0: f64, z1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, z0]),
+        b: pv3([0.0, 0.0, z1]),
+        radius: pnum(radius),
+    };
+    let mut shapes = vec![
+        ("Floor flange", Union, post(0.0, 0.025, 0.105)),
+        ("Tube", Union, post(0.0, Z1 - 0.06, 0.062)),
+        ("Drive housing", Union, post(Z1 - 0.085, Z1 - 0.035, 0.07)),
+        ("Joint collar", Union, post(Z1 - 0.04, Z1 - 0.027, 0.045)),
+    ];
+    for (name, x, y) in [("Bolt 1", 0.084, 0.0), ("Bolt 2", 0.0, 0.084), ("Bolt 3", -0.084, 0.0), ("Bolt 4", 0.0, -0.084)]
+    {
+        let head = GeomOp::Cylinder { a: pv3([x, y, 0.024]), b: pv3([x, y, 0.034]), radius: pnum(0.01) };
+        shapes.push((name, Union, head));
+    }
+    cad_csg("BaseColumn", shapes)
+}
+
+/// Spline shaft of the vertical axis with a stop collar at the top and the tool flange at the bottom.
+fn quill_asset() -> GeometryAsset {
+    let post = |z0: f64, z1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, z0]),
+        b: pv3([0.0, 0.0, z1]),
+        radius: pnum(radius),
+    };
+    cad_csg(
+        "Quill",
+        vec![
+            ("Spline shaft", Union, post(-0.15, 0.15, 0.015)),
+            ("Stop collar", Union, post(0.135, 0.15, 0.022)),
+            ("Tool flange", Union, post(-0.15, -0.138, 0.024)),
+        ],
+    )
+}
+
+/// Parallel gripper below the tool flange: housing and two fingers with pads.
+fn gripper_asset() -> GeometryAsset {
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![("Housing", Union, block([0.0, 0.0, 0.009], [0.06, 0.04, 0.022]))];
+    for (finger, pad, s) in [("Finger left", "Pad left", -1.0), ("Finger right", "Pad right", 1.0)] {
+        shapes.push((finger, Union, block([s * 0.0245, 0.0, -0.008], [0.009, 0.022, 0.024])));
+        shapes.push((pad, Union, block([s * 0.0195, 0.0, -0.014], [0.003, 0.018, 0.012])));
+    }
+    cad_csg("Gripper", shapes)
+}
+
+/// Shallow locating tray of the pick and place stations.
+fn station_asset(name: &str) -> GeometryAsset {
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    cad_csg(
+        name,
+        vec![
+            ("Tray", Union, block([0.0, 0.0, 0.0], [0.09, 0.09, 0.01])),
+            ("Pocket", Subtract, block([0.0, 0.0, 0.0045], [0.066, 0.066, 0.005])),
+        ],
+    )
+}
+
 pub fn build() -> Project {
     let mut b = B::new(
         "SCARA robot pick and place",
@@ -75,32 +137,13 @@ pub fn build() -> Project {
     let table = b.add("floor", "WorkTable", 60.0, 440.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(table, box_asset("WorkTable", [0.20, 0.0, -0.03], [0.90, 0.80, 0.06], [0.0; 3]));
     let base_col = b.add("body", "BaseColumn", 60.0, 160.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(
-        base_col,
-        GeometryAsset {
-            name: "BaseColumn".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 0.0]),
-                    b: pv3([0.0, 0.0, Z1 - 0.025]),
-                    radius: pnum(0.065),
-                }),
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 0.0]),
-                    b: pv3([0.0, 0.0, 0.025]),
-                    radius: pnum(0.105),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(base_col, column_asset());
     b.p.comp_mut(base_col).unwrap().material = Some("steel_s355".into());
 
     // Pick & place station pads + workpiece aligned with PICK (0.33, +0.18) and PLACE (0.33, -0.18)
     for (name, xy, y_ui) in [("PickStation", PICK, 440.0_f32), ("PlaceStation", PLACE, 540.0_f32)] {
         let st = b.add("body", name, 1000.0, y_ui, &[("fixed", yes()), ("pos", v3(xy[0], xy[1], 0.005))]);
-        b.set_geom(st, box_asset(name, [0.0; 3], [0.09, 0.09, 0.01], [0.0; 3]));
+        b.set_geom(st, station_asset(name));
         b.p.comp_mut(st).unwrap().material = Some("steel_s355".into());
     }
     // Fixed station scenery: the carried part mass is lumped into the Gripper body (no grasp or release is modelled).
@@ -113,34 +156,50 @@ pub fn build() -> Project {
         "Link1",
         400.0,
         300.0,
-        &[("mass", n(4.0)), ("pos", v3(0.5 * A1 * q10.cos(), 0.5 * A1 * q10.sin(), Z1)), ("rot", v3(0.0, 0.0, q10.to_degrees()))],
+        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(4.0)), ("inertia", box_inertia(4.0, [A1, 0.08, 0.06])), ("pos", v3(0.5 * A1 * q10.cos(), 0.5 * A1 * q10.sin(), Z1)), ("rot", v3(0.0, 0.0, q10.to_degrees()))],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [A1, 0.08, 0.06], [0.0; 3]));
     b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link1, "scara_link_250");
     let link2 = b.add(
         "body",
         "Link2",
         700.0,
         300.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(3.0)),
+            ("inertia", box_inertia(3.0, [A2, 0.07, 0.05])),
             ("pos", v3(elbow[0] + 0.5 * A2 * (q10 + q20).cos(), elbow[1] + 0.5 * A2 * (q10 + q20).sin(), Z2)),
             ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees())),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [A2, 0.07, 0.05], [0.0; 3]));
     b.p.comp_mut(link2).unwrap().material = Some("al_6061_t6".into());
-    let quill = b.add("body", "Quill", 1000.0, 300.0, &[("mass", n(1.2)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.05))]);
-    b.set_geom(quill, cyl_asset("Quill", [0.0, 0.0, -0.15], [0.0, 0.0, 0.15], 0.015));
+    import_step(&mut b, link2, "scara_link_225");
+    // inertia of a solid cylinder, r = 15 mm and 0.3 m long
+    let (m_q, r_q, l_q) = (1.2, 0.015, 0.3);
+    let across = m_q * (3.0 * r_q * r_q + l_q * l_q) / 12.0;
+    let quill = b.add(
+        "body",
+        "Quill",
+        1000.0,
+        300.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m_q)),
+            ("inertia", v3(across, across, m_q * r_q * r_q / 2.0)),
+            ("pos", v3(tcp[0], tcp[1], Z2 - 0.05)),
+        ],
+    );
+    b.set_geom(quill, quill_asset());
     b.p.comp_mut(quill).unwrap().material = Some("steel_aisi304".into());
     let gripper = b.add(
         "body",
         "Gripper",
         1300.0,
         300.0,
-        &[("mass", n(1.0)), ("pos", v3(tcp[0], tcp[1], Z2 - 0.22)), ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees()))],
+        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(1.0)), ("inertia", box_inertia(1.0, [0.06, 0.04, 0.04])), ("pos", v3(tcp[0], tcp[1], Z2 - 0.22)), ("rot", v3(0.0, 0.0, (q10 + q20).to_degrees()))],
     );
-    b.set_geom(gripper, box_asset("Gripper", [0.0; 3], [0.06, 0.04, 0.04], [0.0; 3]));
+    b.set_geom(gripper, gripper_asset());
     b.p.comp_mut(gripper).unwrap().material = Some("cfrp_t300_epoxy".into());
     let j1 = b.add("motor_rot", "J1", 230.0, 300.0, &[("mode", ch("Angle")), ("pos", v3(0.0, 0.0, Z1)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(0))]);
     let j2 = b.add("motor_rot", "J2", 550.0, 300.0, &[("mode", ch("Angle")), ("pos", v3(elbow[0], elbow[1], Z2)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", col(1))]);

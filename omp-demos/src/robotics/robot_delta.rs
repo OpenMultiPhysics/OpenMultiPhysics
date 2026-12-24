@@ -1,5 +1,6 @@
 //! Delta (Clavel) robot: three actuated arms with parallelogram forearms carry a platform through a pick-and-place cycle.
 use crate::prelude::*;
+use BoolOpOrMod::Union;
 use omp_core::math::v3_dot as dot3;
 use std::f64::consts::PI;
 
@@ -155,6 +156,80 @@ fn trajectory() -> (Vec<f64>, Vec<[f64; 3]>) {
     (times, rows)
 }
 
+/// Upper arm along local X about its center of mass: shoulder hub and elbow cross bar, both across the arm plane
+/// (local Y), joined by a tube. The ball studs of the two forearm rods are at y = +/- W/2.
+fn arm_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let (x0, x1) = (-L_C, L_A - L_C);
+    cad_union(
+        "Arm",
+        vec![
+            ("Shoulder hub", cyl([x0, -0.027, 0.0], [x0, 0.027, 0.0], 0.022)),
+            ("Root", cyl([x0, 0.0, 0.0], [x0 + 0.06, 0.0, 0.0], 0.017)),
+            ("Tube", cyl([x0 + 0.05, 0.0, 0.0], [x1, 0.0, 0.0], 0.012)),
+            ("Elbow block", cyl([x1 - 0.03, 0.0, 0.0], [x1 + 0.008, 0.0, 0.0], 0.016)),
+            ("Cross bar", cyl([x1, -0.058, 0.0], [x1, 0.058, 0.0], 0.007)),
+            ("Ball stud left", GeomOp::Sphere { center: pv3([x1, 0.5 * W, 0.0]), radius: pnum(0.011) }),
+            ("Ball stud right", GeomOp::Sphere { center: pv3([x1, -0.5 * W, 0.0]), radius: pnum(0.011) }),
+        ],
+    )
+}
+
+/// Overhead base: the mounting disc, a lug on each frame leg, and for each arm the two bearing cheeks and the drive of
+/// its shoulder axis. The origin is at the height of the arm axes.
+fn base_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let mut shapes = vec![("Mounting disc", Union, cyl([0.0, 0.0, 0.03], [0.0, 0.0, 0.055], R_B + 0.04))];
+    let names = [
+        ["Leg lug 1", "Cheek 1a", "Cheek 1b", "Drive 1"],
+        ["Leg lug 2", "Cheek 2a", "Cheek 2b", "Drive 2"],
+        ["Leg lug 3", "Cheek 3a", "Cheek 3b", "Drive 3"],
+    ];
+    for (i, n) in names.iter().enumerate() {
+        let (s, c) = (phi(i) + PI / 3.0).sin_cos();
+        shapes.push((n[0], Union, cyl([0.22 * c, 0.22 * s, -0.02], [0.22 * c, 0.22 * s, 0.035], 0.034)));
+        let (b0, t) = (base_pt(i), e_t(i));
+        let at = |u: f64, z: f64| [b0[0] + u * t[0], b0[1] + u * t[1], z];
+        let angle = phi(i).to_degrees();
+        for (name, u) in [(n[1], -0.036), (n[2], 0.036)] {
+            let cheek = GeomOp::Box {
+                center: pv3(at(u, 0.01)),
+                size: pv3([0.05, 0.014, 0.05]),
+                rot_deg: pv3([0.0, 0.0, angle]),
+            };
+            shapes.push((name, Union, cheek));
+        }
+        shapes.push((n[3], Union, cyl(at(0.04, 0.0), at(0.11, 0.0), 0.03)));
+    }
+    cad_csg("BasePlate", shapes)
+}
+
+/// Frame leg from `p0` on the floor to `p1` under the base, with a foot disc.
+fn leg_asset(name: &str, p0: [f64; 3], p1: [f64; 3]) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    cad_union(
+        name,
+        vec![
+            ("Tube", cyl(p0, p1, 0.022)),
+            ("Foot", cyl([p0[0], p0[1], 0.0], [p0[0], p0[1], 0.012], 0.05)),
+        ],
+    )
+}
+
+/// Gripper with the carried part: flange under the platform, two jaws and the part. The origin is the center of mass of
+/// the payload.
+fn payload_asset() -> GeometryAsset {
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Flange", block([0.0, 0.0, 0.023], [0.06, 0.06, 0.014])),
+        ("Part", block([0.0, 0.0, -0.009], [0.036, 0.036, 0.032])),
+    ];
+    for (name, x) in [("Jaw left", -0.024), ("Jaw right", 0.024)] {
+        shapes.push((name, block([x, 0.0, 0.0], [0.012, 0.03, 0.036])));
+    }
+    cad_union("Payload", shapes)
+}
+
 pub fn build() -> Project {
     let mut b = B::new(
         "Delta robot pick and place (parallelogram forearms)",
@@ -170,7 +245,7 @@ pub fn build() -> Project {
     let table = b.add("floor", "WorkTable", 0.0, row(2) + 120.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(table, box_asset("WorkTable", [0.0, 0.0, -0.03], [1.10, 1.10, 0.06], [0.0; 3]));
     let top_plate = b.add("body", "BasePlate", 0.0, row(0) - 90.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, Z_B))]);
-    b.set_geom(top_plate, cyl_asset("BasePlate", [0.0, 0.0, -0.015], [0.0, 0.0, 0.035], R_B + 0.04));
+    b.set_geom(top_plate, base_asset());
     b.p.comp_mut(top_plate).unwrap().material = Some("steel_s355".into());
     for leg_i in 0..3 {
         let ang = phi(leg_i) + PI / 3.0;
@@ -183,7 +258,7 @@ pub fn build() -> Project {
             row(leg_i),
             &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))],
         );
-        b.set_geom(leg, cyl_asset(&format!("FrameLeg{}", leg_i + 1), p_bot, p_top, 0.022));
+        b.set_geom(leg, leg_asset(&format!("FrameLeg{}", leg_i + 1), p_bot, p_top));
         b.p.comp_mut(leg).unwrap().material = Some("steel_s355".into());
     }
     for (name, xy, y_ui) in [("PickStation", PICK, row(2) + 210.0), ("PlaceStation", PLACE, row(2) + 290.0)] {
@@ -206,20 +281,38 @@ pub fn build() -> Project {
             ("pos", v3(PICK[0], PICK[1], PICK[2])),
         ],
     );
-    b.set_geom(platform, cyl_asset("Platform", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.08));
     b.p.comp_mut(platform).unwrap().material = Some("al_6061_t6".into());
-    let payload = b.add("body", "Payload", 1220.0, row(1), &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(M_PAY)), ("pos", v3(PICK[0], PICK[1], PICK[2] - 0.035))]);
-    // Visual top offset by +2.5 mm (height 55 mm) meets Platform bottom (z = 0.135 m) with 0 mm air gap while preserving CoM
-    b.set_geom(payload, box_asset("Payload", [0.0, 0.0, 0.0025], [0.06, 0.06, 0.055], [0.0; 3]));
+    import_step(&mut b, platform, "delta_platform");
+    // mass properties of a 60 x 60 x 55 mm box whose top meets the platform bottom (z = 0.135 m), center 2.5 mm up
+    let payload = b.add(
+        "body",
+        "Payload",
+        1220.0,
+        row(1),
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_PAY)),
+            ("com", v3(0.0, 0.0, 0.0025)),
+            (
+                "inertia",
+                v3(
+                    M_PAY * (0.06 * 0.06 + 0.055 * 0.055) / 12.0,
+                    M_PAY * (0.06 * 0.06 + 0.055 * 0.055) / 12.0,
+                    M_PAY * (0.06 * 0.06 + 0.06 * 0.06) / 12.0,
+                ),
+            ),
+            ("pos", v3(PICK[0], PICK[1], PICK[2] - 0.035)),
+        ],
+    );
+    b.set_geom(payload, payload_asset());
     b.p.comp_mut(payload).unwrap().material = Some("brass_c360".into());
     let grip = b.add("fixed_joint", "Grip", 1090.0, row(1), &[("pos", v3(PICK[0], PICK[1], PICK[2] - 0.015))]);
     b.con(grip, "A", payload, "frame");
     b.con(grip, "B", platform, "frame");
 
     // arm: x along the arm, y along its axis; inertia about the centre of mass
-    // Visual box centered at (0.5*L_A - L_C) = -0.03281 m aligns arm start flush with shoulder and tip flush with elbow
     let i_t = I_J - M_ARM * L_C * L_C;
-    let arm_geom = b.add_geom(box_asset("Arm", [0.5 * L_A - L_C, 0.0, 0.0], [L_A, 0.03, 0.02], [0.0; 3]));
+    let arm_geom = b.add_geom(arm_asset());
     for i in 0..3 {
         let (e, t) = (e_r(i), e_t(i));
         let th = th0[i];

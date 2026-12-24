@@ -27,6 +27,43 @@ const KP_MIMIC: f64 = 2.0e4;
 const KD_MIMIC: f64 = 60.0;
 const G: f64 = 9.81;
 
+/// Bolted gantry column behind the gripper with the linear guide that carries the palm.
+fn gantry_asset() -> GeometryAsset {
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Foot plate", block([0.0, 0.0, 0.008], [0.12, 0.09, 0.016])),
+        ("Column", block([0.0, -0.004, 0.14], [0.036, 0.028, 0.28])),
+        ("Guide rail", block([0.0, 0.013, 0.15], [0.016, 0.008, 0.25])),
+        ("End stop", block([0.0, 0.006, 0.276], [0.036, 0.022, 0.008])),
+    ];
+    for (name, x, y) in [("Bolt 1", 0.046, 0.03), ("Bolt 2", -0.046, 0.03), ("Bolt 3", 0.046, -0.03), ("Bolt 4", -0.046, -0.03)]
+    {
+        let head = GeomOp::Cylinder { a: pv3([x, y, 0.015]), b: pv3([x, y, 0.022]), radius: pnum(0.007) };
+        shapes.push((name, head));
+    }
+    cad_union("GantryColumn", shapes)
+}
+
+/// Gripper body: the jaw guide with its two rails and end caps, the arm to the carriage on the gantry rail and the jaw
+/// drive on top. The origin is the jaw guide center.
+fn palm_asset() -> GeometryAsset {
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let drive = GeomOp::Cylinder { a: pv3([-0.035, 0.0, 0.024]), b: pv3([0.035, 0.0, 0.024]), radius: pnum(0.017) };
+    cad_union(
+        "Palm",
+        vec![
+            ("Guide body", block([0.0, 0.0, 0.0], [0.168, 0.05, 0.026])),
+            ("Rail front", block([0.0, 0.026, -0.008], [0.168, 0.008, 0.01])),
+            ("Rail back", block([0.0, -0.026, -0.008], [0.168, 0.008, 0.01])),
+            ("End cap left", block([-0.087, 0.0, 0.0], [0.008, 0.06, 0.03])),
+            ("End cap right", block([0.087, 0.0, 0.0], [0.008, 0.06, 0.03])),
+            ("Jaw drive", drive),
+            ("Arm", block([0.0, -0.05, 0.0], [0.04, 0.056, 0.024])),
+            ("Carriage", block([0.0, -0.077, 0.0], [0.05, 0.016, 0.05])),
+        ],
+    )
+}
+
 /// Parallel-jaw gripper with bilateral `mimic_joint` (`q_slave = -q_master`) smoothly grasping and
 /// lifting a rigid payload block under NSC Coulomb contact.
 ///
@@ -120,50 +157,25 @@ pub fn build() -> Project {
 
     // Light grounded gantry column behind the gripper carriage (touching Floor at z = 0)
     let gantry = b.add("body", "GantryColumn", 100.0, 140.0, &[("fixed", yes()), ("pos", v3(0.0, -0.10, 0.0))]);
-    b.set_geom(
-        gantry,
-        GeometryAsset {
-            name: "GantryColumn".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.14]),
-                    size: pv3([0.036, 0.036, 0.28]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.008]),
-                    size: pv3([0.12, 0.09, 0.016]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(gantry, gantry_asset());
     b.p.comp_mut(gantry).unwrap().material = Some("steel_s355".into());
 
     // Gripper palm body + rear guide collar riding on GantryColumn
-    let palm = b.add("body", "Palm", 340.0, 220.0, &[("mass", n(M_PALM)), ("pos", v3(0.0, 0.0, Z_PALM))]);
-    b.set_geom(
-        palm,
-        GeometryAsset {
-            name: "Palm".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.180, 0.060, 0.030]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, -0.055, 0.0]),
-                    size: pv3([0.050, 0.110, 0.028]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
+    // mass properties of the union of a 0.18 x 0.06 x 0.03 m bar and a 0.05 x 0.11 x 0.028 m arm toward the column
+    let palm = b.add(
+        "body",
+        "Palm",
+        340.0,
+        220.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_PALM)),
+            ("com", v3(0.0, -0.017981651, 0.0)),
+            ("inertia", v3(0.0010942652, 0.0017059645, 0.0026842028)),
+            ("pos", v3(0.0, 0.0, Z_PALM)),
+        ],
     );
+    b.set_geom(palm, palm_asset());
     b.p.comp_mut(palm).unwrap().material = Some("al_6061_t6".into());
 
     let lift = b.add(

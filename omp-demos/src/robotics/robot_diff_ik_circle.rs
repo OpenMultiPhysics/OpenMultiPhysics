@@ -87,8 +87,8 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 60.0, 560.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.30, 0.30, -0.18], [1.20, 1.20, 0.06], [0.0; 3]));
     let pedestal = b.add("body", "BasePedestal", 185.0, 560.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, -0.15], [0.0, 0.0, -0.025], 0.06));
     b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
+    import_step(&mut b, pedestal, "robot_pedestal");
     let target_ring = b.add("body", "TargetCircle", 980.0, 560.0, &[("fixed", yes()), ("pos", v3(cx, cy, 0.0))]);
     b.set_geom(
         target_ring,
@@ -112,15 +112,15 @@ pub fn build() -> Project {
         310.0,
         460.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M1)),
             ("inertia", v3(i1_xx, i1_zz, i1_zz)),
             ("pos", v3(0.5 * L1, 0.0, 0.0)),
             ("rot", v3(0.0, 0.0, 0.0)),
         ],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
     b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link1, "arm_link_400");
 
     let link2 = b.add(
         "body",
@@ -128,15 +128,15 @@ pub fn build() -> Project {
         570.0,
         460.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M2)),
             ("inertia", v3(i2_xx, i2_zz, i2_zz)),
             ("pos", v3(j2_x + 0.5 * L2 * c60, j2_y + 0.5 * L2 * s60, 0.0)),
             ("rot", v3(0.0, 0.0, 60.0)),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.045, 0.045], [0.0; 3]));
     b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
+    import_step(&mut b, link2, "arm_link_350");
 
     let link3 = b.add(
         "body",
@@ -144,15 +144,15 @@ pub fn build() -> Project {
         830.0,
         460.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M3)),
             ("inertia", v3(i3_xx, i3_zz, i3_zz)),
             ("pos", v3(j3_x + 0.5 * L3 * c120, j3_y + 0.5 * L3 * s120, 0.0)),
             ("rot", v3(0.0, 0.0, 120.0)),
         ],
     );
-    b.set_geom(link3, box_asset("Link3", [0.0; 3], [L3, 0.04, 0.04], [0.0; 3]));
     b.p.comp_mut(link3).unwrap().material = Some("cfrp_t300_epoxy".into());
+    import_step(&mut b, link3, "arm_link_250");
 
     let j1 = b.add(
         "motor_rot",

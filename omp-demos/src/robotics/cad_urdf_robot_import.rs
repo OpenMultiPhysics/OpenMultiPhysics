@@ -87,6 +87,18 @@ const URDF_3DOF_ARM: &str = r#"<?xml version="1.0"?>
 </robot>
 "#;
 
+/// Bolted steel base plate under the imported robot.
+fn plate_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let mut shapes = vec![("Plate", cyl([0.0, 0.0, 0.0], [0.0, 0.0, 0.018], 0.12))];
+    for (name, x, y) in
+        [("Bolt 1", 0.074, 0.074), ("Bolt 2", -0.074, 0.074), ("Bolt 3", -0.074, -0.074), ("Bolt 4", 0.074, -0.074)]
+    {
+        shapes.push((name, cyl([x, y, 0.016], [x, y, 0.027], 0.01)));
+    }
+    cad_union("BasePlate", shapes)
+}
+
 /// Turnkey 3-DOF articulated RRR robot arm imported directly from an embedded URDF XML string via
 /// [`import_robot_from_str`] with closed-form forward-kinematics verification.
 ///
@@ -164,7 +176,7 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 80.0, 400.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.25, 0.10, -0.025], [1.20, 0.90, 0.05], [0.0; 3]));
     let plate = b.add("body", "BasePlate", 80.0, 320.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(plate, cyl_asset("BasePlate", [0.0, 0.0, 0.0], [0.0, 0.0, 0.018], 0.12));
+    b.set_geom(plate, plate_asset());
     b.p.comp_mut(plate).unwrap().material = Some("steel_s355".into());
 
     // Angle-mode joint drives (Free guide because the imported URDF revolute joints carry the 5 constraints)

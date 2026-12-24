@@ -1,5 +1,6 @@
 //! Four-axis articulated robot arm guiding a flexible ANCF cable harness between base and end-effector.
 use crate::prelude::*;
+use BoolOpOrMod::Union;
 
 const H0: f64 = 0.20; // turret height to shoulder pitch axis [m]
 const L1: f64 = 0.50; // upper arm length [m]
@@ -45,6 +46,23 @@ fn catenary_points(x0: f64, x1: f64, y: f64, z0: f64, arc_len: f64, n_pts: usize
             [x, y, z]
         })
         .collect()
+}
+
+/// Wrist and tool: pitch boss in the forearm fork, housing, tool flange and the side lug that clamps the harness at
+/// y = [`Y_CABLE`].
+fn tool_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    cad_csg(
+        "EndEffector",
+        vec![
+            ("Pitch boss", Union, cyl([-0.06, -0.025, 0.0], [-0.06, 0.025, 0.0], 0.029)),
+            ("Housing", Union, block([-0.012, 0.0, 0.0], [0.096, 0.066, 0.05])),
+            ("Tool flange", Union, cyl([0.034, 0.0, 0.0], [0.06, 0.0, 0.0], 0.032)),
+            ("Clamp arm", Union, block([0.0, 0.5 * Y_CABLE, 0.0], [0.03, Y_CABLE, 0.02])),
+            ("Cable clamp", Union, cyl([-0.018, Y_CABLE, 0.0], [0.018, Y_CABLE, 0.0], 0.014)),
+        ],
+    )
 }
 
 pub fn build() -> Project {
@@ -116,36 +134,43 @@ pub fn build() -> Project {
     b.set_geom(floor, box_asset("Floor", [0.35, 0.15, -0.03], [1.40, 1.20, 0.06], [0.0; 3]));
     // Grounded cable support mast reaching up to the ANCF harness base anchor at (0, 0.06, 0.60) m
     let mast = b.add("body", "CableMast", 60.0, 460.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let anchor = GeomOp::Cylinder {
+        a: pv3([-0.018, Y_CABLE, 0.60]),
+        b: pv3([0.012, Y_CABLE, 0.60]),
+        radius: pnum(0.016),
+    };
     b.set_geom(
         mast,
-        GeometryAsset {
-            name: "CableMast".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([-0.08, Y_CABLE, 0.30]),
-                    size: pv3([0.04, 0.04, 0.60]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([-0.04, Y_CABLE, 0.60]),
-                    size: pv3([0.10, 0.04, 0.03]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([-0.04, 0.02, 0.01]),
-                    size: pv3([0.24, 0.22, 0.02]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
+        cad_union(
+            "CableMast",
+            vec![
+                ("Post", block([-0.11, Y_CABLE, 0.31], [0.04, 0.04, 0.60])),
+                ("Arm", block([-0.055, Y_CABLE, 0.60], [0.09, 0.03, 0.024])),
+                ("Cable anchor", anchor),
+                ("Foot plate", block([-0.125, Y_CABLE, 0.008], [0.07, 0.11, 0.016])),
             ],
-            ..Default::default()
-        },
+        ),
     );
     b.p.comp_mut(mast).unwrap().material = Some("steel_s355".into());
 
-    let turret = b.add("body", "Turret", 300.0, 200.0, &[("mass", n(6.0)), ("pos", v3(0.0, 0.0, 0.5 * H0))]);
-    b.set_geom(turret, cyl_asset("Turret", [0.0, 0.0, -0.5 * H0], [0.0, 0.0, 0.5 * H0], 0.07));
+    // inertia of a solid cylinder, r = 70 mm and H0 high
+    let (m_t, r_t) = (6.0, 0.07);
+    let across = m_t * (3.0 * r_t * r_t + H0 * H0) / 12.0;
+    let turret = b.add(
+        "body",
+        "Turret",
+        300.0,
+        200.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m_t)),
+            ("inertia", v3(across, across, m_t * r_t * r_t / 2.0)),
+            ("pos", v3(0.0, 0.0, 0.5 * H0)),
+        ],
+    );
     b.p.comp_mut(turret).unwrap().material = Some("steel_s355".into());
+    import_step(&mut b, turret, "cobot_turret");
 
     let upper = b.add(
         "body",
@@ -153,40 +178,46 @@ pub fn build() -> Project {
         540.0,
         200.0,
         &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(4.5)),
+            ("inertia", box_inertia(4.5, [L1, 0.07, 0.07])),
             ("pos", v3(0.5 * elbow[0], 0.0, H0 + 0.5 * (elbow[2] - H0))),
             ("rot", v3(0.0, -q2_0.to_degrees(), 0.0)),
         ],
     );
-    b.set_geom(upper, box_asset("UpperArm", [0.0; 3], [L1, 0.07, 0.07], [0.0; 3]));
     b.p.comp_mut(upper).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, upper, "cobot_upper_500");
 
-    let forearm = b.add("body", "Forearm", 780.0, 200.0, &[("mass", n(3.0)), ("pos", v3(elbow[0] + 0.5 * L2, 0.0, elbow[2]))]);
-    b.set_geom(forearm, box_asset("Forearm", [0.0; 3], [L2, 0.06, 0.06], [0.0; 3]));
-    b.p.comp_mut(forearm).unwrap().material = Some("steel_aisi304".into());
-
-    let ee = b.add("body", "EndEffector", 1020.0, 200.0, &[("mass", n(1.5)), ("pos", v3(ee_com[0], ee_com[1], ee_com[2]))]);
-    // End-effector housing + side cable clamp lug reaching y = Y_CABLE (0.06 m)
-    b.set_geom(
-        ee,
-        GeometryAsset {
-            name: "EndEffector".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([L3, 0.07, 0.05]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.5 * Y_CABLE + 0.018, 0.0]),
-                    size: pv3([0.036, Y_CABLE, 0.032]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
+    let forearm = b.add(
+        "body",
+        "Forearm",
+        780.0,
+        200.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(3.0)),
+            ("inertia", box_inertia(3.0, [L2, 0.06, 0.06])),
+            ("pos", v3(elbow[0] + 0.5 * L2, 0.0, elbow[2])),
+        ],
     );
+    b.p.comp_mut(forearm).unwrap().material = Some("steel_aisi304".into());
+    import_step(&mut b, forearm, "cobot_forearm_400");
+
+    // mass properties of the union of a 0.12 x 0.07 x 0.05 m housing and a 36 x 60 x 32 mm lug at y = 48 mm
+    let ee = b.add(
+        "body",
+        "EndEffector",
+        1020.0,
+        200.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(1.5)),
+            ("com", v3(0.0, 0.0059607442, 0.0)),
+            ("inertia", v3(0.0013171776, 0.0019202264, 0.0026513335)),
+            ("pos", v3(ee_com[0], ee_com[1], ee_com[2])),
+        ],
+    );
+    b.set_geom(ee, tool_asset());
     b.p.comp_mut(ee).unwrap().material = Some("cfrp_t300_epoxy".into());
 
     let j1 = b.add(

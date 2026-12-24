@@ -117,9 +117,22 @@ pub fn build() -> Project {
         "Palm",
         340.0,
         460.0,
-        &[("mass", n(M_PALM)), ("pos", v3(0.0, 0.0, Z_PALM))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_PALM)),
+            // of a solid cylinder of 72 mm radius, 24 mm high
+            (
+                "inertia",
+                v3(
+                    M_PALM * (3.0 * 0.072 * 0.072 + 0.024 * 0.024) / 12.0,
+                    M_PALM * (3.0 * 0.072 * 0.072 + 0.024 * 0.024) / 12.0,
+                    M_PALM * 0.072 * 0.072 / 2.0,
+                ),
+            ),
+            ("pos", v3(0.0, 0.0, Z_PALM)),
+        ],
     );
-    b.set_geom(palm, cyl_asset("Palm", [0.0, 0.0, -0.012], [0.0, 0.0, 0.012], 0.072));
+    import_step(&mut b, palm, "hand_palm");
 
     let lift = b.add(
         "motor_lin",
@@ -138,8 +151,7 @@ pub fn build() -> Project {
     b.con(lift, "guide", floor, "frame");
 
     // Shared phalanx and fingertip geometries
-    let prox_geom = b.add_geom(box_asset("ProxPhalanx", [0.0; 3], [0.016, 0.016, L_PROX], [0.0; 3]));
-    let dist_geom = b.add_geom(box_asset("DistPhalanx", [0.0; 3], [0.014, 0.014, L_DIST], [0.0; 3]));
+    let (mut prox_geom, mut dist_geom) = (None, None);
     let tip_geom = b.add_geom(sphere_asset("FingertipPad", [0.0; 3], R_TIP));
 
     for k in 0..4 {
@@ -158,11 +170,33 @@ pub fn build() -> Project {
         let dist_com = [R_MCP * er[0], R_MCP * er[1], pip_pos[2] - 0.5 * L_DIST];
         let tip_pos = [R_MCP * er[0], R_MCP * er[1], pip_pos[2] - L_DIST];
 
-        let prox = b.add("body", &format!("{tag}_Prox"), 680.0, y0, &[("mass", n(M_PROX)), ("pos", v3(prox_com[0], prox_com[1], prox_com[2]))]);
-        b.bind_geom(prox, prox_geom);
+        let prox = b.add(
+            "body",
+            &format!("{tag}_Prox"),
+            680.0,
+            y0,
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_PROX)),
+                ("inertia", box_inertia(M_PROX, [0.016, 0.016, L_PROX])),
+                ("pos", v3(prox_com[0], prox_com[1], prox_com[2])),
+            ],
+        );
+        shared_part(&mut b, prox, "finger_proximal", &mut prox_geom);
 
-        let dist = b.add("body", &format!("{tag}_Dist"), 960.0, y0, &[("mass", n(M_DIST)), ("pos", v3(dist_com[0], dist_com[1], dist_com[2]))]);
-        b.bind_geom(dist, dist_geom);
+        let dist = b.add(
+            "body",
+            &format!("{tag}_Dist"),
+            960.0,
+            y0,
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_DIST)),
+                ("inertia", box_inertia(M_DIST, [0.014, 0.014, L_DIST])),
+                ("pos", v3(dist_com[0], dist_com[1], dist_com[2])),
+            ],
+        );
+        shared_part(&mut b, dist, "finger_distal", &mut dist_geom);
 
         let tip = b.add(
             "body",

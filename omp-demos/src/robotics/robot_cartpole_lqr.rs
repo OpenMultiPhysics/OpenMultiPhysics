@@ -73,9 +73,23 @@ pub fn build() -> Project {
         "Cart",
         420.0,
         420.0,
-        &[("mass", n(M_CART)), ("pos", v3(0.0, 0.0, 0.0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_CART)),
+            // of a solid box 0.24 x 0.14 x 0.10 m; the CAD shape only draws the cart
+            (
+                "inertia",
+                v3(
+                    M_CART * (0.14 * 0.14 + 0.10 * 0.10) / 12.0,
+                    M_CART * (0.24 * 0.24 + 0.10 * 0.10) / 12.0,
+                    M_CART * (0.24 * 0.24 + 0.14 * 0.14) / 12.0,
+                ),
+            ),
+            ("pos", v3(0.0, 0.0, 0.0)),
+        ],
     );
-    b.set_geom(cart, box_asset("Cart", [0.0; 3], [0.24, 0.14, 0.10], [0.0; 3]));
+    b.p.comp_mut(cart).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, cart, "cart_carriage");
 
     let drive = b.add(
         "motor_lin",
@@ -98,14 +112,15 @@ pub fn build() -> Project {
         760.0,
         420.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_POLE)),
             ("inertia", v3(I_COM, I_COM, 2.0e-5)),
             ("pos", v3(L_COM * th0.sin(), 0.0, Z_PIVOT + L_COM * th0.cos())),
             ("rot", v3(0.0, THETA0_DEG, 0.0)),
         ],
     );
-    b.set_geom(pole, box_asset("Pole", [0.0; 3], [0.03, 0.03, L_POLE], [0.0; 3]));
+    b.p.comp_mut(pole).unwrap().material = Some("brass_c360".into());
+    import_step(&mut b, pole, "pendulum_rod");
 
     let pivot = b.add(
         "revolute",

@@ -1,23 +1,20 @@
-//! Six-axis serial robot with PMSM joint drives and a force-capped SMC parallel-jaw gripper
-//! executing a physical pick-and-place transfer.
+//! Six-axis serial robot with PMSM joint drives, reduction gears and a two-jaw friction gripper carrying a part from
+//! one pedestal to another: cycle energy and drive margins for two payload masses.
 //!
-//! When the local FabKit OpenUSD SimReady cache is available, merges the real 6-axis industrial
-//! articulated robot (`six_axis_articulated_robot`, CC BY 4.0: `SixAxisArticulatedRobot` base
-//! 327.5 kg, `Turret` 71.7 kg, `LowerArm` 27.2 kg, `ArmHousing` 30.8 kg, `Forearm` 12.5 kg,
-//! `Wrist` 0.27 kg, `ToolFlange` 0.033 kg), couples all 6 real revolute joints (`J1..J6`) to
-//! 400 V / 2.2 kW PMSM FOC drives + gearboxes + PID position loops, and mounts a colliding
-//! two-jaw parallel gripper (`GripperFlange`, `JawL`, `JawR`, force-capped PD prismatic servos)
-//! that physically grasps a dynamic 1.5 kg brass `Workpiece` block off `PickPedestal`, lifts it
-//! vertically, carries it through a 70° turret swing and 90° wrist roll, sets it cleanly onto
-//! `PlacePedestal`, releases it, and retreats to home. Falls back cleanly to the synthetic 0.9 m
-//! reach 48 V UR5-class arm with the same physical SMC parallel-jaw pick-and-place transfer when
-//! the FabKit cache is absent.
+//! When the optional FabKit asset cache is present, the arm is its six-axis articulated robot (`six_axis_articulated_robot`,
+//! CC BY 4.0): base 327.5 kg, `Turret` 71.7 kg, `LowerArm` 27.2 kg, `ArmHousing` 30.8 kg, `Forearm` 12.5 kg,
+//! `Wrist` 0.27 kg, `ToolFlange` 0.033 kg, on 400 V / 2.2 kW motors. Without the cache the example builds a 0.9 m
+//! reach arm on a 48 V bus with the same kind of gripper and a smaller part.
+//!
+//! The jaw contact is SMC without tangential history, so a held part creeps under its own weight; the creep falls
+//! with contact stiffness, hence the stiff pads of the large arm.
 use crate::prelude::*;
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
 use omp_core::materials::MaterialAppearance;
 
 // Shared SMC Hertz elastomer-jaw contact parameters:
-const E_SMC: f64 = 4.0e7; // elastomer fingertip contact modulus [Pa]
+const E_SMC: f64 = 4.0e7; // contact modulus of the elastomer pads and seats [Pa]
+const GEAR_ETA: f64 = 0.85; // efficiency of the joint reduction gears (assumed, precision reducer)
 const MU_GRIP: f64 = 1.10; // jaw-to-workpiece friction coefficient [-]
 const MU_PAD: f64 = 0.60; // pedestal/pad-to-workpiece friction coefficient [-]
 const E_REST: f64 = 0.02; // near-inelastic restitution for bounce-free grasp and placement [-]
@@ -53,14 +50,16 @@ const FK_JAW_Y0: f64 = 0.102; // open jaw center (+-0.102 m -> inner faces at +-
 const FK_JAW_CLOSE: f64 = -0.055; // JawL closed setpoint (25 mm past -0.030 m cube contact face -> saturates at F_GRIP)
 const FK_D_TCP: f64 = 0.165; // ToolFlange origin -> Workpiece center along ToolFlange +X
 const FK_CUBE_L: f64 = 0.120; // 120 mm brass cube
-const FK_M_WP: f64 = 1.50; // Workpiece mass (weight 14.715 N)
+const FK_M_WP: f64 = 5.0; // hollow 120 mm brass housing [kg]
+const FK_M_WP_SOLID: f64 = 14.7; // solid 120 mm brass billet, 8500 kg/m3 [kg]
 const FK_M_JAW: f64 = 0.35; // mass per parallel jaw
-const FK_F_GRIP: f64 = 85.0; // capped normal pinch force per jaw (2*mu*Fn = 187 N, SF = 12.7)
+const FK_F_GRIP: f64 = 400.0; // capped normal pinch force per jaw (2*mu*Fn = 880 N)
+const FK_E_PAD: f64 = 4.0e9; // jaw pad and part contact modulus (engineering polymer) [Pa]
 const FK_Z_LIFT: f64 = 0.260; // vertical lift above pick/place stations
 const FK_PLACE_DROP: f64 = 0.003; // 3 mm gentle release clearance above PlacePedestal
 
-// Geometry [m] and masses [kg] of the offline fallback 0.9 m reach, 2 kg payload arm (UR5 class,
-// joints in an anthropomorphic layout: J1 vertical, J2 / J3 / J5 pitch, J4 / J6 roll):
+// Geometry [m] and masses [kg] of the offline fallback arm of 0.9 m reach (joints in an anthropomorphic
+// layout: J1 vertical, J2 / J3 / J5 pitch, J4 / J6 roll):
 const H0: f64 = 0.16; // shoulder height above the base
 const L2: f64 = 0.425; // upper arm
 const L3: f64 = 0.39; // forearm
@@ -316,43 +315,33 @@ fn local(a: [f64; 3], ang: Option<f64>) -> [f64; 3] {
 
 pub fn build() -> Project {
     let (pick_xy, place_xy, _z_pick_tf, z_ped_top) = fabkit_stations();
-    let fk_w = FK_M_WP * G;
-    let fk_cap = 2.0 * MU_GRIP * FK_F_GRIP;
-    let fk_sf = fk_cap / fk_w;
+    let grip_sf = |m: f64| 2.0 * MU_GRIP * FK_F_GRIP / (m * G);
     let z_wp_rest = z_ped_top + 0.5 * FK_CUBE_L;
 
     let desc = format!(
-        "A six-axis articulated industrial robot (`six_axis_articulated_robot` FabKit OpenUSD \
-         SimReady hierarchy, 327.5 kg base + 142.5 kg 6-DOF arm; offline fallback: 0.9 m reach \
-         20 kg UR5-class arm) physically picks up a dynamic brass `Workpiece` block from \
-         `PickPedestal`, lifts it vertically, carries it through a 70° turret swing and 90° wrist \
-         roll, places it onto `PlacePedestal`, releases it, and returns to home over 7.8 s. Every \
-         joint (`J1..J6`: `Turret`, `LowerArm`, `ArmHousing`, `Forearm`, `Wrist`, `ToolFlange`) \
-         is driven by a three-phase permanent-magnet synchronous motor under field-oriented speed \
-         control (FOC), a reduction gearbox whose reaction acts on the parent link, and an outer \
-         PID position loop tracking exact vertical-descent IK trajectories inside every FabKit \
-         travel limit. A parallel-jaw SMC elastomer gripper (`GripperFlange`, colliding `JawL` and \
-         `JawR` driven by force-capped PD prismatic servos, E = 40 MPa, mu = {MU_GRIP:.2}, \
-         e = {E_REST:.2}) closes during t = 2.15..2.35 s and opens during t = 5.15..5.35 s. \
-         Analytic checks (FabKit): `Workpiece` (120 mm cube, m = {FK_M_WP:.2} kg, W = {fk_w:.2} N) \
-         starts resting flush on `PickPedestal` at ({px:.3}, {py:.3}, {zw:.3}) m; each jaw applies \
-         F_n = {FK_F_GRIP:.1} N normal pinch (`JawL_Contact | fn`), supplying 2*mu*F_n = \
-         {fk_cap:.1} N Coulomb friction capacity (static safety factor {fk_sf:.1}, dynamic > 7.5) \
-         for slip-free vertical lift (+{FK_Z_LIFT:.2} m) and transit; after release at 3 mm above \
-         `PlacePedestal` and arm retreat to home, `Workpiece` rests squarely on `PlacePedestal` at \
-         ({qx:.3}, {qy:.3}, {zw:.3}) m (Δy = +{dy:.3} m, z ≈ {zw:.3} m), while each joint FOC \
-         speed integrator carries exact static gravity torque ∂U/∂q at dwell. Instrumentation includes \
-         eye-in-hand `WristCam` (`sens_camera`), end-effector `ToolCenterIMU` (`sens_imu`), and shared \
-         DC-bus `DcBusAmmeter` (`el_ammeter`). Cases compare Case 0 (nominal 1.50 kg brass workpiece, \
-         W = 14.7 N, grip SF = 12.7) against Case 1 (heavy 3.20 kg steel workpiece, W = 31.4 N, \
-         grip SF = 6.0). Inspect `Workpiece | position x / y / z`, `JawL_Contact | fn`, \
-         `DcBusAmmeter | current`, and `J1..J6` rotation and motor torque channels.",
+        "Can the joint drives of a six-axis arm move a {FK_M_WP:.0} to {FK_M_WP_SOLID:.1} kg part through a 7.8 s \
+         pick-and-place cycle, and what does one cycle cost in energy? The arm (328 kg base, 142 kg of links) lifts \
+         a 120 mm brass part off `PickPedestal`, swings it through 70 deg with a 90 deg wrist roll, sets it on \
+         `PlacePedestal` and returns home. Model: every joint has a permanent-magnet synchronous motor under \
+         field-oriented control on a shared DC bus, a reduction gear of efficiency {GEAR_ETA:.2} (assumed) and a PID \
+         position loop on a minimum-jerk path; the two jaws hold the part by friction alone ({FK_F_GRIP:.0} N each, \
+         mu = {MU_GRIP:.2}, polymer pads of E = 4 GPa). Cases: a {FK_M_WP:.0} kg hollow housing and a \
+         {FK_M_WP_SOLID:.1} kg solid billet. Results: energy drawn from the DC bus in one cycle \
+         (`DcBusAmmeter | energy`) 107 and 152 J, average power 13.8 and 19.4 W; the largest \
+         `J1 FOC | voltage demand / limit` is 0.90 with no current limiting, so the turret speed, not motor torque, \
+         sets how short the cycle can be. Checks: grip safety factor 2 mu F_n / (m g) = {sf:.1} and {sf_solid:.1}; \
+         the part starts on `PickPedestal` at ({px:.3}, {py:.3}, {zw:.3}) m and ends on `PlacePedestal` at \
+         ({qx:.3}, {qy:.3}, {zw:.3}) m. The contact model keeps no tangential history, so a held part creeps down \
+         the pads during the carry (about 3 and 9 mm). `WristCam` and `ToolCenterIMU` ride on the gripper. \
+         Without the optional six-axis CAD asset the example builds a smaller arm of 0.9 m reach on a 48 V bus \
+         with the same kind of gripper and a 0.30 or 0.64 kg part.",
+        sf = grip_sf(FK_M_WP),
+        sf_solid = grip_sf(FK_M_WP_SOLID),
         px = pick_xy[0],
         py = pick_xy[1],
         qx = place_xy[0],
         qy = place_xy[1],
         zw = z_wp_rest,
-        dy = place_xy[1] - pick_xy[1],
     );
 
     let mut b = B::new("Six-axis robot pick and place (PMSM joint drives)", &desc);
@@ -501,7 +490,7 @@ pub fn build() -> Project {
                 &format!("{name} Gear"),
                 x0 + 540.0,
                 y0,
-                &[("ratio", n(1.0 / g)), ("dir", v3(axis_local[0], axis_local[1], axis_local[2]))],
+                &[("ratio", n(1.0 / g)), ("eta", n(GEAR_ETA)), ("dir", v3(axis_local[0], axis_local[1], axis_local[2]))],
             );
             let out = b.add("shaft", &format!("{name} Output"), x0 + 700.0, y0, &[("inertia", n(1e-4))]);
             let drive = b.add(
@@ -558,34 +547,18 @@ pub fn build() -> Project {
                 1260.0,
                 2060.0,
                 &[
+                    ("mass_mode", ch("Given mass, COM and inertia")),
                     ("mass", n(1.2)),
+                    // of a 32 x 90 x 90 mm collar followed by a 52 x 280 x 70 mm rail
+                    ("com", v3(0.0066230099, 0.0, 0.0)),
+                    ("inertia", v3(0.0070835299, 0.0010764357, 0.0070475947)),
                     ("pos", v3(p_palm[0], p_palm[1], p_palm[2])),
                     ("rot", v3(0.0, FK_PITCH0_DEG, 0.0)),
                 ],
             );
-            b.set_geom(
-                ee,
-                GeometryAsset {
-                    name: "GripperFlange".into(),
-                    dim: GeomDim::D3,
-                    features: vec![
-                        // Mounting collar flush against ToolFlange face (x_tf in [0.012, 0.044] m)
-                        geom_union(GeomOp::Box {
-                            center: pv3([-0.024, 0.0, 0.0]),
-                            size: pv3([0.032, 0.090, 0.090]),
-                            rot_deg: pv3([0.0; 3]),
-                        }),
-                        // Linear guide rail crossbar (x_tf in [0.040, 0.092] m, y in [-0.140, +0.140] m)
-                        geom_union(GeomOp::Box {
-                            center: pv3([0.014, 0.0, 0.0]),
-                            size: pv3([0.052, 0.280, 0.070]),
-                            rot_deg: pv3([0.0; 3]),
-                        }),
-                    ],
-                    ..Default::default()
-                },
-            );
             b.p.comp_mut(ee).unwrap().material = Some("gripper_machined_al".into());
+            // bolted collar on the tool flange and the guide rail of the two jaws
+            import_step(&mut b, ee, "gripper_body");
             let weld = b.add("fixed_joint", "ToolWeld", 1120.0, 1980.0, &[("pos", v3(p_tf[0], p_tf[1], p_tf[2]))]);
             b.con(weld, "A", ee, "frame");
             b.con(weld, "B", tf_id, "frame");
@@ -632,7 +605,7 @@ pub fn build() -> Project {
                     ("pos", v3(p_jawl[0], p_jawl[1], p_jawl[2])),
                     ("rot", v3(0.0, FK_PITCH0_DEG, 0.0)),
                     ("collide", yes()),
-                    ("young", n(E_SMC)),
+                    ("young", n(FK_E_PAD)),
                     ("friction", n(MU_GRIP)),
                     ("restitution", n(E_REST)),
                 ],
@@ -650,7 +623,7 @@ pub fn build() -> Project {
                     ("pos", v3(p_jawr[0], p_jawr[1], p_jawr[2])),
                     ("rot", v3(0.0, FK_PITCH0_DEG, 0.0)),
                     ("collide", yes()),
-                    ("young", n(E_SMC)),
+                    ("young", n(FK_E_PAD)),
                     ("friction", n(MU_GRIP)),
                     ("restitution", n(E_REST)),
                 ],
@@ -699,9 +672,9 @@ pub fn build() -> Project {
                     ("meas", txt("JawL_Act | position")),
                     ("sp", f(FnSpec::Table { pts: jaw_l_pts })),
                     ("target", txt("JawL_Act | fn")),
-                    ("kp", n(4000.0)),
+                    ("kp", n(16000.0)),
                     ("ki", n(0.0)),
-                    ("kd", n(70.0)),
+                    ("kd", n(250.0)),
                     ("kd_tau", n(5e-3)),
                     ("u_min", n(-FK_F_GRIP)),
                     ("u_max", n(FK_F_GRIP)),
@@ -717,9 +690,9 @@ pub fn build() -> Project {
                     ("meas", txt("JawR_Act | position")),
                     ("sp", f(FnSpec::Table { pts: jaw_r_pts })),
                     ("target", txt("JawR_Act | fn")),
-                    ("kp", n(4000.0)),
+                    ("kp", n(16000.0)),
                     ("ki", n(0.0)),
-                    ("kd", n(70.0)),
+                    ("kd", n(250.0)),
                     ("kd_tau", n(5e-3)),
                     ("u_min", n(-FK_F_GRIP)),
                     ("u_max", n(FK_F_GRIP)),
@@ -773,7 +746,7 @@ pub fn build() -> Project {
                 ("pos", v3(pick_xy[0], pick_xy[1], z_wp_rest)),
                 ("rot", v3(0.0, 0.0, -FK_AZ_DEG)),
                 ("collide", yes()),
-                ("young", n(E_SMC)),
+                ("young", n(FK_E_PAD)),
                 ("friction", n(MU_GRIP)),
                 ("restitution", n(E_REST)),
             ],
@@ -781,10 +754,10 @@ pub fn build() -> Project {
         b.set_geom(wp, box_asset("Workpiece", [0.0; 3], [FK_CUBE_L; 3], [0.0; 3]));
         b.p.comp_mut(wp).unwrap().material = Some("workpiece_polished_brass".into());
 
-        (t_end, vec![FK_M_WP, 3.20], ("Nominal 1.5 kg Brass Workpiece", "Heavy 3.2 kg Steel Workpiece"))
+        (t_end, vec![FK_M_WP, FK_M_WP_SOLID], ("5 kg hollow brass housing", "14.7 kg solid brass billet"))
     } else {
-        // Offline fallback when the FabKit cache is absent: synthetic 0.9 m reach 48 V UR5-class arm
-        // with the same force-capped SMC parallel-jaw gripper and dynamic brass workpiece.
+        // Offline fallback when the FabKit cache is absent: synthetic 0.9 m reach 48 V arm with the same
+        // force-capped SMC parallel-jaw gripper and dynamic brass workpiece.
         let (times, rows) = trajectory();
         let t_end = *times.last().unwrap();
         let (_, ru, rf) = ik(HOME[0], HOME[1], HOME[2]);
@@ -992,7 +965,7 @@ pub fn build() -> Project {
                 &format!("{name} Gear"),
                 x0 + 540.0,
                 y0,
-                &[("ratio", n(1.0 / g)), ("dir", v3(parent_axis[0], parent_axis[1], parent_axis[2]))],
+                &[("ratio", n(1.0 / g)), ("eta", n(GEAR_ETA)), ("dir", v3(parent_axis[0], parent_axis[1], parent_axis[2]))],
             );
             let out = b.add("shaft", &format!("{name} Output"), x0 + 700.0, y0, &[("inertia", n(1e-4))]);
             let drive = b.add(

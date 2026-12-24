@@ -15,6 +15,7 @@
 #endif
 #endif
 #include <Accelerate/Accelerate.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -29,8 +30,38 @@ typedef __CLPK_integer omp_sa_lapack_int;
 
 // Accelerate's symbolic LU factorization (macOS 15.5+) is not re-entrant: concurrent calls crash
 // inside libSparse. Serialize symbolic creation and cleanup across threads while allowing numeric
-// refactorization and solves to run concurrently.
+// refactorization and solves to run concurrently. When `libomp_chrono` is loaded in the same
+// process, delegate to its mutex so both callers share one process-wide lock.
 static pthread_mutex_t g_omp_sa_sym_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef void (*omp_sa_lock_fn)(void);
+static pthread_once_t g_omp_sa_lock_once = PTHREAD_ONCE_INIT;
+static omp_sa_lock_fn g_omp_sa_ext_lock = NULL;
+static omp_sa_lock_fn g_omp_sa_ext_unlock = NULL;
+
+static void omp_sa_init_sym_lock(void) {
+    omp_sa_lock_fn lk = (omp_sa_lock_fn)dlsym(RTLD_DEFAULT, "omp_accel_sym_lock");
+    omp_sa_lock_fn ul = (omp_sa_lock_fn)dlsym(RTLD_DEFAULT, "omp_accel_sym_unlock");
+    if (lk && ul) {
+        g_omp_sa_ext_lock = lk;
+        g_omp_sa_ext_unlock = ul;
+    }
+}
+
+static void omp_sa_sym_lock(void) {
+    pthread_once(&g_omp_sa_lock_once, omp_sa_init_sym_lock);
+    if (g_omp_sa_ext_lock)
+        g_omp_sa_ext_lock();
+    else
+        pthread_mutex_lock(&g_omp_sa_sym_mu);
+}
+
+static void omp_sa_sym_unlock(void) {
+    pthread_once(&g_omp_sa_lock_once, omp_sa_init_sym_lock);
+    if (g_omp_sa_ext_unlock)
+        g_omp_sa_ext_unlock();
+    else
+        pthread_mutex_unlock(&g_omp_sa_sym_mu);
+}
 
 static int omp_sa_have_lu(void) {
 #if defined(__MAC_15_5) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_5
@@ -77,16 +108,16 @@ static SparseMatrixStructure omp_sa_sym_structure(int n, long* colstarts, int* r
 
 void* omp_sa_sym_create(int n, long* colstarts, int* rowind, int pivoted) {
     SparseFactorization_t type = pivoted ? SparseFactorizationLDLTTPP : SparseFactorizationLDLTUnpivoted;
-    pthread_mutex_lock(&g_omp_sa_sym_mu);
+    omp_sa_sym_lock();
     SparseOpaqueSymbolicFactorization sym = SparseFactor(type, omp_sa_sym_structure(n, colstarts, rowind));
-    pthread_mutex_unlock(&g_omp_sa_sym_mu);
+    omp_sa_sym_unlock();
     if (sym.status != SparseStatusOK)
         return NULL;
     OmpSaSymHandle* h = (OmpSaSymHandle*)malloc(sizeof(OmpSaSymHandle));
     if (!h) {
-        pthread_mutex_lock(&g_omp_sa_sym_mu);
+        omp_sa_sym_lock();
         SparseCleanup(sym);
-        pthread_mutex_unlock(&g_omp_sa_sym_mu);
+        omp_sa_sym_unlock();
         return NULL;
     }
     h->sym = sym;
@@ -96,9 +127,9 @@ void* omp_sa_sym_create(int n, long* colstarts, int* rowind, int pivoted) {
 void omp_sa_sym_free(void* h) {
     if (!h)
         return;
-    pthread_mutex_lock(&g_omp_sa_sym_mu);
+    omp_sa_sym_lock();
     SparseCleanup(((OmpSaSymHandle*)h)->sym);
-    pthread_mutex_unlock(&g_omp_sa_sym_mu);
+    omp_sa_sym_unlock();
     free(h);
 }
 
@@ -110,16 +141,16 @@ void* omp_sa_sym_factor(void* sym_h, int n, long* colstarts, int* rowind, double
     A.data = vals;
     SparseOpaqueFactorization_Double f = SparseFactor(((OmpSaSymHandle*)sym_h)->sym, A);
     if (f.status != SparseStatusOK) {
-        pthread_mutex_lock(&g_omp_sa_sym_mu);
+        omp_sa_sym_lock();
         SparseCleanup(f);
-        pthread_mutex_unlock(&g_omp_sa_sym_mu);
+        omp_sa_sym_unlock();
         return NULL;
     }
     OmpSaSymFactor* h = (OmpSaSymFactor*)malloc(sizeof(OmpSaSymFactor));
     if (!h) {
-        pthread_mutex_lock(&g_omp_sa_sym_mu);
+        omp_sa_sym_lock();
         SparseCleanup(f);
-        pthread_mutex_unlock(&g_omp_sa_sym_mu);
+        omp_sa_sym_unlock();
         return NULL;
     }
     h->fac = f;
@@ -146,9 +177,9 @@ int omp_sa_sym_solve_factored(void* fac_h, int n, int nrhs, double* b) {
 void omp_sa_sym_free_factor(void* fac_h) {
     if (!fac_h)
         return;
-    pthread_mutex_lock(&g_omp_sa_sym_mu);
+    omp_sa_sym_lock();
     SparseCleanup(((OmpSaSymFactor*)fac_h)->fac);
-    pthread_mutex_unlock(&g_omp_sa_sym_mu);
+    omp_sa_sym_unlock();
     free(fac_h);
 }
 
@@ -171,7 +202,7 @@ typedef struct {
 
 static void omp_sa_real_free_contents(OmpSaRealHandle* h) {
     if (h->have_num || h->have_sym) {
-        pthread_mutex_lock(&g_omp_sa_sym_mu);
+        omp_sa_sym_lock();
         if (h->have_num) {
             SparseCleanup(h->num);
             h->have_num = 0;
@@ -180,7 +211,7 @@ static void omp_sa_real_free_contents(OmpSaRealHandle* h) {
             SparseCleanup(h->sym);
             h->have_sym = 0;
         }
-        pthread_mutex_unlock(&g_omp_sa_sym_mu);
+        omp_sa_sym_unlock();
     }
     free(h->starts);
     free(h->rows);
@@ -269,9 +300,9 @@ void* omp_sa_sparse_factor(int32_t n, const int64_t* col_ptr, const int32_t* row
     A.structure = st;
     A.data = h->vals;
 
-    pthread_mutex_lock(&g_omp_sa_sym_mu);
+    omp_sa_sym_lock();
     h->sym = SparseFactor(ftype, A.structure);
-    pthread_mutex_unlock(&g_omp_sa_sym_mu);
+    omp_sa_sym_unlock();
     h->have_sym = (h->sym.status == SparseStatusOK);
     if (!h->have_sym) {
         omp_sa_sparse_free(h);
@@ -323,9 +354,9 @@ int omp_sa_sparse_refactor(void* handle, const double* vals, int nnz) {
         h->have_num = 1;
     }
     if (h->num.status != SparseStatusOK) {
-        pthread_mutex_lock(&g_omp_sa_sym_mu);
+        omp_sa_sym_lock();
         SparseCleanup(h->num);
-        pthread_mutex_unlock(&g_omp_sa_sym_mu);
+        omp_sa_sym_unlock();
         h->have_num = 0;
         return -2;
     }

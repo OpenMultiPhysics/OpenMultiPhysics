@@ -440,6 +440,14 @@ struct OmpPdeAccelHandle {
 
 }  // namespace
 
+extern "C" void omp_accel_sym_lock(void) {
+    g_lu_symbolic.lock();
+}
+
+extern "C" void omp_accel_sym_unlock(void) {
+    g_lu_symbolic.unlock();
+}
+
 extern "C" int omp_pde_matrix_backend(void) {
     return 1;
 }

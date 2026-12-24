@@ -1,0 +1,140 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 200,
+    "width": 100,
+    "height": 14,
+    "center": [
+     0.0,
+     0.0,
+     -18.0
+    ],
+    "name": "Base plate",
+    "operation": "new",
+    "body_name": "MotionTable"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 120,
+    "width": 76,
+    "height": 19,
+    "center": [
+     0.0,
+     0.0,
+     -2.5
+    ],
+    "name": "Riser",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 180,
+    "width": 90,
+    "height": 12,
+    "center": [
+     0.0,
+     0.0,
+     12.0
+    ],
+    "name": "Top plate",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 8,
+    "base": [
+     68,
+     0,
+     17
+    ],
+    "axis": "Z",
+    "name": "Locating peg",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 25,
+    "base": [
+     -70,
+     -30,
+     0
+    ],
+    "axis": "Z",
+    "name": "Table hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 25,
+    "base": [
+     -70,
+     30,
+     0
+    ],
+    "axis": "Z",
+    "name": "Table hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 25,
+    "base": [
+     40,
+     -30,
+     0
+    ],
+    "axis": "Z",
+    "name": "Table hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 25,
+    "base": [
+     40,
+     30,
+     0
+    ],
+    "axis": "Z",
+    "name": "Table hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 25,
+    "base": [
+     0,
+     0,
+     0
+    ],
+    "axis": "Z",
+    "name": "Centre bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

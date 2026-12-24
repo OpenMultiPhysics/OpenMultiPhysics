@@ -1,0 +1,365 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 250,
+    "height": 300,
+    "base": [
+     0,
+     -150,
+     0
+    ],
+    "axis": "Y",
+    "name": "Drum wall",
+    "operation": "new",
+    "body_name": "WasherDrum"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 245,
+    "height": 290,
+    "base": [
+     0,
+     -150,
+     0
+    ],
+    "axis": "Y",
+    "name": "Drum inside",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 250,
+    "height": 12,
+    "base": [
+     0,
+     -150,
+     0
+    ],
+    "axis": "Y",
+    "name": "Front rim",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 225,
+    "height": 12,
+    "base": [
+     0,
+     -150,
+     0
+    ],
+    "axis": "Y",
+    "name": "Front opening",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": -140,
+    "name": "Lifter profile 1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      13.0,
+      -214.0
+     ],
+     [
+      30.0,
+      -247.0
+     ],
+     [
+      -30.0,
+      -247.0
+     ],
+     [
+      -13.0,
+      -214.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Lifter profile 1",
+    "distance": 282,
+    "name": "Lifter 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": -140,
+    "name": "Lifter profile 2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -191.829,
+      95.742
+     ],
+     [
+      -228.908,
+      97.519
+     ],
+     [
+      -198.908,
+      149.481
+     ],
+     [
+      -178.829,
+      118.258
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Lifter profile 2",
+    "distance": 282,
+    "name": "Lifter 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": -140,
+    "name": "Lifter profile 3"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      178.829,
+      118.258
+     ],
+     [
+      198.908,
+      149.481
+     ],
+     [
+      228.908,
+      97.519
+     ],
+     [
+      191.829,
+      95.742
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Lifter profile 3",
+    "distance": 282,
+    "name": "Lifter 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": 148,
+    "name": "Spider arm profile 1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      30.0,
+      0.0
+     ],
+     [
+      17.0,
+      -238.0
+     ],
+     [
+      -17.0,
+      -238.0
+     ],
+     [
+      -30.0,
+      -0.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Spider arm profile 1",
+    "distance": 15,
+    "name": "Spider arm 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": 148,
+    "name": "Spider arm profile 2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -15.0,
+      -25.981
+     ],
+     [
+      -214.614,
+      104.278
+     ],
+     [
+      -197.614,
+      133.722
+     ],
+     [
+      15.0,
+      25.981
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Spider arm profile 2",
+    "distance": 15,
+    "name": "Spider arm 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": 148,
+    "name": "Spider arm profile 3"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -15.0,
+      25.981
+     ],
+     [
+      197.614,
+      133.722
+     ],
+     [
+      214.614,
+      104.278
+     ],
+     [
+      15.0,
+      -25.981
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Spider arm profile 3",
+    "distance": 15,
+    "name": "Spider arm 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 55,
+    "height": 17,
+    "base": [
+     0,
+     148,
+     0
+    ],
+    "axis": "Y",
+    "name": "Spider hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 55,
+    "base": [
+     0,
+     160,
+     0
+    ],
+    "axis": "Y",
+    "name": "Drum shaft",
+    "operation": "join"
+   }
+  }
+ ]
+}

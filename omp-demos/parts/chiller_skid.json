@@ -1,0 +1,275 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 1400,
+    "width": 800,
+    "height": 6,
+    "center": [
+     0.0,
+     0.0,
+     -3.0
+    ],
+    "name": "Deck plate",
+    "operation": "new",
+    "body_name": "ChillerSkid"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 1400,
+    "width": 40,
+    "height": 54,
+    "center": [
+     0.0,
+     -380.0,
+     -33.0
+    ],
+    "name": "Channel front",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 1400,
+    "width": 40,
+    "height": 54,
+    "center": [
+     0.0,
+     380.0,
+     -33.0
+    ],
+    "name": "Channel rear",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 720,
+    "height": 40,
+    "center": [
+     -685.0,
+     0.0,
+     -26.0
+    ],
+    "name": "Cross member 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 720,
+    "height": 40,
+    "center": [
+     -350.0,
+     0.0,
+     -26.0
+    ],
+    "name": "Cross member 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 720,
+    "height": 40,
+    "center": [
+     0.0,
+     0.0,
+     -26.0
+    ],
+    "name": "Cross member 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 720,
+    "height": 40,
+    "center": [
+     350.0,
+     0.0,
+     -26.0
+    ],
+    "name": "Cross member 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 720,
+    "height": 40,
+    "center": [
+     685.0,
+     0.0,
+     -26.0
+    ],
+    "name": "Cross member 5",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 35,
+    "height": 30,
+    "base": [
+     -660,
+     -360,
+     -90
+    ],
+    "axis": "Z",
+    "name": "Foot 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 35,
+    "height": 30,
+    "base": [
+     660,
+     -360,
+     -90
+    ],
+    "axis": "Z",
+    "name": "Foot 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 35,
+    "height": 30,
+    "base": [
+     -660,
+     360,
+     -90
+    ],
+    "axis": "Z",
+    "name": "Foot 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 35,
+    "height": 30,
+    "base": [
+     660,
+     360,
+     -90
+    ],
+    "axis": "Z",
+    "name": "Foot 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 24,
+    "width": 160,
+    "height": 68,
+    "center": [
+     -580.0,
+     -200.0,
+     34.0
+    ],
+    "name": "Saddle rear compressor motor",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 24,
+    "width": 160,
+    "height": 68,
+    "center": [
+     -500.0,
+     -200.0,
+     34.0
+    ],
+    "name": "Saddle front compressor motor",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 24,
+    "width": 160,
+    "height": 68,
+    "center": [
+     -580.0,
+     220.0,
+     34.0
+    ],
+    "name": "Saddle rear pump motor",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 24,
+    "width": 160,
+    "height": 68,
+    "center": [
+     -500.0,
+     220.0,
+     34.0
+    ],
+    "name": "Saddle front pump motor",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 35,
+    "width": 64,
+    "height": 110,
+    "center": [
+     -307.5,
+     220.0,
+     55.0
+    ],
+    "name": "Pump pedestal",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 115,
+    "width": 120,
+    "height": 60,
+    "center": [
+     -247.5,
+     -200.0,
+     30.0
+    ],
+    "name": "Compressor foot",
+    "operation": "join"
+   }
+  }
+ ]
+}

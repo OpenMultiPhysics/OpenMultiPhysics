@@ -1,0 +1,325 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 840,
+    "width": 300,
+    "height": 80,
+    "center": [
+     0.0,
+     0.0,
+     -190.0
+    ],
+    "operation": "new",
+    "name": "Base block",
+    "body_name": "FeederBase"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      420,
+      150,
+      -190
+     ],
+     [
+      -420,
+      150,
+      -190
+     ],
+     [
+      420,
+      -150,
+      -190
+     ],
+     [
+      -420,
+      -150,
+      -190
+     ]
+    ],
+    "radius": 25,
+    "name": "Base corners"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 26,
+    "base": [
+     -370,
+     -105,
+     -255
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Rubber foot 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 26,
+    "base": [
+     370,
+     -105,
+     -255
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Rubber foot 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 26,
+    "base": [
+     -370,
+     105,
+     -255
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Rubber foot 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 26,
+    "base": [
+     370,
+     105,
+     -255
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Rubber foot 4"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44,
+    "width": 250,
+    "height": 17,
+    "center": [
+     -300.0,
+     0.0,
+     -142.5
+    ],
+    "operation": "join",
+    "name": "Rear lower clamp"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44.0,
+    "width": 250,
+    "height": 17,
+    "center": [
+     -357.158,
+     0.0,
+     -59.5
+    ],
+    "operation": "join",
+    "name": "Rear upper clamp"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "RearSpringSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -303,
+      150
+     ],
+     [
+      -297,
+      150
+     ],
+     [
+      -354.158,
+      51
+     ],
+     [
+      -360.158,
+      51
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "profiles": [
+     0
+    ],
+    "distance": 240,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Rear leaf spring"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44,
+    "width": 250,
+    "height": 17,
+    "center": [
+     340.0,
+     0.0,
+     -142.5
+    ],
+    "operation": "join",
+    "name": "Front lower clamp"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44.0,
+    "width": 250,
+    "height": 17,
+    "center": [
+     282.842,
+     0.0,
+     -59.5
+    ],
+    "operation": "join",
+    "name": "Front upper clamp"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "FrontSpringSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      337,
+      150
+     ],
+     [
+      343,
+      150
+     ],
+     [
+      285.842,
+      51
+     ],
+     [
+      279.842,
+      51
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "profiles": [
+     0
+    ],
+    "distance": 240,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Front leaf spring"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 180,
+    "width": 150,
+    "height": 73,
+    "center": [
+     0.0,
+     0.0,
+     -114.5
+    ],
+    "operation": "join",
+    "name": "Magnet core"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 210,
+    "width": 180,
+    "height": 40,
+    "center": [
+     0.0,
+     0.0,
+     -115.0
+    ],
+    "operation": "join",
+    "name": "Magnet coil"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 200,
+    "width": 150,
+    "height": 19,
+    "center": [
+     0.0,
+     0.0,
+     -60.5
+    ],
+    "operation": "join",
+    "name": "Armature"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 660,
+    "width": 40,
+    "height": 10,
+    "center": [
+     -10.0,
+     0.0,
+     -61.0
+    ],
+    "operation": "join",
+    "name": "Armature tie"
+   }
+  }
+ ]
+}

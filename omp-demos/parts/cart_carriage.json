@@ -1,0 +1,260 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 180,
+    "width": 116,
+    "height": 40,
+    "center": [
+     0.0,
+     0.0,
+     -10.0
+    ],
+    "operation": "new",
+    "body_name": "Cart",
+    "name": "Chassis1"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 240,
+    "width": 140,
+    "height": 12,
+    "center": [
+     0.0,
+     0.0,
+     14.0
+    ],
+    "operation": "join",
+    "name": "Deck2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 56,
+    "base": [
+     -112,
+     -42,
+     -30
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "BushingHousing3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 56,
+    "base": [
+     56,
+     -42,
+     -30
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "BushingHousing4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 56,
+    "base": [
+     -112,
+     42,
+     -30
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "BushingHousing5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 56,
+    "base": [
+     56,
+     42,
+     -30
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "BushingHousing6"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 36,
+    "width": 11,
+    "height": 31,
+    "center": [
+     0.0,
+     -22.5,
+     34.5
+    ],
+    "operation": "join",
+    "name": "ClevisCheek7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 11,
+    "base": [
+     0,
+     -28,
+     50
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ClevisEye8"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 36,
+    "width": 11,
+    "height": 31,
+    "center": [
+     0.0,
+     22.5,
+     34.5
+    ],
+    "operation": "join",
+    "name": "ClevisCheek9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 11,
+    "base": [
+     0,
+     17,
+     50
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ClevisEye10"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4.8,
+    "height": 62,
+    "base": [
+     0,
+     -31,
+     50
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "PivotPin11"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 250,
+    "base": [
+     -125,
+     -42,
+     -30
+    ],
+    "axis": "X",
+    "operation": "cut",
+    "name": "ShaftBore12"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 250,
+    "base": [
+     -125,
+     42,
+     -30
+    ],
+    "axis": "X",
+    "operation": "cut",
+    "name": "ShaftBore13"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     -100,
+     -55,
+     19
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "DeckScrew14"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     -100,
+     55,
+     19
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "DeckScrew15"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     100,
+     -55,
+     19
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "DeckScrew16"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     100,
+     55,
+     19
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "DeckScrew17"
+   }
+  }
+ ]
+}

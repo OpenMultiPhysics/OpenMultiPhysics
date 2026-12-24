@@ -1,0 +1,112 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18.72,
+    "height": 97.6,
+    "base": [
+     0,
+     0,
+     -48.8
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "Link",
+    "name": "Tube1"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 26,
+    "top_radius": 18.72,
+    "height": 11.700000000000001,
+    "base": [
+     0,
+     0,
+     -59.2
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LowerBlend2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 18.72,
+    "top_radius": 26,
+    "height": 11.700000000000001,
+    "base": [
+     0,
+     0,
+     47.5
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "UpperBlend3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 21.32,
+    "base": [
+     0,
+     0,
+     -80.0
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LowerHousing4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 21.32,
+    "base": [
+     0,
+     0,
+     58.68
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "UpperHousing5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 27.560000000000002,
+    "height": 2.6000000000000085,
+    "base": [
+     0,
+     0,
+     -62.84
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "SealRing6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 27.560000000000002,
+    "height": 2.6000000000000085,
+    "base": [
+     0,
+     0,
+     60.239999999999995
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "SealRing7"
+   }
+  }
+ ]
+}

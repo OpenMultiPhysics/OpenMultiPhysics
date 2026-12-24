@@ -1,0 +1,155 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 78,
+    "height": 18,
+    "base": [
+     0,
+     -9,
+     0
+    ],
+    "axis": "Y",
+    "name": "Groove root",
+    "operation": "new",
+    "body_name": "Sheave"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 90,
+    "height": 6,
+    "base": [
+     0,
+     8,
+     0
+    ],
+    "axis": "Y",
+    "name": "Flange front",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 90,
+    "height": 6,
+    "base": [
+     0,
+     -14,
+     0
+    ],
+    "axis": "Y",
+    "name": "Flange rear",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 22,
+    "height": 40,
+    "base": [
+     0,
+     -20,
+     0
+    ],
+    "axis": "Y",
+    "name": "Hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 50,
+    "base": [
+     0.0,
+     -25,
+     49.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 50,
+    "base": [
+     -46.602,
+     -25,
+     15.142
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 50,
+    "base": [
+     -28.801,
+     -25,
+     -39.642
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 50,
+    "base": [
+     28.801,
+     -25,
+     -39.642
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 50,
+    "base": [
+     46.602,
+     -25,
+     15.142
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 5",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10.5,
+    "height": 50,
+    "base": [
+     0,
+     -25,
+     0
+    ],
+    "axis": "Y",
+    "name": "Bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

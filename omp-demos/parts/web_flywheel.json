@@ -1,0 +1,185 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 300,
+    "height": 80,
+    "base": [
+     0,
+     0,
+     -40
+    ],
+    "axis": "Z",
+    "name": "Rim",
+    "operation": "new",
+    "body_name": "Flywheel"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 230,
+    "height": 40,
+    "base": [
+     0,
+     0,
+     14
+    ],
+    "axis": "Z",
+    "name": "Rim recess front",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 230,
+    "height": 40,
+    "base": [
+     0,
+     0,
+     -54
+    ],
+    "axis": "Z",
+    "name": "Rim recess rear",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 70,
+    "height": 100,
+    "base": [
+     0,
+     0,
+     -50
+    ],
+    "axis": "Z",
+    "name": "Hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 250,
+    "base": [
+     0,
+     0,
+     -180
+    ],
+    "axis": "Z",
+    "name": "Shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 10,
+    "width": 14,
+    "height": 100,
+    "center": [
+     70,
+     0,
+     0
+    ],
+    "name": "Key",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 60,
+    "base": [
+     150.0,
+     0.0,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Web hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 60,
+    "base": [
+     75.0,
+     129.904,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Web hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 60,
+    "base": [
+     -75.0,
+     129.904,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Web hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 60,
+    "base": [
+     -150.0,
+     0.0,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Web hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 60,
+    "base": [
+     -75.0,
+     -129.904,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Web hole 5",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 60,
+    "base": [
+     75.0,
+     -129.904,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Web hole 6",
+    "operation": "cut"
+   }
+  }
+ ]
+}

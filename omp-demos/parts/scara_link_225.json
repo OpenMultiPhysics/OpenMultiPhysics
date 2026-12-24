@@ -1,0 +1,125 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 225.0,
+    "width": 58,
+    "height": 45,
+    "center": [
+     0.0,
+     0.0,
+     -2.5
+    ],
+    "operation": "new",
+    "body_name": "Link",
+    "name": "Beam1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 35,
+    "height": 45,
+    "base": [
+     -112.5,
+     0,
+     -25
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "JointBoss2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 35,
+    "height": 45,
+    "base": [
+     112.5,
+     0,
+     -25
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "JointBoss3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 32,
+    "height": 28,
+    "base": [
+     112.5,
+     0,
+     18
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "QuillHousing4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 24,
+    "height": 10,
+    "base": [
+     112.5,
+     0,
+     -33
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "BearingNose5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 16,
+    "base": [
+     -112.5,
+     0,
+     18
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "DriveCap6"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 168,
+    "width": 48,
+    "height": 8,
+    "center": [
+     -6.0,
+     0.0,
+     22.0
+    ],
+    "operation": "join",
+    "name": "Cover7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 15.6,
+    "height": 100,
+    "base": [
+     112.5,
+     0,
+     -40
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "QuillBore8"
+   }
+  }
+ ]
+}

@@ -1,0 +1,185 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "Profile1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -19,
+      -100
+     ],
+     [
+      19,
+      -100
+     ],
+     [
+      13,
+      80
+     ],
+     [
+      -13,
+      80
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 20,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "name": "Beam1",
+    "body_name": "Thigh"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 24,
+    "height": 32,
+    "base": [
+     0,
+     -16,
+     100
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "HipDrive2"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 26,
+    "width": 32,
+    "height": 12,
+    "center": [
+     0.0,
+     0.0,
+     -80.0
+    ],
+    "operation": "join",
+    "name": "ForkBridge3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 26,
+    "width": 7.5,
+    "height": 20,
+    "center": [
+     0.0,
+     -12.25,
+     -90.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 7.5,
+    "base": [
+     0,
+     -16,
+     -100
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ForkEye5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 26,
+    "width": 7.5,
+    "height": 20,
+    "center": [
+     0.0,
+     12.25,
+     -90.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 7.5,
+    "base": [
+     0,
+     8.5,
+     -100
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ForkEye7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4.3,
+    "height": 36,
+    "base": [
+     0,
+     -18,
+     -100
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "KneePin8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 4,
+    "base": [
+     0,
+     15,
+     100
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveCap9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 4,
+    "base": [
+     0,
+     -19,
+     100
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveCap10"
+   }
+  }
+ ]
+}

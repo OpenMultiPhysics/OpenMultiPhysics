@@ -1,0 +1,135 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -30,
+     0,
+     0
+    ],
+    "height": 70,
+    "radius": 24,
+    "axis": "X",
+    "operation": "new",
+    "name": "Nacelle",
+    "body_name": "Stand"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "base": [
+     40,
+     0,
+     0
+    ],
+    "axis": [
+     1,
+     0,
+     0
+    ],
+    "radius": 24,
+    "top_radius": 6,
+    "height": 30,
+    "operation": "join",
+    "name": "Tail fairing"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -46,
+     0,
+     0
+    ],
+    "height": 17,
+    "radius": 18,
+    "axis": "X",
+    "operation": "join",
+    "name": "Motor bell"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "base": [
+     -45,
+     0,
+     0
+    ],
+    "axis": [
+     -1,
+     0,
+     0
+    ],
+    "radius": 13,
+    "top_radius": 0.5,
+    "height": 18,
+    "operation": "join",
+    "name": "Spinner"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 28,
+    "width": 12,
+    "height": 980,
+    "center": [
+     5,
+     0,
+     -510
+    ],
+    "operation": "join",
+    "name": "Pylon"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44,
+    "width": 20,
+    "height": 30,
+    "center": [
+     5,
+     0,
+     -35
+    ],
+    "operation": "join",
+    "name": "Pylon root"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 260,
+    "width": 220,
+    "height": 16,
+    "center": [
+     5,
+     0,
+     -992
+    ],
+    "operation": "join",
+    "name": "Floor plate"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 80,
+    "width": 60,
+    "height": 48,
+    "center": [
+     5,
+     0,
+     -962
+    ],
+    "operation": "join",
+    "name": "Pylon foot"
+   }
+  }
+ ]
+}

@@ -1,0 +1,275 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 122,
+    "height": 175,
+    "base": [
+     -90,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Casing",
+    "operation": "new",
+    "body_name": "ReducerCasing"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 140,
+    "height": 26,
+    "base": [
+     -12,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Split flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 60,
+    "height": 20,
+    "base": [
+     -108,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Input cover",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 80,
+    "height": 24,
+    "base": [
+     83,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Output cover",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 45,
+    "base": [
+     -150,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Input shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 45,
+    "base": [
+     105,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Output shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     121.028,
+     50.132
+    ],
+    "axis": "X",
+    "name": "Flange bolt 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     50.132,
+     121.028
+    ],
+    "axis": "X",
+    "name": "Flange bolt 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     -50.132,
+     121.028
+    ],
+    "axis": "X",
+    "name": "Flange bolt 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     -121.028,
+     50.132
+    ],
+    "axis": "X",
+    "name": "Flange bolt 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     -121.028,
+     -50.132
+    ],
+    "axis": "X",
+    "name": "Flange bolt 5",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     -50.132,
+     -121.028
+    ],
+    "axis": "X",
+    "name": "Flange bolt 6",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     50.132,
+     -121.028
+    ],
+    "axis": "X",
+    "name": "Flange bolt 7",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 42,
+    "base": [
+     -20,
+     121.028,
+     -50.132
+    ],
+    "axis": "X",
+    "name": "Flange bolt 8",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 50,
+    "height": 100,
+    "center": [
+     -50,
+     0,
+     -160
+    ],
+    "name": "Torque arm",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 30,
+    "base": [
+     -65,
+     0,
+     -208
+    ],
+    "axis": "X",
+    "name": "Torque arm eye",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 60,
+    "base": [
+     -80,
+     0,
+     -208
+    ],
+    "axis": "X",
+    "name": "Eye bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 20,
+    "base": [
+     40,
+     0,
+     115
+    ],
+    "axis": "Z",
+    "name": "Oil filler",
+    "operation": "join"
+   }
+  }
+ ]
+}

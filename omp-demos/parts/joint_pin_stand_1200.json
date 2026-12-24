@@ -1,0 +1,155 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 240,
+    "width": 160,
+    "height": 20,
+    "center": [
+     0.0,
+     -115.0,
+     -1190.0
+    ],
+    "name": "Foot plate",
+    "operation": "new",
+    "body_name": "PinStand"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 60,
+    "width": 50,
+    "height": 1226,
+    "center": [
+     0.0,
+     -105.0,
+     -568.0
+    ],
+    "name": "Column",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 90,
+    "width": 12,
+    "height": 90,
+    "center": [
+     0.0,
+     -76.0,
+     0.0
+    ],
+    "name": "Mounting plate",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 32,
+    "height": 41,
+    "base": [
+     0,
+     -71,
+     0
+    ],
+    "axis": "Y",
+    "name": "Bearing housing",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 68,
+    "base": [
+     0,
+     -40,
+     0
+    ],
+    "axis": "Y",
+    "name": "Pin",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 7,
+    "base": [
+     0,
+     27,
+     0
+    ],
+    "axis": "Y",
+    "name": "Retaining collar",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     -95,
+     -170,
+     -1210
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     95,
+     -170,
+     -1210
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     -95,
+     -60,
+     -1210
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     95,
+     -60,
+     -1210
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

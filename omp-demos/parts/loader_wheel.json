@@ -1,0 +1,251 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      0,
+      1
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    },
+    "name": "TyreSection"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      -150
+     ],
+     [
+      390,
+      -150
+     ],
+     [
+      420,
+      -255
+     ],
+     [
+      540,
+      -260
+     ],
+     [
+      620,
+      -225
+     ],
+     [
+      650,
+      -160
+     ],
+     [
+      650,
+      160
+     ],
+     [
+      620,
+      225
+     ],
+     [
+      540,
+      260
+     ],
+     [
+      420,
+      255
+     ],
+     [
+      390,
+      150
+     ],
+     [
+      0,
+      150
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "TyreSection",
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "LoaderWheel",
+    "name": "Tyre"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      -140,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "GrooveProfile"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -28,
+      610
+     ],
+     [
+      28,
+      610
+     ],
+     [
+      40,
+      680
+     ],
+     [
+      -40,
+      680
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "GrooveProfile",
+    "distance": 280,
+    "direction": "negative",
+    "operation": "cut",
+    "name": "Tread groove"
+   }
+  },
+  {
+   "command": "solid.pattern.circular",
+   "params": {
+    "features": [
+     "Tread groove"
+    ],
+    "axis": "Y",
+    "count": 12,
+    "name": "Tread grooves"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 190,
+    "height": 130,
+    "base": [
+     0,
+     -270,
+     0
+    ],
+    "axis": "Y",
+    "name": "Outer hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 190,
+    "height": 130,
+    "base": [
+     0,
+     140,
+     0
+    ],
+    "axis": "Y",
+    "name": "Inner hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 32,
+    "height": 50,
+    "base": [
+     285,
+     -175,
+     0
+    ],
+    "axis": "Y",
+    "name": "Outer rim nut",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.pattern.circular",
+   "params": {
+    "features": [
+     "Outer rim nut"
+    ],
+    "axis": "Y",
+    "count": 8,
+    "name": "Outer rim nuts"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 32,
+    "height": 50,
+    "base": [
+     285,
+     125,
+     0
+    ],
+    "axis": "Y",
+    "name": "Inner rim nut",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.pattern.circular",
+   "params": {
+    "features": [
+     "Inner rim nut"
+    ],
+    "axis": "Y",
+    "count": 8,
+    "name": "Inner rim nuts"
+   }
+  }
+ ]
+}

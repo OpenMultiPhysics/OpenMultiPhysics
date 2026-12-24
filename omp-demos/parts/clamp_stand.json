@@ -1,0 +1,298 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 1000,
+    "width": 1000,
+    "height": 100,
+    "center": [
+     0.0,
+     0.0,
+     -950.0
+    ],
+    "operation": "new",
+    "name": "Floor plate"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      500,
+      500,
+      -950
+     ],
+     [
+      500,
+      -500,
+      -950
+     ],
+     [
+      -500,
+      500,
+      -950
+     ],
+     [
+      -500,
+      -500,
+      -950
+     ]
+    ],
+    "radius": 80,
+    "name": "Plate corners"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 120,
+    "base": [
+     -390,
+     -390,
+     -1010
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 0"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 120,
+    "base": [
+     -390,
+     390,
+     -1010
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 120,
+    "base": [
+     390,
+     -390,
+     -1010
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 120,
+    "base": [
+     390,
+     390,
+     -1010
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 500,
+    "width": 360,
+    "height": 700,
+    "center": [
+     190.0,
+     0.0,
+     -550.0
+    ],
+    "operation": "join",
+    "name": "Column"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      440,
+      180,
+      -550
+     ],
+     [
+      440,
+      -180,
+      -550
+     ],
+     [
+      -60,
+      180,
+      -550
+     ],
+     [
+      -60,
+      -180,
+      -550
+     ]
+    ],
+    "radius": 50,
+    "name": "Column corners"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Back rib sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -420,
+      -910
+     ],
+     [
+      -50,
+      -910
+     ],
+     [
+      -50,
+      -330
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 80,
+    "operation": "join",
+    "name": "Back rib",
+    "direction": "symmetric"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 320,
+    "width": 400,
+    "height": 420,
+    "center": [
+     310.0,
+     0.0,
+     -10.0
+    ],
+    "operation": "join",
+    "name": "Clamp head"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 35,
+    "width": 480,
+    "height": 480,
+    "center": [
+     482.5,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "Face plate"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 24,
+    "base": [
+     498,
+     -165,
+     -175
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp bolt 0"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 24,
+    "base": [
+     498,
+     -165,
+     175
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp bolt 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 24,
+    "base": [
+     498,
+     165,
+     -175
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp bolt 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 24,
+    "base": [
+     498,
+     165,
+     175
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp bolt 3"
+   }
+  }
+ ]
+}

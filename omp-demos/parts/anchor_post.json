@@ -1,0 +1,407 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 150,
+    "width": 150,
+    "height": 16,
+    "center": [
+     0.0,
+     0.0,
+     8.0
+    ],
+    "operation": "new",
+    "name": "Base plate"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      75,
+      75,
+      8
+     ],
+     [
+      75,
+      -75,
+      8
+     ],
+     [
+      -75,
+      75,
+      8
+     ],
+     [
+      -75,
+      -75,
+      8
+     ]
+    ],
+    "radius": 14,
+    "name": "Plate corners"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     -55,
+     -55,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 0"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     -55,
+     55,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     55,
+     -55,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     55,
+     55,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Anchor hole 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 948,
+    "base": [
+     0,
+     0,
+     12
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Column"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Gusset east sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      20,
+      14
+     ],
+     [
+      65,
+      14
+     ],
+     [
+      20,
+      110
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "operation": "join",
+    "name": "Gusset east",
+    "direction": "symmetric"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      -1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Gusset west sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      20,
+      14
+     ],
+     [
+      65,
+      14
+     ],
+     [
+      20,
+      110
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "operation": "join",
+    "name": "Gusset west",
+    "direction": "symmetric"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      1,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Gusset north sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      20,
+      14
+     ],
+     [
+      65,
+      14
+     ],
+     [
+      20,
+      110
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "operation": "join",
+    "name": "Gusset north",
+    "direction": "symmetric"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      -1,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Gusset south sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      20,
+      14
+     ],
+     [
+      65,
+      14
+     ],
+     [
+      20,
+      110
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "operation": "join",
+    "name": "Gusset south",
+    "direction": "symmetric"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 40,
+    "width": 36,
+    "height": 17,
+    "center": [
+     0.0,
+     0.0,
+     963.5
+    ],
+    "operation": "join",
+    "name": "Cap plate"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 32,
+    "width": 9,
+    "height": 53,
+    "center": [
+     0.0,
+     13.5,
+     991.5
+    ],
+    "operation": "join",
+    "name": "Clevis cheek front"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 32,
+    "width": 9,
+    "height": 53,
+    "center": [
+     0.0,
+     -13.5,
+     991.5
+    ],
+    "operation": "join",
+    "name": "Clevis cheek rear"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 48,
+    "base": [
+     0,
+     -24,
+     1000
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Anchor pin"
+   }
+  }
+ ]
+}

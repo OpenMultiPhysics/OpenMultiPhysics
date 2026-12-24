@@ -1,0 +1,155 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 72,
+    "width": 30,
+    "height": 6,
+    "center": [
+     -18,
+     0,
+     -35
+    ],
+    "operation": "new",
+    "name": "Holder plate",
+    "body_name": "Cells"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -40,
+     0,
+     -32
+    ],
+    "height": 6,
+    "radius": 10.6,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Socket 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -40,
+     0,
+     -26
+    ],
+    "height": 56.5,
+    "radius": 9.1,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Can 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -40,
+     0,
+     30.5
+    ],
+    "height": 2,
+    "radius": 3.5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Terminal 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -18,
+     0,
+     -32
+    ],
+    "height": 6,
+    "radius": 10.6,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Socket 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -18,
+     0,
+     -26
+    ],
+    "height": 56.5,
+    "radius": 9.1,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Can 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -18,
+     0,
+     30.5
+    ],
+    "height": 2,
+    "radius": 3.5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Terminal 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     4,
+     0,
+     -32
+    ],
+    "height": 6,
+    "radius": 10.6,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Socket 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     4,
+     0,
+     -26
+    ],
+    "height": 56.5,
+    "radius": 9.1,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Can 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     4,
+     0,
+     30.5
+    ],
+    "height": 2,
+    "radius": 3.5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Terminal 3"
+   }
+  }
+ ]
+}

@@ -103,6 +103,9 @@ For example `--test thermal` or `--test circuit`. Add a test for a new component
 tolerance that the numerics justify. Solver unit tests inside the core library run with
 `cargo test --release -p omp-core --lib` (append `-- <filter>` to narrow to one test).
 
+The CAD parts of the examples are SolidCraft scripts in `omp-demos/parts`; `scripts/make_parts.sh <part>` turns a script
+into its STEP file.
+
 ## Extending OpenMultiPhysics without a fork
 
 Before forking OpenMultiPhysics or modifying `omp-core` sources, check whether one of the built-in extension

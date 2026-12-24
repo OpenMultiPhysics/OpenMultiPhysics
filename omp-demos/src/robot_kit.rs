@@ -65,3 +65,14 @@ pub fn lock_fabkit_joints(b: &mut B, fk: &MergedFabKit, joints: &[&str]) {
         fk.lock_joint(&mut b.p, j);
     }
 }
+
+/// Inertia about the centre of a solid box of mass `m` and edge lengths `size`.
+pub fn box_inertia(m: f64, size: [f64; 3]) -> Value {
+    let [x, y, z] = size;
+    v3(m * (y * y + z * z) / 12.0, m * (x * x + z * z) / 12.0, m * (x * x + y * y) / 12.0)
+}
+
+/// Gives a free frame its mass and inertia about the frame origin, so that its shape is only drawn.
+pub fn frame_only(b: &mut B, frame: u32) {
+    b.p.set(frame, "mass_mode", ch("Given mass, COM and inertia"));
+}

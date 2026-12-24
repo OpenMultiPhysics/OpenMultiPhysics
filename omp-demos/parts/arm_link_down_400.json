@@ -1,0 +1,305 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "Profile1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -23,
+      -167.0
+     ],
+     [
+      -18,
+      167.0
+     ],
+     [
+      18,
+      167.0
+     ],
+     [
+      23,
+      -167.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 46,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "name": "Beam1",
+    "body_name": "ArmLink"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 40.599999999999994,
+    "width": 22,
+    "height": 37.0,
+    "center": [
+     0.0,
+     0.0,
+     181.5
+    ],
+    "operation": "join",
+    "name": "TongueWeb2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 29,
+    "height": 22,
+    "base": [
+     0,
+     -11,
+     200.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Tongue3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 46.400000000000006,
+    "width": 13,
+    "height": 39.0,
+    "center": [
+     0.0,
+     19.5,
+     -180.5
+    ],
+    "operation": "join",
+    "name": "ForkWeb4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 29,
+    "height": 13,
+    "base": [
+     0,
+     13,
+     -200.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ForkEar5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 46.400000000000006,
+    "width": 13,
+    "height": 39.0,
+    "center": [
+     0.0,
+     -19.5,
+     -180.5
+    ],
+    "operation": "join",
+    "name": "ForkWeb6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 29,
+    "height": 13,
+    "base": [
+     0,
+     -26,
+     -200.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ForkEar7"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 36,
+    "width": 46,
+    "height": 9.0,
+    "center": [
+     0.0,
+     0.0,
+     -163.5
+    ],
+    "operation": "join",
+    "name": "ForkBridge8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8.8,
+    "height": 30,
+    "base": [
+     0,
+     -15,
+     -200.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Pin9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20.88,
+    "height": 13,
+    "base": [
+     0,
+     25,
+     -200.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveHousing10"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 13.05,
+    "height": 6,
+    "base": [
+     0,
+     -31,
+     -200.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "BearingCap11"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 4,
+    "base": [
+     0.0,
+     37,
+     -213.92
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt12"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 4,
+    "base": [
+     12.055,
+     37,
+     -206.96
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt13"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 4,
+    "base": [
+     12.055,
+     37,
+     -193.04
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt14"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 4,
+    "base": [
+     0.0,
+     37,
+     -186.08
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt15"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 4,
+    "base": [
+     -12.055,
+     37,
+     -193.04
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt16"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 4,
+    "base": [
+     -12.055,
+     37,
+     -206.96
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt17"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 32,
+    "base": [
+     0,
+     -16,
+     200.0
+    ],
+    "axis": "Y",
+    "operation": "cut",
+    "name": "TongueBore18"
+   }
+  }
+ ]
+}

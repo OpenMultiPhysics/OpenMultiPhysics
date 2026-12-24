@@ -1,0 +1,128 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 10,
+    "base": [
+     0,
+     0,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "name": "Disc",
+    "body_name": "TopRotor"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 33,
+    "height": 3,
+    "base": [
+     0,
+     0,
+     2
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Upper relief"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 33,
+    "height": 3,
+    "base": [
+     0,
+     0,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Lower relief"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 14,
+    "base": [
+     0,
+     0,
+     -7
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Hub"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      40,
+      0,
+      5
+     ],
+     [
+      40,
+      0,
+      -5
+     ]
+    ],
+    "radius": 1.2,
+    "name": "Rim rounding"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 62,
+    "base": [
+     0,
+     0,
+     -38
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Stem"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4.5,
+    "height": 10,
+    "base": [
+     0,
+     0,
+     18
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Handle"
+   }
+  },
+  {
+   "command": "solid.chamfer",
+   "params": {
+    "edges": [
+     [
+      4.5,
+      0,
+      28
+     ]
+    ],
+    "distance": 1.5,
+    "name": "Handle end"
+   }
+  }
+ ]
+}

@@ -1,0 +1,81 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 31,
+    "height": 44,
+    "base": [
+     0,
+     -22,
+     190
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Shank",
+    "name": "KneeTongue1"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 18,
+    "top_radius": 30,
+    "height": 334,
+    "base": [
+     0,
+     0,
+     -168
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Shell2"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 48,
+    "width": 52,
+    "height": 26,
+    "center": [
+     0.0,
+     0.0,
+     -177.0
+    ],
+    "operation": "join",
+    "name": "AnkleBlock3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 21,
+    "height": 64,
+    "base": [
+     0,
+     -32,
+     -190
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "AnkleDrive4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9.5,
+    "height": 60,
+    "base": [
+     0,
+     -30,
+     190
+    ],
+    "axis": "Y",
+    "operation": "cut",
+    "name": "PinBore5"
+   }
+  }
+ ]
+}

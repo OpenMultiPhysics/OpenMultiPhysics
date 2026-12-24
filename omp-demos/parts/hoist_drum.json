@@ -1,0 +1,251 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Half section"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      -200
+     ],
+     [
+      40,
+      -200
+     ],
+     [
+      40,
+      -125
+     ],
+     [
+      75,
+      -125
+     ],
+     [
+      75,
+      -18
+     ],
+     [
+      210,
+      -18
+     ],
+     [
+      210,
+      -110
+     ],
+     [
+      290,
+      -110
+     ],
+     [
+      290,
+      -94
+     ],
+     [
+      256,
+      -94
+     ],
+     [
+      256,
+      -50
+     ],
+     [
+      242,
+      -50
+     ],
+     [
+      242,
+      -30
+     ],
+     [
+      256,
+      -30
+     ],
+     [
+      256,
+      -10
+     ],
+     [
+      242,
+      -10
+     ],
+     [
+      242,
+      10
+     ],
+     [
+      256,
+      10
+     ],
+     [
+      256,
+      30
+     ],
+     [
+      242,
+      30
+     ],
+     [
+      242,
+      50
+     ],
+     [
+      256,
+      50
+     ],
+     [
+      256,
+      94
+     ],
+     [
+      290,
+      94
+     ],
+     [
+      290,
+      110
+     ],
+     [
+      210,
+      110
+     ],
+     [
+      210,
+      18
+     ],
+     [
+      75,
+      18
+     ],
+     [
+      75,
+      125
+     ],
+     [
+      40,
+      125
+     ],
+     [
+      40,
+      270
+     ],
+     [
+      0,
+      270
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "Half section",
+    "axis": "y",
+    "name": "Grooved rim, web, hub and axle",
+    "operation": "new",
+    "body_name": "HoistDrum"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 60,
+    "base": [
+     122.976,
+     -30,
+     71.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 60,
+    "base": [
+     0.0,
+     -30,
+     142.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 60,
+    "base": [
+     -122.976,
+     -30,
+     71.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 60,
+    "base": [
+     -122.976,
+     -30,
+     -71.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 60,
+    "base": [
+     -0.0,
+     -30,
+     -142.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 5",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 60,
+    "base": [
+     122.976,
+     -30,
+     -71.0
+    ],
+    "axis": "Y",
+    "name": "Lightening hole 6",
+    "operation": "cut"
+   }
+  }
+ ]
+}

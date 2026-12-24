@@ -1,0 +1,96 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 15,
+    "height": 16,
+    "base": [
+     0,
+     -8,
+     110
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Shank",
+    "name": "KneeTongue1"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 22,
+    "width": 16,
+    "height": 24,
+    "center": [
+     0.0,
+     0.0,
+     98.0
+    ],
+    "operation": "join",
+    "name": "Neck2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 8,
+    "top_radius": 12.5,
+    "height": 176,
+    "base": [
+     0,
+     0,
+     -86
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Tube3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 12,
+    "base": [
+     0,
+     0,
+     -96
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "AnkleStub4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 8,
+    "base": [
+     0,
+     0,
+     -86
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "BootCollar5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4.5,
+    "height": 24,
+    "base": [
+     0,
+     -12,
+     110
+    ],
+    "axis": "Y",
+    "operation": "cut",
+    "name": "PinBore6"
+   }
+  }
+ ]
+}

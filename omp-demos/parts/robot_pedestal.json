@@ -1,0 +1,186 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 90,
+    "height": 12,
+    "base": [
+     0,
+     0,
+     -150
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "Pedestal",
+    "name": "Flange1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 58,
+    "height": 71,
+    "base": [
+     0,
+     0,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Housing2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 58,
+    "top_radius": 36,
+    "height": 23,
+    "base": [
+     0,
+     0,
+     -69
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Shoulder3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 34,
+    "base": [
+     0,
+     0,
+     -47
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Collar4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8.6,
+    "height": 27,
+    "base": [
+     0,
+     0,
+     -14
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "OutputPin5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 28,
+    "width": 44,
+    "height": 47,
+    "center": [
+     -64.0,
+     0.0,
+     -115.5
+    ],
+    "operation": "join",
+    "name": "CableBox6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 9,
+    "base": [
+     64.952,
+     37.5,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 9,
+    "base": [
+     0.0,
+     75.0,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 9,
+    "base": [
+     -64.952,
+     37.5,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 9,
+    "base": [
+     -64.952,
+     -37.5,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt10"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 9,
+    "base": [
+     -0.0,
+     -75.0,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt11"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 9,
+    "base": [
+     64.952,
+     -37.5,
+     -139
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt12"
+   }
+  }
+ ]
+}

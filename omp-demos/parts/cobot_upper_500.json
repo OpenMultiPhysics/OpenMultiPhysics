@@ -1,0 +1,185 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 48,
+    "height": 94,
+    "base": [
+     -250.0,
+     -47,
+     0
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "UpperArm",
+    "name": "ShoulderHub1"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "Profile2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -230.0,
+      36
+     ],
+     [
+      188.0,
+      28
+     ],
+     [
+      188.0,
+      -28
+     ],
+     [
+      -230.0,
+      -36
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 58,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Beam2"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 18.0,
+    "width": 96,
+    "height": 56,
+    "center": [
+     189.0,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "ForkBridge3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 66.0,
+    "width": 16,
+    "height": 60,
+    "center": [
+     217.0,
+     -42.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 44,
+    "height": 16,
+    "base": [
+     250.0,
+     -50,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ElbowDrive5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 66.0,
+    "width": 16,
+    "height": 60,
+    "center": [
+     217.0,
+     42.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 44,
+    "height": 16,
+    "base": [
+     250.0,
+     34,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ElbowDrive7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 72,
+    "base": [
+     250.0,
+     -36,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "ElbowShaft8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 8,
+    "base": [
+     250.0,
+     49,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveCap9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 8,
+    "base": [
+     250.0,
+     -57,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveCap10"
+   }
+  }
+ ]
+}

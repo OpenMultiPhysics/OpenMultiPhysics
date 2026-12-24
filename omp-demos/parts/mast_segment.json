@@ -1,0 +1,111 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 250,
+    "base": [
+     0,
+     0,
+     -125
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "Segment",
+    "name": "Tube1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 36,
+    "height": 12,
+    "base": [
+     0,
+     0,
+     -125
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Coupling2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 55,
+    "height": 12,
+    "base": [
+     0,
+     0,
+     113
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "SpacerDisk3"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 30,
+    "top_radius": 44,
+    "height": 19,
+    "base": [
+     0,
+     0,
+     95
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Gusset4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 22,
+    "base": [
+     50,
+     0,
+     108
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "TendonEye5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 22,
+    "base": [
+     -25,
+     43.301,
+     108
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "TendonEye6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 22,
+    "base": [
+     -25,
+     -43.301,
+     108
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "TendonEye7"
+   }
+  }
+ ]
+}

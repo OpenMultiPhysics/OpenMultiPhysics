@@ -1,0 +1,589 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "NozzleSection"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -511.0,
+      0.0
+     ],
+     [
+      -509.126,
+      16.047
+     ],
+     [
+      -503.631,
+      31.0
+     ],
+     [
+      -494.891,
+      43.841
+     ],
+     [
+      -483.5,
+      53.694
+     ],
+     [
+      -470.235,
+      59.887
+     ],
+     [
+      -456.0,
+      62.0
+     ],
+     [
+      -259.35,
+      62
+     ],
+     [
+      -239.35,
+      58.0
+     ],
+     [
+      -204.75,
+      38.02
+     ],
+     [
+      -198.0,
+      35.23
+     ],
+     [
+      -198.0,
+      48
+     ],
+     [
+      -174.0,
+      48
+     ],
+     [
+      -174.0,
+      38.719
+     ],
+     [
+      -156.474,
+      49.488
+     ],
+     [
+      -130.628,
+      63.711
+     ],
+     [
+      -103.263,
+      77.21
+     ],
+     [
+      -74.378,
+      89.984
+     ],
+     [
+      -66.0,
+      93.304
+     ],
+     [
+      -66.0,
+      102.304
+     ],
+     [
+      -50.0,
+      108.646
+     ],
+     [
+      -50.0,
+      99.646
+     ],
+     [
+      -43.974,
+      102.034
+     ],
+     [
+      -12.05,
+      113.36
+     ],
+     [
+      21.393,
+      123.961
+     ],
+     [
+      56.356,
+      133.838
+     ],
+     [
+      74.0,
+      138.264
+     ],
+     [
+      74.0,
+      147.264
+     ],
+     [
+      90.0,
+      151.278
+     ],
+     [
+      90.0,
+      142.278
+     ],
+     [
+      92.837,
+      142.99
+     ],
+     [
+      130.839,
+      151.418
+     ],
+     [
+      170.36,
+      159.121
+     ],
+     [
+      211.4,
+      166.1
+     ],
+     [
+      211.4,
+      158.1
+     ],
+     [
+      170.36,
+      151.121
+     ],
+     [
+      130.839,
+      143.418
+     ],
+     [
+      92.837,
+      134.99
+     ],
+     [
+      56.356,
+      125.838
+     ],
+     [
+      21.393,
+      115.961
+     ],
+     [
+      -12.05,
+      105.36
+     ],
+     [
+      -43.974,
+      94.034
+     ],
+     [
+      -74.378,
+      81.984
+     ],
+     [
+      -103.263,
+      69.21
+     ],
+     [
+      -130.628,
+      55.711
+     ],
+     [
+      -156.474,
+      41.488
+     ],
+     [
+      -180.8,
+      26.54
+     ],
+     [
+      -186.0,
+      25
+     ],
+     [
+      -186.0,
+      0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "NozzleSection",
+    "axis": "X",
+    "operation": "new",
+    "body_name": "RocketEngine",
+    "name": "Chamber and bell"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "ExitTube"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     204.0,
+     170.84160331384015
+    ],
+    "radius": 11
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "ExitTube",
+    "axis": "X",
+    "operation": "join",
+    "name": "Exit manifold"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "InletTube"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     -259.0,
+     64
+    ],
+    "radius": 13
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "InletTube",
+    "axis": "X",
+    "operation": "join",
+    "name": "Inlet manifold"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "InjectorTube"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     -441.0,
+     65
+    ],
+    "radius": 12
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "InjectorTube",
+    "axis": "X",
+    "operation": "join",
+    "name": "Injector manifold"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 22,
+    "width": 196,
+    "height": 20,
+    "center": [
+     -186.0,
+     0,
+     88
+    ],
+    "operation": "join",
+    "name": "Gimbal frame top"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 22,
+    "width": 196,
+    "height": 20,
+    "center": [
+     -186.0,
+     0,
+     -88
+    ],
+    "operation": "join",
+    "name": "Gimbal frame bottom"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 22,
+    "width": 20,
+    "height": 176,
+    "center": [
+     -186.0,
+     88,
+     0
+    ],
+    "operation": "join",
+    "name": "Gimbal frame +Y"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 22,
+    "width": 20,
+    "height": 176,
+    "center": [
+     -186.0,
+     -88,
+     0
+    ],
+    "operation": "join",
+    "name": "Gimbal frame -Y"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 18,
+    "width": 44,
+    "height": 22,
+    "center": [
+     -186.0,
+     64,
+     0
+    ],
+    "operation": "join",
+    "name": "Trunnion +Y"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 18,
+    "width": 44,
+    "height": 22,
+    "center": [
+     -186.0,
+     -64,
+     0
+    ],
+    "operation": "join",
+    "name": "Trunnion -Y"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 33,
+    "height": 100,
+    "base": [
+     -418.0,
+     128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Oxidizer pump body"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 46,
+    "height": 30,
+    "base": [
+     -326.0,
+     128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Oxidizer volute"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 32,
+    "base": [
+     -446.0,
+     128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Oxidizer turbine"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 28,
+    "width": 92,
+    "height": 28,
+    "center": [
+     -311.0,
+     76,
+     0
+    ],
+    "operation": "join",
+    "name": "Oxidizer discharge duct"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 21,
+    "height": 75,
+    "base": [
+     -516.0,
+     128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Oxidizer inlet line"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 33,
+    "height": 100,
+    "base": [
+     -418.0,
+     -128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Fuel pump body"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 46,
+    "height": 30,
+    "base": [
+     -326.0,
+     -128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Fuel volute"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 32,
+    "base": [
+     -446.0,
+     -128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Fuel turbine"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 28,
+    "width": 92,
+    "height": 28,
+    "center": [
+     -311.0,
+     -76,
+     0
+    ],
+    "operation": "join",
+    "name": "Fuel discharge duct"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 21,
+    "height": 75,
+    "base": [
+     -516.0,
+     -128,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Fuel inlet line"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44,
+    "width": 24,
+    "height": 40,
+    "center": [
+     -306.0,
+     0,
+     74
+    ],
+    "operation": "join",
+    "name": "Pitch actuator lug"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44,
+    "width": 24,
+    "height": 40,
+    "center": [
+     -306.0,
+     0,
+     -74
+    ],
+    "operation": "join",
+    "name": "Yaw actuator lug"
+   }
+  }
+ ]
+}

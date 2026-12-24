@@ -1,0 +1,576 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      1.0,
+      0.0
+     ],
+     "y_dir": [
+      0,
+      -0.0,
+      1.0
+     ]
+    },
+    "name": "Planform1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2600,
+      3000
+     ],
+     [
+      2600,
+      3000
+     ],
+     [
+      2200,
+      9000
+     ],
+     [
+      1700,
+      28000
+     ],
+     [
+      900,
+      75000
+     ],
+     [
+      300,
+      120000
+     ],
+     [
+      -700,
+      120000
+     ],
+     [
+      -2000,
+      75000
+     ],
+     [
+      -4200,
+      28000
+     ],
+     [
+      -2600,
+      9000
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Planform1",
+    "distance": 6000,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "body_name": "Blade1",
+    "name": "Blade 1 planform"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      -0.0,
+      1.0
+     ]
+    },
+    "name": "Thickness1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2600,
+      2000
+     ],
+     [
+      2600,
+      2000
+     ],
+     [
+      2600,
+      9000
+     ],
+     [
+      1100,
+      28000
+     ],
+     [
+      500,
+      75000
+     ],
+     [
+      150,
+      121000
+     ],
+     [
+      -150,
+      121000
+     ],
+     [
+      -500,
+      75000
+     ],
+     [
+      -1100,
+      28000
+     ],
+     [
+      -2600,
+      9000
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Thickness1",
+    "distance": 14000,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "intersect",
+    "targets": [
+     "Blade1"
+    ],
+    "name": "Blade 1 thickness"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      -0.5,
+      0.866025404
+     ],
+     "y_dir": [
+      0,
+      -0.866025404,
+      -0.5
+     ]
+    },
+    "name": "Planform2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2600,
+      3000
+     ],
+     [
+      2600,
+      3000
+     ],
+     [
+      2200,
+      9000
+     ],
+     [
+      1700,
+      28000
+     ],
+     [
+      900,
+      75000
+     ],
+     [
+      300,
+      120000
+     ],
+     [
+      -700,
+      120000
+     ],
+     [
+      -2000,
+      75000
+     ],
+     [
+      -4200,
+      28000
+     ],
+     [
+      -2600,
+      9000
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Planform2",
+    "distance": 6000,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "body_name": "Blade2",
+    "name": "Blade 2 planform"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      -0.866025404,
+      -0.5
+     ]
+    },
+    "name": "Thickness2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2600,
+      2000
+     ],
+     [
+      2600,
+      2000
+     ],
+     [
+      2600,
+      9000
+     ],
+     [
+      1100,
+      28000
+     ],
+     [
+      500,
+      75000
+     ],
+     [
+      150,
+      121000
+     ],
+     [
+      -150,
+      121000
+     ],
+     [
+      -500,
+      75000
+     ],
+     [
+      -1100,
+      28000
+     ],
+     [
+      -2600,
+      9000
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Thickness2",
+    "distance": 14000,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "intersect",
+    "targets": [
+     "Blade2"
+    ],
+    "name": "Blade 2 thickness"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      -0.5,
+      -0.866025404
+     ],
+     "y_dir": [
+      0,
+      0.866025404,
+      -0.5
+     ]
+    },
+    "name": "Planform3"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2600,
+      3000
+     ],
+     [
+      2600,
+      3000
+     ],
+     [
+      2200,
+      9000
+     ],
+     [
+      1700,
+      28000
+     ],
+     [
+      900,
+      75000
+     ],
+     [
+      300,
+      120000
+     ],
+     [
+      -700,
+      120000
+     ],
+     [
+      -2000,
+      75000
+     ],
+     [
+      -4200,
+      28000
+     ],
+     [
+      -2600,
+      9000
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Planform3",
+    "distance": 6000,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "body_name": "Blade3",
+    "name": "Blade 3 planform"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0.866025404,
+      -0.5
+     ]
+    },
+    "name": "Thickness3"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2600,
+      2000
+     ],
+     [
+      2600,
+      2000
+     ],
+     [
+      2600,
+      9000
+     ],
+     [
+      1100,
+      28000
+     ],
+     [
+      500,
+      75000
+     ],
+     [
+      150,
+      121000
+     ],
+     [
+      -150,
+      121000
+     ],
+     [
+      -500,
+      75000
+     ],
+     [
+      -1100,
+      28000
+     ],
+     [
+      -2600,
+      9000
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Thickness3",
+    "distance": 14000,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "intersect",
+    "targets": [
+     "Blade3"
+    ],
+    "name": "Blade 3 thickness"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4000,
+    "height": 6000,
+    "base": [
+     -2700,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "new",
+    "body_name": "Rotor",
+    "name": "Hub barrel"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2600,
+    "height": 1900,
+    "base": [
+     -4600,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Spinner nose"
+   }
+  },
+  {
+   "command": "solid.combine",
+   "params": {
+    "target": "Rotor",
+    "tools": [
+     "Blade1",
+     "Blade2",
+     "Blade3"
+    ],
+    "operation": "join",
+    "name": "Blades to hub"
+   }
+  }
+ ]
+}

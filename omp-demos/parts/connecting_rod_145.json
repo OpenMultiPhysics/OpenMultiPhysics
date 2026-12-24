@@ -1,0 +1,110 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "Shank"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -7.5,
+      -62
+     ],
+     [
+      7.5,
+      -62
+     ],
+     [
+      11,
+      60
+     ],
+     [
+      -11,
+      60
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 12,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "name": "Shank",
+    "body_name": "ConnectingRod"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 24,
+    "height": 20,
+    "base": [
+     0,
+     -10,
+     -72.5
+    ],
+    "axis": "Y",
+    "name": "Big end",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 20,
+    "base": [
+     0,
+     -10,
+     72.5
+    ],
+    "axis": "Y",
+    "name": "Small end",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14.3,
+    "height": 40,
+    "base": [
+     0,
+     -20,
+     -72.5
+    ],
+    "axis": "Y",
+    "name": "Crank bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 40,
+    "base": [
+     0,
+     -20,
+     72.5
+    ],
+    "axis": "Y",
+    "name": "Pin bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

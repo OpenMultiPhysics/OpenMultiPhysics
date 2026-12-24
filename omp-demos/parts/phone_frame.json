@@ -1,0 +1,185 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 54,
+    "width": 150,
+    "height": 8,
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "name": "Body",
+    "operation": "new",
+    "body_name": "PhoneFrame"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 70,
+    "width": 134,
+    "height": 8,
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "name": "Sides",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 8,
+    "base": [
+     27,
+     67,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Corner 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 8,
+    "base": [
+     -27,
+     67,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Corner 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 8,
+    "base": [
+     27,
+     -67,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Corner 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 8,
+    "base": [
+     -27,
+     -67,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Corner 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     -2
+    ],
+    "axis": "Z",
+    "name": "Actuator pocket",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 52,
+    "height": 3,
+    "center": [
+     0,
+     -40,
+     3
+    ],
+    "name": "Battery recess",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 44,
+    "height": 3,
+    "center": [
+     0,
+     38,
+     3
+    ],
+    "name": "Board recess",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 26,
+    "width": 14,
+    "height": 6,
+    "center": [
+     0,
+     -68,
+     2
+    ],
+    "name": "Speaker slot",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 2,
+    "base": [
+     -18,
+     54,
+     -5.5
+    ],
+    "axis": "Z",
+    "name": "Camera ring",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 4,
+    "base": [
+     -18,
+     54,
+     -6
+    ],
+    "axis": "Z",
+    "name": "Camera window",
+    "operation": "cut"
+   }
+  }
+ ]
+}

@@ -324,6 +324,15 @@ fn handle_command<R: BufRead, W: Write>(
         },
         "IBB" => match engine.as_mut() {
             None => write_err(writer, "IBB needs INIT first")?,
+            Some(eng) if tokens.len() == 2 && tokens[1] == "STATS" => match eng.ibb_stats_lines() {
+                Ok(lines) => {
+                    for line in lines {
+                        writeln!(writer, "@@OMP {line}")?;
+                    }
+                    writeln!(writer, "@@OMP END")?;
+                }
+                Err(err) => write_err(writer, &err)?,
+            },
             Some(eng) => match eng.set_ibb(tokens) {
                 Ok(()) => writeln!(writer, "@@OMP END")?,
                 Err(err) => write_err(writer, &err)?,

@@ -484,6 +484,9 @@ impl LbmEngine {
             move_cell_to_k: Vec::new(),
             ibb_enabled,
             ibb_dirty: false,
+            ibb_obj_off: std::collections::BTreeSet::new(),
+            ibb_stats: BTreeMap::new(),
+            ibb_logged: false,
         })
     }
 
@@ -908,23 +911,62 @@ impl LbmEngine {
         Ok(())
     }
 
+    /// `IBB <0|1>` switches the interpolated bounce-back of all objects; `IBB OBJ <id> <0|1>`
+    /// includes (`1`, the default) or excludes (`0`) one object while it is on (`lbm/PROTOCOL.md`).
     pub fn set_ibb(&mut self, tokens: &[&str]) -> Result<(), String> {
+        let parse_on = |tok: &str| match tok {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            other => Err(format!("IBB: expected 0 or 1, got {other}")),
+        };
+        if tokens.len() == 4 && tokens[1] == "OBJ" {
+            let id: u16 = tokens[2]
+                .parse()
+                .ok()
+                .filter(|&v: &u16| v <= 255)
+                .ok_or_else(|| format!("IBB OBJ: object id must be 0..255, got '{}'", tokens[2]))?;
+            let on = parse_on(tokens[3])?;
+            let changed = if on { self.ibb_obj_off.remove(&id) } else { self.ibb_obj_off.insert(id) };
+            if changed {
+                self.ibb_dirty = true;
+                self.ibb_logged = false;
+                if self.started {
+                    self.sync_ibb_links_gpu()?;
+                }
+            }
+            return Ok(());
+        }
         if tokens.len() != 2 {
             return Err(format!("IBB expects 1 argument, got {}", tokens.len().saturating_sub(1)));
         }
-        let on = match tokens[1] {
-            "0" => false,
-            "1" => true,
-            other => return Err(format!("IBB: expected 0 or 1, got {other}")),
-        };
+        let on = parse_on(tokens[1])?;
         if self.ibb_enabled != on {
             self.ibb_enabled = on;
             self.ibb_dirty = true;
+            self.ibb_logged = false;
             if self.started {
                 self.sync_ibb_links_gpu()?;
             }
         }
         Ok(())
+    }
+
+    /// `IBB STATS`: `IBB <links> <fallbacks>` for all objects, then `IBBOBJ <id> <links> <fallbacks>`
+    /// per object with links, from the current link set (refreshed first when stale).
+    pub fn ibb_stats_lines(&mut self) -> Result<Vec<String>, String> {
+        if self.started && self.ibb_dirty {
+            self.sync_ibb_links_gpu()?;
+        }
+        let (mut n, mut nf) = (0_u64, 0_u64);
+        for &(l, f) in self.ibb_stats.values() {
+            n += l as u64;
+            nf += f as u64;
+        }
+        let mut out = vec![format!("IBB {n} {nf}")];
+        for (id, &(l, f)) in &self.ibb_stats {
+            out.push(format!("IBBOBJ {id} {l} {f}"));
+        }
+        Ok(out)
     }
 
     /// `STARTUP [ramp=<steps>] [farfield=<0|1>] [hydro=<0|1>] [laplace=<0|1>]` (before `START`): the far-field

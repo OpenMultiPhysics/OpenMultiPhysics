@@ -2136,13 +2136,22 @@ impl LbmEngine {
     }
 
     /// Recomputes sub-grid curved-wall links for placed objects and uploads all hit links
-    /// to `gpu.ibb_links` when `self.ibb_enabled` (single-domain, non-FS, non-compressible).
+    /// to `gpu.ibb_links` when `self.ibb_enabled` (single-domain, non-FS, non-compressible), skipping objects
+    /// excluded with `IBB OBJ id 0`. Records per-object link and fallback counts.
     pub(super) fn sync_ibb_links_gpu(&mut self) -> Result<(), String> {
         if !self.ibb_dirty {
             return Ok(());
         }
         self.ibb_dirty = false;
         if !self.ibb_enabled || self.fs || self.comp.enabled || self.multi.is_some() {
+            if self.ibb_enabled && !self.ibb_logged && (self.fs || self.comp.enabled) {
+                eprintln!(
+                    "omp-lbm: precise walls unavailable with the {} lattice: halfway bounce-back on all objects",
+                    if self.fs { "free-surface" } else { "compressible" }
+                );
+                self.ibb_logged = true;
+            }
+            self.ibb_stats.clear();
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.ibb_link_count = 0;
             }
@@ -2154,9 +2163,17 @@ impl LbmEngine {
 
         let (nx, ny, nz) = (self.cfg.nx, self.cfg.ny, self.cfg.nz);
         let lattice = self.cfg.lattice;
+        let vels = lattice.velocities();
         let ids: Vec<u16> = self.objects.iter().filter(|(_, o)| o.vox.is_some()).map(|(&id, _)| id).collect();
         let mut packed: Vec<u32> = Vec::new();
+        self.ibb_stats.clear();
         for id in ids {
+            if self.ibb_obj_off.contains(&id) {
+                if let Some(obj) = self.objects.get_mut(&id) {
+                    obj.ibb_links.clear();
+                }
+                continue;
+            }
             let links = {
                 let obj = &self.objects[&id];
                 let vox = obj.vox.as_ref().expect("vox checked above");
@@ -2174,6 +2191,7 @@ impl LbmEngine {
                     &self.host_flags,
                 )
             };
+            let (mut n_obj, mut n_fb) = (0_u32, 0_u32);
             for l in &links {
                 if (l.dir_and_flag & 0x100_u32) != 0
                     && is_fluid_or_moving(self.host_flags[l.fluid_cell as usize])
@@ -2183,11 +2201,42 @@ impl LbmEngine {
                     packed.push(l.solid_cell);
                     packed.push(l.dir_and_flag);
                     packed.push(l.q.to_bits());
+                    n_obj += 1;
+                    if l.q < 0.5 {
+                        let c = vels[(l.dir_and_flag & 0xFF) as usize];
+                        let (fx, fy, fz) = coords(l.fluid_cell, nx, ny);
+                        let second = cell_at(
+                            &self.faces,
+                            nx,
+                            ny,
+                            nz,
+                            fx as i64 - c[0] as i64,
+                            fy as i64 - c[1] as i64,
+                            fz as i64 - c[2] as i64,
+                        );
+                        if !second.is_some_and(|x| is_fluid_or_moving(self.host_flags[x as usize])) {
+                            n_fb += 1;
+                        }
+                    }
                 }
+            }
+            if n_obj > 0 {
+                self.ibb_stats.insert(id, (n_obj, n_fb));
             }
             if let Some(obj) = self.objects.get_mut(&id) {
                 obj.ibb_links = links;
             }
+        }
+
+        if !self.ibb_logged {
+            let (mut n, mut nf) = (0_u64, 0_u64);
+            for &(l, f) in self.ibb_stats.values() {
+                n += l as u64;
+                nf += f as u64;
+            }
+            let share = if n > 0 { 100.0 * nf as f64 / n as f64 } else { 0.0 };
+            eprintln!("omp-lbm: precise walls: {n} links, fallback {share:.2} %");
+            self.ibb_logged = true;
         }
 
         let n_links = (packed.len() / 4) as u32;

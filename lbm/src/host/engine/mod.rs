@@ -427,6 +427,12 @@ pub struct LbmEngine {
     pub(super) ibb_enabled: bool,
     /// True when voxelized object geometry, pose, or face ownership changed and sparse IBB links need refresh.
     ibb_dirty: bool,
+    /// Objects excluded from the interpolated bounce-back (`IBB OBJ id 0`); they keep halfway bounce-back.
+    pub(super) ibb_obj_off: std::collections::BTreeSet<u16>,
+    /// Per-object `(links, single-node fallbacks)` of the last link upload.
+    pub(super) ibb_stats: BTreeMap<u16, (u32, u32)>,
+    /// Whether the `precise walls` summary line has been printed since the last `IBB` change.
+    ibb_logged: bool,
 }
 
 impl LbmEngine {

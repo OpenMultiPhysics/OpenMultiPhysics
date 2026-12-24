@@ -35,8 +35,21 @@ impl Lbm {
 
     /// As [`Lbm::send`], with `payload` written as little-endian `f32` right after the command line.
     pub fn send_payload(&mut self, line: &str, payload: &[f32]) -> Vec<String> {
-        self.stdin.write_all(line.as_bytes()).expect("write command");
-        self.stdin.write_all(b"\n").expect("write newline");
+        self.send_lines_payload(&[line], payload)
+    }
+
+    /// As [`Lbm::send_payload`] for a command with a header line before its payload, e.g. `OBJECT 0 poly 0` with
+    /// `POLY <n>` and the `n` vertices.
+    pub fn send_header_payload(&mut self, line: &str, header: &str, payload: &[f32]) -> Vec<String> {
+        self.send_lines_payload(&[line, header], payload)
+    }
+
+    fn send_lines_payload(&mut self, text: &[&str], payload: &[f32]) -> Vec<String> {
+        let line = text[0];
+        for t in text {
+            self.stdin.write_all(t.as_bytes()).expect("write command");
+            self.stdin.write_all(b"\n").expect("write newline");
+        }
         for v in payload {
             self.stdin.write_all(&v.to_le_bytes()).expect("write payload");
         }
@@ -137,4 +150,43 @@ pub fn probe(reply: &[String], i: usize) -> [f64; 4] {
     let v: Vec<f64> = line.split_whitespace().skip(2).map(|t| t.parse().expect("probe value")).collect();
     assert!(v.len() >= 4 && v.iter().all(|x| x.is_finite()), "bad probe line `{line}`");
     [v[0], v[1], v[2], v[3]]
+}
+
+/// Force and torque `(fx, fy, fz, tx, ty, tz)` of object `id` from the `F` lines of a `STEP` reply.
+pub fn force(reply: &[String], id: usize) -> [f64; 6] {
+    let prefix = format!("F {id} ");
+    let line =
+        reply.iter().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("force of object {id} missing in the reply"));
+    let v: Vec<f64> = line.split_whitespace().skip(2).map(|t| t.parse().expect("force value")).collect();
+    assert!(v.len() >= 6 && v.iter().all(|x| x.is_finite()), "bad force line `{line}`");
+    [v[0], v[1], v[2], v[3], v[4], v[5]]
+}
+
+/// Curved-wall link counts of an `IBB STATS` reply: `(links, fallbacks)` in total and per object id.
+pub fn ibb_stats(reply: &[String]) -> ((u64, u64), Vec<(u32, u64, u64)>) {
+    let mut total = None;
+    let mut per = Vec::new();
+    for l in reply {
+        let v: Vec<&str> = l.split_whitespace().collect();
+        match v.first() {
+            Some(&"IBB") if v.len() == 3 => total = Some((v[1].parse().expect("links"), v[2].parse().expect("fallbacks"))),
+            Some(&"IBBOBJ") if v.len() == 4 => {
+                per.push((v[1].parse().expect("id"), v[2].parse().expect("links"), v[3].parse().expect("fallbacks")))
+            }
+            _ => {}
+        }
+    }
+    (total.expect("IBB line missing in the IBB STATS reply"), per)
+}
+
+/// Vertices `(x, y)` of a regular polygon of `n` corners on a circle of radius `r` about the origin
+/// (counter-clockwise, `POLY` payload).
+pub fn circle_poly(r: f64, n: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity(2 * n);
+    for k in 0..n {
+        let a = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        v.push((r * a.cos()) as f32);
+        v.push((r * a.sin()) as f32);
+    }
+    v
 }

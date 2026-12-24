@@ -13,8 +13,7 @@ use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, f_arg, int, nu, o
 use crate::model::Project;
 use crate::opt::copula::GaussianCopula;
 use crate::opt::engine::{
-    eval_case_kpis, rebuild_opt_summary, run_doe_with_setup, run_monte_carlo_with_setup, run_optimization_with_setup,
-    train_surrogates_from_result,
+    eval_case_kpis, rebuild_opt_summary, train_surrogates_from_result,
 };
 use crate::opt::kpi::check_measurement_expr;
 use crate::opt::mop::{MopSettings, run_mop_with_setup};
@@ -1579,7 +1578,7 @@ pub(super) fn run_doe(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> R
     }
     let top_k = u_arg(a, "top_k")?.unwrap_or(8).clamp(1, 20);
 
-    let res = run_doe_with_setup(&project, &setup, cancel, None)?;
+    let res = omp_core::ops::study::run_opt_study(&project, &setup, true, cancel, None)?;
     let summary = doe_summary_json(&res, top_k, clamped_note);
 
     let stored = res.clone();
@@ -1652,7 +1651,7 @@ pub(super) fn run_optimization(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBo
     }
     let top_k = u_arg(a, "top_k")?.unwrap_or(10).clamp(1, 25);
 
-    let res = run_optimization_with_setup(&project, &setup, cancel, None)?;
+    let res = omp_core::ops::study::run_opt_study(&project, &setup, false, cancel, None)?;
     let summary = opt_summary_json(&res, top_k);
 
     let stored = res.clone();
@@ -1741,7 +1740,7 @@ pub(super) fn run_monte_carlo(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
     }
 
     let used_surrogate = setup.settings.use_surrogate;
-    let res = run_monte_carlo_with_setup(&project, &setup, cancel, None)?;
+    let res = omp_core::ops::study::run_mc_study(&project, &setup, cancel, None)?;
     let summary = mc_summary_json(&res);
 
     let stored = res.clone();
@@ -2133,16 +2132,7 @@ fn snapshot_project_and_mc(acc: &dyn Access, label: &str) -> Result<(Project, Mc
 }
 
 fn validate_project_for_run(project: &Project) -> Result<(), String> {
-    let issues = crate::subassembly::validate(project);
-    let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(project)).collect();
-    if !errors.is_empty() {
-        return Err(format!(
-            "cannot run: {} model error(s):\n{}",
-            errors.len(),
-            errors.iter().take(15).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
-        ));
-    }
-    Ok(())
+    omp_core::ops::study::check_runnable(project).map(|_| ())
 }
 
 fn convert_to_case_param_unit(project: &Project, param: &str, src_unit: &str, val: f64) -> (f64, String) {

@@ -12,14 +12,16 @@ use super::effect::Effect;
 use super::registry::{CliAlias, CliMeta, Needs, OpEntry, RunCtl};
 use super::target::{Target, load};
 use crate::model::Project;
+use crate::opt::schema::{McSetup, OptSetup};
 use crate::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
+use std::sync::atomic::AtomicBool;
 use serde_json::Value as Json;
 use std::fmt::Write as _;
 use std::path::Path;
 
 
-/// Refuses a model with errors (the text lists them) and prints the warnings to stderr unless the output is JSON.
-fn check_model(p: &Project, json: bool) -> Result<(), String> {
+/// Refuses a model with errors (the text lists them) and returns the texts of its warnings.
+pub fn check_runnable(p: &Project) -> Result<Vec<String>, String> {
     let issues = crate::subassembly::validate(p);
     let errors: Vec<String> = issues.iter().filter(|i| i.error).map(|i| i.text(p)).collect();
     if !errors.is_empty() {
@@ -29,12 +31,75 @@ fn check_model(p: &Project, json: bool) -> Result<(), String> {
             errors.iter().take(15).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
         ));
     }
+    Ok(issues.iter().filter(|i| !i.error).map(|i| i.text(p)).collect())
+}
+
+/// Refuses a model with errors and prints the warnings to stderr unless the output is JSON.
+fn check_model(p: &Project, json: bool) -> Result<(), String> {
+    let warnings = check_runnable(p)?;
     if !json {
-        for i in issues.iter().filter(|i| !i.error) {
-            eprintln!("warning {}", i.text(p));
+        for w in warnings {
+            eprintln!("warning {w}");
         }
     }
     Ok(())
+}
+
+/// Progress of a Design of Experiments or optimization run: evaluations done, total, best objective so far, stage.
+pub type OptProgress<'a> = &'a mut dyn FnMut(usize, usize, Option<f64>, &str);
+
+/// Progress of a Monte Carlo run: samples done, total, stage.
+pub type McProgress<'a> = &'a mut dyn FnMut(usize, usize, &str);
+
+/// Runs the Design of Experiments (`doe`) or the optimization of `setup` on `project`. With a `progress` callback the
+/// engine runs on its own thread and the callback gets every progress message on the calling thread; without one the
+/// engine runs on the calling thread. The caller has checked the model ([`check_runnable`]) and the setup.
+pub fn run_opt_study(
+    project: &Project,
+    setup: &OptSetup,
+    doe: bool,
+    cancel: &AtomicBool,
+    progress: Option<OptProgress<'_>>,
+) -> Result<OptimizationResult, String> {
+    let run = |tx: Option<&std::sync::mpsc::Sender<OptMsg>>| {
+        if doe {
+            crate::opt::engine::run_doe_with_setup(project, setup, cancel, tx)
+        } else {
+            crate::opt::engine::run_optimization_with_setup(project, setup, cancel, tx)
+        }
+    };
+    let Some(progress) = progress else { return run(None) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let handle = s.spawn(move || run(Some(&tx)));
+        // the loop ends when the engine has returned and dropped its sender
+        for msg in rx {
+            if let OptMsg::Progress { done, total, best, stage } = msg {
+                progress(done, total, best, &stage);
+            }
+        }
+        handle.join().unwrap_or_else(|_| Err("optimization thread panicked".into()))
+    })
+}
+
+/// Runs the Monte Carlo study of `setup` on `project`, with the progress handling of [`run_opt_study`].
+pub fn run_mc_study(
+    project: &Project,
+    setup: &McSetup,
+    cancel: &AtomicBool,
+    progress: Option<McProgress<'_>>,
+) -> Result<MonteCarloResult, String> {
+    let Some(progress) = progress else { return crate::opt::engine::run_monte_carlo_with_setup(project, setup, cancel, None) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let handle = s.spawn(move || crate::opt::engine::run_monte_carlo_with_setup(project, setup, cancel, Some(&tx)));
+        for msg in rx {
+            if let McMsg::Progress { done, total, stage } = msg {
+                progress(done, total, &stage);
+            }
+        }
+        handle.join().unwrap_or_else(|_| Err("Monte Carlo thread panicked".into()))
+    })
 }
 
 /// Writes the model with its stored results and the new study result to `out`.
@@ -74,28 +139,15 @@ pub fn design_study(_acc: &dyn Access, a: &Json, ctl: &RunCtl) -> Result<String,
     if !json {
         println!("== {} ({label})", p.name);
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let res = std::thread::scope(|s| {
-        let cancel = &*ctl.cancel;
-        let handle = s.spawn(move || {
-            if is_doe {
-                crate::opt::run_doe(p, cancel, Some(&tx))
-            } else {
-                crate::opt::run_optimization(p, cancel, Some(&tx))
-            }
-        });
-        // the loop ends when the engine has returned and dropped its sender
-        for msg in rx {
-            if let OptMsg::Progress { done, total, best, stage } = msg {
-                ctl.report(done as f32 / total.max(1) as f32, &stage);
-                if !json {
-                    let best_s = best.map(|b| format!(" | best = {b:.6e}")).unwrap_or_default();
-                    println!("   [{stage}] {done}/{total}{best_s}");
-                }
-            }
+    let mut on_progress = |done: usize, total: usize, best: Option<f64>, stage: &str| {
+        ctl.report(done as f32 / total.max(1) as f32, stage);
+        if !json {
+            let best_s = best.map(|b| format!(" | best = {b:.6e}")).unwrap_or_default();
+            println!("   [{stage}] {done}/{total}{best_s}");
         }
-        handle.join().unwrap_or_else(|_| Err("optimization thread panicked".into()))
-    })?;
+    };
+    let setup = p.opt.as_ref().ok_or("project has no optimization/DOE setup")?;
+    let res = run_opt_study(p, setup, is_doe, &ctl.cancel, Some(&mut on_progress))?;
     let mut text = String::new();
     if let Some(out) = s_arg(a, "out") {
         save(out, &loaded, Some(&res), loaded.mc.as_ref())?;
@@ -125,20 +177,14 @@ pub fn mc_study(_acc: &dyn Access, a: &Json, ctl: &RunCtl) -> Result<String, Str
     if !json {
         println!("== {} (Monte Carlo)", p.name);
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let res = std::thread::scope(|s| {
-        let cancel = &*ctl.cancel;
-        let handle = s.spawn(move || crate::opt::run_monte_carlo(p, cancel, Some(&tx)));
-        for msg in rx {
-            if let McMsg::Progress { done, total, stage } = msg {
-                ctl.report(done as f32 / total.max(1) as f32, &stage);
-                if !json {
-                    println!("   [{stage}] {done}/{total}");
-                }
-            }
+    let mut on_progress = |done: usize, total: usize, stage: &str| {
+        ctl.report(done as f32 / total.max(1) as f32, stage);
+        if !json {
+            println!("   [{stage}] {done}/{total}");
         }
-        handle.join().unwrap_or_else(|_| Err("Monte Carlo thread panicked".into()))
-    })?;
+    };
+    let setup = p.mc.as_ref().ok_or("project has no Monte Carlo setup")?;
+    let res = run_mc_study(p, setup, &ctl.cancel, Some(&mut on_progress))?;
     let mut text = String::new();
     if let Some(out) = s_arg(a, "out") {
         save(out, &loaded, loaded.opt.as_ref(), Some(&res))?;

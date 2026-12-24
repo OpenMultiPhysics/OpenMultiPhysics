@@ -25,6 +25,9 @@ pub const SCHEMA_VERSION: &str = "omp-website-telemetry-v1";
 /// Environment variable activating opt-in per-thread JSONL telemetry shard output.
 pub const SHARD_DIR_ENV: &str = "OMP_TELEMETRY_SHARD_DIR";
 
+/// Optional environment variable naming the active test suite / binary for shard correlation.
+pub const SUITE_ENV: &str = "OMP_TELEMETRY_SUITE";
+
 /// Neutral benchmark verdict constants (never regulatory PASS/FAIL labels).
 pub const VERDICT_MEETS: &str = "meets";
 pub const VERDICT_OUTSIDE: &str = "outside";
@@ -96,6 +99,8 @@ pub struct TestTelemetryRecord {
     /// `"validation"`, `"cross_solver_agreement"`, or `"structural_check"`.
     pub category: String,
     pub title: String,
+    #[serde(default)]
+    pub description: String,
     /// `"meets"`, `"outside"`, `"skipped"`, or `"error"`.
     pub verdict: String,
     pub problem_size: ProblemSize,
@@ -344,7 +349,18 @@ pub fn write_report_json(path: &Path, report: &TelemetryReport) -> Result<(), St
 // -------------------------------------------------------------------------------------------------
 
 static SHARD_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+static SUITE_NAME: OnceLock<Option<String>> = OnceLock::new();
 static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn current_suite() -> Option<&'static str> {
+    SUITE_NAME
+        .get_or_init(|| {
+            let val = std::env::var(SUITE_ENV).ok()?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        })
+        .as_deref()
+}
 
 fn shard_dir() -> Option<&'static Path> {
     SHARD_DIR
@@ -374,9 +390,15 @@ enum ShardEvent<'a> {
     Run {
         schema: &'static str,
         timestamp_utc_epoch_s: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        suite: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: Option<&'a str>,
         model: &'a str,
         case_idx: usize,
         ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
         problem_size: &'a ProblemSize,
         timing: &'a TimingMetrics,
         resources: &'a ResourceMetrics,
@@ -388,11 +410,19 @@ enum ShardEvent<'a> {
     Comparison {
         schema: &'static str,
         timestamp_utc_epoch_s: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        suite: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: Option<&'a str>,
         comparison: &'a ComparisonRecord,
     },
     Record {
         schema: &'static str,
         timestamp_utc_epoch_s: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        suite: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread: Option<&'a str>,
         record: &'a TestTelemetryRecord,
     },
 }
@@ -467,6 +497,7 @@ pub fn record_run(
     model: &str,
     case_idx: usize,
     ok: bool,
+    description: Option<&str>,
     problem_size: ProblemSize,
     timing: TimingMetrics,
     resources: ResourceMetrics,
@@ -476,12 +507,16 @@ pub fn record_run(
     if !active() {
         return;
     }
+    let cur = std::thread::current();
     emit(&ShardEvent::Run {
         schema: SCHEMA_VERSION,
         timestamp_utc_epoch_s: now_epoch_s(),
+        suite: current_suite(),
+        thread: cur.name(),
         model,
         case_idx,
         ok,
+        description: description.filter(|d| !d.trim().is_empty()),
         problem_size: &problem_size,
         timing: &timing,
         resources: &resources,
@@ -511,9 +546,12 @@ pub fn record_comparison(label: &str, measured: f64, reference: f64, tol: f64, t
         },
         verdict: if meets { VERDICT_MEETS } else { VERDICT_OUTSIDE }.to_string(),
     };
+    let cur = std::thread::current();
     emit(&ShardEvent::Comparison {
         schema: SCHEMA_VERSION,
         timestamp_utc_epoch_s: now_epoch_s(),
+        suite: current_suite(),
+        thread: cur.name(),
         comparison: &comp,
     });
 }
@@ -523,5 +561,53 @@ pub fn record_outcome(record: &TestTelemetryRecord) {
     if !active() {
         return;
     }
-    emit(&ShardEvent::Record { schema: SCHEMA_VERSION, timestamp_utc_epoch_s: now_epoch_s(), record });
+    let cur = std::thread::current();
+    emit(&ShardEvent::Record {
+        schema: SCHEMA_VERSION,
+        timestamp_utc_epoch_s: now_epoch_s(),
+        suite: current_suite(),
+        thread: cur.name(),
+        record,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_round_trips_in_record_and_shard_event() {
+        let rec = TestTelemetryRecord {
+            id: "thermal::slab_1d".into(),
+            domain: "Thermal".into(),
+            category: CATEGORY_VALIDATION.into(),
+            title: "1D conduction slab".into(),
+            description: "Checks steady 1D heat conduction across a slab against T0 + q*L/k.".into(),
+            verdict: VERDICT_MEETS.into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        let parsed: TestTelemetryRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.description, rec.description);
+
+        let ev = ShardEvent::Run {
+            schema: SCHEMA_VERSION,
+            timestamp_utc_epoch_s: 1,
+            suite: Some("thermal"),
+            thread: Some("slab_1d"),
+            model: "slab",
+            case_idx: 0,
+            ok: true,
+            description: Some("Verifies steady slab conduction."),
+            problem_size: &ProblemSize::default(),
+            timing: &TimingMetrics::default(),
+            resources: &ResourceMetrics::default(),
+            gpu: None,
+            detail: None,
+        };
+        let ev_val: serde_json::Value = serde_json::to_value(&ev).unwrap();
+        assert_eq!(ev_val["description"], "Verifies steady slab conduction.");
+        assert_eq!(ev_val["suite"], "thermal");
+        assert_eq!(ev_val["thread"], "slab_1d");
+    }
 }

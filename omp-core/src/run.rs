@@ -1477,14 +1477,51 @@ pub fn run_case(project: &Project, case: usize, cancel: &AtomicBool, progress: &
         rss_delta_bytes: Some(r1.peak_rss_bytes as i64 - r0.peak_rss_bytes as i64),
         threads: crate::exec::thread_budget(),
     };
+    let desc: String = {
+        let para = project.description.split("\n\n").find(|s| !s.trim().is_empty()).unwrap_or("");
+        let collapsed = para.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.chars().count() > 280 {
+            let cut: String = collapsed.chars().take(277).collect();
+            format!("{cut}...")
+        } else {
+            collapsed
+        }
+    };
+    let gpu = {
+        let mut device_name: Option<String> = None;
+        let used = res.log.iter().any(|line| {
+            let hit = line.contains("running MPM on GPU")
+                || line.contains("running VBD on GPU")
+                || line.contains("omp-lbm")
+                || line.contains("GPU (")
+                || line.contains("pde_gpu");
+            if hit && device_name.is_none() {
+                if let Some(after) = line.split("via ").nth(1) {
+                    if let (Some(a), Some(b)) = (after.find('['), after.find(']')) {
+                        if b > a + 1 {
+                            device_name = Some(after[a + 1..b].trim().to_string());
+                        }
+                    }
+                }
+            }
+            hit
+        });
+        used.then(|| crate::telemetry::GpuMetrics {
+            used: true,
+            device_name,
+            peak_vram_bytes: None,
+            kernel_time_s: None,
+        })
+    };
     crate::telemetry::record_run(
         &project.name,
         case,
         res.error.is_none(),
+        (!desc.is_empty()).then_some(desc.as_str()),
         ps,
         timing,
         resources,
-        None,
+        gpu,
         res.error.as_deref(),
     );
     res

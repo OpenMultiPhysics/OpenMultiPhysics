@@ -11,7 +11,7 @@
 //! when `OMP_SKIP_SLOW` is set. `OMP_EXPECTED_ONLY=<text>` restricts a run to the ids that contain the text.
 
 use crate::common::*;
-use omp::demos::expected::{Expected, Need, expected};
+use omp::demos::expected::{Expected, Need, Tol, expected};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether the part an entry needs is present (records a skip or fails when it is not and the matching switch is set).
@@ -105,11 +105,29 @@ fn demo_expected_values() {
             checked += 1;
             match e.evaluate_cases(&results) {
                 Err(why) => misses.push(format!("{id}[{}] {}:{} {:?}: {why}", e.case, e.comp, e.channel, e.stat)),
-                Ok(got) if !e.tol.accepts(got, e.value) => misses.push(format!(
-                    "{id}[{}] {}:{} {:?}: got {got:.6e}, expected {:.6e} ({:?}) from {}",
-                    e.case, e.comp, e.channel, e.stat, e.value, e.tol, e.source
-                )),
-                Ok(_) => {}
+                Ok(got) => {
+                    let meets = e.tol.accepts(got, e.value);
+                    if omp::telemetry::active() {
+                        let (tol_val, tol_kind) = match e.tol {
+                            Tol::Rel(r) => (r, "rel"),
+                            Tol::Abs(a) => (a, "abs"),
+                        };
+                        omp::telemetry::record_comparison(
+                            &format!("{id}[{}] {}:{}", e.case, e.comp, e.channel),
+                            got,
+                            e.value,
+                            tol_val,
+                            tol_kind,
+                            meets,
+                        );
+                    }
+                    if !meets {
+                        misses.push(format!(
+                            "{id}[{}] {}:{} {:?}: got {got:.6e}, expected {:.6e} ({:?}) from {}",
+                            e.case, e.comp, e.channel, e.stat, e.value, e.tol, e.source
+                        ));
+                    }
+                }
             }
         }
     }

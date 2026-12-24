@@ -56,6 +56,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use crate::math::{v3_cross as cross3, v3_dot as dot3, v3_sub as sub3};
 
 /// Correlation function family of the Gaussian field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -97,15 +98,6 @@ pub struct FieldDomain {
     pub weights: Vec<f64>,
 }
 
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
 fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
     let x = cross3(sub3(b, a), sub3(c, a));
     0.5 * dot3(x, x).sqrt()

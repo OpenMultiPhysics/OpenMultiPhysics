@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::math::{v3_add, v3_cross, v3_dot, v3_norm, v3_scale, v3_sub};
 
 /// Maximum recursion depth for OpenUSD `subLayers` and `references` / `payload` composition arcs.
 const MAX_COMPOSITION_DEPTH: usize = 16;
@@ -1982,30 +1983,6 @@ fn resolve_prim_references(
 }
 
 // --------------------------------------------------------------------------- Transform & Inertia Math
-
-fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn v3_norm(a: [f64; 3]) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
-fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
 
 fn v3_unit(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let n = v3_norm(a);

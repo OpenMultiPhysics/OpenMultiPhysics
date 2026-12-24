@@ -43,6 +43,7 @@ use faer::{Mat, MatMut, Side};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
+use crate::math::{v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_sub as sub3};
 
 // ============================================================================
 // 1. Generalized Multi-Constraint MMA & GCMMA (Svanberg 1987, 2002)
@@ -1995,26 +1996,6 @@ impl DensityFilter {
 }
 
 // ---- Element geometry & Helmholtz local assembly kernels ----
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
 
 fn invert_3x3(m: [[f64; 3]; 3]) -> Option<(f64, [[f64; 3]; 3])> {
     let [a, b, c] = m[0];
@@ -4300,6 +4281,7 @@ impl MaterialLaw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::dot_slices as dot;
 
     fn lcg_vec(seed: u64, n: usize, lo: f64, hi: f64) -> Vec<f64> {
         let mut s = seed;
@@ -4310,10 +4292,6 @@ mod tests {
                 lo + (hi - lo) * u
             })
             .collect()
-    }
-
-    fn dot(a: &[f64], b: &[f64]) -> f64 {
-        a.iter().zip(b).map(|(x, y)| x * y).sum()
     }
 
     #[test]

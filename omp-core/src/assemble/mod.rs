@@ -22,7 +22,7 @@ mod pipeline;
 mod probes;
 
 use crate::chrono::{BodySpec, FrameRef, Sim};
-use crate::math::{qconj, v3_add as add, v3_sub as sub};
+use crate::math::{qconj, v3_add as add, v3_cross as cross3, v3_dot as dot3, v3_sub as sub};
 use crate::model::{FnSpec, Project};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1372,14 +1372,6 @@ pub const PERI_MATERIALS: &[&str] = &[
     "Breakable springs (ChMatterPeriSpringsBreakable)",
     "Liquid (ChMatterPeriLiquid)",
 ];
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
 
 /// Converts a 3D solid finite-element mesh into VTK unstructured-grid volume connectivity
 /// ([`crate::result::FeVolumeCells`]) with VTK-compliant local node ordering and cumulative

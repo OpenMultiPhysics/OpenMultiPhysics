@@ -21,6 +21,7 @@ use super::kit::{additive, automation, battery, components, machine_tools, weldi
 use omp_cad::{AssemblyAsset, SimReadyMetadata, SizePreset, Transform3D};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use crate::math::{v3_cross as cross3, v3_dot as dot3, v3_norm as len3};
 
 /// Catalog descriptor for one parametric SimReady asset in the OMP Industrial & Mechanisms Kit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -415,18 +416,6 @@ fn mat3_to_quat(r: [[f64; 3]; 3]) -> [f64; 4] {
     };
     let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if l > 1e-15 { [q[0] / l, q[1] / l, q[2] / l, q[3] / l] } else { [1.0, 0.0, 0.0, 0.0] }
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn len3(v: [f64; 3]) -> f64 {
-    dot3(v, v).sqrt()
 }
 
 fn norm3(v: [f64; 3]) -> [f64; 3] {

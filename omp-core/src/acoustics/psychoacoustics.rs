@@ -59,6 +59,7 @@
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2};
+use crate::math::{v3_cross as cross3, v3_dot as dot3};
 
 /// Reference acoustic sound pressure in air: $p_0 = 20\ \mu\text{Pa}$.
 pub const P0_PA: f64 = 20e-6;
@@ -2641,16 +2642,6 @@ pub fn woodworth_itd(azimuth_rad: f64, elevation_rad: f64, head_radius_m: f64, c
     let rgt = (elevation_rad.cos() * azimuth_rad.sin()).clamp(-1.0, 1.0);
     let alpha_lat = rgt.asin();
     (head_radius_m / c_mps.max(1.0)) * (alpha_lat.sin() + alpha_lat)
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]

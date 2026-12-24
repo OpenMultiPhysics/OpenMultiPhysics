@@ -40,6 +40,7 @@ use crate::fe::geom::{V2, V3};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+use crate::math::v3_dot as dot3;
 
 /// Category of a DFM / DfAM check violation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,11 +211,6 @@ pub struct DfmReport {
 fn unit3(v: V3) -> V3 {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if len < 1e-30 { [0.0, 0.0, 1.0] } else { [v[0] / len, v[1] / len, v[2] / len] }
-}
-
-#[inline]
-fn dot3(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 // ============================================================================

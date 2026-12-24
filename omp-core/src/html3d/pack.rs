@@ -18,6 +18,7 @@ use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::PathBuf;
+pub(crate) use crate::math::{v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_scale as scale3, v3_sub as sub3};
 
 // --------------------------------------------------------------------------- math & utilities
 
@@ -29,31 +30,6 @@ pub(crate) fn sanitize_f32(v: f32) -> f32 {
 #[inline]
 pub(crate) fn sanitize_f64(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
-}
-
-#[inline]
-pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-pub(crate) fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]

@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::path::Path;
+use crate::math::{v3_add as add3, v3_dot as dot3, v3_sub as sub3};
 
 /// Input robot description format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1525,18 +1526,6 @@ fn param_vec3(c: &crate::model::Component, key: &str, default: [f64; 3]) -> [f64
         Some(Value::Vec3(v)) if v.iter().all(|x| x.is_finite()) => *v,
         _ => default,
     }
-}
-
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn unit3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {

@@ -29,40 +29,12 @@ use rayon::prelude::*;
 use crate::fe::{ElemShape, Mesh};
 use crate::pde::direct::{DirectSolver, Reduction};
 use crate::pde::solid::contact3d::{BondedContact3D, ContactFace3d};
+use crate::math::{
+    v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as len3, v3_scale as scale3, v3_sub as sub3,
+};
 
 const SIGMA_SB: f64 = 5.670_374_419e-8;
 const ALPHA_QUIET: f64 = 1.0e-6;
-
-/// Linear algebra helpers for 3D vectors.
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
 
 #[inline]
 fn norm_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {

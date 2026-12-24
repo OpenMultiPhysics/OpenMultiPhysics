@@ -17,6 +17,7 @@ use crate::run::CaseResult;
 use crate::scene::NodeSrc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use crate::math::{v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_sub as sub3};
 
 fn fin(x: f64) -> f32 {
     if x.is_finite() { x as f32 } else { 0.0 }
@@ -81,22 +82,6 @@ pub struct MechLink {
     pub b: (usize, usize),
     pub pts: Vec<[f32; 2]>,
     pub shaft: bool,
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn unit3(v: [f64; 3]) -> [f64; 3] {
@@ -1421,6 +1406,7 @@ pub mod teeth {
 /// positions of the anchor points on the two bodies and the rotation of each body about the joint
 /// axis since the reference pose (`twist_about`), and draws the polylines by tone.
 pub mod glyph {
+    use crate::math::{v3_add as add, v3_cross as cross, v3_dot as dot, v3_scale as mul, v3_sub as sub};
     use serde::{Deserialize, Serialize};
     use std::f64::consts::{PI, TAU};
 
@@ -1531,21 +1517,6 @@ pub mod glyph {
 
     type Frame = ([f64; 3], [f64; 3], [f64; 3]);
 
-    fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-    }
-    fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-    }
-    fn mul(a: [f64; 3], s: f64) -> [f64; 3] {
-        [a[0] * s, a[1] * s, a[2] * s]
-    }
-    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
-    fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-    }
     fn unit(a: [f64; 3]) -> [f64; 3] {
         let l = dot(a, a).sqrt();
         if l < 1e-12 { [0.0, 0.0, 1.0] } else { mul(a, 1.0 / l) }

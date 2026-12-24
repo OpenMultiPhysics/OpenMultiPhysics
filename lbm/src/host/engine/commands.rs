@@ -490,6 +490,8 @@ impl LbmEngine {
             ibb_obj_off: std::collections::BTreeSet::new(),
             ibb_stats: BTreeMap::new(),
             ibb_logged: false,
+            level_req: Vec::new(),
+            levels: Vec::new(),
         })
     }
 

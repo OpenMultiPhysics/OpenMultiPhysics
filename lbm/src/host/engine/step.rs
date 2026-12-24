@@ -575,6 +575,7 @@ impl LbmEngine {
             + fs_bytes
             + sc_bytes) as u64;
         let total_memory_mb = total_bytes.div_ceil(1024 * 1024);
+        self.build_levels()?;
 
         Ok(StartInfo {
             total_memory_mb,
@@ -628,6 +629,7 @@ impl LbmEngine {
             return Err("STEP: field = 1 needs a SLICE first".to_string());
         }
 
+        self.level_check_step();
         self.fold_all_shells_into_sq()?;
         self.thermal_state.begin_step_call();
         for obj in self.objects.values_mut() {
@@ -717,6 +719,7 @@ impl LbmEngine {
 
                 let need_mhd_ind = !frozen && self.mhd.enabled && self.mhd.wall_c >= 0.0;
                 let need_per_step = any_moving
+                    || !self.levels.is_empty()
                     || any_ibm
                     || any_src
                     || any_rest
@@ -861,6 +864,9 @@ impl LbmEngine {
                             let client = &self.client;
                             let t_cur = self.t_flow;
                             let porous = gpu.porous_tab.as_ref().map(|h| (h, gpu.porous_len));
+                            for lv in &self.levels {
+                                lv.snapshot(client, cfg, &gpu.fi, t_cur, 0)?;
+                            }
                             if thermal {
                                 let gi = gpu.gi.as_ref().expect("thermal gi");
                                 let th = gpu.t_buf.as_ref().expect("thermal t_buf");
@@ -921,6 +927,9 @@ impl LbmEngine {
                                         })?;
                                     }
                                 }
+                            }
+                            for lv in &mut self.levels {
+                                lv.advance(client, cfg, &gpu.fi, t_cur + 1)?;
                             }
                         }
                         self.t += 1;
@@ -2244,7 +2253,7 @@ impl LbmEngine {
             })
             .collect();
 
-        let probes = if self.probes.is_empty() {
+        let mut probes = if self.probes.is_empty() {
             Vec::new()
         } else if let Some(rows) = probe_raw {
             rows
@@ -2267,6 +2276,9 @@ impl LbmEngine {
                 self.fs,
             )
         };
+        if !probes.is_empty() && !self.levels.is_empty() {
+            self.level_probe_rows(&mut probes)?;
+        }
 
         let (part_reports, part_stats) = if !any_particles {
             (Vec::new(), Vec::new())

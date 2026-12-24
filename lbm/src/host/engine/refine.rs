@@ -1,0 +1,636 @@
+//! Static refinement levels: boxes of the coarse lattice simulated at half the cell size and half the time step
+//! (`LEVEL`), coupled to the coarse lattice by the transfer kernels of [`crate::kernels::refine`].
+//!
+//! A level is a nested single-domain lattice (an [`LbmEngine`] on the same device) whose outermost layer of cells
+//! is the ghost layer filled from the coarse lattice; on an axis that a level spans completely on a periodic coarse
+//! lattice, the level is periodic itself and has no ghost layer on that axis. The coarse lattice keeps running
+//! under the level; its cells there hold the restricted fine solution after every step, so field output, `BUDGET`
+//! and a level switched off at any time continue from a complete coarse state.
+//!
+//! Supported: isothermal hydrodynamics (BGK or Smagorinsky), the uniform volume force, single domain, one level per
+//! lattice, no solid, wall, inlet or outlet cell within three coarse cells of the level. Everything else switches
+//! the refinement off with one `stderr` line and the run continues on the coarse lattice.
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+
+use super::{LbmEngine, run_kernel};
+use crate::flags::{CELL_FLUID, MASK_BOUNDARY};
+use crate::gpu::staging::HostStaging;
+use crate::host::objects::periodic_axis;
+use crate::host::probes::{PROBE_STENCIL, finish_probe_gather, probe_gather_len};
+use crate::kernels::core::{
+    CoreLaunchCfg, InteriorBox, launch_collide_and_stream_mhd_opt_sub, launch_macroscopic_update_mhd_opt,
+    launch_probe_sample,
+};
+use crate::kernels::refine::{
+    LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_restrict, launch_level_snapshot, level_snap_stride,
+};
+
+/// Coarse cells between a level and the nearest cell that is not plain fluid.
+const LEVEL_MARGIN: u32 = 3;
+
+/// A requested level: half-open box `[lo, hi)` in coarse cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LevelBox {
+    pub lo: [u32; 3],
+    pub hi: [u32; 3],
+}
+
+/// One active level and its transfer lists.
+pub(super) struct RefineLevel {
+    pub(super) bx: LevelBox,
+    /// Axes the level spans completely on a periodic coarse lattice (and the `z` axis of a 2D lattice).
+    span: [bool; 3],
+    pub(super) fine: Box<LbmEngine>,
+    ibox: InteriorBox,
+    snap_cells: Handle,
+    n_snap: u32,
+    snap: [Handle; 2],
+    ghost: Handle,
+    n_ghost: u32,
+    restrict: Handle,
+    n_restrict: u32,
+}
+
+impl RefineLevel {
+    /// Width of the ghost layer on axis `a` (`0` on spanned axes).
+    fn ghost_w(&self, a: usize) -> u32 {
+        u32::from(!self.span[a])
+    }
+
+    /// Fine-lattice coordinate of the coarse point `p` (coarse cell units) on axis `a`.
+    fn to_fine(&self, a: usize, p: f32) -> f32 {
+        if a == 2 && self.fine.cfg.nz == 1 {
+            p
+        } else if self.span[a] {
+            2.0 * p
+        } else {
+            2.0 * (p - self.bx.lo[a] as f32) + self.ghost_w(a) as f32
+        }
+    }
+
+    /// Whether the probe point `p` and its fine sampling stencil lie inside the level's interior cells.
+    fn contains_probe(&self, p: [f32; 3]) -> bool {
+        (0..3).all(|a| {
+            self.span[a] || (p[a] >= self.bx.lo[a] as f32 + 0.25 && p[a] <= self.bx.hi[a] as f32 - 0.25)
+        })
+    }
+
+    /// Snapshot `which` (0: step `t` before the coarse collision, 1: step `t + 1` after it) of the coarse cells
+    /// around the level.
+    pub(super) fn snapshot(
+        &self,
+        client: &Client,
+        ccfg: CoreLaunchCfg,
+        cfi: &Handle,
+        t: u64,
+        which: usize,
+    ) -> Result<(), String> {
+        run_kernel("launch_level_snapshot", || {
+            launch_level_snapshot(client, ccfg, t, cfi, &self.snap_cells, self.n_snap, &self.snap[which]);
+        })
+    }
+
+    /// After the coarse step to `t_next`: two fine sub-steps with ghost layers interpolated between the coarse
+    /// snapshots, then the restriction of the fine solution onto the coarse cells under the level.
+    pub(super) fn advance(
+        &mut self,
+        client: &Client,
+        ccfg: CoreLaunchCfg,
+        cfi: &Handle,
+        t_next: u64,
+    ) -> Result<(), String> {
+        self.snapshot(client, ccfg, cfi, t_next, 1)?;
+        let fine = &mut *self.fine;
+        let fcfg = fine.cfg;
+        let fg = fine.gpu.as_ref().ok_or("STEP: missing level GPU buffers")?;
+        for k in 0..2_u32 {
+            let tf = fine.t_flow;
+            let alpha = 0.5 * k as f32;
+            run_kernel("launch_level_ghost", || {
+                launch_level_ghost(
+                    client,
+                    fcfg,
+                    tf,
+                    &fg.fi,
+                    &self.ghost,
+                    self.n_ghost,
+                    &self.snap[0],
+                    &self.snap[1],
+                    self.n_snap,
+                    alpha,
+                );
+                launch_collide_and_stream_mhd_opt_sub(
+                    client,
+                    fcfg,
+                    tf,
+                    &fg.fi,
+                    &fg.flags,
+                    &fg.rho,
+                    &fg.u,
+                    None,
+                    None,
+                    fine.rheo,
+                    None,
+                    fine.mhd,
+                    self.ibox,
+                );
+            })?;
+            fine.t += 1;
+            fine.t_flow += 1;
+        }
+        let tf = fine.t_flow;
+        run_kernel("launch_level_restrict", || {
+            launch_level_restrict(client, ccfg, fcfg, t_next, tf, cfi, &fg.fi, &self.restrict, self.n_restrict);
+        })
+    }
+}
+
+impl LbmEngine {
+    /// `LEVEL x0 y0 z0 x1 y1 z1` (before `START`): refines the coarse box `[x0, x1) x [y0, y1) x [z0, z1)` by a
+    /// factor of two; `LEVEL clear` removes the requested levels.
+    pub fn set_level(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if self.started {
+            return Err("LEVEL: levels are set before START".to_string());
+        }
+        if tokens.len() == 2 && tokens[1] == "clear" {
+            self.level_req.clear();
+            return Ok(());
+        }
+        if tokens.len() != 7 {
+            return Err(format!(
+                "LEVEL expects 6 arguments (x0 y0 z0 x1 y1 z1), clear or STATS, got {}",
+                tokens.len().saturating_sub(1)
+            ));
+        }
+        let mut v = [0_u32; 6];
+        for (k, t) in tokens[1..].iter().enumerate() {
+            v[k] = t.parse::<u32>().map_err(|_| format!("LEVEL: '{t}' is not a cell index"))?;
+        }
+        let bx = LevelBox { lo: [v[0], v[1], v[2]], hi: [v[3], v[4], v[5]] };
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        for a in 0..3 {
+            if bx.lo[a] >= bx.hi[a] || bx.hi[a] > n[a] {
+                return Err(format!("LEVEL: empty box or box outside the lattice on axis {a}"));
+            }
+        }
+        if n[2] == 1 && (bx.lo[2] != 0 || bx.hi[2] != 1) {
+            return Err("LEVEL: a 2D level spans z0 = 0, z1 = 1".to_string());
+        }
+        if !self.level_req.is_empty() {
+            return Err("LEVEL: one level per lattice in this version (LEVEL clear first)".to_string());
+        }
+        self.level_req.push(bx);
+        Ok(())
+    }
+
+    /// Reason why the refinement cannot run on this lattice in its current state, if any.
+    fn level_unsupported(&self) -> Option<String> {
+        let fixed: [(bool, &str); 13] = [
+            (self.devices.len() > 1 || self.multi.is_some(), "multi-domain lattice"),
+            (self.thermal, "thermal lattice"),
+            (self.comp.enabled, "compressible lattice"),
+            (self.fs, "free surface"),
+            (self.scalars.is_on() || self.react.nr > 0, "transported scalars"),
+            (self.ibm.any_allocated(), "immersed-boundary markers"),
+            (!self.particles.is_empty(), "Lagrangian particles"),
+            (self.rheo.enabled, "non-Newtonian rheology"),
+            (self.mhd.enabled, "magnetohydrodynamic forcing"),
+            (!self.porous.is_empty(), "porous or fan zones"),
+            (!self.vforces.is_empty(), "volume force fields (VFORCE)"),
+            (self.cfg.tau_b > 0.0, "bulk viscosity other than BGK"),
+            (self.frozen_flow, "frozen flow"),
+        ];
+        if let Some((_, why)) = fixed.iter().find(|(on, _)| *on) {
+            return Some((*why).to_string());
+        }
+        if self.startup.ramp > 0 || self.startup.hydro {
+            return Some("startup ramp or hydrostatic start".to_string());
+        }
+        if let Some((&id, _)) = self.objects.iter().find(|(_, o)| o.posed && o.moving()) {
+            return Some(format!("object {id} moves (levels that follow bodies are not supported yet)"));
+        }
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        for bx in self.level_req.iter() {
+            let g = self.level_grown(bx);
+            let inside = |c: usize| {
+                let p = [c as u32 % n[0], (c as u32 / n[0]) % n[1], c as u32 / (n[0] * n[1])];
+                (0..3).all(|a| g[a].is_none_or(|(lo, hi)| p[a] >= lo && p[a] < hi))
+            };
+            for (&id, o) in &self.objects {
+                if o.posed && o.cells.iter().any(|&c| inside(c as usize)) {
+                    return Some(format!(
+                        "object {id} within {LEVEL_MARGIN} cells of the level (objects on levels are not supported yet)"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Box grown by the margin on the refined axes (`None`: spanned axis, every coordinate inside).
+    fn level_grown(&self, bx: &LevelBox) -> [Option<(u32, u32)>; 3] {
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        [0, 1, 2].map(|a| {
+            let spanned = (a == 2 && n[2] == 1)
+                || (bx.lo[a] == 0 && bx.hi[a] == n[a] && periodic_axis(&self.faces, n[2], a));
+            if spanned {
+                None
+            } else {
+                Some((bx.lo[a].saturating_sub(LEVEL_MARGIN), (bx.hi[a] + LEVEL_MARGIN).min(n[a])))
+            }
+        })
+    }
+
+    /// Geometric admissibility of a level: margin to the lattice faces and plain fluid around it.
+    fn level_geometry_error(&self, bx: &LevelBox) -> Option<String> {
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let g = self.level_grown(bx);
+        for a in 0..3 {
+            if g[a].is_some() && (bx.lo[a] < LEVEL_MARGIN || bx.hi[a] + LEVEL_MARGIN > n[a]) {
+                return Some(format!(
+                    "level closer than {LEVEL_MARGIN} cells to a lattice face on axis {a} \
+                     (span a periodic axis completely or move it inwards)"
+                ));
+            }
+            if g[a].is_some() && bx.hi[a] - bx.lo[a] < 2 {
+                return Some(format!("level thinner than 2 cells on axis {a}"));
+            }
+        }
+        let r = |a: usize| g[a].unwrap_or((0, n[a]));
+        let (rx, ry, rz) = (r(0), r(1), r(2));
+        for z in rz.0..rz.1 {
+            for y in ry.0..ry.1 {
+                for x in rx.0..rx.1 {
+                    let c = ((z * n[1] + y) * n[0] + x) as usize;
+                    if self.host_flags[c] & MASK_BOUNDARY != CELL_FLUID {
+                        return Some(format!(
+                            "cell ({x}, {y}, {z}) within {LEVEL_MARGIN} cells of the level is not plain fluid \
+                             (wall, inlet, outlet or solid)"
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Builds the requested levels at `START` (or logs why the refinement is off).
+    pub(super) fn build_levels(&mut self) -> Result<(), String> {
+        self.levels.clear();
+        if self.level_req.is_empty() {
+            return Ok(());
+        }
+        let why = self.level_unsupported().or_else(|| self.level_req.iter().find_map(|b| self.level_geometry_error(b)));
+        if let Some(why) = why {
+            eprintln!("omp-lbm: refinement off: {why}");
+            return Ok(());
+        }
+        let boxes = self.level_req.clone();
+        for bx in boxes {
+            let lv = self.build_level(bx)?;
+            self.levels.push(lv);
+        }
+        let cells: u64 = self.levels.iter().map(|l| l.ibox.cells() as u64).sum();
+        eprintln!("omp-lbm: refinement: {} level(s), {cells} fine cells", self.levels.len());
+        Ok(())
+    }
+
+    fn build_level(&mut self, bx: LevelBox) -> Result<RefineLevel, String> {
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let two_d = n[2] == 1;
+        let g = self.level_grown(&bx);
+        let span = [g[0].is_none(), g[1].is_none(), g[2].is_none()];
+        let gw = span.map(|s| u32::from(!s));
+        let nf: [u32; 3] = [0, 1, 2].map(|a| {
+            if a == 2 && two_d {
+                1
+            } else if span[a] {
+                2 * n[a]
+            } else {
+                2 * (bx.hi[a] - bx.lo[a]) + 2
+            }
+        });
+        let nu_c = (self.cfg.tau0 - 0.5) / 3.0;
+        let fv = self.cfg.f_vol;
+        let lattice = match self.cfg.lattice {
+            crate::lattice::LatticeKind::D2Q9 => "D2Q9",
+            crate::lattice::LatticeKind::D3Q19 => "D3Q19",
+            crate::lattice::LatticeKind::D3Q27 => "D3Q27",
+        };
+        let init = format!(
+            "INIT {} {} {} {:e} {:e} {:e} {:e} 0 0 {} lattice={lattice} fp={} les={} thermal=0 ibb={}",
+            nf[0],
+            nf[1],
+            nf[2],
+            2.0 * nu_c,
+            0.5 * fv[0],
+            0.5 * fv[1],
+            0.5 * fv[2],
+            self.device.id,
+            if self.cfg.fp16s { "FP16S" } else { "FP32" },
+            u8::from(self.cfg.les),
+            u8::from(self.ibb_enabled),
+        );
+        let toks: Vec<&str> = init.split_whitespace().collect();
+        let mut fine = Box::new(LbmEngine::init(&toks).map_err(|e| format!("LEVEL: {e}"))?);
+        fine.init_u = self.init_u;
+        fine.init_rho = self.init_rho;
+        fine.probe_linear = self.probe_linear;
+        fine.start().map_err(|e| format!("LEVEL: {e}"))?;
+        // keep the exact fine relaxation time of the transfer (2 (tau_c - 1/2) + 1/2) and force halving
+        fine.cfg.tau0 = 2.0 * self.cfg.tau0 - 0.5;
+        fine.cfg.f_vol = [0.5 * fv[0], 0.5 * fv[1], 0.5 * fv[2]];
+
+        // coarse cells read by the ghost reconstruction: two rings outside the level and its outermost layer
+        let rng = |a: usize| g[a].map_or((0, n[a]), |(_, _)| (bx.lo[a] - 2, bx.hi[a] + 2));
+        let (rx, ry, rz) = (rng(0), rng(1), rng(2));
+        let deep = |a: usize, p: u32| span[a] || (p > bx.lo[a] && p + 1 < bx.hi[a]);
+        let mut snap_idx = std::collections::HashMap::new();
+        let mut snap_cells = Vec::new();
+        for z in rz.0..rz.1 {
+            for y in ry.0..ry.1 {
+                for x in rx.0..rx.1 {
+                    if deep(0, x) && deep(1, y) && deep(2, z) {
+                        continue;
+                    }
+                    let c = (z * n[1] + y) * n[0] + x;
+                    snap_idx.insert(c, snap_cells.len() as u32);
+                    snap_cells.push(c);
+                }
+            }
+        }
+        let wrap = |a: usize, p: i64| -> u32 { p.rem_euclid(n[a] as i64) as u32 };
+        let mut ghost = Vec::new();
+        for fz in 0..nf[2] {
+            for fy in 0..nf[1] {
+                for fx in 0..nf[0] {
+                    let fl = [fx, fy, fz];
+                    if !(0..3).any(|a| !span[a] && (fl[a] == 0 || fl[a] + 1 == nf[a])) {
+                        continue;
+                    }
+                    // global fine coordinate, parent coarse cell and child side
+                    let mut parent = [0_u32; 3];
+                    let mut sign = 0_u32;
+                    for a in 0..3 {
+                        if a == 2 && two_d {
+                            continue;
+                        }
+                        let gf = fl[a] as i64 - gw[a] as i64 + 2 * if span[a] { 0 } else { bx.lo[a] as i64 };
+                        parent[a] = wrap(a, gf.div_euclid(2));
+                        if gf.rem_euclid(2) == 1 {
+                            sign |= 1 << a;
+                        }
+                    }
+                    let cidx = |p: [u32; 3]| (p[2] * n[1] + p[1]) * n[0] + p[0];
+                    let look = |p: [u32; 3]| {
+                        snap_idx.get(&cidx(p)).copied().ok_or_else(|| "LEVEL: internal ghost stencil error".to_string())
+                    };
+                    let fcell = (fz * nf[1] + fy) * nf[0] + fx;
+                    let mut e = [fcell, look(parent)?, 0, 0, 0, 0, 0, 0, sign];
+                    for a in 0..3 {
+                        let (m, p) = if a == 2 && two_d {
+                            (parent, parent)
+                        } else {
+                            let mut m = parent;
+                            let mut p = parent;
+                            m[a] = wrap(a, parent[a] as i64 - 1);
+                            p[a] = wrap(a, parent[a] as i64 + 1);
+                            (m, p)
+                        };
+                        e[2 + 2 * a] = look(m)?;
+                        e[3 + 2 * a] = look(p)?;
+                    }
+                    ghost.extend_from_slice(&e);
+                }
+            }
+        }
+        let mut restrict = Vec::new();
+        let rb = |a: usize| if span[a] { (0, n[a]) } else { (bx.lo[a], bx.hi[a]) };
+        let (bx_r, by_r, bz_r) = (rb(0), rb(1), rb(2));
+        for z in bz_r.0..bz_r.1 {
+            for y in by_r.0..by_r.1 {
+                for x in bx_r.0..bx_r.1 {
+                    let p = [x, y, z];
+                    let f: [u32; 3] = [0, 1, 2].map(|a| {
+                        if a == 2 && two_d {
+                            0
+                        } else {
+                            2 * (p[a] - if span[a] { 0 } else { bx.lo[a] }) + gw[a]
+                        }
+                    });
+                    restrict.push((z * n[1] + y) * n[0] + x);
+                    restrict.push((f[2] * nf[1] + f[1]) * nf[0] + f[0]);
+                }
+            }
+        }
+        debug_assert_eq!(ghost.len() % LEVEL_GHOST_STRIDE, 0);
+        let client = &self.client;
+        let n_snap = snap_cells.len() as u32;
+        let zeros = vec![0.0_f32; snap_cells.len() * level_snap_stride(self.cfg.q())];
+        let ibox = InteriorBox {
+            hx: gw[0],
+            hy: gw[1],
+            hz: if two_d { 0 } else { gw[2] },
+            inx: nf[0] - 2 * gw[0],
+            iny: nf[1] - 2 * gw[1],
+            inz: if two_d { 1 } else { nf[2] - 2 * gw[2] },
+        };
+        Ok(RefineLevel {
+            bx,
+            span,
+            ibox,
+            snap_cells: HostStaging::upload_slice(client, &snap_cells),
+            n_snap,
+            snap: [HostStaging::upload_slice(client, &zeros), HostStaging::upload_slice(client, &zeros)],
+            n_ghost: (ghost.len() / LEVEL_GHOST_STRIDE) as u32,
+            ghost: HostStaging::upload_slice(client, &ghost),
+            n_restrict: (restrict.len() / 2) as u32,
+            restrict: HostStaging::upload_slice(client, &restrict),
+            fine,
+        })
+    }
+
+    /// At every `STEP`: switches the refinement off (one `stderr` line) when the lattice gained a feature that the
+    /// levels do not support; the coarse lattice continues from its complete state.
+    pub(super) fn level_check_step(&mut self) {
+        if self.levels.is_empty() {
+            return;
+        }
+        if let Some(why) = self.level_unsupported() {
+            eprintln!("omp-lbm: refinement off: {why}");
+            self.levels.clear();
+        }
+    }
+
+    /// Replaces the rows of the probes that lie inside a level by the values sampled on the level.
+    pub(super) fn level_probe_rows(&mut self, rows: &mut [Vec<f32>]) -> Result<(), String> {
+        for li in 0..self.levels.len() {
+            let (idx, pts): (Vec<usize>, Vec<[f32; 3]>) = {
+                let lv = &self.levels[li];
+                self.probes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| lv.contains_probe(**p))
+                    .map(|(i, p)| (i, [lv.to_fine(0, p[0]), lv.to_fine(1, p[1]), lv.to_fine(2, p[2])]))
+                    .unzip()
+            };
+            if idx.is_empty() {
+                continue;
+            }
+            let fine = &mut *self.levels[li].fine;
+            if fine.probes != pts || fine.probe_linear != self.probe_linear {
+                fine.probe_linear = self.probe_linear;
+                fine.probes = pts;
+                fine.refresh_probe_stencils();
+                fine.probes_dirty = true;
+            }
+            let sampled = fine.sample_own_probes()?;
+            for (k, &i) in idx.iter().enumerate() {
+                if let (Some(dst), Some(src)) = (rows.get_mut(i), sampled.get(k)) {
+                    let m = dst.len().min(src.len());
+                    dst[..m].copy_from_slice(&src[..m]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Probe rows `(rho, ux, uy, uz, T)` of an isothermal single-domain lattice at its current step.
+    fn sample_own_probes(&mut self) -> Result<Vec<Vec<f32>>, String> {
+        const STRIDE: usize = 5;
+        let np = self.probes.len();
+        let client = self.client.clone();
+        let cfg = self.cfg;
+        let t_flow = self.t_flow;
+        let mhd = self.mhd;
+        let n_cells = self.n_cells();
+        let gpu = self.gpu.as_mut().ok_or("STEP: missing level GPU buffers")?;
+        if self.probes_dirty || gpu.probe_cells.is_none() || gpu.probe_cap_n != np {
+            gpu.probe_cells = Some(HostStaging::upload_slice(&client, &self.probe_st_cells));
+        }
+        if gpu.probe_out.is_none() || gpu.probe_cap_n != np || gpu.probe_cap_stride != STRIDE {
+            gpu.probe_out = Some(HostStaging::upload_slice(&client, &vec![0.0_f32; np * probe_gather_len(STRIDE)]));
+        }
+        gpu.probe_cap_n = np;
+        gpu.probe_cap_stride = STRIDE;
+        self.probes_dirty = false;
+        let gpu = self.gpu.as_ref().ok_or("STEP: missing level GPU buffers")?;
+        let out = gpu.probe_out.clone().expect("probe_out allocated");
+        run_kernel("launch_level_probes", || {
+            launch_macroscopic_update_mhd_opt(
+                &client,
+                cfg,
+                t_flow,
+                &gpu.fi,
+                &gpu.flags,
+                &gpu.rho,
+                &gpu.u,
+                None,
+                &gpu.dummy_f32,
+                None,
+                None,
+                mhd,
+            );
+            launch_probe_sample(
+                &client,
+                n_cells,
+                gpu.probe_cells.as_ref().expect("probe_cells allocated"),
+                np as u32,
+                &gpu.flags,
+                &gpu.rho,
+                &gpu.u,
+                None,
+                None,
+                0,
+                0,
+                false,
+                &out,
+            );
+        })?;
+        let flat = HostStaging::read_typed::<f32>(&client, out)?;
+        Ok(flat
+            .chunks_exact(probe_gather_len(STRIDE))
+            .zip(self.probe_st_w.chunks_exact(PROBE_STENCIL))
+            .map(|(g, w)| finish_probe_gather(g, w, STRIDE))
+            .collect())
+    }
+
+    /// Mass of the fluid cells of this single-domain lattice inside the box `[lo, hi)` (all cells when `None`),
+    /// from freshly computed densities.
+    fn fluid_mass(&mut self, within: Option<([u32; 3], [u32; 3])>, outside: &[LevelBox]) -> Result<f64, String> {
+        let client = self.client.clone();
+        let cfg = self.cfg;
+        let gpu = self.gpu.as_ref().ok_or("LEVEL: missing GPU buffers")?;
+        run_kernel("launch_macroscopic_update_mhd_opt(level mass)", || {
+            launch_macroscopic_update_mhd_opt(
+                &client,
+                cfg,
+                self.t_flow,
+                &gpu.fi,
+                &gpu.flags,
+                &gpu.rho,
+                &gpu.u,
+                gpu.f_field.as_ref(),
+                &gpu.dummy_f32,
+                None,
+                None,
+                self.mhd,
+            );
+        })?;
+        let rho = HostStaging::read_typed::<f32>(&client, gpu.rho.clone())?;
+        let flags = HostStaging::read_typed::<u32>(&client, gpu.flags.clone())?;
+        let (nx, ny, nz) = (cfg.nx, cfg.ny, cfg.nz);
+        let (lo, hi) = within.unwrap_or(([0, 0, 0], [nx, ny, nz]));
+        let mut m = 0.0_f64;
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                for x in lo[0]..hi[0] {
+                    let p = [x, y, z];
+                    if outside.iter().any(|b| (0..3).all(|a| p[a] >= b.lo[a] && p[a] < b.hi[a])) {
+                        continue;
+                    }
+                    let c = ((z * ny + y) * nx + x) as usize;
+                    let bo = flags[c] & MASK_BOUNDARY;
+                    if bo == CELL_FLUID || bo == crate::flags::CELL_MOVING {
+                        m += f64::from(rho[c]);
+                    }
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    /// `LEVEL STATS`: `LEVELS <n> <mass>` (mass of the composite lattice: coarse cells outside the levels plus
+    /// every level's interior mass over `2^D`), then `LEVEL <id> <x0 y0 z0 x1 y1 z1> <fine cells> <mass>`.
+    pub fn level_stats_lines(&mut self) -> Result<Vec<String>, String> {
+        if !self.started {
+            return Err("LEVEL STATS needs START first".to_string());
+        }
+        let boxes: Vec<LevelBox> = self.levels.iter().map(|l| l.bx).collect();
+        let coarse = self.fluid_mass(None, &boxes)?;
+        let d = if self.cfg.nz == 1 { 4.0 } else { 8.0 };
+        let mut lines = Vec::new();
+        let mut total = coarse;
+        for (k, lv) in self.levels.iter_mut().enumerate() {
+            let ib = lv.ibox;
+            let interior = ([ib.hx, ib.hy, ib.hz], [ib.hx + ib.inx, ib.hy + ib.iny, ib.hz + ib.inz]);
+            let m = lv.fine.fluid_mass(Some(interior), &[])? / d;
+            total += m;
+            let b = lv.bx;
+            lines.push(format!(
+                "LEVEL {k} {} {} {} {} {} {} {} {m:.9e}",
+                b.lo[0],
+                b.lo[1],
+                b.lo[2],
+                b.hi[0],
+                b.hi[1],
+                b.hi[2],
+                ib.cells()
+            ));
+        }
+        lines.insert(0, format!("LEVELS {} {total:.9e}", self.levels.len()));
+        Ok(lines)
+    }
+}

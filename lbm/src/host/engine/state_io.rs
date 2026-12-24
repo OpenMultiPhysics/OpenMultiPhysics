@@ -197,6 +197,10 @@ impl LbmEngine {
         self.startup.acc_saved = self.startup.acc_applied;
         self.startup.s_saved = self.startup.s_applied;
         self.startup.done_saved = self.startup.done;
+        let mut total_bytes = total_bytes;
+        for lv in &mut self.levels {
+            total_bytes += lv.fine.save_state(&["SAVE"])?;
+        }
         Ok(total_bytes)
     }
 
@@ -240,7 +244,11 @@ impl LbmEngine {
         let saved = self.saved.take().expect("saved verified above");
         let res = self.restore_state_from(&saved);
         self.saved = Some(saved);
-        res
+        res?;
+        for lv in &mut self.levels {
+            lv.fine.restore_state(&["RESTORE"])?;
+        }
+        Ok(())
     }
 
     fn restore_state_from(&mut self, saved: &SavedState) -> Result<(), String> {

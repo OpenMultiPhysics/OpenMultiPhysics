@@ -5,6 +5,7 @@
 mod commands;
 mod objects;
 mod physics;
+mod refine;
 mod state_io;
 mod step;
 
@@ -438,6 +439,10 @@ pub struct LbmEngine {
     pub(super) ibb_stats: BTreeMap<u16, (u32, u32)>,
     /// Whether the `precise walls` summary line has been printed since the last `IBB` change.
     ibb_logged: bool,
+    /// Refinement boxes requested with `LEVEL` (built at `START`).
+    level_req: Vec<refine::LevelBox>,
+    /// Active refinement levels (empty when none was requested or the refinement is off).
+    levels: Vec<refine::RefineLevel>,
 }
 
 impl LbmEngine {

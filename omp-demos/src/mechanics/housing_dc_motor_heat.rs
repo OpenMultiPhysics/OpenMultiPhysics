@@ -16,11 +16,24 @@ Check: the flywheel approaches the no-load speed V/k = 240 rad/s (230.2 rad/s af
         "Motor",
         300.0,
         120.0,
-        &[("preset", ch("Custom")), ("ra", n(1.0)), ("la", n(1e-3)), ("k", n(0.05)), ("alpha_r", n(0.0)), ("housing_axis", v3(0.0, 0.0, 1.0))],
+        &[
+            ("preset", ch("Custom")),
+            ("ra", n(1.0)),
+            ("la", n(1e-3)),
+            ("k", n(0.05)),
+            ("alpha_r", n(0.0)),
+            ("housing_axis", v3(0.0, 0.0, 1.0)),
+        ],
     );
     let sh = b.add("shaft", "Flywheel", 520.0, 120.0, &[("inertia", n(0.002))]);
-    let fr = b.add("body", "Frame", 300.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, 0.1))]);
-    b.set_geom(fr, box_asset("Frame", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
+    let fr = b.add(
+        "body",
+        "Frame",
+        300.0,
+        0.0,
+        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
+    import_step(&mut b, fr, "dc_motor_frame");
     let wind = b.add("th_mass", "Winding", 300.0, 280.0, &[("c", n(5.0)), ("T0", n(298.15))]);
     let rth = b.add("th_conduction", "Rth", 480.0, 280.0, &[("mode", ch("Thermal resistance")), ("r", n(2.0))]);
     let amb = b.add("th_temperature", "Ambient", 640.0, 280.0, &[("T", fc(298.15))]);

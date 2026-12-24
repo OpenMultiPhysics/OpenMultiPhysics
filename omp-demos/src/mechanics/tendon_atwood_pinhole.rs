@@ -15,6 +15,32 @@ const HALF_SPAN: f64 = 0.12;
 const Z0: f64 = -1.50;
 const G: f64 = 9.81;
 
+/// Crossbar above the eyelet points with one tilted guide ring at each, in the frame of the eyelet body.
+fn eyelet_asset() -> GeometryAsset {
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let block = |x: f64, z: f64, size: [f64; 3]| GeomOp::Box {
+        center: pv3([x, 0.0, z]),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let ring = |x: f64, ax: f64| GeomOp::Torus {
+        center: pv3([x, 0.0, 0.0]),
+        axis: pv3([ax, 0.0, c]),
+        major: pnum(0.014),
+        minor: pnum(0.0045),
+    };
+    cad_union(
+        "Eyelet",
+        vec![
+            ("Crossbar", block(0.0, 0.052, [0.48, 0.06, 0.03])),
+            ("Left shank", block(-HALF_SPAN - 0.014, 0.026, [0.009, 0.014, 0.04])),
+            ("Right shank", block(HALF_SPAN + 0.014, 0.026, [0.009, 0.014, 0.04])),
+            ("Left ring", ring(-HALF_SPAN, c)),
+            ("Right ring", ring(HALF_SPAN, -c)),
+        ],
+    )
+}
+
 /// Classic Atwood machine verifying frictionless `pinhole` tendon routing (`spatial_tendon`).
 ///
 /// Analytic reference (m1 = 1.0 kg, m2 = 2.0 kg, mu = 0, g = 9.81 m/s^2):
@@ -46,7 +72,8 @@ pub fn build() -> Project {
              a = g·(m2 − m1)/(m1 + m2) = {a_exact:.3} m/s², uniform cable tension is \
              T = 2·m1·m2·g/(m1 + m2) = {t_exact:.2} N (tension_start = tension_end = {t_exact:.2} N, \
              capstan_ratio = 1.0, wrap_angle = {pi:.4} rad), and at t = 0.80 s the masses reach \
-             |v| = {v_end:.3} m/s and |Δz| = {dz_end:.4} m. Plot AtwoodTendon | tension_start, \
+             |v| = {v_end:.3} m/s and |Δz| = {dz_end:.4} m. The masses are drawn as cylindrical weights (mass \
+             properties of 0.10 m and 0.12 m cubes), the eyelets as guide rings under a crossbar. Plot AtwoodTendon | tension_start, \
              tension_end, wrap_angle and Mass2 | velocity z, acceleration z.",
             pi = PI,
         ),
@@ -63,23 +90,14 @@ pub fn build() -> Project {
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -2.80], [1.20, 0.80, 0.10], [0.0; 3]));
 
     // Fixed overhead crossbar carrying the two frictionless pinhole eyelets + grounded support posts
-    let eyelet = b.add(
-        "body",
-        "Eyelet",
-        380.0,
-        120.0,
-        &[
-            ("mass", n(2.0)),
-            ("pos", v3(0.0, 0.0, 0.0)),
-            ("fixed", yes()),
-        ],
-    );
-    b.set_geom(eyelet, box_asset("Eyelet", [0.0; 3], [0.46, 0.06, 0.04], [0.0; 3]));
+    let eyelet =
+        b.add("body", "Eyelet", 380.0, 120.0, &[("mass", n(2.0)), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", yes())]);
+    b.set_geom(eyelet, eyelet_asset());
     b.p.comp_mut(eyelet).unwrap().material = Some("steel_s355".into());
 
     for (name, x_post, x_ui) in [("PostLeft", -0.21_f64, 120.0_f32), ("PostRight", 0.21_f64, 640.0_f32)] {
         let post = b.add("body", name, x_ui, 120.0, &[("fixed", yes()), ("pos", v3(x_post, 0.0, 0.0))]);
-        b.set_geom(post, cyl_asset(name, [0.0, 0.0, -2.75], [0.0, 0.0, 0.0], 0.022));
+        b.set_geom(post, cyl_asset(name, [0.0, 0.0, -2.75], [0.0, 0.0, 0.075], 0.022));
         b.p.comp_mut(post).unwrap().material = Some("steel_s355".into());
     }
 
@@ -89,10 +107,15 @@ pub fn build() -> Project {
         "Mass1",
         120.0,
         250.0,
-        &[("mass", n(M1)), ("pos", v3(-HALF_SPAN, 0.0, Z0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M1)),
+            ("inertia", v3(M1 * 0.02 / 12.0, M1 * 0.02 / 12.0, M1 * 0.02 / 12.0)),
+            ("pos", v3(-HALF_SPAN, 0.0, Z0)),
+        ],
     );
-    b.set_geom(mass1, box_asset("Mass1", [0.0; 3], [0.10, 0.10, 0.10], [0.0; 3]));
     b.p.comp_mut(mass1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, mass1, "joint_weight_100");
 
     // Heavier falling mass m2 = 2.0 kg on the right vertical guide
     let mass2 = b.add(
@@ -100,26 +123,21 @@ pub fn build() -> Project {
         "Mass2",
         640.0,
         250.0,
-        &[("mass", n(M2)), ("pos", v3(HALF_SPAN, 0.0, Z0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M2)),
+            ("inertia", v3(M2 * 0.0288 / 12.0, M2 * 0.0288 / 12.0, M2 * 0.0288 / 12.0)),
+            ("pos", v3(HALF_SPAN, 0.0, Z0)),
+        ],
     );
-    b.set_geom(mass2, box_asset("Mass2", [0.0; 3], [0.12, 0.12, 0.12], [0.0; 3]));
     b.p.comp_mut(mass2).unwrap().material = Some("brass_c360".into());
+    import_step(&mut b, mass2, "joint_weight_130");
 
     // Vertical prismatic guides keep both masses strictly vertical along Z
-    let guide1 = b.add(
-        "prismatic",
-        "Guide1",
-        240.0,
-        350.0,
-        &[("pos", v3(-HALF_SPAN, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))],
-    );
-    let guide2 = b.add(
-        "prismatic",
-        "Guide2",
-        520.0,
-        350.0,
-        &[("pos", v3(HALF_SPAN, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))],
-    );
+    let guide1 =
+        b.add("prismatic", "Guide1", 240.0, 350.0, &[("pos", v3(-HALF_SPAN, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))]);
+    let guide2 =
+        b.add("prismatic", "Guide2", 520.0, 350.0, &[("pos", v3(HALF_SPAN, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))]);
 
     b.con(guide1, "A", mass1, "frame");
     b.con(guide1, "B", frame, "frame");

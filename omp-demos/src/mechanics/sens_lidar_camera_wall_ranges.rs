@@ -15,22 +15,33 @@ pub fn build() -> Project {
         "Lidar and camera looking at a wall",
         "A lidar (41 × 5 rays over a 10° × 6° fan, 10 Hz, 100 m range) and a colour camera (64 × 48 pixels, 60° field of view, one light source 20 m above) are mounted 0.3 m ahead of a fixed mast and look along +x at the flat 2 × 2 m face of a stationary 2 m box whose near face is 9.0 m from the sensors (no gravity, no forces). The fan lies entirely within the face (±0.8 m horizontally, ±0.5 m vertically at 9 m, the face spans ±1 m). Check (ray / plane intersection): a ray at the horizontal and vertical angles θh and θv meets the face at r = 9.0 m / (cos θv·cos θh). The scan summaries are therefore: 205 returns (41 × 5), nearest range 9.000 m (the central ray), farthest range 9.0468 m (the corner ray, θh = 5°, θv = 3°), mean range 9.0182 m (the mean of the formula over the 41 × 5 angle grid including the end angles) and 11 scans in 1 s; the mean intensity is the reflectivity of the face seen head-on (0.998). The camera produces 11 frames; its brightest luminance and mean colour channels (a lit grey face on a dark background) are qualitative. Needs Chrono::Sensor with a ray tracing backend (Metal on macOS, OptiX or Vulkan elsewhere); without one the model check reports 'NO_RENDER'. The sensors see the shapes of rigid bodies only.",
     );
-    let mast_geom = b.add_geom(box_asset("Mast", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
     let mast = b.add(
         "body",
         "Mast",
         120.0,
         140.0,
-        &[("fixed", Value::Bool(true)), ("mass_mode", ch("Given mass and inertia")), ("mass", n(10.0)), ("inertia", v3(0.1, 0.1, 0.1)), ("pos", v3(0.0, 0.0, 1.0))],
+        &[
+            ("fixed", Value::Bool(true)),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(10.0)),
+            ("inertia", v3(0.1, 0.1, 0.1)),
+            ("pos", v3(0.0, 0.0, 1.0)),
+        ],
     );
-    b.bind_geom(mast, mast_geom);
+    import_step(&mut b, mast, "joint_sensor_mast");
     let wall_geom = b.add_geom(box_asset("Target", [0.0; 3], [2.0, 2.0, 2.0], [0.0; 3]));
     let target = b.add(
         "body",
         "Target",
         560.0,
         140.0,
-        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(50.0)), ("inertia", v3(33.3, 33.3, 33.3)), ("pos", v3(10.3, 0.0, 1.0)), ("vel", v3(0.0, 0.0, 0.0))],
+        &[
+            ("mass_mode", ch("Given mass and inertia")),
+            ("mass", n(50.0)),
+            ("inertia", v3(33.3, 33.3, 33.3)),
+            ("pos", v3(10.3, 0.0, 1.0)),
+            ("vel", v3(0.0, 0.0, 0.0)),
+        ],
     );
     b.bind_geom(target, wall_geom);
     let lidar = b.add(
@@ -57,7 +68,16 @@ pub fn build() -> Project {
         "ColorCam",
         340.0,
         220.0,
-        &[("rate", n(10.0)), ("mode", ch("Color (RGBA)")), ("width", i(64)), ("height", i(48)), ("fov", n(60.0)), ("store_raw", yes()), ("offset", v3(0.3, 0.0, 0.0)), ("light", v3(0.0, 0.0, 20.0))],
+        &[
+            ("rate", n(10.0)),
+            ("mode", ch("Color (RGBA)")),
+            ("width", i(64)),
+            ("height", i(48)),
+            ("fov", n(60.0)),
+            ("store_raw", yes()),
+            ("offset", v3(0.3, 0.0, 0.0)),
+            ("light", v3(0.0, 0.0, 20.0)),
+        ],
     );
     b.con(lidar, "body", mast, "frame");
     b.con(cam, "body", mast, "frame");

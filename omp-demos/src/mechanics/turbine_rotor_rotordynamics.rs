@@ -1,5 +1,36 @@
 use crate::prelude::*;
 
+/// A bladed turbine wheel about x: hub, web and rim of a disc `t` thick with tip radius `r`, carrying 16 blades set at
+/// 35 degrees to the axis. Mass and inertia are given on the body, so the shape is only drawn.
+fn wheel_asset(name: &str, r: f64, t: f64) -> GeometryAsset {
+    let disc = |half: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([-half, 0.0, 0.0]),
+        b: pv3([half, 0.0, 0.0]),
+        radius: pnum(radius),
+    };
+    let (root, set) = (0.81 * r, 35f64.to_radians());
+    let mut shapes =
+        vec![("Hub", disc(t / 2.0, 0.45 * r)), ("Web", disc(t / 5.0, root - 0.01)), ("Rim", disc(0.36 * t, root))];
+    let blades = [
+        "Blade 1", "Blade 2", "Blade 3", "Blade 4", "Blade 5", "Blade 6", "Blade 7", "Blade 8", "Blade 9", "Blade 10",
+        "Blade 11", "Blade 12", "Blade 13", "Blade 14", "Blade 15", "Blade 16",
+    ];
+    for (k, blade) in blades.into_iter().enumerate() {
+        // turned by `set` about its own radial axis (z), then to its angle about x; as angles about x, y and z
+        let (s, c) = (std::f64::consts::TAU * k as f64 / 16.0).sin_cos();
+        let (sb, cb) = set.sin_cos();
+        let rot = [(s * cb).atan2(c), -(s * sb).asin(), (c * sb).atan2(cb)].map(f64::to_degrees);
+        let mid = (root - 0.008 + r) / 2.0;
+        let shape = GeomOp::Box {
+            center: pv3([0.0, -mid * s, mid * c]),
+            size: pv3([0.95 * t, 0.007, r - root + 0.008]),
+            rot_deg: pv3(rot),
+        };
+        shapes.push((blade, shape));
+    }
+    cad_union(name, shapes)
+}
+
 /// Flexible three-wheel turbine rotor on two plain journal bearings: rotordynamics analysis (Campbell
 /// diagram, critical speeds, oil-whip threshold, unbalance response) and a run-up transient, with three
 /// cases on bearing clearance and oil viscosity.
@@ -52,8 +83,17 @@ pub fn build() -> Project {
         [(0.45, 0.22, 0.08, 340.0), (0.95, 0.3, 0.06, 460.0), (1.15, 0.3, 0.06, 580.0)].into_iter().enumerate()
     {
         let name = format!("Wheel {}", k + 1);
-        let w = b.add("body", &name, px, 70.0, &[("density", n(7850.0)), ("pos", v3(x, 0.0, 0.0))]);
-        b.set_geom(w, cyl_asset(&name, [-t / 2.0, 0.0, 0.0], [t / 2.0, 0.0, 0.0], r));
+        // a steel disc of the tip radius and thickness; x is the polar axis
+        let m = 7850.0 * std::f64::consts::PI * r * r * t;
+        let across = m * (3.0 * r * r + t * t) / 12.0;
+        let params = [
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m)),
+            ("inertia", v3(m * r * r / 2.0, across, across)),
+            ("pos", v3(x, 0.0, 0.0)),
+        ];
+        let w = b.add("body", &name, px, 70.0, &params);
+        b.set_geom(w, wheel_asset(&name, r, t));
         b.con(w, "frame", shaft, &format!("wheel {}", k + 1));
     }
     let journal = |b: &mut B, name: &str, x: f64, k_axial: f64, px: f32| -> u32 {

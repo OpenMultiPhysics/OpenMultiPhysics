@@ -1,5 +1,6 @@
 //! Side-by-side 3D joint gallery showcasing seven core multibody joint types.
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 
 // Physical parameters (SI):
 // Seven independent 1.0 kg rigid bodies spaced 1.20 m apart along +X (x = 0.0, 1.2, ..., 7.2 m),
@@ -23,6 +24,144 @@ const SPH_R: f64 = 0.06;
 const RAIL_DEG: f64 = 15.0;
 const K_BUSH: f64 = 1000.0;
 const C_BUSH: f64 = 40.0;
+
+fn block(c: [f64; 3], size: [f64; 3]) -> GeomOp {
+    GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) }
+}
+
+fn rod(a: [f64; 3], b: [f64; 3], r: f64) -> GeomOp {
+    GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) }
+}
+
+fn ball(c: [f64; 3], r: f64) -> GeomOp {
+    GeomOp::Sphere { center: pv3(c), radius: pnum(r) }
+}
+
+/// Box in the frame of the inclined guide: `u` along the travel, `h` normal to it, both from the joint point.
+fn inclined(x: f64, u: f64, h: f64, size: [f64; 3]) -> GeomOp {
+    let (s, c) = RAIL_DEG.to_radians().sin_cos();
+    GeomOp::Box { center: pv3([x, u * c + h * s, h * c - u * s]), size: pv3(size), rot_deg: pv3([-RAIL_DEG, 0.0, 0.0]) }
+}
+
+/// Rod of the revolute station, with a hub eye at the pivot end.
+fn hinge_rod_asset() -> GeometryAsset {
+    let y_cyl = |x: f64, h: f64, r: f64| rod([x, -h, 0.0], [x, h, 0.0], r);
+    let half = 0.5 * ROD_L;
+    cad_union(
+        "Rod",
+        vec![
+            ("Bar", block([0.0; 3], [ROD_L, 0.024, 0.036])),
+            ("Hub eye", y_cyl(-half, 0.022, 0.035)),
+            ("End boss", y_cyl(half, 0.016, 0.022)),
+        ],
+    )
+}
+
+/// Rod of the universal-joint station, with a fork and the cross of the Cardan joint at the pivot end.
+fn cardan_rod_asset() -> GeometryAsset {
+    let x = -0.5 * ROD_L;
+    cad_union(
+        "CardanRod",
+        vec![
+            ("Bar", block([0.03, 0.0, 0.0], [ROD_L - 0.06, 0.03, 0.036])),
+            ("Fork bridge", block([x + 0.065, 0.0, 0.0], [0.025, 0.09, 0.036])),
+            ("Fork cheek 1", block([x + 0.027, 0.038, 0.0], [0.07, 0.014, 0.036])),
+            ("Fork cheek 2", block([x + 0.027, -0.038, 0.0], [0.07, 0.014, 0.036])),
+            ("Cross pin across", rod([x, -0.052, 0.0], [x, 0.052, 0.0], 0.011)),
+            ("Cross pin upright", rod([x, 0.0, -0.045], [x, 0.0, 0.045], 0.011)),
+        ],
+    )
+}
+
+/// Saddle of the prismatic station on the inclined rail.
+fn saddle_asset() -> GeometryAsset {
+    cad_union(
+        "PrisBlock",
+        vec![
+            ("Saddle", inclined(0.0, 0.0, 0.011, [0.12, 0.12, 0.078])),
+            ("Front skirt", inclined(0.041, 0.0, -0.043, [0.018, 0.12, 0.034])),
+            ("Rear skirt", inclined(-0.041, 0.0, -0.043, [0.018, 0.12, 0.034])),
+        ],
+    )
+}
+
+/// The inclined rail on two posts, down to just above the floor, at the station origin (pivot height `Z0`).
+fn rail_asset() -> GeometryAsset {
+    let (s, c) = RAIL_DEG.to_radians().sin_cos();
+    let post = |u: f64| {
+        let (y, z) = (u * c - 0.056 * s, Z0 - 0.056 * c - u * s);
+        block([0.0, y, 0.5 * z], [0.04, 0.04, z])
+    };
+    let rail = GeomOp::Box {
+        center: pv3([0.0, 1.14 * c - 0.043 * s, Z0 - 0.043 * c - 1.14 * s]),
+        size: pv3([0.06, 2.44, 0.032]),
+        rot_deg: pv3([-RAIL_DEG, 0.0, 0.0]),
+    };
+    cad_union(
+        "PrisRail",
+        vec![("Rail", rail), ("Upper post", post(0.15)), ("Middle post", post(0.85)), ("Lower post", post(1.5))],
+    )
+}
+
+/// Stand of the rail station: a column beside the travel with an arm under the rail.
+fn rail_stand_asset() -> GeometryAsset {
+    cad_union(
+        "RailStand",
+        vec![
+            ("Foot plate", block([0.0, -0.14, 0.015], [0.18, 0.18, 0.03])),
+            ("Column", block([0.0, -0.14, 0.27], [0.05, 0.05, 0.54])),
+            ("Arm to rail", block([0.0, -0.07, 0.535], [0.05, 0.14, 0.03])),
+        ],
+    )
+}
+
+/// Ball of the spherical station with its stem to the socket at the pivot.
+fn ball_pendulum_asset() -> GeometryAsset {
+    let pivot = [-0.16, -0.12, 0.0];
+    cad_union(
+        "SphPend",
+        vec![
+            ("Ball", ball([0.0; 3], SPH_R)),
+            ("Stem", rod([0.0; 3], pivot, 0.009)),
+            ("Joint ball", ball(pivot, 0.024)),
+        ],
+    )
+}
+
+/// Welded block with a bolted flange on the side of the arm.
+fn flange_block_asset() -> GeometryAsset {
+    let bolt = |x: f64, z: f64| rod([x, -0.075, z], [x, -0.04, z], 0.012);
+    cad_union(
+        "LockBlock",
+        vec![
+            ("Block", block([0.0, 0.01, 0.0], [0.12, 0.12, 0.12])),
+            ("Flange", block([0.0, -0.059, 0.0], [0.17, 0.02, 0.17])),
+            ("Bolt 1", bolt(-0.063, -0.063)),
+            ("Bolt 2", bolt(0.063, -0.063)),
+            ("Bolt 3", bolt(-0.063, 0.063)),
+            ("Bolt 4", bolt(0.063, 0.063)),
+        ],
+    )
+}
+
+/// Block of the bushing station on a rubber sleeve around the arm.
+fn bush_block_asset() -> GeometryAsset {
+    let ring = |y: f64| GeomOp::Torus {
+        center: pv3([0.0, y, 0.0]),
+        axis: pv3([0.0, 1.0, 0.0]),
+        major: pnum(0.04),
+        minor: pnum(0.015),
+    };
+    cad_csg(
+        "BushBlock",
+        vec![
+            ("Block", Union, block([0.0, 0.01, 0.0], [0.14, 0.11, 0.14])),
+            ("Sleeve", Union, rod([0.0, -0.085, 0.0], [0.0, -0.04, 0.0], 0.05)),
+            ("Sleeve bore", Subtract, rod([0.0, -0.1, 0.0], [0.0, -0.06, 0.0], 0.034)),
+            ("Rubber ring", Union, ring(-0.085)),
+        ],
+    )
+}
 
 /// Side-by-side 3D joint gallery (`revolute`, `prismatic`, `spherical`, `universal`, `fixed_joint`,
 /// `bushing`, `distance`) with analytic DOF count and equilibrium/kinematic verification.
@@ -81,16 +220,15 @@ pub fn build() -> Project {
          settles to static sag Delta_z = -m*g/k_t = -{dz_mm:.3} mm (z_eq = {z_bush_eq:.5} m); \
          (7) DistLink (distance, 5 DOF / 1 constraint, L = {PEND_L:.2} m): massless rod holds constant length \
          0.200 m with zero spin, bottom speed v_max = sqrt(2*g*L) = {v_dist:.3} m/s and peak tension \
-         T_max = 3*m*g = {t_dist:.2} N. Plot RevPend | angular velocity y, PrisBlock | position y, \
+         T_max = 3*m*g = {t_dist:.2} N. Each body is drawn with the hardware of its joint (hub eye, saddle on a rail, ball and stem, cross and fork, bolted flange, rubber sleeve). \
+         Plot RevPend | angular velocity y, PrisBlock | position y, \
          LockJoint | reaction force z, BushBlock | position z and DistBob | speed |v|.",
         w = M * G,
         dz_mm = dz_bush * 1e3,
     );
 
-    let mut b = B::new(
-        "3D joint gallery - revolute, prismatic, spherical, universal, lock, bushing and distance",
-        &desc,
-    );
+    let mut b =
+        B::new("3D joint gallery - revolute, prismatic, spherical, universal, lock, bushing and distance", &desc);
     b.note(
         40.0,
         20.0,
@@ -131,25 +269,36 @@ pub fn build() -> Project {
             350.0,
             &[("fixed", yes()), ("pos", v3((k as f64) * SPACING, 0.0, 0.0))],
         );
-        b.bind_geom(st, stand_geom);
+        // the slider of station 2 passes through the pivot: its column stays below the rail
+        if k == 1 {
+            b.set_geom(st, rail_stand_asset());
+        } else {
+            b.bind_geom(st, stand_geom);
+        }
         b.p.comp_mut(st).unwrap().material = Some("steel_s355".into());
     }
 
-    let rod_geom = b.add_geom(box_asset("Rod", [0.0; 3], [ROD_L, ROD_W, ROD_W], [0.0; 3]));
-    let cube_geom = b.add_geom(box_asset("Cube", [0.0; 3], [0.14, 0.14, 0.14], [0.0; 3]));
+    // mass properties of the plain shapes the values above refer to: a ROD_L x ROD_W x ROD_W rod and cubes of side a
+    let given = |i: [f64; 3]| {
+        [("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(M)), ("inertia", v3(i[0], i[1], i[2]))]
+    };
+    let rod_i = [M * ROD_W * ROD_W / 6.0, i_rod - M * (0.5 * ROD_L).powi(2), i_rod - M * (0.5 * ROD_L).powi(2)];
+    let cube = |a: f64| [M * a * a / 6.0; 3];
 
     // Station 0: Revolute (1 DOF, 5 constraints)
     let x0 = 0.0 * SPACING;
-    let rev_b = b.add("body", "RevPend", 80.0, 120.0, &[("mass", n(M)), ("pos", v3(x0 + 0.5 * ROD_L, 0.0, Z0))]);
-    b.bind_geom(rev_b, rod_geom);
+    let rev_b =
+        b.add("body", "RevPend", 80.0, 120.0, &[&given(rod_i)[..], &[("pos", v3(x0 + 0.5 * ROD_L, 0.0, Z0))]].concat());
+    b.set_geom(rev_b, hinge_rod_asset());
     let rev_j = b.add("revolute", "RevJoint", 80.0, 260.0, &[("pos", v3(x0, 0.0, Z0)), ("axis", v3(0.0, 1.0, 0.0))]);
     b.con(rev_j, "A", rev_b, "frame");
     b.con(rev_j, "B", gnd, "frame");
 
     // Station 1: Prismatic (1 DOF, 5 constraints) along a 15 deg Y-Z incline (zero X encroachment)
     let x1 = 1.0 * SPACING;
-    let pris_b = b.add("body", "PrisBlock", 240.0, 120.0, &[("mass", n(M)), ("pos", v3(x1, 0.0, Z0))]);
-    b.set_geom(pris_b, box_asset("PrisBlock", [0.0; 3], [0.12, 0.12, 0.12], [0.0; 3]));
+    let pris_b =
+        b.add("body", "PrisBlock", 240.0, 120.0, &[&given(cube(0.12))[..], &[("pos", v3(x1, 0.0, Z0))]].concat());
+    b.set_geom(pris_b, saddle_asset());
     let pris_j = b.add(
         "prismatic",
         "PrisJoint",
@@ -162,8 +311,14 @@ pub fn build() -> Project {
 
     // Station 2: Spherical (3 DOF, 3 constraints) releasing from a 3-4-5 diagonal horizontal offset
     let x2 = 2.0 * SPACING;
-    let sph_b = b.add("body", "SphPend", 400.0, 120.0, &[("mass", n(M)), ("pos", v3(x2 + 0.16, 0.12, Z0))]);
-    b.set_geom(sph_b, sphere_asset("SphPend", [0.0; 3], SPH_R));
+    let sph_b = b.add(
+        "body",
+        "SphPend",
+        400.0,
+        120.0,
+        &[&given([0.4 * M * SPH_R * SPH_R; 3])[..], &[("pos", v3(x2 + 0.16, 0.12, Z0))]].concat(),
+    );
+    b.set_geom(sph_b, ball_pendulum_asset());
     let sph_j = b.add("spherical", "SphJoint", 400.0, 260.0, &[("pos", v3(x2, 0.0, Z0))]);
     b.con(sph_j, "A", sph_b, "frame");
     b.con(sph_j, "B", gnd, "frame");
@@ -171,30 +326,27 @@ pub fn build() -> Project {
     // Station 3: Universal / Cardan (2 DOF, 4 constraints: X and Y tilt free, Z twist locked)
     // Released horizontally in the X-Z principal plane so it swings purely about Ground's Y cross arm
     let x3 = 3.0 * SPACING;
-    let uj_b = b.add(
-        "body",
-        "UJArm",
-        560.0,
-        120.0,
-        &[("mass", n(M)), ("pos", v3(x3 + 0.5 * ROD_L, 0.0, Z0))],
-    );
-    b.bind_geom(uj_b, rod_geom);
+    let uj_b =
+        b.add("body", "UJArm", 560.0, 120.0, &[&given(rod_i)[..], &[("pos", v3(x3 + 0.5 * ROD_L, 0.0, Z0))]].concat());
+    b.set_geom(uj_b, cardan_rod_asset());
     let uj_j = b.add("universal", "UJoint", 560.0, 260.0, &[("pos", v3(x3, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))]);
     b.con(uj_j, "A", uj_b, "frame");
     b.con(uj_j, "B", gnd, "frame");
 
     // Station 4: Lock / Fixed (0 DOF, 6 constraints)
     let x4 = 4.0 * SPACING;
-    let lock_b = b.add("body", "LockBlock", 720.0, 120.0, &[("mass", n(M)), ("pos", v3(x4, 0.0, Z0))]);
-    b.bind_geom(lock_b, cube_geom);
+    let lock_b =
+        b.add("body", "LockBlock", 720.0, 120.0, &[&given(cube(0.14))[..], &[("pos", v3(x4, 0.0, Z0))]].concat());
+    b.set_geom(lock_b, flange_block_asset());
     let lock_j = b.add("fixed_joint", "LockJoint", 720.0, 260.0, &[("pos", v3(x4, 0.0, Z0))]);
     b.con(lock_j, "A", lock_b, "frame");
     b.con(lock_j, "B", gnd, "frame");
 
     // Station 5: Compliant 6-DOF Bushing (ChLoadBodyBodyBushingGeneric)
     let x5 = 5.0 * SPACING;
-    let bush_b = b.add("body", "BushBlock", 880.0, 120.0, &[("mass", n(M)), ("pos", v3(x5, 0.0, Z0))]);
-    b.bind_geom(bush_b, cube_geom);
+    let bush_b =
+        b.add("body", "BushBlock", 880.0, 120.0, &[&given(cube(0.14))[..], &[("pos", v3(x5, 0.0, Z0))]].concat());
+    b.set_geom(bush_b, bush_block_asset());
     let bush_j = b.add(
         "bushing",
         "BushJoint",
@@ -214,21 +366,27 @@ pub fn build() -> Project {
 
     // Station 6: Distance constraint (5 DOF, 1 constraint: massless rigid rod)
     let x6 = 6.0 * SPACING;
-    let dist_b = b.add("body", "DistBob", 1040.0, 120.0, &[("mass", n(M)), ("pos", v3(x6 + PEND_L, 0.0, Z0))]);
+    let dist_b = b.add(
+        "body",
+        "DistBob",
+        1040.0,
+        120.0,
+        &[&given([0.4 * M * 0.07 * 0.07; 3])[..], &[("pos", v3(x6 + PEND_L, 0.0, Z0))]].concat(),
+    );
     b.set_geom(dist_b, sphere_asset("DistBob", [0.0; 3], 0.07));
     let dist_j = b.add(
         "distance",
         "DistLink",
         1040.0,
         260.0,
-        &[
-            ("pt_mode", ch("Absolute")),
-            ("pa", v3(x6 + PEND_L, 0.0, Z0)),
-            ("pb", v3(x6, 0.0, Z0)),
-        ],
+        &[("pt_mode", ch("Absolute")), ("pa", v3(x6 + PEND_L, 0.0, Z0)), ("pb", v3(x6, 0.0, Z0))],
     );
     b.con(dist_j, "A", dist_b, "frame");
     b.con(dist_j, "B", gnd, "frame");
+
+    let rail = b.add("body", "PrisRail", 240.0, 600.0, &[("fixed", yes()), ("pos", v3(x1, 0.0, 0.0))]);
+    b.p.comp_mut(rail).unwrap().material = Some("steel_s355".into());
+    b.set_geom(rail, rail_asset());
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

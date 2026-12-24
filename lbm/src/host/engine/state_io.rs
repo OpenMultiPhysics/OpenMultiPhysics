@@ -204,6 +204,7 @@ impl LbmEngine {
         };
         for lv in &mut self.levels {
             lv.f_rec_saved = lv.f_rec;
+            lv.detached_saved = lv.detached.clone();
             lv.mass_save(&self.client)?;
             total_bytes += lv.fine.save_state(&["SAVE"])?;
         }
@@ -219,6 +220,10 @@ impl LbmEngine {
         }
         if self.saved.is_none() {
             return Err("RESTORE: nothing saved (SAVE first)".to_string());
+        }
+        if let Some(lv) = self.levels.iter().find(|l| l.detached != l.detached_saved) {
+            let id = lv.detached.iter().find(|id| !lv.detached_saved.contains(id)).copied().unwrap_or_default();
+            return Err(format!("RESTORE: object {id} started moving on its level since the SAVE"));
         }
         let tw_ids = self.thermal_state.active_twall_ids();
         if let Some(why) = save_refusal(

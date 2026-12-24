@@ -442,6 +442,9 @@ pub struct LbmEngine {
     /// State of the curved-wall mass correction at `SAVE`, and after `RESTORE` until the links are uploaded again.
     ibb_fix_saved: Option<Vec<f32>>,
     ibb_fix_pending: Option<Vec<f32>>,
+    /// Mass change of the fluid and of the populations in transit through halfway solid cells over the
+    /// re-voxelizations since it was last reset (the volume change of the moves after their settlement).
+    move_dm: f64,
     /// Objects excluded from the interpolated bounce-back (`IBB OBJ id 0`); they keep halfway bounce-back.
     pub(super) ibb_obj_off: std::collections::BTreeSet<u16>,
     /// Per-object `(links, single-node fallbacks)` of the last link upload.

@@ -660,9 +660,12 @@ impl LbmEngine {
         self.react.begin_step_call();
 
         let frozen = self.frozen_flow;
-        let any_moving = !frozen && self.objects.values().any(|o| o.posed && o.moving());
+        // objects that move on a refinement level are not on this lattice
+        let detached: Vec<u16> = self.levels.iter().flat_map(|l| l.detached.iter().copied()).collect();
+        let mut any_moving =
+            !frozen && self.objects.iter().any(|(id, o)| o.posed && o.moving() && !detached.contains(id));
         let any_rest = !frozen && (self.wall_force || self.objects.values().any(|o| o.posed && !o.moving()));
-        let any_objects = any_moving || any_rest;
+        let mut any_objects = any_moving || any_rest;
         let has_moving_thermal = any_moving || (!frozen && self.has_moving_thermal_boundary());
         if self.thermal && has_moving_thermal {
             self.ensure_t_frozen_gpu()?;
@@ -706,7 +709,12 @@ impl LbmEngine {
         } else {
             let mut done = 0_u64;
             while done < n_steps_u64 {
-                let mut k = if any_moving { revox_u64.min(n_steps_u64 - done) } else { n_steps_u64 - done };
+                let level_moving = !frozen && self.levels.iter().any(|l| !l.detached.is_empty());
+                let mut k = if any_moving || level_moving {
+                    revox_u64.min(n_steps_u64 - done)
+                } else {
+                    n_steps_u64 - done
+                };
                 // startup ramp: every block starts with the far field and the frame acceleration of its ramp
                 // interval and ends at the interval's end; the first block after the ramp sets the final far field
                 if !frozen {
@@ -1357,9 +1365,22 @@ impl LbmEngine {
                     }
                 }
 
+                if level_moving {
+                    // after the block's restriction: the lattice state is complete if the refinement goes off
+                    if let Some(why) = self.level_move_objects()? {
+                        self.level_off(&why)?;
+                        any_moving = self.objects.values().any(|o| o.posed && o.moving());
+                        any_objects = any_moving || any_rest;
+                    }
+                }
                 if any_moving {
-                    let moving_ids: Vec<u16> =
-                        self.objects.iter().filter(|(_, o)| o.posed && o.moving()).map(|(&id, _)| id).collect();
+                    let detached: Vec<u16> = self.levels.iter().flat_map(|l| l.detached.iter().copied()).collect();
+                    let moving_ids: Vec<u16> = self
+                        .objects
+                        .iter()
+                        .filter(|(id, o)| o.posed && o.moving() && !detached.contains(id))
+                        .map(|(&id, _)| id)
+                        .collect();
                     let mut any_moved = false;
                     for id in moving_ids {
                         let (c_new, q_new, v, w, skip_fs_revox) = {

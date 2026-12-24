@@ -17,9 +17,9 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use super::{LbmEngine, run_kernel};
-use crate::flags::{CELL_FLUID, CELL_SOLID, MASK_BOUNDARY};
+use crate::flags::{CELL_FLUID, CELL_MOVING, CELL_SOLID, MASK_BOUNDARY};
 use crate::gpu::staging::HostStaging;
-use crate::host::objects::periodic_axis;
+use crate::host::objects::{LbmObject, periodic_axis};
 use crate::host::probes::{PROBE_STENCIL, finish_probe_gather, probe_gather_len};
 use crate::host::startup::StartupState;
 use crate::kernels::core::{
@@ -60,12 +60,19 @@ pub(super) struct RefineLevel {
     n_restrict: u32,
     /// Objects simulated on the level (ascending id); their forces come from the level.
     pub(super) objs: Vec<u16>,
-    /// Fine steps accumulated in the level's force accumulator since the last fold.
+    /// Objects of the level that are not voxelized on the lattice (ascending id): every object that moved on the
+    /// level. The lattice cells under them are plain fluid that the restriction overwrites, so the lattice step
+    /// under the level stays a closed mass balance.
+    pub(super) detached: Vec<u16>,
+    /// Fine steps accumulated in the level's force accumulators since the last fold (resting / moving objects).
     fine_steps: u64,
+    fine_mov_steps: u64,
     /// Uniform force of the level that its populations are matched to (zero at `START`, where both levels start
     /// from the same raw momentum), and its value at `SAVE`.
     pub(super) f_rec: [f32; 3],
     pub(super) f_rec_saved: [f32; 3],
+    /// `detached` at `SAVE` (`RESTORE` needs the same set).
+    pub(super) detached_saved: Vec<u16>,
     /// Mass bookkeeping (one entry per restricted cell): the level's gain against the lattice's transfer during
     /// the step (`dm`), the representation difference after the restriction (`d_rest`), its sum (`d_prev`, one
     /// value), the last correction and its running sum (`mass_acc`, two values, coarse density units), the fine
@@ -102,6 +109,45 @@ impl RefineLevel {
     fn contains_probe(&self, p: [f32; 3]) -> bool {
         (0..3).all(|a| {
             self.span[a] || (p[a] >= self.bx.lo[a] as f32 + 0.25 && p[a] <= self.bx.hi[a] as f32 - 0.25)
+        })
+    }
+
+    /// `POSE` of a lattice object at lattice step `t` in the level's units: position on the level, the same
+    /// lattice velocity (acoustic scaling), half the angular velocity per fine step.
+    fn fine_pose(&self, o: &LbmObject, t: u64) -> String {
+        let (c, q) = o.pose_at(t);
+        format!(
+            "POSE {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            o.id,
+            self.to_fine(0, c[0]),
+            self.to_fine(1, c[1]),
+            self.to_fine(2, c[2]),
+            q.w,
+            q.x,
+            q.y,
+            q.z,
+            o.v[0],
+            o.v[1],
+            o.v[2],
+            0.5 * o.w[0],
+            0.5 * o.w[1],
+            0.5 * o.w[2],
+        )
+    }
+
+    /// Whether every fine cell of object `id` lies at least the margin (in lattice cells) inside the level.
+    fn fine_deep(&self, id: u16) -> bool {
+        let f = &*self.fine;
+        let n = [f.cfg.nx, f.cfg.ny, f.cfg.nz];
+        let m = 2 * LEVEL_MARGIN;
+        f.objects.get(&id).is_some_and(|o| {
+            o.cells.iter().all(|&c| {
+                let p = [c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1])];
+                (0..3).all(|a| {
+                    let g = self.ghost_w(a);
+                    self.span[a] || (a == 2 && n[2] == 1) || (p[a] >= g + m && p[a] + g + m < n[a])
+                })
+            })
         })
     }
 
@@ -144,9 +190,13 @@ impl RefineLevel {
             run_kernel("launch_level_shift", || launch_level_shift(client, fcfg, tf, &fg.fi, &fg.flags, dj))?;
             self.f_rec = f_new;
         }
+        // moving objects: the force of every fine step goes to the moving accumulator (the first step of a block
+        // overwrites it); the impulse of each re-voxelization is added when the level moves them
+        let mov_acc = fine.mov_acc.as_ref().filter(|a| !a.entries.is_empty() && !self.detached.is_empty());
         for k in 0..2_u32 {
             let tf = fine.t_flow;
             let alpha = 0.5 * k as f32;
+            let accum = self.fine_mov_steps > 0;
             run_kernel("launch_level_ghost", || {
                 launch_level_ghost(
                     client,
@@ -215,6 +265,16 @@ impl RefineLevel {
                         );
                     }
                 }
+                if let Some(acc) = mov_acc.filter(|a| a.total_cells > 0) {
+                    let (cells, n, fx, fy, fz) =
+                        (&acc.cells_handle, acc.total_cells, &acc.fx_handle, &acc.fy_handle, &acc.fz_handle);
+                    let (fi, fl, u) = (&fg.fi, &fg.flags, &fg.u);
+                    if links.is_some() {
+                        launch_force_cells_ibb(client, fcfg, tf + 1, fi, fl, u, cells, n, fx, fy, fz, accum, true);
+                    } else {
+                        launch_force_cells_ext(client, fcfg, tf + 1, fi, fl, u, None, cells, n, fx, fy, fz, accum);
+                    }
+                }
                 if let (Some(_), Some(fix)) = (links, fg.ibb_fix.as_ref()) {
                     if fine.ibb_mass {
                         launch_ibb_mass_fix(client, fcfg, tf + 1, &fg.fi, fg.ibb_link_count, fix);
@@ -228,6 +288,9 @@ impl RefineLevel {
             })?;
             if fine.rest_acc.as_ref().is_some_and(|a| a.total_cells > 0) {
                 self.fine_steps += 1;
+            }
+            if mov_acc.is_some() {
+                self.fine_mov_steps += 1;
             }
             fine.t += 1;
             fine.t_flow += 1;
@@ -344,13 +407,16 @@ impl LbmEngine {
         if let Some((_, why)) = fixed.iter().find(|(on, _)| *on) {
             return Some((*why).to_string());
         }
-        if let Some((&id, _)) = self.objects.iter().find(|(_, o)| o.posed && o.moving()) {
-            return Some(format!("object {id} moves (levels that follow bodies are not supported yet)"));
-        }
+        let mut owned: Vec<u16> = self.levels.iter().flat_map(|l| l.objs.iter().copied()).collect();
         for bx in self.level_req.iter() {
-            if let Err(why) = self.level_objects(bx) {
-                return Some(why);
+            match self.level_objects(bx) {
+                Ok(ids) if self.levels.is_empty() => owned.extend(ids),
+                Ok(_) => {}
+                Err(why) => return Some(why),
             }
+        }
+        if let Some((&id, _)) = self.objects.iter().find(|(id, o)| o.posed && o.moving() && !owned.contains(id)) {
+            return Some(format!("object {id} moves outside the level"));
         }
         None
     }
@@ -418,7 +484,9 @@ impl LbmEngine {
                 for x in rx.0..rx.1 {
                     let c = ((z * n[1] + y) * n[0] + x) as usize;
                     let own = self.host_owner[c];
-                    if self.host_flags[c] & MASK_BOUNDARY != CELL_FLUID && !objs.contains(&own) {
+                    // fluid next to a moving solid is fluid
+                    let bo = self.host_flags[c] & MASK_BOUNDARY;
+                    if bo != CELL_FLUID && bo != CELL_MOVING && !objs.contains(&own) {
                         return Some(format!(
                             "cell ({x}, {y}, {z}) within {LEVEL_MARGIN} cells of the level is not plain fluid \
                              (wall, inlet, outlet or solid)"
@@ -619,29 +687,12 @@ impl LbmEngine {
                 }
             }
         }
-        let mut restrict = Vec::new();
-        let rb = |a: usize| if span[a] { (0, n[a]) } else { (bx.lo[a], bx.hi[a]) };
-        let (bx_r, by_r, bz_r) = (rb(0), rb(1), rb(2));
-        for z in bz_r.0..bz_r.1 {
-            for y in by_r.0..by_r.1 {
-                for x in bx_r.0..bx_r.1 {
-                    let p = [x, y, z];
-                    let f: [u32; 3] = [0, 1, 2].map(|a| {
-                        if a == 2 && two_d {
-                            0
-                        } else {
-                            2 * (p[a] - if span[a] { 0 } else { bx.lo[a] }) + gw[a]
-                        }
-                    });
-                    let c = (z * n[1] + y) * n[0] + x;
-                    if self.host_flags[c as usize] & MASK_BOUNDARY == CELL_SOLID {
-                        continue;
-                    }
-                    restrict.push(c);
-                    restrict.push((f[2] * nf[1] + f[1]) * nf[0] + f[0]);
-                }
-            }
+        // moving objects are simulated on the level only: off the lattice, whose cells under them become fluid
+        let detached: Vec<u16> = objs.iter().copied().filter(|id| self.objects[id].moving()).collect();
+        for &id in &detached {
+            self.unplace_object(id)?;
         }
+        let mut restrict = self.level_restrict_cells(&bx, span, nf);
         debug_assert_eq!(ghost.len() % LEVEL_GHOST_STRIDE, 0);
         let client = &self.client;
         let n_snap = snap_cells.len() as u32;
@@ -694,9 +745,12 @@ impl LbmEngine {
             restrict: HostStaging::upload_slice(client, &restrict),
             fine,
             objs,
+            detached,
             fine_steps: 0,
+            fine_mov_steps: 0,
             f_rec: [0.0; 3],
             f_rec_saved: [0.0; 3],
+            detached_saved: Vec::new(),
             dm: HostStaging::upload_slice(client, &vec![0.0_f32; n_restrict.max(1) as usize]),
             d_rest: HostStaging::upload_slice(client, &vec![0.0_f32; n_restrict.max(1) as usize]),
             d_prev: HostStaging::upload_slice(client, &[0.0_f32]),
@@ -706,6 +760,176 @@ impl LbmEngine {
             ring: HostStaging::upload_slice(client, if ring.is_empty() { &[0_u32][..] } else { &ring[..] }),
             mass_saved: None,
         })
+    }
+
+    /// Restriction list of a level, `(lattice cell, first fine child)` pairs: every lattice cell under the level
+    /// that is not solid on the lattice.
+    fn level_restrict_cells(&self, bx: &LevelBox, span: [bool; 3], nf: [u32; 3]) -> Vec<u32> {
+        let n = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+        let two_d = n[2] == 1;
+        let gw = span.map(|s| u32::from(!s));
+        let mut restrict = Vec::new();
+        let rb = |a: usize| if span[a] { (0, n[a]) } else { (bx.lo[a], bx.hi[a]) };
+        let (bx_r, by_r, bz_r) = (rb(0), rb(1), rb(2));
+        for z in bz_r.0..bz_r.1 {
+            for y in by_r.0..by_r.1 {
+                for x in bx_r.0..bx_r.1 {
+                    let p = [x, y, z];
+                    let f: [u32; 3] = [0, 1, 2].map(|a| {
+                        if a == 2 && two_d {
+                            0
+                        } else {
+                            2 * (p[a] - if span[a] { 0 } else { bx.lo[a] }) + gw[a]
+                        }
+                    });
+                    let c = (z * n[1] + y) * n[0] + x;
+                    if self.host_flags[c as usize] & MASK_BOUNDARY == CELL_SOLID {
+                        continue;
+                    }
+                    restrict.push(c);
+                    restrict.push((f[2] * nf[1] + f[1]) * nf[0] + f[0]);
+                }
+            }
+        }
+        restrict
+    }
+
+    /// Takes object `id` of level `li` off the lattice (it moves on the level from now on): its lattice cells
+    /// become fluid, join the restriction, and the level's mass bookkeeping restarts from the current state.
+    fn level_detach(&mut self, li: usize, id: u16) -> Result<(), String> {
+        if self.levels[li].detached.contains(&id) {
+            return Ok(());
+        }
+        self.unplace_object(id)?;
+        let (bx, span) = (self.levels[li].bx, self.levels[li].span);
+        let fc = self.levels[li].fine.cfg;
+        let mut restrict = self.level_restrict_cells(&bx, span, [fc.nx, fc.ny, fc.nz]);
+        let n_restrict = (restrict.len() / 2) as u32;
+        if restrict.is_empty() {
+            restrict.resize(2, 0);
+        }
+        let client = self.client.clone();
+        let lv = &mut self.levels[li];
+        lv.detached.push(id);
+        lv.detached.sort_unstable();
+        lv.n_restrict = n_restrict;
+        lv.restrict = HostStaging::upload_slice(&client, &restrict);
+        lv.dm = HostStaging::upload_slice(&client, &vec![0.0_f32; n_restrict.max(1) as usize]);
+        lv.d_rest = HostStaging::upload_slice(&client, &vec![0.0_f32; n_restrict.max(1) as usize]);
+        let gpu = self.gpu.as_ref().ok_or("POSE: missing GPU buffers")?;
+        self.levels[li].mass_init(&client, self.cfg, &gpu.fi, self.t_flow)
+    }
+
+    /// Level whose objects include `id`, if any.
+    pub(super) fn level_of(&self, id: u16) -> Option<usize> {
+        self.levels.iter().position(|l| l.objs.contains(&id))
+    }
+
+    /// `POSE` of an object simulated on a level after `START`: the object leaves the lattice (if it was still on
+    /// it) and the pose goes to the level, which moves the object or places it again there.
+    pub(super) fn level_pose(&mut self, li: usize, id: u16) -> Result<(), String> {
+        self.level_detach(li, id)?;
+        let pose = self.levels[li].fine_pose(&self.objects[&id], self.t);
+        let toks: Vec<&str> = pose.split_whitespace().collect();
+        self.levels[li].fine.set_pose(&toks).map_err(|e| format!("POSE (level): {e}"))
+    }
+
+    /// Moves the moving objects of every level to the pose of the current lattice step (at the end of each block
+    /// of `revox` lattice steps, after the fold of the block's forces); the impulse of each re-voxelization is
+    /// added to the object's force sum as on the lattice. Returns the reason to switch the refinement off when an
+    /// object came closer to a level face than the margin.
+    pub(super) fn level_move_objects(&mut self) -> Result<Option<String>, String> {
+        let mut why = None;
+        let client = self.client.clone();
+        for lv in &mut self.levels {
+            if lv.detached.is_empty() {
+                continue;
+            }
+            let fine = &mut *lv.fine;
+            if lv.fine_mov_steps > 0 {
+                fine.fold_moving_accumulator(lv.fine_mov_steps)?;
+                lv.fine_mov_steps = 0;
+            }
+            let ids: Vec<u16> =
+                fine.objects.iter().filter(|(_, o)| o.posed && o.moving()).map(|(&id, _)| id).collect();
+            fine.move_dm = 0.0;
+            for &id in &ids {
+                let (c, q, v, w) = {
+                    let o = &fine.objects[&id];
+                    let (c, q) = o.pose_at(fine.t);
+                    (c, q, o.v, o.w)
+                };
+                fine.move_object(id, c, q, v, w)?;
+                let o = fine.objects.get_mut(&id).expect("object exists");
+                for a in 0..3 {
+                    o.s_f[a] += o.f_p[a];
+                    o.s_t[a] += o.f_l[a];
+                    o.f_p[a] = 0.0;
+                    o.f_l[a] = 0.0;
+                }
+            }
+            // the fluid mass of the level follows the fluid volume across a re-voxelization as on a uniform lattice
+            // (covered cells hand their mass to the object, refilled cells take the local density): the move's
+            // change of the fluid and transit mass enters the representation difference, so that the next
+            // correction does not undo it
+            if fine.move_dm != 0.0 && lv.n_ring > 0 {
+                let nch = if fine.cfg.nz == 1 { 4.0 } else { 8.0 };
+                let mut d = HostStaging::read_typed::<f32>(&client, lv.d_prev.clone())?;
+                d[0] -= (fine.move_dm / nch) as f32;
+                lv.d_prev = HostStaging::upload_slice(&client, &d[..1]);
+            }
+            if why.is_none() {
+                if let Some(&id) = ids.iter().find(|&&id| !lv.fine_deep(id)) {
+                    why = Some(format!("object {id} came closer than {LEVEL_MARGIN} cells to a face of its level"));
+                }
+            }
+        }
+        Ok(why)
+    }
+
+    /// Switches the refinement off (one `stderr` line): the objects that moved on a level go back onto the
+    /// lattice at their current pose, and the lattice continues from its complete state.
+    pub(super) fn level_off(&mut self, why: &str) -> Result<(), String> {
+        eprintln!("omp-lbm: refinement off: {why}");
+        let (sf, st) = self.level_force_scale();
+        let mut levels = std::mem::take(&mut self.levels);
+        self.ibb_dirty = true;
+        // the force the level summed so far in this STEP stays in the objects' mean over the call: momentum in
+        // lattice units (2^-D of the level's, two level steps per lattice step)
+        for lv in &mut levels {
+            let fine = &mut *lv.fine;
+            if lv.fine_steps > 0 {
+                fine.fold_rest_accumulator(lv.fine_steps)?;
+                lv.fine_steps = 0;
+            }
+            if lv.fine_mov_steps > 0 {
+                fine.fold_moving_accumulator(lv.fine_mov_steps)?;
+                lv.fine_mov_steps = 0;
+            }
+            for &id in &lv.objs {
+                if let (Some(fo), Some(co)) = (fine.objects.get(&id), self.objects.get_mut(&id)) {
+                    if fo.n_f > 0 {
+                        for a in 0..3 {
+                            co.s_f[a] += fo.s_f[a] * 0.5 * sf as f64;
+                            co.s_t[a] += fo.s_t[a] * 0.5 * st as f64;
+                        }
+                        co.n_f += fo.n_f / 2;
+                    }
+                }
+            }
+        }
+        for lv in &levels {
+            for &id in &lv.detached {
+                let o = &self.objects[&id];
+                if o.vox.is_some() || !o.posed {
+                    continue;
+                }
+                let (c, q) = o.pose_at(self.t);
+                let (v, w) = (o.v, o.w);
+                self.put_object(id, c, q, v, w)?;
+            }
+        }
+        Ok(())
     }
 
     /// Mass bookkeeping of every level from the current state (at `START` and after `RESTORE`).
@@ -728,23 +952,30 @@ impl LbmEngine {
         let mut why = self.level_unsupported();
         if why.is_none() {
             for lv in &self.levels {
+                // objects still on the lattice are found by their cells, the detached ones by their fine cells
                 let now = self.level_objects(&lv.bx).unwrap_or_default();
-                if now != lv.objs {
+                let placed: Vec<u16> = lv.objs.iter().copied().filter(|id| !lv.detached.contains(id)).collect();
+                if now != placed {
                     why = Some("an object entered or left the level after START".to_string());
+                    break;
+                }
+                if let Some(&id) = lv.detached.iter().find(|&&id| !lv.fine_deep(id)) {
+                    why = Some(format!("object {id} came closer than {LEVEL_MARGIN} cells to a face of its level"));
                     break;
                 }
                 for id in &lv.objs {
                     let (co, fo) = (&self.objects[id], &lv.fine.objects[id]);
-                    if co.geom.len() != fo.geom.len() || co.kind != fo.kind || co.t_pose > 0 {
-                        why = Some(format!("object {id} on the level was changed or posed again after START"));
+                    if co.geom.len() != fo.geom.len() || co.kind != fo.kind {
+                        why = Some(format!("object {id} on the level was redefined after START"));
                     }
                 }
             }
         }
         if let Some(why) = why {
-            eprintln!("omp-lbm: refinement off: {why}");
-            self.levels.clear();
-            self.ibb_dirty = true;
+            // the objects that moved on a level go back onto the lattice
+            if let Err(e) = self.level_off(&why) {
+                eprintln!("omp-lbm: refinement off: {e}");
+            }
         }
     }
 
@@ -769,6 +1000,9 @@ impl LbmEngine {
             if fine.rest_dirty || fine.rest_acc.is_none() {
                 fine.rebuild_rest_accumulator()?;
             }
+            if !lv.detached.is_empty() && (fine.mov_dirty || fine.mov_acc.is_none()) {
+                fine.rebuild_moving_accumulator()?;
+            }
         }
         Ok(())
     }
@@ -791,6 +1025,12 @@ impl LbmEngine {
             if lv.fine_steps > 0 {
                 fine.fold_rest_accumulator(lv.fine_steps)?;
                 lv.fine_steps = 0;
+            }
+            if lv.fine_mov_steps > 0 {
+                fine.fold_moving_accumulator(lv.fine_mov_steps)?;
+                lv.fine_mov_steps = 0;
+            }
+            if fine.objects.values().any(|o| o.n_f > 0) {
                 for o in fine.objects.values_mut() {
                     let nf = o.n_f.max(1) as f64;
                     o.last_f = [0, 1, 2].map(|a| (o.s_f[a] / nf) as f32);

@@ -1964,6 +1964,7 @@ impl LbmEngine {
         if self.fs {
             self.deposit_fs_mass_debt()?;
         }
+        self.move_dm += dm.iter().sum::<f64>();
         if !self.fs && !evk.is_empty() {
             let velocities = &cfg.lattice.velocities()[1..];
             let add_m = settle_pool_errors(
@@ -1980,6 +1981,7 @@ impl LbmEngine {
                 &dm,
                 err,
             );
+            self.move_dm += add_m.iter().sum::<f64>();
             let mut ac = Vec::new();
             let mut am = Vec::new();
             for k in 0..nb {

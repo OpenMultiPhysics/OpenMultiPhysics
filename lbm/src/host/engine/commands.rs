@@ -491,6 +491,7 @@ impl LbmEngine {
             ibb_track_defect: false,
             ibb_fix_saved: None,
             ibb_fix_pending: None,
+            move_dm: 0.0,
             ibb_obj_off: std::collections::BTreeSet::new(),
             ibb_stats: BTreeMap::new(),
             ibb_logged: false,
@@ -1373,6 +1374,10 @@ impl LbmEngine {
         };
 
         if self.started {
+            if let Some(li) = self.level_of(id) {
+                // an object simulated on a level moves there (and leaves the lattice)
+                return self.level_pose(li, id);
+            }
             if was_moving_placed || (self.fs && was_placed) {
                 self.move_object(id, c, q, v, w)?;
             } else {

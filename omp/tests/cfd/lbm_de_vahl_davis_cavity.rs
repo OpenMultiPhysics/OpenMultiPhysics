@@ -133,9 +133,11 @@ fn lbm_de_vahl_davis_heated_cavity_nu() {
     for (ra, n_cav, u_lat, t_diff, nu_ref) in cases {
         let (nu_hot, nu_cold) = run_de_vahl_davis(ra, n_cav, u_lat, t_diff);
         let nu_mean = 0.5 * (nu_hot + nu_cold);
-        assert!(
-            rel(nu_hot, nu_cold) < 0.01,
-            "Ra = {ra:.0e}: wall heat balance mismatch Nu_hot = {nu_hot:.4} vs Nu_cold = {nu_cold:.4}"
+        assert_rel_below(
+            nu_hot,
+            nu_cold,
+            0.01,
+            &format!("Ra = {ra:.0e}: wall heat balance mismatch Nu_hot vs Nu_cold"),
         );
         assert_rel_close(nu_mean, nu_ref, 0.03, &format!("de Vahl Davis LBM cavity Ra = {ra:.0e} mean Nu"));
     }

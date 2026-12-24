@@ -31,7 +31,7 @@ fn strong_coupling_matches_staggered_on_heavy_cylinder() {
     let r4 = run(&p, 0);
     let (y1, y4) = (channel(&r1, "Cylinder", "position y"), channel(&r4, "Cylinder", "position y"));
     let (f1, f4) = (1.0 / period(&r1.time, &y1, 0.2), 1.0 / period(&r4.time, &y4, 0.2));
-    assert!(rel(f4, f1) < 0.01, "frequency strong {f4} Hz vs staggered {f1} Hz");
+    assert_rel_below(f4, f1, 0.01, "frequency strong vs staggered");
     // decay rates from the peaks of |y − mean| after the start (log-linear fit)
     let decay = |r: &CaseResult, y: &[f64]| {
         let mean = y.iter().sum::<f64>() / y.len() as f64;
@@ -57,11 +57,7 @@ fn strong_coupling_matches_staggered_on_heavy_cylinder() {
     let sigma = (m_tot - m_s) * p.study.dt * w * w / (2.0 * m_tot);
     assert!(s4 > 0.0 && s1 > s4, "decay rates: strong {s4} 1/s, staggered {s1} 1/s");
     // 10% tolerance covers finite peak-sampling resolution (out_dt = 0.02 s) and O(dt^2) lag terms (measured 1.2%).
-    assert!(
-        rel(s1 - s4, sigma) < 0.10,
-        "staggered − strong decay rate {} 1/s, expected the one-step lag damping {sigma} 1/s",
-        s1 - s4
-    );
+    assert_rel_below(s1 - s4, sigma, 0.10, "staggered − strong decay rate [1/s] vs the one-step lag damping");
     // a heavy body converges in one or two sub-iterations
     let its = channel(&r4, "Channel", "coupling iterations");
     let mean_its = its.iter().skip(1).sum::<f64>() / (its.len() - 1) as f64;

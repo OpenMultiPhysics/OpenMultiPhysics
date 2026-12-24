@@ -67,5 +67,5 @@ fn rotor_torque_yaws_its_mount() {
     assert!(*q.last().unwrap() > 1e-3, "no rotor torque: {} N·m", q.last().unwrap());
     // the torque of every step acts on the frame during the next one
     let expect = -q[1..].iter().sum::<f64>() * p.study.dt / I;
-    assert!(rel(w, expect) < 0.05, "frame yaw rate {w} rad/s vs −∫Q dt / I_zz = {expect} rad/s");
+    assert_rel_below(w, expect, 0.05, "frame yaw rate vs −∫Q dt / I_zz");
 }

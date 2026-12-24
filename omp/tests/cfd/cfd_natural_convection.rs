@@ -37,7 +37,7 @@ fn natural_convection_matches_churchill_chu() {
     measure("resolved_body_vs_morgan", h_res, h_morgan);
     measure("resolved_body_vs_churchill_chu", h_res, h_cc);
     // The correlation body evaluates the same formula: observed 5e-8, so 1e-6 (round-off and the time average).
-    assert!(rel(h_corr, h_cc) < 1e-6, "correlation h {h_corr} vs Churchill–Chu {h_cc}");
+    assert_rel_below(h_corr, h_cc, 1e-6, "correlation h vs Churchill–Chu");
     let ratio = h_res / h_morgan;
     assert!(
         (0.95..1.2).contains(&ratio),

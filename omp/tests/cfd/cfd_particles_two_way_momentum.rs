@@ -159,11 +159,7 @@ fn particle_cloud_two_way_conserves_fluid_and_particle_momentum() {
     let p_fluid_end = fluid_x_momentum_3d(&r, rho, n_cfd_fr - 1);
     let dp_fluid = p_fluid_end - p_fluid_init;
     assert!(dp_fluid < -5.0e-3, "fluid failed to decelerate under two-way reaction: dP_fluid = {dp_fluid:.4e} N·s");
-    assert!(
-        rel(-dp_fluid, j_drag) < 0.05,
-        "fluid momentum loss {:.6e} N·s vs drag impulse {j_drag:.6e} N·s",
-        -dp_fluid
-    );
+    assert_rel_below(-dp_fluid, j_drag, 0.05, "fluid momentum loss vs drag impulse [N·s]");
 
     // Closed-system total momentum conservation: P_fluid(end) + P_cloud(end) == P_fluid(0).
     let p_tot_end = p_fluid_end + p_cloud_end;

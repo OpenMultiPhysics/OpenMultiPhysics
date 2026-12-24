@@ -118,11 +118,7 @@ fn heat_link_conserves_energy_between_node_and_fluid() {
         for k in 1..=k_end {
             e_q += 0.5 * (q[k] + q[k - 1]) * (r.time[k] - r.time[k - 1]);
         }
-        assert!(rel(e_q, h[k_end]) < 0.04, "{label}: ∫Q dt = {e_q} J vs heat content of the fluid {} J", h[k_end]);
-        assert!(
-            rel(e_q, paid_end + pend[k_end]) < 0.04,
-            "{label}: ∫Q dt = {e_q} J vs node paid + pending = {} J",
-            paid_end + pend[k_end]
-        );
+        assert_rel_below(e_q, h[k_end], 0.04, &format!("{label}: ∫Q dt vs heat content of the fluid"));
+        assert_rel_below(e_q, paid_end + pend[k_end], 0.04, &format!("{label}: ∫Q dt vs node paid + pending"));
     }
 }

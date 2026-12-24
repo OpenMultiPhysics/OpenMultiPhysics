@@ -98,20 +98,17 @@ fn buoyancy_and_added_mass_in_still_water() {
         };
         if !follow {
             let by = last(&r, "Fixed", "buoyancy y");
-            assert!(rel(by, b_exact) < 2e-3, "buoyancy {by} N vs ρgV = {b_exact} N");
+            assert_rel_below(by, b_exact, 2e-3, "buoyancy vs ρgV");
             let fy = last(&r, "Fixed", "force y").abs().max(last(&r, "Fixed", "force x").abs());
             assert!(fy < 0.02 * b_exact, "flow force {fy} N on a body in still water (buoyancy {b_exact} N)");
             let dp = last(&r, "Low", "pressure difference");
             let dp_exact = RHO * 9.81 * 0.2;
-            assert!(rel(dp, dp_exact) < 0.01, "pressure difference {dp} Pa vs ρ·g·Δh = {dp_exact} Pa");
+            assert_rel_below(dp, dp_exact, 0.01, "pressure difference vs ρ·g·Δh");
         }
         let vy = at("Sinker", "velocity y");
         // following: the box is not an inertial frame; without the fictitious force on the fluid it sank 50 % too fast
         let tol = 0.05;
-        assert!(
-            rel(vy, v_exact) < tol,
-            "follow = {follow}: sinking velocity {vy} m/s at t = {t1} s vs (g/3)·t = {v_exact} m/s"
-        );
+        assert_rel_below(vy, v_exact, tol, &format!("follow = {follow}: sinking velocity at t = {t1} s vs (g/3)·t"));
         // the history force can only slow it down (velocities are negative: downward)
         assert!(
             vy > 1.005 * v_exact,

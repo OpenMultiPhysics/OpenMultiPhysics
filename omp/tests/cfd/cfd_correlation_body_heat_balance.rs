@@ -81,18 +81,14 @@ fn correlation_body_heat_equals_enthalpy_gained_by_the_fluid() {
         e_q += 0.5 * (q[k] + q[k - 1]) * (t[k] - t[k - 1]);
     }
     let e_node = p_src * span - c_node * (t_node[k1] - t_node[k0]);
-    assert!(rel(e_q, e_node) < 0.01, "integral of the heat flow {e_q} J vs P dt - C dT = {e_node} J over {span} s");
+    assert_rel_below(e_q, e_node, 0.01, &format!("integral of the heat flow vs P dt - C dT over {span} s"));
     // fluid side: enthalpy gained by the air
     let (q_mean, out_mean) = (mean(&q), mean(&q_out));
-    assert!(rel(out_mean, q_mean) < 0.05, "heat flow out of the box {out_mean} W vs heat flow of the body {q_mean} W");
-    assert!(rel(q_mean, p_src) < 0.03, "steady heat flow {q_mean} W vs the source {p_src} W");
+    assert_rel_below(out_mean, q_mean, 0.05, "heat flow out of the box vs heat flow of the body");
+    assert_rel_below(q_mean, p_src, 0.03, "steady heat flow vs the source");
     // film coefficient and node temperature: T_node - T0 = P / (h A), A = pi D depth
     let area = std::f64::consts::PI * d_cyl * depth;
     let dt_film = mean(&t_node) - t0;
     let want = p_src / (mean(&h_film) * area);
-    assert!(
-        rel(dt_film, want) < 0.05,
-        "node excess {dt_film} K vs P / (h A) = {want} K (h = {} W/(m²·K))",
-        mean(&h_film)
-    );
+    assert_rel_below(dt_film, want, 0.05, &format!("node excess vs P / (h A) (h = {} W/(m²·K))", mean(&h_film)));
 }

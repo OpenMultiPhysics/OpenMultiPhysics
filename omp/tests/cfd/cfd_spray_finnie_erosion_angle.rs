@@ -11,6 +11,7 @@
 //!   map equals `weight · V_Finnie(m, v, α)` (1e-12), one impact is counted per droplet in exactly one bin, the mass equals `weight·m`, and a
 //!   reflecting wall (`e_n = 0.5`, `e_t = 0.8`) returns the droplet with the restituted velocity; a sticking wall captures it.
 
+use crate::common::close;
 use omp::cfd::spray::*;
 
 #[test]
@@ -94,11 +95,7 @@ fn erosion_models_angle_dependence_and_map() {
         assert_eq!(res.impacts, 1, "{deg}°: impacts");
         let w = &res.walls[0];
         let expect = weight * finnie_volume(mass, speed, a, p, psi, k);
-        assert!(
-            (w.total_volume() - expect).abs() <= 1e-12 * expect.max(1e-30),
-            "{deg}°: eroded volume {} vs {expect}",
-            w.total_volume()
-        );
+        close(w.total_volume(), expect, 1e-12 * expect.max(1e-30), &format!("{deg}°: eroded volume"));
         assert_eq!(w.map.volume.iter().filter(|x| **x > 0.0).count(), if expect > 0.0 { 1 } else { 0 });
         assert_eq!(w.map.count.iter().filter(|x| **x > 0.0).count(), 1);
         assert!((w.map.mass.iter().sum::<f64>() - weight * mass).abs() < 1e-12 * weight * mass);

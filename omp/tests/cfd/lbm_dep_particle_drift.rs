@@ -111,8 +111,8 @@ fn lbm_dep_stokes_drift_passive_ndep_and_coupled() {
     let vy_p = last(&r_pass, "Cell", "mean vy");
     let x_p = last(&r_pass, "Cell", "mean x");
     let y_p = last(&r_pass, "Cell", "mean y");
-    assert!(rel(vx_p, v_exact_p[0]) < 1e-4, "vx={vx_p} vs {}", v_exact_p[0]);
-    assert!(rel(vy_p, v_exact_p[1]) < 1e-4, "vy={vy_p} vs {}", v_exact_p[1]);
+    assert_rel_below(vx_p, v_exact_p[0], 1e-4, "vx");
+    assert_rel_below(vy_p, v_exact_p[1], 1e-4, "vy");
     assert!(
         (x_p - v_exact_p[0] * t_end).abs() < 1e-6 && (y_p - v_exact_p[1] * t_end).abs() < 1e-6,
         "displacement ({x_p}, {y_p}) vs ({}, {})",
@@ -135,8 +135,8 @@ fn lbm_dep_stokes_drift_passive_ndep_and_coupled() {
     let vx_n = last(&r_ndep, "Cell", "mean vx");
     let vy_n = last(&r_ndep, "Cell", "mean vy");
     assert!(vx_n < 0.0 && vy_n > 0.0, "expected nDEP sign flip, got ({vx_n}, {vy_n})");
-    assert!(rel(vx_n, v_exact_ndep[0]) < 1e-4);
-    assert!(rel(vy_n, v_exact_ndep[1]) < 1e-4);
+    assert_rel_below(vx_n, v_exact_ndep[0], 1e-4, "vx (without DEP)");
+    assert_rel_below(vy_n, v_exact_ndep[1], 1e-4, "vy (without DEP)");
 
     // 3. Two-way coupled particle: relative velocity v_p - u_f(X_p) matches F_DEP / (6 pi mu r)
     let r_cpl = run(&build_dep_box("DEP coupled", true, ("cfd_particles", "dep_cm_mode", "Direct Re[f_CM]"), cm_direct, 0.0, 2.5, 1e5, 0.02), 0);
@@ -167,8 +167,5 @@ fn lbm_dep_stokes_drift_passive_ndep_and_coupled() {
     assert!(uf_x > 1e-6, "two-way DEP force did not drive ambient fluid wake: uf_x={uf_x}");
     let v_rel_sim = (vx_c - uf_x).hypot(vy_c - uf_y);
     let v_rel_exact = v_exact_p[0].hypot(v_exact_p[1]);
-    assert!(
-        rel(v_rel_sim, v_rel_exact) < 0.06,
-        "two-way Stokes-DEP relative drift v_rel={v_rel_sim:e} vs exact {v_rel_exact:e}"
-    );
+    assert_rel_below(v_rel_sim, v_rel_exact, 0.06, "two-way Stokes-DEP relative drift v_rel");
 }

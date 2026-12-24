@@ -72,12 +72,12 @@ fn inlet_species_and_heat_leave_the_duct() {
         v[n0..].iter().sum::<f64>() / (v.len() - n0) as f64
     };
     let mdot = mean("Hot gas", "mass flow into the box");
-    assert!(rel(mdot, 2e-4) < 1e-6, "inlet mass flow {mdot} kg/s");
+    assert_rel_below(mdot, 2e-4, 1e-6, "inlet mass flow [kg/s]");
     for sp in ["CO2", "H2O"] {
         let y = mean("Hot gas", &format!("Y_{sp} of the gas"));
         let out = mean("Duct", &format!("{sp} mass flow out of the box"));
         assert!(y > 0.05 && y < 0.2, "Y_{sp} of the gas {y}");
-        assert!(rel(out, mdot * y) < 0.02, "{sp}: out of the box {out} kg/s vs injected {} kg/s", mdot * y);
+        assert_rel_below(out, mdot * y, 0.02, &format!("{sp}: out of the box vs injected"));
         let yp = last(&r, "Outlet probe", &format!("Y_{sp}"));
         assert!((0.0..=y).contains(&yp), "Y_{sp} at the probe {yp} outside 0 … {y}");
     }
@@ -85,8 +85,8 @@ fn inlet_species_and_heat_leave_the_duct() {
     let q_out = mean("Duct", "heat flow out of the box");
     // ṁ·c_p·ΔT ≈ 0.2 g/s × 1.1 kJ/(kg·K) × 307 K ≈ 68 W
     assert!((50.0..90.0).contains(&q_in), "sensible heat flow into the box {q_in} W");
-    assert!(rel(q_out, q_in) < 0.02, "heat out of the box {q_out} W vs in {q_in} W");
+    assert_rel_below(q_out, q_in, 0.02, "heat out of the box vs in");
     // the gas temperature is the given one; the air-equivalent temperature is above it (c_p of the mixture > c_p of air)
-    assert!(rel(last(&r, "Hot gas", "gas temperature"), 600.0) < 0.01);
+    assert_rel_below(last(&r, "Hot gas", "gas temperature"), 600.0, 0.01, "gas temperature of the hot gas");
     assert!(last(&r, "Hot gas", "equivalent temperature") > 600.0);
 }

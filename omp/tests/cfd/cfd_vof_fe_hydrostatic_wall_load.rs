@@ -22,11 +22,11 @@ fn vof_hydrostatic_load_on_fe_slab() {
     let n_last = fy.len();
     let tail = &fy[n_last - n_last / 5..];
     let mean = tail.iter().sum::<f64>() / tail.len() as f64;
-    assert!(rel(mean, -f_exact) < 0.06, "wall pressure force y = {mean:.3} N vs −ρ g h A = {:.3} N", -f_exact);
+    assert_rel_below(mean, -f_exact, 0.06, "wall pressure force y vs −ρ g h A");
     let pmax = last(&r, "Slab flow", "max. wall pressure");
-    assert!(rel(pmax, p_exact) < 0.08, "peak wall pressure {pmax:.1} Pa vs ρ g h = {p_exact:.1} Pa");
+    assert_rel_below(pmax, p_exact, 0.08, "peak wall pressure vs ρ g h");
     let ry = channel(&r, "Base support", "reaction Fy");
     let tail = &ry[ry.len() - ry.len() / 5..];
     let reaction = tail.iter().sum::<f64>() / tail.len() as f64;
-    assert!(rel(reaction, f_exact) < 0.10, "support reaction Fy = {reaction:.3} N vs ρ g h A = {f_exact:.3} N");
+    assert_rel_below(reaction, f_exact, 0.10, "support reaction Fy vs ρ g h A");
 }

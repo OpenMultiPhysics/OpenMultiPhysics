@@ -70,5 +70,5 @@ fn fs_laplace_droplet() {
 
     let dp_meas = last(&r, "Center", "gauge pressure");
     let dp_exact = sigma / rad;
-    assert!(rel(dp_meas, dp_exact) < 0.05, "Laplace Δp = {dp_meas:.4} Pa vs σ/R = {dp_exact:.4} Pa");
+    assert_rel_below(dp_meas, dp_exact, 0.05, "Laplace Δp vs σ/R");
 }

@@ -71,7 +71,7 @@ fn conduction_from_a_cylinder_in_a_square() {
     let q_mean = q[n0..].iter().sum::<f64>() / (q.len() - n0) as f64;
     let q_exact = 2.0 * std::f64::consts::PI * K * DT / (1.08 * W / D).ln();
     assert!(q_mean > 0.0, "heat must flow out of the warm cylinder: {q_mean} W");
-    assert!(rel(q_mean, q_exact) < 0.08, "heat flow {q_mean} W/m vs shape factor {q_exact} W/m");
+    assert_rel_below(q_mean, q_exact, 0.08, "heat flow [W/m] vs shape factor");
     // steady over the last two seconds
-    assert!(rel(q[q.len() - 1], q_mean) < 0.01, "not steady: {} vs mean {q_mean}", q[q.len() - 1]);
+    assert_rel_below(q[q.len() - 1], q_mean, 0.01, "steady heat flow vs mean");
 }

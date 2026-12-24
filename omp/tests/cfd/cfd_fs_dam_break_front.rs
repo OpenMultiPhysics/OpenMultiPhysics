@@ -108,7 +108,7 @@ fn fs_dam_break_front() {
         let t_target = tau_target / scale_t;
         let x_a = front_over_a(t_target);
         assert!(x_a > prev_x, "dam break front must advance monotonically at τ={tau_target}: {x_a:.3} <= {prev_x:.3}");
-        assert!(rel(x_a, ref_x) < 0.12, "dam break at τ={tau_target}: X/a = {x_a:.3} vs Martin & Moyce {ref_x:.3}");
+        assert_rel_below(x_a, ref_x, 0.12, &format!("dam break at τ={tau_target}: X/a vs Martin & Moyce"));
         prev_x = x_a;
     }
 }

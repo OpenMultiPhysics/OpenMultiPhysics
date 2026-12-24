@@ -129,7 +129,7 @@ fn cfd_spray_two_way_evap_mass_cooling_and_momentum() {
     // Step-halving consistency on evaporated mass & heat content
     let m_evap_fine = last(&r2_fine, "Spray", "evaporated mass");
     let hc_fine = last(&r2_fine, "Chamber", "heat content of the fluid");
-    assert!(rel(m_evap, m_evap_fine) < 0.05, "evaporated mass step-halving: {m_evap:e} vs {m_evap_fine:e}");
+    assert_rel_below(m_evap, m_evap_fine, 0.05, "evaporated mass step-halving");
     assert!(
         (hc_2way - hc_fine).abs() < 0.1 * (hc_1way - hc_fine).abs().max(1e-6),
         "cooling step-halving mismatch: {hc_2way} vs {hc_fine}"

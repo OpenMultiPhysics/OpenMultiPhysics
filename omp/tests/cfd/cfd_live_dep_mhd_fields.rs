@@ -165,7 +165,7 @@ fn live_mag_domain_b_field_drives_hartmann_mhd_braking() {
     let by_low = last(&r_low, "Channel", "MHD B y");
     let by_high = last(&r_high_f, "Channel", "MHD B y");
     assert!(by_low.abs() > 0.05, "expected nonzero sampled B_y from magnetics domain, got {by_low}");
-    assert!(rel(by_high, 8.0 * by_low) < 0.02, "B_y did not scale 8x with coil current: {by_high} vs 8*{by_low}");
+    assert_rel_below(by_high, 8.0 * by_low, 0.02, "B_y scaling with coil current: high vs 8 x low");
 
     let u_low = last(&r_low, "CenterProbe", "velocity x");
     let u_high_c = last(&r_high_c, "CenterProbe", "velocity x");
@@ -188,16 +188,17 @@ fn live_mag_domain_b_field_drives_hartmann_mhd_braking() {
     let ratio_sim = u_high_f / u_low;
     measure("hartmann_centre_velocity_ratio", ratio_sim, ratio_ref);
     // Observed +0.15 % (the 26-row lattice channel against the series); 0.5 %.
-    assert!(
-        rel(ratio_sim, ratio_ref) < 0.005,
-        "centre velocity ratio u(800 A)/u(100 A) = {ratio_sim:.4} vs transient Lorentz-damped channel flow {ratio_ref:.4} \
-         (B_y {by_low:.4} T and {by_high:.4} T)"
+    assert_rel_below(
+        ratio_sim,
+        ratio_ref,
+        0.005,
+        &format!("u(800 A)/u(100 A) vs Lorentz-damped channel flow (B_y {by_low:.4} T, {by_high:.4} T)"),
     );
     assert!(
         u_high_f < 0.35 * u_low,
         "8x live B must strongly brake Hartmann flow: u(800A)={u_high_f:.5} vs u(100A)={u_low:.5}"
     );
-    assert!(rel(u_high_c, u_high_f) < 0.02, "MHD step halving check: {u_high_c:.6} vs {u_high_f:.6}");
+    assert_rel_below(u_high_c, u_high_f, 0.02, "MHD step halving check");
 }
 
 fn build_live_dep_case(v_tip: f64, dt: f64) -> Project {
@@ -305,9 +306,11 @@ fn live_electro_fe_drives_dep_particle_drift() {
     let ratio = dx2_f / dx1;
     measure("dep_drift_ratio_600v_300v", ratio, 4.0);
     measure("dep_drift_300v", dx1, f64::NAN);
-    assert!(
-        rel(ratio, 4.0) < 0.015,
-        "doubling electrode voltage should scale DEP drift 4x (V^2, 1.5 %): dx(600V)/dx(300V) = {ratio:.3} ({dx2_f:e} vs {dx1:e})"
+    assert_rel_below(
+        ratio,
+        4.0,
+        0.015,
+        &format!("doubling voltage scales DEP drift 4x (V^2): dx(600V)/dx(300V) (dx2 = {dx2_f:e}, dx1 = {dx1:e})"),
     );
-    assert!(rel(dx2_c, dx2_f) < 0.05, "live DEP step-halving check: {dx2_c:e} vs {dx2_f:e}");
+    assert_rel_below(dx2_c, dx2_f, 0.05, "live DEP step-halving check");
 }

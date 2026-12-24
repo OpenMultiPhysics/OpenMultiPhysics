@@ -132,10 +132,15 @@ fn every_eroding_wall_face_takes_the_finnie_impact_of_a_parcel_flying_at_it() {
         let vol = last(&r, "Shot", "eroded volume");
         measure(&format!("erosion_{option}_volume"), vol, v_one);
         // 1 %: -0.57 % observed on every face (the drag slows the parcel before the wall)
-        assert!(rel(vol, v_one) < 0.01, "{option}: eroded volume {vol:e} m³ vs m v² cos²α/(6 p ψ) = {v_one:e} m³");
+        assert_rel_below(vol, v_one, 0.01, &format!("{option}: eroded volume vs m v² cos²α/(6 p ψ)"));
         assert!(vol < v_one, "{option}: the drag slows the parcel, so the volume must lie below {v_one:e}, got {vol:e}");
         assert!(last(&r, "Shot", "peak erosion depth") > 0.0, "{option}: no erosion depth on the face");
-        assert!(rel(last(&r, "Shot", "wall impacts"), 1.0) < 0.5, "{option}: the sticking parcel hits once");
+        assert_rel_below(
+            last(&r, "Shot", "wall impacts"),
+            1.0,
+            0.5,
+            &format!("{option}: the sticking parcel hits once"),
+        );
         // the same flight with the default eroding wall (y-) erodes nothing: the face really is the option
         let control = run(&steel_shot("y− face (lower y)", c, v), 0);
         let vol0 = last(&control, "Shot", "eroded volume");
@@ -531,12 +536,12 @@ fn cantera_calibrated_one_step_reaction_conserves_species_mass_and_heat() {
         (mean("H2 burned"), mean("H2 mass flow out of the box"), mean("H2O mass flow out of the box"));
     // rate-independent balances: every kg of H2 burned removes 1 kg of H2 from the flow and adds 8.936 kg of H2O
     // (18.015 / 2.016); heat release = mdot Y_H2 q X with 12.74 W per unit conversion (3.72e-4 kg/s x 2.806e-4 x 122 MJ/kg)
-    assert!(rel(-h2_out, burned) < 0.02, "net H2 out of the box {h2_out} kg/s vs burned {burned} kg/s");
-    assert!(rel(h2o_out, 8.936 * burned) < 0.02, "H2O out {h2o_out} kg/s vs 8.936 x burned {burned} kg/s");
+    assert_rel_below(-h2_out, burned, 0.02, "net H2 out of the box vs burned");
+    assert_rel_below(h2o_out, 8.936 * burned, 0.02, &format!("H2O out vs 8.936 x burned ({burned} kg/s)"));
     let q_release = mean("heat release rate");
-    assert!(rel(q_release, 12.74 * x) < 0.01, "heat release {q_release} W vs 12.74 W x conversion = {} W", 12.74 * x);
+    assert_rel_below(q_release, 12.74 * x, 0.01, "heat release vs 12.74 W x conversion");
     let q_out = mean("heat flow out of the box");
-    assert!(rel(q_out, q_release) < 0.01, "heat out of the box {q_out} W vs heat release {q_release} W");
+    assert_rel_below(q_out, q_release, 0.01, "heat out of the box vs heat release");
 }
 
 const I_FRAME: f64 = 0.01;
@@ -619,8 +624,8 @@ fn clockwise_rotor_gives_the_same_loads_and_the_opposite_yaw_reaction() {
     // other way round
     assert!(w_ccw < 0.0 && w_cw > 0.0, "yaw rates: counter-clockwise {w_ccw} rad/s, clockwise {w_cw} rad/s");
     let expect = q_cw[1..].iter().map(|q| q.abs()).sum::<f64>() * dt / I_FRAME;
-    assert!(rel(w_cw, expect) < 0.05, "clockwise yaw rate {w_cw} rad/s vs ∫|Q| dt / I_zz = {expect} rad/s");
-    assert!(rel(w_cw.abs(), w_ccw.abs()) < 1e-5, "yaw rate magnitudes: {w_cw} vs {w_ccw} rad/s");
+    assert_rel_below(w_cw, expect, 0.05, "clockwise yaw rate vs ∫|Q| dt / I_zz");
+    assert_rel_below(w_cw.abs(), w_ccw.abs(), 1e-5, "yaw rate magnitudes");
 }
 
 #[test]
@@ -652,8 +657,8 @@ fn resolved_blade_rotor_models_obey_the_rotor_identities_and_differ_from_the_act
         measure(&format!("{option}_torque_over_disk"), q / q_disk, f64::NAN);
         assert!(t > 0.0 && q > 0.0, "{option}: thrust {t} N and torque {q} N·m must be positive for a loaded propeller");
         // prescribed speed and power = torque x speed
-        assert!(rel(last(&r, "Propeller", "speed"), rpm) < 1e-3, "{option}: speed {} rpm", last(&r, "Propeller", "speed"));
-        assert!(rel(pw, q * omega) < 0.02, "{option}: power {pw} W vs torque x omega = {} W", q * omega);
+        assert_rel_below(last(&r, "Propeller", "speed"), rpm, 1e-3, &format!("{option}: speed [rpm]"));
+        assert_rel_below(pw, q * omega, 0.02, &format!("{option}: power vs torque x omega"));
         // figure of merit by its definition, and the momentum-theory bound FM <= 1 (no rotor beats the ideal one)
         let (tl, pl, fml) =
             (last(&r, "Propeller", "thrust"), last(&r, "Propeller", "power"), last(&r, "Propeller", "figure of merit"));
@@ -747,7 +752,7 @@ fn parabolic_inlet_on_every_axis_and_the_lattice_and_storage_options_give_one_du
     }
     // the three axes of a cubic lattice are equivalent: identical speed (observed 2.17508e-1 m/s on each, 1e-7 apart)
     for k in 1..3 {
-        assert!(rel(speeds[k], speeds[0]) < 1e-4, "axis {k}: speed {} m/s against the x-axis duct {}", speeds[k], speeds[0]);
+        assert_rel_below(speeds[k], speeds[0], 1e-4, &format!("axis {k}: speed against the x-axis duct"));
     }
     // the D3Q27 stencil and the 16-bit shifted storage (FP16S) change the result by the lattice and rounding error only:
     // observed 1.2e-4 (D3Q27) and 1.8e-4 (FP16S, rounding 2^-11 = 4.9e-4 of the distribution deviations), bound 2e-3
@@ -760,7 +765,7 @@ fn parabolic_inlet_on_every_axis_and_the_lattice_and_storage_options_give_one_du
         assert_eq!(kind, "cfd_domain");
         let s = speed(&parabolic_duct(inlet, 0, &[(key, ch(option))]));
         measure(&format!("duct_centre_speed_{key}_{option}"), s, speeds[0]);
-        assert!(rel(s, speeds[0]) < 2e-3, "{key} = {option}: speed {s} m/s against the D3Q19 FP32 duct {}", speeds[0]);
+        assert_rel_below(s, speeds[0], 2e-3, &format!("{key} = {option}: speed against the D3Q19 FP32 duct"));
     }
 }
 

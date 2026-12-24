@@ -63,7 +63,7 @@ fn motor_drives_rotor_to_torque_balance() {
     let r = run(&p, 0);
     let (w, q, i) = (last(&r, "Rotor", "speed"), last(&r, "Prop", "torque"), last(&r, "Current", "current"));
     assert!(w > 300.0, "the rotor did not spin up: {w} rad/s");
-    assert!(rel(K * i, q) < 0.03, "motor torque k·i = {} vs rotor torque {q}", K * i);
-    assert!(rel(i, (V - K * w) / R) < 0.03, "current {i} vs (V − k·ω)/R = {}", (V - K * w) / R);
-    assert!(rel(V * i, q * w + R * i * i) < 0.03, "V·i = {} vs Q·ω + R·i² = {}", V * i, q * w + R * i * i);
+    assert_rel_below(K * i, q, 0.03, "motor torque k·i vs rotor torque");
+    assert_rel_below(i, (V - K * w) / R, 0.03, "current(V − k·ω)/R");
+    assert_rel_below(V * i, q * w + R * i * i, 0.03, "V·i vs Q·ω + R·i²");
 }

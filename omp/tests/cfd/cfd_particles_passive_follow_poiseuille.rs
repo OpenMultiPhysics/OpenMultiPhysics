@@ -110,10 +110,7 @@ fn particles_passive_follow_poiseuille() {
 
     let u_center_exact = 1.5 * U_MEAN;
     let u_center = last(&r_ctrl, "CenterProbe", "velocity x");
-    assert!(
-        rel(u_center, u_center_exact) < 0.05,
-        "centerline velocity vx = {u_center:.6} m/s vs analytical 1.5·U_mean = {u_center_exact:.6} m/s"
-    );
+    assert_rel_below(u_center, u_center_exact, 0.05, "centerline velocity vx vs analytical 1.5·U_mean");
 
     let y_bot = -0.5 * H_EFF;
     for (name, y) in [("P_center", 0.0), ("P_mid", 0.006), ("P_near", -0.008)] {
@@ -122,9 +119,9 @@ fn particles_passive_follow_poiseuille() {
         let vx = last(&r_part, name, "mean vx");
         let y_end = last(&r_part, name, "mean y");
         assert!((y_end - y).abs() < 1.0e-5, "{name} drifted vertically: {y_end} vs {y}");
-        assert!(rel(vx, u_exact) < 0.03, "{name} at y={y}: vx={vx:.6} m/s vs analytical parabolic={u_exact:.6} m/s");
+        assert_rel_below(vx, u_exact, 0.03, &format!("{name} at y={y}: vx vs analytical parabolic"));
     }
 
     let u_part = last(&r_part, "CenterProbe", "velocity x");
-    assert!(rel(u_part, u_center) < 1.0e-6, "passive tracers perturbed fluid velocity: {u_part:.8} vs {u_center:.8}");
+    assert_rel_below(u_part, u_center, 1.0e-6, "passive tracers perturbed fluid velocity");
 }

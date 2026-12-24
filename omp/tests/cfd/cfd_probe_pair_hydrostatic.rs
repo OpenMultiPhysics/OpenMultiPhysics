@@ -89,11 +89,7 @@ fn probe_pair_free_surface_counts_hydrostatics_once() {
     let dp_exact = rho * g * 0.11;
     let dp_pair = last(&r, "Bottom", "pressure difference");
     let dp_gauge = last(&r, "Bottom", "gauge pressure") - last(&r, "Top", "gauge pressure");
-    assert!(
-        rel(dp_pair, dp_exact) < 0.05,
-        "probe-pair Δp = {dp_pair:.1} Pa vs ρ·g·Δy = {dp_exact:.1} Pa (double count: {:.1} Pa)",
-        2.0 * dp_exact
-    );
+    assert_rel_below(dp_pair, dp_exact, 0.05, "probe-pair Δp vs ρ·g·Δy");
     assert!(
         (dp_pair - dp_gauge).abs() < 1e-6 * dp_exact.max(1.0) + 1e-3,
         "probe-pair Δp {dp_pair:.3} Pa differs from the gauge-pressure difference {dp_gauge:.3} Pa"

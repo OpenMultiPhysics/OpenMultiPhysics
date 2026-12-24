@@ -65,5 +65,5 @@ fn rotor_noise_matches_gutin() {
     assert!((last(&r, "Prop", "tonal OASPL") - bpf1).abs() < 0.5);
     // static thrust: η = T·V/P = 0 by definition, power loading T/P
     assert!(last(&r, "Prop", "propulsive efficiency").abs() < 1e-3);
-    assert!(rel(last(&r, "Prop", "power loading"), t / power) < 1e-6);
+    assert_rel_below(last(&r, "Prop", "power loading"), t / power, 1e-6, "power loading vs thrust / power");
 }

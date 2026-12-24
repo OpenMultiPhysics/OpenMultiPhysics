@@ -38,12 +38,12 @@ fn actuator_disk_inflow_matches_momentum_theory() {
     // shaft power is the torque times the angular speed (6000 rpm)
     let omega = 6000.0 * 2.0 * std::f64::consts::PI / 60.0;
     measure("power_vs_torque_omega", pw, q * omega);
-    assert!(rel(pw, q * omega) < 1e-6, "shaft power {pw:.3} W vs torque x omega {:.3} W", q * omega);
-    assert!(rel(v_in, v_mt) < 0.12, "disk inflow {v_in:.4} m/s vs momentum theory {v_mt:.4} m/s");
+    assert_rel_below(pw, q * omega, 1e-6, "shaft power vs torque x omega");
+    assert_rel_below(v_in, v_mt, 0.12, "disk inflow vs momentum theory");
     let fm = last(&r, "Prop", "figure of merit");
     measure("figure_of_merit", fm, f64::NAN);
     let fm_def = t.powf(1.5) / (pw * (2.0 * 1.204 * area).sqrt());
-    assert!(rel(fm, fm_def) < 1e-3, "figure of merit {fm:.4} vs definition {fm_def:.4}");
+    assert_rel_below(fm, fm_def, 1e-3, "figure of merit vs definition");
     assert!((0.58..0.75).contains(&fm), "figure of merit {fm:.4} outside [0.58, 0.75]");
     // the slipstream leaves against the thrust axis (+x): air moves towards −x behind the disk
     assert!(last(&r, "Slipstream probe", "velocity x") < -4.0);

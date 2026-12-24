@@ -114,6 +114,6 @@ fn particle_set_viz_carries_the_physical_diameter_and_density() {
     let s = &sets[0];
     assert_eq!(s.comp, "Sphere");
     assert!(s.coupled, "two-way coupled set");
-    assert!(rel(s.diameter, d_p) < 1e-12, "diameter {} vs {d_p}", s.diameter);
-    assert!(rel(s.density, rho_p) < 1e-12, "density {} vs {rho_p}", s.density);
+    assert_rel_below(s.diameter, d_p, 1e-12, "diameter");
+    assert_rel_below(s.density, rho_p, 1e-12, "density");
 }

@@ -103,7 +103,7 @@ mod merged_cfd_spray_d2_law_hot_pressurised_gas {
     // evaporation age must equal the closed form to 1e-3 (the step is `dt_max = 0.1 ms`, 0.7 % of the lifetime).
     // The complementary low-pressure, ambient-temperature case is `cfd_spray_d2_law_lifetime`.
 
-    use crate::common::{measure, rel};
+    use crate::common::{assert_rel_below, measure};
 
     #[test]
     fn droplet_lifetime_in_hot_pressurised_gas_follows_the_d2_law() {
@@ -143,6 +143,6 @@ mod merged_cfd_spray_d2_law_hot_pressurised_gas {
         assert_eq!(sres.droplets[0].fate, omp::cfd::spray::Fate::Evaporated);
         let age = sres.droplets[0].age;
         measure("droplet_lifetime_s", age, t_life_exact);
-        assert!(rel(age, t_life_exact) < 1e-3, "droplet lifetime {age} s vs d2-law {t_life_exact} s");
+        assert_rel_below(age, t_life_exact, 1e-3, "droplet lifetime vs d2-law");
     }
 }

@@ -153,8 +153,10 @@ fn fs_capillary_wave() {
     let zeta = 2.0 * nu * k_wave * k_wave / omega_0;
     let omega_d = omega_0 * (1.0 - zeta * zeta).sqrt();
     let omega_p = prosperetti_omega(omega_0, nu, k_wave);
-    assert!(
-        rel(omega_meas, omega_p) < 0.04,
-        "capillary wave ω = {omega_meas:.4} rad/s vs Prosperetti viscous ω_p = {omega_p:.4} rad/s (Lamb ω_d = {omega_d:.4}, ω₀ = {omega_0:.4}, ζ = {zeta:.4})"
+    assert_rel_below(
+        omega_meas,
+        omega_p,
+        0.04,
+        &format!("capillary wave ω vs Prosperetti ω_p (Lamb ω_d = {omega_d:.4}, ω₀ = {omega_0:.4}, ζ = {zeta:.4})"),
     );
 }

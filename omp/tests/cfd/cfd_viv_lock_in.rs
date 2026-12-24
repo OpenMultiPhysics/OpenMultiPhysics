@@ -39,6 +39,6 @@ fn spring_mounted_cylinder_locks_in() {
     measure("viv_frequency_ratio", f / f_n, 1.0);
     measure("viv_mean_cd", cd_mean, 2.2);
     assert!((0.40..0.62).contains(&(amp / d)), "amplitude A/D = {}", amp / d);
-    assert!(rel(f, f_n) < 0.02, "oscillation frequency {f} Hz vs natural frequency {f_n} Hz");
+    assert_rel_below(f, f_n, 0.02, "oscillation frequency vs natural frequency");
     assert!(cd_mean > 1.8, "mean drag coefficient {cd_mean} (fixed cylinder ≈ 1.45)");
 }

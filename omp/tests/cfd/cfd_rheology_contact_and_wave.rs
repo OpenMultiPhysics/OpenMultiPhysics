@@ -300,32 +300,16 @@ fn rheology_contact_angle_wave_maker_and_vof_floating_body() {
     // U_cl = 1.5·U_mean, u(H_eff/4) = 0.75·U_cl, Δp = 12·μ₀·U_mean·Δx / H_eff² (Δx = 0.20 m)
     let u_cl_exact = 1.5 * DUCT_U_MEAN;
     let dp_exact = 12.0 * DUCT_RHO * DUCT_NU0 * DUCT_U_MEAN * 0.20 / (DUCT_H_EFF * DUCT_H_EFF);
-    assert!(
-        rel(u_newt, u_cl_exact) < 0.05,
-        "Newtonian centerline speed {u_newt:.4} m/s vs analytical 1.5·U_mean = {u_cl_exact:.4} m/s"
-    );
-    assert!(
-        rel(u_mid_newt, 0.75 * u_cl_exact) < 0.05,
-        "Newtonian parabolic u(H_eff/4) = {u_mid_newt:.4} m/s vs analytical {:.4} m/s",
-        0.75 * u_cl_exact
-    );
-    assert!(
-        rel(dp_newt, dp_exact) < 0.05,
-        "Newtonian duct Δp = {dp_newt:.4} Pa vs analytical 12·μ·U_mean·Δx/H² = {dp_exact:.4} Pa"
-    );
+    assert_rel_below(u_newt, u_cl_exact, 0.05, "Newtonian centerline speed vs analytical 1.5·U_mean");
+    assert_rel_below(u_mid_newt, 0.75 * u_cl_exact, 0.05, "Newtonian parabolic u(H_eff/4) vs analytical");
+    assert_rel_below(dp_newt, dp_exact, 0.05, "Newtonian duct Δp vs analytical 12·μ·U_mean·Δx/H²");
 
     // Under the same imposed driving gradient Δp_0 / L, Carreau–Yasuda shear-thins:
     // Δp across the probe span stays equal to dp_exact while centerline speed jumps to the exact 1D CY solution.
     let dp_dx = 12.0 * DUCT_RHO * DUCT_NU0 * DUCT_U_MEAN / (DUCT_H_EFF * DUCT_H_EFF);
     let u_cy_exact = carreau_yasuda_poiseuille_centerline(dp_dx);
-    assert!(
-        rel(dp_cy, dp_exact) < 0.05,
-        "Carreau-Yasuda duct Δp = {dp_cy:.4} Pa vs imposed gradient drop {dp_exact:.4} Pa"
-    );
-    assert!(
-        rel(u_cy, u_cy_exact) < 0.08,
-        "Carreau-Yasuda centerline speed {u_cy:.4} m/s vs exact 1D CY Poiseuille {u_cy_exact:.4} m/s"
-    );
+    assert_rel_below(dp_cy, dp_exact, 0.05, "Carreau-Yasuda duct Δp vs imposed gradient drop");
+    assert_rel_below(u_cy, u_cy_exact, 0.08, "Carreau-Yasuda centerline speed vs exact 1D CY Poiseuille");
     assert!(
         u_cy > 2.5 * u_newt,
         "Carreau-Yasuda shear-thinning centerline speed {u_cy:.4} m/s should greatly exceed Newtonian {u_newt:.4} m/s"

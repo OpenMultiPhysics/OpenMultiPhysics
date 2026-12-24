@@ -158,8 +158,5 @@ fn frozen_flow_keeps_velocity_stationary_and_advances_thermal_field() {
     let dt_fr = t_end - 300.0;
     let dt_full = last(&r_full, "Wake", "temperature") - 300.0;
     // 5 % tolerance covers the small residual velocity relaxation after t_freeze = 0.6 s (~1.8·t_visc)
-    assert!(
-        rel(dt_fr, dt_full) < 0.05,
-        "frozen-flow wake warming ΔT = {dt_fr:.3} K vs unfrozen reference {dt_full:.3} K"
-    );
+    assert_rel_below(dt_fr, dt_full, 0.05, "frozen-flow wake warming ΔT vs unfrozen reference");
 }

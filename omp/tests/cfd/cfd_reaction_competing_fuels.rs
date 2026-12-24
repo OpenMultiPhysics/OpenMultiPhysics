@@ -75,26 +75,23 @@ fn competing_fuels_share_the_oxygen_independent_of_their_order() {
         assert!(b_ch4 > 0.0 && b_h2 > 0.0, "{dom}: both fuels burn (CH4 {b_ch4}, H2 {b_h2} kg/s)");
         let o2_used = 3.989 * b_ch4 + 7.936 * b_h2;
         // Danckwerts inflow: the face supplies the convected O2 only, also with the front next to it
-        assert!(
-            rel(o2_used, mdot * y_o2) < 0.02,
-            "{dom}: O2 burned {o2_used} kg/s vs convected ṁ·Y_O2 = {} kg/s",
-            mdot * y_o2
-        );
+        assert_rel_below(o2_used, mdot * y_o2, 0.02, &format!("{dom}: O2 burned vs convected ṁ·Y_O2"));
         let o2_out = mean(dom, "O2 mass flow out of the box");
-        assert!(rel(-o2_out, o2_used) < 0.02, "{dom}: net O2 out of the box {o2_out} kg/s vs burned {o2_used} kg/s");
+        assert_rel_below(-o2_out, o2_used, 0.02, &format!("{dom}: net O2 out of the box vs burned"));
         let h2o_out = mean(dom, "H2O mass flow out of the box");
-        assert!(
-            rel(h2o_out, 2.246 * b_ch4 + 8.936 * b_h2) < 0.02,
-            "{dom}: H2O out {h2o_out} kg/s vs {} kg/s",
-            2.246 * b_ch4 + 8.936 * b_h2
+        assert_rel_below(
+            h2o_out,
+            2.246 * b_ch4 + 8.936 * b_h2,
+            0.02,
+            &format!("{dom}: H2O out vs 2.246 × CH4 + 8.936 × H2 burned"),
         );
         let co2_out = mean(dom, "CO2 mass flow out of the box");
-        assert!(rel(co2_out, 2.743 * b_ch4) < 0.03, "{dom}: CO2 out {co2_out} kg/s vs 2.743 × CH4 burned {b_ch4} kg/s");
+        assert_rel_below(co2_out, 2.743 * b_ch4, 0.03, &format!("{dom}: CO2 out vs 2.743 × CH4 burned ({b_ch4} kg/s)"));
         let y_exit = last(&r, &format!("{dom} exit"), "Y_O2");
         assert!((0.0..1e-3 * y_o2).contains(&y_exit), "{dom}: Y_O2 at the exit {y_exit}");
         burned.push((b_ch4, b_h2));
     }
     let ((c1, h1), (c2, h2)) = (burned[0], burned[1]);
-    assert!(rel(c1, c2) < 2e-3, "CH4 burned depends on the order of the fuels: {c1} vs {c2} kg/s");
-    assert!(rel(h1, h2) < 2e-3, "H2 burned depends on the order of the fuels: {h1} vs {h2} kg/s");
+    assert_rel_below(c1, c2, 2e-3, "CH4 burned depends on the order of the fuels [kg/s]");
+    assert_rel_below(h1, h2, 2e-3, "H2 burned depends on the order of the fuels [kg/s]");
 }

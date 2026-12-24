@@ -72,20 +72,22 @@ fn hydrogen_burns_in_the_lattice_like_a_plug_flow_reactor() {
         let burned = mean(dom, "H2 burned");
         let h2_out = mean(dom, "H2 mass flow out of the box");
         let h2o_out = mean(dom, "H2O mass flow out of the box");
-        assert!(rel(-h2_out, burned) < 0.02, "{dom}: net H2 out of the box {h2_out} kg/s vs burned {burned} kg/s");
-        assert!(
-            rel(h2o_out, 8.936 * burned) < 0.02,
-            "{dom}: H2O out of the box {h2o_out} kg/s vs 8.936 × burned {burned} kg/s"
+        assert_rel_below(-h2_out, burned, 0.02, &format!("{dom}: net H2 out of the box vs burned"));
+        assert_rel_below(
+            h2o_out,
+            8.936 * burned,
+            0.02,
+            &format!("{dom}: H2O out of the box vs 8.936 × burned ({burned} kg/s)"),
         );
         // ṁ·Y_H2·q per unit conversion: 3.72·10⁻⁴ kg/s × 2.806·10⁻⁴ × 122.0 MJ/kg = 12.74 W
         let q = mean(dom, "heat release rate");
         let x = mean(dom, "H2 conversion");
-        assert!(rel(q, 12.74 * x) < 0.01, "{dom}: heat release {q} W vs ṁ·Y·X·q = {} W", 12.74 * x);
+        assert_rel_below(q, 12.74 * x, 0.01, &format!("{dom}: heat release vs ṁ·Y·X·q"));
     }
     let q_rel = mean("Adiabatic", "heat release rate");
     let q_out = mean("Adiabatic", "heat flow out of the box");
-    assert!(rel(q_out, q_rel) < 0.01, "heat out of the box {q_out} W vs heat release {q_rel} W");
-    assert!(rel(q_rel, 10.21) < 0.01, "heat release {q_rel} W vs 10.21 W");
+    assert_rel_below(q_out, q_rel, 0.01, "heat out of the box vs heat release");
+    assert_rel_below(q_rel, 10.21, 0.01, "heat release");
     // the mid probe, 99 mm from the inflow face: 1 − exp(−Da/2) = 0.405 burned (isothermal; replica 0.406, measured
     // 0.4067), 0.486 (adiabatic, ODE), +15.3 K (measured 765.33 K)
     let y0 = 2.806e-4;

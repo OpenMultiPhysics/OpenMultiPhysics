@@ -24,11 +24,11 @@ fn check_shedding(label: &str, r: &CaseResult, d: f64, u_inf: f64, t_start: f64,
     let per = period(&r.time[n0..], &lift[n0..], r.time[n0]);
     let st = d / (per * u_inf);
     measure(&format!("{}_strouhal", label.replace(' ', "_")), st, 0.167);
-    assert!(rel(st, 0.167) < st_tol, "{label} Strouhal number St = {st:.4} vs 0.167 (tolerance {st_tol})");
+    assert_rel_below(st, 0.167, st_tol, &format!("{label} Strouhal number St vs 0.167 (tolerance {st_tol})"));
     let cd = channel(r, "Cylinder", "drag coefficient C_d");
     let cd_mean = cd[n0..].iter().sum::<f64>() / (cd.len() - n0) as f64;
     measure(&format!("{}_mean_cd", label.replace(' ', "_")), cd_mean, 1.44);
-    assert!(rel(cd_mean, 1.44) < cd_tol, "{label} mean drag coefficient C_d = {cd_mean:.4} vs 1.44 (tolerance {cd_tol})");
+    assert_rel_below(cd_mean, 1.44, cd_tol, &format!("{label} mean drag coefficient C_d vs 1.44 (tolerance {cd_tol})"));
 }
 
 #[test]

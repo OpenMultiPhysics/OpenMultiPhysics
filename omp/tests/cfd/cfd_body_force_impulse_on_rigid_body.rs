@@ -63,5 +63,5 @@ fn body_force_impulse_equals_body_momentum() {
     assert!(vx > 0.0, "the cylinder must be pushed downstream: v_x = {vx} m/s");
     // the load of every step acts on the body during the next one
     let impulse: f64 = fx[1..].iter().sum::<f64>() * dt;
-    assert!(rel(M * vx, impulse) < 0.03, "m·v_x = {} N·s vs ∫F dt = {impulse} N·s", M * vx);
+    assert_rel_below(M * vx, impulse, 0.03, "m·v_x vs ∫F dt");
 }

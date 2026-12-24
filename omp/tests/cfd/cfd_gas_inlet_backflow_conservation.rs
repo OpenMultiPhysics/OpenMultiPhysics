@@ -136,12 +136,14 @@ fn cfd_gas_inlet_conserves_mass_and_enthalpy_across_backflow_reversal() {
     let dm_cfd_fwd = m_cfd[i_rev0] - m_cfd[0];
     assert!(dm_gas_fwd > 1.0e-5, "forward phase transferred too little gas mass: {dm_gas_fwd:.3e} kg");
     let dm_inlet_int: f64 = (1..=i_rev0).map(|k| mdot_in[k] * (r.time[k] - r.time[k - 1])).sum();
-    assert!(
-        rel(dm_cfd_fwd, dm_gas_fwd) < 0.05,
-        "forward mass mismatch: dM_cfd = {dm_cfd_fwd:.6e} kg vs dM_gas = {dm_gas_fwd:.6e} kg (int_mdot_in = {dm_inlet_int:.6e}, m_cfd0 = {:.6e}, m_cfd1 = {:.6e}, m_cfd_end = {:.6e})",
-        m_cfd[0],
-        m_cfd[1],
-        m_cfd[i_end],
+    assert_rel_below(
+        dm_cfd_fwd,
+        dm_gas_fwd,
+        0.05,
+        &format!(
+            "forward mass: dM_cfd vs dM_gas (int_mdot_in = {dm_inlet_int:.6e}; m_cfd = {:.6e}, {:.6e}, {:.6e})",
+            m_cfd[0], m_cfd[1], m_cfd[i_end]
+        ),
     );
     assert!(q_cfd[i_fwd] > 1.0, "forward phase transferred too little heat into CFD box: {} J", q_cfd[i_fwd]);
 

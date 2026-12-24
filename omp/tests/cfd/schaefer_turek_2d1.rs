@@ -157,9 +157,9 @@ fn schaefer_turek_2d1_fvm_solver() {
     // Unstructured Tri3 discretization (h = 25 mm, min_size = 2 mm on cylinder -> ~157 edges around circle):
     // Observed C_D -0.88 %, Δp -0.82 %, C_L -0.00084 (-7.96 % of the small asymmetry lift, 0.2 % of the drag); the
     // tolerances are 1.5 % on C_D and Δp and ±0.002 absolute on C_L, about twice the observed deviations.
-    assert!(rel(cd, CD_REF) < 0.015, "ST 2D-1 FVM C_D = {cd:.4} vs {CD_REF:.4} (rel {:.3e})", rel(cd, CD_REF));
+    assert_rel_below(cd, CD_REF, 0.015, "ST 2D-1 FVM C_D");
     assert!(cl > 0.0 && (cl - CL_REF).abs() < 0.002, "ST 2D-1 FVM C_L = {cl:.5} vs {CL_REF:.5}");
-    assert!(rel(dp, DP_REF) < 0.015, "ST 2D-1 FVM Δp = {dp:.5} vs {DP_REF:.5} (rel {:.3e})", rel(dp, DP_REF));
+    assert_rel_below(dp, DP_REF, 0.015, "ST 2D-1 FVM Δp");
     assert!(imb < 1e-10, "ST 2D-1 FVM mass imbalance {imb:.2e}");
 }
 
@@ -239,16 +239,18 @@ fn schaefer_turek_2d1_fvm_component() {
         U_MEAN * H
     );
     assert_eq!(conv, 1.0, "fvm_flow_2d did not converge");
-    assert!(rel(q_in, U_MEAN * H) < 1e-6, "inlet flow {q_in} vs {}", U_MEAN * H);
+    assert_rel_below(q_in, U_MEAN * H, 1e-6, "inlet flow");
     assert!(imb < 1e-10, "mass imbalance {imb:.2e}");
 
     // (1) Pressure difference between the front and the rear surface points of the cylinder, the benchmark quantity
     // (0.1175 Pa). This 13 000-cell component mesh (h = 25 mm, 5 mm on the cylinder, 63 elements around it) gives
     // 0.1136 Pa, -3.3 %; 6 % is about twice that.
     measure("component_dp_front_back_vs_benchmark", dp_cyl, DP_REF);
-    assert!(
-        rel(dp_cyl, DP_REF) < 0.06,
-        "front-rear pressure difference {dp_cyl:.5} Pa vs benchmark {DP_REF:.5} Pa (p_front {p_front:.5}, p_back {p_back:.5})"
+    assert_rel_below(
+        dp_cyl,
+        DP_REF,
+        0.06,
+        &format!("front-rear pressure difference vs benchmark (p_front {p_front:.5}, p_back {p_back:.5})"),
     );
 
     // (2) Momentum balance of the channel between the inlet and the outlet plane for the steady flow with equal
@@ -273,9 +275,11 @@ fn schaefer_turek_2d1_fvm_component() {
     let f_balance = dp_io * H - 2.0 * w_bottom;
     let f_d = CD_REF * RHO * U_MEAN * U_MEAN * D / 2.0;
     measure("component_momentum_balance_drag", f_balance, f_d);
-    assert!(
-        rel(f_balance, f_d) < 0.15,
-        "channel dp H - wall shear = {f_balance:.5} N/m vs benchmark drag {f_d:.5} N/m (dp_io {dp_io:.5} Pa, bottom wall shear {w_bottom:.5} N/m)"
+    assert_rel_below(
+        f_balance,
+        f_d,
+        0.15,
+        &format!("channel dp H - wall shear vs benchmark drag (dp_io {dp_io:.5} Pa, wall shear {w_bottom:.5} N/m)"),
     );
     // The wall shear exceeds the plane Poiseuille value 12 mu U L / H (blockage can only raise it).
     let w_plain = 12.0 * MU * U_MEAN * L / H;
@@ -374,14 +378,11 @@ fn schaefer_turek_2d1_lbm() {
     //    points and 5 mm off the axis);
     //  - delta p / C_D, which removes the approach speed: 13 % (observed -8.7 %, the probe offsets and staircase).
     assert!(u_center > 0.25 && u_center < 0.32, "centerline velocity 0.4 m upstream {u_center:.4} m/s");
-    assert!(rel(cd, CD_REF) < 0.10, "ST 2D-1 LBM C_D = {cd:.4} vs {CD_REF:.4} (channel value {cd_nom:.4})");
+    assert_rel_below(cd, CD_REF, 0.10, &format!("ST 2D-1 LBM C_D (channel value {cd_nom:.4})"));
     assert!((0.006..0.018).contains(&cl), "ST 2D-1 LBM C_L = {cl:.5} outside [0.006, 0.018] (ref {CL_REF:.5})");
-    assert!(rel(dp_raw, DP_REF) < 0.25, "ST 2D-1 LBM Δp = {dp_raw:.5} vs {DP_REF:.5}");
+    assert_rel_below(dp_raw, DP_REF, 0.25, "ST 2D-1 LBM Δp");
     let dp_over_cd = (dp_raw / q_ref) / cd;
     let dp_over_cd_ref = (DP_REF / q_ref) / CD_REF;
     measure("lbm_dp_over_cd", dp_over_cd, dp_over_cd_ref);
-    assert!(
-        rel(dp_over_cd, dp_over_cd_ref) < 0.13,
-        "ST 2D-1 LBM (Δp/q)/C_D = {dp_over_cd:.3} vs benchmark {dp_over_cd_ref:.3}"
-    );
+    assert_rel_below(dp_over_cd, dp_over_cd_ref, 0.13, "ST 2D-1 LBM (Δp/q)/C_D vs benchmark");
 }

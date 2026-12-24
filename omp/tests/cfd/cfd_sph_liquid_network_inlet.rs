@@ -99,10 +99,7 @@ fn sph_inlet_liquid_interface_balance_and_step_halving() {
     let dm_sph = *m_sph.last().unwrap() - m_sph[0];
 
     assert!(m_hyd > 0.01 && q_hyd > 1.0, "no hydraulic inflow into SPH inlet: m={m_hyd}, Q={q_hyd} L/min");
-    assert!(
-        rel(dm_sph, m_hyd) < 0.15,
-        "SPH liquid mass gain {dm_sph:.4} kg vs hydraulic delivered mass {m_hyd:.4} kg"
-    );
+    assert_rel_below(dm_sph, m_hyd, 0.15, "SPH liquid mass gain vs hydraulic delivered mass");
 
     // Submerged nozzle in tank sees higher back-pressure due to hydrostatic head ρgh and smaller inflow
     let pb_sub = last(&r_sub, "Jet", "hydraulic back-pressure");

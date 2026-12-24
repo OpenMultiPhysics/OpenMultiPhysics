@@ -72,29 +72,17 @@ fn rotor_shaft_torque_balance() {
     // power = torque × speed (rotor speed channel matches pre-step load evaluation), and tracks Chrono shaft speed within one step
     for k in 0..=k_end {
         let om = w_prop[k] * std::f64::consts::PI / 30.0;
-        assert!(
-            (pw[k] - q[k] * om).abs() <= 1e-6 * (1.0 + pw[k].abs()),
-            "t = {} s: power {} W vs Q·ω = {} W",
-            t[k],
-            pw[k],
-            q[k] * om
-        );
+        close(pw[k], q[k] * om, 1e-6 * (1.0 + pw[k].abs()), &format!("t = {} s: power vs Q·ω", t[k]));
         if k >= 1 {
-            assert!(
-                (w[k] - om).abs() <= (TORQUE / J) * p.study.dt * 1.1 + 1e-6 * (1.0 + w[k].abs()),
-                "t = {} s: shaft ω {} vs rotor ω {}",
-                t[k],
+            close(
                 w[k],
-                om
+                om,
+                (TORQUE / J) * p.study.dt * 1.1 + 1e-6 * (1.0 + w[k].abs()),
+                &format!("t = {} s: shaft ω vs rotor ω", t[k]),
             );
         }
     }
-    assert!(
-        rel(w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end]) < 1e-3,
-        "steady rotor ω {} vs shaft ω {}",
-        w_prop[k_end] * std::f64::consts::PI / 30.0,
-        w[k_end]
-    );
+    assert_rel_below(w_prop[k_end] * std::f64::consts::PI / 30.0, w[k_end], 1e-3, "steady rotor ω vs shaft ω");
     let trapz =
         |y: &dyn Fn(usize) -> f64| (1..=k_end).map(|k| 0.5 * (y(k) + y(k - 1)) * (t[k] - t[k - 1])).sum::<f64>();
     // angular impulse
@@ -119,5 +107,5 @@ fn rotor_shaft_torque_balance() {
     // steady torque balance over the last 0.4 s
     let n0 = t.iter().position(|x| *x >= 1.6).unwrap();
     let q_mean = q[n0..].iter().sum::<f64>() / (q.len() - n0) as f64;
-    assert!(rel(q_mean, TORQUE) < 0.03, "steady rotor torque {q_mean} N·m vs source torque {TORQUE} N·m");
+    assert_rel_below(q_mean, TORQUE, 0.03, "steady rotor torque vs source torque");
 }

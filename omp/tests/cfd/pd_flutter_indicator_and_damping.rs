@@ -8,7 +8,7 @@
 //! 3. Aero-elastic flutter damping ratio extraction (`LogDecrement` and `HilbertEnvelope`) on
 //!    offset modal/wing deflection series and interpolated critical flutter airspeed $U_f$.
 
-use crate::common::rel;
+use crate::common::assert_rel_below;
 use omp::cfd::geom;
 use omp::cfd::pd_flutter::*;
 use omp::cfd::viz::FieldFrame;
@@ -21,19 +21,15 @@ fn roots_and_scroll_ibm_geometry_volume_and_clearance() {
     let (area_2d, perim) = geom::poly_area_perimeter(&poly);
     let mesh = roots_lobe_mesh(&roots, 24).unwrap();
     let (vol_3d, _) = geom::volume_centroid(&mesh);
-    assert!(
-        rel(vol_3d, area_2d * roots.depth_m) < 1e-10,
-        "3D mesh volume {vol_3d} vs extruded area {}",
-        area_2d * roots.depth_m
-    );
+    assert_rel_below(vol_3d, area_2d * roots.depth_m, 1e-10, "3D mesh volume vs extruded area");
 
     let mk2 = roots_lobe_markers_2d(&roots, 24, 0.002).unwrap();
     let len_sum: f64 = mk2.area.iter().sum();
-    assert!(rel(len_sum, perim) < 1e-10, "marker perimeter {len_sum} vs {perim}");
+    assert_rel_below(len_sum, perim, 1e-10, "marker perimeter");
 
     let mk3 = roots_lobe_markers_3d(&roots, 24, 0.005).unwrap();
     let area_sum: f64 = mk3.area.iter().sum();
-    assert!(rel(area_sum, geom::area(&mesh)) < 1e-10, "3D marker area {area_sum} vs mesh area {}", geom::area(&mesh));
+    assert_rel_below(area_sum, geom::area(&mesh), 1e-10, "3D marker area vs mesh area");
 
     // Check conjugate clearance around a full 360° revolution
     for k in 0..16 {
@@ -56,9 +52,9 @@ fn roots_and_scroll_ibm_geometry_volume_and_clearance() {
     let (s_area, _) = geom::poly_area_perimeter(&spoly);
     let smesh = scroll_vane_mesh(&scroll, 120).unwrap();
     let (s_vol, _) = geom::volume_centroid(&smesh);
-    assert!(rel(s_vol, s_area * scroll.depth_m) < 1e-6, "scroll 3D volume {s_vol} vs {}", s_area * scroll.depth_m);
+    assert_rel_below(s_vol, s_area * scroll.depth_m, 1e-6, "scroll 3D volume");
     let smk3 = scroll_markers_3d(&scroll, 120, 0.003).unwrap();
-    assert!(rel(smk3.area.iter().sum::<f64>(), geom::area(&smesh)) < 1e-10);
+    assert_rel_below(smk3.area.iter().sum::<f64>(), geom::area(&smesh), 1e-10, "summed marker area vs mesh area");
 
     for k in 0..12 {
         let t = (k as f64) / 12.0;
@@ -145,11 +141,7 @@ fn flood_fill_pocket_pv_roots_and_polytropic_fieldframe() {
     // Analytic polytropic cycle work with clearance v_min -> W_poly(V_max) - W_rect(v_min) adjusted:
     // Exact work of path (v_min->v_max @ p1, v_max->v_c @ p*V^g=const, v_c->v_min @ p2):
     let w_exact = ideal_polytropic_pv_work_j(v_max, p1, p2, gamma) - (p2 - p1) * v_min;
-    assert!(
-        rel(diag.indicated_work_j, w_exact) < 0.025,
-        "polytropic p-V indicated={} vs exact {w_exact}",
-        diag.indicated_work_j
-    );
+    assert_rel_below(diag.indicated_work_j, w_exact, 0.025, "polytropic p-V indicated work vs exact");
 }
 
 #[test]

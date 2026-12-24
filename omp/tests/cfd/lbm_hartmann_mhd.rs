@@ -135,10 +135,7 @@ fn hartmann_mhd_velocity_profile_and_pressure_drop_ha5_and_ha10() {
 
         let u_mean_short = rows_short.iter().map(|&(_, u)| u).sum::<f64>() / (rows_short.len() as f64);
         let dpdx_short_pred = MU * ha * ha * u_mean_short / (L_HALF * L_HALF * (1.0 - ha.tanh() / ha));
-        assert!(
-            rel(dpdx_short_pred, dpdx_short) < 0.015,
-            "Ha={ha} E_z=0 dpdx mismatch: pred={dpdx_short_pred} vs {dpdx_short}"
-        );
+        assert_rel_below(dpdx_short_pred, dpdx_short, 0.015, &format!("Ha={ha} E_z=0 dpdx mismatch: pred"));
 
         // 2. Insulated side walls (wall_c = 0.0, net J_z = 0 -> Hartmann exact profile + pressure law)
         let u_mean_target = 0.04;
@@ -158,9 +155,6 @@ fn hartmann_mhd_velocity_profile_and_pressure_drop_ha5_and_ha10() {
 
         let u_mean_ins = rows_ins.iter().map(|&(_, u)| u).sum::<f64>() / (rows_ins.len() as f64);
         let (_, dpdx_from_sim_umean) = hartmann_channel_exact(0.0, L_HALF, ha, u_mean_ins, MU);
-        assert!(
-            rel(dpdx_from_sim_umean, dpdx_ins) < 0.025,
-            "Ha={ha} cw=0 dpdx mismatch: {dpdx_from_sim_umean} vs {dpdx_ins}"
-        );
+        assert_rel_below(dpdx_from_sim_umean, dpdx_ins, 0.025, &format!("Ha={ha} cw=0 dpdx mismatch"));
     }
 }

@@ -69,9 +69,6 @@ fn sphere_stokes_drag() {
         let n0 = drag.len() / 2;
         let f_mean = drag[n0..].iter().sum::<f64>() / (drag.len() - n0) as f64;
         measure(&format!("stokes_drag_{dim}"), f_mean, f_exact);
-        assert!(
-            rel(f_mean, f_exact) < tol,
-            "{dim} drag {f_mean} N vs 3πμDU·(1 + 3Re/16)·K = {f_exact} N (K = {k}, tol {tol})"
-        );
+        assert_rel_below(f_mean, f_exact, tol, &format!("{dim} drag vs 3πμDU·(1 + 3Re/16)·K (K = {k}, tol {tol})"));
     }
 }

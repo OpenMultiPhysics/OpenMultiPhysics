@@ -101,27 +101,24 @@ fn inlet_gas_network_mass_enthalpy_and_species_arrive_in_the_box() {
     };
     // what the network delivers
     let mdot = mean("Hot gas", "mass flow into the box");
-    assert!(rel(mdot, mdot_in) < 0.01, "mass flow into the box {mdot} kg/s vs injector {mdot_in} kg/s");
+    assert_rel_below(mdot, mdot_in, 0.01, "mass flow into the box vs injector");
     let tg = mean("Hot gas", "gas temperature");
-    assert!(rel(tg, t_gas) < 0.005, "gas temperature {tg} K vs {t_gas} K");
+    assert_rel_below(tg, t_gas, 0.005, "gas temperature");
     let mech = omp::gas::thermo::load("gri30.yaml", "").unwrap();
     let y = mech.y_of_x(x_gas).unwrap();
     let mix = mech.mix(&y);
     let q_expect = mdot_in * (mix.h(t_gas) - mix.h(t0));
     let q_in = mean("Hot gas", "sensible heat flow into the box");
     assert!(q_expect > 50.0 && q_expect < 90.0, "reference heat flow {q_expect} W");
-    assert!(
-        rel(q_in, q_expect) < 0.01,
-        "sensible heat flow into the box {q_in} W vs ṁ (h(600 K) − h(T0)) = {q_expect} W"
-    );
+    assert_rel_below(q_in, q_expect, 0.01, "sensible heat flow into the box vs ṁ (h(600 K) − h(T0))");
     let m_co2 = 44.009;
     let m_n2 = 28.0134;
     let y_co2 = 0.3 * m_co2 / (0.3 * m_co2 + 0.7 * m_n2);
     let y_got = mean("Hot gas", "Y_CO2 of the gas");
-    assert!(rel(y_got, y_co2) < 1e-3, "Y_CO2 of the gas {y_got} vs {y_co2}");
+    assert_rel_below(y_got, y_co2, 1e-3, "Y_CO2 of the gas");
     // what the lattice gives back through the outlet face
     let out = mean("Duct", "CO2 mass flow out of the box");
-    assert!(rel(out, mdot * y_got) < 0.02, "CO2 out of the box {out} kg/s vs ṁ·Y = {} kg/s", mdot * y_got);
+    assert_rel_below(out, mdot * y_got, 0.02, "CO2 out of the box vs ṁ·Y");
     let q_out = mean("Duct", "heat flow out of the box");
-    assert!(rel(q_out, q_in) < 0.02, "heat out of the box {q_out} W vs in {q_in} W");
+    assert_rel_below(q_out, q_in, 0.02, "heat out of the box vs in");
 }

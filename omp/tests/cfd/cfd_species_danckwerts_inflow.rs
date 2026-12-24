@@ -71,9 +71,11 @@ fn species_inflow_face_supplies_the_convected_flux_only() {
     };
     let y_in = 2.8055e-4;
     let burned = mean("Channel", "H2 burned");
-    assert!(
-        rel(burned, 4.133e-8) < 0.015,
-        "H2 burned {burned} kg/s vs ṁ·Y_in·X = 4.133e-8 kg/s (Dirichlet inflow: 5.66e-8)"
+    assert_rel_below(
+        burned,
+        4.133e-8,
+        0.015,
+        "H2 burned [kg/s] vs ṁ·Y_in·X = 4.133e-8 kg/s (Dirichlet inflow: 5.66e-8)",
     );
     let x = mean("Channel", "H2 conversion");
     assert!((x - 0.7919).abs() < 0.01, "conversion {x} vs Wehner–Wilhelm 0.7919");
@@ -86,5 +88,5 @@ fn species_inflow_face_supplies_the_convected_flux_only() {
     assert!((x_exit - 0.7919).abs() < 0.01, "exit conversion {x_exit} vs Wehner–Wilhelm 0.7919");
     // mass: what leaves = what enters − what burns
     let h2_out = mean("Channel", "H2 mass flow out of the box");
-    assert!(rel(-h2_out, burned) < 0.01, "net H2 out of the box {h2_out} kg/s vs burned {burned} kg/s");
+    assert_rel_below(-h2_out, burned, 0.01, "net H2 out of the box vs burned");
 }

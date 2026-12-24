@@ -113,17 +113,18 @@ fn porous_darcy_forchheimer_and_fan_curve() {
     let u_mean = 0.5 * (u_up + u_down);
     assert!(u_mean > 0.5, "porous channel flow stalled: u_up = {u_up:.4}, u_down = {u_down:.4} m/s");
     // Weakly compressible continuity across Δρ/ρ ≈ 1.3 %
-    assert!(rel(u_up, u_down) < 0.03, "plug channel continuity mismatch: u_up = {u_up:.4} vs u_down = {u_down:.4} m/s");
+    assert_rel_below(u_up, u_down, 0.03, "plug channel continuity mismatch: u_up vs u_down");
 
     let dp_meas = last(&r_df, "Up", "pressure difference");
     let dp_darcy = (RHO * NU / k_perm) * u_mean * l_porous;
     let dp_forch = RHO * c2 * u_mean * u_mean * l_porous;
     let dp_exact = dp_darcy + dp_forch;
     // 5 % tolerance covers ~1 % weak compressibility (Δρ/ρ ≈ Δp/(ρ·c_s²)) and finite-time settling
-    assert!(
-        rel(dp_meas, dp_exact) < 0.05,
-        "Darcy-Forchheimer Δp = {dp_meas:.4} Pa vs analytic {dp_exact:.4} Pa \
-         (Darcy {dp_darcy:.4} + Forchheimer {dp_forch:.4} Pa at U = {u_mean:.4} m/s)"
+    assert_rel_below(
+        dp_meas,
+        dp_exact,
+        0.05,
+        &format!("Darcy-Forchheimer Δp (Darcy {dp_darcy:.4} + Forch. {dp_forch:.4} Pa, U = {u_mean:.4} m/s)"),
     );
     assert!(
         dp_meas > 1.3 * dp_darcy,
@@ -149,9 +150,10 @@ fn porous_darcy_forchheimer_and_fan_curve() {
     let dp_rise_exact = fan_dp0 - fan_slope * u_fan * u_fan;
     assert!(dp_rise_meas > 0.0, "axial fan pressure rise must be positive: got {dp_rise_meas:.4} Pa");
     // 5 % tolerance covers ~2 % weak compressibility and 3-pass semi-implicit fan-slope solver
-    assert!(
-        rel(dp_rise_meas, dp_rise_exact) < 0.05,
-        "fan pressure rise Δp = {dp_rise_meas:.4} Pa vs curve Δp₀ − k_fan·U² = {dp_rise_exact:.4} Pa \
-         (U = {u_fan:.4} m/s)"
+    assert_rel_below(
+        dp_rise_meas,
+        dp_rise_exact,
+        0.05,
+        &format!("fan pressure rise Δp vs curve Δp₀ − k_fan·U² (U = {u_fan:.4} m/s)"),
     );
 }

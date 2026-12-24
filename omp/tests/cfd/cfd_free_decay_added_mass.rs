@@ -22,7 +22,7 @@ fn cylinder_free_decay_in_still_air() {
     let y = channel(&r, "Cylinder", "position y");
     let per = period(&r.time, &y, 0.5);
     let f_exp = 2.5 / (1.0f64 + 1.204 * std::f64::consts::PI * 0.005f64.powi(2) / 9.45e-4).sqrt();
-    assert!(rel(1.0 / per, f_exp) < 0.05, "frequency {} Hz, expected {f_exp} Hz", 1.0 / per);
+    assert_rel_below(1.0 / per, f_exp, 0.05, "frequency [Hz]");
     let amp = |a: f64, b: f64| {
         let v: Vec<f64> = r.time.iter().zip(&y).filter(|(t, _)| **t >= a && **t < b).map(|(_, v)| *v).collect();
         0.5 * (v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min))

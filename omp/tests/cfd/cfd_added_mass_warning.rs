@@ -34,7 +34,7 @@ fn added_mass_warning_follows_the_lattice_estimate() {
         r.log.iter().filter(|l| l.contains("added")).collect::<Vec<_>>()
     );
     let ratio = last(&r, "Cylinder flow", "added-mass ratio");
-    assert!(rel(ratio, 0.1) < 0.02, "added-mass ratio {ratio}, expected ρπR²/m = 0.1");
+    assert_rel_below(ratio, 0.1, 0.02, "added-mass ratio vs ρπR²/m");
     // light (mass ratio 0.3)
     let mut p = base();
     let cyl = p.components.iter().find(|c| c.name == "Cylinder").unwrap().id;

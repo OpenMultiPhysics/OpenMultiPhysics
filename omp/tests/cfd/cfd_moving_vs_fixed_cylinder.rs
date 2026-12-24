@@ -80,6 +80,6 @@ fn moving_and_fixed_cylinders_have_the_same_drag() {
     };
     let (fixed, moving, followed) = (cd("Fixed"), cd("Moving"), cd("Followed"));
     assert!((1.4..1.9).contains(&fixed), "fixed cylinder C_d {fixed}");
-    assert!(rel(moving, fixed) < 0.03, "moving cylinder C_d {moving} vs fixed {fixed}");
-    assert!(rel(followed, fixed) < 0.02, "followed cylinder C_d {followed} vs fixed {fixed}");
+    assert_rel_below(moving, fixed, 0.03, "moving cylinder C_d vs fixed");
+    assert_rel_below(followed, fixed, 0.02, "followed cylinder C_d vs fixed");
 }

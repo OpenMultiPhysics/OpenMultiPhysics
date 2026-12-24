@@ -110,9 +110,5 @@ fn particles_stokes_settling() {
     }
 
     let v_rel = vy - u_fy;
-    assert!(
-        rel(v_rel, -v_t) < 0.05,
-        "settling v_rel = {v_rel:.6e} m/s vs -V_t = {:.6e} m/s (vy={vy:.6e}, u_fy={u_fy:.6e})",
-        -v_t
-    );
+    assert_rel_below(v_rel, -v_t, 0.05, &format!("settling v_rel vs -V_t (vy={vy:.6e}, u_fy={u_fy:.6e})"));
 }

@@ -31,7 +31,19 @@
 //!    parabolic inlet / pressure outlet faces of the domain (the inlet profile is `4 U_m y (H - y) / H^2`, checked at
 //!    three points 10 mm inside the inlet), no-slip walls and the cylinder as a precise-wall body, at 20 and 40 cells
 //!    across the cylinder, verifying steady `C_D`, `C_L` and `Δp` with the benchmark's own normalisation. Observed at 40
-//!    cells/D: C_D 5.675 (+1.7 %), C_L 0.01062 (0.0 %), Δp 0.1187 Pa (+1.0 %).
+//!    cells/D with the lattice velocity 0.03: C_D 5.609 (+0.5 %), C_L 0.01058 (-0.4 %), Δp 0.1172 Pa (-0.3 %).
+//!
+//!    Lattice velocity and start-up ramp. The drag error of this weakly compressible lattice has a part that goes with
+//!    the square of the lattice velocity `u_lat` of the peak inflow speed (the lattice Mach number is 1.73 `u_lat`):
+//!      u_lat                  0.12      0.06      0.03      0.015
+//!      C_D error, 40 cells/D  +5.5 %    +1.5 %    +0.5 %    +0.3 %
+//!      C_D error, 60 cells/D                      +0.4 %    +0.2 %
+//!    so the +1.6 % that an earlier form of this test (u_lat 0.06) left at 40 and at 60 cells/D was the Mach number,
+//!    not the grid; extrapolated to u_lat = 0 the 60-cell result is +0.1 %. The test runs at 0.03 and checks the
+//!    difference to 0.06. A velocity inlet and a pressure outlet reflect sound, and the lowest acoustic mode of the
+//!    channel (a quarter wave, four transits of the length: 3 s at u_lat 0.06, 1.5 s at 0.03) is excited by a ramp
+//!    shorter than its period: with a 0.5 s ramp the drag still oscillated by 0.6 % (u_lat 0.06) after 30 s. With the
+//!    3 s ramp used here the last eight outputs agree to 0.01 %, and the values are their mean.
 //!
 //!    Where the former -10.5 % came from. The test used to drive the channel with a uniform inflow of 0.2 m/s through
 //!    far-field faces and a 1.6 m entry section. That inflow carries the right mean velocity but is not the benchmark's
@@ -307,8 +319,9 @@ struct StLbm {
 
 /// Benchmark 2D-1 on the lattice: the exact channel (2.2 m × 0.41 m, cylinder 0.2 m from the inlet and 5 mm below the
 /// centerline), the parabolic inlet / pressure outlet faces of the domain (`u_inf` is the mean velocity 0.2 m/s, the
-/// profile peaks at 1.5 times that) and no-slip walls, 30 s of flow (the drag has settled to 0.1 % by then).
-fn st_lbm_run(cells_per_h: usize) -> StLbm {
+/// profile peaks at 1.5 times that) and no-slip walls, 30 s of flow with a 3 s ramp; the results are the means of
+/// the last eight outputs (23 to 30 s). `u_lat` is the lattice velocity of the peak inflow speed.
+fn st_lbm_run(cells_per_h: usize, u_lat: f64) -> StLbm {
     let dx = H / cells_per_h as f64;
     let (l_up, l_down) = (CX, L - CX);
     let lx = l_up + l_down;
@@ -334,8 +347,8 @@ fn st_lbm_run(cells_per_h: usize) -> StLbm {
             ("bc_x", ch("Parabolic inlet / pressure outlet")),
             ("bc_y", ch("No-slip walls")),
             ("u_ref", n(1.5 * U_MEAN)),
-            ("u_lat", n(0.06)),
-            ("t_ramp", n(0.5)),
+            ("u_lat", n(u_lat)),
+            ("t_ramp", n(3.0)),
             ("frame_px", i(32)),
         ],
     );
@@ -380,14 +393,19 @@ fn st_lbm_run(cells_per_h: usize) -> StLbm {
         let s = (0.5 * H + y) / H;
         6.0 * U_MEAN * s * (1.0 - s)
     };
+    let tail = |comp: &str, name: &str| {
+        let v = channel(&r, comp, name);
+        let n0 = v.len() - 8;
+        v[n0..].iter().sum::<f64>() / 8.0
+    };
     StLbm {
-        cd: last(&r, "Cylinder", "drag") / q_ref,
-        cl: last(&r, "Cylinder", "lift") / q_ref,
-        dp: last(&r, "FrontProbe", "gauge pressure") - last(&r, "BackProbe", "gauge pressure"),
+        cd: tail("Cylinder", "drag") / q_ref,
+        cl: tail("Cylinder", "lift") / q_ref,
+        dp: tail("FrontProbe", "gauge pressure") - tail("BackProbe", "gauge pressure"),
         inlet: [
-            (last(&r, "InCenter", "velocity x"), parabola(0.0)),
-            (last(&r, "InUpper", "velocity x"), parabola(0.1)),
-            (last(&r, "InLower", "velocity x"), parabola(-0.1)),
+            (tail("InCenter", "velocity x"), parabola(0.0)),
+            (tail("InUpper", "velocity x"), parabola(0.1)),
+            (tail("InLower", "velocity x"), parabola(-0.1)),
         ],
     }
 }
@@ -397,10 +415,11 @@ fn schaefer_turek_2d1_lbm() {
     if !crate::common::require_lbm() {
         return;
     }
-    // 20 and 40 cells across the cylinder (5 mm and 2.5 mm cells)
-    let coarse = st_lbm_run(82);
-    let fine = st_lbm_run(164);
-    for (label, s) in [("20_cells_per_d", &coarse), ("40_cells_per_d", &fine)] {
+    // 20 and 40 cells across the cylinder (5 mm and 2.5 mm cells) at the lattice velocity 0.03, and 40 cells at 0.06
+    let coarse = st_lbm_run(82, 0.03);
+    let fine = st_lbm_run(164, 0.03);
+    let fast = st_lbm_run(164, 0.06);
+    for (label, s) in [("20_cells_per_d", &coarse), ("40_cells_per_d", &fine), ("40_cells_per_d_u_lat_0p06", &fast)] {
         println!(
             "ST 2D-1 LBM {label}: C_D={:.4} (ref {CD_REF:.4}), C_L={:.5} (ref {CL_REF:.5}), Δp={:.5} (ref {DP_REF:.5})",
             s.cd, s.cl, s.dp
@@ -418,17 +437,26 @@ fn schaefer_turek_2d1_lbm() {
     }
 
     // Benchmark values with the benchmark's inflow and normalisation (the prescribed U_mean = 0.2 m/s, per unit span).
-    // Observed at 20 / 40 / 60 cells/D (the last one made once): C_D 5.707 / 5.675 / 5.668 (+2.3 / +1.7 / +1.6 %),
-    // C_L 0.01091 / 0.01062 / 0.01059 (+2.7 / 0.0 / -0.3 %), Δp 0.1201 / 0.1187 / 0.1188 Pa (+2.2 / +1.0 / +1.1 %). The
-    // resolution pair changes C_D by 0.6 %; the +1.6 % that remains at 60 cells/D is not a resolution error (it is the same
-    // at 40 and 60 cells/D): it is the fixed-point error of this lattice (inlet and outlet faces, Mach number 0.06 in
-    // lattice units). Tolerances: 3 % on C_D and 2.5 % on Δp (1.8 and 2.5 times the observed deviations at 40 cells/D),
-    // 5 % on C_L (the lift is 0.2 % of the drag; 5e-4 absolute).
-    assert_rel_below(fine.cd, CD_REF, 0.03, "ST 2D-1 LBM C_D at 40 cells/D");
-    assert_rel_below(fine.cl, CL_REF, 0.05, "ST 2D-1 LBM C_L at 40 cells/D");
-    assert_rel_below(fine.dp, DP_REF, 0.025, "ST 2D-1 LBM Δp at 40 cells/D");
-    // the resolution pair: C_D changes by less than 1.5 % (observed 0.6 %) and does not move away from the benchmark
-    assert_rel_below(coarse.cd, fine.cd, 0.015, "ST 2D-1 LBM C_D at 20 vs 40 cells/D");
+    // Observed at 20 / 40 cells/D: C_D 5.640 / 5.609 (+1.1 / +0.5 %), C_L 0.01100 / 0.01058 (+3.6 / -0.4 %), Δp 0.1200 /
+    // 0.1172 Pa (+2.1 / -0.3 %); 60 cells/D, made once: C_D +0.4 %. Tolerances at 40 cells/D: 1.2 % on C_D, 2 % on C_L
+    // (the lift is 0.2 % of the drag; 2e-4 absolute) and 1.5 % on Δp (the probes read the cell next to the surface);
+    // at 20 cells/D: 2 %, 6 % and 3.5 %. All are about twice the observed deviations.
+    assert_rel_below(fine.cd, CD_REF, 0.012, "ST 2D-1 LBM C_D at 40 cells/D");
+    assert_rel_below(fine.cl, CL_REF, 0.02, "ST 2D-1 LBM C_L at 40 cells/D");
+    assert_rel_below(fine.dp, DP_REF, 0.015, "ST 2D-1 LBM Δp at 40 cells/D");
+    assert_rel_below(coarse.cd, CD_REF, 0.02, "ST 2D-1 LBM C_D at 20 cells/D");
+    assert_rel_below(coarse.cl, CL_REF, 0.06, "ST 2D-1 LBM C_L at 20 cells/D");
+    assert_rel_below(coarse.dp, DP_REF, 0.035, "ST 2D-1 LBM Δp at 20 cells/D");
+    // The lattice velocity: 0.06 instead of 0.03 adds 0.9 % of C_D (observed 5.661 against 5.609); from 0.03 to 0.015
+    // (made once) the change is 0.2 %, a ratio of 4, as for an error in the square of the Mach number. The band is
+    // 0.4 % to 1.6 % of the reference.
+    let mach_part = (fast.cd - fine.cd) / CD_REF;
+    assert!(
+        mach_part > 0.004 && mach_part < 0.016,
+        "C_D at u_lat 0.06 minus C_D at 0.03 is {mach_part:.4} of the reference, expected about 0.009"
+    );
+    // the resolution pair: C_D changes by less than 1.2 % (observed 0.6 %) and does not move away from the benchmark
+    assert_rel_below(coarse.cd, fine.cd, 0.012, "ST 2D-1 LBM C_D at 20 vs 40 cells/D");
     assert!(
         (fine.cd - CD_REF).abs() <= (coarse.cd - CD_REF).abs(),
         "C_D error grew with resolution: {} -> {}",

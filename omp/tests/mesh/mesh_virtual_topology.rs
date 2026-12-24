@@ -25,7 +25,7 @@ fn virtual_topology_merges_faces() {
     sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
     for (k, s) in sizes.iter().enumerate() {
         let want = if k < 2 { 0.01 } else { 0.02 };
-        assert!((s - want).abs() < 1e-9, "face area {s} vs {want}");
+        assert_abs_below(*s, want, 1e-9, "face area");
     }
     // each end face borders the four long faces along an edge of 0.1
     assert!(g.border.values().filter(|l| (**l - 0.1).abs() < 1e-9).count() >= 8);
@@ -49,7 +49,7 @@ fn virtual_topology_merges_faces() {
     let g = patch_graph(&m).unwrap();
     assert!(g.size.values().all(|s| *s >= 0.015));
     let total: f64 = g.size.values().sum();
-    assert!((total - (2.0 * 0.01 + 4.0 * 0.02)).abs() < 1e-9, "merging does not change the surface area: {total}");
+    assert_abs_below(total, 2.0 * 0.01 + 4.0 * 0.02, 1e-9, "surface area after merging");
 
     // the spec form logs the result; a spec that merges nothing logs nothing
     let mut m = m0.clone();

@@ -11,7 +11,7 @@
 //!    T(π/2) = 2π·√(I₀/(m·g·d))·(2/π)·K(sin(π/4)).
 //! 4. MCP `cad_brep_command` end-to-end execution.
 
-use crate::common::{assert_rel_below, period, rel};
+use crate::common::{assert_abs_below, assert_rel_below, period, rel};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project};
 use omp::geom::solidcraft_bridge::{
     apply_casesetup_to_solidcraft, body_to_evaluated_solid, body_to_geometry_asset,
@@ -156,7 +156,7 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
     let (_healed, hrep) = heal_mesh(&eval_solid, 1e-6);
     assert!(hrep.is_watertight, "solidcore box must be watertight");
     let beam = extract_beam_centerline(&eval_solid).expect("beam centerline");
-    assert!((beam.length - 0.40).abs() < 0.01, "beam length expected ~0.40 m, got {}", beam.length);
+    assert_abs_below(beam.length, 0.40, 0.01, "beam length [m]");
     let fluid = extract_fluid_volume(
         &eval_solid,
         FluidVolumeMode::Enclosure { pad_neg: [0.1, 0.1, 0.1], pad_pos: [0.1, 0.1, 0.1] },
@@ -200,7 +200,7 @@ fn solidcraft_casesetup_materials_mate_migration_and_chrono_run() {
     let eval0 = evaluate_solidcraft_assembly_for_case(&asm, &ov0).expect("case 0");
     let eval1 = evaluate_solidcraft_assembly_for_case(&asm, &ov1).expect("case 1");
     let ratio = eval1.measure.total_volume_m3 / eval0.measure.total_volume_m3;
-    assert!((ratio - 1.5).abs() < 1e-3, "Case 1 (L=0.60) / Case 0 (L=0.40) volume ratio expected 1.5, got {ratio:.6}");
+    assert_abs_below(ratio, 1.5, 1e-3, "Case 1 (L=0.60) / Case 0 (L=0.40) volume ratio");
 
     // Verify Mate Migration Wizard Grübler DOF M = 1
     let mrep = migrate_joints(&asm);

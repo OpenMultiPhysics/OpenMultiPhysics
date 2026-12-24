@@ -111,7 +111,7 @@ fn geom_cache_invalidates_on_case_sweep() {
     let m0 = mesh_asset(&bar, &env0).unwrap();
     assert_rel_below(p0.props.volume, 0.004, 1e-6, "case 0 preview vol");
     assert_rel_below(hex_mesh_volume(&m0), 0.004, 1e-9, "case 0 mesh vol");
-    assert!((m0.bbox().hi[0] - 0.4).abs() < 1e-9);
+    assert_abs_below(m0.bbox().hi[0], 0.4, 1e-9, "m0.bbox().hi[0]");
 
     // Before meshing case 1, mesh_asset_ready for env1 must be a cache miss
     assert!(mesh_asset_ready(&bar, &env1).is_none(), "case 1 should not hit case 0 mesh cache");
@@ -120,7 +120,7 @@ fn geom_cache_invalidates_on_case_sweep() {
     let m1 = mesh_asset(&bar, &env1).unwrap();
     assert_rel_below(p1.props.volume, 0.008, 1e-6, "case 1 preview vol");
     assert_rel_below(hex_mesh_volume(&m1), 0.008, 1e-9, "case 1 mesh vol");
-    assert!((m1.bbox().hi[0] - 0.8).abs() < 1e-9);
+    assert_abs_below(m1.bbox().hi[0], 0.8, 1e-9, "m1.bbox().hi[0]");
     assert!(m1.elems.len() > m0.elems.len());
 
     // End-to-end static cantilever sweep using [L] on fe_line (Euler-Bernoulli: w_tip = P L^3 / (3 E I))
@@ -297,7 +297,7 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
     let v_tol1 = if prev1.used_occt { 1e-6 } else { 0.06 };
     assert_rel_below(prev1.props.volume, 0.02, v_tol1, "initial preview vol");
     assert_rel_below(tet_mesh_volume(&mesh1), 0.02, 0.02, "initial mesh vol");
-    assert!((mesh1.bbox().hi[0] - 0.1).abs() < 1e-4);
+    assert_abs_below(mesh1.bbox().hi[0], 0.1, 1e-4, "mesh1.bbox().hi[0]");
 
     // 2. Mutate ONLY the 2D profile asset (0.2 x 0.2 -> 0.4 x 0.2, V = 0.04 m^3)
     assets[0].features[0].shape = GeomOp::Rect {
@@ -313,7 +313,7 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
     let mesh2 = mesh_asset_with_assets(&assets[1], &env, Some(&assets), None).unwrap();
     assert_rel_below(prev2.props.volume, 0.04, v_tol1, "mutated preview vol");
     assert_rel_below(tet_mesh_volume(&mesh2), 0.04, 0.02, "mutated mesh vol");
-    assert!((mesh2.bbox().hi[0] - 0.2).abs() < 1e-4, "expected x_max=0.2, got {}", mesh2.bbox().hi[0]);
+    assert_abs_below(mesh2.bbox().hi[0], 0.2, 1e-4, "mesh2 x_max");
 
     // 3. Parameter [W] referenced ONLY inside the 2D profile asset
     assets[0].features[0].shape = GeomOp::Rect {
@@ -347,5 +347,5 @@ fn geom_cache_invalidates_on_extrude_profile_mutation_and_param() {
     let mb = mesh_asset_with_assets(&assets[1], &env_b, Some(&assets), None).unwrap();
     assert_rel_below(tet_mesh_volume(&ma), 0.02, 0.02, "W=0.2 mesh vol");
     assert_rel_below(tet_mesh_volume(&mb), 0.05, 0.02, "W=0.5 mesh vol");
-    assert!((mb.bbox().hi[0] - 0.25).abs() < 1e-4);
+    assert_abs_below(mb.bbox().hi[0], 0.25, 1e-4, "mb.bbox().hi[0]");
 }

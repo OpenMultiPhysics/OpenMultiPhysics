@@ -14,7 +14,7 @@ fn graded_line_mesh() {
     // The elements tile the unit segment exactly: lengths are positive and sum to 1 m.
     assert!(lens.iter().all(|&l| l > 0.0), "zero-length line element");
     let total: f64 = lens.iter().sum();
-    assert!((total - 1.0).abs() < 1e-9, "line elements cover {total} m instead of 1 m");
+    assert_abs_below(total, 1.0, 1e-9, "line elements total length [m]");
     // Order the segments along the line (the element order of the mesher is not part of the contract).
     let mut seg: Vec<(f64, f64)> = m
         .elems
@@ -42,10 +42,10 @@ fn graded_line_mesh() {
     // The grading is geometric at the start: until 1.5^k x 0.01 m reaches the maximum size 0.1 m (k = 5 gives 0.0759 m,
     // the next 0.114 m is capped), the first five ratios equal the growth rate.
     for k in 0..5 {
-        assert!((l[k + 1] / l[k] - 1.5).abs() < 1e-9, "growth ratio {} at segment {k}, expected 1.5", l[k + 1] / l[k]);
+        assert_abs_below(l[k + 1] / l[k], 1.5, 1e-9, &format!("growth ratio at segment {k}"));
     }
     // Mirror symmetry about the middle of the line.
     for k in 0..n {
-        assert!((l[k] - l[n - 1 - k]).abs() < 1e-9, "segment {k} = {} m but its mirror is {} m", l[k], l[n - 1 - k]);
+        assert_abs_below(l[k], l[n - 1 - k], 1e-9, &format!("segment {k} length vs its mirror [m]"));
     }
 }

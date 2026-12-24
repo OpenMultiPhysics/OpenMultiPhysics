@@ -102,7 +102,7 @@ fn hex_mesh_curved_boundary() {
     for h in [0.0075, 0.005] {
         let q = check("quarter ring", &ring, h, &ring_s, PI / 4.0 * (ro * ro - ri * ri) * l);
         assert!(q.off < 1e-9, "quarter ring: node {:.2e} off the surface", q.off);
-        assert!(q.vol.abs() < 3e-3, "quarter ring: volume {:+.4}", q.vol);
+        assert_abs_below(q.vol, 0.0, 3e-3, "quarter ring: volume");
         assert_eq!(q.invalid, 0, "quarter ring h {h}: invalid hexahedra");
         assert_eq!(q.span, 0, "quarter ring h {h}: faces across an edge");
     }
@@ -111,7 +111,7 @@ fn hex_mesh_curved_boundary() {
     let q = check("sphere", &sph, 0.02, &sph_s, 4.0 / 3.0 * PI * 1e-3);
     assert!(q.off < 1e-9 && q.invalid == 0 && q.span == 0, "sphere");
     // flat hexahedral faces under the sphere: chord error of the polyhedron
-    assert!(q.vol.abs() < 0.04, "sphere: volume {:+.4}", q.vol);
+    assert_abs_below(q.vol, 0.0, 0.04, "sphere: volume");
     let (r, t) = (0.03, 0.04);
     let plate = part(
         PartDim::Solid,
@@ -155,7 +155,7 @@ fn hex_mesh_curved_boundary() {
     ] {
         let q = check(name, p, h, surf, exact);
         assert!(q.off < 1e-9, "{name}: node {:.2e} off the surface", q.off);
-        assert!(q.vol.abs() < 3e-3, "{name}: volume {:+.4}", q.vol);
+        assert_abs_below(q.vol, 0.0, 3e-3, &format!("{name}: volume"));
         // A hexahedron with det J <= 0 at a Gauss point is not usable in a finite element solve, so no invalid element
         // is accepted. Faces that span a sharp edge only lose fidelity of the surface, so a few are accepted when the
         // mesher reports them (the cases step along a curved edge of the grid core; the fraction bound is the

@@ -402,26 +402,22 @@ fn geom_eval_asset_rotated_box_regions_3d() {
         ];
         let bb = solid.bbox();
         for k in 0..3 {
-            assert!(
-                (bb.lo[k] + exp_half[k]).abs() < 1e-12,
-                "{label}: regions_3d bbox lo[{k}] = {} vs {}",
-                bb.lo[k],
-                -exp_half[k]
+            assert_abs_below(
+                bb.lo[k] + exp_half[k],
+                0.0,
+                1e-12,
+                &format!("{label}: regions_3d bbox lo[{k}] plus half extent"),
             );
-            assert!(
-                (bb.hi[k] - exp_half[k]).abs() < 1e-12,
-                "{label}: regions_3d bbox hi[{k}] = {} vs {}",
-                bb.hi[k],
-                exp_half[k]
-            );
+            assert_abs_below(bb.hi[k], exp_half[k], 1e-12, &format!("{label}: regions_3d bbox hi[{k}]"));
         }
 
         // Verify SDF vanishes on rotated +x face center R * [hx, 0, 0]
         let rx_face = [r[0][0] * hx, r[1][0] * hx, r[2][0] * hx];
-        assert!(
-            solid.sdf(rx_face).abs() < 1e-12,
-            "{label}: rotated +x face center {rx_face:?} should have sdf=0, got {}",
-            solid.sdf(rx_face)
+        assert_abs_below(
+            solid.sdf(rx_face),
+            0.0,
+            1e-12,
+            &format!("{label}: sdf at the rotated +x face center {rx_face:?}"),
         );
         // Unrotated [hx, hy, 0] must be strictly outside (sdf > 0) for 30 deg Z or Y rotation
         assert!(
@@ -452,8 +448,8 @@ fn geom_eval_asset_rotated_box_regions_3d() {
         let diff_lo = sub(mbb.lo, [-exp_half[0], -exp_half[1], -exp_half[2]]);
         let diff_hi = sub(mbb.hi, exp_half);
         for k in 0..3 {
-            assert!(diff_lo[k].abs() < 1e-9, "{label}: mesh bbox lo[{k}] diff {}", diff_lo[k]);
-            assert!(diff_hi[k].abs() < 1e-9, "{label}: mesh bbox hi[{k}] diff {}", diff_hi[k]);
+            assert_abs_below(diff_lo[k], 0.0, 1e-9, &format!("{label}: mesh bbox lo[{k}] diff"));
+            assert_abs_below(diff_hi[k], 0.0, 1e-9, &format!("{label}: mesh bbox hi[{k}] diff"));
         }
     }
 }

@@ -26,14 +26,14 @@ fn inflated_wall_example_meshes_with_layers() {
     assert_eq!(m.shape, ElemShape::Hex8);
     assert_eq!(m.elems.len(), 16 + 4 * 10, "base 2 x 2 x 4 hexahedra plus 4 wall facets x 10 layers: {}", m.stats());
     let vol: f64 = omp::fe::quality::mesh_elem_qualities(&m).unwrap().1.iter().map(|q| q.measure).sum();
-    assert!((vol - 0.025 * 0.025 * 0.05).abs() < 1e-12, "volume {vol}");
+    assert_abs_below(vol, 0.025 * 0.025 * 0.05, 1e-12, "volume");
     let mut zs: Vec<f64> = m.nodes.iter().filter(|x| x[0].abs() < 1e-12 && x[1].abs() < 1e-12).map(|x| x[2]).collect();
     zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mut cum = 0.0;
-    assert!(zs[0].abs() < 1e-14);
+    assert_abs_below(zs[0], 0.0, 1e-14, "first z level");
     for l in 0..10 {
         cum += 1.0e-4 * 1.3f64.powi(l);
-        assert!((zs[l as usize + 1] - cum).abs() < 1e-9, "level {}: {} vs {cum}", l + 1, zs[l as usize + 1]);
+        assert_abs_below(zs[l as usize + 1], cum, 1e-9, &format!("level {}", l + 1));
     }
     assert!(m.stats().contains("quality (hexahedron)"), "{}", m.stats());
     assert!(m.warnings.iter().any(|w| w.starts_with("inflation:")), "{:?}", m.warnings);
@@ -66,8 +66,8 @@ fn l_bracket_example_refines_towards_the_corner() {
             })
             .sum::<f64>()
     };
-    assert!((vol(&fine) - 6.0e-4).abs() < 1e-9, "volume {}", vol(&fine));
-    assert!((vol(&base) - 6.0e-4).abs() < 1e-9, "volume {}", vol(&base));
+    assert_abs_below(vol(&fine), 6.0e-4, 1e-9, "fine mesh volume");
+    assert_abs_below(vol(&base), 6.0e-4, 1e-9, "base mesh volume");
     // size at the re-entrant edge (x = y = 0) versus far from it
     let l = longest_edges(&fine);
     let near = fine

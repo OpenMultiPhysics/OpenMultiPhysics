@@ -33,7 +33,7 @@
 //!    travel limits, and zero volumetric interference. Exact SE(3) port mating satisfies
 //!    `||p_B' - p_A|| < 1e-9 m`, `n_A . n_B' <= -1 + 1e-9`, `u_A . u_B' >= 1 - 1e-9`.
 
-use crate::common::{assert_rel_close, last, measure, validation_errors};
+use crate::common::{assert_abs_below, assert_rel_close, last, measure, validation_errors};
 use omp::geom::asset_kit::{KIT_CATALOG, build_kit_asset, connect_assembly_ports};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project, sync_assemblies_for_case};
 use omp::geom::eval::{empty_env, eval_asset, resolve_external_script_source};
@@ -239,10 +239,7 @@ fn solidcraft_batch_vars_repeat_select_and_rollback() {
         query_solidcraft_topology(&asm, &json!({ "kind": "top_face", "body": "Boss" })).expect("query Boss top_face");
     let boss_top_z = q_boss_top["centroid_m"][2].as_f64().expect("Boss top centroid z");
     measure("boss_top_face_z_m", boss_top_z, 0.025);
-    assert!(
-        (boss_top_z - 0.025).abs() < 1e-9,
-        "Boss top face z = {boss_top_z:.6} m, expected 0.025 m (plate top 0.010 + boss height 0.015)"
-    );
+    assert_abs_below(boss_top_z, 0.025, 1e-9, "Boss top face z [m] (plate top 0.010 + boss height 0.015)");
 
     // 4. Verify transactional rollback when a batch fails mid-way (both on AssemblyAsset and SolidCraftHost).
     let vol_before = meas.total_volume_m3;
@@ -379,11 +376,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         .unwrap_or_else(|| panic!("expected BondedContact between plate_a and plate_b; got {rels:?}"));
     measure("bonded_contact_area_m2", bonded.contact_area_m2, 0.01);
     assert_rel_close(bonded.contact_area_m2, 0.01, 1e-9, "bonded contact area");
-    assert!(
-        (bonded.origin_m[2] - 0.02).abs() < 1e-4,
-        "bonded contact origin z = {:.6}, expected 0.02",
-        bonded.origin_m[2]
-    );
+    assert_abs_below(bonded.origin_m[2], 0.02, 1e-4, "bonded contact origin z");
     assert!(bonded.axis[2].abs() > 0.99, "bonded contact normal should align with Z, got {:?}", bonded.axis);
     assert!(bonded.gap_m < 1e-4, "bonded gap = {:.2e} m", bonded.gap_m);
 
@@ -392,7 +385,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
         .unwrap_or_else(|| panic!("expected WeldSeam between plate_b and gusset; got {rels:?}"));
     measure("weld_seam_length_m", weld.seam_length_m, 0.08);
     assert_rel_close(weld.seam_length_m, 0.08, 1e-9, "weld seam length");
-    assert!((weld.origin_m[2] - 0.06).abs() < 1e-4, "weld seam origin z = {:.6}, expected 0.06", weld.origin_m[2]);
+    assert_abs_below(weld.origin_m[2], 0.06, 1e-4, "weld seam origin z");
     assert!(weld.gap_m < 1e-4, "weld seam gap = {:.2e} m", weld.gap_m);
 
     // Coaxial pin-in-bore with matched axial span classified as RevoluteJoint at [0.30, 0, 0].
@@ -406,7 +399,7 @@ fn assembly_relation_detection_bonded_weld_and_revolute() {
     assert!(rev.axis[2].abs() > 0.99, "revolute axis should align with Z, got {:?}", rev.axis);
     // The radial gap is the difference of the bore and pin radii of the exact kernel: observed 1e-4 m to 3e-17 m.
     measure("revolute_radial_gap_m", rev.gap_m, 1e-4);
-    assert!((rev.gap_m - 1e-4).abs() < 1e-9, "revolute radial gap = {:.6} m, expected ~1e-4 m", rev.gap_m);
+    assert_abs_below(rev.gap_m, 1e-4, 1e-9, "revolute radial gap [m]");
 
     // Lengthen pin to 0.09 m (no axial thrust shoulder, unmatched length) -> CylindricalJoint.
     host.set_parameter("pin_h", "90 mm").expect("lengthen pin_h to 90 mm");

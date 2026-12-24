@@ -8,7 +8,7 @@
 //! 5. a STEP assembly is held together until its contents are unlocked;
 //! 6. a CAD parameter moves the joints that depend on it.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::geom::CadDocument;
 use omp::geom::solidcraft_bridge::convert_cad_document_with_notes;
 use omp::geom::sync::sync_cad_documents_for_case;
@@ -174,7 +174,7 @@ fn joint_limits_act_in_the_direction_of_the_design() {
     let mut p = model(&mut h);
     let r = run(&mut p, [0.0, 0.0, -9.81], 2.0, 2e-4);
     let turned = last(&r, "Arm body", "orientation pitch (Y)");
-    assert!((turned - 30.0).abs() < 1.0, "the arm falls to its stop at 30° below the horizontal, not {turned}°");
+    assert_abs_below(turned, 30.0, 1.0, "arm falls to its stop at 30° below the horizontal [°]");
 
     let mut h = base_and_arm("slider", json!({}));
     exec(&mut h, "joint.limits", json!({ "joint": "J", "min": "-5", "max": "25" }));
@@ -184,7 +184,7 @@ fn joint_limits_act_in_the_direction_of_the_design() {
         let r = run(&mut p.clone(), [0.0, g, 0.0], 1.0, 2e-4);
         let y = channel(&r, "Arm body", "position y");
         let moved = last(&r, "Arm body", "position y") - y[0];
-        assert!((moved - stop).abs() < 2e-4, "stops at {stop} m, not {moved} m");
+        assert_abs_below(moved, stop, 2e-4, "joint stops at the limit position [m]");
     }
 }
 
@@ -201,7 +201,7 @@ fn a_motor_turns_the_second_part_whichever_part_is_fixed() {
         let (mut p, _) = convert(&doc);
         let r = run(&mut p, [0.0; 3], 0.1, 1e-3);
         let w = last(&r, "Rotor body", "angular velocity z");
-        assert!((w - sign * 2.0).abs() < 1e-6, "{parts:?}: {w} rad/s");
+        assert_abs_below(w, sign * 2.0, 1e-6, &format!("{parts:?}: angular velocity [rad/s]"));
     }
 }
 
@@ -361,10 +361,10 @@ fn a_cad_parameter_moves_the_joint_that_depends_on_it() {
         other => panic!("{other:?}"),
     };
     assert!(p.cases.has_param("arm"), "the parameter of the design is a parameter of the cases");
-    assert!((x(&p) - 0.06).abs() < 1e-9);
+    assert_abs_below(x(&p), 0.06, 1e-9, "x(&p)");
     for param in p.cases.params.iter_mut().filter(|c| c.name == "arm") {
         param.values.fill(0.09);
     }
     sync_cad_documents_for_case(&mut p, 0).expect("sync");
-    assert!((x(&p) - 0.09).abs() < 1e-9, "{}", x(&p));
+    assert_abs_below(x(&p), 0.09, 1e-9, "x(&p)");
 }

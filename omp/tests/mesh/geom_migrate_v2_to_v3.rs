@@ -216,12 +216,7 @@ fn geom_migrate_v0_structural_and_thermal() {
         );
         assert_rel_below(prev.props.volume, exp_vol, 1e-9, &format!("comp {cid} vol"));
         for k in 0..3 {
-            assert!(
-                (prev.props.centroid[k] - exp_ctr[k]).abs() < 1e-9,
-                "comp {cid} ctr[{k}] {} vs {}",
-                prev.props.centroid[k],
-                exp_ctr[k]
-            );
+            assert_abs_below(prev.props.centroid[k], exp_ctr[k], 1e-9, &format!("comp {cid} ctr[{k}]"));
         }
     }
     let plate_aid = p.comp(7).unwrap().geom.as_ref().unwrap().asset_id;
@@ -424,7 +419,7 @@ fn geom_migrate_v2_fe_body_peri_nozzle() {
         0.0,
     );
     for k in 0..3 {
-        assert!((fe_prev.props.centroid[k] - 0.1).abs() < 1e-6);
+        assert_abs_below(fe_prev.props.centroid[k], 0.1, 1e-6, "fe_prev.props.centroid[k]");
     }
     let body_aid = p.comp(3).unwrap().geom.as_ref().unwrap().asset_id;
     let body_prev = eval_preview(p.geometry(body_aid).unwrap(), &env, None).unwrap();

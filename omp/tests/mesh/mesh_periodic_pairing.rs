@@ -99,7 +99,7 @@ fn periodic_rotation_pairs_the_edges_of_a_sector() {
     // the node at r = 1.5 on the x axis goes to the node at r = 1.5 on the y axis
     for (s, d) in &pairs.nodes {
         let (a, b) = (m.nodes[*s as usize], m.nodes[*d as usize]);
-        assert!((a[0].hypot(a[1]) - b[0].hypot(b[1])).abs() < 1e-9);
+        assert_abs_below(a[0].hypot(a[1]), b[0].hypot(b[1]), 1e-9, "a[0].hypot(a[1]) vs b[0].hypot(b[1])");
         assert!(b[0].abs() < 1e-9 && a[1].abs() < 1e-9);
     }
     // rotating the wrong way finds nothing

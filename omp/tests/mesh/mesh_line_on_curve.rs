@@ -29,7 +29,12 @@ fn mesh_line_on_curve() {
                 // the mid node halfway along the arc between the end nodes
                 for e in &m.elems {
                     let (a, b, c) = (m.nodes[e[0] as usize], m.nodes[e[1] as usize], m.nodes[e[2] as usize]);
-                    assert!((fe::geom::dist(a, c) - fe::geom::dist(c, b)).abs() < 1e-9, "{name}: mid node not halfway");
+                    assert_abs_below(
+                        fe::geom::dist(a, c),
+                        fe::geom::dist(c, b),
+                        1e-9,
+                        &format!("{name}: mid node distance to the two end nodes"),
+                    );
                 }
             }
         }

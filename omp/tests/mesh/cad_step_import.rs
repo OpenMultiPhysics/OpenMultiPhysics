@@ -3,6 +3,8 @@
 //! yielding bounding box [-0.090, -0.028, -0.132] .. [0.096, 0.078, 0.155] m, diagonal 0.358 m).
 //! Skipped when built without OpenCASCADE unless `OMP_REQUIRE_OCCT=1` is set (which fails fast).
 
+use crate::common::assert_abs_below;
+
 #[test]
 fn cad_step_import() {
     if !crate::common::require_or_skip("OMP_REQUIRE_OCCT", omp::chrono::cad_available(), "OpenCASCADE") {
@@ -26,10 +28,10 @@ fn cad_step_import() {
     let exp_hi = [0.0960, 0.0780, 0.1550];
     let exp_diag = 0.3582;
     for k in 0..3 {
-        assert!((lo[k] - exp_lo[k]).abs() < 5e-3, "bbox lo[{k}] = {:.5} m vs {:.5} m", lo[k], exp_lo[k]);
-        assert!((hi[k] - exp_hi[k]).abs() < 5e-3, "bbox hi[{k}] = {:.5} m vs {:.5} m", hi[k], exp_hi[k]);
+        assert_abs_below(lo[k], exp_lo[k], 5e-3, &format!("bbox lo[{k}]"));
+        assert_abs_below(hi[k], exp_hi[k], 5e-3, &format!("bbox hi[{k}]"));
     }
-    assert!((diag - exp_diag).abs() < 5e-3, "bbox diagonal {diag:.5} m vs {exp_diag:.5} m");
+    assert_abs_below(diag, exp_diag, 5e-3, "bbox diagonal");
     // a body built from the STEP file
     let obj = omp::fe::io::surface_as_obj(&path).unwrap();
     assert!(std::path::Path::new(&obj).exists());

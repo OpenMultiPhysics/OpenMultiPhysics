@@ -1,6 +1,6 @@
 use super::coupling_math::{
-    MachRegimeInfo, RegimeSpeed, comp_lattice_scaling, compressible_kernel, helper_init_viscosity, nearest_regime_switch,
-    needs_2d_stabilizer, regime_switch_close, regime_switch_sides, resolve_init_fp_with_comp,
+    CELL_RE_RESOLVED, MachRegimeInfo, RegimeSpeed, comp_lattice_scaling, compressible_kernel, helper_init_viscosity,
+    nearest_regime_switch, regime_switch_close, regime_switch_sides, resolve_init_fp_with_comp, subgrid_model,
 };
 use super::helpers::{
     asset_to_cfd_geom, asset_to_cfd_geom_dx, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
@@ -16,7 +16,7 @@ use crate::biomed::dep::{DepMedium, DepParticle, EPS0, clausius_mossotti};
 use crate::cfd::defs::{
     BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES, HEAT_MODES,
     INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES, RHEOLOGIES,
-    ROTOR_MODELS, WALL_MODES, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp,
+    ROTOR_MODELS, SUBGRID_MODES, WALL_MODES, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp,
     detailed, fluid_props, is_cfd, is_dim3, precise_wall, precise_wall_vetoed,
 };
 use crate::cfd::fsi::{self, Flex, FlexKind, mass_props};
@@ -496,7 +496,11 @@ pub(crate) fn build(
         // the viscosity argument of `INIT` in the helper's convention (τ₀ = 3·ν + ½, compressible μ₀ = (τ₀ − ½)·θ₀)
         let nu_init = helper_init_viscosity(nu_lat, theta0, use_comp);
         // 2D stability floor: the subgrid model (on by default in 3D) near τ = ½
-        let stab_2d = regime_blend && needs_2d_stabilizer(dim3, use_comp, tau);
+        // subgrid model: by the cell Reynolds number U_ref·Δx/ν (= u_lat/ν_lat), or forced by the domain
+        let cell_re = u_lat / nu_lat;
+        let sg_keep_on = free_surface || thermal_on_lbm || rheo_cy;
+        let les_on = subgrid_model(&dom_p.subgrid, dim3, use_comp, sg_keep_on, regime_blend, tau, cell_re);
+        let stab_2d = !dim3 && les_on && dom_p.subgrid == SUBGRID_MODES[0];
         let alpha = k / (rho * cp);
         let (alpha_lat, beta_lat) = if thermal_on_lbm { (alpha * dt / (dx * dx), beta * t_span) } else { (0.0, 0.0) };
         // `omp-lbm` relaxes its D2Q5/D3Q7 temperature DDFs with τ_T = 2·α + 1/2, where c_s² = 1/4 gives
@@ -534,6 +538,25 @@ pub(crate) fn build(
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the subgrid model (les=1) is switched on in the 2D lattice as a numerical stabilizer near τ = 1/2, not as a turbulence model", fmt(tau), fmt(u_lat / nu_lat)));
         } else if !use_comp && !dim3 && tau - 0.5 < 0.01 {
             cx.log.push(format!("{name}: warning: relaxation time τ = {} is close to 0.5 (cell Reynolds number {}): the 2D lattice (no subgrid model) may become unstable; use more cells or a smaller reference speed", fmt(tau), fmt(u_lat / nu_lat)));
+        }
+        cx.log.push(format!(
+            "{name}: subgrid model {} ({}), cell Reynolds number {}",
+            if les_on { "on" } else { "off" },
+            if dom_p.subgrid != SUBGRID_MODES[0] {
+                "'Subgrid model' forces it".to_string()
+            } else if !dim3 {
+                if les_on { "stabilizer near τ = 1/2".to_string() } else { "2D lattice, no stabilizer needed".to_string() }
+            } else if les_on && (use_comp || sg_keep_on) {
+                "kept on with heat transfer, a free surface, a non-Newtonian fluid or the compressible lattice".to_string()
+            } else if les_on {
+                format!("cell Reynolds number above {}: the flow is not resolved", CELL_RE_RESOLVED)
+            } else {
+                format!("cell Reynolds number at most {}: the flow is resolved", CELL_RE_RESOLVED)
+            },
+            fmt(cell_re)
+        ));
+        if !les_on && !use_comp && tau - 0.5 < 0.005 {
+            cx.log.push(format!("{name}: warning: the subgrid model is off and τ − 1/2 = {} < 0.005: the lattice is unstable without it; use 'Subgrid model' Automatic or On, more cells or a smaller reference speed", fmt(tau - 0.5)));
         }
         if !dim3 && thermal_on_lbm && 4.0 * alpha_lat < 0.005 {
             cx.log.push(format!(
@@ -663,8 +686,9 @@ pub(crate) fn build(
         if free_surface {
             init_cmd.push_str(" fs=1");
         }
-        if stab_2d {
-            init_cmd.push_str(" les=1");
+        // the helper's default is the subgrid model on in 3D and off in 2D
+        if les_on != dim3 {
+            init_cmd.push_str(&format!(" les={}", u8::from(les_on)));
         }
         // precise walls (interpolated bounce-back): `omp-lbm` with `ibb=2` takes it on `INIT` on one or several
         // sub-domains and switches single objects with `IBB OBJ`; a helper without that flag knows `IBB 1` on a single

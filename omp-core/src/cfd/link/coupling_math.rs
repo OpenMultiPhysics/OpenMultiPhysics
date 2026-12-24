@@ -225,6 +225,35 @@ pub(super) fn needs_2d_stabilizer(dim3: bool, compressible: bool, tau: f64) -> b
     !dim3 && !compressible && tau - 0.5 < TAU_FLOOR_2D
 }
 
+/// Cell Reynolds number U_ref·Δx/ν (= 3·u_lat/(τ − ½)) up to which the 3D lattice runs without the subgrid model in
+/// the automatic mode: the flow is resolved and the model only adds numerical viscosity.
+pub(super) const CELL_RE_RESOLVED: f64 = 10.0;
+
+/// Whether the lattice runs the subgrid (Smagorinsky–Lilly) model. `mode` is the domain's 'Subgrid model'. Automatic:
+/// in 2D only as the stabilizer of the regime option (`τ − ½ < 0.005`, incompressible); in 3D unless the cell Reynolds
+/// number is at most `CELL_RE_RESOLVED` on a lattice that is plain incompressible (`keep_on`: free surface, heat
+/// transfer, compressible flow or a non-Newtonian fluid keep it on). `On` and `Off` force it.
+pub(super) fn subgrid_model(
+    mode: &str,
+    dim3: bool,
+    compressible: bool,
+    keep_on: bool,
+    regime_blend: bool,
+    tau: f64,
+    cell_re: f64,
+) -> bool {
+    use crate::cfd::defs::SUBGRID_MODES;
+    if mode == SUBGRID_MODES[1] {
+        true
+    } else if mode == SUBGRID_MODES[2] {
+        false
+    } else if dim3 {
+        keep_on || compressible || !(cell_re <= CELL_RE_RESOLVED)
+    } else {
+        regime_blend && needs_2d_stabilizer(dim3, compressible, tau)
+    }
+}
+
 /// Selects `omp-lbm` `INIT fp=` precision from the component choice, dimension, and strictly
 /// RT-gated fast mode. Explicit `FP32` locks always win; `rt_fast == false` preserves bit-identical
 /// defaults (`FP32` in 2D, `FP16S` in 3D); `rt_fast == true` auto-selects `FP16S` whenever `FP32`
@@ -1205,6 +1234,25 @@ pub(super) fn stabilize_follow_wall_wrench(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subgrid_model_follows_the_cell_reynolds_number_in_3d() {
+        use crate::cfd::defs::SUBGRID_MODES as M;
+        // u_lat = 0.1, tau = 0.53: cell Re = 3 * 0.1 / 0.03 = 10 (resolved), tau = 0.505: 60 (not)
+        assert!(!subgrid_model(M[0], true, false, false, true, 0.53, 10.0));
+        assert!(subgrid_model(M[0], true, false, false, true, 0.505, 60.0));
+        // heat transfer, free surface, rheology or the compressible lattice keep it on
+        assert!(subgrid_model(M[0], true, false, true, true, 0.53, 10.0));
+        assert!(subgrid_model(M[0], true, true, false, true, 0.53, 10.0));
+        // 2D: only the stabilizer, and only with the regime option
+        assert!(!subgrid_model(M[0], false, false, false, true, 0.53, 10.0));
+        assert!(subgrid_model(M[0], false, false, false, true, 0.502, 150.0));
+        assert!(!subgrid_model(M[0], false, false, false, false, 0.502, 150.0));
+        // forced
+        assert!(subgrid_model(M[1], true, false, false, true, 0.53, 1.0));
+        assert!(!subgrid_model(M[2], true, false, false, true, 0.505, 60.0));
+        assert!(subgrid_model(M[1], false, false, false, true, 0.6, 1.0));
+    }
 
     #[test]
     fn can_pipeline_async_eligibility_matrix() {

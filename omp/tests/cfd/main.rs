@@ -73,6 +73,7 @@ mod cfd_strong_coupling_light_cylinder;
 mod cfd_strong_coupling_matches_staggered;
 mod cfd_viv_lock_in;
 mod cfd_vof_floating_body_stability;
+mod cfd_subgrid_option;
 mod cfd_wall_option_per_object;
 mod lbm_de_vahl_davis_cavity;
 mod lbm_dep_particle_drift;

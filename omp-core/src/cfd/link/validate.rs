@@ -1,4 +1,4 @@
-use super::coupling_math::{MachRegimeInfo, comp_lattice_scaling, needs_2d_stabilizer};
+use super::coupling_math::{MachRegimeInfo, TAU_FLOOR_2D, comp_lattice_scaling, subgrid_model};
 use super::helpers::{
     connected_comp_ifaces, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, per_device_weight_shares,
@@ -6,7 +6,7 @@ use super::helpers::{
 use crate::cfd::defs::{
     BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES,
     FSI_MODES, HEAT_MODES, INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PARTICLES,
-    PRECISIONS, PROBE_MODES, RHEOLOGIES, ROTOR_MODELS, compressibility_is_auto, compressibility_is_forced_comp,
+    PRECISIONS, PROBE_MODES, RHEOLOGIES, ROTOR_MODELS, SUBGRID_MODES, compressibility_is_auto, compressibility_is_forced_comp,
     compressibility_is_forced_incomp, detailed, fluid_props, is_cfd, is_dim3,
 };
 use crate::cfd::geom::{V3, norm, scale, sub, unit};
@@ -759,7 +759,28 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                                 ),
                             );
                         }
-                        let stabilized = dp.boolean("regime_blend") && needs_2d_stabilizer(dim3, mi.use_compressible, tau);
+                        let subgrid = dp.choice("subgrid");
+                        let stabilized = !dim3
+                            && subgrid_model(
+                                &subgrid,
+                                dim3,
+                                mi.use_compressible,
+                                false,
+                                dp.boolean("regime_blend"),
+                                tau,
+                                u_lat / nu_lat,
+                            );
+                        if subgrid == SUBGRID_MODES[2] && !mi.use_compressible && tau - 0.5 < TAU_FLOOR_2D {
+                            warn(
+                                out,
+                                c.id,
+                                format!(
+                                    "Subgrid model is off and the relaxation time τ = {} is within 0.005 of 1/2 (cell Reynolds number {}): the lattice is unstable without the model; use Automatic or On, more cells or a smaller reference speed",
+                                    fmt(tau),
+                                    fmt(u_lat / nu_lat)
+                                ),
+                            );
+                        }
                         if !mi.use_compressible && !dim3 && tau - 0.5 < 0.01 {
                             let what = if stabilized {
                                 "the subgrid model is switched on as a numerical stabilizer (not a turbulence model); more cells or a smaller reference speed give a better resolved flow"

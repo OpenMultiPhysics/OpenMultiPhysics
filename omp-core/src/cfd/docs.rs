@@ -40,6 +40,9 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         ("cfd_domain", "regime_blend") => {
             "Smooth speed-regime transition: a 2D incompressible lattice with τ − 1/2 < 0.005 switches the subgrid model on as a numerical stabilizer (not a turbulence model); the run log states the solver regime and warns within ±0.03 of Ma 0.30 and 1.20. Objects can leave their speed out of the regime-selecting Mach number with 'Sets the speed regime'. Off: abrupt switch at Ma 0.30, no 2D stabilizer, and the model check warns."
         }
+        ("cfd_domain", "subgrid") => {
+            "Smagorinsky–Lilly eddy viscosity of the incompressible lattice. Automatic: 2D only as the stabilizer of the regime option (τ − 1/2 < 0.005); 3D off when the cell Reynolds number U_ref·Δx/ν = 3·u_lat/(τ − 1/2) is at most 10 (resolved flow: the model only adds numerical viscosity, −0.4 % Strouhal number and +0.5 % drag of a Re = 100 cylinder at 16 cells across), on above that. Free surface, heat transfer, the compressible lattice and non-Newtonian fluids keep it on. On / Off force it; Off at τ − 1/2 < 0.005 is unstable (model check warning)."
+        }
         ("cfd_domain", "rheology") => "Newtonian or Carreau–Yasuda shear-dependent viscosity model (`RHEOLOGY`).",
         ("cfd_domain", "device") => {
             "Compute device ID as listed in the run log ('omp-cli cfd-devices'). −1 picks the fastest GPU (preferring CUDA over wgpu when both exist)."

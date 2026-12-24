@@ -34,5 +34,5 @@ crate::demo_group! {
     opt_sic_edrive_inverter_motor_pareto: "0D", "Applications", "800 V SiC electric drive co-design - efficiency versus junction temperature (Pareto)", "", Flagship;
     opt_lidar_stop_athermal_adjoint: "3D", "Thermo-elastic", "LiDAR optical barrel athermalization - STOP defocus and mass optimization", "", Flagship;
     opt_fowt_spar_mooring_rdo: "0D+3D", "Applications", "Floating offshore wind spar and mooring - robust design optimization under wave uncertainty", "", Flagship;
-    opt_formula_porpoising_suspension: "0D+3D", "Vehicle", "Ground-effect formula car - suspension geometry & spring-damper optimization against porpoising", "", Flagship;
+    opt_formula_porpoising_suspension: "0D+3D", "Vehicle", "Ground-effect formula car - 3D LBM CFD suspension optimization against porpoising", "", Flagship;
 }

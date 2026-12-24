@@ -1,52 +1,225 @@
-//! Lattice Boltzmann vortex shedding past a circular cylinder at Re = 100 (`omp-lbm`), across 2D D2Q9
-//! and 3D periodic-span D3Q27 at matching 16 cells/D and D/H = 1/16 tunnel blockage:
-//! * D2Q9 (`cfd_cylinder_2d`, 640 × 256 cells, D = 10 mm, U∞ = 0.15 m/s, t_end = 8 s);
-//! * D3Q27 (24 D × 16 D × 0.5 D box = 384 × 256 × 8 cells, periodic span along z, far-field x/y,
-//!   D = 16 mm, U∞ = 0.09475 m/s, t_end = 10 s).
+//! Lattice Boltzmann vortex shedding past a circular cylinder at Re = 100 (`omp-lbm`): Strouhal number and mean drag
+//! coefficient of the 2D lattice (D2Q9, example `cfd_cylinder_2d`: D = 10 mm, U = 0.15 m/s, 40 D × 16 D tunnel with
+//! fixed free-stream faces, 1/16 blockage) and of the 3D lattice (D3Q27, periodic span of half a diameter).
 //!
-//! Reference: Williamson (1996, Annu. Rev. Fluid Mech. 28:477; laminar empirical curve
-//! St(Re) = 0.198·(1 − 19.7/Re) = 0.159 at Re = 100, unconfined 2D DNS St ≈ 0.164–0.166 and
-//! C_d ≈ 1.33–1.35); the D/H = 1/16 tunnel blockage (~9 % drag increase) plus 16-cell staircase
-//! bounce-back (~3–6 % effective diameter discretization) raises C_d to ≈ 1.45, giving
-//! St = f·D/U∞ = 0.167 and mean C_d = 1.44. Observed: D2Q9 St +0.1 %, C_d +1.0 %; D3Q27 St +2.0 %, C_d +6.9 % (the
-//! 8-cell periodic span and the 3D lattice add to the blockage and staircase effects). Tolerances, about twice the
-//! observed deviation: D2Q9 1 % on St (the period is read from a few cycles, so a 1 % period error is one output
-//! interval) and 2 % on C_d; D3Q27 4 % on St and 10 % on C_d.
+//! Reference. The cylinder is confined by the tunnel (fixed free-stream faces at D/H = 1/16), so the unconfined values of
+//! the literature do not apply to it directly; the tests therefore have three legs.
+//! 1. Grid convergence at this blockage (`grid_convergence_with_precise_walls`): 16, 24 and 32 cells per diameter with
+//!    interpolated walls, each over 10 s; St from the upward zero crossings of the lift after t = 4 s, C_d averaged over
+//!    the whole shedding cycles between the first and the last of them (14 cycles). A 48-cell run, made once and too slow
+//!    for a test (29 s), agrees with the 32-cell one. The values are
+//!      cells/D          16       24       32       48
+//!      St             0.1689   0.1699   0.1700   0.1699   (0.1700 is taken as the grid-converged value)
+//!      mean C_d       1.4176   1.4119   1.4075   1.4033   (second-order Richardson from 24 and 32: 1.402)
+//!    so the grid-converged reference is St = 0.1700 and C_d = 1.405 (the 32-cell value; the spread among the 32/48-cell
+//!    values and the choice of the averaging window is 0.4 %). This is a self-convergence reference, not a literature
+//!    value: no published value exists for these boundaries at this blockage (see 2.).
+//! 2. Literature, unconfined (`unconfined_cylinder_matches_the_literature`): Behr, Hastreiter, Mittal and Tezduyar,
+//!    Comput. Methods Appl. Mech. Eng. 123 (1995) 309-316, Tables 3 and 4, computed Re = 100 shedding with two finite
+//!    element formulations for lateral boundaries (symmetry planes) a distance A apart, A = 9, 12.5, 16, 24 and 32 D:
+//!      A/D       9               16              24              32
+//!      St      0.1711 / 0.1739  0.1641 / 0.1672  0.1624 / 0.1661  0.1624 / 0.1661
+//!      C_d     1.4552 / 1.4732  1.3836 / 1.4030  1.3721 / 1.3917  1.3698 / 1.3894   (formulation 1 / formulation 2)
+//!    A = 24 D and A = 32 D agree to better than 0.2 %, so the last pair is the unconfined result of those formulations:
+//!    St in [0.1624, 0.1661], C_d in [1.3698, 1.3894]. The test runs the same cylinder in a tunnel 64 D high (24 cells/D)
+//!    and compares with that band widened by 1.5 % (the residual confinement of the fixed free-stream faces at 64 D,
+//!    0.2-0.3 % in St and C_d between 32 D and 64 D at 16 cells/D; the discretization error of 24 cells/D, 0.1 % in St
+//!    and 0.3 % in C_d against 32 cells; and the 0.3 % that the averaging window moves C_d). Observed: St 0.1677 (+1 % above
+//!    the upper end of the band), C_d 1.3901 (+0.05 % above it). The paper's A = 16 D row is the same blockage as the
+//!    example, but with symmetry planes instead of fixed free-stream faces (a stronger constraint on the flow), and it
+//!    sits 1.6-3.5 % (St) and 0.1-1.5 % (C_d) below the converged values of leg 1 (the two formulations); it is printed
+//!    (`measure`), not asserted.
+//! 3. Staircase walls (`staircase_walls_converge_to_the_same_values_at_first_order`): with `precise_walls` off the
+//!    half-way bounce-back wall is first order: the error against the leg-1 reference falls with the resolution
+//!    (St -1.6 / -1.0 / -0.6 %, C_d +3.5 / +2.7 / +1.5 % at 16 / 24 / 32 cells/D, observed) and is about four times that of
+//!    the interpolated wall at 16 cells/D in C_d (+0.9 %).
+//! The D3Q27 test compares the 3D lattice with the 2D reference at the same blockage and resolution (the flow is two
+//! dimensional at Re = 100 in a span of half a diameter): St 0.1729 (+1.7 %), C_d 1.478 (+5.2 %) at 16 cells/D; at 24 and
+//! 32 cells/D (made once, too slow for a test) St 0.1740 and 0.1746, C_d 1.472 and 1.458 (+2.7 % and +3.8 % at 32): the 3D
+//! lattice settles about 3 to 4 % above the 2D lattice, not explained by the grid. The tolerances (4 % in St, 8 % in C_d) cover the
+//! observed differences at 16 cells/D with a margin of a factor 2.4 and 1.5; the difference itself is open.
 //! Skipped when `omp-lbm` is not installed or finds no compute device.
 
 use crate::common::*;
 
-#[allow(clippy::too_many_arguments)]
-fn check_shedding(label: &str, r: &CaseResult, d: f64, u_inf: f64, t_start: f64, lift_ch: &str, st_tol: f64, cd_tol: f64) {
-    assert!(r.error.is_none(), "{label}: {:?}", r.error);
+const D2: f64 = 0.01;
+const U2: f64 = 0.15;
+/// Grid-converged Strouhal number and mean drag coefficient of the 2D lattice at D/H = 1/16 (leg 1).
+const ST_REF: f64 = 0.1700;
+const CD_REF: f64 = 1.405;
+
+/// Strouhal number and cycle-averaged drag coefficient of a shedding run.
+struct Shedding {
+    st: f64,
+    cd: f64,
+    cycles: usize,
+}
+
+/// St = D / (T U) from the mean spacing of the upward crossings of the mean lift after `t_start`, and C_d averaged
+/// (trapezoid rule on the output samples) from the first to the last of those crossings, i.e. over whole cycles only.
+fn shedding(r: &CaseResult, lift_ch: &str, d: f64, u_inf: f64, t_start: f64) -> Shedding {
+    assert!(r.error.is_none(), "{:?}", r.error);
     let lift = channel(r, "Cylinder", lift_ch);
-    let n0 = r.time.iter().position(|t| *t >= t_start).unwrap();
-    let per = period(&r.time[n0..], &lift[n0..], r.time[n0]);
-    let st = d / (per * u_inf);
-    measure(&format!("{}_strouhal", label.replace(' ', "_")), st, 0.167);
-    assert_rel_below(st, 0.167, st_tol, &format!("{label} Strouhal number St vs 0.167 (tolerance {st_tol})"));
     let cd = channel(r, "Cylinder", "drag coefficient C_d");
-    let cd_mean = cd[n0..].iter().sum::<f64>() / (cd.len() - n0) as f64;
-    measure(&format!("{}_mean_cd", label.replace(' ', "_")), cd_mean, 1.44);
-    assert_rel_below(cd_mean, 1.44, cd_tol, &format!("{label} mean drag coefficient C_d vs 1.44 (tolerance {cd_tol})"));
+    let k0 = r.time.iter().position(|t| *t > t_start).unwrap();
+    let (t, y, c) = (&r.time[k0..], &lift[k0..], &cd[k0..]);
+    let mean = y.iter().sum::<f64>() / y.len() as f64;
+    let mut up = Vec::new();
+    for k in 1..y.len() {
+        if y[k - 1] - mean < 0.0 && y[k] - mean >= 0.0 {
+            up.push(t[k - 1] + (t[k] - t[k - 1]) * (mean - y[k - 1]) / (y[k] - y[k - 1]));
+        }
+    }
+    assert!(up.len() >= 4, "too few oscillations ({} upward crossings)", up.len());
+    let cycles = up.len() - 1;
+    let period = (up[cycles] - up[0]) / cycles as f64;
+    let (ta, tb) = (up[0], up[cycles]);
+    let idx: Vec<usize> = (0..t.len()).filter(|&k| t[k] >= ta && t[k] <= tb).collect();
+    let integral: f64 = idx.windows(2).map(|w| 0.5 * (c[w[0]] + c[w[1]]) * (t[w[1]] - t[w[0]])).sum();
+    let cd_mean = integral / (t[*idx.last().unwrap()] - t[idx[0]]);
+    Shedding { st: d / (period * u_inf), cd: cd_mean, cycles }
+}
+
+/// The example `cfd_cylinder_2d` (D2Q9, 40 D × 16 D, 16 cells/D) at `cells_per_d` cells per diameter, run for 10 s.
+fn example_2d(cells_per_d: i64, precise: bool) -> CaseResult {
+    let mut p = demo_id("cfd_cylinder_2d");
+    set_attr(&mut p, "cfd_domain", "cells", i(40 * cells_per_d)); // 0.4 m / dx
+    set_attr(&mut p, "cfd_domain", "frame_px", i(32));
+    set_attr(&mut p, "cfd_domain", "precise_walls", b(precise));
+    p.study.t_end = 10.0;
+    run(&p, 0)
+}
+
+fn links(r: &CaseResult) -> Option<f64> {
+    r.channels.iter().position(|c| c.comp == "Wind tunnel" && c.name == "precise wall links").map(|k| *r.data[k].last().unwrap())
+}
+
+fn report(label: &str, s: &Shedding) {
+    measure(&format!("{label}_strouhal"), s.st, ST_REF);
+    measure(&format!("{label}_mean_cd"), s.cd, CD_REF);
 }
 
 #[test]
-fn cylinder_shedding_strouhal_and_drag() {
+fn grid_convergence_with_precise_walls() {
     if !crate::common::require_lbm() {
         return;
     }
+    let runs: Vec<(i64, CaseResult)> = [16, 24, 32].iter().map(|&n| (n, example_2d(n, true))).collect();
+    let res: Vec<Shedding> = runs.iter().map(|(_, r)| shedding(r, "lift", D2, U2, 4.0)).collect();
+    for ((n, r), s) in runs.iter().zip(&res) {
+        report(&format!("precise_{n}_cells_per_d"), s);
+        // the default of the example: interpolated walls everywhere on the cylinder, no fallback to half-way walls
+        let l = links(r).expect("precise wall links channel");
+        assert!(l > 100.0, "{n} cells/D: {l} precise wall links");
+        assert!(s.cycles >= 10, "{n} cells/D: only {} shedding cycles in the window", s.cycles);
+    }
+    let (s16, s24, s32) = (&res[0], &res[1], &res[2]);
 
-    // 1. 2D D2Q9 (demo `cfd_cylinder_2d`)
-    let mut p2d = demo_id("cfd_cylinder_2d");
-    let dom = p2d.components.iter().find(|c| c.kind == "cfd_domain").unwrap().id;
-    p2d.set(dom, "cells", omp::model::Value::Int(640)); // 16 cells/D, matching cfd_cylinder_2d
-    p2d.set(dom, "frame_px", omp::model::Value::Int(32));
-    p2d.study.t_end = 8.0;
-    let r2d = run(&p2d, 0);
-    check_shedding("D2Q9 cylinder", &r2d, 0.01, 0.15, 4.0, "lift", 0.01, 0.02);
+    // Leg 1: the grid-converged reference (St 0.1700, C_d 1.405), tolerances from the observed errors:
+    //   16 cells/D: St -0.65 %, C_d +0.9 %;  24: -0.05 %, +0.5 %;  32: -0.02 %, +0.2 %  (window dependence of C_d 0.3 %).
+    // Behr et al. (1995), A = 16 D with symmetry planes (two formulations), for the record: St 0.1641 / 0.1672, C_d 1.3836 / 1.4030
+    measure("behr_a16_formulation1_strouhal", s32.st, 0.1641);
+    measure("behr_a16_formulation2_strouhal", s32.st, 0.1672);
+    measure("behr_a16_formulation1_mean_cd", s32.cd, 1.3836);
+    measure("behr_a16_formulation2_mean_cd", s32.cd, 1.4030);
+    assert_rel_below(s16.st, ST_REF, 0.015, "St at 16 cells/D vs grid-converged");
+    assert_rel_below(s24.st, ST_REF, 0.010, "St at 24 cells/D vs grid-converged");
+    assert_rel_below(s32.st, ST_REF, 0.010, "St at 32 cells/D vs grid-converged");
+    assert_rel_below(s16.cd, CD_REF, 0.02, "mean C_d at 16 cells/D vs grid-converged");
+    assert_rel_below(s24.cd, CD_REF, 0.015, "mean C_d at 24 cells/D vs grid-converged");
+    assert_rel_below(s32.cd, CD_REF, 0.015, "mean C_d at 32 cells/D vs grid-converged");
+    // the error falls with the resolution (observed |16-32| St 0.0011, C_d 0.0101; |24-32| St 0.0001, C_d 0.0044)
+    assert!((s24.st - s32.st).abs() < (s16.st - s32.st).abs(), "St: {} {} {}", s16.st, s24.st, s32.st);
+    assert!((s24.cd - s32.cd).abs() < (s16.cd - s32.cd).abs(), "C_d: {} {} {}", s16.cd, s24.cd, s32.cd);
+}
 
-    // 2. 3D D3Q27 (periodic span along z, 16 cells/D, 1/16 blockage)
+#[test]
+fn unconfined_cylinder_matches_the_literature() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    // the example's cylinder in a tunnel 64 D high (0.4 × 0.64 m), 24 cells/D: 1536 cells along the long side
+    let mut bld = B::new("Cylinder in a wide tunnel", "");
+    let dom = bld.add(
+        "cfd_domain",
+        "Wind tunnel",
+        320.0,
+        260.0,
+        &[
+            ("dim", ch("2D (D2Q9, x–y plane)")),
+            ("cells", i(1536)),
+            ("u_inf", f(FnSpec::Const { v: U2 })),
+            ("dir", v3(1.0, 0.0, 0.0)),
+            ("frame_px", i(32)),
+        ],
+    );
+    bld.set_geom(dom, rect_asset("Wind tunnel", [0.0, 0.0], [0.4, 0.64], 0.0));
+    let cyl = bld.add("cfd_body", "Cylinder", 120.0, 100.0, &[("source", ch("Geometry asset"))]);
+    bld.set_geom(cyl, circle_asset("Cylinder", [-0.1, 0.0005], 0.5 * D2));
+    bld.con(cyl, "domain", dom, "objects");
+    let mut p = bld.p;
+    p.study.kind = StudyKind::Transient;
+    p.study.gravity = [0.0; 3];
+    p.study.t_end = 10.0;
+    p.study.dt = 5e-3;
+    p.study.out_dt = 0.02;
+    let s = shedding(&run(&p, 0), "lift", D2, U2, 4.0);
+    // Behr et al. (1995), A = 24 D and 32 D (identical to 0.2 %), the two formulations
+    let (st_lo, st_hi, cd_lo, cd_hi) = (0.1624, 0.1661, 1.3698, 1.3894);
+    measure("unconfined_strouhal_vs_band_mid", s.st, 0.5 * (st_lo + st_hi));
+    measure("unconfined_mean_cd_vs_band_mid", s.cd, 0.5 * (cd_lo + cd_hi));
+    let m = 0.015;
+    assert!(
+        s.st > st_lo * (1.0 - m) && s.st < st_hi * (1.0 + m),
+        "unconfined St {} outside the literature band [{st_lo}, {st_hi}] widened by {m}",
+        s.st
+    );
+    assert!(
+        s.cd > cd_lo * (1.0 - m) && s.cd < cd_hi * (1.0 + m),
+        "unconfined mean C_d {} outside the literature band [{cd_lo}, {cd_hi}] widened by {m}",
+        s.cd
+    );
+    // the confinement at 1/16 blockage raises both (Behr et al.: St +1.0 %, C_d +1.0 % from A = 32 D to 16 D with symmetry
+    // planes; here the fixed free-stream faces confine more): the confined grid-converged reference is above this run
+    assert!(ST_REF > s.st && CD_REF > s.cd, "no confinement effect: St {} vs {ST_REF}, C_d {} vs {CD_REF}", s.st, s.cd);
+}
+
+#[test]
+fn staircase_walls_converge_to_the_same_values_at_first_order() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    let precise16 = shedding(&example_2d(16, true), "lift", D2, U2, 4.0);
+    let r16 = example_2d(16, false);
+    let r24 = example_2d(24, false);
+    // the model check warns, the channel of interpolated links is hidden: the staircase path is the one that runs
+    assert!(links(&r16).unwrap_or(0.0) == 0.0 && links(&r24).unwrap_or(0.0) == 0.0, "precise wall links with the switch off");
+    let (s16, s24) = (shedding(&r16, "lift", D2, U2, 4.0), shedding(&r24, "lift", D2, U2, 4.0));
+    report("staircase_16_cells_per_d", &s16);
+    report("staircase_24_cells_per_d", &s24);
+    // first-order errors against the leg-1 reference: St -1.6 % and -1.0 %, C_d +3.5 % and +2.7 %; the tolerances (3 % and
+    // 6 %) are about twice the errors at 16 cells/D
+    assert_rel_below(s16.st, ST_REF, 0.03, "staircase St at 16 cells/D vs grid-converged");
+    assert_rel_below(s24.st, ST_REF, 0.03, "staircase St at 24 cells/D vs grid-converged");
+    assert_rel_below(s16.cd, CD_REF, 0.06, "staircase mean C_d at 16 cells/D vs grid-converged");
+    assert_rel_below(s24.cd, CD_REF, 0.06, "staircase mean C_d at 24 cells/D vs grid-converged");
+    assert!((s24.st - ST_REF).abs() < (s16.st - ST_REF).abs(), "staircase St error not falling: {} {}", s16.st, s24.st);
+    assert!((s24.cd - CD_REF).abs() < (s16.cd - CD_REF).abs(), "staircase C_d error not falling: {} {}", s16.cd, s24.cd);
+    // interpolated walls are the better wall at the same resolution (C_d error +0.9 % against +3.5 %)
+    assert!(
+        (precise16.cd - CD_REF).abs() < 0.5 * (s16.cd - CD_REF).abs(),
+        "16 cells/D C_d error: precise {} vs staircase {} (reference {CD_REF})",
+        precise16.cd,
+        s16.cd
+    );
+}
+
+#[test]
+fn d3q27_lattice_with_periodic_span_matches_the_2d_reference() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    // 24 D × 16 D × 0.5 D box = 384 × 256 × 8 cells (16 cells/D, 1/16 blockage), periodic along z, D = 16 mm
     let d = 0.016;
     let nu = 1.516e-5;
     let u_inf = 100.0 * nu / d; // Re = 100 -> 0.09475 m/s
@@ -76,9 +249,15 @@ fn cylinder_shedding_strouhal_and_drag() {
     let mut p3d = bld.p;
     p3d.study.kind = StudyKind::Transient;
     p3d.study.gravity = [0.0; 3];
-    p3d.study.t_end = 10.0;
+    // the lift grows from a small seed: its amplitude is saturated from about t = 12 s (checked to t = 30 s)
+    p3d.study.t_end = 20.0;
     p3d.study.dt = 0.02;
     p3d.study.out_dt = 0.02;
-    let r3d = run(&p3d, 0);
-    check_shedding("D3Q27 cylinder", &r3d, d, u_inf, 5.0, "force y", 0.04, 0.10);
+    let s = shedding(&run(&p3d, 0), "force y", d, u_inf, 12.0);
+    report("d3q27_16_cells_per_d", &s);
+    assert!(s.cycles >= 6, "{} shedding cycles in the window", s.cycles);
+    // observed: St +1.7 %, C_d +5.2 % above the 2D reference (see the header: the 3D lattice sits about 3 % above at any
+    // resolution, open); 4 % and 8 % are 2.4 and 1.5 times the observed differences
+    assert_rel_below(s.st, ST_REF, 0.04, "D3Q27 St vs the 2D grid-converged value");
+    assert_rel_below(s.cd, CD_REF, 0.08, "D3Q27 mean C_d vs the 2D grid-converged value");
 }

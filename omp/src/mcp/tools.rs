@@ -164,6 +164,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     super::pcb::entries,
     super::trace::entries,
     super::topopt::entries,
+    omp_core::ops::job::entries,
     // command-line-only operations come after every MCP tool
     omp_core::ops::life::entries,
     omp_core::ops::plc::entries,
@@ -601,22 +602,91 @@ pub fn check_args(def: &ToolDef, args: &Json) -> Result<(), String> {
     omp_core::ops::args::check_args(def.name, &def.schema, args)
 }
 
+/// A shared model session as an [`Access`]: lets a call on it start background jobs.
+pub struct SharedAccess(pub Arc<dyn Access>);
+
+impl Access for SharedAccess {
+    fn edit(&self, label: &str, f: EditFn) -> Result<Json, String> {
+        self.0.edit(label, f)
+    }
+
+    fn handle(&self) -> Option<Arc<dyn Access>> {
+        Some(self.0.clone())
+    }
+
+    fn session_id(&self) -> usize {
+        self.0.session_id()
+    }
+}
+
 /// Runs a tool and returns its text result, or the error text. Model edits go through `acc`.
 pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let reg = registry();
     let prep = reg.prepare(name, args).map_err(|e| e.message)?;
-    if prep.envelope.session.is_some() || prep.envelope.background == Some(true) {
-        return Err("the arguments 'session' and 'background' are not available in this version; leave them out".into());
+    if prep.envelope.session.is_some() {
+        return Err("the argument 'session' is not available in this version; leave it out".into());
     }
     let def = &reg.defs()[prep.idx];
     let disp = reg.meta(prep.idx);
     if disp.cli_only {
         return Err(format!("'{}' is available on the command line only (omp-cli call {})", def.name, def.name));
     }
-    let name = def.name;
+    if prep.envelope.background == Some(true) {
+        return start_background(acc, prep.idx, prep.args);
+    }
+    // a job of this session holds the model: refuse what would change or run it
+    if let Some(why) = busy_refusal(acc, def.name, def.effect) {
+        return Err(why);
+    }
     let args = prep.args;
+    invoke_traced(acc, prep.idx, &args, || reg.invoke(prep.idx, acc, &args, cancel))
+}
+
+/// The refusal of a foreground call while a job of the session of `acc` is queued or running: only calls that edit,
+/// replace or run the model are refused (read-only calls, file operations and the job tools stay available).
+fn busy_refusal(acc: &dyn Access, name: &str, effect: Effect) -> Option<String> {
+    if name.starts_with("job_") || !matches!(effect, Effect::Edits | Effect::Replaces | Effect::Runs) {
+        return None;
+    }
+    omp_core::ops::job::busy_error(omp_core::ops::job::global(), acc.session_id())
+}
+
+/// Starts operation `idx` as a job on the session of `acc` and returns the reply with the job id.
+fn start_background(acc: &dyn Access, idx: usize, args: Json) -> Result<String, String> {
+    let reg = registry();
+    if let Some(why) = reg.background_refusal(idx) {
+        return Err(why);
+    }
+    let Some(handle) = acc.handle() else {
+        return Err("background jobs need a model session that can be shared; run the call without background".into());
+    };
+    let (name, effect, handler) = (reg.defs()[idx].name, reg.defs()[idx].effect, reg.meta(idx).handler);
+    // the job thread records into the trace that is active now
+    let trace = super::trace::active_trace_id();
+    let owner = acc.session_id();
+    let runner: omp_core::ops::job::JobRunner = Box::new(move |ctl| {
+        let _guard = trace.map(|tid| super::trace::enter_thread_trace(tid, None));
+        invoke_traced(handle.as_ref(), idx, &args, || handler.invoke_ctl(handle.as_ref(), name, &args, effect, ctl))
+    });
+    let id = omp_core::ops::job::global().submit(name, owner, runner)?;
+    Ok(format!(
+        "job {id} started: {name}. Poll with job_status {{job:\"{id}\"}}; result with job_result {{job:\"{id}\", wait_s:30}}; stop with job_cancel {{job:\"{id}\"}}. The model is busy until it ends: edits and runs are refused meanwhile."
+    ))
+}
+
+/// Runs `run` (the handler of operation `idx`) and records the call in the active agent trace, as every tool call does.
+/// A job runs it on its own thread, so a started job leaves the same trace record as the foreground call.
+fn invoke_traced(
+    acc: &dyn Access,
+    idx: usize,
+    args: &Json,
+    run: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let reg = registry();
+    let (def, disp) = (&reg.defs()[idx], reg.meta(idx));
+    let name = def.name;
     let started = std::time::Instant::now();
-    let out = reg.invoke(prep.idx, acc, &args, cancel);
+    let out = run();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let clipped = out.map(|s| clip(&s, MAX_OUT)).map_err(|e| clip(&e, 3000));
     if !name.starts_with("trace_")
@@ -670,7 +740,7 @@ pub fn call_tool(acc: &dyn Access, name: &str, args: &Json, cancel: &Arc<AtomicB
         } else {
             (None, None)
         };
-        super::trace::record_tool_call_on(&tid, name, &args, &clipped, elapsed_ms, post_snap.as_ref(), run_info);
+        super::trace::record_tool_call_on(&tid, name, args, &clipped, elapsed_ms, post_snap.as_ref(), run_info);
     }
     clipped
 }

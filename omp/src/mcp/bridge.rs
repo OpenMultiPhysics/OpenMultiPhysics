@@ -192,7 +192,7 @@ fn handle(mut stream: TcpStream, access: Arc<dyn Access>, token: &str, external_
         .stack_size(64 << 20)
         .spawn(move || {
             let _guard = scoped_trace.map(|tid| trace::enter_thread_trace(tid, None));
-            drop(tx.send(tools::call_tool(access.as_ref(), &tool, &args, &c2)));
+            drop(tx.send(tools::call_tool(&tools::SharedAccess(access.clone()), &tool, &args, &c2)));
         })
         .is_err()
     {
@@ -367,7 +367,8 @@ impl Auto {
 impl Backend for Auto {
     fn call(&self, name: &str, args: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
         // calls are not interleaved between the app and the local session
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (the job tools only read the table of jobs: a wait for a running job must not hold up the other calls)
+        let _g = (!name.starts_with("job_")).then(|| self.lock.lock().unwrap_or_else(|e| e.into_inner()));
         let mut note = None;
         if !self.headless {
             match self.target() {

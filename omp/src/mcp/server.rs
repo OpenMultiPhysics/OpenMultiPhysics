@@ -65,6 +65,9 @@ pub fn server_info() -> Json {
     json!({"name": "openmultiphysics", "title": "OpenMultiPhysics", "version": crate::VERSION})
 }
 
+/// How long the server waits for background jobs to stop after its input closed.
+const JOB_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 const COMPACT_TOOLS: &[&str] = &[
     "model_summary",
     "list_components",
@@ -300,9 +303,11 @@ pub fn serve_with_compact<R: BufRead, W: Write + Send + 'static>(
     let inflight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
     // tool calls run one after another, in the order they arrived (a client may pipeline them)
     let (jobs, queue) = std::sync::mpsc::channel::<(Json, String, Json, Arc<AtomicBool>)>();
+    let origin = omp_core::ops::job::new_origin();
     let worker = {
         let (backend, out, inflight) = (backend.clone(), out.clone(), inflight.clone());
         std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+            omp_core::ops::job::set_origin(origin);
             for (id, name, args, cancel) in queue {
                 let key = id.to_string();
                 let r = if cancel.load(Ordering::Relaxed) {
@@ -386,6 +391,33 @@ pub fn serve_with_compact<R: BufRead, W: Write + Send + 'static>(
                     let cancel = Arc::new(AtomicBool::new(false));
                     let key = id.to_string();
                     inflight.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), cancel.clone());
+                    // the job tools (job_result may wait for a running job) run on a thread of their own: they must not
+                    // queue behind the call that started the job, nor behind each other. In compact mode the tool is
+                    // the `tool` argument of omp_call.
+                    let (target, inner) = if name == "omp_call" {
+                        let t = args.get("tool").and_then(Json::as_str).unwrap_or("").to_string();
+                        (t, args.get("arguments").cloned().unwrap_or_else(|| json!({})))
+                    } else {
+                        (name.clone(), args.clone())
+                    };
+                    if target.starts_with("job_") {
+                        let spawned = std::thread::Builder::new().name("omp-job-call".into()).spawn({
+                            let (backend, out, inflight) = (backend.clone(), out.clone(), inflight.clone());
+                            let (id, key, cancel) = (id.clone(), key.clone(), cancel.clone());
+                            move || {
+                                let r = backend.call(&target, &inner, &cancel);
+                                inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                                if !cancel.load(Ordering::Relaxed) || r.is_ok() {
+                                    send(&out, &result(id, tool_result(r)));
+                                }
+                            }
+                        });
+                        if spawned.is_err() {
+                            inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                            send(&out, &error(id, -32603, "cannot start a thread for the call"));
+                        }
+                        continue;
+                    }
                     let _ = jobs.send((id, name, args, cancel));
                 }
                 _ => {
@@ -399,5 +431,10 @@ pub fn serve_with_compact<R: BufRead, W: Write + Send + 'static>(
     // the client closed its end: finish the calls already received, then stop
     drop(jobs);
     let _ = worker.join();
+    // stop the background jobs and give them a few seconds to notice (a job that is saving must not be cut off)
+    let table = omp_core::ops::job::global();
+    if table.cancel_origin(origin) > 0 {
+        table.wait_origin_idle(origin, JOB_SHUTDOWN_GRACE);
+    }
     Ok(())
 }

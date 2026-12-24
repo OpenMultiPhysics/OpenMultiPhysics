@@ -7,6 +7,7 @@
 //! * [`args`]: argument repair, schema checks and the typed readers handlers use
 //! * [`schema`]: the schema builder and the `mcp_tool_args!` macro
 //! * [`cli`]: command-line parsing against a schema, generated help and listings
+//! * [`job`]: the table of background jobs and the tools `job_status`, `job_result`, `job_cancel`
 //! * [`export`]: the export family (`export_results`, `export_fmu`)
 //! * [`life`], [`plc`], [`pcb`]: the reliability, PLC and PCB reports of the command line
 //! * [`study`]: the studies a model carries (DOE, optimization, Monte Carlo) as the command line runs them
@@ -17,6 +18,7 @@ pub mod cli;
 pub mod ctx;
 pub mod effect;
 pub mod export;
+pub mod job;
 pub mod life;
 pub mod pcb;
 pub mod plc;

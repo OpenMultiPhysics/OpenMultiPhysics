@@ -35,6 +35,7 @@ mod mcp_daq_import;
 mod mcp_efficiency_and_drive_cycle;
 mod mcp_fatigue_analysis;
 mod mcp_full_workflow;
+mod mcp_jobs;
 mod mcp_magnetic_region_tools;
 mod mcp_plc_tools;
 mod mcp_post3d_tools;

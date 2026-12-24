@@ -65,10 +65,22 @@ pub type EditFn = Box<dyn FnOnce(&mut Ctx<'_>) -> Result<Json, String> + Send>;
 pub trait Access: Send + Sync {
     /// `label` names the tool call for logs.
     fn edit(&self, label: &str, f: EditFn) -> Result<Json, String>;
+
+    /// An owned handle to the same session, for work that outlives the call (a background job). `None` when the
+    /// session cannot be shared.
+    fn handle(&self) -> Option<std::sync::Arc<dyn Access>> {
+        None
+    }
+
+    /// Identifies the model session: handles of one session answer the same number, different sessions different ones
+    /// (0 for a session that has no other: the model of the app). Jobs are tied to it.
+    fn session_id(&self) -> usize {
+        0
+    }
 }
 
 /// An in-memory model session (the headless MCP server).
-pub struct Local(Mutex<LocalState>);
+pub struct Local(std::sync::Arc<Mutex<LocalState>>);
 
 struct LocalState {
     project: Project,
@@ -83,7 +95,7 @@ struct LocalState {
 
 impl Local {
     pub fn new() -> Self {
-        Local(Mutex::new(LocalState {
+        Local(std::sync::Arc::new(Mutex::new(LocalState {
             project: Project::default(),
             path: None,
             results: vec![],
@@ -92,7 +104,7 @@ impl Local {
             mc_result: None,
             surrogates: std::collections::BTreeMap::new(),
             design_log: vec![],
-        }))
+        })))
     }
 }
 
@@ -117,6 +129,14 @@ impl Access for Local {
             &mut st.design_log,
         );
         f(&mut c)
+    }
+
+    fn handle(&self) -> Option<std::sync::Arc<dyn Access>> {
+        Some(std::sync::Arc::new(Local(self.0.clone())))
+    }
+
+    fn session_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
     }
 }
 
@@ -147,7 +167,14 @@ impl Local {
         self,
     ) -> (Project, Option<PathBuf>, Vec<CaseResult>, Option<crate::opt::OptimizationResult>, Option<crate::opt::MonteCarloResult>)
     {
-        let st = self.0.into_inner().unwrap_or_else(|e| e.into_inner());
-        (st.project, st.path, st.results, st.opt_result, st.mc_result)
+        // other handles (a background job) may still hold the state, so the parts are taken out under the lock
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut g.project),
+            g.path.take(),
+            std::mem::take(&mut g.results),
+            g.opt_result.take(),
+            g.mc_result.take(),
+        )
     }
 }

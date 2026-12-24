@@ -229,6 +229,21 @@ impl Handler {
         matches!(self, Self::Direct(_) | Self::DirectCtl(_) | Self::DirectAccess(_) | Self::DirectArgs(_))
     }
 
+    /// Like [`Handler::invoke`] with a given run control (its cancel flag and progress report reach the handler).
+    pub fn invoke_ctl(
+        self,
+        acc: &dyn Access,
+        name: &str,
+        args: &Json,
+        effect: Effect,
+        ctl: &RunCtl,
+    ) -> Result<String, String> {
+        match self {
+            Self::DirectCtl(f) => f(acc, args, ctl),
+            other => other.invoke(acc, name, args, effect, &ctl.cancel),
+        }
+    }
+
     pub fn invoke(
         self,
         acc: &dyn Access,
@@ -559,6 +574,32 @@ impl Registry {
         Ok(Prepared { idx, args: a, envelope })
     }
 
+    /// The operations that accept `background: true`: every operation that runs a simulation or study (effect `Runs`) and
+    /// can be stopped (a handler that takes the cancel flag). The one rule the refusal text and the tool descriptions follow.
+    pub fn background_ops(&self) -> Vec<&'static str> {
+        self.defs
+            .iter()
+            .zip(&self.meta)
+            .filter(|(d, m)| {
+                d.effect == Effect::Runs && !m.cli_only && matches!(m.handler, Handler::Direct(_) | Handler::DirectCtl(_))
+            })
+            .map(|(d, _)| d.name)
+            .collect()
+    }
+
+    /// Why an operation cannot run as a background job, or `None` when it can.
+    pub fn background_refusal(&self, idx: usize) -> Option<String> {
+        let name = self.defs[idx].name;
+        let ops = self.background_ops();
+        if ops.contains(&name) {
+            return None;
+        }
+        Some(format!(
+            "'{name}' cannot run in the background (it is quick or cannot be stopped); background: true works for: {}",
+            ops.join(", ")
+        ))
+    }
+
     /// Runs a prepared call.
     pub fn invoke(
         &self,
@@ -586,6 +627,11 @@ impl Registry {
                 "'{}' is available on the command line only (omp-cli call {})",
                 self.defs[p.idx].name, self.defs[p.idx].name
             )));
+        }
+        if fe == Frontend::Cli && p.envelope.background == Some(true) {
+            return Err(OpError::usage(
+                "'background' needs a running MCP server: a one-shot command cannot hold a job (leave it out)",
+            ));
         }
         if p.envelope.session.is_some() || p.envelope.background == Some(true) {
             return Err(OpError::usage(

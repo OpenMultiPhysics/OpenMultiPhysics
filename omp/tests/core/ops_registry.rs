@@ -151,11 +151,12 @@ fn envelope_keys_are_taken_out_before_the_schema_check() {
     let l = Local::new();
     // `background: false` is the default and is accepted
     ok(&l, "model_summary", json!({"background": false}));
-    // a session or a background job is not offered yet, and the answer says so instead of "unknown argument"
+    // a session is not offered yet, and the answer says so instead of "unknown argument"
     let e = call(&l, "model_summary", json!({"session": "s_abc"})).unwrap_err();
     assert!(e.contains("'session'") && e.contains("not available"), "{e}");
+    // a quick operation cannot be a background job, and the answer names the ones that can
     let e = call(&l, "model_summary", json!({"background": true})).unwrap_err();
-    assert!(e.contains("'background'") && e.contains("not available"), "{e}");
+    assert!(e.contains("cannot run in the background") && e.contains("run_study"), "{e}");
     // other unknown arguments still fail with the list of arguments
     let e = call(&l, "model_summary", json!({"nope": 1})).unwrap_err();
     assert!(e.contains("unknown argument 'nope'"), "{e}");

@@ -63,6 +63,7 @@ mod ops_plc_parity;
 mod ops_reliability_parity;
 mod ops_registry;
 mod ops_study_parity;
+mod study_tool_limits;
 mod package_materials_in_global_library;
 mod physics_short_labels;
 mod readme_references;

@@ -1,4 +1,23 @@
 use crate::prelude::*;
+use BoolOpOrMod::Union;
+
+/// Gearbox and motor on a post behind the hinge of the arm (the hinge axis is y at the origin).
+fn drive_stand_asset() -> GeometryAsset {
+    let bar = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    let cyl = |y0: f64, y1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, y0, 0.0]), b: pv3([0.0, y1, 0.0]), radius: pnum(r) };
+    cad_csg(
+        "DriveStand",
+        vec![
+            ("Base plate", Union, bar([0.0, -0.12, -0.46], [0.24, 0.20, 0.02])),
+            ("Post", Union, bar([0.0, -0.085, -0.25], [0.06, 0.05, 0.42])),
+            ("Gearbox", Union, bar([0.0, -0.085, 0.0], [0.10, 0.065, 0.10])),
+            ("Motor flange", Union, cyl(-0.128, -0.11, 0.042)),
+            ("Motor", Union, cyl(-0.22, -0.12, 0.034)),
+            ("Motor end cap", Union, cyl(-0.232, -0.215, 0.026)),
+            ("Output shaft", Union, cyl(-0.06, 0.02, 0.0085)),
+        ],
+    )
+}
 
 /// DC motor (24 V / 100 W data) with an H-bridge and cascaded speed / current PI control lifting a Chrono arm through a 20:1 gear.
 pub fn build() -> Project {
@@ -21,8 +40,23 @@ pub fn build() -> Project {
     let gear = b.add("gear", "Gear20", 720.0, 120.0, &[("ratio", n(1.0 / 20.0))]);
     let out = b.add("shaft", "ArmShaft", 860.0, 40.0, &[("inertia", n(1e-3))]);
     let sb = b.add("shaft_body", "ShaftToArm", 1000.0, 120.0, &[("axis", v3(0.0, -1.0, 0.0))]);
-    let arm = b.add("body", "Arm", 1140.0, 40.0, &[("mass", n(2.0)), ("pos", v3(0.25, 0.0, 0.0))]);
-    b.set_geom(arm, box_asset("Arm", [0.0; 3], [0.5, 0.04, 0.04], [0.0; 3]));
+    // the drawn link does not set the mass properties: they are those of a 0.5 x 0.04 x 0.04 m bar
+    let arm = b.add(
+        "body",
+        "Arm",
+        1140.0,
+        40.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(2.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(2.0 / 12.0 * 0.0032, 2.0 / 12.0 * 0.2516, 2.0 / 12.0 * 0.2516)),
+            ("pos", v3(0.25, 0.0, 0.0)),
+        ],
+    );
+    import_step(&mut b, arm, "arm_link_500y");
+    let stand = b.add("body", "Stand", 1280.0, 320.0, &[("fixed", yes()), ("collide", no())]);
+    b.set_geom(stand, drive_stand_asset());
     let hinge = b.add("revolute", "Hinge", 1140.0, 200.0, &[("axis", v3(0.0, 1.0, 0.0)), ("pos", v3(0.0, 0.0, 0.0))]);
     let gnd = b.add("ground", "Frame", 1280.0, 200.0, &[]);
     b.con(vdc, "p", hb, "dcp");

@@ -1,4 +1,39 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
+
+/// Plunger of 8 mm radius (the 2 cm² pole area) with a stop collar at its outer end.
+fn plunger_asset() -> GeometryAsset {
+    let cyl = |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    cad_csg("Plunger", vec![("Armature", Union, cyl(-0.02, 0.02, 0.008)), ("Stop collar", Union, cyl(0.018, 0.023, 0.011))])
+}
+
+/// Pot core cut open towards -y: shell, center pole whose face is 0.5 mm below the plunger at its closed stop, and a
+/// top washer that guides the plunger.
+fn core_asset() -> GeometryAsset {
+    let cyl = |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    let cut = GeomOp::Box { center: pv3([0.0, -0.03, -0.028]), size: pv3([0.06, 0.06, 0.09]), rot_deg: pv3([0.0; 3]) };
+    cad_csg(
+        "Core",
+        vec![
+            ("Shell", Union, cyl(-0.066, 0.012, 0.024)),
+            ("Coil space", Subtract, cyl(-0.058, 0.005, 0.018)),
+            ("Center pole", Union, cyl(-0.059, -0.0205, 0.008)),
+            ("Guide bore", Subtract, cyl(0.0, 0.015, 0.0084)),
+            ("Section cut", Subtract, cut),
+            ("Mounting foot", Union, cyl(-0.074, -0.065, 0.03)),
+        ],
+    )
+}
+
+/// Winding in the coil space of the pot core, cut open like the core.
+fn coil_asset() -> GeometryAsset {
+    let cyl = |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    let cut = GeomOp::Box { center: pv3([0.0, -0.02, -0.027]), size: pv3([0.04, 0.04, 0.07]), rot_deg: pv3([0.0; 3]) };
+    cad_csg(
+        "Coil",
+        vec![("Winding", Union, cyl(-0.057, 0.004, 0.0172)), ("Bore", Subtract, cyl(-0.06, 0.006, 0.0088)), ("Section cut", Subtract, cut)],
+    )
+}
 
 /// Electromechanical solenoid actuator pulling a spring-loaded 3D Chrono plunger against a stop.
 /// Analytic check: 24 V step on R = 4 Ohm gives steady current I = 6 A (MMF = 2400 A*turns).
@@ -66,14 +101,27 @@ pub fn build() -> Project {
     );
 
     let frame = b.add("ground", "Housing", 560.0, 460.0, &[]);
+    // inertia of a solid cylinder of 8 mm radius and 40 mm length with 50 g
     let plunger = b.add(
         "body",
         "Plunger",
         740.0,
         320.0,
-        &[("mass", n(0.05)), ("pos", v3(0.0, 0.0, 4.5e-3))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(0.05)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(7.4667e-6, 7.4667e-6, 1.6e-6)),
+            ("pos", v3(0.0, 0.0, 4.5e-3)),
+        ],
     );
-    b.set_geom(plunger, cyl_asset("Plunger", [0.0, 0.0, -0.02], [0.0, 0.0, 0.02], 0.008));
+    b.set_geom(plunger, plunger_asset());
+    let core = b.add("body", "Core", 400.0, 460.0, &[("fixed", yes()), ("collide", no())]);
+    b.p.comp_mut(core).unwrap().material = Some("steel_s355".into());
+    b.set_geom(core, core_asset());
+    let coil = b.add("body", "Coil", 240.0, 460.0, &[("fixed", yes()), ("collide", no())]);
+    b.p.comp_mut(coil).unwrap().material = Some("cu_c11000".into());
+    b.set_geom(coil, coil_asset());
 
     let guide = b.add(
         "prismatic",

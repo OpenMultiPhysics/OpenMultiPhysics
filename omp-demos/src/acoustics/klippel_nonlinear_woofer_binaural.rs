@@ -1,6 +1,6 @@
 use crate::prelude::*;
 
-/// Nonlinear Klippel 6.5-inch electro-dynamic woofer in a sealed cabinet, driven into large-signal
+/// Large-signal 6.5-inch electro-dynamic woofer in a sealed cabinet, driven into large-signal
 /// excursion with position-dependent $Bl(x)$ roll-off, an explicit voice-coil thermal network,
 /// spider + surround + enclosed-air suspension, and 3D hybrid FE–WB radiation of the simulated cone
 /// motion to stereo binaural ears (`Ear_L`, `Ear_R`) plus a 0°/30°/60° polar directivity arc.
@@ -25,8 +25,8 @@ use crate::prelude::*;
 ///   (1/12 s to 0.20 s) holds exactly 7 periods of 60 Hz.
 /// - Thermal compression: `VoiceCoilMass` ($C_{th} = 12$ J/K) and `GapConvection`
 ///   ($R_{th} = 1/(hA) = 3.57$ K/W) give $\tau = R_{th} C_{th} = 43$ s, far longer than the 0.2 s run,
-///   so the two cases start the coil at 25 °C (cold) and at 85 °C (the steady state of sustained
-///   drive, $\Delta T \approx P R_{th} \approx 60$ K). Hot, $R_e(T) = 5.6\,(1 + 0.0039 \cdot 60) = 6.91\ \Omega$
+///   so the two cases start the coil at 25 °C (cold) and at 85 °C (preheated, as after a long
+///   programme of about 17 W, $\Delta T = P R_{th} = 60$ K; this drive itself dissipates only about 2 W). Hot, $R_e(T) = 5.6\,(1 + 0.0039 \cdot 60) = 6.91\ \Omega$
 ///   (+23 %). Well above f_c the force Bl·i, and so the SPL, would drop by 20 log(6.91/5.6) = 1.8 dB; at the
 ///   60 Hz drive, below f_c, the higher electrical Q_es partly offsets it: the run gives an RMS current of
 ///   0.588 A (cold) and 0.552 A (hot) and an on-axis SPL 0.40 dB lower when hot.
@@ -41,17 +41,29 @@ use crate::prelude::*;
 ///   `KlippelWoofer | volume velocity`; the ears at 1 m should read within about 2 dB of it.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Nonlinear Klippel woofer - binaural stereo, polar directivity and thermal compression",
-        "Large-signal electro-thermo-mechano-acoustic model of a 6.5-inch Klippel nonlinear woofer in a sealed cabinet (Transient study, 0.20 s): a 14 V peak / 60 Hz amplifier drives a moving-coil driver (R_e = 5.6 Ω, L_e = 0.6 mH, S_d = 132 cm²) with an asymmetric position-dependent force factor Bl(x) table rolling off from 7.4 T·m at x = 0 to ~3.0 T·m at ±12 mm. Voice-coil Joule losses flow through the heat interface into a dedicated thermal mass (12 J/K) and magnet-gap convection path (R_th = 3.57 K/W), feeding coil temperature back into R_e(T) with copper α = 0.0039/K; since the thermal time constant (43 s) is far longer than the run, two cases compare a cold coil (25 °C) with a coil preheated to 85 °C by sustained drive (R_e = 6.91 Ω: thermal compression; at 60 Hz, below f_c, the run gives 0.40 dB less on-axis SPL, 89.07 against 88.67 dB at 1 m, while well above f_c the loss of drive force would be 20 log(6.91/5.6) = 1.8 dB). Mechanically, the coil drives a 3 g former shaft with the spider spring (1140 N/m, 0.8 N·s/m) and the enclosed-air spring of the sealed box (k_box = ρc²S_d²/V_b = 2468 N/m for V_b ≈ 10 L), coupled via Shaft–Body Translation to the 15.5 g 3D concave Kevlar cone + dust-cap body held by a 3D surround TSDA (400 N/m, 0.3 N·s/m); the front air load of the baffled piston (a = 64.8 mm, M_r = 0.88 g) acts back on the cone. Free air: M_ms = 18.5 g, K_ms = 1540 N/m, f_s = 45.9 Hz, Q_ts = 0.49; in the box: f_c = 72.4 Hz, Q_tc = 0.81. The 3D hybrid FE–WB Acoustics (WBM) model (10 mm voxels) represents the cone by its effective rigid piston (radius √(S_d/π) = 64.8 mm, front face one voxel proud of the sealed CabinetBaffle; at ka ≤ 0.21 the bowl depth is acoustically invisible, and the 3.5 mm shell would be thinner than a voxel), prescribes the Fourier-transformed simulated cone velocity 'Cone | velocity x' along +x (on-axis check |p| ≈ ρω|Q|/(4πr) with Q = S_d·v), radiating to a stereo binaural listener pair (Ear_L, Ear_R at 1.0 m, 15° azimuth, 17.5 cm head width) and a 0°/30°/60° off-axis polar directivity arc at 60–180 Hz in 15 Hz steps (the 60 Hz fundamental and the 120 Hz / 180 Hz distortion harmonics lie on the grid; the Fourier window from 1/12 s to 0.20 s holds exactly 7 periods of 60 Hz), with full 3D pressure fields. The magnet frame is fixed: the KlippelWoofer housing is wired to the BasketFrame ground, so the reaction force -Bl i goes into the frame.",
+        "Large-signal woofer - Bl(x) distortion, thermal compression and binaural sound",
+        "What does a small sealed loudspeaker sound like when its cone moves far, and how much level is lost when the \
+voice coil is hot? You see cone motion and coil current, the harmonics that appear in the spectra at two ears and on a \
+0° / 30° / 60° arc, and the pressure field around the cabinet, for a cold and a hot coil.\n\n\
+Model: a 6.5 inch moving-coil driver (R_e = 5.6 Ω, L_e = 0.6 mH, S_d = 132 cm²) at 14 V peak and 60 Hz for 0.20 s. \
+The only nonlinearity is the force factor Bl(x), 7.4 T·m at rest and about 3 T·m at ±12 mm, slightly asymmetric; \
+suspension and inductance are linear. A 3 g coil former and a 15.5 g aramid cone on spider, surround and the air \
+spring of the 10 L box (2468 N/m). Coil losses (about 2 W here) heat a 12 J/K coil mass cooled through 3.57 K/W, and \
+R_e follows the copper temperature coefficient. The time constant is 43 s, so the hot case starts the coil at 85 °C, \
+as after a long programme of about 17 W. Sound comes from a 3D hybrid FE-WB model (10 mm voxels) in which the cone is \
+its equivalent rigid piston (radius 64.8 mm) moving with the computed velocity.\n\n\
+Checks: f_s = 45.9 Hz and Q_ts = 0.49 in free air; f_c = 72.4 Hz and Q_tc = 0.81 in the box; on-axis level at 1 m is \
+89.07 dB cold against a monopole estimate of 88.7 dB, and 0.40 dB lower when hot (below f_c the higher coil resistance \
+is partly offset by better electrical damping; far above f_c the loss would be 1.8 dB).",
     );
 
     b.note(
         20.0,
         -60.0,
-        "14 V / 60 Hz drive -> Klippel Bl(x) voice coil + thermal network -> spider/surround 3D cone -> hybrid FE-WB 3D cone + sealed cabinet radiation (Ear_L, Ear_R & 0°/30°/60° polar arc).",
+        "14 V / 60 Hz drive -> Bl(x) voice coil + thermal network -> spider/surround 3D cone -> hybrid FE-WB 3D cone + sealed cabinet radiation (Ear_L, Ear_R & 0°/30°/60° polar arc).",
     );
 
-    // ------------------------------------------------------------------ electrical & Klippel voice coil
+    // ------------------------------------------------------------------ electrical & large-signal voice coil
     let amp = b.add(
         "el_vsource",
         "Amplifier",
@@ -117,7 +129,7 @@ pub fn build() -> Project {
     b.con(gap_conv, "surface", coil_th, "node");
 
     // ------------------------------------------------------------------ mechanical cone + spider + surround TSDA
-    b.add_pbr_color("cfrp_t300_epoxy", "woofer_kevlar_cone", "Woven Kevlar-Yellow Woofer Cone", [212, 168, 46, 255], 0.10, 0.42);
+    b.add_pbr_color("cfrp_t300_epoxy", "woofer_aramid_cone", "Woven Aramid Woofer Cone", [212, 168, 46, 255], 0.10, 0.42);
     b.add_pbr_color("al_6061_t6", "woofer_basket_black", "Matte-Black Cast-Aluminum Speaker Basket", [38, 40, 46, 255], 0.65, 0.38);
     b.add_pbr_color("fr4_tg170", "woofer_cabinet_walnut", "Acoustic Cabinet Baffle Finish", [92, 62, 42, 255], 0.08, 0.46);
 
@@ -168,7 +180,7 @@ pub fn build() -> Project {
         ),
     ];
     b.set_geom(cone, cad_csg("Cone", cone_feats));
-    b.p.comp_mut(cone).unwrap().material = Some("woofer_kevlar_cone".into());
+    b.p.comp_mut(cone).unwrap().material = Some("woofer_aramid_cone".into());
 
     let basket = b.add("ground", "BasketFrame", 980.0, 200.0, &[]);
 
@@ -327,7 +339,7 @@ pub fn build() -> Project {
         ],
     );
     b.set_geom(cone_rad, cyl_asset("WooferPiston", [-0.030, 0.0, 0.0], [0.010, 0.0, 0.0], 0.0648));
-    b.p.comp_mut(cone_rad).unwrap().material = Some("woofer_kevlar_cone".into());
+    b.p.comp_mut(cone_rad).unwrap().material = Some("woofer_aramid_cone".into());
 
     // Sealed rigid cabinet (10 L inside its 18 mm walls): every face lies on a voxel boundary of the FE core (x from -0.25 m in 10 mm
     // steps), so the closed box seals the rear wave exactly

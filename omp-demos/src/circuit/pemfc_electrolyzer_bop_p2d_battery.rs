@@ -1,42 +1,27 @@
 use crate::prelude::*;
 
-/// Green-hydrogen electrochemistry study: a Doyle–Fuller–Newman P2D NMC Li-ion buffer cell
-/// (`echem_p2d_cell`), a PEM water electrolyzer stack (`echem_fuel_cell`, PEMWE) and a PEM fuel-cell
-/// stack (`echem_fuel_cell`, PEMFC), unified on a shared 48 V DC microgrid bus. The P2D Li-ion
-/// buffer cell couples bidirectionally to the 48 V bus through an averaged synchronous half-bridge
-/// DC/DC stage (`el_half_bridge`, `el_inductor`, `AuxFilter`) so it buffers cloud irradiance sag
-/// alongside the fuel cell and electrolyzer. The electrolyzer and the fuel cell exchange hydrogen
-/// through one shared tank (`gas_volume`) on their `gas` interfaces, and every stack rejects its
-/// heat to a coolant node on `thermal`.
+/// Green-hydrogen DC microgrid: a PEM water electrolyzer stack and a PEM fuel-cell stack (`echem_fuel_cell`) on one
+/// 48 V bus with a renewable supply, a load and a Doyle-Fuller-Newman P2D NMC Li-ion buffer cell (`echem_p2d_cell`)
+/// behind an averaged synchronous half-bridge (`el_half_bridge`). Both stacks exchange hydrogen with one tank
+/// (`gas_volume`) and reject heat to a coolant node on `thermal`. No controller: the stack cell counts set the bus
+/// voltages at which each device takes over.
 ///
 /// Analytic checks:
-/// - Faraday: the H2 mass flow of a stack is $\dot{m}_{\text{H}_2} = N_{\text{cells}} I M_{\text{H}_2}/(2F)$
-///   with $M_{\text{H}_2}/(2F) = 1.0447\times 10^{-8}\,\text{kg/(A}\cdot\text{s)}$ per cell; the tank mass
-///   change equals the time integral of (electrolyzer flow minus fuel-cell flow).
-/// - The reversible (Nernst) cell voltage sits near 1.2–1.3 V at 343–353 K and rises with the H2 pressure
-///   of the shared tank.
-/// - PEMWE specific energy exceeds the 39.4 kWh/kg HHV thermoneutral floor (activation and ohmic losses).
-/// - Bidirectional DC/DC bus voltage transfer: `V_low = D * V_bus` (`D = 0.078`: 3.82 V at 49 V bus,
-///   falling to 3.43 V during the 44 V cloud sag, causing `BufferLiIonP2D` to discharge into the bus).
+/// - Faraday: the H2 mass flow of a stack is $\dot{m}_{\text{H}_2} = N_{\text{cells}} I M_{\text{H}_2}/(2F)$ with
+///   $M_{\text{H}_2}/(2F) = 1.0447\times 10^{-8}\,\text{kg/(A}\cdot\text{s)}$ per cell (fuel cell 3.5 A, 50 cells:
+///   1.81e-6 kg/s; electrolyzer 184 A, 27 cells: 5.20e-5 kg/s at 100 % Faraday efficiency, 5.15e-5 in the run).
+/// - Averaged leg: V_low = D * V_bus with D = 0.078: 3.80 V at 48.7 V (sun), 3.11 V at 39.8 V (cloud), so the buffer
+///   cell (open circuit about 3.8 V) discharges in the sag and recharges afterwards; I_bus = -D * I_batt.
+///
+/// Idealization: the fuel-cell anode sees the tank pressure (20 bar against 2 bar air); a real plant has a pressure
+/// regulator.
 pub fn build() -> Project {
     let mut b = B::new(
         "Green H2 PEM electrolyzer and fuel cell BoP with Li-ion buffer battery",
-        "Unified 48 V DC microgrid electrochemistry study coupling three live electrochemical stacks with coolant nodes on 'thermal': \
-         (1) A 24-cell PEM water electrolyzer stack (PEMWE at 343 K, 0.12 m² per cell, ~48 V nominal) fed by a 54 V renewable supply \
-         through a 50 mΩ feeder; a cloud-transient sag to 44 V from 600 s to 1200 s reduces bus voltage and electrolyzer current. \
-         (2) A 72-cell PEM fuel-cell stack (PEMFC at 353 K, 0.05 m² per cell, ~48 V nominal) tied to the same 48 V DC microgrid bus \
-         feeding a 0.8 Ω BoP load (Load48V) buffered by a 10 mF DC-link capacitor (BusCap). \
-         (3) A Doyle–Fuller–Newman Pseudo-2D (P2D) Graphite/NMC Li-ion buffer cell (0.10 m², 8 axial cells per electrode, 8 radial \
-         particle shells, ~3.7 V nominal) coupled bidirectionally to the 48 V DC bus through an averaged synchronous half-bridge DC/DC \
-         converter stage (BufferDCDC, D = 0.078, switching frequency 20 kHz, 1 mH filter inductor BattInductor, and series filter \
-         resistance AuxFilter = [r_filt]: 0.25 Ω nominal vs 0.50 Ω damped). At D = 0.078, the low-side voltage tracks V_low = D·V_bus \
-         (~3.82 V at nominal 49 V bus, dropping to ~3.43 V during the cloud sag so the P2D cell discharges through the converter into \
-         the 48 V bus). \
-         Gas network: the electrolyzer produces H2 into, and the fuel cell draws H2 from, one shared 0.5 m³ tank (initially 20 bar, H2) \
-         while the electrolyzer vents O2 to ambient and the fuel cell breathes 2 bar air. \
-         Analytic checks: Faraday stoichiometry ṁ_H2 = N_cells·I·M_H2/(2F) (1.0447e-8 kg/(A·s) per cell); Nernst potential 1.2–1.3 V \
-         per cell; PEMWE specific energy exceeds the 39.4 kWh/kg HHV floor; stack heat equals I·(N·1.48 V − V_stack) into the coolant \
-         nodes; bidirectional power balance through the ideal averaged leg satisfies V_low = D·V_bus and I_bus = −D·I_batt.",
+        "Can a small hydrogen plant store a renewable surplus and give it back when a cloud passes? A 48 V DC bus joins a renewable supply, a load, a PEM electrolyzer, a PEM fuel cell, one shared hydrogen tank and a Li-ion buffer cell. The plots show which device carries the bus at each moment and whether the tank gains.\n\n\
+Model: supply 56 V, sagging to 40 V from 600 to 1200 s, behind a 30 mΩ feeder; 27-cell electrolyzer (343 K, 0.12 m² per cell); 50-cell fuel cell (353 K, 0.05 m² per cell); 0.8 Ω load with a 10 mF DC-link capacitor; Doyle–Fuller–Newman Graphite/NMC cell (4 m² electrode area) behind an averaged half-bridge (duty 0.078, 1 mH inductor, series resistance [r_filt]); 0.5 m³ tank starting at 20 bar. The electrolyzer vents O2, the fuel cell breathes 2 bar air. The cases compare r_filt = 3 and 6 mΩ. No controller: the cell counts set the voltages at which each device takes over.\n\n\
+Results (3 mΩ): sun — bus 48.7 V, electrolyzer 184 A, fuel cell 3.5 A (hot standby), load 3.0 kW; cloud — bus 39.8 V, electrolyzer 3 A, fuel cell 37 A, buffer cell discharging up to 150 A (540 W), recharging at 15 to 20 A afterwards. The tank ends at 22.2 bar (from 20). With 6 mΩ the buffer gives up to 90 A.\n\n\
+Checks: Faraday's law ṁ_H2 = N·I·M_H2/(2F) per stack; V_low = D·V_bus = 3.80 V in the sun and 3.11 V under the cloud. Idealization: the fuel-cell anode is at tank pressure (no pressure regulator).",
     );
 
     b.note(
@@ -55,7 +40,7 @@ pub fn build() -> Project {
             ("model", ch("P2D (Doyle–Fuller–Newman)")),
             ("chemistry", ch("Graphite / NMC")),
             ("temp", n(298.15)),
-            ("area", n(0.10)),
+            ("area", n(4.0)),
             ("h_cool", n(15.0)),
             ("r_film", n(0.001)),
             ("n_cells_x", i(8)),
@@ -70,7 +55,7 @@ pub fn build() -> Project {
         240.0,
         &[
             ("tech", ch("PEMWE")),
-            ("n_cells", i(24)),
+            ("n_cells", i(27)),
             ("active_area", n(0.12)),
             ("temp", n(343.15)),
             ("p_anode", n(101_325.0)),
@@ -92,7 +77,7 @@ pub fn build() -> Project {
         240.0,
         &[
             ("tech", ch("PEMFC")),
-            ("n_cells", i(72)),
+            ("n_cells", i(50)),
             ("active_area", n(0.05)),
             ("temp", n(353.15)),
             ("p_anode", n(2_000_000.0)),
@@ -121,10 +106,10 @@ pub fn build() -> Project {
         120.0,
         &[
             ("wave", ch("Function")),
-            ("fn", f(FnSpec::Table { pts: vec![[0.0, 54.0], [600.0, 54.0], [700.0, 44.0], [1100.0, 44.0], [1200.0, 54.0], [1800.0, 54.0]] })),
+            ("fn", f(FnSpec::Table { pts: vec![[0.0, 56.0], [600.0, 56.0], [700.0, 40.0], [1100.0, 40.0], [1200.0, 56.0], [1800.0, 56.0]] })),
         ],
     );
-    let feed = b.add("el_resistor", "FeederR", 470.0, 120.0, &[("r", n(0.05))]);
+    let feed = b.add("el_resistor", "FeederR", 470.0, 120.0, &[("r", n(0.03))]);
     let c_bus = b.add("el_capacitor", "BusCap", 560.0, 360.0, &[("c", n(10e-3)), ("ic", n(48.0))]);
     let load = b.add("el_resistor", "Load48V", 980.0, 240.0, &[("r", n(0.8))]);
 
@@ -139,7 +124,7 @@ pub fn build() -> Project {
             ("duty", f(FnSpec::Const { v: 0.078 })),
         ],
     );
-    let l_batt = b.add("el_inductor", "BattInductor", 240.0, 240.0, &[("l", n(1e-3)), ("r", n(5e-3)), ("ic", n(0.0))]);
+    let l_batt = b.add("el_inductor", "BattInductor", 240.0, 240.0, &[("l", n(1e-3)), ("r", n(5e-4)), ("ic", n(0.0))]);
     let r_filt = b.add("el_resistor", "AuxFilter", 180.0, 320.0, &[("r", Value::Param("r_filt".into()))]);
 
     // 48 V DC bus node: FeederR.n <-> PEMElectrolyzer.elec <-> PEMFuelCell.elec <-> BufferDCDC.dcp <-> BusCap.p <-> Load48V.p
@@ -201,14 +186,14 @@ pub fn build() -> Project {
     b.con(t_pemfc, "node", pemfc, "thermal");
 
     b.p.cases.cases = vec![
-        Case::new("Nominal low-Z buffer (0.25 Ω)"),
-        Case::new("Damped buffer (0.50 Ω)"),
+        Case::new("Low-impedance buffer (3 mΩ)"),
+        Case::new("Damped buffer (6 mΩ)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "r_filt".into(),
         unit: "Ω".into(),
         description: "Series damping/filter resistance on the low-voltage Li-ion DC/DC leg".into(),
-        values: vec![0.25, 0.50],
+        values: vec![0.003, 0.006],
     }];
 
     let s = &mut b.p.study;

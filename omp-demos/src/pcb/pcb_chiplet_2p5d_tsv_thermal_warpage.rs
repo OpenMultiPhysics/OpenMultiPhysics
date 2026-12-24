@@ -23,8 +23,14 @@ use omp_core::pcb::chiplet::{TsvArraySpec, WarpageLayer, compute_multilayer_warp
 ///    lies r = 12 sqrt(2) mm from the centre, so its bow relative to the centre is w = kappa r^2 / 2 = 97.4 um
 ///    (97.7 um over a 34 mm diagonal). The FE (0.4 mm Hexa 8, shear locking ~ h^2) gives 90.2 um (-7.4 %); mesh study
 ///    1.2 / 0.8 / 0.6 / 0.4 / 0.3 mm: 63.1 / 74.3 / 79.2 / 90.2 / 93.4 um, Richardson 0.4 -> 0.3 mm: 97.6 um.
+///    0.4 mm is the trade-off between accuracy and run time, and the model check reports the locking for both layers.
 /// 4. `MicroBumpLife` (SAC305 Norris-Landzberg) and `PowerCycleLife` (LESIT) rainflow-count micro-bump
-///    and die-junction swings over the 4-cycle mission profile.
+///    and die-junction swings over the two 600 s workload periods.
+///
+/// The two FE layers follow the stack temperature of `StackNode` through weak conductances (common time constant
+/// 12 s, short against the 600 s load period) instead of being wired to the stiff TIM and TSV links: a stiff link
+/// to a 0.02 J/K layer makes the staggered thermal <-> FE exchange oscillate, while the bow of a biaxial bilayer
+/// depends only on the temperature rise of the two layers.
 pub fn build() -> Project {
     let tsv = homogenize_tsv_interposer(&TsvArraySpec::default());
     let r_tsv_interposer = 100e-6 / (tsv.k_z_w_mk * 1.0e-4);
@@ -52,55 +58,34 @@ pub fn build() -> Project {
     let warp_um = warp_ref.as_ref().map(|w| w.warpage_um.abs()).unwrap_or(97.4);
     let kappa_clt = warp_ref.as_ref().map(|w| w.curvature_1_per_m.abs()).unwrap_or(0.676);
     let bow_per_k = warp_um * 1e-6 / 40.0; // CLT bow of the corner relative to the centre per kelvin of stack rise [m/K]
-    let warp_34_um = kappa_clt * 0.034_f64.powi(2) / 8.0 * 1e6; // same curvature over the 34 mm diagonal of the package
+    // Substrate CTE of the design variant (assumed low-CTE core laminate); the CLT bow is linear in the CTE mismatch
+    let (alpha_abf, alpha_low, alpha_si) = (15.0e-6, 8.0e-6, tsv.cte_xy_ppm_k * 1e-6);
+    let bow_low_per_k = bow_per_k * (alpha_low - alpha_si) / (alpha_abf - alpha_si);
 
     let mut b = B::new(
         "2.5D chiplet interposer - TSV thermal spreading, micro-bump fatigue and 3D CTE warpage",
         &format!(
-            "0D+3D heterogeneous 2.5D chiplet packaging co-simulation: thermal network, reliability monitors and a \
-3D thermo-elastic bilayer of the TSV interposer on its organic substrate. The 0D thermal network couples a 7-port DELPHI Star+Shunt \
-ComputeChiplet (cyclic 20 W <-> 80 W workload over 600 s periods) and a 2-Resistor HBM_Chiplet (steady 15 W) upward via TIMs \
-to a 305 K liquid cold plate and downward through TSV_Compute (k_z = {k_z:.1} W/(m*K), k_xy = {k_xy:.1} W/(m*K), \
-R_tsv = {r_tsv:.4} K/W), MicroBumpZone, InterposerTop and TSV_HBM into StackNode, the lumped heat capacity of the \
-24 x 24 x 0.9 mm interposer + substrate stack (1.06 J/K). The stack leaves through OrganicSubstrate -> SubstrateZone -> \
-PCB_Bond into the 315 K PCB sink. The remaining DELPHI interfaces of the ComputeChiplet conduct to the PCB sink as well: leads \
-through LeadSolder (2.0 K/W) and the package sides through SideMold (15 K/W), so all seven DELPHI interfaces are connected. \
-SAC305 Norris-Landzberg (MicroBumpLife) and LESIT bond-wire/die-attach (PowerCycleLife) monitors rainflow-count the thermal \
-cycles: the compute junction swings by about 25 K (310 K to a 335 K peak) and the micro-bump zone by about 15 K (312 K to \
-327 K peak). The 3D bodies of the CAD stack (carrier PCB, BGA balls, micro-bump pillars, dies, copper IHS) are visual only. \
-BILAYER WARPAGE. Two Hexa 8 thermo-elastic (multiphysics) parts, one material each: ABFSubstrate3D (0.80 mm, E = 18 GPa, nu = 0.30, \
-alpha = 15 ppm/K) and SiInterposer3D (0.10 mm, TSV-homogenized E_xy = {e_xy:.1} GPa, alpha_xy = {a_xy:.2} ppm/K, nu = 0.28), both \
-stress-free at 310 K, are bonded by the node-to-face tie 'Bond' (Si bottom nodes follow the ABF top surface). Only one quarter \
-(12 x 12 mm) of the 24 x 24 mm plate is meshed (0.4 mm, 30 x 30 x 2 and 30 x 30 x 1 elements): symmetry rollers on the two \
-mid-planes (SymX_*, SymY_*) and a vertical pin at the centre (PinZ) hold it without constraining the in-plane expansion. The two layers follow \
-the stack temperature of StackNode through weak conductances (ABFFollow 0.02 W/K and SiFollow 0.00195 W/K, common time constant \
-12 s, short against the 600 s load period) rather than being wired to the stiff TIM and TSV links: a stiff link to a \
-0.02 J/K layer makes the first-order staggered thermal <-> FE exchange oscillate by tens of kelvin at dt = 20 s, while the bow of a \
-biaxial bilayer depends only on the temperature rise of the two layers. Expected result (Timoshenko / CLT, compute_multilayer_warpage): for a uniform rise \
-of 40 K the curvature is kappa = {kappa:.3} 1/m, and the corner (12, 12 mm), r = 12 sqrt(2) mm = 17.0 mm from the centre, rises \
-by w = kappa r^2 / 2 = {warp:.1} um relative to the centre ({warp34:.1} um over the 34 mm diagonal of the package); the ABF layer (higher \
-alpha) is the bottom one, so the corners move up (+z). WarpageProbe reads that corner displacement (the centre is pinned, so it is the \
-relative bow) and BowSensor reports it. Case 'Uniform +40 K' (powers off, both sinks at 350 K, final steady stack) checks the number: the FE gives \
-90.2 um, 7.4 % below CLT. The deficit is linear Hexa 8 shear locking (it falls with h^2: 1.2 / 0.8 / 0.6 / 0.4 / 0.3 mm give 63.1 / 74.3 / \
-79.2 / 90.2 / 93.4 um and a Richardson estimate of 97.6 um from the last two meshes), and the model check reports it for both layers. 0.4 mm is the \
-trade-off between accuracy and run time (about 45 s per case; 0.3 mm doubles it). Case 'Cyclic workload': BowTheory = {bow_per_k:.3e} m/K * (mean temperature of \
-ABFSubstrate3D - 310 K) is the CLT bow of the actual stack temperature and BowResidual = BowSensor - BowTheory stays within 2.8 um (7 % of the 38 um CLT peak, \
-the same locking deficit); the bow follows the cycles with a peak of 35 um. COUPLING ENERGY: study dt = 2.0 s (tau_FE = 12 s, output interval 20 s) keeps the first-order thermal <-> FE \
-interface energy error well below the 20 % warning threshold (~13 % vs 44-45 % at dt = 20 s); the network results \
-do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).",
+            "Does a 2.5D package (compute chiplet and memory stacks on a silicon interposer and an organic substrate) \
+stay cool and flat under a load that switches between 20 W and 80 W, and what does a low-CTE substrate buy? The 3D \
+view shows the package with a cut-away lid; the plots give junction and micro-bump temperatures, the corner bow and \
+its closed-form value, and life figures. \
+Model: a thermal network (seven-resistance compact model of the compute die, two-resistance model of the memory, \
+through-silicon-via interposer with k_z = {k_z:.0} W/(m*K), cold plate at 305 K above, board at 315 K below) with \
+micro-bump solder and junction life monitors, coupled to a finite element quarter model of the 24 x 24 mm \
+interposer (0.1 mm) bonded to its substrate (0.8 mm), stress-free at 310 K. Cases: the load cycle (two periods of \
+600 s); a uniform +40 K rise; the load cycle with a substrate CTE of 8 instead of 15 ppm/K. \
+Hand check: the bilayer (Timoshenko) curvature for +40 K is {kappa:.3} 1/m, a corner bow of {warp:.1} um relative to \
+the centre; the finite element mesh of 0.4 mm gives 90.2 um, 7 % low because linear bricks are stiff in bending. \
+Results: compute junction peak 335 K; corner bow peak 36 um with the standard substrate and 15 um with the low-CTE \
+one (CLT ratio {ratio:.2}), against an assumed design limit of 50 um.",
             k_z = tsv.k_z_w_mk,
-            k_xy = tsv.k_xy_w_mk,
-            r_tsv = r_tsv_interposer,
-            e_xy = tsv.e_xy_gpa,
-            a_xy = tsv.cte_xy_ppm_k,
             kappa = kappa_clt,
             warp = warp_um,
-            warp34 = warp_34_um,
-            bow_per_k = bow_per_k,
+            ratio = bow_low_per_k / bow_per_k,
         ),
     );
 
-    // Cyclic compute chiplet workload (4 cycles over 2400 s)
+    // Cyclic compute chiplet workload (two 600 s periods; the run ends at 1200 s, the table continues for longer runs)
     let p_compute = FnSpec::Table {
         pts: vec![
             [0.0, 20.0],
@@ -282,7 +267,7 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
     // ABF substrate (bottom, z = 0 .. 0.8 mm) and TSV-homogenized Si interposer (top, 0.8 .. 0.9 mm) are two parts with one
     // material each, bonded by a node-to-face tie. Both are stress-free at T0 = 310 K. Isotropic Hexa 8 mesh of 0.4 mm
     // (ABF 30 x 30 x 2, Si 30 x 30 x 1 elements): the linear elements lock in bending (about -7 % bow at this size, see
-    // the description), which is the trade-off against a run time of about 45 s per case.
+    // the module documentation), which is the trade-off against run time (about 200 s for the three cases in parallel).
     let (half_l, t_abf, t_si) = (0.012_f64, 0.0008_f64, 0.0001_f64);
     let t_tot = t_abf + t_si;
     let h_mesh = 0.0004;
@@ -300,7 +285,7 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
             ("rho", n(1900.0)),
             ("k", n(400.0)), // thermally transparent: the layers follow StackNode, no gradient is modelled
             ("cp", n(1100.0)),
-            ("alpha", n(15.0e-6)),
+            ("alpha", Value::Param("alpha_sub".into())),
             ("T0", n(310.0)),
             ("gravity", Value::Bool(false)),
         ],
@@ -436,8 +421,8 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
         760.0,
         &[
             ("meas", txt("ABFSubstrate3D | part temperature mean")),
-            ("scale", n(bow_per_k)),
-            ("offset", n(-bow_per_k * 310.0)),
+            ("scale", Value::Param("bow_k".into())),
+            ("offset", Value::Param("bow_off".into())),
         ],
     );
     let bow_res = b.add("ctl_sum", "BowResidual", 980.0, 730.0, &[("s1", n(1.0)), ("s2", n(-1.0)), ("s3", n(0.0))]);
@@ -488,14 +473,15 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
         id
     };
 
+    // The package is centred on (0, 0), the symmetry centre of the FE quarter model (its +x +y quadrant)
     // Emerald-green FR-4 carrier PCB with corner mounting standoffs & edge connector strip
     let pcb_feats = vec![
-        ("CarrierPCB", GeomOp::Box { center: pv3([0.012, 0.012, -0.0036]), size: pv3([0.044, 0.044, 0.0032]), rot_deg: pv3([0.0; 3]) }),
-        ("EdgeConnector", GeomOp::Box { center: pv3([0.012, -0.0115, -0.0036]), size: pv3([0.032, 0.004, 0.0036]), rot_deg: pv3([0.0; 3]) }),
-        ("Standoff1", GeomOp::Cylinder { a: pv3([-0.007, -0.007, -0.007]), b: pv3([-0.007, -0.007, -0.002]), radius: pnum(0.0022) }),
-        ("Standoff2", GeomOp::Cylinder { a: pv3([0.031, -0.007, -0.007]), b: pv3([0.031, -0.007, -0.002]), radius: pnum(0.0022) }),
-        ("Standoff3", GeomOp::Cylinder { a: pv3([-0.007, 0.031, -0.007]), b: pv3([-0.007, 0.031, -0.002]), radius: pnum(0.0022) }),
-        ("Standoff4", GeomOp::Cylinder { a: pv3([0.031, 0.031, -0.007]), b: pv3([0.031, 0.031, -0.002]), radius: pnum(0.0022) }),
+        ("CarrierPCB", GeomOp::Box { center: pv3([0.0, 0.0, -0.0036]), size: pv3([0.044, 0.044, 0.0032]), rot_deg: pv3([0.0; 3]) }),
+        ("EdgeConnector", GeomOp::Box { center: pv3([0.0, -0.0235, -0.0036]), size: pv3([0.032, 0.004, 0.0036]), rot_deg: pv3([0.0; 3]) }),
+        ("Standoff1", GeomOp::Cylinder { a: pv3([-0.019, -0.019, -0.007]), b: pv3([-0.019, -0.019, -0.002]), radius: pnum(0.0022) }),
+        ("Standoff2", GeomOp::Cylinder { a: pv3([0.019, -0.019, -0.007]), b: pv3([0.019, -0.019, -0.002]), radius: pnum(0.0022) }),
+        ("Standoff3", GeomOp::Cylinder { a: pv3([-0.019, 0.019, -0.007]), b: pv3([-0.019, 0.019, -0.002]), radius: pnum(0.0022) }),
+        ("Standoff4", GeomOp::Cylinder { a: pv3([0.019, 0.019, -0.007]), b: pv3([0.019, 0.019, -0.002]), radius: pnum(0.0022) }),
     ];
     let pcb_body = add_stack_body(&mut b, "MotherboardPCB3D", board_gnd, 900.0, 520.0, "pcb_emerald_fr4", cad_union("MotherboardPCB3D", pcb_feats));
 
@@ -503,8 +489,8 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
     let mut bga_feats: Vec<(&str, GeomOp)> = Vec::new();
     for ix in 0..4usize {
         for iy in 0..4usize {
-            let x = 0.003 + 0.006 * ix as f64;
-            let y = 0.003 + 0.006 * iy as f64;
+            let x = -0.009 + 0.006 * ix as f64;
+            let y = -0.009 + 0.006 * iy as f64;
             bga_feats.push(("BGABall", GeomOp::Sphere { center: pv3([x, y, -0.001]), radius: pnum(0.00105) }));
         }
     }
@@ -512,13 +498,13 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
 
     // Bright gold C4 micro-bump pillars & perimeter bondpad frame above SiInterposer3D
     let mut bump_feats: Vec<(&str, GeomOp)> = vec![
-        ("BondpadRailY0", GeomOp::Box { center: pv3([0.012, 0.0015, 0.0012]), size: pv3([0.022, 0.0012, 0.0006]), rot_deg: pv3([0.0; 3]) }),
-        ("BondpadRailY1", GeomOp::Box { center: pv3([0.012, 0.0225, 0.0012]), size: pv3([0.022, 0.0012, 0.0006]), rot_deg: pv3([0.0; 3]) }),
+        ("BondpadRailY0", GeomOp::Box { center: pv3([0.0, -0.0105, 0.0012]), size: pv3([0.022, 0.0012, 0.0006]), rot_deg: pv3([0.0; 3]) }),
+        ("BondpadRailY1", GeomOp::Box { center: pv3([0.0, 0.0105, 0.0012]), size: pv3([0.022, 0.0012, 0.0006]), rot_deg: pv3([0.0; 3]) }),
     ];
     for ix in 0..5usize {
         for iy in 0..3usize {
-            let x = 0.004 + 0.004 * ix as f64;
-            let y = 0.006 + 0.006 * iy as f64;
+            let x = -0.008 + 0.004 * ix as f64;
+            let y = -0.006 + 0.006 * iy as f64;
             bump_feats.push((
                 "MicroBump",
                 GeomOp::Cylinder { a: pv3([x, y, 0.0009]), b: pv3([x, y, 0.0018]), radius: pnum(0.00055) },
@@ -529,26 +515,26 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
 
     // Heterogeneous 2.5D silicon chiplets welded onto micro-bump array: central Compute die + twin HBM stacks
     let die_feats = vec![
-        ("ComputeDie", GeomOp::Box { center: pv3([0.012, 0.012, 0.0029]), size: pv3([0.0095, 0.0110, 0.0022]), rot_deg: pv3([0.0; 3]) }),
-        ("ComputeDieCap", GeomOp::Box { center: pv3([0.012, 0.012, 0.0042]), size: pv3([0.0085, 0.0100, 0.0005]), rot_deg: pv3([0.0; 3]) }),
-        ("HBMStackLeft", GeomOp::Box { center: pv3([0.0042, 0.012, 0.0030]), size: pv3([0.0044, 0.0105, 0.0024]), rot_deg: pv3([0.0; 3]) }),
-        ("HBMStackRight", GeomOp::Box { center: pv3([0.0198, 0.012, 0.0030]), size: pv3([0.0044, 0.0105, 0.0024]), rot_deg: pv3([0.0; 3]) }),
+        ("ComputeDie", GeomOp::Box { center: pv3([0.0, 0.0, 0.0029]), size: pv3([0.0095, 0.0110, 0.0022]), rot_deg: pv3([0.0; 3]) }),
+        ("ComputeDieCap", GeomOp::Box { center: pv3([0.0, 0.0, 0.0042]), size: pv3([0.0085, 0.0100, 0.0005]), rot_deg: pv3([0.0; 3]) }),
+        ("HBMStackLeft", GeomOp::Box { center: pv3([-0.0078, 0.0, 0.003125]), size: pv3([0.0044, 0.0105, 0.00265]), rot_deg: pv3([0.0; 3]) }),
+        ("HBMStackRight", GeomOp::Box { center: pv3([0.0078, 0.0, 0.003125]), size: pv3([0.0044, 0.0105, 0.00265]), rot_deg: pv3([0.0; 3]) }),
     ];
     let die_body = add_stack_body(&mut b, "ChipletDies3D", bump_body, 1100.0, 560.0, "chiplet_si_indigo", cad_union("ChipletDies3D", die_feats));
 
     // Semi-transparent cutaway copper IHS cold-plate micro-fin block welded above chiplets
     let mut ihs_feats: Vec<(&str, GeomOp)> = vec![
-        ("CopperIHSBase", GeomOp::Box { center: pv3([0.012, 0.0165, 0.0065]), size: pv3([0.025, 0.013, 0.0022]), rot_deg: pv3([0.0; 3]) }),
-        ("CoolantPortIn", GeomOp::Cylinder { a: pv3([0.005, 0.023, 0.0077]), b: pv3([0.005, 0.030, 0.0077]), radius: pnum(0.0016) }),
-        ("CoolantPortOut", GeomOp::Cylinder { a: pv3([0.019, 0.023, 0.0077]), b: pv3([0.019, 0.030, 0.0077]), radius: pnum(0.0016) }),
-        ("PortRingIn", GeomOp::Torus { center: pv3([0.005, 0.028, 0.0077]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.0020), minor: pnum(0.0005) }),
-        ("PortRingOut", GeomOp::Torus { center: pv3([0.019, 0.028, 0.0077]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.0020), minor: pnum(0.0005) }),
+        ("CopperIHSBase", GeomOp::Box { center: pv3([0.0, 0.0045, 0.00555]), size: pv3([0.025, 0.013, 0.0022]), rot_deg: pv3([0.0; 3]) }),
+        ("CoolantPortIn", GeomOp::Cylinder { a: pv3([-0.007, 0.011, 0.00675]), b: pv3([-0.007, 0.018, 0.00675]), radius: pnum(0.0016) }),
+        ("CoolantPortOut", GeomOp::Cylinder { a: pv3([0.007, 0.011, 0.00675]), b: pv3([0.007, 0.018, 0.00675]), radius: pnum(0.0016) }),
+        ("PortRingIn", GeomOp::Torus { center: pv3([-0.007, 0.016, 0.00675]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.0020), minor: pnum(0.0005) }),
+        ("PortRingOut", GeomOp::Torus { center: pv3([0.007, 0.016, 0.00675]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.0020), minor: pnum(0.0005) }),
     ];
     for k in 0..5usize {
-        let fx = 0.002 + 0.005 * k as f64;
+        let fx = -0.010 + 0.005 * k as f64;
         ihs_feats.push((
             "MicroFin",
-            GeomOp::Box { center: pv3([fx, 0.0165, 0.0091]), size: pv3([0.0014, 0.012, 0.0032]), rot_deg: pv3([0.0; 3]) },
+            GeomOp::Box { center: pv3([fx, 0.0045, 0.00825]), size: pv3([0.0014, 0.012, 0.0032]), rot_deg: pv3([0.0; 3]) },
         ));
     }
     add_stack_body(&mut b, "CopperIHS3D", die_body, 1100.0, 660.0, "copper_ihs_cutaway", cad_union("CopperIHS3D", ihs_feats));
@@ -579,23 +565,28 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
 
     b.note(80.0, 10.0, "Top: 7-Port DELPHI Compute + HBM TSV Network & Life Monitors | Bottom: 3D Thermo-Elastic Si-on-ABF Bilayer (quarter model), Bow vs Timoshenko / CLT");
 
-    // Two cases: the cyclic workload, and a uniform +40 K rise (powers off, both sinks at 350 K) for the CLT comparison
+    // Cyclic workload, a uniform +40 K rise (powers off, both sinks at 350 K) for the CLT comparison, and the
+    // cyclic workload with a low-CTE substrate
     b.p.cases.cases = vec![
         Case::new("Cyclic workload"),
         Case::new("Uniform +40 K"),
+        Case::new("Cyclic workload, low-CTE substrate"),
     ];
-    let cp = |name: &str, unit: &str, description: &str, values: [f64; 2]| CaseParam {
+    let cp = |name: &str, unit: &str, description: &str, values: [f64; 3]| CaseParam {
         name: name.into(),
         unit: unit.into(),
         description: description.into(),
         values: values.to_vec(),
     };
     b.p.cases.params = vec![
-        cp("p_lo", "W", "ComputeChiplet low power", [20.0, 0.0]),
-        cp("p_hi", "W", "ComputeChiplet high power", [80.0, 0.0]),
-        cp("p_hbm", "W", "HBM_Chiplet power", [15.0, 0.0]),
-        cp("t_cold", "K", "cold plate temperature", [305.0, 350.0]),
-        cp("t_pcb", "K", "PCB sink temperature", [315.0, 350.0]),
+        cp("p_lo", "W", "ComputeChiplet low power", [20.0, 0.0, 20.0]),
+        cp("p_hi", "W", "ComputeChiplet high power", [80.0, 0.0, 80.0]),
+        cp("p_hbm", "W", "HBM_Chiplet power", [15.0, 0.0, 15.0]),
+        cp("t_cold", "K", "cold plate temperature", [305.0, 350.0, 305.0]),
+        cp("t_pcb", "K", "PCB sink temperature", [315.0, 350.0, 315.0]),
+        cp("alpha_sub", "1/K", "substrate coefficient of thermal expansion", [alpha_abf, alpha_abf, alpha_low]),
+        cp("bow_k", "m/K", "closed-form corner bow per kelvin", [bow_per_k, bow_per_k, bow_low_per_k]),
+        cp("bow_off", "m", "closed-form corner bow at 0 K", [-bow_per_k * 310.0, -bow_per_k * 310.0, -bow_low_per_k * 310.0]),
     ];
     if let Some(c) = b.p.comp_mut(compute_die) {
         for i in 0..9 {
@@ -614,7 +605,7 @@ do not depend on it (compute junction peak 335.38 K, micro-bump damage 4.09e-7).
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 2400.0;
+    s.t_end = 1200.0;
     s.dt = 2.0;
     s.out_dt = 20.0;
     s.integrator = Integrator::EulerImplicit;

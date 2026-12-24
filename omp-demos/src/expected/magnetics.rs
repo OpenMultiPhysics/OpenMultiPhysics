@@ -110,9 +110,10 @@ pub const ENTRIES: &[Expected] = &[
     ex_spec("mag_core_loss_steinmetz_bertotti_ac", 2, "Core", "core loss", Stat::At(10000.0), 929.13241, Tol::Rel(0.01), "Bertotti P = V (k_h f B^1.6 + k_c (f B)^2 + k_e (f B)^1.5) at 10000 Hz"),
     ex_spec("mag_core_loss_steinmetz_bertotti_ac", 0, "Core", "core loss", Stat::MaxAbs, 0.0, Tol::Abs(1e-9), "no loss model: no core loss"),
     // --- induction heating of a billet: skin depth 3.56 mm at 10 kHz, Bessel eddy-loss formula with the coil field H_0 = 6420 A/m gives
-    // about 49 W; the transient MQS run (3 ms, 30 periods) heats the time-compressed billet node (C = 0.05 J/K) by P t / C = 2.9 K
-    // (the first periods build up the eddy currents: 0.5 K tolerance)
-    ex("mag_induction_heating", 0, "Billet", "temperature", Stat::Final, 301.1, Tol::Abs(0.5), "dT = P t / C = 49.5 W * 3 ms / 0.05 J/K"),
+    // about 49.5 W at 100 A. The demo drives 2000 A (20 x the field, 400 x the loss: 19.8 kW) and the billet node holds C = 900 J/K,
+    // so the transient MQS run (3 ms, 30 periods) heats it by P t / C = 0.066 K from 298.15 K (the first periods build up the eddy
+    // currents: 0.01 K tolerance, 15 % of the rise)
+    ex("mag_induction_heating", 0, "Billet", "temperature", Stat::Final, 298.216, Tol::Abs(0.01), "dT = P t / C = 19.8 kW * 3 ms / 900 J/K"),
     // --- two attracting 20 x 10 x 20 mm NdFeB magnets (Br = 1.20 T, mu_rec = 1.05) across a 4 mm gap on 1e5 N/m elastic bushings:
     // 2D pole-sheet strip integral with finite recoil permeability yields F_y ~ +/- 39.5 N (Tri3 1.2 mm mesh gives +39.34 and -39.41 N);
     // Newton's third law requires equal and opposite forces (unstructured-mesh asymmetry 0.07 N on this mesh).

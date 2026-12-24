@@ -23,5 +23,5 @@ crate::demo_group! {
     vac_plate_cavity: "3D", "Vibro-acoustics", "Plate-backed air cavity - two-way vibroacoustic modes (Dowell)", "";
     vac_plate_cavity_walls_elements_cases: "3D", "Vibro-acoustics", "Plate-backed air cavity - P1 / P2 pressure elements and rigid / impedance walls (vibroacoustic cavity, cases)", "";
     vac_plate_cavity_x_min_point_source_cases: "3D", "Vibro-acoustics", "Plate-backed air cavity on the x min face - point source in the cavity, linear and logarithmic sweeps (vibroacoustic cavity, cases)", "";
-    klippel_nonlinear_woofer_binaural: "0D+3D", "Acoustics", "Nonlinear Klippel woofer - binaural stereo, polar directivity and thermal compression", "", Flagship;
+    klippel_nonlinear_woofer_binaural: "0D+3D", "Acoustics", "Large-signal woofer - Bl(x) distortion, thermal compression and binaural sound", "", Flagship;
 }

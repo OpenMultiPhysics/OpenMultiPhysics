@@ -1,4 +1,20 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
+
+/// Bearing block and foot under the flywheel (the shaft axis is z, vertical).
+fn bearing_stand_asset() -> GeometryAsset {
+    let cyl = |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    cad_csg(
+        "BearingStand",
+        vec![
+            ("Bearing housing", Union, cyl(-0.085, -0.035, 0.035)),
+            ("Motor", Union, cyl(-0.19, -0.085, 0.055)),
+            ("Motor flange", Union, cyl(-0.095, -0.08, 0.068)),
+            ("Foot", Union, cyl(-0.205, -0.19, 0.085)),
+            ("Shaft bore", Subtract, cyl(-0.06, 0.0, 0.0145)),
+        ],
+    )
+}
 
 /// PMSM (generic 2.2 kW interior-magnet data) with field-oriented speed control, 540 V link, averaged inverter,
 /// driving a Chrono flywheel (m = 9.8 kg, r = 0.1 m) on a revolute hinge through a shaft.
@@ -20,10 +36,26 @@ pub fn build() -> Project {
     );
     let s1 = b.add("shaft", "MotorShaft", 600.0, 40.0, &[("inertia", n(0.002))]);
     let sb = b.add("shaft_body", "ShaftToFlywheel", 740.0, 120.0, &[("axis", v3(0.0, 0.0, 1.0))]);
-    let fw = b.add("body", "Flywheel", 880.0, 40.0, &[("density", n(7800.0)), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(fw, cyl_asset("Flywheel", [0.0, 0.0, -0.02], [0.0, 0.0, 0.02], 0.1));
+    // mass and inertia of a solid steel disk (r = 0.1 m, 40 mm, 7800 kg/m³); the drawn wheel with web holes, hub and
+    // stub shaft does not set them
+    let fw = b.add(
+        "body",
+        "Flywheel",
+        880.0,
+        40.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(9.80177)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.0258113, 0.0258113, 0.0490088)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+        ],
+    );
+    import_step(&mut b, fw, "drive_flywheel");
+    let stand = b.add("body", "Stand", 1020.0, 320.0, &[("fixed", yes()), ("collide", no())]);
+    b.set_geom(stand, bearing_stand_asset());
     let gnd = b.add("ground", "Frame", 1020.0, 200.0, &[]);
-    let rev = b.add("revolute", "Bearing", 880.0, 200.0, &[("axis", v3(0.0, 0.0, 1.0))]);
+    let rev = b.add("revolute", "Bearing", 880.0, 200.0, &[("loc_mode", ch("Absolute")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0))]);
     b.con(vdc, "p", inv, "dcp");
     b.con(vdc, "n", g, "p");
     b.con(inv, "dcn", g, "p");

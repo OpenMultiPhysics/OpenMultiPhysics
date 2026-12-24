@@ -4,11 +4,12 @@
 //! 1. Exact steady-state electro-mechanical cone velocity with the radiation load of a baffled circular piston,
 //!    u = |V_peak / (Z_e Z_m / Bl + Bl)|, Z_m = R_ms + j(w M_ms - K_ms / w) + Z_r, with the exact piston impedance
 //!    Z_r = rho c S (1 - 2 J1(2ka) / (2ka) + j 2 H1(2ka) / (2ka)) (Kinsler et al., *Fundamentals of Acoustics*,
-//!    radiation impedance of a baffled piston; H1 the Struve function): R_r = 0.338 N s/m, M_r = 0.84 g, so
-//!    u = 0.12230 m/s (0.12815 m/s without the air load).
+//!    radiation impedance of a baffled piston; H1 the Struve function): R_r = 0.338 N s/m, M_r = 0.84 g.
+//!    K_ms is the suspension (1540 N/m) plus the air spring of the closed cabinet (2470 N/m), so u = 0.12675 m/s
+//!    (0.13304 m/s without the air load).
 //! 2. The radiated SPL of the cabinet lies between the free-space monopole of the cone's volume velocity
-//!    Q = S_d u, p = rho w Q / (4 pi r) (80.3 dB at 1 m), and the infinite-baffle half-space value p = rho f Q / r
-//!    (86.3 dB): the 0.22 x 0.24 x 0.30 m cabinet is in its baffle-step transition at 300 Hz (corner about
+//!    Q = S_d u, p = rho w Q / (4 pi r) (80.6 dB at 1 m), and the infinite-baffle half-space value p = rho f Q / r
+//!    (86.6 dB): the 0.22 x 0.24 x 0.30 m cabinet is in its baffle-step transition at 300 Hz (corner about
 //!    c / (pi W) = 400 Hz for the 0.27 m front). A margin of 0.5 dB covers the finite-size directivity.
 
 use crate::common::*;
@@ -43,7 +44,7 @@ fn struve_h1(x: f64) -> f64 {
 #[test]
 fn loudspeaker_radiated_spl() {
     let (re, le, bl, mms, kms, rms, sd, rho, c) =
-        (5.6f64, 0.6e-3f64, 7.4f64, 0.0185f64, 1540.0f64, 1.1f64, 0.0132f64, 1.204f64, 343.0f64);
+        (5.6f64, 0.6e-3f64, 7.4f64, 0.0185f64, 4010.0f64, 1.1f64, 0.0132f64, 1.204f64, 343.0f64);
     let res = run(&demo_id("el_loudspeaker_radiation"), 0);
     let spl = res.spectra.iter().find(|s| s.comp == "Radiation" && s.name == "SPL at (1, 0, 0)").unwrap_or_else(|| {
         panic!("spectra: {:?}", res.spectra.iter().map(|s| format!("{}|{}", s.comp, s.name)).collect::<Vec<_>>())

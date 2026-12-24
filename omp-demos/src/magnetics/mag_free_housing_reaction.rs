@@ -10,7 +10,7 @@ use omp_core::mag::MU0;
 pub fn build() -> Project {
     let mut b = B::new(
         "Electromagnet torque between a rotor and a free housing (2D + 3D mechanics)",
-        "A U-core electromagnet (200 turns, 10 A) pulls an armature with ~2e2 N across two 2 mm air gaps. The 2D planar Magnetostatic \
+        "A U-core electromagnet (200 turns, 10 A) pulls an armature with ~3e2 N across two 2 mm air gaps. The 2D planar Magnetostatic \
          domain is coupled through a rotation mag_motion_link (virtual-work force and torque about a pivot 0.15 m to the left of the \
          armature) to a 3D rotor body (J_r = 1 kg m²) on its 'body' interface and to a housing body (J_s = 4 kg m²) on its 'stator_body' \
          interface. The housing is not attached to ground, only to the rotor through a revolute joint on the pivot axis, so both bodies \

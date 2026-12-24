@@ -83,6 +83,7 @@ pub fn euler_quat(deg: [f64; 3]) -> [f64; 4] {
 }
 
 /// Hamilton product of two quaternions `[w, x, y, z]`.
+#[inline]
 pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [
         a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
@@ -93,12 +94,14 @@ pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 }
 
 /// Rotates `v` by unit quaternion `q` (`[w, x, y, z]`).
+#[inline]
 pub fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let r = qmul(qmul(q, [0.0, v[0], v[1], v[2]]), qconj(q));
     [r[1], r[2], r[3]]
 }
 
 /// Quaternion conjugate `[w, -x, -y, -z]` (inverse for unit quaternions).
+#[inline]
 pub fn qconj(q: [f64; 4]) -> [f64; 4] {
     [q[0], -q[1], -q[2], -q[3]]
 }
@@ -113,28 +116,52 @@ pub fn quat_euler(q: [f64; 4]) -> [f64; 3] {
 }
 
 /// 3D vector subtraction `a - b`.
+#[inline]
 pub fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 /// 3D vector addition `a + b`.
+#[inline]
 pub fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 /// 3D scalar multiplication `a * s`.
+#[inline]
 pub fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 /// Euclidean norm `|a|` of a 3D vector.
+#[inline]
 pub fn v3_norm(a: [f64; 3]) -> f64 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
 }
 
 /// Cross product `a × b` of two 3D vectors.
+#[inline]
 pub fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Dot product `a · b` of two 3D vectors.
+#[inline]
+pub fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Dot product of two equally long slices, summed in index order (over the shorter one if the lengths differ).
+#[inline]
+pub fn dot_slices(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Smooth ramp `x² (3 - 2x)` of `x` clamped to `[0, 1]` (0 at `x <= 0`, 1 at `x >= 1`).
+#[inline]
+pub fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// Default RGB visual palette color for index `i`.
@@ -215,5 +242,37 @@ pub fn orient_outward(tris: &mut [[u32; 3]], x: &[[f64; 3]]) {
         if vol[shell[i]] < 0.0 {
             t.swap(1, 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_dot_matches_the_componentwise_sum() {
+        assert_eq!(v3_dot([1.0, 2.0, 3.0], [4.0, -5.0, 6.0]), 12.0);
+        assert_eq!(v3_dot([0.5, 0.0, -2.0], [0.0, 7.0, 0.0]), 0.0);
+        let a = [0.1, 0.2, 0.3];
+        assert_eq!(v3_norm(a), v3_dot(a, a).sqrt());
+    }
+
+    #[test]
+    fn dot_slices_sums_in_index_order() {
+        assert_eq!(dot_slices(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), 32.0);
+        assert_eq!(dot_slices(&[], &[]), 0.0);
+        assert_eq!(dot_slices(&[1.0, 2.0, 3.0], &[2.0, 2.0]), 6.0);
+        let (a, b) = ([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]);
+        assert_eq!(dot_slices(&a, &b), v3_dot(a, b));
+    }
+
+    #[test]
+    fn smoothstep_clamps_and_is_symmetric() {
+        assert_eq!(smoothstep(-3.0), 0.0);
+        assert_eq!(smoothstep(0.0), 0.0);
+        assert_eq!(smoothstep(0.5), 0.5);
+        assert_eq!(smoothstep(1.0), 1.0);
+        assert_eq!(smoothstep(7.0), 1.0);
+        assert!((smoothstep(0.25) + smoothstep(0.75) - 1.0).abs() < 1e-15);
     }
 }

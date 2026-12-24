@@ -1444,7 +1444,7 @@ mod merged_options_acoustics {
                 let got = metric(&r, "Air cavity", &format!("coupled f {}", k + 1));
                 crate::common::measure(&format!("cavity_face_{}_f{}", opt.len(), k + 1), got, *want);
                 // 1.2 %: the coarse plate-cavity mesh; -0.7 % at the fourth mode (observed), at most 0.24 % at the others
-                assert!(rel(got, *want) < 0.012, "face {opt}: coupled f {} = {got:.2} Hz vs {want} Hz", k + 1);
+                assert_rel_below(got, *want, 0.012, &format!("face {opt}: coupled f {}", k + 1));
             }
         }
     }

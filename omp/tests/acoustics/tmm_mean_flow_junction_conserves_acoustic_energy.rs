@@ -6,6 +6,7 @@
 //! the abrupt change and for the conical staircase, and the junction reduces to the identity (p and Q continuous)
 //! when there is no flow. Air at 20 °C, S1 = 13 cm², S2 = 113 cm², M1 = 0.12 (M2 = M1 S1/S2 by continuity of the mean flow).
 
+use crate::common::close;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 
@@ -32,7 +33,7 @@ fn junction_conserves_the_myers_energy_flux() {
     ] {
         let x1 = [t[0] * x2[0] + t[1] * x2[1], t[2] * x2[0] + t[3] * x2[1]];
         let (e1, e2) = (flux(&g, x1, s1, m1), flux(&g, x2, s2, m2));
-        assert!((e1 - e2).abs() <= 1e-10 * e1.abs().max(e2.abs()).max(1e-30), "E1 = {e1}, E2 = {e2}");
+        close(e1, e2, 1e-10 * e1.abs().max(e2.abs()).max(1e-30), "acoustic energy flux E1 vs E2");
     }
     // M = 0: the identity
     let t0 = area_change(&g, s1, s2, 0.0, 0.0);
@@ -48,5 +49,5 @@ fn junction_conserves_the_myers_energy_flux() {
     let x2 = [C::new(120.0, -20.0), C::new(1.0e-3, 2.0e-3)];
     let x1 = [t[0] * x2[0] + t[1] * x2[1], t[2] * x2[0] + t[3] * x2[1]];
     let (e1, e2) = (flux(&g, x1, sa, ma), flux(&g, x2, sb, mb));
-    assert!((e1 - e2).abs() <= 1e-8 * e1.abs().max(e2.abs()), "staircase: E1 = {e1}, E2 = {e2}");
+    close(e1, e2, 1e-8 * e1.abs().max(e2.abs()), "staircase: acoustic energy flux E1 vs E2");
 }

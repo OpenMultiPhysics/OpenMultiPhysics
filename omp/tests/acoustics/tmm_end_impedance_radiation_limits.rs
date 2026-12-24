@@ -8,6 +8,7 @@
 //! * anechoic, closed (very large Z) and pressure release (very small Z) terminations.
 //! Tolerances: 1 % on the low-ka limits at ka = 0.03 (relative corrections of O((ka)²) ≈ 0.1 %).
 
+use crate::common::assert_rel_below;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
@@ -24,11 +25,11 @@ fn zeta(kind: EndKind, ka: f64) -> C {
 fn low_ka_limits_of_flanged_and_unflanged_ends() {
     let ka = 0.03;
     let zf = zeta(EndKind::Flanged, ka);
-    assert!((zf.re - 0.5 * ka * ka).abs() / (0.5 * ka * ka) < 0.01, "flanged Re = {}", zf.re);
-    assert!((zf.im - 8.0 * ka / (3.0 * PI)).abs() / (8.0 * ka / (3.0 * PI)) < 0.01, "flanged Im = {}", zf.im);
+    assert_rel_below(zf.re, 0.5 * ka * ka, 0.01, "flanged Re");
+    assert_rel_below(zf.im, 8.0 * ka / (3.0 * PI), 0.01, "flanged Im");
     let zu = zeta(EndKind::Unflanged, ka);
-    assert!((zu.re - 0.25 * ka * ka).abs() / (0.25 * ka * ka) < 0.02, "unflanged Re = {}", zu.re);
-    assert!((zu.im - 0.6133 * ka).abs() / (0.6133 * ka) < 0.01, "unflanged Im = {}", zu.im);
+    assert_rel_below(zu.re, 0.25 * ka * ka, 0.02, "unflanged Re");
+    assert_rel_below(zu.im, 0.6133 * ka, 0.01, "unflanged Im");
 }
 
 #[test]

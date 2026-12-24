@@ -66,7 +66,7 @@ fn loudspeaker_radiated_spl() {
     let k0 = res.time.iter().position(|t| *t >= 0.15).unwrap();
     let u_amp = u[k0..].iter().fold(0.0f64, |m, x| m.max(x.abs()));
     measure("loudspeaker_cone_velocity_ms", u_amp, u_exact);
-    assert!(rel(u_amp, u_exact) < 0.006, "cone velocity amplitude {u_amp:.5} m/s vs exact {u_exact:.5} m/s");
+    assert_rel_below(u_amp, u_exact, 0.006, "cone velocity amplitude");
     // On-axis SPL at 1 m between the free-space monopole and the infinite-baffle half-space limits of Q = S_d u.
     let q = sd * u_exact;
     let spl_free = 20.0 * (rho * w * q / (4.0 * std::f64::consts::PI) / 2f64.sqrt() / 2e-5).log10();

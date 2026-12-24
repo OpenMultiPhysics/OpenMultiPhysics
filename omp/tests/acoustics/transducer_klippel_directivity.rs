@@ -29,7 +29,7 @@
 //!   first sidelobe peak -17.57 dB at ka sin theta = 5.1356, -6 dB angle at ka sin theta = 2.212,
 //!   and exact half-space directivity factor Q_hemi = (ka)^2 / [2 (1 - J_1(2 ka)/(ka))]).
 
-use crate::common::measure;
+use crate::common::{assert_rel_below, measure};
 use num_complex::Complex64 as C64;
 use omp::acoustics1d::transducer::{
     KlippelTransducer, analyze_transducer_psychoacoustics, baffled_piston_directivity, compute_thd,
@@ -129,12 +129,7 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     let (z_fs, _, _) = lin.small_signal_frf(ts.fs_hz, 1.0);
     // At exact f_s, reactive mechanical term cancels so Re(Z_e) = R_e + Bl^2 / R_ms
     let expected_re_fs = lin.re_ohm + 7.4 * 7.4 / lin.r_ms_ns_per_m;
-    assert!(
-        (z_fs.re - expected_re_fs).abs() / expected_re_fs < 1e-6,
-        "impedance real part at f_s: got {:.3}, expected {:.3}",
-        z_fs.re,
-        expected_re_fs
-    );
+    assert_rel_below(z_fs.re, expected_re_fs, 1e-6, "impedance real part at f_s");
 
     // 2. Linear vs nonlinear Klippel THD scaling with drive amplitude
     // 24 kHz / 60 Hz = 400 samples/cycle exact; skip 6 cycles (0.10 s, >30 decay time constants)
@@ -231,12 +226,7 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
         dir_hi.beamwidth_6db_deg
     );
     let q_hemi_exact = 0.5 * ka_target * ka_target / (1.0 - bessel_j1_series(2.0 * ka_target) / ka_target);
-    assert!(
-        (dir_hi.directivity_factor_q - q_hemi_exact).abs() / q_hemi_exact < 5e-3,
-        "half-space directivity factor Q = {:.4} vs exact {:.4}",
-        dir_hi.directivity_factor_q,
-        q_hemi_exact
-    );
+    assert_rel_below(dir_hi.directivity_factor_q, q_hemi_exact, 5e-3, "half-space directivity factor Q");
     assert!(
         dir_hi.beamwidth_6db_deg < dir_lo.beamwidth_6db_deg
             && dir_hi.directivity_index_db > dir_lo.directivity_index_db,

@@ -118,8 +118,8 @@ fn voice_coil_baffled_piston_impedance_shift_and_radiated_energy_balance() {
     };
     let f_ac_dry = peak_freq(&run(&build_ac(0.0), 0));
     let f_ac_wet = peak_freq(&run(&build_ac(a), 0));
-    assert!(rel(f_ac_dry, f0_dry) < 0.01, "dry resonance {f_ac_dry:.2} vs {f0_dry:.2} Hz");
-    assert!(rel(f_ac_wet, f0_wet) < 0.01, "wet resonance {f_ac_wet:.2} vs {f0_wet:.2} Hz (m_rad = {m_rad:.6} kg)");
+    assert_rel_below(f_ac_dry, f0_dry, 0.01, "dry resonance");
+    assert_rel_below(f_ac_wet, f0_wet, 0.01, &format!("wet resonance (m_rad = {m_rad:.6} kg)"));
     assert!(f_ac_wet < f_ac_dry - 2.0, "radiation mass must lower resonance: dry={f_ac_dry:.2}, wet={f_ac_wet:.2}");
 
     // Transient energy balance & step-halving convergence
@@ -190,9 +190,11 @@ fn voice_coil_baffled_piston_impedance_shift_and_radiated_energy_balance() {
     let e_stored = 0.5 * le * i_end * i_end + 0.5 * (mms + m_rad) * v_end * v_end + 0.5 * kms * x_end * x_end;
     let e_accounted = e_cu + e_mech_diss + e_rad + e_stored;
     assert!(e_rad > 1e-4, "expected measurable radiated acoustic energy, got {e_rad:e} J");
-    assert!(
-        rel(e_accounted, e_in) < 0.02,
-        "baffled piston energy balance: E_in = {e_in:.6} J vs accounted = {e_accounted:.6} J (E_rad = {e_rad:.6} J)"
+    assert_rel_below(
+        e_accounted,
+        e_in,
+        0.02,
+        &format!("baffled piston energy balance: E_in vs accounted (E_rad = {e_rad:.6} J)"),
     );
 
     let trapz_r = |r: &CaseResult| -> f64 {

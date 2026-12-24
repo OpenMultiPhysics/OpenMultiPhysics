@@ -8,6 +8,7 @@
 //!   the chamber has a transmission-loss peak (> 80 dB when lossless) at c/(4 L_e);
 //! * the peak of the Helmholtz TL with the viscous resistance is lower than without it.
 
+use crate::common::assert_rel_below;
 use omp::acoustics1d::tmm::*;
 
 const D_DUCT: f64 = 0.05;
@@ -44,12 +45,12 @@ fn quarter_wave_tube_peaks_at_c_over_4l() {
         let l_eff = len + ec * d / 2.0;
         let f_q = g.c / (4.0 * l_eff);
         let (f, tl) = tl_peak(&m, 0.8 * f_q, 1.2 * f_q, 0.05);
-        assert!((f - f_q).abs() / f_q < 1e-3, "L = {len}, ε = {ec}: peak at {f} Hz, c/(4 L_eff) = {f_q} Hz");
+        assert_rel_below(f, f_q, 1e-3, &format!("L = {len}, ε = {ec}: peak frequency vs c/(4 L_eff)"));
         assert!(tl > 35.0, "L = {len}: peak TL {tl} dB");
         // third harmonic of the closed tube
         let f3 = 3.0 * f_q;
         let (fp, _) = tl_peak(&m, 0.95 * f3, 1.05 * f3, 0.05);
-        assert!((fp - f3).abs() / f3 < 2e-3, "3rd harmonic at {fp} Hz, expected {f3} Hz");
+        assert_rel_below(fp, f3, 2e-3, "third harmonic peak frequency");
     }
 }
 
@@ -70,7 +71,7 @@ fn helmholtz_resonator_peaks_at_its_resonance_frequency() {
             end: EndKind::Anechoic,
         };
         let (f, tl) = tl_peak(&make(true), 0.7 * f0, 1.3 * f0, 0.05);
-        assert!((f - f0).abs() / f0 < 1e-3, "neck {nd}×{nl}, V = {v}: peak at {f} Hz, f0 = {f0} Hz");
+        assert_rel_below(f, f0, 1e-3, &format!("neck {nd}×{nl}, V = {v}: peak frequency vs Helmholtz f0"));
         let (_, tl_lossless) = tl_peak(&make(false), 0.7 * f0, 1.3 * f0, 0.05);
         assert!(tl > 15.0, "peak TL {tl} dB");
         assert!(tl_lossless > tl, "viscous resistance lowers the peak: {tl_lossless} dB lossless vs {tl} dB");

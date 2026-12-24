@@ -10,7 +10,7 @@
 //!   1966, Ch. 2 Table 2.1 & Ch. 6 Eq. (6.5) / Fig. 6.2 (cylindrical tank lateral slosh roots of
 //!   J_1'(lambda) = 0, deep- and shallow-tank frequencies, and sloshing modal mass fractions).
 
-use crate::common::measure;
+use crate::common::{assert_rel_below, measure};
 use omp::acoustics1d::bpm::{
     BoundaryLayerTrip, BpmAir, BpmObserver, BpmRotor, BpmSegment, evaluate_flyover_epnl, evaluate_rotor_bpm,
     evaluate_segment_bpm, naca0012_boundary_layer, TipConfig,
@@ -103,11 +103,7 @@ fn bpm_spherical_spreading_and_u5_velocity_scaling() {
     };
     let obs_nasa = BpmObserver { distance_m: 1.22, theta_deg: 90.0, phi_deg: 90.0 };
     let bl_nasa = naca0012_boundary_layer(0.3048, 71.3, 0.0, air.nu_m2s, BoundaryLayerTrip::HeavyTrip);
-    assert!(
-        (bl_nasa.delta_star_s_m - 0.002663).abs() / 0.002663 < 0.02,
-        "NASA RP-1218 NACA 0012 delta* = {:.6} m vs measured 0.002663 m",
-        bl_nasa.delta_star_s_m
-    );
+    assert_rel_below(bl_nasa.delta_star_s_m, 0.002663, 0.02, "NASA RP-1218 NACA 0012 delta* vs measured 0.002663 m");
     let sp_nasa = evaluate_segment_bpm(&seg_nasa, &obs_nasa, &air);
     let mach = 71.3 / air.c0_mps;
     let scale_db = 10.0 * (bl_nasa.delta_star_s_m * mach.powi(5) * 0.4572 / (1.22_f64 * 1.22)).log10();
@@ -302,11 +298,7 @@ fn cryo_tank_ksite_boiloff_conservation_and_abramson_slosh() {
     //   -boiled <= m_l cp_l (T_sat,max - T_sat,0) / h_fg.
     let r_tank = (3.0 * 4.89 / (4.0 * std::f64::consts::PI)).cbrt();
     let q_leak_w = 3.5 * 4.0 * std::f64::consts::PI * r_tank * r_tank;
-    assert!(
-        (spec.heat_ingress_w - q_leak_w).abs() / q_leak_w < 1e-9,
-        "heat leak {} W vs {q_leak_w} W",
-        spec.heat_ingress_w
-    );
+    assert_rel_below(spec.heat_ingress_w, q_leak_w, 1e-9, "heat leak");
     let boiled_kg = (end.m_v_kg - init.m_v_kg) + end.m_vented_kg;
     let boiled_max_kg = q_leak_w * 2000.0 / 445_600.0;
     let t_sat_0 = spec.fluid.t_sat(101_325.0);
@@ -371,7 +363,7 @@ fn cryo_tank_ksite_boiloff_conservation_and_abramson_slosh() {
     let moment: f64 = deep.modes.iter().map(|m| m.mass_kg * m.height_from_bottom_m).sum::<f64>()
         + deep.rigid_mass_kg * deep.rigid_height_from_bottom_m;
     let exact_moment = deep.total_liquid_mass_kg * 0.5 * 1.0;
-    assert!((moment - exact_moment).abs() / exact_moment < 1e-12);
+    assert_rel_below(moment, exact_moment, 1e-12, "liquid mass moment vs total mass x half height");
 
     // Bond number transition: 1g is gravity dominated; 1e-5g micro-g is capillary dominated
     assert_eq!(deep.bond_regime, BondRegime::GravityDominated);

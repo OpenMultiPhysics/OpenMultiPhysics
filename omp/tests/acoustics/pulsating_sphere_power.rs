@@ -39,7 +39,7 @@ fn pulsating_sphere_power() {
     for ((fr, got), l) in pw.freq.iter().zip(&pw.data).zip(&lw.data) {
         let ka = 2.0 * std::f64::consts::PI * fr / c0 * a;
         let exact = 0.5 * rho0 * c0 * 4.0 * std::f64::consts::PI * a * a * v * v * ka * ka / (1.0 + ka * ka);
-        assert!(rel(*got, exact) < 0.02, "{fr} Hz: W = {got:.4e} vs {exact:.4e} W");
+        assert_rel_below(*got, exact, 0.02, &format!("{fr} Hz: radiated power [W]"));
         let lexact = 10.0 * (exact / 1e-12).log10();
         assert!((l - lexact).abs() < 0.1, "{fr} Hz: Lw = {l:.2} vs {lexact:.2} dB");
     }

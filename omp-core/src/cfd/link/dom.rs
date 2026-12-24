@@ -65,6 +65,7 @@ impl Dom {
                     h: o.h,
                     stiff_warned: o.stiff_warned,
                     rest: o.rest,
+                    pose_sent: o.pose_sent,
                     rotor: o.rotor.as_ref().map(|r| (r.angle, r.omega)),
                 })
                 .collect(),
@@ -141,6 +142,7 @@ impl Dom {
                 o.h = os.h;
                 o.stiff_warned = os.stiff_warned;
                 o.rest = os.rest;
+                o.pose_sent = os.pose_sent;
                 if let (Some(r), Some((angle, omega))) = (o.rotor.as_mut(), os.rotor) {
                     r.angle = angle;
                     r.omega = omega;
@@ -253,6 +255,37 @@ impl Dom {
             .map(|f| f.get(7).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0))
             .sum();
         Ok(())
+    }
+
+    /// Notes in the run log that the helper switched its refinement off while running (an object came within 3 cells of
+    /// a face of its level, or another feature the helper refuses), once, with the time `t` and the object. The helper
+    /// says so on its console, which the host reads without a round trip; the last lines are looked at once per
+    /// exchange while the levels run.
+    pub(super) fn note_refinement_off(&mut self, t: f64) {
+        if !self.ref_on || self.ref_levels <= 0.0 {
+            return;
+        }
+        let Some(line) = self.helper.console_tail(6).into_iter().rev().find(|l| l.contains("refinement off")) else {
+            return;
+        };
+        self.ref_levels = 0.0;
+        self.ref_cells = 0.0;
+        self.ref_off_noted = true;
+        let reason = line.split("refinement off:").nth(1).map(str::trim).unwrap_or("");
+        let object = reason
+            .strip_prefix("object ")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|id| id.parse::<u8>().ok())
+            .and_then(|id| self.objs.iter().find(|o| o.id == id))
+            .map(|o| o.comp.as_str());
+        self.warnings.push(match object {
+            Some(o) if reason.contains("came closer than 3 cells") => format!(
+                "{}: warning: refinement turned off at t = {} s: {o} came within 3 cells of a face of its refinement box. Increase 'Refinement travel' of the object (the box does not follow it).",
+                self.comp,
+                fmt(t)
+            ),
+            _ => format!("{}: warning: refinement turned off at t = {} s: {reason}", self.comp, fmt(t)),
+        });
     }
 
     /// Fallback links in percent of all curved-wall links (0 without links).
@@ -645,10 +678,16 @@ impl Dom {
                 ));
                 ib.up = (cl, vl);
             } else {
-                lines.push(format!(
-                    "POSE {} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e}",
-                    o.id, cl[0], cl[1], cl[2], ql[0], ql[1], ql[2], ql[3], vl[0], vl[1], vl[2], wl[0], wl[1], wl[2]
-                ));
+                // a helper that moves objects on a refinement level counts every object that receives a `POSE` after
+                // `START` as moving: an object that stays at its pose is not posed again
+                let still = vl == [0.0; 3] && wl == [0.0; 3] && o.pose_sent == Some((cl, ql));
+                if !(self.ref_on && still) {
+                    lines.push(format!(
+                        "POSE {} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e} {:e}",
+                        o.id, cl[0], cl[1], cl[2], ql[0], ql[1], ql[2], ql[3], vl[0], vl[1], vl[2], wl[0], wl[1], wl[2]
+                    ));
+                    o.pose_sent = Some((cl, ql));
+                }
             }
             if o.heat == HeatMode::Resolved && o.ibm.is_none() {
                 // the lattice wall ramps over the coming call from the present temperature to the one predicted for its end
@@ -2057,6 +2096,7 @@ impl Dom {
         let had_prev_steps = self.steps > 0;
         self.steps += nsteps;
         self.step_calls += 1;
+        self.note_refinement_off(t0 + dt);
         if let Some(f) = r.first("STEP") {
             let ul = f.get(1).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
             if !ul.is_finite() {

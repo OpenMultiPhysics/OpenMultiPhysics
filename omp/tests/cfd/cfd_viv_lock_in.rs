@@ -16,8 +16,14 @@
 //! fraction of a cell and its moving-wall force is less accurate, and the amplitude of a locked-in cylinder responds
 //! strongly to both. Re-voxelizing the body every 1, 2 or 4 lattice steps gives the same amplitude to four digits.
 //! History: 0.38 D before the moving-body re-placements were made conservative, 0.437 D with staircase walls after it.
-//! Limits: A/D within 6 % of 0.412 at the 16 cells/D of the example (observed -3.8 %) and inside the approximate
-//! literature range widened downwards, 0.35 to 0.62; f/f_n within 2 % (observed -0.6 %); the mean drag amplified above
+//! The table is of lattices without grid refinement. The example runs with its default refinement box (32 cells/D
+//! around the cylinder, with one diameter of travel on every side; the cylinder moves on the level): A/D 0.3948,
+//! f/f_n 0.997, mean C_d 1.90. The box brings the forces to those of the 32-cell lattice (half range of the lift
+//! coefficient 0.28, against 0.31 there and 0.76 on the 16-cell lattice alone, whose re-voxelized cylinder gives a
+//! force that jumps from step to step; the mean drag lies between the two) and leaves the amplitude where the
+//! 16-cell lattice has it (0.3969 without the box): the wake outside the box stays on the base cells.
+//! Limits: A/D within 6 % of 0.412 at the 16 cells/D of the example (observed -4.2 %) and inside the approximate
+//! literature range widened downwards, 0.35 to 0.62; f/f_n within 2 % (observed -0.3 %); the mean drag amplified above
 //! 1.8 (fixed cylinder 1.42). Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;

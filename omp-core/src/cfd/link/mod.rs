@@ -385,6 +385,9 @@ struct Obj {
     /// the pose (lattice units) last sent while the object was at rest: sent again unchanged while it stays there, so the
     /// lattice keeps it voxelized once (a body wired to a fixed or held body moves by the solver's round-off only)
     rest: Option<(V3, [f64; 4])>,
+    /// the pose (lattice units) the helper holds for the object, with a refinement level that moves objects on it (any
+    /// `POSE` after `START` makes the helper count an object as moving): a still object is not posed again
+    pose_sent: Option<(V3, [f64; 4])>,
 }
 
 impl Obj {
@@ -671,6 +674,8 @@ struct Dom {
     ref_on: bool,
     ref_levels: f64,
     ref_cells: f64,
+    /// the run log has the time and the object of the refinement switching off (the helper's own line is not repeated)
+    ref_off_noted: bool,
     ma_max: f64,
     rho_min: f64,
     rho_max: f64,
@@ -950,6 +955,7 @@ struct ObjSaved {
     h: f64,
     stiff_warned: bool,
     rest: Option<(V3, [f64; 4])>,
+    pose_sent: Option<(V3, [f64; 4])>,
     rotor: Option<(f64, f64)>,
 }
 

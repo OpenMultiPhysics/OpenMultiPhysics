@@ -1,4 +1,4 @@
-//! Static grid refinement of a `cfd_domain` (`LEVEL` of `omp-lbm`): which parts of the domain get a box that runs at
+//! Grid refinement of a `cfd_domain` (`LEVEL` of `omp-lbm`): which parts of the domain get a box that runs at
 //! half the cell size and half the time step, and the one box that is sent to the helper.
 //!
 //! The helper takes one refinement box per lattice, aligned to whole base cells (the 2D box spans `z = 0 .. 1`). It
@@ -6,15 +6,20 @@
 //! or outlet face is flagged, so a box keeps 4 cells from a closed face (3 from a periodic one, whose faces carry no
 //! flags). A helper that announces objects on levels simulates static objects that lie wholly inside the box, 3 cells
 //! from its faces (it refuses a solid that the box cuts or that lies in the 3-cell band around it); an older helper
-//! keeps every solid, inlet and wall cell 3 cells away from the box, so a box cannot hold an object. This module decides
-//! from the geometry only; the model features that the helper refuses a level for (heat transfer, free surface, ...) are
-//! checked by the caller.
+//! keeps every solid, inlet and wall cell 3 cells away from the box, so a box cannot hold an object. From the third
+//! level on, objects on a level may also move and turn there, but the box does not follow them: it has to hold the
+//! volume an object sweeps (`Sweep`), and an object that comes within 3 cells of a face of the box switches the
+//! refinement off. This module decides from the geometry only; the model features that the helper refuses a level for
+//! (heat transfer, free surface, ...) are checked by the caller.
 //!
 //! Rules, all in base-lattice cells with `D` the number of lattice dimensions:
 //! * An object (body, rotor) asks for a box when its own `refine` choice is "Refine", or when it is "Domain
 //!   setting" and the object spans fewer than `refine_target` cells (smallest extent of its bounding box; rotor:
 //!   the diameter).
-//! * The box of an object is its bounding box grown on every side by `max(refine_margin · size, 4)` cells.
+//! * The box of an object is its bounding box grown on every side by `max(refine_margin · size, 4)` cells. For an
+//!   object that may move or turn, with a helper that moves objects on a level, the bounding box is the volume the
+//!   object sweeps (its start pose, the sphere it can turn in or the cylinder of revolution of a rotor, and the travel
+//!   it may have from its start in every direction).
 //! * A probe asks for a box only with "Refine": a cube about the probe point with half-width
 //!   `max(refine_margin · refine_target / 2, 4)` cells.
 //! * Boxes are cut to whole cells and clipped to the face margin inside the domain faces; a box that no longer
@@ -72,6 +77,19 @@ pub(super) struct RefineCand {
     pub(super) hi: [f64; 3],
     /// size of the object in cells that is compared with the target and sets the margin
     pub(super) size: f64,
+    /// the volume the object sweeps when it may move or turn (base cells); used with a helper that moves objects on a
+    /// level, else `lo` / `hi` (its start pose) hold
+    pub(super) swept: Option<([f64; 3], [f64; 3])>,
+}
+
+impl RefineCand {
+    /// Bounding box the box must hold with this helper.
+    fn extent(&self, level: u32) -> ([f64; 3], [f64; 3]) {
+        match self.swept {
+            Some(sw) if level >= 3 => sw,
+            _ => (self.lo, self.hi),
+        }
+    }
 }
 
 /// A voxelized solid (bounding box in base cells).
@@ -80,6 +98,50 @@ pub(super) struct SolidBox {
     pub(super) name: String,
     pub(super) lo: [f64; 3],
     pub(super) hi: [f64; 3],
+    /// the volume the solid sweeps when it may move or turn (see `RefineCand::swept`)
+    pub(super) swept: Option<([f64; 3], [f64; 3])>,
+}
+
+impl SolidBox {
+    fn extent(&self, level: u32) -> ([f64; 3], [f64; 3]) {
+        match self.swept {
+            Some(sw) if level >= 3 => sw,
+            _ => (self.lo, self.hi),
+        }
+    }
+}
+
+/// How an object moves: the volume it can sweep, in base cells from the lattice origin.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Sweep {
+    /// It may translate and turn about the point `centre` (the reference point of the body it follows): the sphere of
+    /// `radius` (the distance of the object's origin from `centre` plus its reach from the origin). In 2D the circle.
+    Sphere { centre: [f64; 3], radius: f64 },
+    /// It turns about one axis only, through `centre` along the unit vector `axis` (a rotor on a fixed mount): a solid of
+    /// revolution with the shape's range `z` along the axis from the centre and its largest distance `rho` from it.
+    Revolution { centre: [f64; 3], axis: [f64; 3], z: (f64, f64), rho: f64 },
+}
+
+/// The bounding box of the volume swept by `sweep` when the object may also move `travel` cells away from its start in
+/// every direction, on the first `nd` axes (a 2D box spans `z = 0 .. 1`).
+///
+/// A solid of revolution about the unit axis `a` with axial range `[z0, z1]` and radius `rho` reaches, along the axis
+/// `e_k` of the lattice, from `min(a_k z0, a_k z1) - rho sqrt(1 - a_k^2)` to `max(a_k z0, a_k z1) + rho sqrt(1 - a_k^2)`.
+pub(super) fn swept_box(sweep: &Sweep, travel: f64, nd: usize) -> ([f64; 3], [f64; 3]) {
+    let (mut lo, mut hi) = ([0.0; 3], [1.0; 3]);
+    for k in 0..nd {
+        let (a, b) = match *sweep {
+            Sweep::Sphere { centre, radius } => (centre[k] - radius, centre[k] + radius),
+            Sweep::Revolution { centre, axis, z, rho } => {
+                let s = (1.0 - axis[k] * axis[k]).max(0.0).sqrt();
+                let (p, q) = (axis[k] * z.0, axis[k] * z.1);
+                (centre[k] + p.min(q) - rho * s, centre[k] + p.max(q) + rho * s)
+            }
+        };
+        lo[k] = a - travel;
+        hi[k] = b + travel;
+    }
+    (lo, hi)
 }
 
 /// Settings of the domain and the helper.
@@ -89,7 +151,7 @@ pub(super) struct RefineSettings {
     pub(super) margin: f64,
     pub(super) budget: f64,
     /// protocol level of the helper (`level=N` of HELLO): 0 none, 1 keeps objects out of the box, from 2 static objects
-    /// stand inside it
+    /// stand inside it, from 3 they may move and turn there
     pub(super) level: u32,
     /// base cells between a box and the lattice faces per axis: 4 on closed faces (their cell layer is flagged), 3 on a
     /// periodic axis
@@ -143,17 +205,18 @@ fn cand_box(c: &RefineCand, s: &RefineSettings) -> Result<Box3, String> {
         CandKind::Probe => (0.5 * s.margin * s.target).max(PROBE_MIN_HALF),
         CandKind::Object => (s.margin * c.size).max(OBJECT_CLEARANCE),
     };
+    let (elo, ehi) = c.extent(s.level);
     let (mut lo, mut hi) = ([0u32; 3], [1u32; 3]);
     for a in 0..axes(s) {
         let n = s.n[a] as f64;
-        let l = (c.lo[a] - grow).floor().max(s.face[a]);
-        let h = (c.hi[a] + grow).ceil().min(n - s.face[a]);
+        let l = (elo[a] - grow).floor().max(s.face[a]);
+        let h = (ehi[a] + grow).ceil().min(n - s.face[a]);
         if h - l < 2.0 {
             return Err(format!("{}: the box would be thinner than 2 cells on axis {a} (too close to a domain face)", c.name));
         }
         // the clipped box must still hold the component (a probe, or the object with the helper's margin of cells)
         let need = if c.kind == CandKind::Probe { 0.0 } else { OBJECT_CLEARANCE };
-        if l > c.lo[a].floor() - need || h < c.hi[a].ceil() + need {
+        if l > elo[a].floor() - need || h < ehi[a].ceil() + need {
             return Err(format!(
                 "{}: it lies closer than {} cells to a domain face on axis {a}, so its box does not hold it",
                 c.name, need + s.face[a]
@@ -174,9 +237,11 @@ fn bounding(boxes: &[Box3], s: &RefineSettings) -> Box3 {
     (lo, hi)
 }
 
-/// The cells of a solid: its bounding box, one cell larger on every side (the voxel footprint).
-fn footprint(sd: &SolidBox) -> ([f64; 3], [f64; 3]) {
-    (sd.lo.map(|v| v - 1.0), sd.hi.map(|v| v + 1.0))
+/// The cells of a solid: its bounding box (the volume it sweeps with a helper that moves objects on a level), one cell
+/// larger on every side (the voxel footprint).
+fn footprint(sd: &SolidBox, level: u32) -> ([f64; 3], [f64; 3]) {
+    let (lo, hi) = sd.extent(level);
+    (lo.map(|v| v - 1.0), hi.map(|v| v + 1.0))
 }
 
 /// Whether the solid is a problem for the box. The helper wants every cell within 3 cells of the box (inside and
@@ -185,7 +250,7 @@ fn footprint(sd: &SolidBox) -> ([f64; 3], [f64; 3]) {
 /// not wholly inside (3 cells from the faces) is one when it touches the band of 3 cells around the box.
 fn collides(b: &Box3, sd: &SolidBox, s: &RefineSettings) -> bool {
     let k = axes(s);
-    let (slo, shi) = footprint(sd);
+    let (slo, shi) = footprint(sd, s.level);
     let overlaps = |g: f64| (0..k).all(|a| slo[a] < b.1[a] as f64 + g && shi[a] > b.0[a] as f64 - g);
     if s.level < 2 {
         overlaps(MIN_CELLS)
@@ -198,7 +263,7 @@ fn collides(b: &Box3, sd: &SolidBox, s: &RefineSettings) -> bool {
 /// The box `b` grown so that it holds the solid with 3 cells to spare; `None` when that reaches into the face margin of
 /// the lattice.
 fn grown_to_hold(b: &Box3, sd: &SolidBox, s: &RefineSettings) -> Option<Box3> {
-    let (slo, shi) = footprint(sd);
+    let (slo, shi) = footprint(sd, s.level);
     let (mut lo, mut hi) = (b.0, b.1);
     for a in 0..axes(s) {
         let l = (slo[a].floor() - MIN_CELLS).min(lo[a] as f64);
@@ -310,7 +375,7 @@ mod tests {
 
     fn body(name: &str, lo: [f64; 3], hi: [f64; 3], choice: RefineChoice) -> RefineCand {
         let size = (hi[0] - lo[0]).min(hi[1] - lo[1]);
-        RefineCand { name: name.into(), kind: CandKind::Object, choice, lo, hi, size }
+        RefineCand { name: name.into(), kind: CandKind::Object, choice, lo, hi, size, swept: None }
     }
 
     #[test]
@@ -343,7 +408,7 @@ mod tests {
     #[test]
     fn first_level_sends_no_box_around_an_object_but_around_a_free_probe() {
         let c = body("Cyl", [60.0, 35.0, 0.0], [70.0, 45.0, 1.0], RefineChoice::Domain);
-        let solid = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi };
+        let solid = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi, swept: None };
         let probe = RefineCand {
             name: "P".into(),
             kind: CandKind::Probe,
@@ -351,6 +416,7 @@ mod tests {
             lo: [120.5, 20.5, 0.5],
             hi: [120.5, 20.5, 0.5],
             size: 0.0,
+            swept: None,
         };
         let p = plan_refinement(&[c.clone(), probe.clone()], &[solid.clone()], &st(1));
         // probe half-width max(0.5 * 40 / 2, 4) = 10
@@ -363,7 +429,7 @@ mod tests {
 
     #[test]
     fn probe_box_near_a_solid_is_dropped_in_the_first_level() {
-        let solid = SolidBox { name: "Wall block".into(), lo: [100.0, 15.0, 0.0], hi: [112.0, 25.0, 1.0] };
+        let solid = SolidBox { name: "Wall block".into(), lo: [100.0, 15.0, 0.0], hi: [112.0, 25.0, 1.0], swept: None };
         let probe = RefineCand {
             name: "P".into(),
             kind: CandKind::Probe,
@@ -371,6 +437,7 @@ mod tests {
             lo: [120.5, 20.5, 0.5],
             hi: [120.5, 20.5, 0.5],
             size: 0.0,
+            swept: None,
         };
         let p = plan_refinement(&[probe], &[solid], &st(1));
         assert!(p.bx.is_none());
@@ -396,18 +463,18 @@ mod tests {
     #[test]
     fn box_grows_to_hold_a_solid_it_cuts_or_that_lies_in_its_band() {
         let c = body("Cyl", [60.0, 35.0, 0.0], [70.0, 45.0, 1.0], RefineChoice::Domain);
-        let own = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi };
+        let own = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi, swept: None };
         // the box of Cyl is 55..75 x 30..50; a rod that it cuts through is held with 3 cells to spare
-        let rod = SolidBox { name: "Rod".into(), lo: [72.0, 20.0, 0.0], hi: [90.0, 40.0, 1.0] };
+        let rod = SolidBox { name: "Rod".into(), lo: [72.0, 20.0, 0.0], hi: [90.0, 40.0, 1.0], swept: None };
         let p = plan_refinement(&[c.clone()], &[own.clone(), rod], &st(2));
         assert_eq!(p.bx, Some(([55, 16, 0], [94, 50, 1])), "{:?}", p.notes);
         assert!(p.notes.iter().any(|n| n.contains("grows to hold Rod")), "{:?}", p.notes);
         // a post just outside the face, in the band of 3 cells: held as well
-        let post = SolidBox { name: "Post".into(), lo: [77.0, 38.0, 0.0], hi: [80.0, 42.0, 1.0] };
+        let post = SolidBox { name: "Post".into(), lo: [77.0, 38.0, 0.0], hi: [80.0, 42.0, 1.0], swept: None };
         let q = plan_refinement(&[c.clone()], &[own.clone(), post], &st(2));
         assert_eq!(q.bx, Some(([55, 30, 0], [84, 50, 1])), "{:?}", q.notes);
         // a solid beyond the band does not matter
-        let far = SolidBox { name: "Far".into(), lo: [90.0, 38.0, 0.0], hi: [95.0, 42.0, 1.0] };
+        let far = SolidBox { name: "Far".into(), lo: [90.0, 38.0, 0.0], hi: [95.0, 42.0, 1.0], swept: None };
         let r = plan_refinement(&[c], &[own, far], &st(2));
         assert_eq!(r.bx, Some(([55, 30, 0], [75, 50, 1])));
         assert!(r.notes.is_empty());
@@ -418,8 +485,8 @@ mod tests {
         // Cyl near the right face: its box is 135..155; a wall block at 152..158 would need the box to reach 162,
         // into the 4-cell margin of the lattice face (156)
         let c = body("Cyl", [140.0, 35.0, 0.0], [150.0, 45.0, 1.0], RefineChoice::Domain);
-        let own = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi };
-        let wall = SolidBox { name: "Wall".into(), lo: [152.0, 35.0, 0.0], hi: [158.0, 45.0, 1.0] };
+        let own = SolidBox { name: "Cyl".into(), lo: c.lo, hi: c.hi, swept: None };
+        let wall = SolidBox { name: "Wall".into(), lo: [152.0, 35.0, 0.0], hi: [158.0, 45.0, 1.0], swept: None };
         let p = plan_refinement(&[c.clone()], &[own.clone(), wall], &st(2));
         assert!(p.bx.is_none());
         assert!(p.notes.iter().any(|n| n.contains("Wall")), "{:?}", p.notes);
@@ -432,8 +499,9 @@ mod tests {
             lo: [120.5, 20.5, 0.5],
             hi: [120.5, 20.5, 0.5],
             size: 0.0,
+            swept: None,
         };
-        let block = SolidBox { name: "Block".into(), lo: [128.0, 15.0, 0.0], hi: [135.0, 25.0, 1.0] };
+        let block = SolidBox { name: "Block".into(), lo: [128.0, 15.0, 0.0], hi: [135.0, 25.0, 1.0], swept: None };
         assert!(plan_refinement(&[probe], &[block], &st(1)).bx.is_none());
     }
 
@@ -447,6 +515,7 @@ mod tests {
             lo: [5.5, 5.5, 0.5],
             hi: [5.5, 5.5, 0.5],
             size: 0.0,
+            swept: None,
         };
         let closed = plan_refinement(&[probe.clone()], &[], &st(1));
         assert_eq!(closed.bx, Some(([4, 4, 0], [16, 16, 1])));
@@ -463,7 +532,7 @@ mod tests {
     fn small_object_keeps_its_own_solid_inside_the_box() {
         // 6 cells across: the solid (padded by a cell) must not collide with the box that grows around it
         let c = body("Tiny", [60.0, 38.0, 0.0], [66.0, 44.0, 1.0], RefineChoice::Domain);
-        let own = SolidBox { name: "Tiny".into(), lo: c.lo, hi: c.hi };
+        let own = SolidBox { name: "Tiny".into(), lo: c.lo, hi: c.hi, swept: None };
         let p = plan_refinement(&[c], &[own], &st(2));
         assert_eq!(p.bx, Some(([56, 34, 0], [70, 48, 1])), "{:?}", p.notes);
     }
@@ -479,6 +548,7 @@ mod tests {
             lo: [100.5, 40.5, 0.5],
             hi: [100.5, 40.5, 0.5],
             size: 0.0,
+            swept: None,
         };
         let p = plan_refinement(&[big, probe.clone()], &[], &st(1));
         assert_eq!(p.asked, 0);
@@ -488,5 +558,83 @@ mod tests {
         let q = plan_refinement(&[ask], &[], &st(0));
         assert_eq!(q.asked, 1);
         assert!(q.bx.is_none() && q.notes.is_empty() && q.reason.contains("no grid refinement"), "{q:?}");
+    }
+
+    /// A square body of 10 cells (centre (100, 40), reach 5 sqrt 2 from its centre) that may turn: its box holds the circle.
+    fn turning(name: &str, travel: f64) -> RefineCand {
+        let c = body(name, [95.0, 35.0, 0.0], [105.0, 45.0, 1.0], RefineChoice::Domain);
+        let sphere = Sweep::Sphere { centre: [100.0, 40.0, 0.5], radius: 50.0_f64.sqrt() };
+        RefineCand { swept: Some(swept_box(&sphere, travel, 2)), ..c }
+    }
+
+    #[test]
+    fn swept_boxes_of_a_sphere_and_of_a_solid_of_revolution() {
+        let r = 50.0_f64.sqrt();
+        let (lo, hi) = swept_box(&Sweep::Sphere { centre: [100.0, 40.0, 0.5], radius: r }, 6.0, 2);
+        assert!((lo[0] - (100.0 - r - 6.0)).abs() < 1e-12 && (hi[1] - (40.0 + r + 6.0)).abs() < 1e-12);
+        assert_eq!((lo[2], hi[2]), (0.0, 1.0), "a 2D box spans one cell in z");
+        // a rotor about z: the disk of radius 20 and thickness 2 at (80, 40, 40)
+        let disk = Sweep::Revolution { centre: [80.0, 40.0, 40.0], axis: [0.0, 0.0, 1.0], z: (-1.0, 1.0), rho: 20.0 };
+        assert_eq!(swept_box(&disk, 0.0, 3), ([60.0, 20.0, 39.0], [100.0, 60.0, 41.0]));
+        // the same about x with 1 cell of travel: the range along the axis stays short, the radius reaches over y and z
+        let rod = Sweep::Revolution { centre: [50.0, 50.0, 50.0], axis: [1.0, 0.0, 0.0], z: (-2.0, 2.0), rho: 10.0 };
+        assert_eq!(swept_box(&rod, 1.0, 3), ([47.0, 39.0, 39.0], [53.0, 61.0, 61.0]));
+        // an inclined axis (0.6, 0.8, 0): x reaches 0.6 z + 0.8 rho, y 0.8 z + 0.6 rho
+        let tilt = Sweep::Revolution { centre: [0.0; 3], axis: [0.6, 0.8, 0.0], z: (0.0, 10.0), rho: 5.0 };
+        let (lo, hi) = swept_box(&tilt, 0.0, 3);
+        assert!((hi[0] - (6.0 + 4.0)).abs() < 1e-12 && (hi[1] - (8.0 + 3.0)).abs() < 1e-12 && (lo[0] + 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rotating_solid_gets_a_box_that_holds_the_circle_it_turns_in() {
+        // the box of the static pose: 95 - 5 .. 105 + 5 on x and 35 - 5 .. 45 + 5 on y
+        let p = plan_refinement(&[turning("Spin", 0.0)], &[], &st(2));
+        assert_eq!(p.bx, Some(([90, 30, 0], [110, 50, 1])), "{:?}", p.notes);
+        // from the third level on: the circle of radius 7.07 about (100, 40) plus the margin of max(0.5 * 10, 4) = 5
+        let q = plan_refinement(&[turning("Spin", 0.0)], &[], &st(3));
+        assert_eq!(q.bx, Some(([87, 27, 0], [113, 53, 1])), "{:?}", q.notes);
+        assert_eq!(q.fine_cells, 26 * 26 * 4);
+    }
+
+    #[test]
+    fn travel_adds_to_every_side_of_the_box() {
+        let p = plan_refinement(&[turning("Mover", 6.0)], &[], &st(3));
+        // 92.93 - 6 - 5 = 81.93, 107.07 + 6 + 5 = 118.07 and 32.93 - 11 = 21.93, 47.07 + 11 = 58.07
+        assert_eq!(p.bx, Some(([81, 21, 0], [119, 59, 1])), "{:?}", p.notes);
+        // an older helper keeps the box of the start pose (the model's moving solids are refused there)
+        assert_eq!(plan_refinement(&[turning("Mover", 6.0)], &[], &st(2)).bx, Some(([90, 30, 0], [110, 50, 1])));
+    }
+
+    #[test]
+    fn path_that_reaches_a_lattice_face_leaves_no_box() {
+        // a body at x = 25 that may travel 20 cells: the box would reach to -7, inside the 4-cell margin of the face
+        let c = body("Mover", [20.0, 35.0, 0.0], [30.0, 45.0, 1.0], RefineChoice::Domain);
+        let sphere = Sweep::Sphere { centre: [25.0, 40.0, 0.5], radius: 50.0_f64.sqrt() };
+        let moving = RefineCand { swept: Some(swept_box(&sphere, 20.0, 2)), ..c.clone() };
+        let p = plan_refinement(&[moving], &[], &st(3));
+        assert!(p.bx.is_none() && p.asked == 1);
+        assert!(p.notes.iter().any(|n| n.contains("Mover") && n.contains("does not hold it")), "{:?}", p.notes);
+        // at rest it gets its box
+        assert!(plan_refinement(&[c], &[], &st(3)).bx.is_some());
+    }
+
+    #[test]
+    fn moving_solid_without_a_box_of_its_own_is_held_by_the_box_with_its_swept_extent() {
+        let c = body("Cyl", [60.0, 35.0, 0.0], [70.0, 45.0, 1.0], RefineChoice::Domain);
+        // a rod far to the right at rest (99 .. 105), whose swept extent reaches 77 .. 85 x 32 .. 48
+        let rod = SolidBox {
+            name: "Rod".into(),
+            lo: [100.0, 36.0, 0.0],
+            hi: [104.0, 44.0, 1.0],
+            swept: Some(([77.0, 32.0, 0.0], [85.0, 48.0, 1.0])),
+        };
+        let p = plan_refinement(&[c.clone()], &[rod.clone()], &st(3));
+        // the band of 3 cells around 55 .. 75 x 30 .. 50 meets the padded extent 76 .. 86 x 31 .. 49: the box holds it
+        assert_eq!(p.bx, Some(([55, 28, 0], [89, 52, 1])), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("grows to hold Rod")), "{:?}", p.notes);
+        // with a helper that keeps solids on the lattice the rod stays where it starts, clear of the box
+        let q = plan_refinement(&[c], &[rod], &st(2));
+        assert_eq!(q.bx, Some(([55, 30, 0], [75, 50, 1])));
+        assert!(q.notes.is_empty(), "{:?}", q.notes);
     }
 }

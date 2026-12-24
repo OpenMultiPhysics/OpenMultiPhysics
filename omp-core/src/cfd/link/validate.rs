@@ -1007,6 +1007,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
             }
             "cfd_rotor" if !dim3 => err(out, c.id, "a rotor needs a 3D CFD domain".into()),
             "cfd_rotor" => {
+                if (P { comp: c, project: p, case: 0 }).num("refine_travel").is_ok_and(|v| !v.is_finite()) {
+                    err(out, c.id, "Refinement travel must be a finite number (−1: automatic)".into());
+                }
                 if domain_fs {
                     err(
                         out,
@@ -1147,6 +1150,9 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                 }
             }
             "cfd_body" => {
+                if (P { comp: c, project: p, case: 0 }).num("refine_travel").is_ok_and(|v| !v.is_finite()) {
+                    err(out, c.id, "Refinement travel must be a finite number (−1: automatic)".into());
+                }
                 if get(c, "vof_loads") == "true" {
                     if !domain_fs {
                         err(

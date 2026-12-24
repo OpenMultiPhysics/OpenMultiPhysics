@@ -1299,9 +1299,12 @@ impl CfdRt {
             for l in d.helper.take_console() {
                 if l.contains("refinement off") {
                     // the helper switched its refinement off while running: a warning of the run log, and no levels
+                    // (not again when `note_refinement_off` has given the time and the object)
                     d.ref_levels = 0.0;
                     d.ref_cells = 0.0;
-                    v.push(format!("{}: Warning: {l}", d.comp));
+                    if !d.ref_off_noted {
+                        v.push(format!("{}: Warning: {l}", d.comp));
+                    }
                 } else if l.contains("Warning") || l.contains("Error") {
                     v.push(format!("{}: {l}", d.comp));
                 }

@@ -7,7 +7,7 @@ use super::helpers::{
     shape_sphere,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
 };
-use super::refine::{CandKind, RefineCand, RefineChoice, RefineSettings, SolidBox, hello_level, plan_refinement};
+use super::refine::{CandKind, RefineCand, RefineChoice, RefineSettings, SolidBox, Sweep, hello_level, plan_refinement, swept_box};
 use super::validate::gravity_confined;
 use super::{
     Actuator, CASE_DEVICE, CfdCloud, CfdRt, Corr, DepLive, Dom, HeatMode, IbmObj, Inlet, LATTICE_SOUND_SPEED, MhdLive,
@@ -1259,6 +1259,7 @@ pub(crate) fn build(
             ref_on: false,
             ref_levels: 0.0,
             ref_cells: 0.0,
+            ref_off_noted: false,
             ma_max: 0.0,
             rho_min: rho,
             rho_max: rho,
@@ -1422,6 +1423,8 @@ pub(crate) fn build(
         // grid refinement: what may get a box (base cells from the lattice origin) and the solids a box must keep clear of
         let mut ref_cands: Vec<RefineCand> = vec![];
         let mut ref_solids: Vec<SolidBox> = vec![];
+        // objects that may move or turn: their travel [m] and whether it is the automatic one
+        let mut ref_travel: HashMap<String, (f64, bool)> = HashMap::new();
         for m in &members {
             let mp = P { comp: m, project, case };
             let mname = m.name.clone();
@@ -2064,6 +2067,7 @@ pub(crate) fn build(
                             lo: pc,
                             hi: pc,
                             size: 0.0,
+                            swept: None,
                         });
                     }
                 }
@@ -2247,6 +2251,7 @@ pub(crate) fn build(
                         cap: 0.0,
                         stiff_warned: false,
                         rest: None,
+                        pose_sent: None,
                     };
                     // geometry in object-local coordinates [m]
                     let mut mesh: Vec<Tri> = vec![];
@@ -3272,7 +3277,61 @@ pub(crate) fn build(
                             }
                             let extent = (0..nd).map(|k| bhi[k] - blo[k]).fold(f64::INFINITY, f64::min);
                             let size = if m.kind == "cfd_rotor" { 2.0 * obj.reach / dx } else { extent };
-                            ref_solids.push(SolidBox { name: mname.clone(), lo: blo, hi: bhi });
+                            // what the object may do, known before START: a body that is not fixed in space may turn (and move
+                            // away from its start unless the box follows that body), and a rotor with a shaft or a speed
+                            // turns about its axis
+                            let body_free = matches!(src, Src::Body(_))
+                                && mech_group_comps(project, m.id, interface)
+                                    .iter()
+                                    .any(|x| x.kind != "body" || !P { comp: x, project, case }.boolean("fixed"));
+                            let box_follows = matches!((src, dom.follow), (Src::Body(b), Some((fb, _))) if b == fb);
+                            let translates = body_free && !box_follows;
+                            let spins = obj.rotor.as_ref().is_some_and(|r| {
+                                r.shaft.is_some() || (0..=64).any(|i| r.rpm.eval(st.t_end * i as f64 / 64.0).abs() > 0.0)
+                            });
+                            let swept = if body_free || spins {
+                                let given = mp.num("refine_travel")?;
+                                let travel_m = if given >= 0.0 {
+                                    given
+                                } else if translates {
+                                    2.0 * obj.reach_c
+                                } else {
+                                    0.0
+                                };
+                                let travel = travel_m / dx;
+                                let sweep = if body_free {
+                                    // about the reference point of the body it follows
+                                    let ctr = scale(sub(body_pos, dom.lo), 1.0 / dx);
+                                    Sweep::Sphere { centre: ctr, radius: (norm(obj.off) + obj.reach) / dx }
+                                } else {
+                                    // a rotor on a fixed mount: turns about its shaft (local z) through its hub
+                                    let ctr = scale(sub(c0, dom.lo), 1.0 / dx);
+                                    let (mut z0, mut z1, mut rho) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+                                    for t in &mesh {
+                                        for q in t {
+                                            z0 = z0.min(q[2]);
+                                            z1 = z1.max(q[2]);
+                                            rho = rho.max(q[0].hypot(q[1]));
+                                        }
+                                    }
+                                    Sweep::Revolution {
+                                        centre: ctr,
+                                        axis: qrot(q0, [0.0, 0.0, 1.0]),
+                                        z: (z0 / dx, z1 / dx),
+                                        rho: rho / dx,
+                                    }
+                                };
+                                let (mut lo, mut hi) = swept_box(&sweep, travel, nd);
+                                for k in 0..nd {
+                                    lo[k] = lo[k].min(blo[k]);
+                                    hi[k] = hi[k].max(bhi[k]);
+                                }
+                                ref_travel.insert(mname.clone(), (travel_m, given < 0.0));
+                                Some((lo, hi))
+                            } else {
+                                None
+                            };
+                            ref_solids.push(SolidBox { name: mname.clone(), lo: blo, hi: bhi, swept });
                             ref_cands.push(RefineCand {
                                 name: mname.clone(),
                                 kind: CandKind::Object,
@@ -3280,6 +3339,7 @@ pub(crate) fn build(
                                 lo: blo,
                                 hi: bhi,
                                 size,
+                                swept,
                             });
                         }
                     }
@@ -3613,8 +3673,10 @@ pub(crate) fn build(
             } else if level_flag < 2 && (lattice_ramp > 0 || hydro || laplace) {
                 // a helper that holds objects on levels also runs levels through the startup ramp and the hydrostatic start
                 Some("This omp-lbm does not refine a lattice with a startup ramp or a hydrostatic start ('Startup ramp time' 0 and no body force remove them).")
-            } else if dom.has_moving_body() {
-                Some("omp-lbm does not refine a lattice with moving or turning solids (boxes that follow an object are not available yet).")
+            } else if dom.objs.iter().any(|o| o.flex.is_some()) {
+                Some("omp-lbm does not refine a lattice with flexible structures (the helper moves rigid objects only).")
+            } else if level_flag < 3 && dom.has_moving_body() {
+                Some("This omp-lbm does not refine a lattice with moving or turning solids.")
             } else if dev_ids.len() > 1 {
                 Some("omp-lbm does not refine a lattice on several devices.")
             } else {
@@ -3633,7 +3695,6 @@ pub(crate) fn build(
                 dim3,
             };
             let plan = plan_refinement(&ref_cands, &ref_solids, &rs);
-            // moving or turning solids get no box: the helper does not move objects on a level
             match (plan.bx, blocker) {
                 (_, Some(why)) => {
                     // log only when something asked for a box
@@ -3661,6 +3722,23 @@ pub(crate) fn build(
                                 plan.fine_cells,
                                 plan.used.join(", ")
                             ));
+                            // objects that move or turn on the level: the box does not follow them
+                            for u in plan.used.iter().filter(|u| level_flag < 3 && ref_travel.contains_key(*u)) {
+                                cx.log.push(format!(
+                                    "{name}: warning: {u} may move or turn: this omp-lbm switches the refinement off when an object on a level moves"
+                                ));
+                            }
+                            if level_flag >= 3 {
+                                for u in &plan.used {
+                                    if let Some((tr, auto)) = ref_travel.get(u) {
+                                        cx.log.push(format!(
+                                            "{name}: refinement: {u} may move and turn on its level: the box holds the volume it sweeps, with {} m of travel from its start ({}) and does not follow it",
+                                            fmt(*tr),
+                                            if *auto { "automatic" } else { "'Refinement travel'" }
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             cx.log.push(format!("{name}: warning: omp-lbm refused the refinement box ({e}): no refinement"));

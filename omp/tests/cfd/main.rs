@@ -75,6 +75,7 @@ mod cfd_viv_lock_in;
 mod cfd_vof_floating_body_stability;
 mod cfd_probe_sampling_poiseuille;
 mod cfd_refine_defaults_and_warning;
+mod cfd_refine_moving_body;
 mod cfd_subgrid_option;
 mod cfd_wall_option_per_object;
 mod lbm_de_vahl_davis_cavity;

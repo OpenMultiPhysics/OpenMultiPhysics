@@ -39,10 +39,14 @@ fn duct_end_walls_reproduce_the_rigid_and_soft_plane_wave_solutions() {
             assert_eq!(s.freq.len(), 58, "58 sweep frequencies");
             for (f, got) in s.freq.iter().zip(&s.data) {
                 let exact = exact_spl(rigid, x, *f);
-                assert!(
-                    (got - exact).abs() < 0.01,
-                    "{} end, x = {x} m, {f:.1} Hz: SPL {got:.4} dB vs closed form {exact:.4} dB",
-                    if rigid { "rigid" } else { "soft" }
+                assert_abs_below(
+                    *got,
+                    exact,
+                    0.01,
+                    &format!(
+                        "{} end, x = {x} m, {f:.1} Hz: SPL vs closed form [dB]",
+                        if rigid { "rigid" } else { "soft" }
+                    ),
                 );
             }
             at_20hz[case][m] = s.data[0];

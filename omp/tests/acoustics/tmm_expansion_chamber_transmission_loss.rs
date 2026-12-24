@@ -8,6 +8,7 @@
 //! source and termination the insertion loss equals the transmission loss, and the chamber is the same whether it is
 //! a `Chamber` element or a duct between two area changes.
 
+use crate::common::assert_abs_below;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
@@ -44,22 +45,14 @@ fn expansion_chamber_tl_matches_closed_form() {
         let exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (k * l).sin().powi(2)).log10();
         let r = chamber.response(f).unwrap();
         worst = worst.max((r.tl - exact).abs());
-        assert!(
-            (stepped.response(f).unwrap().tl - exact).abs() < 1e-9,
-            "{f} Hz: stepped ducts {} vs {exact}",
-            stepped.response(f).unwrap().tl
-        );
-        assert!((r.il - r.tl).abs() < 1e-9, "{f} Hz: IL = {} TL = {}", r.il, r.tl);
+        assert_abs_below(stepped.response(f).unwrap().tl, exact, 1e-9, &format!("{f} Hz: stepped ducts"));
+        assert_abs_below(r.il, r.tl, 1e-9, &format!("{f} Hz: IL = TL"));
     }
     assert!(worst < 1e-9, "max |TL − closed form| = {worst:e} dB");
     let peak = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2)).log10();
-    assert!((peak - 13.1708).abs() < 1e-3);
+    assert_abs_below(peak, 13.1708, 1e-3, "peak");
     let f1 = gas.c / (4.0 * l);
-    assert!(
-        (chamber.response(f1).unwrap().tl - peak).abs() < 1e-9,
-        "TL at c/4L = {}",
-        chamber.response(f1).unwrap().tl
-    );
+    assert_abs_below(chamber.response(f1).unwrap().tl, peak, 1e-9, "TL at c/4L");
     let f2 = gas.c / (2.0 * l);
     assert!(chamber.response(f2).unwrap().tl < 1e-6, "TL at c/2L = {}", chamber.response(f2).unwrap().tl);
 }
@@ -98,17 +91,11 @@ fn mean_flow_convected_chamber_tl_and_pipe_phase_match_myers_theory() {
             let tl_exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (kc * len).sin().powi(2)).log10();
             let tl0 = m0.response(f).unwrap().tl;
             let tl_flow = mf.response(f).unwrap().tl;
-            assert!(
-                (tl_flow - tl_exact).abs() < 1e-9,
-                "m={m}, M={mach}, {f} Hz: got {tl_flow} dB vs exact {tl_exact} dB"
-            );
+            assert_abs_below(tl_flow, tl_exact, 1e-9, &format!("m={m}, M={mach}, {f} Hz: TL vs exact [dB]"));
             // signed shift relative to M = 0 must match theory
             let shift_got = tl_flow - tl0;
             let shift_exact = tl_exact - tl0;
-            assert!(
-                (shift_got - shift_exact).abs() < 1e-9,
-                "m={m}, M={mach}, {f} Hz: signed shift {shift_got} vs {shift_exact} dB"
-            );
+            assert_abs_below(shift_got, shift_exact, 1e-9, &format!("m={m}, M={mach}, {f} Hz: signed shift [dB]"));
             max_shift = max_shift.max(shift_got.abs());
         }
         // ignoring mach_in would produce zero shift and fail immediately
@@ -158,10 +145,6 @@ fn mean_flow_convected_chamber_tl_and_pipe_phase_match_myers_theory() {
             source: Source::Anechoic,
             end: EndKind::Anechoic,
         };
-        assert!(
-            m.response(517.0).unwrap().tl.abs() < 1e-9,
-            "M = {mach}: TL of a straight duct = {}",
-            m.response(517.0).unwrap().tl
-        );
+        assert_abs_below(m.response(517.0).unwrap().tl, 0.0, 1e-9, &format!("M = {mach}: TL of a straight duct [dB]"));
     }
 }

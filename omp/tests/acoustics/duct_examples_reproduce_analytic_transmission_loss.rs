@@ -42,10 +42,10 @@ fn expansion_chamber_example_matches_closed_form() {
     for (f, y) in tl.x.iter().zip(&tl.y) {
         let k = 2.0 * PI * f / gas.c;
         let exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (k * l).sin().powi(2)).log10();
-        assert!((y - exact).abs() < 1e-6, "{f} Hz: TL {y} vs {exact}");
+        assert_abs_below(*y, exact, 1e-6, &format!("{f} Hz: TL"));
     }
     for (a, b) in tl.y.iter().zip(&il.y) {
-        assert!((a - b).abs() < 1e-6);
+        assert_abs_below(*a, *b, 1e-6, "a vs b");
     }
     let (fp, tp) = peak_in(tl, 200.0, 400.0);
     assert!((tp - 13.17).abs() < 0.02 && (fp - gas.c / (4.0 * l)).abs() < 6.0, "peak {tp} dB at {fp} Hz");
@@ -100,7 +100,7 @@ fn lns_example_matches_direct_matrix_chain_and_is_lossier_than_kirchhoff() {
     };
     for (f, y) in lns.x.iter().zip(&lns.y) {
         let d = m.response(*f).unwrap().tl;
-        assert!((y - d).abs() < 1e-9, "{f} Hz: example {y} vs direct {d}");
+        assert_abs_below(*y, d, 1e-9, &format!("{f} Hz: example vs direct"));
     }
     assert!(lns.y[0] > 1.3 * kir.y[0], "100 Hz: LNS {} dB vs Kirchhoff {} dB", lns.y[0], kir.y[0]);
 }
@@ -118,11 +118,11 @@ fn radiation_example_gives_piston_closed_form_spectra() {
     let sigma = s("Piston", "radiation efficiency");
     let exact = s("Piston", "radiation efficiency (closed form)");
     for ((f, a), b) in sigma.freq.iter().zip(&sigma.data).zip(&exact.data) {
-        assert!((a / b - 1.0).abs() < 1e-2, "{f} Hz: σ {a} vs {b}");
+        assert_abs_below(a / b, 1.0, 1e-2, &format!("{f} Hz: σ {a} vs {b}"));
     }
     let (lo, hi) = (s("Piston", "SPL at point 1"), s("Piston", "on-axis SPL (closed form) at point 1"));
     for ((f, a), b) in lo.freq.iter().zip(&lo.data).zip(&hi.data) {
-        assert!((a - b).abs() < 0.1, "{f} Hz: SPL {a} vs {b}");
+        assert_abs_below(*a, *b, 0.1, &format!("{f} Hz: SPL"));
     }
     let w = s("Plate", "radiated power");
     assert!(w.data.iter().all(|x| x.is_finite() && *x > 0.0));
@@ -132,10 +132,5 @@ fn radiation_example_gives_piston_closed_form_spectra() {
     // observed +0.14 % (the radiation of a 0.3 x 0.2 m plate in the example against the point source: the finite size
     // and the discretisation), so a 0.3 % bound
     measure("plate_power_over_monopole_50hz", w.data[0], mono);
-    assert!(
-        (w.data[0] / mono - 1.0).abs() < 0.003,
-        "plate (1,1) power at {} Hz: {} W vs monopole {mono} W",
-        w.freq[0],
-        w.data[0]
-    );
+    assert_abs_below(w.data[0] / mono, 1.0, 0.003, &format!("plate (1,1) power at {} Hz vs monopole [W]", w.freq[0]));
 }

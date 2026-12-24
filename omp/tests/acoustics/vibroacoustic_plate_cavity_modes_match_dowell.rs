@@ -68,7 +68,7 @@ fn plate_backed_cavity_modes_match_the_closed_forms_and_dowell() {
         f_ijk(3.0, 0.0, 0.0),
         f_ijk(2.0, 2.0, 0.0),
     ];
-    assert!(metric(&r, "cavity f 1 (rigid walls)").abs() < 1.0, "constant pressure mode at 0 Hz");
+    assert_abs_below(metric(&r, "cavity f 1 (rigid walls)"), 0.0, 1.0, "constant pressure mode at 0 Hz");
     for (k, f) in cavity.iter().enumerate() {
         check(
             &format!("cavity f {} (rigid walls)", k + 2),
@@ -78,10 +78,6 @@ fn plate_backed_cavity_modes_match_the_closed_forms_and_dowell() {
         );
     }
 
-    assert!((metric(&r, "interface coverage") - 1.0).abs() < 1e-9, "the panel covers the whole cavity opening");
-    assert!(
-        metric(&r, "power balance error (relative)").abs() < 1e-8,
-        "power balance {}",
-        metric(&r, "power balance error (relative)")
-    );
+    assert_abs_below(metric(&r, "interface coverage"), 1.0, 1e-9, "the panel covers the whole cavity opening");
+    assert_abs_below(metric(&r, "power balance error (relative)"), 0.0, 1e-8, "power balance");
 }

@@ -4,6 +4,7 @@
 //! zero volume velocity and the dipole and quadrupole moments, so its radiation efficiency is smaller than that of the
 //! (1,1) mode by many orders at 50 Hz (σ22 ≈ 3.5e-9 against σ11 ≈ 5.3e-3).
 
+use crate::common::assert_abs_below;
 use omp::acoustics1d::rayleigh as ry;
 use std::f64::consts::PI;
 
@@ -19,7 +20,7 @@ fn plate_mode_11_is_monopole_and_mode_22_is_an_inefficient_radiator() {
         let w = 2.0 * PI * f;
         let mono = w * w * rho * q * q / (4.0 * PI * c);
         let p = ry::power(&panels, &v11, w, rho, c, ry::Quad::Mid3);
-        assert!((p / mono - 1.0).abs() < 0.01, "{f} Hz: W = {p} vs monopole {mono}");
+        assert_abs_below(p / mono, 1.0, 0.01, &format!("{f} Hz: W = {p} vs monopole {mono}"));
     }
     let w = 2.0 * PI * 50.0;
     let v22 = ry::plate_mode_velocity(&panels, lx, ly, 2, 2, 1.0);

@@ -52,17 +52,12 @@ fn quarter_turned_bar_radiates_the_same() {
     let (spl90, swl90) = levels(90.0, [0.0, 10.0, 0.0], "0 1 0");
     for k in 0..2 {
         assert!(spl0[k] > 20.0, "bar along x radiates nothing on its axis: {} dB", spl0[k]);
-        assert!(
-            (spl0[k] - spl90[k]).abs() < 0.05,
-            "frequency {k}: SPL {} dB (along x) vs {} dB (turned to y)",
-            spl0[k],
-            spl90[k]
-        );
-        assert!(
-            (swl0[k] - swl90[k]).abs() < 0.05,
-            "frequency {k}: sound power level {} dB vs {} dB",
+        assert_abs_below(spl0[k], spl90[k], 0.05, &format!("frequency {k}: SPL along x vs turned to y [dB]"));
+        assert_abs_below(
             swl0[k],
-            swl90[k]
+            swl90[k],
+            0.05,
+            &format!("frequency {k}: sound power level along x vs turned to y [dB]"),
         );
     }
 }

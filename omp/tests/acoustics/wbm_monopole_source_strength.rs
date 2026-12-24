@@ -89,10 +89,14 @@ fn check(volume_velocity: bool, strength: f64) {
                 strength / dist
             };
             let exact = 20.0 * (p_amp / 2f64.sqrt() / 2e-5).log10();
-            assert!(
-                (got - exact).abs() < 0.1,
-                "{} source, mic at x = {x} m, {fr} Hz: SPL {got:.3} dB vs exact {exact:.3} dB",
-                if volume_velocity { "volume velocity" } else { "amplitude" }
+            assert_abs_below(
+                *got,
+                exact,
+                0.1,
+                &format!(
+                    "{} source, mic at x = {x} m, {fr} Hz: SPL [dB]",
+                    if volume_velocity { "volume velocity" } else { "amplitude" }
+                ),
             );
         }
     }

@@ -8,7 +8,7 @@
 //!   the chamber has a transmission-loss peak (> 80 dB when lossless) at c/(4 L_e);
 //! * the peak of the Helmholtz TL with the viscous resistance is lower than without it.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::acoustics1d::tmm::*;
 
 const D_DUCT: f64 = 0.05;
@@ -80,8 +80,13 @@ fn helmholtz_resonator_peaks_at_its_resonance_frequency() {
     let g = gas();
     let (sn, v, leff) = (std::f64::consts::PI * 0.01f64.powi(2), 1.0e-3, 0.03 + 1.7 * 0.01);
     let f0 = g.c / (2.0 * std::f64::consts::PI) * (sn / (v * leff)).sqrt();
-    assert!((helmholtz_f0(&g, 0.02, 0.03, 1.0e-3, 1.7) - f0).abs() < 1e-9);
-    assert!((f0 - 141.2).abs() < 0.1, "f0 = {f0}");
+    assert_abs_below(
+        helmholtz_f0(&g, 0.02, 0.03, 1.0e-3, 1.7),
+        f0,
+        1e-9,
+        "helmholtz_f0(&g, 0.02, 0.03, 1.0e-3, 1.7) vs f0",
+    );
+    assert_abs_below(f0, 141.2, 0.1, "f0");
 }
 
 #[test]

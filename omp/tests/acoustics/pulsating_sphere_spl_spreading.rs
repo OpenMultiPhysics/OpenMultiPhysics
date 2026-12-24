@@ -88,10 +88,7 @@ fn pulsating_sphere_spl_spreading() {
         for (s, r) in spectra.iter().zip(radii) {
             for (fr, got) in s.freq.iter().zip(&s.data) {
                 let exact = spl(pulsating_sphere_pressure(a, r, *fr));
-                assert!(
-                    (got - exact).abs() < 0.01,
-                    "a = {a} m, r = {r} m, {fr} Hz: SPL {got:.3} dB vs exact {exact:.3} dB"
-                );
+                assert_abs_below(*got, exact, 0.01, &format!("a = {a} m, r = {r} m, {fr} Hz: SPL [dB]"));
             }
         }
         // spherical spreading: 6.0206 dB per doubling of the distance, at every frequency
@@ -99,12 +96,16 @@ fn pulsating_sphere_spl_spreading() {
             for j in 1..spectra.len() {
                 let drop = spectra[j - 1].data[k] - spectra[j].data[k];
                 let expect = 20.0 * (radii[j] / radii[j - 1]).log10();
-                assert!(
-                    (drop - expect).abs() < 0.01,
-                    "a = {a} m, {} Hz, r {} → {} m: {drop:.3} dB vs {expect:.3} dB",
-                    spectra[0].freq[k],
-                    radii[j - 1],
-                    radii[j]
+                assert_abs_below(
+                    drop,
+                    expect,
+                    0.01,
+                    &format!(
+                        "a = {a} m, {} Hz, r {} → {} m: level drop [dB]",
+                        spectra[0].freq[k],
+                        radii[j - 1],
+                        radii[j]
+                    ),
                 );
             }
         }

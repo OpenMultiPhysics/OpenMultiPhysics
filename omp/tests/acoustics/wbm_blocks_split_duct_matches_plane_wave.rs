@@ -80,15 +80,9 @@ fn blocks_split_duct_match_the_plane_wave_solution() {
         for (i, f) in single[m].0.iter().enumerate() {
             let exact = exact_spl(*x, *f);
             let (a, b) = (single[m].1[i], split[m].1[i]);
-            assert!(
-                (a - exact).abs() < 0.05,
-                "one block, x = {x} m, {f:.0} Hz: SPL {a:.3} dB vs closed form {exact:.3} dB"
-            );
-            assert!(
-                (b - exact).abs() < 0.05,
-                "two blocks, x = {x} m, {f:.0} Hz: SPL {b:.3} dB vs closed form {exact:.3} dB"
-            );
-            assert!((a - b).abs() < 0.02, "x = {x} m, {f:.0} Hz: one block {a:.3} dB, two blocks {b:.3} dB");
+            assert_abs_below(a, exact, 0.05, &format!("one block, x = {x} m, {f:.0} Hz: SPL vs closed form [dB]"));
+            assert_abs_below(b, exact, 0.05, &format!("two blocks, x = {x} m, {f:.0} Hz: SPL vs closed form [dB]"));
+            assert_abs_below(a, b, 0.02, &format!("x = {x} m, {f:.0} Hz: one block vs two blocks [dB]"));
         }
     }
 }

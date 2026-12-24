@@ -60,15 +60,7 @@ fn oscillating_sphere_radiation_scaling() {
     assert_eq!(base.len(), 2);
     for k in 0..base.len() {
         assert!(base[k].is_finite());
-        assert!(
-            (double_force[k] - base[k] - db).abs() < 0.01,
-            "line {k}: SPL(2F) − SPL(F) = {:.4} dB, expected {db:.4} dB",
-            double_force[k] - base[k]
-        );
-        assert!(
-            (light[k] - base[k] - db).abs() < 0.01,
-            "line {k}: SPL(ρ/2) − SPL(ρ) = {:.4} dB, expected {db:.4} dB",
-            light[k] - base[k]
-        );
+        assert_abs_below(double_force[k] - base[k], db, 0.01, &format!("line {k}: SPL(2F) − SPL(F) vs expected [dB]"));
+        assert_abs_below(light[k] - base[k], db, 0.01, &format!("line {k}: SPL(ρ/2) − SPL(ρ) vs expected [dB]"));
     }
 }

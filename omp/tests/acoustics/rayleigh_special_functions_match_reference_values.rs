@@ -5,26 +5,22 @@
 //! continuous across the switch between the power series and the integral representation (x = 4), and the
 //! small-argument limits are R1 ≈ x²/8 and X1 ≈ 4x/(3π).
 
+use crate::common::assert_abs_below;
 use omp::acoustics1d::special::*;
 use std::f64::consts::PI;
 
 #[test]
 fn bessel_struve_and_piston_impedance_match_tables() {
     for (x, exact) in [(1.0, 0.4400505857449335), (5.0, -0.3275791375914652), (20.0, 0.0668331241758498)] {
-        assert!((j1(x) - exact).abs() < 1e-9, "J1({x}) = {} vs {exact}", j1(x));
+        assert_abs_below(j1(x), exact, 1e-9, &format!("J1({x})"));
     }
     for (x, exact) in [(1.0, 0.1984573362019444), (2.0, 0.6467637282835622)] {
-        assert!((struve_h1(x) - exact).abs() < 1e-8, "H1({x}) = {} vs {exact}", struve_h1(x));
+        assert_abs_below(struve_h1(x), exact, 1e-8, &format!("H1({x})"));
     }
     let (r, x) = piston_impedance(2.0);
     assert!((r - 0.4232751922431264).abs() < 1e-9 && (x - 0.6467637282835622).abs() < 1e-8, "({r}, {x})");
     // continuity across the switch of the representation
-    assert!(
-        (struve_h1(3.999) - struve_h1(4.001)).abs() < 1e-3,
-        "H1 jumps at 4: {} vs {}",
-        struve_h1(3.999),
-        struve_h1(4.001)
-    );
+    assert_abs_below(struve_h1(3.999), struve_h1(4.001), 1e-3, "H1 jumps at 4");
     // small argument
     let (r, x) = piston_impedance(0.05);
     assert!(
@@ -34,5 +30,5 @@ fn bessel_struve_and_piston_impedance_match_tables() {
     // large argument: |2 J1(200) / 200| ~ 5.4e-4
     let (r, x) = piston_impedance(200.0);
     assert!((r - 1.0).abs() < 2e-3, "R1(200) = {r}");
-    assert!((x / (4.0 / (PI * 200.0)) - 1.0).abs() < 0.1, "X1(200) = {x}");
+    assert_abs_below(x / (4.0 / (PI * 200.0)), 1.0, 0.1, &format!("X1(200) = {x}"));
 }

@@ -6,6 +6,7 @@
 //! s = 228 in air at 20 °C (a = 10 mm), and it must shrink monotonically with s. The phase-speed shift Re k − ω/c equals
 //! α to a much better accuracy (below 0.1 % for s >= 32).
 
+use crate::common::assert_abs_below;
 use omp::acoustics1d::lns;
 use omp::acoustics1d::tmm::*;
 
@@ -30,6 +31,6 @@ fn lns_attenuation_tends_to_kirchhoff_with_shear_wavenumber() {
         let kw = lns::wave_kirchhoff(&gas, &sec, w);
         assert!((kw.k.im + alpha).abs() < 1e-12 * alpha && (kw.k.re - w / gas.c - alpha).abs() < 1e-12 * alpha);
         // characteristic impedance close to ρc (to a few per cent at s >= 32 given the sign of the loss terms)
-        assert!(((wave.zc.norm() / (gas.rho * gas.c)) - 1.0).abs() < 0.05, "s = {s}: |Zc| = {}", wave.zc.norm());
+        assert_abs_below(wave.zc.norm() / (gas.rho * gas.c), 1.0, 0.05, &format!("s = {s}: |Zc| = {}", wave.zc.norm()));
     }
 }

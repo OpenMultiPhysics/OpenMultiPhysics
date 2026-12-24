@@ -8,6 +8,7 @@
 //! Tolerance 1e-8 for the elements with the 4×4 matrix exponential (perforated tube; observed 7e-10) and 1e-9 for the
 //! analytic ones.
 
+use crate::common::assert_abs_below;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
@@ -66,7 +67,7 @@ fn mean_flow_duct_has_a_pure_convection_phase_determinant() {
         let d = det(pipe(&wv, s, len, mach));
         let exact = C::new(0.0, -2.0 * mach * k * len / (1.0 - mach * mach)).exp();
         assert!((d - exact).norm() < 1e-12, "M = {mach}: det = {d}, expected {exact}");
-        assert!((d.norm() - 1.0).abs() < 1e-12);
+        assert_abs_below(d.norm(), 1.0, 1e-12, "d.norm()");
     }
 }
 

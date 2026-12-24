@@ -8,7 +8,7 @@
 //! * anechoic, closed (very large Z) and pressure release (very small Z) terminations.
 //! Tolerances: 1 % on the low-ka limits at ka = 0.03 (relative corrections of O((ka)²) ≈ 0.1 %).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use num_complex::Complex64 as C;
 use omp::acoustics1d::tmm::*;
 use std::f64::consts::PI;
@@ -58,8 +58,8 @@ fn ends_are_passive_and_reflect_less_with_frequency() {
 fn flanged_end_is_the_exact_piston_impedance() {
     // Kinsler et al. Table: R1(2) = 0.42328, X1(2) = 0.64676 at ka = 1
     let z = zeta(EndKind::Flanged, 1.0);
-    assert!((z.re - 0.42328).abs() < 2e-5, "R1(2) = {}", z.re);
-    assert!((z.im - 0.64676).abs() < 2e-5, "X1(2) = {}", z.im);
+    assert_abs_below(z.re, 0.42328, 2e-5, "R1(2)");
+    assert_abs_below(z.im, 0.64676, 2e-5, "X1(2)");
 }
 
 #[test]

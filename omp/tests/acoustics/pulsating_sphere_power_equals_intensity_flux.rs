@@ -30,6 +30,6 @@ fn pulsating_sphere_power_equals_intensity_flux() {
     }
     for (w, l) in pw.data.iter().zip(&lw.data) {
         let l_exact = 10.0 * (w / 1e-12).log10();
-        assert!((l - l_exact).abs() < 1e-3, "sound power level {l} dB vs 10 log10(W/1 pW) = {l_exact} dB");
+        assert_abs_below(*l, l_exact, 1e-3, "sound power level vs 10 log10(W/1 pW) [dB]");
     }
 }

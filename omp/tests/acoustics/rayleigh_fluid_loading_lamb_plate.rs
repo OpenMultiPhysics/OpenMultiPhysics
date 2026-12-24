@@ -10,6 +10,7 @@
 //! balance of the point-force response (input = structural loss + radiated power) is an identity of the modal
 //! system: 1e-8 relative. Fluid loading lowers the drive-point resonance.
 
+use crate::common::assert_abs_below;
 use omp::acoustics1d::link::{FluidLoadCfg, fluid_loaded_analysis};
 use omp::acoustics1d::rayleigh::{Faces, disc_mesh};
 use omp::wbm_link::ModalSurface;
@@ -52,8 +53,8 @@ fn rayleigh_fluid_loading_lamb_plate() {
         "wet {} Hz (Lamb {f_lamb}), beta {} (Lamb {beta_lamb}), balance {}",
         out.f_wet[0], out.added_mass_ratio[0], out.balance_error
     );
-    assert!((out.f_wet[0] / f_lamb - 1.0).abs() < 0.01);
-    assert!((out.added_mass_ratio[0] / beta_lamb - 1.0).abs() < 0.02);
+    assert_abs_below(out.f_wet[0] / f_lamb, 1.0, 0.01, "out.f_wet[0] / f_lamb");
+    assert_abs_below(out.added_mass_ratio[0] / beta_lamb, 1.0, 0.02, "out.added_mass_ratio[0] / beta_lamb");
     assert!(out.balance_error < 1e-8);
     let peak = |name: &str| {
         let s = out.spectra.iter().find(|s| s.name == name).unwrap();

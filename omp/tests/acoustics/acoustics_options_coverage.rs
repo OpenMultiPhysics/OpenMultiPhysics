@@ -254,24 +254,10 @@ fn wbm_time_history_and_channel_sources_match_constant_amplitude() {
     let s_fn = find_spectrum(&r_fn, "SPL at (");
     let s_ch = find_spectrum(&r_ch, "SPL at (");
 
-    assert!((s_const.freq[1] - F_TONE).abs() < 1e-6);
-    assert!(
-        (s_const.data[1] - exact_spl).abs() < 0.05,
-        "const amp SPL {:.3} vs exact {exact_spl:.3} dB",
-        s_const.data[1]
-    );
-    assert!(
-        (s_fn.data[1] - s_const.data[1]).abs() < 0.1,
-        "time-history source at 100 Hz: {:.3} dB vs constant amplitude {:.3} dB",
-        s_fn.data[1],
-        s_const.data[1]
-    );
-    assert!(
-        (s_ch.data[1] - s_const.data[1]).abs() < 0.5,
-        "channel source at 100 Hz: {:.3} dB vs constant amplitude {:.3} dB",
-        s_ch.data[1],
-        s_const.data[1]
-    );
+    assert_abs_below(s_const.freq[1], F_TONE, 1e-6, "s_const.freq[1] vs F_TONE");
+    assert_abs_below(s_const.data[1], exact_spl, 0.05, "const amp SPL vs exact [dB]");
+    assert_abs_below(s_fn.data[1], s_const.data[1], 0.1, "time-history source at 100 Hz vs constant amplitude [dB]");
+    assert_abs_below(s_ch.data[1], s_const.data[1], 0.5, "channel source at 100 Hz vs constant amplitude [dB]");
     // Off-tone harmonic lines (50 Hz, 150 Hz) must be far below the 100 Hz tone.
     assert!(
         s_fn.data[0] < s_fn.data[1] - 40.0 && s_fn.data[2] < s_fn.data[1] - 40.0,
@@ -330,7 +316,7 @@ fn wbm_impedance_and_absorbing_walls_on_ac_wall_and_ac_obstacle() {
     let exact_abs = spl_of_amp(RHO * C0 * V);
     for (s, &x) in spl_spectra(&r_abs).iter().zip(&xs) {
         for (&freq, &got) in s.freq.iter().zip(&s.data) {
-            assert!((got - exact_abs).abs() < 0.05, "ac_wall Absorbing x={x} f={freq}: {got:.3} vs {exact_abs:.3} dB");
+            assert_abs_below(got, exact_abs, 0.05, &format!("ac_wall Absorbing x={x} f={freq} [dB]"));
         }
     }
 
@@ -344,7 +330,7 @@ fn wbm_impedance_and_absorbing_walls_on_ac_wall_and_ac_obstacle() {
             let p_exact = C64::new(RHO * C0 * V, 0.0) * ((-j * k * x).exp() + refl * (-j * k * (2.0 * LEN - x)).exp())
                 / (C64::new(1.0, 0.0) - refl * (-j * 2.0 * k * LEN).exp());
             let exact = spl_of_amp(p_exact.norm());
-            assert!((got - exact).abs() < 0.05, "ac_wall Impedance(3) x={x} f={freq}: {got:.3} vs {exact:.3} dB");
+            assert_abs_below(got, exact, 0.05, &format!("ac_wall Impedance(3) x={x} f={freq} [dB]"));
         }
     }
 
@@ -400,10 +386,11 @@ fn wbm_impedance_and_absorbing_walls_on_ac_wall_and_ac_obstacle() {
             for (&freq, &got) in s.freq.iter().zip(&s.data) {
                 let k = 2.0 * PI * freq / C0;
                 let exact = spl_of_amp(exact_impedance_sphere_pressure(a, zc, k, pos).norm());
-                assert!(
-                    (got - exact).abs() < 0.05,
-                    "ac_obstacle {tag} at {:?}, {freq} Hz: {got:.3} vs Rayleigh-Mie {exact:.3} dB",
-                    pos
+                assert_abs_below(
+                    got,
+                    exact,
+                    0.05,
+                    &format!("ac_obstacle {tag} at {:?}, {freq} Hz vs Rayleigh-Mie [dB]", pos),
                 );
             }
         }
@@ -458,7 +445,7 @@ fn wbm_line_array_mic_and_source_directivity() {
         let exact = spl_of_amp(RHO * C0 * 1e-3);
         for s in specs {
             for &val in &s.data {
-                assert!((val - exact).abs() < 0.05, "Line array {}: {val:.3} vs {exact:.3} dB", s.name);
+                assert_abs_below(val, exact, 0.05, &format!("Line array {} [dB]", s.name));
             }
         }
     }
@@ -543,10 +530,7 @@ fn wbm_line_array_mic_and_source_directivity() {
                 .sum();
             let exact = spl_of_amp(p_exact.norm());
             let got = s.data[0];
-            assert!(
-                (got - exact).abs() < 0.15,
-                "4-element line array at {ang} deg: SPL {got:.3} dB vs exact {exact:.3} dB"
-            );
+            assert_abs_below(got, exact, 0.15, &format!("4-element line array at {ang} deg: SPL [dB]"));
         }
         // Broadside (0 deg) must exceed end-fire null (90 deg) by > 25 dB.
         assert!(
@@ -621,8 +605,8 @@ fn duct_all_source_types_and_end_terminations() {
             let k = 2.0 * PI * freq / gas.c;
             let tl_exact = 10.0 * (1.0 + 0.25 * (m_ratio - 1.0 / m_ratio).powi(2) * (k * len_c).sin().powi(2)).log10();
             let resp = muf.response(freq).unwrap();
-            assert!((tl_got - tl_exact).abs() < 1e-6, "source '{src_choice}' f={freq}: TL {tl_got} vs {tl_exact}");
-            assert!((il_got - resp.il).abs() < 1e-6, "source '{src_choice}' f={freq}: IL {il_got} vs {}", resp.il);
+            assert_abs_below(tl_got, tl_exact, 1e-6, &format!("source '{src_choice}' f={freq}: TL"));
+            assert_abs_below(il_got, resp.il, 1e-6, &format!("source '{src_choice}' f={freq}: IL"));
         }
         if src_choice == SRC_ANECHOIC {
             il_anechoic = il.y.clone();
@@ -678,9 +662,9 @@ fn duct_all_source_types_and_end_terminations() {
         };
         for ((&freq, &tl_got), &nr_got) in tl.x.iter().zip(&tl.y).zip(&nr.y) {
             let resp = muf.response(freq).unwrap();
-            assert!((tl_got - resp.tl).abs() < 1e-6, "end '{end_choice}' f={freq}: TL {tl_got} vs {}", resp.tl);
+            assert_abs_below(tl_got, resp.tl, 1e-6, &format!("end '{end_choice}' f={freq}: TL"));
             if resp.nr.is_finite() {
-                assert!((nr_got - resp.nr).abs() < 1e-6, "end '{end_choice}' f={freq}: NR {nr_got} vs {}", resp.nr);
+                assert_abs_below(nr_got, resp.nr, 1e-6, &format!("end '{end_choice}' f={freq}: NR"));
             }
         }
     }
@@ -744,11 +728,11 @@ fn wbm_cavity_all_six_faces_rotation_and_point_source_in_cavity() {
             let k = 2.0 * PI * freq / C0;
             let amp = RHO * C0 * V * ((k * (LEN - D_MIC)).cos() / (k * LEN).sin()).abs();
             let exact = spl_of_amp(amp);
-            assert!((got - exact).abs() < 0.05, "cavity face '{face}' {freq} Hz: {got:.3} vs exact {exact:.3} dB");
+            assert_abs_below(got, exact, 0.05, &format!("cavity face '{face}' {freq} Hz vs exact [dB]"));
         }
         if let Some(ref base) = ref_data {
             for (i_f, (&a, &b)) in base.iter().zip(&s.data).enumerate() {
-                assert!((a - b).abs() < 0.02, "cavity face '{face}' line {i_f}: {b:.3} vs x-min {a:.3} dB");
+                assert_abs_below(a, b, 0.02, &format!("cavity face '{face}' line {i_f} vs x-min [dB]"));
             }
         } else {
             ref_data = Some(s.data.clone());
@@ -805,7 +789,7 @@ fn wbm_cavity_all_six_faces_rotation_and_point_source_in_cavity() {
 
     // Reciprocity inside bounded cavity: G(r_B | r_A) == G(r_A | r_B).
     for ((&freq, &a), &b) in s_fwd.freq.iter().zip(&s_fwd.data).zip(&s_rev.data) {
-        assert!((a - b).abs() < 0.05, "cavity point-source reciprocity at {freq} Hz: {a:.3} vs {b:.3} dB");
+        assert_abs_below(a, b, 0.05, &format!("cavity point-source reciprocity at {freq} Hz [dB]"));
     }
     let val_at = |target_f: f64| -> f64 {
         let idx = s_fwd.freq.iter().position(|&f| (f - target_f).abs() < 1e-3).expect("exact frequency bin");
@@ -859,7 +843,7 @@ fn wbm_example_presets_run_and_match_exact_references() {
             let ka = 2.0 * PI * freq * 0.2 / C0;
             let p_amp = RHO * C0 * 1e-3 * (0.2 / dist) * ka / (1.0 + ka * ka).sqrt();
             let exact = spl_of_amp(p_amp);
-            assert!((got - exact).abs() < 0.05, "Pulsating sphere preset r={dist} f={freq}: {got:.3} vs {exact:.3} dB");
+            assert_abs_below(got, exact, 0.05, &format!("Pulsating sphere preset r={dist} f={freq} [dB]"));
         }
     }
 
@@ -868,7 +852,7 @@ fn wbm_example_presets_run_and_match_exact_references() {
     let exact_ad = spl_of_amp(RHO * C0 * 1e-3);
     for s in spl_spectra(&r_ad) {
         for (&freq, &got) in s.freq.iter().zip(&s.data) {
-            assert!((got - exact_ad).abs() < 0.05, "Anechoic duct preset f={freq}: {got:.3} vs {exact_ad:.3} dB");
+            assert_abs_below(got, exact_ad, 0.05, &format!("Anechoic duct preset f={freq} [dB]"));
         }
     }
 
@@ -937,10 +921,7 @@ fn wbm_example_presets_run_and_match_exact_references() {
             measure(&format!("room_absorbing_wall_spl_{freq:.0}hz"), got, want);
             // observed -0.28 dB at 120 Hz and +0.29 dB at 160 Hz (0.4 and 0.5 %): the discretisation of the preset against
             // the modal series with 30 x 30 transverse modes (evanescent tail below 1e-4 dB), so 0.6 dB
-            assert!(
-                (got - want).abs() < 0.6,
-                "room with absorbing wall at {freq} Hz: {got:.2} dB vs exact {want:.2} dB"
-            );
+            assert_abs_below(got, want, 0.6, &format!("room with absorbing wall at {freq} Hz vs exact [dB]"));
         }
         assert!(s.data.iter().all(|v| v.is_finite() && *v > 0.0), "preset '{title}' invalid SPL: {:?}", s.data);
     }
@@ -1030,12 +1011,12 @@ fn obstacle_time_history_velocity_source_radiates_the_pulsating_sphere_field() {
     let specs = spl_spectra(&r);
     assert_eq!(specs.len(), 2, "two microphones expected");
     for (s, dist) in specs.iter().zip([1.0_f64, 2.0]) {
-        assert!((s.freq[1] - F_TONE).abs() < 1e-6, "middle line {} Hz", s.freq[1]);
+        assert_abs_below(s.freq[1], F_TONE, 1e-6, "middle line frequency [Hz]");
         let ka = 2.0 * PI * F_TONE * A / C0;
         let exact = spl_of_amp(RHO * C0 * V_AMP * (A / dist) * ka / (1.0 + ka * ka).sqrt());
         measure(&format!("obstacle_time_history_spl_r{dist}"), s.data[1], exact);
         // observed -0.019 dB at both distances (the 200 us step and the 0.2 s window); bound 0.04 dB
-        assert!((s.data[1] - exact).abs() < 0.04, "r = {dist} m: {:.3} dB vs pulsating sphere {exact:.3} dB", s.data[1]);
+        assert_abs_below(s.data[1], exact, 0.04, &format!("r = {dist} m vs pulsating sphere [dB]"));
         assert!(
             s.data[0] < s.data[1] - 40.0 && s.data[2] < s.data[1] - 40.0,
             "r = {dist} m: leakage lines {:?} dB against the tone {:.3} dB",
@@ -1115,8 +1096,8 @@ mod merged_options_acoustics {
             let mut worst = 0.0_f64;
             for (k, f) in s_m1.freq.iter().enumerate() {
                 worst = worst.max((s_m1.data[k] - exact_m1[k]).abs()).max((s_p1.data[k] - exact_p1[k]).abs());
-                assert!((s_m1.data[k] - exact_m1[k]).abs() < 0.1, "(-1,0,0) at {f:.0} Hz: {:.3} vs {:.3} dB", s_m1.data[k], exact_m1[k]);
-                assert!((s_p1.data[k] - exact_p1[k]).abs() < 0.1, "(1,0,0) at {f:.0} Hz: {:.3} vs {:.3} dB", s_p1.data[k], exact_p1[k]);
+                assert_abs_below(s_m1.data[k], exact_m1[k], 0.1, &format!("(-1,0,0) at {f:.0} Hz [dB]"));
+                assert_abs_below(s_p1.data[k], exact_p1[k], 0.1, &format!("(1,0,0) at {f:.0} Hz [dB]"));
             }
             crate::common::measure("sector_partition_worst_db", worst, 0.0);
         }
@@ -1163,7 +1144,7 @@ mod merged_options_acoustics {
                 assert!((c[0] - 2.0 * ang.cos()).abs() < 1e-3 && (c[1] - 2.0 * ang.sin()).abs() < 1e-3 && c[2].abs() < 1e-9, "microphone {k} at {c:?}");
                 // 0.1 dB: the 2 cm rigid ball that anchors the 3D exterior scatters below 0.1 % (0.01 dB).
                 // 2e-3 dB: at most 1.1e-3 dB observed (the 5 point-source level samples of the arc)
-                assert!((s.data[0] - exact).abs() < 2e-3, "arc microphone {k}: {:.3} vs {exact:.3} dB", s.data[0]);
+                assert_abs_below(s.data[0], exact, 2e-3, &format!("arc microphone {k} [dB]"));
             }
         }
     }
@@ -1198,10 +1179,10 @@ mod merged_options_acoustics {
             for s in specs {
                 let x = if s.name.contains("(-1") { -1.0 } else { 1.0 };
                 assert_eq!(s.freq.len(), 4, "four lines");
-                assert!((s.freq[2] - 500.0).abs() < 1e-6 * 500.0, "third line {} Hz", s.freq[2]);
+                assert_abs_below(s.freq[2], 500.0, 1e-6 * 500.0, "third line frequency [Hz]");
                 let want = exact(x);
                 crate::common::measure(&format!("plane_wave_{}_{x}", opt.len()), s.data[2], want);
-                assert!((s.data[2] - want).abs() < tol, "{opt}, x = {x}: {:.3} vs series {want:.3} dB", s.data[2]);
+                assert_abs_below(s.data[2], want, tol, &format!("{opt}, x = {x} vs series [dB]"));
                 for j in [0usize, 1, 3] {
                     assert!(s.data[j] < s.data[2] - 25.0, "{opt}: line {j} {:.1} dB vs tone {:.1} dB", s.data[j], s.data[2]);
                 }
@@ -1219,12 +1200,12 @@ mod merged_options_acoustics {
             let specs = spl_spectra(&r);
             assert_eq!(specs.len(), 2, "two microphones");
             for (s, dist) in specs.iter().zip([1.0_f64, 2.0]) {
-                assert!((s.freq[2] - 200.0).abs() < 1e-6 * 200.0, "third line {} Hz", s.freq[2]);
+                assert_abs_below(s.freq[2], 200.0, 1e-6 * 200.0, "third line frequency [Hz]");
                 let want = spl_of_amp(2.0 * PI * 200.0 * 1.225 * 1e-3 / (4.0 * PI * dist));
                 crate::common::measure(&format!("monopole_time_history_r{dist}"), s.data[2], want);
                 // 0.1 dB: the 2 cm ball anchoring the 3D exterior scatters below 0.1 % (0.01 dB), Hann window amplitude-corrected.
                 // 0.02 dB: 0.01 dB observed at r = 2 m
-                assert!((s.data[2] - want).abs() < 0.02, "r = {dist} m: {:.3} vs {want:.3} dB", s.data[2]);
+                assert_abs_below(s.data[2], want, 0.02, &format!("r = {dist} m [dB]"));
                 for j in [0usize, 1, 3, 4] {
                     assert!(s.data[j] < s.data[2] - 25.0, "line {j}: {:.1} dB vs tone {:.1} dB", s.data[j], s.data[2]);
                 }
@@ -1289,7 +1270,7 @@ mod merged_options_acoustics {
             for ((f, y), y0) in tl.x.iter().zip(&tl.y).zip(&tl0.y) {
                 let want = tl_exact(*f);
                 crate::common::measure(&format!("chamber_tl_{}_{f:.0}", opt.len()), *y, want);
-                assert!((y - want).abs() < tol, "{opt} at {f:.1} Hz: TL {y:.4} dB vs {want:.4} dB");
+                assert_abs_below(*y, want, tol, &format!("{opt} at {f:.1} Hz: TL [dB]"));
                 assert!(*y > *y0 + 0.05, "{opt} at {f:.1} Hz: losses must add transmission loss ({y:.4} dB vs lossless {y0:.4} dB)");
             }
         }
@@ -1323,7 +1304,7 @@ mod merged_options_acoustics {
             for (f, y) in tl.x.iter().zip(&tl.y) {
                 let want = tl_exact(*f);
                 crate::common::measure(&format!("stub_tl_{}_{f:.0}", opt.len()), *y, want);
-                assert!((y - want).abs() < tol, "{opt} at {f:.1} Hz: TL {y:.3} dB vs {want:.3} dB");
+                assert_abs_below(*y, want, tol, &format!("{opt} at {f:.1} Hz: TL [dB]"));
             }
             let mid = tl.y[1];
             assert!(mid.is_finite() && mid > 10.0 && mid < 40.0, "{opt}: resonance TL {mid} dB must be bounded by the losses");
@@ -1755,7 +1736,7 @@ mod merged_options_wbm {
                 assert!((got - w).abs() < 1e-6 * w, "logarithmic line {got} Hz vs {w} Hz");
             }
             let lin_mid = sn[0].freq[1];
-            assert!((lin_mid - 200.0).abs() < 1e-6, "linear mid line {lin_mid} Hz");
+            assert_abs_below(lin_mid, 200.0, 1e-6, "linear mid line [Hz]");
             assert!(sl[0].data.iter().all(|v| v.is_finite()), "levels {:?}", sl[0].data);
         }
     }
@@ -1776,7 +1757,7 @@ mod merged_options_wbm {
             for (name, a, b) in [("100 Hz", h[0], w[0]), ("200 Hz", h[1], w[1]), ("300 Hz", h[2], w[2])] {
                 crate::common::measure(&format!("wbm_window_{}", name.replace(' ', "_")), a, b);
             }
-            assert!((h[1] - w[1]).abs() < 1e-3, "forcing line: Hann {} dB vs rectangular {} dB", h[1], w[1]);
+            assert_abs_below(h[1], w[1], 1e-3, "forcing line: Hann vs rectangular [dB]");
             assert!(h[0] < w[0] - 30.0, "100 Hz leakage: Hann {} dB vs rectangular {} dB", h[0], w[0]);
             assert!(h[2] < w[2] - 30.0, "300 Hz leakage: Hann {} dB vs rectangular {} dB", h[2], w[2]);
         }

@@ -41,6 +41,6 @@ fn pulsating_sphere_power() {
         let exact = 0.5 * rho0 * c0 * 4.0 * std::f64::consts::PI * a * a * v * v * ka * ka / (1.0 + ka * ka);
         assert_rel_below(*got, exact, 0.02, &format!("{fr} Hz: radiated power [W]"));
         let lexact = 10.0 * (exact / 1e-12).log10();
-        assert!((l - lexact).abs() < 0.1, "{fr} Hz: Lw = {l:.2} vs {lexact:.2} dB");
+        assert_abs_below(*l, lexact, 0.1, &format!("{fr} Hz: Lw [dB]"));
     }
 }

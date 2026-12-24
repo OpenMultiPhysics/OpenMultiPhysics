@@ -10,7 +10,7 @@
 //!   1966, Ch. 2 Table 2.1 & Ch. 6 Eq. (6.5) / Fig. 6.2 (cylindrical tank lateral slosh roots of
 //!   J_1'(lambda) = 0, deep- and shallow-tank frequencies, and sloshing modal mass fractions).
 
-use crate::common::{assert_rel_below, measure};
+use crate::common::{assert_abs_below, assert_rel_below, measure};
 use omp::acoustics1d::bpm::{
     BoundaryLayerTrip, BpmAir, BpmObserver, BpmRotor, BpmSegment, evaluate_flyover_epnl, evaluate_rotor_bpm,
     evaluate_segment_bpm, naca0012_boundary_layer, TipConfig,
@@ -62,7 +62,7 @@ fn bpm_spherical_spreading_and_u5_velocity_scaling() {
     let sp2 = evaluate_segment_bpm(&seg_low, &obs2, &air);
     // Exact 1/r^2 cylindrical-line spreading: doubling distance drops OASPL by 20*log10(2) = 6.0206 dB
     let delta_r = sp1.oaspl_db - sp2.oaspl_db;
-    assert!((delta_r - 20.0_f64 * 2.0_f64.log10()).abs() < 1e-6, "1/r^2 spreading mismatch: {delta_r}");
+    assert_abs_below(delta_r, 20.0_f64 * 2.0_f64.log10(), 1e-6, "1/r^2 spreading mismatch");
 
     // Doubling the freestream speed raises the dipole trailing-edge self-noise by 10 lg 2^5 = 15.05 dB from the M^5
     // law, and the displacement thickness falls with the Reynolds number (Re_c = 7.1e5 to 1.4e6 at c = 0.3048 m, lg Re
@@ -162,11 +162,7 @@ fn bpm_rotor_iso532_loudness_and_epnl_bridge() {
     }
     let oaspl_ref = 10.0 * (power_sum * (rotor.num_blades * rotor.num_rotors) as f64).log10();
     // The two sums differ only by terms below -180 dB that the model drops from each band, so 1e-6 dB is generous.
-    assert!(
-        (sp.oaspl_db - oaspl_ref).abs() < 1e-6,
-        "rotor OASPL {} dB vs incoherent strip sum {oaspl_ref} dB",
-        sp.oaspl_db
-    );
+    assert_abs_below(sp.oaspl_db, oaspl_ref, 1e-6, "rotor OASPL vs incoherent strip sum [dB]");
 
     let frames: Vec<_> =
         (-8..=8).map(|k| (125.66, 5.0, [0.0, 0.0, 1.2], [k as f64 * 20.0, 0.0, 100.0], [40.0, 0.0, 0.0])).collect();
@@ -181,12 +177,8 @@ fn bpm_rotor_iso532_loudness_and_epnl_bridge() {
     let epnl_ref = 10.0 * (0.5 / 10.0 * s10).log10();
     measure("rotor_flyover_epnl_epndb", epnl.epnl_epndb, epnl_ref);
     measure("rotor_flyover_pnltm_pndb", epnl.pnltm, pnltm);
-    assert!((epnl.pnltm - pnltm).abs() < 1e-12, "PNLTM {} vs maximum of the frames {pnltm}", epnl.pnltm);
-    assert!(
-        (epnl.epnl_epndb - epnl_ref).abs() < 1e-9,
-        "EPNL {} EPNdB vs the duration integral of the PNLT frames {epnl_ref}",
-        epnl.epnl_epndb
-    );
+    assert_abs_below(epnl.pnltm, pnltm, 1e-12, "PNLTM vs maximum of the frames");
+    assert_abs_below(epnl.epnl_epndb, epnl_ref, 1e-9, "EPNL vs the duration integral of the PNLT frames [EPNdB]");
     // The tone-corrected level cannot be lower than the perceived noise level of the same frame.
     assert!(epnl.pnlt.iter().zip(&epnl.pnl).all(|(t, p)| t >= p), "PNLT below PNL in a frame");
 }
@@ -205,10 +197,10 @@ fn far36_noy_pnl_tone_correction_and_duration_anchors() {
     };
     for (l, noy) in [(40.0, 1.0), (50.0, 2.0), (60.0, 4.0), (70.0, 8.0)] {
         let n = spl_to_noy(13, l);
-        assert!((n / noy - 1.0).abs() < 2e-3, "noy of the 1 kHz band at {l} dB: {n} vs {noy}");
+        assert_abs_below(n / noy, 1.0, 2e-3, &format!("noy of the 1 kHz band at {l} dB: {n} vs {noy}"));
         let r = compute_epnl_from_frames(&[one(l)], 0.5);
         measure(&format!("pnl_single_band_{l:.0}db"), r.pnl[0], l);
-        assert!((r.pnl[0] - l).abs() < 0.02, "PNL of a single 1 kHz band at {l} dB: {} PNdB", r.pnl[0]);
+        assert_abs_below(r.pnl[0], l, 0.02, &format!("PNL of a single 1 kHz band at {l} dB [PNdB]"));
     }
     // two bands (1 kHz and 1.25 kHz at 50 dB): the noisiness of the 1.25 kHz band at 50 dB is not that of the 1 kHz band
     // (the equal-noisiness contours differ between bands), so the noys come from the noy table of the model and the test
@@ -220,44 +212,31 @@ fn far36_noy_pnl_tone_correction_and_duration_anchors() {
     let n_tot = n1.max(n2) + 0.15 * (n1 + n2 - n1.max(n2));
     let want = 40.0 + 10.0 * n_tot.log2();
     measure("pnl_two_bands_50db", r.pnl[0], want);
-    assert!((r.pnl[0] - want).abs() < 1e-6, "PNL of two 50 dB bands {} vs {want} (noys {n1}, {n2})", r.pnl[0]);
+    assert_abs_below(r.pnl[0], want, 1e-6, &format!("PNL of two 50 dB bands (noys {n1}, {n2}) [PNdB]"));
 
     // tone correction: none for a flat spectrum, 6 2/3 dB for an isolated 30 dB tone at 1 kHz
     let flat = [70.0; 24];
     let r = compute_epnl_from_frames(&[flat], 0.5);
-    assert!(r.tone_correction_c[0].abs() < 1e-9, "flat spectrum tone correction {}", r.tone_correction_c[0]);
+    assert_abs_below(r.tone_correction_c[0], 0.0, 1e-9, "flat spectrum tone correction");
     let mut tone = [60.0; 24];
     tone[13] = 90.0;
     let r = compute_epnl_from_frames(&[tone], 0.5);
     measure("tone_correction_isolated_tone_db", r.tone_correction_c[0], 20.0 / 3.0);
-    assert!(
-        (r.tone_correction_c[0] - 20.0 / 3.0).abs() < 1e-6,
-        "isolated 1 kHz tone correction {} vs 6.667 dB",
-        r.tone_correction_c[0]
-    );
+    assert_abs_below(r.tone_correction_c[0], 20.0 / 3.0, 1e-6, "isolated 1 kHz tone correction vs 6.667 dB");
 
     // duration: a steady event of 20 frames of 0.5 s (10 s) has D = 0, 40 frames (20 s) D = 10 log10 2
     let r20 = compute_epnl_from_frames(&vec![flat; 20], 0.5);
     let r40 = compute_epnl_from_frames(&vec![flat; 40], 0.5);
-    assert!(r20.duration_corr_d.abs() < 1e-9, "10 s steady event: D = {}", r20.duration_corr_d);
-    assert!(
-        (r40.duration_corr_d - 2.0_f64.log10() * 10.0).abs() < 1e-9,
-        "20 s steady event: D = {}",
-        r40.duration_corr_d
-    );
-    assert!((r40.epnl_epndb - r40.pnltm - 3.0103).abs() < 1e-3);
+    assert_abs_below(r20.duration_corr_d, 0.0, 1e-9, "10 s steady event: D");
+    assert_abs_below(r40.duration_corr_d, 2.0_f64.log10() * 10.0, 1e-9, "20 s steady event: D");
+    assert_abs_below(r40.epnl_epndb - r40.pnltm, 3.0103, 1e-3, "r40.epnl_epndb - r40.pnltm");
     // frames more than 10 dB below the maximum do not count: a 60 dB flat tail of 20 frames next to an 80 dB peak of
     // 10 frames changes nothing
     let mut event: Vec<[f64; 24]> = vec![[80.0; 24]; 10];
     let without = compute_epnl_from_frames(&event, 0.5);
     event.extend(vec![[60.0; 24]; 20]);
     let with_tail = compute_epnl_from_frames(&event, 0.5);
-    assert!(
-        (with_tail.epnl_epndb - without.epnl_epndb).abs() < 1e-9,
-        "tail more than 10 dB down changed EPNL: {} vs {}",
-        with_tail.epnl_epndb,
-        without.epnl_epndb
-    );
+    assert_abs_below(with_tail.epnl_epndb, without.epnl_epndb, 1e-9, "tail more than 10 dB down must not change EPNL");
 }
 
 /// Sone scale (Zwicker & Fastl, Psychoacoustics; ISO 532-1 definition of the sone): a 1 kHz free-field tone of
@@ -271,12 +250,8 @@ fn zwicker_loudness_reproduces_sone_scale_for_1khz_tone() {
         let amp = std::f64::consts::SQRT_2 * db_spl_to_pa(level_db);
         let x: Vec<f64> = (0..n).map(|i| amp * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / fs).sin()).collect();
         let l = zwicker_loudness(&x, fs, FieldType::Free);
-        assert!(
-            (l.loudness_sone / want_sone - 1.0).abs() < 0.15,
-            "1 kHz tone at {level_db} dB: {} sone vs {want_sone}",
-            l.loudness_sone
-        );
-        assert!((l.loudness_phon - level_db).abs() < 2.0, "1 kHz tone at {level_db} dB: {} phon", l.loudness_phon);
+        assert_abs_below(l.loudness_sone / want_sone, 1.0, 0.15, &format!("1 kHz tone at {level_db} dB [sone]"));
+        assert_abs_below(l.loudness_phon, level_db, 2.0, &format!("1 kHz tone at {level_db} dB [phon]"));
     }
 }
 
@@ -323,43 +298,42 @@ fn cryo_tank_ksite_boiloff_conservation_and_abramson_slosh() {
     let g = 9.81;
     let deep = cylindrical_slosh_modes(&lox, r, 1.0, g, 5); // h/R = 2.0 (deep-tank limit)
     for m in deep.modes.iter().take(3) {
-        assert!(
-            bessel_j1_prime(m.lambda_n).abs() < 1e-12,
-            "mode {} root lambda = {} does not satisfy J_1'(lambda) = 0",
-            m.mode_index,
-            m.lambda_n
+        assert_abs_below(
+            bessel_j1_prime(m.lambda_n),
+            0.0,
+            1e-12,
+            &format!("mode {} root lambda must satisfy J_1'(lambda) = 0", m.mode_index),
         );
     }
     // 2. NASA SP-106 Table 2.1 / Eq. (2.18) deep-tank (h/R = 2.0) dimensionless frequency:
     //    omega_1^2 * R / g = 1.841184 * tanh(1.841184 * 2.0) = 1.83885 => f_1 = 0.9562 Hz for R = 0.5 m
     let dimless_deep = deep.modes[0].omega_rad_s.powi(2) * r / g;
-    assert!(
-        (dimless_deep - 1.83885).abs() < 1e-4,
-        "NASA SP-106 deep-tank omega_1^2 R/g = {dimless_deep:.5} vs 1.83885"
-    );
-    assert!((deep.modes[0].freq_hz - 0.9562).abs() < 5e-4, "f_1 = {:.4} Hz vs 0.9562 Hz", deep.modes[0].freq_hz);
+    assert_abs_below(dimless_deep, 1.83885, 1e-4, "NASA SP-106 deep-tank omega_1^2 R/g");
+    assert_abs_below(deep.modes[0].freq_hz, 0.9562, 5e-4, "f_1");
     // Deep-tank second-to-first frequency ratio f_2 / f_1 = sqrt(5.33144 / 1.84118) = 1.7017
     let f2_over_f1 = deep.modes[1].freq_hz / deep.modes[0].freq_hz;
-    assert!((f2_over_f1 - 1.7017).abs() < 2e-3, "deep-tank f_2/f_1 = {f2_over_f1:.4} vs 1.7017");
+    assert_abs_below(f2_over_f1, 1.7017, 2e-3, "deep-tank f_2/f_1");
 
     // 3. NASA SP-106 Ch. 6 Fig. 6.2 sloshing mass fraction at h/R = 1.0:
     //    m_1 / m_tot = 2 / (lambda_1 * (lambda_1^2 - 1) * 1.0) * tanh(lambda_1) = 0.4326
     let mid = cylindrical_slosh_modes(&lox, r, 0.5, g, 5); // h/R = 1.0
     let m1_frac = mid.modes[0].mass_kg / mid.total_liquid_mass_kg;
-    assert!((m1_frac - 0.4326).abs() < 5e-4, "NASA SP-106 h/R=1.0 m_1/m_tot = {m1_frac:.4} vs 0.4326");
+    assert_abs_below(m1_frac, 0.4326, 5e-4, "NASA SP-106 h/R=1.0 m_1/m_tot");
 
     // 4. NASA SP-106 Ch. 2 Fig. 2.13 shallow-tank (h/R = 0.25) frequency drop:
     //    omega_1^2 * R / g = 1.841184 * tanh(1.841184 * 0.25) = 0.7920
     let shallow = cylindrical_slosh_modes(&lox, r, 0.125, g, 3);
     let dimless_shallow = shallow.modes[0].omega_rad_s.powi(2) * r / g;
-    assert!(
-        (dimless_shallow - 0.7920).abs() < 5e-4,
-        "NASA SP-106 shallow-tank (h/R=0.25) omega_1^2 R/g = {dimless_shallow:.5} vs 0.7920"
-    );
+    assert_abs_below(dimless_shallow, 0.7920, 5e-4, "NASA SP-106 shallow-tank (h/R=0.25) omega_1^2 R/g");
 
     // Conserve total mass and vertical center of mass moment
     let sum_m: f64 = deep.modes.iter().map(|m| m.mass_kg).sum();
-    assert!((sum_m + deep.rigid_mass_kg - deep.total_liquid_mass_kg).abs() < 1e-9);
+    assert_abs_below(
+        sum_m + deep.rigid_mass_kg,
+        deep.total_liquid_mass_kg,
+        1e-9,
+        "sum_m + deep.rigid_mass_kg vs deep.total_liquid_mass_kg",
+    );
     let moment: f64 = deep.modes.iter().map(|m| m.mass_kg * m.height_from_bottom_m).sum::<f64>()
         + deep.rigid_mass_kg * deep.rigid_height_from_bottom_m;
     let exact_moment = deep.total_liquid_mass_kg * 0.5 * 1.0;

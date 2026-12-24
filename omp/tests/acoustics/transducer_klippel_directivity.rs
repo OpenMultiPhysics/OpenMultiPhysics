@@ -29,7 +29,7 @@
 //!   first sidelobe peak -17.57 dB at ka sin theta = 5.1356, -6 dB angle at ka sin theta = 2.212,
 //!   and exact half-space directivity factor Q_hemi = (ka)^2 / [2 (1 - J_1(2 ka)/(ka))]).
 
-use crate::common::{assert_rel_below, measure};
+use crate::common::{assert_abs_below, assert_rel_below, measure};
 use num_complex::Complex64 as C64;
 use omp::acoustics1d::transducer::{
     KlippelTransducer, analyze_transducer_psychoacoustics, baffled_piston_directivity, compute_thd,
@@ -124,7 +124,7 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
 
     let ts = lin.small_signal_thiele_small();
     let expected_fs = (1540.0 / 0.0170_f64).sqrt() / (2.0 * PI);
-    assert!((ts.fs_hz - expected_fs).abs() < 1e-9);
+    assert_abs_below(ts.fs_hz, expected_fs, 1e-9, "ts.fs_hz vs expected_fs");
 
     let (z_fs, _, _) = lin.small_signal_frf(ts.fs_hz, 1.0);
     // At exact f_s, reactive mechanical term cancels so Re(Z_e) = R_e + Bl^2 / R_ms
@@ -161,11 +161,17 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     // Regression guard, not a physics reference (the preset has polynomial Bl, Kms and Le, with no closed form here;
     // the perturbation theory of the single-term cases is checked in `klippel_distortion_matches_leading_order_
     // perturbation_theory`): 3.04 % and 0.0188 % observed, 5 % bands.
-    assert!((thd_large.thd_percent / 3.036 - 1.0).abs() < 0.05, "preset large-signal THD {} %", thd_large.thd_percent);
-    assert!(
-        (thd_small.thd_percent / 0.018_77 - 1.0).abs() < 0.05,
-        "preset small-signal THD {} %",
-        thd_small.thd_percent
+    assert_abs_below(
+        thd_large.thd_percent / 3.036,
+        1.0,
+        0.05,
+        &format!("preset large-signal THD {} %", thd_large.thd_percent),
+    );
+    assert_abs_below(
+        thd_small.thd_percent / 0.018_77,
+        1.0,
+        0.05,
+        &format!("preset small-signal THD {} %", thd_small.thd_percent),
     );
     assert!(
         thd_large.thd_percent > 3.0 * thd_small.thd_percent && thd_large.thd_percent > 1.0,
@@ -179,7 +185,12 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     measure("preset_imd_total_percent", imd.imd_total_percent, f64::NAN);
     // Regression guard (3.59 % observed, 5 % band); the physics assertion is the bound below and the perturbation
     // theory of the single-term cases further down
-    assert!((imd.imd_total_percent / 3.593 - 1.0).abs() < 0.05, "preset total IMD {} %", imd.imd_total_percent);
+    assert_abs_below(
+        imd.imd_total_percent / 3.593,
+        1.0,
+        0.05,
+        &format!("preset total IMD {} %", imd.imd_total_percent),
+    );
     assert!(
         imd.imd_total_percent > 0.5 && imd.imd_total_percent.is_finite(),
         "expected measurable two-tone IMD > 0.5%, got {:.3}%",
@@ -196,17 +207,14 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     let f_null = ka_target * c / (2.0 * PI * a);
     let dir_hi = baffled_piston_directivity(a, f_null, c, 91); // 1 deg steps
     let dir_lo = baffled_piston_directivity(a, 200.0, c, 91);
-    assert!((dir_hi.magnitude[0] - 1.0).abs() < 1e-12, "on-axis D(0) must be 1.0");
+    assert_abs_below(dir_hi.magnitude[0], 1.0, 1e-12, "on-axis D(0) must be 1.0");
     assert!(dir_hi.magnitude[30] < 1e-5, "first Bessel null at 30 deg must vanish, got {}", dir_hi.magnitude[30]);
 
     // Pointwise agreement against independent Maclaurin Bessel J_1 series across 0..=90 deg
     for (&deg, &mag) in dir_hi.angles_deg.iter().zip(&dir_hi.magnitude) {
         let x = ka_target * deg.to_radians().sin();
         let exact = if x.abs() < 1e-10 { 1.0 } else { (2.0 * bessel_j1_series(x) / x).abs() };
-        assert!(
-            (mag - exact).abs() < 1e-9,
-            "piston directivity at {deg} deg: got {mag:.12} vs independent Bessel series {exact:.12}"
-        );
+        assert_abs_below(mag, exact, 1e-9, &format!("piston directivity at {deg} deg vs independent Bessel series"));
     }
 
     // Kinsler et al. Ch. 7 landmarks at ka = 7.663412:
@@ -215,16 +223,9 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     //  - Half-space directivity factor closed form: Q_hemi = (ka)^2 / [2 * (1 - J_1(2*ka)/ka)] = 30.092
     let sidelobe_max = dir_hi.magnitude[31..=65].iter().copied().fold(0.0_f64, f64::max);
     let sidelobe_db = 20.0 * sidelobe_max.log10();
-    assert!(
-        (sidelobe_db - (-17.57)).abs() < 0.15,
-        "first sidelobe level {sidelobe_db:.2} dB vs Kinsler exact -17.57 dB"
-    );
+    assert_abs_below(sidelobe_db, -17.57, 0.15, "first sidelobe level vs Kinsler exact -17.57 [dB]");
     let bw6_exact_deg = 2.0 * (2.212 / ka_target).asin().to_degrees();
-    assert!(
-        (dir_hi.beamwidth_6db_deg - bw6_exact_deg).abs() < 0.5,
-        "-6 dB beamwidth {:.2} deg vs Kinsler exact {bw6_exact_deg:.2} deg",
-        dir_hi.beamwidth_6db_deg
-    );
+    assert_abs_below(dir_hi.beamwidth_6db_deg, bw6_exact_deg, 0.5, "-6 dB beamwidth vs Kinsler [deg]");
     let q_hemi_exact = 0.5 * ka_target * ka_target / (1.0 - bessel_j1_series(2.0 * ka_target) / ka_target);
     assert_rel_below(dir_hi.directivity_factor_q, q_hemi_exact, 5e-3, "half-space directivity factor Q");
     assert!(
@@ -262,7 +263,7 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     let m_braked = haptic_burst_metrics(&sim_braked, 0.004, 0.032);
     measure("lra_preset_peak_accel_g", m_braked.peak_accel_g, f64::NAN);
     // Regression guard (129.0 g observed, 5 % band; the linear copy below has the closed-form build-up)
-    assert!((m_braked.peak_accel_g / 129.0 - 1.0).abs() < 0.05, "LRA preset peak {} g", m_braked.peak_accel_g);
+    assert_abs_below(m_braked.peak_accel_g / 129.0, 1.0, 0.05, &format!("LRA preset peak {} g", m_braked.peak_accel_g));
     assert!(m_braked.peak_accel_g > 1.5, "LRA peak accel = {:.2} g", m_braked.peak_accel_g);
     assert!(
         m_braked.fall_time_10_s < m_free.fall_time_10_s,
@@ -278,11 +279,7 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     let psycho_lin = analyze_transducer_psychoacoustics(&sim_lin, 25.0, 0.0).expect("linear psychoacoustics");
     let p_rms = (sim_lin.pressure_pa.iter().map(|v| v * v).sum::<f64>() / sim_lin.pressure_pa.len() as f64).sqrt();
     let spl_exact = 20.0 * (p_rms / 20.0e-6).log10();
-    assert!(
-        (psycho_lin.spl_db - spl_exact).abs() < 1e-6,
-        "SPL {} dB vs 20 log10(p_rms/20 uPa) = {spl_exact}",
-        psycho_lin.spl_db
-    );
+    assert_abs_below(psycho_lin.spl_db, spl_exact, 1e-6, "SPL vs 20 log10(p_rms/20 uPa) [dB]");
     let f2 = 60.0_f64 * 60.0;
     let r_a = 12194.0_f64.powi(2) * f2 * f2
         / ((f2 + 20.6_f64.powi(2))
@@ -292,12 +289,7 @@ fn klippel_small_signal_thd_imd_directivity_and_lra_haptics() {
     measure("laeq_minus_spl_db", psycho_lin.laeq_dba - psycho_lin.spl_db, a_60);
     // observed -26.96 against -27.05 dB (0.09 dB): the filter evaluated at the 60 Hz fundamental against the A-weighting
     // of the whole spectrum, so 0.15 dB
-    assert!(
-        (psycho_lin.laeq_dba - psycho_lin.spl_db - a_60).abs() < 0.15,
-        "A-weighted level {} dB vs {} dB + A(60 Hz) = {a_60} dB",
-        psycho_lin.laeq_dba,
-        psycho_lin.spl_db
-    );
+    assert_abs_below(psycho_lin.laeq_dba - psycho_lin.spl_db, a_60, 0.15, "A-weighted level vs SPL + A(60 Hz) [dB]");
     let psycho = analyze_transducer_psychoacoustics(&sim_nl_large, 25.0, 0.0).expect("transducer psychoacoustics");
     assert!(psycho.loudness.loudness_sone > 0.0 && psycho.loudness.loudness_sone.is_finite());
     assert!(psycho.sharpness_acum.is_finite() && psycho.roughness_asper.is_finite());
@@ -569,11 +561,7 @@ fn lra_linear_burst_matches_resonant_buildup_and_decay() {
         measure(&format!("lra_linear_{label}_peak_g_vs_exact"), m.peak_accel_g, pk_exact);
         measure(&format!("lra_linear_{label}_fall_s_vs_exact"), m.fall_time_10_s, fall_exact);
         // the peak: the sliding envelope of the sampled signal against the exact one (0.11 % free, 0.18 % braked)
-        assert!(
-            (m.peak_accel_g / pk_exact - 1.0).abs() < 0.004,
-            "{label}: peak {:.2} g vs exact {pk_exact:.2} g",
-            m.peak_accel_g
-        );
+        assert_abs_below(m.peak_accel_g / pk_exact, 1.0, 0.004, &format!("{label}: peak [g]"));
         // the fall time through the same metric: sampling and tolerance as above move the 10 % crossing by well under
         // a sample unless it hops to the next peak (half a period, 2.9 ms), which the bound excludes
         assert!(
@@ -591,10 +579,11 @@ fn lra_linear_burst_matches_resonant_buildup_and_decay() {
     let a_peak = a_ss * (1.0 - (-sigma * t_burst).exp());
     let peak_g = a_peak / 9.80665;
     measure("lra_linear_peak_accel_g", m_free.peak_accel_g, peak_g);
-    assert!(
-        (m_free.peak_accel_g / peak_g - 1.0).abs() < 0.02,
-        "linear LRA peak {:.1} g vs resonant build-up {peak_g:.1} g (sigma = {sigma:.1} 1/s)",
-        m_free.peak_accel_g
+    assert_abs_below(
+        m_free.peak_accel_g / peak_g,
+        1.0,
+        0.02,
+        &format!("linear LRA peak vs resonant build-up [g] (sigma = {sigma:.1} 1/s)"),
     );
     // Free decay to 10 % of the peak: ln 10 / sigma after the drive ends, plus the half window (2 ms) of the sliding
     // maximum envelope of the metric. The envelope crossing of the 10 % level moves by up to half a period (2.9 ms = 8 %
@@ -602,12 +591,7 @@ fn lra_linear_burst_matches_resonant_buildup_and_decay() {
     let half_win = 0.5 * (fs / 250.0).round() / fs;
     let fall_free = 10.0_f64.ln() / sigma + half_win;
     measure("lra_linear_fall_time_free_s", m_free.fall_time_10_s, fall_free);
-    assert!(
-        (m_free.fall_time_10_s / fall_free - 1.0).abs() < 0.10,
-        "free fall time {:.1} ms vs {:.1} ms",
-        m_free.fall_time_10_s * 1e3,
-        fall_free * 1e3
-    );
+    assert_abs_below(m_free.fall_time_10_s / fall_free, 1.0, 0.10, "free fall time [ms]");
 
     // Nonlinear preset physics:
     // 1. Progressive K_ms stiffening (k2 = 3.5e8 N/m³) and Bl roll-off (b2 = -6e4 T/m) reduce peak excursion below the

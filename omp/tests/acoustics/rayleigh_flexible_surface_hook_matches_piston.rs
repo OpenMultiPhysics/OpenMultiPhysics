@@ -37,13 +37,15 @@ fn flexible_surface_hook_reproduces_the_piston_and_selects_faces() {
     for (i, f) in freqs.iter().enumerate() {
         let k = 2.0 * PI * f / c;
         let exact = ry::piston_efficiency(k, a);
-        assert!((sigma[i] / exact - 1.0).abs() < 5e-3, "{f} Hz: σ = {} vs {exact}", sigma[i]);
+        assert_abs_below(sigma[i] / exact, 1.0, 5e-3, &format!("{f} Hz: σ = {} vs {exact}", sigma[i]));
         let pe = ry::piston_axis_pressure(rho, c, a, 1.0, k, 0.5).norm();
         let spl = 20.0 * (pe / std::f64::consts::SQRT_2 / 20e-6).log10();
-        assert!((sp[i] - spl).abs() < 0.05, "{f} Hz: SPL {} vs {spl}", sp[i]);
-        assert!(
-            (get("surface velocity (rms)")[i] - 1.0 / std::f64::consts::SQRT_2).abs() < 1e-9,
-            "rms velocity of a unit amplitude"
+        assert_abs_below(sp[i], spl, 0.05, &format!("{f} Hz: SPL"));
+        assert_abs_below(
+            get("surface velocity (rms)")[i],
+            1.0 / std::f64::consts::SQRT_2,
+            1e-9,
+            "rms velocity of a unit amplitude",
         );
     }
     // backward facing winding: rejected for solids, radiating for shells
@@ -54,6 +56,6 @@ fn flexible_surface_hook_reproduces_the_piston_and_selects_faces() {
     let s2 = link::run_flex(&p, 0, id, &surface(true, &freqs)).unwrap();
     let sigma2 = s2.iter().find(|s| s.name == "radiation efficiency").unwrap().data.clone();
     for (a, b) in sigma.iter().zip(&sigma2) {
-        assert!((a - b).abs() < 1e-9, "turned normals: {b} vs {a}");
+        assert_abs_below(*a, *b, 1e-9, "turned normals");
     }
 }

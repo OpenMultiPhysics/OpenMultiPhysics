@@ -34,12 +34,7 @@ fn transparent_level_leaves_the_rigid_cylinder_field_unchanged() {
             let pe = wbm::analytic::pressure(an, x, k, model.fluid.rho, model.fluid.c, model.incident.as_ref())
                 .expect("probe outside the cylinder");
             let exact = wbm::solver::spl(pe);
-            assert!(
-                (got - exact).abs() < 0.1,
-                "probe ({}, {}), {f:.0} Hz: SPL {got:.3} dB vs exact {exact:.3} dB",
-                x.x,
-                x.y
-            );
+            assert_abs_below(*got, exact, 0.1, &format!("probe ({}, {}), {f:.0} Hz: SPL vs exact [dB]", x.x, x.y));
         }
     }
 }

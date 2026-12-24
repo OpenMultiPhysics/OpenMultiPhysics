@@ -3,6 +3,7 @@
 //! through a hemisphere in front of the baffle. Baffled piston a = 50 mm, ka = 1, hemisphere radius 100 a (the
 //! near-field correction is O(1/(kr)²) = 1e-4), 90 polar steps (midpoint rule): the ratio is 1.00002.
 
+use crate::common::assert_abs_below;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::rayleigh as ry;
 use std::f64::consts::PI;
@@ -24,5 +25,5 @@ fn radiated_power_equals_far_field_intensity_flux() {
         let p = ry::pressure(&panels, &vn, w, rho, c, [r * th.sin(), 0.0, r * th.cos()]);
         flux += p.norm_sqr() / (2.0 * rho * c) * 2.0 * PI * r * r * th.sin() * dth;
     }
-    assert!((flux / power - 1.0).abs() < 2e-3, "flux {flux} vs power {power}");
+    assert_abs_below(flux / power, 1.0, 2e-3, &format!("flux {flux} vs power {power}"));
 }

@@ -6,6 +6,7 @@
 //! error to about −0.14 % (|error| < 0.5 % allowed with either quadrature, at ka = 0.1 … 6) and the pressure error to
 //! about 7e-4 (|error| < 3e-3 relative).
 
+use crate::common::assert_abs_below;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::rayleigh as ry;
 
@@ -16,22 +17,18 @@ fn piston_power_efficiency_and_axis_pressure_match_closed_forms() {
     let panels = ry::panels(&verts, &tris);
     let vn = vec![C::new(1.0, 0.0); panels.len()];
     let area: f64 = panels.iter().map(|p| p.area).sum();
-    assert!((area / (std::f64::consts::PI * a * a) - 1.0).abs() < 3e-3, "mesh area {area}");
+    assert_abs_below(area / (std::f64::consts::PI * a * a), 1.0, 3e-3, &format!("mesh area {area}"));
     for ka in [0.1, 0.3, 1.0, 3.0, 6.0] {
         let k = ka / a;
         let w = k * c;
         let exact = ry::piston_power(rho, c, a, 1.0, k);
         for quad in [ry::Quad::Mid3, ry::Quad::Centroid] {
             let p = ry::power(&panels, &vn, w, rho, c, quad);
-            assert!((p / exact - 1.0).abs() < 5e-3, "ka = {ka} {quad:?}: W = {p} vs {exact}");
+            assert_abs_below(p / exact, 1.0, 5e-3, &format!("ka = {ka} {quad:?}: W = {p} vs {exact}"));
         }
         let wp = ry::power(&panels, &vn, w, rho, c, ry::Quad::Mid3);
         let sigma = ry::efficiency(&panels, &vn, wp, rho, c);
-        assert!(
-            (sigma / ry::piston_efficiency(k, a) - 1.0).abs() < 5e-3,
-            "ka = {ka}: σ = {sigma} vs {}",
-            ry::piston_efficiency(k, a)
-        );
+        assert_abs_below(sigma / ry::piston_efficiency(k, a), 1.0, 5e-3, &format!("ka = {ka}: σ vs piston efficiency"));
         for z in [0.5, 0.1, 0.02] {
             let p = ry::pressure(&panels, &vn, w, rho, c, [0.0, 0.0, z]);
             let e = ry::piston_axis_pressure(rho, c, a, 1.0, k, z);
@@ -39,7 +36,7 @@ fn piston_power_efficiency_and_axis_pressure_match_closed_forms() {
         }
     }
     // the known value at ka = 1: σ = 1 − J1(2)/1 = 0.4233 and W = ½ρc πa² R1
-    assert!((ry::piston_efficiency(1.0 / a, a) - 0.4232751922).abs() < 1e-8);
+    assert_abs_below(ry::piston_efficiency(1.0 / a, a), 0.4232751922, 1e-8, "ry::piston_efficiency(1.0 / a, a)");
     // mean square velocity of the uniform piston with unit amplitude is ½
     let (ms, s) = ry::mean_square_velocity(&panels, &vn);
     assert!((ms - 0.5).abs() < 1e-12 && (s - area).abs() < 1e-15);

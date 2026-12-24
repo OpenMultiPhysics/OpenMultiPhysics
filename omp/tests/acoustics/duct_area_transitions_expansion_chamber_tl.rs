@@ -33,10 +33,10 @@ fn area_transitions_give_the_expansion_chamber_transmission_loss_in_every_case()
         for (f, y) in tl.x.iter().zip(&tl.y) {
             let k = 2.0 * PI * f / gas.c;
             let exact = 10.0 * (1.0 + 0.25 * (m - 1.0 / m).powi(2) * (k * l).sin().powi(2)).log10();
-            assert!((y - exact).abs() < 1e-5, "case {case}, {f} Hz: TL {y} vs {exact}");
+            assert_abs_below(*y, exact, 1e-5, &format!("case {case}, {f} Hz: TL"));
             peak = peak.max(*y);
         }
-        assert!((peak - 6.547).abs() < 0.01, "case {case}: peak TL {peak} dB");
+        assert_abs_below(peak, 6.547, 0.01, &format!("case {case}: peak TL [dB]"));
         match &first {
             None => first = Some(tl.y.clone()),
             Some(a) => {

@@ -14,6 +14,7 @@
 //!    (0.5, 1 and 5 Hz) `fluid_loaded_response` equals F/(k − ω²m + jω Z_piston) with the closed-form impedance
 //!    within 2 %.
 
+use crate::common::assert_abs_below;
 use num_complex::Complex64 as C;
 use omp::acoustics1d::rayleigh as ry;
 use omp::acoustics1d::special::piston_impedance;
@@ -33,12 +34,12 @@ fn rayleigh_fluid_loading_two_way() {
         let zm = ry::modal_impedance(&z, &ones)[0][0] / (rho * c * s);
         let (r1, x1) = piston_impedance(2.0 * ka);
         println!("ka = {ka}: Z/(ρcS) = {zm} vs {r1} + j{x1}");
-        assert!((zm.re / r1 - 1.0).abs() < 0.01, "ka = {ka}: R {} vs {r1}", zm.re);
-        assert!((zm.im / x1 - 1.0).abs() < 0.01, "ka = {ka}: X {} vs {x1}", zm.im);
+        assert_abs_below(zm.re / r1, 1.0, 0.01, &format!("ka = {ka}: R {} vs {r1}", zm.re));
+        assert_abs_below(zm.im / x1, 1.0, 0.01, &format!("ka = {ka}: X {} vs {x1}", zm.im));
         if ka == 0.1 {
             let m_added = (zm.im * rho * c * s) / w;
             let m_lf = 8.0 * rho * a * a * a / 3.0;
-            assert!((m_added / m_lf - 1.0).abs() < 0.015, "added mass {m_added} vs 8ρa³/3 = {m_lf}");
+            assert_abs_below(m_added / m_lf, 1.0, 0.015, &format!("added mass {m_added} vs 8ρa³/3 = {m_lf}"));
         }
         // reciprocity and passivity
         let n = panels.len();
@@ -60,7 +61,7 @@ fn rayleigh_fluid_loading_two_way() {
             let pw = 0.5 * v.iter().zip(&zv).map(|(vv, f)| (vv.conj() * *f).re).sum::<f64>();
             assert!(pw >= 0.0, "negative radiated power {pw}");
             let pref = ry::power(&panels, &v, w, rho, c, ry::Quad::Mid3);
-            assert!((pw / pref - 1.0).abs() < 0.02, "ka = {ka}: ½vᴴRe(Z)v = {pw} vs power {pref}");
+            assert_abs_below(pw / pref, 1.0, 0.02, &format!("ka = {ka}: ½vᴴRe(Z)v = {pw} vs power {pref}"));
         }
     }
     // 3. light piston in water

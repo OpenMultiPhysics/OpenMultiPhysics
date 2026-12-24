@@ -407,22 +407,28 @@ const COMMANDS: &[CommandHelp] = &[
         name: "post",
         synopsis: r#"[file.ompr] --mode <mac|clt|expr> [options]"#,
         purpose: r#"structural post-processing (MAC, CLT laminate, FE field expressions)"#,
-        long: r#"  post [file.ompr] --mode <mac|clt|expr> [options] [--json]
-                                         structural post-processing (MAC modal correlation, CLT laminate ABD/FPF, FE mesh field expressions)"#,
+        long: r#"  post [file.ompr] --mode <mac|clt|expr> [options] [--json] [--out <file>]
+                                         structural post-processing (MAC modal correlation, CLT laminate ABD/FPF, FE mesh field expressions)
+                                         mac: [--case-a N] [--case-b N] [--other <file.ompr>]; expr: --expr '<expression>' [--case-a N] [--frame N]
+                                         clt: [--stackup '[0/45/-45/90]s'] [--material <preset>] [--ply-t <m>] [--nx --ny --nxy --mx --my --mxy <value>]
+                                              [--criterion tsai_wu|tsai_hill|hashin|puck|max_stress|max_strain]
+                                         instead of a results file: --model <file|example> [--run]; all arguments: omp-cli ops post_report"#,
     },
     CommandHelp {
         name: "psycho",
         synopsis: r#"<results|model> [options]"#,
         purpose: r#"ISO 532-1 loudness, sharpness, roughness, fluctuation, tonality, SPL"#,
-        long: r#"  psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json]
-                                         ISO 532-1 Zwicker loudness, sharpness, roughness, fluctuation, tonality & A/C/Z SPL"#,
+        long: r#"  psycho <file.ompr|demo|model.json> [--case N] [--channel <comp|name>] [--field free|diffuse] [--tv] [--epnl] [--json] [--out <file>]
+                                         ISO 532-1 Zwicker loudness, sharpness, roughness, fluctuation, tonality & A/C/Z SPL
+                                         a model or example is run first (--no-run to refuse); all arguments: omp-cli ops psycho_report"#,
     },
     CommandHelp {
         name: "cad",
-        synopsis: r#"<file.urdf|3mf|stl|obj> [options]"#,
+        synopsis: r#"<file.urdf|mjcf|3mf|stl|obj|step> [options]"#,
         purpose: r#"CAD assembly inspection, migration, interference check, conversion"#,
-        long: r#"  cad <file.urdf|3mf|stl|obj> [--migrate] [--interference] [--convert-out <out.omp.json>] [--json]
-                                         CAD assembly inspection, Mate-to-Chrono migration, interference check & model conversion"#,
+        long: r#"  cad <file.urdf|mjcf|xml|3mf|stl|obj|step|stp> [--migrate] [--interference] [--convert-out <out.omp.json>] [--density <kg/m3>] [--json] [--out <file>]
+                                         CAD assembly inspection, Mate-to-Chrono migration, interference check & model conversion
+                                         all arguments: omp-cli ops cad_report"#,
     },
     CommandHelp {
         name: "daq",

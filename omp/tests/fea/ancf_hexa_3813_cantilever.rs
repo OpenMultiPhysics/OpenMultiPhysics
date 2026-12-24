@@ -74,7 +74,12 @@ fn ancf_hexa_3813_cantilever() {
                     &format!("{element}, ν = {nu}, size {size}: tip deflection vs Timoshenko"),
                 );
                 // the load is in the symmetry plane of the bar
-                assert!(y.abs() < 1e-4 * z, "{element}: lateral tip displacement {y:.3e} m for a deflection {z:.3e} m");
+                assert_abs_below(
+                    y,
+                    0.0,
+                    1e-4 * z,
+                    &format!("{element}: lateral tip displacement for a deflection {z:.3e} m"),
+                );
             }
         }
     }

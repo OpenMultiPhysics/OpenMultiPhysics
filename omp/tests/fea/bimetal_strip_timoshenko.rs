@@ -123,8 +123,8 @@ fn bimetal_strip_timoshenko_q8() {
     let delta_alpha = (ALPHA_BOT - ALPHA_TOP).abs();
     let kappa_exact = 1.5 * delta_alpha * DELTA_T / H; // 0.9 m^-1
     let delta_exact = 0.5 * kappa_exact * L * L; // 4.5e-3 m
-    assert!((kappa_exact - 0.9).abs() < 1e-12);
-    assert!((delta_exact - 4.5e-3).abs() < 1e-12);
+    assert_abs_below(kappa_exact, 0.9, 1e-12, "kappa_exact");
+    assert_abs_below(delta_exact, 4.5e-3, 1e-12, "delta_exact");
 
     let (w_c, k_c) = run_bimetal_q8(20, 1);
     let (w_f, k_f) = run_bimetal_q8(40, 2);
@@ -194,7 +194,7 @@ fn build_hex8_layer(nx: usize, ny: usize, nz: usize, z0: f64, z1: f64, width: f6
 #[test]
 fn bimetal_strip_timoshenko_chrono_thermo_elastic_solid() {
     let delta_exact = 0.5 * (1.5 * (ALPHA_BOT - ALPHA_TOP) * DELTA_T / H) * L * L;
-    assert!((delta_exact - 4.5e-3).abs() < 1e-12);
+    assert_abs_below(delta_exact, 4.5e-3, 1e-12, "delta_exact");
 
     let (nx, ny, nz_layer) = (180usize, 1usize, 1usize);
     let width = 0.002;

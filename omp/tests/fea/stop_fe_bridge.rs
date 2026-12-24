@@ -74,7 +74,7 @@ fn parabolic_fe_projection_recovers_exact_z4_defocus_and_focal_shift() {
             let u = -r_ap + step * i as f64;
             let exact = a0 + tu * u + tv * v + a2 * (u * u + v * v);
             let got = grid.dz[j * grid.nx + i];
-            assert!((got - exact).abs() < 1e-13, "TPS+Poly2 vertex sag error at ({u}, {v}): got {got}, exact {exact}");
+            assert_abs_below(got, exact, 1e-13, &format!("TPS+Poly2 vertex sag error at ({u}, {v})"));
         }
     }
     let bilinear_bound = 0.5 * a2 * step * step + 1e-13;
@@ -355,12 +355,7 @@ fn lidar_telescope_stop_athermalization_live_fe_to_stop_pipeline() {
     // Asserted within 15 %, and with the sign of the despace.
     let focal_ratio = report.focal_shift_m / report.axial_despace_m;
     measure("focal_shift_over_despace", focal_ratio, 1.0);
-    assert!(
-        (focal_ratio - 1.0).abs() < 0.15,
-        "focal shift {:.4e} m vs axial despace {:.4e} m (ratio {focal_ratio:.3})",
-        report.focal_shift_m,
-        report.axial_despace_m
-    );
+    assert_abs_below(focal_ratio, 1.0, 0.15, "focal shift / axial despace ratio");
     // The deformed system is evaluated with the image plane left at its nominal place, so its dominant aberration is
     // the defocus equal to the focal shift f_s. Wavefront error of a defocus f_s at working F-number N:
     // W020 = f_s / (8 N^2) at the pupil edge, rms = W020 / (2 sqrt 3) (variance of rho^2 over the unit disc is 1/12),

@@ -276,7 +276,7 @@ fn solid_2d_q4_plane_strain_and_edge_crack_plane_stress() {
 
         assert_rel_below(k1_ps, k_tada, 0.01, &format!("a={a_len} plane stress K_I vs Tada"));
         assert_rel_below(kj_ps, k_tada, 0.01, &format!("a={a_len} plane stress K_J vs Tada"));
-        assert!(k2_ps.abs() < 1e-3 * k_tada, "a={a_len} mode-I symmetry requires K_II ~ 0, got {k2_ps:.3e}");
+        assert_abs_below(k2_ps, 0.0, 1e-3 * k_tada, &format!("a={a_len} mode-I symmetry requires K_II ~ 0"));
         assert!(dom_dep < 1e-3, "a={a_len} J-domain path dependence {dom_dep:.3e} >= 1e-3");
         assert_rel_below(k1_ps, k1_pe, 1e-3, &format!("a={a_len} K_I plane stress vs plane strain"));
         assert_rel_below(j_ps / j_pe, j_ratio_exact, 2e-3, &format!("a={a_len} J_ps / J_pe vs 1/(1 - nu^2)"));
@@ -674,17 +674,32 @@ mod merged_options_weld {
         let q_in = last(&gauss, "Torch", "cumulative heat input");
         let expected = 0.80 * 1500.0 * 2.0;
         measure("gaussian_weld_heat_input_j", q_in, expected);
-        assert!((q_in / expected - 1.0).abs() < 1e-4, "{option}: heat input {q_in} J against eta P t = {expected} J");
+        assert_abs_below(
+            q_in / expected,
+            1.0,
+            1e-4,
+            &format!("{option}: heat input {q_in} J against eta P t = {expected} J"),
+        );
         // adiabatic plate: stored energy equals the input (First Law), within the quadrature of the flux on 5 mm elements
         // and the 6 mm disc radius: -0.30 % observed, bound 0.5 %
         let e_th = last(&gauss, "Torch", "thermal energy");
         measure("gaussian_weld_stored_energy_j", e_th, q_in);
-        assert!((e_th / q_in - 1.0).abs() < 0.005, "{option}: stored energy {e_th} J against the input {q_in} J");
+        assert_abs_below(
+            e_th / q_in,
+            1.0,
+            0.005,
+            &format!("{option}: stored energy {e_th} J against the input {q_in} J"),
+        );
         let dt_mean = last(&gauss, "Torch", "T_mean") - 293.15;
         let dt_exact = expected / (7850.0 * 465.0 * 0.10 * 0.05 * 0.008);
         measure("gaussian_weld_mean_rise_k", dt_mean, dt_exact);
         // the same energy and the volume-weighted mean: the moving source of the next test reads -0.46 %, so 1 %
-        assert!((dt_mean / dt_exact - 1.0).abs() < 0.01, "{option}: mean rise {dt_mean} K against {dt_exact} K");
+        assert_abs_below(
+            dt_mean / dt_exact,
+            1.0,
+            0.01,
+            &format!("{option}: mean rise {dt_mean} K against {dt_exact} K"),
+        );
     }
 
     #[test]
@@ -722,7 +737,12 @@ mod merged_options_weld {
         let t_mean = last(&r, "Plate", "part temperature mean") - 293.15;
         measure("gaussian_moving_mean_rise_k", t_mean, dt_exact);
         // -0.46 % observed (flux quadrature on 5 mm elements): bound 1 %
-        assert!((t_mean / dt_exact - 1.0).abs() < 0.01, "{option}: mean rise {t_mean} K against eta P t / (rho c V) = {dt_exact} K");
+        assert_abs_below(
+            t_mean / dt_exact,
+            1.0,
+            0.01,
+            &format!("{option}: mean rise {t_mean} K against eta P t / (rho c V) = {dt_exact} K"),
+        );
         let t_max = last(&r, "Plate", "part temperature max") - 293.15;
         measure("gaussian_moving_peak_rise_k", t_max, f64::NAN);
         assert!(t_max > 2.0 * dt_exact, "{option}: the torch must make a hot spot, peak rise {t_max} K against the mean {dt_exact} K");

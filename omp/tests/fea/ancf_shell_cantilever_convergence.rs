@@ -74,6 +74,6 @@ fn ancf_shell_cantilever_convergence() {
             "{element}: error not decreasing ({err:?})"
         );
         assert!(p01 >= 1.8 && p12 >= 1.8, "{element}: observed order {p01:.2} / {p12:.2} below 1.8 (errors {err:?})");
-        assert!(err[2].abs() < 1.5e-3, "{element}: error {:+.5} at the finest mesh", err[2]);
+        assert_abs_below(err[2], 0.0, 1.5e-3, &format!("{element}: error at the finest mesh"));
     }
 }

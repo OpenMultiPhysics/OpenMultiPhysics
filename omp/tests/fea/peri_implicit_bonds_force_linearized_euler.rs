@@ -57,7 +57,7 @@ fn peri_implicit_bonds_force_linearized_euler() {
         let vz_exact = -8.0 + p.study.gravity[2] * t_end;
         measure(&format!("sphere_vz_{integrator:?}"), vz, vz_exact);
         let broken = last(&r, "Slab", "broken bonds");
-        assert!(broken.abs() < 1e-9, "{integrator:?}: bonds broke before the sphere reached the slab: {broken}");
+        assert_abs_below(broken, 0.0, 1e-9, &format!("{integrator:?}: bonds broke before the sphere reached the slab"));
         assert_rel_below(vz, vz_exact, 2e-3, &format!("{integrator:?}: sphere v_z({t_end}) vs free fall"));
     }
 }

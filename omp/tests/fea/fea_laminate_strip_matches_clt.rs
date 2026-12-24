@@ -28,7 +28,7 @@ fn laminate_strip_matches_clt() {
     let abd = compute_abd(&LaminateLayup { layers, symmetric: false, offset: 0.0 }).unwrap();
     let (l, bw) = (1.0f64, 0.1f64);
     let exact = p * l.powi(3) * abd.compliance[3][3] / (3.0 * bw) + p * l / (bw * abd.a_s[0][0]);
-    assert!((exact - 0.02).abs() < 1e-9, "the example is sized for 20 mm: {exact}");
+    assert_abs_below(exact, 0.02, 1e-9, "the example is sized for 20 mm");
 
     let r = run(&pr, 0);
     let z = -last(&r, "Strip", "tip mean displacement z");
@@ -48,7 +48,7 @@ fn layup_text_is_the_stacking_notation() {
         compute_abd(&LaminateLayup { layers: b, symmetric: false, offset: 0.0 }).unwrap(),
     );
     assert_eq!(abd_a.abd, abd_b.abd);
-    assert!((abd_a.total_thickness - 2e-3).abs() < 1e-15);
+    assert_abs_below(abd_a.total_thickness, 2e-3, 1e-15, "abd_a.total_thickness");
 
     // ply table: [t, ortho, E, nu, Ex, Ey, nuxy, Gxy, Gxz, Gyz, rho, damping, angle, yield, hardening]
     let t = layup_ply_table(&a, 0.0);

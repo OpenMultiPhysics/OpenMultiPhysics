@@ -10,7 +10,7 @@
 //! - K. Maleckis et al., *J. Mech. Behav. Biomed. Mater.* 75, 160–168 (2017) (vascular stent
 //!   radial contact pressure p_r = F_rad / (pi D L) and RRF > COF deployment hysteresis).
 
-use crate::common::{assert_rel_below, close};
+use crate::common::{assert_abs_below, assert_rel_below, close};
 use crate::support::{curve, metric, single_comp_project};
 use omp::soft::cavity_link::{SOFT_NITINOL_STENT, defs, run_standalone, validate};
 use std::f64::consts::PI;
@@ -142,8 +142,8 @@ fn soft_nitinol_stent_crimp_deploy_hysteresis() {
     let sig_am = metric(&r, "NiTiStent", "forward plateau stress");
     let sig_ma = metric(&r, "NiTiStent", "reverse plateau stress");
     // Onset stresses are the Clausius-Clapeyron thresholds C (T - M_s) = 316.05 MPa and C (T - A_s) = 225.05 MPa.
-    assert!((sig_am - NI_S_AM).abs() < 1.0e3, "forward onset stress {:.3} MPa vs 316.05 MPa", sig_am * 1e-6);
-    assert!((sig_ma - NI_S_MA).abs() < 1.0e3, "reverse onset stress {:.3} MPa vs 225.05 MPa", sig_ma * 1e-6);
+    assert_abs_below(sig_am, NI_S_AM, 1.0e3, &format!("forward onset stress {:.3} MPa", sig_am * 1e-6));
+    assert_abs_below(sig_ma, NI_S_MA, 1.0e3, &format!("reverse onset stress {:.3} MPa", sig_ma * 1e-6));
     assert!(sig_am > 280.0e6 && sig_am < 450.0e6, "forward onset stress {:.1} MPa", sig_am * 1e-6);
     assert!(sig_ma > 150.0e6 && sig_ma < 280.0e6 && sig_am > sig_ma, "reverse onset stress {:.1} MPa", sig_ma * 1e-6);
 
@@ -168,13 +168,13 @@ fn soft_nitinol_stent_crimp_deploy_hysteresis() {
 
     // Complete superelastic shape recovery at D_nom (T = 310.15 K > A_f = 292 K)
     let f_recovered = *cof.y.last().unwrap();
-    assert!(f_recovered.abs() < 1e-9, "stent must fully recover to zero force at D_nom above A_f, got {f_recovered} N");
+    assert_abs_below(f_recovered, 0.0, 1e-9, "stent recovers to zero force at D_nom above A_f [N]");
 }
 
 
 // Merged from fea/soft_pneumatic_nitinol_fsi.rs
 mod merged_nitinol_and_womersley {
-    use crate::common::assert_rel_below;
+    use crate::common::{assert_abs_below, assert_rel_below};
     use num_complex::Complex64;
     use omp::soft::nitinol::{NitinolParams, NitinolStent, simulate_uniaxial_cycle};
     use omp::soft::pulsatile_fsi::{ArterialSegmentFsi, womersley_harmonic};
@@ -205,7 +205,7 @@ mod merged_nitinol_and_womersley {
         // Forward transformation plateau at eps = 4.25% (step 100): sigma in (520, 600) MPa (~556.6 MPa)
         assert_rel_below(sig_at[100], 556.57e6, 2e-3, "Auricchio-Taylor 1997 forward plateau at 4.25% strain");
         // Fully transformed martensite peak at eps = 8.5% (step 200): sigma = E * (0.085 - 0.07) = 795 MPa
-        assert!((xi_at[200] - 1.0).abs() < 1e-12);
+        assert_abs_below(xi_at[200], 1.0, 1e-12, "xi_at[200]");
         assert_rel_below(sig_at[200], 795.0e6, 1e-6, "Auricchio-Taylor 1997 peak stress");
         // Reverse unloading plateau at eps = 4.25% (step 300): sigma in (200, 300) MPa (~253.9 MPa)
         assert_rel_below(sig_at[300], 253.87e6, 2e-3, "Auricchio-Taylor 1997 reverse plateau at 4.25% strain");
@@ -221,9 +221,9 @@ mod merged_nitinol_and_womersley {
         let (eps, sig, xi, w_diss) = simulate_uniaxial_cycle(&params, 0.055, temp_k, 100);
 
         // Loop must close cleanly back to zero strain & austenite upon full unloading
-        assert!(eps.last().unwrap().abs() < 1e-12);
-        assert!(xi.last().unwrap().abs() < 1e-12, "residual martensite xi={}", xi.last().unwrap());
-        assert!(sig.last().unwrap().abs() < 1e-3);
+        assert_abs_below(*eps.last().unwrap(), 0.0, 1e-12, "|eps.last().unwrap()|");
+        assert_abs_below(*xi.last().unwrap(), 0.0, 1e-12, "residual martensite xi");
+        assert_abs_below(*sig.last().unwrap(), 0.0, 1e-3, "|sig.last().unwrap()|");
         assert!(
             w_diss > 7.0e6 && w_diss < 14.0e6,
             "expected medical NiTi 37 C hysteresis W_diss in [7, 14] MJ/m^3, got {:.3} MJ/m^3",
@@ -297,7 +297,7 @@ mod merged_nitinol_and_womersley {
         let n_int = 100_000;
         let h = 0.055 / n_int as f64;
         let w_exact: f64 = (0..n_int).map(|i| (sig_fwd((i as f64 + 0.5) * h) - sig_rev((i as f64 + 0.5) * h)) * h).sum();
-        assert!((w_exact - 9.3481e6).abs() < 2.0e3, "hand W_diss {w_exact} vs 9.3481e6");
+        assert_abs_below(w_exact, 9.3481e6, 2.0e3, "hand W_diss");
         assert_rel_below(w_diss, w_exact, 2e-3, "W_diss vs closed-form loop area");
 
         // Self-expanding Nitinol stent radial forces: RRF (loading) > COF (unloading) > 0 (ordering only: the ring-strut
@@ -320,7 +320,7 @@ mod merged_nitinol_and_womersley {
         // Very low Womersley number alpha -> 0 must match Hagen-Poiseuille
         let wom_low = womersley_harmonic(r, 1e-4, rho, mu, grad_p);
         assert!(wom_low.womersley_alpha < 0.02);
-        assert!((wom_low.amplitude_ratio_to_poiseuille - 1.0).abs() < 1e-4);
+        assert_abs_below(wom_low.amplitude_ratio_to_poiseuille, 1.0, 1e-4, "wom_low.amplitude_ratio_to_poiseuille");
 
         let q_poiseuille = std::f64::consts::PI * r.powi(4) / (8.0 * mu) * 500.0;
         assert_rel_below(

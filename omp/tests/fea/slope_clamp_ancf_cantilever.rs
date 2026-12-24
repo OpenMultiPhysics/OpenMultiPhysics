@@ -74,5 +74,5 @@ fn slope_clamp_absolute_direction_rotates_the_cable() {
     measure("slope_clamp_absolute_tip_z", z, z_exact);
     measure("slope_clamp_absolute_tip_x", x, x_exact);
     assert_rel_below(z, z_exact, 0.005, "tip z displacement vs L·sin θ");
-    assert!((x - x_exact).abs() < 5e-5, "tip x displacement {x} m vs L·(cos θ - 1) = {x_exact} m");
+    assert_abs_below(x, x_exact, 5e-5, "tip x displacement vs L·(cos θ - 1)");
 }

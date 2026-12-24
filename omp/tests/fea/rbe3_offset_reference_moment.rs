@@ -45,7 +45,7 @@ fn rbe3_offset_reference_transfers_force_and_couple() {
     assert_rel_below(fz, P, 1e-3, "force through the coupling");
     assert_rel_below(tx, P * d, 1e-3, "torque about x vs F d");
     assert_rel_below(ty, -P * a, 1e-3, "torque about y vs -F a");
-    assert!(tz.abs() < 1e-2 * P * a.hypot(d), "torque about z {tz} N m");
+    assert_abs_below(tz, 0.0, 1e-2 * P * a.hypot(d), "torque about z");
     // the support carries the whole force
     let support = r
         .channels
@@ -66,7 +66,7 @@ fn rbe3_offset_reference_transfers_force_and_couple() {
     let c = offset_run(0.0, 0.0);
     for ch in ["reaction Tx", "reaction Ty", "reaction Tz"] {
         let t = last(&c, "RBE3", ch);
-        assert!(t.abs() < 1e-6 * P * L, "centred reference: {ch} = {t} N m");
+        assert_abs_below(t, 0.0, 1e-6 * P * L, &format!("centred reference: {ch}"));
     }
 }
 

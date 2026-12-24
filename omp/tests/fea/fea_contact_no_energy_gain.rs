@@ -68,7 +68,7 @@ fn fea_contact_no_energy_gain() {
     );
     // at rest on the floor: the last 0.2 s move less than 0.5 mm
     let z_end = *z.last().unwrap();
-    assert!(z_end.abs() < 5e-3, "bottom at {z_end} m, floor at 0");
+    assert_abs_below(z_end, 0.0, 5e-3, "bottom at floor level 0 [m]");
     let j0 = z.len() - 41;
     let spread = z[j0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max)
         - z[j0..].iter().cloned().fold(f64::INFINITY, f64::min);

@@ -47,7 +47,7 @@ fn fea_contact_settles() {
         let dz = channel(&r, &comp, "bottom mean displacement z");
         let z_end = h0 + dz.last().unwrap();
         measure(&format!("contact_settle_bottom_z_block{k}"), z_end, 0.0);
-        assert!(z_end.abs() < 5e-3, "{comp}: bottom at {z_end} m, floor at 0");
+        assert_abs_below(z_end, 0.0, 5e-3, &format!("{comp}: bottom at floor level 0 [m]"));
         // at rest: the last 0.2 s move less than 0.5 mm
         let i0 = dz.len() - 21;
         let spread = dz[i0..].iter().cloned().fold(f64::NEG_INFINITY, f64::max)

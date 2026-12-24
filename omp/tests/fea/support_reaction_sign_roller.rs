@@ -42,6 +42,6 @@ fn support_reaction_sign_roller() {
     );
     assert!((fl + fr - load).abs() < 1e-3 * load, "vertical equilibrium: {fl} + {fr} N vs {load} N");
     // the roller leaves x free: no horizontal force; the guide carries nothing
-    assert!(last(&r, "Roller", "reaction Fx").abs() < 1e-3 * load, "roller Fx = {}", last(&r, "Roller", "reaction Fx"));
-    assert!(last(&r, "In-plane guide", "reaction Fy").abs() < 1e-3 * load);
+    assert_abs_below(last(&r, "Roller", "reaction Fx"), 0.0, 1e-3 * load, "roller Fx");
+    assert_abs_below(last(&r, "In-plane guide", "reaction Fy"), 0.0, 1e-3 * load, "|In-plane guide reaction Fy|");
 }

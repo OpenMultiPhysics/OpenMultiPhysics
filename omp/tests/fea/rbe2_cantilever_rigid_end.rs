@@ -87,7 +87,7 @@ fn rbe2_cantilever_is_rigid_and_stiffer_than_rbe3() {
     assert_rel_below(-z2, exact, 0.06, "RBE2 tip vs Timoshenko beam");
     assert_rel_below(-z3, exact, 0.06, "RBE3 tip vs Timoshenko beam");
     assert_rel_below(fz2.abs(), p, 1e-3, "RBE2 reaction vs the load");
-    assert!(viol2.abs() < 1e-6, "RBE2 constraint violation {viol2} m");
+    assert_abs_below(viol2, 0.0, 1e-6, "RBE2 constraint violation");
 }
 
 /// Reaction force z and moment y of the RBE2 (about the body at the middle of the edge) and of the root support of a clamped
@@ -153,6 +153,6 @@ fn rbe2_cm_mask_selects_clamped_or_pinned_edge() {
     // cm = 123: translations tied, rotations free: clamped-pinned
     let (fz, my, my_root) = strip("123");
     assert_rel_below(fz.abs(), 3.0 * w * l / 8.0, 0.01, "cm 123: reaction force vs 3wL/8");
-    assert!(my.abs() < 1e-3 * w * l * l / 12.0, "cm 123: the free rotation transmits a moment {my} N m");
+    assert_abs_below(my, 0.0, 1e-3 * w * l * l / 12.0, "cm 123: the free rotation transmits a moment");
     assert_rel_below(my_root.abs(), w * l * l / 8.0, 0.01, "cm 123: root moment vs wL^2/8");
 }

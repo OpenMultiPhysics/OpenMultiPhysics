@@ -75,7 +75,7 @@ fn shell_rolled_cantilever() {
         let (x, z) = tip_after_moment(sign * m);
         println!("dynamic moment {:+.3} N·m: tip displacement ({x:+.5}, {z:+.5}) m, closed circle (−1, 0)", sign * m);
         assert!((x + l).abs() < 0.01 * l, "tip displacement x {x} m vs {} m (closed circle)", -l);
-        assert!(z.abs() < 0.01 * l, "tip displacement z {z} m vs 0 (closed circle)");
+        assert_abs_below(z, 0.0, 0.01 * l, "tip displacement z vs 0 (closed circle)");
     }
 }
 
@@ -93,7 +93,7 @@ fn shell_rolled_cantilever_static_load_control() {
         let z = last(&r, "Strip", "tip mean displacement z");
         println!("static load control moment {:+.3} N·m: tip displacement ({x:+.5}, {z:+.5}) m", sign * m);
         assert!((x + l).abs() < 0.01 * l, "static load control tip x {x} m vs {} m", -l);
-        assert!(z.abs() < 0.01 * l, "static load control tip z {z} m vs 0");
+        assert_abs_below(z, 0.0, 0.01 * l, "static load control tip z");
     }
 }
 
@@ -116,5 +116,5 @@ fn shell_rolled_cantilever_static_arclength() {
     println!("static arc-length: lambda = {lambda:.5}, tip displacement ({x:+.5}, {z:+.5}) m");
     assert_rel_below(lambda, 1.0, 1e-4, "arc-length stalled below lambda = 1.0");
     assert!((x + l).abs() < 0.01 * l, "arc-length tip x {x} m vs {} m", -l);
-    assert!(z.abs() < 0.01 * l, "arc-length tip z {z} m vs 0");
+    assert_abs_below(z, 0.0, 0.01 * l, "arc-length tip z");
 }

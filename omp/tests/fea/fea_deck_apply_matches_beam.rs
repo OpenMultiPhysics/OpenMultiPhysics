@@ -118,7 +118,7 @@ fn deck_units_and_refusals() {
     assert_eq!(c.params.get("rho"), Some(&Value::Num(7850.0e12)));
     let frc = pr.components.iter().find(|c| c.kind == "force").unwrap();
     let Some(Value::Vec3(d)) = frc.params.get("dir") else { panic!("dir") };
-    assert!((d[2] + 1e3).abs() < 1e-9, "forces keep N: {d:?}");
+    assert_abs_below(d[2] + 1e3, 0.0, 1e-9, &format!("forces keep N: {d:?}"));
 
     // a part without geometry, and a component that is no FE part
     let mut b = B::new("x", "");

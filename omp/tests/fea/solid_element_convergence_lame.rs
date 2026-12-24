@@ -205,7 +205,7 @@ fn solid_element_convergence_lame() {
             (p01 >= min_order || p01_sign_cross) && p12 >= min_order,
             "{element}: observed order {p01:.2} / {p12:.2} below {min_order} (errors {err:?})"
         );
-        assert!(err[2].abs() < 0.005, "{element}: error {:+.5} at the finest mesh", err[2]);
+        assert_abs_below(err[2], 0.0, 0.005, &format!("{element}: error at the finest mesh"));
         assert_rel_below(limit, exact, 1e-3, &format!("{element}: extrapolated u(ri) vs Lamé"));
     }
 }

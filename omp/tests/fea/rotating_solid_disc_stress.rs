@@ -324,7 +324,7 @@ fn rotating_solid_disc_centre_stress_129_525_mpa() {
     // sigma_max(r = 0) = (3 + nu) / 8 * rho * omega^2 * r^2 = 129.525 MPa (2 % tolerance).
     let sigma_max_exact = (3.0 + NU) / 8.0 * RHO * OMEGA * OMEGA * R_OUT * R_OUT;
     let ur_out_exact = (1.0 - NU) * RHO * OMEGA * OMEGA * R_OUT.powi(3) / (4.0 * E_MOD);
-    assert!((sigma_max_exact - 129.525e6).abs() < 1.0);
+    assert_abs_below(sigma_max_exact, 129.525e6, 1.0, "sigma_max_exact");
 
     let n_sec = 8;
     let thick = 0.01;

@@ -67,10 +67,10 @@ fn beam_iga_frequency_convergence() {
         errs[1].abs() < errs[0].abs() && errs[2].abs() < errs[1].abs(),
         "IGA frequency error did not decrease monotonically under refinement: {errs:?}"
     );
-    assert!(
-        errs[2].abs() < 2e-3,
-        "IGA 16-span f1 = {:.6} Hz vs closed form {f_exact:.6} Hz (err {:+.4} %)",
-        freqs[2],
-        100.0 * errs[2]
+    assert_abs_below(
+        errs[2],
+        0.0,
+        2e-3,
+        &format!("IGA 16-span f1 vs closed form [Hz] (err {:+.4} %)", 100.0 * errs[2]),
     );
 }

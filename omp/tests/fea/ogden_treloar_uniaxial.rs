@@ -28,7 +28,7 @@ fn ogden_treloar_strip_uniaxial() {
         }
     }
     let lam = 0.5 * (a + b);
-    assert!((lam - 1.3273).abs() < 1e-3, "analytic stretch {lam}");
+    assert_abs_below(lam, 1.3273, 1e-3, "analytic stretch");
 
     let pr = demo_id("fea_ogden_treloar");
     // the library preset reached the part with its physical 200 MPa bulk modulus

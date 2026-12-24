@@ -132,7 +132,7 @@ fn solve_tri6_dt_cr(clamped: bool) -> f64 {
 #[test]
 fn thermal_buckling_column_pinned_pinned() {
     let dt_cr = delta_t_cr_exact(1.0); // 6.85389 K
-    assert!((dt_cr - 6.853891945200942).abs() < 1e-9);
+    assert_abs_below(dt_cr, 6.853891945200942, 1e-9, "dt_cr");
 
     let dt_vlasov = solve_vlasov_dt_cr(0);
     let dt_tri6 = solve_tri6_dt_cr(false);
@@ -148,7 +148,7 @@ fn thermal_buckling_column_pinned_pinned() {
 #[test]
 fn thermal_buckling_column_clamped_clamped() {
     let dt_cr = delta_t_cr_exact(0.5); // 27.41557 K
-    assert!((dt_cr - 27.415567780803768).abs() < 1e-9);
+    assert_abs_below(dt_cr, 27.415567780803768, 1e-9, "dt_cr");
 
     let dt_vlasov = solve_vlasov_dt_cr(1);
     let dt_tri6 = solve_tri6_dt_cr(true);

@@ -2,7 +2,7 @@
 //! thermal focus shift & athermalization, Zernike Z_0..Z_15 exact defocus Z_4 recovery,
 //! Marechal Strehl, and 2D FFT diffraction-limited MTF verification.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::optics::mtf::{MtfOptions, athermalize_defocus, compute_mtf, diffraction_limited_mtf};
 use omp::optics::raytrace::{OpticalMaterial, OpticalSurface, OpticalSystem, PupilSample, thin_lens_focal_length};
 use omp::optics::zernike::{ZernikeConvention, eval_zernike, fit_zernike, marechal_strehl};
@@ -32,7 +32,7 @@ fn thin_lens_paraxial_focus_and_thermal_shift() {
 
     // Check ZnSe LWIR refractive index literature value at 10.6 um
     let n_znse = OpticalMaterial::ZnSe.refractive_index(10.6e-6, 293.15);
-    assert!((n_znse - 2.4028).abs() < 5e-4, "ZnSe index at 10.6 um = {n_znse}");
+    assert_abs_below(n_znse, 2.4028, 5e-4, "ZnSe index at 10.6 um");
 
     // Heated housing + thermo-optic glass shift (+50 K)
     let zeros = [0.0; 4];
@@ -75,20 +75,20 @@ fn zernike_defocus_z4_exact_recovery_and_strehl() {
     }
 
     let fit = fit_zernike(&samples, 16, ZernikeConvention::OsaAnsi, true).expect("OSA fit");
-    assert!((fit.coeff(4).unwrap() - c4_true).abs() < 1e-12);
-    assert!((fit.coeff(7).unwrap() - c7_true).abs() < 1e-12);
-    assert!((fit.coeff(12).unwrap() - c12_true).abs() < 1e-12);
+    assert_abs_below(fit.coeff(4).unwrap(), c4_true, 1e-12, "fit.coeff(4).unwrap() vs c4_true");
+    assert_abs_below(fit.coeff(7).unwrap(), c7_true, 1e-12, "fit.coeff(7).unwrap() vs c7_true");
+    assert_abs_below(fit.coeff(12).unwrap(), c12_true, 1e-12, "fit.coeff(12).unwrap() vs c12_true");
     assert!(fit.residual_rms < 1e-12);
 
     // Verify Noll Z_4 also matches Defocus coefficient identically
     let fit_noll = fit_zernike(&samples, 15, ZernikeConvention::Noll, true).expect("Noll fit");
-    assert!((fit_noll.coeff(4).unwrap() - c4_true).abs() < 1e-12);
-    assert!((fit_noll.coeff(11).unwrap() - c12_true).abs() < 1e-12);
+    assert_abs_below(fit_noll.coeff(4).unwrap(), c4_true, 1e-12, "fit_noll.coeff(4).unwrap() vs c4_true");
+    assert_abs_below(fit_noll.coeff(11).unwrap(), c12_true, 1e-12, "fit_noll.coeff(11).unwrap() vs c12_true");
 
     let s_mar = marechal_strehl(fit.rms_wfe_fit);
     let wfe_true_waves = (c4_true * c4_true + c7_true * c7_true + c12_true * c12_true).sqrt();
     let expected_s = (-(2.0 * std::f64::consts::PI * wfe_true_waves).powi(2)).exp();
-    assert!((s_mar - expected_s).abs() < 1e-12, "Strehl {s_mar} vs analytical {expected_s}");
+    assert_abs_below(s_mar, expected_s, 1e-12, "Strehl vs analytical");
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn fft_mtf_matches_diffraction_limit_and_cutoff() {
     let res = compute_mtf(opts, |_, _| 0.0).expect("DL MTF");
     let expected_cutoff = 1.0 / (opts.wavelength_m * opts.f_number);
     assert_rel_below(res.cutoff_cycles_per_m, expected_cutoff, 1e-12, "diffraction cutoff frequency");
-    assert!((res.strehl_psf - 1.0).abs() < 1e-10);
+    assert_abs_below(res.strehl_psf, 1.0, 1e-10, "res.strehl_psf");
 
     let mut max_err = 0.0_f64;
     for (u, (ms, mt)) in

@@ -134,9 +134,11 @@ fn ancf_hexa_3843_rotated_mesh() {
     let expect = apply(&q, aligned);
     let size = aligned.iter().map(|v| v * v).sum::<f64>().sqrt();
     for k in 0..3 {
-        assert!(
-            (rotated[k] - expect[k]).abs() < 2e-3 * size,
-            "rotated bar: tip displacement {rotated:?} vs R·(aligned) {expect:?}, component {k}"
+        assert_abs_below(
+            rotated[k],
+            expect[k],
+            2e-3 * size,
+            &format!("rotated bar: tip displacement {rotated:?} vs R·(aligned) {expect:?}, component {k}"),
         );
     }
 }

@@ -69,7 +69,7 @@ fn beam_sleeve_carries_the_weight_of_a_balanced_beam() {
     let mean = tail.iter().sum::<f64>() / tail.len() as f64;
     assert_rel_below(mean, weight, 0.01, "sleeve force |F| (mean of the last 0.1 s) vs m·g");
     assert!(fx.abs() < 1e-3 * weight && fy.abs() < 1e-3 * weight, "horizontal sleeve force ({fx}, {fy}) N");
-    assert!(ty.abs() < 1e-3 * weight, "sleeve moment Ty = {ty} N·m of a beam balanced on its centre");
+    assert_abs_below(ty, 0.0, 1e-3 * weight, "sleeve moment Ty of a beam balanced on its centre [N·m]");
 }
 
 #[test]
@@ -145,6 +145,6 @@ fn beam_sleeve_nonlinear_static_reaction_is_mesh_independent() {
         let ty = last(&r, "Sleeve", "reaction Ty");
         assert_rel_below(f_mag, weight, 1e-3, &format!("h = {h}: sleeve |F| vs m·g"));
         assert!(fx.abs() < 1e-3 * weight && fy.abs() < 1e-3 * weight, "h = {h}: horizontal force ({fx}, {fy}) N");
-        assert!(ty.abs() < 1e-3 * weight, "h = {h}: sleeve moment Ty = {ty} N·m");
+        assert_abs_below(ty, 0.0, 1e-3 * weight, &format!("h = {h}: sleeve moment Ty [N·m]"));
     }
 }

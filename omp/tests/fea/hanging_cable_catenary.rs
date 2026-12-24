@@ -98,10 +98,14 @@ fn hanging_cable_catenary() {
         let xf = p0[0] + last(&r, "Cable", &format!("{name} displacement x"));
         let zf = p0[2] + last(&r, "Cable", &format!("{name} displacement z"));
         let z_ref = z_cat(xf);
-        assert!(
-            (zf - z_ref).abs() < 0.005 * exact_sag,
-            "probe {name} at x={xf:.5} m: z={zf:.5} m vs catenary {z_ref:.5} m (err {:.3} % of sag)",
-            100.0 * (zf - z_ref).abs() / exact_sag
+        assert_abs_below(
+            zf,
+            z_ref,
+            0.005 * exact_sag,
+            &format!(
+                "probe {name} at x={xf:.5} m: z vs catenary [m] (err {:.3} % of sag)",
+                100.0 * (zf - z_ref).abs() / exact_sag
+            ),
         );
     }
 }

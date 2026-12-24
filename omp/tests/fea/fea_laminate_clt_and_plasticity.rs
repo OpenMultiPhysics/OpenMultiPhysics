@@ -261,14 +261,14 @@ fn chrono_shell_j2_plasticity_return_mapping() {
         assert!(!yld_el, "{name} elastic: unexpected yielding");
         assert_eq!(eqp_el, 0.0, "{name} elastic: eq_p = {eqp_el}, expected 0.0");
         assert_rel_below(st_el[0], n11_el_exact, 1e-10, &format!("{name} elastic N11"));
-        assert!(st_el[1].abs() < 1e-6 * n11_el_exact, "{name} elastic N22: got {:.6e}, expected 0", st_el[1]);
+        assert_abs_below(st_el[1], 0.0, 1e-6 * n11_el_exact, &format!("{name} elastic N22 (expected 0)"));
 
         // Plastic uniaxial check
         let (yld_pl, st_pl, eqp_pl) = shell_plasticity_eval(kind, e, nu, sigma_y, h_mod, thickness, 0.0, strain_pl)
             .expect("plastic shell_plasticity_eval");
         assert!(yld_pl, "{name} plastic: expected yielding at eps11 = 3*eps_y");
         assert_rel_below(st_pl[0], n11_pl_exact, 1e-6, &format!("{name} plastic N11"));
-        assert!(st_pl[1].abs() < 1e-6 * n11_pl_exact, "{name} plastic N22: got {:.6e}, expected ~0", st_pl[1]);
+        assert_abs_below(st_pl[1], 0.0, 1e-6 * n11_pl_exact, &format!("{name} plastic N22 (expected ~0)"));
         assert_rel_below(eqp_pl, eq_p_exact, 1e-6, &format!("{name} plastic eq_p"));
 
         // 90-degree rotated ply check: uniaxial loading along axis 2 gives identical N22 and eq_p
@@ -289,12 +289,12 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
     let qi = parse_stackup_notation("[0/45/-45/90]s", 0.125e-3, &cf).expect("parse [0/45/-45/90]s");
     let qi_angles: Vec<f64> = qi.effective_layers().iter().map(|l| l.angle_deg).collect();
     assert_eq!(qi_angles, vec![0.0, 45.0, -45.0, 90.0, 90.0, -45.0, 45.0, 0.0], "unexpected expanded ply angles");
-    assert!((qi.total_thickness() - 1.0e-3).abs() < 1e-15, "total thickness {} vs 1e-3", qi.total_thickness());
+    assert_abs_below(qi.total_thickness(), 1.0e-3, 1e-15, "total thickness [m]");
     let qi_abd = compute_abd(&qi).expect("QI ABD");
     assert_rel_below(qi_abd.ex, qi_abd.ey, 1e-12, "quasi-isotropic Ex vs Ey");
     for i in 0..3 {
         for j in 0..3 {
-            assert!(qi_abd.b[i][j].abs() < 1e-9, "symmetric layup B[{i}][{j}] = {} != 0", qi_abd.b[i][j]);
+            assert_abs_below(qi_abd.b[i][j], 0.0, 1e-9, &format!("symmetric layup B[{i}][{j}] (expected 0)"));
         }
     }
 
@@ -357,32 +357,28 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
     // 3. Failure envelopes on AS4/3501-6: Tsai-Wu, Hashin, Puck, Max Stress, Max Strain
     // 3a. Exact longitudinal tensile limit (sigma_1 = Xt => FI = 1, RF = 1 across all 5 criteria)
     let rep_xt = evaluate_ply_failure([cf.xt, 0.0, 0.0], [cf.xt / cf.e1, 0.0, 0.0], &cf);
-    assert!((rep_xt.tsai_wu.fi - 1.0).abs() < 1e-12, "Tsai-Wu FI(Xt)={}", rep_xt.tsai_wu.fi);
-    assert!((rep_xt.tsai_wu.strength_ratio - 1.0).abs() < 1e-12);
-    assert!((rep_xt.hashin.fiber_tension - 1.0).abs() < 1e-12);
-    assert!((rep_xt.puck.fiber_failure - 1.0).abs() < 1e-12);
-    assert!((rep_xt.max_stress.reserve_factor - 1.0).abs() < 1e-12);
-    assert!((rep_xt.max_strain.reserve_factor - 1.0).abs() < 1e-12);
+    assert_abs_below(rep_xt.tsai_wu.fi, 1.0, 1e-12, "Tsai-Wu FI(Xt)");
+    assert_abs_below(rep_xt.tsai_wu.strength_ratio, 1.0, 1e-12, "rep_xt.tsai_wu.strength_ratio");
+    assert_abs_below(rep_xt.hashin.fiber_tension, 1.0, 1e-12, "rep_xt.hashin.fiber_tension");
+    assert_abs_below(rep_xt.puck.fiber_failure, 1.0, 1e-12, "rep_xt.puck.fiber_failure");
+    assert_abs_below(rep_xt.max_stress.reserve_factor, 1.0, 1e-12, "rep_xt.max_stress.reserve_factor");
+    assert_abs_below(rep_xt.max_strain.reserve_factor, 1.0, 1e-12, "rep_xt.max_strain.reserve_factor");
 
     // 3b. Half transverse tension (sigma_2 = 0.5 * Yt => RF = 2.0 across all 5 criteria, Puck Mode A)
     let rep_yt = evaluate_ply_failure([0.0, 0.5 * cf.yt, 0.0], [0.0, 0.5 * cf.yt / cf.e2, 0.0], &cf);
-    assert!(
-        (rep_yt.tsai_wu.strength_ratio - 2.0).abs() < 1e-12,
-        "Tsai-Wu SR(0.5 Yt)={}",
-        rep_yt.tsai_wu.strength_ratio
-    );
-    assert!((rep_yt.hashin.reserve_factor - 2.0).abs() < 1e-12, "Hashin RF(0.5 Yt)={}", rep_yt.hashin.reserve_factor);
+    assert_abs_below(rep_yt.tsai_wu.strength_ratio, 2.0, 1e-12, "Tsai-Wu SR(0.5 Yt)");
+    assert_abs_below(rep_yt.hashin.reserve_factor, 2.0, 1e-12, "Hashin RF(0.5 Yt)");
     assert_eq!(rep_yt.puck.iff_mode, PuckIffMode::ModeA);
-    assert!((rep_yt.puck.reserve_factor - 2.0).abs() < 1e-12, "Puck RF(0.5 Yt)={}", rep_yt.puck.reserve_factor);
-    assert!((rep_yt.max_stress.reserve_factor - 2.0).abs() < 1e-12);
-    assert!((rep_yt.max_strain.reserve_factor - 2.0).abs() < 1e-12);
+    assert_abs_below(rep_yt.puck.reserve_factor, 2.0, 1e-12, "Puck RF(0.5 Yt)");
+    assert_abs_below(rep_yt.max_stress.reserve_factor, 2.0, 1e-12, "rep_yt.max_stress.reserve_factor");
+    assert_abs_below(rep_yt.max_strain.reserve_factor, 2.0, 1e-12, "rep_yt.max_strain.reserve_factor");
 
     // 3c. Transverse compression limit (sigma_2 = -Yc => Puck Mode C wedge fracture + FI = 1)
     let rep_yc = evaluate_ply_failure([0.0, -cf.yc, 0.0], [0.0, -cf.yc / cf.e2, 0.0], &cf);
-    assert!((rep_yc.tsai_wu.fi - 1.0).abs() < 1e-12);
-    assert!((rep_yc.hashin.matrix_compression - 1.0).abs() < 1e-12);
+    assert_abs_below(rep_yc.tsai_wu.fi, 1.0, 1e-12, "rep_yc.tsai_wu.fi");
+    assert_abs_below(rep_yc.hashin.matrix_compression, 1.0, 1e-12, "rep_yc.hashin.matrix_compression");
     assert_eq!(rep_yc.puck.iff_mode, PuckIffMode::ModeC);
-    assert!((rep_yc.puck.iff_exposure - 1.0).abs() < 1e-12);
+    assert_abs_below(rep_yc.puck.iff_exposure, 1.0, 1e-12, "rep_yc.puck.iff_exposure");
     assert!(
         rep_yc.puck.fracture_angle_deg > 45.0 && rep_yc.puck.fracture_angle_deg < 65.0,
         "Puck Mode C fracture angle {} deg out of expected (45, 65) deg",
@@ -391,11 +387,11 @@ fn clt_nafems_r0031_abd_and_failure_envelopes() {
 
     // 3d. Half pure shear (tau_12 = 0.5 * S12 => RF = 2.0 across all 5 criteria)
     let rep_s = evaluate_ply_failure([0.0, 0.0, 0.5 * cf.s12], [0.0, 0.0, 0.5 * cf.s12 / cf.g12], &cf);
-    assert!((rep_s.tsai_wu.strength_ratio - 2.0).abs() < 1e-12);
-    assert!((rep_s.hashin.reserve_factor - 2.0).abs() < 1e-12);
-    assert!((rep_s.puck.reserve_factor - 2.0).abs() < 1e-12);
-    assert!((rep_s.max_stress.reserve_factor - 2.0).abs() < 1e-12);
-    assert!((rep_s.max_strain.reserve_factor - 2.0).abs() < 1e-12);
+    assert_abs_below(rep_s.tsai_wu.strength_ratio, 2.0, 1e-12, "rep_s.tsai_wu.strength_ratio");
+    assert_abs_below(rep_s.hashin.reserve_factor, 2.0, 1e-12, "rep_s.hashin.reserve_factor");
+    assert_abs_below(rep_s.puck.reserve_factor, 2.0, 1e-12, "rep_s.puck.reserve_factor");
+    assert_abs_below(rep_s.max_stress.reserve_factor, 2.0, 1e-12, "rep_s.max_stress.reserve_factor");
+    assert_abs_below(rep_s.max_strain.reserve_factor, 2.0, 1e-12, "rep_s.max_strain.reserve_factor");
 
     // 3e. First-ply failure scaling homogeneity across all 5 criteria
     let cp_layup = parse_stackup_notation("[0/90]s", 0.25e-3, &cf).expect("parse [0/90]s");

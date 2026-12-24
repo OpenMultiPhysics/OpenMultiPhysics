@@ -32,7 +32,7 @@
 //! * J. Goldak, A. Chakravarti, M. Bibby, "A new finite element model for welding heat sources",
 //!   *Metallurgical Transactions B* 15B:299–305, 1984.
 
-use crate::common::{assert_rel_below, measure, rel};
+use crate::common::{assert_abs_below, assert_rel_below, measure, rel};
 use omp::am::weld_birth::{
     WeldBirthSolver, WeldHeatSource, WeldMaterial, WeldMesh3d, WeldProcessConfig,
 };
@@ -132,12 +132,7 @@ fn weld_birth_is_stress_free_on_prestrained_substrate_and_at_birth_temperature()
         base_elems.iter().map(|&e| res.vm_stress_elem_pa[e]).sum::<f64>() / base_elems.len() as f64;
     let e_room = mat.young(293.15);
     measure("base_prestress_vm", base_mean_vm, e_room * eps0);
-    assert!(
-        (base_mean_vm / (e_room * eps0) - 1.0).abs() < 1e-6,
-        "expected base plate pre-stress near E*eps0 = {:.2} MPa, got {:.2} MPa",
-        1e-6 * e_room * eps0,
-        1e-6 * base_mean_vm
-    );
+    assert_abs_below(base_mean_vm / (e_room * eps0), 1.0, 1e-6, "base plate pre-stress ratio to E*eps0");
 
     // Every newly born bead element must be stress-free (relative to 100 MPa base pre-stress) and have zero plastic strain.
     for &e in &bead_elems {
@@ -284,11 +279,7 @@ fn weld_birth_deposited_energy_per_unit_length_matches_eta_p_over_v() {
     assert_rel_below(res.path_length_m, path_len, 1e-12, "path_length_m");
     let e_per_len = res.energy_input_j / res.path_length_m;
     assert_rel_below(e_per_len, expected_e_per_len, 1e-6, "deposited energy per unit length [J/m] vs eta*P/v");
-    assert!(
-        res.energy_loss_j.abs() < 1e-9,
-        "expected zero heat loss under adiabatic BCs, got {:.3e} J",
-        res.energy_loss_j
-    );
+    assert_abs_below(res.energy_loss_j, 0.0, 1e-9, "heat loss under adiabatic BCs [J]");
     assert!(
         res.energy_balance_rel_err < 1e-3,
         "thermal first-law balance residual {:.3e} >= 1e-3 (E_in={:.2} J, E_stored={:.2} J)",

@@ -14,7 +14,7 @@
 //!   with these inputs); the comparison against the published Taylor-bar experiments is in
 //!   `taylor_bar_published_data.rs`.
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use omp::impact::crush::{
     CrashSledConfig, TaylorImpactConfig, simulate_crash_tube_impact, simulate_taylor_anvil_impact,
 };
@@ -51,16 +51,8 @@ fn taylor_anvil_calibration_and_abramowicz_jones_crush_energy() {
     // Regression pins of this solver's strain-history-averaged adiabatic Johnson-Cook 1D Taylor (1948) ODE for Cu at
     // V0 = 150 m/s: Lf/L0 ~ 0.7335, Df/D0 ~ 1.5318. They are not published data; the experiments are compared in
     // `taylor_bar_published_data.rs`.
-    assert!(
-        (t_res.length_ratio_lf_l0 - 0.7335).abs() < 0.005,
-        "unexpected Cu 150 m/s Taylor ratio {}",
-        t_res.length_ratio_lf_l0
-    );
-    assert!(
-        (t_res.mushroom_diameter_ratio - 1.5318).abs() < 0.005,
-        "unexpected Cu 150 m/s mushroom ratio {}",
-        t_res.mushroom_diameter_ratio
-    );
+    assert_abs_below(t_res.length_ratio_lf_l0, 0.7335, 0.005, "unexpected Cu 150 m/s Taylor ratio");
+    assert_abs_below(t_res.mushroom_diameter_ratio, 1.5318, 0.005, "unexpected Cu 150 m/s mushroom ratio");
     assert!(t_res.energy_balance_rel_err < 1e-5, "energy_err={}", t_res.energy_balance_rel_err);
 
     // Check physical low-velocity limit (Df/D0 -> 1 as v -> 0) and strict monotonic scaling with velocity
@@ -78,7 +70,7 @@ fn taylor_anvil_calibration_and_abramowicz_jones_crush_energy() {
         t_250.mushroom_diameter_ratio > t_res.mushroom_diameter_ratio
             && t_res.mushroom_diameter_ratio > t_low.mushroom_diameter_ratio
     );
-    assert!((t_250.length_ratio_lf_l0 - 0.5109).abs() < 0.005, "250 m/s Lf/L0={}", t_250.length_ratio_lf_l0);
+    assert_abs_below(t_250.length_ratio_lf_l0, 0.5109, 0.005, "250 m/s Lf/L0");
 
     // Abramowicz-Jones EV crash tube impact (Al 6061-T6 square box)
     let cfg = CrashSledConfig::default();
@@ -90,9 +82,9 @@ fn taylor_anvil_calibration_and_abramowicz_jones_crush_energy() {
     let (a_jc, b_jc, n_jc) = (324.0e6_f64, 114.0e6_f64, 0.42_f64);
     let (c_side, t_wall) = (0.080_f64, 0.0025_f64);
     let sigma_0 = 0.5 * (a_jc + (a_jc + b_jc * 0.25_f64.powf(n_jc)));
-    assert!((sigma_0 - 355.843e6).abs() < 2.0e3, "sigma_0 = {sigma_0} vs 355.843e6 Pa");
+    assert_abs_below(sigma_0, 355.843e6, 2.0e3, "sigma_0");
     let expected_pm = 13.055 * sigma_0 * t_wall * t_wall * (c_side / t_wall).cbrt();
-    assert!((expected_pm - 92_178.9).abs() < 1.0, "hand value {expected_pm} vs 92 178.9 N");
+    assert_abs_below(expected_pm, 92_178.9, 1.0, "hand value vs 92 178.9 N");
     assert_rel_below(res.static_mean_force_n, expected_pm, 1e-6, "A-J mean force vs closed form");
 
     // Sled kinetic energy 0.5 * 350 kg * (15.5 m/s)^2 and specific energy absorption E_abs / (rho * A * stroke) with

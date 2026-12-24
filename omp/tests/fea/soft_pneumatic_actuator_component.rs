@@ -17,7 +17,7 @@
 //! the incompressible neo-Hookean wall) `= 2.0856e-3 N m^2`, giving `kappa(2 kPa) = 0.9494 1/m` before the
 //! neo-Hookean softening (the nonlinear solve gives 0.95273 1/m, 0.36 % higher).
 
-use crate::common::assert_rel_below;
+use crate::common::{assert_abs_below, assert_rel_below};
 use crate::support::{channel, curve, metric, single_comp_project};
 use omp::model::Value;
 use omp::soft::cavity_link::{PNEU_MODES, PneumaticCavityDriver, SOFT_PNEUMATIC, defs, run_standalone, validate};
@@ -84,7 +84,12 @@ fn soft_pneumatic_actuator_and_coupled_cavity_driver() {
         let err =
             ((st.abs_pressure_pa * st.cavity_volume_m3) / (st.gas_mass_kg * act.r_gas * st.temperature_k) - 1.0).abs();
         assert!(err < 1e-10, "step ideal-gas residual {err:.3e}");
-        assert!((drv.shell_follower_traction() - st.gauge_pressure_pa).abs() < 1e-12);
+        assert_abs_below(
+            drv.shell_follower_traction(),
+            st.gauge_pressure_pa,
+            1e-12,
+            "drv.shell_follower_traction() vs st.gauge_pressure_pa",
+        );
     }
     let m_expected = m0 + mdot * 0.5;
     assert_rel_below(drv.state.gas_mass_kg, m_expected, 1e-12, "gas mass conservation error");
@@ -136,13 +141,13 @@ fn pneumatic_curvature_matches_independent_moment_balance() {
         assert_rel_below(eq.tip_angle_rad, theta, 1e-4, "tip angle vs kappa L");
         // Constant-curvature arc tip position (x, y) = (sin(theta) / kappa, (1 - cos(theta)) / kappa).
         let (x_tip, y_tip) = (theta.sin() / k_ref, (1.0 - theta.cos()) / k_ref);
-        assert!((eq.tip_pos_m[0] - x_tip).abs() < 1e-6, "tip x {} vs {x_tip}", eq.tip_pos_m[0]);
-        assert!((eq.tip_pos_m[1] - y_tip).abs() < 1e-6, "tip y {} vs {y_tip}", eq.tip_pos_m[1]);
+        assert_abs_below(eq.tip_pos_m[0], x_tip, 1e-6, "tip x");
+        assert_abs_below(eq.tip_pos_m[1], y_tip, 1e-6, "tip y");
     }
     // Linear regime closed form: kappa = P A e / EI_eff, EI_eff = EI + 4 mu b t (y0^2 + t^2 / 12) = 2.0856e-3 N m^2;
     // the neo-Hookean softening raises the 2 kPa curvature above the linear value by 0.36 %, so 0.5 % bounds it.
     let ei_eff = 1.5e-4 + 4.0 * 150.0e3 * 0.020 * 0.0025 * (0.008_f64.powi(2) + 0.0025_f64.powi(2) / 12.0);
-    assert!((ei_eff - 2.0856e-3).abs() < 1e-6, "EI_eff = {ei_eff}");
+    assert_abs_below(ei_eff, 2.0856e-3, 1e-6, "EI_eff");
     let k_lin = 2_000.0 * 1.8e-4 * 0.0055 / ei_eff;
     let k_model = act.solve_equilibrium(2_000.0).unwrap().curvature_inv_m;
     assert_rel_below(k_model, k_lin, 5e-3, "linear closed form vs model");
@@ -254,6 +259,7 @@ mod merged_pneumatic_charging {
     // against the Auricchio-Taylor closed form and the Clausius-Clapeyron plateaus of the default medical parameter set,
     // vascular stent COF/RRF (ordering only), and Womersley Poiseuille limit.
 
+    use crate::common::assert_abs_below;
     use num_complex::Complex64;
     use omp::soft::nitinol::{NitinolParams, NitinolStent, simulate_uniaxial_cycle};
     use omp::soft::pneumatic_cavity::PneumaticBendingActuator;
@@ -272,7 +278,7 @@ mod merged_pneumatic_charging {
             assert!(eq.blocked_force_n > 0.0);
             // Ideal gas identity check
             let residual = (eq.abs_pressure_pa * eq.cavity_volume_m3) - eq.gas_mass_kg * act.r_gas * act.temperature_k;
-            assert!(residual.abs() < 1e-10);
+            assert_abs_below(residual, 0.0, 1e-10, "|residual|");
             prev_k = eq.curvature_inv_m;
             prev_v = eq.cavity_volume_m3;
         }
@@ -281,7 +287,7 @@ mod merged_pneumatic_charging {
         // Cavity nearly doubles in volume (18 -> 36 cm^3) as it bends, raising pneumatic RC time constant;
         // by t = 2.5 s it settles cleanly at supply gauge pressure 60 kPa while conserving P_cav * V = m * R * T.
         let p_final = *trace.gauge_pressure_pa.last().unwrap();
-        assert!((p_final - 60_000.0).abs() < 50.0, "expected charging convergence to 60 kPa, got {p_final}");
+        assert_abs_below(p_final, 60_000.0, 50.0, "charging convergence to 60 kPa");
         for ((&pg, &vc), &m) in
             trace.gauge_pressure_pa.iter().zip(trace.cavity_volume_m3.iter()).zip(trace.gas_mass_kg.iter())
         {

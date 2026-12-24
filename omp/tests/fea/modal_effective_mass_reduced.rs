@@ -20,10 +20,11 @@ fn modal_effective_mass_reduced() {
         assert_rel_below(rr.modes[k].freq, rf.modes[k].freq, 0.02, &format!("mode {}", k + 1));
         for j in 0..3 {
             let (a, b) = (rr.modes[k].eff_mass[j], rf.modes[k].eff_mass[j]);
-            assert!(
-                (a - b).abs() < 0.02 * mass,
-                "mode {} axis {j}: effective mass {a:.3} (reduced) vs {b:.3} kg (full)",
-                k + 1
+            assert_abs_below(
+                a,
+                b,
+                0.02 * mass,
+                &format!("mode {} axis {j}: effective mass reduced vs full [kg]", k + 1),
             );
         }
     }

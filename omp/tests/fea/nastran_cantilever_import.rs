@@ -70,7 +70,7 @@ fn nastran_cantilever_import() {
     assert_eq!((mat.e, mat.nu, mat.rho), (2e9, 0.0, 1000.0));
     assert_eq!(dm.constraints.len(), 1);
     assert_eq!(dm.constraints[0].nodes.len(), (ny + 1) * (ny + 1));
-    assert!((dm.total_force()[2] + p).abs() < 1e-9);
+    assert_abs_below(dm.total_force()[2] + p, 0.0, 1e-9, "|dm.total_force()[2] + p|");
 
     let size = l / nx as f64;
     let solve = |part: FePart| -> f64 {

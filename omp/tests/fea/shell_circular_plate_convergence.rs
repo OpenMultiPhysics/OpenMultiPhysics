@@ -92,11 +92,11 @@ fn shell_circular_plate_convergence() {
         } else if clamped {
             // Coarse error already below 0.3 %: a second-order ratio cannot be demanded (error floor), but the fine
             // mesh must not be worse than the 0.3 % threshold that selected this branch.
-            assert!(
-                err[2].abs() < 0.003,
-                "{element}: fine-mesh error {:+.5} above 0.3 % (coarse {:+.5})",
+            assert_abs_below(
                 err[2],
-                err[0]
+                0.0,
+                0.003,
+                &format!("{element}: fine-mesh error above 0.3 % (coarse {:+.5})", err[0]),
             );
         }
     }

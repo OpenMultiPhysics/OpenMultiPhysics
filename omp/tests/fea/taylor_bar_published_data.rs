@@ -23,7 +23,7 @@
 //! active and verified against the Johnson & Cook (1983) / Johnson & Holmquist (1988) OFHC copper
 //! measurements alongside the Wilkins & Guinan (1973) dimensionless scaling law and energy balance.
 
-use crate::common::{assert_rel_below, measure};
+use crate::common::{assert_abs_below, assert_rel_below, measure};
 use omp::impact::crush::{TaylorImpactConfig, simulate_taylor_anvil_impact};
 use omp::impact::johnson_cook::JohnsonCookParams;
 
@@ -67,10 +67,11 @@ fn taylor_bar_wilkins_guinan_scaling_and_energy_balance() {
         // only guards against an edit of the stored ratio, it is not an independent check).
         let u_star = cfg.material.rho_kg_m3 * v0 * v0 / (2.0 * res.dynamic_flow_stress_pa);
         let wg_exact = cfg.wilkins_h_frac + (1.0 - cfg.wilkins_h_frac) * (-u_star).exp();
-        assert!(
-            (res.wilkins_length_ratio_lf_l0 - wg_exact).abs() < 1e-12,
-            "V0={v0}: Wilkins-Guinan formula mismatch {} vs {wg_exact}",
-            res.wilkins_length_ratio_lf_l0
+        assert_abs_below(
+            res.wilkins_length_ratio_lf_l0,
+            wg_exact,
+            1e-12,
+            &format!("V0={v0}: Wilkins-Guinan formula mismatch"),
         );
         // 1D Taylor ODE and Wilkins-Guinan closed form agree within 5 % across 130..190 m/s.
         assert_rel_below(res.length_ratio_lf_l0, wg_exact, 0.05, &format!("V0={v0}: Taylor ODE vs Wilkins-Guinan"));

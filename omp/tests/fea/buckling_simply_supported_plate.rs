@@ -89,8 +89,8 @@ fn buckling_simply_supported_plate() {
     );
     assert!(err[1].abs() < err[0].abs() && err[2].abs() < err[1].abs(), "Reissner: error not decreasing ({err:?})");
     assert!(p12 >= 1.8, "Reissner: observed order {p12:.2} below 1.8 (errors {err:?})");
-    assert!(err[2].abs() < 0.01, "Reissner: load factor error {:+.5} at 12.5 mm", err[2]);
+    assert_abs_below(err[2], 0.0, 0.01, "Reissner: load factor error at 12.5 mm");
     let bst = load_factor("BST thin shell (triangle)", 0.0125) / exact - 1.0;
     println!("BST: load factor / {exact:.3} − 1 = {bst:+.5} at 12.5 mm");
-    assert!(bst.abs() < 0.01, "BST: load factor error {bst:+.5} at 12.5 mm");
+    assert_abs_below(bst, 0.0, 0.01, "BST: load factor error at 12.5 mm");
 }

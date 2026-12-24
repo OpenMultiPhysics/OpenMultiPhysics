@@ -697,5 +697,587 @@ fn test_extra() {
         self.assertTrue(vt["channel_notes"])
 
 
+class TestTelemetryDescriptions(unittest.TestCase):
+    def test_load_test_descriptions_and_validate(self) -> None:
+        from omp_dev import telemetry as dev_tel
+
+        descs = dev_tel.load_test_descriptions(dev.REPO_ROOT)
+        self.assertIn("thermal::am_induction_curie_km", descs)
+        self.assertTrue(len(descs["thermal::am_induction_curie_km"]) > 20)
+
+        full_doc, _ = dev_tel.merge_telemetry_records(
+            [
+                {"id": "thermal::am_induction_curie_km", "verdict": "meets", "domain": "Thermal"},
+                {"id": "custom::inline", "verdict": "meets", "description": "Explicit summary."},
+            ],
+            descriptions=descs,
+        )
+        self.assertEqual(dev_tel.validate_telemetry_doc(full_doc), [])
+        self.assertEqual(full_doc["records"][0]["description"], descs["thermal::am_induction_curie_km"])
+        self.assertEqual(full_doc["records"][1]["description"], "Explicit summary.")
+
+        bad_doc = dict(full_doc, records=[{"id": "x::y", "verdict": "meets", "description": "   "}])
+        errs = dev_tel.validate_telemetry_doc(bad_doc)
+        self.assertTrue(any("description" in e for e in errs), errs)
+
+    def test_libtest_parse_thread_correlation_and_stats(self) -> None:
+        from omp_dev import telemetry as dev_tel
+
+        sample_out = "\n".join([
+            "running 3 tests",
+            "test alpha::steady_slab ... ok",
+            "test beta::slow_sweep ... ignored",
+            "test gamma::bad_case ... FAILED",
+            "",
+            "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.42s",
+        ])
+        parsed, lib_sum = dev_tel.parse_libtest_stdout(sample_out)
+        self.assertEqual(
+            parsed,
+            [
+                {"name": "alpha::steady_slab", "status": "ok"},
+                {"name": "beta::slow_sweep", "status": "ignored"},
+                {"name": "gamma::bad_case", "status": "FAILED"},
+            ],
+        )
+        self.assertEqual(lib_sum["passed"], 1)
+        self.assertEqual(lib_sum["failed"], 1)
+        self.assertEqual(lib_sum["ignored"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "thermal"
+            s_sub = sdir
+            s_sub.mkdir()
+            (s_sub / "stdout.log").write_text(sample_out, encoding="utf-8")
+            (s_sub / "meta.json").write_text(
+                json.dumps({
+                    "suite_key": "thermal",
+                    "kind": "integration",
+                    "exit_code": 101,
+                    "wall_time_s": 0.42,
+                    "cpu_user_s": 0.35,
+                    "cpu_system_s": 0.05,
+                    "peak_rss_bytes": 67108864,
+                }),
+                encoding="utf-8",
+            )
+            events = [
+                {
+                    "event": "run",
+                    "schema": dev_tel.SCHEMA_VERSION,
+                    "timestamp_utc_epoch_s": 1,
+                    "suite": "thermal",
+                    "thread": "alpha::steady_slab",
+                    "model": "slab",
+                    "case_idx": 0,
+                    "ok": True,
+                    "description": "Steady 1D conduction slab.",
+                    "problem_size": {"bodies": 2, "nodes": 10, "elements": 8, "dofs": 10, "channels": 2, "samples": 5, "frames": 0},
+                    "timing": {"wall_time_s": 0.12, "solver_wall_time_s": 0.1, "simulated_time_s": 1.0},
+                    "resources": {"peak_rss_bytes": 33554432, "threads": 4},
+                },
+                {
+                    "event": "comparison",
+                    "schema": dev_tel.SCHEMA_VERSION,
+                    "timestamp_utc_epoch_s": 1,
+                    "suite": "thermal",
+                    "thread": "alpha::steady_slab",
+                    "comparison": {
+                        "label": "T_end",
+                        "measured": 100.01,
+                        "reference": 100.0,
+                        "unit": "K",
+                        "abs_error": 0.01,
+                        "rel_error": 1e-4,
+                        "tolerance": {"kind": "rel", "value": 1e-2, "unit": ""},
+                        "verdict": "meets",
+                    },
+                },
+            ]
+            (s_sub / "shard_1_1.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n",
+                encoding="utf-8",
+            )
+            recs, s_info = dev_tel.correlate_suite_directory(s_sub, desc_index={})
+            self.assertIsNotNone(s_info)
+            assert s_info is not None
+            by_id = {r["id"]: r for r in recs}
+            alpha = by_id["thermal::alpha::steady_slab"]
+            self.assertEqual(alpha["verdict"], "meets")
+            self.assertEqual(alpha["category"], "validation")
+            self.assertEqual(alpha["description"], "Steady 1D conduction slab.")
+            self.assertEqual(alpha["comparisons"][0]["label"], "T_end")
+            self.assertEqual(alpha["timing"]["simulated_time_s"], 1.0)
+            self.assertEqual(by_id["thermal::beta::slow_sweep"]["verdict"], "skipped")
+            self.assertEqual(by_id["thermal::gamma::bad_case"]["verdict"], "outside")
+
+            full_doc, summary_doc = dev_tel.merge_telemetry_records(
+                recs,
+                codebase_stats={"domain_descriptors_count": 10},
+                suite_stats={"thermal": s_info},
+                descriptions={},
+            )
+            self.assertEqual(dev_tel.validate_telemetry_doc(full_doc), [])
+            self.assertEqual(full_doc["stats"]["total_tests"], 3)
+            self.assertEqual(full_doc["stats"]["comparisons_count"], 1)
+            self.assertEqual(full_doc["stats"]["max_peak_rss_bytes"], 67108864)
+            self.assertEqual(full_doc["codebase_stats"]["domain_descriptors_count"], 10)
+            self.assertIn("thermal", summary_doc["by_suite"])
+            self.assertIn("Thermal", summary_doc["by_domain"])
+
+    def test_scorecard_count_and_comparison_compaction(self) -> None:
+        from omp_dev import telemetry as dev_tel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s_sub = Path(tmp) / "circuit"
+            s_sub.mkdir()
+            (s_sub / "stdout.log").write_text("test loop_cmp ... ok\n", encoding="utf-8")
+            (s_sub / "meta.json").write_text(
+                json.dumps({"suite_key": "circuit", "kind": "integration", "exit_code": 0, "wall_time_s": 0.1}),
+                encoding="utf-8",
+            )
+            events = [
+                {
+                    "event": "comparison",
+                    "schema": dev_tel.SCHEMA_VERSION,
+                    "timestamp_utc_epoch_s": 1,
+                    "suite": "circuit",
+                    "thread": "loop_cmp",
+                    "comparison": {
+                        "label": "v_node",
+                        "measured": 1.0 + i * 0.001,
+                        "reference": 1.0,
+                        "unit": "V",
+                        "abs_error": i * 0.001,
+                        "rel_error": i * 0.001,
+                        "tolerance": {"kind": "rel", "value": 0.05, "unit": ""},
+                        "verdict": "meets",
+                    },
+                }
+                for i in range(5)
+            ]
+            # Add one outside entry for a distinct label to ensure it's kept
+            events.append({
+                "event": "comparison",
+                "schema": dev_tel.SCHEMA_VERSION,
+                "timestamp_utc_epoch_s": 1,
+                "suite": "circuit",
+                "thread": "loop_cmp",
+                "comparison": {
+                    "label": "i_branch",
+                    "measured": 2.0,
+                    "reference": 1.0,
+                    "unit": "A",
+                    "abs_error": 1.0,
+                    "rel_error": 1.0,
+                    "tolerance": {"kind": "rel", "value": 0.01, "unit": ""},
+                    "verdict": "outside",
+                },
+            })
+            (s_sub / "shard_1_1.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8"
+            )
+            recs, _ = dev_tel.correlate_suite_directory(s_sub, desc_index={})
+            self.assertEqual(len(recs), 1)
+            r = recs[0]
+            self.assertEqual(len(r["comparisons"]), 2)
+            self.assertEqual(r["comparisons_total"], 6)
+            self.assertEqual(r["verdict"], "outside")
+            v_cmp = next(c for c in r["comparisons"] if c["label"] == "v_node")
+            self.assertAlmostEqual(v_cmp["rel_error"], 0.004)
+
+            sc_rec = {
+                "id": "circuit_rc_step_tau",
+                "suite": "scorecard",
+                "domain": "Electrical",
+                "category": "validation",
+                "description": "RC step at tau.",
+                "verdict": "meets",
+                "comparisons": [{"label": "C1", "verdict": "meets"}],
+            }
+            full_doc, _ = dev_tel.merge_telemetry_records(recs + [sc_rec], descriptions={})
+            self.assertEqual(full_doc["stats"]["scorecard_count"], 1)
+            self.assertEqual(full_doc["stats"]["integration_test_count"], 1)
+            self.assertEqual(full_doc["stats"]["unit_test_count"], 0)
+            self.assertEqual(full_doc["stats"]["comparisons_count"], 7)
+
+
+class TestNavigation(unittest.TestCase):
+    SRC = """\
+use std::fmt;
+
+pub const LIMIT: usize = 3;
+
+/// A struct with a "}" in a string and a comment { brace.
+pub struct Widget {
+    name: String, // trailing }
+}
+
+impl Widget {
+    pub fn new() -> Self {
+        let s = "{ not a brace";
+        Widget { name: s.into() }
+    }
+
+    fn helper(&self) -> usize {
+        1
+    }
+}
+
+macro_rules! twice {
+    ($e:expr) => { $e + $e };
+}
+
+pub fn free_fn(x: f64) -> f64 {
+    x * 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn it_works() {
+        assert_eq!(free_fn(1.0), 2.0);
+    }
+}
+"""
+
+    def test_outline_items_ranges_and_test_flag(self) -> None:
+        from omp_dev.navigate import outline_rust_source
+
+        items = outline_rust_source(self.SRC)
+        by_name = {(i["kind"], i["name"]): i for i in items}
+        self.assertEqual((by_name[("struct", "Widget")]["start"], by_name[("struct", "Widget")]["end"]), (6, 8))
+        impl = by_name[("impl", "Widget")]
+        self.assertEqual((impl["start"], impl["end"]), (10, 19))
+        self.assertEqual(by_name[("fn", "new")]["depth"], 1)
+        self.assertEqual((by_name[("fn", "free_fn")]["start"], by_name[("fn", "free_fn")]["end"]), (25, 27))
+        self.assertIn(("const", "LIMIT"), by_name)
+        self.assertIn(("macro_rules", "twice"), by_name)
+        self.assertTrue(by_name[("mod", "tests")]["test"])
+        self.assertTrue(by_name[("fn", "it_works")]["test"])
+        self.assertFalse(by_name[("fn", "free_fn")]["test"])
+
+    def test_outline_min_lines_filters_short_items(self) -> None:
+        from omp_dev.navigate import outline_rust_source
+
+        names = {i["name"] for i in outline_rust_source(self.SRC, min_lines=5)}
+        self.assertIn("Widget", names)
+        self.assertNotIn("free_fn", names)
+
+    def _fixture(self, tmp: Path) -> None:
+        (tmp / "Cargo.toml").write_text('[workspace]\nmembers = ["alpha", "chrono-x"]\n')
+        (tmp / "alpha" / "src").mkdir(parents=True)
+        (tmp / "alpha" / "src" / "lib.rs").write_text(
+            "pub fn clamp_vec_checked(x: f64) -> f64 { x }\npub fn use_it() { clamp_vec_checked(1.0); }\n"
+        )
+        (tmp / "omp-core" / "src").mkdir(parents=True)
+        (tmp / "omp-core" / "src" / "math.rs").write_text("pub fn clamp_vec(v: f64) -> f64 { v }\npub fn unrelated() {}\n")
+
+    def test_symbol_index_definitions_refs_and_helpers(self) -> None:
+        from omp_dev.navigate import build_symbol_index
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            self._fixture(tmp)
+            data = build_symbol_index("clamp_vec_checked", root=tmp)
+            self.assertEqual(data["definition_count"], 1)
+            self.assertEqual(data["definitions"][0]["file"], "alpha/src/lib.rs")
+            self.assertEqual(data["ref_files"], 1)
+            helper_names = {h["name"] for h in data["helpers"]}
+            self.assertIn("clamp_vec", helper_names)
+            self.assertNotIn("unrelated", helper_names)
+
+    def test_closest_kinds_prefers_shared_tokens(self) -> None:
+        from omp_dev.navigate import closest_kinds
+
+        got = closest_kinds("heat_node", ["th_heat_pipe", "el_piezo", "heat_source", "ref_valve"], 2)
+        self.assertEqual(set(got), {"th_heat_pipe", "heat_source"})
+
+    def test_kind_defs_and_card_from_fixture(self) -> None:
+        from omp_dev.navigate import build_kind_card, collect_kind_defs
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "omp-core" / "src").mkdir(parents=True)
+            (tmp / "omp-core" / "src" / "x.rs").write_text(
+                'pub fn def() -> CompDef {\n    CompDef {\n        kind: "x_widget",\n'
+                '        interfaces: vec![interface("p", Domain::Electric, false, Side::Left)],\n'
+                '        params: vec![num("gain", "Gain", "G", "", 1.0)],\n    }\n}\n'
+            )
+            self.assertIn("x_widget", collect_kind_defs(tmp))
+            card = build_kind_card("x_widget", root=tmp)
+            assert card is not None
+            self.assertEqual(card["definition"], "omp-core/src/x.rs:3")
+            self.assertEqual(card["interfaces"], ["p:Electric"])
+            self.assertEqual(card["attributes"], ["gain"])
+            self.assertIsNone(build_kind_card("nope", root=tmp))
+
+    def test_parse_numstat_and_area_summary(self) -> None:
+        from omp_dev.navigate import area_for_file, parse_numstat, summarize_changes
+
+        ns = parse_numstat("3\t1\tomp-core/src/thermal/net.rs\n-\t-\tassets/x.png\n")
+        self.assertEqual(ns["omp-core/src/thermal/net.rs"], (3, 1))
+        self.assertEqual(ns["assets/x.png"], (0, 0))
+        amap = {"rules": [{"prefix": "omp-core/src/thermal/", "tests": ["thermal"], "doc_group": "thermal"}]}
+        self.assertEqual(area_for_file("omp-core/src/thermal/net.rs", amap), "thermal")
+        self.assertEqual(area_for_file("scripts/dev.py", amap), "scripts/")
+        out = summarize_changes(ns, {"scripts/new.py": 10}, amap, {"thermal"})
+        self.assertEqual(out["files"], 3)
+        self.assertEqual(out["added"], 13)
+        self.assertEqual(out["test_modules"], ["thermal"])
+
+
+class TestGeneratedFacts(unittest.TestCase):
+    def test_demo_count_counts_entries_not_files(self) -> None:
+        from omp_dev.facts import count_registered_demos
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "thermal").mkdir()
+            (d / "thermal" / "mod.rs").write_text(
+                'crate::demo_group! {\n    a: "0D", "T", "A", "";\n    @x::b: "0D", "T", "B", "";\n}\n'
+            )
+            (d / "thermal" / "extra_file.rs").write_text("// not counted\n")
+            (d / "expected").mkdir()
+            (d / "expected" / "mod.rs").write_text('z: "x"\n')
+            self.assertEqual(count_registered_demos(d), 2)
+
+    def test_scan_stale_numbers_and_block_skip(self) -> None:
+        from omp_dev.facts import FACTS_BEGIN_MARKER, FACTS_END_MARKER, scan_stale_module_lists, scan_stale_numbers
+
+        facts = {
+            "crates": 18, "crate_list": ["a"], "test_modules": 36, "demos": 745, "mcp_tools": 157,
+            "test_module_list": [f"m{i}" for i in range(36)], "submodules": 3,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            names = ", ".join(f"`m{i}`" for i in range(35))
+            (root / "README.md").write_text(
+                f"Has **151 MCP tools** and 738 built-in\nexamples, 13 Rust crates, 35 test modules.\n"
+                f"{FACTS_BEGIN_MARKER}\n12 Rust crates\n{FACTS_END_MARKER}\nOK 157 MCP tools.\n{names}\n"
+            )
+            stale = scan_stale_numbers(root, facts, ("README.md",))
+            got = {(s["key"], s["old"], s["new"], s["line"]) for s in stale}
+            self.assertIn(("mcp_tools", 151, 157, 1), got)
+            self.assertIn(("demos", 738, 745, 1), got)
+            self.assertIn(("crates", 13, 18, 2), got)
+            self.assertIn(("test_modules", 35, 36, 2), got)
+            self.assertEqual(len(stale), 4)  # block content and the correct 157 are ignored
+            lists = scan_stale_module_lists(root, facts, ("README.md",))
+            self.assertEqual(lists[0]["missing"], ["m35"])
+
+    def test_workspace_members_and_crate_table(self) -> None:
+        from omp_dev.facts import check_crate_table
+        from omp_dev.navigate import workspace_members
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["a", "b"]  # c\ndefault-members = ["a"]\n')
+            self.assertEqual(workspace_members(root), ["a", "b"])
+            miss = check_crate_table(root, {"crate_list": ["a", "b"]}, "| `a/` | x | y |\n")
+            self.assertEqual(miss, ["b"])
+
+    def test_repo_facts_match_architecture_doc(self) -> None:
+        from omp_dev.facts import FACTS_BEGIN_MARKER, collect_facts, render_facts_block
+
+        facts = collect_facts()
+        self.assertGreaterEqual(facts["crates"], 18)
+        arch = (dev.REPO_ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        self.assertIn(FACTS_BEGIN_MARKER, arch)
+        self.assertIn(render_facts_block(facts), arch)
+
+
+class TestAuditLibSubdirs(unittest.TestCase):
+    def _write(self, root: Path, build_list: str, plat_list: str, pkg_list: str | None) -> None:
+        (root / "omp").mkdir(parents=True)
+        (root / "omp-core" / "src").mkdir(parents=True)
+        (root / "scripts").mkdir()
+        (root / "omp" / "build.rs").write_text(f"const LIB_SUBDIRS: [&str; 2] = [{build_list}];\n")
+        (root / "omp-core" / "src" / "platform.rs").write_text(f"pub const LIB_SUBDIRS: &[&str] = &[{plat_list}];\n")
+        if pkg_list is not None:
+            (root / "scripts" / "package.sh").write_text(f"  lib/     shared libraries, one folder per library ({pkg_list}), and gpu/\n")
+
+    def test_agreement_and_mismatch(self) -> None:
+        from omp_dev.audit import audit_lib_subdirs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, '"omp", "chrono"', '"omp", "chrono"', "omp, chrono")
+            self.assertEqual(audit_lib_subdirs(root), ([], []))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, '"omp", "chrono"', '"omp", "chrono", "mkl"', "omp, chrono")
+            errs, _ = audit_lib_subdirs(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("platform.rs", errs[0])
+
+    def test_unparsable_package_sh_is_report_only(self) -> None:
+        from omp_dev.audit import audit_lib_subdirs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, '"omp"', '"omp"', None)
+            (root / "scripts" / "package.sh").write_text("echo nothing\n")
+            errs, warns = audit_lib_subdirs(root)
+            self.assertEqual(errs, [])
+            self.assertEqual(len(warns), 1)
+
+    def test_repo_lib_subdirs_agree(self) -> None:
+        from omp_dev.audit import audit_lib_subdirs
+
+        errs, _ = audit_lib_subdirs()
+        self.assertEqual(errs, [])
+
+
+class TestBuildStatusHelpers(unittest.TestCase):
+    def test_summarize_build_log(self) -> None:
+        from omp_dev.build import summarize_build_log
+
+        log = [
+            "warning: unused variable `x`",
+            "error[E0425]: cannot find value `y`",
+            "error: could not compile `omp` (lib) due to 1 previous error",
+        ]
+        s = summarize_build_log(log)
+        self.assertEqual(s["error_count"], 2)
+        self.assertEqual(s["warning_count"], 1)
+        self.assertTrue(s["status"].startswith("error: could not compile"))
+
+    def test_binary_inventory_flags_newer_source(self) -> None:
+        from omp_dev.build import release_binary_inventory
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "omp" / "src").mkdir(parents=True)
+            (root / "target" / "release").mkdir(parents=True)
+            binp = root / "target" / "release" / "omp-cli"
+            binp.write_text("x")
+            binp.chmod(0o755)
+            src = root / "omp" / "src" / "main.rs"
+            src.write_text("fn main(){}")
+            os.utime(binp, (1000, 1000))
+            os.utime(src, (2000, 2000))
+            inv = {i["name"]: i for i in release_binary_inventory(root, "release", root / "target", now=3000)}
+            self.assertEqual(inv["omp-cli"]["status"], "stale")
+            self.assertEqual(inv["omp-cli"]["newest_source"], "omp/src/main.rs")
+            self.assertEqual(inv["omp-gpu"]["status"], "missing")
+            os.utime(binp, (5000, 5000))
+            inv = {i["name"]: i for i in release_binary_inventory(root, "release", root / "target", now=6000)}
+            self.assertEqual(inv["omp-cli"]["status"], "ok")
+
+    def test_find_bridge_dir_prefers_shared_tree(self) -> None:
+        from omp_dev import build as dev_build
+
+        with tempfile.TemporaryDirectory() as td:
+            troot = Path(td)
+            (troot / "release" / "bridge").mkdir(parents=True)
+            (troot / "release" / "bridge" / "CMakeCache.txt").write_text("")
+            old = dev_build.target_root
+            dev_build.target_root = lambda: troot  # type: ignore[assignment]
+            try:
+                os.environ.pop("OMP_BRIDGE_DIR", None)
+                self.assertEqual(dev_build.find_bridge_dir("release"), troot / "release" / "bridge")
+            finally:
+                dev_build.target_root = old  # type: ignore[assignment]
+
+
+class TestOrphansAndRatchets(unittest.TestCase):
+    def test_orphan_binary_reported_and_symlink_ignored(self) -> None:
+        from omp_dev.build import release_binary_inventory
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = root / "target" / "release"
+            rel.mkdir(parents=True)
+            (root / "omp" / "src").mkdir(parents=True)
+            cli = rel / "omp-cli"
+            cli.write_text("x")
+            cli.chmod(0o755)
+            mcp = rel / "omp-mcp"
+            mcp.write_text("old")
+            mcp.chmod(0o755)
+            (rel / "omp-worker").symlink_to(cli)
+            inv = {i["name"]: i for i in release_binary_inventory(root, "release", root / "target")}
+            self.assertEqual(inv["omp-mcp"]["status"], "orphan")
+            self.assertIn("omp-cli mcp", inv["omp-mcp"]["detail"])
+            self.assertNotIn("omp-worker", inv)
+            self.assertNotIn("omp-server", inv)
+
+    def _ratchet_repo(self, root: Path, size: int) -> None:
+        (root / "scripts").mkdir()
+        (root / "omp-core" / "src").mkdir(parents=True)
+        (root / "omp" / "src").mkdir(parents=True)
+        (root / "scripts" / "size_baseline.json").write_text(json.dumps({"threshold": 10, "files": {"omp-core/src/big.rs": 12}}))
+        (root / "scripts" / "unsafe_baseline.json").write_text(json.dumps({"allowlist": {}, "files": {}}))
+        (root / "scripts" / "layer_baseline.json").write_text(json.dumps({"layers": [{"name": "a", "modules": ["lib", "big"]}], "upward_refs": {}}))
+        (root / "omp-core" / "src" / "lib.rs").write_text("")
+        (root / "omp-core" / "src" / "big.rs").write_text("fn f() {}\n" * size)
+
+    def test_ratchets_report_growth_and_marker_filter(self) -> None:
+        from omp_dev.audit import audit_ratchets, format_ratchet_report
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._ratchet_repo(root, 20)
+            regs = audit_ratchets(root)
+            sizes = [r for r in regs if r["kind"] == "size"]
+            self.assertEqual((sizes[0]["file"], sizes[0]["base"], sizes[0]["now"]), ("omp-core/src/big.rs", 12, 20))
+            marker = root / "marker"
+            marker.write_text("")
+            big = root / "omp-core" / "src" / "big.rs"
+            os.utime(big, (1000, 1000))
+            os.utime(marker, (2000, 2000))
+            self.assertEqual([r for r in audit_ratchets(root, marker=marker) if r["kind"] == "size"], [])
+            os.utime(big, (3000, 3000))
+            self.assertEqual(len([r for r in audit_ratchets(root, marker=marker) if r["kind"] == "size"]), 1)
+            self.assertEqual(len([r for r in audit_ratchets(root, marker=root / "absent") if r["kind"] == "size"]), 1)
+            lines = format_ratchet_report(regs, brief=True)
+            self.assertLessEqual(len(lines), 12)
+            self.assertIn("--write-size-baseline", lines[-1])
+
+    def test_ratchets_clean_is_silent(self) -> None:
+        from omp_dev.audit import audit_ratchets, format_ratchet_report
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._ratchet_repo(root, 11)
+            regs = audit_ratchets(root)
+            self.assertEqual(regs, [])
+            self.assertEqual(format_ratchet_report(regs, brief=True), [])
+
+    def test_brief_caps_lines(self) -> None:
+        from omp_dev.audit import format_ratchet_report
+
+        regs = [{"msg": f"size f{i} 1 -> 2 (+1)"} for i in range(40)]
+        self.assertEqual(len(format_ratchet_report(regs, brief=True)), 12)
+        self.assertEqual(len(format_ratchet_report(regs, brief=False)), 41)
+
+
+class TestCapabilitiesConsumers(unittest.TestCase):
+    def test_render_caps_adapter_reads_the_nested_summary(self) -> None:
+        from omp_dev.telemetry import render_caps_adapter
+
+        entry = {
+            "index": 0,
+            "selected": True,
+            "caps": {"adapter": {"name": "Apple M4 Max", "backend": "Metal", "device_type": "IntegratedGpu"}},
+        }
+        self.assertEqual(render_caps_adapter(entry), ("Apple M4 Max", "Metal", "IntegratedGpu"))
+        self.assertEqual(render_caps_adapter({"name": "flat", "backend": "Vulkan"}), ("flat", "Vulkan", ""))
+        self.assertIsNone(render_caps_adapter({"index": 1, "caps": {}}))
+        self.assertIsNone(render_caps_adapter("not a dict"))
+
+    def test_parse_sparse_backend_json_and_text(self) -> None:
+        from omp_dev.build import parse_sparse_backend
+
+        as_json = json.dumps({"groups": {"sparse_real": {"compiled": "mkl", "active": "faer"}}})
+        self.assertEqual(parse_sparse_backend(as_json), ("mkl", "faer"))
+        text = "Intel oneMKL: not in this build\nSparse / dense linear algebra (omp-sparse-accel): compiled faer, active faer\n"
+        self.assertEqual(parse_sparse_backend(text), ("faer", "faer"))
+        self.assertIsNone(parse_sparse_backend("OpenMultiPhysics 0.7.1\n"))
+        self.assertIsNone(parse_sparse_backend("{not json"))
+
+
 if __name__ == "__main__":
     unittest.main()

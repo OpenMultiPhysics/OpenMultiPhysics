@@ -296,10 +296,23 @@ def cmd_impact(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_docs(args: argparse.Namespace) -> int:
+    from .facts import (
+        FACTS_BEGIN_MARKER,
+        FACTS_END_MARKER,
+        check_crate_table,
+        collect_facts,
+        render_facts_block,
+        scan_stale_module_lists,
+        scan_stale_numbers,
+    )
+
     area_map = load_area_test_map()
     table = generate_architecture_table(area_map)
+    facts = collect_facts()
+    facts_block = render_facts_block(facts)
     if args.print_table:
         print(f"{AREA_MAP_BEGIN_MARKER}\n{table}\n{AREA_MAP_END_MARKER}")
+        print(f"{FACTS_BEGIN_MARKER}\n{facts_block}\n{FACTS_END_MARKER}")
         return 0
 
     if not ARCHITECTURE_MD.is_file():
@@ -315,21 +328,47 @@ def cmd_docs(args: argparse.Namespace) -> int:
         print("\nWrap the Section 4 table in ARCHITECTURE.md with:\n")
         print(f"{AREA_MAP_BEGIN_MARKER}\n{table}\n{AREA_MAP_END_MARKER}")
         return 1
+    assert updated is not None
+    updated2, fstatus = _sync_marked_block(updated, FACTS_BEGIN_MARKER, FACTS_END_MARKER, facts_block)
+    if fstatus in ("missing_markers", "inverted_markers"):
+        fail(f"ARCHITECTURE.md is missing valid {FACTS_BEGIN_MARKER} / {FACTS_END_MARKER} markers.")
+        print(f"\nAdd to Section 2:\n\n{FACTS_BEGIN_MARKER}\n{facts_block}\n{FACTS_END_MARKER}")
+        return 1
+    assert updated2 is not None
+    in_sync = updated2 == doc_text
 
     if args.write:
-        if status == "unchanged":
+        if in_sync:
             ok("ARCHITECTURE.md is already up to date (unchanged).")
         else:
-            assert updated is not None
-            ARCHITECTURE_MD.write_text(updated, encoding="utf-8")
-            ok("Updated ARCHITECTURE.md area->test table from scripts/area_test_map.json.")
-        return 0
+            ARCHITECTURE_MD.write_text(updated2, encoding="utf-8")
+            ok("Updated ARCHITECTURE.md (area->test table, workspace facts block).")
+        doc_text = updated2
+        in_sync = True
+    elif in_sync:
+        ok("ARCHITECTURE.md area->test table and workspace facts block are in sync.")
+    else:
+        fail("ARCHITECTURE.md generated blocks are out of sync (run `python3 scripts/dev.py docs --write`).")
 
-    if status == "unchanged":
-        ok("ARCHITECTURE.md area->test table is in sync with scripts/area_test_map.json.")
-        return 0
-    fail("ARCHITECTURE.md area->test table is out of sync (run `python3 scripts/dev.py docs --write`).")
-    return 1
+    problems = 0 if in_sync else 1
+    missing_rows = check_crate_table(REPO_ROOT, facts, doc_text)
+    for crate in missing_rows:
+        fail(f"ARCHITECTURE.md layout table has no row for workspace crate `{crate}/`")
+    problems += len(missing_rows)
+
+    stale = scan_stale_numbers(REPO_ROOT, facts)
+    for s in stale:
+        fail(f"{s['file']}:{s['line']}: {s['key']} {s['old']} -> {s['new']}   {s['text']}")
+    problems += len(stale)
+    for s in scan_stale_module_lists(REPO_ROOT, facts):
+        fail(f"{s['file']}:{s['line']}: test module list lacks {', '.join(s['missing'])}")
+        problems += 1
+    if not stale and not missing_rows:
+        ok(
+            f"Counts match source: {facts['crates']} crates, {facts['test_modules']} test modules, "
+            f"{facts['demos']} demos, {facts['mcp_tools']} MCP tools."
+        )
+    return 1 if problems else 0
 
 
 # ---------------------------------------------------------------------------

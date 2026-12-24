@@ -11,6 +11,14 @@ from typing import Any
 from .audit import parse_c_header_prototypes, parse_cpp_extern_c_defs, parse_rust_extern_c_fns
 from .common import DEMOS_DIR, REPO_ROOT, TESTS_DIR, _available_demo_domains, available_test_modules, fail
 from .impact import load_area_test_map
+from .navigate import (
+    build_changed_summary,
+    build_kind_card,
+    build_outline,
+    build_symbol_index,
+    closest_kinds,
+    collect_kind_defs,
+)
 
 _DEF_PARAMS_RE = re.compile(r"define_params!\s*\{(.*?)\n\}", re.DOTALL)
 _PARAM_STRUCT_RE = re.compile(r"\bpub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", re.DOTALL)
@@ -18,7 +26,7 @@ _KIND_CONST_RE = re.compile(r'\bpub\s+const\s+[A-Z0-9_]*KIND[A-Z0-9_]*\s*:\s*&st
 _COMPDEF_KIND_RE = re.compile(r'\bkind\s*:\s*"([^"]+)"')
 _CHANNELS_RE = re.compile(r"\bpub\s+const\s+([A-Z0-9_]*CHANNELS[A-Z0-9_]*)\s*:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\];", re.DOTALL)
 _CHAN_PAIR_RE = re.compile(r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*\)')
-_TOOL_ENTRY_RE = re.compile(r'ToolEntry::([a-z_]+)\(\s*"([a-z0-9_]+)"\s*,\s*([A-Za-z0-9_:]+)')
+_TOOL_ENTRY_RE = re.compile(r'(?:ToolEntry|OpEntry)::([a-z_]+)\(\s*"([a-z0-9_]+)"\s*,\s*([A-Za-z0-9_:]+)')
 DOMAIN_DESCRIPTOR_HOOKS: tuple[str, ...] = (
     "validate",
     "specific_help",
@@ -335,20 +343,42 @@ def build_ffi_index(root: Path | None = None, prefix: str = "", max_items: int =
 
 def build_mcp_index(root: Path | None = None) -> dict[str, Any]:
     r = root or REPO_ROOT
-    mcp_dir = r / "omp" / "src" / "mcp"
+    # tool entries are registered in the MCP layer and, for operations shared with the command line, in omp-core
+    sources = [(r / "omp" / "src" / "mcp", ""), (r / "omp-core" / "src" / "ops", "ops/")]
     modules: dict[str, list[dict[str, str]]] = {}
+    cli_only: list[str] = []
+    unlisted: list[str] = []
     total = 0
-    if mcp_dir.is_dir():
-        for rs in sorted(mcp_dir.glob("*.rs")):
+    for src_dir, prefix in sources:
+        if not src_dir.is_dir():
+            continue
+        for rs in sorted(src_dir.glob("*.rs")):
             text = rs.read_text(encoding="utf-8", errors="replace")
-            found = [
-                {"name": m.group(2), "ctor": m.group(1), "effect": m.group(3)}
-                for m in _TOOL_ENTRY_RE.finditer(text)
-            ]
+            cut = text.find("#[cfg(test)]")
+            if cut >= 0:
+                text = text[:cut]
+            hits = list(_TOOL_ENTRY_RE.finditer(text))
+            found = []
+            for i, m in enumerate(hits):
+                # an entry runs to the next one; `.command_line_only()` in it marks an operation that is not a tool
+                body = text[m.end() : hits[i + 1].start() if i + 1 < len(hits) else len(text)]
+                if ".command_line_only()" in body:
+                    cli_only.append(m.group(2))
+                elif ".unlisted()" in body:
+                    # callable by name, but not on the tool list
+                    unlisted.append(m.group(2))
+                else:
+                    found.append({"name": m.group(2), "ctor": m.group(1), "effect": m.group(3)})
             if found:
-                modules[rs.name] = found
+                modules[prefix + rs.name] = found
                 total += len(found)
-    return {"total_tools": total, "module_count": len(modules), "modules": modules}
+    return {
+        "total_tools": total,
+        "module_count": len(modules),
+        "modules": modules,
+        "command_line_operations": sorted(cli_only),
+        "unlisted_operations": sorted(unlisted),
+    }
 
 
 def build_overview_index(root: Path | None = None) -> dict[str, Any]:
@@ -396,6 +426,53 @@ def _print_tsv(data: dict[str, Any]) -> None:
         for tf in data["test_files"]:
             print(f"test_file\t{tf}")
         return
+    if "items" in data and "file" in data:
+        print(f"file\t{data['file']}\t{data['total_lines']}\t(ranges are heuristic)")
+        for it in data["items"]:
+            ind = "  " * it["depth"]
+            flag = "\ttest" if it["test"] else ""
+            print(f"{it['start']}-{it['end']}\t{it['lines']}\t{it['kind']}\t{ind}{it['name']}{flag}")
+        return
+    if "symbol" in data:
+        print(f"symbol\t{data['symbol']}")
+        for d in data["definitions"]:
+            print(f"def\t{d['file']}:{d['line']}\t{d['kind']}")
+        print(f"definitions\t{data['definition_count']}")
+        print(f"ref_files\t{data['ref_files']}")
+        print("helpers")
+        for h in data["helpers"]:
+            print(f"helper\t{h['file']}:{h['line']}\t{h['kind']}\t{h['name']}\t{h['match']}")
+        return
+    if "attributes" in data and "definition" in data:
+        print(f"kind\t{data['kind']}")
+        print(f"owning_domain\t{data['owning_domain'] or '?'}")
+        print(f"definition\t{data['definition']}")
+        print(f"interfaces\t{','.join(data['interfaces'])}")
+        print(f"attributes\t{','.join(data['attributes'])}\t({data['attributes_source']})")
+        for cname, chs in data["channels"].items():
+            print(f"channels\t{cname}\t{','.join(chs)}")
+        for grp, entries in data["touchpoints"].items():
+            for e in entries:
+                print(f"touchpoint\t{grp}\t{e}")
+        for d in data["demos"]:
+            print(f"demo\t{d}")
+        for t in data["tests"]:
+            print(f"test\t{t}")
+        return
+    if "areas" in data and "rebuilds" in data:
+        print(f"changed\tbase={data['base']}\tfiles={data['files']}\t+{data['added']}\t-{data['removed']}")
+        for a in data["areas"]:
+            print(f"area\t{a['area']}\t{a['files']}\t+{a['added']}\t-{a['removed']}\t{','.join(a['tests'])}")
+        print(f"test_modules\t{','.join(data['test_modules'])}")
+        print(f"rebuilds\t{','.join(data['rebuilds'])}")
+        if data["unmapped"]:
+            print(f"unmapped\t{','.join(data['unmapped'][:12])}")
+        return
+    if "unknown_kind" in data:
+        print(f"unknown kind\t{data['unknown_kind']}")
+        for c in data["closest"]:
+            print(f"closest\t{c}")
+        return
     if "hits" in data:
         print(f"kind\t{data['kind']}")
         for grp, entries in data["hits"].items():
@@ -424,6 +501,16 @@ def _print_tsv(data: dict[str, Any]) -> None:
             print(f"{k}\t{v}")
 
 
+def _report_unknown_kind(kind: str, as_json: bool) -> int:
+    names = sorted(collect_kind_defs())
+    data = {"unknown_kind": kind, "closest": closest_kinds(kind, names, 5)}
+    if as_json:
+        print(json.dumps(data, separators=(",", ":")))
+    else:
+        _print_tsv(data)
+    return 1
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     max_items = int(getattr(args, "max_items", 24))
     if args.domain:
@@ -433,6 +520,22 @@ def cmd_index(args: argparse.Namespace) -> int:
             return 1
     elif args.touchpoints:
         data = build_touchpoints_index(args.touchpoints, max_items=max_items)
+        if not data["hits"]:
+            return _report_unknown_kind(args.touchpoints, args.json)
+    elif getattr(args, "kind", None):
+        data = build_kind_card(args.kind, max_items=max_items)
+        if data is None:
+            return _report_unknown_kind(args.kind, args.json)
+    elif getattr(args, "outline", None):
+        try:
+            data = build_outline(args.outline, min_lines=int(getattr(args, "min_lines", 0) or 0))
+        except OSError as exc:
+            fail(f"cannot read {args.outline}: {exc}")
+            return 1
+    elif getattr(args, "symbol", None):
+        data = build_symbol_index(args.symbol, max_items=max_items)
+    elif getattr(args, "changed", False):
+        data = build_changed_summary(getattr(args, "base", None))
     elif args.ffi:
         data = build_ffi_index(max_items=max_items)
     elif args.mcp:

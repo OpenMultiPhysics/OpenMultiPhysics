@@ -118,6 +118,73 @@ def _audit_unregistered_demos(demos_dir: Path | None = None) -> list[str]:
 # Area->test map validation & ARCHITECTURE.md table sync
 # ---------------------------------------------------------------------------
 
+_RUST_LIB_SUBDIRS_RE = re.compile(r"\bLIB_SUBDIRS\s*:[^=]*=\s*&?\[(.*?)\]\s*;", re.DOTALL)
+_PACKAGE_SH_LIST_RE = re.compile(r"one folder per library\s*\(([^)]*)\)")
+
+
+def parse_lib_subdirs_rust(text: str) -> list[str] | None:
+    """Folder names of a Rust `LIB_SUBDIRS` constant, or None when the constant is not found."""
+    m = _RUST_LIB_SUBDIRS_RE.search(_strip_line_comments(text))
+    if not m:
+        return None
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def _strip_line_comments(text: str) -> str:
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def parse_lib_subdirs_package_sh(text: str) -> list[str] | None:
+    """Folder names in the RUN.txt literal of scripts/package.sh ("one folder per library (a, b, c)")."""
+    m = _PACKAGE_SH_LIST_RE.search(text)
+    if not m:
+        return None
+    return [x.strip() for x in m.group(1).split(",") if x.strip()]
+
+
+def audit_lib_subdirs(root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Check that the native-library folder groups agree in omp/build.rs, omp-core/src/platform.rs, scripts/package.sh.
+
+    The two Rust lists are compared strictly (errors). The package.sh list is a prose literal inside the RUN.txt
+    heredoc: a mismatch is an error only when it parses, otherwise a warning (report-only).
+    """
+    r = root or REPO_ROOT
+    errors: list[str] = []
+    warnings: list[str] = []
+    sources = {
+        "omp/build.rs": r / "omp" / "build.rs",
+        "omp-core/src/platform.rs": r / "omp-core" / "src" / "platform.rs",
+    }
+    lists: dict[str, list[str]] = {}
+    for label, path in sources.items():
+        if not path.is_file():
+            errors.append(f"{label} not found; cannot compare LIB_SUBDIRS")
+            continue
+        parsed = parse_lib_subdirs_rust(path.read_text(encoding="utf-8", errors="replace"))
+        if parsed is None:
+            errors.append(f"{label}: LIB_SUBDIRS constant not found")
+        else:
+            lists[label] = parsed
+    pkg = r / "scripts" / "package.sh"
+    if pkg.is_file():
+        parsed_pkg = parse_lib_subdirs_package_sh(pkg.read_text(encoding="utf-8", errors="replace"))
+        if parsed_pkg is None:
+            warnings.append("scripts/package.sh: could not parse the lib/ folder list (report-only); compare by hand")
+        else:
+            lists["scripts/package.sh"] = parsed_pkg
+    else:
+        warnings.append("scripts/package.sh not found; LIB_SUBDIRS not compared with the package script")
+    if len(lists) >= 2:
+        ref_label, ref = next(iter(lists.items()))
+        for label, vals in lists.items():
+            if vals != ref:
+                errors.append(
+                    f"LIB_SUBDIRS differ: {label} = {vals} but {ref_label} = {ref} "
+                    "(keep omp/build.rs, omp-core/src/platform.rs and scripts/package.sh identical)"
+                )
+    return errors, warnings
+
+
 def audit_area_map_and_docs(
     repo_root: Path | None = None,
     area_map_path: Path | None = None,
@@ -375,14 +442,14 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
         "modules": [
             "units", "expr", "hash", "colormap", "platform", "versions",
             "demo_registry", "layout_flow", "geom2d",
-            "comp_types", "exec", "issue", "math", "psd", "result", "scene", "telemetry", "zipio",
+            "comp_types", "exec", "issue", "math", "psd", "result", "scene", "telemetry", "zipio", "dsu", "hostprobe",
         ],
     },
     {
         "name": "schema",
         "modules": [
             "model", "comp", "comp_def", "params", "typed_params",
-            "library", "materials", "migrate", "subassembly", "docs",
+            "library", "materials", "migrate", "subassembly", "docs", "nets",
         ],
     },
     {
@@ -414,8 +481,12 @@ DEFAULT_LAYERS: list[dict[str, Any]] = [
             "assimilate", "attest", "cloud", "diff", "export", "fmu_export", "fmu_import",
             "gltf_export", "hdf5", "html3d", "io", "mechviz", "opt", "pkg", "post",
             "post3d", "recorder", "report", "result_store", "rom", "scope", "scorecard", "scripts", "stream",
-            "thermviz", "topopt", "usd_crate", "usd_import",
+            "thermviz", "topopt", "usd_crate", "usd_import", "capabilities",
         ],
+    },
+    {
+        "name": "ops",
+        "modules": ["ops"],
     },
 ]
 
@@ -917,11 +988,10 @@ DEFAULT_UNSAFE_ALLOWLIST: dict[str, str] = {
     "omp/src/app/view3d.rs": "gpu_ipc",
     "omp/src/app/view3d_gpu.rs": "gpu_ipc",
     "omp-core/src/platform.rs": "os_platform",
-    "omp-core/src/preflight.rs": "os_platform",
-    "omp-core/src/versions.rs": "os_platform",
+    "omp-core/src/hostprobe/host.rs": "os_platform",
+    "omp-core/src/hostprobe/sys.rs": "os_platform",
     "omp-core/src/run.rs": "os_platform",
     "omp-core/src/telemetry.rs": "os_platform",
-    "omp-core/src/exec.rs": "os_platform",
     "omp/src/app/mod.rs": "os_platform",
     "omp/src/entrypoints/mcp.rs": "os_platform",
     "omp/src/entrypoints/stream.rs": "os_platform",
@@ -965,7 +1035,8 @@ def _cfg_test_line_mask(cleaned: str) -> list[bool]:
     return masked
 
 
-def scan_unsafe_usage(repo_root: Path | None = None) -> dict[str, dict[str, Any]]:
+def scan_unsafe_usage(repo_root: Path | None = None, only: set[str] | None = None) -> dict[str, dict[str, Any]]:
+    """Unsafe usage per file under omp-core/src and omp/src; `only` restricts the scan to those repo-relative paths."""
     root = repo_root or REPO_ROOT
     found: dict[str, dict[str, Any]] = {}
     for sub in (root / "omp-core" / "src", root / "omp" / "src"):
@@ -973,6 +1044,8 @@ def scan_unsafe_usage(repo_root: Path | None = None) -> dict[str, dict[str, Any]
             continue
         for rs in sorted(sub.rglob("*.rs")):
             rel = rs.relative_to(root).as_posix()
+            if only is not None and rel not in only:
+                continue
             raw = rs.read_text(encoding="utf-8", errors="replace")
             raw_lines = raw.splitlines()
             cleaned = strip_rust_comments_and_strings(raw, keep_lines=True, strip_chars=True)
@@ -1090,7 +1163,131 @@ def audit_unsafe(
 
 
 # ---------------------------------------------------------------------------
+# Ratchet report (file sizes, layers, unsafe) for a session-end hook
+# ---------------------------------------------------------------------------
+
+RATCHET_ACCEPT_HINT = (
+    "accept deliberate growth with: python3 scripts/dev.py audit --sizes --write-size-baseline | "
+    "--layers --write-baseline | --unsafe --write-unsafe-baseline"
+)
+
+
+def audit_ratchets(
+    repo_root: Path | None = None,
+    marker: Path | None = None,
+    size_baseline_path: Path | None = None,
+    layer_baseline_path: Path | None = None,
+    unsafe_baseline_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Regressions against the three baselines, as dicts (kind, file, base, now, delta, msg), largest first.
+
+    With an existing `marker` file, size and unsafe regressions are reported only for files whose mtime is newer
+    than the marker, and layer regressions only when some omp-core/src file is newer. A missing marker reports all.
+    No baseline file is written.
+    """
+    root = repo_root or REPO_ROOT
+    cutoff: float | None = None
+    if marker is not None and marker.exists():
+        cutoff = marker.stat().st_mtime
+
+    def touched(rel: str) -> bool:
+        if cutoff is None:
+            return True
+        try:
+            return (root / rel).stat().st_mtime > cutoff
+        except OSError:
+            return False
+
+    out: list[dict[str, Any]] = []
+
+    # sizes
+    sbase = size_baseline_path or (root / "scripts" / "size_baseline.json")
+    if sbase.is_file():
+        data = json.loads(sbase.read_text(encoding="utf-8"))
+        threshold = int(data.get("threshold", DEFAULT_SIZE_THRESHOLD))
+        base_files: dict[str, int] = data.get("files", {})
+        for rel, n in scan_rust_file_sizes(root, threshold=threshold).items():
+            b = base_files.get(rel, threshold)
+            if n > b and touched(rel):
+                out.append({"kind": "size", "file": rel, "base": b, "now": n, "delta": n - b,
+                            "msg": f"size {rel} {b} -> {n} (+{n - b})" + ("" if rel in base_files else " [new over threshold]")})
+    else:
+        out.append({"kind": "size", "file": "", "base": 0, "now": 0, "delta": 0, "msg": "size baseline missing"})
+
+    # unsafe
+    ubase = unsafe_baseline_path or (root / "scripts" / "unsafe_baseline.json")
+    if ubase.is_file():
+        data = json.loads(ubase.read_text(encoding="utf-8"))
+        allow = data.get("allowlist", DEFAULT_UNSAFE_ALLOWLIST)
+        bfiles = data.get("files", {})
+        only = None
+        if cutoff is not None:
+            only = {
+                p.relative_to(root).as_posix()
+                for sub in ("omp-core/src", "omp/src")
+                if (root / sub).is_dir()
+                for p in (root / sub).rglob("*.rs")
+                if p.stat().st_mtime > cutoff
+            }
+        for rel, info_d in scan_unsafe_usage(root, only=only).items():
+            if rel not in allow:
+                out.append({"kind": "unsafe", "file": rel, "base": 0, "now": info_d["total"], "delta": info_d["total"],
+                            "msg": f"unsafe {rel} not on the allow-list ({info_d['total']} site(s))"})
+                continue
+            b = int(bfiles.get(rel, {}).get("missing_safety", 0))
+            n = int(info_d["missing_safety"])
+            if n > b:
+                out.append({"kind": "unsafe", "file": rel, "base": b, "now": n, "delta": n - b,
+                            "msg": f"unsafe {rel} sites without // SAFETY: {b} -> {n} (+{n - b})"})
+    else:
+        out.append({"kind": "unsafe", "file": "", "base": 0, "now": 0, "delta": 0, "msg": "unsafe baseline missing"})
+
+    # layers
+    lbase = layer_baseline_path or (root / "scripts" / "layer_baseline.json")
+    core = root / "omp-core" / "src"
+    core_touched = cutoff is None or any(p.stat().st_mtime > cutoff for p in core.rglob("*.rs")) if core.is_dir() else False
+    if lbase.is_file() and core_touched:
+        data = json.loads(lbase.read_text(encoding="utf-8"))
+        brefs: dict[str, int] = data.get("upward_refs", {})
+        cur, unassigned = scan_layer_upward_refs(core, data.get("layers", DEFAULT_LAYERS))
+        for edge, n in cur.items():
+            b = brefs.get(edge, 0)
+            if n > b:
+                out.append({"kind": "layer", "file": edge, "base": b, "now": n, "delta": n - b,
+                            "msg": f"layer {edge} {b} -> {n} (+{n - b})"})
+        for mod in unassigned:
+            out.append({"kind": "layer", "file": mod, "base": 0, "now": 1, "delta": 1,
+                        "msg": f"layer module {mod} has no layer assigned"})
+    elif not lbase.is_file():
+        out.append({"kind": "layer", "file": "", "base": 0, "now": 0, "delta": 0, "msg": "layer baseline missing"})
+
+    out.sort(key=lambda d: (-d["delta"], d["kind"], d["file"]))
+    return out
+
+
+def format_ratchet_report(regs: list[dict[str, Any]], brief: bool) -> list[str]:
+    """Text lines of a ratchet report; brief mode is at most 12 lines including the final accept-hint line."""
+    if not regs:
+        return []
+    lines = [r["msg"] for r in regs]
+    if brief and len(lines) > 11:
+        lines = lines[:10] + [f"... and {len(regs) - 10} more regression(s) (run without --brief)"]
+    lines.append(RATCHET_ACCEPT_HINT)
+    return lines
+
+
+def cmd_audit_ratchets(args: argparse.Namespace) -> int:
+    marker_arg = getattr(args, "touched_since", None)
+    regs = audit_ratchets(marker=Path(marker_arg) if marker_arg else None)
+    lines = format_ratchet_report(regs, bool(getattr(args, "brief", False)))
+    for ln in lines:
+        print(ln)
+    return 1 if regs else 0
+
+
+# ---------------------------------------------------------------------------
 # Commit / staged-file hygiene (also powers .githooks/ shims)
+
 # ---------------------------------------------------------------------------
 
 def _audit_commits(base: str | None) -> tuple[list[str], int]:
@@ -1322,6 +1519,9 @@ def _audit_local_agent_sync(repo_root: Path | None = None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def cmd_audit(args: argparse.Namespace) -> int:
+    if getattr(args, "ratchets", False):
+        return cmd_audit_ratchets(args)
+
     # Direct hook modes: fast, silent on success, minimal output on failure.
     if getattr(args, "staged", False):
         s_errs, s_notes = audit_staged_files()
@@ -1379,6 +1579,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         getattr(args, "quarantine", False),
         getattr(args, "docs", False),
         getattr(args, "unsafe_audit", False),
+        getattr(args, "libs", False),
     )
     run_all = not any(selectors)
     verbose = getattr(args, "verbose", False)
@@ -1447,6 +1648,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
             errors.extend(doc_errs)
         else:
             ok("scripts/area_test_map.json valid and ARCHITECTURE.md table is in sync")
+
+    if run_all or getattr(args, "libs", False):
+        lib_errs, lib_warns = audit_lib_subdirs()
+        for w in lib_warns:
+            warn(w)
+        warnings.extend(lib_warns)
+        if lib_errs:
+            for e in lib_errs:
+                fail(e)
+            errors.extend(lib_errs)
+        else:
+            ok("LIB_SUBDIRS agree across omp/build.rs, omp-core/src/platform.rs and scripts/package.sh")
 
     if run_all or getattr(args, "paths", False):
         missing_paths = audit_paths()

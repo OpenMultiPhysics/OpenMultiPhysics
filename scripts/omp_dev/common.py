@@ -26,6 +26,7 @@ REPO_TOP_DIRS: frozenset[str] = frozenset({
     ".githooks",
     ".github",
     "assets",
+    "benchmarks",
     "cad",
     "cantera",
     "chrono",

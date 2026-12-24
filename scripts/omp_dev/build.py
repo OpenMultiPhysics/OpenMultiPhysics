@@ -34,8 +34,56 @@ _CLASSIC_UNIT_RE = re.compile(r"^.+-([0-9a-f]{16})$")
 # Build-artifact staleness & GPU helper discovery
 # ---------------------------------------------------------------------------
 
+_SPARSE_LINE_RE = re.compile(r"omp-sparse-accel\):\s*compiled\s+(\w+),\s*active\s+(\w+)")
+
+
+def parse_sparse_backend(stdout: str) -> tuple[str, str] | None:
+    """`(compiled, active)` linear-algebra backend from the output of `omp-cli info --json` or of plain `omp-cli info`.
+
+    The JSON form (`groups.sparse_real.compiled` / `.active`) is read first; the text line
+    `Sparse / dense linear algebra (omp-sparse-accel): compiled X, active Y` is the fallback for binaries that
+    predate the JSON report. Returns `None` when neither is present.
+    """
+    text = stdout.strip()
+    if text.startswith("{"):
+        try:
+            grp = json.loads(text).get("groups", {}).get("sparse_real", {})
+            if grp.get("compiled") and grp.get("active"):
+                return str(grp["compiled"]), str(grp["active"])
+        except (ValueError, AttributeError):
+            pass
+    m = _SPARSE_LINE_RE.search(stdout)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def binary_sparse_backend(cli: Path) -> tuple[str, str] | None:
+    """Ask a built `omp-cli` which sparse / dense linear-algebra backend it compiled and runs (30 s limit)."""
+    if not cli.is_file():
+        return None
+    for args in ([str(cli), "info", "--json"], [str(cli), "info"]):
+        try:
+            cp = run_capture(args, timeout=30)
+        except Exception:
+            continue
+        if cp.returncode == 0:
+            found = parse_sparse_backend(cp.stdout)
+            if found:
+                return found
+    return None
+
+
 def find_bridge_dir(profile: str = "release") -> Path | None:
+    """Current C bridge build dir: $OMP_BRIDGE_DIR, the shared <target>/<profile>/bridge, else the newest legacy one.
+
+    Mirrors scripts/bridge_dir.sh (the shared tree is what omp-core/build.rs writes since the bridge dir was shared).
+    """
+    override = os.environ.get("OMP_BRIDGE_DIR")
+    if override and (Path(override) / "CMakeCache.txt").is_file():
+        return Path(override)
     troot = target_root()
+    shared = troot / profile / "bridge"
+    if (shared / "CMakeCache.txt").is_file():
+        return shared
     build_dir = troot / profile / "build"
     if not build_dir.is_dir():
         return None
@@ -147,6 +195,147 @@ def _gpu_helper_specs(
     return specs
 
 
+# Source directories (relative to the repo root) whose Rust files, or the Cargo.toml next to them, change a binary.
+_OMP_GRAPH: tuple[str, ...] = (
+    "omp/src", "omp/Cargo.toml", "omp-core/src", "omp-core/Cargo.toml", "omp-demos/src", "omp-render/src",
+    "omp-ui/src", "omp-sparse-accel/src", "omp-ipc/src", "wbm/src", "cad/src",
+)
+_GPU_GRAPH: tuple[str, ...] = (
+    "omp-gpu/src", "lbm/src", "mpm/src", "vbd/src", "omp-cubecl-rt/src", "omp-ipc/src",
+)
+RELEASE_BINARY_GRAPHS: dict[str, tuple[str, ...]] = {
+    "omp": _OMP_GRAPH,
+    "omp-cli": _OMP_GRAPH,
+    "omp-gpu": _GPU_GRAPH,
+    "omp-lbm": _GPU_GRAPH,
+    "omp-mpm": _GPU_GRAPH,
+    "omp-vbd": _GPU_GRAPH,
+    "omp-shim": ("omp-shim/src", "omp-shim/Cargo.toml"),
+    "omp-gui-shim": ("omp-shim/src", "omp-shim/Cargo.toml"),
+    "omp-web": ("web/src", "web/Cargo.toml", "omp-ui/src"),
+    "wbm": ("wbm/src", "wbm/Cargo.toml", "omp-sparse-accel/src"),
+    "wbm-cli": ("wbm/src", "wbm/Cargo.toml", "omp-sparse-accel/src"),
+}
+# Program names that used to be cargo targets. Since the multicall change `omp-cli` dispatches on the program name or
+# its first argument (`omp-cli mcp`), so a regular file with one of these names is a leftover build.
+ORPHAN_BINARIES: frozenset[str] = frozenset({"omp-mcp", "omp-server", "omp-stream", "omp-worker"})
+ORPHAN_HINT = "orphan: not a cargo target since the multicall change; delete it and run `omp-cli mcp` (or symlink it to omp-cli)"
+_BUILD_HINT_GPU = "python3 scripts/dev.py build --gpu"
+
+
+def newest_file(paths: list[Path], ignore_dirs: set[str] | None = None) -> tuple[float, Path | None]:
+    """Newest regular file under `paths` as (mtime, path); (0.0, None) when nothing exists."""
+    ignore = ignore_dirs or {".git", "target", "__pycache__", "node_modules"}
+    best, best_path = 0.0, None
+    for root in paths:
+        if root.is_file():
+            files = [root]
+        elif root.is_dir():
+            files = []
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in ignore]
+                files.extend(Path(dirpath) / fn for fn in filenames)
+        else:
+            continue
+        for f in files:
+            try:
+                m = f.stat().st_mtime
+            except OSError:
+                continue
+            if m > best:
+                best, best_path = m, f
+    return best, best_path
+
+
+def _human_age(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 90:
+        return f"{int(seconds)} s"
+    if seconds < 5400:
+        return f"{int(seconds / 60)} min"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / 86400:.1f} d"
+
+
+def _is_cargo_executable(p: Path) -> bool:
+    if not p.is_file() or p.suffix in {".d", ".rlib", ".dylib", ".so", ".dll", ".lib", ".pdb", ".rmeta", ".a"}:
+        return False
+    if p.name.startswith("lib"):
+        return False
+    return os.access(p, os.X_OK) or p.suffix == ".exe"
+
+
+def release_binary_inventory(
+    repo_root: Path | None = None,
+    profile: str = "release",
+    troot: Path | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Every executable in target/<profile> with its age and whether a source of its crate graph is newer.
+
+    The comparison is a plain mtime check against the directories in RELEASE_BINARY_GRAPHS; binaries without
+    an entry are listed with `graph: None` and no staleness verdict.
+    """
+    import time
+
+    root = repo_root or REPO_ROOT
+    tdir = (troot if troot is not None else (target_root() if repo_root is None else root / "target")) / profile
+    t_now = now if now is not None else time.time()
+    names: dict[str, Path] = {}
+    if tdir.is_dir():
+        for p in sorted(tdir.iterdir()):
+            if _is_cargo_executable(p):
+                names[p.stem if p.suffix == ".exe" else p.name] = p
+    for known in RELEASE_BINARY_GRAPHS:  # list expected binaries even when missing
+        names.setdefault(known, tdir / exe_name(known))
+    cache: dict[tuple[str, ...], tuple[float, Path | None]] = {}
+    out: list[dict[str, Any]] = []
+    for name in sorted(names):
+        path = names[name]
+        graph = RELEASE_BINARY_GRAPHS.get(name)
+        if name in ORPHAN_BINARIES:
+            if path.is_symlink() or not path.is_file():
+                continue  # a symlink to omp-cli is the supported form; a missing file is expected
+            entry = {"name": name, "path": str(path), "exists": True, "graph": None, "status": "orphan",
+                     "detail": ORPHAN_HINT, "age_s": t_now - path.stat().st_mtime, "newest_source": None}
+            out.append(entry)
+            continue
+        entry: dict[str, Any] = {"name": name, "path": str(path), "exists": path.is_file(), "graph": list(graph) if graph else None}
+        if not path.is_file():
+            entry.update(status="missing", detail="not built", age_s=None, newest_source=None)
+            out.append(entry)
+            continue
+        mtime = path.stat().st_mtime
+        entry["age_s"] = t_now - mtime
+        if graph is None:
+            entry.update(status="unknown", detail="no crate graph known (not in this workspace?)", newest_source=None)
+            out.append(entry)
+            continue
+        if graph not in cache:
+            cache[graph] = newest_file([root / g for g in graph])
+        src_m, src_p = cache[graph]
+        if src_m > mtime and src_p is not None:
+            rel = src_p.relative_to(root).as_posix()
+            entry.update(status="stale", detail=f"{rel} is {_human_age(src_m - mtime)} newer", newest_source=rel)
+        else:
+            entry.update(status="ok", detail="up to date", newest_source=src_p.relative_to(root).as_posix() if src_p else None)
+        out.append(entry)
+    return out
+
+
+def mcp_tools_missing_in_binary(binary: Path, tool_names: list[str]) -> list[str]:
+    """Source tool names whose literal does not occur in the built binary (slow: scans the whole file)."""
+    import mmap
+
+    missing: list[str] = []
+    with binary.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for n in tool_names:
+            if mm.find(n.encode()) == -1:
+                missing.append(n)
+    return missing
+
+
 # ---------------------------------------------------------------------------
 # Subcommand: doctor
 # ---------------------------------------------------------------------------
@@ -254,7 +443,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         record("OpenCASCADE (OMP_OCC_DIR)", "warn", "not set (optional for STEP/IGES import)", hint)
 
-    if sys_name == "Darwin" and machine == "arm64":
+    cli_path = target_root() / "release" / exe_name("omp-cli")
+    cli_entry = next((i for i in release_binary_inventory(REPO_ROOT, "release") if i["name"] == "omp-cli"), None)
+    reported = (
+        binary_sparse_backend(cli_path) if cli_entry is not None and cli_entry["status"] not in ("missing", "stale") else None
+    )
+    if reported is not None:
+        compiled, active = reported
+        expected = "accelerate" if (sys_name == "Darwin" and machine == "arm64") else None
+        if expected is not None and compiled != expected:
+            record("Sparse direct solver (built binary)", "warn", f"compiled {compiled}, active {active}; expected {expected} on this machine", "python3 scripts/dev.py build --omp")
+        elif compiled == "faer" and sys_name != "Darwin" and os.environ.get("MKLROOT"):
+            record("Sparse direct solver (built binary)", "warn", f"compiled {compiled}, active {active}; MKLROOT is set but the build has no MKL", "rebuild omp-core with MKLROOT set (and without OMP_SPARSE_NO_MKL / WBM_NO_MKL)")
+        else:
+            record("Sparse direct solver (built binary)", "ok", f"compiled {compiled}, active {active}")
+    elif sys_name == "Darwin" and machine == "arm64":
         record("Sparse direct solver", "ok", "Apple Accelerate (automatic on Apple Silicon)")
     else:
         mkl = os.environ.get("MKLROOT", "")
@@ -270,37 +473,55 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     b_stale, b_reason = bridge_is_stale("release")
     record("C++ bridge", "warn" if b_stale else "ok", b_reason, "python3 scripts/dev.py build --bridge" if b_stale else "")
 
-    for bin_name, src_dirs, build_hint in [
-        (
-            "omp-cli",
-            [
-                REPO_ROOT / "omp" / "src",
-                REPO_ROOT / "omp-core" / "src",
-                REPO_ROOT / "omp-demos" / "src",
-                REPO_ROOT / "omp-render" / "src",
-                REPO_ROOT / "wbm" / "src",
-                REPO_ROOT / "cad" / "src",
-            ],
-            "python3 scripts/dev.py build --omp",
-        ),
-        (
-            "omp",
-            [
-                REPO_ROOT / "omp" / "src",
-                REPO_ROOT / "omp-core" / "src",
-                REPO_ROOT / "omp-demos" / "src",
-                REPO_ROOT / "omp-render" / "src",
-            ],
-            "python3 scripts/dev.py build --omp --gui",
-        ),
-        *[
-            (binary, src_dirs, "python3 scripts/dev.py build --gpu")
-            for _, binary, src_dirs in _gpu_helper_specs(REPO_ROOT, "release")
-        ],
-    ]:
-        bp = target_root() / "release" / exe_name(bin_name)
-        st, reason = binary_is_stale(bp, src_dirs)
-        record(f"binary {bin_name}", "warn" if st else "ok", reason, build_hint if st else "")
+    for inv in release_binary_inventory(REPO_ROOT, "release"):
+        label = f"binary {inv['name']}"
+        if inv["status"] == "missing":
+            if inv["name"] in ("omp-cli", "omp") or inv["name"] in ("omp-gpu",):
+                record(label, "warn", "not built", "python3 scripts/dev.py build --omp" if inv["name"] != "omp-gpu" else _BUILD_HINT_GPU)
+            continue  # other expected-but-missing binaries are optional
+        age = _human_age(inv["age_s"]) + " old"
+        if inv["status"] == "orphan":
+            record(label, "warn", f"{age}, {inv['detail']}", f"rm target/release/{inv['name']}")
+        elif inv["status"] == "stale":
+            n = inv["name"]
+            if n in ("omp-gpu", "omp-lbm", "omp-mpm", "omp-vbd"):
+                hint = _BUILD_HINT_GPU
+            elif n in ("omp-shim", "omp-gui-shim"):
+                hint = "cargo build --release -p omp-shim"
+            elif n in ("wbm", "wbm-cli"):
+                hint = "cargo build --release -p wbm"
+            elif n == "omp-web":
+                hint = "built separately for the web front end (see web/)"
+            else:
+                hint = "python3 scripts/dev.py build --omp --bins"
+            record(label, "warn", f"{age}, stale: {inv['detail']}", hint)
+        elif inv["status"] == "unknown":
+            record(label, "ok", f"{age}, {inv['detail']}")
+        else:
+            record(label, "ok", f"{age}, {inv['detail']}")
+
+    # MCP server: `omp-cli mcp` (multicall). Compare the source tool set with the built omp-cli.
+    cli_bin = target_root() / "release" / exe_name("omp-cli")
+    if cli_bin.is_file():
+        from .index import build_mcp_index
+
+        names = [t["name"] for mod in build_mcp_index()["modules"].values() for t in mod]
+        mcp_newest, mcp_file = newest_file([REPO_ROOT / "omp" / "src" / "mcp"])
+        if mcp_newest > cli_bin.stat().st_mtime and mcp_file is not None:
+            record(
+                "omp-cli MCP tools",
+                "warn",
+                f"omp-cli is older than {mcp_file.relative_to(REPO_ROOT).as_posix()}; its tool set may differ from the {len(names)} in source",
+                "python3 scripts/dev.py build --omp",
+            )
+        elif os.environ.get("OMP_DOCTOR_DEEP") == "1":
+            miss = mcp_tools_missing_in_binary(cli_bin, names)
+            if miss:
+                record("omp-cli MCP tools", "warn", f"{len(miss)} of {len(names)} source tools not in the binary: {', '.join(miss[:6])}", "python3 scripts/dev.py build --omp")
+            else:
+                record("omp-cli MCP tools", "ok", f"all {len(names)} source tools are in the binary")
+        else:
+            record("omp-cli MCP tools", "ok", f"{len(names)} tools in source, omp-cli newer than omp/src/mcp (set OMP_DOCTOR_DEEP=1 to check the binary itself; slow)")
 
     # 4. Git contributor setup
     if not args.json:
@@ -403,8 +624,61 @@ def cmd_setup(args: argparse.Namespace) -> int:
 # Subcommand: build
 # ---------------------------------------------------------------------------
 
+
+def summarize_build_log(lines: list[str], max_errors: int = 20) -> dict[str, Any]:
+    """Compiler diagnostics of a build log: error lines (capped), error / warning counts and the last status line."""
+    errors = [ln.rstrip() for ln in lines if re.match(r"^\s*error(\[E\d+\])?:", ln)]
+    warnings = [ln for ln in lines if re.match(r"^\s*warning:", ln) and "generated" not in ln]
+    status = ""
+    for ln in reversed(lines):
+        if re.match(r"^\s*(Finished|error: could not compile|error: build failed|\[\d+/\d+\].*FAILED)", ln):
+            status = ln.strip()
+            break
+    return {
+        "errors": errors[:max_errors],
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "status": status,
+    }
+
+
+def make_build_runner(quiet: bool):
+    """Return `run(cmd, dry_run=...)`: streams like run_stream, or with --quiet logs to TEST_OUTPUT/ and prints a summary."""
+    if not quiet:
+        return run_stream
+    import datetime
+    import subprocess
+
+    log_dir = REPO_ROOT / "TEST_OUTPUT"
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_path = log_dir / f"build-{stamp}.log"
+
+    def run(cmd: list[str], dry_run: bool = False, **kw: Any) -> int:
+        if dry_run:
+            return run_stream(cmd, dry_run=True, **kw)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        info(" ".join(cmd) + f"   (quiet, log {log_path})")
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"$ {' '.join(cmd)}\n")
+            fh.flush()
+            proc = subprocess.run(cmd, cwd=str(kw.get("cwd") or REPO_ROOT), stdout=fh, stderr=subprocess.STDOUT)
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        summ = summarize_build_log(lines)
+        for ln in summ["errors"]:
+            fail(ln)
+        msg = f"exit {proc.returncode}, {summ['error_count']} error(s), {summ['warning_count']} warning(s)"
+        if summ["status"]:
+            msg += f"; {summ['status']}"
+        (ok if proc.returncode == 0 else fail)(msg)
+        info(f"full log: {log_path}")
+        return proc.returncode
+
+    return run
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     profile = args.profile
+    run = make_build_runner(bool(getattr(args, "quiet", False)))
     profile_flag = ["--release"] if profile == "release" else ["--profile", profile]
 
     want_gui = bool(getattr(args, "gui", False))
@@ -425,7 +699,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         elif not c_stale and not args.dry_run:
             ok("Chrono is already up to date.")
         else:
-            rc = run_stream(["cmake", "--build", str(REPO_ROOT / "build" / "chrono"), "-j"], dry_run=args.dry_run)
+            rc = run(["cmake", "--build", str(REPO_ROOT / "build" / "chrono"), "-j"], dry_run=args.dry_run)
             if rc != 0:
                 return rc
             want_bridge = True
@@ -435,7 +709,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         bdir = find_bridge_dir(profile)
         if bdir is not None:
             info(f"Rebuilding C++ bridge ({b_reason})")
-            rc = run_stream(["cmake", "--build", str(bdir), "--config", "Release"], dry_run=args.dry_run)
+            rc = run(["cmake", "--build", str(bdir), "--config", "Release"], dry_run=args.dry_run)
             if rc != 0:
                 return rc
         elif want_bridge:
@@ -448,7 +722,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             target_args = ["--bin", "omp"]
         else:
             target_args = ["--bin", "omp-cli"]
-        rc = run_stream(["cargo", "build", *profile_flag, "-p", "omp", *target_args], dry_run=args.dry_run)
+        rc = run(["cargo", "build", *profile_flag, "-p", "omp", *target_args], dry_run=args.dry_run)
         if rc != 0:
             return rc
 
@@ -456,7 +730,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         for pkg, binary, _ in _gpu_helper_specs(REPO_ROOT, profile):
             if not (REPO_ROOT / pkg / "Cargo.toml").is_file():
                 continue
-            rc = run_stream(["cargo", "build", *profile_flag, "-p", pkg, "--bin", binary], dry_run=args.dry_run)
+            rc = run(["cargo", "build", *profile_flag, "-p", pkg, "--bin", binary], dry_run=args.dry_run)
             if rc != 0:
                 return rc
     elif not explicit:

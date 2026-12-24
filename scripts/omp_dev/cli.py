@@ -6,8 +6,11 @@ import argparse
 
 from .audit import cmd_audit, cmd_baseline, cmd_check, cmd_hooks
 from .build import cmd_build, cmd_clean, cmd_doctor, cmd_setup
+from .conformance import add_parser as add_conformance_parser
+from .env_docs import add_parser as add_env_docs_parser
 from .impact import VALID_TEST_TIERS, cmd_docs, cmd_impact
 from .index import cmd_index
+from .ops_sync import add_parser as add_ops_sync_parser
 from .scaffold import DOMAIN_LOCATIONS, cmd_new
 from .telemetry import cmd_telemetry
 
@@ -44,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bld.add_argument("--chrono", action="store_true", help="Incrementally rebuild local build/chrono tree, then bridge")
     p_bld.add_argument("--all", action="store_true", help="Build all omp binaries and all GPU compute helpers")
     p_bld.add_argument("--profile", choices=("release", "dist"), default="release", help="Cargo profile (default: release)")
+    p_bld.add_argument("--quiet", action="store_true", help="Write build output to TEST_OUTPUT/build-<time>.log; print only compiler errors, warning/error counts, final status and the log path")
     p_bld.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     p_bld.set_defaults(func=cmd_build)
 
@@ -73,13 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--write-size-baseline", action="store_true", help="Write current >2500-line Rust files to scripts/size_baseline.json")
     p_aud.add_argument("--quarantine", action="store_true", help="Run ignored / quarantined test check")
     p_aud.add_argument("--docs", action="store_true", help="Run scripts/area_test_map.json and ARCHITECTURE.md sync check")
+    p_aud.add_argument("--ratchets", action="store_true", help="Only the size / layer / unsafe ratchets, silent when clean, exit 1 on regression (for a session-end hook)")
+    p_aud.add_argument("--touched-since", metavar="MARKER", help="With --ratchets: report only files newer than the marker file (all when it does not exist)")
+    p_aud.add_argument("--brief", action="store_true", help="With --ratchets: at most 12 lines")
+    p_aud.add_argument("--libs", action="store_true", help="Check native-library folder lists (LIB_SUBDIRS) agree in omp/build.rs, platform.rs and package.sh")
     p_aud.add_argument("--unsafe", dest="unsafe_audit", action="store_true", help="Run unsafe allow-list and // SAFETY: ratchet check")
     p_aud.add_argument("--write-unsafe-baseline", action="store_true", help="Write current unsafe allow-list counts to scripts/unsafe_baseline.json")
     p_aud.add_argument("--verbose", "-v", action="store_true", help="Print full lists without per-file truncation")
     p_aud.set_defaults(func=cmd_audit)
 
     # docs
-    p_docs = sub.add_parser("docs", help="Sync or verify generated tables in ARCHITECTURE.md from scripts/area_test_map.json")
+    p_docs = sub.add_parser("docs", help="Sync or verify generated tables and counts in ARCHITECTURE.md; report stale counts in other docs")
     p_docs.add_argument("--write", action="store_true", help="Rewrite marked table block in ARCHITECTURE.md in place")
     p_docs.add_argument("--check", action="store_true", help="Verify ARCHITECTURE.md matches generated table (default)")
     p_docs.add_argument("--print", dest="print_table", action="store_true", help="Print the marked table snippet to stdout")
@@ -137,22 +145,51 @@ def build_parser() -> argparse.ArgumentParser:
     grp_idx.add_argument("--touchpoints", help="Locate all repository touchpoints for a component kind")
     grp_idx.add_argument("--ffi", action="store_true", help="Pair chrono.rs/accel.rs/cantera.rs extern \"C\" fns with omp/bridge/")
     grp_idx.add_argument("--mcp", action="store_true", help="List registered MCP tools grouped by module")
+    grp_idx.add_argument(
+        "--outline",
+        metavar="FILE.rs",
+        help="Item outline of one Rust file: kind, name, start-end lines, length (top-level and impl/trait/mod items; "
+        "ranges are heuristic, from a brace scanner that skips comments and strings)",
+    )
+    grp_idx.add_argument(
+        "--symbol",
+        metavar="NAME",
+        help="Definitions of a fn/type NAME across workspace crates (not chrono/, solidcraft/, target/), "
+        "files referencing it, and same/near-named helpers in shared helper locations",
+    )
+    grp_idx.add_argument("--kind", metavar="KIND", help="One card for a component kind: domain, definition, attributes, channels, touchpoints, demos, tests")
+    grp_idx.add_argument("--changed", action="store_true", help="Summarize the working-tree diff by area: files, +/- lines, affected test modules")
+    p_idx.add_argument("--min-lines", type=int, default=0, help="With --outline: only items of at least N lines")
+    p_idx.add_argument("--base", help="With --changed: git ref to diff the working tree against (default: HEAD)")
     p_idx.add_argument("--max-items", type=int, default=24, help="Cap list lengths for compact output (default: 24)")
     p_idx.add_argument("--json", action="store_true", help="Output compact JSON")
     p_idx.set_defaults(func=cmd_index)
 
     # telemetry
-    p_tel = sub.add_parser("telemetry", help="Aggregate scorecard and JSONL shards into website telemetry JSON")
+    p_tel = sub.add_parser("telemetry", help="Aggregate scorecard, unit, and integration suites into website telemetry JSON")
     p_tel.add_argument("--profile", choices=("release", "dist"), default="release", help="Cargo profile (default: release)")
-    p_tel.add_argument("--suite", action="append", help="Test module(s) to run with OMP_TELEMETRY_SHARD_DIR (repeatable)")
-    p_tel.add_argument("--all", action="store_true", help="Run all integration test modules")
+    p_tel.add_argument("--suite", action="append", help="Test module(s) or unit:<crate> to run with OMP_TELEMETRY_SHARD_DIR (repeatable)")
+    p_tel.add_argument("--all", action="store_true", help="Run scorecard, unit suites, and all active integration test modules")
+    p_tel.add_argument("--include-unit", action="store_true", help="Include workspace --lib unit test suites (auto-enabled with --all)")
+    p_tel.add_argument("--no-unit", action="store_true", help="Skip workspace --lib unit test suites even with --all")
+    p_tel.add_argument("--include-slow", action="store_true", help="Do not set OMP_SKIP_SLOW=1 on the demos integration suite")
     p_tel.add_argument("--scorecard-only", action="store_true", help="Only run scorecard (skip cargo test suites)")
     p_tel.add_argument("--isolated-mem", action="store_true", help="Run each test binary single-threaded for memory isolation")
-    p_tel.add_argument("--shard-dir", help="Existing directory of JSONL telemetry shards to merge")
+    p_tel.add_argument("--shard-dir", help="Persistent shard directory (retains per-suite folders for incremental re-runs)")
+    p_tel.add_argument("--keep-shards", action="store_true", help="Keep temporary shard directory after run")
     p_tel.add_argument("--timeout", type=int, default=300, help="Per-benchmark/suite timeout in seconds (default: 300)")
-    p_tel.add_argument("--out", required=True, help="Destination telemetry JSON path (also writes <stem>-summary.json)")
+    p_tel.add_argument(
+        "--out",
+        default="benchmarks/website-vv-telemetry.json",
+        help="Destination telemetry JSON path (also writes <stem>-summary.json)",
+    )
     p_tel.add_argument("--dry-run", action="store_true", help="Print commands without running them")
     p_tel.set_defaults(func=cmd_telemetry)
+
+    # conformance
+    add_conformance_parser(sub)
+    add_ops_sync_parser(sub)
+    add_env_docs_parser(sub)
 
     # new (scaffolders)
     p_new = sub.add_parser("new", help="Scaffold a new validation test, demo, or component checklist")

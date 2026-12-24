@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-24
+
+### Added
+* **Lattice Boltzmann accuracy options, on by default (`lbm/`, `cfd_domain`):** interpolated bounce-back walls with a per-object wall option and mass-conserving curved-wall links; factor-two grid refinement levels (`refine`, `refine_target`, `refine_margin`, `refine_budget`) that hold static, moving and turning objects, run through the startup ramp, and follow a single translating body by whole cells ('Refinement travel' keeps a fixed box instead); flow probes interpolated between cell centres (`probe_sampling`); a subgrid model choice that stays off in resolved 3D flow and stabilizes 2D lattices near $\tau = 1/2$, with the speed regime in the run log. The model check warns when one of them is switched off.
+* **Free-slip faces of the fluid domain:** `bc_x` / `bc_y` / `bc_z` take 'Free-slip walls' (symmetry planes). Objects may touch or cross the plane; a body cut in half by it has half the drag of the whole body (measured 4e-8 apart for a cylinder at Re = 20).
+* **Automatic startup ramp for inlet/outlet channels:** a channel with a velocity inlet and a pressure outlet is ramped over two periods of its quarter-wave acoustic mode, capped at a tenth of the run; the model check warns when the ramp is switched off.
+* **Operation registry (`omp-core/src/ops`):** one table of operations behind the MCP tools, the `omp-cli` commands and the `pyomp` methods, with per-command help, a machine-readable operation list, `omp-cli call`, `omp-cli ops`, a capabilities report in `omp-cli info`, and `--out` on every call.
+* **MCP server:** background jobs for long operations, named model sessions (closing a session cancels its jobs), paged `get_results` replies, an environment operation, and periodic checkpoints of background runs (`checkpoint_every_s`, `checkpoint_path`, off by default) with `resume_from` for transient studies with a fixed step.
+* **`omp-cli`:** `conformance` and `env` commands, an environment-variable registry, and the `mcp`, `server`, `worker` and `stream` tools as subcommands.
+* **`pyomp`:** every operation is a method of `Model`, and `Model.fork` copies a model.
+* **Examples:** `opt_formula_porpoising_suspension` now computes its aerodynamics with the 3D lattice, and the new `opt_formula_2d_aero_porpoising` optimises floor, wings and suspension of a 2D ground-effect car against porpoising.
+* **Physics and viewers:** Rankine / ORC cycles and hydraulic turbine networks in the refrigerant domain, rotordynamics and a coupling lint in mechanics, new FEA and gear interfaces of the Chrono bridge, a faster DFSPH solver with GPU pressure projection, and expanded engine, flow, CFD, field, sensor and timing viewers.
+* **Release engineering:** macOS Developer ID signing and notarization; a website telemetry collector with its recorded V&V run data under `benchmarks/`.
+
+### Changed
+* **`omp-cli` exit codes and help (breaking for scripts):** the export, `reliability` and `plc` commands run through the operation registry, so their options and help text come from the operation schema and their exit codes follow one table: 0 done, 1 failed, 2 usage, 3 not found or I/O, 4 model invalid.
+* **Environment variables:** renamed variables are read through `omp-env`; an old name is ignored with one warning at start and in the build scripts.
+* **Shared kernels:** small vector, matrix, interpolation, disjoint-set and interface-net helpers that were repeated across domains now come from one module each; results are unchanged.
+* **CFD defaults:** round bodies are tessellated to a chord sagitta of 0.005 cells, and precise (interpolated) walls are the default, so drag and lift of existing CFD models change slightly towards their grid-converged values.
+
+### Fixed
+* **Moving bodies on the lattice:** the moving-wall term was counted twice on staircase walls and on covered and refilled cells; the force on a moving curved-wall body is now Galilean invariant (a towed cylinder against a fixed one in a stream: within 2 %, 8 % before).
+* **Mass conservation:** curved-wall links, refinement level faces and curved walls next to a second solid node no longer gain or lose mass.
+* **Heated bodies:** the approach flow of a heat-transfer correlation is sampled around the body's shape; the compressible lattice receives its viscosity in the helper's convention.
+* **Solver and tools:** one symbolic-factorization lock shared with the bridge, bounded MKL threads, `OMP_SPARSE_NO_MKL` honoured in the `omp-core` and `omp-fmu` build scripts, runtime hooks registered before a scorecard or diff run, NaN values in stored acoustic fields, under-resolved WBM patches rejected, and the MPM Coulomb dissipation aligned between CPU and GPU.
+
 ## [0.7.1] - 2026-12-20
 
 ### Added
@@ -102,7 +128,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 * Baseline public release of OpenMultiPhysics (`MIT OR Apache-2.0`): desktop GUI (`omp`), headless CLI (`omp-cli`), MCP server (`omp-mcp`), live streaming (`omp-stream`), remote worker (`omp-worker`), single-user web server (`omp-server`) and browser portal (`omp-web`), FMI 2.0/3.0 co-simulation (`omp-fmu`), Python SDK (`pyomp`), CubeCL GPU LBM (`omp-lbm`), WBM acoustics (`wbm`), embedded SolidCraft CAD (`omp-cad`), Project Chrono multibody/FEA bridge, and Cantera v3.2 chemical kinetics bridge.
 
-[Unreleased]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/OpenMultiPhysics/OpenMultiPhysics/compare/v0.6.2...v0.6.3

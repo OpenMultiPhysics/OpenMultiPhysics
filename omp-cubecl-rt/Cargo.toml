@@ -1,6 +1,6 @@
 [package]
 name = "omp-cubecl-rt"
-version = "0.7.1"
+version = "0.7.2"
 edition.workspace = true
 license.workspace = true
 description = "Shared CubeCL GPU runtime discovery, single wgpu registry, VRAM queries, cache config, and host staging for OpenMultiPhysics"

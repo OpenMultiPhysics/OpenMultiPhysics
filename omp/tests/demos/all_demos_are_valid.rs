@@ -91,7 +91,6 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // while the circuit solver substeps internally at >= 30 steps per PWM period (efficiency/losses use micro-step integrated energy channels)
     ("grid_sic_sst_bess_hum_fault", "is sampled only"),
     ("sic_edrive_800v_nvh_life", "is sampled only"),
-    ("opt_sic_edrive_inverter_motor_pareto", "is sampled only"),
     // floating wind turbine: the platform and mooring response is recorded at 25 Hz; of the 50 Hz grid sources only the exported power matters
     ("fowt_15mw_bem_tdpf_moorings", "is sampled only"),
     // Modal demos keep the excitation of the Frequency / Transient variant on the map; their descriptions say it is inactive in Modal

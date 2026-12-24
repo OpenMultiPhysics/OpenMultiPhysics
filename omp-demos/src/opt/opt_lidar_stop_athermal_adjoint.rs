@@ -1,66 +1,49 @@
 use crate::prelude::*;
+use omp_core::fe::{Plane, meshops::MeshExt, meshops::SweepSpec, sweep::SweepPath};
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
-use omp_core::opt::schema::{CmpOp, Constraint, DesignVar, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind};
+use omp_core::opt::schema::{
+    CmpOp, Constraint, DesignVar, Objective, OptGoal, OptMethod, OptSettings, OptSetup, VarKind,
+};
 
-/// 3D thermo-elastic LiDAR optical metering barrel athermalization (STOP defocus & mass optimization).
+/// Passive athermalization of a LiDAR lens barrel with a re-entrant compensating sleeve: which two materials hold the
+/// lens at its focus over a +60 K hot soak (Static thermo-elastic study, T0 = 293.15 K to 353.15 K, no gravity)?
 ///
-/// Re-entrant coaxial bi-metallic optical assembly (Static thermo-elastic multiphysics study, +60 K hot soak
-/// from T0 = 293.15 K to 353.15 K, zero gravity, all parts strictly coaxial along y = 0, z = 0):
-/// - `OpticalBarrel` (`fe_solid`, Tetra 4 thermo-elastic multiphysics, hollow coaxial cylinder L_1 = 120 mm,
-///   R_out = 36 mm, R_in = 26 mm, smoked-anodized translucent inspection barrel): clamped at rear optical bench
-///   (`x = 0`), expands forward (+x) by Delta L_1 = L_1 * alpha_barrel * Delta T.
-/// - `FrontFlange` (annular satin titanium bezel at `x = 0.120..0.128 m`) rigidly links the front face of
-///   `OpticalBarrel` to the front face of the nested re-entrant compensating sleeve.
-/// - `AthermalSpacer` (`fe_solid`, Tetra 4 thermo-elastic multiphysics, hollow coaxial sleeve L_2 = 45 mm,
-///   R_out = 23 mm, R_in = 17 mm, brushed silver PBR): nested coaxially inside `OpticalBarrel` with 3 mm radial
-///   clearance from `x = 0.120 m` back to `x = 0.075 m`, shifting the lens seat backward by -Delta L_2.
-/// - `ObjectiveLens` (clear N-BK7 optical glass PBR, R = 20 mm) is mounted coaxially on `AthermalSpacer | lens_seat`
-///   (`x = 0.075 m`, centered on `z = 0`) and monitored by `FocalPlaneProbe` (`displacement x`).
-/// - `MirrorCell` (optical gold-coated PBR, R = 34 mm) is mounted coaxially on the fixed rear `OpticalBench` (`x = 0`).
+/// - `OpticalBarrel` (`fe_solid`, 1920 swept `Hexa 8`, 120 mm long, radii 26 to 36 mm, drawn translucent): clamped at
+///   the optical bench (`x = 0`), grows forward.
+/// - `FrontFlange` (rigid ring) joins the front faces of the barrel and of the sleeve.
+/// - `AthermalSpacer` (`fe_solid`, 960 swept `Hexa 8`, 45 mm long, radii 17 to 23 mm): runs back inside the barrel and
+///   carries the lens seat, so its growth moves the lens backwards.
+/// - `ObjectiveLens` (N-BK7, radius 20 mm) on the seat, read by `FocalPlaneProbe` (axial displacement).
 ///
-/// Analytic STOP checks (Delta T = +60 K, L_1 = 0.120 m, L_2 = 0.045 m):
-/// - Free thermo-elastic axial elongation: Delta L = L * alpha * Delta T.
-/// - Re-entrant bi-metallic athermalization condition:
-///     u_x = (L_1 * alpha_barrel - L_2 * alpha_spacer) * Delta T = 0
-///     => alpha_barrel / alpha_spacer = L_2 / L_1 = 0.045 / 0.120 = 0.375.
-/// - Un-athermalized nominal (alpha_barrel = 11.5 ppm/K, alpha_spacer = 16.0 ppm/K):
-///     Delta L_1 = +82.8 um, Delta L_2 = +43.2 um -> net axial defocus u_x ~ +39.6 um (>> 5 um limit).
-/// - Diffraction-limited Rayleigh quarter-wave depth of focus (lambda = 905 nm automotive LiDAR, f/# = 1.8):
-///     DOF = +/- 2 * lambda * (f/#)^2 = +/- 5.86 um (constraint |u_x| <= 5.0 um keeps WFE < lambda/4).
-/// - Along the cancellation manifold alpha_barrel = 0.375 * alpha_spacer, minimizing the Ashby low-CTE
-///   barrel mass penalty plus spacer stiffness penalty yields alpha_barrel* ~ 9.15 ppm/K (Ti-6Al-4V class,
-///   ~0.65 kg vs 1.60 kg monolithic Invar-36) and alpha_spacer* ~ 24.4 ppm/K (Al 6061-T6 class), giving
-///   |u_x| < 1 um (well inside the 5 um Rayleigh budget) with ~60 % barrel mass savings over Invar-36.
+/// Free expansion gives `u_x = (L1 alpha_barrel - L2 alpha_spacer) dT`; the clamp and the bonded ring faces hold the
+/// radial growth at the tube ends, so the finite element result differs from this by a few micrometres. The depth of
+/// focus is `+- 2 lambda N^2 = +- 5.9 um` (905 nm, f/1.8). The optimizer (Bayesian optimization, derivative-free)
+/// finds the pair of expansion coefficients closest to Ti-6Al-4V / Al 6061 that
+/// keeps `|u_x| <= 1 um`.
 pub fn build() -> Project {
     let mut b = B::new(
-        "LiDAR optical barrel athermalization - STOP defocus and mass optimization",
-        "3D thermo-elastic Structural-Thermal-Optical Performance (STOP) optimization of a strictly coaxial \
-re-entrant bi-metallic LiDAR optical metering assembly across a +60 °C hot soak (293.15 K → 353.15 K, \
-Static thermo-elastic multiphysics study). The hollow coaxial OpticalBarrel (Tetra 4, L_1 = 120 mm, \
-R_out = 36 mm, R_in = 26 mm, translucent inspection shroud) is clamped at the rear gold MirrorCell / \
-OpticalBench (x = 0) and carries a coaxial annular FrontFlange bezel at x = 120 mm. A brushed-silver \
-hollow coaxial re-entrant AthermalSpacer (Tetra 4, L_2 = 45 mm, R_out = 23 mm, R_in = 17 mm) extends \
-backward inside the barrel bore from FrontFlange to x = 75 mm with 3 mm radial clearance, carrying the \
-coaxial clear N-BK7 ObjectiveLens (R = 20 mm) monitored by FocalPlaneProbe.\n\n\
-Derivative-free trust-region optimization (OptMethod::Bobyqa, 30 evaluations) tunes barrel CTE \
-[alpha_barrel] in [1.2, 15.0] ppm/K and re-entrant compensating spacer CTE [alpha_spacer] in \
-[10.0, 28.0] ppm/K to minimize combined axial thermal defocus |u_x| and structural mass/alloy penalty \
-(penalizing heavy low-CTE Invar-36 mass relative to lightweight Ti-6Al-4V/Al alloys), subject to \
-axial thermal defocus |u_x| ≤ 5.0 µm (within the diffraction-limited Rayleigh quarter-wave depth of \
-focus ±2·λ·(f/#)² = ±5.86 µm at λ = 905 nm, f/1.8).\n\n\
-Analytic check: thermo-elastic elongation obeys ΔL = L·α·ΔT, giving net lens axial shift \
-u_x = (L_1·α_barrel − L_2·α_spacer)·ΔT and exact passive athermalization at \
-L_1·α_barrel − L_2·α_spacer = 0 (α_barrel / α_spacer = L_2 / L_1 = 0.375). The nominal baseline \
-(α_barrel = 11.5 ppm/K, α_spacer = 16.0 ppm/K) suffers u_x ≈ +39.6 µm defocus (≫ 5 µm). BOBYQA \
-converges onto the athermal Ti-6Al-4V / Al 6061-T6 sweet spot (α_barrel* ≈ 9.15 ppm/K, \
-α_spacer* ≈ 24.4 ppm/K), reducing axial defocus below 1 µm while cutting barrel mass ≈ 60 % below \
-monolithic Invar-36.",
+        "LiDAR optical barrel athermalization - which alloy pair holds focus",
+        "Which barrel and sleeve materials keep a LiDAR lens in focus over a +60 K hot soak (293.15 to 353.15 K)? A \
+120 mm barrel (radii 26 to 36 mm) is clamped to the bench; a ring at its front carries a 45 mm sleeve that runs \
+back inside the bore and holds the N-BK7 lens, so barrel growth moves the lens forward and sleeve growth moves it \
+back. Static thermo-elastic study, swept Hexa 8 meshes. Depth of focus: 2 lambda N^2 = 5.9 um at 905 nm and \
+f/1.8.\n\n\
+Case 0 (steel-like pair, 11.5 and 16 ppm/K): the lens moves +40 um (hand: (L1 alpha1 - L2 alpha2) dT = 39.6 um). \
+Case 1 (Ti-6Al-4V barrel 8.8, Al 6061 sleeve 23.4 ppm/K): -3.6 um, inside the depth of focus. The hand formula \
+gives +0.2 um for this pair; the difference is the radial restraint of the clamped and bonded ends, which the \
+finite element model resolves.\n\n\
+Optimization (Bayesian optimization, derivative-free; 40 static solves): find the expansion \
+coefficients closest to the Ti / Al pair that keep the defocus within +-1 um. Result: about 9.0 ppm/K (barrel) and \
+23.1 ppm/K (sleeve). The coefficient is varied alone: stiffness and density stay those of Ti-6Al-4V and Al 6061. \
+Not modelled: the thermal focus shift of the lens itself (dn/dT and glass expansion, a few micrometres), and the \
+optics behind the lens.",
     );
 
     b.note(
         40.0,
         -60.0,
-        "Left: Fixed bench, gold MirrorCell & +60 K soak | Center: OpticalBarrel (L1=120 mm) -> FrontFlange -> re-entrant AthermalSpacer (L2=45 mm) | Right: N-BK7 ObjectiveLens & FocalPlaneProbe",
+        "Left: bench, gold MirrorCell and +60 K soak | Center: OpticalBarrel (L1 = 120 mm) -> FrontFlange -> \
+AthermalSpacer (L2 = 45 mm) | Right: N-BK7 ObjectiveLens and FocalPlaneProbe",
     );
 
     // ------------------------------------------------------------------ Vivid PBR material definitions
@@ -168,7 +151,7 @@ monolithic Invar-36.",
     b.con(mirror_mount, "A", mirror, "frame");
     b.con(mirror_mount, "B", bench, "frame");
 
-    // ------------------------------------------------------------------ 3D thermo-elastic coaxial hollow OpticalBarrel (L_1 = 120 mm)
+    // ------------------------------------------------------------------ thermo-elastic OpticalBarrel (L1 = 120 mm)
     let barrel = b.add(
         "fe_solid",
         "OpticalBarrel",
@@ -176,7 +159,7 @@ monolithic Invar-36.",
         180.0,
         &[
             ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Tetra 4 (corotational)")),
+            ("element", ch("Hexa 8 (corotational)")),
             ("E", n(114.0e9)),
             ("nu", n(0.32)),
             ("rho", n(4430.0)),
@@ -190,6 +173,8 @@ monolithic Invar-36.",
     if let Some(c) = b.p.comp_mut(barrel) {
         c.material = Some(mat_barrel.id.clone());
     }
+    // Wall cross-section revolved about the optical axis into hexahedra
+    let barrel_section = b.add_geom(wall_section("BarrelWallSection", [0.0, 0.120], [0.026, 0.036], 0.005));
     let barrel_asset = GeometryAsset {
         name: "OpticalBarrel".into(),
         dim: GeomDim::D3,
@@ -210,9 +195,10 @@ monolithic Invar-36.",
             plane_iface("front_flange", [0.120, 0.0, 0.0], [1.0, 0.0, 0.0]),
             all_iface("all"),
         ],
+        mesh_spec: Some(swept_hex(barrel_section, 40, 0.005)),
         ..Default::default()
     };
-    b.set_geom_mesh(barrel, barrel_asset, ElemShape::Tet4, 0.012, 0.008, 1.3);
+    b.set_geom(barrel, barrel_asset);
 
     let rear_clamp = b.add("fixed_support", "RearClamp", 170.0, 80.0, &[]);
     b.con(rear_clamp, "to", barrel, "rear_mount");
@@ -257,7 +243,7 @@ monolithic Invar-36.",
         c.material = Some(mat_flange.id.clone());
     }
 
-    // ------------------------------------------------------------------ 3D thermo-elastic coaxial re-entrant AthermalSpacer (L_2 = 45 mm)
+    // ------------------------------------------------------------------ thermo-elastic re-entrant AthermalSpacer (L2 = 45 mm)
     let spacer = b.add(
         "fe_solid",
         "AthermalSpacer",
@@ -265,7 +251,7 @@ monolithic Invar-36.",
         180.0,
         &[
             ("physics", ch("Thermo-elastic (multiphysics)")),
-            ("element", ch("Tetra 4 (corotational)")),
+            ("element", ch("Hexa 8 (corotational)")),
             ("E", n(68.9e9)),
             ("nu", n(0.33)),
             ("rho", n(2700.0)),
@@ -279,6 +265,8 @@ monolithic Invar-36.",
     if let Some(c) = b.p.comp_mut(spacer) {
         c.material = Some(mat_spacer.id.clone());
     }
+    // Wall cross-section revolved about the optical axis into hexahedra
+    let spacer_section = b.add_geom(wall_section("SleeveWallSection", [0.075, 0.120], [0.017, 0.023], 0.003));
     let spacer_asset = GeometryAsset {
         name: "AthermalSpacer".into(),
         dim: GeomDim::D3,
@@ -299,9 +287,10 @@ monolithic Invar-36.",
             plane_iface("lens_seat", [0.075, 0.0, 0.0], [1.0, 0.0, 0.0]),
             all_iface("all"),
         ],
+        mesh_spec: Some(swept_hex(spacer_section, 32, 0.003)),
         ..Default::default()
     };
-    b.set_geom_mesh(spacer, spacer_asset, ElemShape::Tet4, 0.009, 0.006, 1.3);
+    b.set_geom(spacer, spacer_asset);
 
     let soak_spacer = b.add("temperature_bc", "HotSoakSpacer", 690.0, 340.0, &[("T", fc(353.15))]);
     b.con(soak_spacer, "surface", spacer, "all");
@@ -329,23 +318,34 @@ monolithic Invar-36.",
     let probe = b.add("point_probe", "FocalPlaneProbe", 1060.0, 180.0, &[("point", v3(0.0, 0.0, 0.0))]);
     b.con(probe, "at", lens, "frame");
 
-    // ------------------------------------------------------------------ Case Setup parameters & BOBYQA optimization
-    b.p.cases.cases = vec![Case::new("Baseline un-athermalized (11.5 ppm/K barrel, 16.0 ppm/K spacer)")];
+    // ------------------------------------------------------------------ Case Setup parameters & optimization
+    b.p.cases.cases = vec![
+        Case::new("Steel-like pair (11.5 ppm/K barrel, 16.0 ppm/K sleeve)"),
+        Case::new("Ti-6Al-4V barrel + Al 6061 sleeve (8.8 and 23.4 ppm/K)"),
+    ];
     b.p.cases.params = vec![
         CaseParam {
             name: "alpha_barrel".into(),
             unit: "1/K".into(),
             description: "outer metering barrel coefficient of thermal expansion".into(),
-            values: vec![11.5e-6],
+            values: vec![11.5e-6, 8.8e-6],
         },
         CaseParam {
             name: "alpha_spacer".into(),
             unit: "1/K".into(),
-            description: "re-entrant compensating spacer coefficient of thermal expansion".into(),
-            values: vec![16.0e-6],
+            description: "re-entrant compensating sleeve coefficient of thermal expansion".into(),
+            values: vec![16.0e-6, 23.4e-6],
         },
     ];
 
+    let defocus = |name: &str, op: CmpOp, limit: f64| Constraint {
+        name: name.into(),
+        // in micrometres, so that the violation is of the order of the objective
+        expr: "1e6 * final(\"FocalPlaneProbe.displacement x\")".into(),
+        op,
+        limit,
+        tol: 0.0,
+    };
     b.p.opt = Some(OptSetup {
         vars: vec![
             DesignVar {
@@ -362,22 +362,19 @@ monolithic Invar-36.",
             },
         ],
         objectives: vec![Objective {
-            name: "Thermal defocus (um) + barrel mass penalty".into(),
-            expr: "1e6 * abs(final(\"FocalPlaneProbe.displacement x\")) + 2.0 * (0.45 + 1.15 * exp(-(alpha_barrel - 1.2e-6) / 4.5e-6)) + 0.8 * pow((alpha_spacer - 23.1e-6) / 5.0e-6, 2)".into(),
+            name: "Distance from the Ti-6Al-4V / Al 6061 CTE pair".into(),
+            expr: "pow((alpha_barrel - 8.8e-6) / 3.0e-6, 2) + pow((alpha_spacer - 23.4e-6) / 5.0e-6, 2)".into(),
             goal: OptGoal::Minimize,
             weight: 1.0,
             unit: String::new(),
         }],
-        constraints: vec![Constraint {
-            name: "Axial thermal defocus <= 5 um (Rayleigh DOF)".into(),
-            expr: "abs(final(\"FocalPlaneProbe.displacement x\"))".into(),
-            op: CmpOp::Le,
-            limit: 5.0e-6,
-            tol: 0.0,
-        }],
+        constraints: vec![
+            defocus("Axial defocus <= +1 um", CmpOp::Le, 1.0),
+            defocus("Axial defocus >= -1 um", CmpOp::Ge, -1.0),
+        ],
         settings: OptSettings {
-            method: OptMethod::Bobyqa,
-            max_evals: 30,
+            method: OptMethod::BayesianOpt,
+            max_evals: 40,
             seed: 42,
             ..OptSettings::default()
         },
@@ -389,4 +386,49 @@ monolithic Invar-36.",
     s.gravity = [0.0; 3];
     s.solver_qr = false;
     b.p
+}
+
+/// Rectangle `x` by radius `r` in the x-y plane, the profile of a revolved sweep about the x axis.
+fn wall_section(name: &str, x: [f64; 2], r: [f64; 2], h: f64) -> GeometryAsset {
+    GeometryAsset {
+        name: name.into(),
+        dim: GeomDim::D2,
+        plane: Plane { origin: [0.0; 3], rot: [0.0; 3] },
+        features: vec![geom_union(GeomOp::Rect {
+            center: pv2([0.5 * (x[0] + x[1]), 0.5 * (r[0] + r[1])]),
+            size: pv2([x[1] - x[0], r[1] - r[0]]),
+            angle_deg: pnum(0.0),
+        })],
+        mesh_spec: Some(MeshSpec {
+            enabled: true,
+            shape: ElemShape::Quad4,
+            size: h,
+            min_size: h,
+            growth: 1.3,
+            auto_refine: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Hexahedral mesh made by revolving the meshed section `profile` about the x axis in `layers` steps.
+fn swept_hex(profile: u32, layers: u32, h: f64) -> MeshSpec {
+    MeshSpec {
+        enabled: true,
+        shape: ElemShape::Hex8,
+        size: h,
+        min_size: h,
+        growth: 1.3,
+        ext: MeshExt {
+            sweep: Some(SweepSpec {
+                profile_asset: profile,
+                path: SweepPath::Revolve { point: [0.0; 3], axis: [1.0, 0.0, 0.0], angle_deg: 360.0 },
+                layers,
+                grading: 1.0,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }

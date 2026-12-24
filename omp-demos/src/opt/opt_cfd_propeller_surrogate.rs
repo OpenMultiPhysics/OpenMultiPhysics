@@ -2,16 +2,63 @@ use crate::prelude::*;
 use omp_core::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, OptGoal, OptMethod, OptSettings, OptSetup, SurrogateConfig, SurrogateKind, VarKind};
 
 /// Propeller blade and RPM optimization using Bayesian Optimization with a GP Matern-5/2 surrogate.
-/// Reference check: at nominal 6000 rpm (D = 0.254 m, pitch = 0.114 m, chord = 0.025 m),
-/// BET + `omp-lbm` yields thrust ~ 2.81 N, figure of merit FM ~ 0.66, and FW-H tonal OASPL ~ 58.5 dB.
+/// At nominal 6000 rpm (D = 0.254 m, pitch = 0.114 m, chord = 0.025 m) the blade-element rotor in the `omp-lbm` lattice
+/// gives a thrust of about 2.81 N (C_T = T / (rho n^2 D^4) = 0.056), a figure of merit of about 0.66 and an FW-H tonal
+/// OASPL of about 58.5 dB. These values are not validated against a propeller test.
 pub fn build() -> Project {
     let mut b = B::new(
         "Propeller blade and RPM optimization - GP surrogate screening",
-        "A 10 in two-blade propeller (D = 0.254 m) in a 3D `omp-lbm` actuator-disk lattice driven by a Chrono speed-controlled motor on a spring load cell. Bayesian optimization with a Matérn-5/2 Gaussian Process surrogate explores rotor speed [rpm] in [4000, 8000] rpm, geometric pitch [pitch] in [0.07, 0.18] m, and root chord [chord] in [0.015, 0.045] m to maximize static thrust and figure of merit subject to FW-H tonal OASPL ≤ 65 dB at 1 m. Reference check: nominal (6000 rpm, 0.114 m pitch, 0.025 m root chord) yields T ≈ 2.81 N, Q ≈ 0.0324 N·m, FM = T^1.5/(P·√(2ρA)) ≈ 0.66, and tonal OASPL ≈ 58.5 dB.",
+        "Which rotor speed, blade pitch and chord give a small two-blade propeller the most static thrust and the best figure of merit within a noise limit? The picture shows the propeller and motor on a thrust stand in a CFD box; Bayesian optimization with a Gaussian-process surrogate screens the three variables.\n\n\
+Model: propeller D = 0.254 m as a blade-element rotor in a 3D `omp-lbm` lattice (GPU), driven by a speed-controlled motor; the motor carriage slides on a rail against a load-cell spring.\n\n\
+Design variables: [rpm] 4000–8000 rpm, geometric pitch [pitch] 0.07–0.18 m, root chord [chord] 0.015–0.045 m. Objectives: static thrust and figure of merit. Constraint: FW-H tonal OASPL ≤ 65 dB at 1 m.\n\n\
+Nominal point (6000 rpm, 0.114 m, 0.025 m): T ≈ 2.81 N, Q ≈ 0.0324 N·m, FM = T^1.5/(P·√(2ρA)) ≈ 0.66, tonal OASPL ≈ 58.5 dB. These values are not validated against a propeller test (coarse lattice at low blade Reynolds number): read the optimization as a trend of the surrogate, not as propeller performance.",
     );
     let gnd = b.add("ground", "Ground", 80.0, 420.0, &[]);
-    let stand = b.add("body", "Stand", 380.0, 260.0, &[("mass", n(0.6)), ("pos", v3(0.35, 0.0, 0.0))]);
-    b.set_geom(stand, box_asset("Stand", [0.0; 3], [0.08, 0.06, 0.06], [0.0; 3]));
+    // mass properties of the 80 x 60 x 60 mm carriage block, kept explicit so that the drawing does not change them
+    let stand = b.add(
+        "body",
+        "Stand",
+        380.0,
+        260.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(0.6)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(3.6e-4, 5.0e-4, 5.0e-4)),
+            ("pos", v3(0.35, 0.0, 0.0)),
+        ],
+    );
+    // motor on its carriage: the propeller hub sits 50 mm ahead of the body frame
+    let along = |x0: f64, x1: f64, r: f64| GeomOp::Cylinder { a: pv3([x0, 0.0, 0.0]), b: pv3([x1, 0.0, 0.0]), radius: pnum(r) };
+    let slab = |center: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(center), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    b.set_geom(
+        stand,
+        cad_union(
+            "Stand",
+            vec![
+                ("Spinner", GeomOp::Cone { a: pv3([-0.047, 0.0, 0.0]), b: pv3([-0.066, 0.0, 0.0]), ra: pnum(0.012), rb: pnum(0.002) }),
+                ("MotorShaft", along(-0.048, -0.03, 0.005)),
+                ("MotorCan", along(-0.032, 0.008, 0.024)),
+                ("Mount", slab([0.012, 0.0, 0.0], [0.012, 0.05, 0.05])),
+                ("Neck", slab([0.028, 0.0, -0.016], [0.026, 0.02, 0.04])),
+                ("Carriage", slab([0.012, 0.0, -0.039], [0.07, 0.05, 0.018])),
+            ],
+        ),
+    );
+    // thrust stand: rail beam with the load-cell anchor, on a column and base plate below the lattice
+    let frame = b.add("body", "Thrust frame", 520.0, 260.0, &[("fixed", yes()), ("collide", no())]);
+    b.set_geom(
+        frame,
+        cad_union(
+            "Thrust frame",
+            vec![
+                ("RailBeam", slab([0.385, 0.0, -0.058], [0.19, 0.04, 0.02])),
+                ("Anchor", slab([0.458, 0.0, -0.022], [0.016, 0.03, 0.056])),
+                ("Column", slab([0.4, 0.0, -0.213], [0.04, 0.04, 0.3])),
+                ("Base", slab([0.38, 0.0, -0.371], [0.26, 0.2, 0.018])),
+            ],
+        ),
+    );
     let rail = b.add("prismatic", "Rail", 240.0, 420.0, &[("pos", v3(0.35, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let cell = b.add("tsda", "Load cell", 520.0, 420.0, &[("pa", v3(0.35, 0.0, 0.0)), ("pb", v3(0.45, 0.0, 0.0)), ("k", n(2.0e4)), ("c", n(150.0))]);
     let sh = b.add("shaft", "Prop shaft", 120.0, 100.0, &[("inertia", n(2.0e-4))]);

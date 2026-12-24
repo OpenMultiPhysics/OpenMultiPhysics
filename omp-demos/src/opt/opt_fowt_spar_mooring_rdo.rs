@@ -1,95 +1,56 @@
 use crate::prelude::*;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
-use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, DesignVar, Distribution, DoeSampler, McOutputSpec, McSampler, McSettings, McSetup, Objective, OptGoal, OptMethod, OptSettings, OptSetup, SurrogateConfig, SurrogateKind, UncertainVar, VarKind};
+use omp_core::opt::schema::{
+    CmpOp, Constraint, CorrelationSpec, DesignVar, Distribution, DoeSampler, McOutputSpec, McSampler, McSettings,
+    McSetup, Objective, OptGoal, OptMethod, OptSettings, OptSetup, SurrogateConfig, SurrogateKind, UncertainVar,
+    VarKind,
+};
 
-/// 5 MW Floating Offshore Wind Turbine (FOWT) spar-buoy & mooring Robust Design Optimization (RDO)
-/// under correlated wind-thrust and wave-amplitude uncertainty (`Project::opt` with
-/// `rdo_sigma_weight: 2.0` + `Project::mc` Sobol/PCE UQ).
+/// 5 MW floating offshore wind turbine on a spar buoy: how much keel ballast, mooring stiffness and pitch damping keep
+/// it upright in an uncertain sea? (`Project::opt` with `rdo_sigma_weight: 2.0`, `Project::mc` Sobol / PCE study.)
 ///
-/// OC3-Hywind 5 MW spar class mechanics (Transient HHT study, t_end = 100 s, dt = 0.02 s; one run takes a few seconds):
-/// - Four-body 3D floating wind turbine assembly (planar surge-heave-pitch motion + spinning rotor):
-///   - `SparBuoy` (safety-yellow marine coating PBR, multi-feature submerged spar + tapered transition
-///     cone + splash-zone transition piece, m = 7.40e6 kg at z = -55 m, I_yy = 4.5e9 kg*m^2)
-///   - `Tower` (crisp white tubular steel PBR, tapered tower z = 10..90 m, m = 3.0e5 kg at z = 48 m)
-///   - `Nacelle` (aerodynamic white/slate PBR, nacelle housing at z = 90 m, m = 2.4e5 kg)
-///   - `RotorHubBlades` (spinner + 3-blade rotor, m = 1.1e5 kg, mounted to `Nacelle` via `MainBearing`
-///     revolute joint at x = -6.5 m, z = 90 m and coupled to `RotorShaft` via `RotorCoupling` shaft_body)
-/// - Combined system mass M_tot = 8.05e6 kg (W = 78.97 MN, balanced at t = 0 by exact vertical buoyancy
-///   `BuoyancyForce` = 78.97 MN at z = -55 m), combined CG z_CG = -44.86 m, dry pitch inertia
-///   I_55,dry = 1.441e10 kg*m^2 + hydrodynamic added inertia A_55 = 4.0e9 kg*m^2 (`BemAddedMass`)
-///   -> I_55,eff = 1.841e10 kg*m^2.
-/// - Restoring & mooring elements:
-///   - `HydrostaticHeave` (`tsda`, waterplane stiffness K_33 = rho*g*pi*3.25^2 = 3.337e5 N/m,
-///     heave plate damping `heave_damping` in [1.5e5, 9.0e5] N*s/m)
-///   - `PitchRestoring` (`rsda` at z_CG = -44.86 m, radiation damping 1.5e8 N*m*s/rad). The buoyancy
-///     resultant acts at the spar centre (z = -55 m), 10.14 m below the CG, which alone is a destabilizing
-///     couple W * BG = 8.0e8 N*m/rad; the rsda stiffness is `ballast_gm` + W * BG, so that the net metacentric
-///     pitch stiffness K_55 is `ballast_gm` in [0.9e9, 2.2e9] N*m/rad
-///   - the four bodies use "Given mass, COM and inertia" with the centre of mass at the body origin (the
-///     "Given mass and inertia" mode puts it at the centroid of the visual asset, which moves the CG)
-///   - Opposing fairlead mooring springs `MooringUpwind` & `MooringDownwind` (`tsda` at z = -70 m,
-///     stiffness `mooring_k` in [2.5e4, 9.0e4] N/m, 10 m static pretension)
-/// - Uncertain metocean forcing (correlated Normal distributions in `Project::mc`, rho = +0.55):
-///   - `wind_speed` ~ Normal(11.4, 0.6) m/s driving a 5 MW lumped aerodynamic `wind_rotor`
-///     (`WindRotor5MW`, R = 63 m, hub_offset = [-6.5, 0, 0]) wired directly to `Nacelle` (live
-///     aerodynamic thrust ~815 kN at 11.4 m/s, hub lever-arm moment, reaction torque, and physical
-///     relative-wind aerodynamic damping ∂F_T/∂v_nac = -ρ·A·Ct·v_rel) and `RotorShaft` (live
-///     ~5.1 MW / ~4.03 MN·m aerodynamic torque balanced by `GeneratorLoad` damping)
-///   - `wave_amp` ~ Normal(2.0, 0.35) m driving 10 s (0.10 Hz) harmonic wave heave force (0.6 MN/m)
-///     and pitch moment (14 MN*m/m) on `SparBuoy`
+/// Platform data of the public OC3 spar (J. Jonkman, NREL/TP-500-47535, 2010): 120 m draft, diameters 9.4 m below
+/// -12 m and 6.5 m at the waterline, platform mass 7.466e6 kg centred at z = -89.9 m, centre of buoyancy -62.07 m.
+/// The spar is stable through its ballast: with tower (3.0e5 kg), nacelle (2.4e5 kg) and rotor (1.1e5 kg) the
+/// system centre of gravity is at -77.1 m, 15.0 m below the buoyancy force, so `K55 = W BG = 1.20 GN m/rad`
+/// (the 6.5 m waterplane adds below 0.1 %). The buoyancy force equals the total weight; extra keel ballast
+/// (`ballast_mass`, at z = -115 m) lowers the centre of gravity and is balanced by the same extra buoyancy: it stands
+/// for a larger hull, 1 m^3 per 1025 kg, whose own mass, added water mass and waterplane are not adapted.
 ///
-/// Analytic checks:
-/// - Natural pitch period T_5 = 2*pi*sqrt(I_55,eff / K_55): at nominal ballast_gm = 1.45e9 N*m/rad,
-///   T_5 = 2*pi*sqrt(1.841e10 / 1.45e9) = 22.39 s (spans 18.2..28.4 s across [0.9e9, 2.2e9] N*m/rad,
-///   well above wave peak period T_p = 10.0 s to avoid first-order wave resonance).
-/// - Static pitch trim under rated 11.4 m/s wind (F_T ≈ 815 kN at hub height, moment arm 134.86 m):
-///   theta_static = M_wind / K_55 = (8.15e5 * 134.86) / 1.45e9 = 0.0758 rad = 4.34 deg (dynamic peak
-///   the mooring line pull at z = -70 m adds about 0.7 deg and the dynamic peak is 5.7 deg after one pitch / surge
-///   period at the nominal design (measured, 100 s run), 3.9 deg at ballast_gm = 2.2e9 and 9.0 deg at 0.9e9: the 5 deg
-///   design limit is met only by the stiffer ballast designs, which is what the optimization trades against cost).
-/// - Static surge offset x_st = F_wind / (2 * mooring_k) = 8.15e5 / 9.0e4 = 9.05 m at nominal 45 kN/m,
-///   upwind fairlead tension T_up ~ 10 * 45 kN + 407 kN = 857 kN (<= 1.6 MN limit).
+/// Hand checks without ballast at rated wind (thrust about 815 kN at z = 90 m, mooring reaction at z = -70 m):
+/// static pitch `815e3 * 160 / 1.20e9 = 0.109 rad = 6.2 deg`, static surge `815 / (2 * 45) = 9.1 m`.
+/// The nominal run (100 s, HHT, dt = 0.02 s) gives a peak pitch of 7.7 deg, peak surge 12.7 m and a peak upwind line
+/// tension of 1.11 MN. The optimum of the robust problem (mean + 2 sigma over wind and wave scatter) is about
+/// 2.6e6 kg of ballast with 54 kN/m lines; the same point run at the nominal sea state peaks at 4.1 deg.
 pub fn build() -> Project {
     let mut b = B::new(
         "Floating offshore wind spar and mooring - robust design optimization under wave uncertainty",
-        "5 MW floating offshore wind turbine (FOWT) spar-buoy and spring mooring Robust Design Optimization \
-(RDO) under correlated wind-speed and wave-amplitude uncertainty (0D+3D Transient HHT study, 100 s, dt = 0.02 s: longer than the 22 s pitch period and the 78 s surge period, so the peak pitch is the dynamic response to the wind onset and not a start-up value). \
-A safety-yellow submerged spar and transition piece (SparBuoy, m = 7.40 kt), crisp-white tapered tubular \
-steel tower (Tower, 10–90 m), aerodynamic 5 MW Nacelle (240 t), and a rotating 3-blade RotorHubBlades body \
-(110 t) mounted to the Nacelle via a revolute MainBearing at z = 90 m and coupled to the 0D RotorShaft \
-drivetrain via RotorCoupling (total dry mass 8.05 kt, CG at z = −44.86 m, effective pitch inertia \
-I_55 = 1.841×10¹⁰ kg·m² with hydrodynamic added inertia) are supported by vertical hydrostatic waterplane \
-stiffness (K_33 = ρ·g·A_wp = 3.337×10⁵ N/m) with tunable heave-plate damping [heave_damping], metacentric \
-pitch restoring stiffness [ballast_gm], and opposing upwind / downwind fairlead mooring springs [mooring_k] \
-at z = −70 m (hydrostatic/wave terms remain parameterized for RDO/UQ). A lumped aerodynamic wind_rotor \
-(WindRotor5MW, R = 63 m, hub offset −6.5 m) wired to both Nacelle and RotorShaft computes live tip-speed \
-ratio λ, Cp(λ,β), Ct(λ,β), aerodynamic torque (~4.03 MN·m / 5.1 MW at 11.4 m/s), hub thrust (~815 kN), \
-reaction torque, and physical relative-wind fore-aft aerodynamic damping directly on the floating platform.\n\n\
-Robust Design Optimization (OptMethod::BayesianOpt GP Matérn-5/2 with rdo_sigma_weight = 2.0 over 6 Sobol \
-metocean perturbations per design, paired with a 64-sample Sobol + PCE Monte Carlo UQ study) optimizes \
-[ballast_gm] in [0.9, 2.2] GN·m/rad, [mooring_k] in [25, 90] kN/m, and [heave_damping] in [150, 900] kN·s/m \
-to minimize mean + 2σ of peak platform pitch angle and nacelle fore-aft RMS acceleration under correlated \
-uncertain hub wind speed [wind_speed] ~ N(11.4, 0.6) m/s and 10 s wave amplitude [wave_amp] ~ N(2.0, 0.35) m \
-(ρ = +0.55), subject to peak pitch ≤ 5.0° (design limit) and upwind fairlead tension ≤ 1.6 MN. The nacelle acceleration is the RMS over the last 60 s [40, 100] s.\n\n\
-Analytic check: natural pitch period T_5 = 2π·√(I_55 / K_55) = 22.4 s at nominal K_55 = 1.45 GN·m/rad \
-(spanning 18.2–28.4 s across bounds, safely detuned above the T_p = 10 s wave peak period to avoid resonance), \
-and static pitch trim under rated 11.4 m/s hub thrust (~815 kN, 134.86 m lever arm about CG) is \
-θ_static = M_wind / K_55 = 109.9 MN·m / 1.45 GN·m/rad = 4.34°; static surge offset is \
-F_wind / (2·k_moor) = 9.05 m with ≈ 857 kN nominal upwind fairlead tension. The buoyancy resultant acts at the spar \
-centre, 10.14 m below the CG, which is a destabilizing couple W·BG = 78.97 MN · 10.14 m = 0.80 GN·m/rad; the pitch spring is therefore \
-[ballast_gm] + 0.80 GN·m/rad so that the net K_55 is [ballast_gm] (static check without wind: a 100 MN·m moment gives 3.8° \
-against 3.95° from K_55, the rest being the −7 MN·m weight couple of the upwind rotor). Measured on the 100 s nominal run: peak pitch ≈ 5.7° (mean \
-≈ 5.0°: the 4.34° thrust trim plus ≈ 0.7° from the mooring line pull 25 m below the CG), mean surge ≈ 9 m with a 78 s slow \
-overshoot to ≈ 17.6 m and a peak upwind fairlead tension ≈ 1.19 MN (the static 857 kN plus the surge overshoot); peak pitch 3.9° at \
-[ballast_gm] = 2.2 GN·m/rad and 9.0° at 0.9 GN·m/rad, so the 5° limit is met only by the stiffer ballast designs and the tension \
-limit (1.7 MN at [mooring_k] = 90 kN/m) bounds the mooring stiffness. The mooring is a pair of opposing linear springs, \
-not a catenary line model.",
+        "How much keel ballast, mooring stiffness and pitch damping does a 5 MW spar-buoy wind turbine need to \
+stay within a 5 deg pitch limit in an uncertain sea? The model has the spar (public OC3 platform data: draft 120 m, \
+7.466 kt centred at -89.9 m), a keel ballast, tower, nacelle and spinning rotor moving in surge, heave and pitch, \
+two opposing linear mooring springs at -70 m, heave stiffness, buoyancy at -62.07 m, a 5 MW rotor aerodynamics \
+block and a regular wave (H = 4 m, T = 10 s). The wind steps from 0 to 11.4 m/s in 2 s, a severe gust. Run for \
+100 s with dt = 0.02 s. The spar stays upright because its ballast holds the centre of gravity (-77.1 m) 15 m \
+below the centre of buoyancy: K55 = W BG = 1.20 GN m/rad.\n\n\
+Without extra ballast the design is too soft: peak pitch 7.7 deg (static hand value 815 kN x 160 m / K55 = \
+6.2 deg plus overshoot), peak surge 12.7 m, upwind line tension 1.11 MN.\n\n\
+Robust design optimization (Bayesian optimization, 30 designs, mean + 2 sigma over 6 samples of wind speed \
+N(11.4, 0.6) m/s and wave amplitude N(2.0, 0.35) m, correlation 0.55) chooses the keel ballast (0 to 4e6 kg), the \
+stiffness of each mooring line (25 to 90 kN/m) and the pitch damping (5e7 to 6e8 N m s/rad) to minimise peak pitch \
+plus nacelle acceleration plus the price of the three, with peak pitch <= 5 deg, upwind tension <= 1.6 MN and peak \
+surge <= 15 m. Result: about 2.6e6 kg of ballast and 54 kN/m lines, with pitch and surge limits active; damping \
+trades almost one for one against ballast, so several designs cost the same within 0.5 %.\n\n\
+Limits: the OC3 hull itself could not float this ballast. Its weight is balanced by extra buoyancy, that is, by a \
+hull with about 2500 m^3 (a third) more displacement, whose steel mass, added water mass and waterplane are not \
+adapted. Read the result as the trade between ballast, mooring and damping, not as a hull design. The mooring is a \
+pair of linear springs, not a catenary.",
     );
 
     b.note(
         40.0,
         -60.0,
-        "Left: Seabed, planar guide, hydrostatic heave & metacentric pitch restoring, upwind/downwind moorings | Center: Yellow SparBuoy -> White Tower -> Nacelle | Right: Uncertain wind/wave loads & 0D rotor drivetrain",
+        "Left: seabed, planar guide, heave stiffness, pitch damping and moorings | Center: keel ballast, spar, tower, \
+nacelle | Right: rotor aerodynamics and drivetrain",
     );
 
     // ------------------------------------------------------------------ Vivid offshore PBR materials
@@ -129,18 +90,45 @@ not a catenary line model.",
         ..Default::default()
     });
 
-    for m in [&mat_spar, &mat_tower, &mat_nacelle] {
+    let mut mat_ballast = find_builtin_material("steel_s355").expect("builtin steel_s355");
+    mat_ballast.id = "fowt_keel_ballast".into();
+    mat_ballast.name = "Dark Keel Ballast".into();
+    mat_ballast.color = [70, 74, 80, 255];
+    mat_ballast.appearance = Some(MaterialAppearance {
+        color: [70, 74, 80, 255],
+        metallic: 0.15,
+        roughness: 0.55,
+        opacity: 1.0,
+        ..Default::default()
+    });
+
+    let mut mat_sea = find_builtin_material("abs").expect("builtin abs");
+    mat_sea.id = "fowt_sea_surface".into();
+    mat_sea.name = "Still-Water Surface".into();
+    mat_sea.color = [40, 120, 190, 90];
+    mat_sea.appearance = Some(MaterialAppearance {
+        color: [40, 120, 190, 90],
+        metallic: 0.1,
+        roughness: 0.15,
+        opacity: 0.35,
+        ..Default::default()
+    });
+
+    for m in [&mat_spar, &mat_tower, &mat_nacelle, &mat_ballast, &mat_sea] {
         b.p.materials.push(m.clone());
     }
 
     // ------------------------------------------------------------------ 3D floating spar + tower + nacelle assembly
     let g = 9.81;
-    let m_spar = 7.40e6;
+    let m_spar = 7.466e6;
     let m_tower = 3.00e5;
     let m_nacelle = 2.40e5;
     let m_rotor = 1.10e5;
-    let w_total = (m_spar + m_tower + m_nacelle + m_rotor) * g; // 7.89705e7 N exact static buoyancy balance
-    let z_cg = -44.86;
+    let m_total = m_spar + m_tower + m_nacelle + m_rotor;
+    let w_total = m_total * g; // buoyancy balances the weight
+    let z_spar = -89.9;
+    let z_cg = -77.1;
+    let z_buoy = -62.07;
 
     let seabed = b.add("ground", "Seabed", 60.0, 260.0, &[]);
 
@@ -153,8 +141,8 @@ not a catenary line model.",
             ("mass_mode", ch("Given mass, COM and inertia")),
             ("com", v3(0.0, 0.0, 0.0)),
             ("mass", n(m_spar)),
-            ("inertia", v3(4.5e9, 4.5e9, 1.6e8)),
-            ("pos", v3(0.0, 0.0, -55.0)),
+            ("inertia", v3(4.229e9, 4.229e9, 1.642e8)),
+            ("pos", v3(0.0, 0.0, z_spar)),
         ],
     );
     b.set_geom(
@@ -163,31 +151,17 @@ not a catenary line model.",
             name: "SparBuoy".into(),
             dim: GeomDim::D3,
             features: vec![
-                // Main ballasted cylindrical spar hull (world z = -90 .. -12 m -> local z = -35 .. +43 m)
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, -35.0]),
-                    b: pv3([0.0, 0.0, 43.0]),
-                    radius: pnum(4.7),
-                }),
-                // Heave damping skirt / ballast keel ring at bottom of spar
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, -35.0]),
-                    b: pv3([0.0, 0.0, -32.0]),
-                    radius: pnum(7.2),
-                }),
-                // Tapered waterplane transition cone (world z = -12 .. -4 m -> local z = +43 .. +51 m)
+                // Lower hull, 9.4 m diameter, world z = -120 .. -12 m (local about the mass centre at -89.9 m)
+                geom_union(GeomOp::Cylinder { a: pv3([0.0, 0.0, -30.1]), b: pv3([0.0, 0.0, 77.9]), radius: pnum(4.7) }),
+                // Tapered transition, world z = -12 .. -4 m
                 geom_union(GeomOp::Cone {
-                    a: pv3([0.0, 0.0, 43.0]),
-                    b: pv3([0.0, 0.0, 51.0]),
+                    a: pv3([0.0, 0.0, 77.9]),
+                    b: pv3([0.0, 0.0, 85.9]),
                     ra: pnum(4.7),
                     rb: pnum(3.25),
                 }),
-                // Splash-zone transition piece (world z = -4 .. +10 m -> local z = +51 .. +65 m)
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 51.0]),
-                    b: pv3([0.0, 0.0, 65.0]),
-                    radius: pnum(3.25),
-                }),
+                // Waterline column, 6.5 m diameter, world z = -4 .. +10 m
+                geom_union(GeomOp::Cylinder { a: pv3([0.0, 0.0, 85.9]), b: pv3([0.0, 0.0, 99.9]), radius: pnum(3.25) }),
             ],
             ..Default::default()
         },
@@ -282,20 +256,20 @@ not a catenary line model.",
                 geom_union(GeomOp::Cone {
                     a: pv3([0.0, 0.0, 2.0]),
                     b: pv3([0.0, 0.0, 62.0]),
-                    ra: pnum(1.4),
-                    rb: pnum(0.35),
+                    ra: pnum(2.2),
+                    rb: pnum(0.5),
                 }),
                 geom_union(GeomOp::Cone {
                     a: pv3([0.0, 1.73, -1.0]),
                     b: pv3([0.0, 53.7, -31.0]),
-                    ra: pnum(1.4),
-                    rb: pnum(0.35),
+                    ra: pnum(2.2),
+                    rb: pnum(0.5),
                 }),
                 geom_union(GeomOp::Cone {
                     a: pv3([0.0, -1.73, -1.0]),
                     b: pv3([0.0, -53.7, -31.0]),
-                    ra: pnum(1.4),
-                    rb: pnum(0.35),
+                    ra: pnum(2.2),
+                    rb: pnum(0.5),
                 }),
             ],
             ..Default::default()
@@ -303,6 +277,38 @@ not a catenary line model.",
     );
     if let Some(c) = b.p.comp_mut(rotor_body) {
         c.material = Some(mat_nacelle.id.clone());
+    }
+
+    // Extra ballast at the keel (design variable); 1 kg keeps the body valid at zero ballast
+    let ballast = b.add(
+        "body",
+        "KeelBallast",
+        430.0,
+        560.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("mass", Value::Param("1.0 + ballast_mass".into())),
+            ("inertia", v3(5.0e6, 5.0e6, 8.0e6)),
+            ("pos", v3(0.0, 0.0, -115.0)),
+        ],
+    );
+    b.set_geom(ballast, cyl_asset("KeelBallast", [0.0, 0.0, -5.0], [0.0, 0.0, 5.0], 4.9));
+    if let Some(c) = b.p.comp_mut(ballast) {
+        c.material = Some(mat_ballast.id.clone());
+    }
+
+    // Still-water level, drawn only
+    let sea = b.add(
+        "body",
+        "SeaSurface",
+        60.0,
+        60.0,
+        &[("fixed", yes()), ("collide", no()), ("mass", n(1.0))],
+    );
+    b.set_geom(sea, box_asset("SeaSurface", [0.0; 3], [240.0, 160.0, 0.4], [0.0; 3]));
+    if let Some(c) = b.p.comp_mut(sea) {
+        c.material = Some(mat_sea.id.clone());
     }
 
     // Rigid structural welds: SparBuoy <-> Tower <-> Nacelle, plus MainBearing revolute to RotorHubBlades
@@ -315,6 +321,9 @@ not a catenary line model.",
         340.0,
         &[("loc_mode", ch("Absolute")), ("pos", v3(-6.5, 0.0, 90.0)), ("axis", v3(1.0, 0.0, 0.0))],
     );
+    let weld_keel = b.add("fixed_joint", "KeelWeld", 535.0, 560.0, &[("pos", v3(0.0, 0.0, -115.0))]);
+    b.con(weld_keel, "A", spar, "frame");
+    b.con(weld_keel, "B", ballast, "frame");
     b.con(weld_twr, "A", spar, "frame");
     b.con(weld_twr, "B", tower, "frame");
     b.con(weld_nac, "A", tower, "frame");
@@ -354,28 +363,28 @@ not a catenary line model.",
             ("pb", v3(0.0, 0.0, -55.0)),
             ("l0", n(35.0)),
             ("k", n(3.337e5)),
-            ("c", Value::Param("heave_damping".into())),
+            ("c", n(4.0e5)),
         ],
     );
     b.con(heave, "A", seabed, "frame");
     b.con(heave, "B", spar, "frame");
 
-    // Metacentric hydrostatic pitch restoring: net K_55 = rho*g*V*GM_L (design variable `ballast_gm`). The buoyancy resultant sits at the
-    // spar centre, below the CG, which gives a destabilizing couple W * (z_CG - z_B) = 7.897e7 N * 10.14 m that the spring has to carry too.
-    let pitch_k = b.add(
+    // Platform pitch damping (damping plates, tuned mass). The restoring moment needs no spring: it comes from
+    // gravity below the buoyancy force.
+    let pitch_c = b.add(
         "rsda",
-        "PitchRestoring",
+        "PitchDamping",
         240.0,
         280.0,
         &[
             ("pos", v3(0.0, 0.0, z_cg)),
             ("axis", v3(0.0, 1.0, 0.0)),
-            ("k", Value::Param("ballast_gm + 7.89705e7 * 10.14".into())),
-            ("c", n(1.5e8)),
+            ("k", n(0.0)),
+            ("c", Value::Param("pitch_damping".into())),
         ],
     );
-    b.con(pitch_k, "A", seabed, "frame");
-    b.con(pitch_k, "B", spar, "frame");
+    b.con(pitch_c, "A", seabed, "frame");
+    b.con(pitch_c, "B", spar, "frame");
 
     // Opposing fairlead mooring springs at z = -70 m (10 m pretension -> T0 = 10 * mooring_k)
     let moor_up = b.add(
@@ -420,10 +429,14 @@ not a catenary line model.",
             ("mode", ch("Direction × f(t)")),
             ("dir", v3(0.0, 0.0, 1.0)),
             ("fn", fc(w_total)),
-            ("point", v3(0.0, 0.0, -55.0)),
+            ("point", v3(0.0, 0.0, z_buoy)),
             ("local", no()),
         ],
     );
+    // the hull carries the extra keel ballast with the same extra buoyancy
+    if let Some(c) = b.p.components.iter_mut().find(|c| c.id == buoy) {
+        c.fn_exprs.insert("fn.const.v".into(), format!("({:.1} + ballast_mass) * {g}", m_total + 1.0));
+    }
     let wave_heave = b.add(
         "force",
         "WaveHeaveForce",
@@ -514,25 +527,25 @@ not a catenary line model.",
     b.con(gen_damp, "B", sh_gnd, "shaft");
 
     // ------------------------------------------------------------------ Case Setup parameters (3 design + 2 uncertain)
-    b.p.cases.cases = vec![Case::new("Nominal sea state (Hs ~ 4 m, Tp = 10 s, 11.4 m/s wind)")];
+    b.p.cases.cases = vec![Case::new("Rated wind 11.4 m/s, regular wave H = 4 m, T = 10 s")];
     b.p.cases.params = vec![
         CaseParam {
-            name: "ballast_gm".into(),
-            unit: "N·m/rad".into(),
-            description: "metacentric hydrostatic pitch restoring stiffness K_55".into(),
-            values: vec![1.45e9],
+            name: "ballast_mass".into(),
+            unit: "kg".into(),
+            description: "extra ballast at the keel".into(),
+            values: vec![0.0],
         },
         CaseParam {
             name: "mooring_k".into(),
             unit: "N/m".into(),
-            description: "horizontal mooring fairlead spring stiffness (each of the two opposing linear springs)".into(),
+            description: "mooring spring stiffness (each of the two opposing linear springs)".into(),
             values: vec![4.5e4],
         },
         CaseParam {
-            name: "heave_damping".into(),
-            unit: "N·s/m".into(),
-            description: "hydrodynamic heave-plate linear damping coefficient".into(),
-            values: vec![4.0e5],
+            name: "pitch_damping".into(),
+            unit: "N·m·s/rad".into(),
+            description: "platform pitch damping".into(),
+            values: vec![1.5e8],
         },
         CaseParam {
             name: "wind_speed".into(),
@@ -543,23 +556,24 @@ not a catenary line model.",
         CaseParam {
             name: "wave_amp".into(),
             unit: "m".into(),
-            description: "incident regular wave amplitude at Tp = 10 s (uncertain sea state)".into(),
+            description: "amplitude of the regular wave of period 10 s (uncertain sea state)".into(),
             values: vec![2.0],
         },
     ];
 
     let pitch_expr = "max(\"SparBuoy.orientation pitch (Y)\")";
     let nac_acc_expr = "rms(\"Nacelle.acceleration x\", 40.0, 100.0)";
+    let surge_expr = "max(\"SparBuoy.position x\")";
     let tension_expr = "max(abs(max(\"MooringUpwind.force\")), abs(min(\"MooringUpwind.force\")))";
 
     // ------------------------------------------------------------------ Robust Design Optimization (mean + 2*sigma)
     b.p.opt = Some(OptSetup {
         vars: vec![
             DesignVar {
-                param: "ballast_gm".into(),
-                kind: VarKind::Continuous { lo: 0.9e9, hi: 2.2e9, log_scale: false },
-                unit: "N·m/rad".into(),
-                initial: Some(1.45e9),
+                param: "ballast_mass".into(),
+                kind: VarKind::Continuous { lo: 0.0, hi: 4.0e6, log_scale: false },
+                unit: "kg".into(),
+                initial: Some(0.0),
             },
             DesignVar {
                 param: "mooring_k".into(),
@@ -568,16 +582,17 @@ not a catenary line model.",
                 initial: Some(4.5e4),
             },
             DesignVar {
-                param: "heave_damping".into(),
-                kind: VarKind::Continuous { lo: 1.5e5, hi: 9.0e5, log_scale: false },
-                unit: "N·s/m".into(),
-                initial: Some(4.0e5),
+                param: "pitch_damping".into(),
+                kind: VarKind::Continuous { lo: 5.0e7, hi: 6.0e8, log_scale: false },
+                unit: "N·m·s/rad".into(),
+                initial: Some(1.5e8),
             },
         ],
         objectives: vec![Objective {
-            name: "Robust pitch + nacelle fore-aft accel".into(),
+            name: "Robust motion + price of ballast, mooring and damping".into(),
             expr: format!(
-                "{pitch_expr} + 2.5 * {nac_acc_expr} + 0.35 * (ballast_gm / 1.5e9) + 0.15 * (heave_damping / 5.0e5)"
+                "{pitch_expr} + 2.5 * {nac_acc_expr} + 2.0 * ballast_mass / 1.0e6 + 0.5 * pitch_damping / 5.0e8 \
+                 + 0.5 * mooring_k / 5.0e4"
             ),
             goal: OptGoal::Minimize,
             weight: 1.0,
@@ -598,12 +613,19 @@ not a catenary line model.",
                 limit: 1.6e6,
                 tol: 0.0,
             },
+            Constraint {
+                name: "Peak surge <= 15 m".into(),
+                expr: surge_expr.into(),
+                op: CmpOp::Le,
+                limit: 15.0,
+                tol: 0.0,
+            },
         ],
         settings: OptSettings {
             method: OptMethod::BayesianOpt,
             doe_sampler: DoeSampler::MaximinLhs,
             doe_samples: 8,
-            max_evals: 20,
+            max_evals: 30,
             seed: 42,
             rdo_sigma_weight: 2.0,
             rdo_samples: 6,

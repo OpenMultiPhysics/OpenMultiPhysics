@@ -6,8 +6,8 @@ use std::f64::consts::PI;
 
 // Planar vertical 2R arm (XZ plane, revolute axes along -Y, gravity along -Z):
 // Shoulder pivot at (0, 0, Z_BASE = 1.05 m), hanging straight down at q = [0, 0].
-// Link1: L1 = 0.50 m, m1 = 2.0 kg, box 0.05 x 0.05 x 0.50 m.
-// Link2: L2 = 0.40 m, m2 = 1.5 kg, box 0.045 x 0.045 x 0.40 m.
+// Link1: L1 = 0.50 m, m1 = 2.0 kg, inertia of a 0.05 x 0.05 x 0.50 m box.
+// Link2: L2 = 0.40 m, m2 = 1.5 kg, inertia of a 0.045 x 0.045 x 0.40 m box.
 const Z_BASE: f64 = 1.05;
 const L1: f64 = 0.50;
 const L2: f64 = 0.40;
@@ -60,6 +60,37 @@ fn build_arm_chain() -> SerialChain {
     };
     SerialChain::new(vec![j1, j2], I3, [0.0, 0.0, -L2], [0.0, 0.0, -G], vec![0.0, 0.0])
         .expect("valid 2R swing-up chain")
+}
+
+fn set_material(b: &mut B, comp: u32, material: &str) {
+    if let Some(c) = b.p.comp_mut(comp) {
+        c.material = Some(material.into());
+    }
+}
+
+/// Floor-standing column with the shoulder drive and pivot pin at `z = Z_BASE`, set back in +Y from the arm.
+fn shoulder_stand_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let cyl = |y0: f64, y1: f64, r: f64| GeomOp::Cylinder {
+        a: pv3([0.0, y0, Z_BASE]),
+        b: pv3([0.0, y1, Z_BASE]),
+        radius: pnum(r),
+    };
+    cad_union(
+        "ShoulderStand",
+        vec![
+            ("Base plate", bx([0.0, 0.13, 0.01], [0.45, 0.35, 0.02])),
+            ("Column socket", bx([0.0, 0.13, 0.065], [0.18, 0.14, 0.1])),
+            ("Column", bx([0.0, 0.13, 0.565], [0.1, 0.08, 1.09])),
+            ("Shoulder drive", cyl(0.04, 0.095, 0.06)),
+            ("Motor cap", cyl(0.165, 0.215, 0.05)),
+            ("Pivot pin", cyl(-0.02, 0.05, 0.0086)),
+        ],
+    )
 }
 
 /// Optimal torque-bounded swing-up of a 2R vertical articulated arm from `[0, 0]` to `[pi, 0]`.
@@ -160,14 +191,16 @@ pub fn build() -> Project {
         380.0,
         380.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M1)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(I1_YY, I1_YY, I1_ZZ)),
             ("pos", v3(0.0, 0.0, Z_BASE - 0.5 * L1)),
             ("rot", v3(0.0, 0.0, 0.0)),
         ],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [W1, W1, L1], [0.0; 3]));
+    set_material(&mut b, link1, "al_6061_t6");
+    import_step(&mut b, link1, "arm_link_down_500");
 
     let link2 = b.add(
         "body",
@@ -175,14 +208,27 @@ pub fn build() -> Project {
         700.0,
         380.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M2)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(I2_YY, I2_YY, I2_ZZ)),
             ("pos", v3(0.0, 0.0, Z_BASE - L1 - 0.5 * L2)),
             ("rot", v3(0.0, 0.0, 0.0)),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [W2, W2, L2], [0.0; 3]));
+    set_material(&mut b, link2, "al_6061_t6");
+    import_step(&mut b, link2, "arm_link_down_400");
+
+    // Drawn only (fixed, no contact): the column that carries the shoulder drive behind the plane of the arm.
+    let stand = b.add(
+        "body",
+        "ShoulderStand",
+        80.0,
+        520.0,
+        &[("fixed", yes()), ("mass", n(1.0)), ("pos", v3(0.0, 0.0, 0.0)), ("collide", no())],
+    );
+    set_material(&mut b, stand, "steel_s355");
+    b.set_geom(stand, shoulder_stand_asset());
 
     let shoulder_ff = b.add(
         "motor_rot",

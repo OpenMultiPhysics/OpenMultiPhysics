@@ -1,3 +1,4 @@
+use super::mc_suspension_ride_uq::{road_asset, sprung_mass_asset};
 use crate::prelude::*;
 use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, McOutputSpec, McSampler, McSettings, McSetup, SurrogateKind, UncertainVar};
 
@@ -10,12 +11,24 @@ pub fn build() -> Project {
         "Correlated 512-sample Sobol Monte Carlo uncertainty quantification of a 3D quarter-car suspension traversing a 5 cm road bump (preloaded rest lengths l0 = 0.5 + m_s·g/k_s and 0.3 + (m_s + 30)·g/2e5 maintain static ride height for every sample). An MlpPinn surrogate trained on 36 physics runs propagates uncertainties in [m_s] ~ N(250, 20) kg, [k_s] ~ N(25000, 1500) N/m, and [c_s] ~ TN(1500, 180; 900, 2400) N·s/m with correlation ρ(k_s, c_s) = 0.35, computing Sobol indices, failure probability P(a_z > 12 m/s²), and P5–P95 ride envelopes. Nominal check: ω_n = √(k_s/m_s) = 10 rad/s and ζ = c_s/(2√(k_s·m_s)) = 0.30.",
     );
     let gnd = b.add("ground", "Ground", 80.0, 420.0, &[]);
-    let body = b.add("body", "SprungMass", 420.0, 60.0, &[("mass", Value::Param("m_s".into())), ("pos", v3(0.0, 0.0, 0.8))]);
-    b.set_geom(body, box_asset("SprungMass", [0.0; 3], [0.5, 0.5, 0.2], [0.0; 3]));
-    let wheel = b.add("body", "Wheel", 420.0, 220.0, &[("mass", n(30.0)), ("pos", v3(0.0, 0.0, 0.3))]);
-    b.set_geom(wheel, cyl_asset("Wheel", [0.0, -0.1, 0.0], [0.0, 0.1, 0.0], 0.3));
-    let road = b.add("body", "Road", 420.0, 360.0, &[("mass", n(10.0)), ("pos", v3(0.0, 0.0, -0.01))]);
-    b.set_geom(road, box_asset("Road", [0.0; 3], [0.6, 0.6, 0.02], [0.0; 3]));
+    // The three parts only move vertically on their guides; the centre of mass stays at the body frame and the inertia
+    // is that of a box, a disc and a plate, whatever shape is drawn.
+    let part = |b: &mut B, name: &str, y: f32, m: Value, inertia: [f64; 3], z: f64| {
+        let params = [
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", m),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(inertia[0], inertia[1], inertia[2])),
+            ("pos", v3(0.0, 0.0, z)),
+        ];
+        b.add("body", name, 420.0, y, &params)
+    };
+    let body = part(&mut b, "SprungMass", 60.0, Value::Param("m_s".into()), [6.042, 6.042, 10.42], 0.8);
+    b.set_geom(body, sprung_mass_asset());
+    let wheel = part(&mut b, "Wheel", 220.0, n(30.0), [0.775, 1.35, 0.775], 0.3);
+    import_step(&mut b, wheel, "wheel_and_tyre");
+    let road = part(&mut b, "Road", 360.0, n(10.0), [0.3, 0.3, 0.6], -0.01);
+    b.set_geom(road, road_asset());
     let susp = b.add(
         "tsda",
         "Suspension",

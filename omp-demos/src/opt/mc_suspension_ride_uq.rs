@@ -1,5 +1,40 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, McOutputSpec, McSampler, McSettings, McSetup, SurrogateKind, UncertainVar};
+
+/// Quarter of a car body: a floor plate with ballast slabs around the hollow strut tower, in which the top of the
+/// spring sits. Drawn only: mass, centre of mass and inertia are given on the body.
+pub(super) fn sprung_mass_asset() -> GeometryAsset {
+    let bx = |z: f64, a: f64, h: f64| GeomOp::Box {
+        center: pv3([0.0, 0.0, z]),
+        size: pv3([a, a, h]),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let cyl =
+        |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    cad_csg(
+        "SprungMass",
+        vec![
+            ("Floor plate", Union, bx(-0.065, 0.5, 0.03)),
+            ("Ballast slab 1", Union, bx(-0.025, 0.46, 0.05)),
+            ("Ballast slab 2", Union, bx(0.028, 0.4, 0.048)),
+            ("Strut tower", Union, cyl(-0.08, 0.095, 0.085)),
+            ("Spring seat", Subtract, cyl(-0.1, 0.0, 0.055)),
+            ("Damper rod nut", Union, cyl(0.09, 0.115, 0.025)),
+        ],
+    )
+}
+
+/// Platen of the road shaker with its actuator rod.
+pub(super) fn road_asset() -> GeometryAsset {
+    let plate = GeomOp::Box { center: pv3([0.0; 3]), size: pv3([0.6, 0.6, 0.02]), rot_deg: pv3([0.0; 3]) };
+    let rod =
+        |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    cad_union(
+        "Road",
+        vec![("Platen", plate), ("Boss", rod(-0.04, -0.005, 0.1)), ("Actuator rod", rod(-0.26, -0.03, 0.045))],
+    )
+}
 
 /// Correlated 3D quarter-car suspension ride Monte Carlo uncertainty quantification with PCE surrogate and Sobol indices.
 /// Two-mass quarter car: sprung mass on a spring-damper, unsprung wheel mass on a tire spring, road bump as a prescribed road
@@ -20,12 +55,24 @@ pub fn build() -> Project {
     );
 
     let gnd = b.add("ground", "Ground", 80.0, 420.0, &[]);
-    let body = b.add("body", "SprungMass", 420.0, 60.0, &[("mass", Value::Param("m_sprung".into())), ("pos", v3(0.0, 0.0, 0.8))]);
-    b.set_geom(body, box_asset("SprungMass", [0.0; 3], [0.6, 0.5, 0.25], [0.0; 3]));
-    let wheel = b.add("body", "Wheel", 420.0, 220.0, &[("mass", n(40.0)), ("pos", v3(0.0, 0.0, 0.3))]);
-    b.set_geom(wheel, cyl_asset("Wheel", [0.0, -0.1, 0.0], [0.0, 0.1, 0.0], 0.3));
-    let road = b.add("body", "Road", 420.0, 360.0, &[("mass", n(10.0)), ("pos", v3(0.0, 0.0, -0.01))]);
-    b.set_geom(road, box_asset("Road", [0.0; 3], [0.6, 0.6, 0.02], [0.0; 3]));
+    // The three parts only move vertically on their guides; the centre of mass stays at the body frame and the inertia
+    // is that of a box, a disc and a plate, whatever shape is drawn.
+    let part = |b: &mut B, name: &str, y: f32, m: Value, inertia: [f64; 3], z: f64| {
+        let params = [
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", m),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(inertia[0], inertia[1], inertia[2])),
+            ("pos", v3(0.0, 0.0, z)),
+        ];
+        b.add("body", name, 420.0, y, &params)
+    };
+    let body = part(&mut b, "SprungMass", 60.0, Value::Param("m_sprung".into()), [9.115, 12.32, 17.79], 0.8);
+    b.set_geom(body, sprung_mass_asset());
+    let wheel = part(&mut b, "Wheel", 220.0, n(40.0), [1.033, 1.8, 1.033], 0.3);
+    import_step(&mut b, wheel, "wheel_and_tyre");
+    let road = part(&mut b, "Road", 360.0, n(10.0), [0.3, 0.3, 0.6], -0.01);
+    b.set_geom(road, road_asset());
 
     let susp = b.add(
         "tsda",

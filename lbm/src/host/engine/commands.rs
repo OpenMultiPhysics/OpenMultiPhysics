@@ -488,6 +488,7 @@ impl LbmEngine {
             ibb_enabled,
             ibb_dirty: false,
             ibb_mass: true,
+            ibb_track_defect: false,
             ibb_fix_saved: None,
             ibb_fix_pending: None,
             ibb_obj_off: std::collections::BTreeSet::new(),
@@ -954,8 +955,9 @@ impl LbmEngine {
                         "omp-lbm: warning: curved-wall mass correction off (IBB MASS 0): the links change the mass"
                     );
                 }
+                let applies = self.ibb_mass_applies();
                 for lv in &mut self.levels {
-                    lv.fine.ibb_mass = on;
+                    lv.fine.ibb_mass = applies;
                     lv.fine.ibb_dirty = true;
                 }
                 self.ibb_dirty = true;

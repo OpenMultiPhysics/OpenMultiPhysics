@@ -437,6 +437,8 @@ pub struct LbmEngine {
     ibb_dirty: bool,
     /// Curved-wall mass correction on (`IBB MASS`; it runs in closed or periodic boxes only).
     pub(super) ibb_mass: bool,
+    /// Sum the per-link defect even where the correction does not run (level lattices: their mass bookkeeping).
+    pub(super) ibb_track_defect: bool,
     /// State of the curved-wall mass correction at `SAVE`, and after `RESTORE` until the links are uploaded again.
     ibb_fix_saved: Option<Vec<f32>>,
     ibb_fix_pending: Option<Vec<f32>>,

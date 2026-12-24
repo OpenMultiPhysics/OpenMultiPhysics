@@ -27,7 +27,7 @@ use crate::kernels::core::{
     launch_probe_sample,
 };
 use crate::kernels::voxel::{
-    launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb, launch_ibb_mass_fix,
+    launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb, launch_ibb_defect_add, launch_ibb_mass_fix,
 };
 use crate::kernels::refine::{
     LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_mass_delta, launch_level_mass_sum, launch_level_mass_total,
@@ -216,7 +216,14 @@ impl RefineLevel {
                     }
                 }
                 if let (Some(_), Some(fix)) = (links, fg.ibb_fix.as_ref()) {
-                    launch_ibb_mass_fix(client, fcfg, tf + 1, &fg.fi, fg.ibb_link_count, fix);
+                    if fine.ibb_mass {
+                        launch_ibb_mass_fix(client, fcfg, tf + 1, &fg.fi, fg.ibb_link_count, fix);
+                    } else if self.n_ring > 0 {
+                        // uncorrected links: the mass they change is the fluid's, as on the lattice, so the level
+                        // keeps it instead of handing it to the correction at its ring cells
+                        let scale = if fcfg.nz == 1 { -0.25 } else { -0.125 };
+                        launch_ibb_defect_add(client, fg.ibb_link_count, fix, &self.d_prev, scale);
+                    }
                 }
             })?;
             if fine.rest_acc.as_ref().is_some_and(|a| a.total_cells > 0) {
@@ -506,8 +513,10 @@ impl LbmEngine {
         }
         fine.probe_linear = self.probe_linear;
         fine.ibb_obj_off = self.ibb_obj_off.clone();
-        // the level's curved-wall links follow the lattice's rule (the level itself has no open faces)
+        // the level's curved-wall links follow the lattice's rule (the level itself has no open faces); their defect
+        // is always summed so that the level's mass bookkeeping can leave uncorrected links alone
         fine.ibb_mass = self.ibb_mass_applies();
+        fine.ibb_track_defect = true;
         let objs = self.level_objects(&bx)?;
         let to_fine = |a: usize, p: f32| {
             if a == 2 && two_d {

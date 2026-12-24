@@ -2303,7 +2303,7 @@ impl LbmEngine {
             self.ibb_logged = true;
         }
 
-        let mass_fix = self.ibb_mass_applies();
+        let mass_fix = self.ibb_mass_applies() || self.ibb_track_defect;
         if let Some(ref mut multi) = self.multi {
             if !multi.ibb_on {
                 // Force cell lists switch to per-link ownership (halo copies included).

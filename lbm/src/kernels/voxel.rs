@@ -2299,6 +2299,25 @@ pub fn launch_ibb_defect_total(client: &Client, n_links: u32, f: &IbbMassFix) {
     }
 }
 
+/// Sums the defects of the links into `f.tot` and adds `scale` times the sum to `dst[0]`, without correcting the
+/// link nodes: the change of mass the links make where the correction does not run.
+pub fn launch_ibb_defect_add(client: &Client, n_links: u32, f: &IbbMassFix, dst: &Handle, scale: f32) {
+    if n_links == 0 || f.n_links != n_links {
+        return;
+    }
+    launch_ibb_defect_total(client, n_links, f);
+    unsafe {
+        ibb_defect_add_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            BufferArg::from_raw_parts(f.tot.clone(), 2),
+            BufferArg::from_raw_parts(dst.clone(), 1),
+            scale,
+        );
+    }
+}
+
 /// Takes the defect sum `f.tot` out of the link nodes in shares of `f.tot / n_share` (`n_share`: the link nodes of
 /// the whole lattice, `f.n_nodes` on a single lattice) and adds what was taken to the running sum `f.removed`.
 pub fn launch_ibb_node_fix(
@@ -2443,6 +2462,14 @@ fn ibb_f32_to_fixed(v: f32) -> (u32, u32) {
 pub fn ibb_fixed_to_f32(hi: u32, lo: u32) -> f32 {
     f32::cast_from(i32::cast_from(hi)) * comptime!(1.0_f32 / 65536.0_f32)
         + f32::cast_from(lo) * comptime!(1.0_f32 / 281474976710656.0_f32)
+}
+
+/// `dst[0] += scale * tot` for the fixed-point defect sum `tot` (one unit).
+#[cube(launch_unchecked)]
+pub fn ibb_defect_add_kernel(tot: &[u32], dst: &mut [f32], scale: f32) {
+    if UNIT_POS == 0 {
+        dst[0] += ibb_fixed_to_f32(tot[0], tot[1]) * scale;
+    }
 }
 
 /// `tot[0..2) = sum(defect[0..n))` in fixed point (one cube of 256), exact and independent of the order.

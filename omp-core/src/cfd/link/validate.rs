@@ -511,6 +511,22 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                     "Smooth speed-regime transition is off: the solver switches abruptly at Ma 0.30 and 2D lattices near tau = 1/2 are not stabilized".into(),
                 );
             }
+            if !dp.boolean("refine") {
+                warn(
+                    out,
+                    c.id,
+                    "Grid refinement is off: small objects and probes are resolved on the base cells only, so a finer resolution there needs a finer lattice everywhere".into(),
+                );
+            }
+            for (key, what) in [
+                ("refine_target", "Refinement target (cells across an object)"),
+                ("refine_margin", "Refinement box margin"),
+                ("refine_budget", "Refinement budget"),
+            ] {
+                if dp.num(key).is_ok_and(|v| v < 0.0 || !v.is_finite()) {
+                    err(out, c.id, format!("{what} must be a finite number, zero or more"));
+                }
+            }
             if !free_surface && !is_water && (mi.use_compressible || compressibility_is_forced_comp(&comp_mode)) && p_amb_raw <= 0.0 {
                 err(out, c.id, "ambient static pressure p_amb must be > 0 Pa in compressible mode".into());
             } else if mi.use_compressible && fluid_name == "Custom" && p_amb_raw > 0.0 {

@@ -134,6 +134,10 @@ impl CfdRt {
                 put(&d.comp, "precise wall links", "-", d.ibb_links);
                 put(&d.comp, "wall fallback share", "%", d.wall_fallback_percent());
             }
+            if d.ref_on {
+                put(&d.comp, "refinement levels", "-", d.ref_levels);
+                put(&d.comp, "refined cells", "-", d.ref_cells);
+            }
             if d.record_stats {
                 put(&d.comp, "domain mean u_rms", "m/s", d.mean_u_rms);
                 put(&d.comp, "max. effective viscosity", "m²/s", d.max_nu_eff);
@@ -1291,13 +1295,18 @@ impl CfdRt {
     /// Engine console lines printed since the last call (run log).
     pub fn take_console(&mut self) -> Vec<String> {
         let mut v: Vec<String> = self.domains.iter_mut().flat_map(|d| std::mem::take(&mut d.warnings)).collect();
-        v.extend(self.domains.iter().flat_map(|d| {
-            d.helper
-                .take_console()
-                .into_iter()
-                .filter(|l| l.contains("Warning") || l.contains("Error"))
-                .map(move |l| format!("{}: {l}", d.comp))
-        }));
+        for d in self.domains.iter_mut() {
+            for l in d.helper.take_console() {
+                if l.contains("refinement off") {
+                    // the helper switched its refinement off while running: a warning of the run log, and no levels
+                    d.ref_levels = 0.0;
+                    d.ref_cells = 0.0;
+                    v.push(format!("{}: Warning: {l}", d.comp));
+                } else if l.contains("Warning") || l.contains("Error") {
+                    v.push(format!("{}: {l}", d.comp));
+                }
+            }
+        }
         v
     }
 }

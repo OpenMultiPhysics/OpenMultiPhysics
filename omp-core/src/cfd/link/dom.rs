@@ -240,6 +240,19 @@ impl Dom {
         Ok(())
     }
 
+    /// Refinement levels the helper runs and their fine cells (`LEVEL STATS`, once after `START`: the helper reads the
+    /// density and flag fields back for it).
+    pub(super) fn refresh_level_stats(&mut self) -> Result<(), String> {
+        let r = self.helper.call("LEVEL STATS", None, T_CMD)?;
+        self.ref_levels = r.first("LEVELS").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0);
+        self.ref_cells = r
+            .all("LEVEL")
+            .iter()
+            .map(|f| f.get(7).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0))
+            .sum();
+        Ok(())
+    }
+
     /// Fallback links in percent of all curved-wall links (0 without links).
     pub(super) fn wall_fallback_percent(&self) -> f64 {
         if self.ibb_links > 0.0 { 100.0 * self.ibb_fallbacks / self.ibb_links } else { 0.0 }

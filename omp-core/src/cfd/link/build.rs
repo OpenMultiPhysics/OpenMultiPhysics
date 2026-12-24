@@ -6,6 +6,7 @@ use super::helpers::{
     asset_to_cfd_geom, asset_to_cfd_geom_dx, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
 };
+use super::refine::{CandKind, RefineCand, RefineChoice, RefineSettings, SolidBox, hello_level, plan_refinement};
 use super::validate::gravity_confined;
 use super::{
     Actuator, CASE_DEVICE, CfdCloud, CfdRt, Corr, DepLive, Dom, HeatMode, IbmObj, Inlet, LATTICE_SOUND_SPEED, MhdLive,
@@ -15,7 +16,7 @@ use crate::assemble::{Ctx, Probe};
 use crate::biomed::dep::{DepMedium, DepParticle, EPS0, clausius_mossotti};
 use crate::cfd::defs::{
     BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES, HEAT_MODES,
-    INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES, RHEOLOGIES,
+    INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES, PROBE_SAMPLING, RHEOLOGIES,
     ROTOR_MODELS, SUBGRID_MODES, WALL_MODES, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp,
     detailed, fluid_props, is_cfd, is_dim3, precise_wall, precise_wall_vetoed,
 };
@@ -1254,6 +1255,9 @@ pub(crate) fn build(
             ibb_on: false,
             ibb_links: 0.0,
             ibb_fallbacks: 0.0,
+            ref_on: false,
+            ref_levels: 0.0,
+            ref_cells: 0.0,
             ma_max: 0.0,
             rho_min: rho,
             rho_max: rho,
@@ -1414,6 +1418,9 @@ pub(crate) fn build(
             ));
         }
         let mut solid_polys_2d: Vec<Vec<[f64; 2]>> = vec![];
+        // grid refinement: what may get a box (base cells from the lattice origin) and the solids a box must keep clear of
+        let mut ref_cands: Vec<RefineCand> = vec![];
+        let mut ref_solids: Vec<SolidBox> = vec![];
         for m in &members {
             let mp = P { comp: m, project, case };
             let mname = m.name.clone();
@@ -2043,6 +2050,19 @@ pub(crate) fn build(
                             reference: None,
                             dp_hydro: 0.0,
                             diff: [0.0; 2],
+                        });
+                        let pc = [
+                            (pos[0] - dom.lo[0]) / dx,
+                            (pos[1] - dom.lo[1]) / dx,
+                            if dim3 { (pos[2] - dom.lo[2]) / dx } else { 0.5 },
+                        ];
+                        ref_cands.push(RefineCand {
+                            name: mname.clone(),
+                            kind: CandKind::Probe,
+                            choice: RefineChoice::parse(&mp.choice("refine")),
+                            lo: pc,
+                            hi: pc,
+                            size: 0.0,
                         });
                     }
                 }
@@ -3217,6 +3237,42 @@ pub(crate) fn build(
                             ));
                         }
                     }
+                    // bounding box of the voxelized shape at its initial pose, in base cells: it blocks a box that
+                    // cuts it and, when small, asks for one
+                    if obj.flex.is_none() {
+                        let (c0, q0) = (add(body_pos, qrot(body_q, obj.off)), qmul(body_q, obj.q_off));
+                        let nd = if dim3 { 3 } else { 2 };
+                        let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                        let mut take = |q: V3| {
+                            let w = add(c0, qrot(q0, q));
+                            for k in 0..nd {
+                                let c = (w[k] - dom.lo[k]) / dx;
+                                blo[k] = blo[k].min(c);
+                                bhi[k] = bhi[k].max(c);
+                            }
+                        };
+                        if dim3 {
+                            mesh.iter().flat_map(|t| t.iter().copied()).for_each(&mut take);
+                        } else {
+                            poly.iter().for_each(|q| take([q[0], q[1], 0.0]));
+                        }
+                        if blo[0].is_finite() {
+                            if !dim3 {
+                                (blo[2], bhi[2]) = (0.0, 1.0);
+                            }
+                            let extent = (0..nd).map(|k| bhi[k] - blo[k]).fold(f64::INFINITY, f64::min);
+                            let size = if m.kind == "cfd_rotor" { 2.0 * obj.reach / dx } else { extent };
+                            ref_solids.push(SolidBox { name: mname.clone(), lo: blo, hi: bhi });
+                            ref_cands.push(RefineCand {
+                                name: mname.clone(),
+                                kind: CandKind::Object,
+                                choice: RefineChoice::parse(&mp.choice("refine")),
+                                lo: blo,
+                                hi: bhi,
+                                size,
+                            });
+                        }
+                    }
                     if obj.reach / dx < 3.0 {
                         cx.log.push(format!(
                             "{mname}: warning: the object spans only {} cells: refine the lattice",
@@ -3498,6 +3554,122 @@ pub(crate) fn build(
         }
         // ---- initial placement, sample points, start
         dom.place(&mut cx.sim, thermal.as_ref(), 0.0).map_err(ctx)?;
+        // ---- probe sampling: every sample of the helper (probes, approach-flow samples, actuator rings, the inlet probe,
+        // drag samples of particles) interpolates between cell centres (`probe=2`) unless 'Nearest cell' is chosen; the
+        // field output (planes, volumes) is not a probe and does not depend on it
+        if dom_p.probe_sampling == PROBE_SAMPLING[1] {
+            if ver.contains("probe=2") {
+                dom.helper.call("PROBEMODE nearest", None, T_CMD).map_err(ctx)?;
+                cx.log.push(format!("{name}: probes sample the cell that contains them ('Probe sampling' = Nearest cell)"));
+            } else {
+                cx.log.push(format!("{name}: this omp-lbm samples probes in the nearest cell only (no probe=2)"));
+            }
+        } else if !ver.contains("probe=2") {
+            cx.log.push(format!("{name}: this omp-lbm has no interpolated probes (probe=2): probes sample the nearest cell"));
+        }
+        // ---- grid refinement: one box of the lattice that runs at half the cell size, sent before `START`
+        let level_flag = hello_level(&ver);
+        let mut ref_sent = false;
+        if dom_p.refine {
+            // what the helper refuses a level for, known here (it reports the rest itself at `START` and while it runs)
+            let blocker: Option<&str> = if level_flag == 0 {
+                Some("This omp-lbm has no grid refinement.")
+            } else if free_surface {
+                Some("omp-lbm does not refine a lattice with a free surface.")
+            } else if use_comp {
+                Some("omp-lbm does not refine the compressible lattice.")
+            } else if thermal_on_lbm {
+                Some("omp-lbm does not refine a lattice with heat transfer.")
+            } else if n_sp > 0 || passive || react_on {
+                Some("omp-lbm does not refine a lattice with transported species, reactions or a passive temperature.")
+            } else if rheo_cy {
+                Some("omp-lbm does not refine a lattice with a non-Newtonian fluid.")
+            } else if dom.mhd_live.is_some() || (mhd_sigma > 0.0 && norm(mhd_b) > 0.0) {
+                Some("omp-lbm does not refine a lattice with magnetohydrodynamic forcing.")
+            } else if !dom.inlets.is_empty() {
+                Some("omp-lbm does not refine a lattice with gas jet inlets (they act through volume forces).")
+            } else if any_ibm {
+                Some("omp-lbm does not refine a lattice with immersed boundaries.")
+            } else if next_porous_id > 0 {
+                Some("omp-lbm does not refine a lattice with porous or fan zones.")
+            } else if next_part_id > 0 || !dom.sprays.is_empty() || !dom.clouds.is_empty() {
+                Some("omp-lbm does not refine a lattice with particles, droplets or clouds.")
+            } else if dom.objs.iter().any(|o| o.rotor.as_ref().is_some_and(|r| r.act.is_some())) {
+                Some("omp-lbm does not refine a lattice with actuator disks (they act through volume forces).")
+            } else if frozen_flow_after > 0.0 {
+                Some("omp-lbm does not refine a lattice with frozen flow.")
+            } else if lattice_ramp > 0 || hydro || laplace {
+                // remove this blocker when omp-lbm refines under a startup ramp
+                Some("omp-lbm does not refine a lattice with a startup ramp or a hydrostatic start ('Startup ramp time' 0 and no body force remove them).")
+            } else if dom.has_moving_body() {
+                Some("omp-lbm does not refine around moving solids yet.")
+            } else if dev_ids.len() > 1 {
+                Some("omp-lbm does not refine a lattice on several devices.")
+            } else {
+                None
+            };
+            // closed faces carry a flagged layer of cells that the helper wants 3 cells away from a box; periodic faces none
+            let face = [dom_p.bc_x.as_str(), dom_p.bc_y.as_str(), dom_p.bc_z.as_str()]
+                .map(|bc| if bc == BCS[1] { 3.0 } else { 4.0 });
+            let rs = RefineSettings {
+                target: dom_p.refine_target,
+                margin: dom_p.refine_margin,
+                budget: dom_p.refine_budget,
+                level: level_flag,
+                face,
+                n,
+                dim3,
+            };
+            let plan = plan_refinement(&ref_cands, &ref_solids, &rs);
+            // a box that follows a moving object needs a later protocol level; it is not sent before the protocol
+            // says how
+            match (plan.bx, blocker) {
+                (_, Some(why)) => {
+                    // log only when something asked for a box
+                    if plan.asked > 0 {
+                        cx.log.push(format!("{name}: refinement: no box sent. {why}"));
+                    }
+                }
+                (Some((l, h)), None) => {
+                    for note in &plan.notes {
+                        cx.log.push(format!("{name}: refinement: {note}"));
+                    }
+                    match dom
+                        .helper
+                        .call(&format!("LEVEL {} {} {} {} {} {}", l[0], l[1], l[2], h[0], h[1], h[2]), None, T_CMD)
+                    {
+                        Ok(_) => {
+                            ref_sent = true;
+                            cx.log.push(format!(
+                                "{name}: refinement box [{}, {}) × [{}, {}){} cells, {} fine cells (factor two, around {})",
+                                l[0],
+                                h[0],
+                                l[1],
+                                h[1],
+                                if dim3 { format!(" × [{}, {})", l[2], h[2]) } else { String::new() },
+                                plan.fine_cells,
+                                plan.used.join(", ")
+                            ));
+                        }
+                        Err(e) => {
+                            cx.log.push(format!("{name}: warning: omp-lbm refused the refinement box ({e}): no refinement"));
+                        }
+                    }
+                }
+                (None, None) => {
+                    if plan.asked > 0 {
+                        for note in &plan.notes {
+                            cx.log.push(format!("{name}: refinement: {note}"));
+                        }
+                        cx.log.push(format!("{name}: refinement: no box sent: {}", plan.reason));
+                    }
+                }
+            }
+        } else {
+            for c in ref_cands.iter().filter(|c| c.choice == RefineChoice::Refine) {
+                cx.log.push(format!("{}: warning: 'Refinement' = Refine is overridden by the domain's 'Grid refinement' (off)", c.name));
+            }
+        }
         let mem = dom.helper.call("START", None, T_INIT).map_err(ctx)?;
         let mem_mb = mem.first("STARTED").and_then(|f| f.first().and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0);
         // a helper without per-object walls takes precise walls on a single sub-domain only
@@ -3508,6 +3680,10 @@ pub(crate) fn build(
             } else {
                 dom.helper.call("IBB 1", None, T_CMD).map_err(ctx)?;
             }
+        }
+        if ref_sent {
+            dom.refresh_level_stats().map_err(ctx)?;
+            dom.ref_on = dom.ref_levels > 0.0;
         }
         dom.ibb_on = ibb_on;
         if ibb_on {
@@ -3550,14 +3726,21 @@ pub(crate) fn build(
                 df.get(3).copied().unwrap_or("?")
             ));
         }
-        for l in dom
-            .helper
-            .take_console()
-            .into_iter()
+        let console = dom.helper.take_console();
+        for l in console
+            .iter()
             .filter(|l| l.contains("Device") || l.contains("Memory") || l.contains("|") && l.contains("MB"))
             .take(8)
         {
             cx.log.push(format!("{name}: {l}"));
+        }
+        // the helper's own account of the refinement: the levels it runs, or why it does not
+        for l in console.iter().filter(|l| l.contains("omp-lbm: refinement")) {
+            if l.contains("refinement off") {
+                cx.log.push(format!("{name}: warning: {}", l.trim()));
+            } else {
+                cx.log.push(format!("{name}: {}", l.trim()));
+            }
         }
         cx.log.push(format!(
             "{name}: lattice initialized ({} MB on the device), {} object(s), {} probe(s)",

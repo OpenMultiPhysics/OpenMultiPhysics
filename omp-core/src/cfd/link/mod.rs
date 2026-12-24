@@ -12,6 +12,7 @@ mod build;
 mod coupling_math;
 mod dom;
 mod helpers;
+mod refine;
 mod runtime;
 mod validate;
 
@@ -661,6 +662,10 @@ struct Dom {
     ibb_on: bool,
     ibb_links: f64,
     ibb_fallbacks: f64,
+    /// a refinement box was sent and the helper runs it (`LEVEL STATS`): levels and fine cells
+    ref_on: bool,
+    ref_levels: f64,
+    ref_cells: f64,
     ma_max: f64,
     rho_min: f64,
     rho_max: f64,

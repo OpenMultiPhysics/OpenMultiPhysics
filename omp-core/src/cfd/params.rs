@@ -4,7 +4,7 @@
 use super::defs::{
     BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS,
     FSI_MODES, HEAT_MODES, INLET_MODES, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, PROBE_MODES,
-    RHEOLOGIES, ROTOR_MODELS, SENSES, SUBGRID_MODES, WALL_MODES,
+    PROBE_SAMPLING, REFINE_MODES, RHEOLOGIES, ROTOR_MODELS, SENSES, SUBGRID_MODES, WALL_MODES,
 };
 use super::react::REACTIONS;
 use crate::define_params;
@@ -164,6 +164,19 @@ define_params! {
             .help("Stabilizes the changes of the flow solver with speed: a 2D lattice whose relaxation time comes close to 1/2 (τ − 1/2 < 0.005, high cell Reynolds number) switches the subgrid (Smagorinsky–Lilly) model on, as the 3D lattice always has it: a numerical stabilizer, not a turbulence model. The run log also states the speed regime (incompressible below Ma 0.30, compressible above, the reference Mach number and which object sets it) and warns when the reference Mach number is within ±0.03 of a switch (0.30 and 1.20), where a small change of the speed changes the solver. Per object, 'Sets the speed regime' can leave a fast object out of the Mach number that selects the regime. Off: the solver switches abruptly at Ma 0.30 and 2D lattices near τ = 1/2 are not stabilized (model check warning)."),
         subgrid: choice("Subgrid model", "Numerics", SUBGRID_MODES, SUBGRID_MODES[0])
             .help("Smagorinsky–Lilly subgrid viscosity of the incompressible lattice (an eddy viscosity from the local strain rate; for turbulence and as a stabilizer). Automatic: 2D as before (only the stabilizer of 'Smooth speed-regime transition' when τ − 1/2 < 0.005); 3D off when the cell Reynolds number U_ref·Δx/ν (= 3·u_lat/(τ − 1/2)) is at most 10, where the flow is resolved and the model only adds numerical viscosity (about −0.4 % in the Strouhal number and +0.5 % in the drag of a Re = 100 cylinder at 16 cells per diameter), on otherwise. Free surface, heat transfer, compressible flow and non-Newtonian fluids keep it on. On / Off force it; Off on a lattice with τ − 1/2 < 0.005 is unstable (model check warning). The run log states the choice and the cell Reynolds number."),
+        refine: boolean("Grid refinement (factor-two boxes)", "Numerics", true)
+            .help("Boxes of the lattice run at half the cell size and half the time step (static levels of omp-lbm, coupled to the lattice around them, second order): small objects and probes that ask for it get a box, the rest of the domain keeps its cells. An object gets a box when it spans fewer cells than 'Refinement target' (or its own 'Refinement' says Refine). One box per lattice: several boxes are merged into their bounding box. A box keeps 4 cells from a closed domain face. Limits of the current omp-lbm: no refinement with heat transfer, free surface, compressible flow, transported species, immersed boundaries, particles, porous / fan zones, gas jet inlets, non-Newtonian fluids, magnetohydrodynamics, frozen flow, a startup ramp ('Startup ramp time' 0 switches it off) or moving solids, on several sub-domains, and boxes around objects need a later protocol level of omp-lbm; the run log says why a box was not sent. Off: no box and the model check warns."),
+        refine_target: num("Refinement target (cells across an object)", "Numerics", "cells", 40.0)
+            .when("refine", &["true"])
+            .help("An object whose smallest extent has fewer base-lattice cells than this gets a box (a rotor: its diameter). A probe never asks by itself."),
+        refine_margin: num("Refinement box margin (object sizes)", "Numerics", "-", 0.5)
+            .when("refine", &["true"])
+            .help("Margin of a box around its object in object sizes (at least 4 base cells: the 3 cells of plain fluid the helper keeps around a box and one cell for the voxel footprint of the object); the box of a probe set to Refine is a cube with half-width margin × target / 2 cells (at least 4). Zero or more."),
+        refine_budget: num("Refinement budget (fine cells / base cells)", "Numerics", "-", 2.0)
+            .when("refine", &["true"])
+            .help("Largest number of fine cells (2^D per refined base cell) as a multiple of the base lattice cells. When the merged box needs more, the box of the largest object is dropped first, with a log line. 0 allows no box at all (every box is dropped). Zero or more."),
+        probe_sampling: choice("Probe sampling", "Numerics", PROBE_SAMPLING, PROBE_SAMPLING[0])
+            .help("Interpolated: a flow probe interpolates linearly between the centres of the 4 (2D) or 8 (3D) cells around it (second order in the cell size, wall-aware; at a cell centre it returns that cell). Nearest cell: the value of the cell that contains the probe (first order; the behaviour of older omp-lbm, which are used as they are). It applies to every sample the lattice gives the model: probes, the approach flow of heat transfer correlations, actuator-disk rings, inlet back pressure and particle drag."),
         precision: choice("Precision", "Numerics", PRECISIONS, PRECISIONS[0])
             .help("Distribution-function storage precision (`omp-lbm`): Automatic uses FP32 in 2D and FP16S (16-bit shifted) in 3D; FP32 avoids half-precision dynamic range limits at twice the DDF memory."),
         device: int("Compute device (−1: fastest)", "Numerics", -1)
@@ -245,6 +258,8 @@ define_params! {
             .when("coupling", &COUPLINGS[..1])
             .when("source", &BODY_SOURCES[..2])
             .help("Wall of the voxelized shape: 'Domain setting' follows the domain's 'Precise walls' (on: interpolated bounce-back, the wall at its true position inside the cell, second order), 'Precise (interpolated)' asks for it even if the domain were set otherwise (the domain switch off wins and the run warns), 'Voxel staircase' keeps this object's wall half-way along the cell links (first order, exact mass). Not used by the detailed coupling (the immersed boundary markers are the wall)."),
+        refine: choice("Refinement", "Numerics", REFINE_MODES, REFINE_MODES[0])
+            .help("Grid refinement box around this body (voxelized shape): 'Domain setting' follows the domain's 'Grid refinement' (a box when the body spans fewer cells than the target), 'Refine' asks for a box, 'No refinement' never. The domain switch off wins. Not used by the detailed coupling or porous blockages."),
         a_ref: num("Reference area for C_d, C_l (0: frontal)", "Coupling", "m²", 0.0)
             .help("2D: reference length (per unit depth)."),
         heat: choice("Heat transfer", "Thermal", HEAT_MODES, HEAT_MODES[0])
@@ -301,6 +316,8 @@ define_params! {
         wall: choice("Wall", "Geometry", WALL_MODES, WALL_MODES[0])
             .when("model", &ROTOR_MODELS[1..2])
             .help("Wall of the voxelized blades: 'Domain setting' follows the domain's 'Precise walls' (on: interpolated bounce-back, second order), 'Precise (interpolated)' asks for it (the domain switch off wins and the run warns), 'Voxel staircase' keeps this rotor's blades with half-way walls (first order). Actuator disks and immersed-boundary blades do not use it."),
+        refine: choice("Refinement", "Numerics", REFINE_MODES, REFINE_MODES[0])
+            .help("Grid refinement box around the rotor disk (size: the diameter): 'Domain setting' follows the domain's 'Grid refinement', 'Refine' asks for a box, 'No refinement' never. omp-lbm does not refine around moving solids yet, so turning blades are not refined (the run log says so)."),
         mic_dist: num("Microphone distance", "Noise", "m", 1.5)
             .help("Observer of the tonal rotor noise, at this distance from the hub (the rotor center, which for a rotor wired to a mount body is the body position plus the offset 'Position') in the plane of the thrust axis and the horizontal normal to it, on the side of (vertical z) × (thrust axis), e.g. +y for a thrust axis along +x: steady loading and thickness noise at the blade passing harmonics from the Ffowcs Williams–Hawkings equation with compact blade elements (actuator disk: one per annulus with its blade element loads; other models: thrust and torque at 0.8 R), near field included."),
         mic_angle: num("Microphone angle from the thrust axis", "Noise", "deg", 100.0)
@@ -382,6 +399,9 @@ define_params! {
         fwh_c0: num("Speed of sound (0: lattice)", "FW-H", "m/s", 0.0)
             .when("mode", &PROBE_MODES[1..])
             .help("Sound speed of the propagation to the observers. 0: the lattice sound speed of the domain (Δx/Δt/√3), which is the speed the lattice waves of the near field really travel with (use it for acoustics resolved by the lattice). A physical value (343 m/s for air) is the choice for hydrodynamic (incompressible) near-field sources of a low-Mach flow, whose p' is meaningful but whose lattice acoustics is not; ρ' = p'/c₀² then."),
+        refine: choice("Refinement", "Main", REFINE_MODES, REFINE_MODES[0])
+            .when("mode", &PROBE_MODES[0..1])
+            .help("'Domain setting' (no box) or 'Refine': a refinement box around the probe point, a cube with half-width margin × target / 2 base cells (domain 'Refinement box margin' and 'Refinement target', at least 4 cells), so the point is sampled on cells of half the size. Needs the domain's 'Grid refinement' on."),
         ref_probe: text("Reference probe (name)", "Main", "")
             .help("Name of another CFD Flow Probe of the same domain: adds the channels 'pressure difference' (this probe minus the reference, including the hydrostatic part ρ·g·Δx that the lattice leaves out, e.g. the pressure drop of a channel or a filter) and, with heat transfer on, 'temperature difference'. Empty: none."),
     }

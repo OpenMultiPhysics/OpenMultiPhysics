@@ -40,8 +40,23 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         ("cfd_domain", "regime_blend") => {
             "Smooth speed-regime transition: a 2D incompressible lattice with τ − 1/2 < 0.005 switches the subgrid model on as a numerical stabilizer (not a turbulence model); the run log states the solver regime and warns within ±0.03 of Ma 0.30 and 1.20. Objects can leave their speed out of the regime-selecting Mach number with 'Sets the speed regime'. Off: abrupt switch at Ma 0.30, no 2D stabilizer, and the model check warns."
         }
+        ("cfd_domain", "refine") => {
+            "Static grid refinement (`omp-lbm` levels): one box of the lattice runs at half the cell size and half the time step, coupled to the lattice around it (second order; Dupuis and Chopard 2003, Lagrava et al. 2012). Small objects and probes that ask for it get the box (see 'Refinement' of each object); a box keeps 4 cells from a closed domain face. The run log gives the box and the fine cells, and the reason why none was sent when a component asked for one (heat transfer, free surface, compressible lattice, species, immersed boundaries, particles, porous zones, gas jet inlets, a startup ramp, moving solids, several sub-domains, or an older `omp-lbm`). Off: no box and the model check warns."
+        }
+        ("cfd_domain", "refine_target") => {
+            "An object that spans fewer base cells than this (smallest extent of its bounding box, a rotor its diameter) gets a refinement box when its own 'Refinement' is 'Domain setting'. Also sets the size of the box around a probe."
+        }
+        ("cfd_domain", "refine_margin") => {
+            "Distance between an object and the faces of its refinement box, in object sizes (at least 4 base cells: the 3 cells of plain fluid the helper wants around a box and one for the voxel footprint). Zero or more."
+        }
+        ("cfd_domain", "refine_budget") => {
+            "Largest number of fine cells (2^D per refined base cell) as a multiple of the base lattice cells. The merged box is shrunk by dropping the box of the largest object first, with a log line each; 0 allows no box. Zero or more."
+        }
         ("cfd_domain", "subgrid") => {
             "Smagorinsky–Lilly eddy viscosity of the incompressible lattice. Automatic: 2D only as the stabilizer of the regime option (τ − 1/2 < 0.005); 3D off when the cell Reynolds number U_ref·Δx/ν = 3·u_lat/(τ − 1/2) is at most 10 (resolved flow: the model only adds numerical viscosity, −0.4 % Strouhal number and +0.5 % drag of a Re = 100 cylinder at 16 cells across), on above that. Free surface, heat transfer, the compressible lattice and non-Newtonian fluids keep it on. On / Off force it; Off at τ − 1/2 < 0.005 is unstable (model check warning)."
+        }
+        ("cfd_domain", "probe_sampling") => {
+            "Interpolated: probes and every other sample of the flow (approach flow, actuator rings, inlet probes, particle drag) interpolate linearly between the centres of the surrounding cells (second order; solid and gas cells are left out). Nearest cell: the cell that contains the point (first order). Plane and volume output are not affected. Needs `omp-lbm` with `probe=2`; an older helper samples the nearest cell."
         }
         ("cfd_domain", "rheology") => "Newtonian or Carreau–Yasuda shear-dependent viscosity model (`RHEOLOGY`).",
         ("cfd_domain", "device") => {

@@ -250,6 +250,8 @@ const NOT_NAMES: &[&str] = &[
     "import_csv",
     "list_builtins",
     "mesh_expr",
+    // attribute of cfd_domain (the verb "probe" comes from the probe_line tool)
+    "probe_sampling",
     // macro name used inside the prompt source
     "trace_text",
     "cfd_text",

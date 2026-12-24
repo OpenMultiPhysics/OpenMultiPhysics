@@ -1,6 +1,6 @@
 use super::{Corr, SpeciesSet};
 use crate::cfd::defs::{BODY_SOURCES, FACES, HEAT_MODES, INLET, INLET_MODES, OPENINGS, PARTICLE_REGIONS};
-use crate::cfd::geom::{self, Tri, V3, add, cross, dot, norm, qrot, scale, sub, unit};
+use crate::cfd::geom::{self, Tri, V3, add, cross, dot, norm, qaxis, qrot, scale, sub, unit};
 use crate::cfd::react::{self, REACTIONS};
 use crate::math::euler_quat;
 use crate::model::Project;
@@ -909,6 +909,55 @@ pub(super) fn yaw(q: [f64; 4]) -> f64 {
     (2.0 * (q[0] * q[3] + q[1] * q[2])).atan2(1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]))
 }
 
+/// Centre (middle of the bounding box) and radius about it (largest distance of a point) of a shape given by its
+/// points in the object frame. The approach flow of a heated object is sampled around this sphere, not around the
+/// object's origin, which can be far from the shape (a circle asset at an offset, a body whose reference point is
+/// elsewhere).
+pub(super) fn shape_sphere(pts: impl Iterator<Item = V3> + Clone) -> (V3, f64) {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in pts.clone() {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    if !lo[0].is_finite() {
+        return ([0.0; 3], 0.0);
+    }
+    let c = scale(add(lo, hi), 0.5);
+    (c, pts.map(|p| norm(sub(p, c))).fold(0.0, f64::max))
+}
+
+/// World position of the shape centre `shape_c` (object frame) of an object at `c` with orientation `q`; in 2D the
+/// orientation is its yaw about z.
+pub(super) fn shape_centre_world(c: V3, q: [f64; 4], shape_c: V3, dim3: bool) -> V3 {
+    if dim3 { add(c, qrot(q, shape_c)) } else { add(c, qrot(qaxis([0.0, 0.0, 1.0], yaw(q)), shape_c)) }
+}
+
+/// Points at which the approach flow of a heated object is sampled, around the sphere (`centre`, `radius`) of its shape:
+/// the ring at `radius + 2 dx` (see `ring_dirs`), then the upstream point one characteristic length (at least two
+/// cells) off the shape against `flow_dir` with the cross of lateral points over the frontal extent
+/// (0.75 radius), and the point two cells downstream.
+pub(super) fn approach_samples(dim3: bool, centre: V3, radius: f64, l_char: f64, flow_dir: V3, dx: f64) -> Vec<V3> {
+    let r = radius + 2.0 * dx;
+    let r_up = radius + (2.0 * dx).max(l_char);
+    let mut v: Vec<V3> = ring_dirs(dim3).into_iter().map(|d| add(centre, scale(d, r))).collect();
+    let up = sub(centre, scale(flow_dir, r_up));
+    let lat: Vec<V3> = if dim3 {
+        let (e1, e2) = perp(flow_dir);
+        vec![e1, scale(e1, -1.0), e2, scale(e2, -1.0)]
+    } else {
+        let e = [-flow_dir[1], flow_dir[0], 0.0];
+        vec![e, scale(e, -1.0)]
+    };
+    v.push(up);
+    for e in lat {
+        v.push(add(up, scale(e, 0.75 * radius)));
+    }
+    v.push(sub(centre, scale(flow_dir, r)));
+    v
+}
+
 /// Directions of the ring of approach-flow samples around an object: 8 in the x–y plane (2D), the 6 axes and the
 /// 8 diagonals (3D).
 pub(super) fn ring_dirs(dim3: bool) -> Vec<V3> {
@@ -1152,4 +1201,50 @@ pub(super) fn temperature_range(
         }
     }
     Ok((dt_max, from, unknown))
+}
+
+#[cfg(test)]
+mod approach_tests {
+    use super::*;
+
+    #[test]
+    fn shape_sphere_is_the_bounding_sphere_about_the_box_centre() {
+        // a circle of radius 0.005 m at (-0.07, -0.08), far from the object origin
+        let pts: Vec<V3> = (0..100)
+            .map(|i| {
+                let a = 2.0 * PI * i as f64 / 100.0;
+                [-0.07 + 0.005 * a.cos(), -0.08 + 0.005 * a.sin(), 0.0]
+            })
+            .collect();
+        let (c, r) = shape_sphere(pts.iter().copied());
+        assert!((c[0] + 0.07).abs() < 1e-6 && (c[1] + 0.08).abs() < 1e-6, "{c:?}");
+        assert!((r - 0.005).abs() < 1e-6, "{r}");
+        assert_eq!(shape_sphere(std::iter::empty()), ([0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn approach_samples_surround_a_shape_that_is_offset_from_the_origin() {
+        let (dx, l_char) = (0.0005, 0.01);
+        // the shape sits 0.07 m from the origin in x and the object is turned by 90 degrees about z
+        let q = qaxis([0.0, 0.0, 1.0], 0.5 * PI);
+        let ctr = shape_centre_world([0.0; 3], q, [0.07, 0.0, 0.0], false);
+        assert!(ctr[0].abs() < 1e-12 && (ctr[1] - 0.07).abs() < 1e-12, "{ctr:?}");
+        let flow = [1.0, 0.0, 0.0];
+        let s = approach_samples(false, ctr, 0.005, l_char, flow, dx);
+        let ring = ring_dirs(false).len();
+        // ring: 2 dx off the shape; upstream point: one characteristic length off it; downstream: 2 dx off it
+        for p in &s[..ring] {
+            assert!((norm(sub(*p, ctr)) - (0.005 + 2.0 * dx)).abs() < 1e-12);
+        }
+        let up = s[ring];
+        assert!((norm(sub(up, ctr)) - (0.005 + l_char)).abs() < 1e-12);
+        assert!(up[0] < ctr[0], "upstream is against the flow");
+        let down = s[s.len() - 1];
+        assert!((norm(sub(down, ctr)) - (0.005 + 2.0 * dx)).abs() < 1e-12);
+        // the lateral points sit 0.75 radius off the upstream point, across the flow
+        for p in &s[ring + 1..s.len() - 1] {
+            assert!((norm(sub(*p, up)) - 0.75 * 0.005).abs() < 1e-12);
+        }
+        assert_eq!(s.len(), ring + 1 + 2 + 1);
+    }
 }

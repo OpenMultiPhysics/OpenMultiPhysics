@@ -84,6 +84,15 @@ fn correlation_body_heat_equals_enthalpy_gained_by_the_fluid() {
     assert_rel_below(e_q, e_node, 0.01, &format!("integral of the heat flow vs P dt - C dT over {span} s"));
     // fluid side: enthalpy gained by the air
     let (q_mean, out_mean) = (mean(&q), mean(&q_out));
+    measure("heat_flow_integral_vs_node_balance", e_q, e_node);
+    measure("heat_out_of_the_box_vs_body_heat_flow", out_mean, q_mean);
+    measure("body_heat_flow_vs_source", q_mean, p_src);
+    let k_mid = t.iter().position(|x| *x >= 35.0).unwrap();
+    let sub = |v: &[f64], a: usize, b: usize| v[a..=b].iter().sum::<f64>() / (b - a + 1) as f64;
+    measure("heat_out_of_the_box_30_to_35_s", sub(&q_out, k0, k_mid), p_src);
+    measure("heat_out_of_the_box_35_to_40_s", sub(&q_out, k_mid, k1), p_src);
+    let k20 = t.iter().position(|x| *x >= 20.0).unwrap();
+    measure("heat_out_of_the_box_20_to_30_s", sub(&q_out, k20, k0), p_src);
     assert_rel_below(out_mean, q_mean, 0.05, "heat flow out of the box vs heat flow of the body");
     assert_rel_below(q_mean, p_src, 0.03, "steady heat flow vs the source");
     // film coefficient and node temperature: T_node - T0 = P / (h A), A = pi D depth

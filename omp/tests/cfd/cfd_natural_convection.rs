@@ -36,8 +36,13 @@ fn natural_convection_matches_churchill_chu() {
     measure("correlation_body_vs_churchill_chu", h_corr, h_cc);
     measure("resolved_body_vs_morgan", h_res, h_morgan);
     measure("resolved_body_vs_churchill_chu", h_res, h_cc);
-    // The correlation body evaluates the same formula: observed 5e-8, so 1e-6 (round-off and the time average).
-    assert_rel_below(h_corr, h_cc, 1e-6, "correlation h vs Churchill–Chu");
+    // The correlation body evaluates the same formula with the temperature of its approach flow, sampled one diameter
+    // upstream of the cylinder (below it). Conduction has warmed that point by about 0.06 K of the 30 K after 6 s:
+    // observed -0.05 %, limit 0.2 %.
+    assert_rel_below(h_corr, h_cc, 2e-3, "correlation h vs Churchill–Chu");
+    let t_app = channel(&r, "Cylinder correlation", "approach temperature");
+    let warm = t_app.iter().fold(0.0_f64, |m, t| m.max(t - 293.15));
+    assert!(warm < 0.3, "the approach temperature of the correlation body rose by {warm} K: sampled in a plume?");
     let ratio = h_res / h_morgan;
     assert!(
         (0.95..1.2).contains(&ratio),

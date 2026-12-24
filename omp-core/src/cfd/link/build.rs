@@ -4,6 +4,7 @@ use super::coupling_math::{
 };
 use super::helpers::{
     asset_to_cfd_geom, asset_to_cfd_geom_dx, connected_domain, domain_bounds, fmt, inlet_spec, mech_group_comps, parse_device_ids,
+    shape_sphere,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
 };
 use super::refine::{CandKind, RefineCand, RefineChoice, RefineSettings, SolidBox, hello_level, plan_refinement};
@@ -2207,6 +2208,8 @@ pub(crate) fn build(
                         l_char: 0.0,
                         corr: Corr::Plate,
                         reach: 0.0,
+                        shape_c: [0.0; 3],
+                        reach_c: 0.0,
                         heat: HeatMode::None,
                         heat_ext: None,
                         t_wall_fn: FnSpec::Const { v: t0 },
@@ -2390,6 +2393,7 @@ pub(crate) fn build(
                         };
                         obj.a_ref = 0.25 * PI * dia * dia;
                         obj.reach = 0.5 * dia;
+                        obj.reach_c = 0.5 * dia;
                         obj.rotor = Some(Rotor {
                             act,
                             blades,
@@ -2617,6 +2621,7 @@ pub(crate) fn build(
                                 obj.l_char = (0..3).map(|k| (hi3[k] - lo3[k]) * dir[k].abs()).sum::<f64>().max(1e-6);
                             }
                             obj.reach = mesh.iter().flat_map(|t| t.iter().map(|p| norm(*p))).fold(0.0, f64::max);
+                            (obj.shape_c, obj.reach_c) = shape_sphere(mesh.iter().flat_map(|t| t.iter().copied()));
                         } else {
                             if poly.len() < 3 {
                                 return Err(mctx("the 2D outline has fewer than three points".into()));
@@ -2632,6 +2637,7 @@ pub(crate) fn build(
                                 obj.l_char = geom::poly_width(&wp, [-dir[1], dir[0]]).max(1e-6);
                             }
                             obj.reach = poly.iter().map(|p| p[0].hypot(p[1])).fold(0.0, f64::max);
+                            (obj.shape_c, obj.reach_c) = shape_sphere(poly.iter().map(|p| [p[0], p[1], 0.0]));
                         }
                         let a_given = mp.num("a_ref")?;
                         if a_given > 0.0 {
@@ -3176,10 +3182,12 @@ pub(crate) fn build(
                         dom.helper.send(&format!("OBJECT {id} mesh {marker}"), None).map_err(mctx)?;
                         dom.helper.call(&format!("MESH {}", mesh.len()), Some(&flat), T_CMD).map_err(mctx)?;
                         cx.log.push(format!(
-                            "{mname}: {} triangles, reach {} m ({} cells)",
+                            "{mname}: {} triangles, reach {} m ({} cells) from its origin, radius {} m ({} cells) about its centre",
                             mesh.len(),
                             fmt(obj.reach),
-                            fmt(obj.reach / dx)
+                            fmt(obj.reach / dx),
+                            fmt(obj.reach_c),
+                            fmt(obj.reach_c / dx)
                         ));
                     } else {
                         let flat: Vec<f32> =
@@ -3198,10 +3206,12 @@ pub(crate) fn build(
                             );
                         }
                         cx.log.push(format!(
-                            "{mname}: outline of {} points, reach {} m ({} cells)",
+                            "{mname}: outline of {} points, reach {} m ({} cells) from its origin, radius {} m ({} cells) about its centre",
                             poly.len(),
                             fmt(obj.reach),
-                            fmt(obj.reach / dx)
+                            fmt(obj.reach / dx),
+                            fmt(obj.reach_c),
+                            fmt(obj.reach_c / dx)
                         ));
                     }
                     // a shape that reaches out of the box at its initial pose: cut off at the faces (a far-field face keeps
@@ -3273,10 +3283,10 @@ pub(crate) fn build(
                             });
                         }
                     }
-                    if obj.reach / dx < 3.0 {
+                    if obj.reach_c / dx < 3.0 {
                         cx.log.push(format!(
                             "{mname}: warning: the object spans only {} cells: refine the lattice",
-                            fmt(2.0 * obj.reach / dx)
+                            fmt(2.0 * obj.reach_c / dx)
                         ));
                     }
                     if use_comp && mach_info.ma_ref >= 3.00 {

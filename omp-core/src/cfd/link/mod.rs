@@ -329,8 +329,13 @@ struct Obj {
     area: f64,
     l_char: f64,
     corr: Corr,
-    /// bounding radius about the reference point [m]
+    /// bounding radius about the reference point (the object's origin) [m]: the largest surface speed |v| + |ω|·reach and
+    /// the displacement of the shape by a turn about the origin
     reach: f64,
+    /// centre of the shape in the object frame (middle of its bounding box) and the bounding radius about it [m]: where the
+    /// approach flow is sampled and which cells another object's samples keep off (the origin can be far from the shape)
+    shape_c: V3,
+    reach_c: f64,
     heat: HeatMode,
     heat_ext: Option<usize>,
     t_wall_fn: FnSpec,

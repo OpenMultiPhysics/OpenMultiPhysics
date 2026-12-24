@@ -5,7 +5,9 @@ use super::coupling_math::{
     impulse_scale_factor, inlet_sensible_state, inlet_step_injection, lattice_load_scales, remap_gas_species,
     resolved_heat_robin_bc, resolved_wall_ramp, rotor_load_split, scale_lattice_wrench, stabilize_follow_wall_wrench,
 };
-use super::helpers::{fmt, nusselt, nusselt_natural, perp, ring_dirs, startup_ramp, yaw};
+use super::helpers::{
+    approach_samples, fmt, nusselt, nusselt_natural, perp, ring_dirs, shape_centre_world, startup_ramp, yaw,
+};
 use super::{
     ActuatorGeomCache, Dom, DomSaved, HeatMode, LATTICE_SOUND_SPEED, ObjSaved, Src, T_CMD, T_STEP, VolVelGrid,
     compute_and_apply_cloud_drag, rigid_body_local_wrench,
@@ -687,27 +689,12 @@ impl Dom {
             if o.heat != HeatMode::None {
                 // approach-flow samples: a ring around the object (local flow direction), then two points upstream
                 // along the flow direction of the last step, one characteristic length and two cells off the object
-                let r = o.reach + 2.0 * dx;
-                let r_up = o.reach + (2.0 * dx).max(o.l_char);
+                // (around the centre of the shape and the radius about it, not the object's origin, which can be far from it);
+                // far upstream: a cross of points over the object's frontal extent (the mean speed of the flow it meets, also
+                // the flow that passes it at the sides)
                 let first = samples.len();
-                for d in ring_dirs(self.dim3) {
-                    samples.push(add(c, scale(d, r)));
-                }
-                // far upstream: a cross of points over the object's frontal extent (the mean speed of the flow it meets, also the
-                // flow that passes it at the sides)
-                let up = sub(c, scale(o.flow_dir, r_up));
-                let lat: Vec<V3> = if self.dim3 {
-                    let (e1, e2) = perp(o.flow_dir);
-                    vec![e1, scale(e1, -1.0), e2, scale(e2, -1.0)]
-                } else {
-                    let e = [-o.flow_dir[1], o.flow_dir[0], 0.0];
-                    vec![e, scale(e, -1.0)]
-                };
-                samples.push(up);
-                for e in lat {
-                    samples.push(add(up, scale(e, 0.75 * o.reach)));
-                }
-                samples.push(sub(c, scale(o.flow_dir, r)));
+                let ctr = shape_centre_world(c, q, o.shape_c, self.dim3);
+                samples.extend(approach_samples(self.dim3, ctr, o.reach_c, o.l_char, o.flow_dir, dx));
                 o.samples = (first, samples.len() - first);
             }
         }
@@ -2339,10 +2326,14 @@ impl Dom {
         let alpha = self.k / (self.rho * self.cp);
         // bounding spheres of the objects (approach-flow samples inside them may be solid)
         // (actuator disks are not solid)
+        let dim3_now = self.dim3;
         let others: Vec<(u8, V3, f64)> = self
             .objs
             .iter()
-            .map(|o| (o.id, o.c, if o.rotor.as_ref().is_some_and(|r| r.act.is_some()) { 0.0 } else { o.reach }))
+            .map(|o| {
+                let ctr = shape_centre_world(o.c, o.q, o.shape_c, dim3_now);
+                (o.id, ctr, if o.rotor.as_ref().is_some_and(|r| r.act.is_some()) { 0.0 } else { o.reach_c })
+            })
             .collect();
         // the helper reports the mean force over the LBM steps of the call, which span nsteps·Δt_LBM, not the study step:
         // a re-voxelized moving object gets impulses at its re-placements, so its mean force differs strongly between calls
@@ -2769,7 +2760,9 @@ impl Dom {
                             if !self.dim3 {
                                 d[2] = 0.0;
                             }
-                            *oid == id || norm(d) > *orr + if *orr > 0.0 { 2.0 * self.dx } else { 0.0 }
+                            // never the object's own zone; another object's zone ends 2 cells off its sphere, and a sample
+                            // exactly on that boundary counts (a tolerance of 1e-9 cells keeps the choice off the rounding)
+                            *oid == id || norm(d) >= *orr + if *orr > 0.0 { 2.0 * self.dx } else { 0.0 } - 1e-9 * self.dx
                         })
                 };
                 let pick: Vec<(V3, [f64; 5])> = (a..(a + n).min(self.sampled.len()).min(self.samples.len()))

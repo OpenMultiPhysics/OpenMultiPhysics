@@ -854,17 +854,25 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   `ChLinkLockPulley` keeps the belt length; the APGD solver uses the right gradient in its line search and restart
   test; loads on fixed or sleeping `ChShaft`s are no longer written at another shaft's offset (a torsional
   spring-damper to a fixed shaft).
-* **CFD limitations.** Moving voxelized bodies with the simplified coupling give a drag about 2 % low at 16 cells per
-  diameter (re-placements are now mass- and momentum-conservative; before, −8 % and −19 % with re-voxelization every
-  step; the detailed immersed-boundary coupling is about 3 % high). Staircase spheres read low: −3.7 % / −1.9 % /
-  −0.6 % of the Stokes drag with 8 / 12 / 16 cells across at τ ≈ 0.93. The single-relaxation-time bounce-back walls
-  depend on τ (sphere with 8 cells across: +1 % at τ = 0.7, −13 % at τ = 1.5; the run log warns above τ = 1.2): slow
-  viscous flows need a small lattice velocity (now down to 0.0001; FP16 storage there changes the Stokes drag by 0.2 %).
-  The two-relaxation-time operator would remove most of that τ dependence but is not more accurate near τ ≈ 0.93 for the
+* **CFD limitations.** The default lattice uses interpolated walls and grid refinement (see
+  [CFD lattice accuracy options](#cfd-lattice-accuracy-options)); statements below marked "staircase walls" describe
+  the half-way bounce-back wall that remains for 'Precise walls' off, for an object set to 'Voxel staircase', and for
+  free-surface and compressible lattices. Moving voxelized bodies with the simplified coupling give a drag about 2 % low
+  at 16 cells per diameter (−1.6 % in the Galilean-invariance test at Re = 40, default walls, no refinement box;
+  re-placements are now mass- and momentum-conservative; before, −8 % and −19 % with re-voxelization every step; the
+  detailed immersed-boundary coupling is about 3 % high). With staircase walls, spheres read low: −3.7 % / −1.9 % /
+  −0.6 % of the Stokes drag with 8 / 12 / 16 cells across at τ ≈ 0.93 (the sphere test, which runs with the default
+  settings, keeps a 3 % limit at 12 cells across). The single-relaxation-time half-way bounce-back walls (staircase
+  walls) depend on τ (sphere with 8 cells across: +1 % at τ = 0.7, −13 % at τ = 1.5; the run log warns above τ = 1.2):
+  slow viscous flows need a small lattice velocity (now down to 0.0001; FP16 storage there changes the Stokes drag by
+  0.2 %); the τ dependence of interpolated walls has not been measured here. The two-relaxation-time operator would
+  remove most of that τ dependence but is not more accurate near τ ≈ 0.93 for the
   examples (natural convection, fan thrust): SRT is kept (evidence in [`../lbm/PROTOCOL.md`](../lbm/PROTOCOL.md)). Moving bodies now cross
   periodic faces (placed as their periodic images), leave walls and far-field faces intact, and an adiabatic moving
   body keeps the heat of a closed box (the temperature DDFs got a moving-wall term; before, the temperature field of a
-  body moving through fluid at a uniform temperature grew without bound). Resolved-blade rotors need ≥ 100 cells across
+  body moving through fluid at a uniform temperature grew without bound). A grid refinement box does not follow a
+  moving body: the body moves inside a fixed box sized by 'Refinement travel', and leaving it switches the refinement
+  off. Resolved-blade rotors need ≥ 100 cells across
   the diameter and ≥ 10 across the blade chord: at 30 across the diameter the torque came out 20 times the
   blade-element value, and the model check now warns before the run with the cells, memory and run time needed (use
   the actuator disk on coarse lattices, the immersed-boundary blades for thin blades with ≥ 4–8 cells across the chord).
@@ -873,7 +881,7 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   automatic reference speed of an actuator disk (0.6·n·D, a lightly loaded rotor) can be far below the slipstream of a
   high-solidity fan: the heat-sink example's 7-blade fan reaches ≈ 9 m/s at the disk, so it sets 'Reference speed'
   to 3.6 m/s (before, the 4000 rpm case exceeded the lattice velocity limit of 0.3 at the start). Thin FE parts with the
-  simplified coupling are thickened by the staircase (the flexible wing example: drag 3.4 N instead of 1.0 N with the
+  simplified coupling are thickened by the voxel staircase (the flexible wing example: drag 3.4 N instead of 1.0 N with the
   detailed coupling). The natural-convection reference for the
   resolved heat transfer is Morgan's correlation: at Ra ≈ 3100 it differs from Churchill–Chu by 15 %.
 * **Model-check rules added.** Circuits: node voltages undefined by current-source cut-sets or (in a DC
@@ -881,7 +889,56 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   model; machines on shafts without inertia; the stability of the explicit motor ↔ shaft coupling
   (the Run Setup step against J·R_a/k² for a DC motor). Heat network: a heated group of nodes without
   a sink in a Static study, coolant streams that do not leave the volume they enter (mass balance).
-  Gas: open pipe ends. Machines: the `housing` wiring. CFD: compute device and lattice memory. All models: unknown attribute keys (typos in hand-edited files) are reported with a suggestion.
+  Gas: open pipe ends. Machines: the `housing` wiring. CFD: compute device and lattice memory, and the accuracy options 'Precise walls' and 'Grid refinement' when switched off. All models: unknown attribute keys (typos in hand-edited files) are reported with a suggestion.
+
+### CFD lattice accuracy options
+
+The fluid domain (`cfd_domain`, group Numerics) has five accuracy options. All are on by default, and turning
+one off gives a model-check warning or a line in the run log, so that a less accurate run is never a silent one. Each
+needs a current `omp-lbm` helper (an older one falls back to the previous behaviour and the run log says so). The
+attribute help in the application has the full text; the choices:
+
+| Option (key) | Default | What it does | When to change it |
+|---|---|---|---|
+| Precise walls (`precise_walls`) | on | Voxelized solids (bodies, resolved rotor blades) get their wall at its true position inside the cell: linear interpolated bounce-back of Bouzidi, Firdaouss and Lallemand (*Phys. Fluids* 13, 2001), second order, instead of the half-way voxel staircase (first order). The per-object choice 'Wall' of `cfd_body` and `cfd_rotor` can switch one object back to the staircase ('Voxel staircase'); a domain switch that is off wins over an object that asks for 'Precise (interpolated)' (the run warns). | Keep on. Staircase walls are exact in mass and are the comparison for convergence studies. Not available with free surface or the compressible lattice (they keep staircase walls, the log says so), not for immersed-boundary objects (their markers are the wall), and the wall temperature of heat transfer stays staircase. |
+| Grid refinement (`refine`, with `refine_target` 40 cells, `refine_margin` 0.5 object sizes, `refine_budget` 2) | on | One box of the lattice runs at half the cell size and half the time step, coupled to the lattice around it (second order). An object gets a box when it spans fewer base cells than 'Refinement target' (a rotor: its diameter) or when its own 'Refinement' says 'Refine' ('No refinement' never; 'Domain setting' is the default; the domain switch off wins). A probe gets a box only when its own 'Refinement' says 'Refine'. | Raise the target to refine larger objects, lower the budget to bound the cost: when the merged box needs more fine cells than the budget (fine cells as a multiple of the base cells), the box of the largest object is dropped first, with a log line; 0 allows no box. |
+| Probe sampling (`probe_sampling`) | Interpolated | Flow probes (and the approach-flow samples of heat transfer correlations, actuator-disk rings, inlet back pressure and particle drag) interpolate linearly between the 4 (2D) or 8 (3D) cell centres around the point, second order in the cell size and aware of walls; a point within half a cell of a wall returns the value of the first fluid cell centre. 'Nearest cell' reads the cell that contains the point (first order). | Nearest cell only to reproduce older results. |
+| Subgrid model (`subgrid`) | Automatic | Smagorinsky–Lilly eddy viscosity of the incompressible lattice. Automatic: in 3D off when the cell Reynolds number U_ref·Δx/ν (= 3·u_lat/(τ − 1/2)) is at most 10, where the flow is resolved and the model only adds numerical viscosity, on above it; in 2D on only as a stabilizer when τ − 1/2 < 0.005. Free surface, heat transfer, compressible flow and non-Newtonian fluids keep it on. The run log states the choice and the cell Reynolds number. | 'On' for under-resolved turbulent flow. 'Off' on a lattice with τ − 1/2 < 0.005 is unstable (model-check warning). |
+| Smooth speed-regime transition (`regime_blend`) | on | A 2D lattice with τ − 1/2 < 0.005 switches the subgrid stabilizer on, and the run log states the speed regime (incompressible below Ma 0.30, compressible above, the reference Mach number and which object sets it) and warns within ±0.03 of the two switches (Ma 0.30 and 1.20), where a small change of the speed changes the solver. Per object, 'Sets the speed regime' can leave a fast object out of that Mach number. | Off: the solver switches abruptly at Ma 0.30 and 2D lattices near τ = 1/2 are not stabilized (model-check warning). |
+
+**Refinement boxes.** One box per lattice: several boxes are merged into their bounding box, and the box grows to
+hold any further solid it would cut. It keeps 4 cells from a closed domain face (3 from a periodic one). Objects that
+stand still stand inside the box. A body that follows a moving rigid body, and a turning rotor, move and turn inside
+the box with the current helper, but the box does not follow them: it holds the sphere (2D: circle) the object can
+turn in about its origin plus 'Refinement travel' (`refine_travel`) in every direction and the margin of the domain.
+Travel −1 is one characteristic length of the body (one rotor diameter for a rotor on a moving mount) and none for an
+object that stands still or turns about its shaft only. An object that comes within 3 base cells of a face of its
+box switches the refinement of the whole domain off, with one warning in the run log that names the object and the
+time (the result channel 'refinement levels' falls from 1 to 0, and the run goes on on the base lattice), so give the
+travel generously; a larger box costs fine cells. The run log says why no box was sent when something asked for
+one: the lattice has no refinement (older helper), a free surface, the compressible lattice, heat transfer on the
+lattice, transported species, reactions or a passive temperature, a non-Newtonian fluid, magnetohydrodynamic forcing,
+gas jet inlets, immersed boundaries, porous or fan zones, particles, droplets or clouds, actuator disks, frozen flow,
+a bulk viscosity other than BGK, flexible structures, or several devices. With a helper older than the one that holds
+objects on a level, a lattice with a startup ramp or a hydrostatic start, or a moving or turning solid, is refined
+around probes only or not at all.
+
+**Measured effect** (the headers of `omp/tests/cfd/` have the setups):
+
+* Cylinder at Re = 100 in the tunnel of the example `cfd_cylinder_2d` (1/16 blockage): with 16 cells per diameter and the
+  default box (32 × 33 base cells, 1.03 times the cells of the plain lattice) St = 0.1698 and mean C_d = 1.408, against
+  0.1700 and 1.408 for 32 cells per diameter everywhere; without the box 0.1689 and 1.418. With staircase walls the
+  error against the grid-converged values is St −1.6 / −1.0 / −0.6 % and C_d +3.5 / +2.7 / +1.5 % at 16 / 24 / 32
+  cells per diameter (first order), about four times the interpolated wall's +0.9 % in C_d at 16.
+* Schäfer–Turek benchmark 2D-1 (Re = 20): 20 cells per diameter, C_D +0.6 % from the benchmark value with the box and
+  +1.1 % without (40 cells per diameter everywhere: +0.5 %).
+* Plane Poiseuille flow, velocity read at a probe: interpolated sampling errs by 2.5 × 10⁻³ and 6.4 × 10⁻⁴ of the
+  centre velocity with 16 and 32 rows (second order); the nearest cell by 2.9 × 10⁻² and 1.5 × 10⁻² (first order).
+* Subgrid model on a resolved 3D flow (cell Reynolds number about 6): the model would shift St by −0.4 % and the drag by
+  +0.5 % of the Re = 100 cylinder at 16 cells per diameter; Automatic leaves it off.
+* Spring-mounted cylinder (Re = 100, m* = 10, U* = 6): amplitude A/D 0.395 with the default box, f/f_n 0.997; the
+  grid-converged amplitude of the model is 0.412 (interpolated walls; staircase walls give 0.44 to 0.45 without a trend
+  over the resolution).
 
 ## Notes on solvers
 
@@ -1102,7 +1159,7 @@ Geometry assets and meshes are edited in the app's Geometry Editor.
 | Joint limits (direct and VI solvers); chain of pendulum links under VI solvers | end stop carries the weight; joint reactions | direct-solver result |
 | Springs in static / modal studies; modal studies of larger models | sag m·g/k and √(k/m)/2π; requested number of modes | closed form; chain of shafts and torsion springs |
 | Exothermic reaction on a thermal mass (Semenov) | runaway above, bounded below the critical cooling conductance | G_c = e·Q·k(T₀)·T_a/T₀² |
-| CFD: cylinder at Re = 100, spring-mounted cylinder, natural convection, actuator-disk rotor (skipped without `omp-lbm` and a compute device) | Strouhal number and C_d, added-mass frequency, Nusselt number, induced velocity | St ≈ 0.165 and C_d ≈ 1.35, f_n·√(m/(m + m_a)), Churchill–Chu, momentum theory v_i = √(T/2ρA) |
+| CFD: cylinder at Re = 100, spring-mounted cylinder, natural convection, actuator-disk rotor (skipped without `omp-lbm` and a compute device) | Strouhal number and C_d, added-mass frequency, Nusselt number, induced velocity | St = 0.1700 and C_d = 1.405 (grid-converged, 1/16 blockage), f_n·√(m/(m + m_a)), Churchill–Chu, momentum theory v_i = √(T/2ρA) |
 | Tool layer (assistant / MCP) and model-check messages | channel and coupling descriptions, error texts, warnings in run results | `mcp_tools`, `model_check_*`, `demo_registry_*` tests |
 
 ### Test index (`omp/tests/<module>/`, grouped by physics module)
@@ -1538,16 +1595,16 @@ accumulator plus an orifice or TXV keeps only the last of the low-side residuals
 
 | Test file | What | Reference | Tolerance |
 |---|---|---|---|
-| `cfd_cylinder_strouhal` | cylinder at Re = 100 | St ≈ 0.165, C_d ≈ 1.35 | St 0.14–0.19; mean C_d 1.15–1.65 |
+| `cfd_cylinder_strouhal` | cylinder at Re = 100 (tunnel of the example, 1/16 blockage; 2D and 3D lattice): grid convergence with interpolated walls at 16 / 24 / 32 cells/D, unconfined run in a 64 D tunnel, staircase walls, the default refinement box, D3Q27 against D2Q9 | grid-converged St = 0.1700, C_d = 1.405 (32 cells/D); unconfined band St 0.1624–0.1661, C_d 1.3698–1.3894 (Behr et al., *Comput. Methods Appl. Mech. Eng.* 123, 1995, A = 24 … 32 D); box at 16 cells/D = 32 cells/D everywhere | St 1.5 / 1 / 1 %, C_d 2 / 1.5 / 1.5 % (16 / 24 / 32 cells/D; observed ≤ 0.6 % and 0.9 %); unconfined band widened by 1.5 % (observed St 0.1667, C_d 1.3745); staircase St 3 %, C_d 6 % (observed +3.5 % at 16 cells/D); box vs uniform 32 cells/D: St 0.5 %, C_d 0.3 % (observed −0.13 %, −0.03 %); 2D vs 3D lattice 0.3 % (observed 1e-4) |
 | `cfd_free_decay_added_mass` | spring-mounted cylinder in still air | f_n·√(m/(m + m_a)) ≈ 2.38 Hz | frequency 5 %; initial amplitude < 4 mm; amplitude falls below 0.8× |
-| `cfd_natural_convection` | heated cylinder, Ra ≈ 3100 | Churchill–Chu (resolved within 30 %) | correlation h within 10 % of Churchill–Chu; resolved h within 10 % of Morgan; plume rises > 0.02 m/s |
+| `cfd_natural_convection` | heated cylinder (D = 10 mm, 30 K, Ra ≈ 3100), correlation body and resolved body (20 cells across) | Churchill–Chu (correlation body); Morgan Nu = 0.850·Ra^0.188 (resolved, converges from above: h 11.38 and 10.39 W/(m²·K) at 20 and 40 cells/D, Morgan 9.9) | correlation h within 0.2 % of Churchill–Chu, approach temperature rise < 0.3 K; resolved h 0.95–1.20 × Morgan; plume rises > 0.02 m/s |
 | `cfd_actuator_disk_momentum` | hovering propeller | v_i = √(T/(2ρA)) | inflow within 15 % of momentum theory; thrust 2–4.5 N; figure of merit 0.4–0.95 |
 | `cfd_buoyancy_still_water` | bodies in still water | buoyancy ρ·g·V; a = g/3 | buoyancy 0.2 %; flow force < 2 % of buoyancy; pressure difference 1 %; sinking velocity 5 % and not faster than g·t/3 (measured −3.9 %, −3.1 % with a following domain, 20 cells across the radius; the viscous history force accounts for ≈ −4.1 %) |
 | `cfd_conduction_shape_factor` | conduction from a cylinder in a box | Q' = 2π·k·ΔT/ln(1.08·W/D) | 5 % (steady to 1 %) |
 | `cfd_sphere_stokes_drag` | creeping flow past a fixed sphere (Re = 0.03, 12 cells across, 8 D far-field box) | F = 3πμDU·(1 + 3Re/16)·K (Oseen, Haberman–Sayre wall factor of the equal-volume sphere) | 3 % (measured −1.9 %) |
 | `cfd_motor_drives_rotor` | DC motor spinning an actuator-disk propeller | k·i = Q(ω); V·i = Q·ω + R·i² | 3 % |
-| `cfd_moving_vs_fixed_cylinder` | Galilean invariance at Re = 40 | same mean drag | fixed C_d 1.4–1.9; moving within 3 % (measured −1.6 %); followed within 2 % |
-| `cfd_viv_lock_in` | vortex-induced vibration of the spring-mounted cylinder example (Re = 100, m* = 10, ζ = 0.01, U* = 6) | lock-in f/f_n ≈ 1, A/D about 0.5–0.6 at the peak (2D laminar computations: Prasanth & Mittal 2008, Placzek, Sigrist & Hamdouni 2009) | A/D 0.40–0.62 (measured 0.464); f/f_n 5 % (measured 0.998); mean C_d > 1.8 (measured 2.2) |
+| `cfd_moving_vs_fixed_cylinder` | Galilean invariance at Re = 40 (three lattices, refinement off) | same mean drag; C_d ≈ 1.5–1.6 (Tritton 1959; Dennis & Chang 1970) | fixed C_d 1.4–1.9; moving within 3 % (measured −1.6 %; −7.9 % before the re-placements were made conservative); followed within 2 % |
+| `cfd_viv_lock_in` | vortex-induced vibration of the spring-mounted cylinder example (Re = 100, m* = 10, ζ = 0.01, U* = 6; default box) | lock-in f/f_n ≈ 1; grid-converged A/D = 0.412 of this model (interpolated walls, 16 / 24 / 32 cells/D: 0.397 / 0.405 / 0.408, second order); 2D laminar computations A/D about 0.5–0.6 at the peak (Prasanth & Mittal 2008; Placzek, Sigrist & Hamdouni 2009) | A/D within 6 % of 0.412 (measured −4.2 %) and inside 0.35–0.62; f/f_n 2 % (measured −0.3 %); mean C_d > 1.8 (measured 1.90) |
 | `cfd_moving_body_mass_conservation` | re-voxelized cylinder moving through a closed periodic box (helper protocol; revox 1 and 4, crossing a periodic face) | pool (fluid + DDFs inside solid cells) and fluid-cell mass and momentum balance | pool mass < 0.02 (measured ≤ 0.002), pool momentum vs force impulse 0.1 % (measured 0.002 %); fluid cells < 0.01 per cell travelled and 1 % (measured ≤ 0.002 and ≤ 0.7 %) |
 | `cfd_moving_body_wall_intact` | the cylinder moving along a no-slip wall | wall cells intact | solid cells unchanged within 10 % of the body (measured 818 → 818, before 818 → 698) |
 | `cfd_moving_body_adiabatic_heat_pool` | adiabatic cylinder moving through warm fluid (thermal lattice) | heat pool and fluid heat balance, temperature bounds | heat pool < 0.05 (measured +0.003), fluid heat 2 % (measured 0.4 %), T within 0.95 … 1.5 (measured 0.98 … 1.11) |
@@ -1561,6 +1618,68 @@ accumulator plus an orifice or TXV keeps only the last of the low-side residuals
 | `cfd_body_heat_node_energy_conservation` | Resolved-heat `cfd_body` ↔ thermal node: node heat paid + pending = fluid heat content = ∫Q dt; sign | energy conservation in a closed periodic box | 3 % / 4 % of the transferred heat *(not yet verified by a run)* |
 | `cfd_rotor_shaft_torque_balance` | `cfd_rotor` ↔ Chrono shaft: angular impulse, energy, steady torque balance, P = Q·ω | Jω = τt − ∫Q dt; ½Jω² = ∫τω dt − ∫P dt | 2 % / 3 % / 3 % / 1e-6 *(not yet verified by a run)* |
 | `cfd_body_force_impulse_on_rigid_body` | `cfd_body` force reaches the rigid body: m·v_x = ∫F_x dt | Newton's second / third law at the interface | 3 % *(not yet verified by a run)* |
+| `cfd_refine_defaults_and_warning` | grid refinement options of `cfd_domain`, `cfd_body`, `cfd_rotor`, `cfd_probe`; probe sampling and subgrid defaults; model-check rules (no run for the first three) | defaults `refine` on, target 40, margin 0.5, budget 2, per-object 'Domain setting', 'Interpolated', 'Automatic' | exact; one warning when `refine` is off, one error per negative number (0 allowed); the runs of a body, probe and rotor with each choice finish with finite drag |
+| `cfd_refine_moving_body` | refinement box around a cylinder that coasts at 0.06 m/s (D = 16 cells) inside a fixed box: size from 'Refinement travel', switch-off when it leaves the box | box 2·(8 + L/Δx + 8) cells (L = 30 mm: 128 cells; automatic travel of one diameter: 64); 'refinement levels' falls from 1 to 0 when the body is within 3 cells of the box face | box within 4 cells of the formula; level kept to the end for L = 30 mm; with L = 5 mm one run-log warning near 0.14 s (limits 0.12–0.2 s); 'No refinement' sends no box |
+| `cfd_probe_sampling_poiseuille` | `probe_sampling` in body-force driven plane Poiseuille flow at τ = 0.933 (lattice profile exact at the cell centres), 16 and 32 rows | parabola 4·U_cl·s(1 − s), U_cl = 1.5 U_mean; closed-form chord error 0.64·U_cl/n² | interpolated error 2.5e-3 and 6.4e-4 U_cl, second order (nearest cell 2.9e-2 and 1.5e-2, first order); at a cell centre both modes agree to 1e-6 U_cl; interpolated error below nearest |
+| `cfd_subgrid_option` | `subgrid` Automatic / On / Off: run-log line for 2D and 3D at cell Reynolds numbers 6, 15 and 60; Poiseuille flow with and without the model; model check | Smagorinsky–Lilly closed form: centre velocity 0.98 % lower with the model (Hou et al. 1996 constant C_s = 0.1) | Automatic = Off to 1e-6 in 3D at cell Reynolds number 6; 3D = 2D channel 5e-4; model lowers the centre velocity by 0.98 % ± 0.25 points (observed −0.92 % in 3D, −0.96 % in 2D); warning for Off only at τ − 1/2 < 0.005 |
+| `cfd_wall_option_per_object` | per-object 'Wall' of `cfd_body` and `cfd_rotor` against the domain switch `precise_walls`; two cylinders in one domain; resolved-blade rotor | link counts (0 for a staircase object, 156 per cylinder) and drag of the precise and staircase walls (1.2496 against 1.3041, 4.2 % apart) | a model that must reproduce another within 1e-3; each cylinder within 0.5 % of the run with its own wall mode; domain switch off wins with a warning; rotor 7535 links by default, 0 for the staircase |
+| `cfd_split_matches_single` | 2D cylinder flow on one domain and on two sub-domains of one GPU (`devices` "0,0") | identical results | drag, lift, wake velocity and pressure, maximum speed within 1e-5 |
+| `cfd_correlation_body_heat_balance` | correlation-cooled cylinder (D = 18 mm) on a thermal mass heated by 2 W in a 2D air channel (0.3 m/s) | first law: P·dt − C·dT = ∫Q dt; heat flow out of the box = heat flow of the body; node excess = P/(h·A) | 1 % (node balance); 5 % (outflow vs body); 3 % (steady heat flow vs source); 5 % (node excess) |
+| `cfd_added_mass_warning` | added-mass instability warning of the staggered coupling: spring-mounted cylinder at mass ratio 0.3, 10 and with 8 coupling iterations | added mass ρπR² per unit span (Causin, Gerbeau & Nobile, *Comput. Methods Appl. Mech. Eng.* 194, 2005) | estimate 2 % of ρπR²/m; warning at mass ratio 0.3, none at 10, a note with 8 iterations |
+| `cfd_strong_coupling_light_cylinder` | spring-mounted cylinder three times lighter than the air it displaces (detailed coupling, strong coupling with Aitken relaxation) | Stokes 1851: f_d ≈ 0.89 Hz in the continuum, 0.83 Hz at 16 cells across (measured 0.81 Hz) | frequency 0.74–0.95 Hz; amplitude < 2 mm in the first second and decaying; mean coupling iterations ≤ 5 |
+| `cfd_strong_coupling_matches_staggered` | heavy spring-mounted cylinder (mass ratio 10), strong against staggered coupling, free decay | same frequency; decay rate difference = added-mass lag damping m_a·Δt·ω²/(2(m_s + m_a)) | frequency 1 %; decay-rate difference 10 % of that (observed 1.2 %); mean coupling iterations ≤ 3 |
+| `cfd_enclosed_fluid_momentum_conservation` | free neutrally buoyant immersed-boundary cylinder in a periodic 96 × 96 box (helper protocol, also across a periodic face) | m_s·v + M_pool − P_enc constant (Kempe & Fröhlich, *J. Comput. Phys.* 231, 2012) | 1e-4 relative (observed ≤ 1.3e-5) |
+| `cfd_enclosed_fluid_neutral_cylinder` | neutrally buoyant spring-mounted cylinder with detailed coupling and enclosed-fluid momentum | stable; oscillation frequency of a cylinder in a viscous fluid (Stokes 1851: 1.48 Hz damped; 1.41 Hz expected for the diffuse boundary, measured 1.35 Hz) | amplitude < 1.5 mm in the first second and decaying |
+| `cfd_flexible_beam_fsi_static_load` | clamped plate across a 2D air stream (detailed coupling, mean over 3 … 6 s) | clamp reaction = −drag; tip deflection of a cantilever under uniform load F·L³/(8·E·I) | clamp 0.2 % (measured 0.06 %); tip 5 % (measured −3.1 %); linear range δ/L < 5e-3 |
+| `cfd_flex_load_transfer_conservation` | marker forces to the nodes of a flexible FE part (cube in hydrostatic pressure, arbitrary traction, rectangular beam; no GPU) | force and moment preserved; Archimedes buoyancy ρ·g·V | 1e-10 relative |
+| `cfd_flex_examples_model_check` | the flag and flexible-wing examples: wiring of the flexible part, body and domain; model check (no GPU) | detailed coupling applies, lattice dimension matches, free surface off | no model-check error or coupling warning |
+| `cfd_frozen_flow_thermal` | frozen flow after 0.6 s with the cylinder wall stepped from 300 to 350 K (2D, Re_D = 1.25) | velocity stays stationary; maximum principle; forced convection with the unfrozen flow as reference | velocity change < 1e-5 m/s; wake warms by > 5 K inside [T₀ − 0.1, T_wall + 0.1]; ΔT within 5 % of the unfrozen run |
+| `cfd_fs_hydrostatic_rest` | free-surface tank at rest (2D, σ = 0) | Δp = ρ·g·Δy | 5 %; residual lattice velocity < 1e-4; mass 1e-5 |
+| `cfd_fs_laplace_droplet` | free-surface 2D droplet (R = 14 mm = 14 cells, σ = 0.05 N/m, no gravity) | Young–Laplace Δp = σ/R = 3.57 Pa | 5 %; spurious lattice velocity < 5e-4; mass 1e-5 |
+| `cfd_fs_capillary_wave` | standing capillary wave (λ = 64 mm, 128 cells per wavelength, A = 2.5 mm, ν = 1.5e-4 m²/s) | Prosperetti (1981) damped frequency 30.02 rad/s (Lamb 1932 inviscid 30.46 rad/s) | 4 %; mass 1e-5 |
+| `cfd_fs_dam_break_front` | dam break of water (H/a = 2, a = 57.15 mm; 3D periodic slab, 48 cells across the column) | surge front X/a = 1.45 / 2.65 / 3.28 at τ = 1 / 2 / 2.5 (Martin & Moyce, *Phil. Trans. R. Soc. A* 244, 1952) | 12 %; front advances monotonically; mass 1e-4 |
+| `cfd_fs_mass_conservation` | sloshing and wave collapse in a 64 × 48 free-surface tank, one domain and two sub-domains | conservation of liquid mass; single = split | mass 1e-5; single against split 1e-4 |
+| `cfd_vof_fe_wall_pressure_force` | free-surface wall pressure mapped to FE nodal loads (vertical wall of 2 m water depth, sample scaling, closed cubes; no GPU) | F = ρ·g·h²·w/2 = 19620 N; zero net force of a closed cube in uniform pressure; buoyancy ρ·g·V | 1e-4 relative (peak pressure 2 %) |
+| `cfd_vof_fe_hydrostatic_wall_load` | water column of 0.10 m on an aluminium FE slab (floor of a free-surface tank) | slab load ρ·g·h·A = 39.2 N, wall pressure ρ·g·h = 979 Pa | force 6 %; peak pressure 8 %; clamp reaction 10 % |
+| `cfd_vof_floating_body_stability` | re-voxelized floating body in a free-surface tank at 4 ms and 0.5 ms steps, ν = 0.003 (damped pressure modes, added-mass partitioning) | bounded force oscillation (Dellar, *Phys. Rev. E* 64, 2001; Banks, Henshaw, Schwendeman & Tang, *J. Comput. Phys.* 330, 2017) | period-2 force below 4 cell forces; oscillation does not grow by more than 1.25 ×; force deviation < 25 % of the weight |
+| `cfd_slosh_tank_reaction` | half-filled sloshing tank on a spring rail (0.5 kg, 40 N/m) | linear potential-flow model with the impulsive mass and the first three modes (Housner 1957; Abramson 1966); Newton impulse balance | tank position 3 % of its peak (observed 1.25 %); wall impulse 15 % of its peak (observed 9.8 %); impulse balance 3 % |
+| `cfd_rheology_contact_and_wave` | Carreau–Yasuda shear-thinning duct; contact angle 45° against 135° with a wave maker; floating body (2 way) | Newtonian Poiseuille 1.5·U_mean, 0.75·U_cl at H/4, Δp = 12·μ·U·Δx/H²; exact 1D Carreau–Yasuda profile | 5 % (Newtonian); 8 % (Carreau–Yasuda centre speed); meniscus higher at 45° than at 135° |
+| `cfd_porous_darcy_forchheimer` | porous slab (K = 4e-3 m², C₂ = 5 1/m) and axial fan zone in a 2D channel | Δp = ρ·ν·U·L/K + ρ·C₂·U²·L (Darcy 1856; Forchheimer 1901); fan curve Δp₀ − k·U² | 5 % (both); Δp > 1.3 × the Darcy part |
+| `cfd_probe_pair_hydrostatic` | pressure difference of a probe pair in a free-surface tank (0.11 m apart) | ρ·g·Δh = 1079 Pa counted once (not 2158 Pa) | 5 % |
+| `cfd_species_danckwerts_inflow` | dilute hydrogen plug-flow reactor with large diffusivity (Pe = 3.92, Da = 2.058) | axial-dispersion reactor with Danckwerts boundary conditions (Danckwerts 1953; Wehner & Wilhelm 1956): conversion 0.7919 | 1.5 % (hydrogen burned); 0.01 (conversions) |
+| `cfd_reaction_competing_fuels` | methane and hydrogen competing for too little oxygen (isothermal 1100 K plug flow) | all O₂ burns: 3.989·CH₄ + 7.936·H₂ burned = O₂ in; result independent of the order of the fuels | 2 % (balances, 3 % for CO₂); 0.2 % (order of the fuels) |
+| `cfd_gas_inlet_backflow_conservation` | gas network → CFD inlet across a pressure reversal (hot plenum, receiver, closed adiabatic box) | closed system: mass and enthalpy conserved; no flow back into the network | 5 % (forward mass: box against network) |
+| `cfd_sph_liquid_network_inlet` | hydraulic network feeding an SPH liquid emitter and a CFD inlet (orifice flow) | Q = C_d·A·√(2Δp/ρ); delivered mass; back-pressure throttles the flow | SPH mass 15 %; CFD ṁ 2 %; step halving 0.5 % |
+| `cfd_live_dep_mhd_fields` | live magnetic field of a 2D electromagnet braking a Hartmann channel; live electrostatic field driving dielectrophoretic drift | B_y ∝ coil current; transient channel flow with Lorentz damping rate σ·B²/ρ (series solution) | B_y 2 % (8 ×); sampled k 0.5 %; step halving 2 % (flow) and 5 % (drift) |
+| `cfd_particles_momentum_balance` | two-way coupled particle in a periodic 32 × 32 box; single domain and two sub-domains | P_fluid + m_p·v = m_p·v₀ | 1 %; single against split 1e-4 |
+| `cfd_particles_two_way_momentum` | 16 spheres in a closed periodic 3D box of moving fluid (CFD-DEM) | fluid momentum loss = drag impulse | 5 % (staggered lag < 2 % of the impulse) |
+| `cfd_particles_passive_follow_poiseuille` | passive tracers in a periodic Poiseuille channel (Re_H = 3.75) | U_cl = 1.5·U_mean; parabolic profile | 5 % (centreline); 3 % (tracers); tracers do not perturb the fluid (1e-6) |
+| `cfd_particles_stokes_settling` | two-way coupled sphere settling in a closed 3D tank | Stokes / Schiller–Naumann terminal velocity V_t ≈ 8.28e-4 m/s | 5 % |
+| `cfd_particles_viz_metadata` | diameter and density of a particle set travel with the result record (older results still load) | the model's own inputs | 1e-12 relative |
+| `cfd_spray_d2_law_lifetime` | droplet evaporation in quiescent dry air (no lattice) | d² = d₀² − K·t with the Spalding number (water in air at 300 K: K = 6.16e-9 m²/s); wet-bulb temperature 279.93 K | 1e-6 (lifetime); 1e-9 (d² at half life); 0.1 K and 3 % (lumped droplet) |
+| `cfd_spray_droplet_d2_law_in_domain` | 30 µm water droplet at 350 K co-simulated with the lattice (d²-law) | closed-form K ≈ 8.6e-8 m²/s, lifetime ≈ 10.5 ms | 1e-3 of d₀² at mid life; evaporated at the predicted output time |
+| `cfd_spray_two_way_evap` | two-way evaporating spray in a hot chamber; two-way particles with a free surface | evaporated mass enters the lattice; latent and sensible cooling; drag reaction on the gas | step halving 5 %; chamber cooler than one way; liquid mass drift < 1e-4 |
+| `cfd_spray_stokes_number_limits` | droplets on a frozen velocity field: step response, tracer limit St → 0, ballistic limit, terminal settling | closed forms of the Stokes response and the stagnation flow; Schiller–Naumann drag | 1 % (step response); 1.5 % (stagnation flow); 2.5–3.6 % speed loss (ballistic); 0.5 % (settling) |
+| `cfd_spray_finnie_erosion_angle` | angle dependence of the erosion model and its map (no lattice) | Finnie (1960): maximum at 16.85°, peak 0.15139; Oka et al. (2005): maximum near 31.5°, g_max = 1.488 | 0.1° / 1e-5 (Finnie); 1 % (Oka); map volume 1e-12 |
+| `cfd_spray_finnie_erosion_in_domain` | 8 steel parcels hitting the floor at 30° in still air | V = m·v²·cos²α/(6·p·ψ) per parcel (Finnie 1960) | 4 % |
+| `cfd_fwh_monopole_far_field` | permeable-surface Ffowcs Williams–Hawkings far field of a pulsating monopole (ka = 0.3, 1, 2.5) | p′ = ρ₀·Q̇(t − r/c₀)/(4πr) | 3e-3 relative rms |
+| `cfd_fwh_dipole_far_field` | the same for a compact dipole (loading terms, ka = 1.5) | p = −∂_z[F(t − r/c₀)/(4πr)] | 3e-3 relative rms; equatorial observer below 1e-3 of the on-axis amplitude |
+| `cfd_fwh_moving_monopole_doppler` | surface moving with the source at M = 0.3 | Liénard–Wiechert field (Doppler amplitude and frequency) | 3e-3 relative rms |
+| `cfd_fwh_decay_and_retarded_time` | Gaussian monopole pulse at 30 m and 60 m | retarded time r/c₀; amplitude; 1/r decay | 0.15 time steps; 0.5 % (amplitude); 0.3 % (peak ratio 2) |
+| `cfd_fwh_stream_causal_monopole_dipole` | causal streaming FW-H evaluator (monopole, dipole, steady loading with mean removal) | closed-form free-field solutions | 6e-3 relative rms; 4e-2 with steady loading and mean removal |
+| `cfd_fwh_probe_quiescent_silent` | `cfd_probe` mode 'FW-H surface' in a quiescent 3D box | no sound | \|p′\| < 1e-4 Pa; observer channels exist |
+| `cfd_model_check_rules` | model-check rules of the CFD components (no lattice run) | each bad model gives the stated issue, the valid neighbour none | text match |
+| `options_cfd` | options no other test selects: eroding wall faces, lumped droplet temperature, seed region from a Geometry Asset, detailed coupling of a flexible plate, Cantera-calibrated reaction, clockwise rotor, resolved-blade models | Finnie (1960); d²-law with Spalding transfer number (Sirignano 2010); cantilever F·L³/(8·E·I); Rankine–Froude bound FM ≤ 1 | 1 % (erosion); 0.06 K (droplet temperature) |
+| `pd_flutter_indicator_and_damping` | Roots rotor and scroll geometry, chamber p–V indicator diagram, flutter damping ratio (log decrement, Hilbert envelope) | exact Roots compression work; isentropic internal compression work | 1e-10 (geometry) |
+| `lbm_lid_cavity_ghia` | lid-driven cavity at Re = 100, 400, 1000 (128 × 128) | Ghia, Ghia & Shin (*J. Comput. Phys.* 48, 1982), Tables I and II | 2 % of the lid speed on every centreline point (observed ≤ 1.24 %) |
+| `lbm_de_vahl_davis_cavity` | differentially heated cavity (Pr = 0.71, Ra = 1e3, 1e4, 1e5) | mean Nu 1.118 / 2.243 / 4.519 (de Vahl Davis, *Int. J. Numer. Methods Fluids* 3, 1983) | 3 % (observed +0.7 / +2.0 / +2.2 %); heat balance 1 % |
+| `rayleigh_benard_onset` | onset of Rayleigh–Bénard convection between rigid isothermal plates (periodic box of width 2H) | Ra_c = 1707.76 (Pellew & Southwell 1940; Chandrasekhar 1961); 1707.94 in the box | 3 % |
+| `lbm_hartmann_mhd` | Hartmann channel at Ha = 5 and 10 (short-circuit and insulated side walls) | u(y) = u₀[1 − cosh(Ha·y/L)/cosh Ha]; Hartmann pressure-drop law (Hartmann 1937) | profile 1.5 % L₂ (short-circuit), 2.5 % (insulated); pressure drop 1.5 % / 2.5 % |
+| `lbm_dep_particle_drift` | dielectrophoretic Stokes drift of a particle in a quiescent box (passive and two-way, positive and negative DEP) | v = F_DEP/(6πμr) (Pohl 1978; Jones 1995) | 1e-4 (passive); 6 % (two-way) |
+| `womersley_channel` | oscillating pressure-gradient channel flow at α = 2.5 and 5 (finite-volume and lattice solvers) | Womersley (1955) profile, Û(y) = (G/iω)[1 − cosh(α√i·y/h)/cosh(α√i)] | 2 % amplitude; 2° phase |
+| `schaefer_turek_2d1` | benchmark 2D-1 (Re = 20): finite-volume solver, `fvm_flow_2d` component and lattice (parabolic inlet, 20 and 40 cells/D, 20 cells/D with the default box) | C_D 5.5795, C_L 0.01062, Δp 0.1175 Pa (Schäfer & Turek 1996; John & Matthies 2001) | lattice 40 cells/D: C_D 1.2 %, C_L 2 %, Δp 1.5 % (observed +0.5, −0.1, −0.1 %); 20 cells/D: 2 / 6 / 3.5 % (observed +1.1 %, with the box +0.6 %); finite volume 1.5 % |
+| `schaefer_turek_2d2` | benchmark 2D-2 (Re = 100) unsteady shedding: lattice (40 cells/D, immersed-boundary cylinder) and finite-volume solver | C_D,max 3.23, C_L,max 1.00, St 0.300 (Schäfer & Turek 1996) | 5 % |
+| `turek_hron_csm_fsi` | Turek–Hron (2006) structure tests CSM1–3, CFD1, FSI1 and FSI3 | CSM1 tip u_y −66.10 mm; CSM3 frequency 1.0995 Hz; CFD1 drag 14.29 N/m; FSI3 tip frequency 10.9 Hz (x) / 5.3 Hz (y) | 2 % (CSM); 5 % (CFD1, FSI1; 15 % on the 0.0227 mm tip u_x); 10 % (FSI3) |
 
 **Optimization, surrogates, AD and Monte Carlo UQ (`--test opt`)**
 

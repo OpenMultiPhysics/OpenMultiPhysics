@@ -1,7 +1,7 @@
 use super::coupling_math::{DomainAsyncEligibility, cfd_async_pipeline_diagnostic, rotor_performance};
 use super::helpers::fmt;
 use super::{
-    AsyncFlight, AsyncStepPending, CfdRt, HeatMode, RES_FLOOR, Src, T_STEP, compute_and_apply_cloud_drag,
+    AsyncFlight, AsyncStepPending, CfdRt, HeatMode, RES_FLOOR, Src, T_CMD, T_STEP, compute_and_apply_cloud_drag,
 };
 use crate::cfd::geom::{V3, add, dot, norm, qmul, qrot, scale, sub};
 use crate::cfd::viz::{CfdViz, DomainViz};
@@ -1294,6 +1294,28 @@ impl CfdRt {
 
     /// Engine console lines printed since the last call (run log).
     pub fn take_console(&mut self) -> Vec<String> {
+        // a level that follows an object: the whole-cell shifts of its box over the run, read once from the idle helper
+        // (not per step; a helper that is gone gives no line)
+        for d in self.domains.iter_mut() {
+            if let Some(oid) = d.ref_follow
+                && !d.ref_follow_read
+            {
+                d.ref_follow_read = true;
+                // (a level that was switched off after it stopped following reports no shifts any more: no line then)
+                if d.drain_pipelined_replies(T_CMD).is_ok()
+                    && d.refresh_level_stats().is_ok()
+                    && (d.ref_follow_shifts > 0.0 || !d.ref_follow_stopped)
+                {
+                    let object = d.object_name(oid).unwrap_or("the object").to_string();
+                    d.warnings.push(format!(
+                        "{}: refinement: the box shifted {} time(s) with {object} over the run{}",
+                        d.comp,
+                        d.ref_follow_shifts as u64,
+                        if d.ref_follow_stopped { " (it stopped following, see the warning above)" } else { "" }
+                    ));
+                }
+            }
+        }
         let mut v: Vec<String> = self.domains.iter_mut().flat_map(|d| std::mem::take(&mut d.warnings)).collect();
         for d in self.domains.iter_mut() {
             for l in d.helper.take_console() {

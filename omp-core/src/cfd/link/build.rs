@@ -7,7 +7,7 @@ use super::helpers::{
     shape_sphere,
     parse_device_weights, probe_dp_hydro, seed_particle_positions, species_set, temperature_range, yaw,
 };
-use super::refine::{CandKind, RefineCand, RefineChoice, RefineSettings, SolidBox, Sweep, hello_level, plan_refinement, swept_box};
+use super::refine::{CandKind, RefineCand, RefineChoice, RefineSettings, SolidBox, Sweep, hello_level, plan_following, plan_refinement, swept_box};
 use super::validate::gravity_confined;
 use super::{
     Actuator, CASE_DEVICE, CfdCloud, CfdRt, Corr, DepLive, Dom, HeatMode, IbmObj, Inlet, LATTICE_SOUND_SPEED, MhdLive,
@@ -1303,6 +1303,10 @@ pub(crate) fn build(
             ref_levels: 0.0,
             ref_cells: 0.0,
             ref_off_noted: false,
+            ref_follow: None,
+            ref_follow_stopped: false,
+            ref_follow_shifts: 0.0,
+            ref_follow_read: false,
             ma_max: 0.0,
             rho_min: rho,
             rho_max: rho,
@@ -1468,6 +1472,8 @@ pub(crate) fn build(
         let mut ref_solids: Vec<SolidBox> = vec![];
         // objects that may move or turn: their travel [m] and whether it is the automatic one
         let mut ref_travel: HashMap<String, (f64, bool)> = HashMap::new();
+        // helper object id of each solid that may get a box (the level of the helper follows an object by its id)
+        let mut ref_ids: HashMap<String, u8> = HashMap::new();
         for m in &members {
             let mp = P { comp: m, project, case };
             let mname = m.name.clone();
@@ -2111,6 +2117,7 @@ pub(crate) fn build(
                             hi: pc,
                             size: 0.0,
                             swept: None,
+                            follow: None,
                         });
                     }
                 }
@@ -3332,6 +3339,7 @@ pub(crate) fn build(
                             let spins = obj.rotor.as_ref().is_some_and(|r| {
                                 r.shaft.is_some() || (0..=64).any(|i| r.rpm.eval(st.t_end * i as f64 / 64.0).abs() > 0.0)
                             });
+                            let mut follow_ext = None;
                             let swept = if body_free || spins {
                                 let given = mp.num("refine_travel")?;
                                 let travel_m = if given >= 0.0 {
@@ -3369,12 +3377,23 @@ pub(crate) fn build(
                                     lo[k] = lo[k].min(blo[k]);
                                     hi[k] = hi[k].max(bhi[k]);
                                 }
+                                // a level that follows the object holds what it sweeps by turning only: the box moves with
+                                // it, which the user switches off with an explicit travel
+                                if translates && given < 0.0 {
+                                    let (mut flo, mut fhi) = swept_box(&sweep, 0.0, nd);
+                                    for k in 0..nd {
+                                        flo[k] = flo[k].min(blo[k]);
+                                        fhi[k] = fhi[k].max(bhi[k]);
+                                    }
+                                    follow_ext = Some((flo, fhi));
+                                }
                                 ref_travel.insert(mname.clone(), (travel_m, given < 0.0));
                                 Some((lo, hi))
                             } else {
                                 None
                             };
                             ref_solids.push(SolidBox { name: mname.clone(), lo: blo, hi: bhi, swept });
+                            ref_ids.insert(mname.clone(), id);
                             ref_cands.push(RefineCand {
                                 name: mname.clone(),
                                 kind: CandKind::Object,
@@ -3383,6 +3402,7 @@ pub(crate) fn build(
                                 hi: bhi,
                                 size,
                                 swept,
+                                follow: follow_ext,
                             });
                         }
                     }
@@ -3683,6 +3703,8 @@ pub(crate) fn build(
         // ---- grid refinement: one box of the lattice that runs at half the cell size, sent before `START`
         let level_flag = hello_level(&ver);
         let mut ref_sent = false;
+        // the object (helper id) that the level follows
+        let mut follow_final: Option<u8> = None;
         if dom_p.refine {
             // what the helper refuses a level for, known here (it reports the rest itself at `START` and while it runs)
             let blocker: Option<&str> = if level_flag == 0 {
@@ -3737,7 +3759,26 @@ pub(crate) fn build(
                 n,
                 dim3,
             };
-            let plan = plan_refinement(&ref_cands, &ref_solids, &rs);
+            let fixed_plan = plan_refinement(&ref_cands, &ref_solids, &rs);
+            // one translating object that is alone in its box: a box that follows it (no room for the travel)
+            let mut plan = fixed_plan.clone();
+            let mut follow_obj: Option<(u8, String)> = None;
+            if blocker.is_none() {
+                match plan_following(&ref_cands, &ref_solids, &rs) {
+                    Ok(fp) => {
+                        if let Some(obj_name) = fp.used.first()
+                            && let Some(&oid) = ref_ids.get(obj_name)
+                        {
+                            follow_obj = Some((oid, obj_name.clone()));
+                            plan = fp;
+                        }
+                    }
+                    Err(why) if !why.is_empty() => {
+                        cx.log.push(format!("{name}: refinement: the box does not follow a moving object: {why}"));
+                    }
+                    Err(_) => {}
+                }
+            }
             match (plan.bx, blocker) {
                 (_, Some(why)) => {
                     // log only when something asked for a box
@@ -3745,15 +3786,36 @@ pub(crate) fn build(
                         cx.log.push(format!("{name}: refinement: no box sent. {why}"));
                     }
                 }
-                (Some((l, h)), None) => {
+                (Some(first), None) => {
+                    let send_box = |dom: &mut Dom, (l, h): ([u32; 3], [u32; 3])| {
+                        dom.helper
+                            .call(&format!("LEVEL {} {} {} {} {} {}", l[0], l[1], l[2], h[0], h[1], h[2]), None, T_CMD)
+                            .map(|_| ())
+                    };
+                    let mut sent = Some(send_box(&mut dom, first));
+                    if matches!(sent, Some(Ok(()))) && let Some((oid, oname)) = follow_obj.clone() {
+                        match dom.helper.call(&format!("LEVEL FOLLOW {oid}"), None, T_CMD) {
+                            Ok(_) => follow_final = Some(oid),
+                            Err(e) => {
+                                // back to the fixed box that holds the travel of the object
+                                cx.log.push(format!(
+                                    "{name}: refinement: omp-lbm refused to let the box follow {oname} ({e}): the box holds the volume {oname} may travel through instead"
+                                ));
+                                follow_obj = None;
+                                plan = fixed_plan.clone();
+                                let _ = dom.helper.call("LEVEL clear", None, T_CMD);
+                                sent = plan.bx.map(|b| send_box(&mut dom, b));
+                                if sent.is_none() {
+                                    cx.log.push(format!("{name}: refinement: no box sent: {}", plan.reason));
+                                }
+                            }
+                        }
+                    }
                     for note in &plan.notes {
                         cx.log.push(format!("{name}: refinement: {note}"));
                     }
-                    match dom
-                        .helper
-                        .call(&format!("LEVEL {} {} {} {} {} {}", l[0], l[1], l[2], h[0], h[1], h[2]), None, T_CMD)
-                    {
-                        Ok(_) => {
+                    match (sent, plan.bx) {
+                        (Some(Ok(())), Some((l, h))) => {
                             ref_sent = true;
                             cx.log.push(format!(
                                 "{name}: refinement box [{}, {}) × [{}, {}){} cells, {} fine cells (factor two, around {})",
@@ -3765,6 +3827,11 @@ pub(crate) fn build(
                                 plan.fine_cells,
                                 plan.used.join(", ")
                             ));
+                            if let Some((_, oname)) = &follow_obj {
+                                cx.log.push(format!(
+                                    "{name}: refinement: the box follows {oname} (it shifts by whole cells with the object)"
+                                ));
+                            }
                             // objects that move or turn on the level: the box does not follow them
                             for u in plan.used.iter().filter(|u| level_flag < 3 && ref_travel.contains_key(*u)) {
                                 cx.log.push(format!(
@@ -3772,7 +3839,7 @@ pub(crate) fn build(
                                 ));
                             }
                             if level_flag >= 3 {
-                                for u in &plan.used {
+                                for u in plan.used.iter().filter(|u| follow_obj.as_ref().is_none_or(|(_, f)| f != *u)) {
                                     if let Some((tr, auto)) = ref_travel.get(u) {
                                         cx.log.push(format!(
                                             "{name}: refinement: {u} may move and turn on its level: the box holds the volume it sweeps, with {} m of travel from its start ({}) and does not follow it",
@@ -3783,9 +3850,11 @@ pub(crate) fn build(
                                 }
                             }
                         }
-                        Err(e) => {
+                        (Some(Err(e)), _) => {
+                            follow_final = None;
                             cx.log.push(format!("{name}: warning: omp-lbm refused the refinement box ({e}): no refinement"));
                         }
+                        _ => {}
                     }
                 }
                 (None, None) => {
@@ -3816,6 +3885,7 @@ pub(crate) fn build(
         if ref_sent {
             dom.refresh_level_stats().map_err(ctx)?;
             dom.ref_on = dom.ref_levels > 0.0;
+            dom.ref_follow = follow_final;
         }
         dom.ibb_on = ibb_on;
         if ibb_on {
@@ -3870,6 +3940,13 @@ pub(crate) fn build(
         for l in console.iter().filter(|l| l.contains("omp-lbm: refinement")) {
             if l.contains("refinement off") {
                 cx.log.push(format!("{name}: warning: {}", l.trim()));
+            } else if l.contains("does not follow object") {
+                // the helper keeps the level where it is: the box has no room for the travel of the object
+                dom.ref_follow = None;
+                cx.log.push(format!(
+                    "{name}: warning: {}; the box was sized without travel and stays where it is, so the refinement turns off when the object comes within 3 cells of its face (set 'Refinement travel' of the object to a length for a fixed box that holds it)",
+                    l.trim()
+                ));
             } else {
                 cx.log.push(format!("{name}: {}", l.trim()));
             }

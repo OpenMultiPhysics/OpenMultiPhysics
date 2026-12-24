@@ -1,14 +1,19 @@
-//! Grid refinement around a body that moves (2D lattice, `omp-lbm`): the refinement box is fixed in the lattice and
-//! sized for the path of the body, which moves on the level inside it. A cylinder of D = 10 mm (16 cells) coasts at
-//! 0.06 m/s through still air.
-//! 1. Size of the box. With 'Refinement travel' L the box holds the circle the body can turn in (radius 8 cells), L on
-//!    every side and the margin of the domain (half a diameter, 8 cells): 2·(8 + L/Δx + 8) cells in each direction,
-//!    rounded outwards to the cells of the lattice. L = 30 mm (48 cells) gives 128 cells; the automatic value is one
-//!    diameter (16 cells), which gives 64 cells. A body set to 'No refinement' gets no box.
-//! 2. A body that stays inside its box keeps the level to the end of the run (0.4 s, 24 mm of path with L = 30 mm).
-//! 3. A body that leaves its box (L = 5 mm: the box is 48 cells wide and the body is 3 cells from its face after 13
-//!    cells of path, 0.135 s) turns the refinement off: the run log says so once, with the time and the object, and
+//! Grid refinement around a body that moves (2D lattice, `omp-lbm`). A cylinder of D = 10 mm (16 cells) coasts at
+//! 0.06 m/s (96 cells/s) through still air in a box of 320 × 256 cells and moves on the refinement level.
+//! 1. Fixed box. With an explicit 'Refinement travel' L the box is fixed in the lattice and holds the circle the body
+//!    can turn in (radius 8 cells), L on every side and the margin of the domain (half a diameter, 8 cells):
+//!    2·(8 + L/Δx + 8) cells in each direction, rounded outwards to the cells of the lattice. L = 30 mm (48 cells)
+//!    gives 128 cells, and the body keeps its level over 0.4 s (24 mm of path). A body set to 'No refinement' gets no
+//!    box.
+//! 2. A body that leaves its fixed box (L = 5 mm: the box is 48 cells wide and the body is 3 cells from its face after
+//!    13 cells of path, 0.135 s) turns the refinement off: the run log says so once, with the time and the object, and
 //!    the result channel 'refinement levels' falls from 1 to 0. The run goes on on the base lattice.
+//! 3. Following box. With the automatic travel the box has no travel (2·(8 + 8) = 32 cells) and follows the body by
+//!    whole cells: over 1.5 s the body covers 144 cells, four and a half box widths, the level stays to the end, and
+//!    the run log counts the shifts (144, one per cell of path, within 2).
+//! 4. A following box stops at the lattice: it keeps 4 cells from the far-field face, so it stops when the body is
+//!    20 cells from the face (2.125 s), and the refinement turns off when the body is 3 cells from the face of the
+//!    stopped box, 5 cells of path later (2.18 s). The run log has one line for each.
 //! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
@@ -70,27 +75,79 @@ fn refinement_box_holds_the_travel_of_a_moving_body() {
         return;
     }
     let half = 0.5 * D / DX; // 8 cells: radius, and the margin of half a diameter
-    for (what, travel, travel_cells) in [("travel 30 mm", Some(0.03), 48.0), ("automatic travel", None, D / DX)] {
-        let attrs: Vec<(&'static str, Value)> = travel.map(|l| vec![("refine_travel", n(l))]).unwrap_or_default();
-        let r = coasting(&attrs, if travel.is_some() { 0.4 } else { 0.02 });
-        let w = box_cells(&r).unwrap_or_else(|| panic!("{what}: no refinement box in the run log: {:#?}", r.log));
-        let expect = 2.0 * (half + travel_cells + half);
-        measure(&format!("box_cells_x_{}", what.replace(' ', "_")), w[0], expect);
-        for (axis, wk) in ["x", "y"].iter().zip(w) {
-            // the box is rounded outwards to whole cells on both sides
-            assert!(wk >= expect && wk <= expect + 4.0, "{what}: box of {wk} cells in {axis}, expected {expect} to {}", expect + 4.0);
-        }
-        if travel.is_none() {
-            assert!(r.log.iter().any(|l| l.contains("of travel") && l.contains("automatic")), "{what}: the log does not name the automatic travel");
-        }
-        // the body stays inside: one level to the end, and no switch-off
-        let levels = channel(&r, "Still air", "refinement levels");
-        assert_eq!(*levels.last().unwrap(), 1.0, "{what}: refinement levels at the end");
-        assert!(switch_off_lines(&r).is_empty(), "{what}: refinement turned off: {:?}", switch_off_lines(&r));
+    let r = coasting(&[("refine_travel", n(0.03))], 0.4);
+    let w = box_cells(&r).unwrap_or_else(|| panic!("no refinement box in the run log: {:#?}", r.log));
+    let expect = 2.0 * (half + 48.0 + half);
+    measure("box_cells_x_travel_30_mm", w[0], expect);
+    for (axis, wk) in ["x", "y"].iter().zip(w) {
+        // the box is rounded outwards to whole cells on both sides
+        assert!(wk >= expect && wk <= expect + 4.0, "box of {wk} cells in {axis}, expected {expect} to {}", expect + 4.0);
     }
+    assert!(!r.log.iter().any(|l| l.contains("the box follows")), "a box with an explicit travel follows the body");
+    // the body stays inside: one level to the end, and no switch-off
+    let levels = channel(&r, "Still air", "refinement levels");
+    assert_eq!(*levels.last().unwrap(), 1.0, "refinement levels at the end");
+    assert!(switch_off_lines(&r).is_empty(), "refinement turned off: {:?}", switch_off_lines(&r));
+
     let r = coasting(&[("refine", ch("No refinement"))], 0.02);
     assert!(box_cells(&r).is_none(), "'No refinement': a box was sent");
     assert!(!r.log.iter().any(|l| l.contains("level(s)")), "'No refinement': the helper runs a level");
+}
+
+/// Number of shifts of a following box, from the line of the run log `the box shifted N time(s) with ...`.
+fn shifts(r: &CaseResult) -> Option<f64> {
+    let line = r.log.iter().find(|l| l.contains("the box shifted "))?;
+    line.split("the box shifted ").nth(1)?.split_whitespace().next()?.parse().ok()
+}
+
+#[test]
+fn refinement_box_follows_a_body_with_automatic_travel() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    let half = 0.5 * D / DX;
+    let r = coasting(&[], 1.5);
+    let w = box_cells(&r).unwrap_or_else(|| panic!("no refinement box in the run log: {:#?}", r.log));
+    let expect = 2.0 * (half + half);
+    measure("following_box_cells_x", w[0], expect);
+    for (axis, wk) in ["x", "y"].iter().zip(w) {
+        assert!(wk >= expect && wk <= expect + 4.0, "following box of {wk} cells in {axis}, expected {expect} to {}", expect + 4.0);
+    }
+    assert!(r.log.iter().any(|l| l.contains("the box follows Moving")), "the run log does not say that the box follows: {:#?}", r.log);
+    // 1.5 s at 96 cells/s: 144 cells of path, with the level to the end
+    let levels = channel(&r, "Still air", "refinement levels");
+    assert_eq!(*levels.last().unwrap(), 1.0, "refinement levels at the end");
+    assert!(switch_off_lines(&r).is_empty(), "refinement turned off: {:?}", switch_off_lines(&r));
+    assert!(!r.log.iter().any(|l| l.contains("stopped following")), "the box stopped following");
+    let n_shifts = shifts(&r).unwrap_or_else(|| panic!("no shift count in the run log: {:#?}", r.log));
+    measure("following_box_shifts", n_shifts, 144.0);
+    assert!((n_shifts - 144.0).abs() <= 2.0, "{n_shifts} shifts for 144 cells of path");
+    let fx = channel(&r, "Moving", "force x");
+    assert!(fx.iter().all(|x| x.is_finite()) && *fx.last().unwrap() > 0.0, "drag on the moving body at the end: {:?}", fx.last());
+}
+
+#[test]
+fn following_box_stops_at_the_lattice_face_and_the_log_says_so() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    // the body starts 224 cells from the face it moves towards and ends 5 cells (centre: 13 cells) from it
+    let r = coasting(&[], 2.2);
+    let time_of = |line: &str| {
+        line.split("t = ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<f64>().ok()).unwrap_or_else(|| panic!("no time in: {line}"))
+    };
+    let stopped: Vec<&String> = r.log.iter().filter(|l| l.contains("the refinement box stopped following")).collect();
+    assert_eq!(stopped.len(), 1, "lines about the box that stops following: {stopped:#?}");
+    assert!(stopped[0].contains("warning") && stopped[0].contains("Moving"), "{}", stopped[0]);
+    let t_stop = time_of(stopped[0]);
+    measure("following_stops_at", t_stop, (224.0 - 20.0) / 96.0);
+    assert!((2.0..2.2).contains(&t_stop), "the box stopped following at t = {t_stop} s, expected about 2.125 s");
+    let off = switch_off_lines(&r);
+    assert_eq!(off.len(), 1, "switch-off lines in the run log: {off:#?}");
+    let t_off = time_of(off[0]);
+    assert!(t_off >= t_stop && t_off <= 2.2 + 1e-9, "refinement off at t = {t_off} s, after the stop at {t_stop} s");
+    assert!(!off[0].contains("Increase 'Refinement travel'"), "the remedy of a fixed box on a following box: {}", off[0]);
+    assert_eq!(*channel(&r, "Still air", "refinement levels").last().unwrap(), 0.0, "refinement levels at the end");
 }
 
 #[test]

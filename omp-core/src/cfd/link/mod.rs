@@ -676,6 +676,12 @@ struct Dom {
     ref_cells: f64,
     /// the run log has the time and the object of the refinement switching off (the helper's own line is not repeated)
     ref_off_noted: bool,
+    /// the object (helper id) whose level follows it, `None` for a fixed box; the run log has the stop of the following
+    /// once (`ref_follow_stopped`), and the shifts the box made are read once at the end of the run
+    ref_follow: Option<u8>,
+    ref_follow_stopped: bool,
+    ref_follow_shifts: f64,
+    ref_follow_read: bool,
     ma_max: f64,
     rho_min: f64,
     rho_max: f64,

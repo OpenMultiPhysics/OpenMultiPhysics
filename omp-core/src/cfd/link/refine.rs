@@ -7,10 +7,11 @@
 //! flags). A helper that announces objects on levels simulates static objects that lie wholly inside the box, 3 cells
 //! from its faces (it refuses a solid that the box cuts or that lies in the 3-cell band around it); an older helper
 //! keeps every solid, inlet and wall cell 3 cells away from the box, so a box cannot hold an object. From the third
-//! level on, objects on a level may also move and turn there, but the box does not follow them: it has to hold the
-//! volume an object sweeps (`Sweep`), and an object that comes within 3 cells of a face of the box switches the
-//! refinement off. This module decides from the geometry only; the model features that the helper refuses a level for
-//! (heat transfer, free surface, ...) are checked by the caller.
+//! level on, objects on a level may also move and turn there. From the fourth level on the box of one object may
+//! follow it (`plan_following`: the helper shifts it by whole cells), and then needs no room for the travel; otherwise
+//! the box does not follow: it has to hold the volume an object sweeps (`Sweep`), and an object that comes within 3
+//! cells of a face of the box switches the refinement off. This module decides from the geometry only; the model
+//! features that the helper refuses a level for (heat transfer, free surface, ...) are checked by the caller.
 //!
 //! Rules, all in base-lattice cells with `D` the number of lattice dimensions:
 //! * An object (body, rotor) asks for a box when its own `refine` choice is "Refine", or when it is "Domain
@@ -80,6 +81,9 @@ pub(super) struct RefineCand {
     /// the volume the object sweeps when it may move or turn (base cells); used with a helper that moves objects on a
     /// level, else `lo` / `hi` (its start pose) hold
     pub(super) swept: Option<([f64; 3], [f64; 3])>,
+    /// the volume the object sweeps without any travel (base cells): set when it may translate away from its start with
+    /// an automatic travel, so that a level that follows it needs no room for the travel
+    pub(super) follow: Option<([f64; 3], [f64; 3])>,
 }
 
 impl RefineCand {
@@ -365,6 +369,55 @@ pub(super) fn plan_refinement(cands: &[RefineCand], solids: &[SolidBox], s: &Ref
     plan
 }
 
+/// Whether a candidate asks for a box.
+fn asks(c: &RefineCand, s: &RefineSettings) -> bool {
+    c.choice != RefineChoice::Off
+        && match c.kind {
+            CandKind::Probe => c.choice == RefineChoice::Refine,
+            CandKind::Object => c.choice == RefineChoice::Refine || c.size < s.target,
+        }
+}
+
+/// The box of a level that follows one object (`LEVEL FOLLOW` of a helper with `level=4`): the box holds the volume
+/// the object sweeps by turning, with the usual margin and clearances, and needs no room for a travel, because the
+/// helper shifts it by whole cells with the object. The object of the following level must be the only one in it.
+///
+/// `Err` holds the reason when the box cannot follow, in one line, and is empty when no object that may translate asks
+/// for a box with an automatic travel (nothing to follow); the caller then plans a fixed box with `plan_refinement`.
+/// The box follows when
+/// * the helper moves levels (`level >= 4`),
+/// * exactly one component asks for a box, an object with a `follow` extent (a probe asking too makes it a shared
+///   box, which cannot follow),
+/// * no other solid lies in the box or within 3 cells of it (also not by the volume it sweeps), and
+/// * the box needs no more fine cells than the budget.
+pub(super) fn plan_following(cands: &[RefineCand], solids: &[SolidBox], s: &RefineSettings) -> Result<RefinePlan, String> {
+    let askers: Vec<&RefineCand> = cands.iter().filter(|c| asks(c, s)).collect();
+    if !askers.iter().any(|c| c.follow.is_some()) {
+        return Err(String::new());
+    }
+    let obj = askers.iter().find(|c| c.follow.is_some()).expect("one asker follows");
+    if s.level < 4 {
+        return Err("this omp-lbm cannot move a level (it holds the volume the object may travel through instead)".into());
+    }
+    if let Some(other) = askers.iter().find(|c| c.name != obj.name) {
+        return Err(format!("{} asks for a box too, and one box cannot follow two components", other.name));
+    }
+    let moving = RefineCand { swept: obj.follow, ..(*obj).clone() };
+    let b = cand_box(&moving, s)?;
+    if let Some(sd) = solids.iter().filter(|sd| sd.name != obj.name).find(|sd| {
+        let (slo, shi) = footprint(sd, s.level);
+        (0..axes(s)).all(|a| slo[a] < b.1[a] as f64 + MIN_CELLS && shi[a] > b.0[a] as f64 - MIN_CELLS)
+    }) {
+        return Err(format!("{} lies in the box or within 3 cells of it, and a following box holds only its own object", sd.name));
+    }
+    let fine = fine_cells(&b, s);
+    let budget_cells = s.budget * (s.n[0] * s.n[1] * s.n[2]) as f64;
+    if fine as f64 > budget_cells {
+        return Err(format!("the box needs {fine} fine cells, above the budget of {}", budget_cells.floor()));
+    }
+    Ok(RefinePlan { bx: Some(b), fine_cells: fine, used: vec![obj.name.clone()], notes: vec![], asked: 1, reason: String::new() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,7 +428,7 @@ mod tests {
 
     fn body(name: &str, lo: [f64; 3], hi: [f64; 3], choice: RefineChoice) -> RefineCand {
         let size = (hi[0] - lo[0]).min(hi[1] - lo[1]);
-        RefineCand { name: name.into(), kind: CandKind::Object, choice, lo, hi, size, swept: None }
+        RefineCand { name: name.into(), kind: CandKind::Object, choice, lo, hi, size, swept: None, follow: None }
     }
 
     #[test]
@@ -417,6 +470,7 @@ mod tests {
             hi: [120.5, 20.5, 0.5],
             size: 0.0,
             swept: None,
+            follow: None,
         };
         let p = plan_refinement(&[c.clone(), probe.clone()], &[solid.clone()], &st(1));
         // probe half-width max(0.5 * 40 / 2, 4) = 10
@@ -438,6 +492,7 @@ mod tests {
             hi: [120.5, 20.5, 0.5],
             size: 0.0,
             swept: None,
+            follow: None,
         };
         let p = plan_refinement(&[probe], &[solid], &st(1));
         assert!(p.bx.is_none());
@@ -500,6 +555,7 @@ mod tests {
             hi: [120.5, 20.5, 0.5],
             size: 0.0,
             swept: None,
+            follow: None,
         };
         let block = SolidBox { name: "Block".into(), lo: [128.0, 15.0, 0.0], hi: [135.0, 25.0, 1.0], swept: None };
         assert!(plan_refinement(&[probe], &[block], &st(1)).bx.is_none());
@@ -516,6 +572,7 @@ mod tests {
             hi: [5.5, 5.5, 0.5],
             size: 0.0,
             swept: None,
+            follow: None,
         };
         let closed = plan_refinement(&[probe.clone()], &[], &st(1));
         assert_eq!(closed.bx, Some(([4, 4, 0], [16, 16, 1])));
@@ -549,6 +606,7 @@ mod tests {
             hi: [100.5, 40.5, 0.5],
             size: 0.0,
             swept: None,
+            follow: None,
         };
         let p = plan_refinement(&[big, probe.clone()], &[], &st(1));
         assert_eq!(p.asked, 0);
@@ -636,5 +694,77 @@ mod tests {
         let q = plan_refinement(&[c], &[rod], &st(2));
         assert_eq!(q.bx, Some(([55, 30, 0], [75, 50, 1])));
         assert!(q.notes.is_empty(), "{:?}", q.notes);
+    }
+
+    /// The square body of `turning` that may also translate: the following extent is the circle it turns in.
+    fn mover(name: &str) -> RefineCand {
+        let c = turning(name, 6.0);
+        let sphere = Sweep::Sphere { centre: [100.0, 40.0, 0.5], radius: 50.0_f64.sqrt() };
+        RefineCand { follow: Some(swept_box(&sphere, 0.0, 2)), ..c }
+    }
+
+    #[test]
+    fn following_box_needs_no_travel() {
+        // the box of the circle of radius 7.07 about (100, 40) with the margin 5: the one of a body that only turns
+        let p = plan_following(&[mover("Mover")], &[], &st(4)).expect("follows");
+        assert_eq!(p.bx, Some(([87, 27, 0], [113, 53, 1])));
+        assert_eq!((p.fine_cells, p.used, p.asked), (26 * 26 * 4, vec!["Mover".to_string()], 1));
+        // the fixed box of the same body holds 6 cells of travel on every side: larger
+        let fixed = plan_refinement(&[mover("Mover")], &[], &st(4)).bx.expect("fixed box");
+        assert!(fixed.0[0] < 87 && fixed.1[0] > 113 && fixed.0[1] < 27 && fixed.1[1] > 53, "{fixed:?}");
+    }
+
+    #[test]
+    fn following_needs_a_translating_object_and_a_helper_that_moves_levels() {
+        // a body that only turns (no follow extent) or no component asking: nothing to follow, no reason given
+        assert_eq!(plan_following(&[turning("Spin", 0.0)], &[], &st(4)).unwrap_err(), "");
+        assert_eq!(plan_following(&[], &[], &st(4)).unwrap_err(), "");
+        // an object that does not ask (large, not "Refine") is not followed either
+        let big = RefineCand { size: 80.0, ..mover("Big") };
+        assert_eq!(plan_following(&[big], &[], &st(4)).unwrap_err(), "");
+        // an older helper: the reason says so
+        let e = plan_following(&[mover("Mover")], &[], &st(3)).unwrap_err();
+        assert!(e.contains("cannot move a level"), "{e}");
+    }
+
+    #[test]
+    fn following_box_gives_way_to_a_second_asker_and_to_another_solid() {
+        let probe = RefineCand {
+            name: "P".into(),
+            kind: CandKind::Probe,
+            choice: RefineChoice::Refine,
+            lo: [130.0, 40.0, 0.5],
+            hi: [130.0, 40.0, 0.5],
+            size: 0.0,
+            swept: None,
+            follow: None,
+        };
+        let e = plan_following(&[mover("Mover"), probe], &[], &st(4)).unwrap_err();
+        assert!(e.contains("P asks for a box too"), "{e}");
+        // a second moving body that asks as well
+        let e = plan_following(&[mover("A"), mover("B")], &[], &st(4)).unwrap_err();
+        assert!(e.contains("B asks for a box too"), "{e}");
+        // a post inside the box, one within the 3-cell band (box edge 113, post from 115), one beyond the band
+        let post = |lo: f64| SolidBox { name: "Post".into(), lo: [lo, 38.0, 0.0], hi: [lo + 2.0, 42.0, 1.0], swept: None };
+        assert!(plan_following(&[mover("Mover")], &[post(108.0)], &st(4)).unwrap_err().contains("Post lies"));
+        assert!(plan_following(&[mover("Mover")], &[post(115.0)], &st(4)).unwrap_err().contains("Post lies"));
+        assert!(plan_following(&[mover("Mover")], &[post(120.0)], &st(4)).is_ok());
+        // the solid of the object itself does not count, and a box above the budget does not follow
+        let own = SolidBox { name: "Mover".into(), lo: [95.0, 35.0, 0.0], hi: [105.0, 45.0, 1.0], swept: None };
+        assert!(plan_following(&[mover("Mover")], &[own], &st(4)).is_ok());
+        let tight = RefineSettings { budget: 0.1, ..st(4) };
+        assert!(plan_following(&[mover("Mover")], &[], &tight).unwrap_err().contains("budget"));
+    }
+
+    #[test]
+    fn following_box_near_a_lattice_face_does_not_follow() {
+        // a body at x = 25 has room for its box; one at x = 11 would need a box into the 4-cell margin of the face
+        let c = body("Mover", [20.0, 35.0, 0.0], [30.0, 45.0, 1.0], RefineChoice::Domain);
+        let sphere = Sweep::Sphere { centre: [25.0, 40.0, 0.5], radius: 50.0_f64.sqrt() };
+        let near = RefineCand { follow: Some(swept_box(&sphere, 0.0, 2)), swept: Some(swept_box(&sphere, 6.0, 2)), ..c };
+        assert!(plan_following(&[near.clone()], &[], &st(4)).is_ok());
+        let on_face = RefineCand { lo: [6.0, 35.0, 0.0], hi: [16.0, 45.0, 1.0], follow: Some(([5.0, 30.0, 0.0], [17.0, 50.0, 1.0])), ..near };
+        let e = plan_following(&[on_face], &[], &st(4)).unwrap_err();
+        assert!(e.contains("Mover"), "{e}");
     }
 }

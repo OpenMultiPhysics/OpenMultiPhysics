@@ -254,7 +254,16 @@ impl Dom {
             .iter()
             .map(|f| f.get(7).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0))
             .sum();
+        // a level that follows an object: the whole-cell shifts of its box so far
+        if let Some(f) = r.first("LEVELFOLLOW") {
+            self.ref_follow_shifts = f.get(3).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        }
         Ok(())
+    }
+
+    /// Name of the object with the helper id `id`.
+    pub(super) fn object_name(&self, id: u8) -> Option<&str> {
+        self.objs.iter().find(|o| o.id == id).map(|o| o.comp.as_str())
     }
 
     /// Notes in the run log that the helper switched its refinement off while running (an object came within 3 cells of
@@ -264,6 +273,27 @@ impl Dom {
     pub(super) fn note_refinement_off(&mut self, t: f64) {
         if !self.ref_on || self.ref_levels <= 0.0 {
             return;
+        }
+        // a following box that stops following (it would leave the lattice, come within 3 cells of another object or
+        // break another rule of the helper): the box stays where it is, once in the run log
+        if let Some(oid) = self.ref_follow
+            && !self.ref_follow_stopped
+            && let Some(line) = self
+                .helper
+                .console_tail(6)
+                .into_iter()
+                .rev()
+                .find(|l| l.contains("level stopped following object"))
+        {
+            self.ref_follow_stopped = true;
+            let reason = line.split("level stopped following object").nth(1).and_then(|r| r.split_once(':')).map(|(_, r)| r.trim());
+            let object = self.object_name(oid).unwrap_or("the object").to_string();
+            self.warnings.push(format!(
+                "{}: warning: the refinement box stopped following {object} at t = {} s: {}; it stays where it is, and the refinement turns off when the object comes within 3 cells of its face",
+                self.comp,
+                fmt(t),
+                reason.unwrap_or("the helper gives no reason")
+            ));
         }
         let Some(line) = self.helper.console_tail(6).into_iter().rev().find(|l| l.contains("refinement off")) else {
             return;
@@ -278,7 +308,13 @@ impl Dom {
             .and_then(|id| id.parse::<u8>().ok())
             .and_then(|id| self.objs.iter().find(|o| o.id == id))
             .map(|o| o.comp.as_str());
+        let followed = self.ref_follow.is_some();
         self.warnings.push(match object {
+            Some(o) if reason.contains("came closer than 3 cells") && followed => format!(
+                "{}: warning: refinement turned off at t = {} s: {o} came within 3 cells of a face of its refinement box. A box that follows an object cannot cross a periodic face, come within the face margin of the lattice (4 cells from a closed face) or within 3 cells of another object; its path leads there. Keep the object away from them, or give it a 'Refinement travel' (a fixed box that holds the path).",
+                self.comp,
+                fmt(t)
+            ),
             Some(o) if reason.contains("came closer than 3 cells") => format!(
                 "{}: warning: refinement turned off at t = {} s: {o} came within 3 cells of a face of its refinement box. Increase 'Refinement travel' of the object (the box does not follow it).",
                 self.comp,

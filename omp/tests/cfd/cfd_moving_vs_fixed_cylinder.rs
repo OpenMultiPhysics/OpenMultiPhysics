@@ -7,8 +7,12 @@
 //! high-pressure front, a released cell gave less in the wake) the moving drag was −7.9 % (−15 … −19 % with 'revox' 1).
 //! Reference: C_d ≈ 1.5–1.6 at Re = 40 (Tritton 1959; Dennis & Chang 1970), a little higher with the 6 % blockage of
 //! the box.
-//! The three lattices run without grid refinement: the moving cylinder travels 30 diameters, and a refinement box does
-//! not follow a body (`cfd_refine_moving_body` covers a body that moves inside its box).
+//! The three lattices run with the default grid refinement: the fixed cylinder and the one in the following lattice
+//! stand in a fixed box, and the box of the moving cylinder, which travels 30 diameters, follows it by whole cells.
+//! Measured with the boxes: fixed C_d 1.653, moving -1.7 %, in the following lattice -0.2 % (without boxes: -1.5 % and
+//! -0.04 %). The helper's own comparison of a towed cylinder with a following box and a fixed one, at equal distances
+//! to the faces, differs by 0.1 to 0.3 %; here the moving cylinder starts at once and 50 diameters from the face it
+//! moves towards, the fixed one stands 10 diameters behind an inlet that is ramped.
 //! Skipped without `omp-lbm` or a compute device.
 
 use crate::common::*;
@@ -28,7 +32,6 @@ fn moving_and_fixed_cylinders_have_the_same_drag() {
             ("cells", i(cells)),
             ("u_inf", f(FnSpec::Const { v: u })),
             ("u_ref", n(U)),
-            ("refine", crate::common::b(false)),
             ("frame_px", i(16)),
         ]
     };

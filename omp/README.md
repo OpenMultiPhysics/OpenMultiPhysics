@@ -870,9 +870,10 @@ Behaviour that changed with the bundled Chrono and this application, and that re
   examples (natural convection, fan thrust): SRT is kept (evidence in [`../lbm/PROTOCOL.md`](../lbm/PROTOCOL.md)). Moving bodies now cross
   periodic faces (placed as their periodic images), leave walls and far-field faces intact, and an adiabatic moving
   body keeps the heat of a closed box (the temperature DDFs got a moving-wall term; before, the temperature field of a
-  body moving through fluid at a uniform temperature grew without bound). A grid refinement box does not follow a
-  moving body: the body moves inside a fixed box sized by 'Refinement travel', and leaving it switches the refinement
-  off. Resolved-blade rotors need ≥ 100 cells across
+  body moving through fluid at a uniform temperature grew without bound). A grid refinement box follows one moving
+  body that is alone in it (it shifts by whole cells with the body); a body in a fixed box, which an explicit
+  'Refinement travel' or a second object in the box gives, moves inside a box sized by that travel, and leaving it
+  switches the refinement off. Resolved-blade rotors need ≥ 100 cells across
   the diameter and ≥ 10 across the blade chord: at 30 across the diameter the torque came out 20 times the
   blade-element value, and the model check now warns before the run with the cells, memory and run time needed (use
   the actuator disk on coarse lattices, the immersed-boundary blades for thin blades with ≥ 4–8 cells across the chord).
@@ -909,13 +910,20 @@ attribute help in the application has the full text; the choices:
 **Refinement boxes.** One box per lattice: several boxes are merged into their bounding box, and the box grows to
 hold any further solid it would cut. It keeps 4 cells from a closed domain face (3 from a periodic one). Objects that
 stand still stand inside the box. A body that follows a moving rigid body, and a turning rotor, move and turn inside
-the box with the current helper, but the box does not follow them: it holds the sphere (2D: circle) the object can
-turn in about its origin plus 'Refinement travel' (`refine_travel`) in every direction and the margin of the domain.
-Travel −1 is one characteristic length of the body (one rotor diameter for a rotor on a moving mount) and none for an
-object that stands still or turns about its shaft only. An object that comes within 3 base cells of a face of its
-box switches the refinement of the whole domain off, with one warning in the run log that names the object and the
-time (the result channel 'refinement levels' falls from 1 to 0, and the run goes on on the base lattice), so give the
-travel generously; a larger box costs fine cells. The run log says why no box was sent when something asked for
+the box with the current helper. When one such object alone asks for the box, that object may translate and its
+'Refinement travel' (`refine_travel`) is −1 (automatic), the box follows it: the helper shifts it by whole cells with
+the object, the box holds the sphere (2D: circle) the object can turn in about its origin plus the margin of the domain
+and needs no room for the path, and the run log says "the box follows ...". The object must be the only one in the box
+and within 3 cells of nothing else; the box cannot cross a periodic face or come within 4 cells of a closed one, and
+where it stops following (one warning in the run log with the time and the reason) it stays where it is. Otherwise
+(another object in the box, a probe or a second object that asks for a box, an older helper, or a 'Refinement travel' of
+zero or more, which is the way to switch the following off) the box does not follow: it holds the sphere plus
+'Refinement travel' in every direction and the margin of the domain. Travel −1 there is one characteristic length of
+the body (one rotor diameter for a rotor on a moving mount) and none for an object that stands still or turns about
+its shaft only. An object that comes within 3 base cells of a face of a box that does not follow switches the
+refinement of the whole domain off, with one warning in the run log that names the object and the time (the result
+channel 'refinement levels' falls from 1 to 0, and the run goes on on the base lattice), so give the travel generously;
+a larger box costs fine cells. The run log says why no box was sent when something asked for
 one: the lattice has no refinement (older helper), a free surface, the compressible lattice, heat transfer on the
 lattice, transported species, reactions or a passive temperature, a non-Newtonian fluid, magnetohydrodynamic forcing,
 gas jet inlets, immersed boundaries, porous or fan zones, particles, droplets or clouds, actuator disks, frozen flow,
@@ -1603,8 +1611,8 @@ accumulator plus an orifice or TXV keeps only the last of the low-side residuals
 | `cfd_conduction_shape_factor` | conduction from a cylinder in a box | Q' = 2π·k·ΔT/ln(1.08·W/D) | 5 % (steady to 1 %) |
 | `cfd_sphere_stokes_drag` | creeping flow past a fixed sphere (Re = 0.03, 12 cells across, 8 D far-field box) | F = 3πμDU·(1 + 3Re/16)·K (Oseen, Haberman–Sayre wall factor of the equal-volume sphere) | 3 % (measured −1.9 %) |
 | `cfd_motor_drives_rotor` | DC motor spinning an actuator-disk propeller | k·i = Q(ω); V·i = Q·ω + R·i² | 3 % |
-| `cfd_moving_vs_fixed_cylinder` | Galilean invariance at Re = 40 (three lattices, refinement off) | same mean drag; C_d ≈ 1.5–1.6 (Tritton 1959; Dennis & Chang 1970) | fixed C_d 1.4–1.9; moving within 3 % (measured −1.6 %; −7.9 % before the re-placements were made conservative); followed within 2 % |
-| `cfd_viv_lock_in` | vortex-induced vibration of the spring-mounted cylinder example (Re = 100, m* = 10, ζ = 0.01, U* = 6; default box) | lock-in f/f_n ≈ 1; grid-converged A/D = 0.412 of this model (interpolated walls, 16 / 24 / 32 cells/D: 0.397 / 0.405 / 0.408, second order); 2D laminar computations A/D about 0.5–0.6 at the peak (Prasanth & Mittal 2008; Placzek, Sigrist & Hamdouni 2009) | A/D within 6 % of 0.412 (measured −4.2 %) and inside 0.35–0.62; f/f_n 2 % (measured −0.3 %); mean C_d > 1.8 (measured 1.90) |
+| `cfd_moving_vs_fixed_cylinder` | Galilean invariance at Re = 40 (three lattices with their default refinement boxes; the box of the moving cylinder follows it over 30 diameters) | same mean drag; C_d ≈ 1.5–1.6 (Tritton 1959; Dennis & Chang 1970) | fixed C_d 1.4–1.9 (measured 1.653); moving within 3 % (measured −1.7 %; −7.9 % before the re-placements were made conservative); followed within 2 % (measured −0.2 %) |
+| `cfd_viv_lock_in` | vortex-induced vibration of the spring-mounted cylinder example (Re = 100, m* = 10, ζ = 0.01, U* = 6; default refinement box, which follows the cylinder) | lock-in f/f_n ≈ 1; grid-converged A/D = 0.412 of this model (interpolated walls, 16 / 24 / 32 cells/D: 0.397 / 0.405 / 0.408, second order); 2D laminar computations A/D about 0.5–0.6 at the peak (Prasanth & Mittal 2008; Placzek, Sigrist & Hamdouni 2009) | A/D within 6 % of 0.412 (measured −3.8 %) and inside 0.35–0.62; f/f_n 2 % (measured −0.3 %); mean C_d > 1.8 (measured 1.91) |
 | `cfd_moving_body_mass_conservation` | re-voxelized cylinder moving through a closed periodic box (helper protocol; revox 1 and 4, crossing a periodic face) | pool (fluid + DDFs inside solid cells) and fluid-cell mass and momentum balance | pool mass < 0.02 (measured ≤ 0.002), pool momentum vs force impulse 0.1 % (measured 0.002 %); fluid cells < 0.01 per cell travelled and 1 % (measured ≤ 0.002 and ≤ 0.7 %) |
 | `cfd_moving_body_wall_intact` | the cylinder moving along a no-slip wall | wall cells intact | solid cells unchanged within 10 % of the body (measured 818 → 818, before 818 → 698) |
 | `cfd_moving_body_adiabatic_heat_pool` | adiabatic cylinder moving through warm fluid (thermal lattice) | heat pool and fluid heat balance, temperature bounds | heat pool < 0.05 (measured +0.003), fluid heat 2 % (measured 0.4 %), T within 0.95 … 1.5 (measured 0.98 … 1.11) |
@@ -1619,7 +1627,7 @@ accumulator plus an orifice or TXV keeps only the last of the low-side residuals
 | `cfd_rotor_shaft_torque_balance` | `cfd_rotor` ↔ Chrono shaft: angular impulse, energy, steady torque balance, P = Q·ω | Jω = τt − ∫Q dt; ½Jω² = ∫τω dt − ∫P dt | 2 % / 3 % / 3 % / 1e-6 *(not yet verified by a run)* |
 | `cfd_body_force_impulse_on_rigid_body` | `cfd_body` force reaches the rigid body: m·v_x = ∫F_x dt | Newton's second / third law at the interface | 3 % *(not yet verified by a run)* |
 | `cfd_refine_defaults_and_warning` | grid refinement options of `cfd_domain`, `cfd_body`, `cfd_rotor`, `cfd_probe`; probe sampling and subgrid defaults; model-check rules (no run for the first three) | defaults `refine` on, target 40, margin 0.5, budget 2, per-object 'Domain setting', 'Interpolated', 'Automatic' | exact; one warning when `refine` is off, one error per negative number (0 allowed); the runs of a body, probe and rotor with each choice finish with finite drag |
-| `cfd_refine_moving_body` | refinement box around a cylinder that coasts at 0.06 m/s (D = 16 cells) inside a fixed box: size from 'Refinement travel', switch-off when it leaves the box | box 2·(8 + L/Δx + 8) cells (L = 30 mm: 128 cells; automatic travel of one diameter: 64); 'refinement levels' falls from 1 to 0 when the body is within 3 cells of the box face | box within 4 cells of the formula; level kept to the end for L = 30 mm; with L = 5 mm one run-log warning near 0.14 s (limits 0.12–0.2 s); 'No refinement' sends no box |
+| `cfd_refine_moving_body` | refinement box around a cylinder that coasts at 0.06 m/s (D = 16 cells, 96 cells/s): a fixed box sized by 'Refinement travel', a box that follows the body (automatic travel), and what the run log says when either can no longer hold the body | fixed box 2·(8 + L/Δx + 8) cells (L = 30 mm: 128 cells); following box 2·(8 + 8) = 32 cells, one shift per cell of path (144 in 1.5 s); a following box stops 4 cells from a far-field face (body 20 cells from it, 2.125 s); 'refinement levels' falls from 1 to 0 when the body is within 3 cells of the box face | boxes within 4 cells of the formula; level kept to the end for L = 30 mm and for the following box (shifts within 2 of 144, measured 144); stop line between 2.0 and 2.2 s (measured 2.135 s) and one switch-off line after it; with L = 5 mm one run-log warning near 0.14 s (limits 0.12–0.2 s); 'No refinement' sends no box |
 | `cfd_channel_startup_ramp` | automatic startup ramp of a channel with a velocity inlet and a pressure outlet (160 × 40 cells), a quarter-wave resonator with the period T = 4·L/c_s | ramp of two periods (the quintic smooth step leaves 0.029 of the mode after two periods, 0.46 after one); capped at a tenth of the run; one model-check warning with the ramp off | ramp 2·T within 1 % (measured 1.8475 s); one cap line in a 2 s run; ringing below 0.15 of the impulsive start (measured 0.055); centreline speed 1.5·U_mean within 2 % |
 | `cfd_probe_sampling_poiseuille` | `probe_sampling` in body-force driven plane Poiseuille flow at τ = 0.933 (lattice profile exact at the cell centres), 16 and 32 rows | parabola 4·U_cl·s(1 − s), U_cl = 1.5 U_mean; closed-form chord error 0.64·U_cl/n² | interpolated error 2.5e-3 and 6.4e-4 U_cl, second order (nearest cell 2.9e-2 and 1.5e-2, first order); at a cell centre both modes agree to 1e-6 U_cl; interpolated error below nearest |
 | `cfd_subgrid_option` | `subgrid` Automatic / On / Off: run-log line for 2D and 3D at cell Reynolds numbers 6, 15 and 60; Poiseuille flow with and without the model; model check | Smagorinsky–Lilly closed form: centre velocity 0.98 % lower with the model (Hou et al. 1996 constant C_s = 0.1) | Automatic = Off to 1e-6 in 3D at cell Reynolds number 6; 3D = 2D channel 5e-4; model lowers the centre velocity by 0.98 % ± 0.25 points (observed −0.92 % in 3D, −0.96 % in 2D); warning for Off only at τ − 1/2 < 0.005 |

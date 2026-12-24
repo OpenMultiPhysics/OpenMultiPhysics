@@ -90,6 +90,7 @@ fn list(args: &[String]) -> i32 {
     let width = rows.iter().map(|(v, _)| v.name.len()).max().unwrap_or(0);
     for (v, st) in &rows {
         let state = match (&st.value, v.is_secret()) {
+            _ if v.planned => not_read_yet(v),
             (None, true) => "not set".to_string(),
             (Some(_), true) => "set".to_string(),
             (None, false) => "-".to_string(),
@@ -101,6 +102,16 @@ fn list(args: &[String]) -> i32 {
         println!("{:<width$}  {:<8}  {:<8}  {}  [{}]", v.name, v.scope.label(), kind_word(v), v.purpose, state);
     }
     0
+}
+
+/// What to tell about a name that no code reads yet: the names that are read today in its place.
+fn not_read_yet(v: &Var) -> String {
+    let old: Vec<&str> = v.aliases().map(|a| a.name).collect();
+    if old.is_empty() {
+        "not read by this version".to_string()
+    } else {
+        format!("not read by this version; use {}", old.join(" or "))
+    }
 }
 
 fn kind_word(v: &Var) -> String {
@@ -117,6 +128,7 @@ fn entry_json(v: &Var, st: &State) -> Value {
         "default": v.default,
         "aliases": v.aliases().map(|a| a.name).collect::<Vec<_>>(),
         "set": st.value.is_some(),
+        "planned": v.planned,
     });
     if st.value.is_some() {
         o["read_as"] = json!(st.via);
@@ -141,7 +153,12 @@ fn check(args: &[String]) -> i32 {
     let scan = omp_env::scan_process_env(&derived_names());
     let past_release: Vec<_> = scan.deprecated_in_use.iter().filter(|d| d.active).collect();
     let notices: Vec<_> = scan.deprecated_in_use.iter().filter(|d| !d.active).collect();
-    let failing = !scan.unknown.is_empty() || !past_release.is_empty() || !scan.removed_in_use.is_empty();
+    // an old name whose new name is not read yet is the name to use today: no notice for it
+    let notices: Vec<_> = notices.into_iter().filter(|d| !omp_env::find(d.replacement).is_some_and(|v| v.planned)).collect();
+    // a name that no code reads yet has no effect when set, which is what a misspelled name does
+    let not_read: Vec<&Var> = scan.set.iter().copied().filter(|v| v.planned && std::env::var_os(v.name).is_some()).collect();
+    let failing =
+        !scan.unknown.is_empty() || !past_release.is_empty() || !scan.removed_in_use.is_empty() || !not_read.is_empty();
     if json_out {
         let report = json!({
             "schema": "omp-env-check-v1",
@@ -153,6 +170,7 @@ fn check(args: &[String]) -> i32 {
             })).collect::<Vec<_>>(),
             "removed": scan.removed_in_use.iter().map(|(n, rel, with)| json!({"name": n, "release": rel, "replacement": with})).collect::<Vec<_>>(),
             "external_standard": scan.external_standard,
+            "not_read": not_read.iter().map(|v| v.name).collect::<Vec<_>>(),
             "ok": !failing,
         });
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -160,6 +178,9 @@ fn check(args: &[String]) -> i32 {
     }
     for u in &scan.unknown {
         println!("unknown: {}", u.message());
+    }
+    for v in &not_read {
+        println!("no effect: {} is set, {}", v.name, not_read_yet(v));
     }
     for d in &past_release {
         println!("deprecated: {}", d.message());

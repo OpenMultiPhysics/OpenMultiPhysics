@@ -127,6 +127,8 @@ pub struct Var {
     pub scrub_child: bool,
     /// the variable that applies when this one is unset (a wider switch, not a renamed one)
     pub fallback: Option<&'static str>,
+    /// no code reads this name yet: it is the name its old names will move to, and setting it has no effect today
+    pub planned: bool,
 }
 
 impl PartialEq for Var {
@@ -143,7 +145,7 @@ pub const fn v(name: &'static str, scope: Scope, kind: Kind, group: &'static str
         Scope::Internal => Doc::None,
         _ => Doc::Dev,
     };
-    Var { name, scope, kind, group, purpose, default: "", doc, public_value: false, scrub_child: false, fallback: None }
+    Var { name, scope, kind, group, purpose, default: "", doc, public_value: false, scrub_child: false, fallback: None, planned: false }
 }
 
 impl Var {
@@ -170,6 +172,12 @@ impl Var {
 
     pub const fn fallback(mut self, name: &'static str) -> Self {
         self.fallback = Some(name);
+        self
+    }
+
+    /// Not read by any code yet (see [`Var::planned`]).
+    pub const fn planned(mut self) -> Self {
+        self.planned = true;
         self
     }
 

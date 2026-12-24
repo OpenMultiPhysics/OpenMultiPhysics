@@ -285,3 +285,17 @@ fn the_scope_labels_round_trip() {
     }
     assert_eq!(Scope::parse("nonsense"), None);
 }
+
+#[test]
+fn a_name_that_is_not_read_yet_is_the_target_of_old_names_or_of_a_fallback() {
+    let planned: Vec<&Var> = VARS.iter().filter(|v| v.planned).collect();
+    assert!(!planned.is_empty());
+    for v in planned {
+        let has_old_name = v.aliases().next().is_some();
+        let is_fallback = VARS.iter().any(|o| o.fallback == Some(v.name));
+        // an internal name is handed over by our own build, so nobody is told to set it
+        let internal = v.scope == Scope::Internal;
+        assert!(has_old_name || is_fallback || internal, "{} is marked as not read yet, but nothing stands in for it today", v.name);
+    }
+}
+

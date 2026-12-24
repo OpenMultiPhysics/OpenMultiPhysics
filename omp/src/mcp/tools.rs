@@ -415,6 +415,9 @@ fn core_entries() -> Vec<ToolEntry> {
                 query: string => "only report channels / spectra whose component or name contains this text",
                 max_channels: integer => "most channels reported per case (default 24)",
                 timeout_s: number => "stop after this many seconds (default 900)",
+                checkpoint_every_s: number => "write a partial results file (.ompr: model, channels and samples so far, metrics, log; no frames) every this many seconds while the study runs (at least 5; default: no checkpoints; with only checkpoint_path: 60). Transient studies and multi-case runs are written part-way; other study kinds report progress only. The file is rewritten in place and a final one is written when the run is cancelled, stopped by timeout_s or its session is closed; a background job shows the file in job_status",
+                checkpoint_path: string => "file (.ompr) the checkpoints are written to (default: a file of <temp>/omp-checkpoints/, removed when the run finishes or its job is dropped, and swept after 7 days; a file you name is never removed). Opening it shows it is partial",
+                resume_from: string => "continue a transient run from a checkpoint: path of a checkpoint .ompr written by checkpoint_every_s, or the id of a background job that wrote one (j3). The model must be the one the checkpoint was taken from and hold only thermal masses and circuit parts (resistors, capacitors, inductors, batteries, sources), and the study must use the fixed step (stepping_mode fixed) with the same dt and no auto_stop_periodic; the result is the stitched series (checkpoint, then the continued samples), with inputs evaluated at the true time. A model with rigid bodies, finite elements, CFD or other components whose state a checkpoint does not hold is refused: run it again from t = 0. 'cases' may name the case when the file holds several",
             }, run_study)
             .with_trace_run(),
         ToolEntry::read_ctx("get_results", ReadOnly, "Results of the last run: the same summary as run_study for a case or filter, or with 'samples' the time series of the matching channels (at most 6 channels, 60 samples). A long reply is read in pages with offset / limit (raise max_channels to list more channels).",
@@ -3546,8 +3549,14 @@ fn open_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
     } else {
         String::new()
     };
+    let partial: Vec<String> = c.results.iter().filter_map(|r| super::checkpoint::partial_note(r).map(|n| format!("case [{}]: {n}", r.case))).collect();
+    let partial_str = if partial.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n(run_study resume_from continues a transient run from such a file)", partial.join("\n"))
+    };
     Ok(format!(
-        "opened {}: '{}', {} components, {} connections, {} result case(s){extra_str}{version_note}",
+        "opened {}: '{}', {} components, {} connections, {} result case(s){extra_str}{version_note}{partial_str}",
         path.display(),
         c.project.name,
         c.project.components.len(),
@@ -3756,26 +3765,93 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
     }
     let name = project.name.clone();
     let timeout = f_arg(a, "timeout_s")?.unwrap_or(900.0).max(1.0);
+    let ck_opts = super::checkpoint::opts_from_args(a)?;
+    let resume = match s_arg(a, "resume_from").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(from) => {
+            let case = arg(a, "cases").and_then(|l| l.as_array()).and_then(|l| l.first()).and_then(num_of).map(|x| x as usize);
+            Some(super::checkpoint::plan_resume(&project, from, case)?)
+        }
+        None => None,
+    };
+    let t_end = project.study.t_end;
+    // the streaming path is taken only when checkpoints were asked for; without them the run is what it always was
+    let mut ck = match &ck_opts {
+        Some(o) => Some((super::checkpoint::Writer::start("run_study", o)?, project.clone())),
+        None => None,
+    };
+    let stream = ck.is_some();
     let (tx, rx) = std::sync::mpsc::channel();
     let c2 = cancel.clone();
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(move || run::run_all(project, c2, tx))
-        .map_err(|e| e.to_string())?;
+    match &resume {
+        Some(plan) => {
+            let (proj, case, t0) = (plan.project.clone(), plan.case, plan.t_done);
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || run_resumed(proj, case, t0, c2, tx, stream))
+                .map_err(|e| e.to_string())?;
+        }
+        None => {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || run::run_all_live(project, c2, tx, stream))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let t0 = std::time::Instant::now();
     let mut results: Vec<CaseResult> = vec![];
+    let mut live: std::collections::BTreeMap<usize, CaseResult> = Default::default();
+    let mut ck_warnings: Vec<String> = vec![];
     let mut timed_out = false;
+    let stitched = |r: CaseResult, ck_warnings: &mut Vec<String>| match &resume {
+        Some(plan) => super::checkpoint::stitch(&plan.head, &r, &plan.source).unwrap_or_else(|e| {
+            ck_warnings.push(e.clone());
+            let mut r = r;
+            r.error.get_or_insert(e);
+            r
+        }),
+        None => r,
+    };
     loop {
         if !timed_out && t0.elapsed().as_secs_f64() > timeout {
             timed_out = true;
             cancel.store(true, Ordering::Relaxed);
         }
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(run::RunMsg::Done(r)) => results.push(*r),
+            Ok(run::RunMsg::Done(r)) => {
+                live.remove(&r.case);
+                results.push(stitched(*r, &mut ck_warnings));
+            }
             Ok(run::RunMsg::Finished) => break,
+            Ok(msg) if ck.is_some() => ingest_live(&mut live, msg),
             Ok(_) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
+        }
+        if let Some((w, ck_project)) = ck.as_mut()
+            && w.due()
+        {
+            let plan = resume.as_ref();
+            if let Err(e) = write_run_checkpoint(w, ck_project, &results, &live, plan, t_end, "timer", false) {
+                ck_warnings.push(format!("checkpoint not written: {e}"));
+            }
+        }
+    }
+    let stopping = timed_out || cancel.load(Ordering::Relaxed);
+    let mut ck_note: Option<String> = None;
+    if let Some((w, ck_project)) = ck.as_mut() {
+        if stopping {
+            let why = if timed_out { "time limit" } else { "cancelled" };
+            if let Err(e) = write_run_checkpoint(w, ck_project, &results, &live, resume.as_ref(), t_end, why, true) {
+                ck_warnings.push(format!("final checkpoint not written: {e}"));
+            }
+            ck_note = super::checkpoint::stopped_note(w);
+        } else {
+            if !w.is_owned()
+                && let Err(e) = write_run_checkpoint(w, ck_project, &results, &live, resume.as_ref(), t_end, "finished", false)
+            {
+                ck_warnings.push(format!("final checkpoint not written: {e}"));
+            }
+            w.finished();
         }
     }
     results.sort_by_key(|r| r.case);
@@ -3785,10 +3861,27 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
         log_tail: 6,
     };
     let mut s = summary::summarize(&results, &o);
+    if let Some(plan) = &resume {
+        s = format!(
+            "resumed from '{}' at t = {} s (case {})\n{s}",
+            plan.source.display(),
+            crate::model::fmt_num(plan.t_done),
+            plan.case
+        );
+    }
     if timed_out {
         s = format!("stopped after the {timeout:.0} s time limit\n{s}");
     } else if cancel.load(Ordering::Relaxed) {
         s = format!("cancelled\n{s}");
+    }
+    // a job reports its checkpoint itself (job_status, job_result); a foreground call says it here
+    if omp_core::ops::job::current_job_id().is_none()
+        && let Some(n) = ck_note
+    {
+        s += &format!("last checkpoint: {n}\n");
+    }
+    for w in &ck_warnings {
+        s += &format!("warning: {w}\n");
     }
     if !warnings.is_empty() {
         s += &format!(
@@ -3810,6 +3903,103 @@ fn run_study(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<Str
         }),
     );
     Ok(s)
+}
+
+/// Runs the resumed case of `run_study` (resume_from) on this thread and sends the messages of a run of `run_all_live`.
+fn run_resumed(
+    project: Project,
+    case: usize,
+    t_start: f64,
+    cancel: Arc<AtomicBool>,
+    tx: std::sync::mpsc::Sender<run::RunMsg>,
+    stream: bool,
+) {
+    let tx_live = tx.clone();
+    let mut sink = |m: run::LiveMsg| {
+        let _ = match m {
+            run::LiveMsg::Begin(r) => tx_live.send(run::RunMsg::Begin(r)),
+            run::LiveMsg::Update(u) => tx_live.send(run::RunMsg::Update { case, upd: Box::new(u) }),
+        };
+    };
+    let tx_prog = tx.clone();
+    let mut progress = |f: f32| {
+        let _ = tx_prog.send(run::RunMsg::Progress { case, frac: f });
+    };
+    let sink_ref: Option<&mut dyn FnMut(run::LiveMsg)> = if stream { Some(&mut sink) } else { None };
+    let res = run::run_case_from(&project, case, t_start, &cancel, &mut progress, &mut |_| {}, sink_ref);
+    let _ = tx.send(run::RunMsg::Done(Box::new(res)));
+    let _ = tx.send(run::RunMsg::Finished);
+}
+
+/// Keeps the partial results of the running cases (without frames) from the live messages of a run, for its checkpoints.
+fn ingest_live(live: &mut std::collections::BTreeMap<usize, CaseResult>, msg: run::RunMsg) {
+    match msg {
+        run::RunMsg::Begin(mut r) => {
+            r.frames.clear();
+            r.flow_frames.clear();
+            live.insert(r.case, *r);
+        }
+        run::RunMsg::Update { case, mut upd } => {
+            upd.frames.clear();
+            upd.shared_frames.clear();
+            upd.flow_frames.clear();
+            upd.mag = None;
+            upd.mag_3d = None;
+            if let Some(r) = live.get_mut(&case) {
+                r.apply(*upd);
+            }
+        }
+        run::RunMsg::Log { case, line } => {
+            if let Some(r) = live.get_mut(&case) {
+                r.log.push(line);
+            }
+        }
+        run::RunMsg::Progress { frac, .. } => {
+            if let Some(id) = omp_core::ops::job::current_job_id() {
+                omp_core::ops::job::global().report_progress(&id, frac, "");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Writes one checkpoint of `run_study`: the finished cases, and the cases still running as partial ones (a resumed run
+/// is written as the whole series, checkpoint and continuation). `stopping`: the run was cancelled or timed out, so a
+/// transient case that stopped short of `t_end` is marked partial too. Nothing is written while there is nothing to write.
+#[allow(clippy::too_many_arguments)]
+fn write_run_checkpoint(
+    w: &mut super::checkpoint::Writer,
+    project: &Project,
+    finished: &[CaseResult],
+    live: &std::collections::BTreeMap<usize, CaseResult>,
+    plan: Option<&super::checkpoint::ResumePlan>,
+    t_end: f64,
+    reason: &str,
+    stopping: bool,
+) -> Result<(), String> {
+    use super::checkpoint::{for_file, last_time, short_of_end, stitch};
+    let mut list: Vec<CaseResult> = vec![];
+    for r in finished {
+        let partial = stopping && short_of_end(r, t_end);
+        list.push(for_file(r, t_end, partial.then_some(reason)));
+    }
+    for r in live.values() {
+        if r.time.is_empty() || list.iter().any(|x| x.case == r.case) {
+            continue;
+        }
+        let whole = match plan {
+            Some(p) => stitch(&p.head, r, &p.source)?,
+            None => r.clone(),
+        };
+        list.push(for_file(&whole, t_end, Some(reason)));
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    list.sort_by_key(|r| r.case);
+    let t_done = list.iter().filter(|r| r.partial_info().is_some()).map(last_time).fold(f64::NAN, f64::min);
+    let t_done = if t_done.is_finite() { t_done } else { t_end };
+    w.write(reason, t_done, t_end, |tmp| run::save_file_full(tmp, project, Some(&list), None, None))
 }
 
 /// Inspects or explicitly compiles slow subsystems of the open model into real-time surrogates /

@@ -15,7 +15,9 @@ use crate::opt::copula::GaussianCopula;
 use crate::opt::engine::{
     eval_case_kpis, rebuild_opt_summary, train_surrogates_from_result,
 };
+use crate::opt::OptMsg;
 use crate::opt::kpi::check_measurement_expr;
+use crate::opt::partial_opt_result;
 use crate::opt::mop::{MopSettings, run_mop_with_setup};
 use crate::opt::random_field::{
     CovKernel, FieldDomain, FieldMarginal, KlSettings, RandomField, RandomFieldSpec, lognormal_from_mean_cov,
@@ -31,7 +33,7 @@ use crate::opt::surrogate::screen_surrogate as opt_screen_surrogate;
 use crate::run::{CaseResult, EvalMode, EvalRequest, run_eval_batch, wall_clock};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HARD_CAP_DOE_SAMPLES: usize = 500;
 const DEFAULT_CAP_OPT_EVALS: usize = 1000;
@@ -93,7 +95,9 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "doe_sampler": st("maximin_lhs | sobol | halton | ccd"),
                     "seed": int("RNG seed"),
                     "max_wall_s": nu("wall-time cap [s] (<= 300)"),
-                    "top_k": int("number of top candidates to return in JSON summary (default 8, max 20)")
+                    "top_k": int("number of top candidates to return in JSON summary (default 8, max 20)"),
+                    "checkpoint_every_s": nu("write a partial results file (.ompr) every this many seconds while the study runs (at least 5; default: none; with only checkpoint_path: 60)"),
+                    "checkpoint_path": st("file (.ompr) for the checkpoints (default: a file of <temp>/omp-checkpoints/, removed when the run finishes; a file you name is never removed)")
                 }),
                 &[],
             ),
@@ -111,7 +115,9 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "doe_samples": int("initial DOE samples (1..=500)"),
                     "seed": int("RNG seed"),
                     "max_wall_s": nu("wall-time cap [s] (<= 300)"),
-                    "top_k": int("max Pareto / top candidates returned in JSON (default 10, max 25)")
+                    "top_k": int("max Pareto / top candidates returned in JSON (default 10, max 25)"),
+                    "checkpoint_every_s": nu("write a partial results file (.ompr) every this many seconds while the study runs (at least 5; default: none; with only checkpoint_path: 60)"),
+                    "checkpoint_path": st("file (.ompr) for the checkpoints (default: a file of <temp>/omp-checkpoints/, removed when the run finishes; a file you name is never removed)")
                 }),
                 &[],
             ),
@@ -131,7 +137,9 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "surrogate_kind": st("gp_matern52 | pce | rbf | mlp_pinn"),
                     "compute_sobol": crate::mcp::tools::bo("compute Saltelli Sobol first/total sensitivity indices"),
                     "seed": int("RNG seed"),
-                    "max_wall_s": nu("wall-time cap [s] (<= 300)")
+                    "max_wall_s": nu("wall-time cap [s] (<= 300)"),
+                    "checkpoint_every_s": nu("accepted for uniformity: this study cannot be written part-way, so no file is written (the job shows its progress)"),
+                    "checkpoint_path": st("accepted with checkpoint_every_s; no file is written for this study")
                 }),
                 &[],
             ),
@@ -153,7 +161,9 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "hessian_step": nu("finite-difference step of the SORM Hessian (default 2e-2)"),
                     "max_iter": int("max HL-RF iterations (default 50)"),
                     "improved_hlrf": crate::mcp::tools::bo("improved HL-RF line search (default true)"),
-                    "max_wall_s": nu("wall-time cap [s] (<= 300)")
+                    "max_wall_s": nu("wall-time cap [s] (<= 300)"),
+                    "checkpoint_every_s": nu("accepted for uniformity: this study cannot be written part-way, so no file is written (the job shows its progress)"),
+                    "checkpoint_path": st("accepted with checkpoint_every_s; no file is written for this study")
                 }),
                 &[],
             ),
@@ -167,6 +177,8 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             obj(
                 json!({
                     "n_samples": int("model runs for the training sample (default 200, 10..2000)"),
+                    "checkpoint_every_s": nu("accepted for uniformity: this study cannot be written part-way, so no file is written"),
+                    "checkpoint_path": st("accepted with checkpoint_every_s; no file is written for this study"),
                     "settings": json!({"type": "object", "description": "optional settings of the surrogate tournament: {folds?, seed?, models?: ['linear'|'quadratic'|'cubic'|'mls'|'kriging'|'gp'|'pce'|'rbf_tps'|'rbf_gaussian'], filter_inputs?: bool, min_gain?, selection_models?, tie_tol?, max_filter_inputs?}"})
                 }),
                 &[],
@@ -1578,8 +1590,9 @@ pub(super) fn run_doe(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> R
     }
     let top_k = u_arg(a, "top_k")?.unwrap_or(8).clamp(1, 20);
 
-    let res = omp_core::ops::study::run_opt_study(&project, &setup, true, cancel, None)?;
-    let summary = doe_summary_json(&res, top_k, clamped_note);
+    let (res, ck_note) = run_opt_checkpointed("run_doe", a, &project, &setup, true, cancel)?;
+    let mut summary = doe_summary_json(&res, top_k, clamped_note);
+    add_checkpoint_note(&mut summary, ck_note);
 
     let stored = res.clone();
     let _ = acc.edit(
@@ -1651,8 +1664,9 @@ pub(super) fn run_optimization(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBo
     }
     let top_k = u_arg(a, "top_k")?.unwrap_or(10).clamp(1, 25);
 
-    let res = omp_core::ops::study::run_opt_study(&project, &setup, false, cancel, None)?;
-    let summary = opt_summary_json(&res, top_k);
+    let (res, ck_note) = run_opt_checkpointed("run_optimization", a, &project, &setup, false, cancel)?;
+    let mut summary = opt_summary_json(&res, top_k);
+    add_checkpoint_note(&mut summary, ck_note);
 
     let stored = res.clone();
     let _ = acc.edit(
@@ -1740,8 +1754,23 @@ pub(super) fn run_monte_carlo(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
     }
 
     let used_surrogate = setup.settings.use_surrogate;
-    let res = omp_core::ops::study::run_mc_study(&project, &setup, cancel, None)?;
-    let summary = mc_summary_json(&res);
+    let ck_asked = super::checkpoint::opts_from_args(a)?.is_some();
+    let res = if ck_asked {
+        // no file: the engine reports progress only; the job shows it
+        let job = omp_core::ops::job::current_job_id();
+        let mut progress = |done: usize, total: usize, stage: &str| {
+            if let Some(id) = &job {
+                omp_core::ops::job::global().report_progress(id, done as f32 / total.max(1) as f32, stage);
+            }
+        };
+        omp_core::ops::study::run_mc_study(&project, &setup, cancel, Some(&mut progress))?
+    } else {
+        omp_core::ops::study::run_mc_study(&project, &setup, cancel, None)?
+    };
+    let mut summary = mc_summary_json(&res);
+    if ck_asked {
+        add_checkpoint_note(&mut summary, Some(NO_FILE_NOTE.to_string()));
+    }
 
     let stored = res.clone();
     let _ = acc.edit(
@@ -1771,8 +1800,14 @@ pub(super) fn run_monte_carlo(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
 pub(super) fn run_reliability(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let (project, setup) = snapshot_project_and_mc(acc, "run_reliability")?;
     validate_project_for_run(&project)?;
+    let ck_asked = super::checkpoint::opts_from_args(a)?.is_some();
+    let mut own = a.clone();
+    if let Some(o) = own.as_object_mut() {
+        o.remove("checkpoint_every_s");
+        o.remove("checkpoint_path");
+    }
     let mut st: ReliabilitySettings =
-        serde_json::from_value(a.clone()).map_err(|e| format!("invalid reliability arguments: {e}"))?;
+        serde_json::from_value(own).map_err(|e| format!("invalid reliability arguments: {e}"))?;
     if st.n_samples == 0 {
         return Err("'n_samples' must be >= 1".into());
     }
@@ -1803,7 +1838,11 @@ pub(super) fn run_reliability(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBoo
             Ok(Json::Null)
         }),
     );
-    json_bounded(serde_json::to_value(&res).map_err(|e| e.to_string())?, &[])
+    let mut out = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+    if ck_asked {
+        add_checkpoint_note(&mut out, Some(NO_FILE_NOTE.to_string()));
+    }
+    json_bounded(out, &[])
 }
 
 /// The cross-validated score of the tournament is a plain cross-validated R²: `cop*` keys of the result are reported as
@@ -1835,6 +1874,7 @@ pub(super) fn run_mop(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> R
     if !(10..=HARD_CAP_MC_DIRECT).contains(&n) {
         return Err(format!("'n_samples' must be in 10..={HARD_CAP_MC_DIRECT}"));
     }
+    let ck_asked = super::checkpoint::opts_from_args(a)?.is_some();
     let res = run_mop_with_setup(&project, &setup, &set, n, cancel)?;
     let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
     if let Some(o) = val.as_object_mut() {
@@ -1842,6 +1882,9 @@ pub(super) fn run_mop(acc: &dyn Access, a: &Json, cancel: &Arc<AtomicBool>) -> R
         o.remove("samples_y");
     }
     rename_cv_r2_keys(&mut val);
+    if ck_asked {
+        add_checkpoint_note(&mut val, Some(NO_FILE_NOTE.to_string()));
+    }
     json_bounded(val, &["outputs"])
 }
 
@@ -2098,6 +2141,117 @@ pub(super) fn promote_and_verify(acc: &dyn Access, a: &Json, cancel: &Arc<Atomic
 // ---------------------------------------------------------------------------------------------
 // Snapshot, validation, KPI & conversion helpers
 // ---------------------------------------------------------------------------------------------
+
+/// The note of a study that cannot be written part-way, when a checkpoint was asked for.
+const NO_FILE_NOTE: &str =
+    "no checkpoint file was written: this study cannot be written part-way (a background job shows its progress)";
+
+/// Adds the key `checkpoint` (where the last checkpoint is, or why there is none) to the object `v`.
+fn add_checkpoint_note(v: &mut Json, note: Option<String>) {
+    if let (Some(n), Some(o)) = (note, v.as_object_mut()) {
+        o.insert("checkpoint".into(), json!(n));
+    }
+}
+
+/// Writes the checkpoint of a DOE / optimization run: the model with the candidates evaluated so far.
+fn write_opt_checkpoint(
+    w: &mut super::checkpoint::Writer,
+    project: &Project,
+    setup: &OptSetup,
+    method: &str,
+    wall: f64,
+    cands: &[Candidate],
+    total: usize,
+    reason: &str,
+) -> Result<(), String> {
+    if cands.is_empty() {
+        return Ok(());
+    }
+    let mut part = partial_opt_result(setup, method, cands.to_vec(), wall)?;
+    part.stopped_reason = Some(format!(
+        "checkpoint of a study that was still running ({reason}): {} of {total} evaluations finished",
+        cands.len()
+    ));
+    w.write(reason, cands.len() as f64, total.max(cands.len()) as f64, |tmp| {
+        crate::run::save_file_full(tmp, project, None, Some(&part), None)
+    })
+}
+
+/// Runs the DOE or optimization like the tool always did; with `checkpoint_every_s` / `checkpoint_path` it also writes the
+/// finished candidates to a results file on a timer and when the run is stopped. Returns the result and, for a foreground
+/// call that stopped early, the note that says where the last checkpoint is.
+fn run_opt_checkpointed(
+    tool: &str,
+    a: &Json,
+    project: &Project,
+    setup: &OptSetup,
+    doe: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(OptimizationResult, Option<String>), String> {
+    use omp_core::ops::study::{run_opt_study, run_opt_study_msgs};
+    let Some(o) = super::checkpoint::opts_from_args(a)? else {
+        return Ok((run_opt_study(project, setup, doe, cancel, None)?, None));
+    };
+    let mut w = super::checkpoint::Writer::start(tool, &o)?;
+    let method = if doe { "doe".to_string() } else { format!("{:?}", setup.settings.method) };
+    let t0 = std::time::Instant::now();
+    let mut cands: Vec<Candidate> = vec![];
+    let mut total = setup.settings.max_evals;
+    let mut warnings: Vec<String> = vec![];
+    let out = run_opt_study_msgs(project, setup, doe, cancel, &mut |msg| match msg {
+        OptMsg::Progress { total: t, .. } => total = t,
+        OptMsg::CandidateDone(c) => {
+            cands.push(*c);
+            if w.due()
+                && let Err(e) =
+                    write_opt_checkpoint(&mut w, project, setup, &method, t0.elapsed().as_secs_f64(), &cands, total, "timer")
+            {
+                warnings.push(format!("checkpoint not written: {e}"));
+            }
+        }
+        _ => {}
+    });
+    let foreground = omp_core::ops::job::current_job_id().is_none();
+    let stopped = cancel.load(Ordering::Relaxed);
+    let keep = match &out {
+        Ok(r) => stopped || r.stopped_reason.is_some(),
+        Err(_) => true,
+    };
+    if keep {
+        let reason = if stopped { "cancelled" } else { "stopped" };
+        let wrote = match &out {
+            // the engine returned what it had: that result is the checkpoint
+            Ok(r) if !r.candidates.is_empty() => w.write(reason, r.candidates.len() as f64, total.max(r.candidates.len()) as f64, |tmp| {
+                crate::run::save_file_full(tmp, project, None, Some(r), None)
+            }),
+            _ => write_opt_checkpoint(&mut w, project, setup, &method, t0.elapsed().as_secs_f64(), &cands, total, reason),
+        };
+        if let Err(e) = wrote {
+            warnings.push(format!("final checkpoint not written: {e}"));
+        }
+    } else if let Ok(r) = &out {
+        if !w.is_owned()
+            && let Err(e) = w.write("finished", r.candidates.len() as f64, r.candidates.len() as f64, |tmp| {
+                crate::run::save_file_full(tmp, project, None, Some(r), None)
+            })
+        {
+            warnings.push(format!("final checkpoint not written: {e}"));
+        }
+        w.finished();
+    }
+    let note = if keep && foreground { super::checkpoint::stopped_note(&w) } else { None };
+    let note = match (note, warnings.is_empty()) {
+        (n, true) => n,
+        (n, false) => Some(format!("{}{}", n.map(|n| format!("{n}; ")).unwrap_or_default(), warnings.join("; "))),
+    };
+    match out {
+        Ok(r) => Ok((r, note)),
+        Err(e) => Err(match note {
+            Some(n) => format!("{e}\n{n}"),
+            None => e,
+        }),
+    }
+}
 
 fn snapshot_project_and_opt(acc: &dyn Access, label: &str) -> Result<(Project, OptSetup), String> {
     let snap = acc.edit(

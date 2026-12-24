@@ -17,6 +17,7 @@ pub mod bridge;
 mod cad_report;
 mod cad_tools;
 pub mod channels;
+pub mod checkpoint;
 pub mod cli_call;
 pub mod config;
 mod daq;

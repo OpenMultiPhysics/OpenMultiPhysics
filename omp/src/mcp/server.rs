@@ -301,6 +301,8 @@ pub fn serve_with_compact<R: BufRead, W: Write + Send + 'static>(
     compact: bool,
 ) -> std::io::Result<()> {
     let out: Out<W> = Arc::new(Mutex::new(output));
+    // checkpoints of earlier runs that nobody collected
+    super::checkpoint::sweep_default();
     let inflight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
     // tool calls run one after another, in the order they arrived (a client may pipeline them)
     let (jobs, queue) = std::sync::mpsc::channel::<(Json, String, Json, Arc<AtomicBool>)>();

@@ -281,6 +281,74 @@ pub struct CaseResult {
     pub sections: crate::result_store::DomainSections,
 }
 
+/// Marks a result that was written while its run was still going (a periodic checkpoint) or that holds only what a
+/// stopped run had computed. Stored as the result section `partial`, so a finished result carries nothing of it
+/// and files of finished runs are unchanged.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PartialInfo {
+    /// time of the last sample [s] (transient) or the number of finished evaluations (studies of candidates)
+    pub t_done: f64,
+    /// where the run would have ended [s] (transient) or its planned number of evaluations
+    pub t_end: f64,
+    /// why the file was written: "timer", "cancelled", "time limit"
+    pub reason: String,
+    /// wall-clock time of the write (UTC, `YYYY-MM-DD HH:MM:SS`)
+    pub written_at: String,
+}
+
+impl crate::result_store::DomainResult for PartialInfo {
+    const SECTION_KEY: &'static str = "partial";
+}
+
+impl CaseResult {
+    /// The partial-run marker of this result, `None` for a finished run.
+    pub fn partial_info(&self) -> Option<PartialInfo> {
+        self.sections.get::<PartialInfo>().ok().flatten().map(|p| (*p).clone())
+    }
+
+    /// Marks this result as written part-way (see [`PartialInfo`]).
+    pub fn set_partial(&mut self, info: PartialInfo) {
+        self.sections.insert(info);
+    }
+
+    /// Removes the partial-run marker.
+    pub fn clear_partial(&mut self) {
+        self.sections.remove_key(<PartialInfo as crate::result_store::DomainResult>::SECTION_KEY);
+    }
+}
+
+thread_local! {
+    /// Start time of the clock of the case that runs on this thread (resume of a transient run); 0 otherwise.
+    static RESUME_CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+struct ResumeClockGuard;
+
+impl Drop for ResumeClockGuard {
+    fn drop(&mut self) {
+        RESUME_CLOCK.with(|c| c.set(0.0));
+    }
+}
+
+/// Runs one case like [`run_case_live`] with the clock of the model starting at `t_start` [s] instead of 0: time-dependent
+/// inputs, controllers and sampling see the true time, and the samples carry it. For a transient whose state was restored
+/// from a checkpoint taken at `t_start` (the study then runs for `t_end - t_start`, and the first sample, at the restored
+/// state, repeats the checkpoint's last sample). Only models that advance on the pure-Rust clock (circuits, thermal
+/// networks, gas volumes, signals) can start late; others stop with an error that says so.
+pub fn run_case_from(
+    project: &Project,
+    case: usize,
+    t_start: f64,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    live: &mut dyn FnMut(&str),
+    sink: Option<&mut dyn FnMut(LiveMsg)>,
+) -> CaseResult {
+    RESUME_CLOCK.with(|c| c.set(t_start.max(0.0)));
+    let _guard = ResumeClockGuard;
+    run_case_live(project, case, cancel, progress, live, sink)
+}
+
 /// What a running case has computed since the last live message (appended to its partial result by
 /// [`CaseResult::apply`]): new time samples with their frames, new frequencies of a frequency
 /// response, and the spectra built from them so far.
@@ -3661,6 +3729,20 @@ fn run_case_impl(
     res.data = vec![vec![]; b.channels.len()];
     // `cancel` outlives `b` (dropped at the end of this function)
     apply_study_settings(&mut b, project, Some(cancel), &mut |s| lg.say(s));
+    let resume_t = RESUME_CLOCK.with(|c| c.get());
+    if resume_t > 0.0 {
+        if !b.sim.is_pure_clock() {
+            let msg = "cannot start the clock late: the model has mechanics that run on the Chrono clock (resume works for circuit, thermal, gas and signal models)".to_string();
+            lg.say(format!("error: {msg}"));
+            res.error = Some(msg);
+            res.wall_time = t0.elapsed().as_secs_f64();
+            res.log = std::mem::take(&mut lg.lines);
+            return res;
+        }
+        // the pure-Rust clock only adds the step: the domains read their time from it
+        let _ = b.sim.step(resume_t);
+        lg.say(format!("clock starts at t = {} s", crate::model::fmt_num(resume_t)));
+    }
     let stop = || if cancel.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) };
     // bodies whose motion feeds additional analyses
     let tracked: Vec<i32> = b.analyses.iter().filter_map(|a| a.body.map(|x| x.0)).collect();

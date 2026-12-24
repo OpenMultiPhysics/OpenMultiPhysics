@@ -111,6 +111,10 @@ struct Job {
     runner: Option<JobRunner>,
     /// the checkpoint file of the run, when it writes one (reported by `job_status` and `job_result`)
     checkpoint: Option<String>,
+    /// the checkpoint file the table removes when the job is dropped (a file in the default checkpoint folder)
+    checkpoint_discard: Option<std::path::PathBuf>,
+    /// the checkpoint file itself (what a resume from this job reads)
+    checkpoint_file: Option<std::path::PathBuf>,
 }
 
 struct Inner {
@@ -164,7 +168,10 @@ impl Inner {
             let over = finished.len() > limits.max_finished || (bytes > limits.max_text_bytes && finished.len() > 1);
             match finished.iter().min_by_key(|i| self.jobs[**i].done_seq) {
                 Some(oldest) if over => {
-                    self.jobs.remove(*oldest);
+                    let dropped = self.jobs.remove(*oldest);
+                    if let Some(f) = dropped.checkpoint_discard {
+                        let _ = std::fs::remove_file(f);
+                    }
                 }
                 _ => break,
             }
@@ -220,6 +227,7 @@ impl Shared {
                 Arc::new(move |f, m| sh.set_progress(&jid, f, m))
             };
             let ctl = RunCtl { cancel, progress: Some(progress), deadline: None };
+            CURRENT_JOB.with(|c| *c.borrow_mut() = Some(jid.clone()));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner(&ctl)))
                 .unwrap_or_else(|_| Err("the job panicked".to_string()));
             sh.finish(&jid, r);
@@ -305,6 +313,8 @@ impl JobTable {
                 done_seq: 0,
                 runner: None,
                 checkpoint: None,
+                checkpoint_discard: None,
+                checkpoint_file: None,
             };
             let start = if run_now {
                 Some((runner, cancel))
@@ -327,6 +337,30 @@ impl JobTable {
         if let Some(j) = g.find(id) {
             j.checkpoint = Some(path.to_string());
         }
+    }
+
+    /// Sets what a job reports about its checkpoint: the file, a text for `job_status` (the file and how far the run had
+    /// come) and whether the table owns the file (it then removes it when the job is dropped from the table). `None`
+    /// clears the report.
+    pub fn set_checkpoint_report(&self, id: &str, report: Option<(&std::path::Path, &str, bool)>) {
+        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = g.find(id) {
+            j.checkpoint = report.map(|r| r.1.to_string());
+            j.checkpoint_file = report.map(|r| r.0.to_path_buf());
+            j.checkpoint_discard = report.filter(|r| r.2).map(|r| r.0.to_path_buf());
+        }
+    }
+
+    /// The checkpoint file a job has reported (kept after the job ended), if any.
+    pub fn checkpoint_file(&self, id: &str) -> Option<std::path::PathBuf> {
+        let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.find(&Self::find_id(id)).and_then(|j| j.checkpoint_file.clone())
+    }
+
+    /// Records the progress of a running job (what an operation reports through its run control, for operations that
+    /// have none).
+    pub fn report_progress(&self, id: &str, frac: f32, message: &str) {
+        self.shared.set_progress(id, frac, message);
     }
 
     fn describe(j: &Job) -> String {
@@ -573,6 +607,16 @@ impl JobTable {
         v.sort();
         v.into_iter().map(|x| x.1).collect()
     }
+}
+
+thread_local! {
+    static CURRENT_JOB: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The id of the job that runs on this thread (`None` outside a job): lets an operation report its checkpoint file to the
+/// job table ([`JobTable::set_checkpoint_report`]).
+pub fn current_job_id() -> Option<String> {
+    CURRENT_JOB.with(|c| c.borrow().clone())
 }
 
 thread_local! {

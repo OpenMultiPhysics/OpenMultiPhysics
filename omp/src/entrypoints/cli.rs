@@ -776,6 +776,9 @@ fn print_show_case(p: &Project, c: &crate::run::CaseResult) {
     if let Some(err) = &c.error {
         println!("    error: {err}");
     }
+    if let Some(note) = crate::mcp::checkpoint::partial_note(c) {
+        println!("    {note}");
+    }
     if !c.metrics.is_empty() {
         println!("    metrics ({}):", c.metrics.len());
         for (comp, name, val, unit) in &c.metrics {

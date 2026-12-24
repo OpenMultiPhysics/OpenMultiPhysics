@@ -129,6 +129,9 @@ pub fn summarize_case(r: &CaseResult, o: &Opts) -> String {
     if let Some(e) = &r.error {
         s += &format!("  error: {}\n", clip(e, 700));
     }
+    if let Some(n) = super::checkpoint::partial_note(r) {
+        s += &format!("  {n}\n");
+    }
     let q = o.query.to_lowercase();
     let all: Vec<usize> = (0..r.channels.len())
         .filter(|i| r.channel_len(*i) > 0)

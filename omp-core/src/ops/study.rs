@@ -61,22 +61,45 @@ pub fn run_opt_study(
     cancel: &AtomicBool,
     progress: Option<OptProgress<'_>>,
 ) -> Result<OptimizationResult, String> {
-    let run = |tx: Option<&std::sync::mpsc::Sender<OptMsg>>| {
-        if doe {
-            crate::opt::engine::run_doe_with_setup(project, setup, cancel, tx)
-        } else {
-            crate::opt::engine::run_optimization_with_setup(project, setup, cancel, tx)
-        }
-    };
-    let Some(progress) = progress else { return run(None) };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|s| {
-        let handle = s.spawn(move || run(Some(&tx)));
-        // the loop ends when the engine has returned and dropped its sender
-        for msg in rx {
+    match progress {
+        None => run_opt_engine(project, setup, doe, cancel, None),
+        Some(progress) => run_opt_study_msgs(project, setup, doe, cancel, &mut |msg| {
             if let OptMsg::Progress { done, total, best, stage } = msg {
                 progress(done, total, best, &stage);
             }
+        }),
+    }
+}
+
+fn run_opt_engine(
+    project: &Project,
+    setup: &OptSetup,
+    doe: bool,
+    cancel: &AtomicBool,
+    tx: Option<&std::sync::mpsc::Sender<OptMsg>>,
+) -> Result<OptimizationResult, String> {
+    if doe {
+        crate::opt::engine::run_doe_with_setup(project, setup, cancel, tx)
+    } else {
+        crate::opt::engine::run_optimization_with_setup(project, setup, cancel, tx)
+    }
+}
+
+/// [`run_opt_study`] that hands every message of the engine (progress, each finished candidate) to `on_msg`, on the calling
+/// thread while the engine runs on its own.
+pub fn run_opt_study_msgs(
+    project: &Project,
+    setup: &OptSetup,
+    doe: bool,
+    cancel: &AtomicBool,
+    on_msg: &mut dyn FnMut(OptMsg),
+) -> Result<OptimizationResult, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let handle = s.spawn(move || run_opt_engine(project, setup, doe, cancel, Some(&tx)));
+        // the loop ends when the engine has returned and dropped its sender
+        for msg in rx {
+            on_msg(msg);
         }
         handle.join().unwrap_or_else(|_| Err("optimization thread panicked".into()))
     })

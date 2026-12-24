@@ -35,8 +35,8 @@ pub fn build() -> Project {
     b.con(d, "vehicle", v, "systems");
     let m = b.add("vehicle_metrics", "Performance", 680.0, 260.0, &[("v_target", n(5.0)), ("t_from", n(0.5))]);
     b.con(m, "vehicle", v, "systems");
-    let load = b.add("body", "Payload", 600.0, 20.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1000.0)), ("inertia", v3(100.0, 100.0, 100.0)), ("pos", v3(-0.8, 0.0, 1.5)), ("vel", v3(6.0, 0.0, 0.0))]);
-    b.set_geom(load, box_asset("Payload", [0.0; 3], [1.2, 1.2, 1.0], [0.0; 3]));
+    let load = b.add("body", "Payload", 600.0, 20.0, &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(1000.0)), ("com", v3(0.0, 0.0, 0.0)), ("inertia", v3(100.0, 100.0, 100.0)), ("pos", v3(-0.8, 0.0, 1.5)), ("vel", v3(6.0, 0.0, 0.0))]);
+    import_step(&mut b, load, "cargo_crate");
     let mount = b.add(
         "bushing",
         "Mount",

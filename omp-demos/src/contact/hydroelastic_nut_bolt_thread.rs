@@ -30,7 +30,9 @@ pub fn build() -> Project {
          Delta z = P * Delta theta / (2*pi) = 3.000 mm over one revolution (dz/dt = 6.000 mm/s); (2) steady axial \
          support ThreadContact | fz = +50.0 N balances the applied axial load; (3) V-thread mechanical advantage \
          |tau| / F_z = r_m * tan(lambda + atan(mu / cos 30 deg)) = 2.088 mm, giving steady driving torque \
-         |ThreadContact | tz| = 0.1044 N*m (thread efficiency eta = 22.9%, self-locking since lambda < phi').",
+         |ThreadContact | tz| = 0.1044 N*m (thread efficiency eta = 22.9%, self-locking since lambda < phi'). \
+         The drawn parts are a 30 mm hex nut and a hex-head bolt with the helix on its free end; only the analytic \
+         thread surfaces of ThreadContact take part in the contact.",
     );
 
     let load = b.add(
@@ -53,14 +55,15 @@ pub fn build() -> Project {
         260.0,
         200.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(1.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(2.0e-4, 2.0e-4, 2.0e-4)),
             ("pos", v3(0.0, 0.0, -0.00009)),
             ("collide", no()),
         ],
     );
-    b.set_geom(nut, cyl_asset("Nut", [0.0, 0.0, -0.0045], [0.0, 0.0, 0.0045], 0.015));
+    import_step(&mut b, nut, "m20_nut");
 
     let spindle = b.add(
         "motor_rot",
@@ -87,7 +90,7 @@ pub fn build() -> Project {
             ("collide", no()),
         ],
     );
-    b.set_geom(bolt, cyl_asset("Bolt", [0.0, 0.0, -0.012], [0.0, 0.0, 0.012], 0.010));
+    import_step(&mut b, bolt, "m20_bolt");
 
     b.add(
         "hydroelastic_contact",

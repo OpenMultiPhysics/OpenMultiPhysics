@@ -7,7 +7,7 @@ crate::demo_group! {
     sedan_coastdown_brake_templates_cases: "3D", "Vehicle", "Sedan coast-down - Simple and Shafts brake templates with the brake released (cases)", "", Simple;
     scm_vehicle: "3D", "Vehicle", "HMMWV on SCM deformable soil", "demo_VEH_SCMTerrain_WheeledVehicle", Advanced;
     json_vehicle: "3D", "Vehicle", "Vehicle from JSON specification files", "demo_VEH_WheeledJSON";
-    m113: "3D", "Vehicle", "M113 tracked vehicle", "demo_VEH_M113", Advanced;
+    m113: "3D", "Vehicle", "Tracked vehicle - pull-away on rigid ground", "demo_VEH_M113", Advanced;
     truck_payload: "3D", "Vehicle", "Truck with a payload on a spring mount", "";
     truck_engine_templates_cases: "3D", "Vehicle", "Truck acceleration - Simple map and Simple engine templates (cases)", "";
     gator_driveline_rwd_cases: "3D", "Vehicle", "Utility vehicle launch - rear-wheel-drive and simple drivelines (cases)", "";

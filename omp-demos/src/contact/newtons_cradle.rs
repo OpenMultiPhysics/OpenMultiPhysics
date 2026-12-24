@@ -46,7 +46,7 @@ from rest at 30 deg (h0 = 53.59 mm, E0 = m*g*h0 = 0.2684 J). Analytic checks: Ba
 T_pend/4 = 0.3230 s (T_pend = 1.2918 s including the 30 deg elliptic correction and sphere rotary inertia) \
 with v1 = 1.0246 m/s; four binary collisions with e = 0.998 transfer v5/v1 = ((1 + e)/2)^4 = 0.9960 (99.2% \
 energy transfer) to Ball 5, which climbs to h5 = 53.16 mm (29.88 deg) at t = 0.646 s while Balls 1..4 remain \
-nearly at rest; Energy | total mechanical energy decays monotonically by ~0.8% per pass from E0 = 0.2684 J.",
+nearly at rest; Energy | total mechanical energy decays monotonically by ~0.8% per pass from E0 = 0.2684 J. The Stand is drawn only (no contact): its cross pins mark the five hinge axes, and the suspension wires are not drawn.",
     );
 
     let frame = b.add("ground", "Frame", 420.0, 80.0, &[]);
@@ -92,6 +92,10 @@ nearly at rest; Energy | total mechanical energy decays monotonically by ~0.8% p
         b.con(hinge, "A", ball, "frame");
         b.con(hinge, "B", frame, "frame");
     }
+
+    // drawn only (no contact): base plate, two top rails and one cross pin on each hinge axis
+    let stand = b.add("body", "Stand", 60.0, 80.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
+    import_step(&mut b, stand, "cradle_stand");
 
     b.add("energy_probe", "Energy", 860.0, 340.0, &[]);
 

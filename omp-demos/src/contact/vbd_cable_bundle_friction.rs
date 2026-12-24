@@ -1,6 +1,29 @@
 use crate::prelude::*;
 use std::f64::consts::PI;
 
+/// Floor-mounted side rail of the pusher: a slotted section on a foot flange with a round way on top and end stops.
+/// `inward` is the sign of y toward the cables; the slotted face stands 2 mm off the end of the pusher.
+fn guide_rail_asset(name: &str, inward: f64) -> GeometryAsset {
+    use BoolOpOrMod::{Subtract, Union};
+    let bx = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    let way = GeomOp::Cylinder {
+        a: pv3([-0.385, -0.004 * inward, 0.045]),
+        b: pv3([0.385, -0.004 * inward, 0.045]),
+        radius: pnum(0.009),
+    };
+    cad_csg(
+        name,
+        vec![
+            ("Rail section", Union, bx([0.0, 0.0065 * inward, -0.004], [0.76, 0.043, 0.088])),
+            ("Drive slot", Subtract, bx([0.0, 0.028 * inward, 0.0], [0.70, 0.014, 0.024])),
+            ("Foot flange", Union, bx([0.0, -0.01 * inward, -0.051], [0.78, 0.056, 0.008])),
+            ("Top way", Union, way),
+            ("End stop near", Union, bx([-0.39, -0.006 * inward, 0.005], [0.02, 0.05, 0.12])),
+            ("End stop far", Union, bx([0.39, -0.006 * inward, 0.005], [0.02, 0.05, 0.12])),
+        ],
+    )
+}
+
 /// Three-strand elastic `vbd_body` `Cable Rod` array draping and coiling onto a frictional floor
 /// in separated parallel lanes with intra-strand rod-to-rod self-collision (`self_collision = true`)
 /// and two-way lateral sweeping contact from a rail-guided Chrono rigid `Pusher` bar.
@@ -21,8 +44,8 @@ use std::f64::consts::PI;
 ///   `l_gb = (B / (rho * A * g))^(1/3) = 0.0767 m` (tight ~3 cm coils with `self_collision = true`,
 ///   `contact_thickness = 0.012 m`).
 /// - Coupled rigid `Pusher` blade (`mass = 1.0 kg`, box `0.04 x 0.44 x 0.10 m`, `z = 0.055 m`, front
-///   face initially at `x = -0.18 m`) rides on a grounded overhead linear guide rail (`GuideRail`,
-///   `RailPostL/R` anchored at `z = 0`) and holds stationary during `0..0.65 s`, then executes a
+///   face initially at `x = -0.18 m`) runs between two floor-mounted side guide rails (`GuideRailL/R`,
+///   drawn only) and holds stationary during `0..0.65 s`, then executes a
 ///   smooth `+0.32 m` sweep (`FnSpec::Step`, `0.65..1.30 s`, front face advancing to `x = +0.14 m`)
 ///   and holds stationary through `t = 1.60 s` while Coulomb friction arrests all 3 coils.
 /// - Frictional & energy bounds:
@@ -61,7 +84,7 @@ pub fn build() -> Project {
              (mu = {mu_floor:.2}) with deterministic 3D spatial-hash rod-to-rod self-collision \
              (contact_thickness = {diam:.3} m) and convex IRLS sliding friction (Chen et al. 2024; \
              Giles et al. 2025). After all 3 strands coil and settle (t < 0.65 s, l_gb = {l_gb:.3} m), \
-             a rail-guided Chrono rigid Pusher bar riding on a grounded overhead GuideRail holds during \
+             a Chrono rigid Pusher bar running between two floor-mounted side guide rails holds during \
              0..0.65 s, sweeps +0.32 m along +X (0.65..1.30 s, front face reaching x = +0.14 m), and \
              holds to 1.60 s while friction arrests the coils. Analytic checks: (1) quasi-static Coulomb \
              floor drag is mu*W = {f_slide_1:.3} N per strand ({f_slide_tot:.3} N total); (2) all 3 \
@@ -154,10 +177,7 @@ pub fn build() -> Project {
             y_ui,
             &[("fixed", yes()), ("pos", v3(0.0, y_rail, 0.055))],
         );
-        b.set_geom(
-            rail,
-            box_asset(name, [0.0; 3], [0.76, 0.04, 0.11], [0.0; 3]),
-        );
+        b.set_geom(rail, guide_rail_asset(name, -y_rail.signum()));
         b.p.comp_mut(rail).unwrap().material = Some("steel_s355".into());
     }
 

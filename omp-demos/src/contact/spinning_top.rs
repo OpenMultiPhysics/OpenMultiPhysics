@@ -12,18 +12,22 @@ pub fn build() -> Project {
     let ax = [0.0, -th.sin(), th.cos()];
     let mut b = B::new(
         "Spinning top",
-        "A steel disc top (r = 4 cm, 0.39 kg, center of mass 4 cm above a 3 mm ball tip) spun at 120 rad/s and tilted 15° on a floor with friction (smooth SMC contact). It precesses at 4.2 → 5.5 rad/s while air drag slows the spin from 110 to 90 rad/s, within 5 % of Ω = m·g·l/(I3·ω3) (nutation-averaged); once the spin drops below the sleeping limit √(4·I1·m·g·l)/I3 = 70 rad/s (about 5 s) the tilt grows and the top falls over.",
+        "A steel disc top (r = 4 cm, 0.39 kg, center of mass 4 cm above a 3 mm ball tip) spun at 120 rad/s and tilted 15° on a floor with friction (smooth SMC contact). It precesses at 4.2 → 5.5 rad/s while air drag slows the spin from 110 to 90 rad/s, within 5 % of Ω = m·g·l/(I3·ω3) (nutation-averaged); once the spin drops below the sleeping limit √(4·I1·m·g·l)/I3 = 70 rad/s (about 5 s) the tilt grows and the top falls over. The drawing shows a relieved rim, hub, stem and handle; mass and inertia are those of the plain 1 cm disc.",
     );
     let floor = b.add("floor", "Floor", 300.0, 420.0, &[("friction", n(0.3)), ("restitution", n(0.0))]);
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [2.0, 2.0, 0.2], [0.0; 3]));
+    // mass and inertia of the plain disc (r = 4 cm, 1 cm thick steel); the drawn rotor is a relieved disc with a stem
+    let (r, t) = (0.04f64, 0.01f64);
+    let m = 7800.0 * std::f64::consts::PI * r * r * t;
+    let (i1, i3) = (m * (3.0 * r * r + t * t) / 12.0, 0.5 * m * r * r);
     let disc = b.add(
         "body",
         "Top",
         300.0,
         160.0,
-        &[("density", n(7800.0)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
+        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(m)), ("com", v3(0.0, 0.0, 0.0)), ("inertia", v3(i1, i1, i3)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
     );
-    b.set_geom(disc, cyl_asset("Top", [0.0, 0.0, -0.005], [0.0, 0.0, 0.005], 0.04));
+    import_step(&mut b, disc, "top_rotor");
     let tip = b.add(
         "body",
         "Tip",

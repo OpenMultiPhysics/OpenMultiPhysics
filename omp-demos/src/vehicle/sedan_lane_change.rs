@@ -116,6 +116,7 @@ pub fn build() -> Project {
     let gps = b.add("sens_gps", "RtkGps", 600.0, 80.0, &[("rate", n(10.0)), ("offset", v3(-0.30, 0.0, 1.45))]);
 
     // Lightweight fixed visual/ray-trace lane-boundary cones (collide = false so tire dynamics are untouched)
+    let mut cone_geom = None;
     for (idx, (cx, cy)) in [
         (30.0, -2.0),
         (30.0, 2.0),
@@ -147,9 +148,13 @@ pub fn build() -> Project {
                 ("pos", v3(*cx, *cy, 0.35)),
             ],
         );
-        b.set_geom(cone, cone_asset(&name, [0.0, 0.0, -0.35], [0.0, 0.0, 0.35], 0.18, 0.05));
         if let Some(c) = b.p.comp_mut(cone) {
             c.material = Some(if idx % 2 == 0 { "cone_hivis_orange" } else { "cone_reflective_white" }.into());
+        }
+        // one hollow cone on a square foot, shared by all of them
+        match cone_geom {
+            Some(g) => b.bind_geom(cone, g),
+            None => cone_geom = Some(import_step(&mut b, cone, "traffic_cone")),
         }
     }
 

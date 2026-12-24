@@ -183,8 +183,7 @@ fn idle_eviction_spares_a_session_with_an_active_job() {
         .unwrap();
     let later = Instant::now() + Duration::from_secs(3600);
     assert!(hub.evict_idle_at(later).is_empty(), "a session with a job is not evicted");
-    let e = hub.close(&id).unwrap_err();
-    assert!(e.contains(&job) && e.contains("run_study") && e.contains("job_cancel"), "{e}");
+    assert!(omp_core::ops::job::global().status(Some(&job)).unwrap().contains("running"));
     gate.store(true, std::sync::atomic::Ordering::Relaxed);
     let t0 = Instant::now();
     while omp_core::ops::job::global().active_for(local.session_id()).is_some() {
@@ -218,17 +217,103 @@ fn a_job_in_one_session_leaves_the_others_editable_and_is_listed_with_its_sessio
     let list = ok(&l, "job_status", json!({}));
     assert!(list.contains(&job) && list.contains(&s1), "{list}");
     assert!(ok(&l, "job_status", json!({"job": job})).contains(&format!("session: {s1}")));
-    // the session cannot be closed while the job is active
-    let e = call(&l, "close_session", json!({"session": s1})).unwrap_err();
-    assert!(e.contains(&job) && e.contains("run_study") && e.contains("job_cancel"), "{e}");
     assert!(ok(&l, "list_sessions", json!({})).contains(&format!("{job} run_study")));
-    // stopped, it can be closed
-    ok(&l, "job_cancel", json!({"job": job}));
+    // closing the session cancels the job and says so
+    let r = ok(&l, "close_session", json!({"session": s1}));
+    assert!(r.contains(&format!("cancelled job {job} (run_study)")) && !r.contains("did not stop"), "{r}");
+    let st = ok(&l, "job_status", json!({"job": job}));
+    assert!(st.contains("cancelled") && st.contains("exit code: 130"), "{st}");
+    assert!(!ok(&l, "list_sessions", json!({})).contains(&s1));
+}
+
+/// A job that polls its cancel flag and stops with "cancelled", or ends by itself when `gate` is set.
+fn cooperative(gate: &Arc<std::sync::atomic::AtomicBool>) -> omp_core::ops::job::JobRunner {
+    let g = gate.clone();
+    Box::new(move |ctl| {
+        let t0 = Instant::now();
+        while !g.load(std::sync::atomic::Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(60) {
+            if ctl.cancelled() {
+                return Err("cancelled".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok("done".to_string())
+    })
+}
+
+#[test]
+fn closing_a_session_cancels_its_running_and_queued_jobs_and_keeps_their_records() {
+    use omp_core::ops::Access;
+    let _t = job_table_guard();
+    let hub = Hub::new(Limits::default());
+    let (id, local) = hub.open(Some("batch"), SessionSource::Empty).unwrap();
+    let (other_id, other) = hub.open(None, SessionSource::Empty).unwrap();
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let table = omp_core::ops::job::global();
+    let first = table.submit_in("run_doe", local.session_id(), &id, cooperative(&gate)).unwrap();
+    let second = table.submit_in("run_study", local.session_id(), &id, cooperative(&gate)).unwrap();
+    // a job of another session is not touched
+    let spare = table.submit_in("run_study", other.session_id(), &other_id, cooperative(&gate)).unwrap();
     let t0 = Instant::now();
-    while call(&l, "close_session", json!({"session": s1})).is_err() {
-        assert!(t0.elapsed() < Duration::from_secs(60), "the cancelled job did not end");
-        std::thread::sleep(Duration::from_millis(20));
+    while !table.status(Some(&first)).unwrap().contains(", running") {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the first job never started");
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let r = hub.close("batch").unwrap();
+    assert!(r.contains(&format!("cancelled jobs {first} (run_doe), {second} (run_study)")) && !r.contains("did not stop"), "{r}");
+    for j in [&first, &second] {
+        let st = table.status(Some(j)).unwrap();
+        assert!(st.contains("cancelled") && st.contains("exit code: 130"), "{st}");
+    }
+    assert!(table.unfinished_for(local.session_id()).is_empty());
+    assert!(hub.close(&id).unwrap_err().contains("already closed"));
+    assert!(hub.list().contains(&other_id));
+    assert!(!table.status(Some(&spare)).unwrap().contains("cancelled"), "the job of the other session must go on");
+    gate.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(table.wait_owner_idle(other.session_id(), Duration::from_secs(60)));
+}
+
+#[test]
+fn a_job_that_does_not_stop_in_time_does_not_hold_the_close_back() {
+    use omp_core::ops::Access;
+    let _t = job_table_guard();
+    let hub = Hub::new(Limits::default());
+    let (id, local) = hub.open(None, SessionSource::Empty).unwrap();
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r2 = release.clone();
+    // ignores the cancel flag until it is released
+    let job = omp_core::ops::job::global()
+        .submit_in(
+            "run_study",
+            local.session_id(),
+            &id,
+            Box::new(move |_ctl| {
+                let t0 = Instant::now();
+                while !r2.load(std::sync::atomic::Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok("cancelled by the operation itself".to_string())
+            }),
+        )
+        .unwrap();
+    let r = hub.close_with_grace(&id, Duration::from_millis(100)).unwrap();
+    assert!(r.contains(&format!("cancelled job {job} (run_study)")) && r.contains(&format!("{job} did not stop within")), "{r}");
+    assert!(!hub.list().contains(&id), "the session is closed even though its job is still running");
+    release.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(omp_core::ops::job::global().wait_owner_idle(local.session_id(), Duration::from_secs(60)));
+    // the record stays readable after the late end
+    let st = omp_core::ops::job::global().status(Some(&job)).unwrap();
+    assert!(st.contains("cancelled") && st.contains("exit code: 130"), "{st}");
+}
+
+#[test]
+fn closing_a_session_without_jobs_is_unchanged() {
+    let _t = job_table_guard();
+    let l = Local::new();
+    let s = id_of(&ok(&l, "open_session", json!({})));
+    let r = ok(&l, "close_session", json!({"session": s}));
+    assert_eq!(r, format!("session {s} closed (model, results, PCB board and ROMs freed)"));
+    assert!(call(&l, "close_session", json!({"session": s})).unwrap_err().contains("already closed"));
 }
 
 #[test]

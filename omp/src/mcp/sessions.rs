@@ -125,7 +125,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::direct_access(
             "close_session",
             Effect::Files,
-            "Closes a model session and frees its model, results, PCB board and reduced-order models. A session with a queued or running job is not closed: the error names the job (job_cancel it or wait). The default session cannot be closed.",
+            "Closes a model session and frees its model, results, PCB board and reduced-order models. The queued and running jobs of the session are cancelled first (waiting up to 5 s for them to stop) and the reply lists them; a job that has not stopped by then keeps running on its own and its record stays readable with job_status / job_result. The default session cannot be closed.",
             crate::mcp_tool_args! {
                 req session: string => "session id (s_...) or name",
             },

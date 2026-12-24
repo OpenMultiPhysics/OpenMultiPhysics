@@ -511,6 +511,27 @@ impl JobTable {
         ids.iter().filter(|id| self.cancel(id).is_ok()).count()
     }
 
+    /// The queued and running jobs of session `owner` as (id, operation), oldest first.
+    pub fn unfinished_for(&self, owner: usize) -> Vec<(String, String)> {
+        let g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(u64, String, String)> =
+            g.jobs.iter().filter(|j| j.owner == owner && !j.state.is_finished()).map(|j| (j.seq, j.id.clone(), j.tool.clone())).collect();
+        v.sort();
+        v.into_iter().map(|(_, id, tool)| (id, tool)).collect()
+    }
+
+    /// Cancels every queued job of session `owner` and sets the cancel flag of every running one; returns the jobs it
+    /// touched as (id, operation).
+    pub fn cancel_owner(&self, owner: usize) -> Vec<(String, String)> {
+        let mine = self.unfinished_for(owner);
+        mine.into_iter().filter(|(id, _)| self.cancel(id).is_ok()).collect()
+    }
+
+    /// [`JobTable::wait_idle`] for the jobs of session `owner` only.
+    pub fn wait_owner_idle(&self, owner: usize, grace: Duration) -> bool {
+        self.wait_idle_where(grace, |j| j.owner == owner)
+    }
+
     /// Waits until no job is running or queued, at most `grace`; returns whether the table is idle.
     pub fn wait_idle(&self, grace: Duration) -> bool {
         self.wait_idle_where(grace, |_| true)

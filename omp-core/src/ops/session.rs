@@ -74,6 +74,9 @@ pub struct Hub {
 
 const GONE_KEPT: usize = 32;
 
+/// How long closing a session waits for its cancelled jobs to stop (the wait of the server shutdown).
+pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
 fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
 }
@@ -249,31 +252,58 @@ impl Hub {
             .map(|e| if e.name.is_empty() { e.id.clone() } else { format!("{} ({})", e.id, e.name) })
     }
 
-    /// Closes a session and frees its model, results, PCB board and stored reduced-order models. A session with a queued
-    /// or running job is not closed: the error names the job.
+    /// Closes a session and frees its model, results, PCB board and stored reduced-order models. The queued and running
+    /// jobs of the session are cancelled first and given [`CLOSE_GRACE`] to stop; the reply lists them. A job that has not
+    /// stopped by then keeps its own handle on the session state (it is freed when the job ends, and nothing else can
+    /// reach it), so the close does not wait longer; its record stays in the job table.
     pub fn close(&self, key: &str) -> Result<String, String> {
+        self.close_with_grace(key, CLOSE_GRACE)
+    }
+
+    /// [`Hub::close`] with the wait for the cancelled jobs set to `grace`.
+    pub fn close_with_grace(&self, key: &str, grace: Duration) -> Result<String, String> {
         let key = key.trim();
-        let mut g = self.lock();
-        let Some(i) = g.sessions.iter().position(|e| e.id == key || (!e.name.is_empty() && e.name == key)) else {
-            let known = g.gone.iter().any(|(id, _)| id == key);
-            return Err(if known {
-                format!("session {key} is already closed")
-            } else {
-                format!("unknown session '{key}'; {}", Self::describe_open(&g))
-            });
+        // find the session, then let go of the lock: waiting for jobs must not block the other sessions
+        let (id, owner) = {
+            let g = self.lock();
+            let Some(e) = g.sessions.iter().find(|e| e.id == key || (!e.name.is_empty() && e.name == key)) else {
+                let known = g.gone.iter().any(|(id, _)| id == key);
+                return Err(if known {
+                    format!("session {key} is already closed")
+                } else {
+                    format!("unknown session '{key}'; {}", Self::describe_open(&g))
+                });
+            };
+            (e.id.clone(), e.local.session_id())
         };
-        if let Some((job_id, tool, state)) = job::global().active_for(g.sessions[i].local.session_id()) {
-            let is = if state == job::JobState::Queued { "queued" } else { "running" };
-            return Err(format!(
-                "session {} has job {job_id} ({tool}) {is}; wait for it (job_result {{job: '{job_id}', wait_s: 60}}) or stop it (job_cancel {{job: '{job_id}'}}), then close the session",
-                g.sessions[i].id
-            ));
-        }
+        let table = job::global();
+        let cancelled = table.cancel_owner(owner);
+        let settled = cancelled.is_empty() || table.wait_owner_idle(owner, grace);
+        let mut g = self.lock();
+        let Some(i) = g.sessions.iter().position(|e| e.id == id) else {
+            return Err(format!("session {id} is already closed"));
+        };
         let e = g.sessions.remove(i);
         g.gone.push((e.id.clone(), "it was closed".to_string()));
         let extra = g.gone.len().saturating_sub(GONE_KEPT);
         g.gone.drain(..extra);
-        Ok(format!("session {} closed (model, results, PCB board and ROMs freed)", e.id))
+        drop(g);
+        let mut msg = format!("session {} closed (model, results, PCB board and ROMs freed)", e.id);
+        if !cancelled.is_empty() {
+            let list: Vec<String> = cancelled.iter().map(|(j, t)| format!("{j} ({t})")).collect();
+            msg += &format!("; cancelled job{} {}", if list.len() == 1 { "" } else { "s" }, list.join(", "));
+        }
+        if !settled {
+            let late: Vec<String> = table.unfinished_for(owner).into_iter().map(|(j, _)| j).collect();
+            if !late.is_empty() {
+                msg += &format!(
+                    "; {} did not stop within {} s and will end on its own (job_status shows it; the result stays readable with job_result)",
+                    late.join(", "),
+                    grace.as_secs_f64().max(0.1)
+                );
+            }
+        }
+        Ok(msg)
     }
 
     /// A table of the open sessions: id, name, model, components, cases with results, size, idle time, active jobs.

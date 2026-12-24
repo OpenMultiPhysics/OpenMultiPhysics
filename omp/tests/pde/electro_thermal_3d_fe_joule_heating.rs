@@ -102,7 +102,7 @@ fn electro_thermal_3d_fe_bar_joule_heating_matches_analytic() {
     // Check electrical Joule power and thermal bar peak temperature rise.
     if let Some(p_sim) = r.metrics.iter().find(|m| m.0 == "Conductor" && m.1.contains("Joule")).map(|m| m.2) {
         measure("electro_thermal_joule_power_W", p_sim, p_joule_ref);
-        assert!(rel(p_sim, p_joule_ref) < 0.01, "Joule power {p_sim:.5} W vs {p_joule_ref:.5} W");
+        assert_rel_below(p_sim, p_joule_ref, 0.01, "Joule power");
     }
     let t_max = r
         .metrics
@@ -117,10 +117,7 @@ fn electro_thermal_3d_fe_bar_joule_heating_matches_analytic() {
         });
     let dt_max_sim = t_max - t0;
     measure("electro_thermal_dt_max_K", dt_max_sim, dt_max_ref);
-    assert!(
-        rel(dt_max_sim, dt_max_ref) < 0.01,
-        "peak Joule temperature rise {dt_max_sim:.4} K vs analytic V^2*sigma/(8k) = {dt_max_ref:.4} K"
-    );
+    assert_rel_below(dt_max_sim, dt_max_ref, 0.01, "peak Joule temperature rise vs analytic V^2*sigma/(8k)");
 }
 
 #[test]
@@ -234,10 +231,7 @@ fn electro_thermal_3d_fe_bar_nonlinear_ptc_and_circuit_static_matches_analytic()
             })
             .expect("Conductor Joule power channel or metric");
         measure(&format!("{label}_joule_power_W"), p_sim, p_joule_ref);
-        assert!(
-            rel(p_sim, p_joule_ref) < 0.015,
-            "{label}: Joule power {p_sim:.5} W vs exact nonlinear PTC {p_joule_ref:.5} W"
-        );
+        assert_rel_below(p_sim, p_joule_ref, 0.015, &format!("{label}: Joule power vs exact nonlinear PTC"));
 
         let t_max = r
             .metrics
@@ -259,9 +253,6 @@ fn electro_thermal_3d_fe_bar_nonlinear_ptc_and_circuit_static_matches_analytic()
             });
         let dt_max_sim = t_max - t0;
         measure(&format!("{label}_dt_max_K"), dt_max_sim, dt_max_ref);
-        assert!(
-            rel(dt_max_sim, dt_max_ref) < 0.015,
-            "{label}: peak dT {dt_max_sim:.4} K vs exact nonlinear PTC {dt_max_ref:.4} K"
-        );
+        assert_rel_below(dt_max_sim, dt_max_ref, 0.015, &format!("{label}: peak dT vs exact nonlinear PTC"));
     }
 }

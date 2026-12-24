@@ -48,6 +48,7 @@
 //!      conducting-wall pressure-drop amplification, and the $O(10^2\times)$ Hartmann contrast between
 //!      liquid-metal `NaK-78` and molten-salt `FLiBe`.
 
+use crate::common::assert_rel_below;
 use omp::demos::{B, b, ch, i, n, v3};
 use omp::electrochem::fuel_cell::{M_H2, springer_lambda, springer_sigma_s_m};
 use omp::electrochem::{FARADAY, R_GAS};
@@ -315,10 +316,7 @@ fn pde_field2d_flux_and_robin_every_side_manufactured() {
             "{tag}: inflow inner = {fl_in:.6} vs exact {:.6}",
             -inflow_ann
         );
-        assert!(
-            (fl_out - inflow_ann).abs() / inflow_ann < 2e-3,
-            "{tag}: inflow outer = {fl_out:.6} vs exact {inflow_ann:.6}"
-        );
+        assert_rel_below(fl_out, inflow_ann, 2e-3, &format!("{tag}: inflow outer"));
     }
 }
 
@@ -344,10 +342,7 @@ fn rf_waveguide_2d_tm_polarization_cutoff_and_fabry_perot() {
     );
     let r_air = run_ok(&p_tm1_air, "rf_waveguide_2d TM1 empty");
     let fc_got = metric(&r_air, "Tm1Air", "cutoff frequency");
-    assert!(
-        (fc_got - fc_tm1_exact).abs() / fc_tm1_exact < 1e-12,
-        "TM1 cutoff {fc_got:.6e} Hz vs exact c/(2a) = {fc_tm1_exact:.6e} Hz"
-    );
+    assert_rel_below(fc_got, fc_tm1_exact, 1e-12, "TM1 cutoff [Hz] vs exact c/(2a)");
     let s11_air = metric(&r_air, "Tm1Air", "mid-band |S11|");
     let s21_air = metric(&r_air, "Tm1Air", "mid-band |S21|");
     assert!(s11_air < -35.0, "empty TM1 reflection {s11_air:.2} dB must be < -35 dB");
@@ -397,11 +392,7 @@ fn rf_waveguide_2d_tm_polarization_cutoff_and_fabry_perot() {
     let kc = PI / a;
     let alpha_exact = (kc * kc - k0 * k0).sqrt();
     assert!(sol_evan.beta_0.re.abs() < 1e-12, "below cutoff Re(beta_0) must be 0, got {}", sol_evan.beta_0.re);
-    assert!(
-        (sol_evan.beta_0.im.abs() - alpha_exact).abs() / alpha_exact < 1e-12,
-        "evanescent decay |Im(beta_0)| = {} vs exact {alpha_exact}",
-        sol_evan.beta_0.im.abs()
-    );
+    assert_rel_below(sol_evan.beta_0.im.abs(), alpha_exact, 1e-12, "evanescent decay |Im(beta_0)|");
     // Measure modal field amplitude at y = 0 (cos(0) = 1 antinode for TM_1) at two axial slices past port 1.
     let nny = cfg.ny + 1;
     let ix1 = cfg.pml_cells + cfg.port1_offset_cells + 4;
@@ -411,10 +402,7 @@ fn rf_waveguide_2d_tm_polarization_cutoff_and_fabry_perot() {
     let dx_span = (ix2 - ix1) as f64 * sol_evan.dx;
     let alpha_num = -(amp2 / amp1).ln() / dx_span;
     // 5% tolerance accounts for bilinear Q4 mesh dispersion in y (12 elements across half-wavelength).
-    assert!(
-        (alpha_num - alpha_exact).abs() / alpha_exact < 0.05,
-        "TM1 evanescent decay rate {alpha_num:.3} Np/m vs exact {alpha_exact:.3} Np/m"
-    );
+    assert_rel_below(alpha_num, alpha_exact, 0.05, "TM1 evanescent decay rate [Np/m]");
 
     // 4. TM_0 (TEM mode, m = 0): zero cutoff frequency, propagates at 2..4 GHz (below TM_1 cutoff)
     let p_tem = single_row(
@@ -553,18 +541,12 @@ fn echem_fuel_cell_sofc_and_pemwe_modes() {
     // Bossel (1992) 8YSZ ionic conductivity correlation
     let sigma_ysz_exact = 3.34e4 * (-10_300.0 / t_sofc).exp();
     let sigma_sofc = metric(&r_sofc, "SofcStack", "electrolyte conductivity");
-    assert!(
-        (sigma_sofc - sigma_ysz_exact).abs() / sigma_ysz_exact < 1e-12,
-        "SOFC YSZ sigma {sigma_sofc:.6} vs {sigma_ysz_exact:.6} S/m"
-    );
+    assert_rel_below(sigma_sofc, sigma_ysz_exact, 1e-12, "SOFC YSZ sigma [S/m]");
     // Exact Faraday H2 stoichiometry at mid-sweep current density (7550 A/m^2)
     let j_mid_sofc = 0.5 * (100.0 + 15_000.0);
     let m_h2_sofc_exact = (n_sofc as f64) * (j_mid_sofc * area_sofc) * M_H2 / (2.0 * FARADAY);
     let m_h2_sofc = metric(&r_sofc, "SofcStack", "rated H2 flow");
-    assert!(
-        (m_h2_sofc - m_h2_sofc_exact).abs() / m_h2_sofc_exact < 1e-12,
-        "SOFC Faraday H2 flow {m_h2_sofc:.6e} vs {m_h2_sofc_exact:.6e} kg/s"
-    );
+    assert_rel_below(m_h2_sofc, m_h2_sofc_exact, 1e-12, "SOFC Faraday H2 flow [kg/s]");
     let v_sofc = curve(&r_sofc, "SofcStack", "cell voltage");
     assert!(v_sofc.y[0] < e_sofc, "SOFC cell voltage must lie below Nernst");
     for w in v_sofc.y.windows(2) {
@@ -598,18 +580,12 @@ fn echem_fuel_cell_sofc_and_pemwe_modes() {
     assert!((e_we - e_we_exact).abs() < 1e-10, "PEMWE Nernst {e_we:.9} vs {e_we_exact:.9} V");
     let sigma_we_exact = springer_sigma_s_m(springer_lambda(aw_we), t_we);
     let sigma_we = metric(&r_we, "PemweStack", "electrolyte conductivity");
-    assert!(
-        (sigma_we - sigma_we_exact).abs() / sigma_we_exact < 1e-12,
-        "PEMWE Springer sigma {sigma_we:.6} vs {sigma_we_exact:.6} S/m"
-    );
+    assert_rel_below(sigma_we, sigma_we_exact, 1e-12, "PEMWE Springer sigma [S/m]");
     // PEMWE default Faraday efficiency eta_F = 0.99 (Carmo et al. 2013 gas crossover correction)
     let j_mid_we = 0.5 * (100.0 + 20_000.0);
     let m_h2_we_exact = 0.99 * (n_we as f64) * (j_mid_we * area_we) * M_H2 / (2.0 * FARADAY);
     let m_h2_we = metric(&r_we, "PemweStack", "rated H2 flow");
-    assert!(
-        (m_h2_we - m_h2_we_exact).abs() / m_h2_we_exact < 1e-12,
-        "PEMWE Faraday H2 production {m_h2_we:.6e} vs {m_h2_we_exact:.6e} kg/s"
-    );
+    assert_rel_below(m_h2_we, m_h2_we_exact, 1e-12, "PEMWE Faraday H2 production [kg/s]");
     let v_we = curve(&r_we, "PemweStack", "cell voltage");
     assert!(v_we.y[0] > e_we, "PEMWE voltage {} must exceed Nernst {e_we}", v_we.y[0]);
     for w in v_we.y.windows(2) {
@@ -619,10 +595,7 @@ fn echem_fuel_cell_sofc_and_pemwe_modes() {
     // Specific electrical energy includes BoP parasitic load: P_in = P_stack / (1 - bop_parasitic).
     let spec_e_exact = (n_we as f64) * v_mid * (j_mid_we * area_we) / ((1.0 - bop_we) * 3.6e6 * m_h2_we_exact);
     let spec_e = metric(&r_we, "PemweStack", "specific energy");
-    assert!(
-        (spec_e - spec_e_exact).abs() / spec_e_exact < 1e-9,
-        "PEMWE specific energy {spec_e:.4} vs {spec_e_exact:.4} kWh/kg"
-    );
+    assert_rel_below(spec_e, spec_e_exact, 1e-9, "PEMWE specific energy [kWh/kg]");
     assert!(spec_e > 40.0 && spec_e < 80.0, "PEMWE specific energy {spec_e:.2} kWh/kg out of physical range");
 }
 
@@ -738,21 +711,11 @@ fn mhd_blanket_duct_nak78_and_flibe_fluids() {
     let dp_nak_ref = shercliff_series_dpdx(a, b_half, ha_nak_ref, u_nak, props_nak.mu_pa_s) * len;
     let dt_nak_ref = q_total_exact / (mdot * props_nak.cp_j_kg_k);
 
-    assert!((q_nak - q_total_exact).abs() / q_total_exact < 1e-9, "NaK heat removed {q_nak} vs {q_total_exact}");
-    assert!(
-        ((t_out_nak - 600.0) - dt_nak_ref).abs() / dt_nak_ref < 0.01,
-        "NaK bulk dT = {:.3} K vs enthalpy balance {dt_nak_ref:.3} K",
-        t_out_nak - 600.0
-    );
+    assert_rel_below(q_nak, q_total_exact, 1e-9, "NaK heat removed");
+    assert_rel_below(t_out_nak - 600.0, dt_nak_ref, 0.01, "NaK bulk dT vs enthalpy balance");
     // 1.5% tolerance allows axial T(x) variation in sigma(T) and mu(T) relative to midpoint evaluation.
-    assert!(
-        (ha_nak - ha_nak_ref).abs() / ha_nak_ref < 0.015,
-        "NaK-78 Ha = {ha_nak:.1} vs midpoint correlation {ha_nak_ref:.1}"
-    );
-    assert!(
-        (dp_nak - dp_nak_ref).abs() / dp_nak_ref < 0.02,
-        "NaK-78 Shercliff dP = {dp_nak:.1} Pa vs analytical series {dp_nak_ref:.1} Pa"
-    );
+    assert_rel_below(ha_nak, ha_nak_ref, 0.015, "NaK-78 Ha vs midpoint correlation");
+    assert_rel_below(dp_nak, dp_nak_ref, 0.02, "NaK-78 Shercliff dP vs analytical series");
 
     // Conducting Hartmann walls (Hunt 1965, c_H = 0.05) greatly amplify MHD pressure drop
     let p_nak_hunt = single_row(
@@ -808,20 +771,10 @@ fn mhd_blanket_duct_nak78_and_flibe_fluids() {
     let dp_flibe_ref = shercliff_series_dpdx(a, b_half, ha_flibe_ref, u_flibe, props_flibe.mu_pa_s) * len;
     let dt_flibe_ref = q_total_exact / (mdot * props_flibe.cp_j_kg_k);
 
-    assert!((q_flibe - q_total_exact).abs() / q_total_exact < 1e-9, "FLiBe heat removed {q_flibe} vs {q_total_exact}");
-    assert!(
-        ((t_out_flibe - 850.0) - dt_flibe_ref).abs() / dt_flibe_ref < 0.01,
-        "FLiBe bulk dT = {:.3} K vs enthalpy balance {dt_flibe_ref:.3} K",
-        t_out_flibe - 850.0
-    );
-    assert!(
-        (ha_flibe - ha_flibe_ref).abs() / ha_flibe_ref < 0.015,
-        "FLiBe Ha = {ha_flibe:.2} vs midpoint correlation {ha_flibe_ref:.2}"
-    );
-    assert!(
-        (dp_flibe - dp_flibe_ref).abs() / dp_flibe_ref < 0.02,
-        "FLiBe Shercliff dP = {dp_flibe:.3} Pa vs analytical series {dp_flibe_ref:.3} Pa"
-    );
+    assert_rel_below(q_flibe, q_total_exact, 1e-9, "FLiBe heat removed");
+    assert_rel_below(t_out_flibe - 850.0, dt_flibe_ref, 0.01, "FLiBe bulk dT vs enthalpy balance");
+    assert_rel_below(ha_flibe, ha_flibe_ref, 0.015, "FLiBe Ha vs midpoint correlation");
+    assert_rel_below(dp_flibe, dp_flibe_ref, 0.02, "FLiBe Shercliff dP vs analytical series");
     // Physical contrast: liquid-metal NaK-78 has sigma ~ 1.7e6 S/m vs molten-salt FLiBe ~ 140 S/m.
     assert!(
         ha_nak > 100.0 * ha_flibe && dp_nak > 5.0 * dp_flibe,

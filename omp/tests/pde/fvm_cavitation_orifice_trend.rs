@@ -23,6 +23,7 @@
 //! 3. Steady-state vapour conservation balance ∫_{outlet} α (u·n) dS == ∫_Ω S_α(α, p) dV and
 //!    monotonically growing cavity volume across σ / σ_i = 0.95, 0.8, 0.6, 0.4.
 
+use crate::common::assert_rel_below;
 use omp::pde::fvm::cavitation::{CavFluid, CavModel, MixtureCavitation};
 use omp::pde::fvm::mesh::{V3, structured_2d};
 use omp::pde::fvm::ops::Bc;
@@ -82,8 +83,8 @@ fn fvm_cavitation_orifice_trend() {
     let q_in: f64 = mesh.patches[pin].faces().map(|fi| -s.f.phi[fi]).sum();
     let q_out: f64 = mesh.patches[pout].faces().map(|fi| s.f.phi[fi]).sum();
     let q_exact = u0 * h;
-    assert!((q_in - q_exact).abs() / q_exact < 1e-4, "inlet flux {q_in:.6e} vs {q_exact:.6e}");
-    assert!((q_out - q_in).abs() / q_in < 1e-4, "continuity Q_out={q_out:.6e} vs Q_in={q_in:.6e}");
+    assert_rel_below(q_in, q_exact, 1e-4, "inlet flux");
+    assert_rel_below(q_out, q_in, 1e-4, "continuity Q_out vs Q_in");
 
     let p = s.pressure();
     let p_in_mean: f64 = mesh.patches[pin].faces().map(|fi| p[mesh.owner[fi]]).sum::<f64>()
@@ -115,10 +116,7 @@ fn fvm_cavitation_orifice_trend() {
     // Nurick (1976) cavitation parameter at inception: K_i = (p_in - p_min)/(p_in - p_out) == 1 + sigma_i * C_d,perm^2
     let k_inception = (p_in_mean - p_min) / p_in_mean;
     let k_identity = 1.0 + sigma_i * cd_perm * cd_perm;
-    assert!(
-        (k_inception - k_identity).abs() / k_identity < 1e-12,
-        "Nurick K_i identity mismatch: {k_inception:.6} vs {k_identity:.6}"
-    );
+    assert_rel_below(k_inception, k_identity, 1e-12, "Nurick K_i identity mismatch");
 
     // 2. Quantitative cavitation inception threshold pinned within ±5% around sigma_i,
     //    steady-state integral advection-source balance, and monotonic cavity growth.

@@ -14,6 +14,7 @@
 //! derivative, Σ dJ/dx · ẋ against the one-pass directional derivative, and the chain rule through
 //! the RBF morph (`morph_gradient`).
 
+use crate::common::assert_rel_below;
 use omp::pde::fvm::adjoint::{AdjBc, AdjointProblem, Convection, Objective};
 use omp::pde::fvm::mesh::{V3, structured_2d};
 use omp::pde::fvm::morph::{boundary_nodes, morph_gradient, morph_points};
@@ -93,10 +94,7 @@ fn fvm_adjoint_fd_check() {
     assert!(res < 1e-11, "primal not converged: {res}");
     // Independent analytic continuum Poiseuille pressure drop: Δp = 12·μ·U·L/H² = 0.72 Pa (within 4 % on 10 cells across H)
     let dp_poiseuille = 12.0 * 0.02 * 1.0 * l / (h * h);
-    assert!(
-        (j0 - dp_poiseuille).abs() / dp_poiseuille < 0.04,
-        "J = {j0} Pa vs continuum Poiseuille {dp_poiseuille} Pa"
-    );
+    assert_rel_below(j0, dp_poiseuille, 0.04, "J vs continuum Poiseuille");
     // Regression guard (origin: independent dense-Jacobian Python prototype of the 30×10 linear-upwind discretization)
     assert!((j0 - 0.6991194301483539).abs() < 1e-6 * j0, "J = {j0} differs from regression-guard prototype 0.69911943");
     let jc = pr.jacobian_check();

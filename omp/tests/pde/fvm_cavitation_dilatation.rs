@@ -11,6 +11,7 @@
 //! 3. Step-halving convergence ($\Delta t = 4\times 10^{-4},\; 2\times 10^{-4},\; 1\times 10^{-4}\;\mathrm{s}$)
 //!    yields monotonic convergence of total vapour volume and outlet velocity.
 
+use crate::common::assert_rel_below;
 use omp::pde::fvm::cavitation::{CavFluid, CavModel, MixtureCavitation};
 use omp::pde::fvm::mesh::{Mesh, V3, structured_2d};
 use omp::pde::fvm::{FlowSolver, Init, PatchBc, Settings, Thermal};
@@ -84,7 +85,7 @@ fn fvm_cavitation_dilatation_continuity_and_step_halving() {
     let t_end = 1.6e-3;
     let (_s_dry, q_in_0, q_out_0, dil_0, v_vap_0) = solve_cav_channel(0.0, 2e-4, t_end);
     assert!(v_vap_0.abs() < 1e-12 && dil_0.abs() < 1e-12);
-    assert!((q_out_0 - q_in_0).abs() / q_in_0 < 1e-4, "non-cavitating continuity mismatch: {q_out_0} vs {q_in_0}");
+    assert_rel_below(q_out_0, q_in_0, 1e-4, "non-cavitating continuity mismatch");
 
     let (s_c, q_in_c, q_out_c, dil_c, v_vap_c) = solve_cav_channel(1.0, 4e-4, t_end);
     let (s_m, q_in_m, q_out_m, dil_m, v_vap_m) = solve_cav_channel(1.0, 2e-4, t_end);
@@ -98,11 +99,7 @@ fn fvm_cavitation_dilatation_continuity_and_step_halving() {
         "cavitation expansion must accelerate outlet volumetric flow: q_out={q_out_f:e}, q_in={q_in_f:e}"
     );
     // Exact discrete continuity balance with dilatation source: Q_out - Q_in == integral(dil dV)
-    assert!(
-        (q_out_f - q_in_f - dil_f).abs() / dil_f < 2e-2,
-        "continuity dilatation balance: Q_out - Q_in = {:.6e} vs int(dil dV) = {dil_f:.6e}",
-        q_out_f - q_in_f
-    );
+    assert_rel_below(q_out_f - q_in_f, dil_f, 2e-2, "continuity dilatation balance: Q_out - Q_in vs int(dil dV)");
     // Also check cavitation relieves throat/inlet pressure relative to non-cavitating baseline (or shifts field)
     assert!(
         (q_out_c - q_out_0).abs() > 1e-7 && (dil_m - dil_f).abs() < (dil_c - dil_m).abs(),

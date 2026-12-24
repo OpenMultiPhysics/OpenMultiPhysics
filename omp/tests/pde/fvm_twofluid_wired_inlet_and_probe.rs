@@ -62,8 +62,8 @@ fn fvm_flow_2d_wired_cfd_inlet_and_probe() {
     let u_probe = last(&r, "Channel", "u probe");
     measure("fvm_flow_wired_q_in", q_in, 0.04);
     measure("fvm_flow_wired_u_probe", u_probe, 1.5);
-    assert!(rel(q_in, 0.04) < 1e-3, "wired inlet volume flow {q_in:.6} vs 0.04 m^3/s");
-    assert!(rel(u_probe, 1.5) < 0.03, "wired probe centerline speed {u_probe:.4} vs 1.5 m/s");
+    assert_rel_below(q_in, 0.04, 1e-3, "wired inlet volume flow vs 0.04 m^3/s");
+    assert_rel_below(u_probe, 1.5, 0.03, "wired probe centerline speed");
     assert!(r.log.iter().any(|l| l.contains("cfd_inlet")), "log missing cfd_inlet hand-off: {:?}", r.log);
     assert!(r.log.iter().any(|l| l.contains("cfd_probe")), "log missing cfd_probe hand-off: {:?}", r.log);
 }

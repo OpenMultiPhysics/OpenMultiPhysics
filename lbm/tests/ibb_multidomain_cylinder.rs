@@ -18,16 +18,19 @@
 //! * translating cylinder, radius 6 (256 corners), from x = 38.2 at 0.02 per step across the plane x = 48 in a
 //!   96 x 48 channel periodic in x, 4 x 100 steps with a new pose per block;
 //! * D3Q19: sphere of radius 5 (24 x 48 latitude-longitude triangles) at (24.2, 16.3, 15.9) turning at 0.004 about x
-//!   in a periodic 48 x 32 x 32 box with a volume force 1e-6 along x, 3 x 150 steps, split 2x1x1.
+//!   in a periodic 48 x 32 x 32 box with a volume force 1e-6 along x, 3 x 150 steps, split 2x1x1; the same with
+//!   FP16S storage, splits 2x1x1 and 1x2x1.
 //!
 //! Measured: the probes are bit-identical in every case; the largest force difference is 2.2e-7 of the largest force
-//! component (static: 1.6e-7, rotating: 2.2e-7, translating: 1.4e-9, sphere: 4.6e-8), and the torque difference at
-//! most 7.1e-8 of max(|T|, |F| R). The link counts of `IBB STATS` are equal. Tolerances: 2e-6 relative for forces
-//! and torques (about ten times the largest measured difference; FP32 summation order over a few hundred to a few
-//! thousand links), 1e-7 absolute for the probes.
+//! component (static: 1.6e-7, rotating: 2.2e-7, translating: 1.4e-9, sphere: 4.6e-8, sphere with FP16S storage:
+//! 1.7e-8), and the torque difference at most 7.1e-8 of max(|T|, |F| R). The link counts of `IBB STATS` are equal.
+//! Tolerances: 2e-6 relative for forces and torques (about ten times the largest measured difference; FP32 summation
+//! order over a few hundred to a few thousand links), 1e-7 absolute for the probes. FP16S storage takes the same
+//! tolerances: the halo exchange copies the stored 16-bit values, so the sub-domains decode the same numbers and
+//! only the summation order of the forces differs.
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
-//! failure. Run: about 40 s in release mode.
+//! failure. Run: about 50 s in release mode.
 
 mod common;
 
@@ -131,10 +134,10 @@ fn sphere_mesh(r: f64, nt: usize, np: usize) -> Vec<f32> {
     tris
 }
 
-fn rotating_sphere(split: Option<[usize; 3]>) -> Run {
+fn rotating_sphere(split: Option<[usize; 3]>, fp: &str) -> Run {
     let mut cli = Lbm::spawn();
     cli.send(&format!(
-        "INIT 48 32 32 0.05 1e-6 0 0 0 0 -1 lattice=D3Q19 fp=FP32 thermal=0 ibb=1 {}",
+        "INIT 48 32 32 0.05 1e-6 0 0 0 0 -1 lattice=D3Q19 fp={fp} thermal=0 ibb=1 {}",
         split_keys(split)
     ));
     for f in ["x0", "x1", "y0", "y1", "z0", "z1"] {
@@ -202,6 +205,11 @@ fn ibb_multidomain_cylinder_matches_single_domain() {
             compare(&label, radius, &reference, &run(Some(split)));
         }
     }
-    let reference = rotating_sphere(None);
-    compare("rotating sphere (D3Q19), split 2x1x1", 5.0, &reference, &rotating_sphere(Some([2, 1, 1])));
+    let reference = rotating_sphere(None, "FP32");
+    compare("rotating sphere (D3Q19), split 2x1x1", 5.0, &reference, &rotating_sphere(Some([2, 1, 1]), "FP32"));
+    let reference = rotating_sphere(None, "FP16S");
+    for split in [[2, 1, 1], [1, 2, 1]] {
+        let label = format!("rotating sphere (D3Q19, FP16S), split {}x{}x1", split[0], split[1]);
+        compare(&label, 5.0, &reference, &rotating_sphere(Some(split), "FP16S"));
+    }
 }

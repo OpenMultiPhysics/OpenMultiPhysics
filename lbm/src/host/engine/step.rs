@@ -20,6 +20,7 @@ use crate::host::objects::{
     Placement, build_world_geom, coords, on_closed_face, rasterize_inside_cells, wall_velocity_at,
 };
 use crate::host::particles::StepPartStats;
+use crate::host::probes::{PROBE_STENCIL, finish_probe_gather, probe_gather_len};
 use crate::host::react::CH_MAX_REACTIONS;
 use crate::host::scalars::{SC_BLOCK, resolve_all_non_qwall_sources};
 use crate::host::startup::{StartupState, hydrostatic_free_surface, hydrostatic_single_phase, laplace_free_surface};
@@ -492,6 +493,8 @@ impl LbmEngine {
         self.ibb_dirty = true;
         self.sync_ibb_links_gpu()?;
         self.started = true;
+        self.refresh_probe_stencils();
+        self.probes_dirty = true;
         self.t = 0;
         self.t_flow = 0;
         self.fs_mass_debt = 0.0;
@@ -1435,7 +1438,7 @@ impl LbmEngine {
                 thermal,
                 self.fs,
                 &self.scalars,
-                &self.probe_cells,
+                (&self.probe_st_cells, &self.probe_st_w),
                 &mut self.probes_dirty,
                 field,
                 read_umax,
@@ -1535,14 +1538,15 @@ impl LbmEngine {
                         HostStaging::write_bytes(
                             client,
                             gpu.probe_cells.as_ref().unwrap(),
-                            bytemuck::cast_slice(&self.probe_cells),
+                            bytemuck::cast_slice(&self.probe_st_cells),
                         );
                     } else {
-                        gpu.probe_cells = Some(HostStaging::upload_slice(client, &self.probe_cells));
+                        gpu.probe_cells = Some(HostStaging::upload_slice(client, &self.probe_st_cells));
                     }
                 }
                 if gpu.probe_out.is_none() || gpu.probe_cap_n != np || gpu.probe_cap_stride != probe_stride {
-                    gpu.probe_out = Some(HostStaging::upload_slice(client, &vec![0.0_f32; np * probe_stride]));
+                    gpu.probe_out =
+                        Some(HostStaging::upload_slice(client, &vec![0.0_f32; np * probe_gather_len(probe_stride)]));
                 }
                 gpu.probe_cap_n = np;
                 gpu.probe_cap_stride = probe_stride;
@@ -2139,7 +2143,12 @@ impl LbmEngine {
             };
 
             let probe_rows =
-                probe_raw_flat.map(|flat| flat.chunks_exact(probe_stride).map(|row| row.to_vec()).collect());
+                probe_raw_flat.map(|flat| {
+                    flat.chunks_exact(probe_gather_len(probe_stride))
+                        .zip(self.probe_st_w.chunks_exact(PROBE_STENCIL))
+                        .map(|(g, w)| finish_probe_gather(g, w, probe_stride))
+                        .collect()
+                });
 
             (
                 None,
@@ -2243,7 +2252,8 @@ impl LbmEngine {
             let r = host_rho.as_ref().expect("rho read for probes");
             let u_buf = host_u.as_ref().expect("u read for probes");
             sample_probes_ext(
-                &self.probes,
+                &self.probe_st_cells,
+                &self.probe_st_w,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -2253,7 +2263,8 @@ impl LbmEngine {
                 host_sc.as_deref(),
                 self.scalars.ns,
                 self.scalars.nt,
-                host_flags.as_deref().filter(|_| self.fs),
+                host_flags.as_deref().unwrap_or(&self.host_flags),
+                self.fs,
             )
         };
 

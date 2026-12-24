@@ -2977,8 +2977,13 @@ pub fn launch_vforce_delta(client: &Client, n_cells: usize, cells: &Handle, df: 
     }
 }
 
-/// Gathers `(rho, ux, uy, uz, T, Y_0..Y_{ns-1})` at `np` pre-resolved cell indices into a packed
-/// row-major output buffer (`stride = 5 + (has_sc != 0 ? sc_ns : 0)`).
+/// Gathers `(rho, ux, uy, uz, T, Y_0..Y_{ns-1})` (`stride = 5 + (has_sc != 0 ? sc_ns : 0)` channels) at the
+/// sampling stencils of `np` probes (`cells`: 8 entries per probe, `0xFFFF_FFFF` = not gathered here; entry 0 is
+/// the cell that contains the probe point).
+///
+/// Writes `stride + 1` floats per entry: the cell's values and its state (`0` not gathered, `1` fluid, `2` left out:
+/// solid, or gas on a free-surface lattice). The host weights and renormalizes the entries, so single-domain,
+/// multi-domain and host sampling share one arithmetic.
 #[cube(launch_unchecked)]
 pub fn probe_sample_kernel(
     cells: &[u32],
@@ -3001,35 +3006,47 @@ pub fn probe_sample_kernel(
         terminate!();
     }
     let nc = n_cells as usize;
-    let c = cells[p] as usize;
     let n_sc_out = if has_sc != 0u32 { sc_ns as usize } else { 0usize };
     let stride = 5usize + n_sc_out;
-    let base = p * stride;
 
-    out[base] = rho[c];
-    out[base + 1usize] = u[c];
-    out[base + 2usize] = u[nc + c];
-    out[base + 3usize] = u[2usize * nc + c];
-
-    let mut tc = 1.0_f32;
-    if has_t != 0u32 {
-        tc = t_buf[c];
-    } else if has_sc != 0u32 && sc_nt != 0u32 {
-        tc = 1.0_f32 + sc_buf[(sc_ns as usize) * nc + c];
-    } else if is_fs != 0u32 && (flags[c] & comptime!(FS_MASK)) == comptime!(FS_GAS) {
-        tc = 0.0_f32;
-    }
-    out[base + 4usize] = tc;
-
-    if has_sc != 0u32 {
-        for q in 0u32..sc_ns {
-            let qu = q as usize;
-            out[base + 5usize + qu] = sc_buf[qu * nc + c];
+    for e in 0usize..8usize {
+        let base = (p * 8usize + e) * (stride + 1usize);
+        let c_u = cells[p * 8usize + e];
+        if c_u == 0xFFFF_FFFF_u32 {
+            for k in 0usize..(stride + 1usize) {
+                out[base + k] = 0.0_f32;
+            }
+        } else {
+            let c = c_u as usize;
+            let fl = flags[c];
+            let solid = (fl & comptime!(MASK_BOUNDARY)) == comptime!(CELL_SOLID);
+            let gas = is_fs != 0u32 && (fl & comptime!(FS_MASK)) == comptime!(FS_GAS);
+            let mut tc = 1.0_f32;
+            if has_t != 0u32 {
+                tc = t_buf[c];
+            } else if has_sc != 0u32 && sc_nt != 0u32 {
+                tc = 1.0_f32 + sc_buf[(sc_ns as usize) * nc + c];
+            } else if gas {
+                tc = 0.0_f32;
+            }
+            out[base] = rho[c];
+            out[base + 1usize] = u[c];
+            out[base + 2usize] = u[nc + c];
+            out[base + 3usize] = u[2usize * nc + c];
+            out[base + 4usize] = tc;
+            if has_sc != 0u32 {
+                for q in 0u32..sc_ns {
+                    let qu = q as usize;
+                    out[base + 5usize + qu] = sc_buf[qu * nc + c];
+                }
+            }
+            out[base + stride] = if solid || gas { 2.0_f32 } else { 1.0_f32 };
         }
     }
 }
 
-/// Launches `probe_sample_kernel` over `np` probe points.
+/// Launches `probe_sample_kernel` over `np` probes (`cells`: `8 * np` entries; `out`: `8 * np * (stride + 1)`
+/// floats).
 pub fn launch_probe_sample(
     client: &Client,
     n_cells: usize,
@@ -3062,13 +3079,13 @@ pub fn launch_probe_sample(
             client,
             cube_count,
             cube_dim,
-            BufferArg::from_raw_parts(cells.clone(), np as usize),
+            BufferArg::from_raw_parts(cells.clone(), 8 * np as usize),
             BufferArg::from_raw_parts(flags.clone(), n_cells),
             BufferArg::from_raw_parts(rho.clone(), n_cells),
             BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
             BufferArg::from_raw_parts(t_h.clone(), n_cells),
             BufferArg::from_raw_parts(sc_h.clone(), sc_len),
-            BufferArg::from_raw_parts(out.clone(), (np as usize) * stride),
+            BufferArg::from_raw_parts(out.clone(), 8 * (np as usize) * (stride + 1)),
             n_cells as u32,
             np,
             has_t,

@@ -8,6 +8,7 @@ use crate::flags::{CELL_EQUIL, CELL_SOLID, MASK_BOUNDARY, is_fluid_or_moving};
 use crate::gpu::staging::HostStaging;
 use crate::host::engine::run_kernel;
 use crate::host::objects::coords;
+use crate::host::probes::{PROBE_NONE, PROBE_STENCIL, finish_probe_gather, merge_probe_gather, probe_gather_len};
 use crate::host::scalars::ScalarsState;
 use crate::host::thermal::{ThermalState, compute_heat_and_trange};
 use crate::kernels::compressible::{decode_comp_extrema_bits, enqueue_comp_extrema_sub};
@@ -109,7 +110,7 @@ impl MultiDomainRuntime {
         thermal: bool,
         fs: bool,
         scalars: &ScalarsState,
-        probe_cells: &[u32],
+        probe_st: (&[u32], &[f32]),
         probes_dirty: &mut bool,
         field: i64,
         read_umax: bool,
@@ -117,11 +118,12 @@ impl MultiDomainRuntime {
     ) -> Result<StepDiagResult, String> {
         let g_dims = [cfg.nx, cfg.ny, cfg.nz];
         let n_global = (cfg.nx as usize) * (cfg.ny as usize) * (cfg.nz as usize);
-        let use_gpu_probes = field == 0 && !probe_cells.is_empty();
+        let n_probes = probe_st.0.len() / PROBE_STENCIL;
+        let use_gpu_probes = field == 0 && n_probes > 0;
         let probe_stride = 5usize + if scalars.is_on() { scalars.ns as usize } else { 0 };
 
         if use_gpu_probes && (*probes_dirty || self.probe_routing.len() != self.subs.len()) {
-            self.rebuild_probe_buffers(clients, probe_cells, probe_stride)?;
+            self.rebuild_probe_buffers(clients, probe_st.0, probe_stride)?;
             *probes_dirty = false;
         }
 
@@ -184,7 +186,8 @@ impl MultiDomainRuntime {
         };
 
         let probes_out = if use_gpu_probes {
-            let mut rows = vec![Vec::new(); probe_cells.len()];
+            let plen = probe_gather_len(probe_stride);
+            let mut acc = vec![0.0_f32; n_probes * plen];
             let mut active = Vec::new();
             for (sid, sub) in self.subs.iter().enumerate() {
                 if !self.probe_routing[sid].is_empty() {
@@ -200,13 +203,18 @@ impl MultiDomainRuntime {
                 let raw = HostStaging::read_many_sync(&clients[slot], handles)?;
                 for ((sid, _), bytes) in items.into_iter().zip(raw.into_iter()) {
                     let floats = f32::from_bytes(&bytes);
-                    for (local_i, &(global_idx, _)) in self.probe_routing[sid].iter().enumerate() {
-                        let base = local_i * probe_stride;
-                        rows[global_idx] = floats[base..base + probe_stride].to_vec();
+                    for (local_i, &global_idx) in self.probe_routing[sid].iter().enumerate() {
+                        let part = &floats[local_i * plen..(local_i + 1) * plen];
+                        merge_probe_gather(&mut acc[global_idx * plen..(global_idx + 1) * plen], part, probe_stride);
                     }
                 }
             }
-            Some(rows)
+            Some(
+                acc.chunks_exact(plen)
+                    .zip(probe_st.1.chunks_exact(PROBE_STENCIL))
+                    .map(|(g, w)| finish_probe_gather(g, w, probe_stride))
+                    .collect(),
+            )
         } else {
             None
         };
@@ -381,17 +389,33 @@ impl MultiDomainRuntime {
     fn rebuild_probe_buffers(
         &mut self,
         clients: &[Client],
-        probe_cells: &[u32],
+        st_cells: &[u32],
         probe_stride: usize,
     ) -> Result<(), String> {
         let g_dims = self.grid.global;
-        let mut routing = vec![Vec::new(); self.subs.len()];
-        for (idx, &gc) in probe_cells.iter().enumerate() {
-            let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
-            let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
-            let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
-            routing[sid].push((idx, lc));
+        let n_probes = st_cells.len() / PROBE_STENCIL;
+        // each stencil entry goes to the sub-domain that owns its cell; a probe gets one row per sub-domain involved
+        let mut routing: Vec<Vec<usize>> = vec![Vec::new(); self.subs.len()];
+        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); self.subs.len()];
+        for p in 0..n_probes {
+            let mut row_of: BTreeMap<usize, usize> = BTreeMap::new();
+            for e in 0..PROBE_STENCIL {
+                let gc = st_cells[p * PROBE_STENCIL + e];
+                if gc == PROBE_NONE {
+                    continue;
+                }
+                let (gx, gy, gz) = coords(gc, g_dims[0], g_dims[1]);
+                let (sid, lx, ly, lz) = self.grid.global_to_owner(gx, gy, gz);
+                let lc = pad_local_idx(&self.subs[sid].spec, lx, ly, lz);
+                let row = *row_of.entry(sid).or_insert_with(|| {
+                    routing[sid].push(p);
+                    cells[sid].extend_from_slice(&[PROBE_NONE; PROBE_STENCIL]);
+                    routing[sid].len() - 1
+                });
+                cells[sid][row * PROBE_STENCIL + e] = lc;
+            }
         }
+        let plen = probe_gather_len(probe_stride);
         for (sid, sub) in self.subs.iter_mut().enumerate() {
             let np = routing[sid].len();
             let client = &clients[sub.spec.device_slot];
@@ -399,14 +423,13 @@ impl MultiDomainRuntime {
                 sub.probe_cap_n = 0;
                 continue;
             }
-            let local_cells: Vec<u32> = routing[sid].iter().map(|&(_, lc)| lc).collect();
             if sub.probe_cap_n == np && sub.probe_cells.is_some() {
-                HostStaging::write_bytes(client, sub.probe_cells.as_ref().unwrap(), bytemuck::cast_slice(&local_cells));
+                HostStaging::write_bytes(client, sub.probe_cells.as_ref().unwrap(), bytemuck::cast_slice(&cells[sid]));
             } else {
-                sub.probe_cells = Some(HostStaging::upload_slice(client, &local_cells));
+                sub.probe_cells = Some(HostStaging::upload_slice(client, &cells[sid]));
             }
             if sub.probe_out.is_none() || sub.probe_cap_n != np || sub.probe_cap_stride != probe_stride {
-                sub.probe_out = Some(HostStaging::upload_slice(client, &vec![0.0_f32; np * probe_stride]));
+                sub.probe_out = Some(HostStaging::upload_slice(client, &vec![0.0_f32; np * plen]));
             }
             sub.probe_cap_n = np;
             sub.probe_cap_stride = probe_stride;

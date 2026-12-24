@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::flags::{FS_GAS, FS_MASK, is_fluid_or_moving, is_solid};
+use crate::flags::{CELL_SOLID, FS_GAS, FS_MASK, MASK_BOUNDARY, is_fluid_or_moving, is_solid};
 use crate::gpu::staging::HostStaging;
 use crate::host::ibm::{IBM_MF_STRIDE, IBM_MK_STRIDE, IBM_MS_STRIDE};
 use crate::host::objects::{LbmObject, arm, cell_at, coords};
 use crate::host::output::{SliceConfig, VolumeConfig, build_field_phi_plane, build_volume_phi_volume, plane_size};
-use crate::host::probes::nearest_cell;
+use crate::host::probes::{PROBE_NONE, PROBE_STENCIL, finish_probe_gather, probe_gather_len};
 use crate::host::save::{GpuShadowSnapshot, SavedDeviceSnapshot, SavedIbmSet, SavedState, save_refusal};
 use crate::kernels::core::launch_copy_u32;
 
@@ -523,8 +523,12 @@ fn cell_temp_value(
     }
 }
 
+/// Samples the probes on the host from full fields, with the same stencils and the same rule as the GPU kernel
+/// (`probe_sample_kernel`): weighted mean over the stencil cells that are not solid (nor gas with `fs`), or the
+/// containing cell's values when that cell is left out.
 pub(super) fn sample_probes_ext(
-    probes: &[[f32; 3]],
+    st_cells: &[u32],
+    st_w: &[f32],
     nx: u32,
     ny: u32,
     nz: u32,
@@ -534,30 +538,41 @@ pub(super) fn sample_probes_ext(
     scalar_buf: Option<&[f32]>,
     sc_ns: u32,
     sc_nt: u32,
-    fs_flags: Option<&[u32]>,
+    flags: &[u32],
+    fs: bool,
 ) -> Vec<Vec<f32>> {
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
     let ny_spec = if scalar_buf.is_some() { sc_ns as usize } else { 0 };
-    probes
-        .iter()
-        .map(|&[px, py, pz]| {
-            let c = nearest_cell(px, py, pz, nx, ny, nz);
-            let mut tc = cell_temp_value(c, n_cells, temp_buf, scalar_buf, sc_ns, sc_nt);
-            if temp_buf.is_none()
-                && (scalar_buf.is_none() || sc_nt == 0)
-                && let Some(fl) = fs_flags
-                && (fl[c] & FS_MASK) == FS_GAS
-            {
-                tc = 0.0_f32;
-            }
-            let mut row = Vec::with_capacity(5 + ny_spec);
-            row.extend_from_slice(&[rho[c], u[c], u[n_cells + c], u[2 * n_cells + c], tc]);
-            if let Some(sb) = scalar_buf {
-                for q in 0..ny_spec {
-                    row.push(sb[q * n_cells + c]);
+    let stride = 5 + ny_spec;
+    st_cells
+        .chunks_exact(PROBE_STENCIL)
+        .zip(st_w.chunks_exact(PROBE_STENCIL))
+        .map(|(cells, ws)| {
+            let mut g = vec![0.0_f32; probe_gather_len(stride)];
+            for (e, &cu) in cells.iter().enumerate() {
+                if cu == PROBE_NONE {
+                    continue;
                 }
+                let c = cu as usize;
+                let fl = flags.get(c).copied().unwrap_or(0);
+                let solid = (fl & MASK_BOUNDARY) == CELL_SOLID;
+                let gas = fs && (fl & FS_MASK) == FS_GAS;
+                let mut tc = cell_temp_value(c, n_cells, temp_buf, scalar_buf, sc_ns, sc_nt);
+                if temp_buf.is_none() && (scalar_buf.is_none() || sc_nt == 0) && gas {
+                    tc = 0.0_f32;
+                }
+                let mut vals = Vec::with_capacity(stride);
+                vals.extend_from_slice(&[rho[c], u[c], u[n_cells + c], u[2 * n_cells + c], tc]);
+                if let Some(sb) = scalar_buf {
+                    for q in 0..ny_spec {
+                        vals.push(sb[q * n_cells + c]);
+                    }
+                }
+                let b = e * (stride + 1);
+                g[b..b + stride].copy_from_slice(&vals);
+                g[b + stride] = if solid || gas { 2.0 } else { 1.0 };
             }
-            row
+            finish_probe_gather(&g, ws, stride)
         })
         .collect()
 }
@@ -911,4 +926,42 @@ pub(super) fn fold_force_cells_range(
         sum_t[2] += r[0] * fyk - r[1] * fxk;
     }
     (sum_f, sum_t)
+}
+
+#[cfg(test)]
+mod probe_host_tests {
+    use super::sample_probes_ext;
+    use crate::flags::{CELL_FLUID, CELL_SOLID};
+    use crate::host::probes::probe_stencil;
+
+    /// Host probe sampling on a 4 x 4 box with u_x = x of the cell center and one solid cell: renormalized
+    /// bilinear weights without the solid cell, the solid cell's own value inside it, the exact value at a center.
+    #[test]
+    fn host_probe_sampling_leaves_solid_cells_out() {
+        let (nx, ny) = (4_u32, 4_u32);
+        let n = (nx * ny) as usize;
+        let rho = vec![1.0_f32; n];
+        let mut u = vec![0.0_f32; 3 * n];
+        let mut flags = vec![CELL_FLUID; n];
+        for j in 0..ny as usize {
+            for i in 0..nx as usize {
+                u[j * nx as usize + i] = i as f32 + 0.5;
+            }
+        }
+        let solid = nx as usize + 1;
+        flags[solid] = CELL_SOLID;
+        u[solid] = 9.0;
+        let (mut cells, mut ws) = (Vec::new(), Vec::new());
+        for p in [[1.25_f32, 0.75, 0.5], [1.6, 1.4, 0.5], [2.5, 2.5, 0.5]] {
+            let (c, w) = probe_stencil(p, nx, ny, 1, [false; 3], true);
+            cells.extend_from_slice(&c);
+            ws.extend_from_slice(&w);
+        }
+        let rows = sample_probes_ext(&cells, &ws, nx, ny, 1, &rho, &u, None, None, 0, 0, &flags, false);
+        let expect = (0.1875 * 0.5 + 0.5625 * 1.5 + 0.0625 * 0.5) / (0.1875 + 0.5625 + 0.0625);
+        assert!((rows[0][1] - expect).abs() < 1e-6, "renormalized bilinear: {} against {expect}", rows[0][1]);
+        assert_eq!(rows[1][1], 9.0, "probe inside the solid cell returns that cell's value");
+        assert_eq!(rows[2][1], 2.5, "probe at a cell center returns that cell's value");
+        assert_eq!(rows[0][0], 1.0, "density of a uniform field");
+    }
 }

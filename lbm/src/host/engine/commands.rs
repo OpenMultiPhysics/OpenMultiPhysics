@@ -471,6 +471,9 @@ impl LbmEngine {
             host_f_field: Vec::new(),
             probes: Vec::new(),
             probe_cells: Vec::new(),
+            probe_st_cells: Vec::new(),
+            probe_st_w: Vec::new(),
+            probe_linear: true,
             probes_dirty: false,
             slice: None,
             volume: None,
@@ -1436,8 +1439,37 @@ impl LbmEngine {
         self.probes = payload.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         self.probe_cells =
             self.probes.iter().map(|&[px, py, pz]| nearest_cell(px, py, pz, nx, ny, nz) as u32).collect();
+        self.refresh_probe_stencils();
         self.probes_dirty = true;
         Ok(())
+    }
+
+    /// `PROBEMODE <linear|nearest>`: bilinear (2D) / trilinear (3D) probe sampling over the fluid cells around the
+    /// point (default), or the value of the cell that contains the point.
+    pub fn set_probe_mode(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() != 2 {
+            return Err(format!("PROBEMODE expects 1 argument, got {}", tokens.len().saturating_sub(1)));
+        }
+        let linear = match tokens[1] {
+            "linear" => true,
+            "nearest" => false,
+            other => return Err(format!("PROBEMODE: expected linear or nearest, got {other}")),
+        };
+        if linear != self.probe_linear {
+            self.probe_linear = linear;
+            self.refresh_probe_stencils();
+            self.probes_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Recomputes the probe sampling stencils from the probe points, the box faces and the sampling mode.
+    pub(super) fn refresh_probe_stencils(&mut self) {
+        let (nx, ny, nz) = (self.cfg.nx, self.cfg.ny, self.cfg.nz);
+        let per = [0, 1, 2].map(|a| crate::host::objects::periodic_axis(&self.faces, nz, a));
+        let (c, w) = crate::host::probes::probe_stencils(&self.probes, nx, ny, nz, per, self.probe_linear);
+        self.probe_st_cells = c;
+        self.probe_st_w = w;
     }
 
     pub fn set_slice(&mut self, tokens: &[&str]) -> Result<(), String> {

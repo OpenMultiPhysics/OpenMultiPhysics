@@ -411,6 +411,11 @@ pub struct LbmEngine {
     host_f_field: Vec<f32>,
     probes: Vec<[f32; 3]>,
     probe_cells: Vec<u32>,
+    /// Sampling stencils of the probes (`PROBE_STENCIL` cells and weights per probe).
+    probe_st_cells: Vec<u32>,
+    probe_st_w: Vec<f32>,
+    /// `PROBEMODE linear` (default): bilinear / trilinear sampling; `nearest`: the containing cell.
+    probe_linear: bool,
     probes_dirty: bool,
     slice: Option<SliceConfig>,
     volume: Option<VolumeConfig>,

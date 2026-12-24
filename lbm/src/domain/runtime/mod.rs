@@ -203,7 +203,8 @@ pub struct MultiDomainRuntime {
     pub split_mask: u32,
     pub exchanger: HaloExchanger,
     pub subs: Vec<SubDomainGpu>,
-    pub probe_routing: Vec<Vec<(usize, u32)>>,
+    /// Global probe indices sampled (fully or in part) by each sub-domain, in its probe buffer order.
+    pub probe_routing: Vec<Vec<usize>>,
     pub saved_subs: Option<Vec<SubSavedBuffers>>,
     pub migrated_ibm: BTreeMap<i32, (Vec<f32>, [f64; 6])>,
     pub mhd: MhdCfg,

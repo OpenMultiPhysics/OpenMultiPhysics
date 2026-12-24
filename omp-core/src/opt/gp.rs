@@ -3,6 +3,7 @@
 //! and exact closed-form Dubrule leave-one-out diagnostics.
 
 use crate::opt::lbfgsb::{LbfgsbConfig, LbfgsbResult, minimize_box_split};
+pub(crate) use crate::math::dot_slices as dot;
 use crate::opt::schema::{SurrogateDiagnostics, SurrogateKind};
 use faer::linalg::solvers::Solve;
 use faer::{Mat, Side};
@@ -49,11 +50,6 @@ pub struct GaussianProcess {
     pub lml: f64,
     pub q2_loo: f64,
     pub nrmse_loo: f64,
-}
-
-#[inline]
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
 }
 
 /// Solves `L x = b` in place for lower-triangular `n x n` `l_col` (column-major, stride-1).

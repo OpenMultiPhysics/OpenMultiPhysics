@@ -3,6 +3,7 @@
 use rayon::prelude::*;
 
 use crate::fe::{BFace, ElemShape};
+use crate::math::dot_slices as dot_slice;
 use crate::pde::eigen::dense_gen_eig;
 use crate::pde::quad;
 use crate::pde::solid::cyclic::CyclicSymmetry;
@@ -768,11 +769,6 @@ pub struct BucklingEvalResult {
     /// including the stress-stiffening adjoint $\boldsymbol{\lambda}_b^T \frac{\partial (\mathbf{K}_G \boldsymbol{\phi})}{\partial \mathbf{u}}$.
     pub d_agg_d_rho: Vec<f64>,
     pub solve_info: LinearSolveSummary,
-}
-
-#[inline]
-fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 fn build_unit_geom_stiffness_2d(

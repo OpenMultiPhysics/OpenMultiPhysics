@@ -15,6 +15,7 @@
 //! The [`LinearSolver`] trait is the swap point for other solvers (direct `faer` LU in
 //! `fvm::direct`, or the shared `pde::krylov` Krylov + AMG solvers).
 
+use crate::math::dot_slices as dotp;
 use std::cell::RefCell;
 
 use rayon::prelude::*;
@@ -386,9 +387,6 @@ pub trait LinearSolver {
 
 fn sum_abs(v: &[f64]) -> f64 {
     v.iter().map(|x| x.abs()).sum()
-}
-fn dotp(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Normalisation factor of the residual (Jasak 1996) using a reusable `rowsum` buffer.

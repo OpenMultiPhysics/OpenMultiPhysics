@@ -53,6 +53,7 @@
 //!   modified Metropolis-Hastings chains, Au & Beck coefficient of variation.
 //! * [`crude_mc`]: indicator Monte Carlo with Clopper-Pearson interval.
 
+use crate::math::dot_slices as dot;
 use crate::model::Project;
 use crate::opt::copula::{GaussianCopula, ln_gamma, norm_cdf, norm_inv_cdf, norm_pdf};
 use crate::opt::engine::uncertain_overrides;
@@ -72,11 +73,6 @@ use std::time::Instant;
 // ---------------------------------------------------------------------------------------------
 // small helpers
 // ---------------------------------------------------------------------------------------------
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
 
 #[inline]
 fn norm(a: &[f64]) -> f64 {

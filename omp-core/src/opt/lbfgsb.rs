@@ -1,6 +1,7 @@
 //! Box-constrained L-BFGS-B optimizer (Byrd, Lu, Nocedal & Zhu 1995) and Augmented
 //! Lagrangian constrained wrapper (`slsqp_penalty`).
 
+use crate::math::dot_slices as dot;
 use faer::Mat;
 use faer::linalg::solvers::SolveLstsq;
 use std::cell::RefCell;
@@ -28,11 +29,6 @@ pub struct LbfgsbResult {
     pub f: f64,
     pub evals: usize,
     pub converged: bool,
-}
-
-#[inline]
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
 fn clamp_box(x: &[f64], lo: &[f64], hi: &[f64]) -> Vec<f64> {

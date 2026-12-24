@@ -1,6 +1,25 @@
 use crate::prelude::*;
 use std::f64::consts::PI;
 
+/// Grip of one strip end: two jaws above and below the edge, clamp screws beside the strip and the drive shaft. The
+/// origin is on the edge of the strip and `out` is the direction away from it along x.
+fn grip_asset(name: &str, out: f64) -> GeometryAsset {
+    let cube =
+        |z: f64| GeomOp::Box { center: pv3([0.0, 0.0, z]), size: pv3([0.012, 0.10, 0.006]), rot_deg: pv3([0.0; 3]) };
+    let screw = |y: f64| GeomOp::Cylinder { a: pv3([0.0, y, -0.009]), b: pv3([0.0, y, 0.009]), radius: pnum(0.0028) };
+    let x = |x: f64| pv3([x * out, 0.0, 0.0]);
+    cad_union(
+        name,
+        vec![
+            ("Upper jaw", cube(0.0034)),
+            ("Lower jaw", cube(-0.0034)),
+            ("Screw front", screw(-0.045)),
+            ("Screw rear", screw(0.045)),
+            ("Drive shaft", GeomOp::Cylinder { a: x(0.003), b: x(0.034), radius: pnum(0.0055) }),
+        ],
+    )
+}
+
 /// Thin rectangular elastic shell strip (`ChElementShellReissner4`) twisted by opposing `motor_rot`
 /// end bars past transverse buckling / wrinkling onset.
 ///
@@ -49,7 +68,7 @@ pub fn build() -> Project {
             "A thin rectangular polymer shell strip (L = {length:.2} m, W = {width:.2} m, t = {:.1} mm, \
              W/t = 100, E = 50 MPa, nu = {nu:.2}, G = {:.2} MPa, rho = {rho:.0} kg/m^3, 20x4 Reissner \
              4-node shells, weightless) is rigidly tied at both ends (fe_rbe2, CM = 123456) to rigid end \
-             bars driven by opposing angle-controlled Rotary Motors: LeftMotor (Revolute guide) turns to \
+             grips (50 g each, mass properties of a 12 x 100 x 12 mm bar) driven by opposing angle-controlled Rotary Motors: LeftMotor (Revolute guide) turns to \
              -{theta_half:.2} rad and RightMotor (Cylindrical guide, free axial contraction) turns to \
              +{theta_half:.2} rad over 0..0.75 s and holds to 1.0 s (total twist theta = {theta_tot:.2} rad \
              = {:.1} deg). A 1 mN center out-of-plane perturbation seeds transverse buckling. Analytic checks \
@@ -110,23 +129,28 @@ pub fn build() -> Project {
         1.0,
     );
 
-    let left_bar = b.add(
-        "body",
-        "LeftBar",
-        240.0,
-        220.0,
-        &[("mass", n(0.05)), ("pos", v3(-half_l, 0.0, 0.0))],
-    );
-    b.set_geom(left_bar, box_asset("LeftBar", [0.0; 3], [0.012, 0.10, 0.012], [0.0; 3]));
-
-    let right_bar = b.add(
-        "body",
-        "RightBar",
-        760.0,
-        220.0,
-        &[("mass", n(0.05)), ("pos", v3(half_l, 0.0, 0.0))],
-    );
-    b.set_geom(right_bar, box_asset("RightBar", [0.0; 3], [0.012, 0.10, 0.012], [0.0; 3]));
+    // mass and inertia of a 50 g bar of 12 x 100 x 12 mm; the grips are only drawn
+    let (bar_m, long, side) = (0.05f64, 0.10f64, 0.012f64);
+    let across = bar_m * (long * long + side * side) / 12.0;
+    let bar_j = [across, bar_m * 2.0 * side * side / 12.0, across];
+    let grip = |b: &mut B, name: &str, x: f32, out: f64| {
+        let bar = b.add(
+            "body",
+            name,
+            x,
+            220.0,
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(bar_m)),
+                ("inertia", v3(bar_j[0], bar_j[1], bar_j[2])),
+                ("pos", v3(out * half_l, 0.0, 0.0)),
+            ],
+        );
+        b.set_geom(bar, grip_asset(name, out));
+        bar
+    };
+    let left_bar = grip(&mut b, "LeftBar", 240.0, -1.0);
+    let right_bar = grip(&mut b, "RightBar", 760.0, 1.0);
 
     let left_tie = b.add("fe_rbe2", "LeftTie", 370.0, 220.0, &[("cm", txt("123456"))]);
     let right_tie = b.add("fe_rbe2", "RightTie", 630.0, 220.0, &[("cm", txt("123456"))]);

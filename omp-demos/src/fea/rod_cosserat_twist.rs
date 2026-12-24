@@ -58,17 +58,28 @@ pub fn build() -> Project {
             ("gravity", Value::Bool(false)),
         ],
     );
-    let mut rod_asset = line_asset(
-        vec![[0.0, 0.0, 0.0], [length, 0.0, 0.0]],
-        vec![near_iface("mid", [0.5 * length, 0.0, 0.0])],
-        0.1,
-    );
+    let mut rod_asset =
+        line_asset(vec![[0.0, 0.0, 0.0], [length, 0.0, 0.0]], vec![near_iface("mid", [0.5 * length, 0.0, 0.0])], 0.1);
     rod_asset.name = "Rod".into();
     b.set_geom(rod, rod_asset);
 
     let root = b.add("fixed_support", "RootClamp", 80.0, 200.0, &[]);
-    let tip_cap = b.add("body", "TipCap", 460.0, 200.0, &[("mass", n(0.05)), ("pos", v3(length, 0.0, 0.0))]);
-    b.set_geom(tip_cap, cyl_asset("TipCap", [-0.01, 0.0, 0.0], [0.01, 0.0, 0.0], 0.018));
+    // mass and inertia of a solid 50 g cylinder (radius 18 mm, length 20 mm); the chuck is only drawn
+    let (cap_m, cap_r, cap_l) = (0.05, 0.018f64, 0.02f64);
+    let across = cap_m * (3.0 * cap_r * cap_r + cap_l * cap_l) / 12.0;
+    let tip_cap = b.add(
+        "body",
+        "TipCap",
+        460.0,
+        200.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(cap_m)),
+            ("inertia", v3(0.5 * cap_m * cap_r * cap_r, across, across)),
+            ("pos", v3(length, 0.0, 0.0)),
+        ],
+    );
+    import_step(&mut b, tip_cap, "rod_chuck");
 
     let motor = b.add(
         "motor_rot",

@@ -72,26 +72,32 @@ pub fn build() -> Project {
             ("gravity", Value::Bool(false)),
         ],
     );
-    let mut rod_asset = line_asset(
-        vec![[0.0, 0.0, 0.0], [length, 0.0, 0.0]],
-        vec![near_iface("mid", [0.5 * length, 0.0, 0.0])],
-        0.025,
-    );
+    let mut rod_asset =
+        line_asset(vec![[0.0, 0.0, 0.0], [length, 0.0, 0.0]], vec![near_iface("mid", [0.5 * length, 0.0, 0.0])], 0.025);
     rod_asset.name = "Rod".into();
     b.set_geom(rod, rod_asset);
 
     let root = b.add("fixed_support", "RootClamp", 80.0, 220.0, &[]);
-    let perturb = b.add(
-        "force",
-        "MidPerturb",
-        280.0,
-        80.0,
-        &[("dir", v3(0.0, 0.005, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))],
-    );
+    let perturb =
+        b.add("force", "MidPerturb", 280.0, 80.0, &[("dir", v3(0.0, 0.005, 0.0)), ("fn", f(FnSpec::Const { v: 1.0 }))]);
     let mid_probe = b.add("point_probe", "MidDeflection", 280.0, 360.0, &[]);
 
-    let tip_cap = b.add("body", "TipCap", 500.0, 220.0, &[("mass", n(0.02)), ("pos", v3(length, 0.0, 0.0))]);
-    b.set_geom(tip_cap, cyl_asset("TipCap", [-0.01, 0.0, 0.0], [0.01, 0.0, 0.0], 0.016));
+    // mass and inertia of a solid 20 g cylinder (radius 16 mm, length 20 mm); the chuck is only drawn
+    let (cap_m, cap_r, cap_l) = (0.02, 0.016f64, 0.02f64);
+    let across = cap_m * (3.0 * cap_r * cap_r + cap_l * cap_l) / 12.0;
+    let tip_cap = b.add(
+        "body",
+        "TipCap",
+        500.0,
+        220.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(cap_m)),
+            ("inertia", v3(0.5 * cap_m * cap_r * cap_r, across, across)),
+            ("pos", v3(length, 0.0, 0.0)),
+        ],
+    );
+    import_step(&mut b, tip_cap, "rod_chuck");
 
     let tension = b.add(
         "force",

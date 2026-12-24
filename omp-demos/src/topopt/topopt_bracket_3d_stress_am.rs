@@ -2,52 +2,48 @@
 //! and 3D Langelaar 45-degree LPBF AM overhang with max-member-thickness capping.
 use crate::prelude::*;
 
-/// Flagship 3D continuum `Hex8` structural topology optimization (`topopt_solid_3d`) wired on the
-/// model map to a 3D LPBF Ti-6Al-4V FE Solid Part (`Bracket_3D_Envelope`, `0.16 x 0.06 x 0.08 m`,
-/// $E = 110\text{ GPa}$, $\nu = 0.34$, $\rho = 4430\text{ kg/m}^3$) with wired `Root_Clamp`
-/// (`fixed_support` on $x = 0$) and `Tip_Shear_Load` (`force`, $F_z = -5\text{ kN}$ along the
-/// right tip edge), solved on a `16 x 6 x 8` structured `Hex8` voxel grid ($V_f = 0.30$, cone
-/// density filter $r_{\min} = 1.6$ voxels, Heaviside projection continuation $\beta_{\max} = 8$,
-/// `32` iterations).
+/// How stiff can a 1 kg Ti-6Al-4V cantilever bracket be made, and what does it cost in stiffness to print it without
+/// supports? A `0.16 x 0.06 x 0.08 m` design space (E = 110 GPa, nu = 0.34, rho = 4430 kg/m^3) is clamped at x = 0
+/// and loaded by 60 kN along -z on the lower tip edge. `topopt_solid_3d` solves it on a `24 x 9 x 12` Hex8 voxel grid
+/// (6.7 mm voxels, volume fraction 0.30, cone density filter `r_min = 2.4` voxels, Heaviside projection up to
+/// beta = 8, 64 iterations).
 ///
-/// Outputs a watertight 3D Marching Tetrahedra iso-surface mesh with multi-field per-vertex
-/// overlays (`"Density"`, `"Von Mises Stress"` [MPa], `"Displacement"` [mm]), a structured
-/// [`omp_core::topopt::VolumeField3D`] for live iso-thresholding and ParaView `.vtu` export,
-/// 3D engineering context annotations (`FixedSupport`, `ForceArrow`), and mid-Y XZ 2D slices.
+/// Method: SIMP with density filtering and projection (Andreassen et al. 2011; Wang, Lazarov & Sigmund 2011). Case 1
+/// adds Langelaar's (2017) layer-by-layer 45 degree overhang filter along +z and a local volume cap of 0.65 (Wu et al.
+/// 2018), solved with MMA (Svanberg 1987).
 ///
-/// Analytic & benchmark checks (Andreassen et al. 2011; Wang, Lazarov & Sigmund 2011; Langelaar
-/// 2017; Wu et al. 2018; Svanberg 1987):
-/// - **Case 0 (`Unconstrained 3D SIMP Cantilever Bracket`):** Classical 3D compliance minimization
-///   at $V_f = 0.30$; carves hollow side pockets and converging 3D box-truss load paths from the
-///   clamped root to the tip shear line, cutting compliance sharply below the uniform baseline.
-/// - **Case 1 (`3D Langelaar 45-deg AM Overhang + Max Member Thickness Cap`):** Composes the
-///   3D 5-neighbor layer-by-layer Langelaar $45^\circ$ overhang filter along $+Z$ with a Wu–Guest
-///   $P$-norm local neighborhood volume cap ($\bar{v}_{\max} = 0.65$) under multi-constraint MMA,
-///   producing a self-supporting LPBF-printable 3D ribbed arch/truss free of unsupported downward
-///   faces and thick thermal hot-spots.
+/// Checks: the uniform starting block (every voxel at density 0.30, so stiffness 0.3^3 of solid) follows the
+/// Timoshenko cantilever `F L^3 / (3 E I) + F L / (kappa G A)` within 10 %; it is not a design, so the "compliance
+/// reduction" of the log is no measure of success. The fair yardstick is a solid plate of the same mass,
+/// `0.16 x 0.018 x 0.08 m`: a 10-node tetrahedron static solution of that plate (same clamp and load) gives a tip
+/// deflection of 1.18 mm and a compliance of 71 J. The two optimised designs reach 72 J and 77 J. For this single
+/// in-plane load a plate is therefore as good as the optimised part: read the example as a method demonstration with a
+/// known answer to compare against, not as a weight saving.
 pub fn build() -> Project {
     let mut b = B::new(
-        "3D continuum structural topology optimization - Hex8 SIMP compliance, stress and 45 deg AM overhang",
-        "Flagship 3D continuum Hex8 structural topology optimization on the model map: a 3D LPBF \
-Ti-6Al-4V FE Solid Part (Bracket_3D_Envelope, 0.16 x 0.06 x 0.08 m, E = 110 GPa, nu = 0.34, \
-rho = 4430 kg/m^3) is wired to its Root_Clamp fixed support (x = 0) and Tip_Shear_Load (-5 kN \
-along -Z), then connected to Bracket_3D_TopOpt (16x6x8 Hex8 voxel grid, V_f = 0.30, cone filter \
-r_min = 1.6 voxels, Heaviside beta_max = 8, 32 iterations) emitting a watertight 3D Marching \
-Tetrahedra surface with multi-field vertex overlays (Density, Von Mises Stress [MPa], \
-Displacement [mm]), a structured VolumeField3D for live iso-thresholding and ParaView .vtu \
-export, and 3D support/load annotations. Cases compare: (1) Unconstrained 3D SIMP Cantilever \
-Bracket (minimum compliance box-truss) and (2) 3D Langelaar 45-deg AM Overhang + Wu-Guest Local \
-Max-Member-Thickness Cap (bar_v_max = 0.65, self-supporting LPBF-printable 3D ribbed truss via \
-multi-constraint MMA; Andreassen et al. 2011; Langelaar 2017; Wu et al. 2018).",
+        "3D topology optimization of a cantilever bracket - stiffness, stress check and 45 deg overhang",
+        "What does printing a titanium bracket without supports cost, and how far is it from yield? Printability \
+costs 7 % of stiffness: the free optimum has 72 J compliance and 1.30 mm maximum deflection, the design limited to \
+45 deg overhangs along +z has 77 J and 1.39 mm. Peak von Mises stress is 417 MPa and 367 MPa against about 880 MPa \
+yield of Ti-6Al-4V, a margin of 2.1 and 2.4.\n\n\
+The results show both optimised surfaces of the 1 kg cantilever with stress and deflection. Model: design space \
+0.16 x 0.06 x 0.08 m (E = 110 GPa, nu = 0.34, 4430 kg/m^3), clamped at x = 0, 60 kN downwards on the lower tip \
+edge; Hex8 SIMP on 24 x 9 x 12 voxels, volume fraction 0.30, 64 iterations; the printable case adds a local volume \
+cap.\n\n\
+Limits of the result: stress is checked after the optimisation, not constrained, and voxel stresses are \
+approximate at the clamp and the load line. The component optimises for one load case, and for this single in-plane \
+load a solid 18 mm plate of the same mass does as well (71 J, 1.18 mm, 10-node tetrahedron solution), so this is \
+not a weight saving over a plate. The compliance reduction in the log refers to the uniform grey starting block, \
+which is not a design.",
     );
 
     // Satin LPBF Ti-6Al-4V aerospace bracket PBR material finish.
     b.add_pbr_color("ti_6al_4v",
         "lpbf_ti6al4v_satin",
         "LPBF Ti-6Al-4V Satin Bead-Blasted",
-        [152, 154, 160, 255],
-        0.88,
-        0.34,
+        [186, 188, 194, 255],
+        0.6,
+        0.42,
     );
 
     // Primary 3D LPBF Ti-6Al-4V bracket design envelope (center of map).
@@ -100,7 +96,7 @@ multi-constraint MMA; Andreassen et al. 2011; Langelaar 2017; Wu et al. 2018).",
         "Tip_Shear_Load",
         120.0,
         285.0,
-        &[("dir", v3(0.0, 0.0, -5000.0))],
+        &[("dir", v3(0.0, 0.0, -60000.0))],
     );
     b.con(tip_load, "to", part, "tip_edge");
 
@@ -112,14 +108,14 @@ multi-constraint MMA; Andreassen et al. 2011; Langelaar 2017; Wu et al. 2018).",
         220.0,
         &[
             ("problem", ch("3D Cantilever Bracket")),
-            ("nx", i(16)),
-            ("ny", i(6)),
-            ("nz", i(8)),
+            ("nx", i(24)),
+            ("ny", i(9)),
+            ("nz", i(12)),
             ("vol_frac", n(0.30)),
-            ("r_min", n(1.6)),
+            ("r_min", n(2.4)),
             ("filter_type", ch("Cone Density")),
             ("heaviside_beta", n(8.0)),
-            ("max_iter", i(32)),
+            ("max_iter", i(64)),
             ("am_overhang", Value::Param("am_overhang".into())),
             ("build_dir", ch("+Z")),
             ("draw_mode", ch("None")),
@@ -140,12 +136,13 @@ multi-constraint MMA; Andreassen et al. 2011; Langelaar 2017; Wu et al. 2018).",
     b.note(
         60.0,
         30.0,
-        "3D Continuum TopOpt (16x6x8 Hex8, Vf = 0.30, LPBF Ti-6Al-4V): Root_Clamp & Tip_Shear_Load -> Bracket_3D_Envelope -> Bracket_3D_TopOpt (SIMP vs 45-deg AM + Max Thickness).",
+        "Clamp and 60 kN tip load on the design space; the optimiser (24 x 9 x 12 voxels, 30 % volume) runs it free \
+and with a 45 deg overhang limit.",
     );
 
     b.p.cases.cases = vec![
-        Case::new("Unconstrained 3D SIMP Cantilever Bracket (compliance + stress)"),
-        Case::new("3D Langelaar 45-deg AM Overhang + Max Member Thickness Cap"),
+        Case::new("Free design (minimum compliance)"),
+        Case::new("Printable design (45 deg overhang limit, local volume cap)"),
     ];
     b.p.cases.params = vec![
         CaseParam {

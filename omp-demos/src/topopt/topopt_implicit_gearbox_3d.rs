@@ -1,64 +1,43 @@
-//! 3D lights-out implicit gearbox housing and graded Gyroid TPMS sandwich panel topology optimization.
+//! Mass against stiffness of an implicit gearbox housing and of a graded gyroid sandwich panel.
 use crate::prelude::*;
 use omp_core::geom::implicit::GearboxHousingParams;
 use omp_core::geom::solidcraft_bridge;
 use omp_core::model::CadLink;
 use omp_core::topopt::gearbox_params_to_solidcraft_host;
 
-/// 3D lights-out implicit multi-physics topology optimization (`topopt_implicit_housing`) wired on
-/// the model map to a 3D FE Solid Part (`Housing_Envelope`, `0.26 x 0.17 x 0.13 m` CAD-linked to
-/// `EV_Gearbox_CAD`, with case-parametric cast AlSi10Mg / LPBF Ti-6Al-4V material properties,
-/// wired `Mounting_Flange` fixed support, and opposing `Input_Gear_Load` / `Output_Gear_Load`
-/// helical-gear bearing forces). Compares Mode A parametric implicit assemblies and Mode D
-/// spatially graded Triply Periodic Minimal Surface (TPMS) cellular structures with sub-millisecond
-/// 3D DFM/DfAM gating, Bronson lattice-cleaving conforming `Tet4` meshing (`mesh_size_mm = 13.5 mm`),
-/// 3D linear elasticity, and the embedded companion parametric B-Rep CAD twin (`EV_Gearbox_CAD`)
-/// authored via `gearbox_params_to_solidcraft_host`.
+/// Two design studies of `topopt_implicit_housing`, each a search for the trade-off between mass and compliance:
+/// case 0 a two-shaft gearbox housing, case 1 (independent of it) a graded gyroid sandwich panel.
 ///
-/// Analytic & benchmark checks (Schoen 1970 NASA TN D-5541; Maskery et al. 2018; Bronson, Levine &
-/// Whitaker 2014):
-/// - **Lights-out SDF rebuild reliability (`rebuild_bench_samples = 12`):** 100% (`12/12`) zero-failure
-///   exact SDF rebuilds across Sobol parameter sweeps, watertight Marching Tetrahedra surfaces, and
-///   zero inverted tetrahedral elements (`V_tet > 0`).
-/// - **Case 0 (`Ribbed Gearbox Housing 3D`):** 8-variable dual-gear-pocket contoured cast AlSi10Mg /
-///   A356-T6 aluminum housing ($E = 71\text{ GPa}$, $\nu = 0.33$, $\rho = 2680\text{ kg/m}^3$) with
-///   split mounting flange, stepped parallel-shaft bearing bores, diagonal gusset ribs, lower sump
-///   drain boss, and $C^2$ smooth fillets. Stage 0 checks castability DFM (minimum wall thickness,
-///   fillet radius, zero floating islands, zero trapped cavities) and exact SDF quadrature mass
-///   $m = \rho \int_{\phi \le 0} dV$; Stage 1 solves 3D `Tet4` static elasticity under opposing
-///   helical-gear radial ($6\text{ kN}$) and axial ($1.8\text{ kN}$) bearing loads with pinned
-///   mounting flange to trace the mass vs compliance Pareto front while enforcing
-///   $\max \sigma_{\mathrm{vM}} \le 180\text{ MPa}$ and bearing-bore radial deflection
-///   $\delta_r \le 0.15\text{ mm}$, emitting a high-resolution stress-colored 3D winning mesh
-///   alongside the companion `EV_Gearbox_CAD` parametric B-Rep assembly.
-/// - **Case 1 (`Graded TPMS Panel 3D (Gyroid)`):** 6-variable framed aerospace spatially graded
-///   Gyroid sandwich panel ($80 \times 40 \times 24\text{ mm}$ with 4 corner mounting bolt bosses,
-///   LPBF Ti-6Al-4V, $E = 110\text{ GPa}$, $\nu = 0.34$, $\rho = 4430\text{ kg/m}^3$) with Taubin
-///   gradient-normalized sheet thickness $t(\mathbf{x})$. Stage 0 checks LPBF DfAM (minimum
-///   printable sheet thickness $\ge 1.0\text{ mm}$, $45^\circ$ overhang area fraction, zero floating
-///   islands, zero trapped powder voids); Stage 1 solves 3D `Tet4` cantilever bending under
-///   $1.2\text{ kN}$ load for mass vs stiffness Pareto optimization with a high-resolution
-///   stress-colored 3D winner preview.
+/// Case 0: cast AlSi10Mg (E = 71 GPa, nu = 0.33, 2680 kg/m^3) housing built from signed distance functions, with 8
+/// variables (wall, rib thickness and height, fillet and boss radius, flange thickness, two envelope lengths), pinned
+/// at the bottom flange and loaded by the reactions of one helical gear mesh (6 kN radial, 1.8 kN axial, opposite on
+/// the two shafts). Constraints: castability (wall thickness, fillet radius, no islands, no closed cavities),
+/// von Mises stress <= 180 MPa and bearing bore deflection <= 0.15 mm.
+///
+/// Case 1: 80 x 40 x 24 mm framed gyroid panel (Ti-6Al-4V, E = 110 GPa) with 6 thickness grading variables, 1.2 kN
+/// cantilever load, minimum printable sheet 1 mm, no trapped powder.
+///
+/// Search: 6 Sobol samples, then constrained Bayesian optimisation up to 60 designs, on 13.5 mm 4-node tetrahedra
+/// (the panel 3.8 mm); the reported design is solved again with 10-node tetrahedra. 4-node tetrahedra are too stiff
+/// in bending, so the 10-node values are the ones to quote. Gyroid surfaces: Schoen (1970); graded lattices:
+/// Maskery et al. (2018); tetrahedral meshing: Bronson, Levine & Whitaker (2014).
+///
+/// The `EV_Gearbox_CAD` assembly linked to the design part is a simplified parametric B-rep drawing of the default
+/// housing (a block with two gear pockets, about 12 kg); it is not the solid that is optimised or weighed.
 pub fn build() -> Project {
     let mut b = B::new(
-        "3D implicit gearbox housing and graded Gyroid TPMS panel - lights-out topology optimization",
-        "Model-map 3D lights-out implicit topology optimization: a 3D FE Solid Part \
-(Housing_Envelope, 0.26 x 0.17 x 0.13 m CAD-linked to EV_Gearbox_CAD with case-parametric \
-AlSi10Mg / LPBF Ti-6Al-4V material properties) is wired to its bolted Mounting_Flange support and \
-opposing Input_Gear_Load / Output_Gear_Load helical-gear forces (6 kN radial, 1.8 kN axial), then \
-connected to Implicit_Housing_3D (differentiable SDFs, sub-millisecond 3D DFM/DfAM gating, \
-conforming Bronson lattice-cleaving Tet4 meshing at 13.5 mm target element size, cascaded \
-multi-objective search with 16 evaluations and 6 initial DOE, plus a 12-sample Sobol lights-out \
-rebuild reliability benchmark). Cases compare: (1) 3D Lights-Out Ribbed Gearbox Housing \
-(dual-gear-pocket contoured cast AlSi10Mg housing with split flange, stepped bearing bores, \
-diagonal gussets and sump boss; E = 71 GPa, nu = 0.33, rho = 2680 kg/m^3, 8 SDF parameters under \
-6 kN radial + 1.8 kN axial helical-gear bearing loads, sigma_allow = 180 MPa, bore deflection \
-<= 0.15 mm) and (2) 3D Graded Gyroid TPMS Sandwich Panel (framed LPBF Ti-6Al-4V aerospace panel \
-with 4 corner bolt bosses, 80x40x24 mm, E = 110 GPa, nu = 0.34, rho = 4430 kg/m^3, 6 spatial \
-thickness grading parameters with 45 deg overhang and zero-trapped-powder DfAM checks; Schoen \
-1970; Maskery et al. 2018; Bronson et al. 2014). Analytic checks: 100% (12/12) zero-failure \
-watertight SDF rebuilds with zero inverted Tet4 elements, positive definite strain energy \
-C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constraints.",
+        "3D gearbox housing and graded gyroid panel - mass against stiffness",
+        "How much lighter can a two-shaft gearbox housing be, and what does that cost in stiffness? The results show \
+the Pareto front of mass against compliance and the stress on the chosen design. Case 1: cast AlSi10Mg housing, 8 \
+variables, pinned bottom flange, bearing reactions of one helical gear mesh (6 kN radial, 1.8 kN axial); castability, \
+180 MPa and 0.15 mm bore deflection are constraints. Result (60 designs, 4-node tetrahedra): the starting housing \
+weighs 4.77 kg; the front runs from 2.33 kg (0.076 J) to 7.6 kg (0.010 J), and the reported compromise is 3.30 kg, \
+31 % lighter than the start, with 0.043 J. Solved again with 10-node tetrahedra it has 0.050 J (the 4-node mesh is \
+14 % too stiff), 0.024 mm largest displacement and 28 MPa peak stress: stress and bore limits are far from active, \
+so stiffness governs this housing. Case 2, a separate study: graded gyroid Ti-6Al-4V sandwich panel 80 x 40 x 24 mm, \
+6 variables, 1.2 kN; lightest design 0.158 kg, reported compromise 0.183 kg (10 % under the start of 0.203 kg), \
+10-node check 0.081 J, 0.074 mm, 108 MPa. The CAD assembly beside the design part is only a simplified drawing of \
+the default housing (12 kg), not the optimised solid. Peak stresses at the clamped edges depend on the mesh.",
     );
 
     // Realistic die-cast aluminum housing and machined bearing steel PBR finishes.
@@ -161,7 +140,7 @@ C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constr
     );
     b.con(flange, "to", part, "mounting_flange");
 
-    // 3D lights-out implicit topology optimization study wired to Housing_Envelope (right).
+    // Implicit design study wired to Housing_Envelope (right).
     let topopt = b.add(
         "topopt_implicit_housing",
         "Implicit_Housing_3D",
@@ -170,13 +149,14 @@ C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constr
         &[
             ("assembly_kind", Value::Param("assembly_kind".into())),
             ("search_method", ch("Auto")),
-            ("max_evals", i(16)),
+            ("max_evals", i(60)),
             ("init_doe", i(6)),
             ("sigma_allow_mpa", n(180.0)),
             ("enable_modal", i(0)),
             ("f1_min_hz", n(350.0)),
             ("mesh_size_mm", n(13.5)),
             ("rebuild_bench_samples", i(12)),
+            ("verify_tet10", yes()),
         ],
     );
     if let Some(c) = b.p.comp_mut(topopt) {
@@ -187,12 +167,12 @@ C = f^T u, and stress-colored 3D Pareto winners under stress and DFM/DfAM constr
     b.note(
         60.0,
         30.0,
-        "3D Lights-Out Implicit TopOpt (16 evals, 13.5 mm Tet4 + EV_Gearbox_CAD): Bearing Loads & Flange -> Housing_Envelope -> Implicit_Housing_3D.",
+        "Gear bearing loads and bolted flange on the housing envelope; 60 designs search mass against compliance, the chosen one is rechecked with 10-node tetrahedra.",
     );
 
     b.p.cases.cases = vec![
-        Case::new("3D Lights-Out Ribbed Gearbox Housing (cast AlSi10Mg, mass vs stiffness)"),
-        Case::new("3D Graded Gyroid TPMS Sandwich Panel (LPBF DfAM)"),
+        Case::new("Ribbed gearbox housing (cast AlSi10Mg), mass vs stiffness"),
+        Case::new("Graded gyroid sandwich panel (printed Ti-6Al-4V), mass vs stiffness"),
     ];
     b.p.cases.params = vec![
         CaseParam {

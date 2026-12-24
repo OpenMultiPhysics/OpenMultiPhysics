@@ -1,21 +1,22 @@
-//! Flagship 3D volumetric Darcy-Brinkman fluid flow and Conjugate Heat Transfer (CHT) cold-plate
-//! and flow-manifold topology optimization.
+//! 3D volumetric Darcy-Brinkman fluid flow and conjugate heat transfer topology optimization of a cold plate and a
+//! flow splitter.
 use crate::prelude::*;
 use omp_core::geom::convert::box_face_interfaces;
 use omp_core::library::Domain;
 use omp_core::materials::MaterialAppearance;
 
-/// Flagship 3D volumetric Darcy–Brinkman incompressible Navier–Stokes and Conjugate Heat Transfer
-/// (CHT) topology optimization (`topopt_fluid_cht` in `"3D (Volumetric)"` mode) on a `12 x 8 x 5`
-/// 3D Marker-and-Cell (MAC) staggered finite-volume grid ($V_f = 0.45$, $Re = 15$, `18` GCMMA
-/// iterations) with exact coupled 3D fluid–thermal discrete adjoints.
+/// 3D volumetric Darcy–Brinkman incompressible Navier–Stokes and conjugate heat transfer topology optimization
+/// (`topopt_fluid_cht` in `"3D (Volumetric)"` mode) on a `12 x 8 x 5` staggered grid (cells of 5 x 5 x 4 mm,
+/// $V_f = 0.45$, $Re = 15$, `18` GCMMA iterations) with exact coupled 3D discrete adjoints. $Re = 15$ at this size is a
+/// viscous model fluid (about 200 times the viscosity of water), not a water design.
 ///
 /// Model-map setup:
 /// - `ColdPlate_3D_Domain` (`cfd_domain`, 3D D3Q19 water at $300\text{ K}$, $0.06 \times 0.04
 ///   \times 0.02\text{ m}$, no-slip walls, thermal enabled) defines the 3D fluid/thermal volume.
-/// - `Coolant_Inlet` (`cfd_inlet`, wired to `"face x0"`) supplies $300\text{ K}$ coolant.
+/// - `Coolant_Inlet` (`cfd_inlet`, wired to `"face x0"`) shows 50 g/s of 300 K coolant. The optimizer prescribes its
+///   own inlet profile and does not read this flow (it happens to be the same here).
 /// - `Heated_Baseplate` (`cfd_body`, resolved CHT) couples to `Baseplate_Node` (`th_mass`) and
-///   `Baseplate_Heat` (`th_heat_source`, $120\text{ W}$).
+///   `Baseplate_Heat` (`th_heat_source`, $2400\text{ W}$, $100\text{ W/cm}^2$).
 /// - `Fluid_CHT_3D_TopOpt` (`topopt_fluid_cht`, `dim_mode = "3D (Volumetric)"`) wires `"fluid"` to
 ///   `ColdPlate_3D_Domain."objects"` and `"heat"` to `Baseplate_Node."node"`.
 ///
@@ -30,37 +31,34 @@ use omp_core::materials::MaterialAppearance;
 /// - **Exact 3D discrete conservation:** 3D staggered MAC velocity–pressure coupling guarantees
 ///   cell-wise divergence-free continuity $\|\nabla_h \cdot \mathbf{u}\|_\infty < 10^{-10}$ and
 ///   global thermal energy conservation across the full 3D control volume.
-/// - **Case 0 (`3D Conjugate Heat Transfer Cold Plate`):** Water-cooled $60 \times 40 \times 20\text{ mm}$
-///   aluminum heat sink heated from below ($120\text{ W}$ / $50\text{ kW/m}^2$); carves 3D
-///   branching channels diving toward the heated $z = 0$ baseplate to minimize weighted pressure
-///   drop and Kreisselmeier–Steinhauser peak baseplate temperature.
+/// - **Case 0 (`3D Conjugate Heat Transfer Cold Plate`):** $60 \times 40 \times 20\text{ mm}$ aluminium cold plate
+///   heated from below; minimizes a weighted sum of pressure drop and Kreisselmeier–Steinhauser peak temperature.
 /// - **Case 1 (`3D Flow Manifold Splitter (1-to-2 Equal Split)`):** $80 \times 60 \times 40\text{ mm}$
 ///   3D single-inlet to dual-outlet (East + North) flow distributor jointly minimizing viscous
 ///   power dissipation and 50/50 outlet flow-rate imbalance.
 pub fn build() -> Project {
     let mut b = B::new(
-        "3D fluid and CHT topology optimization - volumetric cold plate and manifold splitter",
-        "Flagship 3D volumetric Darcy-Brinkman Navier-Stokes and Conjugate Heat Transfer (CHT) \
-topology optimization on a 12x8x5 3D staggered Marker-and-Cell (MAC) finite-volume grid \
-(V_f = 0.45, Re = 15, pressure weight = 0.35, 18 GCMMA iterations) with exact coupled 3D \
-fluid-thermal discrete adjoints, 3D Marching Tetrahedra fluid-channel surface extraction \
-(colored by Temperature [K], Velocity [m/s], and Fluid Density), full 3D VolumeField3D export, \
-and 3D port/baseplate annotations. Model-map setup: a 3D water CFD Fluid Domain \
-(ColdPlate_3D_Domain, 0.06 x 0.04 x 0.02 m, D3Q19, thermal enabled, T0 = 300 K) is wired to \
-Coolant_Inlet on face x0 and a resolved-CHT Heated_Baseplate coupled to Baseplate_Node and a \
-120 W Baseplate_Heat source; Fluid_CHT_3D_TopOpt runs topopt_fluid_cht in 3D (Volumetric) mode. Naming notes: the Coolant_Inlet kind is the generic opening whose only non-wave mode is called 'Gas jet' (it supplies the mass flow and temperature; the fluid is the water of the domain), and the case parameter [problem] uses the optimizer's problem names, in which 'Cold Plate CHT 2D' is the shared name of the cold-plate problem (it runs as the 3D volumetric cold plate here because the optimizer mode is 3D (Volumetric)). \
-Cases compare: (1) 3D Liquid-Cooled Cold Plate CHT (branching 3D channels over a heated bottom \
-baseplate minimizing pressure drop and KS peak temperature) and (2) 3D 1-to-2 Flow Manifold \
-Splitter (West inlet dividing evenly across East and North 3D outlets while minimizing hydraulic \
-power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar 1980).",
+        "Fluid and heat topology optimization in 3D - cold plate and flow splitter",
+        "Which 3D passages cool a heated plate with the least pumping effort, and how does one inlet split evenly into two \
+outlets? You see the optimized fluid passages as a surface colored by temperature, velocity or density, section \
+fields and the objective history.\n\n\
+Model: Darcy-Brinkman flow with conjugate heat transfer on a 12 x 8 x 5 staggered grid (5 x 5 x 4 mm cells, so only \
+coarse passages can appear), fluid volume fraction 0.45, 18 GCMMA iterations. Cold plate: 60 x 40 x 20 mm aluminium, \
+2400 W (100 W/cm²) on the base, coolant entering one end face. The fluid is a viscous model fluid at Re = 15 (about \
+200 times the viscosity of water), not a water design, so the pressure drop belongs to that fluid. The optimizer \
+prescribes its own inlet flow (50 g/s).\n\n\
+Cases: (1) the cold plate; on this grid the peak temperature is about 13 K above the 300 K inlet. (2) A splitter from \
+one inlet to East and North outlets (Borrvall and Petersson 2003), penalizing unequal flows. In the optimizer's list \
+of problems case 1 is named 'Cold Plate CHT 2D'; it runs in 3D here. Checks: mass and energy balance to round-off; \
+the coolant heats by about Q / (m c_p) = 11 K.",
     );
 
-    // Realistic C11000 micro-fin copper cold plate and translucent polycarbonate manifold cover PBR materials.
-    b.add_pbr_material("cu_c11000",
-        "c11000_microfin_copper",
-        "C11000 Micro-Fin Copper Cold Plate",
+    // Aluminium cold plate and translucent polycarbonate manifold cover materials.
+    b.add_pbr_material("al_6061_t6",
+        "coldplate_aluminium",
+        "Aluminium Cold Plate",
         MaterialAppearance {
-            color: [204, 128, 82, 255],
+            color: [182, 188, 196, 255],
             metallic: 0.92,
             roughness: 0.24,
             ..Default::default()
@@ -153,11 +151,11 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
         ),
     );
     if let Some(c) = b.p.comp_mut(baseplate) {
-        c.material = Some("c11000_microfin_copper".into());
+        c.material = Some("coldplate_aluminium".into());
     }
     set_comp_size(&mut b, baseplate, 124.0, 60.0);
 
-    // 4. Lumped thermal node + 120 W baseplate heat source (50 kW/m^2 over 60 x 40 mm)
+    // 4. Lumped thermal node + 2400 W baseplate heat source (100 W/cm^2 over 60 x 40 mm)
     let th_node = b.add(
         "th_mass",
         "Baseplate_Node",
@@ -172,7 +170,7 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
         "Baseplate_Heat",
         120.0,
         445.0,
-        &[("P", f(FnSpec::Const { v: 120.0 }))],
+        &[("P", f(FnSpec::Const { v: 2400.0 }))],
     );
     set_comp_size(&mut b, heat_load, 108.0, 56.0);
 
@@ -207,11 +205,11 @@ power dissipation; Borrvall & Petersson 2003; Alexandersen et al. 2014; Patankar
     b.note(
         60.0,
         30.0,
-        "3D Volumetric Fluid/CHT TopOpt (12x8x5 3D MAC, Vf = 0.45, Re = 15, 120 W baseplate): ColdPlate_3D_Domain + Thermal Network -> Fluid_CHT_3D_TopOpt.",
+        "3D Volumetric Fluid/CHT TopOpt (12x8x5 3D MAC, Vf = 0.45, Re = 15, 2400 W baseplate): ColdPlate_3D_Domain + Thermal Network -> Fluid_CHT_3D_TopOpt.",
     );
 
     b.p.cases.cases = vec![
-        Case::new("3D Conjugate Heat Transfer Cold Plate (60x40x20 mm, water/Al6061)"),
+        Case::new("3D Conjugate Heat Transfer Cold Plate (60x40x20 mm aluminium, viscous model fluid)"),
         Case::new("3D Flow Manifold Splitter (1-to-2 equal East/North split)"),
     ];
     b.p.cases.choice_params = vec![ChoiceCaseParam {

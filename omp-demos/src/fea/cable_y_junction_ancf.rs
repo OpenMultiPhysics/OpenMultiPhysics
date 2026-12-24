@@ -1,13 +1,30 @@
 use crate::prelude::*;
 use std::f64::consts::PI;
 
+/// The junction: a ball with one socket per cable branch, at 0, 120 and 240 degrees. The cables start at radius `r`.
+fn junction_asset(r: f64) -> GeometryAsset {
+    let socket = |deg: f64| {
+        let (s, c) = deg.to_radians().sin_cos();
+        GeomOp::Cylinder { a: pv3([0.0; 3]), b: pv3([(r + 0.004) * c, (r + 0.004) * s, 0.0]), radius: pnum(0.012) }
+    };
+    cad_union(
+        "Junction",
+        vec![
+            ("Ball", GeomOp::Sphere { center: pv3([0.0; 3]), radius: pnum(0.84 * r) }),
+            ("Socket 1", socket(0.0)),
+            ("Socket 2", socket(120.0)),
+            ("Socket 3", socket(240.0)),
+        ],
+    )
+}
+
 /// Branched 3-way Y-junction ANCF cable network (`ChElementCableANCF`) supporting a central rigid
 /// junction mass under gravity, checking exact static catenary force equilibrium.
 ///
 /// Analytic / physical check (3-fold symmetric elastic catenary network):
 /// - Three identical ANCF cable branches arranged at azimuths `0 deg`, `120 deg`, `240 deg` connect
 ///   pinned upper anchors atop three grounded steel support posts (`R_a = 1.04 m`, `z_a = 1.00 m`)
-///   to a central rigid `Junction` sphere (`r_hub = 0.05 m`, `M_hub = 8.0 kg`, initial elevation
+///   to a central rigid `Junction` with three cable sockets (`r_hub = 0.05 m`, `M_hub = 8.0 kg`, initial elevation
 ///   `z_0 = 0.50 m`).
 /// - Each branch spans horizontal distance `S = R_a - r_hub = 0.99 m` and initial drop `h_0 = 0.50 m`
 ///   -> unstretched chord length `L = sqrt(S^2 + h_0^2) = 1.1091 m` (8 elements per branch,
@@ -66,7 +83,7 @@ pub fn build() -> Project {
             "Three identical 14 mm compliant ANCF cable branches (ChElementCableANCF, L = {length:.3} m, \
              8 elements each, E = 12 MPa, rho = {rho_cable:.0} kg/m^3, beta = 3e-3 s) spaced at 120 deg \
              azimuth connect pinned upper anchors atop three grounded steel support posts (R = {r_anchor:.2} m, \
-             z = {z_anchor:.2} m) to a central {m_hub:.1} kg rigid Junction sphere (r = {r_hub:.2} m, initial \
+             z = {z_anchor:.2} m) to a central {m_hub:.1} kg rigid Junction (a ball with three cable sockets at r = {r_hub:.2} m, initial \
              z = {z_hub:.2} m) under gravity, integrated with HHT-alpha. Analytic static catenary equilibrium \
              checks: (1) weight budget W_hub = {w_hub:.3} N + 3*W_branch = {:.3} N -> W_total = {w_total:.3} N; \
              (2) vertical anchor reactions satisfy sum(Anchor_k | reaction Fz) = W_total ({rz_each:.3} N per \
@@ -87,14 +104,21 @@ pub fn build() -> Project {
     let gnd = b.add("ground", "Ground", 600.0, 380.0, &[]);
     let floor = b.add("floor", "Floor", 600.0, 480.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.03], [2.6, 2.6, 0.06], [0.0; 3]));
+    // inertia of a solid ball of radius r_hub; the sockets are only drawn
+    let j_hub = 0.4 * m_hub * r_hub * r_hub;
     let hub = b.add(
         "body",
         "Junction",
         600.0,
         220.0,
-        &[("mass", n(m_hub)), ("pos", v3(0.0, 0.0, z_hub))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m_hub)),
+            ("inertia", v3(j_hub, j_hub, j_hub)),
+            ("pos", v3(0.0, 0.0, z_hub)),
+        ],
     );
-    b.set_geom(hub, sphere_asset("Junction", [0.0; 3], r_hub));
+    b.set_geom(hub, junction_asset(r_hub));
     b.p.comp_mut(hub).unwrap().material = Some("brass_c360".into());
     let damper = b.add(
         "bushing",
@@ -113,6 +137,8 @@ pub fn build() -> Project {
     b.con(damper, "B", hub, "frame");
 
     let ys = [80.0_f32, 220.0_f32, 360.0_f32];
+    // the three posts share one CAD part
+    let mut post_part = None;
     for (k, &y_map) in ys.iter().enumerate() {
         let phi = (k as f64) * 2.0 * PI / 3.0;
         let (c, s) = (phi.cos(), phi.sin());
@@ -128,10 +154,13 @@ pub fn build() -> Project {
             &format!("AnchorPost{}", k + 1),
             -60.0,
             y_map,
-            &[("fixed", yes()), ("pos", v3(p_anchor[0], p_anchor[1], 0.0))],
+            &[("fixed", yes()), ("pos", v3(p_anchor[0], p_anchor[1], 0.0)), ("rot", v3(0.0, 0.0, phi.to_degrees()))],
         );
-        b.set_geom(post, cyl_asset(&format!("AnchorPost{}", k + 1), [0.0, 0.0, 0.0], [0.0, 0.0, z_anchor], 0.026));
         b.p.comp_mut(post).unwrap().material = Some("steel_s355".into());
+        match post_part {
+            Some(id) => b.bind_geom(post, id),
+            None => post_part = Some(import_step(&mut b, post, "anchor_post")),
+        }
 
         let cable = b.add(
             "fe_line",
@@ -150,13 +179,7 @@ pub fn build() -> Project {
         asset.name = branch_name;
         b.set_geom(cable, asset);
 
-        let pin = b.add(
-            "fixed_support",
-            &anchor_name,
-            100.0,
-            y_map,
-            &[("crx", no()), ("cry", no()), ("crz", no())],
-        );
+        let pin = b.add("fixed_support", &anchor_name, 100.0, y_map, &[("crx", no()), ("cry", no()), ("crz", no())]);
 
         b.con(pin, "to", cable, "end A");
         b.con(cable, "end B", hub, "frame");

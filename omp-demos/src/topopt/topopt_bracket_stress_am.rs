@@ -3,8 +3,8 @@ use crate::prelude::*;
 
 /// Multi-physics unstructured 2D `Tri3` continuum topology optimization (`topopt_solid_adv`) wired
 /// on the model map to a thermo-elastic CSG L-bracket FE Solid Part (`L_Bracket_Part`,
-/// `0.10 x 0.10 x 0.01 m` minus the upper-right `0.06 x 0.06 m` cutout, `E = 210 GPa`,
-/// `nu = 0.30`, `rho = 7850 kg/m^3`, `k = 200 W/(m*K)`) with wired mechanical (`Top_Clamp`,
+/// `0.16 x 0.16 x 0.01 m` minus the upper-right `0.096 x 0.096 m` cutout, `E = 210 GPa`,
+/// `nu = 0.30`, `rho = 7850 kg/m^3`, `k = 50 W/(m*K)`: structural steel) with wired mechanical (`Top_Clamp`,
 /// `Tip_Pin_Load = -3000 N`) and thermal (`Heat_Sink = 300 K`, `Heat_Load = 200 kW/m^3`) boundary
 /// conditions, solved on a `44 x 22` design grid ($V_f = 0.45$, filter radius $r_{\min} = 1.6$
 /// elements, allowable von Mises stress $\sigma_{\mathrm{allow}} = 220\text{ MPa}$, `50` MMA
@@ -20,8 +20,8 @@ use crate::prelude::*;
 ///   the uniform baseline at $V_f \le 0.45$.
 /// - **Case 1 (`L-Bracket Stress (qp-KS)`):** Classic re-entrant-corner L-bracket stress benchmark;
 ///   $qp$-relaxed Kreisselmeier–Steinhauser (KS) von Mises stress aggregation eliminates the
-///   continuum stress singularity and rounds the sharp $90^\circ$ inner corner into a smooth arch
-///   to hold $\max \sigma_{\mathrm{vM}} \le 220\text{ MPa}$ while minimizing compliance.
+///   continuum stress singularity while minimizing compliance. With this load the aggregate ends near
+///   200 MPa (largest element stress 133 MPa), below the 220 MPa limit, which therefore does not bind.
 /// - **Case 2 (`Modal Frequency Cantilever 2D`):** RAMP stiffness vs linear mass interpolation with
 ///   Heaviside continuation suppresses spurious low-density localized modes and monotonically raises
 ///   the fundamental natural frequency $f_1$ (soft-min KS eigenvalue aggregation) above the uniform
@@ -33,22 +33,9 @@ use crate::prelude::*;
 pub fn build() -> Project {
     let mut b = B::new(
         "Advanced solid and thermal topology optimization 2D - L-bracket AM overhang, stress, modal and heat spreader",
-        "Model-map unstructured Tri3 2D multi-physics continuum topology optimization: a \
-thermo-elastic CSG L-bracket FE Solid Part (L_Bracket_Part, 0.10 x 0.10 x 0.01 m minus the \
-0.06 x 0.06 m upper-right quadrant, E = 210 GPa, nu = 0.30, rho = 7850 kg/m^3, k = 200 W/(m*K)) \
-is wired to its structural BCs (Top_Clamp, Tip_Pin_Load = -3000 N) and thermal BCs (Heat_Sink = \
-300 K, Heat_Load = 200 kW/m^3), then connected to Solid_Adv_Bracket (44x22 grid, V_f = 0.45, \
-r_min = 1.6 elements, sigma_allow = 220 MPa, 50 MMA iterations) with exact discrete adjoints, \
-Heaviside projection continuation, engineering annotations, and watertight 3D extruded solid \
-previews. Cases compare four industrial structural and thermal benchmarks: (1) L-Bracket AM \
-Overhang (45 deg Langelaar smooth-minimum build filter eliminating unsupported downward faces), \
-(2) L-Bracket Stress-Constrained (qp-relaxed KS von Mises stress <= 220 MPa rounding the singular \
-re-entrant corner), (3) Modal Frequency Cantilever (RAMP stiffness / linear mass maximizing \
-fundamental natural frequency f_1 free of void modes), and (4) Electronics Thermal Heat Spreader \
-(growing dendritic conductive paths from the heat sink). Analytic checks (Langelaar 2017; Le et \
-al. 2010; Pedersen 2000; Stolpe & Svanberg 2001): 45 deg self-supporting AM feasibility, peak von \
-Mises stress <= 220 MPa with smooth re-entrant arch, monotonic fundamental frequency f_1 gain \
-above baseline, and > 40% thermal compliance reduction at V_f = 0.45.",
+        "Where should the material of a steel L-bracket go, and how does the answer change with the manufacturing route, a stress limit, the vibration frequency or heat conduction? Four cases; the plots show the optimized density, stress and temperature fields.\n\n\
+Model: a thermo-elastic L-shaped steel part (0.16 x 0.16 x 0.01 m minus the 0.096 x 0.096 m corner, E = 210 GPa, nu = 0.30, rho = 7850 kg/m^3, k = 50 W/(m·K)) with a clamped top flange, a 3000 N pin load, a heat sink at 300 K and 200 kW/m^3 of heat input, optimized on a 44 x 22 grid (volume fraction 0.45, filter radius 1.6 elements, 50 MMA iterations, discrete adjoints, Heaviside continuation).\n\n\
+Cases: (1) 45 degree overhang filter for additive manufacturing (Langelaar 2017): no unsupported downward faces; (2) qp-relaxed KS von Mises limit of 220 MPa (Le et al. 2010); the aggregate ends near 200 MPa (largest element stress 133 MPa), so the limit does not shape this design; (3) maximum first natural frequency of a cantilever, RAMP stiffness (Stolpe and Svanberg 2001); (4) heat spreader: conductive branches grow from the sink and thermal compliance falls by 83 % from the uniform start.",
     );
 
     // Primary thermo-elastic CSG L-bracket part (center of map).
@@ -63,7 +50,7 @@ above baseline, and > 40% thermal compliance reduction at V_f = 0.45.",
             ("E", n(210.0e9)),
             ("nu", n(0.30)),
             ("rho", n(7850.0)),
-            ("k", n(200.0)),
+            ("k", n(50.0)),
             ("cp", n(460.0)),
             ("alpha", n(1.2e-5)),
             ("T0", n(300.0)),

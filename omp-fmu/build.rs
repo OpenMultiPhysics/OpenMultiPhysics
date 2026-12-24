@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
+    println!("cargo:rerun-if-env-changed=OMP_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os == "windows" {
@@ -56,10 +57,10 @@ fn main() {
     }
 }
 
-/// The switch that builds without oneMKL: `OMP_SPARSE_NO_MKL` or the older `WBM_NO_MKL` (either one, as in
-/// `omp-sparse-accel/build.rs`).
+/// The switch that builds without oneMKL: `OMP_NO_MKL` (the old names `OMP_SPARSE_NO_MKL` and `WBM_NO_MKL` are ignored;
+/// a build script prints no runtime warning, and the old names still trigger a rebuild when they change).
 fn no_mkl() -> bool {
-    env::var_os("OMP_SPARSE_NO_MKL").is_some() || env::var_os("WBM_NO_MKL").is_some()
+    env::var_os("OMP_NO_MKL").is_some()
 }
 
 /// Fallback when `DEP_OMP_BRIDGE_MKL_RT_DLL` is unset: look for `mkl_rt*.dll` under `MKLROOT`.

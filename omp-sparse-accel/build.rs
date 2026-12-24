@@ -1,6 +1,6 @@
 //! Native sparse/dense linear-algebra backends shared across `omp-core` and `wbm`:
 //! * macOS: Apple Accelerate (`native/accel.c`, sparse Cholesky/LDLᵀ/LU/QR + BLAS-3/LAPACK), always;
-//! * x86_64 Linux / Windows with Intel oneMKL (`MKLROOT` set, unless `OMP_SPARSE_NO_MKL` or `WBM_NO_MKL`):
+//! * x86_64 Linux / Windows with Intel oneMKL (`MKLROOT` set, unless `OMP_NO_MKL`):
 //!   dynamic `mkl_rt` (Pardiso real SPD/indefinite/unsymmetric + complex symmetric mtype 6, BLAS-3, LAPACK).
 //!
 //! When neither native backend is available, callers transparently fall back to pure-Rust `faer`.
@@ -13,6 +13,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(omp_sparse_mkl)");
     println!("cargo:rerun-if-changed=native/accel.c");
     println!("cargo:rerun-if-env-changed=MKLROOT");
+    println!("cargo:rerun-if-env-changed=OMP_NO_MKL");
     println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
 
@@ -28,14 +29,14 @@ fn main() {
         println!("cargo:rustc-cfg=omp_sparse_accelerate");
     }
 
-    let mkl_disabled = env::var("OMP_SPARSE_NO_MKL").is_ok() || env::var("WBM_NO_MKL").is_ok();
+    let mkl_disabled = env::var_os("OMP_NO_MKL").is_some();
     // The pure-Rust faer backend is the designed fallback, but on x86_64 Linux / Windows a missing
     // MKLROOT is the usual reason for landing on it, so say so once (macOS uses Accelerate by design).
     if arch == "x86_64" && (os == "linux" || os == "windows") && !mkl_disabled && env::var_os("MKLROOT").is_none() {
         println!(
             "cargo:warning=omp-sparse-accel: MKLROOT is not set, so the pure-Rust faer sparse/dense backend is \
              built (slower direct solves on large models); to use Intel oneMKL Pardiso, install oneMKL, set \
-             MKLROOT to its root (for example by sourcing setvars) and rebuild; set OMP_SPARSE_NO_MKL=1 to \
+             MKLROOT to its root (for example by sourcing setvars) and rebuild; set OMP_NO_MKL=1 to \
              silence this message"
         );
     }

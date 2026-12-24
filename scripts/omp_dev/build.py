@@ -454,7 +454,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if expected is not None and compiled != expected:
             record("Sparse direct solver (built binary)", "warn", f"compiled {compiled}, active {active}; expected {expected} on this machine", "python3 scripts/dev.py build --omp")
         elif compiled == "faer" and sys_name != "Darwin" and os.environ.get("MKLROOT"):
-            record("Sparse direct solver (built binary)", "warn", f"compiled {compiled}, active {active}; MKLROOT is set but the build has no MKL", "rebuild omp-core with MKLROOT set (and without OMP_SPARSE_NO_MKL / WBM_NO_MKL)")
+            record("Sparse direct solver (built binary)", "warn", f"compiled {compiled}, active {active}; MKLROOT is set but the build has no MKL", "rebuild omp-core with MKLROOT set (and without OMP_NO_MKL)")
         else:
             record("Sparse direct solver (built binary)", "ok", f"compiled {compiled}, active {active}")
     elif sys_name == "Darwin" and machine == "arm64":

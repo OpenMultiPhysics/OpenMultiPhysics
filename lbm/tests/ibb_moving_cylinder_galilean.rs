@@ -30,8 +30,10 @@
 //! cylinder starts 10 D from the x1 face of a 60 D box and travels 30 D; the fixed cylinder sits 26 D from the
 //! inflow face of a box of the same size (the mean position of the towed one over the averaging window, the last
 //! 40 % of the run). Drag coefficient towed / fixed - 1:
-//! * curved-wall links, re-voxelized every 1 / 4 / 8 steps: +0.26 % / -0.46 % / -0.72 % (without the mass
-//!   correction -0.15 % at 4 steps; D = 24: -0.11 %, D = 32: -0.27 %; before the double-count correction +7.73 %);
+//! * curved-wall links, re-voxelized every 1 / 4 / 8 steps: +0.30 % / -0.15 % / -0.22 % (D = 24: -0.11 %, D = 32:
+//!   -0.27 % at 4 steps; before the double-count correction +7.73 %). The mass correction of the links does not run
+//!   in a box with far-field faces (the mass the links change leaves through them); applied at the wall it gave
+//!   +0.26 % / -0.46 % / -0.72 %;
 //! * halfway walls, every 4 steps: +0.84 % (D = 24: +0.99 %, D = 32: +0.38 %).
 //!
 //! Tolerances: zero force with curved-wall links within 1e-4 (every step and every 2 steps), 2.5e-3 (every 4) and

@@ -2303,17 +2303,14 @@ impl LbmEngine {
             self.ibb_logged = true;
         }
 
+        let mass_fix = self.ibb_mass_applies();
         if let Some(ref mut multi) = self.multi {
             if !multi.ibb_on {
                 // Force cell lists switch to per-link ownership (halo copies included).
                 self.rest_dirty = true;
                 self.mov_dirty = true;
             }
-            if self.ibb_mass && !self.ibb_mass_noted && !packed.is_empty() {
-                eprintln!("omp-lbm: curved-wall mass correction is not available on multi-domain lattices");
-                self.ibb_mass_noted = true;
-            }
-            return multi.upload_ibb_links(&self.clients, &packed);
+            return multi.upload_ibb_links(&self.clients, &packed, mass_fix);
         }
         // links of cells under a level run as halfway walls: the level overwrites those cells, and an interpolated
         // link would add mass there that the level's own bookkeeping counts as transfer from the lattice
@@ -2334,7 +2331,7 @@ impl LbmEngine {
         let handle = HostStaging::upload_slice(&self.client, &packed);
         let state = self.ibb_fix_pending.take();
         let prev = self.gpu.as_mut().and_then(|g| g.ibb_fix.take());
-        let fix = self.ibb_mass.then(|| IbbMassFix::new(&self.client, &packed, prev, state.as_deref()));
+        let fix = mass_fix.then(|| IbbMassFix::new(&self.client, &packed, prev, state.as_deref()));
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.ibb_links = Some(handle);
             gpu.ibb_link_count = n_links;
@@ -2343,8 +2340,24 @@ impl LbmEngine {
         Ok(())
     }
 
+    /// Whether the fluid can exchange mass with the outside: a far-field, inlet or outlet face (the faces are the
+    /// only cells that scatter equilibrium populations).
+    pub(super) fn lattice_open(&self) -> bool {
+        self.faces.iter().any(|f| f.kind.is_equil())
+    }
+
+    /// Whether the curved-wall mass correction runs: switched on (`IBB MASS 1`) and a closed or periodic box, where
+    /// the mass the links add or remove stays in the fluid. Through open faces it leaves with the flow, and putting
+    /// it back at the wall would act as a source on the body.
+    pub(super) fn ibb_mass_applies(&self) -> bool {
+        self.ibb_mass && !self.lattice_open()
+    }
+
     /// Mass removed by the curved-wall correction since `START` (lattice units of this lattice).
     pub(super) fn ibb_removed(&self) -> Result<f64, String> {
+        if let Some(ref multi) = self.multi {
+            return multi.ibb_removed(&self.clients);
+        }
         match self.gpu.as_ref().and_then(|g| g.ibb_fix.as_ref()) {
             Some(f) => f.removed(&self.client),
             None => Ok(0.0),

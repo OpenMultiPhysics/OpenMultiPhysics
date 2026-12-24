@@ -15,7 +15,8 @@ use crate::kernels::freesurf::{launch_fs_interface_add_mass_sub, launch_fs_inter
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::{ThermalLaunchCfg, launch_thermal_apply_boundary_equil};
 use crate::kernels::voxel::{
-    launch_add_mass, launch_classify_moving_cells_sub, launch_cover_bounce, launch_curved_wall_ibb,
+    IbbMassFix, launch_add_mass, launch_classify_moving_cells_sub, launch_cover_bounce, launch_curved_wall_ibb,
+    launch_ibb_defect_total, launch_ibb_node_fix,
     launch_force_cells_comp, launch_force_cells_ext, launch_force_cells_ibb_owned, launch_pool_cells_ext,
     launch_refill_opts, launch_set_u_cells, launch_wall_dv,
 };
@@ -45,6 +46,7 @@ impl MultiDomainRuntime {
         for sub in &mut self.subs {
             sub.ibb_links = None;
             sub.ibb_link_count = 0;
+            sub.ibb_fix = None;
         }
     }
 
@@ -52,7 +54,9 @@ impl MultiDomainRuntime {
     /// sub-domain whose interior holds the fluid cell, in padded local indices. The solid cell and
     /// the second fluid cell `fluid - c` are one cell away, so they lie in the same sub-domain's
     /// interior or 1-cell halo (wrapped on unsplit periodic axes).
-    pub fn upload_ibb_links(&mut self, clients: &[Client], packed: &[u32]) -> Result<(), String> {
+    /// With `mass_fix`, every sub-domain keeps the curved-wall mass correction of its links (the running sum of
+    /// the removed mass carries over from the previous link set).
+    pub fn upload_ibb_links(&mut self, clients: &[Client], packed: &[u32], mass_fix: bool) -> Result<(), String> {
         self.ibb_on = true;
         let g = self.grid.global;
         let Some(first) = self.subs.first() else {
@@ -88,16 +92,64 @@ impl MultiDomainRuntime {
         }
         for (sub, words) in self.subs.iter_mut().zip(per_sub) {
             let n = (words.len() / 4) as u32;
+            let client = &clients[sub.spec.device_slot];
+            let prev = sub.ibb_fix.take();
+            sub.ibb_fix = mass_fix.then(|| IbbMassFix::new(client, &words, prev, None));
             if n == 0 {
                 sub.ibb_links = None;
                 sub.ibb_link_count = 0;
                 continue;
             }
-            let client = &clients[sub.spec.device_slot];
             sub.ibb_links = Some(HostStaging::upload_slice(client, &words));
             sub.ibb_link_count = n;
         }
         Ok(())
+    }
+
+    /// Curved-wall mass correction of the step that ends at `t_now` (after the force evaluation): the net mass
+    /// change of the links of all sub-domains (fixed-point sums, one read-back per sub-domain, added exactly) leaves
+    /// all their link nodes in equal shares. Every node then removes the same mass as on a single lattice.
+    pub fn apply_ibb_mass_fix(&self, clients: &[Client], t_now: u64) -> Result<(), String> {
+        let mut total = 0_i64;
+        let mut nodes = 0_u64;
+        for sub in &self.subs {
+            let Some(f) = sub.ibb_fix.as_ref() else {
+                continue;
+            };
+            nodes += u64::from(f.n_nodes);
+            if sub.ibb_link_count > 0 && f.n_links == sub.ibb_link_count {
+                let client = &clients[sub.spec.device_slot];
+                run_kernel("launch_ibb_defect_total(sub)", || launch_ibb_defect_total(client, f.n_links, f))?;
+                let w = HostStaging::read_typed::<u32>(client, f.tot.clone())?;
+                total = total.wrapping_add((i64::from(w[0] as i32) << 32) | i64::from(w[1]));
+            }
+        }
+        if nodes == 0 {
+            return Ok(());
+        }
+        let words = [((total >> 32) as i32) as u32, total as u32];
+        for sub in &self.subs {
+            let Some(f) = sub.ibb_fix.as_ref().filter(|f| f.n_nodes > 0) else {
+                continue;
+            };
+            let client = &clients[sub.spec.device_slot];
+            HostStaging::write_bytes(client, &f.tot, bytemuck::cast_slice(&words));
+            run_kernel("launch_ibb_node_fix(sub)", || {
+                launch_ibb_node_fix(client, sub.ccfg, t_now, &sub.fi, f, nodes as u32);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Mass removed by the curved-wall correction of all sub-domains since `START`.
+    pub fn ibb_removed(&self, clients: &[Client]) -> Result<f64, String> {
+        let mut m = 0.0;
+        for sub in &self.subs {
+            if let Some(f) = sub.ibb_fix.as_ref() {
+                m += f.removed(&clients[sub.spec.device_slot])?;
+            }
+        }
+        Ok(m)
     }
 
     /// Applies the curved-wall correction on every sub-domain after the DDF halo exchange of the
@@ -112,7 +164,8 @@ impl MultiDomainRuntime {
             }
             let client = &clients[sub.spec.device_slot];
             run_kernel("launch_curved_wall_ibb(sub)", || {
-                launch_curved_wall_ibb(client, sub.ccfg, t_cur + 1, &sub.fi, &sub.flags, &sub.u, links, n, None);
+                let fix = sub.ibb_fix.as_ref();
+                launch_curved_wall_ibb(client, sub.ccfg, t_cur + 1, &sub.fi, &sub.flags, &sub.u, links, n, fix);
             })?;
         }
         Ok(())

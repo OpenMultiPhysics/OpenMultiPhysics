@@ -1098,6 +1098,11 @@ impl LbmEngine {
                             }
                             mov_steps += 1;
                         }
+                        if self.ibb_enabled && !self.fs && !self.comp.enabled {
+                            if let Some(ref multi) = self.multi {
+                                multi.apply_ibb_mass_fix(&self.clients, self.t_flow)?;
+                            }
+                        }
                         if self.ibb_enabled && self.multi.is_none() {
                             // after the forces, which see the populations the links set
                             if let Some(gpu) = self.gpu.as_ref() {

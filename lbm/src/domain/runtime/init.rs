@@ -356,6 +356,7 @@ impl MultiDomainRuntime {
                     omega_t_frozen: None,
                     ibb_links: None,
                     ibb_link_count: 0,
+                    ibb_fix: None,
                 }
             }))
             .map_err(|_| format!("START: GPU allocation panicked on sub-domain {}", spec.sid))?;

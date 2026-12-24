@@ -165,6 +165,9 @@ pub struct SubDomainGpu {
     /// padded local indices; see `curved_wall_ibb_kernel`).
     pub ibb_links: Option<Handle>,
     pub ibb_link_count: u32,
+    /// Curved-wall mass correction of this sub-domain's links (closed or periodic boxes); the net mass change is
+    /// summed over all sub-domains and shared over all their link nodes.
+    pub ibb_fix: Option<crate::kernels::voxel::IbbMassFix>,
 }
 
 /// Saved IBM partition metadata and force history for one `(id, ws)` entry (`SAVE`/`RESTORE`).

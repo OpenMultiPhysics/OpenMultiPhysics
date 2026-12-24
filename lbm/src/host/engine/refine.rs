@@ -506,7 +506,8 @@ impl LbmEngine {
         }
         fine.probe_linear = self.probe_linear;
         fine.ibb_obj_off = self.ibb_obj_off.clone();
-        fine.ibb_mass = self.ibb_mass;
+        // the level's curved-wall links follow the lattice's rule (the level itself has no open faces)
+        fine.ibb_mass = self.ibb_mass_applies();
         let objs = self.level_objects(&bx)?;
         let to_fine = |a: usize, p: f32| {
             if a == 2 && two_d {

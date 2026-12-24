@@ -2265,8 +2265,8 @@ pub fn launch_curved_wall_ibb(
 }
 
 /// Takes the mass the curved-wall links added in the step (`launch_curved_wall_ibb` with the same `fix`) out of
-/// their fluid cells, at `t_next` like the links; launched after the force evaluation, which must see the
-/// populations the links set.
+/// their fluid cells, at `t_next` like the links ([`launch_ibb_defect_total`], then [`launch_ibb_node_fix`]);
+/// launched after the force evaluation, which must see the populations the links set.
 pub fn launch_ibb_mass_fix(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2278,18 +2278,43 @@ pub fn launch_ibb_mass_fix(
     if n_links == 0 || f.n_links != n_links || f.n_nodes == 0 {
         return;
     }
-    let (q, n_cells, lattice, parity) = (cfg.q(), cfg.cells(), cfg.lattice_code(), (t_next & 1) != 0);
-    let (count, dim) = cell_list_dispatch(f.n_nodes);
+    launch_ibb_defect_total(client, n_links, f);
+    launch_ibb_node_fix(client, cfg, t_next, fi, f, f.n_nodes);
+}
+
+/// `f.tot[0]` = net mass change of the links in the last step (sum of `f.defect`).
+pub fn launch_ibb_defect_total(client: &Client, n_links: u32, f: &IbbMassFix) {
+    if n_links == 0 || f.n_links != n_links {
+        return;
+    }
     unsafe {
-        ibb_mass_sum_kernel::launch_unchecked(
+        ibb_defect_sum_kernel::launch_unchecked(
             client,
             CubeCount::Static(1, 1, 1),
             CubeDim::new_1d(256),
             BufferArg::from_raw_parts(f.defect.clone(), n_links as usize),
-            BufferArg::from_raw_parts(f.tot.clone(), 1),
+            BufferArg::from_raw_parts(f.tot.clone(), 2),
             n_links,
-            false,
         );
+    }
+}
+
+/// Takes the defect sum `f.tot` out of the link nodes in shares of `f.tot / n_share` (`n_share`: the link nodes of
+/// the whole lattice, `f.n_nodes` on a single lattice) and adds what was taken to the running sum `f.removed`.
+pub fn launch_ibb_node_fix(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t_next: u64,
+    fi: &Handle,
+    f: &IbbMassFix,
+    n_share: u32,
+) {
+    if f.n_nodes == 0 {
+        return;
+    }
+    let (q, n_cells, lattice, parity) = (cfg.q(), cfg.cells(), cfg.lattice_code(), (t_next & 1) != 0);
+    let (count, dim) = cell_list_dispatch(f.n_nodes);
+    unsafe {
         crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
             ibb_node_mass_kernel::launch_unchecked::<F>(
                 client,
@@ -2299,8 +2324,9 @@ pub fn launch_ibb_mass_fix(
                 BufferArg::from_raw_parts(f.nodes.clone(), f.n_nodes as usize),
                 BufferArg::from_raw_parts(f.carry.clone(), f.n_nodes as usize),
                 BufferArg::from_raw_parts(f.app.clone(), f.n_nodes as usize),
-                BufferArg::from_raw_parts(f.tot.clone(), 1),
+                BufferArg::from_raw_parts(f.tot.clone(), 2),
                 f.n_nodes,
+                n_share,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -2321,8 +2347,9 @@ pub fn launch_ibb_mass_fix(
     }
 }
 
-/// Mass correction of curved-wall links: the mass `tot[0]` the links added in the step against halfway bounce-back
-/// leaves their fluid cells (`nodes[0..n_nodes)`) in equal shares, each with the cell's velocity, as
+/// Mass correction of curved-wall links: the mass `tot` (fixed point, see [`ibb_defect_sum_kernel`]) the links added
+/// in the step against halfway bounce-back leaves their fluid cells (`nodes[0..n_nodes)`) in equal shares of
+/// `tot / n_share` (`n_share`: the link cells of all sub-domains), each with the cell's velocity, as
 /// `f_i -= w_i m (1 + 3 c_i.u + 4.5 (c_i.u)^2 - 1.5 u^2)` on its pre-collision populations (load parity `parity`),
 /// which keeps the cell's velocity and non-equilibrium part (Galilean invariant). `m` adds what rounding kept from
 /// the previous correction (`carry[r]`); `app[r]` receives the mass removed after rounding, `carry[r]` the rest.
@@ -2333,8 +2360,9 @@ pub fn ibb_node_mass_kernel<F: Float>(
     nodes: &[u32],
     carry: &mut [f32],
     app: &mut [f32],
-    tot: &[f32],
+    tot: &[u32],
     n_nodes: u32,
+    n_share: u32,
     nx: u32,
     ny: u32,
     nz: u32,
@@ -2344,7 +2372,7 @@ pub fn ibb_node_mass_kernel<F: Float>(
 ) {
     let q = comptime!(lattice_q(lattice));
     let n = n_nodes as usize;
-    let share = tot[0usize] / (n_nodes as f32);
+    let share = ibb_fixed_to_f32(tot[0usize], tot[1usize]) / (n_share as f32);
     let nx_u = nx as usize;
     let ny_u = ny as usize;
     let n_cells = nx_u * ny_u * (nz as usize);
@@ -2394,6 +2422,64 @@ pub fn ibb_node_mass_kernel<F: Float>(
         app[r] = got;
         carry[r] = m - got;
         r += stride;
+    }
+}
+
+/// Fixed-point scale of the defect sum: a value `v` is the 64-bit two's complement integer `round(v 2^48)`, held as
+/// `(hi, lo)` words. Integer addition is associative, so the sum of the defects of all links is the same for any
+/// summation order and any split of the links over sub-domains; FP32 sums of the many small defects of both signs
+/// are not (their total is a small difference of large terms).
+#[cube]
+fn ibb_f32_to_fixed(v: f32) -> (u32, u32) {
+    let s = v * 65536.0_f32;
+    let h = s.floor();
+    // s - h is exact in [0, 1) for |s| < 2^24; the low word keeps its first 32 bits
+    let l = (s - h) * 4294967296.0_f32;
+    (u32::cast_from(i32::cast_from(h)), u32::cast_from(l))
+}
+
+/// Value of the fixed-point pair `(hi, lo)` (see [`ibb_f32_to_fixed`]).
+#[cube]
+pub fn ibb_fixed_to_f32(hi: u32, lo: u32) -> f32 {
+    f32::cast_from(i32::cast_from(hi)) * comptime!(1.0_f32 / 65536.0_f32)
+        + f32::cast_from(lo) * comptime!(1.0_f32 / 281474976710656.0_f32)
+}
+
+/// `tot[0..2) = sum(defect[0..n))` in fixed point (one cube of 256), exact and independent of the order.
+#[cube(launch_unchecked)]
+pub fn ibb_defect_sum_kernel(defect: &[f32], tot: &mut [u32], n: u32) {
+    let upos = UNIT_POS as usize;
+    let mut hi = 0u32;
+    let mut lo = 0u32;
+    let mut ii = upos;
+    while ii < n as usize {
+        let (h, l) = ibb_f32_to_fixed(defect[ii]);
+        let s = lo + l;
+        let c = if s < lo { 1u32 } else { 0u32 };
+        hi = hi + h + c;
+        lo = s;
+        ii += 256usize;
+    }
+    let mut sh_hi = Shared::<[u32]>::new_slice(256usize);
+    let mut sh_lo = Shared::<[u32]>::new_slice(256usize);
+    sh_hi[upos] = hi;
+    sh_lo[upos] = lo;
+    sync_cube();
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            let a = sh_lo[upos];
+            let s = a + sh_lo[upos + stride];
+            let c = if s < a { 1u32 } else { 0u32 };
+            sh_hi[upos] = sh_hi[upos] + sh_hi[upos + stride] + c;
+            sh_lo[upos] = s;
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    if UNIT_POS == 0u32 {
+        tot[0usize] = sh_hi[0usize];
+        tot[1usize] = sh_lo[0usize];
     }
 }
 
@@ -2474,7 +2560,7 @@ impl IbbMassFix {
             carry: HostStaging::upload_slice(client, &carry),
             app: HostStaging::upload_slice(client, &zeros),
             removed,
-            tot: HostStaging::upload_slice(client, &[0.0_f32]),
+            tot: HostStaging::upload_slice(client, &[0_u32; 2]),
             n_links,
             n_nodes,
         }

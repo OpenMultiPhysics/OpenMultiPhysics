@@ -488,7 +488,6 @@ impl LbmEngine {
             ibb_enabled,
             ibb_dirty: false,
             ibb_mass: true,
-            ibb_mass_noted: false,
             ibb_fix_saved: None,
             ibb_fix_pending: None,
             ibb_obj_off: std::collections::BTreeSet::new(),

@@ -435,9 +435,8 @@ pub struct LbmEngine {
     pub(super) ibb_enabled: bool,
     /// True when voxelized object geometry, pose, or face ownership changed and sparse IBB links need refresh.
     ibb_dirty: bool,
-    /// Curved-wall mass correction on (`IBB MASS`), and whether its absence on a multi-domain lattice was noted.
+    /// Curved-wall mass correction on (`IBB MASS`; it runs in closed or periodic boxes only).
     pub(super) ibb_mass: bool,
-    ibb_mass_noted: bool,
     /// State of the curved-wall mass correction at `SAVE`, and after `RESTORE` until the links are uploaded again.
     ibb_fix_saved: Option<Vec<f32>>,
     ibb_fix_pending: Option<Vec<f32>>,

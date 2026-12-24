@@ -2,8 +2,8 @@
 
 OpenMultiPhysics is a desktop, CLI, Python (`pyomp`), real-time streaming (`omp-stream`),
 single-user web (`omp-server` / `omp-web`), and AI/MCP-driven multiphysics modeling and
-post-processing environment written in Rust. It ships **383 library components**, **738 built-in
-examples**, and **151 MCP tools** spanning multibody dynamics, finite elements, GPU continuum
+post-processing environment written in Rust. It ships **383 library components**, **746 built-in
+examples**, and **163 MCP tools** spanning multibody dynamics, finite elements, GPU continuum
 solvers, electromagnetics, circuits, PCB SI/PI, heat transfer, CFD, gas dynamics & combustion,
 chemistry, refrigeration, hydraulics, acoustics, robotics, and design-space optimization / UQ.
 
@@ -21,7 +21,7 @@ views, and exports to CSV, VTU, VTKHDF, Touchstone, SPICE, glTF, offline WebGL2 
 OpenUSD (`.usda`), and Co-Simulation FMUs (FMI 2.0 / 3.0).
 
 ```
-Rust GUI (egui) · omp-cli · omp-mcp (151 tools) · pyomp · omp-stream · omp-server / omp-web (single-user)
+Rust GUI (egui) · omp-cli · omp-mcp (163 tools) · pyomp · omp-stream · omp-server / omp-web (single-user)
       │
       ▼
 validate.rs (model rules)   geom/ + solidcraft/ (parametric CAD, OCCT/SDF eval, sync)
@@ -92,7 +92,7 @@ cargo run --release -p omp --bin omp-cli -- opt model.json --out opt.ompr       
 cargo run --release -p omp --bin omp-cli -- mc  model.json --out mc.ompr           # Monte Carlo UQ
 cargo run --release -p omp --bin omp-cli -- show out.ompr        # summarize a saved model with results
 cargo run --release -p omp --bin omp-cli -- export slider_crank model.json     # write an example as a model file
-cargo run --release -p omp --bin omp-mcp                         # MCP server on stdio (see "AI assistant and MCP")
+cargo run --release -p omp --bin omp-cli -- mcp                  # MCP server on stdio (see "AI assistant and MCP")
 cargo test --release -p omp      # end-to-end checks against closed-form solutions, mesher checks
 ```
 
@@ -183,7 +183,7 @@ The desktop interface organizes every model into six top-level workspaces along 
 | **Model** (`Cmd/Ctrl+2`) | Switch between **Map**, **Split** (side-by-side map and 3D), and **3D** sub-views in the ribbon; open **Components** (`Library`) or **Model info** in the right inspector, or click a component/connection to inspect its attributes. **Drag a library item onto the map** (or click it, then click the map). **Connecting:** drag from an interface (generous pick radius) or from the border of a box and release anywhere on another box — the line attaches where you drew it, on any side of either box; drop on an interface to choose that interface. In **Edit routes** mode, click a component and then another one (or drag between them): the line attaches to the facing sides of the two boxes (shortest line, kept facing when the boxes move). The interfaces are chosen automatically when the pair is clear (e.g. the next free end of a joint), otherwise a popup asks for them. Click a line to edit it in the attribute panel: the interface on each component (only compatible interfaces are offered), the sides it attaches to, bend points. **Auto-connect** attaches every line to facing sides. Drag an interface onto a side of its own box to move it; drag a box's bottom-right corner to resize it; right-click → Set image… to show your own PNG / JPEG in the box. Drag a line to add a bend point, double-click a bend point to remove it. Right-click for duplicate / delete / straighten / reset interfaces / notes. **Cmd/Ctrl+Z** undo, **Cmd/Ctrl+Shift+Z** or **Cmd/Ctrl+Y** redo. |
 | **Geometry** (`Cmd/Ctrl+1`) | Shared 1D, 2D and 3D `GeometryAsset`s live at the project level and are authored in the **Geometry** workspace (**CAD** / contextual **Sketch**, **Assembly**, and **Mesh and interfaces** stages, or detached via **Edit geometry…**). **Step 1 (Setup):** build primitives, 2D sketches (`Line`, `Arc`, `Quad`, `Cubic`, `Spline`, NACA 4-digit airfoils), extrusions/revolutions, boolean `Union` / `Subtract` / `Intersect` / multi-region `Partition`, `Transform`, `Fillet` / `Chamfer` (when OpenCASCADE is available), and CAD/mesh imports (STEP / IGES / BREP, STL / OBJ, Gmsh / Abaqus / TetGen, CSV points, with embedded payloads and `[param]` expressions), then define named `Face`, `Line`, `Point` and `Volume` interfaces via topological/geometric selectors. **Step 2 (Optional meshing & node editing):** generate 1D/2D/3D meshes (including multi-region conforming meshes) only when enabled or required by a meshed consumer (e.g. FE parts), inspect quality diagnostics, and add/remove nodes directly on any interface (`NodeOverride`s persist across remeshes). Components bind a `GeometryAsset` independently of physics attributes so coupled solvers share one exact geometry. |
 | **Model check** | Validation rules run while you edit: issues are badges on the map and listed in the bottom drawer; a connection that would create an error is refused with the reason. Runs are blocked while errors remain. |
-| **Example Library** | **738 examples**, chosen in two tiers — physics group (Acoustics, CFD, Chemistry, Electrical, Fluids & combustion, Magnetics, Mechanics, Thermal; derived from the components, so a model belongs to every physics it simulates) then problem type (topic), picked from a menu (the menu button shows the current selection and lists *All* and the problem types of the chosen physics in alphabetical order with their example counts; the clear button next to it clears the filter) — with 3D thumbnails (model-map sketches for 0D models), complexity tiers (*Simple*, *Intermediate*, *Advanced*, *Flagship*), and search. See the [Physics Domain Guides](#physics-domain-guides) for domain-specific example catalogs. |
+| **Example Library** | **746 examples**, chosen in two tiers — physics group (Acoustics, CFD, Chemistry, Electrical, Fluids & combustion, Magnetics, Mechanics, Thermal; derived from the components, so a model belongs to every physics it simulates) then problem type (topic), picked from a menu (the menu button shows the current selection and lists *All* and the problem types of the chosen physics in alphabetical order with their example counts; the clear button next to it clears the filter) — with 3D thumbnails (model-map sketches for 0D models), complexity tiers (*Simple*, *Intermediate*, *Advanced*, *Flagship*), and search. See the [Physics Domain Guides](#physics-domain-guides) for domain-specific example catalogs. |
 | **AI Assistant** | The **Assistant** application bar toggle opens the chat assistant in the right inspector (with a **Pop out** button for a standalone window) to edit, run and explain the open model; its **Info** tab shows how to connect external MCP clients. See [AI assistant and MCP](#ai-assistant-and-mcp). |
 | **Help** | Hover any Study or attribute label for its meaning, formula, and solver mapping. **Component documentation** in the attribute editor opens the reference page of the component; **Help → Documentation** opens the manual with the full component reference. |
 | **Study — Cases** (`Cmd/Ctrl+3`) | Parametric cases, optimization setup and Monte Carlo UQ (`Cases`, `Optimization`, and `Monte Carlo` sub-tabs; see [`../omp-core/src/opt/README_optimization.md`](../omp-core/src/opt/README_optimization.md)). Click `[ ]` (or `▾`) next to any numeric or vector attribute to turn it into a case parameter `[name]` or promote it directly to a `DesignVar` or `UncertainVar`; each column in `Cases` is a case. Active cases run in parallel: up to the smaller of the number of cases and the number of cores run at once, the others wait in line in column order (with a fixed *Threads* value in Solver and time, up to cores / threads cases run at once), and an automatic OpenMP thread count is shared among the running cases. Models with a CFD domain run their cases one after another when they share one compute device; with two or more GPUs (`omp-cli cfd-devices` lists them) the cases run at the same time instead, as many as the GPUs hold lattices (80 % of each GPU's memory over the largest lattice, at least one per GPU), and each case's domains that leave *Compute device* at -1 get the GPU with the smallest share of its memory taken when the case starts (a device named in a domain is never changed; the log of the first case says how the cases are spread). `OMP_CFD_DEVICES=0,1` lists the device ids to use (default: the GPUs with at least half the memory of the largest). The environment variable `OMP_MAX_PARALLEL_CASES=N` sets the limit instead (1 = serial). The application, `omp-cli` and the assistant use the same plan, and the log of the first case starts with it (cases at a time, OpenMP threads each, CFD devices). Frequency sweeps (steady-state studies, WBM acoustics) split their frequencies into chunks of the threads a case may use: all cores for a case that runs alone, its share of them when cases run at the same time. While the `omp-lbm` helper of a case starts (GPU shader/kernel initialization, lattice allocation), the other cases can assemble their models. A case that fails is reported as an error and the others continue; cases still waiting when a run is cancelled end as stopped. The wall time shown for each case includes the contention of the cases running beside it, and with an automatic thread count a case can differ from a serial run in the last digits (it gets fewer OpenMP threads). `omp-cli run` and `omp-cli audio` run their cases in parallel too and print the results in case order (the log lines appear while the cases run, tagged with the case name). A parameter field also accepts an expression of the parameters (`-speed_kph/3.6`, `if(eq(shape, 1), 0.2, -5)`: `+ - * / ^`, `pi`, `sqrt abs sin cos tan atan atan2 exp ln min max pow eq lt gt if`), and a vector attribute three of them separated by `;`. |
@@ -609,6 +609,33 @@ SI units; tetrahedral meshes with P1 fields; vectors are `[x, y, z]`, tensors ro
 
 `omp-cli daq <file>` and the MCP tool `import_daq` read a measurement file (the format is detected from the content) and list its groups and channels with unit, sample count, time span, minimum, maximum and mean. Formats: NI LabVIEW / DAQmx `.tdms` (TDMS 2.0, interleaved and contiguous data, DAQmx scalers), ASAM MDF4 `.mf4` (sorted and unsorted data groups, compressed blocks, linear / rational / table conversions), HDF5 `.h5` (one group per channel group, 1-D numeric datasets) and CSV (Tektronix, Keysight / Agilent and Rigol oscilloscope headers, generic delimited text). Times are in seconds; units are kept as the text found in the file. The readers feed the calibration bench (`omp-cli calibrate`, MCP `calibrate_model`: fits case parameters to measured channels with 95 % confidence intervals; `--data project` uses 1-D project tables named `meas_<channel>`) and the report templates (`omp-cli report`).
 
+## Conformance run (`omp-cli conformance`)
+
+`omp-cli conformance run` checks this build on this machine and writes one JSON result file (schema `omp-conformance-v1`) that also holds the capabilities report, so that two machines or two builds can be compared item by item. Each item meets its criterion, does not meet it, or is skipped with the reason; wall times are stored as information and are never part of a criterion.
+
+```
+omp-cli conformance run [--profile quick|package] [--out <file>|-] [--budget-min N] [--no-gpu] [--no-timing] [--slow] [--only <text>] [--note <text>]
+omp-cli conformance profiles
+```
+
+| Profile | Contents | Time |
+|---|---|---|
+| `quick` | capabilities report and the open V&V scorecard | seconds |
+| `package` (default) | `quick`, the GPU helper self-tests, a timing set of five examples, and the analytic or published values stated for the examples of the library | minutes, within `--budget-min` (default 20) |
+
+Every model run is bounded to 5 minutes. `--slow` adds the long-running examples, `--only` keeps the examples whose id contains the text, `--no-gpu` and `--no-timing` leave those sections out (they are then listed under "not run"). Exit codes: 0 no item fails its criterion, 1 at least one does, 2 usage, 3 the result file cannot be written. The report is a verification and validation benchmark report, not a regulatory certification or a substitute for independent physical testing and sign-off by a Professional Engineer.
+
+## Environment variables (`omp-cli env`)
+
+Every `OMP_*` and `WBM_*` environment variable that the tools, build scripts and tests read is listed in one table (crate `omp-env`).
+
+```
+omp-cli env list [--json] [--scope run|build|script|test|ci|internal] [--set-only]
+omp-cli env check [--json]
+```
+
+`env list` prints each variable with its scope, kind, description and current state; the value of a secret is never printed, only whether it is set. `env check` compares the variables that are set in this shell with the table: it names an unknown variable together with the nearest known name, a replaced name together with its replacement, and a name that this version does not read yet together with the names to use for now. Exit codes: 0 nothing to report, 1 an unknown, replaced or not yet read name is set, 2 usage.
+
 ## Evidence packs (`omp-cli attest`)
 
 `omp-cli attest` runs a named check set on the results of a model and bundles the model, the results, tool versions and the checker report into a folder (or a ZIP, `--zip`) with a SHA-256 manifest and an Ed25519 signature. The report states, for every criterion, whether the result is "meets criterion" or "outside criterion" against the limit of the check set; it never issues a regulatory verdict.
@@ -936,7 +963,7 @@ assistant without any change.
 * **MCP server `omp-mcp`**: a [Model Context Protocol](https://modelcontextprotocol.io) server over
   stdio (JSON-RPC 2.0; protocol revisions 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05; `initialize`,
   `tools/list`, `tools/call`, `ping`; `notifications/cancelled` stops a running study). It is built with
-  the other binaries (`cargo build --release -p omp --bin omp-mcp`, or `--bins` for all of them) and shipped next to `omp` in the packages.
+  the other binaries (`cargo build --release -p omp --bins`; it is the `mcp` subcommand of `omp-cli`) and shipped next to `omp` in the packages.
 
 ### Connecting an MCP client
 
@@ -977,7 +1004,7 @@ is found; use `--connect`.
 
 ### Tools
 
-The tool layer exposes **151 MCP tools** covering core model authoring, subassemblies, 3D rendering
+The tool layer exposes **163 MCP tools** covering core model authoring, subassemblies, 3D rendering
 and export, DAQ import and calibration, optimization/surrogates/UQ (see
 [`../omp-core/src/opt/README_optimization.md`](../omp-core/src/opt/README_optimization.md)), PCB layout/SI/PI, topology
 optimization, and evidence-pack attestation (`attest_model`). Key tool groups:
@@ -993,6 +1020,9 @@ optimization, and evidence-pack attestation (`attest_model`). Key tool groups:
 | `set_case_param`, `remove_case_param`, `add_case`, `update_case`, `remove_case` | parametric cases |
 | `arrange_layout` | tidy the model map; the result lists what remains: overlapping boxes, connection lines through boxes, line crossings and label collisions |
 | `run_study`, `get_results` | run the active cases (cancellable); compact results: channel final / min / max (taken in turns from every component), modes, spectrum peaks, metrics, the model-check warnings, errors and log tail; time series on request |
+| `job_status`, `job_result`, `job_cancel` | background jobs: any operation that runs a study or simulation and can be stopped (`run_study`, `run_doe`, `run_optimization`, `run_monte_carlo`, `run_reliability`, `run_mop`, `train_surrogate`, `promote_and_verify`, `calibrate_model`, `synthesize_from_spec`, `run_topopt_workflow`, and the other run tools; a call to any other operation with `background: true` names the list) called with `background: true` returns a job id at once; `job_status` lists the jobs or reports one (state, progress, exit code), `job_result` returns the same text the direct call gives (optionally waiting `wait_s`, in pages; a run that stopped at its own time limit answers with its partial report as an error), `job_cancel` stops a running job or removes a queued one; one job runs at a time (`OMP_MCP_MAX_JOBS`, 1 to 4), four more wait in a queue. While a job is queued or running the model of its session is busy: calls that edit, replace or run the model are refused with the job's id, while read-only calls, the job tools and further `background: true` calls still work. In the app, edits made by hand in the window while a job runs are not detected. Jobs belong to the server process that started them and are stopped (with a few seconds' grace) when the MCP client disconnects |
+| `environment` (by name or through `omp_call`; not on the tool list) | what this machine and build can do, before a CFD, chemistry or rendering run is planned: platform, compute devices, Cantera, render back ends and denoiser, helpers, versions, and what is missing with what that disables; read-only, also while a background job runs; arguments `section` (`host`, `gpu`, `chemistry`, `render`, `helpers`, `versions`, `missing`), `json` (the `omp-capabilities-v1` report of `omp-cli info --json`; the whole report only when it fits the reply limit, otherwise per section), `probe_helpers` (starts the CFD helper once to list its devices, as `info --probe-helpers`; by default no process is started) |
+| `open_session`, `list_sessions`, `close_session` | named model sessions of the server: `open_session` starts an empty model, an example, a model file or (`fork_default`) a copy of the default model (the open model of the app when connected); the returned id is passed as the reserved argument `session` to any other tool, which then works on the model, results, optimization results, PCB board and reduced-order models of that session. Calls without `session` work on the default model as before; sessions are in-memory models of the server process, never the document of the app, and there is no merge back (`save_model` from the session, then `open_model` on the default). Limits: 8 sessions (`OMP_MCP_MAX_SESSIONS`, at most 32), 2 GB (`OMP_MCP_SESSION_MB`), idle sessions without a job are closed after 2 h (`OMP_MCP_SESSION_TTL_S`). `list_sessions` shows sizes, idle time and active jobs; `close_session` is refused while a job of the session is queued or running. A background job belongs to its session: a job in one session does not block edits in another. `session` and `background` are not in the tool schemas, to save context (`omp-cli mcp --schema-envelope` lists them); with more than one session open, replies of `model_summary` and of edits start with a `session:` line, so that a forgotten argument is visible |
 | `list_examples`, `load_example`, `new_model`, `open_model`, `save_model` | example models and model files |
 | `render_view`, `render_animation` | figures of the model or of its stored results: one image, or numbered frames along a fixed, orbit or follow camera with an optional GIF / MP4; presets, environment, volume and color mode as in [3D rendering](#3d-rendering) |
 | `export_results` | CSV, VTU, VTKHDF, Touchstone, SPICE, glTF binary (`glb`), offline WebGL2 viewer (`html3d`) and animated OpenUSD (`usda`) files |

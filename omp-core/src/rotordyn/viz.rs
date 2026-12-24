@@ -20,22 +20,11 @@ use crate::scene::NodeSrc;
 use crate::wbm_link::Spectrum;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
+use crate::math::{v3_add as add3, v3_cross as cross3, v3_scale as scale3};
 
 const N_CIRC: usize = 16;
 const N_PHASE: usize = 24;
 const IDENTITY_POSE: [f64; 7] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
-
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
 
 fn to_f32(p: [f64; 3]) -> [f32; 3] {
     [p[0] as f32, p[1] as f32, p[2] as f32]

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use ::vbd::constraints::{BodyKind, Collider, ColliderKind, VbdConfig, VbdProblem, VbdStepStats};
 use ::vbd::cpu::CpuVbdSolver;
+use crate::math::{v3_add as vadd, v3_cross as vcross};
 
 const T_CMD: Duration = Duration::from_secs(120);
 const T_STEP: Duration = Duration::from_secs(3600);
@@ -61,16 +62,6 @@ pub fn locate_vbd() -> Option<PathBuf> {
 
 fn resolve_vbd_cmd() -> Option<(PathBuf, Option<&'static str>)> {
     omp_ipc::locate::resolve_helper_cmd("OMP_VBD_DIR", "vbd", "omp-vbd", "vbd")
-}
-
-#[inline]
-fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn vcross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]

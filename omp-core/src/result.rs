@@ -3,6 +3,7 @@
 //!
 //! Pure `kernel` layer: depends only on `crate::scene::NodeSrc` (also `kernel`).
 
+use crate::math::sort_desc3;
 use crate::scene::NodeSrc;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -286,19 +287,6 @@ pub struct StressTensorFrame {
     pub max_vm: f64,
     pub max_elem: u32,
     pub max_pos: [f64; 3],
-}
-
-#[inline]
-fn sort_desc3(v: &mut [f64; 3]) {
-    if v[0] < v[1] {
-        v.swap(0, 1);
-    }
-    if v[1] < v[2] {
-        v.swap(1, 2);
-    }
-    if v[0] < v[1] {
-        v.swap(0, 1);
-    }
 }
 
 impl StressTensorFrame {

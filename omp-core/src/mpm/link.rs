@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use ::mpm::cpu::MpmCpuEngine;
 use ::mpm::materials::{MaterialKind, MeshSdfGrid, MpmParams, RigidBodyKind, RigidBodyState, SolverMode};
 use super::{CHANNELS, KIND, MpmDomainParams};
+use crate::math::qconj;
 
 #[inline]
 fn material_from_choice(choice: &str) -> MaterialKind {
@@ -483,10 +484,6 @@ pub struct MpmRt {
     out: Vec<f64>,
     pub buf: Arc<Mutex<Vec<f64>>>,
     warnings: Vec<String>,
-}
-
-fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
 }
 
 fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {

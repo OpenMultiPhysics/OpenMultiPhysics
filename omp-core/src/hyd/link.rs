@@ -38,12 +38,11 @@ use super::wave::{GasParams, Moc, Unsteady};
 use super::{Topo, topology};
 use crate::assemble::{Ctx, Probe};
 use crate::chrono::{FrameRef, Sim};
-use crate::math::qrot;
+use crate::math::{qconj as inv_q, qrot, v3_dot as dot};
 use crate::model::{Component, FnSpec, Project, StudyKind};
 use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use crate::math::v3_dot as dot;
 
 const LPM: f64 = 60_000.0;
 
@@ -560,10 +559,6 @@ pub struct HydRt {
 
 fn ctxe(name: &str) -> impl Fn(String) -> String + '_ {
     move |e| if e.starts_with(name) { e } else { format!("{name}: {e}") }
-}
-
-fn inv_q(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
 }
 
 fn unit(v: [f64; 3]) -> [f64; 3] {

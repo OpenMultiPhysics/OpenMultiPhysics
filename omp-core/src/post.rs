@@ -40,6 +40,7 @@
 use crate::assemble::{NodeSrc, Visual};
 use crate::expr::{self, Node, Op};
 use crate::fe::{ElemShape, Mesh};
+use crate::math::sort_desc3;
 use crate::result::{
     FeVolumeCells, StressTensorFrame, VTK_HEXAHEDRON, VTK_PYRAMID, VTK_QUADRATIC_HEXAHEDRON, VTK_QUADRATIC_TETRA,
     VTK_TETRA, VTK_WEDGE,
@@ -108,18 +109,6 @@ pub fn principal_stresses(s: [f64; 6]) -> [f64; 3] {
     let mut e = [eig1, eig2, eig3];
     sort_desc3(&mut e);
     e
-}
-
-fn sort_desc3(v: &mut [f64; 3]) {
-    if v[0] < v[1] {
-        v.swap(0, 1);
-    }
-    if v[1] < v[2] {
-        v.swap(1, 2);
-    }
-    if v[0] < v[1] {
-        v.swap(0, 1);
-    }
 }
 
 /// Computes von Mises equivalent stress [Pa] from a Voigt tensor `[sxx, syy, szz, txy, tyz, txz]`.

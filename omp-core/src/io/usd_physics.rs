@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::math::{qconj, v3_add, v3_cross, v3_norm, v3_scale, v3_sub};
 
 const USD_STREAM_BUF_CAPACITY: usize = 64 * 1024;
 static USD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -271,10 +272,6 @@ fn write_usd_physics_to<W: std::fmt::Write>(text: &mut W, project: &crate::model
     Ok(report)
 }
 
-fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
-}
-
 fn qnorm(q: [f64; 4]) -> [f64; 4] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if !(n > 1e-15 && n.is_finite()) {
@@ -282,26 +279,6 @@ fn qnorm(q: [f64; 4]) -> [f64; 4] {
     }
     let s = if q[0] < 0.0 { -1.0 / n } else { 1.0 / n };
     [q[0] * s, q[1] * s, q[2] * s, q[3] * s]
-}
-
-fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn v3_norm(a: [f64; 3]) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
-fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn v3_unit(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {

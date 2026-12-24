@@ -85,7 +85,7 @@ use crate::params::P;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 pub use crate::math::{
-    v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_scale as scale3, v3_sub as sub3,
+    qconj, qmul, v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_scale as scale3, v3_sub as sub3,
 };
 
 /// Component kind identifier for the spatial routed tendon.
@@ -524,21 +524,6 @@ fn validate_mimic(
 pub fn unit3(a: [f64; 3]) -> [f64; 3] {
     let n = norm3(a);
     if n > 1e-15 { scale3(a, 1.0 / n) } else { [0.0, 0.0, 1.0] }
-}
-
-#[inline]
-pub fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
-}
-
-#[inline]
-pub fn qmul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
-        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
-        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
-        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
-    ]
 }
 
 #[inline]

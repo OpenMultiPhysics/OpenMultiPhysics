@@ -1,5 +1,6 @@
 //! Delta (Clavel) robot: three actuated arms with parallelogram forearms carry a platform through a pick-and-place cycle.
 use crate::prelude::*;
+use omp_core::math::v3_dot as dot3;
 use std::f64::consts::PI;
 
 // Geometry [m] of a small pick-and-place delta robot hanging from its base plate:
@@ -62,9 +63,6 @@ fn elbow(th: f64, i: usize) -> [f64; 3] {
 fn attach(c: [f64; 3], i: usize) -> [f64; 3] {
     let e = e_r(i);
     [c[0] + R_P * e[0], c[1] + R_P * e[1], c[2]]
-}
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn det3(a: [[f64; 3]; 3]) -> f64 {
     a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])

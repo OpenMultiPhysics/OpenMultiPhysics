@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::math::{v3_add, v3_cross, v3_dot, v3_norm, v3_scale, v3_sub};
+use crate::math::{qconj, v3_add, v3_cross, v3_dot, v3_norm, v3_scale, v3_sub};
 
 /// Maximum recursion depth for OpenUSD `subLayers` and `references` / `payload` composition arcs.
 const MAX_COMPOSITION_DEPTH: usize = 16;
@@ -1996,10 +1996,6 @@ fn qnorm(q: [f64; 4]) -> [f64; 4] {
     }
     let s = if q[0] < 0.0 { -1.0 / n } else { 1.0 / n };
     [q[0] * s, q[1] * s, q[2] * s, q[3] * s]
-}
-
-fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
 }
 
 fn wrap_pi(a: f64) -> f64 {

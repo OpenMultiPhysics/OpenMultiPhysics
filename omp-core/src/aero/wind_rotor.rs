@@ -39,7 +39,7 @@ use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
-use crate::math::{v3_cross as cross3, v3_dot as dot3};
+use crate::math::{qconj, v3_cross as cross3, v3_dot as dot3};
 
 /// Component kind identifier for the lumped aerodynamic rotor.
 pub const KIND: &str = "wind_rotor";
@@ -261,11 +261,6 @@ fn qrot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     let t2 = [2.0 * t[0], 2.0 * t[1], 2.0 * t[2]];
     let ut2 = cross3(u, t2);
     [v[0] + w * t2[0] + ut2[0], v[1] + w * t2[1] + ut2[1], v[2] + w * t2[2] + ut2[2]]
-}
-
-#[inline]
-fn qconj(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
 }
 
 #[derive(Clone, Debug)]

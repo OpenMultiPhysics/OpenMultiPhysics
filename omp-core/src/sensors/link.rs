@@ -31,7 +31,7 @@ use super::{
 use crate::assemble::{Ctx, Probe, Target, Visual};
 use crate::chrono::{FrameRef, Sim};
 use crate::colormap::{self, Colormap};
-use crate::math::{qmul, qrot};
+use crate::math::{qconj as qconj_local, qmul, qrot};
 use crate::model::Project;
 use crate::params::P;
 use crate::scene::{Anchor, NodeSrc};
@@ -173,10 +173,6 @@ fn clip_tri_near(v: [ClipVert; 3], z_near: f64) -> ([Option<[ClipVert; 3]>; 2], 
         4 => ([Some([poly[0], poly[1], poly[2]]), Some([poly[0], poly[2], poly[3]])], 2),
         _ => ([None, None], 0),
     }
-}
-
-fn qconj_local(q: [f64; 4]) -> [f64; 4] {
-    [q[0], -q[1], -q[2], -q[3]]
 }
 
 /// Depth-buffered pure-Rust software triangle rasterizer that composites active FE / thermal

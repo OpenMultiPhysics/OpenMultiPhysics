@@ -33,6 +33,7 @@
 
 use super::cycle::{Arr, Elem, HS, Hx, Loop, Sec, VMode};
 use super::fluid::{Fluid, NEAR_CRIT, State, root};
+use crate::math::smoothstep;
 use std::sync::Arc;
 
 /// Scale of the secondary temperature unknown [K].
@@ -403,11 +404,6 @@ impl Band {
         }
         true
     }
-}
-
-fn smoothstep(x: f64) -> f64 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 /// Signed mass flow through a resistance, Δp = r·ṁ·|ṁ|/ρ, linear for |Δp| well below `lin`.

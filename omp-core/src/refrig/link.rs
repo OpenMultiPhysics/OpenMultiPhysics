@@ -14,6 +14,7 @@ use super::{
     fluid, topology,
 };
 use crate::assemble::{Ctx, Probe};
+use crate::math::smoothstep;
 use crate::model::{FnSpec, Project, StudyKind};
 use crate::params::P;
 use crate::result::{Curve, CurveDomain};
@@ -91,11 +92,6 @@ pub(super) struct Settle {
 /// times a smooth ramp in between.
 const SPIN_LO: f64 = 150.0;
 const SPIN_HI: f64 = 300.0;
-
-fn smoothstep(x: f64) -> f64 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
-}
 
 /// Refrigerant loops of a model.
 pub struct RefRt {

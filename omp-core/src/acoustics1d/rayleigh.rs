@@ -66,21 +66,9 @@ use super::special::{j1, piston_impedance};
 use num_complex::Complex64 as C;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+use crate::math::{v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_sub as sub};
 
 type V3 = [f64; 3];
-
-fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 
 /// One triangle of the radiating surface.
 #[derive(Clone, Debug)]

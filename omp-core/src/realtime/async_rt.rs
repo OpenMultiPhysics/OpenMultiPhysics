@@ -37,6 +37,7 @@ use crate::cfd::link::CfdRt;
 use crate::chrono::Sim;
 use crate::model::{Project, Value};
 use crate::sph::link::SphRt;
+use crate::math::{v3_add as add3, v3_dot as dot3, v3_scale as scale3, v3_sub as sub3};
 
 const TRIPLE_IDX_MASK: u8 = 0b11;
 const TRIPLE_DIRTY_BIT: u8 = 0b100;
@@ -307,26 +308,6 @@ impl SlowImpedanceSlot {
 #[inline]
 fn clean_f64(x: f64) -> f64 {
     if x.is_finite() { x } else { 0.0 }
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
@@ -1317,10 +1298,7 @@ impl Drop for AsyncSlowCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
+    use crate::math::v3_dot as dot;
 
     #[test]
     fn robin_impedance_damping_is_passive_and_tracks_steady_force() {

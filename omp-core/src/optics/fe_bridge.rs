@@ -28,6 +28,7 @@ use crate::optics::zernike::{ZernikeConvention, ZernikeFit, fit_zernike, marecha
 use crate::result::Snapshot;
 use crate::run::CaseResult;
 use crate::scene::NodeSrc;
+use crate::math::{v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_sub as sub3};
 
 /// Maximum number of surface centers solved by dense global TPS factorization;
 /// larger point clouds automatically switch to local weighted quadratic MLS.
@@ -163,26 +164,6 @@ pub struct StopFeReport {
     pub athermalized: StopStageEvaluation,
     pub deformed_system: OpticalSystem,
     pub athermalized_system: OpticalSystem,
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
 }
 
 fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {

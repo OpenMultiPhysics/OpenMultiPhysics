@@ -43,6 +43,7 @@ use crate::model::{Component, FnSpec, Project, StudyKind};
 use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use crate::math::v3_dot as dot;
 
 const LPM: f64 = 60_000.0;
 
@@ -559,10 +560,6 @@ pub struct HydRt {
 
 fn ctxe(name: &str) -> impl Fn(String) -> String + '_ {
     move |e| if e.starts_with(name) { e } else { format!("{name}: {e}") }
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn inv_q(q: [f64; 4]) -> [f64; 4] {

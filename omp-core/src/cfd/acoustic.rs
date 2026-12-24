@@ -38,6 +38,7 @@
 
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
+use crate::math::{v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_scale as scale, v3_sub as sub};
 
 /// Bessel function of the first kind J_n(x), n ≥ 0 (power series below x = 25, asymptotic above).
 pub fn bessel_j(n: u32, x: f64) -> f64 {
@@ -668,24 +669,6 @@ pub fn combine_tones(logs: &mut [&mut TonalLog], harmonics: usize) -> Option<Com
     Some(out)
 }
 
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
 fn unit(a: [f64; 3]) -> [f64; 3] {
     let n = norm(a);
     if n > 0.0 { scale(a, 1.0 / n) } else { [0.0, 0.0, 1.0] }

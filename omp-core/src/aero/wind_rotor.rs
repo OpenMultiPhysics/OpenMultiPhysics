@@ -39,6 +39,7 @@ use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
+use crate::math::{v3_cross as cross3, v3_dot as dot3};
 
 /// Component kind identifier for the lumped aerodynamic rotor.
 pub const KIND: &str = "wind_rotor";
@@ -251,16 +252,6 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
 fn unit3(v: [f64; 3]) -> [f64; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
     [v[0] / l, v[1] / l, v[2] / l]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 #[inline]

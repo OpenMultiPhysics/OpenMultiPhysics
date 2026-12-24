@@ -27,30 +27,14 @@ use super::fem::{Bearing, BearingLaw, Disk, RotorModel, ShaftElement};
 use crate::bearing::journal::{Film, JournalBearing};
 use crate::bearing::rolling::{RollingBearing, e_eff};
 use crate::geom::GeomSelector;
-use crate::math::{euler_quat, qrot};
+use crate::math::{
+    euler_quat, qrot, v3_add as add, v3_cross as cross, v3_dot as dot, v3_norm as norm, v3_scale as scale, v3_sub as sub,
+};
 use crate::model::{Component, FnSpec, Project, Value};
 use crate::params::P;
 
 type V3 = [f64; 3];
 
-fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-fn scale(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
 fn unit(a: V3) -> V3 {
     let n = norm(a);
     if n > 0.0 { scale(a, 1.0 / n) } else { a }

@@ -23,6 +23,7 @@ use crate::nets::{NetSpec, Nets};
 use crate::params::P;
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use crate::math::v3_dot as dot;
 
 /// Settings of the Gas Setup component (defaults without one).
 pub struct Setup {
@@ -172,10 +173,6 @@ fn chem_of(s: &str) -> ChemKind {
 
 fn quat_rot(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
     crate::assemble::qrot(q, v)
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// The gas network of a model and its acoustic description.

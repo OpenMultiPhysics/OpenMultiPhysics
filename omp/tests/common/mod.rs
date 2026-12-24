@@ -83,6 +83,20 @@ pub fn close(got: f64, expected: f64, tol: f64, label: &str) {
     );
 }
 
+/// Asserts that `got` and `expected` are finite and that the absolute error |got − expected| is strictly below `tol`
+/// (the strict twin of [`close`], which accepts equality).
+pub fn assert_abs_below(got: f64, expected: f64, tol: f64, label: &str) {
+    let ok = got.is_finite() && expected.is_finite() && (got - expected).abs() < tol;
+    if omp::telemetry::active() {
+        omp::telemetry::record_comparison(label, got, expected, tol, "abs", ok);
+    }
+    assert!(
+        ok,
+        "{label}: got = {got:.12e}, expected = {expected:.12e}, abs_err = {:.3e} >= {tol:.1e}",
+        (got - expected).abs(),
+    );
+}
+
 /// Asserts that `got` and `expected` are finite and within relative tolerance `tol` (with floor `1e-12` when `expected` is near zero).
 pub fn assert_rel_close(got: f64, expected: f64, tol: f64, label: &str) {
     let denom = expected.abs().max(1e-12);

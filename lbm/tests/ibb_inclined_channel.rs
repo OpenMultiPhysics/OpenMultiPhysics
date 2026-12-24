@@ -17,13 +17,23 @@
 //! is a probe; the error norm is the relative L2 norm of the axial velocity against the exact profile at the cell
 //! centers.
 //!
-//! Measured (M = 20, 40, 80): interpolated walls L2 = 8.47e-3, 2.10e-3, 5.01e-4 (observed orders 2.01, 2.07);
+//! Measured (M = 20, 40, 80): interpolated walls L2 = 8.69e-3, 2.22e-3, 5.74e-4 (observed orders 1.97, 1.95);
 //! staircase walls L2 = 7.04e-2, 3.49e-2, 1.74e-2 (orders 1.01, 1.01). The curved-wall link count is 14 M with no
-//! fallback links (every fluid cell next to a wall has a fluid neighbor on the far side).
+//! fallback links (every fluid cell next to a wall has a fluid neighbor on the far side). Both errors are
+//! dominated by a flux deficit (the mean axial velocity is 8.7e-3, 2.3e-3, 5.9e-4 below the exact mean with
+//! interpolated walls).
 //!
-//! Tolerances: orders 2 +/- 0.25 and 1 +/- 0.2 (the measured orders are within 0.07 of the design orders); the
-//! finest interpolated error below 6e-4 (measured 5.01e-4) and at least 10 times below the staircase error
-//! (measured ratio 35).
+//! Mass: the interpolated bounce-back does not conserve mass by itself; here it loses about 2.8e-5 per step at
+//! M = 80 (6.9e-5 of the fluid mass over the run). The helper puts the lost mass back at the wall nodes, so the
+//! mean density of the fluid cells stays within 1e-7 of 1 (measured 4.5e-9, 7.3e-9, 9.1e-8 with interpolated
+//! walls; 5e-10, -2.9e-8, -6.6e-8 with staircase walls, FP32 noise of the probe average). Without the correction
+//! the density falls by 6.9e-5 at M = 80, the dynamic viscosity rho nu falls with it, and the faster flow hides
+//! part of the flux deficit (L2 5.01e-4 instead of 5.74e-4): a lucky cancellation, not accuracy.
+//!
+//! Tolerances: orders 2 +/- 0.25 and 1 +/- 0.2 (the measured orders are within 0.05 of the design orders); the
+//! finest interpolated error below 7e-4 (measured 5.74e-4) and at least 10 times below the staircase error
+//! (measured ratio 30); the mean density within 1e-6 of 1 for both wall types (the leak without the correction is
+//! 68 times larger at M = 80).
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
 //! failure. Run: about 2 s in release mode.
@@ -37,8 +47,9 @@ const TAU: f64 = 0.8;
 const Y0: f64 = 0.37;
 const UMAX: f64 = 0.01;
 
-/// Relative L2 error of the axial velocity and the `IBB STATS` totals for an inclined channel in a 2M x M box.
-fn channel_error(m: usize, ibb: bool) -> (f64, (u64, u64)) {
+/// Relative L2 error of the axial velocity, mean density - 1 of the fluid cells and the `IBB STATS` totals for an
+/// inclined channel in a 2M x M box.
+fn channel_error(m: usize, ibb: bool) -> (f64, f64, (u64, u64)) {
     let (nx, ny) = (2 * m, m);
     let s5 = 5.0_f64.sqrt();
     let h = m as f64 / s5;
@@ -84,15 +95,16 @@ fn channel_error(m: usize, ibb: bool) -> (f64, (u64, u64)) {
     let (total, _) = ibb_stats(&cli.send("IBB STATS"));
     cli.quit();
 
-    let (mut num, mut den) = (0.0, 0.0);
+    let (mut num, mut den, mut drho) = (0.0, 0.0, 0.0);
     for (i, d) in dist.iter().enumerate() {
         let p = probe(&reply, i);
+        drho += p[0] - 1.0;
         let up = p[1] * e.0 + p[2] * e.1;
         let ua = g / (2.0 * nu) * d * (h - d);
         num += (up - ua) * (up - ua);
         den += ua * ua;
     }
-    ((num / den).sqrt(), total)
+    ((num / den).sqrt(), drho / dist.len() as f64, total)
 }
 
 #[test]
@@ -104,11 +116,13 @@ fn ibb_inclined_channel_converges_at_second_order() {
     let mut err_ibb = Vec::new();
     let mut err_stair = Vec::new();
     for &m in &ms {
-        let (e1, (links, fallbacks)) = channel_error(m, true);
+        let (e1, r1, (links, fallbacks)) = channel_error(m, true);
         assert_eq!(links, 14 * m as u64, "M = {m}: curved-wall links");
         assert_eq!(fallbacks, 0, "M = {m}: fallback links in a channel many cells wide");
-        let (e0, (links0, _)) = channel_error(m, false);
+        let (e0, r0, (links0, _)) = channel_error(m, false);
         assert_eq!(links0, 0, "M = {m}: curved-wall links reported with ibb=0");
+        assert!(r1.abs() < 1e-6, "M = {m}: mean density - 1 = {r1:.3e} with interpolated walls (mass not conserved)");
+        assert!(r0.abs() < 1e-6, "M = {m}: mean density - 1 = {r0:.3e} with staircase walls");
         err_ibb.push(e1);
         err_stair.push(e0);
     }
@@ -134,7 +148,7 @@ fn ibb_inclined_channel_converges_at_second_order() {
         );
     }
     let last = ms.len() - 1;
-    assert!(err_ibb[last] < 6e-4, "interpolated walls: L2 error {:.3e} at M = 80", err_ibb[last]);
+    assert!(err_ibb[last] < 7e-4, "interpolated walls: L2 error {:.3e} at M = 80", err_ibb[last]);
     assert!(
         err_stair[last] > 10.0 * err_ibb[last],
         "staircase error {:.3e} is not well above the interpolated error {:.3e} at M = 80",

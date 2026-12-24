@@ -198,6 +198,10 @@ impl LbmEngine {
         self.startup.s_saved = self.startup.s_applied;
         self.startup.done_saved = self.startup.done;
         let mut total_bytes = total_bytes;
+        self.ibb_fix_saved = match self.gpu.as_ref().and_then(|g| g.ibb_fix.as_ref()) {
+            Some(f) => Some(f.state(&self.client)?),
+            None => None,
+        };
         for lv in &mut self.levels {
             lv.f_rec_saved = lv.f_rec;
             lv.mass_save(&self.client)?;
@@ -247,6 +251,11 @@ impl LbmEngine {
         let res = self.restore_state_from(&saved);
         self.saved = Some(saved);
         res?;
+        // the links are uploaded again at the next step and continue the saved correction
+        self.ibb_fix_pending = self.ibb_fix_saved.clone();
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.ibb_fix = None;
+        }
         let mut fresh = false;
         for lv in &mut self.levels {
             lv.f_rec = lv.f_rec_saved;

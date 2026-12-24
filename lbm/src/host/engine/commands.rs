@@ -487,6 +487,10 @@ impl LbmEngine {
             move_cell_to_k: Vec::new(),
             ibb_enabled,
             ibb_dirty: false,
+            ibb_mass: true,
+            ibb_mass_noted: false,
+            ibb_fix_saved: None,
+            ibb_fix_pending: None,
             ibb_obj_off: std::collections::BTreeSet::new(),
             ibb_stats: BTreeMap::new(),
             ibb_logged: false,
@@ -942,6 +946,26 @@ impl LbmEngine {
             }
             return Ok(());
         }
+        if tokens.len() == 3 && tokens[1] == "MASS" {
+            let on = parse_on(tokens[2])?;
+            if self.ibb_mass != on {
+                self.ibb_mass = on;
+                if !on {
+                    eprintln!(
+                        "omp-lbm: warning: curved-wall mass correction off (IBB MASS 0): the links change the mass"
+                    );
+                }
+                for lv in &mut self.levels {
+                    lv.fine.ibb_mass = on;
+                    lv.fine.ibb_dirty = true;
+                }
+                self.ibb_dirty = true;
+                if self.started {
+                    self.sync_ibb_links_gpu()?;
+                }
+            }
+            return Ok(());
+        }
         if tokens.len() != 2 {
             return Err(format!("IBB expects 1 argument, got {}", tokens.len().saturating_sub(1)));
         }
@@ -957,7 +981,7 @@ impl LbmEngine {
         Ok(())
     }
 
-    /// `IBB STATS`: `IBB <links> <fallbacks>` for all objects, then `IBBOBJ <id> <links> <fallbacks>`
+    /// `IBB STATS`: `IBB <links> <fallbacks> <removed>` for all objects, then `IBBOBJ <id> <links> <fallbacks>`
     /// per object with links, from the current link set (refreshed first when stale).
     pub fn ibb_stats_lines(&mut self) -> Result<Vec<String>, String> {
         if self.started && self.ibb_dirty {
@@ -970,7 +994,8 @@ impl LbmEngine {
             n += l as u64;
             nf += f as u64;
         }
-        let mut out = vec![format!("IBB {n} {nf}")];
+        let removed = self.ibb_removed()? + self.level_ibb_removed()?;
+        let mut out = vec![format!("IBB {n} {nf} {removed:.6e}")];
         for (id, &(l, f)) in &stats {
             out.push(format!("IBBOBJ {id} {l} {f}"));
         }

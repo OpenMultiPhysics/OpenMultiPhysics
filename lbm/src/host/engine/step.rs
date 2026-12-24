@@ -44,7 +44,7 @@ use crate::kernels::thermal::{
 };
 use crate::kernels::voxel::{
     launch_classify_moving_cells, launch_curved_wall_ibb, launch_force_cells_comp, launch_force_cells_ext,
-    launch_force_cells_ibb,
+    launch_force_cells_ibb, launch_ibb_mass_fix,
 };
 
 use super::state_io::{
@@ -411,6 +411,7 @@ impl LbmEngine {
                     porous_len,
                     omega_t_frozen: None,
                     ibb_links: None,
+                    ibb_fix: None,
                     ibb_link_count: 0,
                 }
             }))
@@ -938,6 +939,7 @@ impl LbmEngine {
                                                 &gpu.u,
                                                 links_h,
                                                 n_links,
+                                                gpu.ibb_fix.as_ref(),
                                             );
                                         })?;
                                     }
@@ -1095,6 +1097,17 @@ impl LbmEngine {
                                 }
                             }
                             mov_steps += 1;
+                        }
+                        if self.ibb_enabled && self.multi.is_none() {
+                            // after the forces, which see the populations the links set
+                            if let Some(gpu) = self.gpu.as_ref() {
+                                if let Some(fix) = gpu.ibb_fix.as_ref() {
+                                    let (client, t_now, n) = (&self.client, self.t_flow, gpu.ibb_link_count);
+                                    run_kernel("launch_ibb_mass_fix", || {
+                                        launch_ibb_mass_fix(client, cfg, t_now, &gpu.fi, n, fix);
+                                    })?;
+                                }
+                            }
                         }
                         if s + 1 < k {
                             self.sc_steps_done(1, false)?;
@@ -1305,7 +1318,12 @@ impl LbmEngine {
                                                         &gpu.u,
                                                         links_h,
                                                         gpu.ibb_link_count,
+                                                        gpu.ibb_fix.as_ref(),
                                                     );
+                                                    if let Some(fix) = gpu.ibb_fix.as_ref() {
+                                                        let (t1, n) = (self.t_flow + s + 1, gpu.ibb_link_count);
+                                                        launch_ibb_mass_fix(client, cfg, t1, &gpu.fi, n, fix);
+                                                    }
                                                 }
                                             }
                                         }

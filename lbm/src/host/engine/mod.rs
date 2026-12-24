@@ -304,6 +304,8 @@ struct GpuBuffers {
     /// `[fluid_cell, solid_cell, dir_and_flag, q_bits]`).
     ibb_links: Option<Handle>,
     ibb_link_count: u32,
+    /// Mass correction of the curved-wall links (`None` without links).
+    ibb_fix: Option<crate::kernels::voxel::IbbMassFix>,
 }
 
 /// Host definition of one axis-aligned porous/fan blockage box in global lattice cell coordinates.
@@ -433,6 +435,12 @@ pub struct LbmEngine {
     pub(super) ibb_enabled: bool,
     /// True when voxelized object geometry, pose, or face ownership changed and sparse IBB links need refresh.
     ibb_dirty: bool,
+    /// Curved-wall mass correction on (`IBB MASS`), and whether its absence on a multi-domain lattice was noted.
+    pub(super) ibb_mass: bool,
+    ibb_mass_noted: bool,
+    /// State of the curved-wall mass correction at `SAVE`, and after `RESTORE` until the links are uploaded again.
+    ibb_fix_saved: Option<Vec<f32>>,
+    ibb_fix_pending: Option<Vec<f32>>,
     /// Objects excluded from the interpolated bounce-back (`IBB OBJ id 0`); they keep halfway bounce-back.
     pub(super) ibb_obj_off: std::collections::BTreeSet<u16>,
     /// Per-object `(links, single-node fallbacks)` of the last link upload.

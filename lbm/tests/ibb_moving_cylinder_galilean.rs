@@ -14,27 +14,33 @@
 //!
 //! Zero-force case: periodic 128 x 64 box, D2Q9, BGK, FP32, tau = 0.56, a 256-gon of radius 8 off the lattice
 //! nodes moving at u0 = 0.05 along x in fluid that moves at u0 (`INITFLOW`), 9600 steps in 8 `STEP` blocks. Mean
-//! force over the last 4 blocks, in units of rho u0^2 R:
-//! * curved-wall links, re-voxelized every step: +2.3e-5 (before the correction -3.4e-2); fluid mass change
-//!   -1.7e-6 per step (before: -6.6e-3 per step);
-//! * curved-wall links, every 4 steps: +4.2e-4 (before: -1.3e-2); the links keep the wall distance of the last
-//!   re-voxelization while the wall moves on, and the fluid gains 1.05e-3 mass per step (in a box without far-field
-//!   faces);
-//! * halfway walls, every 4 steps: +5.4e-3 (unchanged by the correction; the staircase residual).
+//! force over the last 4 blocks, in units of rho u0^2 R, and fluid mass change per step over them (total mass
+//! about 7990):
+//! * curved-wall links, re-voxelized every step: +7.4e-6, -6.1e-8 (before the double-count correction -3.4e-2
+//!   and -6.6e-3 per step);
+//! * every 2 steps: -2.5e-6, -7.3e-8;
+//! * every 4 steps: +1.43e-3, +1.2e-7; the links keep the wall distance of the last re-voxelization while the
+//!   wall moves on, so they add mass against halfway bounce-back, which the mass correction of the links takes out
+//!   again (without it the fluid gained 1.05e-3 per step and the force was +4.2e-4);
+//! * every 8 steps: +4.9e-3, +1.7e-7 (without the mass correction +1.6e-3 and +3.8e-3 per step);
+//! * halfway walls, every 1 / 4 / 8 steps: +4.4e-3 / +5.4e-3 / +6.0e-3 (the staircase residual), mass 5.6e-8 per
+//!   step.
 //!
-//! Towed against fixed: Re = 40, D = 16 cells, height 16 D, U = 0.05, far-field faces on all sides, re-voxelized
-//! every 4 steps. The towed cylinder starts 10 D from the x1 face of a 60 D box and travels 30 D; the fixed
-//! cylinder sits 26 D from the inflow face of a box of the same size (the mean position of the towed one over the
-//! averaging window, the last 40 % of the run). Drag coefficient towed / fixed - 1:
-//! * curved-wall links: -0.15 % (D = 24: -0.11 %, D = 32: -0.27 %; before the correction +7.73 % at D = 16);
-//! * halfway walls: +0.84 % (D = 24: +0.99 %, D = 32: +0.38 %).
+//! Towed against fixed: Re = 40, D = 16 cells, height 16 D, U = 0.05, far-field faces on all sides. The towed
+//! cylinder starts 10 D from the x1 face of a 60 D box and travels 30 D; the fixed cylinder sits 26 D from the
+//! inflow face of a box of the same size (the mean position of the towed one over the averaging window, the last
+//! 40 % of the run). Drag coefficient towed / fixed - 1:
+//! * curved-wall links, re-voxelized every 1 / 4 / 8 steps: +0.26 % / -0.46 % / -0.72 % (without the mass
+//!   correction -0.15 % at 4 steps; D = 24: -0.11 %, D = 32: -0.27 %; before the double-count correction +7.73 %);
+//! * halfway walls, every 4 steps: +0.84 % (D = 24: +0.99 %, D = 32: +0.38 %).
 //!
-//! Tolerances: zero force within 1e-3 rho u0^2 R with curved-wall links (every step and every 4 steps) and 1e-2 with
-//! halfway walls; mass change below 1e-5 per step when re-voxelized every step; towed against fixed within 1 %
-//! (curved-wall links) and 2 % (halfway walls).
+//! Tolerances: zero force with curved-wall links within 1e-4 (every step and every 2 steps), 2.5e-3 (every 4) and
+//! 7.5e-3 (every 8) rho u0^2 R, with halfway walls 1e-2; fluid mass change below 1e-6 per step (1.3e-10 of the mass)
+//! in every case; towed against fixed within 1 % (curved-wall links, every 1, 4 and 8 steps) and 2 % (halfway
+//! walls).
 //!
 //! Skipped visibly (`OMP-SKIP` line) when no compute device is present; `OMP_REQUIRE_LBM=1` turns the skip into a
-//! failure. Run: about 60 s in release mode.
+//! failure. Run: about 2 min in release mode.
 
 mod common;
 
@@ -81,9 +87,9 @@ fn co_moving(ibb: bool, revox: u64) -> (f64, f64) {
 }
 
 /// Drag coefficient of a cylinder (D cells, Re = 40) towed at -U through fluid at rest (`towed`) or held in a stream
-/// U, averaged over the last 40 % of 30 D / U steps.
-fn drag(towed: bool, ibb: bool) -> f64 {
-    let (d, re, u, revox) = (16_usize, 40.0_f64, 0.05_f64, 4_u64);
+/// U, averaged over the last 40 % of 30 D / U steps, re-voxelized every `revox` steps.
+fn drag(towed: bool, ibb: bool, revox: u64) -> f64 {
+    let (d, re, u) = (16_usize, 40.0_f64, 0.05_f64);
     let (h, l) = (16 * d, 60 * d);
     let nu = u * d as f64 / re;
     let t_end = (30.0 * d as f64 / u) as u64;
@@ -125,15 +131,15 @@ fn ibb_cylinder_moving_with_the_stream_feels_no_force() {
     if !require_device("ibb_cylinder_moving_with_the_stream_feels_no_force") {
         return;
     }
-    for (ibb, revox, tol) in [(true, 1_u64, 1e-3), (true, 4, 1e-3), (false, 4, 1e-2)] {
+    let cases = [(true, 1_u64, 1e-4), (true, 2, 1e-4), (true, 4, 2.5e-3), (true, 8, 7.5e-3), (false, 4, 1e-2)];
+    for (ibb, revox, tol) in cases {
         let (f, dm) = co_moving(ibb, revox);
+        eprintln!("ibb = {ibb}, re-voxelized every {revox} steps: force {f:+.3e} rho u0^2 R, mass {dm:+.3e} per step");
         assert!(
             f.abs() < tol,
-            "ibb = {ibb}, re-voxelized every {revox} steps: mean force {f:+.3e} rho u0^2 R (tolerance {tol:.0e})"
+            "ibb = {ibb}, re-voxelized every {revox} steps: mean force {f:+.3e} rho u0^2 R (tolerance {tol:.1e})"
         );
-        if ibb && revox == 1 {
-            assert!(dm.abs() < 1e-5, "curved-wall links, re-voxelized every step: mass change {dm:+.3e} per step");
-        }
+        assert!(dm.abs() < 1e-6, "ibb = {ibb}, re-voxelized every {revox} steps: mass change {dm:+.3e} per step");
     }
 }
 
@@ -142,12 +148,17 @@ fn ibb_towed_cylinder_drag_matches_the_fixed_cylinder_in_a_stream() {
     if !require_device("ibb_towed_cylinder_drag_matches_the_fixed_cylinder_in_a_stream") {
         return;
     }
-    for (ibb, tol) in [(true, 0.01), (false, 0.02)] {
-        let (cd_fixed, cd_towed) = (drag(false, ibb), drag(true, ibb));
+    let fixed = [drag(false, true, 4), drag(false, false, 4)];
+    for (ibb, revox, tol) in [(true, 1_u64, 0.01), (true, 4, 0.01), (true, 8, 0.01), (false, 4, 0.02)] {
+        // the fixed cylinder does not move: its links are the same at every re-voxelization interval
+        let cd_fixed = fixed[usize::from(!ibb)];
+        let cd_towed = drag(true, ibb, revox);
         let rel = cd_towed / cd_fixed - 1.0;
+        eprintln!("ibb = {ibb}, every {revox} steps: towed Cd {cd_towed:.4}, fixed {cd_fixed:.4}");
         assert!(
             rel.abs() < tol,
-            "ibb = {ibb}: towed Cd {cd_towed:.4} against fixed {cd_fixed:.4} ({:+.2} %, tolerance {:.0} %)",
+            "ibb = {ibb}, every {revox} steps: towed Cd {cd_towed:.4} against fixed {cd_fixed:.4} ({:+.2} %, \
+             tolerance {:.0} %)",
             100.0 * rel,
             100.0 * tol
         );

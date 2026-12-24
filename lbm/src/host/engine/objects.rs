@@ -27,7 +27,7 @@ use crate::kernels::freesurf::{launch_fs_interface_add_mass_sub, launch_fs_inter
 use crate::kernels::omp_thermal::{launch_add_heat, launch_pool_thermal, launch_trefill, launch_wall_dv_thermal};
 use crate::kernels::thermal::launch_thermal_apply_boundary_equil;
 use crate::kernels::voxel::{
-    launch_add_mass, launch_classify_moving_cells, launch_force_cells_comp, launch_force_cells_ext,
+    IbbMassFix, launch_add_mass, launch_classify_moving_cells, launch_force_cells_comp, launch_force_cells_ext,
     launch_cover_bounce, launch_force_cells_ibb, launch_force_reduce_objects, launch_pool_cells_ext, launch_refill_opts,
     launch_set_u_cells, launch_wall_dv,
 };
@@ -2309,7 +2309,20 @@ impl LbmEngine {
                 self.rest_dirty = true;
                 self.mov_dirty = true;
             }
+            if self.ibb_mass && !self.ibb_mass_noted && !packed.is_empty() {
+                eprintln!("omp-lbm: curved-wall mass correction is not available on multi-domain lattices");
+                self.ibb_mass_noted = true;
+            }
             return multi.upload_ibb_links(&self.clients, &packed);
+        }
+        // links of cells under a level run as halfway walls: the level overwrites those cells, and an interpolated
+        // link would add mass there that the level's own bookkeeping counts as transfer from the lattice
+        if !self.levels.is_empty() {
+            for l in packed.chunks_exact_mut(4) {
+                if self.under_level(l[0]) {
+                    l[2] &= !0x100;
+                }
+            }
         }
         let n_links = (packed.len() / 4) as u32;
         if n_links == 0 {
@@ -2319,11 +2332,23 @@ impl LbmEngine {
             return Ok(());
         }
         let handle = HostStaging::upload_slice(&self.client, &packed);
+        let state = self.ibb_fix_pending.take();
+        let prev = self.gpu.as_mut().and_then(|g| g.ibb_fix.take());
+        let fix = self.ibb_mass.then(|| IbbMassFix::new(&self.client, &packed, prev, state.as_deref()));
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.ibb_links = Some(handle);
             gpu.ibb_link_count = n_links;
+            gpu.ibb_fix = fix;
         }
         Ok(())
+    }
+
+    /// Mass removed by the curved-wall correction since `START` (lattice units of this lattice).
+    pub(super) fn ibb_removed(&self) -> Result<f64, String> {
+        match self.gpu.as_ref().and_then(|g| g.ibb_fix.as_ref()) {
+            Some(f) => f.removed(&self.client),
+            None => Ok(0.0),
+        }
     }
 
     /// Applies boundary face layers onto `self.host_flags`, `self.host_owner`, `self.face_backup`,

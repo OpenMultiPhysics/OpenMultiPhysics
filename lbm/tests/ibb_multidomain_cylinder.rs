@@ -24,6 +24,9 @@
 //! Measured: the probes are bit-identical in every case; the largest force difference is 2.2e-7 of the largest force
 //! component (static: 1.6e-7, rotating: 2.2e-7, translating: 1.4e-9, sphere: 4.6e-8, sphere with FP16S storage:
 //! 1.7e-8), and the torque difference at most 7.1e-8 of max(|T|, |F| R). The link counts of `IBB STATS` are equal.
+//! Both runs turn the mass correction of the curved-wall links off (`IBB MASS 0`): multi-domain lattices do not
+//! have it, and it would make the single-domain reference differ by its own effect.
+//!
 //! Tolerances: 2e-6 relative for forces and torques (about ten times the largest measured difference; FP32 summation
 //! order over a few hundred to a few thousand links), 1e-7 absolute for the probes. FP16S storage takes the same
 //! tolerances: the halo exchange copies the stored 16-bit values, so the sub-domains decode the same numbers and
@@ -69,6 +72,7 @@ fn static_cylinder(split: Option<[usize; 3]>) -> Run {
         "INIT 96 48 1 0.0333333 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb=1 {}",
         split_keys(split)
     ));
+    cli.send("IBB MASS 0");
     cli.send("BOUNDARY x0 parabolic 0.05 0 0 1 1");
     cli.send("BOUNDARY x1 outlet 0 0 0 1 1");
     cli.send("BOUNDARY y0 wall 0 0 0 1 1");
@@ -84,6 +88,7 @@ fn static_cylinder(split: Option<[usize; 3]>) -> Run {
 fn rotating_cylinder(split: Option<[usize; 3]>) -> Run {
     let mut cli = Lbm::spawn();
     cli.send(&format!("INIT 64 64 1 0.1 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb=1 {}", split_keys(split)));
+    cli.send("IBB MASS 0");
     for f in ["x0", "x1", "y0", "y1"] {
         cli.send(&format!("BOUNDARY {f} wall 0 0 0 1 1"));
     }
@@ -98,6 +103,7 @@ fn rotating_cylinder(split: Option<[usize; 3]>) -> Run {
 fn translating_cylinder(split: Option<[usize; 3]>) -> Run {
     let mut cli = Lbm::spawn();
     cli.send(&format!("INIT 96 48 1 0.05 0 0 0 0 0 -1 lattice=D2Q9 fp=FP32 thermal=0 ibb=1 {}", split_keys(split)));
+    cli.send("IBB MASS 0");
     cli.send("BOUNDARY x0 periodic 0 0 0 1 1");
     cli.send("BOUNDARY x1 periodic 0 0 0 1 1");
     cli.send("BOUNDARY y0 wall 0 0 0 1 1");
@@ -140,6 +146,7 @@ fn rotating_sphere(split: Option<[usize; 3]>, fp: &str) -> Run {
         "INIT 48 32 32 0.05 1e-6 0 0 0 0 -1 lattice=D3Q19 fp={fp} thermal=0 ibb=1 {}",
         split_keys(split)
     ));
+    cli.send("IBB MASS 0");
     for f in ["x0", "x1", "y0", "y1", "z0", "z1"] {
         cli.send(&format!("BOUNDARY {f} periodic 0 0 0 1 1"));
     }

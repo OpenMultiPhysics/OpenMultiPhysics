@@ -2070,13 +2070,18 @@ fn esoteric_slot_u32(i: u32, #[comptime] parity: bool) -> u32 {
 /// `collide_and_stream_kernel` read recovers the exact interpolated bounce-back value without
 /// modifying the core kernel or adding any binding to it.
 ///
-/// Storage buffers: **4** (`fi`, `flags`, `u`, `links`).
+/// With `track`, `defect[k]` receives the mass link `k` added against halfway bounce-back (the stored incoming
+/// population minus the outgoing one it replaces; zero for inactive and halfway links), the input of the mass
+/// correction (`launch_ibb_mass_fix`).
+///
+/// Storage buffers: **5** (`fi`, `flags`, `u`, `links`, `defect`).
 #[cube(launch_unchecked)]
 pub fn curved_wall_ibb_kernel<F: Float>(
     fi: &mut [F],
     flags: &[u32],
     u: &[f32],
     links: &[u32],
+    defect: &mut [f32],
     n_links: u32,
     nx: u32,
     ny: u32,
@@ -2084,6 +2089,7 @@ pub fn curved_wall_ibb_kernel<F: Float>(
     #[comptime] lattice: u32,
     #[comptime] fp16s: bool,
     #[comptime] parity: bool,
+    #[comptime] track: bool,
 ) {
     let n_cells = (nx as usize) * (ny as usize) * (nz as usize);
     let nx_u = nx as usize;
@@ -2102,6 +2108,7 @@ pub fn curved_wall_ibb_kernel<F: Float>(
         let dir_flag = links[base + 2usize];
         let q = f32::reinterpret(links[base + 3usize]).clamp(0.001_f32, 1.0_f32); // IBB_Q_MIN
         let dir = dir_flag & 0xFF_u32;
+        let mut dm = 0.0_f32;
 
         if (dir_flag & 0x100_u32) != 0u32 && dir >= 1u32 && dir < (q_lat as u32) {
             let xf_bo = flags[xf] & comptime!(MASK_BOUNDARY);
@@ -2172,7 +2179,9 @@ pub fn curved_wall_ibb_kernel<F: Float>(
                     let f_corr =
                         inv_2q * f_out_xf + (1.0_f32 - inv_2q) * f_in_xf_opp + (inv_2q - 1.0_f32) * delta_u;
                     if (u32::reinterpret(f_corr) & 0x7FFF_FFFF_u32) < 0x7F80_0000_u32 {
-                        fi[idx_dst] = encode_ddf_elem::<F>(f_corr, fp16s);
+                        let e = encode_ddf_elem::<F>(f_corr, fp16s);
+                        fi[idx_dst] = e;
+                        dm = decode_ddf_elem::<F>(e, fp16s) - f_out_xf;
                     }
                 } else if xff_fluid {
                     let idx_out_xff = if dir_odd { xf + slot_dir } else { xff + slot_dir };
@@ -2181,12 +2190,17 @@ pub fn curved_wall_ibb_kernel<F: Float>(
                     let two_q = 2.0_f32 * q;
                     let f_corr = two_q * f_out_xf + (1.0_f32 - two_q) * f_out_xff;
                     if (u32::reinterpret(f_corr) & 0x7FFF_FFFF_u32) < 0x7F80_0000_u32 {
-                        fi[idx_dst] = encode_ddf_elem::<F>(f_corr, fp16s);
+                        let e = encode_ddf_elem::<F>(f_corr, fp16s);
+                        fi[idx_dst] = e;
+                        dm = decode_ddf_elem::<F>(e, fp16s) - f_out_xf;
                     }
                 } else {
                     fi[idx_dst] = fi[idx_out_xf];
                 }
             }
+        }
+        if comptime!(track) {
+            defect[k] = dm;
         }
 
         k += stride;
@@ -2194,7 +2208,9 @@ pub fn curved_wall_ibb_kernel<F: Float>(
 }
 
 /// Dispatches `curved_wall_ibb_kernel` at `t_next = t_cur + 1` over `n_links` packed 4-word
-/// curved-wall boundary links (`[fluid_cell, solid_cell, dir_and_flag, q_bits]`).
+/// curved-wall boundary links (`[fluid_cell, solid_cell, dir_and_flag, q_bits]`). With `fix`, the links record the
+/// mass they add against halfway bounce-back for `launch_ibb_mass_fix`.
+#[allow(clippy::too_many_arguments)]
 pub fn launch_curved_wall_ibb(
     client: &Client,
     cfg: CoreLaunchCfg,
@@ -2204,6 +2220,7 @@ pub fn launch_curved_wall_ibb(
     u: &Handle,
     links: &Handle,
     n_links: u32,
+    fix: Option<&IbbMassFix>,
 ) {
     let n_cells = cfg.cells();
     if n_cells == 0 || n_links == 0 {
@@ -2213,6 +2230,16 @@ pub fn launch_curved_wall_ibb(
     let lattice = cfg.lattice_code();
     let parity = (t_next & 1) != 0;
     let (cube_count, cube_dim) = cell_list_dispatch(n_links);
+    let fix = fix.filter(|f| f.n_links == n_links && f.n_nodes > 0);
+    // without tracking the kernel never touches the defect buffer
+    let dummy;
+    let (defect, len) = match fix {
+        Some(f) => (&f.defect, n_links as usize),
+        None => {
+            dummy = crate::gpu::staging::HostStaging::upload_slice(client, &[0.0_f32]);
+            (&dummy, 1)
+        }
+    };
     unsafe {
         crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
             curved_wall_ibb_kernel::launch_unchecked::<F>(
@@ -2223,7 +2250,57 @@ pub fn launch_curved_wall_ibb(
                 BufferArg::from_raw_parts(flags.clone(), n_cells),
                 BufferArg::from_raw_parts(u.clone(), 3 * n_cells),
                 BufferArg::from_raw_parts(links.clone(), 4 * (n_links as usize)),
+                BufferArg::from_raw_parts(defect.clone(), len),
                 n_links,
+                cfg.nx,
+                cfg.ny,
+                cfg.nz,
+                lattice,
+                fp16s_flag,
+                parity,
+                fix.is_some(),
+            );
+        });
+    }
+}
+
+/// Takes the mass the curved-wall links added in the step (`launch_curved_wall_ibb` with the same `fix`) out of
+/// their fluid cells, at `t_next` like the links; launched after the force evaluation, which must see the
+/// populations the links set.
+pub fn launch_ibb_mass_fix(
+    client: &Client,
+    cfg: CoreLaunchCfg,
+    t_next: u64,
+    fi: &Handle,
+    n_links: u32,
+    f: &IbbMassFix,
+) {
+    if n_links == 0 || f.n_links != n_links || f.n_nodes == 0 {
+        return;
+    }
+    let (q, n_cells, lattice, parity) = (cfg.q(), cfg.cells(), cfg.lattice_code(), (t_next & 1) != 0);
+    let (count, dim) = cell_list_dispatch(f.n_nodes);
+    unsafe {
+        ibb_mass_sum_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(f.defect.clone(), n_links as usize),
+            BufferArg::from_raw_parts(f.tot.clone(), 1),
+            n_links,
+            false,
+        );
+        crate::dispatch_fp!(cfg.fp16s, |F, fp16s_flag| {
+            ibb_node_mass_kernel::launch_unchecked::<F>(
+                client,
+                count,
+                dim,
+                BufferArg::from_raw_parts(fi.clone(), q * n_cells),
+                BufferArg::from_raw_parts(f.nodes.clone(), f.n_nodes as usize),
+                BufferArg::from_raw_parts(f.carry.clone(), f.n_nodes as usize),
+                BufferArg::from_raw_parts(f.app.clone(), f.n_nodes as usize),
+                BufferArg::from_raw_parts(f.tot.clone(), 1),
+                f.n_nodes,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
@@ -2232,6 +2309,190 @@ pub fn launch_curved_wall_ibb(
                 parity,
             );
         });
+        ibb_mass_sum_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(f.app.clone(), f.n_nodes as usize),
+            BufferArg::from_raw_parts(f.removed.clone(), 1),
+            f.n_nodes,
+            true,
+        );
+    }
+}
+
+/// Mass correction of curved-wall links: the mass `tot[0]` the links added in the step against halfway bounce-back
+/// leaves their fluid cells (`nodes[0..n_nodes)`) in equal shares, each with the cell's velocity, as
+/// `f_i -= w_i m (1 + 3 c_i.u + 4.5 (c_i.u)^2 - 1.5 u^2)` on its pre-collision populations (load parity `parity`),
+/// which keeps the cell's velocity and non-equilibrium part (Galilean invariant). `m` adds what rounding kept from
+/// the previous correction (`carry[r]`); `app[r]` receives the mass removed after rounding, `carry[r]` the rest.
+/// Removing the net defect only leaves the distribution of the interpolated reflections over the links unchanged.
+#[cube(launch_unchecked)]
+pub fn ibb_node_mass_kernel<F: Float>(
+    fi: &mut [F],
+    nodes: &[u32],
+    carry: &mut [f32],
+    app: &mut [f32],
+    tot: &[f32],
+    n_nodes: u32,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] fp16s: bool,
+    #[comptime] parity: bool,
+) {
+    let q = comptime!(lattice_q(lattice));
+    let n = n_nodes as usize;
+    let share = tot[0usize] / (n_nodes as f32);
+    let nx_u = nx as usize;
+    let ny_u = ny as usize;
+    let n_cells = nx_u * ny_u * (nz as usize);
+    let stride = CUBE_COUNT * comptime!(CELL_WORKGROUP as usize);
+    let mut r = ABSOLUTE_POS;
+    while r < n {
+        let m = carry[r] + share;
+        let c = nodes[r] as usize;
+        let x = (c % nx_u) as u32;
+        let y = ((c / nx_u) % ny_u) as u32;
+        let z = (c / (nx_u * ny_u)) as u32;
+        let j = lattice_neighbor_indices(x, y, z, nx, ny, nz, lattice);
+        // velocity of the cell: the mass leaves with it (Galilean invariant)
+        let mut rho = 1.0_f32;
+        let mut jx = 0.0_f32;
+        let mut jy = 0.0_f32;
+        let mut jz = 0.0_f32;
+        #[unroll]
+        for i in 0usize..q {
+            let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+            let slot = comptime!(esoteric_slot(i, parity));
+            let v = decode_ddf_elem::<F>(fi[src_cell + slot * n_cells], fp16s);
+            rho += v;
+            jx += comptime!(lattice_cx(lattice, i) as f32) * v;
+            jy += comptime!(lattice_cy(lattice, i) as f32) * v;
+            jz += comptime!(lattice_cz(lattice, i) as f32) * v;
+        }
+        let ux = jx / rho;
+        let uy = jy / rho;
+        let uz = jz / rho;
+        let u2 = ux * ux + uy * uy + uz * uz;
+        let mut got = 0.0_f32;
+        #[unroll]
+        for i in 0usize..q {
+            let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+            let slot = comptime!(esoteric_slot(i, parity));
+            let at = src_cell + slot * n_cells;
+            let cu = comptime!(lattice_cx(lattice, i) as f32) * ux
+                + comptime!(lattice_cy(lattice, i) as f32) * uy
+                + comptime!(lattice_cz(lattice, i) as f32) * uz;
+            let shape = 1.0_f32 + 3.0_f32 * cu + 4.5_f32 * cu * cu - 1.5_f32 * u2;
+            let v = decode_ddf_elem::<F>(fi[at], fp16s);
+            let e = encode_ddf_elem::<F>(v - comptime!(lattice_w(lattice, i)) * m * shape, fp16s);
+            fi[at] = e;
+            got += v - decode_ddf_elem::<F>(e, fp16s);
+        }
+        app[r] = got;
+        carry[r] = m - got;
+        r += stride;
+    }
+}
+
+/// `out[0] += sum(a[0..n))` with `acc`, else `out[0] = sum(a[0..n))` (one cube of 256).
+#[cube(launch_unchecked)]
+pub fn ibb_mass_sum_kernel(app: &[f32], removed: &mut [f32], n: u32, #[comptime] acc: bool) {
+    let upos = UNIT_POS as usize;
+    let mut part = 0.0_f32;
+    let mut ii = upos;
+    while ii < n as usize {
+        part += app[ii];
+        ii += 256usize;
+    }
+    let mut sh = Shared::<[f32]>::new_slice(256usize);
+    sh[upos] = part;
+    sync_cube();
+    let mut stride = 128usize;
+    while stride > 0usize {
+        if upos < stride {
+            let other = sh[upos + stride];
+            sh[upos] += other;
+        }
+        sync_cube();
+        stride /= 2usize;
+    }
+    if UNIT_POS == 0u32 {
+        if comptime!(acc) {
+            let prev = removed[0usize];
+            removed[0usize] = prev + sh[0usize];
+        } else {
+            removed[0usize] = sh[0usize];
+        }
+    }
+}
+
+/// Buffers of the mass correction of curved-wall links: the per-link defect against halfway bounce-back, the fluid
+/// cells of the links (each once), the rounding remainder and the mass removed per cell in the last step, the
+/// defect of the step, and the mass removed since `START`.
+pub struct IbbMassFix {
+    pub defect: Handle,
+    pub nodes: Handle,
+    pub carry: Handle,
+    pub app: Handle,
+    pub removed: Handle,
+    pub tot: Handle,
+    pub n_links: u32,
+    pub n_nodes: u32,
+}
+
+impl IbbMassFix {
+    /// Buffers for the packed links `packed` (4 words each). `prev` (the buffers of the previous link set) carries
+    /// the running sum on; `state` (from [`Self::state`] at `SAVE`) restores it and the remainders when the cells
+    /// are the same.
+    pub fn new(client: &Client, packed: &[u32], prev: Option<Self>, state: Option<&[f32]>) -> Self {
+        use crate::gpu::staging::HostStaging;
+        let n_links = (packed.len() / 4) as u32;
+        // fluid cells of the links with a surface crossing, each once
+        let mut cells: Vec<u32> = packed.chunks_exact(4).filter(|l| l[2] & 0x100 != 0).map(|l| l[0]).collect();
+        cells.sort_unstable();
+        cells.dedup();
+        let n_nodes = cells.len() as u32;
+        if cells.is_empty() {
+            cells.push(0);
+        }
+        let zeros = vec![0.0_f32; (n_nodes as usize).max(1)];
+        let carry = match state {
+            Some(v) if v.len() == 1 + n_nodes as usize && n_nodes > 0 => v[1..].to_vec(),
+            _ => zeros.clone(),
+        };
+        let removed = match (state, prev) {
+            (Some(v), _) if !v.is_empty() => HostStaging::upload_slice(client, &v[..1]),
+            (_, Some(p)) => p.removed,
+            _ => HostStaging::upload_slice(client, &[0.0_f32]),
+        };
+        Self {
+            defect: HostStaging::upload_slice(client, &vec![0.0_f32; (n_links as usize).max(1)]),
+            nodes: HostStaging::upload_slice(client, &cells),
+            carry: HostStaging::upload_slice(client, &carry),
+            app: HostStaging::upload_slice(client, &zeros),
+            removed,
+            tot: HostStaging::upload_slice(client, &[0.0_f32]),
+            n_links,
+            n_nodes,
+        }
+    }
+
+    /// `[removed, carry...]` for `new` (small read-backs).
+    pub fn state(&self, client: &Client) -> Result<Vec<f32>, String> {
+        use crate::gpu::staging::HostStaging;
+        let mut v = HostStaging::read_typed::<f32>(client, self.removed.clone())?;
+        v.truncate(1);
+        let carry = HostStaging::read_typed::<f32>(client, self.carry.clone())?;
+        v.extend_from_slice(&carry[..self.n_nodes as usize]);
+        Ok(v)
+    }
+
+    /// Mass removed since `START` (one read-back).
+    pub fn removed(&self, client: &Client) -> Result<f64, String> {
+        Ok(f64::from(crate::gpu::staging::HostStaging::read_typed::<f32>(client, self.removed.clone())?[0]))
     }
 }
 

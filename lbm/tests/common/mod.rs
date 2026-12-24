@@ -169,7 +169,9 @@ pub fn ibb_stats(reply: &[String]) -> ((u64, u64), Vec<(u32, u64, u64)>) {
     for l in reply {
         let v: Vec<&str> = l.split_whitespace().collect();
         match v.first() {
-            Some(&"IBB") if v.len() == 3 => total = Some((v[1].parse().expect("links"), v[2].parse().expect("fallbacks"))),
+            Some(&"IBB") if v.len() >= 3 => {
+                total = Some((v[1].parse().expect("links"), v[2].parse().expect("fallbacks")))
+            }
             Some(&"IBBOBJ") if v.len() == 4 => {
                 per.push((v[1].parse().expect("id"), v[2].parse().expect("links"), v[3].parse().expect("fallbacks")))
             }

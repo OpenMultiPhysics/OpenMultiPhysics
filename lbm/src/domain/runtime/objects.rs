@@ -112,7 +112,7 @@ impl MultiDomainRuntime {
             }
             let client = &clients[sub.spec.device_slot];
             run_kernel("launch_curved_wall_ibb(sub)", || {
-                launch_curved_wall_ibb(client, sub.ccfg, t_cur + 1, &sub.fi, &sub.flags, &sub.u, links, n);
+                launch_curved_wall_ibb(client, sub.ccfg, t_cur + 1, &sub.fi, &sub.flags, &sub.u, links, n, None);
             })?;
         }
         Ok(())

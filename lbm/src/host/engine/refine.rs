@@ -26,7 +26,9 @@ use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, launch_collide_and_stream_mhd_opt_sub, launch_macroscopic_update_mhd_opt,
     launch_probe_sample,
 };
-use crate::kernels::voxel::{launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb};
+use crate::kernels::voxel::{
+    launch_curved_wall_ibb, launch_force_cells_ext, launch_force_cells_ibb, launch_ibb_mass_fix,
+};
 use crate::kernels::refine::{
     LEVEL_GHOST_STRIDE, launch_level_ghost, launch_level_mass_delta, launch_level_mass_sum, launch_level_mass_total,
     launch_level_restrict, launch_level_ring_fix, launch_level_shift, launch_level_snapshot, level_snap_stride,
@@ -175,7 +177,8 @@ impl RefineLevel {
                 );
                 let links = fg.ibb_links.as_ref().filter(|_| fine.ibb_enabled && fg.ibb_link_count > 0);
                 if let Some(links) = links {
-                    launch_curved_wall_ibb(client, fcfg, tf + 1, &fg.fi, &fg.flags, &fg.u, links, fg.ibb_link_count);
+                    let (n, fix) = (fg.ibb_link_count, fg.ibb_fix.as_ref());
+                    launch_curved_wall_ibb(client, fcfg, tf + 1, &fg.fi, &fg.flags, &fg.u, links, n, fix);
                 }
                 if let Some(acc) = fine.rest_acc.as_ref().filter(|a| a.total_cells > 0) {
                     if links.is_some() {
@@ -211,6 +214,9 @@ impl RefineLevel {
                             true,
                         );
                     }
+                }
+                if let (Some(_), Some(fix)) = (links, fg.ibb_fix.as_ref()) {
+                    launch_ibb_mass_fix(client, fcfg, tf + 1, &fg.fi, fg.ibb_link_count, fix);
                 }
             })?;
             if fine.rest_acc.as_ref().is_some_and(|a| a.total_cells > 0) {
@@ -434,6 +440,8 @@ impl LbmEngine {
             self.levels.push(lv);
         }
         self.level_mass_init()?;
+        // the curved-wall mass correction of the lattice leaves the cells under the levels to them
+        self.ibb_dirty = true;
         let cells: u64 = self.levels.iter().map(|l| l.ibox.cells() as u64).sum();
         eprintln!("omp-lbm: refinement: {} level(s), {cells} fine cells", self.levels.len());
         Ok(())
@@ -498,6 +506,7 @@ impl LbmEngine {
         }
         fine.probe_linear = self.probe_linear;
         fine.ibb_obj_off = self.ibb_obj_off.clone();
+        fine.ibb_mass = self.ibb_mass;
         let objs = self.level_objects(&bx)?;
         let to_fine = |a: usize, p: f32| {
             if a == 2 && two_d {
@@ -725,7 +734,15 @@ impl LbmEngine {
         if let Some(why) = why {
             eprintln!("omp-lbm: refinement off: {why}");
             self.levels.clear();
+            self.ibb_dirty = true;
         }
+    }
+
+    /// Whether the lattice cell `c` lies under an active level (its state comes from the restriction).
+    pub(super) fn under_level(&self, c: u32) -> bool {
+        let (nx, ny) = (self.cfg.nx, self.cfg.ny);
+        let p = [c % nx, (c / nx) % ny, c / (nx * ny)];
+        self.levels.iter().any(|lv| (0..3).all(|a| lv.bx.lo[a] <= p[a] && p[a] < lv.bx.hi[a]))
     }
 
     /// At the start of every block of steps: rebuilds the curved-wall links and the force accumulator of the levels
@@ -784,6 +801,16 @@ impl LbmEngine {
             }
         }
         Ok(())
+    }
+
+    /// Mass removed by the curved-wall correction on the levels since `START`, in lattice units.
+    pub(super) fn level_ibb_removed(&self) -> Result<f64, String> {
+        let d = if self.cfg.nz == 1 { 4.0 } else { 8.0 };
+        let mut m = 0.0;
+        for lv in &self.levels {
+            m += lv.fine.ibb_removed()? / d;
+        }
+        Ok(m)
     }
 
     /// Curved-wall link counts with the objects of the levels counted on their level.

@@ -115,13 +115,22 @@ else
   USE_BTBN=0
   case "${OMP_FFMPEG_BTBN:-}" in ""|0|false|FALSE|off|OFF|no|NO) ;; *) USE_BTBN=1 ;; esac
   if [ "$OS" = windows ] && [ "$USE_BTBN" = 0 ]; then
-    # Require a MinGW/MSYS gcc/clang toolchain with zlib headers; otherwise fall back to pinned BtbN LGPL.
+    # Require a MinGW/MSYS gcc/clang toolchain with static zlib + make; otherwise fall back to pinned BtbN LGPL.
     WIN_CC=""
     if command -v gcc >/dev/null 2>&1; then WIN_CC=gcc
     elif command -v clang >/dev/null 2>&1; then WIN_CC=clang
     fi
-    if ! command -v make >/dev/null 2>&1 || [ -z "$WIN_CC" ] || ! printf '#include <zlib.h>\n' | "$WIN_CC" -E - >/dev/null 2>&1; then
-      echo "== Windows ffmpeg source build tools (make + MinGW gcc/clang + zlib) not found; falling back to pinned BtbN LGPL archive"
+    WIN_PROBE_OK=0
+    if command -v make >/dev/null 2>&1 && [ -n "$WIN_CC" ]; then
+      WIN_PROBE_DIR="$(mktemp -d)"
+      if printf '#include <zlib.h>\nint main(void){return zlibVersion()==0;}\n' \
+           | "$WIN_CC" -x c - -lz -static -o "$WIN_PROBE_DIR/probe.exe" >/dev/null 2>&1; then
+        WIN_PROBE_OK=1
+      fi
+      rm -rf "$WIN_PROBE_DIR"
+    fi
+    if [ "$WIN_PROBE_OK" = 0 ]; then
+      echo "== Windows ffmpeg source build tools (make + MinGW gcc/clang + static zlib) not found; falling back to pinned BtbN LGPL archive"
       USE_BTBN=1
     fi
   fi
@@ -138,21 +147,28 @@ else
       [ "$GOT" = "$FF_SHA256" ] || { rm -f "$W/src.tar.xz"; echo "error: SHA-256 of ffmpeg-$FF_VER.tar.xz is $GOT, pinned $FF_SHA256: refusing the download" >&2; exit 1; }
       ( cd "$W" && tar xf src.tar.xz && rm src.tar.xz )
     fi
-    rm -rf "$B"; mkdir -p "$B"
+    rm -rf "$B"
+    if [ "$OS" = windows ]; then
+      # Build in-tree in a fresh copy so FFmpeg configure sets SRC_PATH=. and does not write
+      # MSYS2 /c/... paths into Makefile (native Win32 make cannot open /c/... paths).
+      cp -R "$W/ffmpeg-$FF_VER" "$B"
+    else
+      mkdir -p "$B"
+    fi
     if [ "$OS" = macos ]; then
       JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
       PLAT_OPTS=(--enable-videotoolbox --enable-encoder=h264_videotoolbox,mpeg4)
       PLAT_DESC="LGPL, VideoToolbox, no external libraries"
     elif [ "$OS" = windows ]; then
       JOBS="$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
-      PLAT_OPTS=(--enable-mediafoundation --enable-encoder=h264_mf,mpeg4 --target-os=mingw32)
+      PLAT_OPTS=(--enable-mediafoundation --enable-encoder=h264_mf,mpeg4 --target-os=mingw32 --disable-iconv --extra-ldflags=-static)
       if ! command -v gcc >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
         PLAT_OPTS+=(--cc=clang)
       fi
       if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
         PLAT_OPTS+=(--disable-x86asm)
       fi
-      PLAT_DESC="LGPL, Media Foundation H.264 + MPEG-4, minimal PNG/MP4, no external libraries beyond zlib"
+      PLAT_DESC="LGPL, Media Foundation H.264 + MPEG-4, minimal PNG/MP4, static runtime, no external libraries beyond zlib"
     else
       JOBS="$(nproc 2>/dev/null || echo 4)"
       PLAT_OPTS=(--enable-encoder=mpeg4)
@@ -162,7 +178,12 @@ else
       PLAT_DESC="LGPL, minimal PNG/MP4/MPEG-4, no external libraries beyond zlib"
     fi
     echo "== building ffmpeg-$FF_VER ($PLAT_DESC)"
-    ( cd "$B" && "$W/ffmpeg-$FF_VER/configure" --prefix="$B/inst" \
+    local CFG="$W/ffmpeg-$FF_VER/configure" PREFIX="$B/inst"
+    if [ "$OS" = windows ]; then
+      CFG="./configure"
+      PREFIX="./inst"
+    fi
+    ( cd "$B" && "$CFG" --prefix="$PREFIX" \
         --disable-gpl --disable-nonfree --disable-version3 --disable-autodetect --disable-doc --disable-debug --disable-network \
         --disable-everything --disable-ffplay --disable-ffprobe --enable-ffmpeg \
         --enable-protocol=file --enable-demuxer=image2,lavfi --enable-muxer=image2 --enable-zlib \
@@ -173,6 +194,14 @@ else
       && make -j"$JOBS" "ffmpeg$EXE" )
     cp "$B/ffmpeg$EXE" "$DEST/ffmpeg$EXE"
     strip "$DEST/ffmpeg$EXE" 2>/dev/null || true
+    if [ "$OS" = windows ] && command -v objdump >/dev/null 2>&1; then
+      BAD_DLLS="$(objdump -p "$DEST/ffmpeg$EXE" 2>/dev/null | grep -iE 'DLL Name:.*(libgcc|libwinpthread|libstdc\+\+|zlib|libz|iconv|msys-|cygwin)' || true)"
+      if [ -n "$BAD_DLLS" ]; then
+        echo "error: Windows ffmpeg.exe links non-system MinGW/MSYS DLLs:" >&2
+        echo "$BAD_DLLS" >&2
+        exit 1
+      fi
+    fi
     if [ "$OS" = macos ]; then
       codesign --force --sign - "$DEST/ffmpeg" >/dev/null 2>&1 || true   # strip invalidates the linker's ad-hoc signature (arm64 needs one)
     fi

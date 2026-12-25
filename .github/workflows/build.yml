@@ -1390,24 +1390,31 @@ jobs:
       - name: Test pyomp wheel (clean environment)
         timeout-minutes: 30
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then VBIN="$(cygpath -u "$RUNNER_TEMP")/pyvenv/Scripts"; else VBIN="$RUNNER_TEMP/pyvenv/bin"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VBIN="$(cygpath -u "$RUNNER_TEMP")/pyvenv/Scripts"
+            VPY="$VBIN/python.exe"
+          else
+            VBIN="$RUNNER_TEMP/pyvenv/bin"
+            VPY="$VBIN/python"
+          fi
           WHL="$(ls dist/wheels/pyomp-*.whl | head -1)"
           retry() { local n=1; until "$@"; do [ "$n" -ge 3 ] && return 1; n=$((n+1)); sleep 5; done; }
           if command -v uv >/dev/null 2>&1 || python -m pip install --quiet --retries 5 --timeout 60 uv; then
             uv venv "$RUNNER_TEMP/pyvenv"
-            retry uv pip install --python "$VBIN/python" "$WHL" pytest pandas fmpy
+            retry uv pip install --python "$VPY" "$WHL" pytest pandas fmpy
           else
             python -m venv "$RUNNER_TEMP/pyvenv"
-            retry "$VBIN/python" -m pip install --upgrade --retries 5 --timeout 60 pip
-            retry "$VBIN/python" -m pip install --retries 5 --timeout 60 "$WHL" pytest pandas fmpy
+            retry "$VPY" -m pip install --upgrade --retries 5 --timeout 60 pip
+            retry "$VPY" -m pip install --retries 5 --timeout 60 "$WHL" pytest pandas fmpy
           fi
           REPO="$PWD"
           mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
           export CLEAN_RUN_PATH="$VBIN"
-          "$REPO/scripts/clean_run.sh" "$VBIN/python" -c "import pyomp; print('pyomp', pyomp.__version__, pyomp.__file__)"
-          "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" wheel
-          "$REPO/scripts/clean_run.sh" "$VBIN/python" -m pytest "$REPO/pyomp/tests" -q -p no:cacheprovider
+          "$REPO/scripts/clean_run.sh" "$VPY" -c "import pyomp; print('pyomp', pyomp.__version__, pyomp.__file__)"
+          "$REPO/scripts/clean_run.sh" "$VPY" "$REPO/scripts/ci_pyomp_check.py" wheel
+          "$REPO/scripts/clean_run.sh" "$VPY" -m pytest "$REPO/pyomp/tests" -q -p no:cacheprovider
           echo "VBIN=$VBIN" >> "$GITHUB_ENV"
+          echo "VPY=$VPY" >> "$GITHUB_ENV"
 
       # FMUs: exported with the library of the wheel (FMI 2.0 and 3.0) and with the library of the package (lib/fmu,
       # FMI 2.0): layout of binaries/<platform>/, `fmpy validate`, then `fmpy simulate` in a process with a clean
@@ -1421,8 +1428,8 @@ jobs:
           [ -n "$FMULIB" ] || { echo "::error::omp_fmu library not found in $PKG/lib/fmu"; exit 1; }
           mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
           export CLEAN_RUN_PATH="$VBIN"
-          "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-wheel"
-          "$REPO/scripts/clean_run.sh" "$VBIN/python" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-package" --fmu-lib "$FMULIB" --versions 2.0
+          "$REPO/scripts/clean_run.sh" "$VPY" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-wheel"
+          "$REPO/scripts/clean_run.sh" "$VPY" "$REPO/scripts/ci_pyomp_check.py" fmu --out "$RUNNER_TEMP/fmu-package" --fmu-lib "$FMULIB" --versions 2.0
           ls -la "$RUNNER_TEMP"/fmu-wheel "$RUNNER_TEMP"/fmu-package
 
       - name: Upload pyomp wheel

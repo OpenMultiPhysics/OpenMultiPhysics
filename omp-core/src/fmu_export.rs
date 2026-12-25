@@ -858,6 +858,28 @@ fn libraries_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Extracts the unversioned library stem of a shared-library filename so version symlinks of the
+/// same library (`libhdf5.so`, `libhdf5.so.310`, `libhdf5.so.310.5.1`; `libyaml-cpp.dylib`,
+/// `libyaml-cpp.0.8.dylib`) collapse to one key, while distinct linker names that alias the same
+/// backing file (`libblas_reexport.dylib` and `liblapack.dylib`) stay distinct.
+fn library_base_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if let Some((stem, _)) = lower.split_once(".so") {
+        return stem.to_string();
+    }
+    if let Some(mut stem) = lower.strip_suffix(".dylib") {
+        while let Some((head, tail)) = stem.rsplit_once('.') {
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                stem = head;
+            } else {
+                break;
+            }
+        }
+        return stem.to_string();
+    }
+    lower.strip_suffix(".dll").unwrap_or(&lower).to_string()
+}
+
 /// Ranks a library file name when multiple symlink aliases point to the same canonical file.
 /// Prefers the shortest versioned SONAME alias (e.g. `libhdf5.so.310` over `libhdf5.so` and
 /// `libhdf5.so.310.5.1`; `libyaml-cpp.0.8.dylib` over `libyaml-cpp.dylib` and `libyaml-cpp.0.8.0.dylib`).
@@ -881,13 +903,15 @@ fn library_alias_rank(name: &str) -> (u8, usize, &str) {
 ///   in a cargo target directory has neither and is packed alone (its rpaths point at the build tree).
 ///
 /// The libraries are searched from their own folder at run time (`$ORIGIN`, `@loader_path`; Windows: the FMU library
-/// puts its own folder on `PATH` before its delay-loaded dependencies are needed, see `omp-fmu`). Symlink aliases that
-/// canonicalize to the same real file are deduplicated (keeping the shortest versioned SONAME alias so dynamic loaders
-/// find `DT_NEEDED` / `@rpath` names). The FMU library itself is never in the list.
+/// puts its own folder on `PATH` before its delay-loaded dependencies are needed, see `omp-fmu`). Version symlink
+/// aliases of the same library that canonicalize to the same real file are deduplicated (keeping the shortest versioned
+/// SONAME alias), while distinct library stems pointing at the same file (such as `libblas_reexport.dylib` and
+/// `liblapack.dylib`) are all kept so dynamic loaders find every `DT_NEEDED` / `@rpath` name. The FMU library itself is
+/// never in the list.
 fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let bin_canon = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
     let mut out: Vec<PathBuf> = vec![];
-    let mut by_canon: HashMap<PathBuf, usize> = HashMap::new();
+    let mut by_canon: HashMap<(PathBuf, String), usize> = HashMap::new();
     let mut add = |p: PathBuf| {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return };
         if p.file_name() == binary.file_name() {
@@ -897,14 +921,15 @@ fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, St
         if canon == bin_canon {
             return;
         }
-        if let Some(&idx) = by_canon.get(&canon) {
+        let key = (canon, library_base_stem(name));
+        if let Some(&idx) = by_canon.get(&key) {
             let cur_name = out[idx].file_name().and_then(|n| n.to_str()).unwrap_or("");
             if library_alias_rank(name) < library_alias_rank(cur_name) {
                 out[idx] = p;
             }
         } else {
             let idx = out.len();
-            by_canon.insert(canon, idx);
+            by_canon.insert(key, idx);
             out.push(p);
         }
     };

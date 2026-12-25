@@ -14,8 +14,9 @@ pub use omp::geom::{
     BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshSpec,
 };
 pub use omp::model::{FnSpec, Integrator, Project, StudyKind, Value};
-pub use omp::run::{CaseResult, run_case};
+pub use omp::run::CaseResult;
 pub mod cross_solver;
+mod save_model;
 pub use std::sync::atomic::AtomicBool;
 pub use std::time::Instant;
 
@@ -29,6 +30,24 @@ pub fn demo(name: &str) -> Project {
 pub fn demo_id(id: &str) -> Project {
     let d = demos().into_iter().find(|d| d.id == id).unwrap_or_else(|| panic!("demo {id}"));
     (d.build)()
+}
+
+/// `omp::run::run_case`; the models that tests run through it are shown in the app.
+pub fn run_case(p: &Project, case: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> CaseResult {
+    save_model::save_instead_of_run(p, case);
+    omp::run::run_case(p, case, cancel, progress)
+}
+
+/// `omp::run::run_cases`; the models that tests run through it are shown in the app.
+pub fn run_cases(
+    p: &Project,
+    cases: &[usize],
+    cancel: &AtomicBool,
+    tx: &std::sync::mpsc::Sender<omp::run::RunMsg>,
+    stream: bool,
+) {
+    save_model::save_instead_of_run(p, cases.first().copied().unwrap_or(0));
+    omp::run::run_cases(p, cases, cancel, tx, stream);
 }
 
 /// Runs case `case` of a model and fails on a run error.
@@ -923,7 +942,8 @@ pub fn measure(name: &str, value: f64, reference: f64) {
 /// environment variable `require_var` is set (see [`env_flag`]), and else records a visible skip ([`skip_note`]) and
 /// returns `false`, so the caller returns early.
 pub fn require_or_skip(require_var: &str, available: bool, what: &str) -> bool {
-    if available {
+    // a model that is only saved needs no optional piece
+    if available || save_model::active() {
         return true;
     }
     if env_flag(require_var) {
@@ -1023,6 +1043,9 @@ pub fn evaluate_lbm_gate(
 ///   compute devices (lavapipe/llvmpipe, SwiftShader, WARP) ARE accepted so headless CI runners pass.
 /// - `OMP_REQUIRE_DEVICE=gpu`: as above, and a software-only device (no real GPU) fails as well.
 pub fn require_lbm() -> bool {
+    if save_model::active() {
+        return true;
+    }
     let have_helper = omp::cfd::helper::locate_lbm().is_some();
     let dev_res = if have_helper { omp::cfd::helper::devices() } else { Ok(Vec::new()) };
     let req_lbm = std::env::var("OMP_REQUIRE_LBM").ok();

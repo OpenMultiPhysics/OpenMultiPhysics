@@ -1,0 +1,214 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 680,
+    "width": 260,
+    "height": 25,
+    "center": [
+     0.0,
+     0.0,
+     -52.5
+    ],
+    "operation": "new",
+    "name": "Base plate",
+    "body_name": "CradleStand"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      340,
+      130,
+      -52
+     ],
+     [
+      -340,
+      130,
+      -52
+     ],
+     [
+      340,
+      -130,
+      -52
+     ],
+     [
+      -340,
+      -130,
+      -52
+     ]
+    ],
+    "radius": 30,
+    "name": "Base corners"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 441,
+    "base": [
+     -170,
+     -100,
+     -41
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Post 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 441,
+    "base": [
+     170,
+     -100,
+     -41
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Post 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 441,
+    "base": [
+     -170,
+     100,
+     -41
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Post 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 441,
+    "base": [
+     170,
+     100,
+     -41
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Post 4"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 364,
+    "width": 16,
+    "height": 16,
+    "center": [
+     0.0,
+     -100.0,
+     400.0
+    ],
+    "operation": "join",
+    "name": "Rail 1"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 364,
+    "width": 16,
+    "height": 16,
+    "center": [
+     0.0,
+     100.0,
+     400.0
+    ],
+    "operation": "join",
+    "name": "Rail 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 200,
+    "base": [
+     -100.4,
+     -100,
+     400
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Pin 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 200,
+    "base": [
+     -50.2,
+     -100,
+     400
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Pin 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 200,
+    "base": [
+     0.0,
+     -100,
+     400
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Pin 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 200,
+    "base": [
+     50.2,
+     -100,
+     400
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Pin 4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2.5,
+    "height": 200,
+    "base": [
+     100.4,
+     -100,
+     400
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Pin 5"
+   }
+  }
+ ]
+}

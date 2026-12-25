@@ -7,7 +7,7 @@
 //! relative (prototype: 4e-6 already at h ≈ 0.1 mm), relative balance error below 1e-9.
 
 use crate::common::assert_abs_below;
-use omp::run::run_case;
+use crate::common::run_case;
 use std::sync::atomic::AtomicBool;
 
 #[test]

@@ -7,6 +7,30 @@ const GEAR: f64 = 10.0; // motor turns per wheel turn
 const M_CHASSIS: f64 = 24.0;
 const M_WHEEL: f64 = 1.5;
 
+/// Chassis with the mass properties of its 0.55 x 0.30 x 0.10 m envelope: two decks on posts, drive pods with the axle
+/// stubs, caster brackets and a scanner on top. The origin is 0.15 m above the floor.
+fn chassis_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Lower deck", block([0.0, 0.0, -0.035], [0.55, 0.30, 0.022])),
+        ("Upper deck", block([0.0, 0.0, 0.035], [0.50, 0.30, 0.012])),
+        ("Electronics bay", block([-0.07, 0.0, 0.0], [0.24, 0.20, 0.07])),
+        ("Scanner base", cyl([0.15, 0.0, 0.035], [0.15, 0.0, 0.065], 0.045)),
+        ("Scanner head", cyl([0.15, 0.0, 0.064], [0.15, 0.0, 0.085], 0.036)),
+        ("Axle", cyl([0.0, -0.182, -0.05], [0.0, 0.182, -0.05], 0.014)),
+        ("Drive pod left", block([0.0, 0.105, -0.045], [0.11, 0.07, 0.035])),
+        ("Drive pod right", block([0.0, -0.105, -0.045], [0.11, 0.07, 0.035])),
+        ("Caster stem front", cyl([0.22, 0.0, -0.052], [0.22, 0.0, -0.04], 0.022)),
+        ("Caster stem rear", cyl([-0.22, 0.0, -0.052], [-0.22, 0.0, -0.04], 0.022)),
+    ];
+    for (name, x, y) in [("Post 1", 0.22, 0.12), ("Post 2", 0.22, -0.12), ("Post 3", -0.22, 0.12), ("Post 4", -0.22, -0.12)]
+    {
+        shapes.push((name, cyl([x, y, -0.03], [x, y, 0.032], 0.01)));
+    }
+    cad_union("Chassis", shapes)
+}
+
 pub fn build() -> Project {
     let mut b = B::new(
         "Differential-drive robot - PMSM wheel drives",
@@ -15,8 +39,27 @@ pub fn build() -> Project {
     let (j_ch, j_w) = (M_CHASSIS, M_WHEEL);
     let floor = b.add("floor", "Floor", 60.0, 700.0, &[("friction", n(0.8)), ("young", n(2e7)), ("restitution", n(0.0))]);
     b.set_geom(floor, box_asset("Floor", [0.0, 0.0, -0.1], [20.0, 20.0, 0.2], [0.0; 3]));
-    let chassis = b.add("body", "Chassis", 1300.0, 400.0, &[("mass", n(M_CHASSIS)), ("pos", v3(0.0, 0.0, 0.15))]);
-    b.set_geom(chassis, box_asset("Chassis", [0.0; 3], [0.55, 0.30, 0.10], [0.0; 3]));
+    let chassis = b.add(
+        "body",
+        "Chassis",
+        1300.0,
+        400.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_CHASSIS)),
+            (
+                "inertia",
+                v3(
+                    M_CHASSIS * (0.30 * 0.30 + 0.10 * 0.10) / 12.0,
+                    M_CHASSIS * (0.55 * 0.55 + 0.10 * 0.10) / 12.0,
+                    M_CHASSIS * (0.55 * 0.55 + 0.30 * 0.30) / 12.0,
+                ),
+            ),
+            ("pos", v3(0.0, 0.0, 0.15)),
+        ],
+    );
+    b.p.comp_mut(chassis).unwrap().material = Some("al_6061_t6".into());
+    b.set_geom(chassis, chassis_asset());
     let vdc = b.add("el_vsource", "Vdc", 60.0, 60.0, &[("dc", n(48.0))]);
     let gnd = b.add("el_ground", "GND", 60.0, 200.0, &[]);
     b.con(vdc, "n", gnd, "p");

@@ -58,6 +58,7 @@ mod scene_baseline;
 mod sensor_view;
 mod subasm;
 mod tables_window;
+mod test_library;
 mod theme;
 mod thermal_view;
 mod timing_view;
@@ -676,6 +677,7 @@ pub struct OmpApp {
     /// count of unread error messages on the active tab while the Run Log drawer is minimized
     unseen_err_msgs: usize,
     examples: ExampleBrowser,
+    tests: test_library::TestBrowser,
     /// component documentation dialog
     doc_kind: Option<&'static str>,
     /// user manual window: open, selected section (or component reference)
@@ -832,11 +834,12 @@ impl OmpApp {
         let mut app = OmpApp {
             docs: vec![doc],
             active: 0,
-            // OMP_HOME=start|recent|examples (or OMP_EXAMPLES): start on that home page (scripted checks)
+            // OMP_HOME=start|recent|examples|tests (or OMP_EXAMPLES): start on that home page (scripted checks)
             home: std::env::var("OMP_HOME").is_ok() || std::env::var("OMP_EXAMPLES").is_ok(),
             home_tab: match std::env::var("OMP_HOME").as_deref() {
                 Ok("recent") => home::HomeTab::Recent,
                 Ok("examples") => home::HomeTab::Examples,
+                Ok("tests") => home::HomeTab::Tests,
                 _ if std::env::var("OMP_EXAMPLES").is_ok() => home::HomeTab::Examples,
                 _ => home::HomeTab::Start,
             },
@@ -870,6 +873,7 @@ impl OmpApp {
             bottom: BottomTab::Messages,
             msgs_seen: (0, 0, None),
             unseen_err_msgs: 0,
+            tests: Default::default(),
             examples: ExampleBrowser {
                 filter: String::new(),
                 physics: None,
@@ -1710,10 +1714,15 @@ impl OmpApp {
     fn open_example(&mut self, i: usize) {
         let demos = omp::demos::demos();
         if let Some(d) = demos.get(i) {
-            let mut doc = Doc::loaded((d.build)(), None);
-            doc.fresh = false;
-            self.add_doc(doc, true);
+            self.open_library_model((d.build)());
         }
+    }
+
+    /// Opens a model of the built-in libraries (no file of its own) in a new tab.
+    fn open_library_model(&mut self, p: Project) {
+        let mut doc = Doc::loaded(p, None);
+        doc.fresh = false;
+        self.add_doc(doc, true);
     }
 
     fn add_recent(&mut self, p: &Path) {

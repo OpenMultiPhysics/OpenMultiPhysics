@@ -8,20 +8,22 @@ use omp_core::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective,
 /// f_sw,AFE = 16 kHz, L_conv = 0.60 mH, L_grid = 0.25 mH, C_filt = 15 uF, R_damp = 1.2 Ohm, L_dab = 10 uH):
 /// - LCL resonance: f_res = 1/(2*pi*sqrt(L_par * C_filt)) = 3.09 kHz (L_par = 0.176 mH), well above alpha_c = 400 Hz
 ///   and well below f_sw,min = 10 kHz.
-/// - Grid RMS phase current: I_ac = P_in / (sqrt(3) * 480) ~ 91.5 A rms (129.4 A peak), with ~98.57% overall efficiency,
+/// - Grid RMS phase current: I_ac = P_in / (sqrt(3) * 480) ~ 91.5 A rms (129.4 A peak), with ~98.56 % overall efficiency,
 ///   ~0.71% IEEE 519 AC current THD over [0.03, 0.08] s (3 full 60 Hz cycles), and < 0.05 V output voltage error.
 /// - DAB power-transfer law: I2 = n*V1*D*(1 - D)/(2*f_dab*L_dab) gives D ~ 0.049 (phase shift ~ 8.9 deg) at 800 V / 93.75 A.
 ///   Full 75 kW spans 400-1000 V across 380-500 VAC; the 150 V single-phase-shift corner is derated to 45 kW / 300 A
 ///   with an adaptive 600 V DC link at 380 VAC to stay within the 1200 A SiC module peak-current rating.
-/// - Efficiency is P_out / (P_grid + P_sw) with P_sw the switching losses of AFE, HB1 and HB2 (nominal: ~98.3 %, P_sw ~ 0.20 kW).
-/// - Bayesian optimization (28 evals, GP Matern-5/2 EHVI): before the switching term the Pareto front was 98.20-98.75 % efficiency
-///   vs AC grid current THD 0.30-0.79 %; re-run for the front with switching loss.
+/// - Efficiency is P_out / P_grid; the circuit model draws the switching losses of AFE, HB1 and HB2 from the DC link, so
+///   they are part of P_grid (nominal: 98.56 %, switching losses ~0.20 kW of the 1.10 kW total).
+/// - Bayesian optimization (28 evals, GP Matern-5/2 EHVI): front from 98.16 % at 0.29 % THD to 98.76 % at 0.79 % THD.
 pub fn build() -> Project {
     let mut b = B::new(
         "EV fast charger (75 kW DAB) - efficiency versus AC harmonics (Pareto)",
-        "Power stage of a 75 kW EV DC fast charger spanning 380–500 VAC (3-phase, 60 Hz) grid input and 150–1000 V (up to 800 A rated) DC output: 3-phase grid → passively damped LCL harmonic filter → 1200 V / 360 A SiC active front-end (AFE) rectifier → 760–900 V DC link → isolated 20 kHz dual active bridge (DAB) with 1200 V / 1200 A SiC MOSFET modules → regulated DC output.\n\n\
-Bayesian multi-objective optimization (GP Matérn-5/2 EHVI) sweeps AFE switching frequency [f_sw_afe] in [10, 30] kHz, converter-side inductor [l_conv] in [0.30, 1.20] mH, LCL damping resistor [r_damp] in [0.4, 3.5] Ω, DC-link voltage [v_dc] in [760, 900] V, and DAB series inductance [l_dab] in [9, 18] µH to trace the Pareto front between maximizing converter efficiency P_out / (P_grid + P_sw) (steady-state [0.03, 0.08] s; P_sw = the AFE, HB1 and HB2 switching losses, which the circuit model does not draw from the grid) and minimizing AC grid current THD (IEEE 519, 3 full 60 Hz cycles), subject to THD ≤ 5 %, |V_out − V_ref| ≤ 2 V, and linear AFE modulation. Three further cases (kept inactive, because an optimization runs once per active case and would also vary [v_dc] of the 600 V corner) check the 380 VAC → 400 V / 187.5 A (75 kW), 500 VAC → 1000 V / 75 A (75 kW), and 380 VAC → 150 V / 300 A (45 kW derated low-voltage corner with 600 V adaptive DC link to keep single-phase-shift peak current within 1200 A) envelope points: activate them in Case Setup and run them as plain transient runs (≈ 10 s each; final output power 75.0 kW at 400 V and at 1000 V, 45.0 kW at 150 V).\n\n\
-Measured reference (480 VAC → 800 V / 93.75 A, 16 kHz, 0.60 mH / 1.2 Ω, 10 µH): LCL resonance f_res = 3.09 kHz, efficiency ≈ 98.57 % from the grid power alone and ≈ 98.3 % including the ≈ 0.20 kW switching loss (AFE 100 W, HB1 48 W, HB2 51 W; 75 kW output), AC grid current THD ≈ 0.71 %, output voltage error < 0.05 V. A Bayesian optimization run before the switching term was added recovered a Pareto front of 98.20–98.75 % efficiency and 0.30–0.79 % AC current THD (well inside IEEE 519 ≤ 5 %); with the switching loss in the denominator the efficiency axis shifts down by roughly 0.2–0.3 points and, since a higher AFE frequency now costs efficiency, the optimum moves towards lower [f_sw_afe] (re-run to read the new front).",
+        "How much AC current distortion must a 75 kW EV DC fast charger accept to gain efficiency? The map is its power stage from the 3-phase grid to the DC output, and Bayesian multi-objective optimization (GP Matérn-5/2 EHVI, 28 evaluations) traces the front between the two.\n\n\
+Model: 380–500 VAC / 60 Hz grid → passively damped LCL filter → 1200 V / 360 A SiC active front end (AFE) → 760–900 V DC link → isolated 20 kHz dual active bridge (DAB) with 1200 V / 1200 A SiC MOSFET modules → regulated DC output of 150–1000 V (800 A rated).\n\n\
+Design variables: AFE switching frequency [f_sw_afe] 10–30 kHz, converter-side inductor [l_conv] 0.30–1.20 mH, damping resistor [r_damp] 0.4–3.5 Ω, DC-link voltage [v_dc] 760–900 V, DAB series inductance [l_dab] 9–18 µH. Objectives: efficiency P_out / P_grid over [0.03, 0.08] s (the switching losses are drawn from the DC link, so they are part of P_grid) and grid current THD over 3 full 60 Hz cycles. Constraints: THD ≤ 5 % (IEEE 519), |V_out − V_ref| ≤ 2 V, linear AFE modulation.\n\n\
+Cases: nominal 480 VAC → 800 V / 93.75 A (75 kW). Three inactive cases check the envelope (380 VAC → 400 V / 187.5 A, 500 VAC → 1000 V / 75 A, and 380 VAC → 150 V / 300 A derated to 45 kW with a 600 V DC link); they are inactive because an optimization runs once per active case. Activate them in Case Setup for plain transient runs (≈ 10 s each).\n\n\
+Checks at the nominal point: LCL resonance 3.09 kHz, efficiency 98.56 % (switching losses ≈ 0.20 kW: AFE 100 W, HB1 48 W, HB2 51 W), grid current THD 0.71 %, output voltage error < 0.05 V. The optimization front runs from 98.16 % at 0.29 % THD to 98.76 % at 0.79 % THD, mostly at the lowest switching frequency, 10 kHz.",
     );
 
     let dev_afe = ("mosfet", ch("Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)"));
@@ -233,11 +235,7 @@ Measured reference (480 VAC → 800 V / 93.75 A, 16 kHz, 0.60 mH / 1.2 Ω, 10 µ
 
     let p_out_expr = "mean(\"Iout.power (V·I to ground)\", 0.03, 0.08)";
     let p_grid_expr = "((at_time(\"GridA.energy delivered\", 0.08) - at_time(\"GridA.energy delivered\", 0.03)) + (at_time(\"GridB.energy delivered\", 0.08) - at_time(\"GridB.energy delivered\", 0.03)) + (at_time(\"GridC.energy delivered\", 0.08) - at_time(\"GridC.energy delivered\", 0.03))) / 0.05";
-    // the switching energies of AFE, HB1 and HB2 are not drawn from the circuit grid: the "(average)" channels are run averages,
-    // so the window mean is (t2·x(t2) − t1·x(t1)) / (t2 − t1)
-    let win = |chan: &str| format!("(0.08 * at_time(\"{chan}\", 0.08) - 0.03 * at_time(\"{chan}\", 0.03)) / 0.05");
-    let p_sw_expr = format!("{} + {} + {}", win("AFE.total switching loss (average)"), win("HB1.total switching loss (average)"), win("HB2.total switching loss (average)"));
-    let eff_expr = format!("100.0 * {p_out_expr} / ({p_grid_expr} + {p_sw_expr})");
+    let eff_expr = format!("100.0 * {p_out_expr} / ({p_grid_expr})");
     let thd_expr = "100.0 * thd(\"LgridA.current\", 60.0, 0.03)";
 
     b.p.opt = Some(OptSetup {

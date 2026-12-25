@@ -31,8 +31,38 @@ pub fn build() -> Project {
     let rad = b.add("th_radiation", "Radiation", 680.0, 400.0, &[("emissivity", n(0.85)), ("Tenv", f(FnSpec::Const { v: 293.15 }))]);
     let hotspot = b.add("point_probe", "HotspotProbe", 460.0, 210.0, &[("point", v3(0.0, 0.0, 0.0))]);
     let corner = b.add("point_probe", "CornerProbe", 580.0, 210.0, &[("point", v3(0.0, 0.0, 0.0))]);
-    let cam_mast = b.add("body", "IRCameraMast", 460.0, 480.0, &[("fixed", yes()), ("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.5)), ("pos", v3(0.075, 0.075, 0.30))]);
-    b.set_geom(cam_mast, box_asset("IRCameraMast", [0.0; 3], [0.02, 0.02, 0.02], [0.0; 3]));
+    // 2 cm camera head 0.30 m above the middle of the plate on an arm from a column beside it; arm and column stay
+    // outside the camera's view
+    let cam_mast = b.add(
+        "body",
+        "IRCameraMast",
+        460.0,
+        480.0,
+        &[
+            ("fixed", yes()),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(0.5)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(3.3e-5, 3.3e-5, 3.3e-5)),
+            ("pos", v3(0.075, 0.075, 0.30)),
+        ],
+    );
+    let bar = |center: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(center), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    b.set_geom(
+        cam_mast,
+        cad_union(
+            "IRCameraMast",
+            vec![
+                ("Camera head", bar([0.0; 3], [0.02, 0.02, 0.02])),
+                ("Arm", bar([-0.0875, 0.0, 0.010], [0.175, 0.012, 0.012])),
+                ("Column", bar([-0.175, 0.0, -0.170], [0.016, 0.016, 0.372])),
+                ("Foot", bar([-0.175, 0.0, -0.350], [0.045, 0.080, 0.008])),
+            ],
+        ),
+    );
+    // the resistor under the pad, pressed on by a clamp post; four posts carry the plate (drawn only)
+    let mount = b.add("body", "ResistorMount", 240.0, 440.0, &[("fixed", yes()), ("pos", v3(0.075, 0.075, 0.0))]);
+    import_step(&mut b, mount, "resistor_clamp_stand");
     let ir_cam = b.add(
         "sens_camera",
         "ThermalIRCam",

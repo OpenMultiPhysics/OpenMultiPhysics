@@ -42,11 +42,30 @@ use omp_core::materials::{MaterialAppearance, find_builtin_material};
 ///   (`SiC_Inverter.heat`, two-way case-temperature feedback into the SiC Foster junction model)
 ///   flow directly into `StatorCore`, cooled by the pumped water-glycol jacket loop, while
 ///   `SiC_BondWires` (Bayerer), `SiC_DieAttach` (SAC305 Norris–Landzberg), and
-///   `PinionBrgLife` (ISO 281 $L_{10m}$) quantify module and bearing durability.
+///   `PinionBrgLife` (ISO 281 $L_{10m}$) quantify module and bearing durability. The monitors skip the first 0.08 s
+///   (speed ramp and load step), so one repeat stands for 40 ms of steady cruising at 3000 rpm and 60 N·m, and count
+///   400 operating hours per year (a passenger car). The junction ripple there (1.8 K at the 200 Hz electrical
+///   frequency) does no harm; the thermal cycles of minutes that wear a module out need a drive-cycle input.
 pub fn build() -> Project {
     let mut b = B::new(
         "800 V SiC electric drive - IPM motor, 2-stage gearbox, cooling jacket, NVH and lifetime",
-        "Full multiphysics 800 V SiC electric traction drive (Transient study, 0.12 s, HHT): an 800 V DC bus feeds a 20 kHz switching three-phase 1200 V / 360 A SiC MOSFET inverter (0.5 µs dead time, SVPWM, Foster junction thermal network) driving an 8-pole interior permanent-magnet (IPM) traction motor (p = 4, R_s = 77 mΩ, L_d = 0.65 mH, L_q = 1.75 mH, ψ_f = 70 mWb) under MTPA + field-weakening FOC. The motor shaft (J = 0.025 kg·m²) drives a two-stage 9:1 gear reducer (stage 1: 19/57 teeth = 3:1 onto CounterShaft J = 0.04 kg·m²; stage 2: 20/60 teeth = 3:1 gearbox onto WheelShaft J = 0.80 kg·m², reflected total J = 0.0418 kg·m²) carrying a 540 N·m step road load (60 N·m at the motor pinion, 18.85 kW at 3000 rpm). A 3D pinion rotor body coupled to the pinion shaft is supported by two Hertzian deep-groove ball bearings (Z = 9, d = 12.7 mm, d_m = 65 mm) loaded by a live radial gear-mesh force driven from Stage1Gear input torque via MeshTorqueSens -> MeshForceMag -> MeshForceAct -> MeshRadialLoad (F_mesh = |T_1|/r_b with r_b = 25 mm, reaching 2.4 kN at 60 N·m, ~1.22 kN per bearing, outer-race ball-pass frequency 181 Hz at 3000 rpm, L10 ≈ 40 800 Mrev). Stator winding losses and live SiC inverter switching/conduction losses flow directly through the `heat` interfaces of IPM_Motor and SiC_Inverter into the coolant-coupled StatorCore thermal mass cooled by a pumped water jacket (cold plate + air radiator), with case temperature feeding back into the SiC Foster junction model and stator copper resistance. The cast housing is a 20 kg rigid body (with the 15 kg stator and the 8 kg inverter box welded to it) on four rubber mounts (4.2e5 N/m, 500 N·s/m each, 30 Hz bounce mode, ζ = 0.11) to the vehicle subframe; the bearings, the gearbox reaction and the motor stator torque act on it, and the Acoustics (WBM) analysis radiates the sound of the housing's own simulated 6-DOF motion (hybrid FE–WB, 30 mm elements) across 200–1200 Hz in 50 Hz steps to three 1 m NVH microphones (the rigid housing radiates through its rigid-body motion only), while three post-processing durability monitors evaluate SiC MOSFET bond-wire power cycling (Bayerer CIPS 2008), die-attach solder fatigue (SAC305 Norris–Landzberg), and ISO 281 modified bearing life L10m.",
+        "What does an 800 V SiC traction drive unit do on a standing start to 3000 rpm: how warm do the junctions get, \
+         how much sound comes off the housing on its rubber mounts, and what loads do the pinion bearings see? The 3D \
+         view shows the finned motor barrel, the pinion on its two bearings, the orange inverter box and the four \
+         mounts; the plots give speed, currents, junction temperatures, mount forces, sound pressure and life figures. \
+         Model: an 800 V DC bus feeds a 20 kHz switching SiC inverter (junction thermal network) and an 8-pole interior \
+         magnet motor under field-oriented control; a two-stage 9:1 gear train carries 540 N m at the wheels; the \
+         pinion rotor runs on two Hertzian ball bearings loaded by the gear mesh force; the cast housing with stator and \
+         inverter (47 kg with the rotor) sits on four rubber mounts, and a wave based acoustic model radiates its \
+         rigid-body motion from 200 to 1200 Hz to three microphones 1 m away. Losses heat the stator and a pumped \
+         water jacket removes the heat. \
+         Hand checks: 540 / 9 = 60 N m at the pinion, 18.85 kW at 3000 rpm; magnet voltage at 3000 rpm is 88 V peak of \
+         the 439 V available, so this point is limited by current during the run-up, not by voltage; ball-pass \
+         frequency 181 Hz; bounce mode 30 Hz. \
+         Results: speed 3001 rpm, inverter junctions at most 51 C, housing sound power 37 dB at the 200 Hz electrical \
+         frequency and below 30 dB above 350 Hz, bearing equivalent load 1.21 kN (L10 = 41 900 million revolutions). \
+         The life monitors count only 40 ms of steady cruising (junction ripple 1.8 K), so their long lives say that \
+         this ripple does no harm, not how long a module lasts over real drive cycles.",
     );
 
     b.note(
@@ -498,6 +517,8 @@ pub fn build() -> Project {
             ("v_class", n(1200.0)),
             ("d_wire", n(300.0)),
             ("gate", n(0.1)),
+            ("t_skip", n(0.08)),
+            ("op_hours_per_year", n(400.0)),
         ],
     );
     b.add(
@@ -514,6 +535,8 @@ pub fn build() -> Project {
             ("dt_ref", n(165.0)),
             ("f_ref", n(24.0)),
             ("tmax_ref", n(398.15)),
+            ("t_skip", n(0.08)),
+            ("op_hours_per_year", n(400.0)),
         ],
     );
     b.add(
@@ -524,7 +547,8 @@ pub fn build() -> Project {
         &[
             ("meas", txt("DriveEndBrg | radial force Fr")),
             ("speed_meas", txt("DriveEndBrg | speed (rpm)")),
-            ("t_skip", n(0.02)),
+            ("t_skip", n(0.08)),
+            ("op_hours_per_year", n(400.0)),
             ("type", ch("Ball (deep groove, angular contact)")),
             ("c_dyn", n(42000.0)),
             ("life_mod", ch("Modified L10m (a1 · a_life)")),
@@ -532,6 +556,8 @@ pub fn build() -> Project {
             ("a_life", n(1.0)),
         ],
     );
+
+    b.p.cases.cases = vec![Case::new("Standing start to 3000 rpm, 540 N m at the wheels")];
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

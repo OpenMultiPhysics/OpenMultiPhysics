@@ -1,0 +1,529 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      -512
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    },
+    "name": "S1"
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     146.0,
+     0.002
+    ],
+    "through": [
+     123.889,
+     69.174
+    ],
+    "end": [
+     73.294,
+     108.994
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     73.294,
+     108.994
+    ],
+    "through": [
+     25.869,
+     117.263
+    ],
+    "end": [
+     0.001,
+     116.0
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     0.001,
+     116.0
+    ],
+    "through": [
+     -25.871,
+     117.263
+    ],
+    "end": [
+     -73.297,
+     108.993
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -73.297,
+     108.993
+    ],
+    "through": [
+     -123.891,
+     69.171
+    ],
+    "end": [
+     -146.0,
+     -0.002
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -146.0,
+     -0.002
+    ],
+    "through": [
+     -123.889,
+     -69.174
+    ],
+    "end": [
+     -73.294,
+     -108.994
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -73.294,
+     -108.994
+    ],
+    "through": [
+     -25.869,
+     -117.263
+    ],
+    "end": [
+     -0.001,
+     -116.0
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -0.001,
+     -116.0
+    ],
+    "through": [
+     25.871,
+     -117.263
+    ],
+    "end": [
+     73.297,
+     -108.993
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     73.297,
+     -108.993
+    ],
+    "through": [
+     123.891,
+     -69.171
+    ],
+    "end": [
+     146.0,
+     0.002
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S1",
+    "distance": 102,
+    "name": "Housing and side plate",
+    "operation": "new",
+    "body_name": "RotaryHousing"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      -490
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    },
+    "name": "S2"
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     120.0,
+     0.0
+    ],
+    "through": [
+     102.748,
+     54.04
+    ],
+    "end": [
+     63.64,
+     84.853
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     63.64,
+     84.853
+    ],
+    "through": [
+     26.324,
+     91.267
+    ],
+    "end": [
+     0.0,
+     90.0
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     0.0,
+     90.0
+    ],
+    "through": [
+     -26.324,
+     91.267
+    ],
+    "end": [
+     -63.64,
+     84.853
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -63.64,
+     84.853
+    ],
+    "through": [
+     -102.748,
+     54.04
+    ],
+    "end": [
+     -120.0,
+     0.0
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -120.0,
+     0.0
+    ],
+    "through": [
+     -102.748,
+     -54.04
+    ],
+    "end": [
+     -63.64,
+     -84.853
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -63.64,
+     -84.853
+    ],
+    "through": [
+     -26.324,
+     -91.267
+    ],
+    "end": [
+     -0.0,
+     -90.0
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     -0.0,
+     -90.0
+    ],
+    "through": [
+     26.324,
+     -91.267
+    ],
+    "end": [
+     63.64,
+     -84.853
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     63.64,
+     -84.853
+    ],
+    "through": [
+     102.748,
+     -54.04
+    ],
+    "end": [
+     120.0,
+     0.0
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S2",
+    "distance": 82,
+    "name": "Trochoid bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 36,
+    "height": 17,
+    "base": [
+     0,
+     0,
+     -491
+    ],
+    "axis": "Z",
+    "name": "Main bearing boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 75,
+    "base": [
+     0,
+     0,
+     -475
+    ],
+    "axis": "Z",
+    "name": "Eccentric shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 40,
+    "base": [
+     0,
+     0,
+     -462
+    ],
+    "axis": "Z",
+    "name": "Eccentric",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 9,
+    "base": [
+     0,
+     0,
+     -475
+    ],
+    "axis": "Z",
+    "name": "Stationary gear",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     113.318,
+     61.607,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     26.096,
+     104.265,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     -26.097,
+     104.265,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     -113.32,
+     61.605,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     -113.318,
+     -61.607,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 5",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     -26.096,
+     -104.265,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 6",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     26.097,
+     -104.265,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 7",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 7,
+    "base": [
+     113.32,
+     -61.605,
+     -410
+    ],
+    "axis": "Z",
+    "name": "Housing bolt 8",
+    "operation": "join"
+   }
+  }
+ ]
+}

@@ -119,8 +119,12 @@ pub mod cad_designs;
 pub mod cad_kit;
 /// Tidy model-map layout of the examples.
 pub mod layout;
+/// CAD parts imported from STEP files.
+pub mod parts;
 /// Common imports shared by example models.
 pub(crate) mod prelude;
+/// Models of the integration tests.
+pub mod test_models;
 /// Acoustics (WBM) examples and their helpers.
 pub mod wbm;
 /// Flow layout engine of the example maps (lanes, sizes, line routing).

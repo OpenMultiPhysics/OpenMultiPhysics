@@ -1,0 +1,131 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      -10,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      1,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Collet hex sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      17.0,
+      0.0
+     ],
+     [
+      8.5,
+      14.7224
+     ],
+     [
+      -8.5,
+      14.7224
+     ],
+     [
+      -17.0,
+      0.0
+     ],
+     [
+      -8.5,
+      -14.7224
+     ],
+     [
+      8.5,
+      -14.7224
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 13,
+    "operation": "new",
+    "name": "Collet hex"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 17,
+    "height": 5,
+    "base": [
+     3,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Collar"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 14,
+    "base": [
+     8,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Drive spigot"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 11,
+    "base": [
+     -11,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "cut",
+    "name": "Rod bore"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 5,
+    "base": [
+     -4,
+     0,
+     12
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Set screw"
+   }
+  }
+ ]
+}

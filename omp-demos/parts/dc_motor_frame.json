@@ -1,0 +1,275 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 70,
+    "height": 140,
+    "base": [
+     0,
+     0,
+     -75
+    ],
+    "axis": "Z",
+    "name": "Yoke",
+    "operation": "new",
+    "body_name": "DcMotorFrame"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 77,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     -52
+    ],
+    "axis": "Z",
+    "name": "Cooling rib 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 77,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     -28
+    ],
+    "axis": "Z",
+    "name": "Cooling rib 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 77,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Cooling rib 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 77,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     20
+    ],
+    "axis": "Z",
+    "name": "Cooling rib 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 77,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     44
+    ],
+    "axis": "Z",
+    "name": "Cooling rib 5",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 78,
+    "height": 18,
+    "base": [
+     0,
+     0,
+     60
+    ],
+    "axis": "Z",
+    "name": "Drive end bell",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 64,
+    "height": 18,
+    "base": [
+     0,
+     0,
+     -92
+    ],
+    "axis": "Z",
+    "name": "Commutator end bell",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 9,
+    "base": [
+     0,
+     0,
+     -100
+    ],
+    "axis": "Z",
+    "name": "Brush cover",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 12,
+    "base": [
+     0,
+     0,
+     77
+    ],
+    "axis": "Z",
+    "name": "Bearing boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 42,
+    "base": [
+     0,
+     0,
+     88
+    ],
+    "axis": "Z",
+    "name": "Output shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 180,
+    "width": 180,
+    "height": 11,
+    "center": [
+     0,
+     0,
+     69
+    ],
+    "name": "Mounting flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 40,
+    "base": [
+     -72,
+     -72,
+     50
+    ],
+    "axis": "Z",
+    "name": "Flange hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 40,
+    "base": [
+     72,
+     -72,
+     50
+    ],
+    "axis": "Z",
+    "name": "Flange hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 40,
+    "base": [
+     -72,
+     72,
+     50
+    ],
+    "axis": "Z",
+    "name": "Flange hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 40,
+    "base": [
+     72,
+     72,
+     50
+    ],
+    "axis": "Z",
+    "name": "Flange hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 56,
+    "height": 60,
+    "center": [
+     80,
+     0,
+     -20
+    ],
+    "name": "Terminal box",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 14,
+    "base": [
+     94,
+     0,
+     -20
+    ],
+    "axis": "X",
+    "name": "Cable gland",
+    "operation": "join"
+   }
+  }
+ ]
+}

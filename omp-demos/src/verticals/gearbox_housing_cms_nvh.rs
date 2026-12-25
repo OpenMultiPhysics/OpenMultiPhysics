@@ -1,13 +1,16 @@
-//! Helical gearbox housing with Craig-Bampton modal reduction (CMS) and NVH whine setup:
-//! motor drives a 23:71 helical gear stage (`beta = 15 deg`, `mn = 3 mm`, `b = 25 mm`) whose
-//! reaction torque loads a 3D gearbox housing coupled via RBE2 to a Craig-Bampton reduced
-//! flexible Reissner-shell housing wall (`reduce = true`, `n_modes = 8`), ready for post-run
-//! `gear_nvh` Campbell whine analysis.
+//! Helical gearbox bolted to a mounting panel: a motor drives a 23:71 helical stage (`beta = 15 deg`, `mn = 3 mm`,
+//! `b = 25 mm`), the rigid casing carries the reaction torque and a mesh-force ripple at the gear mesh frequency,
+//! four foot bolts (`fe_rbe2`) hold it on a Craig-Bampton reduced Reissner-shell panel clamped to a frame on two
+//! sides (`reduce = true`, `n_modes = 8`), and a wave based acoustic analysis radiates the casing motion.
 //!
-//! Note on element formulation: Chrono::Modal (`ChModalAssembly`) now supports both 6-DOF
-//! nodal frames (Euler/IGA/Timoshenko beams and Reissner 4-node shells) and 3-DOF solid
-//! elements (`fe_solid`); this showcase uses a thin `fe_shell` (`Reissner shell (4-node)`)
-//! housing sidewall tied to the 3D rigid `HousingBody` via `fe_rbe2`.
+//! Excitation: the gear stage reports a peak-to-peak transmission error of 0.35 um and a mean mesh stiffness of
+//! 4.18e8 N/m, so the ripple is F = k e_pp / 2 = 73 N, applied as a shaking force on the casing (in a rigid casing
+//! the reactions of the two bearing pairs partly cancel, so this is an upper estimate) and as F r_p2 = 8.1 N m on
+//! the output torque. The mean static transmission error, 1.4 um, is the 599 N normal tooth force over the stiffness.
+//!
+//! Plate frequency scale of the free panel strip (clamped-clamped, L = 0.46 m): f1 = 22.4 sqrt(D / (rho h)) /
+//! (2 pi L^2) = 315 Hz for 12 mm and 184 Hz for 7 mm (Leissa, Vibration of Plates, 1969), lower with the 18 kg casing
+//! on it, so the 1150 Hz tone is far above the mounting resonance.
 use crate::prelude::*;
 use omp_core::geom::RegionTag;
 use omp_core::geom::convert::rect_edge_interfaces;
@@ -58,11 +61,19 @@ fn housing_asset() -> GeometryAsset {
         }
     }
 
-    // Perimeter machined bolted mounting flange with 4 corner bolt bosses
-    add("MountingFlange", "machined_flange_steel", GeomOp::Box { center: pv3([0.0, 0.0, -0.102]), size: pv3([0.28, 0.34, 0.020]), rot_deg: pv3([0.0; 3]) });
+    // Bolted split-line flange with 4 corner bolt bosses
+    add("SplitLineFlange", "machined_flange_steel", GeomOp::Box { center: pv3([0.0, 0.0, -0.102]), size: pv3([0.28, 0.34, 0.020]), rot_deg: pv3([0.0; 3]) });
     for &sx in &[-0.125_f64, 0.125_f64] {
         for &sy in &[-0.155_f64, 0.155_f64] {
             add("FlangeBoltBoss", "machined_flange_steel", GeomOp::Cylinder { a: pv3([sx, sy, -0.112]), b: pv3([sx, sy, -0.084]), radius: pnum(0.016) });
+        }
+    }
+
+    // Mounting feet under the sump with the four bolts that hold the casing on the panel
+    for &sx in &[-0.09_f64, 0.09] {
+        add("MountingFoot", "machined_flange_steel", GeomOp::Box { center: pv3([sx, 0.0, -0.1875]), size: pv3([0.05, 0.36, 0.015]), rot_deg: pv3([0.0; 3]) });
+        for &sy in &[-0.165_f64, 0.165] {
+            add("FootBolt", "carburized_gear_steel", GeomOp::Cylinder { a: pv3([sx, sy, -0.195]), b: pv3([sx, sy, -0.168]), radius: pnum(0.014) });
         }
     }
 
@@ -92,41 +103,27 @@ fn housing_asset() -> GeometryAsset {
 }
 
 pub fn build() -> Project {
+    // mesh excitation from the gear stage's own transmission error and mesh stiffness
+    let f_mesh = 0.5 * 4.18e8 * 0.35e-6; // 73 N
+    let r_p2 = 0.1102;
     let mut b = B::new(
-        "Gearbox housing CMS reduction and helical whine NVH",
-        "Coupled powertrain, flexible housing support and radiated gear whine of a helical gearbox at its 3000 rpm operating point. \
-         An input motor reaches 3000 rpm (314.16 rad/s) within 50 ms and drives a 23:71 helical gear stage (`HelicalStage`, ratio = \
-         -23/71 = -0.3239, 15 deg helix angle, m_n = 3 mm, b = 25 mm) against a -60 N m load torque. The mean gearbox reaction torque \
-         (-79.4 N m about x) loads the multi-feature cast-aluminum housing body (`HousingBody`: finned casing ribs, stepped input/output \
-         bearing bosses, perimeter mounting flange, oil sump pan, and inspection cover), rigidly coupled (`fe_rbe2`) to the bearing edge \
-         of a Craig-Bampton reduced flexible housing wall (`HousingShellCMS`: Reissner 4-node shell, 0.36 x 0.28 m, thickness \
-         parameterized by `h_shell`, E = 71 GPa, nu = 0.33, rho = 2740 kg/m^3, `reduce = true`, `reduction = Craig-Bampton`, \
-         `n_modes = 8`, mount edge clamped). Gear-mesh excitation: the output torque carries a transmission-error ripple of 5 % of \
-         the load, 3 N m at the mesh frequency f_mesh = z1 * omega1 / (2*pi) = 23 * 3000 / 60 = 1150.0 Hz (the sinusoid is part of the \
-         `OutputLoad` torque), which the gear stage passes to the housing as a reaction torque ripple, and the matching tooth-force \
-         ripple F = 3 N m / r_p2 = 3 / 0.1102 m = 27.2 N acts on the housing through the bearings (`BearingForce`). The Acoustics (WBM) analysis is wired to \
-         the `HousingBody` (its real casing geometry, rigid-body surface velocity (v + omega x r).n), Fourier transforms the housing \
-         motion over 0.1 ... 0.3 s with a Hann window (the 50 ms run-up is skipped; 0.2 s = 230 mesh periods, 5 Hz resolution) and \
-         computes SPL at four microphones 1 m from the housing centre and the radiated sound power at 900 ... 1400 Hz in 50 Hz steps \
-         (hybrid FE-WB method, 40 mm elements), so the whine line at 1150 Hz is on the analysis grid. \
-         Two parametric cases compare Case 0 (12 mm baseline cast housing wall, shell mass 3.31 kg) against Case 1 (7 mm lightweight \
-         thin-wall housing wall, shell mass 1.93 kg, 5.04x higher bending compliance since D = E*h^3 / (12*(1 - nu^2))). \
-         Analytic checks: output shaft speed reaches -23/71 * 314.16 = -101.77 rad/s (-971.8 rpm); f_mesh = 1150.0 Hz; the pitch radii \
-         are r_p1 = z1 * m_n / (2 cos beta) = 35.7 mm and r_p2 = 110.2 mm, so the mean tooth force is T_in / r_p1 = 19.4 N m / 35.7 mm = \
-         544 N and the 5 % ripple is 27 N. Leissa (1969) cantilever plate first bending frequency f1 = 0.56 / L^2 * sqrt(D / (rho*h)) \
-         gives 80.7 Hz (D = 11.47 kN*m, 1x GMF crossing at 211 rpm) for h = 12 mm and 47.1 Hz (D = 2.28 kN*m) for h = 7 mm, so the \
-         1150 Hz whine line lies far above the first plate mode and the housing moves mass-controlled: v = F / (m * omega_mesh) = \
-         27.2 N / (18 kg * 7226 rad/s) = 0.21 mm/s. The monopole / baffled-panel estimate p_rms = rho0 * c * sigma * v_rms * S / (2*pi*r) \
-         (S = 0.1008 m^2, rho0 = 1.225 kg/m^3, c = 343 m/s, r = 1 m, sigma = 1) gives 6.74 mPa (SPL = 50.6 dB re 20 uPa) per 1 mm/s rms, \
-         about 36 dB for 0.21 mm/s as a lower bound for the translation; the 12 mm baseline case reports 39 to 52 dB at 1150 Hz at the \
-         four microphones (the swinging, rolling housing on its flexible wall radiates more than the pure translation), and every other \
-         frequency of the grid is more than 60 dB lower, i.e. only the whine line radiates. Only the rigid-body motion of the casing \
-         radiates (an FE shell cannot be wired as a radiator, only a rigid body or an FE solid part), so panel flexure of the ribbed \
-         casing walls is not included and the levels are a lower bound for a real housing; the critical coincidence frequency \
-         f_c = c^2/(2*pi*h) * sqrt(12*rho*(1-nu^2)/E) = 1002 Hz at h = 12 mm and 1718 Hz at h = 7 mm marks where such panel radiation \
-         would become efficient. The gear stage also reports its own `gear_nvh` whine estimate (Campbell curves over pinion speed). \
-         `HousingVibrationIMU` records 3-axis bearing-housing acceleration alongside `HousingProbe` and \
-         `ShellEdgeProbe`.",
+        "Gearbox whine on a bolted mounting panel: CMS reduction and radiated sound",
+        "How loud is the mesh whine of a helical gearbox at 3000 rpm, how much force does it put into the machine frame, \
+         and does a thinner mounting panel help? The 3D view shows the finned casing bolted by its feet to an aluminium \
+         panel that is clamped to the frame on two sides; the run gives the casing motion, the frame forces and the sound \
+         pressure at four microphones, for a 12 mm and a 7 mm panel. \
+         Model: a motor runs up to 3000 rpm in 0.15 s and drives a 23:71 helical stage (helix 15 deg, module 3 mm, face \
+         width 25 mm) against 60 N m. The casing (18 kg, rigid) takes the gear reaction torque and a 73 N mesh-force \
+         ripple at 23 x 50 Hz = 1150 Hz, an upper estimate from a transmission error of 0.35 um peak to peak and the mesh \
+         stiffness. The panel is a shell model reduced by Craig-Bampton (8 modes) and tied to the four foot bolts; the \
+         acoustic analysis radiates the motion of the casing only (the panel and the flexing of casing walls are not \
+         radiators), from 0.2 to 0.4 s. \
+         Hand checks: output speed -23/71 x 314.16 = -101.8 rad/s (-972 rpm); mean tooth force 19.4 N m / 35.7 mm = \
+         544 N; a free 18 kg casing would move at F / (m w) = 0.56 mm/s. \
+         Results at 1150 Hz: sound power 65.5 dB with the 12 mm panel and 69.5 dB with the 7 mm panel (60 and 65 dB at \
+         the loudest microphone, on the force axis, 1 m away); net force into the frame 82 N and 70 N. The thinner \
+         panel passes less force to the frame but lets the casing move and radiate more. The gear stage also plots its \
+         own whine estimate over pinion speed.",
     );
 
     b.add_pbr_material(
@@ -148,9 +145,9 @@ pub fn build() -> Project {
         MaterialAppearance { color: [196, 202, 210, 255], metallic: 0.94, roughness: 0.18, ..Default::default() },
     );
     b.add_pbr_material(
-        "abs",
+        "al_6061_t6",
         "acoustic_panel_slate",
-        "Acoustic Damped Slate Shell Panel",
+        "Aluminium Mounting Panel",
         MaterialAppearance { color: [68, 76, 88, 255], metallic: 0.18, roughness: 0.62, ..Default::default() },
     );
 
@@ -161,7 +158,7 @@ pub fn build() -> Project {
         "DriveMotor",
         160.0,
         140.0,
-        &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.05, y1: 314.15927 }))],
+        &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.15, y1: 314.15927 }))],
     );
     let sin = b.add("shaft", "InputShaft", 300.0, 80.0, &[("inertia", n(0.015))]);
     let gb = b.add(
@@ -180,8 +177,9 @@ pub fn build() -> Project {
         ],
     );
     let sout = b.add("shaft", "OutputShaft", 620.0, 80.0, &[("inertia", n(0.45))]);
-    // load torque -60 N m with the 5 % transmission-error ripple at the mesh frequency (23 * 3000 / 60 = 1150 Hz)
-    let drag = b.add("torque_source", "OutputLoad", 780.0, 80.0, &[("torque", f(FnSpec::Sine { amp: 3.0, freq: 1150.0, phase: 0.0, offset: -60.0 }))]);
+    // load torque -60 N m with the mesh ripple at 23 * 3000 / 60 = 1150 Hz
+    let ripple = FnSpec::Sine { amp: f_mesh * r_p2, freq: 1150.0, phase: 0.0, offset: -60.0 };
+    let drag = b.add("torque_source", "OutputLoad", 780.0, 80.0, &[("torque", f(ripple))]);
 
     // Multi-feature 3D cast-aluminum gearbox housing carrying the helical gear reaction torque
     let housing = b.add(
@@ -200,15 +198,29 @@ pub fn build() -> Project {
     b.set_geom(housing, housing_asset());
     b.p.comp_mut(housing).unwrap().material = Some("cast_al_housing".into());
 
-    // Craig-Bampton reduced flexible housing sidewall (Reissner 4-node shell, 6-DOF nodes required by Chrono::Modal)
-    let mut ifaces = rect_edge_interfaces(
-        [0.18, 0.14],
-        [0.36, 0.28],
-        0.0,
-        ["mount_edge", "bearing_edge", "side_y0", "side_y1"],
-        Some(Domain::Mech),
+    // Craig-Bampton reduced mounting panel under the casing (Reissner 4-node shell, 6-DOF nodes required by
+    // Chrono::Modal): the two clamped frame edges and the four bolt points are its boundary nodes
+    let (center, size, z_panel) = ([0.36, 0.14], [0.44, 0.46], -0.201);
+    let edges = rect_edge_interfaces(center, size, z_panel, ["x0", "x1", "y0", "y1"], Some(Domain::Mech));
+    let mut frame = edges[2].clone();
+    frame.name = "mount_edge".into();
+    frame.selectors.extend(edges[3].selectors.clone());
+    let bolts = GeomInterfaceDef {
+        name: "bolt_points".into(),
+        entity_kind: GeomEntityKind::Point,
+        selectors: [[-0.09, -0.165], [-0.09, 0.165], [0.09, -0.165], [0.09, 0.165]]
+            .map(|[x, y]| GeomSelector::Nearest { point: [center[0] + x, center[1] + y, z_panel] })
+            .to_vec(),
+        surface_only: true,
+        frame_axis: None,
+        default_domain: Some(Domain::Mech),
+    };
+    let mut panel = shell_asset(
+        vec![geom_union(GeomOp::Rect { center: pv2(center), size: pv2(size), angle_deg: pnum(0.0) })],
+        vec![frame, bolts],
+        0.055,
     );
-    ifaces.truncate(2); // Keep only bolted mount_edge and RBE2 bearing_edge as CMS boundary DOFs
+    panel.plane.origin = [0.0, 0.0, z_panel];
     let shell = b.add(
         "fe_shell",
         "HousingShellCMS",
@@ -227,14 +239,7 @@ pub fn build() -> Project {
             ("gravity", no()),
         ],
     );
-    b.set_geom(
-        shell,
-        shell_asset(
-            vec![geom_union(GeomOp::Rect { center: pv2([0.18, 0.14]), size: pv2([0.36, 0.28]), angle_deg: pnum(0.0) })],
-            ifaces,
-            0.045,
-        ),
-    );
+    b.set_geom(shell, panel);
     b.p.comp_mut(shell).unwrap().material = Some("acoustic_panel_slate".into());
     b.fix(shell, "mount_edge", 880.0, 320.0);
 
@@ -253,21 +258,21 @@ pub fn build() -> Project {
             ("f_min", n(900.0)),
             ("f_max", n(1400.0)),
             ("n_freq", i(11)),
-            ("t_from", n(0.1)),
+            ("t_from", n(0.2)),
             ("window", ch("Hann")),
             ("mics", txt("1.36 0.14 0; 0.36 1.14 0; 0.36 0.14 1; -0.64 0.14 0")),
             ("h", n(0.04)),
             ("patches", i(4)),
         ],
     );
-    // tooth-force ripple through the bearings: dT / r_p2 = 3 N m / 0.1102 m = 27.2 N at the mesh frequency
+    // mesh-force ripple on the casing at the mesh frequency
     let bearing_force = b.add(
         "force",
         "BearingForce",
         310.0,
         320.0,
         &[
-            ("dir", v3(0.0, 0.0, 27.2)),
+            ("dir", v3(0.0, 0.0, f_mesh)),
             ("fn", f(FnSpec::Sine { amp: 1.0, freq: 1150.0, phase: 0.0, offset: 0.0 })),
             ("point", v3(0.36, 0.14, 0.0)),
         ],
@@ -281,25 +286,22 @@ pub fn build() -> Project {
     b.con(gb, "housing", housing, "frame");
     b.con(drag, "out", sout, "shaft");
     b.con(rbe, "ref", housing, "frame");
-    b.con(rbe, "nodes", shell, "bearing_edge");
+    b.con(rbe, "nodes", shell, "bolt_points");
     b.con(housing_imu, "body", housing, "frame");
     b.con(housing_probe, "at", housing, "frame");
-    b.con(edge_probe, "at", shell, "bearing_edge");
+    b.con(edge_probe, "at", shell, "bolt_points");
 
-    b.p.cases.cases = vec![
-        Case::new("12 mm Baseline Cast Housing"),
-        Case { name: "7 mm Lightweight Thin-Wall Housing".into(), active: false },
-    ];
+    b.p.cases.cases = vec![Case::new("12 mm mounting panel"), Case::new("7 mm mounting panel")];
     b.p.cases.params = vec![CaseParam {
         name: "h_shell".into(),
         unit: "m".into(),
-        description: "Craig-Bampton flexible housing wall shell thickness".into(),
+        description: "Mounting panel thickness".into(),
         values: vec![0.012, 0.007],
     }];
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 0.3;
+    s.t_end = 0.4;
     s.dt = 4e-5; // 25 steps per mesh period
     s.out_dt = 8e-5; // 10.9 samples per mesh period for the Fourier transform
     s.integrator = Integrator::Hht;

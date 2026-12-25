@@ -1,0 +1,95 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 400,
+    "width": 24,
+    "height": 24,
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "name": "Bar",
+    "operation": "new",
+    "body_name": "DriveArm"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 48,
+    "base": [
+     -200,
+     0,
+     -24
+    ],
+    "axis": "Z",
+    "name": "Hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 60,
+    "base": [
+     -200,
+     0,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Hub bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 8,
+    "width": 6,
+    "height": 60,
+    "center": [
+     -200,
+     13,
+     0
+    ],
+    "name": "Keyway",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 22,
+    "height": 36,
+    "base": [
+     180,
+     0,
+     -18
+    ],
+    "axis": "Z",
+    "name": "Tip boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 60,
+    "base": [
+     180,
+     0,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Tip bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

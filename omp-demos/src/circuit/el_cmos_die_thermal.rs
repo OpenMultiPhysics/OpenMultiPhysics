@@ -7,25 +7,39 @@ use omp_core::materials::MaterialAppearance;
 const ARRAY_N: f64 = 500.0;
 const MULT: f64 = 10.0 * ARRAY_N;
 
-/// Coupled 5-stage CMOS ring oscillator on a 3D FE silicon die cooled by a heatsink and 3D CFD airflow.
+/// CMOS ring oscillator with die self-heating: circuit, 3D FE die, thermal interface and CFD-cooled heatsink in one run,
+/// compressed in time.
 ///
-/// A tile of 500 identical five-stage 180 nm CMOS ring oscillators (`W_n = 10 um`, `W_p = 30 um` per finger,
-/// `C_L = 500 pF`, `V_DD = 2.5 V`) is simulated as one lumped ring (`mult = 5000`, `C_L = 250 nF`). One ring runs at
-/// `f_osc ~ 1.9 MHz` when cold, so `P_dyn ~ 5 * C_L * V_DD^2 * f_osc ~ 14.6 W` (measured Idd ~ 6 A, ~15 W)
-/// goes into the painted `hotspot` face of a `1.0 x 1.0 x 0.1 mm` silicon `fe_solid` die (`rho = 2330 kg/m^3`,
-/// `k = 148 W/(m*K)`, `cp = 700 J/(kg*K)`, `C_die = 1.63e-4 J/K`). Heat conducts through a `2.0 K/W` TIM
-/// (`th_conduction`) into a `1e-4 J/K` heatsink mass cooled by 3D `omp-lbm` airflow (`cfd_body` correlation,
-/// `h*A ~ 1.4 W/K` at nominal 5 m/s). The hotspot rises by about 120 K within 1.5 ms (P times the spreading, TIM
-/// and heatsink resistances); carrier mobility drops as `mu(T) ~ T^(-1.5)` (`k_mu = 1.5`) with a threshold shift,
-/// so `f_osc` falls from 1.87 MHz at t = 0 to 1.66 MHz (-11 %) at 1.5 ms in the nominal case and to 1.63 MHz
-/// (-12.5 %) with the degraded airflow (`u_inf = 0.5 m/s`). Measured on a 0.1 us output grid (see the note on
-/// `IddAvg`); the run records every 20 us, so `Vout` is a sparse (aliased) sample of a 0.5 us period waveform.
-/// The circuit solver needs `circuit.step = 10 ns`: with the automatic step (about the 20 us study step) the ring
-/// stays at its metastable DC point (1.31 V, 53 mW, +0.5 K) and does not oscillate.
+/// A tile of 500 identical five-stage 180 nm CMOS ring oscillators (total device widths per oscillator 10 um NMOS and
+/// 30 um PMOS, `C_L = 500 pF`, `V_DD = 2.5 V`) is simulated as one lumped ring (`mult = 5000`, `C_L = 250 nF`). The ring
+/// runs at `f_osc ~ 1.9 MHz` when cold, so `P_dyn ~ 5 * C_L * V_DD^2 * f_osc ~ 14.6 W` (Idd ~ 6 A, ~15 W) goes into the
+/// painted `hotspot` face of a `1.0 x 1.0 x 0.1 mm` silicon `fe_solid` die (`rho = 2330 kg/m^3`, `k = 148 W/(m*K)`,
+/// `cp = 700 J/(kg*K)`, `C_die = 1.63e-4 J/K`), through a `2.0 K/W` TIM (`th_conduction`) into the heatsink mass cooled
+/// by 3D `omp-lbm` airflow (`cfd_body` correlation, `h*A ~ 1.4 W/K` at 5 m/s).
+///
+/// Scaling: a real die of this size cannot hold 1.25 uF of load (about 9 nF of gate oxide fit on 1 mm^2), and the
+/// 10 x 5 x 5 mm copper heatsink has a heat capacity of about 0.86 J/K, not the 1e-4 J/K used here; both are scaled so
+/// that 1.5 ms reaches the temperature that takes seconds in reality. The convective area is scaled too: `area` =
+/// 0.02 m^2 is 80 times the 2.5e-4 m^2 of the block surface (40 times the 5e-4 m^2 with fins). Real hardware of this
+/// size (h ~ 70 W/(m^2 K), h*A ~ 0.035 W/K with fins) could not reject 15 W: it would rise by several hundred kelvin.
+///
+/// Temperatures at 1.5 ms, from a CPU run with the CFD heatsink replaced by a fixed h*A = 1.4 W/K: transistor junctions
+/// +78 K, die mean +41 K, hottest die node +122 K (mesh dependent), heatsink +10 K.
+///
+/// Carrier mobility drops as `mu(T) ~ T^(-1.5)` (`k_mu = 1.5`) with a threshold shift, so `f_osc` falls from 1.87 MHz
+/// at t = 0 to 1.66 MHz (-11 %) at 1.5 ms in the nominal case and to 1.63 MHz (-12.5 %) at 0.5 m/s air speed. Measured
+/// on a 0.1 us output grid; the run records every 20 us, so `Vout` is a sparse (aliased) sample of a 0.5 us period
+/// waveform. The circuit solver needs `circuit.step = 10 ns`: with the automatic step (about the 20 us study step) the
+/// ring stays at its metastable DC point (1.31 V, 53 mW, +0.5 K).
+///
+/// The board, pads and fins are drawing only (fixed bodies outside the CFD domain objects).
 pub fn build() -> Project {
     let mut b = B::new(
-        "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling",
-        "Electro-thermal-fluid co-simulation: a tile of 500 identical 5-stage 180 nm CMOS ring oscillators (W_n = 10 µm, W_p = 30 µm per finger, C_L = 500 pF, V_DD = 2.5 V) is simulated as one lumped ring (mult = 5000, C_L = 250 nF; the 10 ns circuit step is required to resolve the ~1.9 MHz oscillation). Its switching losses (P ≈ 5·C_L·V_DD²·f_osc ≈ 14.6 W, Idd ≈ 6 A) enter through all 10 MOSFET heat interfaces into the painted hotspot face of a 1.0 × 1.0 × 0.1 mm 3D FE silicon die (Hexa 8, k = 148 W/(m·K)). Heat conducts through a 2 K/W interface (TIM) to a C11000 copper micro-fin heatsink cooled by 3D `omp-lbm` airflow (h·A ≈ 1.4 W/K at 5 m/s nominal). The hotspot warms by about 120 K in 1.5 ms; mobility μ(T) ∝ T^(−1.5) and the threshold shift lower the oscillation frequency from 1.87 MHz at t = 0 to 1.66 MHz (−11 %) in the nominal case and 1.63 MHz (−12.5 %) with degraded airflow (values from a 0.1 µs output grid). The run stores every 20 µs, so Vout is a sparse (aliased) sample of the 0.5 µs period waveform; IddAvg (high-pass of the supply energy, about the average supply power in W) follows the oscillation frequency instead. Cases compare: (1) Nominal Forced-Air Cooling (u_inf = 5.0 m/s) and (2) Degraded Airflow / Fan Fault Thermal Throttling (u_inf = 0.5 m/s).",
+        "CMOS ring oscillator with die self-heating (time-compressed benchmark)",
+        "How far does a CMOS clock oscillator slow down as it heats its own die? Circuit, 3D FE silicon die, thermal interface and an air-cooled heatsink run together; the plots show die temperature and oscillation frequency, the picture the heatsink over the die on its circuit board.\n\n\
+Time-compressed benchmark: the load capacitance and the heatsink heat capacity are scaled so that 1.5 ms reaches the steady temperature that takes seconds in real hardware. The convective area is scaled too (0.02 m², 80 times the surface of the 10 × 5 × 5 mm block, 40 times with fins): real hardware of this size could not reject 15 W this way.\n\n\
+Model: 500 identical five-stage 180 nm ring oscillators (total widths 10 µm NMOS, 30 µm PMOS, C_L = 500 pF, V_DD = 2.5 V) as one lumped ring (mult = 5000, C_L = 250 nF; the 10 ns circuit step resolves the ~1.9 MHz oscillation). Its losses (P ≈ 5·C_L·V_DD²·f_osc ≈ 14.6 W) enter the hotspot face of a 1.0 × 1.0 × 0.1 mm Hexa 8 die (k = 148 W/(m·K)), then a 2 K/W interface and a copper heatsink cooled by `omp-lbm` airflow (h·A ≈ 1.4 W/K at 5 m/s).\n\n\
+Results: in 1.5 ms the transistor junctions warm by about 80 K (hottest die node about 120 K, heatsink about 10 K); mobility μ(T) ∝ T^(−1.5) and the threshold shift lower the frequency from 1.87 to 1.66 MHz (−11 %) at 5 m/s and to 1.63 MHz (−12.5 %) at 0.5 m/s (from a 0.1 µs output grid). The run stores every 20 µs, so Vout is an aliased sample of the waveform; IddAvg (high-pass of the supply energy, about the supply power in W) follows the frequency instead.",
     );
     // Microelectronics PBR material palette: iridescent dark-gray silicon die, C11000 copper micro-fin heatsink, green FR-4 solder mask, gold bond pads
     b.add_pbr_material("silicon",
@@ -175,6 +189,36 @@ pub fn build() -> Project {
         c.material = Some("c11000_microfin_heatsink".into());
     }
 
+    // drawing only: circuit board, wire-bond pads and the fins on the heatsink block
+    let slab = |center: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(center), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let drawing = [
+        ("Board", "fr4_soldermask_green", 1140.0, vec![("Laminate", slab([0.0, 0.0, -3.1e-3], [0.046, 0.036, 1.2e-3]))]),
+        (
+            "BondPads",
+            "gold_bond_pads",
+            1280.0,
+            (0..12)
+                .map(|k| {
+                    let x = if k < 6 { -8.5e-3 } else { 8.5e-3 };
+                    ("Pad", slab([x, -4.5e-3 + 1.8e-3 * (k % 6) as f64, -2.42e-3], [2.6e-3, 0.8e-3, 0.16e-3]))
+                })
+                .collect(),
+        ),
+        (
+            "HeatsinkFins",
+            "c11000_microfin_heatsink",
+            1420.0,
+            (0..5).map(|k| ("Fin", slab([0.0, -2.1e-3 + 1.05e-3 * k as f64, 3.8e-3], [0.01, 0.5e-3, 2.7e-3]))).collect(),
+        ),
+    ];
+    for (name, material, x, shapes) in drawing {
+        let part = b.add("body", name, x, 820.0, &[("fixed", yes()), ("collide", no())]);
+        b.set_geom(part, cad_union(name, shapes));
+        if let Some(c) = b.p.comp_mut(part) {
+            c.material = Some(material.into());
+        }
+    }
+
     // Electrical connections
     b.con(vdd, "p", idd, "p");
     b.con(vdd, "n", gnd1, "p");
@@ -217,7 +261,7 @@ pub fn build() -> Project {
 
     b.p.cases.cases = vec![
         Case::new("Nominal forced-air cooling (5.0 m/s)"),
-        Case::new("Degraded airflow / fan fault thermal throttling (0.5 m/s)"),
+        Case::new("Weak airflow (0.5 m/s)"),
     ];
     b.p.cases.params = vec![CaseParam {
         name: "u_air".into(),

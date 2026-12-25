@@ -1,0 +1,79 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 360,
+    "width": 360,
+    "height": 30,
+    "center": [
+     0.0,
+     0.0,
+     -335.0
+    ],
+    "operation": "new",
+    "name": "Foot",
+    "body_name": "TrafficCone"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      180,
+      180,
+      -335
+     ],
+     [
+      -180,
+      180,
+      -335
+     ],
+     [
+      180,
+      -180,
+      -335
+     ],
+     [
+      -180,
+      -180,
+      -335
+     ]
+    ],
+    "radius": 45,
+    "name": "Foot corners"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 140,
+    "top_radius": 27,
+    "height": 670,
+    "base": [
+     0,
+     0,
+     -320
+    ],
+    "operation": "join",
+    "name": "Cone"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 128,
+    "top_radius": 15,
+    "height": 700,
+    "base": [
+     0,
+     0,
+     -350
+    ],
+    "operation": "cut",
+    "name": "Hollow"
+   }
+  }
+ ]
+}

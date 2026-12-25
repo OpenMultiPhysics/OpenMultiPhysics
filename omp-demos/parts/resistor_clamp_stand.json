@@ -1,0 +1,209 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 34,
+    "width": 40,
+    "height": 18,
+    "center": [
+     0,
+     0,
+     -9
+    ],
+    "operation": "new",
+    "name": "Housing",
+    "body_name": "Mount"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 4,
+    "width": 40,
+    "height": 6,
+    "center": [
+     -10,
+     0,
+     -17
+    ],
+    "operation": "cut",
+    "name": "Fin groove 1",
+    "targets": [
+     "Mount"
+    ]
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 4,
+    "width": 40,
+    "height": 6,
+    "center": [
+     0,
+     0,
+     -17
+    ],
+    "operation": "cut",
+    "name": "Fin groove 2",
+    "targets": [
+     "Mount"
+    ]
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 4,
+    "width": 40,
+    "height": 6,
+    "center": [
+     10,
+     0,
+     -17
+    ],
+    "operation": "cut",
+    "name": "Fin groove 3",
+    "targets": [
+     "Mount"
+    ]
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 34,
+    "width": 56,
+    "height": 3,
+    "center": [
+     0,
+     0,
+     -1.5
+    ],
+    "operation": "join",
+    "name": "Mounting lugs"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -28,
+     0,
+     -9
+    ],
+    "height": 12,
+    "radius": 3.5,
+    "axis": "X",
+    "operation": "join",
+    "name": "Lead bush 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     16,
+     0,
+     -9
+    ],
+    "height": 12,
+    "radius": 3.5,
+    "axis": "X",
+    "operation": "join",
+    "name": "Lead bush 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     0,
+     0,
+     -48
+    ],
+    "height": 34,
+    "radius": 7,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp post"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 150,
+    "width": 150,
+    "height": 8,
+    "center": [
+     0,
+     0,
+     -50
+    ],
+    "operation": "join",
+    "name": "Base plate"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -66,
+     -66,
+     -48
+    ],
+    "height": 48,
+    "radius": 5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Plate post 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     66,
+     -66,
+     -48
+    ],
+    "height": 48,
+    "radius": 5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Plate post 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -66,
+     66,
+     -48
+    ],
+    "height": 48,
+    "radius": 5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Plate post 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     66,
+     66,
+     -48
+    ],
+    "height": 48,
+    "radius": 5,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Plate post 4"
+   }
+  }
+ ]
+}

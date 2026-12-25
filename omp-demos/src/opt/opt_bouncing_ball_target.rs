@@ -1,6 +1,41 @@
 //! Parametric launch-velocity optimization of a bouncing rigid sphere hitting a second-bounce target.
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
 use omp_core::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, OptGoal, OptMethod, OptSettings, OptSetup, SurrogateConfig, SurrogateKind, VarKind};
+
+/// Target pad on the floor: a base disc with a raised ring and centre spot, centred on the body frame.
+fn target_pad_asset() -> GeometryAsset {
+    let cyl =
+        |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    cad_csg(
+        "TargetPad",
+        vec![
+            ("Base disc", Union, cyl(-0.002, 0.0, 0.22)),
+            ("Outer ring", Union, cyl(-0.001, 0.002, 0.16)),
+            ("Ring bore", Subtract, cyl(0.0, 0.01, 0.12)),
+            ("Centre spot", Union, cyl(-0.001, 0.002, 0.05)),
+        ],
+    )
+}
+
+/// Stand with a shallow cup under a ball of radius `r` released at height `z0`.
+fn launch_stand_asset(z0: f64, r: f64) -> GeometryAsset {
+    let cyl = |za: f64, zb: f64, rad: f64| GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, za]),
+        b: pv3([0.0, 0.0, zb]),
+        radius: pnum(rad),
+    };
+    let top = z0 - r;
+    cad_csg(
+        "LaunchStand",
+        vec![
+            ("Base plate", Union, cyl(0.0, 0.02, 0.15)),
+            ("Post", Union, cyl(0.01, top - 0.015, 0.025)),
+            ("Cup", Union, cyl(top - 0.025, top + 0.02, 0.055)),
+            ("Ball seat", Subtract, GeomOp::Sphere { center: pv3([0.0, 0.0, z0]), radius: pnum(r + 0.001) }),
+        ],
+    )
+}
 
 /// Optimization of a bouncing rigid sphere's initial launch velocity `(vx0, vz0)` so that its
 /// second bounce lands on a specified floor target `x_target = 3.50 m` at `t_target = 1.40 s`.
@@ -93,7 +128,22 @@ pub fn build() -> Project {
             ("collide", Value::Bool(false)),
         ],
     );
-    b.set_geom(target, cyl_asset("TargetPad", [0.0, 0.0, -0.002], [0.0, 0.0, 0.002], 0.08));
+    b.set_geom(target, target_pad_asset());
+
+    // Drawn only (no contact): the stand that holds the ball at its release point.
+    let stand = b.add(
+        "body",
+        "LaunchStand",
+        60.0,
+        340.0,
+        &[
+            ("fixed", Value::Bool(true)),
+            ("mass", n(1.0)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("collide", Value::Bool(false)),
+        ],
+    );
+    b.set_geom(stand, launch_stand_asset(z0, r));
 
     b.add("energy_probe", "Energy", 560.0, 340.0, &[]);
 

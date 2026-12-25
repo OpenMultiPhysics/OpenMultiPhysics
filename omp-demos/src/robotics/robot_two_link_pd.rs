@@ -21,10 +21,39 @@ pub fn build() -> Project {
     let (q1d, q2d) = (60.0_f64.to_radians(), (-45.0_f64).to_radians());
     let (g1, g2) = gravity(q1d, q2d);
     let base = b.add("ground", "Base", 80.0, 260.0, &[]);
-    let link1 = b.add("body", "Link1", 360.0, 260.0, &[("mass", n(m1)), ("pos", v3(l1 / 2.0, 0.0, 0.0))]);
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [l1, 0.06, 0.06], [0.0; 3]));
-    let link2 = b.add("body", "Link2", 640.0, 260.0, &[("mass", n(m2)), ("pos", v3(l1 + l2 / 2.0, 0.0, 0.0))]);
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [l2, 0.05, 0.05], [0.0; 3]));
+    // Mass properties of a solid box (0.5 x 0.06 x 0.06 m and 0.4 x 0.05 x 0.05 m); the CAD links only draw the arm.
+    let box_inertia = |m: f64, l: f64, h: f64| {
+        let across = m * (l * l + h * h) / 12.0;
+        v3(m * 2.0 * h * h / 12.0, across, across)
+    };
+    let link1 = b.add(
+        "body",
+        "Link1",
+        360.0,
+        260.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m1)),
+            ("inertia", box_inertia(m1, l1, 0.06)),
+            ("pos", v3(l1 / 2.0, 0.0, 0.0)),
+        ],
+    );
+    b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link1, "arm_link_500y");
+    let link2 = b.add(
+        "body",
+        "Link2",
+        640.0,
+        260.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m2)),
+            ("inertia", box_inertia(m2, l2, 0.05)),
+            ("pos", v3(l1 + l2 / 2.0, 0.0, 0.0)),
+        ],
+    );
+    b.p.comp_mut(link2).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link2, "arm_link_400y");
     // axis -Y: a positive angle swings the arm up from +X
     let shoulder = b.add("motor_rot", "Shoulder", 220.0, 260.0, &[("mode", ch("Torque")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, -1.0, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
     let elbow = b.add("motor_rot", "Elbow", 500.0, 260.0, &[("mode", ch("Torque")), ("pos", v3(l1, 0.0, 0.0)), ("axis", v3(0.0, -1.0, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);

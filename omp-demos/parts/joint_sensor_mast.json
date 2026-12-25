@@ -1,0 +1,170 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 300,
+    "width": 300,
+    "height": 20,
+    "center": [
+     0.0,
+     0.0,
+     -990.0
+    ],
+    "name": "Base plate",
+    "operation": "new",
+    "body_name": "SensorMast"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 32,
+    "height": 981,
+    "base": [
+     0,
+     0,
+     -981
+    ],
+    "axis": "Z",
+    "name": "Pole",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     0,
+     0,
+     -60
+    ],
+    "axis": "Z",
+    "name": "Pole cap",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 200,
+    "width": 60,
+    "height": 16,
+    "center": [
+     100.0,
+     0.0,
+     -48.0
+    ],
+    "name": "Bracket arm",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 110,
+    "width": 130,
+    "height": 82,
+    "center": [
+     225.0,
+     0.0,
+     0.0
+    ],
+    "name": "Sensor housing",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 17,
+    "base": [
+     279,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Lens barrel",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 22,
+    "height": 12,
+    "base": [
+     288,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Lens recess",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     -115,
+     -115,
+     -1010
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     115,
+     -115,
+     -1010
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     -115,
+     115,
+     -1010
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     115,
+     115,
+     -1010
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

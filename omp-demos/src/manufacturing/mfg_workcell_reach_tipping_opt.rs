@@ -23,27 +23,30 @@ use std::collections::BTreeMap;
 ///   height `H0 = 0.70 m`) anchored at `(0, 0, 0)` via `PedestalAnchor` (`fixed_joint`).
 ///   Unbolted pedestal stabilizing gravity moment about the front edge:
 ///     `M_stab = M_ped * g * b = 240.0 * 9.81 * 0.28 = 659.23 N*m`.
+///   This screening limit leaves out the arm and payload weight, which would add to it
+///   (`F_z * b = 846 N*m` with 308 kg in case 0), so it errs on the safe side.
 /// - Articulated welding manipulator mounted atop pedestal (`UpperArm` `m1 = 32 kg`, `L1 = 0.80 m`;
 ///   `Forearm` `m2 = 18 kg`, `L2 = 0.70 m`; `WeldPayload` `m_pay` at `L = 1.50 m`) starts upright
-///   at `q2 = 0` and pitches forward by `q_reach` rad over `t_move` s to dwell statically during
-///   `t in [t_move, 2.0] s`. Simultaneously, the merged FabKit 6-axis welding robot
+///   at `q2 = 0` and pitches forward by `q_reach` rad over `t_move` s, then dwells to `t = 4.5 s`.
+///   Simultaneously, the merged FabKit 6-axis welding robot
 ///   (`Cell_RobotTurret`..`Cell_RobotToolFlange`) articulates synchronously over `t_move` toward
 ///   Station A while `StationTurntable`, `FixtureA`, `FixtureB`, and `ServiceAccessDoor` are locked.
 /// - Exact horizontal reach at dwell: `R_h = 1.50 * sin(q_reach)`.
 /// - Exact static shoulder / overturning moment at dwell:
 ///     `M_tip = sin(q_reach) * g * (32*0.40 + 18*1.15 + m_pay*1.50)`
 ///           `= sin(q_reach) * (328.635 + 14.715 * m_pay) N*m`.
-/// - Parametric case checks:
-///   * Case 0 (`m_pay = 18 kg`, `q_reach = 1.5708 rad`, `t_move = 0.8 s`): `R_h = 1.50 m`,
-///     `M_tip = 593.5 N*m`, tipping ratio `M_tip / M_stab = 0.900` (nominal dress-pack, active
-///     overturning constraint for `OptSetup`: optimal constrained angle `asin(550/593.5) = 1.185 rad`).
-///   * Case 1 (`m_pay = 10 kg`, `q_reach = 1.05 rad`, `t_move = 0.8 s`): `R_h = 1.30 m`,
-///     `M_tip = 412.6 N*m`, tipping ratio `M_tip / M_stab = 0.626` (light torch, ample margin).
-///   * Case 2 (`m_pay = 30 kg`, `q_reach = 1.5708 rad`, `t_move = 0.6 s`): `R_h = 1.50 m`,
-///     `M_tip = 770.1 N*m`, tipping ratio `M_tip / M_stab = 1.168 > 1.0` (exceeds unbolted limit).
-/// - Optimization (`OptSetup`): optimizes `[q_reach, t_move]` at nominal `m_pay = 18 kg` to
-///   minimize cycle time while maximizing horizontal weld reach subject to
-///   `final("PedestalAnchor.reaction |T|") <= 550.0 N*m` (`M_tip / M_stab <= 0.834`).
+/// - The stepped move adds inertial moment, so the tipping check uses the peak of `|T|` over the run,
+///   not the dwell value. Parametric cases (static dwell / peak over the move):
+///   * Case 0 (`m_pay = 18 kg`, `q_reach = 1.5708 rad`, `t_move = 3.5 s`): `R_h = 1.50 m`,
+///     593.5 / 658.9 N*m, just inside `M_stab`.
+///   * Case 1 (`m_pay = 10 kg`, `q_reach = 1.05 rad`, `t_move = 2.5 s`): `R_h = 1.30 m`,
+///     412.7 / 475.4 N*m.
+///   * Case 2 (`m_pay = 30 kg`, `q_reach = 1.5708 rad`, `t_move = 2.5 s`): `R_h = 1.50 m`,
+///     770.1 / 955.8 N*m, beyond `M_stab`: this pedestal needs floor anchor bolts.
+/// - Optimization (`OptSetup`): `[q_reach, t_move]` at `m_pay = 18 kg`, minimizing
+///   `t_move - 0.8 sin(q_reach)` with `q_reach >= 1.05 rad` (seam at 1.30 m reach),
+///   `1.0 <= t_move <= 4.0 s` and `max |T| <= M_stab`. The optimum sits on the reach bound with the
+///   shortest move that keeps the peak at `M_stab`: `t_move = 1.98 s` (bisection on `t_move`).
 pub fn build() -> Project {
     const H0: f64 = 0.70;
     const L1: f64 = 0.80;
@@ -56,24 +59,18 @@ pub fn build() -> Project {
     let m_stab = M_PED * G * B_HALF; // 659.23 N*m
 
     let desc = format!(
-        "Two-station robotic arc-welding workcell (`robotic_arc_welding_cell_two_station` FabKit \
-         SimReady articulated robot & turntable; offline fallback: parametric \
-         `robotic_arc_welding_cell`) paired with an instrumented 240 kg steel pedestal (footprint \
-         0.56 × 0.56 m, half-width b = 0.28 m, unbolted stabilizing moment M_stab = M_ped·g·b = \
-         {m_stab:.2} N·m) carrying a 1.50 m welding manipulator (`UpperArm` 32 kg / 0.80 m, \
-         `Forearm` 18 kg / 0.70 m, variable `WeldPayload` mass m_pay) pitching from upright home \
-         (q2 = 0) to reach angle q_reach over move time t_move. The torque / overturning submodel \
-         is this lumped 2-link model with representative masses (the FabKit forearm, 17.5 kg, is \
-         close to the 18 kg lumped forearm; the FabKit robot itself moves kinematically in sync as \
-         the visible 3D scene and is not part of the reaction at PedestalAnchor). Three parametric cases sweep \
-         payload and reach while the embedded `OptSetup` optimizes [q_reach, t_move] for fast \
-         cycle time and maximum horizontal reach subject to shoulder/overturning torque <= 550 N·m \
-         (M_tip/M_stab <= 0.834). Analytic dwell overturning moment: M_tip = \
-         sin(q_reach)·(328.64 + 14.715·m_pay) N·m — Case 0 (18 kg, 90°) gives 593.5 N·m (ratio \
-         0.900; active OptSetup constraint limits q_reach to asin(550/593.5) = 1.185 rad), Case 1 \
-         (10 kg, 1.05 rad) gives 412.6 N·m (ratio 0.626), and Case 2 (30 kg, 90°) reaches \
-         770.1 N·m (ratio 1.168 > 1.0, requiring floor anchor bolts). Plot \
-         `PedestalAnchor | reaction |T|` and `J2Shoulder | torque`."
+        "How fast may a welding arm swing out on a free-standing pedestal before the pedestal tips? \
+         The plot of `PedestalAnchor | reaction |T|` shows the overturning moment of each move \
+         against the stabilizing moment M_stab = M_ped·g·b = {m_stab:.2} N·m (240 kg pedestal, \
+         half-width 0.28 m; arm and payload weight are left out, so the limit errs on the safe side), \
+         and an embedded `OptSetup` finds the shortest safe move. Model: a lumped planar 2-link arm \
+         (`UpperArm` 32 kg / 0.80 m, `Forearm` 18 kg / 0.70 m, `WeldPayload` m_pay at 1.50 m) pitches \
+         from upright to q_reach in t_move. The visible welding cell (`robotic_arc_welding_cell_two_station` \
+         kit; offline fallback: parametric `robotic_arc_welding_cell`) moves in step for the 3D view and \
+         is not part of the reaction. Dwell moment: M_tip = sin(q_reach)·(328.64 + 14.715·m_pay) N·m. \
+         Peaks over the move exceed it: 18 kg, 90°, 3.5 s: 593.5 static, 659 peak; 10 kg, 1.05 rad, \
+         2.5 s: 412.7 static, 475 peak; 30 kg, 90°, 2.5 s: 770.1 static, 956 peak (tips without \
+         anchor bolts). Optimum with a 1.30 m reach requirement (q_reach >= 1.05 rad): t_move = 1.98 s."
     );
 
     let mut b = B::new(
@@ -323,9 +320,9 @@ pub fn build() -> Project {
 
     // ------------------------------------------------------------------ 3. Multi-Case Sweep & Optimization Setup
     b.p.cases.cases = vec![
-        Case::new("Nominal dress-pack (18 kg, 90 deg full reach, 0.90 margin)"),
-        Case::new("Light torch (10 kg, 60 deg reach, safe)"),
-        Case::new("Overload check (30 kg, 90 deg full reach, tipping > 1.0)"),
+        Case::new("Nominal dress-pack (18 kg, 90 deg full reach, 3.5 s move)"),
+        Case::new("Light torch (10 kg, 60 deg reach, 2.5 s move)"),
+        Case::new("Overload check (30 kg, 90 deg full reach, 2.5 s move, tips)"),
     ];
     b.p.cases.params = vec![
         CaseParam {
@@ -344,7 +341,7 @@ pub fn build() -> Project {
             name: "t_move".into(),
             unit: "s".into(),
             description: "point-to-point indexing move duration".into(),
-            values: vec![0.80, 0.80, 0.60],
+            values: vec![3.5, 2.5, 2.5],
         },
     ];
 
@@ -352,15 +349,15 @@ pub fn build() -> Project {
         vars: vec![
             DesignVar {
                 param: "q_reach".into(),
-                kind: VarKind::Continuous { lo: 0.60, hi: std::f64::consts::FRAC_PI_2, log_scale: false },
+                kind: VarKind::Continuous { lo: 1.05, hi: std::f64::consts::FRAC_PI_2, log_scale: false },
                 unit: "rad".into(),
                 initial: Some(1.10),
             },
             DesignVar {
                 param: "t_move".into(),
-                kind: VarKind::Continuous { lo: 0.40, hi: 1.20, log_scale: false },
+                kind: VarKind::Continuous { lo: 1.0, hi: 4.0, log_scale: false },
                 unit: "s".into(),
-                initial: Some(0.80),
+                initial: Some(2.5),
             },
         ],
         objectives: vec![Objective {
@@ -371,10 +368,10 @@ pub fn build() -> Project {
             unit: "s".into(),
         }],
         constraints: vec![Constraint {
-            name: "Dwell base overturning moment <= 550 N·m (M_tip/M_stab <= 0.834)".into(),
-            expr: "final(\"PedestalAnchor.reaction |T|\")".into(),
+            name: "Peak base overturning moment over the move <= M_stab".into(),
+            expr: "max(\"PedestalAnchor.reaction |T|\")".into(),
             op: CmpOp::Le,
-            limit: 550.0,
+            limit: m_stab,
             tol: 0.0,
         }],
         settings: OptSettings {
@@ -389,7 +386,7 @@ pub fn build() -> Project {
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 2.0;
+    s.t_end = 4.5;
     s.dt = 2e-3;
     s.out_dt = 2e-2;
     s.integrator = Integrator::EulerImplicit;

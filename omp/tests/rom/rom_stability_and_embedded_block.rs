@@ -11,13 +11,13 @@
 //!    §3.1: series thermal resistances of a plane wall).
 
 use crate::common::measure;
+use crate::common::run_case;
 use omp::demos::rom_kit::Wall;
 use omp::demos::{B, ch, fc, txt};
 use omp::model::{Project, StudyKind};
 use omp::rom::io::RomFile;
 use omp::rom::linalg::DMat;
 use omp::rom::{ReducedSystem, TimeMode};
-use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
 
 const T_OUT: f64 = 273.15;

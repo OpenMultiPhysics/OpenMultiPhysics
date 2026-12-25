@@ -1,5 +1,24 @@
 use crate::prelude::*;
 
+/// The carrier that holds the latch root (24 x 20 x 16 mm): a body with two clamp lips around the latch, side guide
+/// rails and a finger groove at the back. The latch leaves the face x = +12 mm.
+fn plug_asset() -> GeometryAsset {
+    let cube = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    let groove =
+        GeomOp::Cylinder { a: pv3([-0.006, -0.012, 0.0085]), b: pv3([-0.006, 0.012, 0.0085]), radius: pnum(0.0035) };
+    cad_csg(
+        "Plug",
+        vec![
+            ("Body", BoolOpOrMod::Union, cube([-0.003, 0.0, 0.0], [0.018, 0.018, 0.016])),
+            ("Upper lip", BoolOpOrMod::Union, cube([0.009, 0.0, 0.00325], [0.006, 0.014, 0.0035])),
+            ("Lower lip", BoolOpOrMod::Union, cube([0.009, 0.0, -0.00325], [0.006, 0.014, 0.0035])),
+            ("Guide rail left", BoolOpOrMod::Union, cube([-0.003, -0.01, -0.005], [0.018, 0.004, 0.004])),
+            ("Guide rail right", BoolOpOrMod::Union, cube([-0.003, 0.01, -0.005], [0.018, 0.004, 0.004])),
+            ("Finger groove", BoolOpOrMod::Subtract, groove),
+        ],
+    )
+}
+
 /// Engineering cantilever snap-fit latch insertion solved with FEA non-smooth contact (NSC + ADMM).
 ///
 /// System & parameters (acetal / POM polymer snap-fit cantilever, Euler-Bernoulli beam theory):
@@ -68,18 +87,25 @@ with the 6 mm tip-lug bending-moment eccentricity at ramp exit; read InsertDrive
 
     let gnd = b.add("ground", "Ground", 100.0, 320.0, &[]);
 
+    // mass and inertia of a solid 50 g block of 24 x 20 x 16 mm; the carrier detail is only drawn
+    let (pm, px, py, pz) = (0.05f64, 0.024f64, 0.020f64, 0.016f64);
     let plug = b.add(
         "body",
         "Plug",
         320.0,
         200.0,
         &[
-            ("mass", n(0.05)),
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(pm)),
+            (
+                "inertia",
+                v3(pm * (py * py + pz * pz) / 12.0, pm * (px * px + pz * pz) / 12.0, pm * (px * px + py * py) / 12.0),
+            ),
             ("pos", v3(-0.012, 0.0, 0.0)),
             ("collide", Value::Bool(false)),
         ],
     );
-    b.set_geom(plug, box_asset("Plug", [0.0; 3], [0.024, 0.020, 0.016], [0.0; 3]));
+    b.set_geom(plug, plug_asset());
 
     let drive = b.add(
         "motor_lin",
@@ -121,7 +147,7 @@ with the 6 mm tip-lug bending-moment eccentricity at ramp exit; read InsertDrive
     );
     b.set_geom(latch, line_asset(vec![[0.0, 0.0, 0.0], [l_beam, 0.0, 0.0], [l_beam, 0.0, h_lug]], vec![], 0.006));
 
-    let weld = b.add("fixed_joint", "RootWeld", 440.0, 200.0, &[]);
+    let weld = b.add("fixed_joint", "RootWeld", 440.0, 200.0, &[("pos", v3(0.0, 0.0, 0.0))]);
     b.con(weld, "A", latch, "end A");
     b.con(weld, "B", plug, "frame");
 

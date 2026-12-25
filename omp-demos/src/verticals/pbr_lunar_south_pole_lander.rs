@@ -1,33 +1,27 @@
 //! Lunar south pole lander PBR showcase: cratered lunar highlands regolith (Hapke 2012 IMSA
 //! bidirectional reflectance, Sato et al. 2014 LROC WAC parameters), basalt mare crater floor,
 //! upright two-stage lander (gold MLI descent stage, dark conical ascent stage, 4 landing legs
-//! seated flush on z = 0), lunar surface gravity g = 1.62 m/s^2, and grazing-sun camera metadata
+//! seated flush on z = 0) on viscous shock absorbers, lunar surface gravity g = 1.62 m/s^2, and grazing-sun camera metadata
 //! matching `--preset pbr --env vacuum,el=6,az=225,irradiance=1361 --camera-exposure f/8,1/250,iso100`.
 use crate::prelude::*;
 use omp_core::materials::{HapkeParams, MaterialAppearance};
 
 pub fn build() -> Project {
     let mut b = B::new(
-        "Lunar south pole lander - Hapke regolith and grazing-sun PBR",
-        "Spacecraft PBR rendering showcase under lunar south pole vacuum lighting (g = 1.62 m/s^2, solar \
-         irradiance 1361 W/m^2 at 6 deg elevation, 225 deg azimuth). Cratered highlands regolith terrain uses \
-         Hapke (2012) isotropic multiple-scattering approximation (IMSA) BRDF parameters (Sato et al. 2014 LROC \
-         WAC highlands fit: w = 0.34, b = 0.20, c = 0.32, B_s0 = 1.80, h_s = 0.06, phi = 0.41, theta_p = 24 deg) \
-         with lunar mare basalt boulders (w = 0.22). An upright two-stage lander (gold MLI lower descent stage, \
-         dark anodized conical upper ascent stage, engine bell with 0.25 m ground clearance, 4 splayed landing \
-         legs with circular footpads flush at z = 0, and high-gain dish) sits between shallow craters. A \
-         calibrated observation camera carries physical exposure metadata (f/8, 1/250 s, ISO 100) for use with \
-         `--preset pbr --env vacuum,el=6,az=225,irradiance=1361 --camera-exposure f/8,1/250,iso100`. \
-         Compliant lunar touchdown: four corner honeycomb-strut bushings (`StrutPad1..4`, k_z = 227.8 kN/m, \
-         c_z = 21.8 kN*s/m, f_n = 2.60 Hz, zeta = 0.78 per total 3415 kg lander) absorb touchdown energy with \
-         smooth settling inside ~0.6 s while keeping footpads seated at z = 0. Cases: Case 0 soft vertical \
-         touchdown (v_td = 0.60 m/s), Case 1 rough crater-slope touchdown (v_td = 1.10 m/s, v_lat = 0.20 m/s). \
-         Analytic checks: lunar weight W_moon = m*g_moon = 3415 * 1.62 = 5532.3 N (static sag 6.1 mm); \
-         total impact energy E_k = 0.5*m*v0^2 + m*g_moon*delta gives 714 J (Case 0, delta_pk = 18.0 mm, \
-         a_peak = 13.7 m/s^2 = 1.39 g_earth / 8.44 g_moon) and 2238 J (Case 1, delta_pk = 31.0 mm, \
-         a_peak = 26.4 m/s^2 = 2.69 g_earth / 16.3 g_moon); solar constant flux is 1361 W/m^2. \
-         `LanderIMU` and `FootpadStrokeProbe` capture the touchdown deceleration pulse and strut stroke. \
-         Provenance: procedural CSG geometry and open-literature Hapke (2012) / Sato et al. (2014) parameters.",
+        "Lunar south polar lander - touchdown loads and low-sun rendering",
+        "How hard does a 3.4 t lander hit the Moon, and how far do its legs give? You see the lander settle on a cratered \
+regolith plain, plots of deceleration and strut stroke for a soft and a rough touchdown, and a camera view meant for \
+low-sun rendering.\n\n\
+Model: g = 1.62 m/s², two-stage lander on four strut pads that are linear viscous shock absorbers (k = 227.8 kN/m and \
+c = 21.8 kN·s/m each: 2.6 Hz, damping ratio 0.78; a crushable core would give a flatter force). Case 1: vertical \
+touchdown at 0.6 m/s. Case 2 (inactive until selected): 1.1 m/s with 0.2 m/s lateral drift. Terrain reflectance \
+follows Hapke (2012) with the highland parameters of Sato et al. (2014).\n\n\
+Checks: weight 3415 x 1.62 = 5532 N, static sag 6.1 mm. With linear dampers the peak deceleration is at contact, \
+4 c v / m - g = 13.7 and 26.4 m/s² (saved samples 13.0 and 25.1). Strut stroke of the centre of mass 18.0 and 31.0 mm; \
+the pad probe reads 18.0 and 34.8 mm because the lander pitches in the drifting case. Energy taken up: 714 and \
+2238 J.\n\n\
+For the low-sun picture of a south polar region: `--preset pbr --env vacuum,el=6,az=225,irradiance=1361 \
+--camera-exposure f/8,1/250,iso100` (at the pole itself the sun stays below about 1.5°).",
     );
 
     b.add_pbr_material(
@@ -118,7 +112,7 @@ pub fn build() -> Project {
         ],
     );
     let terrain_ops: Vec<(&str, BoolOpOrMod, GeomOp)> = vec![
-        ("RegolithSlab", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, 0.0, -0.45]), size: pv3([24.0, 24.0, 0.90]), rot_deg: pv3([0.0; 3]) }),
+        ("RegolithSlab", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, 0.0, -0.45]), size: pv3([18.0, 18.0, 0.90]), rot_deg: pv3([0.0; 3]) }),
         ("CraterPitNW", BoolOpOrMod::Subtract, GeomOp::Sphere { center: pv3([-4.8, 4.2, 2.2]), radius: pnum(2.9) }),
         ("CraterRimNW", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([-4.8, 4.2, 0.02]), axis: pv3([0.0, 0.0, 1.0]), major: pnum(2.35), minor: pnum(0.32) }),
         ("CraterPitSE", BoolOpOrMod::Subtract, GeomOp::Sphere { center: pv3([5.2, -3.8, 2.9]), radius: pnum(3.6) }),
@@ -383,7 +377,7 @@ pub fn build() -> Project {
 
     b.p.cases.cases = vec![
         Case::new("Soft Touchdown & Strut Compression (v0 = 0.6 m/s)"),
-        Case { name: "Rough Crater-Slope Touchdown (v0 = 1.1 m/s)".into(), active: false },
+        Case { name: "Rough Touchdown (v0 = 1.1 m/s, 0.2 m/s drift)".into(), active: false },
     ];
     b.p.cases.params = vec![
         CaseParam {
@@ -406,6 +400,6 @@ pub fn build() -> Project {
     s.gravity = [0.0, 0.0, -1.62];
     s.t_end = 1.2;
     s.dt = 0.005;
-    s.out_dt = 0.02;
+    s.out_dt = 0.005;
     b.p
 }

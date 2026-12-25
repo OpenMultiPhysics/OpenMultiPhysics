@@ -1,53 +1,34 @@
 use crate::prelude::*;
 
-/// Civilian EV battery pack side pole-impact crush (0D+3D): 3D rigid cylindrical pole impacting a
-/// 3D elastoplastic J2 battery casing (`fe_solid`, Hexa 8 multiphysics, SMC contact) -> critical
-/// indentation sensor -> finite-state-machine internal short trigger -> short-circuit discharge ->
-/// multi-stage Hatchard/Kim/Feng thermal runaway cooled by an ethylene-glycol liquid cold-plate loop.
+/// Side pole impact on a small pouch-cell module (0D + 3D): a guided rigid pole indents an elastoplastic solid, a
+/// state machine latches an internal short at 8 mm of dent, and the short heats the crush zone into thermal runaway.
 ///
-/// Analytic / reference checks:
-/// - Homogenized 120 × 90 × 60 mm pouch-cell stack + Al module casing (`Elastoplastic J2 (multiphysics)`,
-///   `E = 30 MPa`, `nu = 0.30`, `rho = 2200 kg/m^3`, initial yield stress `sy = 0.8 MPa`, linear
-///   hardening `h_iso = 5 MPa`, Voce saturation `sigma_inf = 1.6 MPa`; through-thickness modulus and
-///   yield plateau match homogenized Li-ion pouch-cell stack indentation measurements of Sahraei et al. 2012).
-/// - Guided lateral pole impact at `v_0 = -0.35 m/s` (constrained along `x` by `PoleGuide`) with
-///   case parameter `pole_mass`:
-///   - Case 0 (`pole_mass = 250 kg`, sub-critical crush): kinetic energy `E_k = 0.5 * 250 * 0.1225 = 15.3 J`
-///     -> shallow dent (`~2.3 mm < delta_crit = 8.0 mm`, peak plastic strain `~1.45%`) -> `ShortDetector` stays
-///     `intact`, `CrushSwitch` stays open, cell remains at 25 °C (no thermal runaway).
-///   - Case 1 (`pole_mass = 1500 kg`, super-critical side pole crush): `E_k = 91.9 J` -> deep J2
-///     plastic indentation (`~10.9 mm peak / 5.3 mm permanent`, `~14.8%` peak plastic strain) exceeding
-///     `delta_crit = 8.0 mm` -> `ShortDetector` latches `shorted` -> closes `CrushSwitch` across
-///     4S pouch stack `CrushedCell` (`ns = 4`, `20 Ah`, `R_0 = 2.0 mOhm/cell`) through `R_isc = 3.5 mOhm`
-///     (total loop ~14 mOhm at V_oc ~ 16.8 V: ~1.2 kA hard short, ~12 kW Joule heating dumped into the crush zone)
-///     -> the crush-zone thermal mass `CrushedCellMass` heats at ~200 K/s from the short (t ~ 0.09 s), reaches
-///     SEI onset (~140 °C) at ~0.7 s (462 K at 0.85 s, SEI 5 % converted) and enters full two-stage Hatchard/Kim/Feng thermal runaway (peak ~660 °C,
-///     `SeparatorMelt` opens the short at 600 °C) between 1.15 s and 1.3 s, before `t_end = 1.4 s`, while the
-///     ethylene-glycol cold-plate loop extracts heat.
-/// - Thermal masses: the heated crush zone is the footprint under the pole, 55 mm chord
-///   (`2 sqrt(2 R delta - delta^2)` for `R = 40 mm`, `delta = 10.9 mm`) x 60 mm height x 10.9 mm depth
-///   = 36 cm^3 x 2200 kg/m^3 = 0.08 kg (`C = 88 J/K`); `NeighborCellMass` is the remaining module,
-///   `1.43 - 0.08 = 1.35 kg` (`C = 1.5 kJ/K`). Reaction heats scale with mass (451 kJ/kg of reacting
-///   cell: 6.2 + 29.9 kJ for the crush zone, adiabatic rise 410 K).
+/// Module properties are assumed round values for a homogenised stack (E = 60 MPa, yield 0.3 MPa rising to a 1 MPa
+/// plateau, 2200 kg/m^3), not a fit to a test. The impact speed is 0.35 m/s: the energies (15 and 92 J) stand for the
+/// share that reaches one module behind sill and frame, and `pole_mass` is the effective mass at the module.
+///
+/// Heat: the loop resistance is 14 mOhm (cells 4 x 2, short 3.5, collector 1.5, switch 1), so 1.2 kA flows. The
+/// 7.2 kW of the short and collector resistances heats the crush zone under the pole (a 71 mm chord x 60 mm x 21 mm of
+/// dent = 90 cm^3 = 0.20 kg, 220 J/K); the 11.5 kW of the cells' internal resistance is spread over the module and
+/// heats the rest of it (1.23 kg). Reaction heats scale with mass (451 kJ per kg of reacting material, an adiabatic rise
+/// of 410 K).
 pub fn build() -> Project {
     let mut b = B::new(
         "EV battery pole-impact crush - indentation to internal short and thermal runaway",
-        "Coupled 3D elastoplastic FEA impact, SMC contact, signal FSM, electrical short-circuit, \
-reactive-thermal runaway, and liquid cold-plate cooling model of a civilian EV battery side pole impact \
-(2 cases). A guided 3D rigid cylindrical pole (RigidPole, R = 40 mm, v_0 = -0.35 m/s) impacts a clamped \
-3D 120 × 90 × 60 mm Elastoplastic J2 homogenized pouch-cell module (BatteryCasing, Hexa 8 multiphysics, \
-E = 30 MPa, sy = 0.8 MPa, h_iso = 5 MPa) via smooth penalty contact (SMC, stiff contact Jacobian, \
-Euler implicit). IndentationProbe measures front-face x-displacement into CrushSensor (inverted to \
-positive crush depth) and ShortDetector (FSM latching intact -> shorted at critical indentation \
-delta_crit = 8.0 mm). When latched, GateActuator closes CrushSwitch across the 4S pouch stack \
-CrushedCell (ns = 4, 20 Ah, R_0 = 2.0 mOhm/cell) through ShortResistance (R_isc = 3.5 mOhm; ~1.2 kA peak) and \
-SeparatorMelt (600 °C latching open-circuit breakdown), driving the 0.08 kg crush-zone mass CrushedCellMass \
-(55 x 60 x 10.9 mm footprint under the pole x 2200 kg/m^3; C = 88 J/K) into full two-stage \
-Hatchard/Kim/Feng runaway (36 kJ, peak ~660 °C, onset between 1.15 and 1.3 s, t_end = 1.4 s) coupled to \
-NeighborCellMass (remaining 1.35 kg of the module, stays near 25 °C) and a shared \
-Ethylene glycol 50 % liquid cold-plate loop. Case sweep on [pole_mass]: Case 0 (250 kg, E_k = 15.3 J \
--> dent < 8 mm) stays intact at 25 °C; Case 1 (1500 kg, E_k = 91.9 J -> crush ~10.9 mm > 8 mm) triggers \
-internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
+        "How deep does a side pole impact dent a battery module, and how long after the resulting internal short does it \
+run away? The 3D view shows a guided steel pole denting a module clamped on a crash sled; the plots give the dent, \
+the short-circuit current and the temperatures of the crush zone and of the rest of the module. Model: a 120 x 90 x \
+60 mm Elastoplastic J2 solid (assumed homogenised stack: E = 60 MPa, yield 0.3 MPa, plateau 1 MPa; Hexa 8, penalty \
+contact), a rigid pole of 40 mm radius at 0.35 m/s, a state machine that latches the short at 8 mm of dent and \
+closes CrushSwitch on the 4S pouch stack CrushedCell (20 Ah, 2 mOhm per cell) through ShortResistance (3.5 mOhm) \
+and CollectorBurnout (opens at 600 C, as the aluminium current collector burns through), two-stage Hatchard / Kim \
+exothermic reactions in the 0.20 kg crush zone under the pole and in the rest of the module (1.23 kg), and a glycol \
+cold-plate loop. Case sweep on the effective pole mass at the module. Results: 250 kg (15 J) leaves a dent of 3.7 mm \
+(2.7 mm permanent, plastic strain 7 %) and the module stays intact at 25 C; 1500 kg (92 J) dents it 21 mm (19 mm \
+permanent, 25 %), the short closes at 0.07 s with 1.2 kA, the crush zone passes 140 C at 3.7 s and runs away, above \
+600 C at 6.3 s (peak 630 C). The pole rebounds with 39 % and 26 % of its energy. The rest of the module reaches \
+77 C within the 7 s, mostly from the cells' own resistance; whether the runaway propagates takes minutes and is not \
+simulated, and the cold plate removes too little in this window to matter.",
     );
 
     let t0 = 298.15;
@@ -61,12 +42,12 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
         &[
             ("physics", ch("Elastoplastic J2 (multiphysics)")),
             ("element", ch("Hexa 8 (corotational)")),
-            ("E", n(30.0e6)),
+            ("E", n(60.0e6)),
             ("nu", n(0.30)),
             ("rho", n(2200.0)),
-            ("sy", n(0.8e6)),
-            ("h_iso", n(5.0e6)),
-            ("sigma_inf", n(1.6e6)),
+            ("sy", n(0.3e6)),
+            ("h_iso", n(1.0e6)),
+            ("sigma_inf", n(1.0e6)),
             ("voce_delta", n(10.0)),
             ("h_kin", n(0.0)),
             ("beta", n(0.01)),
@@ -160,18 +141,24 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
         id
     };
 
-    // Safety-orange rigid crash-test backing fixture & base sled (clear of impact zone x > 0)
-    let fixture_feats = vec![
-        ("BackAnvilPlate", GeomOp::Box { center: pv3([-0.016, 0.0, 0.0]), size: pv3([0.026, 0.130, 0.092]), rot_deg: pv3([0.0; 3]) }),
-        ("GussetLeft", GeomOp::Box { center: pv3([-0.044, -0.050, -0.012]), size: pv3([0.036, 0.014, 0.068]), rot_deg: pv3([0.0; 3]) }),
-        ("GussetRight", GeomOp::Box { center: pv3([-0.044, 0.050, -0.012]), size: pv3([0.036, 0.014, 0.068]), rot_deg: pv3([0.0; 3]) }),
-        ("BaseSledPlate", GeomOp::Box { center: pv3([0.070, 0.0, -0.052]), size: pv3([0.300, 0.150, 0.014]), rot_deg: pv3([0.0; 3]) }),
-        ("PoleGuideRailL", GeomOp::Cylinder { a: pv3([0.120, -0.062, -0.044]), b: pv3([0.215, -0.062, -0.044]), radius: pnum(0.006) }),
-        ("PoleGuideRailR", GeomOp::Cylinder { a: pv3([0.120, 0.062, -0.044]), b: pv3([0.215, 0.062, -0.044]), radius: pnum(0.006) }),
-        ("TieDownBoss1", GeomOp::Cylinder { a: pv3([-0.060, -0.058, -0.058]), b: pv3([-0.060, -0.058, -0.036]), radius: pnum(0.009) }),
-        ("TieDownBoss2", GeomOp::Cylinder { a: pv3([-0.060, 0.058, -0.058]), b: pv3([-0.060, 0.058, -0.036]), radius: pnum(0.009) }),
-    ];
-    add_cad_body(&mut b, "ImpactTestFixture", 60.0, 170.0, "ev_barrier_orange", cad_union("ImpactTestFixture", fixture_feats));
+    // crash sled (CAD): base plate, anvil behind the clamped back face with two gussets, pole guide rails, bolt holes
+    let fixture = b.add(
+        "body",
+        "ImpactTestFixture",
+        60.0,
+        170.0,
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(1.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.01, 0.01, 0.01)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("fixed", yes()),
+            ("collide", no()),
+        ],
+    );
+    b.p.comp_mut(fixture).unwrap().material = Some("ev_barrier_orange".into());
+    import_step(&mut b, fixture, "crush_anvil_fixture");
 
     // Teal anodized liquid cold plate beneath BatteryCasing with rear coolant ports
     let cold_feats = vec![
@@ -253,7 +240,7 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
     let sw = b.add("el_switch", "CrushSwitch", 700.0, 300.0, &[("r_on", n(0.001)), ("g_off", n(1e-9)), ("vth", n(5.0))]);
     let melt = b.add(
         "el_thermostat",
-        "SeparatorMelt",
+        "CollectorBurnout",
         840.0,
         300.0,
         &[("T_hi", n(873.15)), ("T_lo", n(t0)), ("r_on", n(0.0015)), ("r_off", n(100.0)), ("latch", yes())],
@@ -273,10 +260,10 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
         "CrushedCellMass",
         1020.0,
         120.0,
-        &[("mode", ch("Mass × specific heat")), ("m", n(0.08)), ("cp", n(1100.0)), ("T0", n(t0))],
+        &[("mode", ch("Mass × specific heat")), ("m", n(0.20)), ("cp", n(1100.0)), ("T0", n(t0))],
     );
-    let rx1_sei = b.add("th_reaction", "Cell1SEI", 970.0, 260.0, &[("q_total", n(6.2e3)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
-    let rx1_main = b.add("th_reaction", "Cell1MainRx", 1070.0, 260.0, &[("q_total", n(29.9e3)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
+    let rx1_sei = b.add("th_reaction", "Cell1SEI", 970.0, 260.0, &[("q_total", n(15.5e3)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
+    let rx1_main = b.add("th_reaction", "Cell1MainRx", 1070.0, 260.0, &[("q_total", n(74.7e3)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
     let tim1 = b.add("th_conduction", "TIM1", 1020.0, 380.0, &[("r", n(2.8))]);
 
     let m2 = b.add(
@@ -284,10 +271,10 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
         "NeighborCellMass",
         1300.0,
         120.0,
-        &[("mode", ch("Mass × specific heat")), ("m", n(1.35)), ("cp", n(1100.0)), ("T0", n(t0))],
+        &[("mode", ch("Mass × specific heat")), ("m", n(1.23)), ("cp", n(1100.0)), ("T0", n(t0))],
     );
-    let rx2_sei = b.add("th_reaction", "Cell2SEI", 1250.0, 260.0, &[("q_total", n(105.0e3)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
-    let rx2_main = b.add("th_reaction", "Cell2MainRx", 1350.0, 260.0, &[("q_total", n(504.0e3)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
+    let rx2_sei = b.add("th_reaction", "Cell2SEI", 1250.0, 260.0, &[("q_total", n(95.5e3)), ("a", n(1.667e15)), ("ea", n(135.08)), ("order", n(1.0))]);
+    let rx2_main = b.add("th_reaction", "Cell2MainRx", 1350.0, 260.0, &[("q_total", n(459.0e3)), ("a", n(6.3e12)), ("ea", n(148.0)), ("order", n(1.0))]);
     let tim2 = b.add("th_conduction", "TIM2", 1300.0, 380.0, &[("r", n(2.8))]);
     let contact = b.add("th_conduction", "Contact12", 1160.0, 120.0, &[("r", n(2.0))]);
 
@@ -322,7 +309,8 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
     );
     let ret = b.add("hyd_junction", "CoolantReturn", 1480.0, 620.0, &[("vol", n(0.05))]);
 
-    b.con(cell, "heat", m1, "node");
+    // the cells' own resistive heat is spread over the module, not concentrated under the pole
+    b.con(cell, "heat", m2, "node");
     b.con(r_isc, "heat", m1, "node");
     b.con(melt, "heat", m1, "node");
     b.con(rx1_sei, "node", m1, "node");
@@ -350,7 +338,7 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
     b.p.cases.params = vec![CaseParam {
         name: "pole_mass".into(),
         unit: "kg".into(),
-        description: "effective impacting vehicle / pole mass".into(),
+        description: "effective mass of the impact at the module".into(),
         values: vec![250.0, 1500.0],
     }];
 
@@ -358,9 +346,9 @@ internal short, SEI decomposition, and full thermal runaway (> 600 °C).",
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
-    s.t_end = 1.4;
-    s.dt = 1.4e-3;
-    s.out_dt = 5.0e-3;
+    s.t_end = 7.0;
+    s.dt = 2.0e-3;
+    s.out_dt = 1.0e-2;
     s.integrator = Integrator::EulerImplicit;
     s.max_iters = 30;
     s.contact_method = ContactMethod::Smc;

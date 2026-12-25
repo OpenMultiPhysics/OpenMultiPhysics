@@ -85,48 +85,33 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 520.0, 340.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.90, 0.0, -0.54], [3.6, 1.5, 0.08], [0.0; 3]));
     let frame = b.add("body", "BeltFrame", 520.0, 440.0, &[("fixed", yes()), ("pos", v3(0.90, 0.0, 0.0))]);
-    b.set_geom(
-        frame,
-        GeometryAsset {
-            name: "BeltFrame".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                // Side rails flanking the belt
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.37, -0.04]),
-                    size: pv3([3.06, 0.04, 0.08]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, -0.37, -0.04]),
-                    size: pv3([3.06, 0.04, 0.08]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                // Four grounded steel support legs down to Floor (z = -0.50 m)
-                geom_union(GeomOp::Box {
-                    center: pv3([-1.35, 0.37, -0.29]),
-                    size: pv3([0.05, 0.05, 0.42]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([-1.35, -0.37, -0.29]),
-                    size: pv3([0.05, 0.05, 0.42]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([1.35, 0.37, -0.29]),
-                    size: pv3([0.05, 0.05, 0.42]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([1.35, -0.37, -0.29]),
-                    size: pv3([0.05, 0.05, 0.42]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    let slab = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    let cyl = |a: [f64; 3], c: [f64; 3], r: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(c), radius: pnum(r) };
+    let mut parts = vec![
+        ("Side rail left", slab([0.0, 0.37, -0.04], [3.10, 0.04, 0.08])),
+        ("Side rail right", slab([0.0, -0.37, -0.04], [3.10, 0.04, 0.08])),
+        ("Slider bed", slab([0.0, 0.0, -0.057], [2.96, 0.71, 0.01])),
+        ("Head drum", cyl([1.526, -0.35, -0.026], [1.526, 0.35, -0.026], 0.024)),
+        ("Head shaft", cyl([1.526, -0.41, -0.026], [1.526, 0.41, -0.026], 0.01)),
+        ("Tail drum", cyl([-1.526, -0.35, -0.026], [-1.526, 0.35, -0.026], 0.024)),
+        ("Tail shaft", cyl([-1.526, -0.41, -0.026], [-1.526, 0.41, -0.026], 0.01)),
+        ("Gearbox", slab([1.50, 0.42, -0.05], [0.10, 0.07, 0.10])),
+        ("Motor", cyl([1.50, 0.45, -0.05], [1.50, 0.57, -0.05], 0.042)),
+        ("Cross brace head", slab([1.35, 0.0, -0.34], [0.03, 0.74, 0.03])),
+        ("Cross brace tail", slab([-1.35, 0.0, -0.34], [0.03, 0.74, 0.03])),
+        ("Stretcher left", slab([0.0, 0.37, -0.34], [2.70, 0.03, 0.03])),
+        ("Stretcher right", slab([0.0, -0.37, -0.34], [2.70, 0.03, 0.03])),
+    ];
+    for (leg, foot, x, y) in [
+        ("Leg head left", "Foot head left", 1.35, 0.37),
+        ("Leg head right", "Foot head right", 1.35, -0.37),
+        ("Leg tail left", "Foot tail left", -1.35, 0.37),
+        ("Leg tail right", "Foot tail right", -1.35, -0.37),
+    ] {
+        parts.push((leg, slab([x, y, -0.2895], [0.05, 0.05, 0.421])));
+        parts.push((foot, slab([x, y, -0.494], [0.11, 0.11, 0.012])));
+    }
+    b.set_geom(frame, cad_union("BeltFrame", parts));
     b.p.comp_mut(frame).unwrap().material = Some("steel_s355".into());
 
     // Rigid 2.0 kg box placed 0.1 mm above belt top surface (z_center = HALF_H + CLEARANCE) to avoid step-1 overlap bounce

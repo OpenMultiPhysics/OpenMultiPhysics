@@ -4,6 +4,56 @@ use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
 use omp_cad::{SizePreset, Transform3D};
 use std::collections::BTreeMap;
 
+/// Three-bay storage rack 3.6 x 1.4 x 1.8 m: uprights, shelf beams and decks, and cartons. Body frame at the centre.
+/// The footprint and the uprights crossing the LiDAR plane are what the localizer's floorplan map sees.
+fn rack_asset(name: &str) -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    let mut ops = Vec::new();
+    for x in [-1.76, 0.0, 1.76] {
+        for y in [-0.66, 0.66] {
+            ops.push(("Upright", bx([x, y, 0.0], [0.08, 0.08, 1.8])));
+        }
+    }
+    for z in [-0.35, 0.35] {
+        for y in [-0.66, 0.66] {
+            ops.push(("Shelf beam", bx([0.0, y, z], [3.6, 0.06, 0.1])));
+        }
+        for x in [-1.76, 1.76] {
+            ops.push(("End tie", bx([x, 0.0, z], [0.06, 1.32, 0.06])));
+        }
+        ops.push(("Shelf deck", bx([0.0, 0.0, z + 0.06], [3.5, 1.3, 0.03])));
+    }
+    for x in [-0.9, 0.9] {
+        ops.push(("Floor carton", bx([x, 0.0, -0.675], [1.3, 1.0, 0.45])));
+        ops.push(("Carton", bx([x, 0.0, -0.055], [1.2, 1.0, 0.44])));
+    }
+    ops.push(("Carton", bx([-0.9, 0.0, 0.625], [1.0, 0.9, 0.4])));
+    cad_union(name, ops)
+}
+
+/// Dock column on its base plate (0.8 x 1.8 x 2.0 m over all) with a bumper rail of the full footprint at the
+/// LiDAR plane. Body frame at the centre.
+fn dock_pillar_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    cad_union(
+        "DockPillar",
+        vec![
+            ("Base plate", bx([0.0, 0.0, -0.97], [0.8, 1.8, 0.06])),
+            ("Column", bx([0.0, 0.0, 0.0], [0.5, 1.0, 1.94])),
+            ("Column cap", bx([0.0, 0.0, 0.98], [0.6, 1.1, 0.04])),
+            ("Bumper rail", bx([0.0, 0.0, -0.44], [0.8, 1.8, 0.2])),
+        ],
+    )
+}
+
 /// Differential-drive Autonomous Mobile Robot (`lifting_amr` FabKit OpenUSD hierarchy) navigating a
 /// multi-machine factory aisle with rigid-body storage racks/walls, `sens_lidar`, and
 /// `ctl_lidar_localize` (720-ray 360-deg PL-ICP scan matching).
@@ -21,16 +71,17 @@ use std::collections::BTreeMap;
 ///   `b = 0.616 m` (offline fallback: `r = 0.085 m`, `b = 0.560 m`, `44.0 kg`).
 /// - Kinematic velocity law (rolling without slip):
 ///     `v = r * (omega_R + omega_L) / 2`,  `psi_dot = r * (omega_R - omega_L) / b`.
-/// - Straight main-aisle cruise (`t in [0.0, 4.15] s`, `v = 1.200 m/s` after `0.5 s` ramp):
-///     covers `0.30 m` (ramp) `+ 4.38 m` (cruise) `= 4.68 m` along `+X` (`x(4.15 s) = 6.68 m` from
+/// - Straight main-aisle cruise (`t in [0.0, 4.65] s`, `v = 1.200 m/s` after a `1.5 s` ramp):
+///     covers `0.90 m` (ramp) `+ 3.78 m` (cruise) `= 4.68 m` along `+X` (`x(4.65 s) = 6.68 m` from
 ///     start `x_0 = 2.00 m`, maintaining `>= 0.92 m` clearance from `SouthWall` and `RackIslandA`).
-/// - Exact 90.0-deg left cross-aisle turn (`t in [4.15, 5.92] s`, `v = 1.200 m/s`, `psi_dot = 1.000 rad/s`
+/// - Exact 90.0-deg left cross-aisle turn (`t in [4.65, 6.42] s`, `v = 1.200 m/s`, `psi_dot = 1.000 rad/s`
 ///   with `0.20 s` entry/exit ramps and `1.3708 s` hold -> `∫ psi_dot dt = pi/2 = 90.00 deg` exact):
 ///     turning radius `R = v / psi_dot = 1.200 m`, centering cleanly into the `2.80 m` wide cross-aisle
 ///     between `RackIslandA` (`X_max = 6.60 m`) and `RackIslandB` (`X_min = 9.40 m`) at `x = 8.00 m`
 ///     with `>= 0.85 m` corner clearance from all racks, followed by straight north transit and smooth
-///     deceleration to rest at `(8.00, 4.24) m` (total path length `8.28 m` over `7.50 s`).
-/// - Peak acceleration traction `F_x = M * a = 250 * 2.4 = 600 N` and lateral centripetal force
+///     deceleration (`1.5 s`, from `t = 6.90 s`) to rest at `(8.00, 4.30) m` (total path length `8.28 m` over
+///     `8.50 s`).
+/// - Peak start-up and braking traction `M * a = 250 * 0.8 = 200 N` and lateral centripetal force
 ///   `F_lat = M * v * psi_dot = 300 N`.
 /// - 720-ray 360-deg LiDAR PL-ICP scan matching (`ctl_lidar_localize`, Huber `delta = 0.08 m`,
 ///   range noise `sigma = 15 mm`) against factory aisle wall and rack segments maintains position
@@ -48,13 +99,14 @@ pub fn build() -> Project {
     const TRACK_FABKIT: f64 = 0.616;
     const V_CRUISE: f64 = 1.20;
     const PSI_DOT: f64 = 1.00; // rad/s left turn (R = 1.20 m)
-    const T_TURN0: f64 = 4.15;
+    const T_UP: f64 = 1.5; // start-up and braking ramps (0.8 m/s^2)
+    const T_TURN0: f64 = 4.65;
     const T_RAMP: f64 = 0.20;
     const T_HOLD: f64 = std::f64::consts::FRAC_PI_2 - T_RAMP; // 1.3707963 s -> exact 90.0 deg turn
-    const T_TURN1: f64 = T_TURN0 + T_RAMP + T_HOLD + T_RAMP; // 5.9208 s
+    const T_TURN1: f64 = T_TURN0 + T_RAMP + T_HOLD + T_RAMP; // 6.4208 s
     const T_DECEL0: f64 = 6.90;
-    const T_DECEL1: f64 = 7.40;
-    const T_END: f64 = 7.50;
+    const T_DECEL1: f64 = T_DECEL0 + T_UP;
+    const T_END: f64 = 8.50;
 
     let mut b = B::new(
         "AMR factory aisle navigation - diff-drive & 720-ray LiDAR localization",
@@ -69,10 +121,11 @@ pub fn build() -> Project {
          with the Huber-weighted point-to-line ICP scan-matching localizer (`LidarLocalizer`, \
          `ctl_lidar_localize`, 720 planar rays, 15 mm range noise). Analytic checks (rolling \
          without slip): straight main-aisle cruise at v = 1.20 m/s covers 4.68 m from x = 2.00 m \
-         to 6.68 m by t = 4.15 s (traction force M*a = 600 N during 0..0.5 s ramp), followed by \
+         to 6.68 m by t = 4.65 s (traction force M*a = 200 N during the 0..1.5 s start-up ramp, the \
+         braking ramp is as gentle), followed by \
          an exact 90.0-deg left cross-aisle turn at psi_dot = 1.00 rad/s (turning radius R = 1.20 m, \
          centripetal force M*v*psi_dot = 300 N) centered at x = 8.00 m between `RackIslandA` and \
-         `RackIslandB` (>= 0.85 m corner clearance from all racks) before stopping at (8.00, 4.24) m \
+         `RackIslandB` (>= 0.85 m corner clearance from all racks) before stopping at (8.00, 4.30) m \
          (8.28 m total path). The motion is prescribed (planar traction drives follow the commanded \
          speed/yaw tables, wheel angles in sync; no wheel-slip or gyro component exists in the \
          model). Across this route 720-ray PL-ICP scan matching bounds localization error to < 15 mm \
@@ -95,7 +148,7 @@ pub fn build() -> Project {
         520.0,
         &[("friction", n(0.85)), ("young", n(2.0e7)), ("restitution", n(0.0))],
     );
-    b.set_geom(floor, box_asset("FactoryFloor", [8.0, 5.0, -0.05], [20.0, 14.0, 0.10], [0.0; 3]));
+    b.set_geom(floor, box_asset("FactoryFloor", [8.0, 4.5, -0.05], [17.0, 10.0, 0.10], [0.0; 3]));
     if let Some(c) = b.p.comp_mut(floor) {
         c.material = Some("abs".into());
     }
@@ -121,7 +174,12 @@ pub fn build() -> Project {
                 ("pos", v3(pos[0], pos[1], pos[2])),
             ],
         );
-        b.set_geom(obs, box_asset(name, [0.0; 3], sz, [0.0; 3]));
+        let shape = match name {
+            "RackIslandA" | "RackIslandB" => rack_asset(name),
+            "DockPillar" => dock_pillar_asset(),
+            _ => box_asset(name, [0.0; 3], sz, [0.0; 3]),
+        };
+        b.set_geom(obs, shape);
         if let Some(c) = b.p.comp_mut(obs) {
             c.material = Some(mat_id.into());
         }
@@ -169,11 +227,11 @@ pub fn build() -> Project {
         );
 
         // Compute smooth kinematic velocity tables (piecewise-linear v(t), psi_dot(t) -> integrated psi(t)).
-        // Turn begins at T_TURN0 = 4.15 s (x = 6.68 m) and integrates to exactly pi/2 (90.0 deg),
+        // Turn begins at T_TURN0 = 4.65 s (x = 6.68 m) and integrates to exactly pi/2 (90.0 deg),
         // centering the AMR in the X = [6.60, 9.40] m cross-aisle with >= 0.85 m rack clearance.
         let v_of = |t: f64| -> f64 {
-            if t < 0.5 {
-                V_CRUISE * (t / 0.5).clamp(0.0, 1.0)
+            if t < T_UP {
+                V_CRUISE * (t / T_UP).clamp(0.0, 1.0)
             } else if t <= T_DECEL0 {
                 V_CRUISE
             } else if t < T_DECEL1 {
@@ -196,7 +254,7 @@ pub fn build() -> Project {
             }
         };
 
-        let n_steps = 750usize;
+        let n_steps = 850usize;
         let dt_tab = T_END / n_steps as f64;
         let mut vx_pts = Vec::with_capacity(n_steps + 1);
         let mut vy_pts = Vec::with_capacity(n_steps + 1);
@@ -355,7 +413,7 @@ pub fn build() -> Project {
         let wheel_cmd = |w_turn: f64| -> Vec<[f64; 2]> {
             vec![
                 [0.0, 0.0],
-                [0.5, w_straight],
+                [T_UP, w_straight],
                 [T_TURN0, w_straight],
                 [T_TURN0 + T_RAMP, w_turn],
                 [T_TURN0 + T_RAMP + T_HOLD, w_turn],

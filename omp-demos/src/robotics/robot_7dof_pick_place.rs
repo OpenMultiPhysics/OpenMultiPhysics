@@ -39,6 +39,75 @@ const X_LIFT: f64 = 0.46;
 const Y_LIFT: f64 = 0.14;
 const Z_LIFT: f64 = 0.220;
 
+/// Bolted base column under the first joint.
+fn pedestal_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let mut shapes = vec![
+        ("Flange", cyl([0.0, 0.0, 0.0], [0.0, 0.0, 0.016], 0.098)),
+        ("Column", cyl([0.0, 0.0, 0.014], [0.0, 0.0, Z_BASE - 0.016], 0.064)),
+        ("Joint seat", cyl([0.0, 0.0, Z_BASE - 0.018], [0.0, 0.0, Z_BASE], 0.075)),
+    ];
+    for (name, deg) in
+        [("Bolt 1", 30.0_f64), ("Bolt 2", 90.0), ("Bolt 3", 150.0), ("Bolt 4", 210.0), ("Bolt 5", 270.0), ("Bolt 6", 330.0)]
+    {
+        let (s, c) = deg.to_radians().sin_cos();
+        shapes.push((name, cyl([0.082 * c, 0.082 * s, 0.014], [0.082 * c, 0.082 * s, 0.024], 0.008)));
+    }
+    cad_union("BasePedestal", shapes)
+}
+
+/// Yaw link along local Z whose top carries the next pitch drum between two cheeks (`inner` = half gap).
+fn shoulder_asset(name: &str, len: f64, r: f64, inner: f64) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let h = 0.5 * len;
+    let t = 0.013;
+    let y = inner + 0.5 * t;
+    cad_union(
+        name,
+        vec![
+            ("Yaw drive", cyl([0.0, 0.0, -h], [0.0, 0.0, -h + 0.04], r)),
+            ("Neck", cyl([0.0, 0.0, -h + 0.035], [0.0, 0.0, h - 0.05], 0.8 * r)),
+            ("Fork bridge", block([0.0, 0.0, h - 0.047], [1.5 * r, 2.0 * (inner + t), 0.018])),
+            ("Fork cheek left", block([0.0, y, h - 0.022], [1.3 * r, t, 0.044])),
+            ("Fork cheek right", block([0.0, -y, h - 0.022], [1.3 * r, t, 0.044])),
+            ("Bearing left", cyl([0.0, inner, h], [0.0, inner + t, h], 0.8 * r)),
+            ("Bearing right", cyl([0.0, -inner - t, h], [0.0, -inner, h], 0.8 * r)),
+        ],
+    )
+}
+
+/// Pitch link along local Z: the drive drum on the joint at the bottom, a neck and the drive of the next yaw joint.
+fn elbow_asset(name: &str, len: f64, r: f64) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let h = 0.5 * len;
+    cad_union(
+        name,
+        vec![
+            ("Drum", cyl([0.0, -1.05 * r, -h], [0.0, 1.05 * r, -h], r)),
+            ("Drum cap", cyl([0.0, -1.2 * r, -h], [0.0, 1.2 * r, -h], 0.55 * r)),
+            ("Neck", cyl([0.0, 0.0, -h], [0.0, 0.0, h - 0.025], 0.8 * r)),
+            ("Yaw seat", cyl([0.0, 0.0, h - 0.03], [0.0, 0.0, h], r)),
+        ],
+    )
+}
+
+/// Gripper housing with the wrist flange and the guide rail on which the two jaws slide (rail face at z = +44 mm).
+fn palm_asset(name: &str) -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    cad_union(
+        name,
+        vec![
+            ("Wrist flange", cyl([0.0, 0.0, -0.03], [0.0, 0.0, -0.012], 0.032)),
+            ("Housing", block([0.0, 0.0, 0.004], [0.06, 0.092, 0.036])),
+            ("Guide rail", block([0.0, 0.0, 0.032], [0.036, 0.13, 0.024])),
+            ("Rail stop left", block([0.0, 0.062, 0.028], [0.044, 0.008, 0.032])),
+            ("Rail stop right", block([0.0, -0.062, 0.028], [0.044, 0.008, 0.032])),
+        ],
+    )
+}
+
 /// Redundant 7-DOF serial arm executing a live-IK pick-and-lift cycle with a parallel gripper.
 ///
 /// Analytic reference:
@@ -178,7 +247,7 @@ pub fn build() -> Project {
         740.0,
         &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))],
     );
-    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, Z_BASE], 0.075));
+    b.set_geom(pedestal, pedestal_asset());
     b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
     let floor = b.add(
         "floor",
@@ -210,15 +279,15 @@ pub fn build() -> Project {
                 ("rot", v3(0.0, link_pitch[k].to_degrees(), 0.0)),
             ],
         );
-        if k == 6 {
-            // Link7 serves as the parallel-gripper palm housing + guide rail meeting JawL/JawR tops (0 mm air gap)
-            b.set_geom(lid, box_asset(d.link, [0.0, 0.0, 0.007], [0.06, 0.13, 0.074], [0.0; 3]));
-            b.p.comp_mut(lid).unwrap().material = Some("steel_s355".into());
-        } else {
-            b.set_geom(lid, box_asset(d.link, [0.0; 3], [d.width, d.width, d.len], [0.0; 3]));
-            let mat = if k % 2 == 0 { "al_6061_t6" } else { "steel_aisi304" };
-            b.p.comp_mut(lid).unwrap().material = Some(mat.into());
-        }
+        let mat = if k % 2 == 0 { "al_6061_t6" } else { "steel_aisi304" };
+        b.p.comp_mut(lid).unwrap().material = Some(if k == 6 { "steel_s355" } else { mat }.into());
+        match k {
+            0 => b.set_geom(lid, shoulder_asset(d.link, d.len, 0.0375, 0.033)),
+            2 => import_step(&mut b, lid, "tube_link_180"),
+            4 => import_step(&mut b, lid, "tube_link_160"),
+            6 => b.set_geom(lid, palm_asset(d.link)),
+            _ => b.set_geom(lid, elbow_asset(d.link, d.len, 0.5 * d.width)),
+        };
         let jid = b.add(
             "motor_rot",
             d.name,

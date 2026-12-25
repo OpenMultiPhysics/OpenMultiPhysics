@@ -9,7 +9,7 @@ use omp_core::subassembly as sub;
 /// system (`dc_crac_macro` + `dc_rack_macro`).
 ///
 /// Analytic steady-state checks:
-/// 1. JEDEC 2-Resistor package (`GPU_2R`: $P = 15\text{ W}$, $R_{jc} = 0.8\text{ K/W}$,
+/// 1. JEDEC 2-Resistor package (`SoC_2R`: $P = 15\text{ W}$, $R_{jc} = 0.8\text{ K/W}$,
 ///    $R_{jb} = 2.4\text{ K/W}$, $T_c = 320\text{ K}$, $T_b = 330\text{ K}$):
 ///    $$T_J = \frac{P + T_c / R_{jc} + T_b / R_{jb}}{1/R_{jc} + 1/R_{jb}} = 331.50\text{ K},
 ///      \quad Q_{\text{case}} = 14.375\text{ W}, \quad Q_{\text{board}} = 0.625\text{ W}.$$
@@ -23,19 +23,21 @@ use omp_core::subassembly as sub;
 /// 3. Hybrid data-center rack + CRAC closed air loop ($P_{\text{IT}} = 20\text{ kW}$,
 ///    $\alpha_{\text{liq}} = 50\% \implies Q_{\text{air}} = Q_{\text{liq}} = 10\text{ kW}$,
 ///    $\Delta T_{\text{rack}} = 15\text{ K} \implies C_a = 666.67\text{ W/K}$,
-///    CRAC $\varepsilon = 0.75$, $G_{\text{coil}} = 2000\text{ W/K}$, $T_{\text{chw}} = 280.15\text{ K}$,
+///    CRAC $\varepsilon = 0.75$, $G_{\text{coil}} = 2000\text{ W/K}$, $T_{\text{chw}} = 288.15\text{ K}$,
 ///    $P_{\text{fan}} = 1\text{ kW}$, $\text{COP}_{\text{chiller}} = 4.0$):
-///    $$Q_{\text{coil}} = 11.0\text{ kW}, \quad T_{\text{sup}} = 285.65\text{ K},
-///      \quad T_{\text{ret}} = 300.65\text{ K}, \quad \Delta T_{\text{rack}} = 15.00\text{ K},
-///      \quad T_{\text{server}} = 320.65\text{ K}, \quad T_{\text{cp}} = 313.15\text{ K},
+///    $$Q_{\text{coil}} = 11.0\text{ kW}, \quad T_{\text{sup}} = 293.65\text{ K},
+///      \quad T_{\text{ret}} = 308.65\text{ K}, \quad \Delta T_{\text{rack}} = 15.00\text{ K},
+///      \quad T_{\text{server}} = 328.65\text{ K}, \quad T_{\text{cp}} = 313.15\text{ K},
 ///      \quad \text{PUE} = 1.1875.$$
 pub fn build() -> Project {
     let mut b = B::new(
         "Electronics DELPHI packages and data-center cooling loop",
-        "Combines electronics compact thermal models (th_delphi), unified E1 packaging materials \
-(pcb_cu_ed, tim_silicone_5w, fr4_tg170 stored in the project library), and hierarchical data-center \
-subassembly macros (CRAC + hybrid air/liquid IT rack). Analytic steady-state checks: \
-(1) JEDEC JESD51-14 2-Resistor package GPU_2R (P = 15 W, R_jc = 0.8 K/W, R_jb = 2.4 K/W, \
+        "How hot do the chips run, and how much cooling power does the room need for them? The plots show the junction temperatures \
+and their heat paths, the air temperatures of a rack loop and its PUE. Three independent systems share the map: a two-resistor \
+package, a seven-port DELPHI package on a board, and a data-center loop built from subassemblies (CRAC unit and a half \
+liquid-cooled rack). Materials pcb_cu_ed, tim_silicone_5w and fr4_tg170 are stored in the project library. Analytic \
+steady-state checks: \
+(1) JEDEC JESD51-14 2-Resistor package SoC_2R (P = 15 W, R_jc = 0.8 K/W, R_jb = 2.4 K/W, \
 T_c = 320 K, T_b = 330 K): T_J = (P + T_c/R_jc + T_b/R_jb)/(1/R_jc + 1/R_jb) = 331.50 K, \
 Q_case = 14.375 W, Q_board = 0.625 W. \
 (2) 7-port DELPHI star+shunt package BGA_DELPHI (P = 25 W) cooled via a 0.5 mm silicone TIM pad \
@@ -43,9 +45,10 @@ Q_case = 14.375 W, Q_board = 0.625 W. \
 laminate (k = 0.55 W/(m*K)) to a 320 K board sink: T_J = 339.86 K, Q_ColdPlate = 18.30 W, \
 Q_PCB = 6.70 W (sum = 25.00 W). \
 (3) Data-center loop (P_IT = 20 kW, 50% direct-to-chip liquid, 50% air, CRAC coil eps = 0.75, \
-T_chw = 280.15 K, P_fan = 1 kW, COP = 4.0): Q_coil = 11.0 kW, CRAC supply air T_sup = 285.65 K, \
-rack air rise dT = 15.00 K (return 300.65 K), server chassis 320.65 K, liquid cold plate 313.15 K, \
-facility PUE = 1.1875.",
+T_chw = 288.15 K, P_fan = 1 kW, chiller COP = 4.0): Q_coil = 11.0 kW, CRAC supply air T_sup = 293.65 K (20.5 C), \
+rack air rise dT = 15.00 K (return 308.65 K), server chassis 328.65 K (55.5 C), liquid cold plate 313.15 K, \
+facility PUE = 1.1875. That PUE counts the CRAC fan and the chiller of the air side only: pumps, UPS losses and the heat \
+rejection of the liquid loop are left out.",
     );
 
     // Register E1 unified electronics packaging materials on the project and resolve k_th at 20 C.
@@ -67,9 +70,9 @@ facility PUE = 1.1875.",
     }
 
     // ------------------------------------------------------------------ 1. JEDEC 2-Resistor package
-    let gpu_2r = b.add(
+    let soc_2r = b.add(
         "th_delphi",
-        "GPU_2R",
+        "SoC_2R",
         160.0,
         140.0,
         &[
@@ -95,8 +98,8 @@ facility PUE = 1.1875.",
         200.0,
         &[("T", f(FnSpec::Const { v: 330.0 }))],
     );
-    b.con(gpu_2r, "case", case_sink, "node");
-    b.con(gpu_2r, "board", board_sink, "node");
+    b.con(soc_2r, "case", case_sink, "node");
+    b.con(soc_2r, "board", board_sink, "node");
 
     // ------------------------------------------------------------------ 2. 7-port DELPHI + E1 materials
     let bga = b.add(
@@ -185,7 +188,7 @@ facility PUE = 1.1875.",
     // ------------------------------------------------------------------ 3. Data-center CRAC + Rack loop
     let p_it = 20_000.0;
     let alpha_liq = 0.50;
-    let t_chw = 280.15;
+    let t_chw = 288.15;
     let t_liq = 303.15;
 
     let rack_spec = DcRackSpec {
@@ -204,7 +207,7 @@ facility PUE = 1.1875.",
 
     let crac_spec = DcCracSpec {
         name: "DC_CRAC".into(),
-        t_sup_set: 285.65,
+        t_sup_set: 293.65,
         t_chw,
         coil_eff: 0.75,
         airflow_m3s: vdot,

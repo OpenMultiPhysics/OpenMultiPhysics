@@ -18,6 +18,30 @@ const Z_BOX0: f64 = 1.80;
 const E_REST: f64 = 0.85;
 const G: f64 = 9.81;
 
+/// Mast drawn about the sensor height: foot plate on the floor, tube, and a sensor head with the camera housing and
+/// the LiDAR drum. The head ends 15 mm behind the sensor origin (x = -0.2 m), so nothing sits in the fields of view.
+fn mast_asset() -> GeometryAsset {
+    let bx = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    let cyl = |x: f64, z0: f64, z1: f64, r: f64| GeomOp::Cylinder {
+        a: pv3([x, 0.0, z0]),
+        b: pv3([x, 0.0, z1]),
+        radius: pnum(r),
+    };
+    let flange = GeomOp::Cone { a: pv3([0.0, 0.0, -1.48]), b: pv3([0.0, 0.0, -1.38]), ra: pnum(0.11), rb: pnum(0.055) };
+    cad_union(
+        "Mast",
+        vec![
+            ("Foot plate", bx([0.0, 0.0, -1.49], [0.40, 0.40, 0.02])),
+            ("Foot flange", flange),
+            ("Tube", cyl(0.0, -1.48, 0.12, 0.055)),
+            ("Tube cap", cyl(0.0, 0.11, 0.14, 0.065)),
+            ("Sensor bracket", bx([-0.11, 0.0, -0.046], [0.15, 0.12, 0.012])),
+            ("Camera housing", bx([-0.1475, 0.0, -0.006], [0.075, 0.11, 0.07])),
+            ("LiDAR drum", cyl(-0.14, 0.028, 0.09, 0.045)),
+        ],
+    )
+}
+
 /// Raw perception capture: Color RGBA camera, Depth camera, and 3D LiDAR (`store_raw = true`).
 ///
 /// Analytic reference:
@@ -80,13 +104,14 @@ pub fn build() -> Project {
         200.0,
         &[
             ("fixed", yes()),
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(20.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(1.0, 1.0, 0.2)),
             ("pos", v3(0.0, 0.0, Z_MAST)),
         ],
     );
-    b.set_geom(mast, box_asset("Mast", [0.0; 3], [0.20, 0.20, 3.0], [0.0; 3]));
+    b.set_geom(mast, mast_asset());
     b.p.comp_mut(mast).unwrap().material = Some("steel_s355".into());
 
     let color_cam = b.add(

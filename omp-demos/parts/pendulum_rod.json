@@ -1,0 +1,80 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 30,
+    "base": [
+     0,
+     -15,
+     -400
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Pole",
+    "name": "Hub1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 784,
+    "base": [
+     0,
+     0,
+     -388
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Rod2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 15,
+    "height": 26,
+    "base": [
+     0,
+     0,
+     -386
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "HubCollar3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 15,
+    "height": 14,
+    "base": [
+     0,
+     0,
+     386
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "EndCap4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 40,
+    "base": [
+     0,
+     -20,
+     -400
+    ],
+    "axis": "Y",
+    "operation": "cut",
+    "name": "PivotBore5"
+   }
+  }
+ ]
+}

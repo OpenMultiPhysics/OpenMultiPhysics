@@ -2,45 +2,39 @@ use crate::prelude::*;
 use omp_core::apps::datacenter::{generate_ai_training_trace, workload_to_fnspec};
 use omp_core::delphi_dc::DELPHI_MODES;
 
-/// Multi-rack >100 kW/rack AI data-center liquid cooling pod (4 × 120 kW = 480 kW IT load):
-/// - 4 parallel liquid-cooled racks with JEDEC 2-Resistor `th_delphi` GPU cluster packages driven by
-///   synthetic AI training workload traces (~80 % direct-to-chip liquid, ~20 % residual air cooling);
-/// - Redundant 2+1 N+1 CDU manifold (`Propylene glycol 30 %`, ASHRAE W4 warm water at ~35 °C) with
-///   closed-loop `ctl_state_machine` pump-trip failover (`PumpAFlowSensor` -> `CDU_FailoverFSM` ->
-///   `StandbyRamp` -> `StandbyActuator` ramping `CDU_Pump_Standby` to 3000 rpm when `CDU_Pump_A` trips);
-/// - Facility heat rejection split between an air-cooled `DryCooler` (`hyd_hx`) and a coupled
-///   R-1234ze(E) district-heating waste-heat-reuse heat pump feeding a warm-water `DistrictHeatTank` (`th_mass`);
-/// - SAC305 GPU package thermal-cycling monitor (`ctl_life_solder`) on the hottest downstream rack (`Rack4_GPUs`).
+/// Multi-rack AI data-center liquid cooling pod (4 x 120 kW = 480 kW installed IT power):
+/// - four parallel liquid-cooled racks with two-resistor (JEDEC) `th_delphi` GPU packages driven by synthetic
+///   training workload traces, most heat into the cold plates, the rest into rack air;
+/// - a 2 + 1 pump manifold (propylene glycol 30 %, 35 °C supply) with a state machine that starts the standby pump
+///   when pump A loses flow;
+/// - a heat-reuse exchanger with an R-1234ze(E) heat pump into a district-heating tank, followed by the dry cooler
+///   (the reuse exchanger comes first, so that the heat pump takes its heat from the warmest coolant);
+/// - package thermal-cycling monitor (`ctl_life_solder`) on the rack of highest pressure drop.
 ///
-/// Analytic / balance checks:
-/// - Total pod IT power ~450–480 kW (4 × 120 kW peak); liquid capture ~80 % (~370–385 kW),
-///   residual air rejection ~20 % (~90–96 kW).
-/// - Steady-state liquid energy balance: DryCooler heat + HeatReuseHX heat = ∑ Q_coldplate + ∑ P_pump_loss.
-///   The `ReuseHeatPump` compressor work is outside this balance: the heat pump lifts the HeatReuseHX
-///   heat to the district tank, `Q_cond = Q_evap + W_comp` with `Q_evap` taken from `ReuseWall`, and the
-///   compressor electrical power is not drawn from a pod electrical bus (no PUE accounting in the model).
-/// - When `CDU_Pump_A` trips at t = 300 s, `PumpAFlowSensor` drops below 80 L/min, `CDU_FailoverFSM`
-///   latches `active`, and `StandbyRamp` (200 rpm/s) brings `CDU_Pump_Standby` to 3000 rpm in 15 s,
-///   restoring manifold flow and keeping all GPU junctions safely below 85 °C (358.15 K).
+/// Cases: pump A trips; pumps A and B trip and the standby pump starts; pumps A and B trip and the standby fails.
+/// Tripped pumps coast at 1 rpm instead of standing still, which keeps their pressure rise from being a negative
+/// round-off number.
+///
+/// Balance check: dry cooler heat + reuse exchanger heat = cold-plate heat + pump losses in the steady state. The
+/// compressor work of the heat pump is outside this balance (Q_cond = Q_evap + W into the district tank) and is not
+/// drawn from a pod electrical bus, so the model gives no power usage effectiveness.
 pub fn build() -> Project {
     let mut b = B::new(
-        "AI data-center liquid cooling pod - 4x120 kW racks, N+1 CDU pump trip and heat reuse",
-        "Four-rack 480 kW AI data-center liquid cooling pod (4 × 120 kW racks, ASHRAE W4 warm-water \
-Propylene glycol 30 % loop). Each rack models its 64-GPU cluster with a JEDEC 2-Resistor th_delphi \
-compact thermal model driven by a dynamic AI training workload trace (compute plateaus with AllReduce \
-dips): ~80 % of heat leaves via the case port into a parallel hyd_cold_plate and ~20 % leaves via the \
-board port into residual 25 °C rack air cooling. The CDU feeds the parallel SupplyHeader with three \
-centrifugal pumps in 2+1 N+1 redundancy (check valves enabled): CDU_Pump_A and CDU_Pump_B share load \
-until t = 300 s when CDU_Pump_A trips to 0 rpm. PumpAFlowSensor detects flow falling below 80 L/min \
-and triggers CDU_FailoverFSM (ctl_state_machine), which commands StandbyRamp (200 rpm/s rate limiter) \
-and StandbyActuator to ramp CDU_Pump_Standby to 3000 rpm in 15 s, keeping all GPU junctions below 85 °C \
-(358.15 K). Warm return coolant passes through DryCooler (hyd_hx) and HeatReuseHX, driving an R-1234ze(E) \
-booster heat pump that charges the warm-water DistrictHeatTank (th_mass) feeding the 60 °C district \
-heating return header. GPU_SolderLife (ctl_life_solder) evaluates SAC305 package cycling life on Rack 4. \
-Analytic checks: liquid heat rejection (DryCooler + HeatReuseHX) closes against cold-plate load plus \
-pump losses; parallel rack flow splits inversely with branch Δp (60–69 kPa rated). The heat-pump compressor work \
-is not part of that liquid-loop balance: it only adds to the district-side heat (Q_cond = Q_evap + W_comp into \
-DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
+        "AI data-center liquid cooling pod - 4x120 kW racks, coolant pump trips and heat reuse",
+        "What happens to the GPU temperatures when coolant pumps of an AI rack row trip, and how much of the heat can \
+a district-heating heat pump take back? The plots show pump flows, GPU temperatures of four racks and the heat of \
+the reuse exchanger, the dry cooler and the heat pump.\n\n\
+Model: four 120 kW racks, each a two-resistor GPU package (th_delphi) with a synthetic training workload, on \
+parallel cold plates (60 to 69 kPa rated, flow splits with 1/sqrt of the rating) and rack air at 25 °C; propylene \
+glycol 30 % at 35 °C supply (inside liquid-cooling class W4, up to 45 °C); pumps A and B with check valves and a \
+standby pump that a state machine ramps to 3000 rpm in 15 s when pump A's flow drops below 80 L/min. The return \
+coolant passes the reuse exchanger of an R-1234ze(E) heat pump and then the dry cooler.\n\n\
+Cases (trip between 300 and 308 s): (1) pump A trips: the standby takes over and the GPUs stay at or below 82 °C. \
+(2) A and B trip, standby starts: the single pump delivers about 365 L/min instead of 570 and the GPUs peak near \
+102 °C before recovering. (3) A and B trip and the standby fails: 85 °C is passed within 10 s of the stop and the \
+GPUs reach about 235 °C by 600 s. Before the trip the cold plates take about 330 kW, some three quarters of the IT \
+power; the heat pump takes about 71 kW of it (about 16 % of the IT power) and delivers 86 kW to the district tank \
+at a COP of about 5.2.",
     );
 
     let t_sup = 308.15; // 35 °C ASHRAE W4 supply
@@ -63,7 +57,7 @@ DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
     let ret = b.add("hyd_junction", "ReturnHeader", 1060.0, 300.0, &[("vol", n(20.0)), ("T0", n(t_sup + 8.0))]);
 
     let trip_sched = FnSpec::Table {
-        pts: vec![[0.0, 3000.0], [300.0, 3000.0], [308.0, 0.0], [600.0, 0.0]],
+        pts: vec![[0.0, 3000.0], [300.0, 3000.0], [308.0, 1.0], [600.0, 1.0]],
     };
 
     let pump_a = b.add(
@@ -87,7 +81,7 @@ DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
         350.0,
         300.0,
         &[
-            ("speed", fc(3000.0)),
+            ("speed", f(FnSpec::Table { pts: vec![[0.0, 3000.0], [300.0, 3000.0], [308.0, 3000.0], [600.0, 3000.0]] })),
             ("h0", n(18.0)),
             ("q_max", n(420.0)),
             ("q_bep", n(220.0)),
@@ -96,6 +90,11 @@ DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
             ("no_reverse", yes()),
         ],
     );
+    // the case sets the speed that pump B falls to
+    if let Some(c) = b.p.comp_mut(pump_b) {
+        c.fn_exprs.insert("speed.table.2.y".into(), "rpm_b".into());
+        c.fn_exprs.insert("speed.table.3.y".into(), "rpm_b".into());
+    }
     let pump_s = b.add(
         "hyd_pump",
         "CDU_Pump_Standby",
@@ -149,7 +148,7 @@ DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
             ("scale", n(1.0)),
             ("offset", n(0.0)),
             ("u_min", n(0.0)),
-            ("u_max", n(3200.0)),
+            ("u_max", Value::Param("rpm_s_max".into())),
         ],
     );
     b.con(flow_sens, "out", failover_fsm, "in1");
@@ -263,9 +262,9 @@ DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
     );
     let reuse_wall = b.add("th_mass", "ReuseWall", 800.0, 880.0, &[("c", n(50_000.0)), ("T0", n(313.15))]);
 
-    b.con(ret, "node", dry_cooler, "in");
-    b.con(dry_cooler, "out", reuse_hx, "in");
-    b.con(reuse_hx, "out", tank, "node");
+    b.con(ret, "node", reuse_hx, "in");
+    b.con(reuse_hx, "out", dry_cooler, "in");
+    b.con(dry_cooler, "out", tank, "node");
     b.con(reuse_hx, "heat", reuse_wall, "node");
 
     // R-1234ze(E) district-heating booster heat pump harvesting pod waste heat into DistrictHeatTank
@@ -324,7 +323,27 @@ DistrictHeatTank) and its electrical draw is not on a pod electrical bus.",
     b.con(dist_tank, "node", dist_load, "a");
     b.con(dist_load, "b", dist_ret, "node");
 
-    b.note(80.0, -50.0, "4x120 kW AI Pod: Closed-Loop N+1 CDU Failover + GPU Solder Life + R-1234ze(E) District Heat Reuse");
+    b.p.cases.cases = vec![
+        Case::new("Pump A trips"),
+        Case::new("A and B trip, standby starts"),
+        Case::new("A and B trip, standby fails"),
+    ];
+    b.p.cases.params = vec![
+        CaseParam {
+            name: "rpm_b".into(),
+            unit: "rpm".into(),
+            description: "speed of pump B after t = 308 s".into(),
+            values: vec![3000.0, 1.0, 1.0],
+        },
+        CaseParam {
+            name: "rpm_s_max".into(),
+            unit: "rpm".into(),
+            description: "highest speed that the standby pump reaches".into(),
+            values: vec![3200.0, 3200.0, 1.0],
+        },
+    ];
+
+    b.note(80.0, -50.0, "4x120 kW AI pod: coolant pump trips, package cycling life and district-heat reuse");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

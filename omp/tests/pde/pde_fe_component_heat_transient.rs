@@ -9,7 +9,7 @@
 //! carries the start-up discontinuity of the boundary temperature).
 
 use crate::common::assert_abs_below;
-use omp::run::run_case;
+use crate::common::run_case;
 use std::sync::atomic::AtomicBool;
 
 #[test]

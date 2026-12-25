@@ -1,0 +1,230 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 38,
+    "width": 40,
+    "height": 38,
+    "center": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "operation": "new",
+    "body_name": "Hip",
+    "name": "Core1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 23,
+    "height": 52,
+    "base": [
+     -26,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "RollDrive2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 25,
+    "height": 56,
+    "base": [
+     0,
+     -28,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "PitchDrive3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     17.0,
+     27,
+     0.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     8.5,
+     27,
+     14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     -8.5,
+     27,
+     14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     -17.0,
+     27,
+     0.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     -8.5,
+     27,
+     -14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     8.5,
+     27,
+     -14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     17.0,
+     -30,
+     0.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt10"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     8.5,
+     -30,
+     14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt11"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     -8.5,
+     -30,
+     14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt12"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     -17.0,
+     -30,
+     0.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt13"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     -8.5,
+     -30,
+     -14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt14"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 3,
+    "base": [
+     8.5,
+     -30,
+     -14.722
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bolt15"
+   }
+  }
+ ]
+}

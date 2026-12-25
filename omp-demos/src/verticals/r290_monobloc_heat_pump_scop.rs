@@ -1,43 +1,33 @@
 use crate::prelude::*;
 
-/// R-290 (propane) variable-speed monobloc air-to-water heat pump with an AHRI 540 10-coefficient
-/// compressor map, tube-and-fin evaporator geometry (for charge minimization), moist-air frost growth
-/// and demand defrost (`th_moist_coil`), brazed plate condenser coupled to a full hydronic water
-/// floor-heating loop (`hyd_tank`, `hyd_pump`, `hyd_cold_plate`, `hyd_junction`), electronic expansion
-/// valve (EEV), PID speed control, and a 4-point outdoor temperature sweep (`T_out`) for EN 14825 SCOP
-/// and R-290 leak-to-LFL safety screening.
+/// R-290 (propane) variable-speed monobloc air-to-water heat pump: AHRI 540 ten-coefficient compressor map,
+/// tube-and-fin outdoor coil, frost growth and demand defrost (`th_moist_coil`), brazed-plate condenser on a water
+/// floor-heating loop, electronic expansion valve, and a PID that holds the supply temperature by the compressor speed,
+/// at four outdoor temperatures `T_out` with the supply setpoint `T_sup` falling as it gets warmer.
 ///
-/// Analytic / reference checks:
-/// - R-290 properties come from the multiparameter Helmholtz EOS (Lemmon et al. 2009).
-/// - AHRI 540 polynomial coefficients represent a 35 cm³ R-290 scroll compressor at 3600 rpm, 11.1 K
-///   superheat: at (0 °C evap, 40 °C cond) -> mdot = 17.9 g/s, P_shaft = 1212 W, heating ~6.3 kW, COP_h ~ 5.2.
-/// - Evaporator tube-and-fin geometry (4 circuits × 6 m × 5 mm ID + 0.15 L headers -> 0.62 L) plus
-///   compact brazed-plate condenser (0.35 L) keeps total R-290 charge near ~0.35–0.45 kg; check against
-///   LFL (0.038 kg/m³) with `omp_core::refrig::safety::screen_leak_scenario`.
-/// - Hydronic indoor water loop (150 L `HydronicBuffer`, `CirculatorPump`, `CondWaterSide` and
-///   `FloorHeatingEmitter`) transfers condenser heat into `BuildingMass` against a 220 W/K envelope
-///   loss to `OutdoorAir` (`T_out`), conserving water mass and thermal energy.
-/// - Four cases sweep outdoor air `T_out` = -7, +2, +7, +12 °C (EN 14825 rating temperatures) ready for
-///   `omp_core::refrig::scop::compute_scop` and `omp-cli attest --check en14825`.
+/// Reference checks:
+/// - R-290 properties come from the multiparameter Helmholtz equation of state (Lemmon et al. 2009).
+/// - The compressor map of a 35 cm3 compressor at 3600 rpm and 11.1 K superheat gives 17.9 g/s and 1212 W at 0 °C
+///   evaporating and 40 °C condensing temperature.
+/// - Building load 220 W/K: at 20 °C indoors 5.9 kW at -7 °C, 4.0 kW at +2 °C, 2.9 kW at +7 °C, 1.8 kW at +12 °C.
 pub fn build() -> Project {
     let mut b = B::new(
-        "R-290 monobloc heat pump - AHRI 540 map, EEV, frosting defrost and EN 14825 SCOP sweep",
-        "Variable-speed residential R-290 (propane, GWP = 3, A3) monobloc air-to-water heat pump \
-coupled to a closed hydronic water floor-heating loop and swept across four EN 14825 outdoor rating \
-temperatures [T_out] = -7, +2, +7, +12 °C. \
-Compressor: AHRI 540 ten-coefficient bicubic map calibrated for a 35 cm³ R-290 compressor at \
-3600 rpm and 11.1 K superheat, modulated between 1500 and 4800 rpm by SupplyPID to hold the 150 L \
-HydronicBuffer (Water, hyd_tank) at 35 °C (308.15 K). \
-Condenser & hydronic loop: compact brazed-plate exchanger (UA = 1200 W/K, internal volume 0.35 L) \
-transfers heat through CondWall into CondWaterSide, circulated by CirculatorPump (hyd_pump) to \
-FloorHeatingEmitter (hyd_cold_plate) warming BuildingMass against a 220 W/K building conductance. \
-Expansion: Electronic expansion valve (EEV, 500 steps, 5 K superheat). \
-Evaporator: small-bore 5 mm tube-and-fin outdoor coil (4 circuits × 6 m, 0.62 L total volume) with \
-FrostCoil (th_moist_coil, 85 % RH, Hayashi frost density, Lee conductivity, demand defrost at 78 % \
-airflow ratio). Checks: (1) compressor map at (0 °C, 40 °C) yields 17.9 g/s and 1212 W shaft power \
-(COP_h ~ 5.2 before motor efficiency); (2) at +2 °C / 85 % RH the outdoor coil accumulates frost \
-and triggers demand defrost; (3) the 4-point COP and capacity sweep integrates directly into \
-EN 14825 SCOP (typically 3.8–4.4 in Average climate) and R-290 0D leak-to-LFL screening (LFL = 0.038 kg/m³).",
+        "R-290 monobloc heat pump - compressor map, defrost and part load at four outdoor temperatures",
+        "How do the speed, the efficiency and the frost of a propane heat pump change from a cold to a mild winter day? \
+A variable-speed air-to-water R-290 heat pump heats a house through a water floor-heating loop at four outdoor \
+temperatures; the plots show compressor speed and power, supply and room temperature, frost and defrost.\n\n\
+Model: compressor as an AHRI 540 ten-coefficient map (35 cm³ at 3600 rpm; 17.9 g/s and 1212 W at 0 / 40 °C), \
+brazed-plate condenser (1200 W/K) into a water loop with a 150 L buffer, floor-heating emitter (515 W/K) and a \
+house with 220 W/K envelope loss, electronic expansion valve (5 K superheat), 5 mm tube-and-fin outdoor coil with \
+frost at 85 % humidity and demand defrost, and a PID that sets the compressor speed (900 to 4800 rpm) to hold the \
+condenser water outlet.\n\n\
+Cases (2 h each): -7, +2, +7, +12 °C outdoor with supply setpoints 34, 30, 27, 24 °C. Results: at -7 °C the \
+compressor reaches its 4800 rpm limit, the water stays near 32 °C and the house sags to 18.8 °C; at +2 and +7 °C it \
+runs at about 2500 and 1340 rpm and holds the house near 20 °C; at +12 °C the minimum speed of 900 rpm is still too \
+much and the house drifts to 21 °C. COP over the 2 h (compressor only): 3.7, 4.9, 6.2, 7.1; with the defrost \
+heater 3.4, 4.3, 6.2, 7.1. Frost forms and is defrosted at -7 and +2 °C only. The heat exchangers hold about 0.07 \
+to 0.14 kg of propane (flammable, lower limit 0.038 kg/m³). A seasonal COP needs these points weighted with the \
+hours of a climate, which the model does not do.",
     );
 
     // R-290 35 cm³ @ 3600 rpm, 11.1 K superheat AHRI 540 SI coefficients (°C -> kg/s, W)
@@ -127,7 +117,7 @@ EN 14825 SCOP (typically 3.8–4.4 in Average climate) and R-290 0D leak-to-LFL 
         "HydronicBuffer",
         100.0,
         20.0,
-        &[("fluid", ch("Water")), ("T0", n(308.15)), ("v_tank", n(150.0)), ("p", n(1.5))],
+        &[("fluid", ch("Water")), ("T0", n(300.15)), ("v_tank", n(150.0)), ("p", n(1.5))],
     );
     let circ_pump = b.add(
         "hyd_pump",
@@ -164,7 +154,7 @@ EN 14825 SCOP (typically 3.8–4.4 in Average climate) and R-290 0D leak-to-LFL 
         20.0,
         &[
             ("mode", ch("Bench (rated conductance)")),
-            ("ua", n(1400.0)),
+            ("ua", n(515.0)),
             ("q_rated", n(20.0)),
             ("dp_rated", n(18.0)),
             ("vol", n(8000.0)),
@@ -173,7 +163,7 @@ EN 14825 SCOP (typically 3.8–4.4 in Average climate) and R-290 0D leak-to-LFL 
     );
     let hyd_ret = b.add("hyd_junction", "HydronicReturn", 840.0, 20.0, &[("vol", n(1.0)), ("T0", n(305.15))]);
 
-    let bldg_mass = b.add("th_mass", "BuildingMass", 640.0, -120.0, &[("c", n(4.5e6)), ("T0", n(294.15))]);
+    let bldg_mass = b.add("th_mass", "BuildingMass", 640.0, -120.0, &[("c", n(4.5e6)), ("T0", n(293.15))]);
     let bldg_loss = b.add("th_conduction", "BuildingLoad", 860.0, -120.0, &[("mode", ch("Thermal conductance")), ("g", n(220.0))]);
     let outdoor = b.add("th_temperature", "OutdoorAir", 640.0, 620.0, &[("T", Value::Param("T_out".into()))]);
 
@@ -216,31 +206,40 @@ EN 14825 SCOP (typically 3.8–4.4 in Average climate) and R-290 0D leak-to-LFL 
         100.0,
         -120.0,
         &[
-            ("meas", txt("HydronicBuffer | temperature")),
-            ("sp", fc(308.15)),
+            ("meas", txt("CondWaterSide | outlet temperature")),
+            ("sp", Value::Param("T_sup".into())),
             ("target", txt("Compressor | rpm")),
             ("action", ch(omp_core::control::ACTIONS[0])),
             ("kp", n(400.0)),
             ("ki", n(1.5)),
-            ("u_min", n(1500.0)),
+            ("u_min", n(900.0)),
             ("u_max", n(4800.0)),
         ],
     );
 
-    // EN 14825 rating points: -7 °C, +2 °C, +7 °C, +12 °C
+    // outdoor temperatures of the European seasonal rating points, with the supply temperature of a floor heating
     let temps_c = [-7.0, 2.0, 7.0, 12.0];
+    let supply_c = [34.0, 30.0, 27.0, 24.0];
     b.p.cases.cases = temps_c
         .iter()
         .map(|tc| Case::new(format!("T_out = {tc:+.0} C")))
         .collect();
-    b.p.cases.params = vec![CaseParam {
-        name: "T_out".into(),
-        unit: "K".into(),
-        description: "outdoor dry-bulb temperature (EN 14825 rating point)".into(),
-        values: temps_c.iter().map(|tc| tc + 273.15).collect(),
-    }];
+    b.p.cases.params = vec![
+        CaseParam {
+            name: "T_out".into(),
+            unit: "K".into(),
+            description: "outdoor dry-bulb temperature".into(),
+            values: temps_c.iter().map(|tc| tc + 273.15).collect(),
+        },
+        CaseParam {
+            name: "T_sup".into(),
+            unit: "K".into(),
+            description: "setpoint of the condenser water outlet temperature".into(),
+            values: supply_c.iter().map(|tc| tc + 273.15).collect(),
+        },
+    ];
 
-    b.note(100.0, -200.0, "R-290 Monobloc Heat Pump (AHRI 540 + EEV + FrostCoil) Coupled to Hydronic Floor-Heating Loop");
+    b.note(100.0, -200.0, "R-290 Monobloc Heat Pump (AHRI 540 + EEV + FrostCoil) with a water floor-heating loop");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

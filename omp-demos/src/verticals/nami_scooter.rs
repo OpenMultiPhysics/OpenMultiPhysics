@@ -52,7 +52,7 @@ fn rider_silhouette_asset() -> GeometryAsset {
     asset
 }
 
-// Nami Burn-E scooter over a bump: interface of keonjoe/Nami-Simulator (nami_stem.cpp, "beam" column).
+// Electric scooter over a bump: port of keonjoe/Nami-Simulator (nami_stem.cpp, "beam" column).
 //
 // Coordinates. The original model is Y-up and drives toward -x; OMP is Z-up, so every point is
 // mapped (x, y, z) -> (-x, z, y) (a proper rotation): the scooter drives toward +x, the lateral
@@ -72,8 +72,8 @@ fn rider_silhouette_asset() -> GeometryAsset {
 //    the three bearing "dummy" bodies carry 1 kg·m² each although their mass is 1 g.
 //  * the wheels are forced to the rolling speed after every step; here a speed motor in each wheel
 //    joint does it (relative to the arm).
-//  * the section of every column segment is built with the *radius* r, the stress post-processing
-//    uses c = r/2 and A = pi (r/2)^2 (kept: Stress recovery attributes of the segments).
+//  * the section of every column segment is built with the *radius* r, the stress post-processing of the
+//    original uses c = r/2 and A = pi (r/2)^2; here the stress is recovered at the outer fibre (c = r, A = pi r^2).
 //  * the mesh files of the repository are numbered differently from the code: chassis = body_6_1,
 //    steerer = body_8_1, front arm = body_4_1, rear arm = body_3_1, wheel = body_2_1.
 
@@ -122,17 +122,21 @@ fn rot(q: [f64; 4]) -> Value {
 
 pub fn build() -> Project {
     let mut b = B::new(
-        "Nami Burn-E scooter over a bump",
-        "After keonjoe/Nami-Simulator (nami_stem.cpp): a scooter (chassis, steerer, two single-sided trailing arms, two wheels with suspension springs, 75 kg rider on a bushing) rides over a round speed bump on a flat road (Contact Floor at z = 0). \
-         The steering column is a chain of seven IGA Cosserat-rod segments (4140 steel) carried by two bearing bushings; its loads are the reaction of the steerer bushing (channels of 'SteererLink'; \
-         the original's fx fy fz mx my mz = -Fx, Fz, Fy, -Tx, Tz, Ty in the bushing frame, mz = Ty is the bending moment about the lateral axis) and the peak column stress (BeamStress, Pa, ignored for t < 0.15 s). \
-         Case parameters: rider_kg, speed_kph, bump_h (m), bump_len (m); only the active round bump is instantiated for crisp 3D camera framing. \
-         The scooter starts 0.25 s of travel (~2.8 m at 40 kph) before the bump and completes approach, front/rear wheel impact, and suspension settle within 0.80 s. \
-         Analytic checks (nominal 75 kg rider): sprung mass m_sprung = 35.0 + 0.59 + 75.0 = 110.6 kg (total 119.7 kg), static wheel load W_wheel ≈ 587 N; \
-         trailing-arm spring lever ratio r_s/r_w ≈ 0.177 converts k = 315.2 kN/m to effective wheel rate k_w ≈ 9.8 kN/m (combined k_eff ≈ 19.6 kN/m), giving \
-         sprung heave natural frequency f_n = sqrt(k_eff / m_sprung) / (2*pi) ≈ 2.12 Hz. Nominal 1g steering-column bending moment at the lower bearing \
-         (axle offset ~0.206 m) is M_col ≈ 121 N*m (for r = 25 mm, I = pi/4*r^4 = 3.07e-7 m^4, nominal fiber stress at c = r/2 is ~4.9 MPa). \
-         `DeckIMU` and `HandlebarIMU` record sprung deck vs. steerer acceleration across the bump impact.",
+        "Electric scooter over a speed bump - steering column load",
+        "How hard does a speed bump hit the steering column of an electric scooter, and how much margin is left at higher \
+         speed or over a taller bump? The 3D view shows the scooter with a 75 kg rider driving over a round bump; the \
+         plots give the bending moment at the lower steering bearing, the peak column stress, the suspension and the \
+         deck and handlebar accelerations, for 40 km/h over a 6 cm bump, 100 km/h, and a 15 cm bump. \
+         Model: chassis, steerer, two trailing arms with suspension springs, two driven wheels in contact with the road, \
+         the rider on a stiff bushing, and a steering column of seven 4140 steel Cosserat rod segments carried by two \
+         bearing bushings. Case parameters: rider_kg, speed_kph, bump_h, bump_len (two further rider masses are off). \
+         Results: at 40 km/h the lower-bearing moment ('SteererLink', bushing Ty) peaks at 2.2 kN m against 121 N m \
+         before the bump, and the outer-fibre column stress (BeamStress, from t = 0.15 s) at 217 MPa; at 100 km/h \
+         5.0 kN m and 526 MPa; over the 15 cm bump 6.5 kN m and 611 MPa, close to the yield strength of a normalised \
+         4140 steel (about 650 MPa). Rider mass 45 to 150 kg changes the 40 km/h peak by less than 10 %. \
+         Hand checks: sprung mass 35.0 + 0.59 + 75.0 = 110.6 kg, static wheel load about 587 N; the lever ratio \
+         0.177 turns the 315 kN/m springs into 19.6 kN/m at the wheels, so the heave frequency is about 2.1 Hz. \
+         Port of keonjoe/Nami-Simulator (nami_stem.cpp).",
     );
 
     b.add_pbr_material(
@@ -351,14 +355,15 @@ pub fn build() -> Project {
     let l = "bump_len";
     let h = "bump_h";
     let road_floor = b.add("floor", "Road", 900.0, 100.0, &[("friction", n(0.6)), ("restitution", n(0.2)), ("young", n(1e8))]);
+    // in geometry expressions a parameter with a unit is already in SI units: `speed_kph` is the speed in m/s there
     b.set_geom(
         road_floor,
         GeometryAsset {
             name: "Road".into(),
             dim: GeomDim::D3,
             features: vec![geom_union(GeomOp::Box {
-                center: [ParamNum::expr(format!("0.45*{V}")), pnum(0.0), pnum(-0.10)],
-                size: [ParamNum::expr(format!("1.2*{V}+3.0")), pnum(2.4), pnum(0.20)],
+                center: [ParamNum::expr("0.4*speed_kph+0.1"), pnum(0.0), pnum(-0.10)],
+                size: [ParamNum::expr("0.8*speed_kph+2.2"), pnum(2.4), pnum(0.20)],
                 rot_deg: pv3([0.0; 3]),
             })],
             ..Default::default()
@@ -494,8 +499,8 @@ pub fn build() -> Project {
                 ("rho", n(7850.0)),
                 ("beta", n(*beta)),
                 ("vel", Value::Param(format!("{V}; 0; 0"))),
-                ("stress_c", n(0.5 * r)),
-                ("stress_area", n(std::f64::consts::PI * (0.5 * r).powi(2))),
+                ("stress_c", n(*r)),
+                ("stress_area", n(std::f64::consts::PI * r.powi(2))),
                 ("stress_inertia", n(std::f64::consts::PI / 4.0 * r.powi(4))),
             ],
         );
@@ -548,7 +553,7 @@ pub fn build() -> Project {
         ("fast 100 kph", [75.0, 100.0, 0.06, 0.66]),
         ("high round bump 15 cm", [75.0, 40.0, 0.15, 0.66]),
     ];
-    b.p.cases.cases = rows.iter().enumerate().map(|(k, (nm, _))| Case { name: (*nm).into(), active: k == 0 }).collect();
+    b.p.cases.cases = rows.iter().enumerate().map(|(k, (nm, _))| Case { name: (*nm).into(), active: k == 0 || k >= 3 }).collect();
     let par = |name: &str, unit: &str, d: &str, k: usize| CaseParam { name: name.into(), unit: unit.into(), description: d.into(), values: rows.iter().map(|r| r.1[k]).collect() };
     b.p.cases.params = vec![
         par("rider_kg", "kg", "rider mass (.bat: 45 ... 150)", 0),

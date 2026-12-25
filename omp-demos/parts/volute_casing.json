@@ -1,0 +1,389 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      -28
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    },
+    "name": "S1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      74.0,
+      0.0
+     ],
+     [
+      72.5249,
+      19.433
+     ],
+     [
+      65.9623,
+      38.0833
+     ],
+     [
+      54.624,
+      54.624
+     ],
+     [
+      39.1667,
+      67.8387
+     ],
+     [
+      20.5545,
+      76.7106
+     ],
+     [
+      0.0,
+      80.5
+     ],
+     [
+      -21.1153,
+      78.8034
+     ],
+     [
+      -41.3333,
+      71.5914
+     ],
+     [
+      -59.2202,
+      59.2202
+     ],
+     [
+      -73.4678,
+      42.4167
+     ],
+     [
+      -82.9891,
+      22.2369
+     ],
+     [
+      -87.0,
+      0.0
+     ],
+     [
+      -85.082,
+      -22.7976
+     ],
+     [
+      -77.2206,
+      -44.5833
+     ],
+     [
+      -63.8164,
+      -63.8164
+     ],
+     [
+      -45.6667,
+      -79.097
+     ],
+     [
+      -23.9192,
+      -89.2676
+     ],
+     [
+      -0.0,
+      -93.5
+     ],
+     [
+      24.48,
+      -91.3605
+     ],
+     [
+      47.8333,
+      -82.8498
+     ],
+     [
+      68.4126,
+      -68.4126
+     ],
+     [
+      84.7262,
+      -48.9167
+     ],
+     [
+      95.5462,
+      -25.6015
+     ],
+     [
+      100.0,
+      -0.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S1",
+    "distance": 56,
+    "name": "Scroll",
+    "operation": "new",
+    "body_name": "VoluteCasing"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 44,
+    "width": 110,
+    "height": 48,
+    "center": [
+     78,
+     40,
+     0
+    ],
+    "name": "Discharge neck",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 38,
+    "height": 12,
+    "base": [
+     78,
+     92,
+     0
+    ],
+    "axis": "Y",
+    "name": "Discharge flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 80,
+    "base": [
+     78,
+     40,
+     0
+    ],
+    "axis": "Y",
+    "name": "Discharge bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 8,
+    "base": [
+     0,
+     0,
+     27
+    ],
+    "axis": "Z",
+    "name": "Front cover",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 34,
+    "base": [
+     0,
+     0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Eye duct",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 52,
+    "height": 10,
+    "base": [
+     0,
+     0,
+     64
+    ],
+    "axis": "Z",
+    "name": "Eye flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 80,
+    "base": [
+     0,
+     0,
+     5
+    ],
+    "axis": "Z",
+    "name": "Eye bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 68,
+    "height": 13,
+    "base": [
+     0,
+     0,
+     -40
+    ],
+    "axis": "Z",
+    "name": "Back plate",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 43,
+    "base": [
+     0,
+     0,
+     -82
+    ],
+    "axis": "Z",
+    "name": "Bearing housing",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 56,
+    "height": 13,
+    "base": [
+     0,
+     0,
+     -94
+    ],
+    "axis": "Z",
+    "name": "Mounting foot flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     46.765,
+     27.0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Cover bolt 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     0.0,
+     54.0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Cover bolt 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     -46.765,
+     27.0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Cover bolt 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     -46.765,
+     -27.0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Cover bolt 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     -0.0,
+     -54.0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Cover bolt 5",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     46.765,
+     -27.0,
+     34
+    ],
+    "axis": "Z",
+    "name": "Cover bolt 6",
+    "operation": "join"
+   }
+  }
+ ]
+}

@@ -11,7 +11,7 @@ pub fn build() -> Project {
     );
     b.note(80.0, 40.0, "CruisePID measures Drive | speed and sets Drive | fn, the actuator force (no wires: both are named in its attributes). Cases: PI and P only.");
 
-    // slope: the actuator axis and the car lie 3° above the horizontal, gravity points down (-y)
+    // slope: the actuator axis and the car lie 3° above the horizontal, gravity points down (-z)
     let th = 3.0_f64.to_radians();
     let (m_car, g, c_drag) = (1500.0, 9.81, 15.0);
     let axis = (th.cos(), th.sin());
@@ -21,12 +21,21 @@ pub fn build() -> Project {
         "Car",
         400.0,
         220.0,
-        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(m_car)), ("pos", v3(0.0, 0.8, 0.0)), ("rot", v3(0.0, 0.0, 3.0))],
+        // the drawn body does not set the mass properties: those of a 4.2 x 1.4 x 1.8 m box about its centre
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(m_car)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(650.0, 2610.0, 2450.0)),
+            ("pos", v3(0.0, 0.0, 0.8)),
+            // the part is drawn with y up: stand it on its wheels and pitch it nose up
+            ("rot", v3(90.0, -3.0, 0.0)),
+        ],
     );
-    b.set_geom(car, box_asset("Car", [0.0; 3], [4.2, 1.4, 1.8], [0.0; 3]));
-    let drive = b.add("motor_lin", "Drive", 150.0, 220.0, &[("mode", ch("Force")), ("axis", v3(axis.0, axis.1, 0.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
+    import_step(&mut b, car, "car_sedan");
+    let drive = b.add("motor_lin", "Drive", 150.0, 220.0, &[("mode", ch("Force")), ("axis", v3(axis.0, 0.0, axis.1)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
     // drag: damper along the slope between the car and a point of the ground behind it
-    let drag = b.add("tsda", "Drag", 400.0, 390.0, &[("pt_mode", ch("Absolute")), ("pa", v3(0.0, 0.8, 0.0)), ("pb", v3(-0.5 * axis.0, 0.8 - 0.5 * axis.1, 0.0)), ("k", n(0.0)), ("c", n(c_drag)), ("l0", n(0.5))]);
+    let drag = b.add("tsda", "Drag", 400.0, 390.0, &[("pt_mode", ch("Absolute")), ("pa", v3(0.0, 0.0, 0.8)), ("pb", v3(-0.5 * axis.0, 0.0, 0.8 - 0.5 * axis.1)), ("k", n(0.0)), ("c", n(c_drag)), ("l0", n(0.5))]);
     // grade step: extra force against the motion along the slope, m·g·(sin 6° − sin 3°)
     let d_f = m_car * g * (6.0_f64.to_radians().sin() - th.sin());
     let hill = b.add(
@@ -34,7 +43,7 @@ pub fn build() -> Project {
         "Hill",
         650.0,
         220.0,
-        &[("type", ch("Force")), ("mode", ch("Direction × f(t)")), ("dir", v3(-axis.0, -axis.1, 0.0)), ("fn", f(FnSpec::Step { t0: 60.0, y0: 0.0, t1: 60.5, y1: d_f })), ("point", v3(0.0, 0.8, 0.0))],
+        &[("type", ch("Force")), ("mode", ch("Direction × f(t)")), ("dir", v3(-axis.0, 0.0, -axis.1)), ("fn", f(FnSpec::Step { t0: 60.0, y0: 0.0, t1: 60.5, y1: d_f })), ("point", v3(0.0, 0.0, 0.8))],
     );
     b.con(drive, "slider", car, "frame");
     b.con(drive, "guide", gnd, "frame");
@@ -66,6 +75,6 @@ pub fn build() -> Project {
     s.t_end = 120.0;
     s.dt = 0.01;
     s.out_dt = 0.1;
-    s.gravity = [0.0, -9.81, 0.0];
+    s.gravity = [0.0, 0.0, -9.81];
     b.p
 }

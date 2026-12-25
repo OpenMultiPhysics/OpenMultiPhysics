@@ -9,16 +9,15 @@ use omp_core::library::Domain;
 /// exact coupled discrete adjoints and Heaviside continuation.
 ///
 /// Model-map setup:
-/// - `ColdPlate_Domain` (`cfd_domain`, 2D D2Q9 water at $298.15\text{ K}$, $0.16 \times 0.08\text{ m}$,
-///   $10\text{ mm}$ span, no-slip x/y walls, thermal enabled) carries the cold-plate fluid domain.
-/// - `Coolant_Inlet` (`cfd_inlet`, wired to `ColdPlate_Domain."face x0"`) supplies $298.15\text{ K}$
-///   coolant; `Bolt_Bosses` (`cfd_body`, adiabatic 4-corner M6 mounting bosses) and `SiC_Power_Dies`
-///   (`cfd_body`, resolved CHT heated die footprint) wire to `ColdPlate_Domain."objects"`.
-/// - `SiC_Heat_Load` (`th_heat_source`, $300\text{ W}$) and `SiC_Power_Dies."heat"` connect to
-///   `Die_Thermal_Node` (`th_mass`, $C = 20\text{ J/K}$, $T_0 = 298.15\text{ K}$).
-/// - `Fluid_CHT_TopOpt` (`topopt_fluid_cht`) connects `"fluid"` to `ColdPlate_Domain."objects"` and
-///   `"heat"` to `Die_Thermal_Node."node"`, extracting water properties, inlet temperature, and the
-///   $300\text{ W}$ thermal load directly from the map.
+/// - `ColdPlate_Domain` (`cfd_domain`, 2D water at $298.15\text{ K}$, $0.16 \times 0.08\text{ m}$, $10\text{ mm}$ span,
+///   no-slip walls, thermal) carries the cold-plate domain.
+/// - `Coolant_Inlet` (`cfd_inlet` on `"face x0"`, $2.3\text{ g/s}$, $298.15\text{ K}$), `Bolt_Bosses` (adiabatic
+///   mounting bosses) and `SiC_Power_Dies` (heated die footprint) complete the picture of the problem.
+/// - `SiC_Heat_Load` ($300\text{ W}$) and `SiC_Power_Dies."heat"` connect to `Die_Thermal_Node` (`th_mass`).
+/// - `Fluid_CHT_TopOpt` (`topopt_fluid_cht`) reads the fluid properties and the inlet temperature from the map. It does
+///   not read the inlet's mass flow: it prescribes its own parabolic inlet profile ($0.025\text{ m/s}$ peak, about
+///   $2.3\text{ g/s}$), and its die fluxes of 55 / 65 / 55 kW/m^2 on the die cells of the grid add up to about 240 W.
+/// - `reynolds = 25` is reached by raising the viscosity of the fluid to about 24 times that of water.
 ///
 /// Analytic & benchmark checks (Borrvall & Petersson 2003; Alexandersen et al. 2014; Harlow & Welch
 /// 1965; Patankar 1980; Svanberg 1987):
@@ -39,24 +38,20 @@ use omp_core::library::Domain;
 ///   cold-plate channels evaluated with guaranteed smooth CAD-ready channel walls and zero grayness.
 pub fn build() -> Project {
     let mut b = B::new(
-        "Fluid and CHT topology optimization 2D - multi-die SiC cold plate, 90 deg bend, diffuser and implicit MMV",
-        "2D Darcy-Brinkman Navier-Stokes and Conjugate Heat Transfer (CHT) topology optimization on \
-a 36x22 Marker-and-Cell (MAC) staggered finite-volume grid (Re = 25, fluid volume fraction \
-V_f = 0.48, pressure weight = 0.5, 45 MMA iterations) driven by exact coupled fluid-thermal \
-discrete adjoints with Heaviside continuation and 3D extruded cold-plate previews. Model-map \
-setup: a 2D water CFD Fluid Domain (ColdPlate_Domain, 0.16 x 0.08 m, thermal enabled, T0 = 298.15 K) \
-is wired to Coolant_Inlet on face x0, adiabatic perimeter Bolt_Bosses (4 M6 corner bosses), and \
-resolved-CHT SiC_Power_Dies coupled to Die_Thermal_Node and a 300 W SiC_Heat_Load; Fluid_CHT_TopOpt \
-connects to both ColdPlate_Domain and Die_Thermal_Node to read fluid properties, inlet temperature, \
-and total heat dissipation directly from the map. The Coolant_Inlet kind is the generic opening whose only non-wave mode is called 'Gas jet': it supplies the mass flow and the temperature, the fluid is the water of the domain. SiC_Power_Dies is the footprint of the three dies (phases U, V, W) of the multi-die case. Cases compare: \
-(1) Multi-Die SiC Inverter Cold Plate CHT (3 discrete power dies + 4 perimeter solid bolt bosses, \
-jointly minimizing pressure drop dP and peak die temperature T_max), (2) Borrvall-Petersson 90 deg \
-Pipe Bend (minimizing laminar Stokes-NS viscous power dissipation), (3) Laminar Diffuser 2D \
-(minimizing hydraulic head loss), and (4) Implicit Parametric Channel CHT (Mode A smooth MMV \
-capsules). Analytic checks (Borrvall & Petersson 2003; Alexandersen et al. 2014; Harlow & Welch \
-1965; Patankar 1980): cell-wise discrete continuity |div(u)| < 1e-12, global energy balance \
-matching total die heat input, strict fluid volume compliance V_f <= 0.48, and branching channel \
-Pareto improvement below the uniform porous baseline.",
+        "Fluid and heat topology optimization in 2D - power-module cold plate, pipe bend and diffuser",
+        "Where should the coolant channels run under three power dies? The optimizer distributes solid and fluid in a \
+flat cold plate and you see the channel layout grow, the velocity, pressure and temperature fields and the objective \
+history.\n\n\
+Model: Darcy-Brinkman flow with conjugate heat transfer on a 36 x 22 staggered grid (a coarse demonstration grid), \
+exact discrete adjoints, 45 MMA iterations with Heaviside continuation, fluid volume fraction 0.48. The cold plate is \
+0.16 x 0.08 m with three die footprints and four mounting bosses that must stay solid. The fluid is a model fluid at \
+Re = 25 (water density and heat capacity, about 24 times its viscosity). The optimizer uses its own inlet profile \
+(about 2.3 g/s) and die fluxes (about 240 W in total). The heat source on the map is the 300 W module rating the \
+optimizer scales those fluxes by; the inlet flow on the map is for illustration and does not drive it.\n\n\
+Cases: (1) die cold plate, weighing pressure drop against peak temperature; (2) 90 degree pipe bend and (3) diffuser, \
+the dimensionless benchmarks of Borrvall and Petersson (2003), minimizing viscous dissipation (their watts are not \
+physical); (4) the cold plate with parametric capsule-shaped channels. Checks: mass and energy balance to round-off \
+and the volume limit. The objective can rise again late in a run while the projection sharpens the layout.",
     );
 
     // 1. Primary 2D water CFD domain (0.16 x 0.08 m, 10 mm span)
@@ -96,7 +91,7 @@ Pareto improvement below the uniform porous baseline.",
         150.0,
         &[
             ("mode", ch("Gas jet")),
-            ("flow", f(FnSpec::Const { v: 0.025 })),
+            ("flow", f(FnSpec::Const { v: 0.0023 })),
             ("T", f(FnSpec::Const { v: 298.15 })),
         ],
     );
@@ -152,7 +147,8 @@ Pareto improvement below the uniform porous baseline.",
     b.set_geom(dies, die_asset);
     set_comp_size(&mut b, dies, 110.0, 60.0);
 
-    // 5. Lumped thermal node + 300 W SiC die heat dissipation
+    // 5. Lumped thermal node + SiC die heat source. 300 W is the module rating the optimizer scales its die fluxes by; at
+    // this rating about 240 W lands on the die cells of the grid
     let th_node = b.add(
         "th_mass",
         "Die_Thermal_Node",
@@ -201,7 +197,7 @@ Pareto improvement below the uniform porous baseline.",
     b.note(
         60.0,
         30.0,
-        "2D Darcy-Brinkman Fluid/CHT TopOpt (36x22 MAC, Re = 25, Vf = 0.48, 300 W SiC dies): ColdPlate_Domain + BCs/thermal network -> Fluid_CHT_TopOpt.",
+        "2D Darcy-Brinkman Fluid/CHT TopOpt (36x22 MAC, Re = 25, Vf = 0.48, about 240 W on the SiC dies): ColdPlate_Domain + BCs/thermal network -> Fluid_CHT_TopOpt.",
     );
 
     b.p.cases.cases = vec![

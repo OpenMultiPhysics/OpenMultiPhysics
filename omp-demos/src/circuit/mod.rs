@@ -48,7 +48,7 @@ crate::demo_group! {
     el_ring_oscillator: "0D", "Semiconductors", "CMOS ring oscillator - 5-stage GHz limit cycle", "";
     el_sram_6t: "0D", "Semiconductors", "6T CMOS SRAM cell - read stability and write flip", "";
     el_cmos_adder_4bit: "0D", "Semiconductors", "4-bit CMOS ripple-carry adder (hierarchical subassemblies)", "", Advanced;
-    el_cmos_die_thermal: "0D+3D", "Semiconductors", "CMOS ring oscillator on 3D FE silicon die with CFD heatsink cooling", "", Advanced;
+    el_cmos_die_thermal: "0D+3D", "Semiconductors", "CMOS ring oscillator with die self-heating (time-compressed benchmark)", "", Advanced;
     el_logic_gate_driver: "0D", "Semiconductors", "Mixed-signal gate driver - Schmitt, dead-time logic and BJT totem-pole", "";
     el_bjt_diff_pair: "0D", "Semiconductors", "BJT differential pair - tanh transfer and Bode response", "";
     el_mixed_signal_opamp_adc_dac_counter: "0D", "Semiconductors", "Mixed-signal chain - op-amp, comparator, ADC / DAC and flip-flop counter", "";

@@ -119,7 +119,7 @@ fn opt_ev_charger_dab_check_layout_nominal_and_pareto() {
     let opt = p.opt.as_ref().expect("opt setup");
     let eff = eval_measurement(&opt.objectives[0].expr, &res, &[], "").unwrap();
     let thd = eval_measurement(&opt.objectives[1].expr, &res, &[], "").unwrap();
-    measure("dab_nominal_eff_pct", eff, 98.3);
+    measure("dab_nominal_eff_pct", eff, 98.56);
     measure("dab_nominal_thd_pct", thd, 0.71);
 
     // Phasor energy balance (independent of the efficiency expression): the 3-phase grid power at (almost) unity power

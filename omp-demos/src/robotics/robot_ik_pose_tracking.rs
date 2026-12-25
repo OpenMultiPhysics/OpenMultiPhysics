@@ -3,8 +3,8 @@ use crate::prelude::*;
 use std::f64::consts::FRAC_PI_2;
 
 // Planar 2R horizontal arm (XY plane, Z-axis revolute joints, zero gravity torque on joints):
-// Link 1: L1 = 0.50 m, m1 = 2.0 kg, box 0.50 x 0.05 x 0.05 m, I_com = [0.000833, 0.042083, 0.042083] kg*m^2.
-// Link 2: L2 = 0.40 m, m2 = 1.5 kg, box 0.40 x 0.045 x 0.045 m, I_com = [0.000506, 0.020253, 0.020253] kg*m^2.
+// Link 1: L1 = 0.50 m, m1 = 2.0 kg, inertia of a 0.50 x 0.05 x 0.05 m box, I_com = [0.000833, 0.042083, 0.042083] kg*m^2.
+// Link 2: L2 = 0.40 m, m2 = 1.5 kg, inertia of a 0.40 x 0.045 x 0.045 m box, I_com = [0.000506, 0.020253, 0.020253] kg*m^2.
 // Initial assembly at q = [0, 0]: Link 1 along +X, Joint 2 rotated +90 deg about Z (maximum
 // manipulability det(J) = L1*L2*sin(90 deg) = 0.20 m^2), placing the TCP at (0.50, 0.40, 0.00) m.
 // Both motor_rot angles start at 0 rad and match the Featherstone chain_json coordinates identically.
@@ -59,8 +59,8 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 80.0, 540.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.35, 0.25, -0.18], [1.20, 1.10, 0.06], [0.0; 3]));
     let pedestal = b.add("body", "BasePedestal", 230.0, 540.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, -0.15], [0.0, 0.0, -0.025], 0.06));
     b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
+    import_step(&mut b, pedestal, "robot_pedestal");
     let target_ring = b.add("body", "TargetCircle", 860.0, 540.0, &[("fixed", yes()), ("pos", v3(0.40, 0.40, 0.0))]);
     b.set_geom(
         target_ring,
@@ -84,15 +84,15 @@ pub fn build() -> Project {
         380.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M1)),
             ("inertia", v3(I1_XX, I1_ZZ, I1_ZZ)),
             ("pos", v3(0.5 * L1, 0.0, 0.0)),
             ("rot", v3(0.0, 0.0, 0.0)),
         ],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
     b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link1, "arm_link_500");
 
     // Link2 rotated +90 deg about Z so its local +X runs along world +Y from (0.50, 0, 0) to (0.50, 0.40, 0)
     let link2 = b.add(
@@ -101,15 +101,15 @@ pub fn build() -> Project {
         680.0,
         440.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M2)),
             ("inertia", v3(I2_XX, I2_ZZ, I2_ZZ)),
             ("pos", v3(L1, 0.5 * L2, 0.0)),
             ("rot", v3(0.0, 0.0, 90.0)),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.045, 0.045], [0.0; 3]));
     b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
+    import_step(&mut b, link2, "arm_link_400");
 
     let shoulder = b.add(
         "motor_rot",

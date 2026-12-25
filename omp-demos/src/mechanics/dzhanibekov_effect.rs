@@ -1,9 +1,26 @@
 use crate::prelude::*;
 
+/// Round-bar T-handle: crossbar along y at `x1` with grip ends, stem along x with a collar, ending at `tip`.
+fn t_handle(x1: f64, tip: f64) -> GeometryAsset {
+    let rod = |a: [f64; 3], b: [f64; 3], r: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) };
+    let grip = |y0: f64, y1: f64| rod([x1, y0, 0.0], [x1, y1, 0.0], 0.0115);
+    cad_union(
+        "THandle",
+        vec![
+            ("Crossbar", rod([x1, -0.09, 0.0], [x1, 0.09, 0.0], 0.009)),
+            ("Left grip", grip(-0.09, -0.062)),
+            ("Right grip", grip(0.062, 0.09)),
+            ("Collar", rod([x1, 0.0, 0.0], [x1 + 0.024, 0.0, 0.0], 0.013)),
+            ("Stem", rod([x1, 0.0, 0.0], [tip, 0.0, 0.0], 0.008)),
+        ],
+    )
+}
+
 /// Zero-gravity rigid T-handle demonstrating the Dzhanibekov (tennis-racket / intermediate-axis)
 /// instability under torque-free Euler dynamics.
 ///
-/// Geometry & inertia (aluminium, rho = 2700 kg/m^3, COM placed at the origin):
+/// Geometry & inertia (aluminium, rho = 2700 kg/m^3, COM placed at the origin). The handle is drawn with round bars;
+/// the mass properties given to the body are those of this square-bar idealization:
 /// - Crossbar: 0.020 x 0.180 x 0.020 m centered at x1 = -0.01107266 m (m1 = 0.194400 kg)
 /// - Stem: 0.080 m protruding length (0.090 m box overlapping 0.010 m inside crossbar),
 ///   0.016 x 0.016 m section, centered at x = +0.03392734 m (protruding mass mp = 0.055296 kg)
@@ -43,9 +60,6 @@ pub fn build() -> Project {
     // Shift geometry so the exact volume centroid sits at (0, 0, 0).
     let x1 = -vp * (0.5 * a1 + 0.5 * lp) / (v1 + vp);
     let xp = x1 + 0.5 * a1 + 0.5 * lp;
-    // Extend stem box 0.5*a1 inside crossbar (non-coplanar CSG union, exact same outer shape).
-    let stem_len = lp + 0.5 * a1;
-    let stem_cx = x1 + 0.5 * a1 + 0.5 * lp - 0.25 * a1;
     let tip_x = x1 + 0.5 * a1 + lp;
 
     let ixx = m1 * (b1 * b1 + c1 * c1) / 12.0 + mp * (b2 * b2 + c2 * c2) / 12.0;
@@ -63,7 +77,8 @@ while conserving both kinetic energy and angular momentum. Analytic checks (Jaco
 Lifshitz, Mechanics, Sec. 37): conserved kinetic energy T = 0.16679 J (Energy | kinetic energy (bodies)), \
 conserved angular momentum |L| = 1.3343e-2 N*m*s, exact 180-deg flip interval T_flip = 2*K(k)*sqrt(I1*I2*I3 / \
 ((I2 - I1)*(2*I3*T - L^2))) = 0.6647 s (full 360-deg period 1.3293 s), with StemTip | position x reversing \
-between +0.0789 m and -0.0789 m across zero-crossings at t = 0.332, 0.997, 1.662, 2.326 and 2.991 s.",
+between +0.0789 m and -0.0789 m across zero-crossings at t = 0.332, 0.997, 1.662, 2.326 and 2.991 s. \
+The handle is drawn with round bars; its mass, center of mass and inertia are those of the square-bar idealization.",
     );
 
     let thandle = b.add(
@@ -81,16 +96,7 @@ between +0.0789 m and -0.0789 m across zero-crossings at t = 0.332, 0.997, 1.662
             ("collide", Value::Bool(false)),
         ],
     );
-    let geom = GeometryAsset {
-        name: "THandle".into(),
-        dim: GeomDim::D3,
-        features: vec![
-            geom_union(GeomOp::Box { center: pv3([x1, 0.0, 0.0]), size: pv3([a1, b1, c1]), rot_deg: pv3([0.0; 3]) }),
-            geom_union(GeomOp::Box { center: pv3([stem_cx, 0.0, 0.0]), size: pv3([stem_len, b2, c2]), rot_deg: pv3([0.0; 3]) }),
-        ],
-        ..Default::default()
-    };
-    b.set_geom(thandle, geom);
+    b.set_geom(thandle, t_handle(x1, tip_x));
 
     let tip = b.add("point_probe", "StemTip", 480.0, 200.0, &[("point", v3(tip_x, 0.0, 0.0))]);
     b.con(tip, "at", thandle, "frame");

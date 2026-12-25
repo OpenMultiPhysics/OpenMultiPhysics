@@ -1,3 +1,4 @@
+use super::mfg_plc_cobot_cnc_tending_cell::cobot_riser_asset;
 use crate::prelude::*;
 use omp_core::geom::asset_kit::build_kit_asset;
 use omp_core::geom::fabkit::{FabKitMergeOpts, merge_fabkit_into_project};
@@ -84,7 +85,7 @@ pub fn build() -> Project {
     );
     let cobot_loaded = if let Some(ref cb) = cobot {
         // Steel riser pedestal supporting Cobot_Cobot6axis from the floor (z = -0.850) to z = -0.455.
-        crate::robot_kit::add_pedestal(
+        let pedestal = crate::robot_kit::add_pedestal(
             &mut b,
             "CobotPedestal",
             [60.0, 660.0],
@@ -94,6 +95,7 @@ pub fn build() -> Project {
             [12.0, 12.0, 12.0],
             "steel_s355",
         );
+        b.set_geom(pedestal, cobot_riser_asset([0.48, 1.74, 0.3954]));
 
         // Smooth shoulder tracking slew (-0.025 rad -> +27 mm along +X along the weld seam) while
         // holding the wrist level so the end-of-arm thermal camera stays strictly nadir at d_cam = 0.200 m.

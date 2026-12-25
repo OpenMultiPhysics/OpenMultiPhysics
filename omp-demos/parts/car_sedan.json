@@ -1,0 +1,329 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Body side"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -2100,
+      -420
+     ],
+     [
+      -1960,
+      -480
+     ],
+     [
+      2000,
+      -480
+     ],
+     [
+      2100,
+      -380
+     ],
+     [
+      2080,
+      -110
+     ],
+     [
+      1850,
+      40
+     ],
+     [
+      950,
+      180
+     ],
+     [
+      -2050,
+      200
+     ],
+     [
+      -2100,
+      -60
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 1760,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "name": "Lower body",
+    "body_name": "CarBody"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Greenhouse side"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -1550,
+      190
+     ],
+     [
+      950,
+      170
+     ],
+     [
+      320,
+      690
+     ],
+     [
+      -800,
+      710
+     ],
+     [
+      -1350,
+      560
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 1540,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Greenhouse"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 390,
+    "height": 1900,
+    "base": [
+     1340,
+     -480,
+     -950
+    ],
+    "axis": "Z",
+    "name": "Front wheel arch",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 390,
+    "height": 1900,
+    "base": [
+     -1340,
+     -480,
+     -950
+    ],
+    "axis": "Z",
+    "name": "Rear wheel arch",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 120,
+    "width": 420,
+    "height": 1100,
+    "center": [
+     1340,
+     -290,
+     0
+    ],
+    "name": "Front suspension",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 55,
+    "height": 1560,
+    "base": [
+     1340,
+     -480,
+     -780
+    ],
+    "axis": "Z",
+    "name": "Front axle",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 320,
+    "height": 210,
+    "base": [
+     1340,
+     -480,
+     700
+    ],
+    "axis": "Z",
+    "name": "Front left wheel",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 320,
+    "height": 210,
+    "base": [
+     1340,
+     -480,
+     -910
+    ],
+    "axis": "Z",
+    "name": "Front right wheel",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 120,
+    "width": 420,
+    "height": 1100,
+    "center": [
+     -1340,
+     -290,
+     0
+    ],
+    "name": "Rear suspension",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 55,
+    "height": 1560,
+    "base": [
+     -1340,
+     -480,
+     -780
+    ],
+    "axis": "Z",
+    "name": "Rear axle",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 320,
+    "height": 210,
+    "base": [
+     -1340,
+     -480,
+     700
+    ],
+    "axis": "Z",
+    "name": "Rear left wheel",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 320,
+    "height": 210,
+    "base": [
+     -1340,
+     -480,
+     -910
+    ],
+    "axis": "Z",
+    "name": "Rear right wheel",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 760,
+    "width": 330,
+    "height": 30,
+    "center": [
+     -440.0,
+     430,
+     770
+    ],
+    "name": "Rear side window left",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 760,
+    "width": 330,
+    "height": 30,
+    "center": [
+     -440.0,
+     430,
+     -770
+    ],
+    "name": "Rear side window right",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 470,
+    "width": 330,
+    "height": 30,
+    "center": [
+     235.0,
+     430,
+     770
+    ],
+    "name": "Front side window left",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 470,
+    "width": 330,
+    "height": 30,
+    "center": [
+     235.0,
+     430,
+     -770
+    ],
+    "name": "Front side window right",
+    "operation": "cut"
+   }
+  }
+ ]
+}

@@ -1,0 +1,96 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      -7,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "S1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -15,
+      -500
+     ],
+     [
+      15,
+      -500
+     ],
+     [
+      15,
+      492
+     ],
+     [
+      -15,
+      492
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S1",
+    "distance": 14,
+    "name": "Shank",
+    "operation": "new",
+    "body_name": "EyeRod",
+    "direction": "negative"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 20,
+    "base": [
+     0,
+     -10,
+     500
+    ],
+    "axis": "Y",
+    "name": "Eye",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 40,
+    "base": [
+     0,
+     -20,
+     500
+    ],
+    "axis": "Y",
+    "name": "Eye bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

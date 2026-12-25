@@ -1,0 +1,575 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 120,
+    "width": 120,
+    "height": 28,
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "operation": "new",
+    "body_name": "Quadrotor",
+    "name": "HubPlates"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      60,
+      60,
+      0
+     ],
+     [
+      -60,
+      60,
+      0
+     ],
+     [
+      60,
+      -60,
+      0
+     ],
+     [
+      -60,
+      -60,
+      0
+     ]
+    ],
+    "radius": 28,
+    "name": "HubCorners"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 45,
+    "top_radius": 22,
+    "height": 26,
+    "base": [
+     0,
+     0,
+     13
+    ],
+    "operation": "join",
+    "name": "Canopy"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 95,
+    "width": 50,
+    "height": 30,
+    "center": [
+     0,
+     0,
+     -28
+    ],
+    "operation": "join",
+    "name": "BatteryPack"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": -7,
+    "name": "ArmOutlineFrontLeft"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     14.1421,
+     14.1421
+    ],
+    "p1": [
+     161.9275,
+     161.9275
+    ],
+    "width": 18
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 14,
+    "operation": "join",
+    "name": "ArmFrontLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 86,
+    "base": [
+     155.5635,
+     155.5635,
+     -100
+    ],
+    "operation": "join",
+    "name": "LegFrontLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14,
+    "height": 8,
+    "base": [
+     155.5635,
+     155.5635,
+     -108
+    ],
+    "operation": "join",
+    "name": "FootFrontLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 36,
+    "base": [
+     155.5635,
+     155.5635,
+     -14
+    ],
+    "operation": "join",
+    "name": "MotorFrontLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 12,
+    "base": [
+     155.5635,
+     155.5635,
+     21
+    ],
+    "operation": "join",
+    "name": "PropHubFrontLeft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 28,
+    "name": "BladeOutlineFrontLeft"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     222.7386,
+     88.3883
+    ],
+    "p1": [
+     88.3883,
+     222.7386
+    ],
+    "width": 20
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 3,
+    "operation": "join",
+    "name": "BladesFrontLeft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": -7,
+    "name": "ArmOutlineRearLeft"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     -14.1421,
+     14.1421
+    ],
+    "p1": [
+     -161.9275,
+     161.9275
+    ],
+    "width": 18
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 14,
+    "operation": "join",
+    "name": "ArmRearLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 86,
+    "base": [
+     -155.5635,
+     155.5635,
+     -100
+    ],
+    "operation": "join",
+    "name": "LegRearLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14,
+    "height": 8,
+    "base": [
+     -155.5635,
+     155.5635,
+     -108
+    ],
+    "operation": "join",
+    "name": "FootRearLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 36,
+    "base": [
+     -155.5635,
+     155.5635,
+     -14
+    ],
+    "operation": "join",
+    "name": "MotorRearLeft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 12,
+    "base": [
+     -155.5635,
+     155.5635,
+     21
+    ],
+    "operation": "join",
+    "name": "PropHubRearLeft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 28,
+    "name": "BladeOutlineRearLeft"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     -88.3883,
+     222.7386
+    ],
+    "p1": [
+     -222.7386,
+     88.3883
+    ],
+    "width": 20
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 3,
+    "operation": "join",
+    "name": "BladesRearLeft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": -7,
+    "name": "ArmOutlineRearRight"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     -14.1421,
+     -14.1421
+    ],
+    "p1": [
+     -161.9275,
+     -161.9275
+    ],
+    "width": 18
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 14,
+    "operation": "join",
+    "name": "ArmRearRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 86,
+    "base": [
+     -155.5635,
+     -155.5635,
+     -100
+    ],
+    "operation": "join",
+    "name": "LegRearRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14,
+    "height": 8,
+    "base": [
+     -155.5635,
+     -155.5635,
+     -108
+    ],
+    "operation": "join",
+    "name": "FootRearRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 36,
+    "base": [
+     -155.5635,
+     -155.5635,
+     -14
+    ],
+    "operation": "join",
+    "name": "MotorRearRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 12,
+    "base": [
+     -155.5635,
+     -155.5635,
+     21
+    ],
+    "operation": "join",
+    "name": "PropHubRearRight"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 28,
+    "name": "BladeOutlineRearRight"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     -222.7386,
+     -88.3883
+    ],
+    "p1": [
+     -88.3883,
+     -222.7386
+    ],
+    "width": 20
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 3,
+    "operation": "join",
+    "name": "BladesRearRight"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": -7,
+    "name": "ArmOutlineFrontRight"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     14.1421,
+     -14.1421
+    ],
+    "p1": [
+     161.9275,
+     -161.9275
+    ],
+    "width": 18
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 14,
+    "operation": "join",
+    "name": "ArmFrontRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 86,
+    "base": [
+     155.5635,
+     -155.5635,
+     -100
+    ],
+    "operation": "join",
+    "name": "LegFrontRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14,
+    "height": 8,
+    "base": [
+     155.5635,
+     -155.5635,
+     -108
+    ],
+    "operation": "join",
+    "name": "FootFrontRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 36,
+    "base": [
+     155.5635,
+     -155.5635,
+     -14
+    ],
+    "operation": "join",
+    "name": "MotorFrontRight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 12,
+    "base": [
+     155.5635,
+     -155.5635,
+     21
+    ],
+    "operation": "join",
+    "name": "PropHubFrontRight"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 28,
+    "name": "BladeOutlineFrontRight"
+   }
+  },
+  {
+   "command": "sketch.slot.overall",
+   "params": {
+    "p0": [
+     88.3883,
+     -222.7386
+    ],
+    "p1": [
+     222.7386,
+     -88.3883
+    ],
+    "width": 20
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 3,
+    "operation": "join",
+    "name": "BladesFrontRight"
+   }
+  }
+ ]
+}

@@ -1,0 +1,290 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 440,
+    "width": 560,
+    "height": 25,
+    "center": [
+     0.0,
+     -20.0,
+     -327.5
+    ],
+    "name": "Bed plate",
+    "operation": "new",
+    "body_name": "HoistMachine"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 400,
+    "width": 160,
+    "height": 330,
+    "center": [
+     0.0,
+     -220.0,
+     -165.0
+    ],
+    "name": "Gear housing",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 200,
+    "height": 160,
+    "base": [
+     0,
+     -300,
+     0
+    ],
+    "axis": "Y",
+    "name": "Gear housing crown",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 80,
+    "height": 16,
+    "base": [
+     0,
+     -142,
+     0
+    ],
+    "axis": "Y",
+    "name": "Output boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 150,
+    "height": 14,
+    "base": [
+     0,
+     -312,
+     0
+    ],
+    "axis": "Y",
+    "name": "Gear cover",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 41,
+    "height": 95,
+    "base": [
+     0,
+     -215,
+     0
+    ],
+    "axis": "Y",
+    "name": "Output shaft bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 220,
+    "width": 80,
+    "height": 280,
+    "center": [
+     0.0,
+     215.0,
+     -190.0
+    ],
+    "name": "Bearing pedestal",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 95,
+    "height": 80,
+    "base": [
+     0,
+     175,
+     0
+    ],
+    "axis": "Y",
+    "name": "Bearing housing",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 41,
+    "height": 100,
+    "base": [
+     0,
+     165,
+     0
+    ],
+    "axis": "Y",
+    "name": "Bearing bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 105,
+    "height": 350,
+    "base": [
+     190,
+     -230,
+     -195
+    ],
+    "axis": "X",
+    "name": "Motor body",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 116,
+    "height": 12,
+    "base": [
+     260,
+     -230,
+     -195
+    ],
+    "axis": "X",
+    "name": "Cooling fin 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 116,
+    "height": 12,
+    "base": [
+     360,
+     -230,
+     -195
+    ],
+    "axis": "X",
+    "name": "Cooling fin 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 116,
+    "height": 12,
+    "base": [
+     460,
+     -230,
+     -195
+    ],
+    "axis": "X",
+    "name": "Cooling fin 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 260,
+    "width": 140,
+    "height": 70,
+    "center": [
+     370.0,
+     -230.0,
+     -305.0
+    ],
+    "name": "Motor feet",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 100,
+    "width": 100,
+    "height": 45,
+    "center": [
+     350.0,
+     -230.0,
+     -77.5
+    ],
+    "name": "Terminal box",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 80,
+    "base": [
+     -270,
+     -230,
+     -195
+    ],
+    "axis": "X",
+    "name": "Brake shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 105,
+    "height": 50,
+    "base": [
+     -310,
+     -230,
+     -195
+    ],
+    "axis": "X",
+    "name": "Brake drum",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 45,
+    "width": 120,
+    "height": 55,
+    "center": [
+     -277.5,
+     -230.0,
+     -67.5
+    ],
+    "name": "Brake magnet",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 100,
+    "width": 120,
+    "height": 45,
+    "center": [
+     -250.0,
+     -230.0,
+     -317.5
+    ],
+    "name": "Brake foot",
+    "operation": "join"
+   }
+  }
+ ]
+}

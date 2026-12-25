@@ -88,5 +88,11 @@ pub fn build() -> Project {
     let panel = super::ac_wall("Absorbing panel", vec![("bc", ch("Impedance")), ("z_rel", n(441.0 / zc)), ("z_im", n(-1241.0 / zc))]);
     let mut dom = super::ac_cavity("3D");
     dom.push(("eta", n(0.02)));
-    super::wbm_map_geom("cavity3d", dom, None, vec![b1, b2, b3, panel, super::ac_monopole("Monopole", [1.7, 0.9, 0.5], 1.0)], &[(3, Some(0), "hex 4-1-5-8")])
+    let mut p = super::wbm_map_geom("cavity3d", dom, None, vec![b1, b2, b3, panel, super::ac_monopole("Monopole", [1.7, 0.9, 0.5], 1.0)], &[(3, Some(0), "hex 4-1-5-8")]);
+    // the map helper sets 6 frequencies, too coarse to show the effect
+    p.study.n_freq = 77;
+    p.description = "Where are the acoustic resonances of an irregular enclosure? The pressure in a non-convex cavity with one absorbing panel is swept over frequency and the field can be viewed on cut planes.\n\n\
+Model: after B. Pluymers, Wave based modelling methods for steady-state vibro-acoustics, PhD thesis, KU Leuven, 2006, sec. 5.3, with damped air (η = 0.02); three hexahedral blocks coupled on their shared faces, a monopole source and a panel of impedance 441 - 1241j Pa·s/m; 77 frequencies from 20 to 400 Hz.\n\n\
+Results: at the first microphone the level rises towards 0 Hz (compression of the closed volume), peaks near 75, 150 and 210 Hz and dips near 170 and 270 Hz.".into();
+    p
 }

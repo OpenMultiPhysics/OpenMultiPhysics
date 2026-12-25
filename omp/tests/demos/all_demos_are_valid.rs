@@ -91,7 +91,6 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // while the circuit solver substeps internally at >= 30 steps per PWM period (efficiency/losses use micro-step integrated energy channels)
     ("grid_sic_sst_bess_hum_fault", "is sampled only"),
     ("sic_edrive_800v_nvh_life", "is sampled only"),
-    ("opt_sic_edrive_inverter_motor_pareto", "is sampled only"),
     // floating wind turbine: the platform and mooring response is recorded at 25 Hz; of the 50 Hz grid sources only the exported power matters
     ("fowt_15mw_bem_tdpf_moorings", "is sampled only"),
     // Modal demos keep the excitation of the Frequency / Transient variant on the map; their descriptions say it is inactive in Modal
@@ -126,6 +125,8 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("topopt_coldplate_cht_3d", "one-way parameter-donor wire(s)"),
     ("topopt_compliant_gripper", "one-way parameter-donor wire(s)"),
     ("topopt_ipm_motor_wltc", "one-way parameter-donor wire(s)"),
+    // fully developed PbLi duct flow: the unresolved 2D cross-section profile is switched off, the 1D MHD relations give the results
+    ("fusion_pbli_mhd_blanket_cht", "solver is disabled ('solve_2d_profile' is off)"),
 ];
 
 /// Thermal-management flagship examples with fixed case-table counts (`cases.len().max(1)`).
@@ -135,7 +136,7 @@ const FLAGSHIP_CASE_COUNTS: &[(&str, usize)] = &[
     ("ev_multiloop_thermal_wltp", 1),
     ("r290_monobloc_heat_pump_scop", 4),
     ("industrial_steam_hp_pcm_tes", 1),
-    ("ai_datacenter_liquid_cooling_pod", 1),
+    ("ai_datacenter_liquid_cooling_pod", 3),
 ];
 
 #[test]

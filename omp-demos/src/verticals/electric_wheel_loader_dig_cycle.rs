@@ -1,22 +1,27 @@
-//! Autonomous electric wheel loader dig-cycle twin: 700 V Li-ion traction pack with thermal
-//! cooling, FOC PMSM traction drive, articulated boom & colliding bucket scooping a 3D granular
-//! DEM soil pile, McKyes–Ali (1977) earthmoving analytic reference, and LiDAR + Camera + IMU
-//! perception suite.
+//! Electric wheel loader dig cycle: Li-ion traction pack, inverter and FOC PMSM crowd the loader into a DEM loam
+//! pile while the boom lifts and the bucket curls; the McKyes-Ali (1977) passive soil wedge is the hand estimate of
+//! the bucket force, and a LiDAR, a camera and an IMU watch the pile.
+//!
+//! Drive kinematics: the motor follows 550 rpm = 57.6 rad/s and the loader moves 0.02 m per motor radian, a 32.5:1
+//! axle / hub reduction on tyres of 0.65 m radius, so the crowd speed is 1.15 m/s. The DEM bed is coarse (9 cm
+//! radius spheres, three layers, no cohesion), so the bucket force is only of the same order as the wedge value.
 use crate::prelude::*;
 use omp_core::drivetrain::excavation::{BladeTool, SoilProps, mckyes_ali_3d_force, simulate_dig_cycle};
 use omp_core::materials::MaterialAppearance;
 
 pub fn build() -> Project {
     let soil = SoilProps::loam();
-    let tool = BladeTool { width_m: 1.8, depth_m: 0.30, rake_deg: 55.0, speed_mps: 1.2 };
+    let tool = BladeTool { width_m: 2.75, depth_m: 0.30, rake_deg: 55.0, speed_mps: 1.15 };
     let wedge = mckyes_ali_3d_force(&soil, &tool);
+    // the crowd speed table of the drive [m/s] with a half-sine bucket depth and the lift of the boom
+    let crowd = FnSpec::Table { pts: vec![[0.0, 0.0], [0.40, 1.152], [1.15, 1.152], [1.45, 0.0], [2.0, 0.0]] };
     let profile: Vec<(f64, f64, f64, f64)> = (0..=20)
         .map(|k| {
             let t = 0.1 * (k as f64);
             let phase = (t / 2.0) * std::f64::consts::PI;
             let depth = 0.30 * phase.sin().max(0.0);
             let lift = if t > 1.0 { 0.6 * ((t - 1.0) / 1.0) } else { 0.0 };
-            (t, depth, 1.2, lift)
+            (t, depth, crowd.eval(t), lift)
         })
         .collect();
     let (_, dig) = simulate_dig_cycle(&soil, tool.width_m, tool.rake_deg, 3.2, 0.85, &profile);
@@ -24,46 +29,37 @@ pub fn build() -> Project {
     let m_loader = 12_500.0;
     let m_boom = 950.0;
     let m_bucket = 650.0;
-    let f_peak = wedge.horizontal_draft_n.max(1e3);
 
     let desc = format!(
-        "Autonomous electric wheel-loader dig-cycle twin coupling 700 V electric traction, \
-         articulated 3D boom/bucket actuation, 3D granular DEM soil contact, and onboard LiDAR / \
-         Camera / IMU perception (Transient study, 2.0 s, EulerImplicitLinearized for NSC granular contact). \
-         Top lane (electric traction & battery/motor/inverter thermal): a 700 V Li-ion pack (192S, 60 Ah, wired \
-         to PackThermalMass + PackCooling) powers an inverter-fed FOC 90 kW PMSM (TractionInverter averaged \
-         conduction + switching losses and TractionMotor copper losses both wired via `heat` to \
-         MotorThermalMass + MotorCooling with temperature feedback into inverter R_on and copper α_r = +0.0039 /K, \
-         and motor stator reaction wired to LoaderChassis via `housing`) through a 50:1 \
-         axle/hub reduction and Shaft–Body Translation to crowd the 12.5 t chassis forward at ~1.15 m/s. \
-         Middle lane (articulated loader + 3D DEM soil pile): a 950 kg boom and a colliding 650 kg \
-         bucket (1.8 m wide, friction 0.5) crowd forward into a free-standing 3D granular DEM loam pile \
-         (r = 9 cm spheres, 3 layers, density 1850 kg/m^3, friction 0.55) on HaulPad backed by a \
-         concrete stockpile wall, scooping particles as the bucket curls and boom lifts. \
-         Bottom lane (autonomous perception suite): chassis-mounted 100 Hz IMU, 10 Hz 45 x 5 ray \
-         roof LiDAR, and 64 x 48 color camera observe the soil pile and stockpile geometry. \
-         Analytic earthmoving reference (McKyes–Ali 1977 in dense loam: c = {c:.1} kPa, \
-         phi = {phi:.1} deg, delta = {del:.1} deg, gamma = {gam:.0} N/m^3): passive earth pressure \
-         factor N_gamma = {ng:.2}, optimal failure angle beta = {beta:.2} deg, peak cutting draft \
-         H = {fh:.2} kN ({eng:.1} kJ mechanical dig energy over 2.0 s); these are build-time reference values \
-         for a 1.8 m blade, they are not read from the DEM run. \
-         Scope of the model: the boom lift (BoomLiftActuator, 0.38 rad over t = 1.0-1.9 s) and bucket curl \
-         (BucketCurlActuator, 0.55 rad over t = 0.8-1.55 s) are prescribed angle steps and the wheel hubs follow a \
-         prescribed speed table, so the boom and bucket loads are not supplied by a hydraulic circuit; the chrome \
-         piston rods are visual only. The traction pack, inverter and PMSM supply only the crowd force on the \
-         chassis (DrivetrainForceCouple), so the pack current and the pack / motor heating contain no hydraulic \
-         power for lifting or curling and no dig reaction on the boom.",
+        "How hard does the soil push back when a 12.5 t electric wheel loader crowds its bucket into a loam pile, and \
+         what does that ask of the traction drive? The 3D view shows the loader driving 1.3 m into a bed of soil \
+         particles in front of a stockpile wall while the bucket curls and the boom lifts; the plots give the bucket \
+         contact force, the crowd speed, the pack and motor currents and temperatures and the IMU, LiDAR and camera \
+         signals. Transient study, 2 s, penalty contact. \
+         Model: a 700 V Li-ion pack (192S4P of 60 Ah cells, 168 kWh) feeds an inverter and a PMSM under field-oriented \
+         speed control, whose losses warm a thermal node; a 32.5:1 axle / hub reduction on 0.65 m tyres (0.02 m per \
+         motor radian) turns the motor into a crowd force on the chassis. The 2.75 m bucket covers the 2.72 m tyre \
+         track and meets about 460 DEM spheres (radius 9 cm, three layers, loam density, friction 0.55, no cohesion). \
+         A 100 Hz IMU, a 10 Hz LiDAR with 45 x 5 rays and a 128 x 96 colour camera ride on the chassis. \
+         Check: the McKyes-Ali (1977) passive wedge for dense loam (c = {c:.0} kPa, phi = {phi:.0} deg, delta = \
+         {del:.0} deg, unit weight {gam:.1} kN/m^3) gives a draft of {fh:.0} kN at 0.30 m depth and 1.15 m/s, and {eng:.0} kJ \
+         of cutting and lifting work for this {stroke:.2} m stroke. In the run the particles push back with up to \
+         about 30 kN (about 24 kN while the bucket is in the pile): the same order as the wedge, below it because \
+         the bed is coarse, shallow and cohesionless. The loader reaches 1.16 m/s and 1.32 m, and the motor runs at \
+         its 350 A current limit while it accelerates the machine. \
+         Limits: the boom lift (0.38 rad over 1.0 to 1.9 s) and the bucket curl (0.55 rad over 0.8 to 1.55 s) are \
+         prescribed angle steps and the wheels turn at a prescribed speed, so no hydraulic circuit is modelled: the \
+         pack current and the heating contain the crowd work only.",
         c = soil.cohesion_pa * 1e-3,
         phi = soil.phi_deg,
         del = soil.delta_deg,
-        gam = soil.unit_weight_n_m3(),
-        ng = wedge.n_gamma,
-        beta = wedge.failure_angle_beta_deg,
-        fh = f_peak * 1e-3,
+        gam = soil.unit_weight_n_m3() * 1e-3,
+        fh = wedge.horizontal_draft_n * 1e-3,
         eng = dig.total_mechanical_energy_j * 1e-3,
+        stroke = 0.5 * 1.152 * (0.40 + 0.30) + 1.152 * 0.75,
     );
 
-    let mut b = B::new("Autonomous electric wheel loader - 3D DEM soil dig cycle and LiDAR/Camera/IMU", &desc);
+    let mut b = B::new("Electric wheel loader dig cycle - DEM soil, traction drive and LiDAR/camera/IMU", &desc);
 
     // Authentic construction-equipment PBR materials: amber-yellow chassis, charcoal wear steel, rubber tires, chrome rods
     b.add_pbr_material(
@@ -150,7 +146,7 @@ pub fn build() -> Project {
     b.note(
         40.0,
         -60.0,
-        "Top: 700 V battery + cooling -> FOC PMSM traction -> 20:1 hub gear. Middle: 12.5 t chassis + articulated boom/bucket scooping 3D DEM granular soil pile. Bottom: LiDAR + Camera + IMU perception.",
+        "Top: 700 V battery and cooling -> FOC PMSM traction drive -> 32.5:1 axle / hub reduction. Middle: 12.5 t chassis, boom and bucket in the DEM soil pile. Bottom: LiDAR, camera and IMU.",
     );
 
     // ------------------------------------------------------------------ 700 V battery + FOC PMSM traction drive
@@ -163,13 +159,13 @@ pub fn build() -> Project {
         &[
             ("capacity", n(60.0)),
             ("ns", n(192.0)),
-            ("np", n(1.0)),
+            ("np", n(4.0)),
             ("soc0", n(85.0)),
             ("r0", n(0.002)),
             ("thermal", no()),
         ],
     );
-    let pack_th = b.add("th_mass", "PackThermalMass", 160.0, 260.0, &[("c", n(1.8e5)), ("T0", n(298.15))]);
+    let pack_th = b.add("th_mass", "PackThermalMass", 160.0, 260.0, &[("c", n(7.2e5)), ("T0", n(298.15))]);
     let pack_cool = b.add(
         "th_convection",
         "PackCooling",
@@ -227,12 +223,7 @@ pub fn build() -> Project {
         10.0,
         &[
             ("mode", ch("Speed")),
-            (
-                "ref",
-                f(FnSpec::Table {
-                    pts: vec![[0.0, 0.0], [0.40, 550.0], [1.15, 550.0], [1.45, 0.0], [2.0, 0.0]],
-                }),
-            ),
+            ("ref", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.40, 550.0], [1.15, 550.0], [1.45, 0.0], [2.0, 0.0]] })),
             ("alpha_c", n(150.0)),
             ("alpha_s", n(4.0)),
             ("j_est", n(0.25 + hub_ratio * hub_ratio * (1.0 + m_loader + m_boom + m_bucket))),
@@ -240,7 +231,7 @@ pub fn build() -> Project {
         ],
     );
     let m_shaft = b.add("shaft", "MotorShaft", 680.0, 110.0, &[("inertia", n(0.25))]);
-    let gear = b.add("gear", "HubReduction50", 830.0, 110.0, &[("ratio", n(hub_ratio))]);
+    let gear = b.add("gear", "HubReduction", 830.0, 110.0, &[("ratio", n(hub_ratio))]);
     let wheel_eq = b.add("shaft", "CrowdDrive", 980.0, 110.0, &[("inertia", n(1.0))]);
 
     b.con(batt, "n", gnd_e, "p");
@@ -336,6 +327,7 @@ pub fn build() -> Project {
 
     // 4 separate rotating black-rubber off-highway tires mounted on the front and rear axles
     let wheel_omega = 1.15 / 0.65;
+    let mut tyre = None;
     for (idx, (wname, wx, wy)) in [
         ("WheelFL", 1.22, 1.10),
         ("WheelFR", 1.22, -1.10),
@@ -360,19 +352,8 @@ pub fn build() -> Project {
                 ("collide", no()),
             ],
         );
-        b.set_geom(
-            wh,
-            compound_asset(
-                wname,
-                "loader_tire_rubber",
-                [34, 36, 38],
-                vec![
-                    ("TireCarcass", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.0, -0.26, 0.0]), b: pv3([0.0, 0.26, 0.0]), radius: pnum(0.65) }),
-                    ("TireShoulder", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, 0.0]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.46), minor: pnum(0.20) }),
-                ],
-            ),
-        );
         b.p.comp_mut(wh).unwrap().material = Some("loader_tire_rubber".into());
+        shared_part(&mut b, wh, "loader_wheel", &mut tyre);
         let wj = b.add(
             "motor_rot",
             &format!("{wname}Hub"),
@@ -424,27 +405,9 @@ pub fn build() -> Project {
             ("pos", v3(2.45, 0.0, 0.90)),
         ],
     );
-    // Twin Z-bar heavy steel loader lift arms, cross-torque tube, lift hydraulics & bellcrank rocker
-    b.set_geom(
-        boom,
-        compound_asset(
-            "LoaderBoom",
-            "loader_steel_charcoal",
-            [54, 58, 64],
-            vec![
-                ("LiftArmL", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, 0.48, -0.04]), size: pv3([1.48, 0.14, 0.24]), rot_deg: pv3([0.0, 22.0, 0.0]) }),
-                ("LiftArmR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, -0.48, -0.04]), size: pv3([1.48, 0.14, 0.24]), rot_deg: pv3([0.0, 22.0, 0.0]) }),
-                ("CrossTorqueTube", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.05, -0.56, -0.05]), b: pv3([0.05, 0.56, -0.05]), radius: pnum(0.115) }),
-                ("RearPivotPinBoss", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.65, -0.60, 0.23]), b: pv3([-0.65, 0.60, 0.23]), radius: pnum(0.085) }),
-                ("BucketPivotPinBoss", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.65, -0.60, -0.30]), b: pv3([0.65, 0.60, -0.30]), radius: pnum(0.075) }),
-                ("ZBarBellcrank", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.05, 0.0, 0.24]), size: pv3([0.16, 0.14, 0.54]), rot_deg: pv3([0.0, -18.0, 0.0]) }),
-                ("TiltHydraulicBarrel", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.62, 0.0, 0.48]), b: pv3([-0.02, 0.0, 0.44]), radius: pnum(0.072) }),
-                ("LiftCylinderL", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.64, 0.48, -0.22]), b: pv3([0.14, 0.48, -0.10]), radius: pnum(0.068) }),
-                ("LiftCylinderR", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.64, -0.48, -0.22]), b: pv3([0.14, -0.48, -0.10]), radius: pnum(0.068) }),
-            ],
-        ),
-    );
+    // lift-arm weldment (CAD): two bent side plates with pin eyes, torque tube, Z-bar bellcrank and cylinder barrels
     b.p.comp_mut(boom).unwrap().material = Some("loader_steel_charcoal".into());
+    import_step(&mut b, boom, "loader_lift_arms");
 
     // Hard-chrome hydraulic piston rods welded to LoaderBoom
     let chrome_rods = b.add(
@@ -522,7 +485,7 @@ pub fn build() -> Project {
         ("CouplerEarR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.46, -0.48, 0.06]), size: pv3([0.14, 0.10, 0.34]), rot_deg: pv3([0.0; 3]) }),
     ];
     for ti in 0..5 {
-        let ty = -0.70 + 0.35 * (ti as f64);
+        let ty = -1.10 + 0.55 * (ti as f64);
         bucket_ops.push((
             "DiggingTooth",
             BoolOpOrMod::Union,
@@ -566,7 +529,7 @@ pub fn build() -> Project {
             ("young", n(2.0e6)),
         ],
     );
-    b.set_geom(pad, box_asset("HaulPad", [2.50, 0.0, -0.10], [11.0, 5.0, 0.20], [0.0; 3]));
+    b.set_geom(pad, box_asset("HaulPad", [2.50, 0.0, -0.10], [11.0, 9.0, 0.20], [0.0; 3]));
     b.p.comp_mut(pad).unwrap().material = Some("loader_concrete_bunker".into());
 
     let pile = b.add(
@@ -585,7 +548,7 @@ pub fn build() -> Project {
             ("seed", i(1)),
         ],
     );
-    b.set_geom(pile, box_asset("DEM_SoilPile", [4.75, 0.0, 0.30], [1.20, 1.60, 0.58], [0.0; 3]));
+    b.set_geom(pile, box_asset("DEM_SoilPile", [5.15, 0.0, 0.30], [2.00, 2.60, 0.58], [0.0; 3]));
     b.p.comp_mut(pile).unwrap().material = Some("loader_soil_loam".into());
 
     let wall = b.add(
@@ -600,10 +563,10 @@ pub fn build() -> Project {
             ("mass", n(5000.0)),
             ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(1000.0, 1000.0, 1000.0)),
-            ("pos", v3(5.65, 0.0, 1.2)),
+            ("pos", v3(6.45, 0.0, 0.60)),
         ],
     );
-    // Buttressed precast concrete stockpile retaining wall with front face preserved at x = -0.30
+    // buttressed precast concrete stockpile wall, 1.2 m high so that the bucket and the pile stay visible
     b.set_geom(
         wall,
         compound_asset(
@@ -611,12 +574,12 @@ pub fn build() -> Project {
             "loader_concrete_bunker",
             [148, 146, 140],
             vec![
-                ("RetainingWallSlab", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, 0.0, 0.0]), size: pv3([0.60, 4.0, 2.40]), rot_deg: pv3([0.0; 3]) }),
-                ("BaseFootingSlab", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.28, 0.0, -1.10]), size: pv3([1.25, 4.2, 0.22]), rot_deg: pv3([0.0; 3]) }),
-                ("TopCopingCap", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.02, 0.0, 1.24]), size: pv3([0.74, 4.1, 0.14]), rot_deg: pv3([0.0; 3]) }),
-                ("RearButtressL", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.55, 1.45, -0.25]), size: pv3([0.65, 0.32, 1.90]), rot_deg: pv3([0.0; 3]) }),
-                ("RearButtressMid", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.55, 0.0, -0.25]), size: pv3([0.65, 0.32, 1.90]), rot_deg: pv3([0.0; 3]) }),
-                ("RearButtressR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.55, -1.45, -0.25]), size: pv3([0.65, 0.32, 1.90]), rot_deg: pv3([0.0; 3]) }),
+                ("RetainingWallSlab", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.0, 0.0, 0.0]), size: pv3([0.60, 4.6, 1.20]), rot_deg: pv3([0.0; 3]) }),
+                ("BaseFootingSlab", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.34, 0.0, -0.49]), size: pv3([1.25, 4.8, 0.22]), rot_deg: pv3([0.0; 3]) }),
+                ("TopCopingCap", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.02, 0.0, 0.64]), size: pv3([0.74, 4.7, 0.14]), rot_deg: pv3([0.0; 3]) }),
+                ("RearButtressL", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.55, 1.70, -0.15]), size: pv3([0.65, 0.32, 0.90]), rot_deg: pv3([0.0; 3]) }),
+                ("RearButtressMid", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.55, 0.0, -0.15]), size: pv3([0.65, 0.32, 0.90]), rot_deg: pv3([0.0; 3]) }),
+                ("RearButtressR", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.55, -1.70, -0.15]), size: pv3([0.65, 0.32, 0.90]), rot_deg: pv3([0.0; 3]) }),
             ],
         ),
     );

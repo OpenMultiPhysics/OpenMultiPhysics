@@ -1,0 +1,268 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Wall section"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -150,
+      56
+     ],
+     [
+      -138,
+      62
+     ],
+     [
+      -122,
+      56
+     ],
+     [
+      -96,
+      54
+     ],
+     [
+      -88,
+      66
+     ],
+     [
+      -58,
+      66
+     ],
+     [
+      -50,
+      52
+     ],
+     [
+      60,
+      52
+     ],
+     [
+      68,
+      46
+     ],
+     [
+      96,
+      42
+     ],
+     [
+      150,
+      31
+     ],
+     [
+      150,
+      27
+     ],
+     [
+      96,
+      37
+     ],
+     [
+      68,
+      42
+     ],
+     [
+      58,
+      48
+     ],
+     [
+      -52,
+      48
+     ],
+     [
+      -62,
+      62
+     ],
+     [
+      -86,
+      62
+     ],
+     [
+      -94,
+      50
+     ],
+     [
+      -122,
+      51
+     ],
+     [
+      -140,
+      55
+     ],
+     [
+      -150,
+      52
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "axis": "x",
+    "operation": "new",
+    "name": "Casing",
+    "body_name": "Turbojet"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 34,
+    "base": [
+     -128,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Spinner hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.sphere",
+   "params": {
+    "radius": 16,
+    "center": [
+     -128,
+     0,
+     0
+    ],
+    "operation": "join",
+    "name": "Spinner nose"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 12,
+    "width": 106,
+    "height": 4,
+    "center": [
+     -105,
+     0,
+     0
+    ],
+    "name": "Inlet struts side",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 12,
+    "width": 4,
+    "height": 106,
+    "center": [
+     -105,
+     0,
+     0
+    ],
+    "name": "Inlet struts vertical",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 60,
+    "base": [
+     92,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Exhaust centre body",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 8,
+    "width": 4,
+    "height": 82,
+    "center": [
+     96,
+     0,
+     0
+    ],
+    "name": "Exhaust struts",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 14,
+    "height": 26,
+    "center": [
+     -20,
+     0,
+     -62
+    ],
+    "name": "Front mount lug",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 26,
+    "width": 14,
+    "height": 26,
+    "center": [
+     45,
+     0,
+     -62
+    ],
+    "name": "Rear mount lug",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 16,
+    "base": [
+     10,
+     0,
+     48
+    ],
+    "axis": "Z",
+    "name": "Fuel inlet",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 14,
+    "base": [
+     -35,
+     48,
+     0
+    ],
+    "axis": "Y",
+    "name": "Igniter boss",
+    "operation": "join"
+   }
+  }
+ ]
+}

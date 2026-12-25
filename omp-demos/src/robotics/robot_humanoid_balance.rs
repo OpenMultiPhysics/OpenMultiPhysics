@@ -49,6 +49,40 @@ const KP_HIP: f64 = 180.0;
 const KD_HIP: f64 = 15.0;
 const TAU_JOINT_MAX: f64 = 80.0;
 
+/// Upper body about the torso center of mass: pelvis with the hip drives, waist, chest, head and two hanging arms.
+fn torso_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let ball = |c: [f64; 3], radius: f64| GeomOp::Sphere { center: pv3(c), radius: pnum(radius) };
+    let z_hip = -0.5 * H_TORSO;
+    let mut shapes = vec![
+        ("Pelvis", block([0.0, 0.0, -0.158], [0.13, 0.11, 0.07])),
+        ("Hip yoke", cyl([0.0, -0.07, z_hip + 0.035], [0.0, 0.07, z_hip + 0.035], 0.035)),
+        ("Waist", cyl([0.0, 0.0, -0.15], [0.0, 0.0, -0.06], 0.062)),
+        ("Chest", block([0.0, 0.0, 0.065], [0.17, 0.22, 0.25])),
+        ("Chest side left", cyl([0.0, 0.11, -0.05], [0.0, 0.11, 0.17], 0.055)),
+        ("Chest side right", cyl([0.0, -0.11, -0.05], [0.0, -0.11, 0.17], 0.055)),
+        ("Back pack", block([-0.1, 0.0, 0.06], [0.05, 0.17, 0.2])),
+        ("Neck", cyl([0.0, 0.0, 0.18], [0.0, 0.0, 0.27], 0.034)),
+        ("Head", ball([0.0, 0.0, 0.34], 0.085)),
+        ("Visor", block([0.072, 0.0, 0.345], [0.03, 0.11, 0.045])),
+        ("Shoulder axle", cyl([0.0, -0.2, 0.15], [0.0, 0.2, 0.15], 0.03)),
+    ];
+    let arms = [
+        (["Shoulder left", "Upper arm left", "Elbow left", "Forearm left", "Hand left"], 1.0),
+        (["Shoulder right", "Upper arm right", "Elbow right", "Forearm right", "Hand right"], -1.0),
+    ];
+    for (names, side) in arms {
+        let y = side * 0.205;
+        shapes.push((names[0], ball([0.0, y, 0.15], 0.046)));
+        shapes.push((names[1], cyl([0.0, y, 0.15], [0.0, y, -0.02], 0.029)));
+        shapes.push((names[2], ball([0.0, y, -0.02], 0.033)));
+        shapes.push((names[3], cyl([0.0, y, -0.02], [0.02, y, -0.19], 0.023)));
+        shapes.push((names[4], block([0.024, y, -0.215], [0.045, 0.03, 0.065])));
+    }
+    cad_union("Torso", shapes)
+}
+
 /// Bipedal humanoid push-recovery balance model on a rigid NSC floor with `sens_imu` feedback
 /// and `ctl_state_space` ankle balance control.
 ///
@@ -85,7 +119,7 @@ pub fn build() -> Project {
          plus symmetric left/right 3-DOF sagittal hip-knee-ankle legs with flat 0.24 × 0.11 m NSC contact foot pads \
          resting flush at z = 0 on a rigid floor, mu = 0.90). A 250 Hz Inertial Measurement Unit (TorsoIMU, sens_imu) \
          mounted on Torso wires its pitch angular rate (wy) directly alongside Signal Sensors for Torso x, vx, and pitch \
-         into a 4-input, 2-output State-Space balance controller (AnkleBalanceLQR) commanding symmetric left and right \
+         into a 4-input, 2-output state-feedback balance controller (block AnkleBalanceLQR; gains from wn and zeta, not an LQR) commanding symmetric left and right \
          ankle torques clamped to +-{TAU_ANKLE_MAX:.1} N·m in parallel with collocated passive ankle impedance \
          (RSDA k = {K_ANKLE_IMP:.0} N·m/rad, c = {C_ANKLE_IMP:.0} N·m·s/rad per ankle), while local joint PD loops \
          (L/R_KneePD, L/R_HipPD) hold leg posture. At t = {T_PUSH_ON:.2}–{T_PUSH_OFF:.2} s, PushForce delivers a \
@@ -137,55 +171,7 @@ pub fn build() -> Project {
             ("pos", v3(0.0, 0.0, z_torso)),
         ],
     );
-    // Humanoid upper body: chest, pelvis bar bridging the two hips, neck + spherical head, and arms
-    b.set_geom(
-        torso,
-        GeometryAsset {
-            name: "Torso".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                // Chest / trunk
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.02]),
-                    size: pv3([0.18, 0.26, 0.36]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                // Pelvis crossbar linking L/R hip joints at y = +-0.11 m, z_loc = -0.22 m
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, -0.19]),
-                    size: pv3([0.14, 0.28, 0.08]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                // Neck & head
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, 0.0, 0.20]),
-                    b: pv3([0.0, 0.0, 0.26]),
-                    radius: pnum(0.04),
-                }),
-                geom_union(GeomOp::Sphere {
-                    center: pv3([0.0, 0.0, 0.34]),
-                    radius: pnum(0.095),
-                }),
-                // Shoulder crossbar & hanging left/right arms
-                geom_union(GeomOp::Cylinder {
-                    a: pv3([0.0, -0.20, 0.16]),
-                    b: pv3([0.0, 0.20, 0.16]),
-                    radius: pnum(0.032),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.20, -0.02]),
-                    size: pv3([0.06, 0.06, 0.38]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, -0.20, -0.02]),
-                    size: pv3([0.06, 0.06, 0.38]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(torso, torso_asset());
     b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
 
     // Horizontal forward push pulse at Torso CoM (body-local point = [0, 0, 0])
@@ -215,8 +201,7 @@ pub fn build() -> Project {
     );
     b.con(imu, "body", torso, "frame");
 
-    let thigh_geom = b.add_geom(box_asset("ThighLink", [0.0; 3], [0.07, 0.07, L_THIGH], [0.0; 3]));
-    let shank_geom = b.add_geom(box_asset("ShankLink", [0.0; 3], [0.06, 0.06, L_SHANK], [0.0; 3]));
+    let (mut thigh_geom, mut shank_geom) = (None, None);
     let foot_geom = b.add_geom(box_asset("FootPad", [0.0; 3], [FOOT_LEN, FOOT_WID, H_FOOT], [0.0; 3]));
 
     for (tag, sy, row_y) in [("L", 1.0_f64, 440.0_f32), ("R", -1.0_f64, 680.0_f32)] {
@@ -227,20 +212,30 @@ pub fn build() -> Project {
             &format!("{tag}_Thigh"),
             620.0,
             row_y,
-            &[("mass", n(M_THIGH)), ("pos", v3(0.0, y, z_knee + 0.5 * L_THIGH))],
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_THIGH)),
+                ("inertia", box_inertia(M_THIGH, [0.07, 0.07, L_THIGH])),
+                ("pos", v3(0.0, y, z_knee + 0.5 * L_THIGH)),
+            ],
         );
-        b.bind_geom(thigh, thigh_geom);
         b.p.comp_mut(thigh).unwrap().material = Some("steel_aisi304".into());
+        shared_part(&mut b, thigh, "humanoid_thigh", &mut thigh_geom);
 
         let shank = b.add(
             "body",
             &format!("{tag}_Shank"),
             900.0,
             row_y,
-            &[("mass", n(M_SHANK)), ("pos", v3(0.0, y, z_ankle + 0.5 * L_SHANK))],
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_SHANK)),
+                ("inertia", box_inertia(M_SHANK, [0.06, 0.06, L_SHANK])),
+                ("pos", v3(0.0, y, z_ankle + 0.5 * L_SHANK)),
+            ],
         );
-        b.bind_geom(shank, shank_geom);
         b.p.comp_mut(shank).unwrap().material = Some("cfrp_t300_epoxy".into());
+        shared_part(&mut b, shank, "humanoid_shank", &mut shank_geom);
 
         let foot = b.add(
             "body",

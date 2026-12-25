@@ -1,0 +1,83 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 58,
+    "height": 110,
+    "base": [
+     -55,
+     0,
+     0
+    ],
+    "axis": "X",
+    "operation": "new",
+    "name": "Mass"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      -55,
+      0,
+      58
+     ],
+     [
+      55,
+      0,
+      58
+     ]
+    ],
+    "radius": 6,
+    "name": "Mass edges"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 50,
+    "height": 50,
+    "center": [
+     -28.0,
+     0.0,
+     0.0
+    ],
+    "operation": "cut",
+    "name": "Bar socket"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 14,
+    "base": [
+     -28,
+     52,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Clamp screw 0"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 14,
+    "base": [
+     -28,
+     -66,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Clamp screw 1"
+   }
+  }
+ ]
+}

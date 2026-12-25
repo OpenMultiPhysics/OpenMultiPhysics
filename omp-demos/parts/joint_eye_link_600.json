@@ -1,0 +1,80 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 30,
+    "base": [
+     -300,
+     -15,
+     0
+    ],
+    "axis": "Y",
+    "name": "Hinge eye",
+    "operation": "new",
+    "body_name": "EyeLink"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 592,
+    "width": 20,
+    "height": 44,
+    "center": [
+     -4.0,
+     0.0,
+     0.0
+    ],
+    "name": "Bar",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 22,
+    "height": 30,
+    "base": [
+     292,
+     -15,
+     0
+    ],
+    "axis": "Y",
+    "name": "End boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11.5,
+    "height": 50,
+    "base": [
+     -300,
+     -25,
+     0
+    ],
+    "axis": "Y",
+    "name": "Hinge bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 50,
+    "base": [
+     292,
+     -25,
+     0
+    ],
+    "axis": "Y",
+    "name": "End bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

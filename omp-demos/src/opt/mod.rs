@@ -4,7 +4,7 @@ crate::demo_group! {
     mc_beam_stress_reliability: "1D", "FEA beams", "Cantilever beam reliability - FEA Monte Carlo and Sobol indices", "", Advanced;
     rel_cantilever_form_sorm: "1D", "FEA beams", "Cantilever reliability - FORM / SORM / ISPUD", "", Advanced;
     rf_cantilever_random_modulus: "1D", "FEA beams", "Cantilever with a random Young's modulus field (KL expansion)", "", Advanced;
-    opt_spring_mass_tuning: "3D", "Springs", "Spring-mass tuning - natural frequency and critical damping", "", Advanced;
+    opt_spring_mass_tuning: "3D", "Springs", "Spring-mass tuning - natural frequency and settling time", "", Advanced;
     pinn_suspension_mc_uq: "3D", "Springs", "Quarter-car suspension ride UQ with a PINN surrogate", "", Advanced;
     mc_suspension_ride_uq: "3D", "Springs", "Quarter-car suspension ride UQ - correlated Monte Carlo and PCE surrogate", "", Advanced;
     opt_solenoid_force_mass: "0D+3D", "Mechanisms", "Solenoid actuator optimization - net plunger force versus mass", "", Advanced;
@@ -31,8 +31,8 @@ crate::demo_group! {
     mc_heat_pump_cop_uq: "0D", "Refrigeration", "Transcritical CO2 heat pump - correlated Monte Carlo COP uncertainty", "", Advanced;
     opt_cfd_propeller_surrogate: "0D+3D", "Propellers and rotors", "Propeller blade and RPM optimization - GP surrogate screening", "", Advanced;
     opt_ev_battery_cold_plate_pareto: "0D", "Applications", "EV battery cold-plate cooling - peak cell temperature versus pumping power (Pareto)", "", Flagship;
-    opt_sic_edrive_inverter_motor_pareto: "0D", "Applications", "800 V SiC electric drive co-design - efficiency versus junction temperature (Pareto)", "", Flagship;
-    opt_lidar_stop_athermal_adjoint: "3D", "Thermo-elastic", "LiDAR optical barrel athermalization - STOP defocus and mass optimization", "", Flagship;
+    opt_sic_edrive_inverter_motor_pareto: "0D", "Applications", "800 V SiC drive - switching frequency and cooling: efficiency versus junction temperature", "", Flagship;
+    opt_lidar_stop_athermal_adjoint: "3D", "Thermo-elastic", "LiDAR optical barrel athermalization - which alloy pair holds focus", "", Flagship;
     opt_fowt_spar_mooring_rdo: "0D+3D", "Applications", "Floating offshore wind spar and mooring - robust design optimization under wave uncertainty", "", Flagship;
     opt_formula_porpoising_suspension: "0D+3D", "Vehicle", "Ground-effect formula car - 3D LBM CFD suspension optimization against porpoising", "", Flagship;
     opt_formula_2d_aero_porpoising: "0D+2D", "Vehicle", "Ground-effect formula car (2D LBM) - floor, wing & suspension optimization against porpoising", "", Flagship;

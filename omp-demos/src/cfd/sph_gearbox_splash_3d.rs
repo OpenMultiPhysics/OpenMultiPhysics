@@ -1,58 +1,121 @@
 use crate::prelude::*;
+use omp_core::geom::ExtrudeTarget;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 use omp_core::sph::defs::{BODY_HEATS, BODY_SOURCES, DETAIL_LEVELS, DIMS, FLUIDS, LIQUID_SOURCES, OUTPUT_DETAILS, PLANES, SOLVERS, WALL_MODES};
+
+/// Outline of an involute spur gear in its plane: `z` teeth of module `m` with profile shift `x`, pressure angle 20°.
+/// Every flank runs from the root circle over three points of the involute to the tip circle.
+fn gear_profile(z: usize, m: f64, x: f64) -> Vec<[f64; 2]> {
+    let alpha = 20.0f64.to_radians();
+    let pitch_r = 0.5 * m * z as f64;
+    let base_r = pitch_r * alpha.cos();
+    let tip_r = pitch_r + m * (1.0 + x);
+    let root_r = pitch_r - m * (1.25 - x);
+    let inv = |a: f64| a.tan() - a;
+    // half angle of a tooth at radius r
+    let psi = |r: f64| (std::f64::consts::FRAC_PI_4 + x * alpha.tan()) * m / pitch_r + inv(alpha) - inv((base_r / r).acos());
+    let flank = [(root_r, psi(base_r)), (base_r, psi(base_r)), (0.5 * (base_r + tip_r), psi(0.5 * (base_r + tip_r))), (tip_r, psi(tip_r))];
+    let mut pts = Vec::with_capacity(z * 2 * flank.len());
+    for k in 0..z {
+        let c = std::f64::consts::TAU * k as f64 / z as f64;
+        for &(r, h) in &flank {
+            pts.push([r * (c - h).cos(), r * (c - h).sin()]);
+        }
+        for &(r, h) in flank.iter().rev() {
+            pts.push([r * (c + h).cos(), r * (c + h).sin()]);
+        }
+    }
+    pts
+}
+
+/// Gear wheel on its shaft along y: 20 teeth of module 5 mm (profile shift 0.2, tip radius 56 mm), 44 mm face width,
+/// a recessed web, a hub and two journals.
+fn gear_asset() -> GeometryAsset {
+    let teeth = GeomOp::Extrude2D {
+        profile: Box::new(ExtrudeTarget::Inline {
+            features: vec![geom_union(GeomOp::Polygon { pts: gear_profile(20, 0.005, 0.2).into_iter().map(pv2).collect() })],
+        }),
+        origin: pv3([0.0, -0.022, 0.0]),
+        rot_deg: pv3([90.0, 0.0, 0.0]),
+        dir: pv3([0.0, 0.044, 0.0]),
+    };
+    let cyl = |y0: f64, y1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, y0, 0.0]), b: pv3([0.0, y1, 0.0]), radius: pnum(r) };
+    cad_csg(
+        "SpurGearRotor",
+        vec![
+            ("Teeth", BoolOpOrMod::Union, teeth),
+            ("Web recess front", BoolOpOrMod::Subtract, cyl(-0.030, -0.014, 0.038)),
+            ("Web recess rear", BoolOpOrMod::Subtract, cyl(0.014, 0.030, 0.038)),
+            ("Hub", BoolOpOrMod::Union, cyl(-0.026, 0.026, 0.020)),
+            ("Shaft journals", BoolOpOrMod::Union, cyl(-0.064, 0.064, 0.011)),
+        ],
+    )
+}
+
+/// Sump housing around the fluid box: walls and lid flange with its screws, two bearing caps, a drain plug and two
+/// mounting feet. Drawn only: the SPH walls are those of the fluid domain.
+fn housing_asset() -> GeometryAsset {
+    let plate = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let cyl = |a: [f64; 3], b: [f64; 3], r: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) };
+    let mut shapes: Vec<(String, GeomOp)> = vec![
+        ("Floor".into(), plate([0.0, 0.0, -0.114], [0.256, 0.136, 0.008])),
+        ("End wall left".into(), plate([-0.124, 0.0, 0.0], [0.008, 0.136, 0.224])),
+        ("End wall right".into(), plate([0.124, 0.0, 0.0], [0.008, 0.136, 0.224])),
+        ("Side wall front".into(), plate([0.0, -0.064, 0.0], [0.240, 0.008, 0.224])),
+        ("Side wall rear".into(), plate([0.0, 0.064, 0.0], [0.240, 0.008, 0.224])),
+        ("Lid".into(), plate([0.0, 0.0, 0.114], [0.264, 0.144, 0.008])),
+        ("Drain plug".into(), cyl([0.128, 0.0, -0.098], [0.140, 0.0, -0.098], 0.009)),
+        ("Foot left".into(), plate([-0.09, 0.0, -0.124], [0.04, 0.17, 0.012])),
+        ("Foot right".into(), plate([0.09, 0.0, -0.124], [0.04, 0.17, 0.012])),
+    ];
+    for (i, (x, y)) in [(-0.118, -0.058), (0.0, -0.062), (0.118, -0.058), (-0.118, 0.058), (0.0, 0.062), (0.118, 0.058)]
+        .into_iter()
+        .enumerate()
+    {
+        shapes.push((format!("Lid screw {}", i + 1), cyl([x, y, 0.117], [x, y, 0.124], 0.005)));
+    }
+    for (side, s) in [("front", -1.0), ("rear", 1.0)] {
+        shapes.push((format!("Bearing cap {side}"), cyl([0.0, s * 0.060, -0.02], [0.0, s * 0.076, -0.02], 0.024)));
+        for k in 0..4 {
+            let a = std::f64::consts::FRAC_PI_4 + std::f64::consts::FRAC_PI_2 * k as f64;
+            let (x, z) = (0.018 * a.cos(), -0.02 + 0.018 * a.sin());
+            shapes.push((format!("Cap screw {side} {}", k + 1), cyl([x, s * 0.074, z], [x, s * 0.080, z], 0.0035)));
+        }
+    }
+    cad_union("GearboxSumpHousing", shapes.iter().map(|(name, op)| (name.as_str(), op.clone())).collect())
+}
 
 /// 3D gearbox oil-bath churning and splash cooling using thermal DFSPH with two-way rigid-body FSI
 /// and lumped thermal network coupling.
 ///
-/// Closed oil sump `0.24 m × 0.12 m × 0.22 m` (`Δx = 12 mm`, SAE 5W-30 Oil at `80 °C = 353.15 K`:
-/// `ρ₀ = 835 kg/m³`, `ν = 1.60×10⁻⁵ m²/s`, `k = 0.138 W/(m·K)`, `c_p = 2130 J/(kg·K)`,
-/// `Pr ≈ 206`, gravity `g = 9.81 m/s²` along `−z`, thermal conduction enabled, buoyancy off).
-/// Oil bath `0.22 m × 0.10 m × 0.07 m` centered at `[0.0, 0.0, -0.065]` (`796` active oil
-/// particles after displacing the submerged lower teeth of the 8-tooth spur gear rotor, discrete
-/// volume `1.419×10⁻³ m³`, mass `1.185 kg`). A machined steel 8-tooth spur gear rotor
-/// (tip radius `R = 0.056 m`, face width `0.044 m`, centered at `[0.0, 0.0, -0.02]`) rotates about
-/// the `y` axis at constant `ω = 6.0 rad/s` (`57.3 rpm`, tip speed `v_tip = 0.34 m/s`,
-/// `Re_tip ≈ 1,050`), coupled two-way to the SPH oil bath and to a heated lumped thermal mass
-/// (`C = 80 J/K`, `T₀ = 393.15 K = 120 °C`).
+/// Closed oil sump `0.24 m × 0.12 m × 0.22 m` (`Δx = 12 mm`, SAE 5W-30 oil at `80 °C`: `ρ₀ = 835 kg/m³`,
+/// `ν = 1.60×10⁻⁵ m²/s`, `k = 0.138 W/(m·K)`, `c_p = 2130 J/(kg·K)`, gravity along `−z`, conduction on, buoyancy off).
+/// Oil bath `0.22 m × 0.10 m × 0.07 m` centered at `z = −0.065`: 776 particles (1.155 kg) after the submerged teeth
+/// are cut out. The wheel turns at `ω = 60 rad/s` (573 rpm, tip speed `3.4 m/s`): the oil it carries can rise by
+/// `v²/(2g) ≈ 0.57 m`, so it reaches the whole casing (at a tenth of that speed the rise is only 6 mm and oil stays
+/// in the tooth gaps). The heat capacity 900 J/K is that of about 2 kg of steel.
 ///
-/// Analytic & physics checks:
-/// - Closed-sump oil mass conservation: `796` particles (`M = 1.185 kg`) stay constant on `'Oil sump'`.
-/// - Churning drag torque scale (Changenet & Velex 2007 dip-lubrication / bluff-blade estimate):
-///   for a submerged blade (`R = 0.055 m`, width `b = 0.050 m`, `ω = 6.0 rad/s`, `C_d ≈ 1.4`),
-///   quasi-steady drag torque is `T_drag ≈ (1/8)·C_d·ρ₀·b·ω²·R⁴ ≈ 2.4×10⁻³ N·m`, with transient
-///   free-surface entry / added-mass peaks of `~0.01–0.05 N·m` every half revolution (`π/ω = 0.524 s`)
-///   on `'Paddle FSI & cooling | fluid torque y'`.
-/// - Thermal splash cooling energy balance: starting `ΔT = 40 K` hotter than the `80 °C` oil bath,
-///   wall conduction (`h_wall = 2.0`, paddle area `A_p = 0.0174 m²`) transfers `Q ~ 10–35 W` into
-///   the oil (`'Paddle FSI & cooling | heat transfer to fluid'`), monotonically cooling `'Heated rotor'`
-///   at rate `dT/dt = −Q/C` (`~0.1–0.3 K` over `0.60 s`).
-/// - Splash transport: `'Splash probe'` at `[0.06, 0.0, 0.04]` (`70 mm` above the initial oil level)
-///   starts dry (`φ = 0`) and records rising fill fraction φ, velocity, and oil temperature as the
-///   blade lifts oil droplets into the upper casing.
+/// Checks:
+/// - Closed-sump oil mass conservation on 'Oil sump'.
+/// - Churning drag scale (bluff-blade estimate, `(1/8)·C_d·ρ₀·b·ω²·R⁴` with `C_d ≈ 1.4`, `b = 44 mm`,
+///   `R = 56 mm`): `≈ 0.23 N·m`; run: entry spikes up to 0.45 N·m, mean 0.06 N·m over 0.3 to 0.6 s (the wheel then
+///   turns in an aerated bath).
+/// - 'Splash probe' at `[0.06, 0, 0.04]` starts dry and is first wetted after about 0.47 s (fill fraction up to 0.75).
 pub fn build() -> Project {
     let mut b = B::new(
         "3D gearbox oil splash churning and cooling (SPH)",
-        "Dip-lubricated 3D gearbox oil-bath churning and splash cooling simulated with thermal DFSPH, \
-         two-way Chrono rigid-body FSI, and a coupled lumped thermal rotor mass. A closed 0.24 m × \
-         0.12 m × 0.22 m oil sump (Δx = 12 mm, gravity g = 9.81 m/s² along −z) holds a 0.22 m × \
-         0.10 m × 0.07 m bath of SAE 5W-30 Oil at 80 °C (353.15 K, ρ₀ = 835 kg/m³, ν = 1.60×10⁻⁵ m²/s, \
-         k = 0.138 W/(m·K), c_p = 2130 J/(kg·K), 796 active fluid particles after spur-gear tooth \
-         displacement, mass 1.185 kg). An 8-tooth machined steel spur gear rotor (tip radius 56 mm, \
-         face width 44 mm) centered at [0, 0, −0.02] m is driven at constant \
-         ω = 6.0 rad/s (57.3 rpm, tip speed 0.34 m/s, Re_tip ≈ 1,050) about the y axis by a revolute \
-         speed motor ('Shaft drive'), dipping 46 mm below the initial oil surface and slinging amber oil \
-         droplets upward past 'Splash probe' at [0.06, 0, 0.04] m. Simultaneously, 'Paddle FSI & cooling' \
-         transfers resolved SPH wall heat (h_wall = 2.0) from 'Heated rotor' (C = 80 J/K, initial \
-         T₀ = 393.15 K = 120 °C, 40 K above the oil bath) into the churning oil. Analytic & physics \
-         checks: (1) closed-sump oil mass (1.185 kg) and particle count (796) remain conserved; \
-         (2) bluff-blade churning drag scales as (1/8)·C_d·ρ₀·b·ω²·R⁴ ≈ 2.4 mN·m with transient entry \
-         torque peaks (~0.01–0.05 N·m) on 'Paddle FSI & cooling | fluid torque y'; (3) wall heat transfer \
-         Q ~ 10–35 W cools 'Heated rotor' monotonically via C·dT/dt = −Q while warming the splashed oil; \
-         (4) 'Splash probe' starts dry (φ = 0) and detects splashed droplets and temperature once the \
-         ascending blade sweeps upward. 3D view: golden-amber churning oil and rotating paddle; Plots: \
-         'Heated rotor | temperature', 'Paddle FSI & cooling | fluid torque y' & 'heat transfer to fluid', \
-         and 'Splash probe | fill fraction φ'.",
+        "Does the dipping wheel of a splash-lubricated gearbox throw oil high enough to wet the upper casing, and what \
+         does churning cost? A 20-tooth spur gear wheel of module 5 mm (tip radius 56 mm, face width 44 mm, the \
+         component 'Dipping paddle') dips 46 mm into the oil of a closed 0.24 m × 0.12 m × 0.22 m sump and turns at \
+         60 rad/s (573 rpm, tip speed 3.4 m/s); the oil is solved by thermal DFSPH (Δx = 12 mm, 776 particles, \
+         1.155 kg of SAE 5W-30 at 80 °C, ρ₀ = 835 kg/m³, ν = 1.60×10⁻⁵ m²/s) with two-way coupling to the Chrono \
+         body. The 3D view shows the oil thrown up the casing; 'Splash probe' at [0.06, 0, 0.04] m, above the wheel, \
+         is dry at the start and is first wetted after about 0.47 s. The wheel also carries a heat capacity of 900 J/K \
+         (about 2 kg of steel) at 120 °C: 'Paddle FSI & cooling' passes 2 to 5 W to the oil (h_wall = 2.0), so it \
+         barely cools within the 0.6 s run. Checks: oil mass stays at 1.155 kg; 'fluid torque y' spikes to 0.45 N·m \
+         and averages 0.06 N·m over 0.3 to 0.6 s, against 0.23 N·m for a bluff blade in still oil, \
+         (1/8)·C_d·ρ₀·b·ω²·R⁴ with C_d = 1.4. The particle spacing is coarse (a tooth is about one particle wide): \
+         read splash heights and torque as order of magnitude.",
     );
 
     // Transparent acrylic/polycarbonate gearbox sump housing material
@@ -74,7 +137,6 @@ pub fn build() -> Project {
 
     let gnd = b.add("ground", "Housing", 120.0, 340.0, &[]);
 
-    // Machined steel 8-tooth spur gear rotor (tip radius 56 mm, face width 44 mm) with shaft journals
     let paddle = b.add(
         "body",
         "Dipping paddle",
@@ -82,42 +144,7 @@ pub fn build() -> Project {
         180.0,
         &[("density", n(7850.0)), ("pos", v3(0.0, 0.0, -0.02))],
     );
-    let mut gear_features: Vec<GeomFeature> = vec![
-        geom_union(GeomOp::Cylinder {
-            a: pv3([0.0, -0.064, 0.0]),
-            b: pv3([0.0, 0.064, 0.0]),
-            radius: pnum(0.011),
-        }),
-        geom_union(GeomOp::Cylinder {
-            a: pv3([0.0, -0.026, 0.0]),
-            b: pv3([0.0, 0.026, 0.0]),
-            radius: pnum(0.020),
-        }),
-        geom_union(GeomOp::Cylinder {
-            a: pv3([0.0, -0.018, 0.0]),
-            b: pv3([0.0, 0.018, 0.0]),
-            radius: pnum(0.040),
-        }),
-    ];
-    for k in 0..8usize {
-        let ang_deg = 45.0 * (k as f64);
-        let rad = ang_deg.to_radians();
-        let r_mid = 0.046;
-        gear_features.push(geom_union(GeomOp::Box {
-            center: pv3([r_mid * rad.cos(), 0.0, r_mid * rad.sin()]),
-            size: pv3([0.020, 0.044, 0.016]),
-            rot_deg: pv3([0.0, -ang_deg, 0.0]),
-        }));
-    }
-    b.set_geom(
-        paddle,
-        GeometryAsset {
-            name: "SpurGearRotor".into(),
-            dim: GeomDim::D3,
-            features: gear_features,
-            ..Default::default()
-        },
-    );
+    b.set_geom(paddle, gear_asset());
     b.p.comp_mut(paddle).unwrap().material = Some("steel_s355".into());
 
     // Transparent acrylic/polycarbonate gearbox sump housing enclosing the 0.24 x 0.12 x 0.22 m oil sump
@@ -135,25 +162,7 @@ pub fn build() -> Project {
             ("collide", no()),
         ],
     );
-    b.set_geom(
-        casing,
-        GeometryAsset {
-            name: "GearboxSumpHousing".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                // Floor, left/right end walls, front/back viewing windows, top rim flange
-                geom_union(GeomOp::Box { center: pv3([0.0, 0.0, -0.114]), size: pv3([0.256, 0.136, 0.008]), rot_deg: pv3([0.0; 3]) }),
-                geom_union(GeomOp::Box { center: pv3([-0.124, 0.0, 0.0]), size: pv3([0.008, 0.136, 0.224]), rot_deg: pv3([0.0; 3]) }),
-                geom_union(GeomOp::Box { center: pv3([0.124, 0.0, 0.0]), size: pv3([0.008, 0.136, 0.224]), rot_deg: pv3([0.0; 3]) }),
-                geom_union(GeomOp::Box { center: pv3([0.0, -0.064, 0.0]), size: pv3([0.240, 0.008, 0.224]), rot_deg: pv3([0.0; 3]) }),
-                geom_union(GeomOp::Box { center: pv3([0.0, 0.064, 0.0]), size: pv3([0.240, 0.008, 0.224]), rot_deg: pv3([0.0; 3]) }),
-                geom_union(GeomOp::Box { center: pv3([0.0, 0.0, 0.114]), size: pv3([0.264, 0.144, 0.008]), rot_deg: pv3([0.0; 3]) }),
-                geom_union(GeomOp::Cylinder { a: pv3([0.0, -0.072, -0.02]), b: pv3([0.0, -0.060, -0.02]), radius: pnum(0.020) }),
-                geom_union(GeomOp::Cylinder { a: pv3([0.0, 0.060, -0.02]), b: pv3([0.0, 0.072, -0.02]), radius: pnum(0.020) }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(casing, housing_asset());
     b.p.comp_mut(casing).unwrap().material = Some("gearbox_acrylic_casing".into());
     let casing_mount = b.add("fixed_joint", "HousingMount", 210.0, 440.0, &[]);
     b.con(casing_mount, "A", casing, "frame");
@@ -168,7 +177,7 @@ pub fn build() -> Project {
             ("mode", ch("Speed")),
             ("pos", v3(0.0, 0.0, -0.02)),
             ("axis", v3(0.0, 1.0, 0.0)),
-            ("fn", fc(6.0)),
+            ("fn", fc(60.0)),
             ("guide", ch("Revolute")),
         ],
     );
@@ -178,7 +187,7 @@ pub fn build() -> Project {
         "Heated rotor",
         500.0,
         60.0,
-        &[("mode", ch("Heat capacity")), ("c", n(80.0)), ("T0", n(393.15))],
+        &[("mode", ch("Heat capacity")), ("c", n(900.0)), ("T0", n(393.15))],
     );
 
     let fsi = b.add(
@@ -253,7 +262,7 @@ pub fn build() -> Project {
     s.kind = StudyKind::Transient;
     s.gravity = [0.0, 0.0, -9.81];
     s.t_end = 0.60;
-    s.dt = 0.01;
+    s.dt = 0.001;
     s.out_dt = 0.01;
     b.p
 }

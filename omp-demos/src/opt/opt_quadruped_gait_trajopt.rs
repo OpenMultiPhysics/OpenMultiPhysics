@@ -87,6 +87,49 @@ fn build_leg_chain() -> SerialChain {
         .expect("valid 2-DOF quadruped leg chain")
 }
 
+fn set_material(b: &mut B, comp: u32, material: &str) {
+    if let Some(c) = b.p.comp_mut(comp) {
+        c.material = Some(material.into());
+    }
+}
+
+/// Test-rig post beside the leg, standing on the floor plate, with a boss at the hip axis `z = Z_HIP`.
+fn hip_rig_asset() -> GeometryAsset {
+    let bx = |center: [f64; 3], size: [f64; 3]| GeomOp::Box {
+        center: pv3(center),
+        size: pv3(size),
+        rot_deg: pv3([0.0; 3]),
+    };
+    cad_union(
+        "HipRig",
+        vec![
+            ("Foot plate", bx([0.0, 0.075, 0.005], [0.12, 0.08, 0.01])),
+            ("Post", bx([0.0, 0.075, 0.19], [0.03, 0.03, 0.38])),
+            (
+                "Hip boss",
+                GeomOp::Cylinder { a: pv3([0.0, 0.019, Z_HIP]), b: pv3([0.0, 0.065, Z_HIP]), radius: pnum(0.028) },
+            ),
+        ],
+    )
+}
+
+/// Hurdle of height `H_OBSTACLE`: two uprights and a top bar, centred on the body frame.
+fn hurdle_asset() -> GeometryAsset {
+    let bx = |x: f64, z: f64, sx: f64, sz: f64| GeomOp::Box {
+        center: pv3([x, 0.0, z]),
+        size: pv3([sx, 0.02, sz]),
+        rot_deg: pv3([0.0; 3]),
+    };
+    cad_union(
+        "ClearanceGate",
+        vec![
+            ("Upright 1", bx(-0.016, 0.0, 0.008, H_OBSTACLE)),
+            ("Upright 2", bx(0.016, 0.0, 0.008, H_OBSTACLE)),
+            ("Top bar", bx(0.0, 0.5 * H_OBSTACLE - 0.004, 0.04, 0.008)),
+        ],
+    )
+}
+
 /// Optimal minimum-effort periodic obstacle-clearing gait on a 2-DOF hip-knee planar leg via
 /// Hermite–Simpson direct collocation (`solve_direct_collocation`) replayed in Chrono.
 ///
@@ -261,7 +304,18 @@ pub fn build() -> Project {
         520.0,
         &[("fixed", yes()), ("mass", n(1.0)), ("pos", v3(0.0, -0.055, 0.5 * H_OBSTACLE)), ("collide", no())],
     );
-    b.set_geom(hurdle, box_asset("ClearanceGate", [0.0; 3], [0.04, 0.02, H_OBSTACLE], [0.0; 3]));
+    b.set_geom(hurdle, hurdle_asset());
+
+    // Drawn only (fixed, no contact): the test-rig post that carries the hip.
+    let rig = b.add(
+        "body",
+        "HipRig",
+        520.0,
+        520.0,
+        &[("fixed", yes()), ("mass", n(1.0)), ("pos", v3(0.0, 0.0, 0.0)), ("collide", no())],
+    );
+    set_material(&mut b, rig, "steel_s355");
+    b.set_geom(rig, hip_rig_asset());
 
     let q1_0 = q_rear[0];
     let q12_0 = q_rear[0] + q_rear[1];
@@ -276,14 +330,16 @@ pub fn build() -> Project {
         380.0,
         380.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_THIGH)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(I_THIGH_XX, I_THIGH_YY, I_THIGH_ZZ)),
             ("pos", v3(thigh_com[0], thigh_com[1], thigh_com[2])),
             ("rot", v3(0.0, -q1_0.to_degrees(), 0.0)),
         ],
     );
-    b.set_geom(thigh, box_asset("Thigh", [0.0; 3], [0.036, 0.032, L1], [0.0; 3]));
+    set_material(&mut b, thigh, "al_6061_t6");
+    import_step(&mut b, thigh, "quad_thigh_220");
 
     let shin = b.add(
         "body",
@@ -291,14 +347,16 @@ pub fn build() -> Project {
         700.0,
         380.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M_SHIN)),
+            ("com", v3(0.0, 0.0, 0.0)),
             ("inertia", v3(I_SHIN_YY, I_SHIN_YY, I_SHIN_ZZ)),
             ("pos", v3(shin_com[0], shin_com[1], shin_com[2])),
             ("rot", v3(0.0, -q12_0.to_degrees(), 0.0)),
         ],
     );
-    b.set_geom(shin, box_asset("Shin", [0.0; 3], [0.028, 0.028, L2], [0.0; 3]));
+    set_material(&mut b, shin, "al_6061_t6");
+    import_step(&mut b, shin, "quad_shank_220");
 
     let foot = b.add(
         "body",

@@ -110,7 +110,7 @@ mod merged_solid_component_sliding_frictional_heating {
     // f = 0.20856; heat out of the two faces = Q (prototype: 14.7 + 145.3 W, imbalance 8e-14).
 
     use crate::common::assert_abs_below;
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

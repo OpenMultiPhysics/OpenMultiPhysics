@@ -162,7 +162,9 @@ pub fn build() -> Project {
             ("pos", v3(0.0, 0.0, 0.0)),
         ],
     );
-    let chassis_geom = b.set_geom(chassis, box_asset("Chassis", [0.0; 3], [0.070, 0.150, 0.008], [0.0; 3]));
+    // drawn as the frame of the phone with the actuator pocket; the mass properties are given above and the acoustic
+    // model radiates from the plain 70 x 150 x 8 mm slab
+    import_step(&mut b, chassis, "phone_frame");
     let chassis_probe = b.add("point_probe", "ChassisProbe", 1130.0, 210.0, &[]);
     let hold = b.add("ground", "HandGrip", 1290.0, 220.0, &[]);
     // k = M (2 pi 15 Hz)^2 with M = 0.1502 kg, c = 2 zeta sqrt(k M) with zeta = 0.35
@@ -233,7 +235,7 @@ pub fn build() -> Project {
             ("vn_dir", v3(0.0, 0.0, 1.0)),
         ],
     );
-    b.bind_geom(body_obs, chassis_geom);
+    b.set_geom(body_obs, box_asset("PhoneChassis", [0.0; 3], [0.070, 0.150, 0.008], [0.0; 3]));
     let ear_mic = b.add(
         "ac_mic",
         "EarMic",

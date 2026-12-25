@@ -1,0 +1,305 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 220,
+    "width": 240,
+    "height": 300,
+    "center": [
+     -110,
+     0,
+     0
+    ],
+    "name": "Cabinet",
+    "operation": "new",
+    "body_name": "SpeakerCabinet"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 184,
+    "width": 204,
+    "height": 264,
+    "center": [
+     -110,
+     0,
+     0
+    ],
+    "name": "Inside volume",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 67,
+    "height": 30,
+    "base": [
+     -25,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Baffle opening",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 84,
+    "height": 4,
+    "base": [
+     0,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Driver flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 67,
+    "height": 8,
+    "base": [
+     -2,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Flange bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 48,
+    "width": 8,
+    "height": 4,
+    "center": [
+     -38,
+     71,
+     0
+    ],
+    "name": "Basket arm 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 8,
+    "width": 36,
+    "height": 10,
+    "center": [
+     -58,
+     57,
+     0
+    ],
+    "name": "Basket spoke 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 48,
+    "width": 8,
+    "height": 4,
+    "center": [
+     -38,
+     -71,
+     0
+    ],
+    "name": "Basket arm 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 8,
+    "width": 36,
+    "height": 10,
+    "center": [
+     -58,
+     -57,
+     0
+    ],
+    "name": "Basket spoke 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 48,
+    "width": 4,
+    "height": 8,
+    "center": [
+     -38,
+     0,
+     71
+    ],
+    "name": "Basket arm 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 8,
+    "width": 10,
+    "height": 36,
+    "center": [
+     -58,
+     0,
+     57
+    ],
+    "name": "Basket spoke 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 48,
+    "width": 4,
+    "height": 8,
+    "center": [
+     -38,
+     0,
+     -71
+    ],
+    "name": "Basket arm 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 8,
+    "width": 10,
+    "height": 36,
+    "center": [
+     -58,
+     0,
+     -57
+    ],
+    "name": "Basket spoke 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 30,
+    "base": [
+     -78,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Magnet",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 15,
+    "height": 20,
+    "base": [
+     -66,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Magnet gap",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 20,
+    "base": [
+     -66,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Pole piece",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 8,
+    "base": [
+     -2,
+     60,
+     60
+    ],
+    "axis": "X",
+    "name": "Flange screw 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 8,
+    "base": [
+     -2,
+     -60,
+     60
+    ],
+    "axis": "X",
+    "name": "Flange screw 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 8,
+    "base": [
+     -2,
+     60,
+     -60
+    ],
+    "axis": "X",
+    "name": "Flange screw 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 8,
+    "base": [
+     -2,
+     -60,
+     -60
+    ],
+    "axis": "X",
+    "name": "Flange screw 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

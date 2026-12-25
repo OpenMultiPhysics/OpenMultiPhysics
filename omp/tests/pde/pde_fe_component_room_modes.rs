@@ -7,8 +7,8 @@
 //! 1e-3 Hz (uniform-pressure mode), and the run must produce one field frame per mode.
 
 use crate::common::assert_abs_below;
+use crate::common::run_case;
 use omp::model::StudyKind;
-use omp::run::run_case;
 use std::sync::atomic::AtomicBool;
 
 #[test]

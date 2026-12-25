@@ -1,0 +1,320 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 10,
+    "base": [
+     0,
+     0,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "Platform",
+    "name": "Disk1"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      20.0,
+      -22.0
+     ],
+     [
+      56.0,
+      -12.0
+     ],
+     [
+      56.0,
+      12.0
+     ],
+     [
+      20.0,
+      22.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 10,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Lug2"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile3"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      44.0,
+      -56.0
+     ],
+     [
+      56.0,
+      -56.0
+     ],
+     [
+      56.0,
+      56.0
+     ],
+     [
+      44.0,
+      56.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "CrossBar3"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile4"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      9.053,
+      28.321
+     ],
+     [
+      -17.608,
+      54.497
+     ],
+     [
+      -38.392,
+      42.497
+     ],
+     [
+      -29.053,
+      6.321
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 10,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Lug4"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile5"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      26.497,
+      66.105
+     ],
+     [
+      20.497,
+      76.497
+     ],
+     [
+      -76.497,
+      20.497
+     ],
+     [
+      -70.497,
+      10.105
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "CrossBar5"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile6"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -29.053,
+      -6.321
+     ],
+     [
+      -38.392,
+      -42.497
+     ],
+     [
+      -17.608,
+      -54.497
+     ],
+     [
+      9.053,
+      -28.321
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 10,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Lug6"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile7"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -70.497,
+      -10.105
+     ],
+     [
+      -76.497,
+      -20.497
+     ],
+     [
+      20.497,
+      -76.497
+     ],
+     [
+      26.497,
+      -66.105
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 8,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "CrossBar7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 10,
+    "base": [
+     0,
+     0,
+     4
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "TopBoss8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 40,
+    "base": [
+     0,
+     0,
+     -20
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "CableBore9"
+   }
+  }
+ ]
+}

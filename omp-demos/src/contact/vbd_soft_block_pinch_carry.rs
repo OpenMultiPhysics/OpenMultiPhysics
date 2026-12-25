@@ -1,5 +1,54 @@
 use crate::prelude::*;
 
+fn block(c: [f64; 3], s: [f64; 3]) -> GeomOp {
+    GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) }
+}
+
+/// Gripper carriage: cross bar with a guide groove for the two pads and end stops, and an arm to the slide block that
+/// wraps the guide rail of the column. The origin is at the middle of the cross bar.
+fn carriage_asset() -> GeometryAsset {
+    use BoolOpOrMod::{Subtract, Union};
+    cad_csg(
+        "Carriage",
+        vec![
+            ("Cross bar", Union, block([0.0; 3], [0.24, 0.05, 0.03])),
+            ("Guide groove", Subtract, block([0.0, 0.025, 0.0], [0.22, 0.008, 0.008])),
+            ("End stop left", Union, block([-0.126, 0.0, 0.0], [0.012, 0.06, 0.042])),
+            ("End stop right", Union, block([0.126, 0.0, 0.0], [0.012, 0.06, 0.042])),
+            ("Arm", Union, block([0.0, -0.055, 0.0], [0.06, 0.085, 0.03])),
+            ("Slide block", Union, block([0.0, -0.1065, 0.0], [0.09, 0.023, 0.09])),
+            ("Slide lip left", Union, block([-0.033, -0.12, 0.0], [0.012, 0.006, 0.09])),
+            ("Slide lip right", Union, block([0.033, -0.12, 0.0], [0.012, 0.006, 0.09])),
+        ],
+    )
+}
+
+/// Lift column on a bolted base plate, with the guide rail on its front face and the lift motor on top. The origin is
+/// on the floor under the column.
+fn column_asset() -> GeometryAsset {
+    use BoolOpOrMod::{Subtract, Union};
+    let cyl = |x: f64, y: f64, z0: f64, z1: f64, r: f64| GeomOp::Cylinder {
+        a: pv3([x, y, z0]),
+        b: pv3([x, y, z1]),
+        radius: pnum(r),
+    };
+    let mut parts = vec![
+        ("Profile", Union, block([0.0, 0.0, 0.21], [0.05, 0.05, 0.42])),
+        ("Side groove left", Subtract, block([-0.025, 0.0, 0.23], [0.008, 0.012, 0.42])),
+        ("Side groove right", Subtract, block([0.025, 0.0, 0.23], [0.008, 0.012, 0.42])),
+        ("Base plate", Union, block([0.0, 0.0, 0.01], [0.18, 0.12, 0.02])),
+        ("Guide rail", Union, block([0.0, 0.0285, 0.21], [0.054, 0.009, 0.38])),
+        ("Motor flange", Union, block([0.0, 0.0, 0.425], [0.062, 0.062, 0.012])),
+        ("Lift motor", Union, cyl(0.0, 0.0, 0.43, 0.50, 0.028)),
+    ];
+    for (name, x, y) in
+        [("Bolt 1", -0.07, -0.042), ("Bolt 2", 0.07, -0.042), ("Bolt 3", -0.07, 0.042), ("Bolt 4", 0.07, 0.042)]
+    {
+        parts.push((name, Union, cyl(x, y, 0.018, 0.028, 0.008)));
+    }
+    cad_csg("GantryColumn", parts)
+}
+
 /// Unified Vertex Block Descent (`vbd_body`, `Soft Tet Block`) hyperelastic Neo-Hookean elastomer
 /// cube pinched and lifted by two opposing kinematic rigid gripper pads on prismatic rails.
 ///
@@ -53,26 +102,7 @@ pub fn build() -> Project {
         260.0,
         &[("mass", n(2.0)), ("pos", v3(0.0, 0.0, 0.145))],
     );
-    b.set_geom(
-        carriage,
-        GeometryAsset {
-            name: "Carriage".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.0]),
-                    size: pv3([0.24, 0.05, 0.03]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, -0.08, 0.0]),
-                    size: pv3([0.06, 0.14, 0.03]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(carriage, carriage_asset());
     b.p.comp_mut(carriage).unwrap().material = Some("al_6061_t6".into());
 
     // Grounded vertical gantry column and base plate behind the gripper carriage
@@ -83,26 +113,7 @@ pub fn build() -> Project {
         140.0,
         &[("fixed", yes()), ("pos", v3(0.0, -0.15, 0.0))],
     );
-    b.set_geom(
-        gantry,
-        GeometryAsset {
-            name: "GantryColumn".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.21]),
-                    size: pv3([0.05, 0.05, 0.42]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([0.0, 0.0, 0.01]),
-                    size: pv3([0.18, 0.12, 0.02]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(gantry, column_asset());
     b.p.comp_mut(gantry).unwrap().material = Some("steel_s355".into());
 
     let lift_rail = b.add(

@@ -1,0 +1,304 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 130,
+    "width": 130,
+    "height": 130,
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "name": "Case",
+    "operation": "new",
+    "body_name": "BevelGearCase"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      65,
+      65,
+      0
+     ],
+     [
+      -65,
+      65,
+      0
+     ],
+     [
+      65,
+      -65,
+      0
+     ],
+     [
+      -65,
+      -65,
+      0
+     ]
+    ],
+    "radius": 18,
+    "name": "Case corners"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 20,
+    "base": [
+     60,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Output boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 20,
+    "base": [
+     0,
+     0,
+     60
+    ],
+    "axis": "Z",
+    "name": "Input boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 9,
+    "base": [
+     -72,
+     0,
+     0
+    ],
+    "axis": "X",
+    "name": "Side cover",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 45,
+    "base": [
+     0,
+     0,
+     79
+    ],
+    "axis": "Z",
+    "name": "Input shaft",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     79,
+     23.335,
+     23.335
+    ],
+    "axis": "X",
+    "name": "Output cover bolt 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     23.335,
+     23.335,
+     79
+    ],
+    "axis": "Z",
+    "name": "Input cover bolt 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     79,
+     -23.335,
+     23.335
+    ],
+    "axis": "X",
+    "name": "Output cover bolt 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     -23.335,
+     23.335,
+     79
+    ],
+    "axis": "Z",
+    "name": "Input cover bolt 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     79,
+     -23.335,
+     -23.335
+    ],
+    "axis": "X",
+    "name": "Output cover bolt 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     -23.335,
+     -23.335,
+     79
+    ],
+    "axis": "Z",
+    "name": "Input cover bolt 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     79,
+     23.335,
+     -23.335
+    ],
+    "axis": "X",
+    "name": "Output cover bolt 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 6,
+    "base": [
+     23.335,
+     -23.335,
+     79
+    ],
+    "axis": "Z",
+    "name": "Input cover bolt 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 200,
+    "width": 160,
+    "height": 14,
+    "center": [
+     0,
+     0,
+     -71
+    ],
+    "name": "Mounting flange",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     -82,
+     -62,
+     -85
+    ],
+    "axis": "Z",
+    "name": "Flange hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     82,
+     -62,
+     -85
+    ],
+    "axis": "Z",
+    "name": "Flange hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     -82,
+     62,
+     -85
+    ],
+    "axis": "Z",
+    "name": "Flange hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 30,
+    "base": [
+     82,
+     62,
+     -85
+    ],
+    "axis": "Z",
+    "name": "Flange hole 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

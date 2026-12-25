@@ -1,61 +1,45 @@
 use crate::prelude::*;
 use omp_core::opt::schema::{CmpOp, Constraint, DesignVar, DoeSampler, Objective, OptGoal, OptMethod, OptSettings, OptSetup, SurrogateConfig, SurrogateKind, VarKind};
 
-/// Fast-charging 800 V EV battery module cold-plate cooling Pareto optimization:
-/// peak cell temperature versus hydraulic pumping power (Bayesian Optimization, GP Matern-5/2 EHVI).
+/// Fast-charging 800 V EV battery pack cold-plate cooling Pareto optimization: peak cell temperature against hydraulic
+/// pumping power (Bayesian optimization, GP Matern-5/2, EHVI), a steady-state hydraulic and thermal network.
 ///
-/// Module architecture (Static steady-state coupled hydraulic + thermal network):
-/// - 216 cylindrical cells (800 V class, 6 thermal zones of 36 cells each along a two-pass liquid cold plate)
-///   undergoing 3.5C DC fast charging: zones 1..5 dissipate 300 W each (8.33 W/cell) and downstream aged/tab
-///   hot-spot zone `CellHot` dissipates 360 W (10.0 W/cell), total pack heat load Q_tot = 1860 W.
-/// - Each cell zone conducts through a silicone TIM gap pad (per-cell resistance `tim_r` in [0.4, 2.5] K/W,
-///   36 cells in parallel per zone -> R_tim,zone = tim_r / 36) to the upstream or downstream cold-plate wall
-///   (`ColdPlateIn`, `ColdPlateOut`, each with rated conductance 0.5 * `plate_ua` at 15 L/min, UA ~ Q^0.8).
-///   Adjacent zones also exchange lateral heat through inter-cell module conduction (0.5 K/W).
-/// - Closed 50 % ethylene-glycol coolant loop (`Reservoir` -> `CoolantPump` at `pump_rpm` -> `ColdPlateIn`
-///   -> `ColdPlateOut` -> air-cooled counter-flow `Radiator` with conductance `rad_ua` rejecting to 25 C air
-///   at 0.8 kg/s -> `Reservoir`).
+/// - 216 cylindrical cells in six zones of 36 along a two-section liquid cold plate: zones 1..5 give 300 W each and the
+///   downstream hot-spot zone `CellHot` 360 W, 1860 W in all, as constant heat sources.
+/// - Each zone conducts through a gap pad (per-cell resistance `tim_r`, 36 cells in parallel) into the plate wall;
+///   neighboring zones also exchange heat through 0.5 K/W.
+/// - Closed 50 % ethylene-glycol loop: reservoir, pump at `pump_rpm`, the two plate sections (each 0.5 `plate_ua` at
+///   15 L/min, UA ~ Q^0.8) and an air radiator (`rad_ua`, 0.8 kg/s of 25 °C air).
+/// - A better heat exchanger costs pressure drop, so that the conductances are not free: the rated drop of each plate
+///   section is 12 (plate_ua / 400)^3 kPa and that of the radiator 10 (rad_ua / 600)^2 kPa. The exponents are
+///   illustrative, not those of a particular channel design.
 ///
-/// Analytic checks (50 % ethylene glycol at ~30 C: rho ~ 1065 kg/m^3, cp ~ 3350 J/(kg*K)):
-/// - Pump operating point (H0 = 10 m, Q_max = 45 L/min, Q_bep = 22 L/min, eta_peak = 0.65 at 3000 rpm;
-///   total loop pressure drop 34 kPa at 15 L/min -> H_sys ~ 3.25 m):
-///   - At 3000 rpm: Q ~ 22.7 L/min, H ~ 7.45 m, P_hyd ~ 29.4 W, P_shaft ~ 45.3 W.
-///   - By the cubic pump affinity law P_shaft ~ (N / 3000)^3:
-///     1200 rpm -> ~2.9 W (9.1 L/min), nominal 2600 rpm -> ~29.5 W (19.7 L/min), 4200 rpm -> ~124 W (31.8 L/min).
-/// - Steady-state thermal resistance chain from 25 C ambient air to `CellHot`:
-///   T_cell = T_air + Q_rad / (eps * C_min) + Q_half / (0.5 * UA_plate(Q)) + Q_hot * (tim_r / 36)
-///   with coolant rise across the plate Delta T_cool = Q_tot / (m_dot * cp) (~1.6 K at 19.7 L/min).
-///   At nominal (pump_rpm = 2600 rpm, plate_ua = 400 W/K, tim_r = 0.8 K/W, rad_ua = 600 W/K):
-///   T_CellHot ~ 41-43 C (<= 45 C safety limit), cell-to-cell Delta T ~ 2.4 C (<= 5 C), P_shaft ~ 29.5 W.
+/// Checks:
+/// - Pump shaft power follows the affinity law N^3: 45 W at 3000 rpm gives 2.9 W at 1200 rpm and 124 W at 4200 rpm for
+///   the loop with the nominal conductances.
+/// - Coolant (rho 1065 kg/m3, cp 3350 J/(kg K)) rises 1.6 K over the plate at about 20 L/min and 1860 W.
 pub fn build() -> Project {
     let mut b = B::new(
         "EV battery cold-plate cooling - peak cell temperature versus pumping power (Pareto)",
-        "Coupled steady-state liquid-cooling and thermal-network optimization of an 800 V EV battery module \
-(216 cells grouped into six 36-cell thermal zones along a two-section cold plate) under 3.5C DC fast charging \
-(Q_tot = 1860 W: 300 W per nominal zone Cell1–Cell5 and 360 W in the downstream aged/tab hot-spot zone CellHot). \
-Each zone conducts through a silicone TIM gap pad (per-cell resistance [tim_r] in [0.4, 2.5] K/W, 36 cells in \
-parallel per zone) into a closed 50 % ethylene-glycol loop: Reservoir → CoolantPump ([pump_rpm] in [1200, 4200] rpm, \
-H0 = 10 m, Q_max = 45 L/min, η_peak = 0.65 at 3000 rpm) → ColdPlateIn & ColdPlateOut (total bench conductance \
-[plate_ua] in [180, 650] W/K at 15 L/min, UA ∝ Q^0.8) → counter-flow air Radiator ([rad_ua] in [300, 900] W/K, \
-0.8 kg/s of 25 °C air) → Reservoir.\n\n\
-Bayesian multi-objective optimization (GP Matérn-5/2 EHVI, 28 evaluations) traces the Pareto front minimizing both \
-peak cell temperature max(CellHot.temperature (°C)) and hydraulic pumping shaft power mean(CoolantPump.shaft power), \
-subject to peak cell temperature ≤ 45.0 °C (thermal safety margin well below SEI degradation onset) and module \
-cell-to-cell temperature spread ΔT = T(CellHot) − T(Cell1) ≤ 5.0 °C.\n\n\
-Analytic check (50 % ethylene glycol ρ ≈ 1065 kg/m³, c_p ≈ 3350 J/(kg·K)): the steady thermal resistance chain gives \
-T_cell = T_air + Q_rad/(ε·C_min) + Q_plate/UA_plate(Q) + Q_zone·(R_tim/36) with coolant rise ΔT_cool = Q_tot/(ṁ·c_p) \
-(≈ 1.6 K at 19.7 L/min), while pumping shaft power obeys the cubic affinity law P_pump ∝ N³ (≈ 45.3 W at 3000 rpm, \
-scaling 42.9× from ≈ 2.9 W at 1200 rpm to ≈ 124 W at 4200 rpm). At the nominal point (2600 rpm, 400 W/K plate, \
-0.8 K/W per-cell TIM, 600 W/K radiator): Q ≈ 19.7 L/min, P_shaft ≈ 29.5 W, T_CellHot ≈ 41–43 °C, and ΔT ≈ 2.4 °C. \
-Design choice: the cell heat is a constant heat-flow source per zone (a fixed 3.5C fast-charge load case), not a battery model with \
-resistive heating, so the Pareto trade-off is purely thermal and hydraulic; the electrical side (cell resistance, state of charge, heating \
-as a function of temperature) is not part of this example.",
+        "How much pumping power does it take to keep the hottest cell of a fast-charging battery pack cool? A Bayesian \
+optimization trades the peak cell temperature against the pump shaft power; the result is a Pareto front and the \
+designs behind it.\n\n\
+Model: 216 cells at 800 V in six zones of 36 along a two-section cold plate under 3.5C fast charging (300 W per zone, \
+360 W in the downstream hot-spot zone, 1860 W in all, as constant heat sources), gap pads of per-cell resistance \
+[tim_r] 0.4 to 2.5 K/W, and a 50 % ethylene-glycol loop with pump ([pump_rpm] 1200 to 4200 rpm), plate conductance \
+[plate_ua] 180 to 650 W/K and air radiator [rad_ua] 300 to 900 W/K. A higher conductance costs pressure drop (plate \
+as the third power, radiator as the second; illustrative exponents). Constraints: peak cell temperature at most 45 °C \
+and spread between the hot-spot zone and the first zone at most 5 K.\n\n\
+Results (28 evaluations): at the nominal point (2600 rpm, 400 W/K, 0.8 K/W, 600 W/K) about 20.5 L/min, 30 W of shaft \
+power, 41.3 °C and 2.3 K spread. 19 designs are feasible and 8 form the Pareto front, from 44.8 °C at 2.3 W to \
+35.7 °C at 69 W. The pad resistance costs nothing here and goes to its lower bound. The electrical side of the cells \
+is not modeled.",
     );
 
     b.note(
         60.0,
         -60.0,
-        "Top: 6-zone 800 V EV battery thermal network (300–360 W/zone) + TIM pads | Bottom: 50% EG pump, cold-plate sections & air radiator",
+        "Top: six-zone 800 V battery pack thermal network (300 to 360 W per zone) + TIM pads | Bottom: 50% EG pump, cold-plate sections & air radiator",
     );
 
     let t0 = 298.15; // 25 C ambient & initial
@@ -164,7 +148,7 @@ as a function of temperature) is not part of this example.",
             ("ua", Value::Param("0.5 * plate_ua".into())),
             ("expn", n(0.8)),
             ("q_rated", n(15.0)),
-            ("dp_rated", n(12.0)),
+            ("dp_rated", Value::Param("12.0 * (plate_ua / 400.0) ^ 3".into())),
             ("nseg", i(4)),
         ],
     );
@@ -178,7 +162,7 @@ as a function of temperature) is not part of this example.",
             ("ua", Value::Param("0.5 * plate_ua".into())),
             ("expn", n(0.8)),
             ("q_rated", n(15.0)),
-            ("dp_rated", n(12.0)),
+            ("dp_rated", Value::Param("12.0 * (plate_ua / 400.0) ^ 3".into())),
             ("nseg", i(4)),
         ],
     );
@@ -193,7 +177,7 @@ as a function of temperature) is not part of this example.",
             ("ua", Value::Param("rad_ua".into())),
             ("share", n(0.25)),
             ("q_rated", n(15.0)),
-            ("dp_rated", n(10.0)),
+            ("dp_rated", Value::Param("10.0 * (rad_ua / 600.0) ^ 2".into())),
             ("T_air", fc(t0)),
             ("air_flow", fc(0.8)),
             ("air_rated", n(0.8)),
@@ -290,7 +274,7 @@ as a function of temperature) is not part of this example.",
             },
             Constraint {
                 name: "Cell-to-cell Delta T <= 5 C".into(),
-                expr: "max(\"CellHot.temperature (°C)\") - min(\"Cell1.temperature (°C)\")".into(),
+                expr: "max(\"CellHot.temperature (°C)\") - max(\"Cell1.temperature (°C)\")".into(),
                 op: CmpOp::Le,
                 limit: 5.0,
                 tol: 0.0,

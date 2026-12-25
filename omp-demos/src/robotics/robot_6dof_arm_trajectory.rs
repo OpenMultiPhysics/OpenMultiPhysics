@@ -1,5 +1,6 @@
 //! Six-DOF articulated industrial manipulator arm executing smooth minimum-jerk joint trajectories with analytical FK and gravity torque verification.
 use crate::prelude::*;
+use BoolOpOrMod::Union;
 
 // Neutral 6-DOF anthropomorphic serial manipulator geometry [m] and link masses [kg]:
 // All links start horizontally aligned along +X at shoulder height H0 = 0.20 m (q = 0 home pose):
@@ -51,6 +52,68 @@ fn joint_table(q_target_deg: f64) -> Vec<[f64; 2]> {
         pts.push([t, q_tgt * s]);
     }
     pts
+}
+
+/// Bolted base flange of the arm.
+fn flange_asset() -> GeometryAsset {
+    let post = |z0: f64, z1: f64, radius: f64| GeomOp::Cylinder {
+        a: pv3([0.0, 0.0, z0]),
+        b: pv3([0.0, 0.0, z1]),
+        radius: pnum(radius),
+    };
+    let mut shapes = vec![("Flange", Union, post(0.0, 0.025, 0.14))];
+    for (name, x, y) in [("Bolt 1", 0.115, 0.0), ("Bolt 2", 0.0, 0.115), ("Bolt 3", -0.115, 0.0), ("Bolt 4", 0.0, -0.115)]
+    {
+        let head = GeomOp::Cylinder { a: pv3([x, y, 0.024]), b: pv3([x, y, 0.036]), radius: pnum(0.012) };
+        shapes.push((name, Union, head));
+    }
+    cad_csg("BasePedestal", shapes)
+}
+
+/// First wrist housing: pitch boss in the forearm fork, roll drive along X and the fork of the second wrist pitch.
+fn wrist1_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    cad_csg(
+        "Wrist1",
+        vec![
+            ("Pitch boss", Union, cyl([-0.05, -0.025, 0.0], [-0.05, 0.025, 0.0], 0.03)),
+            ("Roll drive", Union, cyl([-0.05, 0.0, 0.0], [0.022, 0.0, 0.0], 0.032)),
+            ("Fork bridge", Union, block([0.018, 0.0, 0.0], [0.014, 0.07, 0.05])),
+            ("Fork cheek left", Union, block([0.035, 0.029, 0.0], [0.03, 0.012, 0.05])),
+            ("Fork cheek right", Union, block([0.035, -0.029, 0.0], [0.03, 0.012, 0.05])),
+            ("Fork eye left", Union, cyl([0.05, 0.023, 0.0], [0.05, 0.035, 0.0], 0.029)),
+            ("Fork eye right", Union, cyl([0.05, -0.035, 0.0], [0.05, -0.023, 0.0], 0.029)),
+        ],
+    )
+}
+
+/// Second wrist housing: pitch boss in the fork of the first, and the roll drive of the tool flange.
+fn wrist2_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    cad_csg(
+        "Wrist2",
+        vec![
+            ("Pitch boss", Union, cyl([-0.05, -0.021, 0.0], [-0.05, 0.021, 0.0], 0.027)),
+            ("Housing", Union, cyl([-0.05, 0.0, 0.0], [0.036, 0.0, 0.0], 0.029)),
+            ("Tool flange", Union, cyl([0.034, 0.0, 0.0], [0.05, 0.0, 0.0], 0.034)),
+        ],
+    )
+}
+
+/// Two-finger gripper on a flange.
+fn tool_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let block = |c: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let mut shapes = vec![
+        ("Flange", Union, cyl([-0.06, 0.0, 0.0], [-0.044, 0.0, 0.0], 0.036)),
+        ("Housing", Union, block([-0.02, 0.0, 0.0], [0.052, 0.078, 0.06])),
+    ];
+    for (finger, pad, s) in [("Finger left", "Pad left", -1.0), ("Finger right", "Pad right", 1.0)] {
+        shapes.push((finger, Union, block([0.031, s * 0.03, 0.0], [0.058, 0.01, 0.026])));
+        shapes.push((pad, Union, block([0.045, s * 0.0235, 0.0], [0.028, 0.004, 0.022])));
+    }
+    cad_csg("EndEffector", shapes)
 }
 
 /// Six-DOF articulated industrial manipulator arm with smooth minimum-jerk joint motion profiles
@@ -108,7 +171,7 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 60.0, 360.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.40, 0.25, -0.03], [2.4, 2.0, 0.06], [0.0; 3]));
     let flange = b.add("body", "BasePedestal", 60.0, 290.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(flange, cyl_asset("BasePedestal", [0.0, 0.0, 0.0], [0.0, 0.0, 0.025], 0.14));
+    b.set_geom(flange, flange_asset());
     b.p.comp_mut(flange).unwrap().material = Some("steel_s355".into());
 
     let joint_pos = [
@@ -154,10 +217,22 @@ pub fn build() -> Project {
             NAMES[k],
             bx,
             220.0,
-            &[("mass", n(MASS[k])), ("pos", v3(body_pos[k][0], body_pos[k][1], body_pos[k][2]))],
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(MASS[k])),
+                ("inertia", box_inertia(MASS[k], body_size[k])),
+                ("pos", v3(body_pos[k][0], body_pos[k][1], body_pos[k][2])),
+            ],
         );
-        b.set_geom(link, box_asset(NAMES[k], [0.0; 3], body_size[k], [0.0; 3]));
         b.p.comp_mut(link).unwrap().material = Some(link_mats[k].into());
+        match k {
+            0 => _ = import_step(&mut b, link, "cobot_turret"),
+            1 => _ = import_step(&mut b, link, "cobot_upper_450"),
+            2 => _ = import_step(&mut b, link, "cobot_forearm_400"),
+            3 => _ = b.set_geom(link, wrist1_asset()),
+            4 => _ = b.set_geom(link, wrist2_asset()),
+            _ => _ = b.set_geom(link, tool_asset()),
+        }
 
         let mot = b.add(
             "motor_rot",

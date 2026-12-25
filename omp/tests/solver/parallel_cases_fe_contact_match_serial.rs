@@ -16,7 +16,7 @@
 
 use crate::common::*;
 use omp::model::{Case, CaseParam, ContactMethod};
-use omp::run::{RunMsg, run_cases};
+use omp::run::RunMsg;
 
 /// Sets `cases` as four cases of the parameter `name` with the given values.
 fn four_cases(p: &mut Project, name: &str, values: [f64; 4]) {

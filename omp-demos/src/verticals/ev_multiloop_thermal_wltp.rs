@@ -1,53 +1,43 @@
 use crate::prelude::*;
 
-/// EV multi-loop thermal management over a 30-minute WLTP-style winter drive duty:
-/// 1) Battery pack (96s3p) + ethylene-glycol 50 % liquid loop with wax thermostat, radiator, PID pump,
-///    and a liquid-to-liquid heat-recovery exchanger (`DriveToBattHX`) harvesting e-drive waste heat;
-/// 2) SiC inverter + traction motor ethylene-glycol 50 % liquid loop with heat-recovery HX & radiator;
-/// 3) Cabin R-1234yf heat-pump HVAC loop with variable-speed PID compressor, outdoor moist-air frost/
-///    condensation coil (`th_moist_coil`), drive-loop waste-heat chiller (`DriveChiller` -> `EvapChillerNode`),
-///    and dual-zone (`FrontCabinZone` + `RearCabinZone`) cabin;
-/// 4) Li-ion cycle + calendar capacity-fade monitor (`ctl_life_battery`) across the WLTP drive duty.
+/// EV multi-loop thermal management over a 30-minute winter drive duty (a generic urban / highway current profile,
+/// not a regulatory cycle):
+/// 1) battery pack (96s3p) on an ethylene-glycol 50 % loop with wax thermostat, radiator, PID pump and a
+///    liquid-to-liquid exchanger (`DriveToBattHX`) that warms the pack with drive-unit heat;
+/// 2) SiC inverter and traction motor on a second glycol loop with a radiator behind a nearly closed shutter;
+/// 3) R-1234yf cabin heat pump with PID compressor, outdoor moist-air coil, a chiller on the drive loop and a two-zone
+///    cabin;
+/// 4) capacity-fade monitor of the pack.
 ///
-/// Analytic / balance checks:
-/// - Battery pack heat balance: ∫ P_loss(t) dt + ∫ Q_recover dt = C_pack ΔT + ∫ Q_coolant dt (the pump electrical
-///   draw is not on the prescribed-current pack bus and is not included).
-/// - Dual-zone cabin steady heat loss at 21 °C in 5 °C ambient:
-///   Q_loss = (G_front + G_rear) * (21 - 5) = (20 + 15) * 16 = 560 W; at steady state the R-1234yf
-///   heat-pump condenser delivers ~560 W at COP_h ~ 3.5–4.5 (electrical draw ~140 W) while its
-///   evaporator harvests e-drive coolant waste heat via `DriveChiller` + `EvapChillerNode` and
-///   supplemental outdoor air via `AmbientAirCoupling`.
-/// - Drive loop steady-state rejection: DriveRadiator heat + DriveToBattHX heat + DriveChiller heat
-///   equals the mean Inverter + Motor loss (c0 + a|I| + b I^2 of the pack current) plus the DrivePump hydraulic heat.
+/// Reference checks:
+/// - Cabin in the steady state: front zone at 21 °C, rear zone 80 (21 - T_r) = 35 (T_r - 5), so T_r = 16.1 °C, and the
+///   heat pump delivers 45 * 16 + 35 * 11.1 = 1110 W.
+/// - Pack resistance: 1 mOhm (R0) + 0.5 mOhm (RC) per 55 Ah cell, 96s3p: 48 mOhm, about 0.8 kW at 130 A.
 pub fn build() -> Project {
     let mut b = B::new(
-        "EV multi-loop thermal management - battery, drive unit and cabin heat pump (WLTP)",
-        "Three coupled thermal-management loops of a battery-electric vehicle over an 1800 s WLTP-style \
-winter drive cycle (ambient 5 °C = 278.15 K, 80 % RH, cold start at 10 °C coolant / 5 °C cabin). \
-(1) Battery loop: 96s3p 55 Ah NMC pack (165 Ah, ~60 kWh) driven by a repeated urban/highway/regen current profile, cooled \
-or warmed by an Ethylene glycol 50 % loop (BattTank, PID-controlled BattPump, BattColdPlate, liquid-to-liquid \
-DriveToBattHX recovering e-drive waste heat in winter, 30 °C wax thermostat BattThermostat, and air-cooled \
-BattRadiator) with a Li-ion cycle+calendar aging monitor (PackFadeMonitor, ctl_life_battery). \
-(2) Electric drive loop: SiC Inverter and traction Motor dissipating losses derived from the wired pack current \
-(PackCurrentSense -> InverterLossMap / MotorLossMap, P = c0 + a|I| + b I^2 -> loss commands) into an \
-Ethylene glycol 50 % loop (DriveTank, DrivePump, InverterPlate, MotorJacket, secondary side of DriveToBattHX, \
-DriveChiller supplying waste heat to the cabin heat pump, and DriveRadiator). \
-(3) Cabin heat-pump HVAC: R-1234yf vapor-compression heat pump (CabinHPComp modulated by CabinPID to \
-hold FrontCabinZone at 21 °C = 294.15 K, CabinCondenser, CabinTXV, AmbientEvap with OutdoorFrostCoil \
-th_moist_coil at 80 % RH) whose evaporator heat interface connects through EvapChillerNode to DriveChiller \
-(closing all three thermal loops) with supplemental outdoor ambient air coupling (AmbientAirCoupling), \
-heating a two-zone cabin (FrontCabinZone + RearCabinZone linked by 80 W/K air mixing). Analytic checks: \
-steady dual-zone cabin shell loss is (20 + 15) W/K × 16 K = 560 W; each hydraulic loop conserves mass \
-and thermal energy across DriveToBattHX, DriveChiller, and both radiators. Scope: the pack current is \
-prescribed (WLTP_Current), so the pump and heat-pump compressor electrical draws are not added to the pack bus \
-and are not part of the pack energy balance; the drive losses are a quasi-static fit of the pack current, not a \
-motor / inverter model.",
+        "EV multi-loop thermal management - battery, drive unit and cabin heat pump in winter",
+        "Can the waste heat of the drive unit warm the battery and feed the cabin heat pump on a winter day, and what \
+does the heat pump draw? Three coupled loops of a battery-electric vehicle over 1800 s at 5 °C and 80 % humidity, \
+cold-soaked at 10 °C coolant and 5 °C cabin; the plots show pack, drive-unit and cabin temperatures, exchanger heat \
+flows and the heat-pump cycle.\n\n\
+Model: (1) a 96s3p pack of 55 Ah cells (about 60 kWh) under a repeated urban / highway / regeneration current profile, \
+on a glycol loop with PID pump, cold plate, 30 °C wax thermostat, radiator and the exchanger DriveToBattHX to the \
+drive loop; (2) SiC inverter and traction motor on a second glycol loop, their losses fitted to the pack current, with \
+a chiller for the heat pump and a radiator behind a nearly closed shutter; (3) an R-1234yf heat pump that holds the \
+front cabin zone at 21 °C, with an outdoor moist-air coil and two cabin zones (shell and fresh-air losses 45 and \
+35 W/K, 80 W/K mixing).\n\n\
+Results: the pack sags to 371 V at 130 A and makes at most 1.1 kW of heat. About 1.1 MJ of drive heat goes to the \
+pack, which warms from 10 to 15 °C. The front zone reaches 21 °C, the rear zone 16.1 °C, and the heat pump ends at \
+1.13 kW of heating with about 0.21 kW electric (COP 5.4, condensing at 42 °C); the steady cabin load is 1.11 kW. At \
+5 °C the pack stays far below the thermostat temperature, so its radiator stays idle and the pump at minimum speed, \
+and the outdoor coil collects no frost. The pack current is prescribed, so pump and compressor draws are not part of \
+the pack energy balance, and the loss fit is not a motor or inverter model.",
     );
 
     let t_amb = 278.15; // 5 °C winter ambient
     let t_init_cool = 283.15; // 10 °C cold-soaked coolant/pack
 
-    // WLTP-style 300 s repeated drive pattern (6 repeats = 1800 s)
+    // 300 s urban / highway pattern, repeated (6 repeats = 1800 s)
     let curr_pat: [[f64; 2]; 13] = [
         [0.0, 5.0], [20.0, 65.0], [50.0, 35.0], [70.0, -30.0], [90.0, 10.0], [115.0, 95.0],
         [150.0, 55.0], [175.0, -40.0], [195.0, 15.0], [220.0, 130.0], [260.0, 80.0], [285.0, -45.0], [300.0, 5.0],
@@ -64,7 +54,7 @@ motor / inverter model.",
 
     // ------------------------------------------------------------------ 1. Battery pack + liquid loop
     let gnd = b.add("el_ground", "GND", 60.0, 170.0, &[]);
-    let drive_i = b.add("el_isource", "WLTP_Current", 0.0, 40.0, &[("wave", ch("Function")), ("fn", f(FnSpec::Table { pts: tile(&curr_pat) }))]);
+    let drive_i = b.add("el_isource", "Drive_Current", 0.0, 40.0, &[("wave", ch("Function")), ("fn", f(FnSpec::Table { pts: tile(&curr_pat) }))]);
     let pack = b.add(
         "el_battery",
         "BatteryPack",
@@ -72,10 +62,10 @@ motor / inverter model.",
         40.0,
         &[
             ("capacity", n(55.0)),
-            ("r0", n(0.018)),
+            ("r0", n(0.001)),
             ("n_rc", ch("1 RC pair")),
-            ("r1", n(0.012)),
-            ("c1", n(2500.0)),
+            ("r1", n(0.0005)),
+            ("c1", n(60000.0)),
             ("ns", n(96.0)),
             ("np", n(3.0)),
             ("soc0", n(85.0)),
@@ -172,7 +162,7 @@ motor / inverter model.",
         "DriveRadiator",
         1100.0,
         480.0,
-        &[("secondary", ch("Air stream")), ("ua", n(1100.0)), ("share", n(0.2)), ("q_rated", n(12.0)), ("dp_rated", n(9.0)), ("T_air", fc(t_amb)), ("air_flow", fc(0.9)), ("air_rated", n(0.9))],
+        &[("secondary", ch("Air stream")), ("ua", n(1100.0)), ("share", n(0.2)), ("q_rated", n(12.0)), ("dp_rated", n(9.0)), ("T_air", fc(t_amb)), ("air_flow", fc(0.05)), ("air_rated", n(0.9))],
     );
     let d_ret = b.add("hyd_junction", "DriveReturn", 1280.0, 480.0, &[("vol", n(0.05))]);
 
@@ -241,7 +231,7 @@ motor / inverter model.",
         "CabinCondenser",
         420.0,
         800.0,
-        &[("secondary", ch(omp_core::refrig::SECONDARY[1])), ("ua", n(350.0)), ("ua1", n(0.45)), ("vol", n(0.4))],
+        &[("secondary", ch(omp_core::refrig::SECONDARY[1])), ("ua", n(60.0)), ("ua1", n(0.45)), ("vol", n(0.4))],
     );
     let hp_txv = b.add("ref_valve", "CabinTXV", 680.0, 800.0, &[("mode", ch("Thermostatic (superheat setpoint)")), ("superheat", n(5.0))]);
     let hp_evap = b.add(
@@ -259,8 +249,8 @@ motor / inverter model.",
     let cabin_front = b.add("th_mass", "FrontCabinZone", 420.0, 960.0, &[("c", n(3.5e4)), ("T0", n(t_amb))]);
     let cabin_mix = b.add("th_conduction", "CabinAirMix", 580.0, 960.0, &[("mode", ch("Thermal conductance")), ("g", n(80.0))]);
     let cabin_rear = b.add("th_mass", "RearCabinZone", 740.0, 960.0, &[("c", n(2.5e4)), ("T0", n(t_amb))]);
-    let shell_f = b.add("th_conduction", "FrontShellLoss", 580.0, 1080.0, &[("mode", ch("Thermal conductance")), ("g", n(20.0))]);
-    let shell_r = b.add("th_conduction", "RearShellLoss", 860.0, 1080.0, &[("mode", ch("Thermal conductance")), ("g", n(15.0))]);
+    let shell_f = b.add("th_conduction", "FrontShellLoss", 580.0, 1080.0, &[("mode", ch("Thermal conductance")), ("g", n(45.0))]);
+    let shell_r = b.add("th_conduction", "RearShellLoss", 860.0, 1080.0, &[("mode", ch("Thermal conductance")), ("g", n(35.0))]);
     let outdoor = b.add("th_temperature", "OutdoorAmbient", 1040.0, 1020.0, &[("T", fc(t_amb))]);
     let evap_node = b.add("th_mass", "EvapChillerNode", 1040.0, 660.0, &[("c", n(1.5e4)), ("T0", n(t_init_cool))]);
     let amb_link = b.add("th_conduction", "AmbientAirCoupling", 1180.0, 880.0, &[("mode", ch("Thermal conductance")), ("g", n(120.0))]);
@@ -315,7 +305,7 @@ motor / inverter model.",
         ],
     );
 
-    b.note(120.0, -30.0, "3-Loop EV WLTP Thermal Architecture: Battery + E-Drive Waste-Heat Recovery + 2-Zone R-1234yf Heat Pump");
+    b.note(120.0, -30.0, "Three thermal loops of an EV in winter: Battery + E-Drive Waste-Heat Recovery + 2-Zone R-1234yf Heat Pump");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

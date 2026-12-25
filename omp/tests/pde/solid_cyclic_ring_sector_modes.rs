@@ -103,7 +103,7 @@ mod merged_solid_component_ring_cyclic_modes {
     // k = 0 and 1 contain the rigid rotation and translations (≈ 0 Hz). Asserted: k = 2 within 1 %,
     // k = 3 within 2 %, rigid modes below 1 Hz, 7 × 4 mode-shape frames.
 
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

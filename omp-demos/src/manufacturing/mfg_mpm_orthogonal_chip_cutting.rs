@@ -49,7 +49,9 @@ fn cutting_tool_asset() -> GeometryAsset {
 }
 
 /// 3D MLS-MPM orthogonal chip-cutting continuum benchmark (`mpm_domain` + two-way coupled rigid
-/// `TriSurf`/`MeshSdf` positive-rake cutting wedge) checked against Merchant (1945) shear-plane theory.
+/// `TriSurf`/`MeshSdf` positive-rake cutting wedge) on a soft, clay-like model material, compared with
+/// Merchant (1945) shear-plane theory as a scale estimate: the theory is quasi-static, while here
+/// `rho v^2 = 6.1 kPa` is 0.76 of the flow stress, so chip momentum adds about `rho v^2 w t_1 = 39 N`.
 ///
 /// Analytic checks (Merchant 1945, *J. Appl. Phys.* 16:267–275; Hu et al. 2018; Stomakhin et al. 2013):
 /// - Workpiece block: 0.32 × 0.16 × 0.10 m (V_0 = 0.00512 m³) at dx = 0.02 m, ppc = 8 (step = 0.01 m)
@@ -70,7 +72,7 @@ fn cutting_tool_asset() -> GeometryAsset {
 /// - Merchant minimum-energy shear plane angle:
 ///     φ = 45° + α/2 − β/2 = 45° + 7.5° − 9.65° = 42.85°,
 ///     chip thickness ratio r_c = sin(φ) / cos(φ − α) = 0.769 (chip thickens by 1.30× along rake face).
-/// - Merchant steady orthogonal cutting and thrust forces:
+/// - Merchant quasi-static orthogonal cutting and thrust forces (scale estimate):
 ///     F_c = τ_s · w · t_1 · cos(β − α) / (sin φ · cos(φ + β − α)) ≈ 64–95 N,
 ///     F_t = F_c · tan(β − α) ≈ 5–7 N.
 ///   During steady cutting (t ∈ [0.04, 0.18] s), `Workpiece | rigid_fx` turns strongly negative
@@ -78,28 +80,27 @@ fn cutting_tool_asset() -> GeometryAsset {
 ///   material shears upward along the 15° rake face (`Workpiece | com_z` rises).
 pub fn build() -> Project {
     let mut b = B::new(
-        "MPM orthogonal metal cutting - chip formation and Merchant shear-plane force",
-        "3D continuum orthogonal chip-formation simulation using `mpm_domain` (MLS-MPM / APIC \
-         fixed-corotated elastoplasticity with two-way `SparseVoxelSdf` -> `MeshSdf` rigid-body \
-         momentum coupling). A metallic positive-rake cutting wedge (`CuttingTool`, rake angle \
-         α = 15°, flank clearance 7°, width 0.18 m, tool-chip friction μ = 0.35) advances at \
-         v_c = 1.50 m/s along +X to shear an uncut chip thickness t_1 = 0.04 m (width w = 0.16 m) \
-         from a 0.32 × 0.16 × 0.10 m elastoplastic workpiece (ρ_0 = 2700 kg/m³, E_0 = 250 kPa, \
-         ν = 0.30, mild hardening ξ = 1.0, σ_y ≈ 8 kPa, τ_s ≈ 4.6 kPa, dx = 0.02 m, ppc = 8, \
-         5,120 particles) firmly clamped against a rigid steel `ViseBackstop` below the cut plane \
-         on `WorktableFixture`. Analytic checks (Merchant 1945): (1) exact Lagrangian mass \
-         conservation `Workpiece | total_mass = 13.8240 kg` and `particle_count = 5120`; (2) tool \
-         tip enters the workpiece at t = 0.0133 s; (3) Merchant shear-plane angle \
-         φ = 45° + α/2 − β/2 = 42.85° (β = 19.29°) predicts chip thickness ratio r_c = 0.769 and \
-         steady orthogonal cutting force F_c = τ_s·w·t_1·cos(β−α)/(sin φ·cos(φ+β−α)) ≈ 64–95 N \
-         (`Workpiece | rigid_fx < 0`, balanced by `FeedDrive | force`) with upward chip curl along \
-         the 15° rake face and no rigid-body sliding of the clamped workpiece base.",
+        "MPM orthogonal chip cutting of a soft model material - Merchant shear-plane estimate",
+        "How does a chip form and curl up the rake face of a cutting wedge, and how large is the cutting \
+         force? The particle view shows the chip; `Workpiece | rigid_fx` and `FeedDrive | force` show the \
+         force. The workpiece is a soft, clay-like model material (E_0 = 250 kPa, flow stress σ_y ≈ 8 kPa, \
+         ν = 0.30, mild hardening ξ = 1.0, ρ_0 = 2700 kg/m³), not a metal, so that chips form at moderate \
+         force and time step. 3D MLS-MPM (`mpm_domain`, fixed-corotated elastoplasticity, two-way \
+         `SparseVoxelSdf` -> `MeshSdf` coupling; dx = 0.02 m, ppc = 8, 5,120 particles): a rigid wedge \
+         (`CuttingTool`, rake α = 15°, clearance 7°, width 0.18 m, μ = 0.35) advances at 1.50 m/s and \
+         shears an uncut chip t_1 = 0.04 m (w = 0.16 m) from a 0.32 × 0.16 × 0.10 m block held by \
+         `ViseBackstop` on `WorktableFixture`. Checks: exact Lagrangian mass conservation (`total_mass` = \
+         13.8240 kg, `particle_count` = 5120); the tool tip meets the workpiece at t = 0.0133 s. Merchant \
+         (1945) gives φ = 45° + α/2 − β/2 = 42.85° (β = 19.29°), chip thickness ratio 0.769 and a force \
+         scale F_c = τ_s·w·t_1·cos(β−α)/(sin φ·cos(φ+β−α)) ≈ 64–95 N (τ_s ≈ 4.6 kPa). Merchant is \
+         quasi-static, but here ρ_0·v² = 6.1 kPa is 0.76 of σ_y (about 1e-5 in metal cutting): the \
+         momentum of the chip adds about ρ_0·v²·w·t_1 ≈ 39 N, so read F_c as an order of magnitude only.",
     );
 
     b.note(
         60.0,
         35.0,
-        "MLS-MPM orthogonal cutting (α = 15°, μ = 0.35, t_1 = 40 mm, clamped by ViseBackstop, 5,120 particles, M = 13.82 kg): Merchant shear angle φ = 42.9°, cutting force scale F_c ≈ 65–95 N.",
+        "MLS-MPM orthogonal cutting of a soft clay-like block (α = 15°, μ = 0.35, t_1 = 40 mm, clamped by ViseBackstop, 5,120 particles, M = 13.82 kg): Merchant φ = 42.9°, force scale F_c ≈ 65–95 N plus about 39 N chip momentum.",
     );
 
     b.add(

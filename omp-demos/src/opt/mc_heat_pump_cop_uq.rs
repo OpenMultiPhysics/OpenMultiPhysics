@@ -3,15 +3,15 @@ use omp_core::opt::schema::{CmpOp, Constraint, CorrelationSpec, Distribution, Mc
 
 /// Transcritical CO2 (R-744) heat pump water heater: correlated Monte Carlo COP & reliability UQ with PCE surrogate and Sobol indices (Static study).
 /// Analytic / reference check:
-/// - Carnot / Lorenz heating COP upper bound for 7 C (280.15 K) outdoor air heating tap water from 15 C (288.15 K) to ~81 C (354.15 K):
-///   log-mean sink T_H,lm = (354.15 - 288.15) / ln(354.15 / 288.15) = 320.0 K (46.9 C), so
-///   COP_Lorenz = T_H,lm / (T_H,lm - T_C) = 320.0 / 39.85 = 8.03 (outlet-sink Carnot COP = 354.15 / 74.0 = 4.79).
+/// - Carnot / Lorenz heating COP upper bound for 7 C (280.15 K) outdoor air heating tap water from 15 C (288.15 K) to ~86 C (358.75 K):
+///   log-mean sink T_H,lm = (358.75 - 288.15) / ln(358.75 / 288.15) = 322.2 K (49.0 C), so
+///   COP_Lorenz = T_H,lm / (T_H,lm - T_C) = 322.2 / 42.0 = 7.67 (outlet-sink Carnot COP = 358.75 / 78.6 = 4.56).
 /// - Nominal operating point (T_amb = 280.15 K, eta_is = 0.70, UA_evap = 450 W/K, p_gc = 100 bar):
-///   heating COP ~ 2.84 (second-law efficiency ~ 0.35), heating capacity ~ 5.5 kW, water outlet ~ 81 C.
+///   heating COP ~ 2.87 (second-law efficiency ~ 0.37), heating capacity ~ 5.9 kW, water outlet ~ 86 C.
 pub fn build() -> Project {
     let mut b = B::new(
         "Transcritical CO2 heat pump - correlated Monte Carlo COP uncertainty",
-        "Air-to-water transcritical R-744 (CO2) heat pump water heater in steady-state operation (7 cm³ rotary compressor at 3000 rpm, counter-flow gas cooler UA = 1 kW/K heating 0.02 kg/s water from 15 °C, internal heat exchanger ε = 0.5, fin-and-tube outdoor air evaporator, suction accumulator, and high-pressure control valve). A 256-sample Sobol Monte Carlo + PCE surrogate analysis (40 physics training runs) propagates correlated uncertainties in outdoor air temperature [t_amb] ~ TN(280.15, 3.5; 268.15, 292.15) K, compressor isentropic efficiency [eta_comp] ~ Beta(5, 5; 0.58, 0.82), evaporator conductance [ua_evap] ~ TN(450, 55; 280, 620) W/K, and gas cooler pressure setpoint [p_gc] ~ TN(100, 4.5; 86, 114) bar, with positive frosting correlation ρ(t_amb, ua_evap) = +0.40 (colder air degrades outdoor coil UA). Carnot / Lorenz upper bound: for 7 °C outdoor air heating water from 15 °C to ≈ 81 °C (log-mean sink 46.9 °C), COP_Lorenz = 320.0 / (320.0 − 280.15) = 8.03 (outlet Carnot COP = 4.79). Nominal cycle check: heating COP ≈ 2.84 (η_II ≈ 0.35), heating capacity ≈ 5.5 kW, water outlet ≈ 81 °C; UQ tracks heating COP (LSL = 2.50), heating capacity (LSL = 4500 W), and compressor discharge temperature (USL = 403.15 K / 130 °C) with Sobol sensitivity indices and reliability failure probability.",
+        "Air-to-water transcritical R-744 (CO2) heat pump water heater in steady-state operation (7 cm³ rotary compressor at 3000 rpm, counter-flow gas cooler UA = 1 kW/K heating 0.02 kg/s water from 15 °C, internal heat exchanger ε = 0.5, fin-and-tube outdoor air evaporator, suction accumulator, and high-pressure control valve). A 256-sample Sobol Monte Carlo + PCE surrogate analysis (40 physics training runs) propagates correlated uncertainties in outdoor air temperature [t_amb] ~ TN(280.15, 3.5; 268.15, 292.15) K, compressor isentropic efficiency [eta_comp] ~ Beta(5, 5; 0.58, 0.82), evaporator conductance [ua_evap] ~ TN(450, 55; 280, 620) W/K, and gas cooler pressure setpoint [p_gc] ~ TN(100, 4.5; 86, 114) bar, with positive frosting correlation ρ(t_amb, ua_evap) = +0.40 (colder air degrades outdoor coil UA). Carnot / Lorenz upper bound: for 7 °C outdoor air heating water from 15 °C to ≈ 86 °C (log-mean sink 49.0 °C), COP_Lorenz = 322.2 / (322.2 − 280.15) = 7.67 (outlet Carnot COP = 4.56). Nominal cycle check: heating COP ≈ 2.87 (η_II ≈ 0.37), heating capacity ≈ 5.9 kW, water outlet ≈ 86 °C; UQ tracks heating COP (LSL = 2.50), heating capacity (LSL = 4500 W), and compressor discharge temperature (USL = 403.15 K / 130 °C) with Sobol sensitivity indices and reliability failure probability.",
     );
 
     let comp = b.add(

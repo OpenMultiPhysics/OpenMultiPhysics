@@ -1,0 +1,217 @@
+{
+ "commands": [
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 74,
+    "top_radius": 78,
+    "height": 8,
+    "base": [
+     0,
+     0,
+     -12
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "Palm",
+    "name": "Chamfer1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 78,
+    "height": 13,
+    "base": [
+     0,
+     0,
+     -5
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Plate2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 78,
+    "top_radius": 60,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     7
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Cover3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 22,
+    "base": [
+     0,
+     0,
+     12
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Wrist4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 8,
+    "base": [
+     0,
+     0,
+     32
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "ToolFlange5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10.5,
+    "height": 6,
+    "base": [
+     68,
+     0,
+     -16
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "KnuckleSeat6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10.5,
+    "height": 6,
+    "base": [
+     0,
+     68,
+     -16
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "KnuckleSeat7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10.5,
+    "height": 6,
+    "base": [
+     -68,
+     0,
+     -16
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "KnuckleSeat8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10.5,
+    "height": 6,
+    "base": [
+     0,
+     -68,
+     -16
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "KnuckleSeat9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3.5,
+    "height": 4,
+    "base": [
+     21.92,
+     21.92,
+     39
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt10"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3.5,
+    "height": 4,
+    "base": [
+     -21.92,
+     21.92,
+     39
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt11"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3.5,
+    "height": 4,
+    "base": [
+     -21.92,
+     -21.92,
+     39
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt12"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3.5,
+    "height": 4,
+    "base": [
+     21.92,
+     -21.92,
+     39
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bolt13"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 6,
+    "base": [
+     0,
+     0,
+     -13
+    ],
+    "axis": "Z",
+    "operation": "cut",
+    "name": "Recess14"
+   }
+  }
+ ]
+}

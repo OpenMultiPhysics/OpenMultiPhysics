@@ -1,0 +1,270 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -212,
+      -86
+     ],
+     [
+      -176,
+      -102
+     ],
+     [
+      -150,
+      -108
+     ],
+     [
+      150,
+      -108
+     ],
+     [
+      176,
+      -102
+     ],
+     [
+      212,
+      -86
+     ],
+     [
+      212,
+      86
+     ],
+     [
+      176,
+      102
+     ],
+     [
+      150,
+      108
+     ],
+     [
+      -150,
+      108
+     ],
+     [
+      -176,
+      102
+     ],
+     [
+      -212,
+      86
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 76,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "name": "Shell1",
+    "body_name": "Torso"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Profile2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -160,
+      -78
+     ],
+     [
+      150,
+      -78
+     ],
+     [
+      172,
+      -56
+     ],
+     [
+      172,
+      56
+     ],
+     [
+      150,
+      78
+     ],
+     [
+      -160,
+      78
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 92,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Lid2"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 18,
+    "width": 100,
+    "height": 48,
+    "center": [
+     213.0,
+     0.0,
+     -2.0
+    ],
+    "operation": "join",
+    "name": "SensorHead3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 8,
+    "base": [
+     220,
+     -24,
+     2
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "CameraLens4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 8,
+    "base": [
+     220,
+     24,
+     2
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "CameraLens5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 14,
+    "width": 72,
+    "height": 40,
+    "center": [
+     -213.0,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "BatteryCap6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 17,
+    "base": [
+     -70,
+     0,
+     45
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "PuckSensor7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     -135,
+     -64,
+     45
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LidScrew8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     -135,
+     64,
+     45
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LidScrew9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     125,
+     -64,
+     45
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LidScrew10"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 6,
+    "height": 4,
+    "base": [
+     125,
+     64,
+     45
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LidScrew11"
+   }
+  }
+ ]
+}

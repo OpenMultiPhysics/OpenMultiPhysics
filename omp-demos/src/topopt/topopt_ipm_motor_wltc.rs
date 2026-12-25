@@ -1,157 +1,95 @@
-//! Multi-physics EV IPM traction motor rotor topology optimization (MMV capsules & B-spline level-set).
+//! How little rare-earth magnet does a traction motor rotor need? IPM rotor topology optimization.
 use crate::prelude::*;
 use omp_core::fe::{BoolOp, Feature, Shape};
 use std::f64::consts::PI;
 
-/// Cascaded multi-physics Interior Permanent Magnet (IPM) traction motor rotor topology optimization
-/// (`topopt_ipm_motor`) comparing Mode A smooth Moving Morphable Voids (implicit capsule flux
-/// barriers with $C^2$ fillet blends) and Mode B free-form cubic B-spline level-set pockets driven
-/// by feasibility-first Batch cEHVI Bayesian Optimization (`max_evals = 20`, `init_doe = 6`) across
-/// a fixed cached 1-pole (`[0, pi/p]`) slotted stator mesh, emitting full $360^\circ$ 8-pole
-/// rotor + stator + winding cross-section snapshots and 3D extruded lamination stacks.
+/// Cascaded design search (`topopt_ipm_motor`) for the rotor of an 8-pole / 48-slot interior permanent magnet (IPM)
+/// traction motor: magnet length, thickness, place and tilt of the V pair and the flux barriers (moving morphable
+/// capsules) are varied to lower the magnet mass and raise the efficiency over WLTC Class 3b operating points.
 ///
 /// Model-map setup:
-/// - `IPM_Machine` (`mag_domain_2d`, magnetostatic Tri3, `depth = [stack_length]`, `size = 3 mm`,
-///   `Dirichlet A=0`) defines the 2D 8-pole stator/rotor cross-section (`stator_air`, `stator_core`,
-///   `slot_go`, `slot_ret`, `rotor_air`, `rotor_core`, `rotor_pm`).
-/// - `Stator_Winding_3Ph` (`mag_winding`, stranded hairpin slots `slot_go`/`slot_ret`) and
-///   `Rotor_V_Magnets` (`mag_magnet`, N42 NdFeB 4 pole pairs) wire into `IPM_Machine."domain"`.
-/// - `Rotor_Airgap_Link` (`mag_motion_link`, sliding-band mortar interface at `r_gap = 67.5 mm`)
-///   couples `IPM_Machine."domain"` to `Rotor_Shaft` (`shaft`, `inertia = 0.04 kg*m^2`,
-///   `speed0 = [omega_max]`).
-/// - `IPM_Motor_TopOpt` (`topopt_ipm_motor`) wires `"machine"` to `IPM_Machine."domain"` and
-///   `"shaft"` to `Rotor_Shaft."shaft"`, reading stack length and peak mechanical speed directly
-///   from the connected machine and shaft.
+/// - `IPM_Machine` (`mag_domain_2d`) draws the cross-section of the case 0 motor; `Stator_Winding_3Ph` and
+///   `Rotor_V_Magnets` wire into it and `Rotor_Airgap_Link` couples it to `Rotor_Shaft`.
+/// - `IPM_Motor_TopOpt` reads the stack length and the maximum speed from the connected machine and shaft. The
+///   radii, winding and magnet grade that it evaluates are those of the chosen preset, not of the drawing.
 ///
-/// Pipeline stages (cheapest gate first):
-/// - **Stage 0 (DFM & Magnet Mass gate):** Smooth multi-region SDF stamping, radial iron bridge
-///   thickness (`>= 1.0 mm`), center-post / web clearance, magnet containment, and exact closed-form
-///   buried V-magnet mass $m_{\mathrm{PM}} = 4 p \, L_m \, t_m \, L_z \, \rho_{\mathrm{PM}}$.
-/// - **Stage 1 (10% Overspeed Centrifugal Stress gate):** Static $k=0$ cyclic-symmetry rotor FEA
-///   at $1.10\,\omega_{\max}$ with no-tension radial magnet load transfer enforcing
-///   $\max \sigma_{\mathrm{vM}} < 320\text{ MPa}$ (quadratic scaling $\sigma_{\mathrm{vM}} \propto \omega^2$).
-/// - **Stage 2 (Torque-Speed Envelope & Hot Demagnetization gate):** Nonlinear 2D sliding-band
-///   magnetostatic FEA checking peak MTPA torque, high-speed field-weakening torque within inverter
-///   voltage limits, and hot demagnetization margin at $T_{\mathrm{PM}} = 150\,^\circ\text{C}$
-///   (`100 * (1 + H_par / HcJ(T)) > 0%`).
-/// - **Stage 3 (WLTC Class 3b Efficiency objective):** Adaptive $(I_d, I_q)$ flux-linkage LUT,
-///   Arkkio torque, Bertotti lamination core loss, and Dowell AC hairpin copper loss evaluated over
-///   energy-weighted WLTC Class 3b representative operating points.
+/// Gates, cheapest first (a design that fails one is not evaluated further):
+/// - manufacturability (bridge >= 1 mm, webs, no islands) and magnet mass `m = 4 p L_m t_m L_z rho`,
+/// - centrifugal von Mises stress at 110 % of the maximum speed below 320 MPa (99th percentile; `sigma ~ omega^2`),
+/// - nonlinear 2D sliding-band magnetostatics: peak torque and torque at maximum speed within the inverter limits, and
+///   demagnetization margin of the magnets at 150 degC,
+/// - efficiency over 24 representative WLTC Class 3b points (Arkkio 1987 torque, Bertotti 1988 core loss, Dowell
+///   1966 AC copper loss).
 ///
-/// Analytic & benchmark checks (Burress et al. ORNL/TM-2011/267; UN GTR No. 15; Pyrhönen et al.
-/// 2014; Bertotti 1988; Dowell 1966; Arkkio 1987; Choi & Yoo 2009):
-/// - **Case 0 (`EV 150 kW Hairpin IPM (WLTC)`):** 8-pole/48-slot hairpin traction motor
-///   ($L_z = 140\text{ mm}$, $V_{\mathrm{dc}} = 360\text{ V}$, $I_{\max} = 480\text{ A}$,
-///   $\omega_{\max} = 12\,000\text{ rpm}$, overspeed $13\,200\text{ rpm}$, Mode A MMV capsules).
-///   Closed-form baseline magnet mass is
-///   $m_{\mathrm{PM},0} = 16 \times 0.022 \times 0.0065 \times 0.140 \times 7500 = 2.402\text{ kg}$.
-/// - **Case 1 (`ORNL 2010 Prius IPM (WLTC)`):** 8-pole/48-slot open benchmark
-///   ($L_z = 50.8\text{ mm}$, $V_{\mathrm{dc}} = 650\text{ V}$, $I_{\max} = 210\text{ A}$,
-///   $\omega_{\max} = 13\,500\text{ rpm}$, overspeed $14\,850\text{ rpm}$, Mode A MMV capsules).
-///   Closed-form baseline magnet mass is
-///   $m_{\mathrm{PM},0} = 16 \times 0.01788 \times 0.00716 \times 0.0508 \times 7500 = 0.780\text{ kg}$
-///   (matching ORNL/TM-2011/267).
-/// - Switch `param_mode` to `Implicit B-Spline Level-Set` (recommended `max_evals >= 40`) to
-///   explore free-form cubic B-spline flux-barrier pockets.
-/// - Feasible Pareto candidates reduce rare-earth magnet mass and/or raise WLTC Class 3b cycle
-///   efficiency while strictly holding $\max \sigma_{\mathrm{vM}} < 320\text{ MPa}$,
-///   hot $150\,^\circ\text{C}$ demagnetization margin $> 0\%$, and radial bridge $\ge 1.0\text{ mm}$.
+/// Cases:
+/// - 0: 150 kW hairpin motor, `L_z = 140 mm`, 360 V, 480 A, 12 000 rpm, at least 220 N m and 42 N m at top speed.
+///   The starting design has `m_PM = 16 x 0.0255 x 0.0065 x 0.140 x 7500 = 2.785 kg`.
+/// - 1: the public benchmark machine of Burress et al., ORNL/TM-2011/267, `L_z = 50.8 mm`, 650 V, 210 A,
+///   13 500 rpm, at least 112 N m and 24 N m; `m_PM = 16 x 0.01788 x 0.00716 x 0.0508 x 7500 = 0.780 kg`. Its
+///   starting design does not pass the torque and demagnetization gate with magnets at 150 degC in this coarse 2D
+///   model (it does at 100 degC), so no starting efficiency exists. That is a limit of the model, not a statement
+///   about the machine.
 pub fn build() -> Project {
     let mut b = B::new(
-        "EV IPM traction motor rotor topology optimization - WLTC efficiency vs magnet mass",
-        "Cascaded multi-physics rotor topology optimization of an 8-pole/48-slot Interior Permanent \
-Magnet (IPM) traction motor using feasibility-first Batch cEHVI Bayesian Optimization \
-(20 evaluations, 6 initial DOE), emitting full 360 deg 8-pole rotor + stator + winding snapshots \
-and 3D extruded lamination stacks. Model-map setup: a 2D Planar Magnetic Domain (IPM_Machine, \
-stack depth [stack_length], 8-pole M19 core, stator slots, and N42 NdFeB buried rotor magnets) is \
-wired to Stator_Winding_3Ph, Rotor_V_Magnets, and a sliding-band Rotor_Airgap_Link driving \
-Rotor_Shaft (initial speed [omega_max]); IPM_Motor_TopOpt wires to IPM_Machine and Rotor_Shaft to \
-extract stack length and maximum operating speed directly from the map. Each candidate passes four \
-cascaded stages on a fixed cached 1-pole slotted stator mesh: (0) implicit SDF stamping with >= 1.0 mm \
-radial bridge DFM and exact closed-form magnet mass m_PM = 4 p L_m t_m L_z rho_PM, (1) 10% overspeed \
-centrifugal cyclic-symmetry von Mises stress (< 320 MPa) with no-tension radial magnet load transfer, \
-(2) peak MTPA / field-weakening torque and hot 150 C demagnetization margin (> 0%), and \
-(3) WLTC Class 3b drive-cycle efficiency combining Arkkio torque, Bertotti core loss, and Dowell \
-AC hairpin copper loss. Cases compare: (1) EV 150 kW hairpin IPM rotor with Implicit MMV capsules \
-(stack_length = 140 mm, omega_max = 12 000 rpm, baseline m_PM = 2.402 kg, 13 200 rpm overspeed) and \
-(2) ORNL 2010 Prius IPM open benchmark with Implicit MMV capsules (stack_length = 50.8 mm, \
-omega_max = 13 500 rpm, baseline m_PM = 0.780 kg, 14 850 rpm overspeed; Burress et al. \
-ORNL/TM-2011/267). Analytic checks: exact closed-form magnet mass reduction, WLTC Class 3b \
-efficiency gain, overspeed von Mises stress < 320 MPa (scaling as omega^2), hot 150 C \
-demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
+        "IPM traction motor rotor - drive-cycle efficiency against magnet mass",
+        "How little rare-earth magnet does the rotor of a traction motor need? The results show the Pareto front of \
+drive-cycle efficiency against magnet mass and the cross-section of the chosen 8-pole / 48-slot rotor. 40 designs per \
+case pass four gates: manufacturability, centrifugal stress at 110 % of top speed (< 320 MPa), peak and top-speed \
+torque with demagnetization margin at 150 degC (2D sliding-band magnetostatics), and efficiency over 24 WLTC Class 3b \
+points (core and AC copper loss). Case 1, 150 kW hairpin motor (140 mm stack, 12 000 rpm, at least 220 N m): magnet \
+about halved, from 2.79 to 1.2 to 1.4 kg, efficiency from 94.7 to about 96.6 %. Case 2, the public ORNL/TM-2011/267 \
+benchmark machine (50.8 mm stack, 13 500 rpm, at least 112 N m): magnet from 0.78 to 0.44 to 0.58 kg, efficiency \
+93.4 to 94.0 %; its starting design misses the torque and demagnetization gate at 150 degC in this model, so no \
+efficiency gain is stated. The ranges are the spread of repeated runs: the search is not exactly repeatable. Every \
+reported design meets the torque targets and stays below 320 MPa. A coarse 2D screening model: confirm a chosen \
+design with a fine mesh, 3D end effects and tests.",
     );
 
-    // 2D 8-pole IPM stator + rotor multi-region cross-section (Painter's order)
-    let mut stator_feats = vec![fe_circle(0.105), fe_circle_sub(0.088)];
-    for k in 0..8 {
-        let ang_deg = k as f64 * 45.0;
-        let rad = ang_deg.to_radians();
-        let r_mid = 0.078;
-        stator_feats.push(Feature {
-            op: BoolOp::Union,
-            shape: Shape::Rect {
-                center: [r_mid * rad.cos(), r_mid * rad.sin()],
-                size: [0.020, 0.016],
-                angle: ang_deg,
-            },
-        });
-    }
-
-    let mut slot_go_feats = Vec::new();
-    let mut slot_ret_feats = Vec::new();
-    for k in 0..4 {
-        let a_go = 22.5 + k as f64 * 90.0;
-        let r_go = a_go.to_radians();
-        slot_go_feats.push(Feature {
-            op: BoolOp::Union,
-            shape: Shape::Rect {
-                center: [0.079 * r_go.cos(), 0.079 * r_go.sin()],
-                size: [0.012, 0.010],
-                angle: a_go,
-            },
-        });
-        let a_ret = 67.5 + k as f64 * 90.0;
-        let r_ret = a_ret.to_radians();
-        slot_ret_feats.push(Feature {
-            op: BoolOp::Union,
-            shape: Shape::Rect {
-                center: [0.079 * r_ret.cos(), 0.079 * r_ret.sin()],
-                size: [0.012, 0.010],
-                angle: a_ret,
-            },
-        });
-    }
-
+    // Cross-section of the 150 kW motor of case 0 (painter's order; SI radii): rotor 50..86.2 mm, stator 87..135 mm.
+    let mut rotor_feats = vec![fe_circle(0.0862), fe_circle_sub(0.050)];
     let mut pm_feats = Vec::new();
     for k in 0..8 {
-        let ang_deg = k as f64 * 45.0;
-        let rad = ang_deg.to_radians();
-        let r_pm = 0.056;
-        pm_feats.push(Feature {
-            op: BoolOp::Union,
-            shape: Shape::Rect {
-                center: [r_pm * rad.cos(), r_pm * rad.sin()],
-                size: [0.0065, 0.022],
-                angle: ang_deg,
-            },
-        });
+        let pole = k as f64 * 45.0;
+        // One V pair per pole, mirrored about the pole axis: centre radius 70.5 mm at +-12.38 deg, tilted +-55.6 deg.
+        for side in [1.0, -1.0] {
+            let at = (pole + side * 12.376).to_radians();
+            let tilt = pole + side * 55.577;
+            let (c, u) = ([0.0705 * at.cos(), 0.0705 * at.sin()], [tilt.to_radians().cos(), tilt.to_radians().sin()]);
+            // flux barriers at both ends of the magnet
+            for (along, r) in [(0.01475, 0.0034), (-0.01375, 0.0026)] {
+                let hole = [c[0] + along * u[0], c[1] + along * u[1]];
+                rotor_feats.push(Feature { op: BoolOp::Subtract, shape: Shape::Circle { center: hole, r } });
+            }
+            let magnet = Shape::Rect { center: c, size: [0.0255, 0.0065], angle: tilt };
+            pm_feats.push(Feature { op: BoolOp::Union, shape: magnet });
+        }
     }
 
+    // 48 slots, two per pole and phase: slots 0, 1 of every pole pair carry phase A, slots 6, 7 return it.
+    let mut slot_go_feats = Vec::new();
+    let mut slot_ret_feats = Vec::new();
+    let mut slot_bc_feats = Vec::new();
+    for j in 0..48 {
+        let ang = (j as f64 + 0.5) * 7.5;
+        let (s, c) = ang.to_radians().sin_cos();
+        let slot = Shape::Rect { center: [0.099 * c, 0.099 * s], size: [0.022, 0.0048], angle: ang };
+        let slot = Feature { op: BoolOp::Union, shape: slot };
+        match j % 12 {
+            0 | 1 => slot_go_feats.push(slot),
+            6 | 7 => slot_ret_feats.push(slot),
+            _ => slot_bc_feats.push(slot),
+        }
+    }
+
+    let steel = "Non-oriented electrical steel (M19-class)";
     let regions = vec![
-        mag_region("stator_air", "Air", vec![fe_circle(0.115)]),
-        mag_region(
-            "stator_core",
-            "Non-oriented electrical steel (M19-class)",
-            stator_feats,
-        ),
+        mag_region("stator_air", "Air", vec![fe_circle(0.150)]),
+        mag_region("stator_core", steel, vec![fe_circle(0.135), fe_circle_sub(0.087)]),
         mag_region("slot_go", "Air", slot_go_feats),
         mag_region("slot_ret", "Air", slot_ret_feats),
-        mag_region("rotor_air", "Air", vec![fe_circle(0.0675)]),
-        mag_region(
-            "rotor_core",
-            "Non-oriented electrical steel (M19-class)",
-            vec![fe_circle(0.0665), fe_circle_sub(0.026)],
-        ),
+        mag_region("slot_bc", "Air", slot_bc_feats),
+        mag_region("rotor_air", "Air", vec![fe_circle(0.0866)]),
+        mag_region("rotor_core", steel, rotor_feats),
         mag_region("rotor_pm", "N42 NdFeB", pm_feats),
     ];
 
@@ -182,9 +120,9 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("region", txt("slot_go")),
             ("return_region", txt("slot_ret")),
             ("type", ch("Stranded")),
-            ("turns", i(12)),
+            ("turns", i(8)),
             ("polarity", i(1)),
-            ("i_src", f(FnSpec::Const { v: 240.0 })),
+            ("i_src", f(FnSpec::Const { v: 480.0 })),
         ],
     );
     set_comp_size(&mut b, winding, 110.0, 60.0);
@@ -217,7 +155,7 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("axis", v3(0.0, 0.0, 1.0)),
             ("origin", v3(0.0, 0.0, 0.0)),
             ("sliding_band", yes()),
-            ("gap_radius", n(0.0675)),
+            ("gap_radius", n(0.0866)),
             ("rotor_region", txt("rotor_core,rotor_pm,rotor_air")),
             ("stator_region", txt("stator_air")),
             ("force_method", ch("Arkkio / MST")),
@@ -248,8 +186,8 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
             ("preset", Value::Param("preset".into())),
             ("param_mode", ch("Implicit MMV (Capsules)")),
             ("search_method", ch("Batch cEHVI BO")),
-            ("max_evals", i(20)),
-            ("init_doe", i(6)),
+            ("max_evals", i(40)),
+            ("init_doe", i(8)),
             ("overspeed_factor", n(1.10)),
             ("pm_temp_c", n(150.0)),
             ("min_bridge_mm", n(1.0)),
@@ -270,12 +208,12 @@ demagnetization margin > 0%, and stamping bridge >= 1.0 mm.",
     b.note(
         60.0,
         30.0,
-        "IPM Motor TopOpt (MMV + cEHVI BO, 20 evals, 8-pole): IPM_Machine + Winding/Magnets/Rotor_Shaft -> IPM_Motor_TopOpt (min m_PM, max WLTC eff).",
+        "Motor cross-section and shaft give stack length and top speed; the rotor search trades magnet mass against drive-cycle efficiency.",
     );
 
     b.p.cases.cases = vec![
-        Case::new("EV 150 kW Hairpin IPM (WLTC)"),
-        Case::new("ORNL 2010 Prius IPM (WLTC)"),
+        Case::new("150 kW hairpin IPM, 140 mm stack"),
+        Case::new("Benchmark IPM, ORNL/TM-2011/267, 50.8 mm stack"),
     ];
     b.p.cases.params = vec![
         CaseParam {

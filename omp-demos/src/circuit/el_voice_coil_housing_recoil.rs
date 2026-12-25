@@ -45,10 +45,17 @@ source (6.80 J) equals coil KE (5.00 J) + housing KE (1.00 J) + copper loss (0.8
         "Housing",
         480.0,
         220.0,
-        &[("mass_mode", ch("Given mass (scaled inertia)")), ("mass", n(0.5)), ("pos", v3(0.0, 0.0, 0.0))],
+        // inertia of a solid cylinder of 25 mm radius and 40 mm length with 0.5 kg
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(0.5)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(1.44792e-4, 1.44792e-4, 1.5625e-4)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+        ],
     );
-    // Magnet housing: a 50 mm diameter, 40 mm long cylindrical can along the actuator axis (z), scaled to 0.5 kg
-    b.set_geom(housing, cyl_asset("Housing", [0.0, 0.0, -0.02], [0.0, 0.0, 0.02], 0.025));
+    // Magnet housing: a 50 mm diameter, 40 mm long pot magnet with its annular air gap open towards +z (the coil side)
+    import_step(&mut b, housing, "pot_magnet");
 
     b.con(isrc, "p", vc, "p");
     b.con(vc, "n", gnd, "p");

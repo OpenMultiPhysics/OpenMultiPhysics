@@ -1,4 +1,45 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
+
+/// Spoked flywheel on its stub of the output shaft, which reaches back to the gearbox; axis x.
+fn flywheel_asset() -> GeometryAsset {
+    let cyl =
+        |x0: f64, x1: f64, r: f64| GeomOp::Cylinder { a: pv3([x0, 0.0, 0.0]), b: pv3([x1, 0.0, 0.0]), radius: pnum(r) };
+    let spoke = |deg: f64| GeomOp::Box {
+        center: pv3([0.0; 3]),
+        size: pv3([0.014, 0.25, 0.024]),
+        rot_deg: pv3([deg, 0.0, 0.0]),
+    };
+    cad_csg(
+        "Flywheel",
+        vec![
+            ("Rim", Union, cyl(-0.02, 0.02, 0.15)),
+            ("Rim bore", Subtract, cyl(-0.03, 0.03, 0.12)),
+            ("Spoke 1", Union, spoke(0.0)),
+            ("Spoke 2", Union, spoke(60.0)),
+            ("Spoke 3", Union, spoke(120.0)),
+            ("Hub", Union, cyl(-0.03, 0.03, 0.035)),
+            ("Shaft", Union, cyl(-0.225, 0.04, 0.015)),
+        ],
+    )
+}
+
+/// Carriage of the linear drive: a table on two bearing blocks that run along x.
+fn carriage_asset() -> GeometryAsset {
+    let bx =
+        |center: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(center), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let bore = |y: f64| GeomOp::Cylinder { a: pv3([-0.2, y, -0.02]), b: pv3([0.2, y, -0.02]), radius: pnum(0.012) };
+    cad_csg(
+        "Carriage",
+        vec![
+            ("Table", Union, bx([0.0, 0.0, 0.035], [0.3, 0.2, 0.03])),
+            ("Bearing block left", Union, bx([0.0, -0.06, -0.015], [0.24, 0.05, 0.07])),
+            ("Bearing block right", Union, bx([0.0, 0.06, -0.015], [0.24, 0.05, 0.07])),
+            ("Guide bore left", Subtract, bore(-0.06)),
+            ("Guide bore right", Subtract, bore(0.06)),
+        ],
+    )
+}
 
 /// A bevel gearbox with a housing reaction feeding a rotary driveline motor, and a linear driveline motor pushing a carriage.
 pub fn build() -> Project {
@@ -10,25 +51,43 @@ pub fn build() -> Project {
     // rotary line
     let drive = b.add("torque_source", "Drive", 60.0, 100.0, &[("torque", f(FnSpec::Const { v: 2.0 }))]);
     let ins = b.add("shaft", "InShaft", 220.0, 100.0, &[("inertia", n(0.01))]);
-    let bevel = b.add("gearbox", "Bevel", 400.0, 100.0, &[("type", ch("Angled (bevel)")), ("ratio", n(0.5)), ("dir1", v3(0.0, 0.0, 1.0)), ("dir2", v3(1.0, 0.0, 0.0))]);
+    let bevel = b.add(
+        "gearbox",
+        "Bevel",
+        400.0,
+        100.0,
+        &[("type", ch("Angled (bevel)")), ("ratio", n(0.5)), ("dir1", v3(0.0, 0.0, 1.0)), ("dir2", v3(1.0, 0.0, 0.0))],
+    );
     let housing = b.add(
         "body",
         "Housing",
         400.0,
         260.0,
-        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(5.0)), ("inertia", v3(0.1, 0.1, 0.1)), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", Value::Bool(true))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(5.0)),
+            ("inertia", v3(0.1, 0.1, 0.1)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("fixed", Value::Bool(true)),
+        ],
     );
-    b.set_geom(housing, box_asset("Housing", [0.0; 3], [0.15, 0.15, 0.15], [0.0; 3]));
+    import_step(&mut b, housing, "bevel_gear_case");
     let outs = b.add("shaft", "OutShaft", 580.0, 100.0, &[("inertia", n(0.02))]);
-    let spindle = b.add("motor_driveline", "Spindle", 760.0, 100.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
+    let spindle =
+        b.add("motor_driveline", "Spindle", 760.0, 100.0, &[("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let fly = b.add(
         "body",
         "Flywheel",
         940.0,
         100.0,
-        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.05, 0.03, 0.03)), ("pos", v3(0.3, 0.0, 0.0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(2.0)),
+            ("inertia", v3(0.05, 0.03, 0.03)),
+            ("pos", v3(0.3, 0.0, 0.0)),
+        ],
     );
-    b.set_geom(fly, cyl_asset("Flywheel", [-0.02, 0.0, 0.0], [0.02, 0.0, 0.0], 0.15));
+    b.set_geom(fly, flywheel_asset());
     b.con(drive, "out", ins, "shaft");
     b.con(bevel, "in", ins, "shaft");
     b.con(bevel, "out", outs, "shaft");
@@ -39,15 +98,21 @@ pub fn build() -> Project {
     // linear line
     let push = b.add("torque_source", "Push", 60.0, 420.0, &[("torque", f(FnSpec::Const { v: 10.0 }))]);
     let slide = b.add("shaft", "SlideShaft", 400.0, 420.0, &[("inertia", n(1.0))]);
-    let rail = b.add("motor_driveline_lin", "Rail", 580.0, 420.0, &[("pos", v3(0.0, 2.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
+    let rail =
+        b.add("motor_driveline_lin", "Rail", 580.0, 420.0, &[("pos", v3(0.0, 2.0, 0.0)), ("axis", v3(1.0, 0.0, 0.0))]);
     let carriage = b.add(
         "body",
         "Carriage",
         760.0,
         420.0,
-        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.01, 0.01, 0.01)), ("pos", v3(0.0, 2.0, 0.0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(2.0)),
+            ("inertia", v3(0.01, 0.01, 0.01)),
+            ("pos", v3(0.0, 2.0, 0.0)),
+        ],
     );
-    b.set_geom(carriage, box_asset("Carriage", [0.0; 3], [0.3, 0.2, 0.1], [0.0; 3]));
+    b.set_geom(carriage, carriage_asset());
     b.con(push, "out", slide, "shaft");
     b.con(rail, "slider shaft", slide, "shaft");
     b.con(rail, "slider", carriage, "frame");

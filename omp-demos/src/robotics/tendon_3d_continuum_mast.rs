@@ -45,6 +45,19 @@ fn tendon1_payout_table() -> FnSpec {
     FnSpec::Table { pts }
 }
 
+/// Bolted base plate of the mast with the spigot of the root joint.
+fn base_asset() -> GeometryAsset {
+    let cyl = |a: [f64; 3], b: [f64; 3], radius: f64| GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(radius) };
+    let mut shapes = vec![("Plate", cyl([0.0, 0.0, -0.03], [0.0, 0.0, -0.008], 0.085)), ("Spigot", cyl([0.0, 0.0, -0.01], [0.0, 0.0, 0.0], 0.036))];
+    for (name, deg) in
+        [("Bolt 1", 30.0_f64), ("Bolt 2", 90.0), ("Bolt 3", 150.0), ("Bolt 4", 210.0), ("Bolt 5", 270.0), ("Bolt 6", 330.0)]
+    {
+        let (s, c) = deg.to_radians().sin_cos();
+        shapes.push((name, cyl([0.07 * c, 0.07 * s, -0.009], [0.07 * c, 0.07 * s, -0.001], 0.007)));
+    }
+    cad_union("BasePlate", shapes)
+}
+
 /// 3-segment articulated continuum mast steered in 3D by 3 antagonistic pinhole-routed `spatial_tendon` cables.
 ///
 /// Analytic constant-curvature reference (3 joints, L_tot = 0.75 m, R = 0.050 m, k_b = 8.0 N*m/rad,
@@ -103,7 +116,7 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 80.0, 420.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.15, 0.15, -0.055], [0.90, 0.90, 0.05], [0.0; 3]));
     let base_plate = b.add("body", "BasePlate", 80.0, 340.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(base_plate, cyl_asset("BasePlate", [0.0, 0.0, -0.03], [0.0, 0.0, 0.0], 0.085));
+    b.set_geom(base_plate, base_asset());
     b.p.comp_mut(base_plate).unwrap().material = Some("steel_s355".into());
 
     let seg1 = b.add(
@@ -111,46 +124,50 @@ pub fn build() -> Project {
         "Seg1",
         340.0,
         260.0,
-        &[("mass", n(M_SEG)), ("pos", v3(0.0, 0.0, 0.5 * L_SEG))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_SEG)),
+            // of the union of the tube (r = R_SEG) and the 12 mm spacer disk of 55 mm radius at its top
+            ("com", v3(0.0, 0.0, 0.012113773)),
+            ("inertia", v3(0.001254923, 0.001254923, 0.00012018171)),
+            ("pos", v3(0.0, 0.0, 0.5 * L_SEG)),
+        ],
     );
     let seg2 = b.add(
         "body",
         "Seg2",
         600.0,
         260.0,
-        &[("mass", n(M_SEG)), ("pos", v3(0.0, 0.0, 1.5 * L_SEG))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_SEG)),
+            // of the union of the tube (r = R_SEG) and the 12 mm spacer disk of 55 mm radius at its top
+            ("com", v3(0.0, 0.0, 0.012113773)),
+            ("inertia", v3(0.001254923, 0.001254923, 0.00012018171)),
+            ("pos", v3(0.0, 0.0, 1.5 * L_SEG)),
+        ],
     );
     let seg3 = b.add(
         "body",
         "Seg3",
         860.0,
         260.0,
-        &[("mass", n(M_SEG)), ("pos", v3(0.0, 0.0, 2.5 * L_SEG))],
-    );
-    // Cylindrical mast tube + top spacer eyelet flange disk (R = 0.055 m) closing the 20 mm tendon routing gap
-    let seg_geom = b.add_geom(GeometryAsset {
-        name: "MastSeg".into(),
-        dim: GeomDim::D3,
-        features: vec![
-            geom_union(GeomOp::Cylinder {
-                a: pv3([0.0, 0.0, -0.5 * L_SEG]),
-                b: pv3([0.0, 0.0, 0.5 * L_SEG]),
-                radius: pnum(R_SEG),
-            }),
-            geom_union(GeomOp::Cylinder {
-                a: pv3([0.0, 0.0, 0.5 * L_SEG - 0.012]),
-                b: pv3([0.0, 0.0, 0.5 * L_SEG]),
-                radius: pnum(0.055),
-            }),
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_SEG)),
+            // of the union of the tube (r = R_SEG) and the 12 mm spacer disk of 55 mm radius at its top
+            ("com", v3(0.0, 0.0, 0.012113773)),
+            ("inertia", v3(0.001254923, 0.001254923, 0.00012018171)),
+            ("pos", v3(0.0, 0.0, 2.5 * L_SEG)),
         ],
-        ..Default::default()
-    });
-    b.bind_geom(seg1, seg_geom);
-    b.bind_geom(seg2, seg_geom);
-    b.bind_geom(seg3, seg_geom);
+    );
+    // mast tube with its spacer disk and the three tendon eyes (one CAD part for the three segments)
     for seg in [seg1, seg2, seg3] {
         b.p.comp_mut(seg).unwrap().material = Some("al_6061_t6".into());
     }
+    let seg_geom = import_step(&mut b, seg1, "mast_segment");
+    b.bind_geom(seg2, seg_geom);
+    b.bind_geom(seg3, seg_geom);
 
     // Spherical joints + compliant rotational bushings at z = 0.00, 0.25, 0.50 m
     let pairs = [

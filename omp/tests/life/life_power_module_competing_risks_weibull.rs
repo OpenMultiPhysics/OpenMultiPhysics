@@ -1,5 +1,7 @@
 //! Power-module monitor (`ctl_life_power_module`) of the example `life_power_module_alt`: cycle swings read from the channels and the
 //! competing-risks (series Weibull) module life from the three mechanism lives, in all three cases.
+//! The example attaches the dies with sintered silver (no solder joint, solder mechanism exempt); a copy with an empty preset JSON keeps the
+//! solder joint, so both the two-mechanism and the three-mechanism series systems are checked.
 //!
 //! * One heating pulse per 12 s window gives one junction cycle and one case (baseplate) cycle; the largest swings are the maximum minus
 //!   the minimum of the recorded junction and baseplate temperatures over the last 12 s window (periodic rainflow of one cycle).
@@ -8,7 +10,7 @@
 //! * Mechanisms (wire bond, solder, ceramic substrate) have Weibull shapes 3, 3.5 and 4. From each reported B10 life the scale is
 //!   η = B10/(−ln 0.9)^(1/β). The module is a series system, R(t) = exp[−Σ (t/η_k)^β_k], so its B10 life t solves Σ (t/η_k)^β_k = −ln 0.9;
 //!   the root is found by bisection here and compared with the reported module B10 life. It lies below every mechanism's B10 life (within
-//!   a part in 10⁸ of the shortest when one mechanism dominates, as the solder does here), and
+//!   a part in 10⁵ of the shortest when one mechanism dominates, as the bond wire or the solder does here), and
 //!   the governing mechanism code is the index (1 wire, 2 solder, 3 substrate) of the shortest mechanism B10 life.
 //! * The window damage is the sum of the damage of the mechanisms.
 //! Tolerances: 1e-9 on the swings (same samples), 1e-6 on the Weibull solution (the monitor bisects 100 times, metrics are exact doubles).
@@ -34,12 +36,17 @@ fn series_weibull_time(mech: &[(f64, f64)], h: f64) -> f64 {
 
 #[test]
 fn power_module_monitor_reads_swings_and_combines_mechanisms_as_a_series_system() {
-    let p = demo_id("life_power_module_alt");
+    let sintered = demo_id("life_power_module_alt");
+    let mut soldered = sintered.clone();
+    let monitor = soldered.components.iter_mut().find(|c| c.name == "SiC_Module_Life").expect("module monitor");
+    monitor.params.insert("preset_json".into(), Value::Text(String::new()));
     let name = "SiC_Module_Life";
     let v_bus = [800.0, 800.0, 960.0];
     let h10 = -(0.9f64).ln();
-    for case in 0..3 {
-        let r = run_life_case(&p, case);
+    for (p, solder, case) in
+        [(&sintered, false), (&soldered, true)].into_iter().flat_map(|(p, s)| (0..3).map(move |case| (p, s, case)))
+    {
+        let r = run_life_case(p, case);
         let n = r.time.len();
         let t_cut = r.time[n - 1] - 12.0;
         let start = r.time.iter().position(|&x| x >= t_cut - 1e-12 * r.time[n - 1].max(1.0)).unwrap().min(n - 2);
@@ -66,13 +73,16 @@ fn power_module_monitor_reads_swings_and_combines_mechanisms_as_a_series_system(
         close(metric(&r, name, "mean heating pulse t_on"), 5.2, 0.15, &format!("case {case} heating pulse"));
 
         // competing risks
-        let b10 = [
-            metric(&r, name, "bondwire B10 life"),
-            metric(&r, name, "solder B10 life"),
-            metric(&r, name, "dbc B10 life"),
-        ];
-        let beta = [3.0, 3.5, 4.0];
-        let mech: Vec<(f64, f64)> = (0..3).map(|k| (b10[k] / h10.powf(1.0 / beta[k]), beta[k])).collect();
+        // (mechanism code, B10 life, Weibull shape)
+        let mut risks = vec![(1.0, metric(&r, name, "bondwire B10 life"), 3.0)];
+        if solder {
+            risks.push((2.0, metric(&r, name, "solder B10 life"), 3.5));
+        } else {
+            close(metric(&r, name, "solder exempt"), 1.0, 0.0, "solder exempt flag");
+            close(metric(&r, name, "solder damage"), 0.0, 0.0, "no solder damage without a solder joint");
+        }
+        risks.push((3.0, metric(&r, name, "dbc B10 life"), 4.0));
+        let mech: Vec<(f64, f64)> = risks.iter().map(|&(_, b, beta)| (b / h10.powf(1.0 / beta), beta)).collect();
         let module_b10 = series_weibull_time(&mech, h10);
         assert_rel_close(
             metric(&r, name, "module B10 life"),
@@ -81,7 +91,7 @@ fn power_module_monitor_reads_swings_and_combines_mechanisms_as_a_series_system(
             &format!("case {case} module B10 life"),
         );
         assert_rel_close(metric(&r, name, "B10 life"), module_b10, 1e-6, &format!("case {case} B10 life"));
-        let shortest = b10.iter().cloned().fold(f64::INFINITY, f64::min);
+        let shortest = risks.iter().map(|&(_, b, _)| b).fold(f64::INFINITY, f64::min);
         assert!(
             module_b10 <= shortest * (1.0 + 1e-12),
             "case {case}: the series system fails earlier than its weakest mechanism ({module_b10} vs {shortest})"
@@ -90,7 +100,7 @@ fn power_module_monitor_reads_swings_and_combines_mechanisms_as_a_series_system(
             module_b10 > shortest / 3f64.powf(1.0 / 3.0) * 0.99,
             "case {case}: and not earlier than three equal mechanisms would ({module_b10})"
         );
-        let code = b10.iter().position(|&b| b == shortest).unwrap() as f64 + 1.0;
+        let code = risks.iter().find(|&&(_, b, _)| b == shortest).unwrap().0;
         assert_rel_close(
             metric(&r, name, "governing mechanism code"),
             code,

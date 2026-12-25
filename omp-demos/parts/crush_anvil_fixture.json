@@ -1,0 +1,21 @@
+{"commands": [
+ {"command": "solid.box", "params": {"length": 300, "width": 150, "height": 14, "center": [70, 0, -52], "operation": "new", "body_name": "CrushFixture", "name": "Base sled plate"}},
+ {"command": "solid.fillet", "params": {"edges": [[220, 75, -52], [220, -75, -52], [-80, 75, -52], [-80, -75, -52]], "radius": 12, "name": "Sled corners"}},
+ {"command": "solid.box", "params": {"length": 26, "width": 130, "height": 91, "center": [-16, 0, 0.5], "operation": "join", "name": "Back anvil plate"}},
+ {"command": "sketch.create", "params": {"plane": {"origin": [0, -57, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "GussetL"}},
+ {"command": "sketch.line", "params": {"points": [[-28, -46], [-76, -46], [-76, -34], [-28, 34]], "closed": true}},
+ {"command": "sketch.finish", "params": {}},
+ {"command": "solid.extrude", "params": {"sketch": "GussetL", "distance": 14, "direction": "negative", "operation": "join", "name": "Left gusset"}},
+ {"command": "sketch.create", "params": {"plane": {"origin": [0, 43, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "GussetR"}},
+ {"command": "sketch.line", "params": {"points": [[-28, -46], [-76, -46], [-76, -34], [-28, 34]], "closed": true}},
+ {"command": "sketch.finish", "params": {}},
+ {"command": "solid.extrude", "params": {"sketch": "GussetR", "distance": 14, "direction": "negative", "operation": "join", "name": "Right gusset"}},
+ {"command": "solid.cylinder", "params": {"radius": 6, "height": 95, "base": [120, -62, -44], "axis": "X", "name": "Left guide rail", "operation": "join"}},
+ {"command": "solid.cylinder", "params": {"radius": 6, "height": 95, "base": [120, 62, -44], "axis": "X", "name": "Right guide rail", "operation": "join"}},
+ {"command": "solid.cylinder", "params": {"radius": 5.5, "height": 20, "base": [-62, -66, -60], "name": "Sled bolt 1", "operation": "cut"}},
+ {"command": "solid.cylinder", "params": {"radius": 5.5, "height": 20, "base": [-62, 66, -60], "name": "Sled bolt 2", "operation": "cut"}},
+ {"command": "solid.cylinder", "params": {"radius": 5.5, "height": 20, "base": [200, -40, -60], "name": "Sled bolt 3", "operation": "cut"}},
+ {"command": "solid.cylinder", "params": {"radius": 5.5, "height": 20, "base": [200, 40, -60], "name": "Sled bolt 4", "operation": "cut"}},
+ {"command": "solid.cylinder", "params": {"radius": 7, "height": 30, "base": [-30, -48, 18], "axis": "X", "name": "Anvil bolt 1", "operation": "cut"}},
+ {"command": "solid.cylinder", "params": {"radius": 7, "height": 30, "base": [-30, 48, 18], "axis": "X", "name": "Anvil bolt 2", "operation": "cut"}}
+]}

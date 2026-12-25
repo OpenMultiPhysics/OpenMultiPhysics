@@ -1,0 +1,104 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "NutSketch",
+    "offset": -4.5
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      17.3205,
+      0.0
+     ],
+     [
+      8.6603,
+      15.0
+     ],
+     [
+      -8.6603,
+      15.0
+     ],
+     [
+      -17.3205,
+      0.0
+     ],
+     [
+      -8.6603,
+      -15.0
+     ],
+     [
+      8.6603,
+      -15.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 9,
+    "operation": "new",
+    "body_name": "Nut",
+    "name": "HexPrism"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8.5,
+    "height": 9,
+    "base": [
+     0,
+     0,
+     -4.5
+    ],
+    "operation": "cut",
+    "name": "Bore"
+   }
+  },
+  {
+   "command": "solid.thread",
+   "params": {
+    "face": [
+     8.5,
+     0,
+     0
+    ],
+    "modeled": true,
+    "pitch": 3,
+    "length": 6,
+    "from": [
+     8.5,
+     0,
+     4.5
+    ]
+   }
+  },
+  {
+   "command": "solid.move",
+   "params": {
+    "bodies": [
+     "Nut"
+    ],
+    "angle": 40,
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "name": "Thread phase"
+   }
+  }
+ ]
+}

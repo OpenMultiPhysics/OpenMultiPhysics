@@ -18,8 +18,9 @@
 //!   unknown coefficient name, and the SIPG scheme in a Transient study.
 
 use crate::common::assert_abs_below;
+use crate::common::run_case;
 use omp::model::{StudyKind, Value};
-use omp::run::{CaseResult, run_case};
+use omp::run::CaseResult;
 use std::sync::atomic::AtomicBool;
 
 fn example(id: &str) -> omp::model::Project {

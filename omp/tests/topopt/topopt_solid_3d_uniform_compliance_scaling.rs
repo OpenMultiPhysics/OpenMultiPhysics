@@ -1,5 +1,5 @@
 //! 3D continuum topology optimization component (`topopt_solid_3d`) of the example `topopt_bracket_3d_stress_am`: a Hex8 SIMP design of a
-//! 0.16 × 0.06 × 0.08 m cantilever bracket (16 × 6 × 8 voxels, E = 110 GPa, ν = 0.34) clamped at x = 0 and loaded by 5 kN along −z on the tip edge.
+//! 0.16 × 0.06 × 0.08 m cantilever bracket (24 × 9 × 12 voxels, E = 110 GPa, ν = 0.34) clamped at x = 0 and loaded by 60 kN along −z on the tip edge.
 //! The initial design is the uniform density V_f. The model is linear elastic and the SIMP modulus is E_min + V_f^p (E − E_min) with p = 3 and
 //! E_min = 10⁻⁹ E, so the initial compliance C₀ = Fᵀu obeys exact scaling laws (the Heaviside projection is switched off, β = 0, and only two
 //! iterations are run to keep the test short):
@@ -8,8 +8,8 @@
 //!   * C₀ ∝ (E_min + V_f^p ΔE)^-1: V_f = 0.45 instead of 0.30 gives the ratio (0.30/0.45)³ = 0.2963 (1e-5),
 //! and the metrics are consistent: the reported volume fraction is the target (1e-3), `compliance_reduction_ratio` = 1 − C_final/C₀ (1e-6), two
 //! iterations lower the compliance. As an engineering sanity check, the uniform bracket is a cantilever of effective modulus V_f^p E: the
-//! Timoshenko tip deflection (bending F L³/(3 E I) plus shear F L/(κ G A), κ = 5/6) times F gives 5.4 J, and C₀ lies within 15 % of it (the coarse
-//! Hex8 grid, the clamped root and the line load make the beam theory approximate; the run gives 5.75 J).
+//! Timoshenko tip deflection (bending F L³/(3 E I) plus shear F L/(κ G A), κ = 5/6) times F gives 776 J, and C₀ lies within 15 % of it (the coarse
+//! Hex8 grid, the clamped root and the line load make the beam theory approximate; the run gives 850 J).
 
 use crate::common::*;
 
@@ -51,7 +51,7 @@ fn initial_compliance_of_the_uniform_bracket_scales_with_modulus_load_and_volume
 
     // load scaling
     let mut p = project(true);
-    set(&mut p, "Tip_Shear_Load", "dir", v3(0.0, 0.0, -10000.0));
+    set(&mut p, "Tip_Shear_Load", "dir", v3(0.0, 0.0, -120000.0));
     assert_rel_close(metric(&run(&p, 0), "initial_compliance_j") / c0, 4.0, 1e-6, "doubled load");
 
     // volume fraction scaling (SIMP penalization of the uniform design)
@@ -63,7 +63,7 @@ fn initial_compliance_of_the_uniform_bracket_scales_with_modulus_load_and_volume
 
     // Timoshenko cantilever of the effective modulus
     let (e_eff, nu, l, b, h, f): (f64, f64, f64, f64, f64, f64) =
-        (0.30f64.powi(3) * 110.0e9, 0.34, 0.16, 0.06, 0.08, 5000.0);
+        (0.30f64.powi(3) * 110.0e9, 0.34, 0.16, 0.06, 0.08, 60000.0);
     let (a, inertia, g) = (b * h, b * h.powi(3) / 12.0, e_eff / (2.0 * (1.0 + nu)));
     let delta = f * l.powi(3) / (3.0 * e_eff * inertia) + f * l / (5.0 / 6.0 * g * a);
     assert!((c0 / (f * delta) - 1.0).abs() < 0.15, "initial compliance {c0} J vs Timoshenko {} J", f * delta);

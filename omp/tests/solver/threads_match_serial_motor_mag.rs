@@ -15,7 +15,7 @@
 
 use crate::common::*;
 use omp::model::Case;
-use omp::run::{RunMsg, run_cases};
+use omp::run::RunMsg;
 
 fn threads_match_serial(id: &str) {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(64);

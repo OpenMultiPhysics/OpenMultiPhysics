@@ -1,0 +1,103 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "HeadSketch",
+    "offset": -24.5
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      17.3205,
+      0.0
+     ],
+     [
+      8.6603,
+      15.0
+     ],
+     [
+      -8.6603,
+      15.0
+     ],
+     [
+      -17.3205,
+      0.0
+     ],
+     [
+      -8.6603,
+      -15.0
+     ],
+     [
+      8.6603,
+      -15.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 12.5,
+    "operation": "new",
+    "body_name": "Bolt",
+    "name": "Head"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 24,
+    "base": [
+     0,
+     0,
+     -12
+    ],
+    "operation": "join",
+    "name": "Shank"
+   }
+  },
+  {
+   "command": "solid.chamfer",
+   "params": {
+    "edges": [
+     [
+      10,
+      0,
+      12
+     ]
+    ],
+    "distance": 1.6,
+    "name": "Point chamfer"
+   }
+  },
+  {
+   "command": "solid.thread",
+   "params": {
+    "face": [
+     10,
+     0,
+     0
+    ],
+    "modeled": true,
+    "pitch": 3,
+    "length": 7.5,
+    "from": [
+     8.4,
+     0,
+     12
+    ]
+   }
+  }
+ ]
+}

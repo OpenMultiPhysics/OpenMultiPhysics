@@ -1,0 +1,222 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Section"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      252
+     ],
+     [
+      78,
+      252
+     ],
+     [
+      78,
+      120
+     ],
+     [
+      46,
+      88
+     ],
+     [
+      46,
+      72
+     ],
+     [
+      63,
+      35
+     ],
+     [
+      84,
+      -28
+     ],
+     [
+      101,
+      -82
+     ],
+     [
+      111,
+      -130
+     ],
+     [
+      101,
+      -130
+     ],
+     [
+      91,
+      -80
+     ],
+     [
+      75,
+      -28
+     ],
+     [
+      55,
+      30
+     ],
+     [
+      32,
+      80
+     ],
+     [
+      64,
+      122
+     ],
+     [
+      64,
+      222
+     ],
+     [
+      0,
+      222
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "sketch": "Section",
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "TvcEngine",
+    "name": "Chamber and bell"
+   }
+  },
+  {
+   "command": "solid.torus",
+   "params": {
+    "major": 110,
+    "minor": 7,
+    "center": [
+     0,
+     0,
+     -124
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Exit ring"
+   }
+  },
+  {
+   "command": "solid.torus",
+   "params": {
+    "major": 88,
+    "minor": 7,
+    "center": [
+     0,
+     0,
+     -30
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Stiffening ring"
+   }
+  },
+  {
+   "command": "solid.torus",
+   "params": {
+    "major": 84,
+    "minor": 13,
+    "center": [
+     0,
+     0,
+     118
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Coolant manifold"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 62,
+    "base": [
+     0,
+     0,
+     240
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Gimbal post"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 20,
+    "height": 170,
+    "base": [
+     0,
+     -85,
+     300
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Gimbal trunnion"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 52,
+    "width": 40,
+    "height": 44,
+    "center": [
+     92,
+     0,
+     180
+    ],
+    "operation": "join",
+    "name": "Actuator lug plus"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 52,
+    "width": 40,
+    "height": 44,
+    "center": [
+     -92,
+     0,
+     180
+    ],
+    "operation": "join",
+    "name": "Actuator lug minus"
+   }
+  }
+ ]
+}

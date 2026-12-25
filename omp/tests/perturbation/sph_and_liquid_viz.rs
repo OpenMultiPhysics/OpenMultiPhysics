@@ -18,7 +18,7 @@
 //!   (`F_x ~ 0.5 * rho0 * u_f^2 * A_front`, scaling monotonically with `g`), and Akinci et al.
 //!   (2012) / Adami et al. (2012) static vs. wired rigid-body FSI consistency.
 //! - 3D gearbox oil-bath churning & splash cooling: exact closed-sump mass conservation
-//!   (`1.184695 kg`, `796` particles after spur-gear tooth displacement), monotonic churning kinetic energy and torque growth with
+//!   (`1.154931 kg`, `776` particles after the gear-wheel displacement), monotonic churning kinetic energy and torque growth with
 //!   rotor angular speed `omega`, linear Cleary & Monaghan (1999) wall heat transfer scaling
 //!   `Q ∝ Delta T`, and energy-conserving multi-rate SPH–ThermalNet coupling.
 //! - Continuous inflow emitters, open-boundary particle draining, 2D coordinate-plane parity
@@ -468,7 +468,7 @@ fn sph_dam_break_3d_lod_mixed_resolution_and_obstacle_fsi_sensitivity() {
 #[test]
 #[ignore = "nonstandard perturbation suite — run on demand: cargo test --release -p omp --test perturbation -- --ignored"]
 fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
-    let m0_oil = 835.0 * (0.22 * 0.10 * 0.07 / 864.0) * 796.0; // 1.184695 kg (796 box-fitted oil particles after spur-gear tooth displacement)
+    let m0_oil = 835.0 * (0.22 * 0.10 * 0.07 / 864.0) * 776.0; // 1.154931 kg (776 box-fitted oil particles after the gear-wheel displacement)
 
     // 3a. Rotor angular velocity sweep (omega = 3.0, 6.0, 12.0 rad/s, t_end = 0.25 s).
     let mut ke_churn_by_w = Vec::new();
@@ -488,7 +488,7 @@ fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
         let (m0, _) = assert_mass_conserved(&label, &r, "Oil sump", 1.0e-10);
         assert!(rel(m0, m0_oil) < 1.0e-4, "{label}: oil mass {m0:.6} kg vs exact {m0_oil:.6} kg");
         let n_part = channel(&r, "Oil sump", "active particles");
-        assert!(n_part.iter().all(|&np| (np - 796.0).abs() < 1e-6), "{label}: oil particle count drifted from 796");
+        assert!(n_part.iter().all(|&np| (np - 776.0).abs() < 1e-6), "{label}: oil particle count drifted from 776");
 
         // Post-settling mean churning kinetic energy (t >= 0.20 s, after the initial 10 mm gravity bath drop
         // and rebound slosh have subsided and the dipping paddle actively shears the oil sump).
@@ -553,12 +553,13 @@ fn sph_gearbox_splash_3d_speed_thermal_and_multirate_sensitivity() {
         2.0 * q_peak_by_t[1]
     );
 
-    // 3c. Multi-rate thermal stepping (thermal_dt = 0.0025 s = dt / 4) vs single-rate cooling.
+    // 3c. Multi-rate thermal stepping (thermal_dt = 0.00025 s = dt / 4) vs the single-rate cooling of 3a at 6 rad/s.
     {
         let mut p = demo_id("sph_gearbox_splash_3d");
         p.study.t_end = 0.25;
         p.study.substeps.mode = SteppingMode::CustomMultiRate;
-        p.study.substeps.thermal_dt = 0.0025;
+        p.study.substeps.thermal_dt = 0.00025;
+        set_comp_attr(&mut p, "Shaft drive", "fn", f(FnSpec::Const { v: 6.0 }));
         let r = run(&p, 0);
         let label = "sph_gearbox/multirate_thermal";
         assert_all_finite(label, &r);

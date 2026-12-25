@@ -1,17 +1,16 @@
 use crate::prelude::*;
 
-/// Transformer core hum model: laminated E-core with clamp frame (about 90 kg) on elastic mounts
-/// (80 Hz translational mode, zeta = 0.2) shaken by F = CORE_KF * i_grid^2 (N per A^2, assumed
-/// lumped Maxwell / magnetostriction constant of the cell).
+/// Line reactor hum model: laminated E-core with clamp frame (the boost reactors of the cell, about 90 kg) on
+/// elastic mounts (80 Hz translational mode, zeta = 0.2) shaken by F = CORE_KF * i_grid^2 (N per A^2, assumed
+/// lumped Maxwell / magnetostriction constant). The 20 kHz isolation transformer is not the source: its
+/// magnetostriction lies at 40 kHz, above hearing.
 const CORE_MASS: f64 = 90.0;
 const CORE_KT: f64 = 2.27e7;
 const CORE_CT: f64 = 1.8e4;
 const CORE_KF: f64 = 0.1;
 
-/// 1 MW modular 20 kHz SiC Solid-State Transformer (SST) and grid-scale BESS bay with `dq0`
-/// SRF-PLL LVRT fault detection, solid-state circuit breaker (SSCB) interruption, liquid cold-plate
-/// thermal management, medium-frequency transformer core loss & WBM hum vibro-acoustics, and
-/// SiC bond-wire + BESS Li-ion capacity-fade lifetime monitors.
+/// 1 MW modular 20 kHz SiC Solid-State Transformer (SST) and grid-scale battery bay: `dq0` SRF-PLL sag
+/// detection, solid-state circuit breaker (SSCB), liquid cold plate and WBM hum of the line reactor.
 ///
 /// Architecture: 13.8 kV (line-line RMS, 60 Hz) medium-voltage grid with $N = 30$ series input
 /// cells per phase (460 V L-L RMS / 375.6 V phase peak per cell, 33.3 kW per cell-equivalent ->
@@ -20,47 +19,43 @@ const CORE_KF: f64 = 0.1;
 /// transformer) feeding an 800 V BESS string through a solid-state circuit breaker (`SSCB`).
 ///
 /// Analytic checks:
-/// - Pre-fault ($t < 0.032\text{ s}$): `GridSupervisor` holds nominal 375.6 V peak 60 Hz; `PLL`
-///   locks to 60.00 Hz with `Park | out1` ($v_d$) = 375.6 V and `Park | out2` ($v_q$) ≈ 0 V;
-///   `SSCB` is closed (`SSCB_Gate` = 12 V) and the DAB regulates `Cout` to 810 V against the
-///   800 V BESS string ($\approx 39\text{ A}$ cell charge current, ~32 kW/cell ≈ 0.96 MW cabinet).
-/// - During 50% LVRT grid fault ($t \in [0.032, 0.042]\text{ s}$): `GridSupervisor` drops $v_d$
-///   to 187.8 V and asserts `fault_active = 1`, commanding `SSCB_Trip` -> `SSCB_Gate = 0 V` so
-///   `SSCB` isolates the BESS string cleanly (`Ibess` = 0) while `PLL` retains 60 Hz lock; the
-///   three grid sources `MVGridA/B/C` are driven from the supervisor phase voltages through signal
-///   actuators, so the sag really reaches the AFE and DC link (grid current collapses with the
-///   isolated load); after fault clearing at $t = 0.042\text{ s}$, `SSCB` recloses and resumes
-///   power transfer. Case 2 sets the fault time beyond the run (healthy grid).
-/// - Thermal & hum vibro-acoustics: all three SiC converter bridges (`SiC_AFE`, `DAB_Pri`,
-///   `DAB_Sec`), the medium-frequency isolation transformer (`MF_HFT`, $R_{\text{core}} = 1420\;\Omega$
-///   $\implies P_{\text{core}} = 800^2 / 1420 \approx 451\text{ W/cell}$ plus Litz winding $I^2 R(T)$
-///   losses with copper $\alpha = 0.0039\text{ K}^{-1}$), and `BESS_String` wire directly via their
-///   `heat` interfaces to the liquid-cooled `BESS_ColdBlock` cold-plate node (`ConverterColdPlate` +
-///   `DryCooler`), giving full two-way temperature feedback into the SiC Foster junction models and
-///   transformer winding resistances.
-/// - Hum: the E-core body `MFTransformerCore3D` (90 kg) rides on elastic mounts
-///   (`CoreIsolationMounts`, 80 Hz translational mode, $\zeta = 0.2$) and is shaken along y by
-///   $F = k_F\,i_{\text{grid}}^2$ with the assumed lumped Maxwell / magnetostriction constant
-///   $k_F = 0.1\text{ N/A}^2$ (a linear actuator in force mode, `CoreMagForce`, driven by
-///   `LineCurrentA` -> `CurrentSquared` -> `HumForceAct`). With $I_{\text{pk}} \approx 50\text{ A}$
-///   the 60 Hz line current gives $F = 125\text{ N}$ mean plus a 125 N line at 120 Hz; the mount
-///   response at 120 Hz is $|Z| = 3.2\times10^7\text{ N/m}$, so the core moves at
-///   $\approx 3\text{ mm/s}$. The WBM radiates from the CAD surface of that body
-///   (`MF_CoreRadiator`, normal velocity from `MFTransformerCore3D | velocity y`, hybrid FE-WB
-///   domain) to microphones 1 m from the core, on and off the force axis. The cabinet panels are
-///   not scatterers.
-/// - Durability: `AFE_BondWires` evaluates SiC MOSFET power-cycling damage (Bayerer CIPS 2008) from
-///   `SiC_AFE` junction temperature, and `BESS_SOH` tracks Wang/Schmalstieg Li-ion capacity fade.
+/// - Before the sag: `PLL` locks to 60 Hz with `Park | out1` (v_d) = 375.6 V and v_q = 0; the DAB holds `Cout`
+///   at 810 V against the 800 V battery string (about 38 A, 31 kW per cell).
+/// - 50 % sag, 32 to 42 ms: v_d = 187.8 V. Case 1 trips `SSCB` (battery isolated, DC link rises to 829 V); case 2
+///   keeps it closed (the AFE current rises to about 143 A peak to hold the link, minimum 791 V); case 3 has no sag.
+/// - Heat: the converter bridges, the isolation transformer (`MF_HFT`, R_core = 1420 ohm, so 800^2 / 1420 =
+///   451 W per cell, plus winding losses with copper alpha = 0.0039 1/K) and the battery feed one cold-plate node.
+///   Temperatures hardly move in 50 ms (junctions +3 K).
+/// - Hum: the reactor `LineReactorCore3D` rides on `CoreIsolationMounts` and is shaken along y by F = k_F i^2,
+///   k_F = 0.1 N/A^2 assumed (`CoreMagForce`, driven by `LineCurrentA`). At I_pk = 50 A the force is 125 N mean
+///   plus 125 N at 120 Hz; the mount impedance there is |k - m w^2 + i c w| / w = 4.2e4 N s/m, so the core moves
+///   at 3 mm/s. The WBM radiates from the CAD surface of that body to microphones 1 m from the core; cabinet
+///   panels are not scatterers.
 pub fn build() -> Project {
     let mut b = B::new(
-        "1 MW SiC solid-state transformer and BESS bay - LVRT fault, cooling, hum and lifetime",
-        "Grid-scale 1 MW modular medium-frequency SiC Solid-State Transformer (SST) + BESS bay with dq0 LVRT fault protection, liquid cold-plate cooling, transformer hum acoustics, and component lifetime monitors (Transient study, 0.050 s, two cases: LVRT sag and healthy grid). One balanced three-phase power-cell slice represents 1/30 of a 13.8 kV (60 Hz) 30-cell input-series/output-parallel (ISOP) SST cabinet (460 V L-L RMS / 375.6 V phase peak per cell, ~33 kW/cell = 1 MW cabinet): 1 mH boost inductors -> 20 kHz 1200 V / 360 A SiC MOSFET Active Front End (AFE, Foster junction thermal model) holding an 800 V DC link -> 20 kHz SiC Dual Active Bridge (DAB) with a 1:1 medium-frequency isolation transformer (el_transformer: L1 = 5 mH, k = 0.995 giving 50 µH short-circuit leakage, 7.5 mΩ primary/secondary Litz resistances with copper α = 0.0039 /K, R_core = 1420 Ω dissipating ~451 W/cell core loss at 800 V) -> 1 mF output bus -> Solid-State Circuit Breaker (SSCB) -> 800 V BESS string (210 NMC cells in series at 60% SOC). In the control lane, a Grid Fault block injects a 50% LVRT voltage sag on t = 32–42 ms into the three grid sources, tracked by an SRF-PLL and abc->dq0 Park transform while tripping the SSCB gate to isolate the BESS during the sag and reclosing after fault clear. In the thermal and acoustic lanes, all three SiC power converters (SiC_AFE, DAB_Pri, DAB_Sec), MF_HFT, and BESS_String wire directly through their `heat` interfaces to the liquid-cooled cold-plate thermal mass (BESS_ColdBlock -> ConverterColdPlate -> DryCooler) for two-way loss and case/winding temperature coupling. The three grid sources MVGridA/B/C are commanded from the Grid Fault phase voltages (signal actuators), so the sag reaches the converters and the SSCB trip is a consequence of the sag, not only of the PLL signal. The transformer core is a 90 kg body on elastic mounts (80 Hz mode, damping ratio 0.2) shaken by F = k_F·i_grid² (k_F = 0.1 N/A² assumed Maxwell / magnetostriction constant; i_grid = 60 Hz boost-inductor current, I_pk ~ 50 A gives 125 N mean + 125 N at 120 Hz, core velocity ~ 3 mm/s). A 3D hybrid FE-WB acoustic model radiates from the CAD surface of that core body (Fourier-transformed core velocity, 120–600 Hz) to three microphones 1 m from the core (0, 30 and 60 degrees off the force axis; the pressure falls with cos of the angle, a dipole); the cabinet panels are not modelled as scatterers. Two cases: the 50 % sag, and a healthy grid whose hum spectrum shows the clean 120 Hz line without the broadband content of the sag edges. Life monitors compute SiC AFE bond-wire cycling (Bayerer) and BESS capacity fade (Wang/Schmalstieg).",
+        "1 MW SiC solid-state transformer bay: grid sag, battery isolation and reactor hum",
+        "When the medium-voltage grid sags to half voltage, should the storage bay trip its battery breaker or stay \
+         connected, and what does that choice do to the hum of the line reactor? The 3D view shows the converter \
+         cabinet with the reactor core and coils inside and the battery rack beside it; the plots give the DC link \
+         voltage, battery and line currents and the sound at three microphones, for three cases: sag with the breaker \
+         tripping, sag with the battery left connected, and a healthy grid. \
+         Model: one three-phase power cell, 1/30 of a 1 MW, 13.8 kV, 60 Hz series-input cabinet (460 V line-line per \
+         cell): 1 mH reactors, a 20 kHz SiC active front end holding an 800 V DC link, a dual active bridge with a \
+         1:1 isolation transformer and a solid-state breaker to an 800 V, 100 Ah battery string. A grid fault block \
+         lowers the three source voltages to 50 % from 32 to 42 ms; a phase-locked loop and dq0 transform follow \
+         them. Losses of the bridges, transformer and battery heat one liquid cold plate (50 ms is too short for \
+         temperatures to change much). The reactor core is a 90 kg body on elastic mounts, shaken by F = k_F i^2 of \
+         its own 60 Hz current (k_F = 0.1 N/A^2, assumed), and a wave based acoustic model radiates its motion. \
+         Results: before the sag 38 A charge the battery. Tripping raises the DC link to 829 V and the line current \
+         peaks at 121 A; staying connected holds the link at 791 V or above while the peak line current rises to \
+         143 A, against 57 A normal. Reactor sound power at 120 Hz: 61 dB healthy, 64 dB when tripping, 71 dB when \
+         riding through; 1 m away on the force axis 56, 59 and 65 dB.",
     );
 
     b.note(
         40.0,
         -60.0,
-        "Top: dq0 SRF-PLL & LVRT fault supervisor tripping SSCB (32–42 ms sag). Middle: 1 MW (30-cell) 20 kHz SiC SST (AFE + DAB + MF_HFT) -> SSCB -> 800 V BESS. Bottom: direct-coupled liquid cold-plate cooling, transformer core on elastic mounts shaken by the line-current force, 3D WBM hum radiated from the core surface & life monitors.",
+        "Top: dq0 SRF-PLL and grid fault block tripping the SSCB (32 to 42 ms sag). Middle: one of 30 cells, AFE -> DAB -> MF_HFT -> SSCB -> 800 V battery. Bottom: liquid cold plate, line reactor on elastic mounts shaken by its current, and the hum radiated from its surface.",
     );
 
     let dev_sic = ("mosfet", ch("Generic 1200 V / 360 A SiC MOSFET module (12 × 30 A)"));
@@ -113,7 +108,7 @@ pub fn build() -> Project {
         80.0,
         &[
             ("target", txt("SSCB_Gate | dc")),
-            ("scale", n(-12.0)),
+            ("scale", Value::Param("sscb_scale".into())),
             ("offset", n(12.0)),
             ("u_min", n(0.0)),
             ("u_max", n(12.0)),
@@ -380,8 +375,8 @@ pub fn build() -> Project {
     b.con(cplate, "out", hx, "in");
     b.con(hx, "out", tank, "node");
 
-    // ------------------------------------------------------------------ 3D WBM transformer hum vibro-acoustics
-    // Hybrid FE-WB domain around the transformer core: the FE core box (half sizes) holds the meshed
+    // ------------------------------------------------------------------ 3D WBM reactor hum vibro-acoustics
+    // Hybrid FE-WB domain around the reactor core: the FE core box (half sizes) holds the meshed
     // core, a 2-layer FE shell reaches the truncation sphere, outgoing WBM waves carry the field to the
     // microphones 1 m from the core centre.
     let core_c = [-0.25, 0.0, 0.0];
@@ -448,7 +443,7 @@ pub fn build() -> Project {
     }
     add_cad_body(&mut b, "SSTCabinet3D", 1220.0, 770.0, "sst_slate_blue", cad_union("SSTCabinet3D", cab_feats));
 
-    // Laminated M19 silicon-steel / ferrite medium-frequency E-core inside cabinet
+    // Laminated silicon-steel E-core of the line reactor inside the cabinet
     let core_feats = vec![
         ("BottomYoke", GeomOp::Box { center: pv3([-0.25, 0.0, -0.18]), size: pv3([0.36, 0.14, 0.06]), rot_deg: pv3([0.0; 3]) }),
         ("TopYoke", GeomOp::Box { center: pv3([-0.25, 0.0, 0.18]), size: pv3([0.36, 0.14, 0.06]), rot_deg: pv3([0.0; 3]) }),
@@ -462,7 +457,7 @@ pub fn build() -> Project {
     // mode, zeta ~ 0.2) and is shaken by the low-frequency magnetic force below.
     let core_body = b.add(
         "body",
-        "MFTransformerCore3D",
+        "LineReactorCore3D",
         1420.0,
         770.0,
         &[
@@ -474,7 +469,7 @@ pub fn build() -> Project {
             ("collide", no()),
         ],
     );
-    let core_geom_id = b.set_geom(core_body, cad_union("MFTransformerCore3D", core_feats));
+    let core_geom_id = b.set_geom(core_body, cad_union("LineReactorCore3D", core_feats));
     b.p.comp_mut(core_body).unwrap().material = Some("m19_silicon_steel".into());
     let core_mount = b.add(
         "bushing",
@@ -534,7 +529,7 @@ pub fn build() -> Project {
     b.con(core_force, "slider", core_body, "frame");
     b.con(core_force, "guide", sub_gnd, "frame");
 
-    // Wound copper medium-frequency primary/secondary coils & HV busbar risers
+    // Copper reactor windings and DC busbar links
     let coil_feats = vec![
         ("PrimaryCoilStack", GeomOp::Cylinder { a: pv3([-0.25, 0.0, -0.125]), b: pv3([-0.25, 0.0, -0.012]), radius: pnum(0.108) }),
         ("SecondaryCoilStack", GeomOp::Cylinder { a: pv3([-0.25, 0.0, 0.012]), b: pv3([-0.25, 0.0, 0.125]), radius: pnum(0.108) }),
@@ -543,7 +538,7 @@ pub fn build() -> Project {
         ("DCBusLinkPos", GeomOp::Box { center: pv3([0.08, -0.06, 0.12]), size: pv3([0.28, 0.022, 0.014]), rot_deg: pv3([0.0; 3]) }),
         ("DCBusLinkNeg", GeomOp::Box { center: pv3([0.08, 0.06, 0.12]), size: pv3([0.28, 0.022, 0.014]), rot_deg: pv3([0.0; 3]) }),
     ];
-    add_cad_body(&mut b, "MFTransformerCoils3D", 1620.0, 770.0, "cu_c11000", cad_union("MFTransformerCoils3D", coil_feats));
+    add_cad_body(&mut b, "LineReactorCoils3D", 1620.0, 770.0, "cu_c11000", cad_union("LineReactorCoils3D", coil_feats));
 
     // Three 13.8 kV ribbed MV roof bushings & SSCB breaker module
     let mut bush_feats: Vec<(&str, GeomOp)> = vec![
@@ -583,13 +578,13 @@ pub fn build() -> Project {
     // The core surface radiates with the Fourier-transformed y-velocity of the simulated core body.
     let core_rad = b.add(
         "ac_obstacle",
-        "MF_CoreRadiator",
+        "ReactorRadiator",
         240.0,
         770.0,
         &[
             ("bc", ch("Normal velocity (vibrating)")),
             ("vn_src", ch("Study output channel (Fourier transform)")),
-            ("vn_ch", txt("MFTransformerCore3D | velocity y")),
+            ("vn_ch", txt("LineReactorCore3D | velocity y")),
             ("vn_dir", v3(0.0, 1.0, 0.0)),
         ],
     );
@@ -623,55 +618,29 @@ pub fn build() -> Project {
     }
     b.con(hum_wbm, "model", air, "boundaries");
 
-    // ------------------------------------------------------------------ reliability & SOH monitors
-    b.add(
-        "ctl_life_bondwire",
-        "AFE_BondWires",
-        720.0,
-        770.0,
-        &[
-            ("meas", txt("SiC_AFE | leg A high-side junction temperature")),
-            ("t_unit", ch("°C")),
-            ("model", ch("Bayerer (CIPS 2008)")),
-            ("t_on", n(0.02)),
-            ("i_foot", n(20.0)),
-            ("v_class", n(1200.0)),
-            ("d_wire", n(300.0)),
-            ("gate", n(0.05)),
-        ],
-    );
-    b.add(
-        "ctl_life_battery",
-        "BESS_SOH",
-        1020.0,
-        770.0,
-        &[
-            ("meas", txt("BESS_String | current (discharge +)")),
-            ("t_meas", txt("BESS_ColdBlock | temperature")),
-            ("t_unit", ch("K")),
-            ("cap_ah", n(100.0)),
-            ("eol", n(20.0)),
-            ("calendar", yes()),
-            ("v_cal", n(3.7)),
-        ],
-    );
-
     b.p.cases.cases = vec![
-        Case::new("50 % LVRT sag 32-42 ms, SSCB isolates the BESS"),
-        Case::new("Healthy grid (no sag), clean 120 Hz hum line"),
+        Case::new("50 % sag, breaker isolates the battery"),
+        Case::new("50 % sag, battery stays connected"),
+        Case::new("Healthy grid"),
     ];
     b.p.cases.params = vec![
         CaseParam {
             name: "t_fault".into(),
             unit: "s".into(),
             description: "Start of the 50 % voltage sag (1.0 s = after the end of the run, no fault)".into(),
-            values: vec![0.032, 1.0],
+            values: vec![0.032, 0.032, 1.0],
         },
         CaseParam {
             name: "t_clear".into(),
             unit: "s".into(),
             description: "End of the voltage sag".into(),
-            values: vec![0.042, 1.01],
+            values: vec![0.042, 0.042, 1.01],
+        },
+        CaseParam {
+            name: "sscb_scale".into(),
+            unit: "V".into(),
+            description: "Gate voltage removed on a fault: -12 V trips the breaker, 0 leaves it closed".into(),
+            values: vec![-12.0, 0.0, -12.0],
         },
     ];
 

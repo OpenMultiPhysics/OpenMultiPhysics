@@ -1,0 +1,260 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 170,
+    "width": 56,
+    "height": 160,
+    "center": [
+     0,
+     28,
+     -100
+    ],
+    "name": "Crankcase",
+    "operation": "new",
+    "body_name": "EngineBlock"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 55,
+    "height": 156,
+    "base": [
+     0,
+     0,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Cylinder barrel",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     20
+    ],
+    "axis": "Z",
+    "name": "Cooling fin z20",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     40
+    ],
+    "axis": "Z",
+    "name": "Cooling fin z40",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     60
+    ],
+    "axis": "Z",
+    "name": "Cooling fin z60",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     80
+    ],
+    "axis": "Z",
+    "name": "Cooling fin z80",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     100
+    ],
+    "axis": "Z",
+    "name": "Cooling fin z100",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 150,
+    "width": 70,
+    "height": 26,
+    "center": [
+     0,
+     35,
+     137
+    ],
+    "name": "Cylinder head",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 220,
+    "width": 56,
+    "height": 14,
+    "center": [
+     0,
+     28,
+     -181
+    ],
+    "name": "Mounting feet",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 72,
+    "height": 32,
+    "base": [
+     0,
+     0,
+     -100
+    ],
+    "axis": "Y",
+    "name": "Crank space",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 43.5,
+    "height": 165,
+    "base": [
+     0,
+     0,
+     -40
+    ],
+    "axis": "Z",
+    "name": "Bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 300,
+    "width": 100,
+    "height": 400,
+    "center": [
+     0,
+     -50,
+     0
+    ],
+    "name": "Section cut",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 22,
+    "base": [
+     0,
+     48,
+     -100
+    ],
+    "axis": "Y",
+    "name": "Main bearing boss",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 19,
+    "height": 60,
+    "base": [
+     0,
+     20,
+     -100
+    ],
+    "axis": "Y",
+    "name": "Main bearing bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 50,
+    "base": [
+     -36,
+     30,
+     126
+    ],
+    "axis": "Z",
+    "name": "Intake port",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14,
+    "height": 50,
+    "base": [
+     36,
+     30,
+     126
+    ],
+    "axis": "Z",
+    "name": "Exhaust port",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7,
+    "height": 30,
+    "base": [
+     0,
+     30,
+     150
+    ],
+    "axis": "Z",
+    "name": "Spark plug",
+    "operation": "join"
+   }
+  }
+ ]
+}

@@ -147,7 +147,17 @@ pub fn build() -> Project {
     }
 
     // Four grounded steel frame legs supporting the hopper down to z = 0 (non-colliding with heap)
-    let leg_geom = b.add_geom(box_asset("HopperLeg", [0.0; 3], [0.04, 0.04, 0.62], [0.0; 3]));
+    let leg_part = |center: [f64; 3], size: [f64; 3]| GeomOp::Box { center: pv3(center), size: pv3(size), rot_deg: pv3([0.0; 3]) };
+    let leg_geom = b.add_geom(cad_union(
+        "HopperLeg",
+        vec![
+            ("Post", leg_part([0.0, 0.0, 0.0], [0.04, 0.04, 0.62])),
+            ("Foot plate", leg_part([0.0, 0.0, -0.304], [0.10, 0.10, 0.012])),
+            ("Foot gusset x", leg_part([0.0, 0.0, -0.283], [0.07, 0.008, 0.035])),
+            ("Foot gusset y", leg_part([0.0, 0.0, -0.283], [0.008, 0.07, 0.035])),
+            ("Head plate", leg_part([0.0, 0.0, 0.305], [0.07, 0.07, 0.014])),
+        ],
+    ));
     for (idx, (lx, ly)) in [
         (0.24_f64, 0.24_f64),
         (0.96, 0.24),

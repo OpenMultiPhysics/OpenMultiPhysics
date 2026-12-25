@@ -1,0 +1,52 @@
+{
+ "commands": [
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 4.5,
+    "top_radius": 6,
+    "height": 37,
+    "base": [
+     0,
+     0,
+     -22.5
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "body_name": "Phalanx",
+    "name": "Shaft1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 7.5,
+    "height": 9.5,
+    "base": [
+     0,
+     0,
+     13
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Knuckle2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 5.6,
+    "top_radius": 7.5,
+    "height": 7,
+    "base": [
+     0,
+     0,
+     7
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Blend3"
+   }
+  }
+ ]
+}

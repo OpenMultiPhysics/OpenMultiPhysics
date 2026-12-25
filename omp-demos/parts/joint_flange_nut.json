@@ -1,0 +1,148 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 50,
+    "height": 10,
+    "base": [
+     0,
+     0,
+     -25
+    ],
+    "axis": "Z",
+    "name": "Flange",
+    "operation": "new",
+    "body_name": "FlangeNut"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": -16,
+    "name": "Hex profile"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      46.188,
+      0.0
+     ],
+     [
+      23.094,
+      40.0
+     ],
+     [
+      -23.094,
+      40.0
+     ],
+     [
+      -46.188,
+      0.0
+     ],
+     [
+      -23.094,
+      -40.0
+     ],
+     [
+      23.094,
+      -40.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "Hex profile",
+    "distance": 41,
+    "name": "Hex",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16,
+    "height": 60,
+    "base": [
+     0,
+     0,
+     -30
+    ],
+    "axis": "Z",
+    "name": "Thread bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 16,
+    "base": [
+     30.759,
+     30.759,
+     -28
+    ],
+    "axis": "Z",
+    "name": "Flange hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 16,
+    "base": [
+     -30.759,
+     30.759,
+     -28
+    ],
+    "axis": "Z",
+    "name": "Flange hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 16,
+    "base": [
+     -30.759,
+     -30.759,
+     -28
+    ],
+    "axis": "Z",
+    "name": "Flange hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 16,
+    "base": [
+     30.759,
+     -30.759,
+     -28
+    ],
+    "axis": "Z",
+    "name": "Flange hole 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

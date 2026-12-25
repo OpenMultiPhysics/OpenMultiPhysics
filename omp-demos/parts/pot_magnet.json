@@ -1,0 +1,140 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 25,
+    "height": 40,
+    "base": [
+     0,
+     0,
+     -20
+    ],
+    "axis": "Z",
+    "name": "Pot",
+    "operation": "new",
+    "body_name": "PotMagnet"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 15.5,
+    "height": 26,
+    "base": [
+     0,
+     0,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Air gap",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 23,
+    "base": [
+     0,
+     0,
+     -4
+    ],
+    "axis": "Z",
+    "name": "Center pole",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 3,
+    "height": 50,
+    "base": [
+     0,
+     0,
+     -25
+    ],
+    "axis": "Z",
+    "name": "Center bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2,
+    "height": 20,
+    "base": [
+     20,
+     0,
+     6
+    ],
+    "axis": "Z",
+    "name": "Screw hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2,
+    "height": 20,
+    "base": [
+     0,
+     20,
+     6
+    ],
+    "axis": "Z",
+    "name": "Screw hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2,
+    "height": 20,
+    "base": [
+     -20,
+     0,
+     6
+    ],
+    "axis": "Z",
+    "name": "Screw hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 2,
+    "height": 20,
+    "base": [
+     0,
+     -20,
+     6
+    ],
+    "axis": "Z",
+    "name": "Screw hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26.5,
+    "height": 3,
+    "base": [
+     0,
+     0,
+     -7
+    ],
+    "axis": "Z",
+    "name": "Top plate joint",
+    "operation": "join"
+   }
+  }
+ ]
+}

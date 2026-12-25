@@ -1,0 +1,170 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 40,
+    "height": 64,
+    "base": [
+     -200,
+     -32,
+     0
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Forearm",
+    "name": "ElbowHub1"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "Profile2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -185,
+      30
+     ],
+     [
+      146,
+      22
+     ],
+     [
+      146,
+      -22
+     ],
+     [
+      -185,
+      -30
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 46,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "join",
+    "name": "Beam2"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 16,
+    "width": 76,
+    "height": 48,
+    "center": [
+     146.0,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "ForkBridge3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 13,
+    "height": 48,
+    "center": [
+     172.0,
+     -32.5,
+     0.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 13,
+    "base": [
+     200,
+     -39,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "WristDrive5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 13,
+    "height": 48,
+    "center": [
+     172.0,
+     32.5,
+     0.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 13,
+    "base": [
+     200,
+     26,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "WristDrive7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 8,
+    "height": 56,
+    "base": [
+     200,
+     -28,
+     0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "WristShaft8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11.5,
+    "height": 68,
+    "base": [
+     -200,
+     -34,
+     0
+    ],
+    "axis": "Y",
+    "operation": "cut",
+    "name": "ShaftBore9"
+   }
+  }
+ ]
+}

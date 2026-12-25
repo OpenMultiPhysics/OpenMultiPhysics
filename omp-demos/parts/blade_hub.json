@@ -1,0 +1,263 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 170,
+    "height": 120,
+    "base": [
+     0,
+     0,
+     -60
+    ],
+    "axis": "Z",
+    "operation": "new",
+    "name": "Drum"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      170,
+      0,
+      -60
+     ],
+     [
+      170,
+      0,
+      60
+     ]
+    ],
+    "radius": 15,
+    "name": "Drum edges"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 70,
+    "height": 210,
+    "base": [
+     0,
+     0,
+     -260
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Drive shaft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 90,
+    "height": 40,
+    "base": [
+     0,
+     0,
+     50
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Hub cap"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 220,
+    "width": 28,
+    "height": 320,
+    "center": [
+     220.0,
+     24.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "Cheek front"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 220,
+    "width": 28,
+    "height": 320,
+    "center": [
+     220.0,
+     -24.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "Cheek rear"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 80,
+    "width": 76,
+    "height": 200,
+    "center": [
+     160.0,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "Cuff web"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 140,
+    "width": 110,
+    "height": 100,
+    "center": [
+     -190.0,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "Counterweight arm"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 90,
+    "width": 180,
+    "height": 120,
+    "center": [
+     -295.0,
+     0.0,
+     0.0
+    ],
+    "operation": "join",
+    "name": "Counterweight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     240,
+     36,
+     -105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 0"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     240,
+     36,
+     105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     240,
+     -52,
+     -105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     240,
+     -52,
+     105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     298,
+     36,
+     -105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     298,
+     36,
+     105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     298,
+     -52,
+     -105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 16,
+    "base": [
+     298,
+     -52,
+     105
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Blade bolt 7"
+   }
+  }
+ ]
+}

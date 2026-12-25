@@ -492,11 +492,11 @@ fn race_exhaust_asset(rotor_x: &[f64; 4]) -> GeometryAsset {
 /// - **Uniform 4th-order firing train:** phasing `0° / 180° / 270° / 90°` fires rotors `1-3-2-4`
 ///   spaced evenly every `90°` of eccentric shaft angle (four firings per 360° e-shaft rev),
 ///   giving fundamental exhaust frequency `f_1 = 4 · RPM / 60` (`160 Hz` at `2400 rpm` idle,
-///   `600 Hz` at `9000 rpm` WOT soprano scream, with strong 8th/12th harmonics at `1.2 / 1.8 kHz`).
+///   `600 Hz` at `9000 rpm` full throttle, with strong 8th/12th harmonics at `1.2 / 1.8 kHz`).
 /// - **Race output & wave scavenging:** tuned 28 cm tapered peripheral-port velocity-stack runners
 ///   and 75 cm equal-length 4-into-1 primaries feeding an 80 mm collector, compact race resonator,
-///   and 94 mm megaphone tailpipe develop peak `IMEP ≈ 10.6 bar`, `~408 kW` (`555 PS`) indicated
-///   power across the four rotors, and `~308 kW` (`419 PS`) continuous brake power at `9150 rpm`
+///   and 94 mm megaphone tailpipe develop peak `IMEP ≈ 10.6 bar`, `~400 kW` indicated
+///   power across the four rotors, and `~310 kW` continuous brake power at `9150 rpm`
 ///   against the quadratic hydraulic water-brake dynamometer (`T_dyno = -3.5e-4 · ω|ω|`),
 ///   radiating `~137.5 dB` at 1 m with a clean `610 / 1210 / 1820 Hz` (4th / 8th / 12th order) comb.
 /// - **Kinematics & HHT accuracy:** 1-DOF planetary gear (`RotorSpinShaft = +1/3 * Flywheel`) with
@@ -504,23 +504,18 @@ fn race_exhaust_asset(rotor_x: &[f64; 4]) -> GeometryAsset {
 ///   constraint drift across the full `2300 -> 9150 rpm` sweep.
 pub fn build() -> Project {
     let mut b = B::new(
-        "2.6 L 4-Rotor Race Wankel with 4-into-1 Tuned Exhaust - 9000 rpm scream & cutaway 3D",
-        "2.62 L (4 × 654.7 cm³) peripheral-port 4-rotor endurance race Wankel engine (1991 Group C \
-         / SAE 910625 four-rotor architecture: e = 15 mm, R = 105 mm, B = 80 mm, r_c = 10.0) with a \
-         transparent-window 3D cutaway Project Chrono epitrochoid assembly, telescopic velocity-stack \
-         intake trumpets, full 1D compressible wave-action 4-into-1 tuned race exhaust (75 cm equal-length \
-         primaries, diverging collector/midpipe, straight-through race resonator, megaphone tailpipe), \
-         quadratic hydraulic water-brake dynamometer, coupled housing thermal sink, and 40 kHz far-field \
-         exhaust microphone. The four rotors are phased 0° / 180° / 270° / 90° (firing order 1-3-2-4 \
-         every 90° e-shaft), producing a uniform 4th-order exhaust fundamental f_1 = 4·RPM/60 (160 Hz \
-         at 2400 rpm idle rising to a 610 Hz soprano scream at 9150 rpm, with crisp 8th/12th harmonics \
-         at 1210 / 1820 Hz). Over 2.6 s the ECU idles near 2400 rpm, snaps wide open for a full-throttle \
-         pull to ~9150 rpm (~408 kW indicated / ~308 kW brake across 4 rotors, IMEP ~10.6 bar, 137.5 dB \
-         at 1 m), lifts off into overrun fuel cut (DFCO), executes a sharp throttle blip, and recovers \
-         cleanly toward idle. Export exhaust audio with `omp-cli audio gas_engine_wankel_4rotor --source \
-         \"TailMic\"` (or `TailPipe pressure b`). Analytic checks: exact Yamamoto displacement \
-         V_d = 3·sqrt(3)·e·R·B = 654.7 cm³/rotor (2.619 L total), 4th-order firing cadence f_1 = 4·RPM/60, \
-         HHT zero-drift 1:3 epitrochoid orbital kinematics, and housing wall-heat conservation.",
+        "Four-rotor Wankel race engine - 4-into-1 tuned exhaust, 9000 rpm pull and exhaust sound",
+        "What power does a four-rotor Wankel make through a tuned 4-into-1 exhaust, and what does it sound like? You see \
+the rotors turning in cutaway housings on the eccentric shaft, the engine speed, torque and power over a pull, and the \
+sound pressure at a microphone behind the tailpipe.\n\n\
+Model: 2.62 L (4 x 654.7 cm³) peripheral-port engine burning propane (e = 15 mm, R = 105 mm, B = 80 mm, compression \
+ratio 10, a moderate tune), 1D compressible wave action in the intake trumpets and the exhaust (75 cm equal-length \
+primaries, collector, resonator, megaphone), hydraulic water-brake dynamometer, housing heat sink and a 40 kHz \
+far-field microphone. Over 2.6 s the engine idles near 2400 rpm, pulls at full throttle to about 9150 rpm (about \
+400 kW indicated, 310 kW brake, IMEP about 10.6 bar, 137.5 dB at 1 m), lifts off into fuel cut, blips the throttle and \
+returns toward idle. Export the sound with `omp-cli audio gas_engine_wankel_4rotor --source \"TailMic\"`.\n\n\
+Checks: rotor displacement 3 sqrt(3) e R B = 654.7 cm³; the rotors fire every 90° of the eccentric shaft, so the \
+exhaust fundamental is 4 RPM / 60 (160 Hz at idle, 610 Hz at 9150 rpm) with strong harmonics at 8th and 12th order.",
     );
 
     // Transparent optical acrylic material for the front cutaway housing viewing shells

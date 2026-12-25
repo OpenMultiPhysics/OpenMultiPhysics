@@ -1,4 +1,38 @@
 use crate::prelude::*;
+use BoolOpOrMod::{Subtract, Union};
+
+/// Spoked rotor with the IMU board and its sensor package at the centre (the origin, which is the centre of mass).
+fn rotor_asset() -> GeometryAsset {
+    let cyl = |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    let bar = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    cad_csg(
+        "Rotor",
+        vec![
+            ("Rim", Union, cyl(-0.02, 0.02, 0.2)),
+            ("Rim bore", Subtract, cyl(-0.03, 0.03, 0.165)),
+            ("Spoke x", Union, bar([0.0; 3], [0.34, 0.035, 0.016])),
+            ("Spoke y", Union, bar([0.0; 3], [0.035, 0.34, 0.016])),
+            ("Hub", Union, cyl(-0.025, 0.012, 0.06)),
+            ("IMU board", Union, bar([0.0, 0.0, 0.015], [0.07, 0.07, 0.006])),
+            ("IMU package", Union, bar([0.0, 0.0, 0.022], [0.022, 0.022, 0.008])),
+        ],
+    )
+}
+
+/// Torque motor under the rotor on three legs.
+fn stator_asset() -> GeometryAsset {
+    let cyl = |x: f64, y: f64, z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([x, y, z0]), b: pv3([x, y, z1]), radius: pnum(r) };
+    let mut shapes = vec![
+        ("Motor", Union, cyl(0.0, 0.0, -0.11, -0.04, 0.07)),
+        ("Shaft", Union, cyl(0.0, 0.0, -0.045, -0.024, 0.018)),
+        ("Mounting plate", Union, cyl(0.0, 0.0, -0.125, -0.108, 0.11)),
+    ];
+    for (name, x, y) in [("Leg 1", 0.09, 0.0), ("Leg 2", -0.045, 0.078), ("Leg 3", -0.045, -0.078)] {
+        shapes.push((name, Union, cyl(x, y, -0.3, -0.12, 0.012)));
+    }
+    shapes.push(("Base ring", Union, cyl(0.0, 0.0, -0.315, -0.298, 0.11)));
+    cad_csg("Stator", shapes)
+}
 
 /// Gyroscope feedback: an IMU on a spinning rotor closes a damping loop through a Rotary Motor in torque mode (Chrono::Sensor).
 ///
@@ -19,9 +53,18 @@ pub fn build() -> Project {
         "Rotor",
         400.0,
         260.0,
-        &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.05, 0.05, 0.05)), ("pos", v3(0.0, 0.0, 0.0)), ("angvel", v3(0.0, 0.0, 3.0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(2.0)),
+            ("com", v3(0.0, 0.0, 0.0)),
+            ("inertia", v3(0.05, 0.05, 0.05)),
+            ("pos", v3(0.0, 0.0, 0.0)),
+            ("angvel", v3(0.0, 0.0, 3.0)),
+        ],
     );
-    b.set_geom(rotor, cyl_asset("Rotor", [0.0, 0.0, -0.02], [0.0, 0.0, 0.02], 0.2));
+    b.set_geom(rotor, rotor_asset());
+    let stator = b.add("body", "Stator", 230.0, 420.0, &[("fixed", yes()), ("collide", no())]);
+    b.set_geom(stator, stator_asset());
     let spin = b.add("motor_rot", "Spin", 230.0, 260.0, &[("mode", ch("Torque")), ("pos", v3(0.0, 0.0, 0.0)), ("axis", v3(0.0, 0.0, 1.0)), ("fn", f(FnSpec::Const { v: 0.0 }))]);
     let imu = b.add("sens_imu", "IMU", 400.0, 120.0, &[("rate", n(200.0))]);
     let gain = b.add("ctl_gain", "Damping", 620.0, 60.0, &[("gain", n(-0.1)), ("bias", n(0.0))]);

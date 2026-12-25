@@ -10,6 +10,9 @@ pub fn build() -> Project {
     b.fix(plate, "frame", 60.0, 320.0);
     let fd = b.add("feeder", "Feeder", 380.0, 320.0, &[("v", v3(0.2, 0.0, 0.1))]);
     b.con(fd, "body", plate, "frame");
+    // drawn only: the drive below the plate
+    let base = b.add("body", "Base", 200.0, 460.0, &[("fixed", yes())]);
+    import_step(&mut b, base, "feeder_base");
     let part_geom = b.add_geom(box_asset("Part", [0.0; 3], [0.06, 0.04, 0.03], [0.0; 3]));
     for (k, x) in [-0.45f64, -0.3, -0.15].iter().enumerate() {
         let part = b.add(

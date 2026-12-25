@@ -1,0 +1,80 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Cone section"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -58,
+      12
+     ],
+     [
+      -58,
+      14
+     ],
+     [
+      -28,
+      14
+     ],
+     [
+      7,
+      64.8
+     ],
+     [
+      10,
+      64.8
+     ],
+     [
+      10,
+      62
+     ],
+     [
+      -24,
+      17
+     ],
+     [
+      -17,
+      9
+     ],
+     [
+      -15,
+      0
+     ],
+     [
+      -18,
+      0
+     ],
+     [
+      -21,
+      8
+     ],
+     [
+      -26,
+      12
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.revolve",
+   "params": {
+    "axis": "x",
+    "operation": "new",
+    "name": "Diaphragm",
+    "body_name": "SpeakerCone"
+   }
+  }
+ ]
+}

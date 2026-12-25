@@ -96,7 +96,7 @@ mod merged_solid_component_cure_cycle {
     // α > 0.99, 181 output samples per channel (60 s).
 
     use crate::common::assert_abs_below;
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

@@ -46,7 +46,7 @@ use omp::geom::{
 };
 use omp::materials::find_builtin_material;
 use omp::model::{Case, FnSpec, Integrator, StudyKind, Value, base64_encode};
-use omp::run::run_case;
+use crate::common::run_case;
 use omp_cad::mates::{RelationKind, detect_assembly_relations};
 use omp_cad::{
     AssemblyAsset, AssemblyJoint, CadPart, JointKind, PartInstance, PhysicsRole, SizePreset, Transform3D,

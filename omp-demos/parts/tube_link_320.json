@@ -1,0 +1,142 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 25,
+    "height": 50,
+    "base": [
+     0,
+     -25,
+     -160.0
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Link",
+    "name": "Drum1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 16.5,
+    "height": 287.5,
+    "base": [
+     0,
+     0,
+     -160.0
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Tube2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 22.5,
+    "top_radius": 16.5,
+    "height": 22.5,
+    "base": [
+     0,
+     0,
+     -147.5
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LowerBlend3"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 16.5,
+    "top_radius": 23.75,
+    "height": 20.0,
+    "base": [
+     0,
+     0,
+     105.0
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "UpperBlend4"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 40.0,
+    "width": 72.0,
+    "height": 9.25,
+    "center": [
+     0.0,
+     0.0,
+     128.375
+    ],
+    "operation": "join",
+    "name": "ForkBridge5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30.0,
+    "width": 9.0,
+    "height": 27.5,
+    "center": [
+     0.0,
+     31.5,
+     146.25
+    ],
+    "operation": "join",
+    "name": "ForkCheek6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 21.25,
+    "height": 9.0,
+    "base": [
+     0,
+     27.0,
+     160.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bearing7"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30.0,
+    "width": 9.0,
+    "height": 27.5,
+    "center": [
+     0.0,
+     -31.5,
+     146.25
+    ],
+    "operation": "join",
+    "name": "ForkCheek8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 21.25,
+    "height": 9.0,
+    "base": [
+     0,
+     -36.0,
+     160.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bearing9"
+   }
+  }
+ ]
+}

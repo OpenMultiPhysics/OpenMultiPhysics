@@ -192,6 +192,33 @@ pub fn build() -> Project {
                     size: pv3([0.05, 0.08, 0.48]),
                     rot_deg: pv3([0.0; 3]),
                 }),
+                geom_union(GeomOp::Box {
+                    center: pv3([-0.02, 0.0, 0.006]),
+                    size: pv3([0.16, 0.20, 0.012]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([2.02, 0.0, 0.006]),
+                    size: pv3([0.16, 0.20, 0.012]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
+                // knee braces between the columns and the beam
+                geom_union(GeomOp::Box {
+                    center: pv3([0.045, 0.0, 0.415]),
+                    size: pv3([0.17, 0.03, 0.025]),
+                    rot_deg: pv3([0.0, -45.0, 0.0]),
+                }),
+                geom_union(GeomOp::Box {
+                    center: pv3([1.955, 0.0, 0.415]),
+                    size: pv3([0.17, 0.03, 0.025]),
+                    rot_deg: pv3([0.0, 45.0, 0.0]),
+                }),
+                // guide rail under the beam
+                geom_union(GeomOp::Box {
+                    center: pv3([1.00, 0.0, 0.449]),
+                    size: pv3([1.90, 0.02, 0.014]),
+                    rot_deg: pv3([0.0; 3]),
+                }),
             ],
             ..Default::default()
         },

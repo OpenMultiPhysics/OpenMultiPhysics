@@ -402,7 +402,7 @@ fn implicit_tsda_stiff_tendon_and_nonlinear_static_fallback() {
         let mut p = demo_id("beams_iga");
         scale_param_keys(&mut p, &["k", "E", "young", "stiffness"], 0.02);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let r = omp::run::run_case(&p, 0, &cancel, &mut |_| {});
+        let r = run_case(&p, 0, &cancel, &mut |_| {});
         assert!(
             r.error.is_none(),
             "beams_iga/stiff_x0.02 failed to converge: {:?}",

@@ -7,57 +7,37 @@ use omp_core::life::presets::OPERATING_PRESETS;
 use omp_core::life::project::WINDOW_MODES;
 use omp_core::life::semiconductor::SEMI_MODELS;
 
-/// Coupled 800 V SiC traction-inverter power stage comparing City Cruise, Normal Highway Mission,
-/// and an Accelerated Life Test (ALT) with elevated coolant temperature, phase current, DC bus
-/// voltage, and gate bias. Demonstrates:
-/// - Unified short-run (60 s) life projection (operating years, Weibull B10/B1, life margins)
-///   using built-in operating presets (`Industrial 1-Shift (2000 h/yr)`),
-/// - Multi-mechanism power-module competing risks (`ctl_life_power_module` — switchable across
-///   Si IGBT, SiC Al-wire, Cu/Ag-sinter, Double-Sided Cooling DSC, Press-Pack, and User presets),
-/// - Die-level gate-oxide TDDB (`ctl_life_semiconductor`),
-/// - DC-link MKP film capacitor ESR hotspot + voltage wear-out (`ctl_life_capacitor`),
-/// - Accelerated Life Test AF integration and zero-failure test sizing (`ctl_life_alt`), and
-/// - Multi-case weighted fleet mission combination driven by a `ctl_lut1d` block on the model map
-///   plus rainflow-counted inter-case macro thermal swings (`ctl_life_mission`).
+/// Die attach of both module monitors: sintered silver, no solder joint to fatigue. Fatigue of the sintered layer
+/// itself is not modelled.
+const SINTER_JSON: &str = r#"{"name":"Ag sinter","k_tech":0,"solder_exempt":true}"#;
+
+/// Coupled 800 V SiC traction-inverter power stage: does the module reach a 15-year B10 life, and does it need copper
+/// bond wires? Two field regimes (city, highway) and one accelerated life test (ALT: hot coolant, 960 V, 18 V gate, high
+/// current) heat the junction through a two-stage thermal path. Post-processing monitors evaluate the last 12 s period:
+/// - `SiC_Module_Life` (copper wire, sintered-silver die attach) and `AlWire_Life` (aluminium wire on the same die
+///   attach): competing risks of bond wire and Si3N4 substrate (`ctl_life_power_module`). Sintered silver has no solder
+///   joint to fatigue, so the solder mechanism is exempt (preset JSON). Fatigue of the sintered layer is not modelled, so
+///   the ranking of the wire materials holds only while that layer outlives the wires.
+/// - Gate-oxide TDDB (`ctl_life_semiconductor`), DC-link film capacitor (`ctl_life_capacitor`), zero-failure ALT sizing
+///   (`ctl_life_alt`).
+/// - Fleet mission (`ctl_life_mission`): 60 % city, 40 % highway from a `ctl_lut1d` block, plus 730 thermal trips per
+///   year between the two regimes. The ALT is a test, not a field regime, so it has weight zero. The trips use the
+///   Al-wire power-cycling law, conservative for copper wire; they are below 1 % of the damage.
 ///
 /// Heat sources of the junction: conduction loss I^2 R(T) of `SiC_Channel` and the hard-switching loss
 /// P_sw = V_DC * I * f_sw * (t_on + t_off) / 2 (Mohan, Undeland and Robbins, Power Electronics, linear
 /// switching-transition model) with f_sw = 10 kHz and t_on + t_off = 100 ns, so P_sw = 5e-4 * V_DC * I:
-/// 38 W (City, 800 V, 95 A), 56 W (Highway, 800 V, 140 A) and 84 W (ALT, 960 V, 175 A) at the pulse peak.
+/// 30 W (City, 800 V, 75 A), 40 W (Highway, 800 V, 100 A) and 72 W (ALT, 960 V, 150 A) at the pulse peak.
 /// `V_DC_Bus` carries the phase current (series loop), so its delivered power is V_DC * I and the
 /// `SwitchingLossCalc` gain block (a proportional `ctl_pid` with zero set-point) turns it into the `P`
 /// of the `SwitchingLoss` heat source at the junction. The `R_CapESR` loss heats the DC-link capacitor node.
 pub fn build() -> Project {
     let mut b = B::new(
         "SiC power module electro-thermal reliability, ALT and LUT mission profile",
-        "Coupled electro-thermal reliability showcase of an 800 V SiC traction-inverter power stage \
-comparing three Case Setup operating regimes over a fast 60 s transient (5 repeated 12 s traction \
-acceleration pulses, 5 s ON / 7 s cruise, dt = 0.05 s): Case 1 'City Cruise (800 V, 55 °C)' \
-(coolant 55 °C, 95 A peak pulse, 30 A ripple), Case 2 'Normal Highway (800 V, 65 °C)' (coolant \
-65 °C, 140 A peak pulse, 45 A ripple), and Case 3 'Accelerated Life Test (960 V, 95 °C)' (coolant \
-95 °C, 960 V bus overvoltage, 175 A peak pulse, 18 V gate overdrive, 65 A ripple). The SiC \
-conduction channel (R_25 = 14 mΩ, α_R = 0.004 /K) injects temperature-dependent Joule losses and \
-the hard-switching loss P_sw = V_DC·I·f_sw·(t_on + t_off)/2 = 5e-4·V_DC·I (f_sw = 10 kHz, t_on + t_off = 100 ns; \
-the series bus source V_DC_Bus delivers V_DC·I, the SwitchingLossCalc gain block of 5e-4 feeds it to the \
-SwitchingLoss heat source: 38 W City, 56 W Highway and 84 W ALT at the pulse peak, so the 960 V bus of the ALT \
-case now heats the junction harder than the 800 V cases at the same current) into \
-a two-stage Cauer thermal path (SiC_Junction 1.8 J/K -> Rth_jc 0.11 K/W -> Baseplate_DBC 140 J/K \
--> Rth_ch 0.045 K/W -> Coolant). The ripple current of the DC-link capacitor dissipates I_rms²·ESR in R_CapESR \
-(8.5 W at 65 A peak, ESR 4 mΩ) into the capacitor node DCLink_Cap (5 J/K, 3.5 K/W to the coolant, +30 K core rise \
-at 65 A, the same hotspot rise that the DCLink_MKP_Life monitor computes from its own ESR and R_th,ca). Peak junction temperatures with the \
-switching loss: 355 K (City), 399 K (Highway) and 482 K (ALT), against 349 K, 390 K and 467 K from the \
-conduction loss alone. Five post-processing monitors evaluate the final 12 s steady-state \
-period (Downing-Socie periodic rainflow closure, Industrial 1-Shift 2000 h/yr operating preset, \
-15 yr design target): (1) SiC_Module_Life (ctl_life_power_module) combines timed-rainflow SiC \
-Al-wire Bayerer (CIPS 08, auto t_on = 5 s, live I/8 wires), Darveaux SAC305 die-attach solder, \
-and Si3N4 AMB ceramic delamination via competing-risks series Weibull reliability (switchable to \
-Double-Sided Cooling DSC, bondwire/solder-free Press-Pack, or custom User JSON presets); \
-(2) GateOxide_TDDB (ctl_life_semiconductor, E-model, t_ox = 50 nm); (3) DCLink_MKP_Life \
-(ctl_life_capacitor, MKP Film, V_rated = 900 V, n_v = 8); (4) ALT_Sizing (ctl_life_alt, Combined \
-Arrhenius + Inverse-Power, 12 units @ 90% confidence to prove 30 000 h B10); and \
-(5) Fleet_Mission_Life (ctl_life_mission) driven by MissionWeightsLUT (ctl_lut1d: 55% City / \
-35% Highway / 10% Peak) combining per-regime annual damage rates plus 730 macro thermal trips/yr \
-of inter-case junction swings ΔT_{i↔j}.",
+        "Does a SiC traction-inverter module reach a 15-year B10 life, and does it need copper bond wires? The map couples the power stage, its thermal path and lifetime monitors; two field regimes and one accelerated life test run as cases, and a fleet mission combines the field regimes.\n\n\
+Answer: with aluminium wires the fleet B10 life is 10.8 years and misses the target; with copper wires on the same sintered die attach it is 90 years. Fatigue of the sintered layer is not modelled: the ranking assumes it outlives the wires. The accelerated test (junction 175 °C) reaches its B10 in hundreds of hours.\n\n\
+Model: 800 V stage, 5 s current pulses every 12 s, 60 s transient. Conduction loss (14 mΩ, α_R = 0.004 /K) and switching loss P_sw = 5e-4·V_DC·I (10 kHz, t_on + t_off = 100 ns) heat the junction through 0.11 K/W to the baseplate and 0.045 K/W to the coolant; the DC-link capacitor ripple heats its own node. Cases: City (55 °C, 75 A, junction peak 346 K, swing 14 K), Highway (65 °C, 100 A, 369 K, 26 K) and ALT (95 °C, 960 V, 150 A, 18 V gate, 448 K, 71 K).\n\n\
+Monitors: module life with copper and with aluminium wire (B10 city 882 / 103 years, highway 40 / 4.6 years, ALT 510 / 59 h); gate-oxide TDDB; DC-link film capacitor; ALT sizing (12 units, 90 % confidence, about 1140 h to prove 30 000 h B10); fleet mission for each wire (60 % city, 40 % highway, 730 trips a year between them).",
     );
 
     // ------------------------------------------------------------------ Lane 1: Electro-thermal SiC stage, DC bus, gate drive, and ripple branch
@@ -215,33 +195,8 @@ of inter-case junction swings ΔT_{i↔j}.",
     b.con(r_cap, "b", cool, "node");
 
     // ------------------------------------------------------------------ Lane 3: Component lifecycle, die wear-out, DC-link capacitor, and ALT sizing monitors
-    b.add(
-        "ctl_life_power_module",
-        "SiC_Module_Life",
-        160.0,
-        510.0,
-        &[
-            ("meas", txt("SiC_Junction | temperature")),
-            ("t_c_meas", txt("Baseplate_DBC | temperature")),
-            ("i_meas", txt("SiC_Channel | current")),
-            ("v_dc_meas", txt("V_DC_Bus | voltage")),
-            ("gate", n(1.0)),
-            ("bw_preset", ch(PM_BONDWIRE_PRESETS[1])), // SiC MOSFET (Al wire)
-            ("auto_ton", yes()),
-            ("n_wires", i(8)),
-            ("v_class", n(1200.0)),
-            ("d_wire", n(300.0)),
-            ("solder_model", ch(PM_SOLDER_MODELS[3])), // Darveaux (SAC305 ΔW)
-            ("solder_dnp_mm", n(4.5)),
-            ("solder_d_cte_ppm", n(4.5)),
-            ("solder_thick_mm", n(0.08)),
-            ("solder_crack_mm", n(2.0)),
-            ("dbc_preset", ch(PM_DBC_PRESETS[2])), // Si3N4 (AMB)
-            ("operating_preset", ch(OPERATING_PRESETS[2])), // Industrial 1-Shift (2000 h/yr, 15 yr)
-            ("window_mode", ch(WINDOW_MODES[1])), // Last steady-state period
-            ("cycle_period", n(12.0)),
-        ],
-    );
+    module_monitor(&mut b, "SiC_Module_Life", 160.0, 510.0, PM_BONDWIRE_PRESETS[2]); // Cu wire / Ag sinter
+    module_monitor(&mut b, "AlWire_Life", 160.0, 680.0, PM_BONDWIRE_PRESETS[1]); // SiC MOSFET (Al wire)
     b.add(
         "ctl_life_semiconductor",
         "GateOxide_TDDB",
@@ -317,31 +272,12 @@ of inter-case junction swings ΔT_{i↔j}.",
         680.0,
         &[
             ("inline_x", txt("1, 2, 3")),
-            ("inline_y", txt("0.55, 0.35, 0.10")),
+            ("inline_y", txt("0.60, 0.40, 0.0")),
             ("extrap", ch("Clamp")),
         ],
     );
-    b.add(
-        "ctl_life_mission",
-        "Fleet_Mission_Life",
-        720.0,
-        680.0,
-        &[
-            ("mode", ch(MISSION_MODES[0])), // Multi-case weighted
-            ("target_monitor", txt("SiC_Module_Life")),
-            ("weight_mode", ch(MISSION_WEIGHT_MODES[0])), // Fractional weights
-            ("lut_comp", txt("MissionWeightsLUT")),
-            ("t_meas", txt("SiC_Junction | temperature")),
-            ("macro_cycles_per_year", n(730.0)), // 2 full macro thermal trips / day
-            ("regime_sequence", txt("1, 2, 3, 2, 1")),
-            ("macro_law", ch(MACRO_LAWS[0])), // Bayerer SiC MOSFET (Al wire)
-            ("macro_ton", n(60.0)),
-            ("macro_i_foot", n(18.0)),
-            ("macro_v_class", n(1200.0)),
-            ("macro_d_wire", n(300.0)),
-            ("operating_preset", ch(OPERATING_PRESETS[2])), // Industrial 1-Shift (2000 h/yr, 15 yr)
-        ],
-    );
+    fleet_mission(&mut b, "Fleet_Mission_Life", 720.0, "SiC_Module_Life");
+    fleet_mission(&mut b, "AlWire_Fleet_Life", 1060.0, "AlWire_Life");
 
     // ------------------------------------------------------------------ Case Setup: City Cruise, Normal Highway & Accelerated Life Test
     b.p.cases.cases = [
@@ -363,7 +299,7 @@ of inter-case junction swings ΔT_{i↔j}.",
             name: "Ipeak".into(),
             unit: "A".into(),
             description: "Peak traction phase current pulse through SiC channel".into(),
-            values: vec![95.0, 140.0, 175.0],
+            values: vec![75.0, 100.0, 150.0],
         },
         CaseParam {
             name: "Vbus".into(),
@@ -393,4 +329,61 @@ of inter-case junction swings ΔT_{i↔j}.",
     s.periodic_period = 12.0;
     s.gravity = [0.0; 3];
     b.p
+}
+
+/// Power-module life monitor on the junction and baseplate temperatures with sintered-silver die attach.
+fn module_monitor(b: &mut B, name: &str, x: f32, y: f32, wire: &str) {
+    b.add(
+        "ctl_life_power_module",
+        name,
+        x,
+        y,
+        &[
+            ("meas", txt("SiC_Junction | temperature")),
+            ("t_c_meas", txt("Baseplate_DBC | temperature")),
+            ("i_meas", txt("SiC_Channel | current")),
+            ("v_dc_meas", txt("V_DC_Bus | voltage")),
+            ("gate", n(1.0)),
+            ("bw_preset", ch(wire)),
+            ("preset_json", txt(SINTER_JSON)),
+            ("auto_ton", yes()),
+            ("n_wires", i(8)),
+            ("v_class", n(1200.0)),
+            ("d_wire", n(300.0)),
+            ("solder_model", ch(PM_SOLDER_MODELS[3])), // Darveaux (SAC305 ΔW)
+            ("solder_dnp_mm", n(4.5)),
+            ("solder_d_cte_ppm", n(4.5)),
+            ("solder_thick_mm", n(0.08)),
+            ("solder_crack_mm", n(2.0)),
+            ("dbc_preset", ch(PM_DBC_PRESETS[2])), // Si3N4 (AMB)
+            ("operating_preset", ch(OPERATING_PRESETS[2])), // Industrial 1-Shift (2000 h/yr, 15 yr)
+            ("window_mode", ch(WINDOW_MODES[1])), // Last steady-state period
+            ("cycle_period", n(12.0)),
+        ],
+    );
+}
+
+/// Multi-case fleet combination of one module monitor, weighted by `MissionWeightsLUT`.
+fn fleet_mission(b: &mut B, name: &str, x: f32, target: &str) {
+    b.add(
+        "ctl_life_mission",
+        name,
+        x,
+        680.0,
+        &[
+            ("mode", ch(MISSION_MODES[0])), // Multi-case weighted
+            ("target_monitor", txt(target)),
+            ("weight_mode", ch(MISSION_WEIGHT_MODES[0])), // Fractional weights
+            ("lut_comp", txt("MissionWeightsLUT")),
+            ("t_meas", txt("SiC_Junction | temperature")),
+            ("macro_cycles_per_year", n(730.0)), // 2 full macro thermal trips / day
+            ("regime_sequence", txt("1, 2, 1")),
+            ("macro_law", ch(MACRO_LAWS[0])), // Bayerer SiC MOSFET (Al wire)
+            ("macro_ton", n(60.0)),
+            ("macro_i_foot", n(18.0)),
+            ("macro_v_class", n(1200.0)),
+            ("macro_d_wire", n(300.0)),
+            ("operating_preset", ch(OPERATING_PRESETS[2])), // Industrial 1-Shift (2000 h/yr, 15 yr)
+        ],
+    );
 }

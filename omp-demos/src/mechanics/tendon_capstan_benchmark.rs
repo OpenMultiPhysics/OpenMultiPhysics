@@ -16,6 +16,27 @@ const Z0: f64 = -1.60;
 const MU: f64 = 0.25;
 const G: f64 = 9.81;
 
+fn block(c: [f64; 3], size: [f64; 3]) -> GeomOp {
+    GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) }
+}
+
+fn rod(a: [f64; 3], b: [f64; 3], r: f64) -> GeomOp {
+    GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) }
+}
+
+/// Axle of the drum on a column behind it, standing 3 m below the axle; the origin is the drum centre.
+fn frame_asset() -> GeometryAsset {
+    cad_union(
+        "CapstanFrame",
+        vec![
+            ("Axle", rod([0.0, -0.11, 0.0], [0.0, 0.066, 0.0], 0.015)),
+            ("Axle cap", rod([0.0, 0.058, 0.0], [0.0, 0.072, 0.0], 0.027)),
+            ("Column", block([0.0, -0.11, -1.47], [0.08, 0.04, 3.06])),
+            ("Foot plate", block([0.0, -0.08, -3.01], [0.6, 0.36, 0.02])),
+        ],
+    )
+}
+
 /// Capstan Atwood machine exercising pure-Rust `spatial_tendon` roller wrapping and Euler-Eytelwein
 /// capstan friction (Euler 1762; Eytelwein 1832).
 ///
@@ -44,7 +65,8 @@ pub fn build() -> Project {
          constant acceleration is a = g * (m2 - m1 * exp(mu * pi)) / (m2 + m1 * exp(mu * pi)) = \
          3.828 m/s^2, tensions are T1 = m1*(g + a) = 13.64 N and T2 = m2*(g - a) = 29.91 N, and \
          at t = 0.80 s the masses reach |v| = 3.062 m/s and |Delta z| = 1.225 m. Plot \
-         CapstanTendon | capstan_ratio, tension_start, tension_end, wrap_angle and Mass2 | velocity z.",
+         CapstanTendon | capstan_ratio, tension_start, tension_end, wrap_angle and Mass2 | velocity z. The masses are \
+         drawn as cylindrical weights with the mass properties of 0.10 m and 0.14 m cubes.",
     );
 
     b.note(
@@ -56,21 +78,9 @@ pub fn build() -> Project {
     let frame = b.add("ground", "Frame", 380.0, 380.0, &[]);
 
     // Fixed circular capstan drum at the origin (axis along +Y, radius R = 0.10 m)
-    let capstan = b.add(
-        "body",
-        "Capstan",
-        380.0,
-        130.0,
-        &[
-            ("mass", n(5.0)),
-            ("pos", v3(0.0, 0.0, 0.0)),
-            ("fixed", yes()),
-        ],
-    );
-    b.set_geom(
-        capstan,
-        cyl_asset("Capstan", [0.0, -0.06, 0.0], [0.0, 0.06, 0.0], R_DRUM),
-    );
+    let capstan =
+        b.add("body", "Capstan", 380.0, 130.0, &[("mass", n(5.0)), ("pos", v3(0.0, 0.0, 0.0)), ("fixed", yes())]);
+    import_step(&mut b, capstan, "joint_drum_r100");
 
     // Lighter rising mass m1 = 1.0 kg on the left tangent (-R)
     let mass1 = b.add(
@@ -78,9 +88,14 @@ pub fn build() -> Project {
         "Mass1",
         120.0,
         260.0,
-        &[("mass", n(M1)), ("pos", v3(-R_DRUM, 0.0, Z0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M1)),
+            ("inertia", v3(M1 * 0.02 / 12.0, M1 * 0.02 / 12.0, M1 * 0.02 / 12.0)),
+            ("pos", v3(-R_DRUM, 0.0, Z0)),
+        ],
     );
-    b.set_geom(mass1, box_asset("Mass1", [0.0; 3], [0.10, 0.10, 0.10], [0.0; 3]));
+    import_step(&mut b, mass1, "joint_weight_100");
 
     // Heavier falling mass m2 = 5.0 kg on the right tangent (+R)
     let mass2 = b.add(
@@ -88,25 +103,20 @@ pub fn build() -> Project {
         "Mass2",
         640.0,
         260.0,
-        &[("mass", n(M2)), ("pos", v3(R_DRUM, 0.0, Z0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M2)),
+            ("inertia", v3(M2 * 0.0392 / 12.0, M2 * 0.0392 / 12.0, M2 * 0.0392 / 12.0)),
+            ("pos", v3(R_DRUM, 0.0, Z0)),
+        ],
     );
-    b.set_geom(mass2, box_asset("Mass2", [0.0; 3], [0.14, 0.14, 0.14], [0.0; 3]));
+    import_step(&mut b, mass2, "joint_weight_130");
 
     // Vertical prismatic guides so both masses accelerate cleanly along Z without lateral swing
-    let guide1 = b.add(
-        "prismatic",
-        "Guide1",
-        240.0,
-        350.0,
-        &[("pos", v3(-R_DRUM, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))],
-    );
-    let guide2 = b.add(
-        "prismatic",
-        "Guide2",
-        520.0,
-        350.0,
-        &[("pos", v3(R_DRUM, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))],
-    );
+    let guide1 =
+        b.add("prismatic", "Guide1", 240.0, 350.0, &[("pos", v3(-R_DRUM, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))]);
+    let guide2 =
+        b.add("prismatic", "Guide2", 520.0, 350.0, &[("pos", v3(R_DRUM, 0.0, Z0)), ("axis", v3(0.0, 0.0, 1.0))]);
 
     b.con(guide1, "A", mass1, "frame");
     b.con(guide1, "B", frame, "frame");
@@ -133,6 +143,10 @@ pub fn build() -> Project {
             ("payout", fc(0.0)),
         ],
     );
+
+    let stand = b.add("body", "CapstanFrame", 520.0, 130.0, &[("fixed", yes())]);
+    b.p.comp_mut(stand).unwrap().material = Some("steel_s355".into());
+    b.set_geom(stand, frame_asset());
 
     let _ratio_expected = (MU * PI).exp();
 

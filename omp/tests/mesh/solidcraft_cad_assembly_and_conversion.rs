@@ -11,6 +11,7 @@
 //!    T(π/2) = 2π·√(I₀/(m·g·d))·(2/π)·K(sin(π/4)).
 //! 4. MCP `cad_brep_command` end-to-end execution.
 
+use crate::common::run_case;
 use crate::common::{assert_abs_below, assert_rel_below, period, rel};
 use omp::geom::cad_bridge::{ConvertOptions, convert_assembly_to_project};
 use omp::geom::solidcraft_bridge::{
@@ -21,7 +22,6 @@ use omp::geom::solidcraft_bridge::{
 use omp::materials::find_builtin_material;
 use omp::mcp::tools::{Local, call_tool};
 use omp::model::{Case, Integrator, Project, StudyKind};
-use omp::run::run_case;
 use omp::validate::validate;
 use omp_cad::{
     AssemblyJoint, FluidVolumeMode, JointKind, extract_beam_centerline, extract_fluid_volume, heal_mesh, migrate_joints,

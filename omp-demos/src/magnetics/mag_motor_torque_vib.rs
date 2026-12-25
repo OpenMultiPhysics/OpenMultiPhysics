@@ -9,13 +9,17 @@ use omp_core::fe::{BoolOp, Feature, Shape};
 /// flux density B_g ~ 0.62 T and a mean Arkkio electromagnetic torque T_z ~ 2.4 N*m (depth L_eff = 60 mm) with
 /// 6th-order slot/cogging harmonic ripple at 300 Hz (about 0.36 N*m) and a 100 Hz line (about 0.18 N*m).
 /// The phase currents are prescribed (open loop), so the rotor stays in synchronism only when the load matches
-/// the mean air-gap torque: the 2.4 N*m brake holds 1500 rpm within +-0.4 rad/s, while a 1.0 N*m brake lets
+/// the mean air-gap torque: the 2.4 N*m brake holds 1500 rpm within 0.5 rad/s, while a 1.0 N*m brake lets
 /// the rotor run away (+15 % in 40 ms). The 40 ms run has a 30 ms Hann window (from 10 ms), so the WBM lines
 /// at 100, 200, ... 600 Hz are exact bins of the 33.3 Hz resolution of the window.
+/// The stator link integrates the force on the core and the six coil-side regions, so that the reaction on the stator
+/// equals the rotor torque within 1 %. Rotor, magnets, teeth and coils in the 3D view are drawing only (fixed bodies).
 pub fn build() -> Project {
     let mut b = B::new(
         "SPM motor (4-pole, 6-slot) - sliding-band torque and vibro-acoustics",
-        "Multiphysics 4-pole / 6-slot surface-PM motor (0D+2D+3D Transient study, 0.04 s, dt = 0.1 ms, HHT): a 2D planar sliding-band domain (r_gap = 33 mm, depth 60 mm, N42 NdFeB radial 4-pole rotor, M19 stator core with 6 teeth, concentrated 50 Hz 3-phase windings of 60 turns at 10 A peak) drives a Chrono shaft inertia starting at synchronous speed ω = 157.08 rad/s (1500 RPM) against a 2.4 N·m load brake, equal to the mean air-gap torque (the phase currents are prescribed, open loop: a lighter 1.0 N·m brake lets the rotor accelerate out of synchronism). The stator link wires to a 3D Tetra-4 elastic stator housing (HHT-alpha time integration, which keeps the housing vibration undamped) coupled to WBM acoustics at 100–600 Hz on the 50 Hz harmonics (30 ms Hann window from t = 10 ms). Coupling note: the magnetic force → stator housing → WBM acoustic radiation chain is intentionally one-way (electromagnetic tooth forces excite housing vibration and WBM radiates its sound field, without structural deflection feeding back into the 2D magnetic mesh or acoustic pressure loading the housing). Analytic check: air-gap radial flux density B_g ≈ 0.62 T and a mean Arkkio air-gap torque T_z ≈ 2.4 N·m (range 1.9–3.0 N·m) balance the 2.4 N·m brake on the 0.002 kg·m² rotor, which holds 1500 rpm within ±0.4 rad/s, while 6th-order slot ripple (300 Hz, ≈ 0.36 N·m) and the 100 Hz line (≈ 0.18 N·m) excite the housing.",
+        "How much torque ripple does a small surface-magnet motor have, and what noise do the magnetic forces make through its stator housing? The plots give rotor and stator torque, speed and the sound spectrum; the 3D view shows the housing with teeth, coils and the 4-pole rotor.\n\n\
+Model: 4-pole / 6-slot motor, 2D sliding-band magnetic domain (air-gap radius 33 mm, depth 60 mm, N42 NdFeB magnets, M19 steel, concentrated 3-phase windings of 60 turns, 10 A peak at 50 Hz), rotor inertia 0.002 kg·m² starting at 1500 rpm against a 2.4 N·m brake, an elastic stator housing (Tetra 4, HHT without damping) and WBM acoustic radiation at 100 to 600 Hz (30 ms Hann window from 10 ms). 40 ms, dt = 0.1 ms. The coupling is one-way: the forces excite the housing, but neither its deflection nor the sound pressure feeds back. Rotor, magnets, teeth and coils of the 3D view are drawings.\n\n\
+Results: mean rotor torque 2.4 N·m (range 1.9 to 3.0 N·m) with slot ripple at 300 Hz (≈ 0.36 N·m) and a 100 Hz line (≈ 0.18 N·m); the reaction on the stator equals the rotor torque within 1 %. The brake matches the mean torque and the speed stays within 0.5 rad/s of synchronism; the phase currents are prescribed (open loop), so with a 1.0 N·m brake the rotor runs away.",
     );
 
     let mut stator_feats = vec![fe_circle(0.062), fe_circle_sub(0.048)];
@@ -171,7 +175,7 @@ pub fn build() -> Project {
         420.0,
         260.0,
         &[
-            ("region", txt("stator_core")),
+            ("region", txt("stator_core,a_go,a_ret,b_go,b_ret,c_go,c_ret")),
             ("air_regions", txt("stator_air")),
             ("motion", ch("Translation")),
             ("sliding_band", no()),
@@ -245,6 +249,8 @@ pub fn build() -> Project {
         ],
     );
 
+    draw_machine(&mut b);
+
     b.con(pha, "domain", dom, "domain");
     b.con(phb, "domain", dom, "domain");
     b.con(phc, "domain", dom, "domain");
@@ -266,4 +272,56 @@ pub fn build() -> Project {
     s.out_dt = 1.0e-4;
     s.gravity = [0.0; 3];
     b.p
+}
+
+/// Stator teeth, coils and the rotor as fixed, non-colliding bodies: drawing only, with the cross-section of the 2D
+/// magnetic domain (the housing around them is the FE part).
+fn draw_machine(b: &mut B) {
+    b.add_pbr_color("ndfeb_n42sh", "magnet_pole_a", "NdFeB magnet, pole A", [176, 58, 46, 255], 0.3, 0.45);
+    b.add_pbr_color("ndfeb_n42sh", "magnet_pole_b", "NdFeB magnet, pole B", [46, 90, 168, 255], 0.3, 0.45);
+    let cyl = |r: f64, half: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, -half]), b: pv3([0.0, 0.0, half]), radius: pnum(r) };
+    // box given in the frame of the tooth at angle `deg`: radial position `r`, tangential offset `t`
+    let slab = |deg: f64, r: f64, t: f64, z: f64, size: [f64; 3]| {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        GeomOp::Box { center: pv3([r * cs - t * sn, r * sn + t * cs, z]), size: pv3(size), rot_deg: pv3([0.0, 0.0, deg]) }
+    };
+
+    let teeth: Vec<_> = (0..6).map(|k| geom_union(slab(60.0 * k as f64, 0.04125, 0.0, 0.0, [0.0135, 0.012, 0.06]))).collect();
+    let mut coils = vec![];
+    for k in 0..3 {
+        let tooth = 120.0 * k as f64;
+        for side in [-30.0, 30.0] {
+            coils.push(geom_union(slab(tooth + side, 0.042, 0.0, 0.0, [0.009, 0.009, 0.068])));
+        }
+        for z in [-0.034, 0.034] {
+            coils.push(geom_union(slab(tooth, 0.0364, 0.0, z, [0.009, 0.051, 0.008])));
+        }
+    }
+    // two opposite quarter rings per pole color, separated by the 2 mm gaps of the 2D magnets
+    let magnet = |deg: f64| {
+        let mut ops = vec![geom_union(cyl(0.0315, 0.03)), geom_sub(cyl(0.024, 0.04))];
+        ops.push(geom_sub(slab(0.0, 0.0, 0.0, 0.0, [0.002, 0.07, 0.08])));
+        ops.push(geom_sub(slab(0.0, 0.0, 0.0, 0.0, [0.07, 0.002, 0.08])));
+        for q in [deg + 90.0, deg + 270.0] {
+            let (sn, cs) = q.to_radians().sin_cos();
+            let (x, y) = (0.02 * cs.signum(), 0.02 * sn.signum());
+            ops.push(geom_sub(GeomOp::Box { center: pv3([x, y, 0.0]), size: pv3([0.04, 0.04, 0.08]), rot_deg: pv3([0.0; 3]) }));
+        }
+        ops
+    };
+    let drawing: [(&str, &str, f32, Vec<_>); 6] = [
+        ("StatorTeeth", "m19_silicon_steel", 60.0, teeth),
+        ("StatorCoils", "cu_c11000", 200.0, coils),
+        ("MagnetsA", "magnet_pole_a", 340.0, magnet(45.0)),
+        ("MagnetsB", "magnet_pole_b", 480.0, magnet(135.0)),
+        ("RotorCore", "m19_silicon_steel", 620.0, vec![geom_union(cyl(0.024, 0.03)), geom_sub(cyl(0.007, 0.04))]),
+        ("Axle", "steel_s355", 760.0, vec![geom_union(cyl(0.007, 0.055))]),
+    ];
+    for (name, material, x, features) in drawing {
+        let part = b.add("body", name, x, 500.0, &[("fixed", yes()), ("collide", no())]);
+        b.set_geom(part, GeometryAsset { name: name.into(), dim: GeomDim::D3, features, ..Default::default() });
+        if let Some(c) = b.p.comp_mut(part) {
+            c.material = Some(material.into());
+        }
+    }
 }

@@ -1,0 +1,153 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 28,
+    "width": 32,
+    "height": 38,
+    "center": [
+     0.0,
+     0.0,
+     -3.0
+    ],
+    "operation": "new",
+    "name": "Grip body"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      14,
+      16,
+      -3
+     ],
+     [
+      14,
+      -16,
+      -3
+     ],
+     [
+      -14,
+      16,
+      -3
+     ],
+     [
+      -14,
+      -16,
+      -3
+     ]
+    ],
+    "radius": 4,
+    "name": "Grip corners"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 4,
+    "width": 40,
+    "height": 27,
+    "center": [
+     0.0,
+     0.0,
+     -9.5
+    ],
+    "operation": "cut",
+    "name": "Strip slot"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 6,
+    "base": [
+     13,
+     -8,
+     -10
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp screw 0"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 6,
+    "base": [
+     13,
+     8,
+     -10
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp screw 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 6,
+    "base": [
+     -19,
+     -8,
+     -10
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp screw 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 6,
+    "base": [
+     -19,
+     8,
+     -10
+    ],
+    "axis": "X",
+    "operation": "join",
+    "name": "Clamp screw 3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 28,
+    "width": 12,
+    "height": 16,
+    "center": [
+     26.0,
+     0.0,
+     7.0
+    ],
+    "operation": "join",
+    "name": "Actuator lug"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 4,
+    "height": 16,
+    "base": [
+     31,
+     -8,
+     7
+    ],
+    "axis": "Y",
+    "operation": "cut",
+    "name": "Lug bore"
+   }
+  }
+ ]
+}

@@ -55,7 +55,7 @@ crate::demo_group! {
     hydro_added_mass_inertial_and_body_axes_rotated_body_cases: "3D", "Fluid–structure interaction", "Added mass in inertial and body axes of a rotated body (cases)", "";
     cfd_flag_2d: "1D+2D", "Fluid–structure interaction", "Flexible flag behind a cylinder (2D, detailed FSI)", "", Advanced;
     cfd_flex_wing: "2D+3D", "Fluid–structure interaction", "Flexible wing (detailed FSI)", "", Advanced;
-    cfd_floating_buoy_2d: "2D+3D", "Fluid–structure interaction", "2D buoyant cylinder heave (2-way VOF FSI)", "", Advanced;
+    cfd_floating_buoy_2d: "2D+3D", "Fluid–structure interaction", "2D buoyant cylinder rising under water (2-way VOF FSI)", "", Advanced;
     sph_gearbox_splash_3d: "0D+3D", "Fluid–structure interaction", "3D gearbox oil splash churning and cooling (SPH)", "", Advanced;
     cfd_heated_cylinder_2d: "2D", "Convective heat transfer", "Heated cylinders in cross-flow - resolved vs. correlation heat transfer", "";
     cfd_natural_convection_2d: "2D", "Convective heat transfer", "Natural convection from heated cylinders - resolved vs. Churchill-Chu", "";
@@ -69,9 +69,9 @@ crate::demo_group! {
     cfd_chem_plug_flow_2d: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel - conversion vs. Damkohler number (reactions in the lattice)", "", Advanced;
     cfd_chem_calibrated_one_step_cases: "2D", "Reactive heat transfer", "Hydrogen oxidation in a hot-air channel - one-step kinetics calibrated to Cantera ignition delays (2D CFD + Cantera, cases)", "", Advanced;
     cfd_propeller: "0D+3D", "Propellers and rotors", "Propeller thrust stand - thrust, torque, figure of merit, rotor noise (FW-H and wave based)", "", Advanced;
-    cfd_rotor_models_cases: "3D", "Propellers and rotors", "Static propeller - actuator disk, re-voxelized blades and immersed-boundary blades compared (3D CFD, cases)", "", Advanced;
-    cfd_drone: "0D+3D", "Applications", "Electric quadcopter take-off - battery, ESCs, PMSMs, propellers, motor cooling", "", Flagship;
-    quad_evtol_aero_acoustics_epnl: "0D+3D", "Propellers and rotors", "Quad-eVTOL 4-rotor 3D aero-acoustics, FW-H noise and motor wash cooling", "", Flagship;
+    cfd_rotor_models_cases: "3D", "Propellers and rotors", "Static propeller - three ways to put blades into the lattice: set-up and cost (3D CFD, cases)", "", Advanced;
+    cfd_drone: "0D+3D", "Applications", "Electric quadcopter take-off - battery, ESCs, PMSMs, propellers, airframe, motor cooling (electric + mechanics + thermal + 3D CFD)", "", Flagship;
+    quad_evtol_aero_acoustics_epnl: "0D+3D", "Propellers and rotors", "Electric four-rotor aircraft ground run - rotor wakes and tonal noise", "", Flagship;
     fvm_naca_rpi_rve_benchmark: "2D", "Flow past bodies", "NACA-0012 airfoil turbulent aerodynamics - FVM k-omega SST (AoA 0 deg vs 6 deg)", "";
     sph_submerged_block_buoyancy: "2D", "Fluid–structure interaction", "SPH submerged block - Archimedes buoyancy force", "";
 }

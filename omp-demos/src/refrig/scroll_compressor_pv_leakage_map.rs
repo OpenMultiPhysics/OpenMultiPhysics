@@ -34,7 +34,7 @@ cooling a 60 kJ/K fluid mass under 3.0 kW load), and (4) an ISO 281 rolling-bear
 the orbiting-scroll eccentric needle bearing (e_orbit = 4.5 mm, C_dyn = 18.5 kN, p = 10/3). Cases sweep \
 shaft speed across 1800, 3600, and 5400 RPM. Analytic checks: at 5400 RPM peak phase back-EMF is \
 p*omega*psi_f = 226.2 V < 296.2 V SVPWM limit; refrigerant mass flow scales near-linearly with RPM \
-(~13 to ~40 g/s), COP is highest at part-load 1800 RPM (smallest condenser-evaporator lift) and falls \
+(about 16, 27 and 37 g/s), COP is highest at part-load 1800 RPM (smallest condenser-evaporator lift) and falls \
 toward 5400 RPM, and orbiting-scroll bearing L10h scales as (C_dyn / F_r)^(10/3) / n. Inspect shaft \
 speed/torque, motor dq currents, suction/discharge pressures, superheat/subcooling, COP, and bearing L10h. \
 Scope: bearing radial load F_r = T_shaft/e_orbit + 150 N (the T/e crank-pin gas force from the shaft torque channel plus an \

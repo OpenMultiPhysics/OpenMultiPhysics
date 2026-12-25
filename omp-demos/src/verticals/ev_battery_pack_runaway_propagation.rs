@@ -4,31 +4,20 @@ use omp_core::geom::convert::rect_edge_interfaces;
 use omp_core::library::Domain;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 
-/// 6-cell EV battery module thermal runaway propagation (0D+3D) with staged Hatchard/Kim/Feng kinetics,
-/// ethylene-glycol liquid cold-plate loop (`hyd_*`), live Arrhenius-driven decomposition vent gas
-/// injection (`th_reaction.gas` -> `gas_volume`) with pressure-actuated burst-disc PRV
-/// (`ctl_state_machine` + `gas_orifice`), live channel-driven overpressure deflection on the 3D
-/// `fe_shell` Al 6061-T6 top cover (`pressure.source_channel = "PackVolume | pressure"`), Li-ion
-/// health monitor (`ctl_life_battery`), and aerogel spacer mitigation cases.
+/// Thermal runaway in a module of six 18650 cells in a vented pack bay (0D+3D): two-stage Arrhenius decomposition
+/// (Hatchard et al. 2001, Kim et al. 2007), an ethylene-glycol cold-plate loop, decomposition gas fed into a gas
+/// volume, a burst disc, and the pack cover as a finite-element shell loaded by the live gauge pressure. Two cases on
+/// the thermal resistance between neighbor cells.
 ///
-/// Analytic / reference checks:
-/// - Total exothermic reaction enthalpy per 45 g 18650 cell = 3.5 kJ (SEI/early anode) +
-///   16.8 kJ (cathode/anode/electrolyte) = 20.3 kJ -> adiabatic rise ΔT_ad = 20300 / (0.045 * 1100) = 410 K
-///   (matching `KineticsParams::nmc_18650()` from Hatchard et al. 2001 / Kim et al. 2007).
-/// - Case 0 (`r_cc = 0.45 K/W`, touching cells): internal short on Cell 1 drives runaway (~600 °C) and
-///   cell-to-cell conduction exceeds bottom-TIM cold-plate heat rejection (`R_tim = 4.5 K/W`), propagating
-///   sequentially across multiple cells (`Cell 1 -> Cell 2 -> Cell 3+`) within 600 s; each reacting
-///   cell's `Cell{k}MainRx` vents 9 g of hot NMC decomposition gas (`ṁ_vent = Y_vent · dX/dt`) live
-///   into `PackVolume`.
-/// - Case 1 (`r_cc = 35.0 K/W`, insulating aerogel spacer): Cell 1 runs away and vents 9 g while Cell 2
-///   stays well below the SEI onset (~90–140 °C, peak < 65 °C) with zero neighbor venting, meeting the
-///   no-propagation design criterion.
-/// - Pack vent burst disc (`BurstDiscFSM`): ruptures `PackPRV` dynamically when `PackVolume` pressure
-///   reaches 112 kPa (~10.7 kPa gauge), while `VentOverpressure` applies live gauge pressure
-///   `Δp(t) = p_PackVolume(t) - 101325 Pa` onto the 3D Al 6061-T6 module top lid (`0.40 × 0.30 m`,
-///   `t = 2.5 mm`, clamped on all 4 edges, `D = E t^3 / (12 (1 - nu^2)) = 100.7 N·m`; Timoshenko
-///   clamped-plate center deflection `w_c = 0.00191 * Δp * a^4 / D = 0.154 mm/kPa`, i.e., 2.31 mm
-///   at 15 kPa gauge).
+/// Reference checks:
+/// - Reaction enthalpy per 45 g cell: 3.5 kJ (SEI, early anode) + 16.8 kJ (cathode, anode, electrolyte) = 20.3 kJ,
+///   adiabatic rise 20300 / (0.045 * 1100) = 410 K (`KineticsParams::nmc_18650()`). This is the low end for present
+///   3 Ah cells, whose calorimetry gives more.
+/// - Cover: 0.40 x 0.30 m, t = 2.5 mm, clamped, D = E t^3 / (12 (1 - nu^2)) = 100.7 N m. Linear plate theory gives a
+///   center deflection of 0.00191 p a^4 / D = 0.154 mm/kPa (a = 0.30 m, b/a = 1.33), 5.8 mm at the 37.5 kPa gauge
+///   peak of the runs. The shell deflects 4.0 mm there, because w > t and the membrane forces stiffen it.
+/// - Peak pressure of the runs: 138.9 kPa (touching cells) and 138.2 kPa (spacer), 27 kPa above the 112 kPa at which
+///   the burst disc opens, because the 25 mm orifice cannot pass the gas as fast as the reaction releases it.
 pub fn build() -> Project {
     let kin = KineticsParams::nmc_18650();
     let vent = VentEnclosureSpec::ev_module_default();
@@ -36,22 +25,21 @@ pub fn build() -> Project {
 
     let mut b = B::new(
         "EV battery pack thermal runaway - 6-cell liquid-cooled module, vent gas and spacer mitigation",
-        "0D+3D six-cell 18650 EV battery module on a shared ethylene-glycol 50 % liquid cold-plate cooling \
-loop (hyd_tank, hyd_pump, hyd_cold_plate, hyd_hx radiator) inside a 40 L vented pack enclosure with a 3D \
-clamped Al 6061-T6 top cover (fe_shell). Each 45 g cell (c_p = 1100 J/(kg·K)) carries two-stage \
-Hatchard/Kim/Feng Arrhenius decomposition reactions (Stage 1 SEI / early anode 3.5 kJ, E_a = 135.1 kJ/mol; \
-Stage 2 main anode/cathode/electrolyte 16.8 kJ, E_a = 148 kJ/mol; total 20.3 kJ, adiabatic rise 410 K). \
-Cell 1 suffers a 45 mΩ internal short that latches open at 300 °C separator breakdown. Every cell's main \
-decomposition reaction (Cell1MainRx..Cell6MainRx) vents Y_vent = 9 g of NMC runaway gas \
-(CO2/CO/H2/CH4/C2H4 at live cell temperature, ṁ_vent = Y_vent·dX/dt) directly via its `gas` interface into \
-PackVolume (40 L gas_volume); PackPressureSensor and BurstDiscFSM dynamically rupture PackPRV (25 mm \
-orifice) at 112 kPa while channel-driven VentOverpressure (source_channel = 'PackVolume | pressure', \
-p_ref = 101325 Pa) deflects the 0.40 × 0.30 m × 2.5 mm Al 6061-T6 ModuleTopLid live in lockstep with \
-enclosure gauge pressure (3D Reissner shell, Timoshenko sensitivity 0.154 mm/kPa -> 2.31 mm at 15 kPa \
-at LidCenterProbe). Cell2Health (ctl_life_battery) monitors neighbor-cell thermal exposure. Case sweep on \
-cell-to-cell resistance [r_cc]: Case 0 touching cells (0.45 K/W, bottom TIM 4.5 K/W) propagate and vent \
-sequentially across Cells 1..6; Case 1 aerogel spacer (35 K/W) confines runaway and venting cleanly to \
-Cell 1 (< 65 °C on Cell 2).",
+        "Does a runaway in one cell spread through the module, and what does the vent gas do to the pack cover? Six \
+18650 cells stand in a row on a liquid cold plate inside a vented bay with an aluminum cover. Cell 1 (orange) gets an \
+internal short; the plots show the cell temperatures, the bay pressure and the deflection of the cover, for touching \
+cells and for cells with an aerogel spacer between them.\n\n\
+Model: each 45 g cell (c_p = 1100 J/(kg K)) carries two Hatchard / Kim Arrhenius reactions (3.5 kJ, E_a = 135.1 \
+kJ/mol, and 16.8 kJ, E_a = 148 kJ/mol; 20.3 kJ in total, adiabatic rise 410 K, a low value for present 3 Ah cells). \
+The 45 mOhm short opens at 300 °C separator breakdown. Each cell releases 9 g of decomposition gas (CO2, CO, H2, CH4, \
+C2H4) into PackVolume (40 L, the free gas volume of the whole pack; the drawn bay is a part of it). A burst disc \
+opens the 25 mm vent PackPRV at 112 kPa, and the live gauge pressure loads the 0.40 x 0.30 m x 2.5 mm Al 6061-T6 \
+cover, a clamped shell. A 50 % ethylene-glycol loop cools the cells through one thermal resistance each (4.5 K/W).\n\n\
+Cases and results: touching cells (0.45 K/W between neighbors): all six cells run away in order, Cell 1 at about 171 s \
+and Cell 6 at about 219 s, with cell peaks of 525 to 608 °C. Aerogel spacer (35 K/W): Cell 1 runs away at about 40 s \
+and Cell 2 stays below 49 °C, so nothing else vents. In both cases the pressure peaks near 139 kPa, 27 kPa above the \
+burst pressure, and the center of the cover rises about 4 mm: the vent size sets the load on the cover. The deflection \
+exceeds the thickness, so linear plate theory (0.154 mm/kPa, 5.8 mm) overestimates it.",
     );
 
     let t0 = 298.15;
@@ -326,7 +314,7 @@ Cell 1 (< 65 °C on Cell 2).",
         &[
             ("source_channel", txt("PackVolume | pressure")),
             ("p_ref", n(101325.0)),
-            ("flip", Value::Bool(false)),
+            ("flip", Value::Bool(true)),
         ],
     );
     b.con(lid_p, "surface", lid, "surface");
@@ -335,7 +323,7 @@ Cell 1 (< 65 °C on Cell 2).",
     b.con(lid_probe, "at", lid, "center");
 
     // ------------------------------------------------------------------ PBR materials & 3D EV module CAD assembly
-    // Translucent polycarbonate inspection lid over the 18 internal 18650 cells (preserving Al 6061-T6 FE shell stiffness)
+    // The cover is drawn translucent so that the cells are seen; its stiffness is that of the Al 6061-T6 shell.
     if let Some(mut m) = find_builtin_material("al_6061_t6") {
         m.id = "ev_al_lid".into();
         m.name = "Translucent Inspection Cutaway Module Top Lid".into();
@@ -403,23 +391,39 @@ Cell 1 (< 65 °C on Cell 2).",
     }
     add_cad_body(&mut b, "ModuleTray", 1680.0, 620.0, "ev_al_blue", cad_union("ModuleTray", tray_feats));
 
-    // Six cylindrical 18650 cell banks inside the module tray with positive terminal buttons
-    let mut cell_feats: Vec<(&str, GeomOp)> = Vec::new();
+    // Six 18650 cells (18.6 mm diameter, 65 mm long) at 19 mm pitch in the order of the thermal chain, standing in a
+    // holder on the tray floor (top at z = -0.074). Cell 1, with the internal short, is drawn in orange.
+    let cell_x = |k: usize| 0.2 + (k as f64 - 2.5) * 0.019;
+    let cell_feats = |x: f64| {
+        let cyl = |z0: f64, z1: f64, r: f64| GeomOp::Cylinder {
+            a: pv3([x, 0.15, z0]),
+            b: pv3([x, 0.15, z1]),
+            radius: pnum(r),
+        };
+        [
+            ("CellCan", cyl(-0.074, -0.0105, 0.0093)),
+            ("CellTop", cyl(-0.0105, -0.009, 0.0075)),
+            ("CellTerminal", cyl(-0.009, -0.0075, 0.0035)),
+        ]
+    };
+    let others: Vec<(&str, GeomOp)> = (1..n_cells).flat_map(|k| cell_feats(cell_x(k))).collect();
+    add_cad_body(&mut b, "CellArray18650", 1680.0, 720.0, "ev_cell_can", cad_union("CellArray18650", others));
+    let shorted = cell_feats(cell_x(0)).to_vec();
+    add_cad_body(&mut b, "ShortedCell", 1800.0, 720.0, "ev_hv_orange", cad_union("ShortedCell", shorted));
+    let mut holder = vec![(
+        "HolderPlate",
+        BoolOpOrMod::Union,
+        GeomOp::Box { center: pv3([0.20, 0.15, -0.069]), size: pv3([0.126, 0.030, 0.010]), rot_deg: pv3([0.0; 3]) },
+    )];
     for k in 0..n_cells {
-        let cx = 0.055 + 0.058 * k as f64;
-        for row in 0..3usize {
-            let cy = 0.065 + 0.085 * row as f64;
-            cell_feats.push((
-                "CellCan",
-                GeomOp::Cylinder { a: pv3([cx, cy, -0.073]), b: pv3([cx, cy, -0.012]), radius: pnum(0.021) },
-            ));
-            cell_feats.push((
-                "CellCap",
-                GeomOp::Cylinder { a: pv3([cx, cy, -0.012]), b: pv3([cx, cy, -0.007]), radius: pnum(0.008) },
-            ));
-        }
+        let x = cell_x(k);
+        holder.push((
+            "CellSocket",
+            BoolOpOrMod::Subtract,
+            GeomOp::Cylinder { a: pv3([x, 0.15, -0.08]), b: pv3([x, 0.15, -0.06]), radius: pnum(0.0094) },
+        ));
     }
-    add_cad_body(&mut b, "CellArray18650", 1680.0, 720.0, "ev_cell_can", cad_union("CellArray18650", cell_feats));
+    add_cad_body(&mut b, "CellHolder", 1920.0, 720.0, "ev_cold_plate_teal", cad_csg("CellHolder", holder));
 
     // Teal liquid cold plate beneath tray with twin coolant inlet/outlet manifolds & barb collars
     let cold_plate_feats = vec![
@@ -445,22 +449,6 @@ Cell 1 (< 65 °C on Cell 2).",
     ];
     add_cad_body(&mut b, "HVBusbarManifold", 1680.0, 520.0, "ev_hv_orange", cad_union("HVBusbarManifold", hv_feats));
 
-    // Neighbor-cell Li-ion thermal-exposure capacity-fade monitor
-    b.add(
-        "ctl_life_battery",
-        "Cell2Health",
-        240.0,
-        580.0,
-        &[
-            ("meas", txt("Cell2 | current (discharge +)")),
-            ("t_meas", txt("Cell2Mass | temperature")),
-            ("cap_ah", n(3.0)),
-            ("eol", n(20.0)),
-            ("calendar", yes()),
-            ("v_cal", n(4.15)),
-        ],
-    );
-
     b.p.cases.cases = vec![
         Case::new("touching cells (propagation)"),
         Case::new("aerogel spacer (containment)"),
@@ -472,13 +460,13 @@ Cell 1 (< 65 °C on Cell 2).",
         values: vec![0.45, 35.0],
     }];
 
-    b.note(120.0, -170.0, "6-Cell EV Module + Liquid Cold Plate + Dynamic Burst-Disc Vent Gas + 3D Al Top Lid");
+    b.note(120.0, -170.0, "Six 18650 cells on a cold plate, vent gas with burst disc, FE cover");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 600.0;
     s.dt = 0.15;
-    s.out_dt = 1.5;
+    s.out_dt = 0.15;
     s.integrator = Integrator::Hht;
     s.gravity = [0.0; 3];
     b.p

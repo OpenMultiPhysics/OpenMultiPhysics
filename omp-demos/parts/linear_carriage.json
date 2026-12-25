@@ -1,0 +1,155 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 100,
+    "width": 100,
+    "height": 50,
+    "center": [
+     0,
+     0,
+     0
+    ],
+    "name": "Saddle",
+    "operation": "new",
+    "body_name": "LinearCarriage"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 120,
+    "width": 100,
+    "height": 22,
+    "center": [
+     0,
+     0,
+     36
+    ],
+    "name": "Table",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 114,
+    "base": [
+     -57,
+     -28,
+     -3
+    ],
+    "axis": "X",
+    "name": "Bearing collar 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 160,
+    "base": [
+     -80,
+     -28,
+     -3
+    ],
+    "axis": "X",
+    "name": "Guide bore 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 114,
+    "base": [
+     -57,
+     28,
+     -3
+    ],
+    "axis": "X",
+    "name": "Bearing collar 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 160,
+    "base": [
+     -80,
+     28,
+     -3
+    ],
+    "axis": "X",
+    "name": "Guide bore 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 20,
+    "base": [
+     -45,
+     -35,
+     30
+    ],
+    "axis": "Z",
+    "name": "Table hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 20,
+    "base": [
+     45,
+     -35,
+     30
+    ],
+    "axis": "Z",
+    "name": "Table hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 20,
+    "base": [
+     -45,
+     35,
+     30
+    ],
+    "axis": "Z",
+    "name": "Table hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 5,
+    "height": 20,
+    "base": [
+     45,
+     35,
+     30
+    ],
+    "axis": "Z",
+    "name": "Table hole 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

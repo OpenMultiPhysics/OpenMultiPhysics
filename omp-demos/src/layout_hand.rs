@@ -335,6 +335,7 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("Air blower", 0.0, 0.0).size("Air blower", 92.0, 60.0);
             h.at("Combustor", 200.0, 0.0).size("Combustor", 136.0, 92.0);
             h.at("Stack", 1490.0, 0.0).size("Stack", 72.0, 52.0);
+            h.at("Tube fins", 1360.0, 380.0).size("Tube fins", 70.0, 48.0);
             h.at("GasSetup", 200.0, -110.0).size("GasSetup", 60.0, 48.0);
             for k in 0..4 {
                 h.at(&format!("Orifice {}", k + 1), xo[k], 0.0).size(&format!("Orifice {}", k + 1), 70.0, 52.0);
@@ -567,6 +568,7 @@ pub fn tune(id: &str, p: &mut Project) -> bool {
             h.at("CounterweightGuide", 1430.0, 500.0).size("CounterweightGuide", 104.0, 64.0);
             h.at("Frame", 1620.0, 260.0).size("Frame", 48.0, 560.0);
             h.at("HoistwayRails", 1760.0, 260.0).size("HoistwayRails", 104.0, 56.0);
+            h.at("HoistMachine", 1760.0, 360.0).size("HoistMachine", 104.0, 56.0);
             h.at("Energy", 70.0, 520.0).size("Energy", 64.0, 52.0);
         }
         "app_washing_machine" => {

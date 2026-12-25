@@ -62,7 +62,7 @@ fn tddb_monitor_matches_the_e_model_on_the_recorded_channels() {
         );
         damage_by_case.push(damage);
     }
-    // the overvoltage and the hot coolant of the accelerated test raise the damage by more than two orders of magnitude (about 690 times)
+    // the overvoltage and the hot coolant of the accelerated test raise the damage by more than two orders of magnitude (about 440 times)
     assert!(
         damage_by_case[0] < damage_by_case[1] && damage_by_case[1] < damage_by_case[2],
         "damage by case: {damage_by_case:?}"

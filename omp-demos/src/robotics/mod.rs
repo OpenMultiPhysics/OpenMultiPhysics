@@ -28,7 +28,7 @@ crate::demo_group! {
     robot_diff_ik_circle: "0D+3D", "Robotics", "Redundant 3R arm - differential IK circular tracking", "";
     robot_joint_impedance_cases: "3D", "Robotics", "Two-link arm - joint impedance control (3 cases)", "";
     tendon_3d_continuum_mast: "3D", "Robotics", "3D continuum mast - three-tendon antagonistic steering", "";
-    humanoid_leg_actuator_codesign: "0D+3D", "Robotics", "Humanoid leg 3-DOF actuator - FOC PMSM drives, bearings, IMU and thermal co-design", "", Flagship;
+    humanoid_leg_actuator_codesign: "0D+3D", "Robotics", "Humanoid leg squat with payload - knee reduction, FOC PMSM drives and motor heating", "", Flagship;
     pneumatic_soft_gripper_bending: "2D", "Robotics", "Pneumatic soft gripper finger - coupled ideal-gas cavity and Neo-Hookean bending", "";
     robot_two_link_osc_gravity_hold: "3D", "Robotics", "Planar 2R arm held by an operational-space controller - gravity compensation without drift", "", Advanced;
 }

@@ -22,6 +22,23 @@ pub fn build() -> Project {
         &[("mass", n(1.0)), ("pos", v3(0.0, 0.0, 0.15)), ("collide", Value::Bool(true)), ("young", n(1e7)), ("friction", n(0.5))],
     );
     b.set_geom(block, box_asset("Block", [0.0; 3], [0.1, 0.1, 0.1], [0.0; 3]));
+    // drawn only: base plate, two sliding rails under the carriage, magnet track and end stops
+    let slab = |c: [f64; 3], s: [f64; 3]| GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) };
+    let guide = b.add("body", "Guide", 80.0, 120.0, &[("fixed", yes())]);
+    b.set_geom(
+        guide,
+        cad_union(
+            "Guide",
+            vec![
+                ("Base plate", slab([0.25, 0.0, -0.065], [1.8, 0.28, 0.03])),
+                ("Rail left", slab([0.25, 0.11, -0.027], [1.8, 0.035, 0.05])),
+                ("Rail right", slab([0.25, -0.11, -0.027], [1.8, 0.035, 0.05])),
+                ("Magnet track", slab([0.25, 0.0, -0.036], [1.8, 0.07, 0.03])),
+                ("End stop near", slab([-0.635, 0.0, -0.006], [0.03, 0.28, 0.09])),
+                ("End stop far", slab([1.135, 0.0, -0.006], [0.03, 0.28, 0.09])),
+            ],
+        ),
+    );
     let drive = b.add(
         "motor_lin",
         "Drive",

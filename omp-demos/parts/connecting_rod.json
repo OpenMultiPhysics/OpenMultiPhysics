@@ -1,0 +1,106 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Beam"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -230,
+      -16
+     ],
+     [
+      235,
+      -10
+     ],
+     [
+      235,
+      10
+     ],
+     [
+      -230,
+      16
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 20,
+    "direction": "symmetric",
+    "convention": "total_distance",
+    "operation": "new",
+    "body_name": "ConnectingRod",
+    "name": "Shank"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 38,
+    "height": 26,
+    "base": [
+     -250,
+     0,
+     -13
+    ],
+    "operation": "join",
+    "name": "BigEnd"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 24,
+    "height": 26,
+    "base": [
+     250,
+     0,
+     -13
+    ],
+    "operation": "join",
+    "name": "SmallEnd"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 25,
+    "height": 40,
+    "base": [
+     -250,
+     0,
+     -20
+    ],
+    "operation": "cut",
+    "name": "CrankBore"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 12,
+    "height": 40,
+    "base": [
+     250,
+     0,
+     -20
+    ],
+    "operation": "cut",
+    "name": "PinBore"
+   }
+  }
+ ]
+}

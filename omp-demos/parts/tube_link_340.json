@@ -1,0 +1,142 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 30,
+    "height": 60,
+    "base": [
+     0,
+     -30,
+     -170.0
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Link",
+    "name": "Drum1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 19.8,
+    "height": 301.0,
+    "base": [
+     0,
+     0,
+     -170.0
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Tube2"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 27.0,
+    "top_radius": 19.8,
+    "height": 27.0,
+    "base": [
+     0,
+     0,
+     -155.0
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "LowerBlend3"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 19.8,
+    "top_radius": 28.5,
+    "height": 24.0,
+    "base": [
+     0,
+     0,
+     104.0
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "UpperBlend4"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 48.0,
+    "width": 86.39999999999999,
+    "height": 11.099999999999994,
+    "center": [
+     0.0,
+     0.0,
+     132.05
+    ],
+    "operation": "join",
+    "name": "ForkBridge5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 36.0,
+    "width": 10.79999999999999,
+    "height": 33.0,
+    "center": [
+     0.0,
+     37.8,
+     153.5
+    ],
+    "operation": "join",
+    "name": "ForkCheek6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 25.5,
+    "height": 10.79999999999999,
+    "base": [
+     0,
+     32.400000000000006,
+     170.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bearing7"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 36.0,
+    "width": 10.79999999999999,
+    "height": 33.0,
+    "center": [
+     0.0,
+     -37.8,
+     153.5
+    ],
+    "operation": "join",
+    "name": "ForkCheek8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 25.5,
+    "height": 10.79999999999999,
+    "base": [
+     0,
+     -43.199999999999996,
+     170.0
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "Bearing9"
+   }
+  }
+ ]
+}

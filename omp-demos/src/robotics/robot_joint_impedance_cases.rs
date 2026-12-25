@@ -3,8 +3,8 @@
 use crate::prelude::*;
 
 // Horizontal planar 2R arm (XY plane, Z-axis revolute Torque motors, zero gravity torque):
-//   Link1: L1 = 0.50 m, m1 = 2.0 kg, box 0.50 x 0.05 x 0.05 m
-//   Link2: L2 = 0.40 m, m2 = 1.5 kg, box 0.40 x 0.045 x 0.045 m, assembled at +90 deg elbow bend
+//   Link1: L1 = 0.50 m, m1 = 2.0 kg, inertia of a 0.50 x 0.05 x 0.05 m box
+//   Link2: L2 = 0.40 m, m2 = 1.5 kg, inertia of a 0.40 x 0.045 x 0.045 m box, assembled at +90 deg elbow bend
 //   Payload: sphere R_p = 0.04 m welded to Link2 tip at (L1, L2, 0), mass = [m_pay]
 // Because the arm operates around the 90 deg elbow configuration (cos(q2) = 0), the inertia
 // coupling M12 equals I_elbow exactly (minimizing reaction on the stiff Shoulder hold), so the
@@ -100,8 +100,8 @@ pub fn build() -> Project {
     let floor = b.add("floor", "Floor", 60.0, 390.0, &[("friction", n(0.6)), ("restitution", n(0.05))]);
     b.set_geom(floor, box_asset("Floor", [0.30, 0.25, -0.18], [1.20, 1.10, 0.06], [0.0; 3]));
     let pedestal = b.add("body", "BasePedestal", 200.0, 390.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(pedestal, cyl_asset("BasePedestal", [0.0, 0.0, -0.15], [0.0, 0.0, -0.025], 0.06));
     b.p.comp_mut(pedestal).unwrap().material = Some("steel_s355".into());
+    import_step(&mut b, pedestal, "robot_pedestal");
 
     let link1 = b.add(
         "body",
@@ -109,15 +109,15 @@ pub fn build() -> Project {
         340.0,
         280.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M1)),
             ("inertia", v3(I1_XX, I1_ZZ, I1_ZZ)),
             ("pos", v3(0.5 * L1, 0.0, 0.0)),
             ("rot", v3(0.0, 0.0, 0.0)),
         ],
     );
-    b.set_geom(link1, box_asset("Link1", [0.0; 3], [L1, 0.05, 0.05], [0.0; 3]));
     b.p.comp_mut(link1).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, link1, "arm_link_500");
 
     // Link2 rotated +90 deg about +Z so its local +X runs along world +Y from (L1, 0, 0) to (L1, L2, 0)
     let link2 = b.add(
@@ -126,15 +126,15 @@ pub fn build() -> Project {
         620.0,
         280.0,
         &[
-            ("mass_mode", ch("Given mass and inertia")),
+            ("mass_mode", ch("Given mass, COM and inertia")),
             ("mass", n(M2)),
             ("inertia", v3(I2_XX, I2_ZZ, I2_ZZ)),
             ("pos", v3(L1, 0.5 * L2, 0.0)),
             ("rot", v3(0.0, 0.0, 90.0)),
         ],
     );
-    b.set_geom(link2, box_asset("Link2", [0.0; 3], [L2, 0.045, 0.045], [0.0; 3]));
     b.p.comp_mut(link2).unwrap().material = Some("steel_aisi304".into());
+    import_step(&mut b, link2, "arm_link_400");
 
     // Parametric end-effector payload sphere welded to Link2 tip (scaled inertia = 2/5 m_pay R^2)
     let payload = b.add(

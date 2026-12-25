@@ -1,6 +1,30 @@
 //! Granular settling on Chrono::Multicore (after Chrono's btest_MCORE_settling).
 use crate::prelude::*;
 
+/// One bin wall of outer size `size` at `pos`: a panel on the inner face (0.30 m from the bin axis) in a frame of top
+/// rim, middle stiffener and plinth down to the floor top at z = -0.04 m; the walls across x also carry the corner posts.
+fn bin_wall_asset(name: &str, pos: [f64; 3], size: [f64; 3]) -> GeometryAsset {
+    let across_x = size[0] < size[1];
+    let (axis, len) = if across_x { (0, size[1]) } else { (1, size[0]) };
+    let out = pos[axis].signum();
+    // box from (thickness, length, height) coordinates
+    let bx = |u: f64, v: f64, z: f64, du: f64, dv: f64, dz: f64| {
+        let (c, s) = if across_x { ([u, v, z], [du, dv, dz]) } else { ([v, u, z], [dv, du, dz]) };
+        GeomOp::Box { center: pv3(c), size: pv3(s), rot_deg: pv3([0.0; 3]) }
+    };
+    let mut parts = vec![
+        ("Panel", bx(-out * 0.014, 0.0, 0.0, 0.012, len, 0.40)),
+        ("Top rim", bx(0.0, 0.0, 0.19, 0.04, len, 0.02)),
+        ("Plinth", bx(0.0, 0.0, -0.2195, 0.04, len, 0.041)),
+        ("Middle stiffener", bx(0.0, 0.0, -0.02, 0.04, 0.03, 0.44)),
+    ];
+    if across_x {
+        parts.push(("Corner post rear", bx(0.0, -0.32, -0.02, 0.04, 0.04, 0.44)));
+        parts.push(("Corner post front", bx(0.0, 0.32, -0.02, 0.04, 0.04, 0.44)));
+    }
+    cad_union(name, parts)
+}
+
 pub fn build() -> Project {
     let mut b = B::new(
         "Granular settling",
@@ -35,7 +59,7 @@ pub fn build() -> Project {
     ];
     for (name, pos, size, px, py) in bin_walls {
         let w = b.add("body", name, px, py, &[("fixed", yes()), ("collide", no()), ("pos", v3(pos[0], pos[1], pos[2]))]);
-        b.set_geom(w, box_asset(name, [0.0; 3], size, [0.0; 3]));
+        b.set_geom(w, bin_wall_asset(name, pos, size));
         b.p.comp_mut(w).unwrap().material = Some("polycarbonate".into());
     }
 

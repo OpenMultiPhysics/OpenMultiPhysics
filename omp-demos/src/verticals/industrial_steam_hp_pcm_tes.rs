@@ -1,40 +1,29 @@
 use crate::prelude::*;
 
-/// Industrial high-temperature (~150 °C condensing) R-1233zd(E) heat pump with internal heat
-/// exchanger (`ref_ihx`), pressurized hot-water industrial process-heat loop (`hyd_*`), and a
-/// 1D Stefan-front latent-heat phase-change thermal energy storage slab (`th_pcm_slab`) for
-/// load-shifted industrial steam / process heat.
+/// Industrial high-temperature R-1233zd(E) heat pump (pilot scale, about 7 kW) with internal heat exchanger, a 6 bar
+/// pressurized-water loop, a 1D latent-heat storage slab (`th_pcm_slab`) and a 125 °C process heat sink, over one hour
+/// of off-peak charging and one hour of turned-down operation.
 ///
-/// Analytic / reference checks:
-/// - R-1233zd(E) (GWP ≈ 1, critical point 166.7 °C / 35.7 bar; Akasaka & Lemmon 2022 Helmholtz EOS)
-///   lifts 90 °C industrial waste heat to ~145–150 °C condensing with an internal heat exchanger (ε = 0.25).
-/// - Pressurized industrial process-water loop (`Water` at 6.0 bar absolute, T_sat = 158.8 °C > 150 °C)
-///   transfers condenser heat via `CondenserHTF` and `TES_ChargeHX` into the 1D PCM storage slab.
-/// - 1D Stefan-front PCM slab (`SteamPCM_Slab`, `th_pcm_slab`): `area = 1.5 m^2`, `thickness = 0.04 m`,
-///   `n = 20` finite-volume cells, `rho = 1000 kg/m^3` (`m = 60.0 kg`), melting at `T_m = 140 °C`
-///   (`413.15 K`, `dt_mushy = 4 K`, `L = 220 kJ/kg`, `k_s = 1.2 W/(m·K)`, `k_l = 1.0 W/(m·K)`) gives
-///   exact latent capacity `m·L = 13.2 MJ` and resolves the propagating melting/solidification front.
-/// - Scheduled tariff + demand profile: 0–3600 s off-peak charging (3000 rpm compressor melts the slab
-///   from face `a` toward face `b` while supplying continuous 125 °C process steam); 3600–7200 s
-///   peak-tariff turndown (600 rpm compressor) where freezing along the 140 °C plateau sustains process
-///   heat delivery through face `b` and `TESManifold`.
-/// - Energy conservation: ∫ Q_cond dt + ∫ P_pump dt = ΔE_HTF + ΔE_slab (sensible + latent) + ∫ Q_process dt.
+/// Reference checks:
+/// - R-1233zd(E): critical point 166.5 °C and 36 bar (Akasaka & Lemmon 2022 equation of state).
+/// - Water at 6 bar boils at 158.8 °C.
+/// - Slab: 6 m2 x 15 mm x 1000 kg/m3 = 90 kg, L = 220 kJ/kg, so 19.8 MJ of latent capacity, melting at 140 °C (4 K
+///   range, k = 1.2 / 1.0 W/(m K)). A generic storage material, not a specific product.
 pub fn build() -> Project {
     let mut b = B::new(
         "Industrial 150 C heat pump with PCM thermal storage - R-1233zd(E) charge and discharge",
-        "High-temperature industrial R-1233zd(E) heat pump (Akasaka & Lemmon 2022 Helmholtz EOS, GWP ~ 1, \
-T_crit = 166.7 °C) coupled via a pressurized 6 bar hot-water process loop (hyd_tank, hyd_pump, \
-hyd_cold_plate) to a 20-cell 1D Stefan-front phase-change thermal energy storage slab (th_pcm_slab, \
-1.5 m² × 40 mm, 60 kg, T_m = 140 °C = 413.15 K, ΔT_mushy = 4 K, L = 220 kJ/kg -> 13.2 MJ latent capacity, \
-k_s = 1.2 / k_l = 1.0 W/(m·K)). \
-A 36 cm³ compressor (η_is = 0.75, η_motor = 0.92, f_loss = 0.08) lifts 90 °C industrial waste water \
-(0.5 kg/s) through InternalHX (ref_ihx, ε = 0.25) and SteamCondenser into the 6 bar pressurized HTF loop, \
-which heats TESManifold and charges face 'a' of SteamPCM_Slab while supplying a 125 °C ProcessSteamHeader \
-from both TESManifold and slab face 'b'. During the 0–3600 s off-peak charge window (3000 rpm), the \
-melting front advances across the 20 slab cells along the 138–142 °C plateau; at 3600 s the compressor \
-turns down to 600 rpm for peak-tariff discharge and the solidifying slab sustains process heat delivery. \
-Analytic checks: latent capacity m·L = 60 × 220 kJ = 13.2 MJ; Carnot COP_h between 82 °C and 148 °C \
-is 421 / 66 = 6.38 (cycle COP_h ~ 3.2–3.7); thermal energy closes across HTF loop, PCM slab, and load.",
+        "Can a heat pump with a latent-heat store keep a 125 °C process supplied while it is turned down in the peak \
+tariff hours? A pilot-scale R-1233zd(E) heat pump lifts 90 °C waste water to about 150 °C; the plots show the \
+condensing temperature, the COP, the liquid fraction of the store and the heat to the process.\n\n\
+Model: 36 cm³ compressor (isentropic efficiency 0.75) with internal heat exchanger, condenser into a 6 bar water \
+loop, and a 20-cell phase-change slab (6 m² × 15 mm, 90 kg, melting at 140 °C, 19.8 MJ latent). The process is a \
+125 °C temperature that takes heat from the loop and from the back of the slab (no steam is generated in the model). \
+3000 rpm for the first hour, 600 rpm for the second.\n\n\
+Results: during charging the condensing temperature rises from 137 to 156 °C and the COP falls from about 3.7 to 2.7 \
+(Carnot between 85 and 156 °C is 6.0). The slab reaches a liquid fraction of 0.54 (10.6 MJ). After the turndown the \
+condensing temperature settles near 147 °C at COP 3.3, the heat pump gives 1.3 kW and the freezing slab helps to keep \
+about 2.2 kW going to the process; the store returns about 2 MJ in that hour. The water stays below 151 °C, under its \
+boiling point of 158.8 °C.",
     );
 
     // Off-peak charge (0-3600 s @ 3000 rpm) -> peak-tariff turndown (3600-7200 s @ 600 rpm)
@@ -73,7 +62,7 @@ is 421 / 66 = 6.38 (cycle COP_h ~ 3.2–3.7); thermal energy closes across HTF l
         240.0,
         &[
             ("secondary", ch(omp_core::refrig::SECONDARY[1])),
-            ("ua", n(2200.0)),
+            ("ua", n(4400.0)),
             ("ua1", n(0.45)),
             ("vol", n(0.8)),
         ],
@@ -139,7 +128,7 @@ is 421 / 66 = 6.38 (cycle COP_h ~ 3.2–3.7); thermal energy closes across HTF l
         0.0,
         &[
             ("mode", ch("Bench (rated conductance)")),
-            ("ua", n(1800.0)),
+            ("ua", n(3600.0)),
             ("q_rated", n(25.0)),
             ("dp_rated", n(12.0)),
             ("vol", n(1500.0)),
@@ -153,7 +142,7 @@ is 421 / 66 = 6.38 (cycle COP_h ~ 3.2–3.7); thermal energy closes across HTF l
         0.0,
         &[
             ("mode", ch("Bench (rated conductance)")),
-            ("ua", n(1400.0)),
+            ("ua", n(3000.0)),
             ("q_rated", n(25.0)),
             ("dp_rated", n(12.0)),
             ("vol", n(1500.0)),
@@ -172,17 +161,17 @@ is 421 / 66 = 6.38 (cycle COP_h ~ 3.2–3.7); thermal energy closes across HTF l
 
     // ------------------------------------------------------------------ 1D Stefan-front PCM slab TES & process steam header
     let manifold = b.add("th_mass", "TESManifold", 600.0, -130.0, &[("c", n(20_000.0)), ("T0", n(403.15))]);
-    let tes_hx = b.add("th_conduction", "TES_HX", 760.0, -210.0, &[("mode", ch("Thermal conductance")), ("g", n(1200.0))]);
+    let tes_hx = b.add("th_conduction", "TES_HX", 760.0, -210.0, &[("mode", ch("Thermal conductance")), ("g", n(2400.0))]);
     let pcm_slab = b.add(
         "th_pcm_slab",
         "SteamPCM_Slab",
         940.0,
         -210.0,
         &[
-            ("area", n(1.5)),
-            ("thickness", n(0.04)),
+            ("area", n(6.0)),
+            ("thickness", n(0.015)),
             ("n", i(20)),
-            ("rho", n(1000.0)), // 1.5 * 0.04 * 1000 = 60.0 kg -> 13.2 MJ latent capacity
+            ("rho", n(1000.0)), // 6 * 0.015 * 1000 = 90 kg, 19.8 MJ latent capacity
             ("t_melt", n(413.15)), // 140 °C melting plateau
             ("dt_mushy", n(4.0)),
             ("latent", n(220_000.0)),
@@ -191,11 +180,11 @@ is 421 / 66 = 6.38 (cycle COP_h ~ 3.2–3.7); thermal energy closes across HTF l
             ("cp_l", n(2200.0)),
             ("k_s", n(1.2)),
             ("k_l", n(1.0)),
-            ("T0", n(403.15)), // 130 °C initial solid state
+            ("T0", n(410.15)), // 137 °C, just below the melting range
         ],
     );
-    let proc_slab_link = b.add("th_conduction", "SlabDischargeLink", 1120.0, -210.0, &[("mode", ch("Thermal conductance")), ("g", n(160.0))]);
-    let proc_direct = b.add("th_conduction", "ProcessDirectLink", 940.0, -90.0, &[("mode", ch("Thermal conductance")), ("g", n(100.0))]);
+    let proc_slab_link = b.add("th_conduction", "SlabDischargeLink", 1120.0, -210.0, &[("mode", ch("Thermal conductance")), ("g", n(120.0))]);
+    let proc_direct = b.add("th_conduction", "ProcessDirectLink", 940.0, -90.0, &[("mode", ch("Thermal conductance")), ("g", n(40.0))]);
     let proc_sink = b.add("th_temperature", "ProcessSteamHeader", 1160.0, -90.0, &[("T", fc(398.15))]); // 125 °C process steam
 
     b.con(tes_htf, "heat", manifold, "node");

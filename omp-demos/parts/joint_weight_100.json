@@ -1,0 +1,65 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 45,
+    "height": 80,
+    "base": [
+     0,
+     0,
+     -50
+    ],
+    "axis": "Z",
+    "name": "Body",
+    "operation": "new",
+    "body_name": "Weight"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 24,
+    "height": 20,
+    "base": [
+     0,
+     0,
+     30
+    ],
+    "axis": "Z",
+    "name": "Neck",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 26,
+    "height": 9,
+    "base": [
+     0,
+     0,
+     -51
+    ],
+    "axis": "Z",
+    "name": "Stacking recess",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 110,
+    "base": [
+     0,
+     0,
+     -55
+    ],
+    "axis": "Z",
+    "name": "Bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

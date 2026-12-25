@@ -1,0 +1,164 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      -45,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "S1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -500,
+      -55
+     ],
+     [
+      -30,
+      -75
+     ],
+     [
+      500,
+      -35
+     ],
+     [
+      500,
+      35
+     ],
+     [
+      -30,
+      75
+     ],
+     [
+      -500,
+      55
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S1",
+    "distance": 90,
+    "name": "Boom",
+    "operation": "new",
+    "body_name": "CraneBoom",
+    "direction": "negative"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 60,
+    "height": 110,
+    "base": [
+     -500,
+     -55,
+     0
+    ],
+    "axis": "Y",
+    "name": "Pivot eye",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 104,
+    "base": [
+     500,
+     -52,
+     0
+    ],
+    "axis": "Y",
+    "name": "Hook eye",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 48,
+    "height": 124,
+    "base": [
+     0,
+     -62,
+     0
+    ],
+    "axis": "Y",
+    "name": "Cylinder lug",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 24,
+    "height": 140,
+    "base": [
+     -500,
+     -70,
+     0
+    ],
+    "axis": "Y",
+    "name": "Pivot bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 18,
+    "height": 140,
+    "base": [
+     0,
+     -70,
+     0
+    ],
+    "axis": "Y",
+    "name": "Lug bore",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 14,
+    "height": 140,
+    "base": [
+     500,
+     -70,
+     0
+    ],
+    "axis": "Y",
+    "name": "Hook bore",
+    "operation": "cut"
+   }
+  }
+ ]
+}

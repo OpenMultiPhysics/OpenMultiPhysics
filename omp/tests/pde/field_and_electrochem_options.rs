@@ -48,14 +48,14 @@
 //!      conducting-wall pressure-drop amplification, and the $O(10^2\times)$ Hartmann contrast between
 //!      liquid-metal `NaK-78` and molten-salt `FLiBe`.
 
-use crate::common::{assert_abs_below, assert_rel_below};
+use crate::common::{assert_abs_below, assert_rel_below, run_case};
 use omp::demos::{B, b, ch, i, n, v3};
 use omp::electrochem::fuel_cell::{M_H2, springer_lambda, springer_sigma_s_m};
 use omp::electrochem::{FARADAY, R_GAS};
 use omp::mhd::hartmann::{MhdFluid, hartmann_number, shercliff_series_dpdx};
 use omp::model::{Project, StudyKind, Value};
 use omp::pde::rf::{C0, Polarization, WR90_WIDTH_M, WaveguideConfig, solve_waveguide_single};
-use omp::run::{CaseResult, run_case};
+use omp::run::CaseResult;
 use omp::validate::validate;
 use std::f64::consts::PI;
 use std::sync::atomic::AtomicBool;

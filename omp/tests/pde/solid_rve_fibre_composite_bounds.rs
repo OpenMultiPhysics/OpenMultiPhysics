@@ -119,7 +119,7 @@ mod merged_solid_component_rve_fibre_composite {
     // k11 1e-9, E2 7.5 % (observed +4.85 %), k22 2 % (observed +1.17 %), symmetry 1e-9.
 
     use crate::common::assert_abs_below;
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

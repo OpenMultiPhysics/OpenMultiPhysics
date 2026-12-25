@@ -20,6 +20,71 @@ const K_TENDON: f64 = 2.5e4;
 const C_TENDON: f64 = 500.0;
 const G: f64 = 9.81;
 
+fn block(c: [f64; 3], size: [f64; 3]) -> GeomOp {
+    GeomOp::Box { center: pv3(c), size: pv3(size), rot_deg: pv3([0.0; 3]) }
+}
+
+fn rod(a: [f64; 3], b: [f64; 3], r: f64) -> GeomOp {
+    GeomOp::Cylinder { a: pv3(a), b: pv3(b), radius: pnum(r) }
+}
+
+/// Moving sheave of rope radius `R_SHEAVE` between two straps, with the hung weight below; axis y, origin on the axle.
+fn load_block_asset() -> GeometryAsset {
+    let y_cyl = |y0: f64, y1: f64, r: f64| rod([0.0, y0, 0.0], [0.0, y1, 0.0], r);
+    cad_union(
+        "LoadBlock",
+        vec![
+            ("Groove", y_cyl(-0.009, 0.009, R_SHEAVE - 0.002)),
+            ("Front flange", y_cyl(0.008, 0.014, R_SHEAVE + 0.01)),
+            ("Rear flange", y_cyl(-0.014, -0.008, R_SHEAVE + 0.01)),
+            ("Axle", y_cyl(-0.036, 0.036, 0.013)),
+            ("Front strap", block([0.0, 0.027, -0.066], [0.034, 0.01, 0.17])),
+            ("Rear strap", block([0.0, -0.027, -0.066], [0.034, 0.01, 0.17])),
+            ("Cross bar", block([0.0, 0.0, -0.145], [0.05, 0.064, 0.022])),
+            ("Weight", rod([0.0, 0.0, -0.23], [0.0, 0.0, -0.15], 0.07)),
+        ],
+    )
+}
+
+/// Columns, overhead beam, sheave axle and hangers, and the rail of the haul handle.
+fn hoist_frame_asset() -> GeometryAsset {
+    cad_union(
+        "HoistFrame",
+        vec![
+            ("Left column", block([-0.24, 0.0, -0.64], [0.05, 0.06, 1.62])),
+            ("Right column", block([1.22, 0.0, -0.64], [0.05, 0.06, 1.62])),
+            ("Left foot", block([-0.24, 0.0, -1.44], [0.16, 0.32, 0.02])),
+            ("Right foot", block([1.22, 0.0, -1.44], [0.16, 0.32, 0.02])),
+            ("Top beam", block([0.49, 0.0, 0.17], [1.51, 0.06, 0.05])),
+            ("Anchor hanger", block([-R_SHEAVE, 0.0, 0.102], [0.02, 0.02, 0.125])),
+            ("Front cheek", block([2.0 * R_SHEAVE, 0.042, 0.072], [0.036, 0.012, 0.185])),
+            ("Rear cheek", block([2.0 * R_SHEAVE, -0.042, 0.072], [0.036, 0.012, 0.185])),
+            ("Sheave axle", rod([2.0 * R_SHEAVE, -0.05, 0.0], [2.0 * R_SHEAVE, 0.05, 0.0], 0.0105)),
+            ("Haul rail", block([0.84, 0.0, 0.034], [0.75, 0.03, 0.018])),
+        ],
+    )
+}
+
+/// Eye bolt that holds the dead end of the rope at its centre.
+fn eye_bolt_asset() -> GeometryAsset {
+    let eye =
+        GeomOp::Torus { center: pv3([0.0; 3]), axis: pv3([0.0, 1.0, 0.0]), major: pnum(0.015), minor: pnum(0.005) };
+    cad_union("AnchorPost", vec![("Eye", eye), ("Shank", rod([0.0, 0.0, 0.016], [0.0, 0.0, 0.048], 0.007))])
+}
+
+/// Grip with its slide shoe on the haul rail; the rope ends at the origin.
+fn haul_handle_asset() -> GeometryAsset {
+    cad_union(
+        "HaulHandle",
+        vec![
+            ("Rope socket", rod([-0.02, 0.0, 0.0], [0.02, 0.0, 0.0], 0.013)),
+            ("Stem", block([0.02, 0.0, -0.012], [0.02, 0.022, 0.04])),
+            ("Grip bar", rod([0.02, -0.06, 0.0], [0.02, 0.06, 0.0], 0.012)),
+            ("Slide shoe", block([0.01, 0.0, -0.028], [0.07, 0.044, 0.018])),
+        ],
+    )
+}
+
 /// Multi-roller 2:1 block-and-tackle hoist verifying mechanical advantage with `spatial_tendon`.
 ///
 /// Analytic reference (M = 10.0 kg, R = 0.08 m, mu = 0, s_pull = 0.60 m, g = 9.81 m/s^2):
@@ -56,7 +121,8 @@ pub fn build() -> Project {
              tension_end = {f_pull:.2} N), exact 2:1 displacement ratio lifts LoadBlock by h = s/2 = \
              {h_lift:.3} m (z: {Z_LOAD0:.3} -> {z_end:.3} m), total wrap angle is 3π/2 = {wrap_tot:.4} rad, \
              and work balances identically W = F_pull·s = M·g·h = {work_j:.2} J. Plot LoadBlock | position z, \
-             HaulDrive | position, HaulDrive | force and TackleTendon | tension_end, wrap_angle.",
+             HaulDrive | position, HaulDrive | force and TackleTendon | tension_end, wrap_angle. The load block is drawn as \
+             its sheave with straps and hung weight (mass properties of a solid cylinder of radius R, width 0.10 m).",
             x_up = 2.0 * R_SHEAVE,
             p_mm = p_pre * 1.0e3,
             z_end = Z_LOAD0 + h_lift,
@@ -75,49 +141,7 @@ pub fn build() -> Project {
 
     // Grounded gantry frame posts and overhead crossbar supporting AnchorPost, UpperSheave, and HaulHandle
     let hoist_frame = b.add("body", "HoistFrame", 100.0, 410.0, &[("fixed", yes()), ("pos", v3(0.0, 0.0, 0.0))]);
-    b.set_geom(
-        hoist_frame,
-        GeometryAsset {
-            name: "HoistFrame".into(),
-            dim: GeomDim::D3,
-            features: vec![
-                // Left and right vertical columns down to Floor (z = -1.45 m)
-                geom_union(GeomOp::Box {
-                    center: pv3([-0.24, 0.0, -0.64]),
-                    size: pv3([0.05, 0.06, 1.62]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([1.22, 0.0, -0.64]),
-                    size: pv3([0.05, 0.06, 1.62]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                // Overhead beam connecting both posts above AnchorPost and UpperSheave
-                geom_union(GeomOp::Box {
-                    center: pv3([0.49, 0.0, 0.17]),
-                    size: pv3([1.51, 0.06, 0.05]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                // Hanger drops to AnchorPost (-0.08, 0, 0) and UpperSheave (+0.16, 0, 0)
-                geom_union(GeomOp::Box {
-                    center: pv3([-R_SHEAVE, 0.0, 0.085]),
-                    size: pv3([0.04, 0.04, 0.17]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([2.0 * R_SHEAVE, 0.05, 0.085]),
-                    size: pv3([0.04, 0.015, 0.17]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-                geom_union(GeomOp::Box {
-                    center: pv3([2.0 * R_SHEAVE, -0.05, 0.085]),
-                    size: pv3([0.04, 0.015, 0.17]),
-                    rot_deg: pv3([0.0; 3]),
-                }),
-            ],
-            ..Default::default()
-        },
-    );
+    b.set_geom(hoist_frame, hoist_frame_asset());
     b.p.comp_mut(hoist_frame).unwrap().material = Some("steel_s355".into());
 
     // Fixed overhead dead-end anchor at (-R, 0, 0)
@@ -126,13 +150,9 @@ pub fn build() -> Project {
         "AnchorPost",
         100.0,
         120.0,
-        &[
-            ("mass", n(1.0)),
-            ("pos", v3(-R_SHEAVE, 0.0, 0.0)),
-            ("fixed", yes()),
-        ],
+        &[("mass", n(1.0)), ("pos", v3(-R_SHEAVE, 0.0, 0.0)), ("fixed", yes())],
     );
-    b.set_geom(anchor_post, box_asset("AnchorPost", [0.0; 3], [0.05, 0.08, 0.05], [0.0; 3]));
+    b.set_geom(anchor_post, eye_bolt_asset());
     b.p.comp_mut(anchor_post).unwrap().material = Some("steel_aisi304".into());
 
     // Fixed upper redirection sheave at (+2R, 0, 0), radius R = 0.08 m, axis +Y
@@ -141,17 +161,10 @@ pub fn build() -> Project {
         "UpperSheave",
         380.0,
         120.0,
-        &[
-            ("mass", n(2.0)),
-            ("pos", v3(2.0 * R_SHEAVE, 0.0, 0.0)),
-            ("fixed", yes()),
-        ],
-    );
-    b.set_geom(
-        upper_sheave,
-        cyl_asset("UpperSheave", [0.0, -0.04, 0.0], [0.0, 0.04, 0.0], R_SHEAVE),
+        &[("mass", n(2.0)), ("pos", v3(2.0 * R_SHEAVE, 0.0, 0.0)), ("fixed", yes())],
     );
     b.p.comp_mut(upper_sheave).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, upper_sheave, "joint_sheave_r80");
 
     // Suspended 10 kg load integrated with the moving lower sheave (radius R = 0.08 m, axis +Y)
     let load_block = b.add(
@@ -159,12 +172,14 @@ pub fn build() -> Project {
         "LoadBlock",
         140.0,
         270.0,
-        &[("mass", n(M_LOAD)), ("pos", v3(0.0, 0.0, Z_LOAD0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_LOAD)),
+            ("inertia", v3(M_LOAD * 0.0292 / 12.0, M_LOAD * 0.0032, M_LOAD * 0.0292 / 12.0)),
+            ("pos", v3(0.0, 0.0, Z_LOAD0)),
+        ],
     );
-    b.set_geom(
-        load_block,
-        cyl_asset("LoadBlock", [0.0, -0.05, 0.0], [0.0, 0.05, 0.0], R_SHEAVE),
-    );
+    b.set_geom(load_block, load_block_asset());
     b.p.comp_mut(load_block).unwrap().material = Some("brass_c360".into());
 
     // Horizontal haul handle sliding along +X at z = +R (exact top tangent of UpperSheave)
@@ -173,19 +188,19 @@ pub fn build() -> Project {
         "HaulHandle",
         680.0,
         270.0,
-        &[("mass", n(M_HAUL)), ("pos", v3(X_HAUL0, 0.0, R_SHEAVE))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_HAUL)),
+            ("inertia", v3(M_HAUL * 0.0072 / 12.0, M_HAUL * 0.0072 / 12.0, M_HAUL * 0.0072 / 12.0)),
+            ("pos", v3(X_HAUL0, 0.0, R_SHEAVE)),
+        ],
     );
-    b.set_geom(haul_handle, box_asset("HaulHandle", [0.0; 3], [0.06, 0.06, 0.06], [0.0; 3]));
+    b.set_geom(haul_handle, haul_handle_asset());
     b.p.comp_mut(haul_handle).unwrap().material = Some("al_6061_t6".into());
 
     // Vertical prismatic guide for LoadBlock
-    let load_guide = b.add(
-        "prismatic",
-        "LoadGuide",
-        240.0,
-        380.0,
-        &[("pos", v3(0.0, 0.0, Z_LOAD0)), ("axis", v3(0.0, 0.0, 1.0))],
-    );
+    let load_guide =
+        b.add("prismatic", "LoadGuide", 240.0, 380.0, &[("pos", v3(0.0, 0.0, Z_LOAD0)), ("axis", v3(0.0, 0.0, 1.0))]);
 
     // Horizontal linear position actuator pulling HaulHandle by +0.60 m along +X
     let haul_drive = b.add(

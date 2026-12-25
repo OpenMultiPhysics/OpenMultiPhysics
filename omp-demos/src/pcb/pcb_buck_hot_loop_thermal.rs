@@ -2,27 +2,23 @@ use crate::prelude::*;
 use omp_core::delphi_dc::DELPHI_MODES;
 use omp_core::pcb::l0::{microstrip_hammerstad_jansen, rectangular_loop_inductance_nh, via_current_capacity, via_parasitics};
 
-/// Synchronous buck converter PCB hot-loop parasitics, stitching-via transition, JEDEC 2-Resistor
-/// thermal package, copper thermal-via array cooling, and power-cycling life monitors (24 V -> 5 V, 5 A, 200 kHz).
+/// Asynchronous buck converter (Schottky freewheeling diode), PCB switching-loop parasitics, stitching-via
+/// transition, JEDEC 2-Resistor thermal package and copper thermal-via board cooling (24 V -> 5 V, 5 A, 200 kHz).
 ///
 /// Analytic checks:
-/// 1. Buck steady-state duty ratio D = V_out / V_in = 5 / 24 = 0.2083; main inductor current ripple
-///    Delta_I_L = (V_in - V_out) * D / (L * f_sw) = 19 * 0.2083 / (22e-6 * 200e3) = 0.90 A around I_out = 5 A.
-/// 2. Hot-loop trace + stitching-via parasitics are computed directly from PCB stackup geometry via
-///    `omp_core::pcb::l0` (2.0 mm wide, 2 oz / 70 um Cu microstrip 0.20 mm over GND plane, 12 mm hot loop
-///    + 0.30 mm drill / 0.60 mm pad stitching via through 1.6 mm FR-4), driving switch-node overshoot
-///    Delta_V = L_loop * di/dt and ringing at f_ring ~ 1 / (2*pi*sqrt(L_loop * C_eff)).
-/// 3. MOSFET and Schottky losses enter a JEDEC 2-Resistor compact thermal package (`th_delphi`:
-///    R_jc = 1.2 K/W top convection, R_jb = 3.2 K/W downward through a 12-via copper thermal array
-///    into a 4-layer PCB copper pour cooled by convection h = 15 W/(m^2*K) and radiation eps = 0.85).
-///    The path resistances are the real ones (R_jb + R_vias = 3.2 + 16.0 K/W to the board, R_amb =
-///    1 / (0.18 + 0.061 W/K) = 4.15 K/W from the board to ambient); the heat capacities are
-///    time-compressed so that the thermal transient fits the 0.2 ms window: C_pcb = 2e-5 J/K
-///    (tau = 83 us instead of 18 J/K and 75 s) and C_die = 6.2e-7 J/K (tau = 12 us instead of 0.2 J/K and
-///    4 s), which keeps the die about 2.4 switching periods slow so it still averages the 5 us loss pulses.
-/// 4. `ctl_life_bondwire` (LESIT) and `ctl_life_solder` (SAC305 Norris-Landzberg) evaluate
-///    junction and board thermal-cycling life from the coupled electro-thermal transient (the run is one
-///    time-compressed power cycle: junction swing 43 K, board swing 6.6 K).
+/// 1. Output voltage with the device drops: D (V_in - V_q) - (1 - D) V_f - V_L with D = 0.225, V_q = 0.09 V,
+///    V_f = 0.34 V (hot Schottky) and V_L = 0.06 V gives 5.06 V; inductor ripple
+///    Delta_I_L = (V_in - V_q - V_out) D / (L f_sw) = 0.96 A around 5 A.
+/// 2. Loop trace and stitching-via parasitics come from the PCB stackup through `omp_core::pcb::l0` (2.0 mm wide,
+///    70 um Cu microstrip 0.20 mm over the ground plane, 0.30 mm drill / 0.60 mm pad via through 1.6 mm FR-4).
+///    The switches have no capacitance and the step is 1 us, so the loop's ringing (about 106 MHz with 500 pF) is
+///    not resolved.
+/// 3. Device losses enter a JEDEC 2-Resistor package (`th_delphi`: R_jc = 1.2 K/W to the top, R_jb = 3.2 K/W to
+///    the board through a 12-via copper array) on a copper pour cooled by convection h = 15 W/(m^2 K) and radiation
+///    eps = 0.85. The resistances are the real ones (R_jb + R_vias = 19.2 K/W; board to ambient 4.15 K/W); the heat
+///    capacities are time-compressed so that the thermal transient fits the 0.2 ms electrical window:
+///    C_pcb = 2e-5 J/K (tau = 83 us instead of 18 J/K and 75 s) and junction plus package 6.2e-7 J/K (tau = 12 us
+///    instead of 0.2 J/K and 4 s), about 2.4 switching periods, so the die still averages the loss pulses.
 pub fn build() -> Project {
     // Physical PCB geometry -> L0 closed-form hot-loop trace & stitching-via parasitics
     let trace = microstrip_hammerstad_jansen(2.0, 0.20, 0.070, 4.2, 200.0e3);
@@ -40,29 +36,22 @@ pub fn build() -> Project {
     let r_therm_vias = 1.6e-3 / (385.0 * a_therm_vias_m2);
 
     let mut b = B::new(
-        "PCB buck converter - switching hot loop and thermal-via board cooling",
+        "PCB buck converter - switching losses and thermal-via board cooling",
         &format!(
-            "Coupled power-electronics, PCB interconnect, JEDEC compact thermal, and reliability co-simulation \
-for a 24 V -> 5 V, 5 A synchronous buck stage (f_sw = 200 kHz, D = 0.215, L = 22 uH, C_out = 100 uF, \
-R_load = 1.0 Ohm). PCB hot-loop trace parasitics are derived directly from 4-layer FR-4 geometry \
-(2.0 mm 2 oz Cu microstrip 0.20 mm over GND: Z_0 = {:.1} Ohm, Grover loop L = {:.2} nH split into a \
-2-stage LC trace) in series with a stitching-via pi-model (0.30 mm drill, L_via = {:.2} nH, C_via = {:.2} pF, \
-R_via = {:.1} mOhm). High-side MOSFET and freewheeling Schottky losses feed into a JEDEC 2-Resistor \
-compact thermal package (th_delphi: R_jc = 1.2 K/W to top convection, R_jb = 3.2 K/W downward through \
-a 12-via copper thermal-via array R_vias = {:.2} K/W into a 4-layer copper pour cooled by natural \
-convection h = 15 W/(m^2*K) and radiation eps = 0.85 to 25 C). The thermal resistances are the real \
-ones, but the heat capacities are time-compressed to fit the 0.2 ms electrical window: C_pcb = 2e-5 J/K \
-(thermal time constant 2e-5 J/K * 4.15 K/W = 83 us; a real 18 J/K board needs about 75 s) and the die node \
-plus package (0.05 + 0.15 J/K in the physical model) is 1.5e-7 + 4.7e-7 J/K (time constant 6.2e-7 J/K * \
-19.2 K/W = 12 us, about 2.4 switching periods so the die still averages the 5 us loss pulses). The run is thus \
-one time-compressed power cycle: junction +41 K to 339 K at 0.2 ms, board +6.6 K to 304.8 K (on its way to \
-T_amb + P * 4.15 K/W with the mean device loss P of about 2 W), and the bond-wire (LESIT) and SAC305 solder \
-(Norris-Landzberg) monitors count a 43 K junction swing and a 6.6 K board swing, a damage of about 6e-8 and \
-6e-9 per such cycle (their per-hour and per-year damage rates assume this 0.2 ms window repeats back to \
-back and are not meaningful for a compressed run). Analytic checks: V_out ~ 5.0 V, \
-Delta_I_L = (24 - 5)*0.208/(22 uH * 200 kHz) = 0.90 A, the heat paths R_jb + R_vias = 19.2 K/W against \
-R_jc top convection 190 K/W (about 90 % of the loss goes through the board), and the board settles \
-to a temperature rise of P * R_amb.",
+            "Where do the watts of a 24 V to 5 V, 5 A buck converter go, and how hot do the switch package and the \
+board get? The map shows the power stage with the parasitics of its PCB loop on top and the heat path below; the \
+plots give switch-node, output and inductor waveforms, device losses and temperatures. \
+Model: a MOSFET switches at 200 kHz (duty 0.225) with a Schottky freewheeling diode into 22 uH, 100 uF and \
+1 Ohm. The supply loop parasitics come from the 4-layer FR-4 geometry (2.0 mm trace 0.20 mm over ground: \
+Z_0 = {:.1} Ohm, loop L = {:.2} nH, plus one stitching via with {:.2} nH, {:.2} pF, {:.1} mOhm). Both device \
+losses feed a two-resistor package (R_jc = 1.2 K/W to the top, R_jb = 3.2 K/W to the board) and a 12-via copper \
+array ({:.2} K/W) into a copper pour cooled by natural convection and radiation to 25 C. The heat resistances \
+are real, but the heat capacities are reduced so that warm-up fits the 0.2 ms electrical run. \
+Hand check: 0.225 x (24 - 0.09) - 0.775 x 0.34 - 0.06 = 5.06 V with the device drops; inductor ripple 0.96 A. \
+Results: output 5.06 V on average, diode loss about 1.4 W, MOSFET 0.85 W of which 0.73 W is switching; at \
+0.2 ms the junction is at 70 C and the board at 32 C, and about 90 % of the heat leaves through the board. \
+Ringing and overshoot of the loop are not simulated: the switches carry no capacitance and the step is 1 us \
+(the loop with 500 pF would ring near 100 MHz).",
             trace.z0_ohm,
             l_loop_nh,
             via.l_nh,
@@ -103,12 +92,12 @@ to a temperature rise of P * R_amb.",
             ("lo", n(0.0)),
             ("hi", n(10.0)),
             ("fsw", n(200e3)),
-            ("duty", f(FnSpec::Const { v: 0.215 })),
+            ("duty", f(FnSpec::Const { v: 0.225 })),
         ],
     );
     let d_ls = b.add(
         "el_diode",
-        "D_Sync",
+        "D_Freewheel",
         780.0,
         220.0,
         &[("preset", ch("Generic 40 V / 10 A Schottky"))],
@@ -192,38 +181,6 @@ to a temperature rise of P * R_amb.",
         &[("emissivity", n(0.85)), ("area", n(0.012)), ("Tenv", f(FnSpec::Const { v: 298.15 }))],
     );
 
-    // ------------------------------------------------------------------ Lane 3: Power-cycling reliability monitors
-    b.add(
-        "ctl_life_bondwire",
-        "BondWireLife",
-        440.0,
-        680.0,
-        &[
-            ("meas", txt("MOSFET_Pkg | temperature")),
-            ("model", ch(omp_core::life::monitor::WIRE_MODELS[0])),
-            ("a", n(3.025e5)),
-            ("alpha", n(-5.039)),
-            ("ea_ev", n(0.6172852)),
-            ("gate", n(0.1)),
-        ],
-    );
-    b.add(
-        "ctl_life_solder",
-        "SolderLife",
-        860.0,
-        680.0,
-        &[
-            ("meas", txt("PCB_CuPlane | temperature")),
-            ("preset", ch("SAC305 (Pan et al.)")),
-            ("n_ref", n(3000.0)),
-            ("dt_ref", n(165.0)),
-            ("f_ref", n(24.0)),
-            ("tmax_ref", n(398.15)),
-            ("gate", n(0.1)),
-            ("cycles_per_day", n(24.0)),
-        ],
-    );
-
     // Electrical connections
     b.con(vin, "p", r_bus, "p");
     b.con(r_bus, "n", r_cin, "p");
@@ -266,7 +223,7 @@ to a temperature rise of P * R_amb.",
     b.con(conv, "surface", pcb_mass, "node");
     b.con(rad, "surface", pcb_mass, "node");
 
-    b.note(80.0, 10.0, "Top: 24V->5V Buck + L0 Hot-Loop Trace & Stitching Via | Middle: JEDEC 2R Package & Thermal-Via Array | Bottom: Life Monitors");
+    b.note(80.0, 10.0, "Top: 24 V to 5 V buck stage with the PCB loop trace and stitching via. Bottom: package, thermal-via array and copper pour.");
 
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;

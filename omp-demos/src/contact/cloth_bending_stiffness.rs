@@ -112,7 +112,13 @@ pub fn build() -> Project {
     b.p.comp_mut(table).unwrap().material = Some("al_6061_t6".into());
 
     // Four grounded support legs under Table down to Floor (z = 0, visual-only / not in coupled_bodies)
-    let leg_geom = b.add_geom(cyl_asset("TableLeg", [0.0, 0.0, 0.0], [0.0, 0.0, 0.389], 0.012));
+    let cyl =
+        |z0: f64, z1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, 0.0, z0]), b: pv3([0.0, 0.0, z1]), radius: pnum(r) };
+    let foot = GeomOp::Cone { a: pv3([0.0; 3]), b: pv3([0.0, 0.0, 0.016]), ra: pnum(0.024), rb: pnum(0.014) };
+    let leg_geom = b.add_geom(cad_union(
+        "TableLeg",
+        vec![("Levelling foot", foot), ("Shaft", cyl(0.0, 0.389, 0.012)), ("Top collar", cyl(0.365, 0.389, 0.018))],
+    ));
     for (idx, (lx, ly)) in [
         (-0.10_f64, 0.02_f64),
         (0.10, 0.02),

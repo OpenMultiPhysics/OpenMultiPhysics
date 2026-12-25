@@ -1,0 +1,156 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     0,
+     -40,
+     190
+    ],
+    "axis": "Y",
+    "operation": "new",
+    "body_name": "Thigh",
+    "name": "HipHousing1"
+   }
+  },
+  {
+   "command": "solid.cone",
+   "params": {
+    "radius": 27,
+    "top_radius": 39,
+    "height": 310,
+    "base": [
+     0,
+     0,
+     -135
+    ],
+    "axis": "Z",
+    "operation": "join",
+    "name": "Shell2"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 60,
+    "width": 76,
+    "height": 26,
+    "center": [
+     0.0,
+     0.0,
+     -145.0
+    ],
+    "operation": "join",
+    "name": "ForkBridge3"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 16,
+    "height": 50,
+    "center": [
+     0.0,
+     -32.0,
+     -165.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 16,
+    "base": [
+     0,
+     -40,
+     -190
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "KneeEye5"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 56,
+    "width": 16,
+    "height": 50,
+    "center": [
+     0.0,
+     32.0,
+     -165.0
+    ],
+    "operation": "join",
+    "name": "ForkCheek6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 34,
+    "height": 16,
+    "base": [
+     0,
+     24,
+     -190
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "KneeEye7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 9,
+    "height": 56,
+    "base": [
+     0,
+     -28,
+     -190
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "KneePin8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 7,
+    "base": [
+     0,
+     39,
+     190
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveCap9"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 7,
+    "base": [
+     0,
+     -46,
+     190
+    ],
+    "axis": "Y",
+    "operation": "join",
+    "name": "DriveCap10"
+   }
+  }
+ ]
+}

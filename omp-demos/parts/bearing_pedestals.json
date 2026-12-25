@@ -1,0 +1,380 @@
+{
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 400,
+    "width": 300,
+    "height": 30,
+    "center": [
+     0,
+     0,
+     15
+    ],
+    "name": "Base plate",
+    "operation": "new",
+    "body_name": "BearingPedestals"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      -166,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      1,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "S1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -95,
+      25
+     ],
+     [
+      95,
+      25
+     ],
+     [
+      62,
+      250
+     ],
+     [
+      -62,
+      250
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S1",
+    "distance": 32,
+    "name": "Web 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 36,
+    "base": [
+     -168,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Bearing boss 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 13,
+    "height": 36,
+    "base": [
+     -150,
+     -68,
+     232
+    ],
+    "axis": "Z",
+    "name": "Cap lug 1.1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 13,
+    "height": 36,
+    "base": [
+     -150,
+     68,
+     232
+    ],
+    "axis": "Z",
+    "name": "Cap lug 1.2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42.5,
+    "height": 60,
+    "base": [
+     -180,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Housing bore 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 43,
+    "height": 19,
+    "base": [
+     -159.5,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Outer ring 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 36,
+    "height": 24,
+    "base": [
+     -162,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Outer ring bore 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      134,
+      0,
+      0
+     ],
+     "x_dir": [
+      0,
+      1,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "S2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -95,
+      25
+     ],
+     [
+      95,
+      25
+     ],
+     [
+      62,
+      250
+     ],
+     [
+      -62,
+      250
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": "S2",
+    "distance": 32,
+    "name": "Web 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 66,
+    "height": 36,
+    "base": [
+     132,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Bearing boss 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 13,
+    "height": 36,
+    "base": [
+     150,
+     -68,
+     232
+    ],
+    "axis": "Z",
+    "name": "Cap lug 2.1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 13,
+    "height": 36,
+    "base": [
+     150,
+     68,
+     232
+    ],
+    "axis": "Z",
+    "name": "Cap lug 2.2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42.5,
+    "height": 60,
+    "base": [
+     120,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Housing bore 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 43,
+    "height": 19,
+    "base": [
+     140.5,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Outer ring 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 36,
+    "height": 24,
+    "base": [
+     138,
+     0,
+     250
+    ],
+    "axis": "X",
+    "name": "Outer ring bore 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 40,
+    "base": [
+     -178,
+     -125,
+     -5
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 40,
+    "base": [
+     178,
+     -125,
+     -5
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 40,
+    "base": [
+     -178,
+     125,
+     -5
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 10,
+    "height": 40,
+    "base": [
+     178,
+     125,
+     -5
+    ],
+    "axis": "Z",
+    "name": "Anchor hole 4",
+    "operation": "cut"
+   }
+  }
+ ]
+}

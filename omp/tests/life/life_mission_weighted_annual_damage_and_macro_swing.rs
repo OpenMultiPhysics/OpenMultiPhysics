@@ -1,12 +1,13 @@
-//! Multi-case mission combiner (`ctl_life_mission`) of the example `life_power_module_alt`: three operating regimes weighted 55 / 35 / 10 %
-//! by a lookup table, plus the thermal cycles between regimes.
+//! Multi-case mission combiner (`ctl_life_mission`) of the example `life_power_module_alt`: two field regimes weighted 60 / 40 %
+//! by a lookup table, the accelerated life test with weight zero (a test, not a field regime), plus the thermal cycles between the field
+//! regimes.
 //!
 //! * Steady state: the annual damage is the weighted sum D = Σ w_k D_k of the annual damage of the `SiC_Module_Life` monitor of each case
-//!   (weights 0.55, 0.35, 0.10 normalized by their sum, 1), so the steady-state annual damage equals Σ w_k D_k and the damage share of
+//!   (weights 0.60, 0.40, 0 normalized by their sum, 1), so the steady-state annual damage equals Σ w_k D_k and the damage share of
 //!   case k is w_k D_k / (steady-state + transition damage).
-//! * Transitions: 730 trips per year drive the module through the regime sequence 1, 2, 3, 2, 1. The regime temperature is the mean junction
-//!   temperature over the second half of each run; the periodic rainflow count of the sequence [T₁, T₂, T₃, T₂, T₁] closes one cycle of
-//!   range T_max − T_min and mean (T_max + T_min)/2. Its life is the Bayerer relation N = 0.35·9.34e14 ΔT^−4.416 exp(1285/T_min) t_on^−0.463
+//! * Transitions: 730 trips per year drive the module through the regime sequence 1, 2, 1. The regime temperature is the mean junction
+//!   temperature over the second half of each run; the periodic rainflow count of the sequence [T₁, T₂, T₁] closes one cycle of
+//!   range T₂ − T₁ and mean (T₁ + T₂)/2. Its life is the Bayerer relation N = 0.35·9.34e14 ΔT^−4.416 exp(1285/T_min) t_on^−0.463
 //!   I^−0.716 (V/100)^−0.761 d^−0.5 with t_on = 60 s, I = 18 A, V = 1200 V, d = 300 µm (0.35 is the SiC Al-wire factor of the monitor), and
 //!   the transition damage is 730 / N per year.
 //! The cases run together (`run_cases`) because the combiner needs all of them; the references use the recorded channels and metrics of the
@@ -14,7 +15,7 @@
 
 use crate::common::*;
 use crate::metric;
-use omp::run::{RunMsg, run_cases};
+use omp::run::RunMsg;
 
 #[test]
 fn mission_combiner_weights_case_damage_and_adds_the_regime_transitions() {
@@ -39,7 +40,7 @@ fn mission_combiner_weights_case_damage_and_adds_the_regime_transitions() {
         assert!(r.error.is_none(), "{:?}", r.error);
     }
     let name = "Fleet_Mission_Life";
-    let w = [0.55, 0.35, 0.10];
+    let w = [0.60, 0.40, 0.0];
 
     // steady-state annual damage
     let ann: Vec<f64> = done.iter().map(|r| metric(r, "SiC_Module_Life", "annual damage")).collect();
@@ -59,13 +60,12 @@ fn mission_combiner_weights_case_damage_and_adds_the_regime_transitions() {
             tail.iter().sum::<f64>() / tail.len() as f64
         })
         .collect();
-    let seq: Vec<f64> = [0usize, 1, 2, 1, 0].iter().map(|&i| temps[i]).collect();
+    let seq: Vec<f64> = [0usize, 1, 0].iter().map(|&i| temps[i]).collect();
     let cycles = omp::life::rainflow::rainflow_periodic(&seq, 1.0);
     let swing = cycles.iter().filter(|c| c.range > 1.0).map(|c| c.range).fold(0.0, f64::max);
-    let t_max = temps.iter().cloned().fold(f64::MIN, f64::max);
-    let t_min = temps.iter().cloned().fold(f64::MAX, f64::min);
-    assert_rel_close(swing, t_max - t_min, 1e-9, "largest closed cycle of the regime sequence");
-    assert_rel_close(metric(m, name, "macro temperature swing"), t_max - t_min, 1e-9, "macro temperature swing");
+    let field_swing = temps[1] - temps[0];
+    assert_rel_close(swing, field_swing, 1e-9, "largest closed cycle of the regime sequence");
+    assert_rel_close(metric(m, name, "macro temperature swing"), field_swing, 1e-9, "macro temperature swing");
 
     // transition damage: Bayerer with the SiC Al-wire factor
     let bayerer = |range: f64, t_mean: f64| {

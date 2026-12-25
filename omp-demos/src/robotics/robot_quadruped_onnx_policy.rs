@@ -68,7 +68,7 @@ pub fn build() -> Project {
         "12-DOF quadruped robot ({M_TOTAL:.2} kg total mass, weight {weight:.2} N; 6.0 kg torso + four 3-DOF \
          HAA/HFE/KFE torque-actuated legs with 25 mm spherical NSC contact feet on a rigid floor, mu = 0.85) \
          controlled by an inline pure-Rust ONNX / Neural Policy block (Policy, ctl_onnx) executing an \
-         8 -> 24 tanh -> 8 linear MLP at rate = 100 Hz (Ts = 10 ms ZOH) with delay_steps = 1 (10 ms actuation \
+         8 -> 24 tanh -> 8 linear MLP (weights computed from a linear feedback law, not learned) at rate = 100 Hz (Ts = 10 ms ZOH) with delay_steps = 1 (10 ms actuation \
          latency, zero external libonnxruntime). Eight observation channels—Torso height error dz, vertical \
          speed vz, pitch, TorsoIMU gyro wy, roll, TorsoIMU gyro wx, and smooth 2.0 Hz CPG phase clocks \
          (PhaseSin, PhaseCos, ramped in over 0.25 s after t = 0.25 s)—feed Policy, which commands all eight \
@@ -80,7 +80,7 @@ pub fn build() -> Project {
          (26.00 N/foot), MLP output at zero observation equals the exact static knee gravity torque \
          tau_KFE,0 = (W/4)*L2*sin(42 deg) = {tau_kfe_ff:.3} N·m, swing feet clear the floor by ~25–32 mm, \
          and nominal stance sweep speed v_x = 2*A_x/(beta*T) = 0.327 m/s advances Torso | position x by \
-         ~0.45–0.60 m over {T_END:.1} s while keeping Torso | position z near {h0:.3} m and roll/pitch bounded \
+         ~0.45–0.60 m over {T_END:.1} s (no yaw control: the heading turns about 14 deg) while keeping Torso | position z near {h0:.3} m and roll/pitch bounded \
          with non-saturating joint torques (< {TAU_MAX:.0} N·m). \
          Plot Torso | position x / z, FL_Foot | position z, Floor | contact force z, and Policy | out1..out8."
     );
@@ -107,10 +107,15 @@ pub fn build() -> Project {
         "Torso",
         300.0,
         820.0,
-        &[("mass", n(M_TORSO)), ("pos", v3(0.0, 0.0, h0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_TORSO)),
+            ("inertia", box_inertia(M_TORSO, [0.42, 0.22, 0.09])),
+            ("pos", v3(0.0, 0.0, h0)),
+        ],
     );
-    b.set_geom(torso, box_asset("Torso", [0.0; 3], [0.42, 0.22, 0.09], [0.0; 3]));
     b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, torso, "quad_torso");
 
     // Brief 12 N horizontal stance disturbance pulse on Torso (t = 0.10..0.20 s)
     let push = b.add(
@@ -217,9 +222,7 @@ pub fn build() -> Project {
     b.con(phase_cos, "out", policy, "in8");
 
     // Shared leg geometries
-    let hip_geom = b.add_geom(box_asset("HipLink", [0.0; 3], [0.05, DY_HIP, 0.05], [0.0; 3]));
-    let thigh_geom = b.add_geom(box_asset("ThighLink", [0.0; 3], [0.036, 0.032, L1], [0.0; 3]));
-    let shin_geom = b.add_geom(box_asset("ShinLink", [0.0; 3], [0.028, 0.028, L2], [0.0; 3]));
+    let (mut hip_geom, mut thigh_geom, mut shin_geom) = (None, None, None);
     let foot_geom = b.add_geom(sphere_asset("FootSphere", [0.0; 3], R_FOOT));
 
     struct LegCfg {
@@ -255,9 +258,20 @@ pub fn build() -> Project {
         let shin_com = [knee_pos[0] - 0.5 * L2 * s_th, y_leg, knee_pos[2] - 0.5 * L2 * c_th];
         let foot_pos = [x_hip, y_leg, R_FOOT];
 
-        let hip = b.add("body", &format!("{tag}_Hip"), 620.0, y0, &[("mass", n(M_HIP)), ("pos", v3(hip_com[0], hip_com[1], hip_com[2]))]);
-        b.bind_geom(hip, hip_geom);
+        let hip = b.add(
+            "body",
+            &format!("{tag}_Hip"),
+            620.0,
+            y0,
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_HIP)),
+                ("inertia", box_inertia(M_HIP, [0.05, DY_HIP, 0.05])),
+                ("pos", v3(hip_com[0], hip_com[1], hip_com[2])),
+            ],
+        );
         b.p.comp_mut(hip).unwrap().material = Some("steel_s355".into());
+        shared_part(&mut b, hip, "quad_hip", &mut hip_geom);
 
         let thigh = b.add(
             "body",
@@ -265,13 +279,15 @@ pub fn build() -> Project {
             900.0,
             y0,
             &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(M_THIGH)),
+                ("inertia", box_inertia(M_THIGH, [0.036, 0.032, L1])),
                 ("pos", v3(thigh_com[0], thigh_com[1], thigh_com[2])),
                 ("rot", v3(0.0, -THETA0_DEG, 0.0)),
             ],
         );
-        b.bind_geom(thigh, thigh_geom);
         b.p.comp_mut(thigh).unwrap().material = Some("al_6061_t6".into());
+        shared_part(&mut b, thigh, "quad_thigh", &mut thigh_geom);
 
         let shin = b.add(
             "body",
@@ -279,13 +295,15 @@ pub fn build() -> Project {
             1180.0,
             y0,
             &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(M_SHIN)),
+                ("inertia", box_inertia(M_SHIN, [0.028, 0.028, L2])),
                 ("pos", v3(shin_com[0], shin_com[1], shin_com[2])),
                 ("rot", v3(0.0, THETA0_DEG, 0.0)),
             ],
         );
-        b.bind_geom(shin, shin_geom);
         b.p.comp_mut(shin).unwrap().material = Some("cfrp_t300_epoxy".into());
+        shared_part(&mut b, shin, "quad_shank", &mut shin_geom);
 
         let foot = b.add(
             "body",

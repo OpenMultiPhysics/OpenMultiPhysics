@@ -14,8 +14,14 @@ Check: at every output sample the two accelerations satisfy J_f·α_f + J_b·α_
     let c = b.add("gas_compressor", "Compressor", 300.0, 120.0, &[("housing_axis", v3(0.0, 0.0, 1.0))]);
     let out = b.add("gas_ambient", "Discharge", 540.0, 120.0, &[("p", n(1.2e5))]);
     let w = b.add("shaft", "Flywheel", 300.0, 280.0, &[("inertia", n(1e-3)), ("speed0", n(5000.0))]);
-    let fr = b.add("body", "Frame", 300.0, 0.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, 0.1))]);
-    b.set_geom(fr, box_asset("Frame", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]));
+    let fr = b.add(
+        "body",
+        "Frame",
+        300.0,
+        0.0,
+        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(2.0)), ("inertia", v3(0.1, 0.1, 0.1))],
+    );
+    import_step(&mut b, fr, "volute_casing");
     b.con(inl, "node", c, "in");
     b.con(c, "out", out, "node");
     b.con(c, "shaft", w, "shaft");

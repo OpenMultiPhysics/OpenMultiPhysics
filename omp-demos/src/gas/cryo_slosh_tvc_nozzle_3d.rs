@@ -1,6 +1,7 @@
-//! 3D VOF cryogenic LH2 propellant sloshing, gimballed TVC nozzle with closed-loop PID attitude
-//! stabilization, and the orbital MLI radiation heat load on the LH2 bulk (a lumped thermal mass: the temperature rises, there is no
-//! phase change and no boil-off mass loss; the nozzle thrust is a prescribed constant force, not a combustor and nozzle flow).
+//! 3D VOF cryogenic LH2 propellant sloshing, a gimballed nozzle with closed-loop PID pitch control on a test stand, and
+//! the heat leak into the LH2 bulk (a lumped thermal mass: the temperature rises, there is no phase change and no
+//! boil-off mass loss). The thrust is computed by a quasi-1D rocket nozzle fed with a fixed hydrogen-rich gas state
+//! (no combustion model).
 use crate::prelude::*;
 use omp_core::chem::cryo_tank::{CryogenKind, CryogenProps, cylindrical_slosh_modes};
 use omp_core::geom::ExtrudeTarget;
@@ -44,43 +45,28 @@ pub fn build() -> Project {
     let m1_ref = slosh_ref.modes[0];
 
     let desc = format!(
-        "3D Volume-of-Fluid (VOF) cryogenic LH2 propellant sloshing coupled with an upper-stage \
-         gimballed thrust-vector-control (TVC) nozzle under closed-loop PID attitude stabilization \
-         and the orbital MLI radiation heat load (Transient study, 1.5 s, HHT + omp-lbm VOF). \
-         Top lane (orbital space thermal radiation): the liquid hydrogen of the sloshing tank ({ml:.1} kg at 20.27 K, \
-         the mass of the VOF tank) is a lumped thermal mass that \
-         receives 12 W penetration heat plus MLI radiation (epsilon = 0.03, area 16 m^2) between \
-         Earth albedo/solar sink (250 K) and deep space (2.7 K); about 65 W heat 6.6 kg of LH2 by ~1 mK/s, so the temperature \
-         rise over the 1.5 s run is only a few mK, and there is no phase change (no boil-off mass loss is modelled). \
-         Middle lane (3D VOF cryogenic sloshing): a closed 0.80 x 0.40 x 0.80 m tank (24 x 12 x 24 \
-         D3Q19 FP32 lattice, dx = 33.3 mm, rho = {rho:.2} kg/m^3, sigma = 1.9 mN/m, wetting contact \
-         angle 5 deg, No-slip walls on x/y/z) is two-way coupled to the UpperStage body via its \
-         `follow` interface (stage translational acceleration enters the fluid frame while live \
-         6-DOF sloshing wall reaction forces and torques act back on UpperStage via wall bounce-back \
-         momentum exchange), starts with an asymmetric LH2 wave crest (h_L = 0.46 m, h_R = 0.30 m, mean \
-         h = {h:.2} m, liquid mass ~{mvof:.2} kg) and sloshes freely under gravity g = 9.81 m/s^2 \
-         at the Housner/Abramson fundamental mode f_1 = sqrt(g*k_1*tanh(k_1*h))/(2*pi) = {f1:.3} Hz \
-         (omega_1 = {w1:.3} rad/s, period {t1:.2} s; differential hydrostatic pressure monitored \
-         between SloshProbeR and SloshProbeL; full-scale R = 1.1 m cylindrical tank reference \
-         f_1 = {f1r:.3} Hz, Bo = {bo:.2e}). \
-         Bottom lane (3D TVC attitude control): an 800 kg upper stage on a compliant pitch pivot \
-         is disturbed by a 2.5 kN lateral impulse (0.05–0.25 s) while a gimballed TVC nozzle carrying a \
-         quasi-1D H2 Rao bell rocket nozzle (gas_rocket_nozzle, p_c = 2.5 MPa, T_c = 300 K, r_t = 32 mm, \
-         eps = 10, Bartz wall heat coupled back to LH2Bulk through NozzleWall + RegenBarrier, R = 10 K/W) \
-         driven by a torque-controlled rotary motor and PID controller (measuring StandPivot angle) \
-         actively damps stage pitch back toward zero.",
-        ml = m_lh2_vof,
-        rho = fluid.rho_l_nbp,
-        h = h_mean,
+        "Can a gimballed engine hold a stage with a sloshing tank upright after a lateral push? You see the liquid \
+         surface swinging in the tank, the stage pitching on its stand and the nozzle tilting against it, for two cases: \
+         attitude control on and off (5 s).\n\n\
+         Model. Stage: 800 kg on a pitch pivot with a torsion spring, pushed by 2.5 kN for about 0.2 s. Engine: a \
+         gimballed nozzle whose thrust (about 13 kN) comes from a quasi-1D bell (throat radius 32 mm, area ratio 10, \
+         2.5 MPa, 2600 K, H2O / H2 = 0.75 / 0.25, test cell at 15 kPa), tilted by a torque motor under PID control of \
+         the pivot angle. Tank: a D3Q19 volume-of-fluid box of 0.80 x 0.40 x 0.80 m (24 x 12 x 24 cells) holding \
+         {mvof:.1} kg of LH2, two-way coupled to the stage; its numerical viscosity of 0.002 m²/s is about 10 000 \
+         times that of LH2, so the damping of the wave is not physical. Heat: 12 W penetration, radiation through \
+         insulation (effective emissivity 0.005, 7 m²) from test cell walls at 290 K, and the nozzle wall through 80 K/W.\n\n\
+         Checks: first slosh mode f = sqrt(g k tanh(k h)) / 2 pi = {f1:.2} Hz (k = pi / L, h = {h:.2} m; a full-scale \
+         cylinder of radius 1.1 m would slosh at {f1r:.2} Hz); thrust = C_F p A_t with C_F = 1.6. Expected from a run \
+         without the liquid: without control the pitch oscillation decays slowly on the pivot's own damping, with \
+         control about three times as fast. The liquid is under 1 % of the stage mass, so it should barely disturb \
+         this. The tank warms by only millikelvins.",
         mvof = m_lh2_vof,
+        h = h_mean,
         f1 = f1_vof,
-        w1 = omega1_vof,
-        t1 = 1.0 / f1_vof,
         f1r = m1_ref.freq_hz,
-        bo = slosh_ref.bond_number,
     );
 
-    let mut b = B::new("3D VOF cryogenic propellant sloshing, PID TVC nozzle and space radiation", &desc);
+    let mut b = B::new("Propellant sloshing and gimbal control - 3D VOF tank, PID nozzle and tank heating", &desc);
 
     // Authentic aerospace PBR materials for 3D CAD & animation rendering
     b.add_pbr_material(
@@ -100,7 +86,7 @@ pub fn build() -> Project {
     b.add_pbr_material(
         "inconel_718",
         "tvc_inconel_bell",
-        "Inconel 718 / Carbon-Phenolic TVC Bell",
+        "Nickel Alloy Engine",
         MaterialAppearance {
             color: [78, 72, 68, 255],
             metallic: 0.85,
@@ -139,11 +125,11 @@ pub fn build() -> Project {
     b.note(
         40.0,
         -60.0,
-        "Top: orbital MLI space thermal radiation. Middle: 3D VOF LH2 sloshing tank (free surface, wetting 5 deg). Bottom: 3D upper stage + PID-stabilized gimballed TVC nozzle.",
+        "Top: heat leak into the LH2. Middle: 3D VOF LH2 sloshing tank (free surface, wetting 5 deg). Bottom: stage + PID-stabilized gimballed nozzle on a test stand.",
     );
 
-    // ------------------------------------------------------------------ orbital space thermal radiation lane
-    let solar = b.add("th_heat_source", "SolarPenetration", 60.0, 60.0, &[("P", fc(12.0))]);
+    // ------------------------------------------------------------------ tank heat leak lane
+    let penetration = b.add("th_heat_source", "PenetrationHeat", 60.0, 60.0, &[("P", fc(12.0))]);
     let t_cryo = b.add(
         "th_mass",
         "LH2Bulk",
@@ -156,28 +142,18 @@ pub fn build() -> Project {
             ("T0", n(fluid.t_nbp_k)),
         ],
     );
-    let mli_albedo = b.add(
+    let insulation = b.add(
         "th_radiation",
-        "MLISolarAlbedo",
+        "TankInsulation",
         470.0,
-        20.0,
-        &[("emissivity", n(0.03)), ("view", n(0.5)), ("area", n(16.0))],
+        60.0,
+        &[("emissivity", n(0.005)), ("view", n(1.0)), ("area", n(7.0))],
     );
-    let env_orbit = b.add("th_temperature", "OrbitalSink250K", 680.0, 20.0, &[("T", f(FnSpec::Const { v: 250.0 }))]);
-    let mli_space = b.add(
-        "th_radiation",
-        "MLIDeepSpace",
-        470.0,
-        110.0,
-        &[("emissivity", n(0.03)), ("view", n(0.5)), ("area", n(16.0))],
-    );
-    let env_space = b.add("th_temperature", "DeepSpace3K", 680.0, 110.0, &[("T", f(FnSpec::Const { v: 2.7 }))]);
+    let walls = b.add("th_temperature", "TestCellWalls", 680.0, 60.0, &[("T", f(FnSpec::Const { v: 290.0 }))]);
 
-    b.con(solar, "node", t_cryo, "node");
-    b.con(mli_albedo, "surface", t_cryo, "node");
-    b.con(mli_albedo, "env", env_orbit, "node");
-    b.con(mli_space, "surface", t_cryo, "node");
-    b.con(mli_space, "env", env_space, "node");
+    b.con(penetration, "node", t_cryo, "node");
+    b.con(insulation, "surface", t_cryo, "node");
+    b.con(insulation, "env", walls, "node");
 
     // ------------------------------------------------------------------ 3D VOF cryogenic LH2 slosh tank
     let vof_dom = b.add(
@@ -190,7 +166,7 @@ pub fn build() -> Project {
             ("cells", i(24)),
             ("fluid", ch("Custom")),
             ("rho", n(fluid.rho_l_nbp)),
-            ("nu", n(0.025)),
+            ("nu", n(0.002)),
             ("k", n(0.10)),
             ("cp", n(fluid.cp_l)),
             ("beta", n(0.01)),
@@ -334,6 +310,7 @@ pub fn build() -> Project {
                 ("CryoFeedlineNegX", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([-0.585, 0.0, -1.05]), b: pv3([-0.585, 0.0, 0.72]), radius: pnum(0.038) }),
                 ("RcsPodPosX", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.56, 0.0, 0.86]), size: pv3([0.14, 0.14, 0.22]), rot_deg: pv3([0.0; 3]) }),
                 ("RcsPodNegX", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.56, 0.0, 0.86]), size: pv3([0.14, 0.14, 0.22]), rot_deg: pv3([0.0; 3]) }),
+                ("EngineThrustPost", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.0, 0.0, -1.33]), b: pv3([0.0, 0.0, -1.0]), radius: pnum(0.07) }),
             ],
         ),
     );
@@ -371,7 +348,7 @@ pub fn build() -> Project {
             (
                 "fn",
                 f(FnSpec::Table {
-                    pts: vec![[0.0, 0.0], [0.05, 0.0], [0.08, 1.0], [0.22, 1.0], [0.26, 0.0], [1.5, 0.0]],
+                    pts: vec![[0.0, 0.0], [0.05, 0.0], [0.08, 1.0], [0.22, 1.0], [0.26, 0.0], [5.0, 0.0]],
                 }),
             ),
             ("point", v3(0.0, 0.0, 0.8)),
@@ -392,41 +369,10 @@ pub fn build() -> Project {
             ("pos", v3(0.0, 0.0, -1.65)),
         ],
     );
-    // Parabolic Rao bell nozzle shell via Revolve2D + regenerative manifold torus + gimbal yoke lugs
-    let bell_wall_rz: Vec<[f64; 2]> = vec![
-        // Outer wall from gimbal throat (z = +0.30) down to parabolic exit lip (z = -0.34)
-        [0.140, 0.30],
-        [0.108, 0.22],
-        [0.148, 0.12],
-        [0.212, -0.02],
-        [0.268, -0.18],
-        [0.305, -0.34],
-        // Inner wall returning back up to throat (22 mm regenerative wall thickness)
-        [0.283, -0.34],
-        [0.246, -0.18],
-        [0.190, -0.02],
-        [0.126, 0.12],
-        [0.086, 0.22],
-        [0.114, 0.30],
-    ];
-    b.set_geom(
-        nozzle,
-        compound_asset(
-            "NozzleBell",
-            "tvc_inconel_bell",
-            [78, 72, 68],
-            vec![
-                ("RaoBellShell", BoolOpOrMod::Union, revolve_z_poly(&bell_wall_rz)),
-                ("ThroatChamberCap", BoolOpOrMod::Union, GeomOp::Cylinder { a: pv3([0.0, 0.0, 0.24]), b: pv3([0.0, 0.0, 0.34]), radius: pnum(0.145) }),
-                ("RegenManifoldUpper", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, 0.22]), axis: pv3([0.0, 0.0, 1.0]), major: pnum(0.125), minor: pnum(0.024) }),
-                ("StiffenerRingMid", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, -0.06]), axis: pv3([0.0, 0.0, 1.0]), major: pnum(0.228), minor: pnum(0.016) }),
-                ("ExitLipRing", BoolOpOrMod::Union, GeomOp::Torus { center: pv3([0.0, 0.0, -0.33]), axis: pv3([0.0, 0.0, 1.0]), major: pnum(0.304), minor: pnum(0.015) }),
-                ("TvcActuatorLugPosX", BoolOpOrMod::Union, GeomOp::Box { center: pv3([0.18, 0.0, 0.14]), size: pv3([0.11, 0.06, 0.07]), rot_deg: pv3([0.0; 3]) }),
-                ("TvcActuatorLugNegX", BoolOpOrMod::Union, GeomOp::Box { center: pv3([-0.18, 0.0, 0.14]), size: pv3([0.11, 0.06, 0.07]), rot_deg: pv3([0.0; 3]) }),
-            ],
-        ),
-    );
+    // chamber, throat and bell to the size of the quasi-1D nozzle (throat radius 32 mm, area ratio 10), with the gimbal
+    // trunnion at the top (z = 0.30 m, the pivot), from the CAD part
     b.p.comp_mut(nozzle).unwrap().material = Some("tvc_inconel_bell".into());
+    import_step(&mut b, nozzle, "tvc_engine");
 
     let gimbal = b.add(
         "motor_rot",
@@ -455,7 +401,7 @@ pub fn build() -> Project {
             ("c", n(250.0)),
         ],
     );
-    // Quasi-1D H2 rocket nozzle coupled thermally to LH2Bulk (Bartz 1957 regenerative cooling jacket)
+    // Quasi-1D rocket nozzle coupled thermally to LH2Bulk (Bartz 1957 regenerative cooling jacket)
     // and mechanically to TVCNozzle (`mount` interface delivers real gas-dynamic thrust along +z).
     b.add(
         "gas_setup",
@@ -493,7 +439,7 @@ pub fn build() -> Project {
     );
     let space_exhaust = b.add(
         "gas_ambient",
-        "SpaceExhaust",
+        "TestCellExhaust",
         1120.0,
         140.0,
         &[("p", fc(15_000.0)), ("T", fc(600.0)), ("comp", ch("Mole fractions")), ("x", txt("H2O:0.75, H2:0.25"))],
@@ -557,9 +503,9 @@ pub fn build() -> Project {
             ("sp", fc(0.0)),
             ("target", txt("TVCGimbal | fn")),
             ("action", ch("Reverse (more output lowers the measurement)")),
-            ("kp", n(2200.0)),
-            ("ki", n(200.0)),
-            ("kd", n(450.0)),
+            ("kp", Value::Param("2200 * pid_on".into())),
+            ("ki", Value::Param("200 * pid_on".into())),
+            ("kd", Value::Param("450 * pid_on".into())),
             ("kd_tau", n(0.02)),
             ("u_min", n(-1500.0)),
             ("u_max", n(1500.0)),
@@ -580,11 +526,19 @@ pub fn build() -> Project {
     b.con(gim_spring, "A", nozzle, "frame");
     b.con(gim_spring, "B", stage, "frame");
 
+    b.p.cases.cases = vec![Case::new("Attitude control on"), Case::new("Attitude control off")];
+    b.p.cases.params = vec![CaseParam {
+        name: "pid_on".into(),
+        unit: "".into(),
+        description: "1 = PID gimbal control, 0 = gains zero".into(),
+        values: vec![1.0, 0.0],
+    }];
+
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.integrator = Integrator::Hht;
     s.gravity = [0.0, 0.0, -g_eff];
-    s.t_end = 1.5;
+    s.t_end = 5.0;
     s.dt = 5e-3;
     s.out_dt = 0.01;
     b.p

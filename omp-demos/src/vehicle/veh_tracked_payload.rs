@@ -10,8 +10,8 @@ pub fn build() -> Project {
     let d = b.add("vehicle_driver", "Driver", 520.0, 380.0, &[("steering", f(FnSpec::Const { v: 0.0 })), ("throttle", f(FnSpec::Const { v: 0.0 })), ("braking", f(FnSpec::Const { v: 1.0 }))]);
     b.con(t, "vehicle", v, "systems");
     b.con(d, "vehicle", v, "systems");
-    let load = b.add("body", "Payload", 600.0, 60.0, &[("mass_mode", ch("Given mass and inertia")), ("mass", n(1000.0)), ("inertia", v3(100.0, 100.0, 100.0)), ("pos", v3(-0.5, 0.0, 1.68))]);
-    b.set_geom(load, box_asset("Payload", [0.0; 3], [1.2, 1.2, 1.0], [0.0; 3]));
+    let load = b.add("body", "Payload", 600.0, 60.0, &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(1000.0)), ("com", v3(0.0, 0.0, 0.0)), ("inertia", v3(100.0, 100.0, 100.0)), ("pos", v3(-0.5, 0.0, 1.68))]);
+    import_step(&mut b, load, "cargo_crate");
     let weld = b.add("fixed_joint", "Mount", 480.0, 60.0, &[("pos", v3(-0.5, 0.0, 1.68))]);
     b.con(weld, "A", load, "frame");
     b.con(weld, "B", v, "chassis");

@@ -117,7 +117,7 @@ pub fn build() -> Project {
          Analytic checks: (1) CoM vertical support: each foot carries W/4 = {f_leg:.2} N in quiet stance \
          (t < 0.20 s) and stride-averaged sum(F_z) ≈ m*g = {weight:.2} N; (2) forward stride progress: \
          nominal no-slip stance speed is v_x = 2*A_x/(beta*T) = {v_nom:.3} m/s, advancing Torso | position x \
-         steadily in +X (~0.5–0.65 m by t = {T_END:.1} s) while maintaining Torso | position z near {h0:.3} m. \
+         steadily in +X (about 0.47 m by t = {T_END:.1} s; no yaw control, the heading turns about 17 deg) while maintaining Torso | position z near {h0:.3} m. \
          Inspect Torso | position x / z, Torso | orientation roll / pitch, Floor | contact force z, and \
          individual foot contact force z channels.",
         f_leg = weight * 0.25,
@@ -146,15 +146,18 @@ pub fn build() -> Project {
         "Torso",
         320.0,
         460.0,
-        &[("mass", n(M_TORSO)), ("pos", v3(0.0, 0.0, h0))],
+        &[
+            ("mass_mode", ch("Given mass, COM and inertia")),
+            ("mass", n(M_TORSO)),
+            ("inertia", box_inertia(M_TORSO, [0.42, 0.22, 0.09])),
+            ("pos", v3(0.0, 0.0, h0)),
+        ],
     );
-    b.set_geom(torso, box_asset("Torso", [0.0; 3], [0.42, 0.22, 0.09], [0.0; 3]));
     b.p.comp_mut(torso).unwrap().material = Some("al_6061_t6".into());
+    import_step(&mut b, torso, "quad_torso");
 
     // Shared leg geometries
-    let hip_geom = b.add_geom(box_asset("HipLink", [0.0; 3], [0.05, DY_HIP, 0.05], [0.0; 3]));
-    let thigh_geom = b.add_geom(box_asset("ThighLink", [0.0; 3], [0.036, 0.032, L1], [0.0; 3]));
-    let shin_geom = b.add_geom(box_asset("ShinLink", [0.0; 3], [0.028, 0.028, L2], [0.0; 3]));
+    let (mut hip_geom, mut thigh_geom, mut shin_geom) = (None, None, None);
     let foot_geom = b.add_geom(sphere_asset("FootSphere", [0.0; 3], R_FOOT));
 
     let (hfe_a, kfe_a) = trot_tables(0.0);
@@ -191,9 +194,20 @@ pub fn build() -> Project {
         let shin_com = [knee_pos[0] - 0.5 * L2 * s_th, y_leg, knee_pos[2] - 0.5 * L2 * c_th];
         let foot_pos = [x_hip, y_leg, R_FOOT];
 
-        let hip = b.add("body", &format!("{tag}_Hip"), 620.0, y0, &[("mass", n(M_HIP)), ("pos", v3(hip_com[0], hip_com[1], hip_com[2]))]);
-        b.bind_geom(hip, hip_geom);
+        let hip = b.add(
+            "body",
+            &format!("{tag}_Hip"),
+            620.0,
+            y0,
+            &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
+                ("mass", n(M_HIP)),
+                ("inertia", box_inertia(M_HIP, [0.05, DY_HIP, 0.05])),
+                ("pos", v3(hip_com[0], hip_com[1], hip_com[2])),
+            ],
+        );
         b.p.comp_mut(hip).unwrap().material = Some("steel_s355".into());
+        shared_part(&mut b, hip, "quad_hip", &mut hip_geom);
 
         let thigh = b.add(
             "body",
@@ -201,13 +215,15 @@ pub fn build() -> Project {
             900.0,
             y0,
             &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(M_THIGH)),
+                ("inertia", box_inertia(M_THIGH, [0.036, 0.032, L1])),
                 ("pos", v3(thigh_com[0], thigh_com[1], thigh_com[2])),
                 ("rot", v3(0.0, -THETA0_DEG, 0.0)),
             ],
         );
-        b.bind_geom(thigh, thigh_geom);
         b.p.comp_mut(thigh).unwrap().material = Some("al_6061_t6".into());
+        shared_part(&mut b, thigh, "quad_thigh", &mut thigh_geom);
 
         let shin = b.add(
             "body",
@@ -215,13 +231,15 @@ pub fn build() -> Project {
             1180.0,
             y0,
             &[
+                ("mass_mode", ch("Given mass, COM and inertia")),
                 ("mass", n(M_SHIN)),
+                ("inertia", box_inertia(M_SHIN, [0.028, 0.028, L2])),
                 ("pos", v3(shin_com[0], shin_com[1], shin_com[2])),
                 ("rot", v3(0.0, THETA0_DEG, 0.0)),
             ],
         );
-        b.bind_geom(shin, shin_geom);
         b.p.comp_mut(shin).unwrap().material = Some("cfrp_t300_epoxy".into());
+        shared_part(&mut b, shin, "quad_shank", &mut shin_geom);
 
         let foot = b.add(
             "body",

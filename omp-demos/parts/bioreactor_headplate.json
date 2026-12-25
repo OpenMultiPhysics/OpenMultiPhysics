@@ -1,0 +1,335 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     0,
+     0,
+     250
+    ],
+    "height": 18,
+    "radius": 272,
+    "axis": "Z",
+    "operation": "new",
+    "name": "Head plate",
+    "body_name": "Head"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     0,
+     0,
+     -100
+    ],
+    "height": 440,
+    "radius": 14,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Drive shaft"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     0,
+     0,
+     268
+    ],
+    "height": 57,
+    "radius": 48,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Bearing housing"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     0,
+     0,
+     325
+    ],
+    "height": 15,
+    "radius": 62,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Motor flange"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     0,
+     0,
+     340
+    ],
+    "height": 90,
+    "radius": 52,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Gear motor"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 30,
+    "width": 50,
+    "height": 60,
+    "center": [
+     60,
+     0,
+     385
+    ],
+    "operation": "join",
+    "name": "Terminal box"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     232.818,
+     96.436,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     96.436,
+     232.818,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -96.436,
+     232.818,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -232.818,
+     96.436,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -232.818,
+     -96.436,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -96.436,
+     -232.818,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 6"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     96.436,
+     -232.818,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 7"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     232.818,
+     -96.436,
+     268
+    ],
+    "height": 14,
+    "radius": 9,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Clamp screw 8"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     80.0,
+     138.564,
+     268
+    ],
+    "height": 45,
+    "radius": 16,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     80.0,
+     138.564,
+     311
+    ],
+    "height": 8,
+    "radius": 22,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port cap 1"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -138.564,
+     80.0,
+     268
+    ],
+    "height": 32,
+    "radius": 22,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -138.564,
+     80.0,
+     298
+    ],
+    "height": 8,
+    "radius": 28,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port cap 2"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -102.846,
+     -122.567,
+     268
+    ],
+    "height": 60,
+    "radius": 13,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     -102.846,
+     -122.567,
+     326
+    ],
+    "height": 8,
+    "radius": 19,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port cap 3"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     102.846,
+     -122.567,
+     268
+    ],
+    "height": 26,
+    "radius": 28,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port 4"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "base": [
+     102.846,
+     -122.567,
+     292
+    ],
+    "height": 8,
+    "radius": 34,
+    "axis": "Z",
+    "operation": "join",
+    "name": "Port cap 4"
+   }
+  }
+ ]
+}

@@ -1,0 +1,279 @@
+{
+ "commands": [
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 300,
+    "height": 190,
+    "base": [
+     0,
+     -95,
+     0
+    ],
+    "axis": "Y",
+    "name": "Tyre",
+    "operation": "new",
+    "body_name": "Wheel"
+   }
+  },
+  {
+   "command": "solid.fillet",
+   "params": {
+    "edges": [
+     [
+      0,
+      -95,
+      300
+     ],
+     [
+      0,
+      95,
+      300
+     ]
+    ],
+    "radius": 45,
+    "name": "Tyre shoulders"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 205,
+    "height": 200,
+    "base": [
+     0,
+     -100,
+     0
+    ],
+    "axis": "Y",
+    "name": "Rim well",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 206,
+    "height": 180,
+    "base": [
+     0,
+     -90,
+     0
+    ],
+    "axis": "Y",
+    "name": "Rim",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 185,
+    "height": 90,
+    "base": [
+     0,
+     15,
+     0
+    ],
+    "axis": "Y",
+    "name": "Rim dish outer",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 185,
+    "height": 90,
+    "base": [
+     0,
+     -105,
+     0
+    ],
+    "axis": "Y",
+    "name": "Rim dish inner",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 65,
+    "height": 110,
+    "base": [
+     0,
+     -45,
+     0
+    ],
+    "axis": "Y",
+    "name": "Hub",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 28,
+    "height": 90,
+    "base": [
+     0,
+     -130,
+     0
+    ],
+    "axis": "Y",
+    "name": "Stub axle",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     0.0,
+     -40,
+     125.0
+    ],
+    "axis": "Y",
+    "name": "Disc hole 1",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 16,
+    "base": [
+     0.0,
+     60,
+     -45.0
+    ],
+    "axis": "Y",
+    "name": "Wheel nut 1",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     -118.882,
+     -40,
+     38.627
+    ],
+    "axis": "Y",
+    "name": "Disc hole 2",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 16,
+    "base": [
+     42.798,
+     60,
+     -13.906
+    ],
+    "axis": "Y",
+    "name": "Wheel nut 2",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     -73.473,
+     -40,
+     -101.127
+    ],
+    "axis": "Y",
+    "name": "Disc hole 3",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 16,
+    "base": [
+     26.45,
+     60,
+     36.406
+    ],
+    "axis": "Y",
+    "name": "Wheel nut 3",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     73.473,
+     -40,
+     -101.127
+    ],
+    "axis": "Y",
+    "name": "Disc hole 4",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 16,
+    "base": [
+     -26.45,
+     60,
+     36.406
+    ],
+    "axis": "Y",
+    "name": "Wheel nut 4",
+    "operation": "join"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 42,
+    "height": 80,
+    "base": [
+     118.882,
+     -40,
+     38.627
+    ],
+    "axis": "Y",
+    "name": "Disc hole 5",
+    "operation": "cut"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "radius": 11,
+    "height": 16,
+    "base": [
+     -42.798,
+     60,
+     -13.906
+    ],
+    "axis": "Y",
+    "name": "Wheel nut 5",
+    "operation": "join"
+   }
+  }
+ ]
+}

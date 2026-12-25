@@ -120,7 +120,7 @@ mod merged_solid_component_drape_hemisphere {
     // Asserted: Chebyshev 0.2°, coverage 1, max shear 40–55°, t ratio = 1 / cos γ within 1 %.
 
     use crate::common::assert_abs_below;
-    use omp::run::run_case;
+    use crate::common::run_case;
     use std::sync::atomic::AtomicBool;
 
     #[test]

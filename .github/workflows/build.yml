@@ -205,7 +205,7 @@ jobs:
       #        omp-fmu-v1     (slim libomp_fmu / omp_fmu.dll)                    keyed on FMU_HASH
       #        omp-gpu-v1     (omp-gpu on Linux, macOS, and Windows)             keyed on GPU_HASH
       #        omp-web-v1     (Linux dist/omp-web with licenses)                 keyed on WEB_HASH
-      #        pyomp-wheel-v1 (unrepaired maturin wheel in target/wheels)        keyed on COMPILE_HASH
+      #        pyomp-wheel-v1 (unrepaired maturin wheel in target/wheels)        keyed on PYOMP_HASH
       - name: Compute build input hashes
         id: src-hash
         timeout-minutes: 5
@@ -290,13 +290,27 @@ jobs:
               omp-core mpm vbd omp-ipc omp-sparse-accel omp-demos omp-render omp-ui omp omp-shim cad wbm assets \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
           } | hash_stdin)"
+          # Scoped hash for the unrepaired maturin wheel (pyomp/_native + Python sources): excludes unrelated
+          # lbm/omp-gpu/omp-cubecl-rt, omp-fmu, omp-shim, web, assets, and omp CLI bin wrappers so editing those
+          # does not invalidate pyomp-wheel-v1.
+          PYOMP_HASH="$({
+            echo "version=${EFF_VER}"
+            echo "profile=${OMP_PROFILE}"
+            echo "rust=${RUST_TOOLCHAIN}"
+            echo "chrono=${CHRONO_SHA}"
+            echo "solidcraft=${SOLIDCRAFT_SHA}"
+            git ls-tree -r HEAD -- rust-toolchain.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md
+            git ls-tree -r HEAD -- \
+              Cargo.toml Cargo.lock .cargo/config.toml \
+              omp-core omp-env mpm vbd omp-ipc omp-sparse-accel omp-demos omp-render omp-ui omp cad wbm pyomp \
+              | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/ && $2 !~ /^omp\/src\/bin\//'
+          } | hash_stdin)"
           COMPILE_HASH="$({
             echo "bins=${BINS_HASH}"
             echo "gpu=${GPU_HASH}"
             echo "fmu=${FMU_HASH}"
             echo "web=${WEB_HASH}"
-            git ls-tree -r HEAD -- pyomp \
-              | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/'
+            echo "pyomp=${PYOMP_HASH}"
           } | hash_stdin)"
           PKG_HASH="$({
             echo "compile=${COMPILE_HASH}"
@@ -315,6 +329,7 @@ jobs:
           echo "web_hash=${WEB_HASH}" >> "$GITHUB_OUTPUT"
           echo "fmu_hash=${FMU_HASH}" >> "$GITHUB_OUTPUT"
           echo "bins_hash=${BINS_HASH}" >> "$GITHUB_OUTPUT"
+          echo "pyomp_hash=${PYOMP_HASH}" >> "$GITHUB_OUTPUT"
           echo "compile_hash=${COMPILE_HASH}" >> "$GITHUB_OUTPUT"
           echo "pkg_hash=${PKG_HASH}" >> "$GITHUB_OUTPUT"
           echo "effective version: ${EFF_VER}${SHORT_SHA:+ ($SHORT_SHA)}"
@@ -324,6 +339,7 @@ jobs:
           echo "web hash:       ${WEB_HASH}"
           echo "fmu hash:       ${FMU_HASH}"
           echo "bins hash:      ${BINS_HASH}"
+          echo "pyomp hash:     ${PYOMP_HASH}"
           echo "compile hash:   ${COMPILE_HASH}"
           echo "package hash:   ${PKG_HASH}"
 
@@ -389,7 +405,7 @@ jobs:
         uses: WarpBuilds/cache/restore@v2
         with:
           path: target/wheels
-          key: pyomp-wheel-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+          key: pyomp-wheel-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.pyomp_hash }}
 
       - name: Artifact cache status
         run: |
@@ -404,7 +420,6 @@ jobs:
             echo "  omp-web:     ${{ steps.omp-web-cache.outputs.cache-hit || 'n/a' }}"
             echo "  pyomp-wheel: ${{ steps.pyomp-wheel-cache.outputs.cache-hit || 'miss' }}"
             if [ "${{ steps.omp-bins-cache.outputs.cache-hit }}" = "true" ] && [ -f "$PWD/target/dist/bridge/CMakeCache.txt" ]; then
-              echo "OMP_BRIDGE_DIR=$PWD/target/dist/bridge" >> "$GITHUB_ENV"
               ls -la target/dist target/dist/bridge 2>/dev/null || true
             fi
           fi
@@ -505,6 +520,9 @@ jobs:
           fi
           brew list --versions cmake ninja eigen opencascade libomp hdf5
           echo "OMP_OCC_DIR=$(brew --prefix opencascade)/lib/cmake/opencascade" >> "$GITHUB_ENV"
+          # Match maturin's default deployment target on arm64 macOS so Build omp (dist) and Build pyomp wheel
+          # share identical Cargo fingerprints instead of maturin recompiling every workspace & third-party crate.
+          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Dependencies (Windows)
         if: runner.os == 'Windows' && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -969,9 +987,7 @@ jobs:
             BUILD_ARGS=(build --profile dist -p omp --bin omp --locked)
           fi
           cargo "${BUILD_ARGS[@]}" --timings
-          BRIDGE="$(scripts/bridge_dir.sh)"
-          echo "OMP_BRIDGE_DIR=$BRIDGE" >> "$GITHUB_ENV"
-          echo "Exported OMP_BRIDGE_DIR=$BRIDGE"
+          echo "Shared bridge dir: $(scripts/bridge_dir.sh)"
 
       # Immediately checkpoint compiled Rust artifacts after Build omp (dist) so future incremental rebuilds
       # reuse them even if a later stage fails, is cancelled, or Swatinem/rust-cache fails to save at post-job.
@@ -1199,7 +1215,7 @@ jobs:
         uses: WarpBuilds/cache/save@v2
         with:
           path: target/wheels
-          key: pyomp-wheel-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.compile_hash }}
+          key: pyomp-wheel-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.pyomp_hash }}
 
       # ---- macOS Developer ID signing & App Store Connect notarization credentials (optional) ----
       # When APPLE_DEVELOPER_ID_CERT_P12_BASE64 + APPLE_DEVELOPER_ID_CERT_PASSWORD are set, imports the

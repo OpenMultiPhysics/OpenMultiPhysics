@@ -86,7 +86,7 @@ impl BodyWrenchSet {
 }
 
 /// Resolves a component or visual body name to its Chrono body handle (`-1` for ground/empty names).
-pub fn resolve_body_name(
+pub(crate) fn resolve_body_name(
     cx: &Ctx,
     project: &Project,
     targets: &HashMap<(u32, String), Target>,

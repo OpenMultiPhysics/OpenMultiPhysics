@@ -6,8 +6,8 @@
 use std::sync::OnceLock;
 
 pub use omp_ui::icons::{
-    GEOM, Icon, SIZE, atom, atom_colored, atom_sized, button, comp_mech, comp_phys, draw, kind, label, label_colored,
-    paint, paint_duotone, pen, selectable, show, to_svg_for_kit, tool_button, ui, views, with_ops,
+    GEOM, Icon, SIZE, atom, atom_colored, atom_sized, button, kind, label, paint, paint_duotone, selectable, show,
+    to_svg_for_kit, tool_button, ui, views,
 };
 
 /// Registers every built-in app icon into `solidcraft_embed` under `"omp-<name>"` (once).

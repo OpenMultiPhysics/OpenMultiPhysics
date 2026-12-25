@@ -18,6 +18,9 @@
 //!   Boltzmann method," Phys. Rev. E 65, 046308, 2002.
 //! - A. J. C. Ladd, "Numerical simulations of particulate suspensions via a discretized Boltzmann
 //!   equation. Part 1. Theoretical foundation," J. Fluid Mech. 271, 285–309, 1994.
+
+// CubeCL `#[cube]` kernels require initialized `let mut` bindings before branching.
+#![allow(unused_assignments)]
 //! - S. Hou, J. Sterling, S. Chen, G. D. Doolen, "A lattice Boltzmann subgrid model for high
 //!   Reynolds number flows," Fields Institute Communications 6, 151–166, 1996.
 //! - M. Lehmann, "Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes for the

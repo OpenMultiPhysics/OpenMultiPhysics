@@ -128,6 +128,7 @@ macro_rules! define_params {
 
         impl $Name {
             /// Builds the [`crate::comp_def::ParamDef`] list for [`crate::comp_def::CompDef::params`].
+            #[allow(dead_code)]
             pub fn param_defs() -> ::std::vec::Vec<$crate::comp_def::ParamDef> {
                 ::std::vec![
                     $(
@@ -143,6 +144,7 @@ macro_rules! define_params {
 
             /// Strictly reads all parameters through [`crate::params::P`], returning `Err` if any
             /// numeric, integer, or 3-vector parameter expression fails to evaluate.
+            #[allow(dead_code)]
             pub fn try_read(p: &$crate::params::P<'_>) -> ::std::result::Result<Self, ::std::string::String> {
                 ::std::result::Result::Ok(Self {
                     $(
@@ -158,6 +160,7 @@ macro_rules! define_params {
 
             /// Infallibly reads all parameters through [`crate::params::P`], falling back to each
             /// field's declared default value if evaluation fails.
+            #[allow(dead_code)]
             pub fn read(p: &$crate::params::P<'_>) -> Self {
                 Self {
                     $(

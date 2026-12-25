@@ -15,6 +15,9 @@
 //! - M. Lehmann, "Esoteric Pull and Esoteric Push: Two Simple In-Place Streaming Schemes for the
 //!   Lattice Boltzmann Method on GPUs," Computation 10(6), 92, 2022.
 
+// CubeCL `#[cube]` kernels require initialized `let mut` bindings before branching.
+#![allow(unused_assignments)]
+
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 

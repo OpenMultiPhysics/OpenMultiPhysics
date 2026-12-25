@@ -12063,7 +12063,6 @@ dependencies = [
 name = "wbm"
 version = "0.1.0"
 dependencies = [
- "cc",
  "eframe",
  "egui_plot",
  "faer",

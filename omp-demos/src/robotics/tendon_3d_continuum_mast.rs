@@ -11,7 +11,6 @@ use std::f64::consts::PI;
 // R = 0.050 m run from ground anchors (z = 0) through body-mounted pinhole eyelets at the top of Seg1 and Seg2
 // to distal anchors at the top of Seg3 (z = 0.75 m).
 const L_SEG: f64 = 0.25;
-const R_SEG: f64 = 0.030;
 const M_SEG: f64 = 0.20;
 const R_RING: f64 = 0.050;
 const K_BEND: f64 = 8.0;

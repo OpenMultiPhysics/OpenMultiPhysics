@@ -1,6 +1,7 @@
 //! Cartesian sub-domain decomposition, device selection validation, and global/AABB mapping.
 
 use crate::gpu::devices::DeviceInfo;
+#[cfg(test)]
 use crate::gpu::{BackendKind, RuntimeKind};
 use crate::lattice::LatticeKind;
 

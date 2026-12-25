@@ -13,7 +13,7 @@ use crate::host::scalars::ScalarsState;
 use crate::host::thermal::{ThermalState, compute_heat_and_trange};
 use crate::kernels::compressible::{decode_comp_extrema_bits, enqueue_comp_extrema_sub};
 use crate::kernels::core::{
-    CoreLaunchCfg, InteriorBox, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq_sub,
+    CoreLaunchCfg, decode_max_speed_sq_bits, decode_temp_minmax_bits, enqueue_max_speed_sq_sub,
     enqueue_temp_minmax_sub, host_compute_pool_budget_box, launch_probe_sample,
 };
 use crate::kernels::omp_thermal::launch_pool_thermal;

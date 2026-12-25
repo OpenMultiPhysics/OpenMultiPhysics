@@ -9,8 +9,10 @@
 //! - Unified `E1` [`MaterialDef`] assignments & exact mass/inertia tensors
 //! - Live [`CaseSetup`] geometric parameter overrides & parametric rebuild per physics case.
 
+#[cfg(feature = "cad-solidcraft")]
+use super::{ExtrudeTarget, ParamNum};
 use super::{
-    BoolOpOrMod, CadDocument, CadSourceRef, CadSourceTarget, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeomSelector, GeometryAsset, ImportSource, MeshSpec, ParamEnv, ParamNum, PreviewMesh,
+    BoolOpOrMod, CadDocument, CadSourceRef, CadSourceTarget, GeomDim, GeomFeature, GeomOp, GeomSelector, GeometryAsset, ImportSource, MeshSpec, ParamEnv, PreviewMesh,
     v3_num,
 };
 use crate::chrono::cad::CadMassProps;

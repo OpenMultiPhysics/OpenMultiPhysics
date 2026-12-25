@@ -18,6 +18,9 @@
 //!   carrier `dF_j = dF_rho * 0.5 * (u0 + u1)` (never adding Rusanov diffusion to velocity),
 //!   and per-cell positivity scaling `alpha_pos in [0, 1]` conserving mass and momentum.
 //!
+
+// CubeCL `#[cube]` kernels require initialized `let mut` bindings before branching.
+#![allow(unused_assignments)]
 //! Bulk-viscosity note:
 //! - Standard single-relaxation-time collision on `D2Q9`/`D3Q19`/`D3Q27` yields a fixed
 //!   Stokes-like bulk viscosity (`mu_b` determined by `gamma` and the trace of `Pi^{neq}`,

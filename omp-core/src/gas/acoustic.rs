@@ -382,7 +382,7 @@ fn assemble_freq(net: &AcNet, w: f64) -> (Vec<C>, Vec<C>) {
 
 /// Assembles and solves one frequency; returns node pressures.
 fn solve_freq(net: &AcNet, w: f64) -> Result<Vec<C>, String> {
-    let (mut y, mut rhs) = assemble_freq(net, w);
+    let (y, mut rhs) = assemble_freq(net, w);
     lu_solve(&y, &mut rhs, net.n_nodes)
         .map_err(|e| format!("{e} at f = {:.6} Hz", w / (2.0 * std::f64::consts::PI)))?;
     Ok(rhs)

@@ -124,7 +124,7 @@ pub fn run_selftest(require_device: bool) -> Result<(), String> {
         let (stats_gpu, _) = gpu.step_macro(t_sim, &[])?;
         let mass_err_gpu = (stats_gpu.total_mass - m0_gpu).abs() / m0_gpu;
         let gpu_pts = gpu.export_particles()?;
-        let (hp_gpu, rt_gpu, ang_gpu) = measure_repose_angle(&gpu_pts, 0.5, 0.5);
+        let (_hp_gpu, _rt_gpu, ang_gpu) = measure_repose_angle(&gpu_pts, 0.5, 0.5);
         let com_diff = ((stats_gpu.com[0] - stats_cpu.com[0]).powi(2)
             + (stats_gpu.com[1] - stats_cpu.com[1]).powi(2)
             + (stats_gpu.com[2] - stats_cpu.com[2]).powi(2))

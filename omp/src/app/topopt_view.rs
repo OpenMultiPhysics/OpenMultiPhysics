@@ -24,8 +24,8 @@ use super::numfield;
 use super::theme;
 use super::viewkit::{self, ColorScaleCfg, fmt_length, fmt_time, fmt_unit, fmt2, nice_length};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Vec2, epaint::PathShape,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Vec2, epaint::PathShape,
 };
 use egui_plot::{Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points};
 use omp::geom::export_implicit::{SdfGrid3D, extract_surface_3d_from_grid};

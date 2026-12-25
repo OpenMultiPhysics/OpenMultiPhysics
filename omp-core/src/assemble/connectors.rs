@@ -27,8 +27,8 @@ pub(crate) mod params {
     const FACE_WIDTH_HELP: &str = "Common working face width [mm] (0 = infer 10·m_n or default 25 mm).";
     const TVM_POST_HELP: &str = "Include time-varying mesh stiffness modulation in NVH post-analysis.";
 
-    #[allow(dead_code)]
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct LocationParams {
             loc_mode: choice("Location", "Placement", LOC_MODES, "Auto (between parts)")
                 .help("Auto: at the finite element node if a beam or shell node is connected. Otherwise at the center of the overlap of the two parts' bounding boxes (or the midpoint of their closest points), or at the body origin when the other side is ground."),
@@ -40,8 +40,8 @@ pub(crate) mod params {
         }
     }
 
-    #[allow(dead_code)]
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct LocationAxisParams {
             axis_mode: choice("Axis given", "Placement", AXIS_MODES, "Absolute"),
             axis: vec3("Axis direction", "Placement", "-", [0.0, 0.0, 1.0]),
@@ -359,6 +359,7 @@ pub(crate) mod params {
     }
 
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct GearboxParams {
             gearbox_type("type"): choice("Type", "Main", &["Parallel shafts", "Angled (bevel)"], "Parallel shafts"),
             ratio: num("Transmission ratio", "Main", "-", 0.5)
@@ -431,6 +432,7 @@ pub(crate) mod params {
     }
 
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct GearParams {
             ratio: num("Transmission ratio", "Main", "-", -0.5)
                 .help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5"),
@@ -492,6 +494,7 @@ pub(crate) mod params {
     }
 
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct PlanetaryParams {
             t0: num("Ordinary ratio", "Main", "-", -2.5)
                 .help("Willis ordinary speed ratio t0 = ω_sun / ω_ring with the carrier held (ω_sun = (1 − t0)·ω_carrier + t0·ω_ring; −Z_ring / Z_sun for a standard internal-ring epicyclic set, must not equal 1; overridden when both tooth counts are nonzero)"),

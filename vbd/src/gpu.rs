@@ -4,6 +4,9 @@
 //! Zero atomics are used inside solver color iterations; a single atomic CAS pass at the end
 //! of each substep accumulates contact reaction wrenches on coupled rigid-body colliders.
 
+// CubeCL `#[cube]` kernels require initialized `let mut` bindings before branching.
+#![allow(unused_assignments)]
+
 use std::time::Instant;
 
 use cubecl::prelude::*;

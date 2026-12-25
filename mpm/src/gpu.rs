@@ -9,6 +9,9 @@
 //! Every kernel binds at most 6 storage buffers to stay strictly within WGSL
 //! `max_storage_buffers_per_shader_stage` (`8`).
 
+// CubeCL `#[cube]` kernels require initialized `let mut` bindings before branching.
+#![allow(unused_assignments)]
+
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 

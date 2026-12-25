@@ -44,10 +44,12 @@ fn rt_err(e: String) -> PyErr {
 
 /// Plain-old-data little-endian element types packed directly into Python byte buffers.
 trait PodLe: Copy {
+    #[cfg(not(target_endian = "little"))]
     fn write_le(self, dst: &mut [u8]);
 }
 
 impl PodLe for f64 {
+    #[cfg(not(target_endian = "little"))]
     #[inline]
     fn write_le(self, dst: &mut [u8]) {
         dst.copy_from_slice(&self.to_le_bytes());
@@ -55,6 +57,7 @@ impl PodLe for f64 {
 }
 
 impl PodLe for f32 {
+    #[cfg(not(target_endian = "little"))]
     #[inline]
     fn write_le(self, dst: &mut [u8]) {
         dst.copy_from_slice(&self.to_le_bytes());
@@ -62,6 +65,7 @@ impl PodLe for f32 {
 }
 
 impl PodLe for [f32; 4] {
+    #[cfg(not(target_endian = "little"))]
     #[inline]
     fn write_le(self, dst: &mut [u8]) {
         for (c4, x) in dst.chunks_exact_mut(4).zip(self.iter()) {

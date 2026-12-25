@@ -168,15 +168,6 @@ pub(crate) fn dense_matmul_with_backend(a: &Mat<f64>, b: &Mat<f64>, requested: O
     omp_sparse_accel::real::dense_matmul_with_backend(a, b, requested, par)
 }
 
-pub(crate) fn dense_solve_with_backend(
-    a: &Mat<f64>,
-    b: &Mat<f64>,
-    spd: bool,
-    requested: Option<CpuMatrixBackend>,
-) -> Result<Mat<f64>, String> {
-    omp_sparse_accel::real::dense_solve_with_backend(a, b, spd, requested)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

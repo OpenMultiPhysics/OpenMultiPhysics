@@ -11,23 +11,19 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, RichText, Theme};
 
 pub use omp_ui::theme::{
-    AccentStyle, AppearancePrefs, Category, ChromeStyle, CornerStyle, Density, FLOAT_MARGIN, FONT_MIN, H_APP,
-    H_DRAWER, H_GROUPS_COMPACT, H_GROUPS_FULL, H_STATUS, H_TABS, H_TRANSPORT, InspectorPlacement, LegendPos,
-    MapNodeStyle, NARROW_TREE_BREAKPOINT, PanelLayout, R_LG, R_MD, R_SM, RibbonMode, SP_LG, SP_MD, SP_SM, SP_XS,
-    VpBackdrop, W_INSPECTOR, W_STUDY_BLOCK, W_TREE, accent, adapt_for_theme, adapt_text_for_theme, bar_dim,
-    bar_dim_for, bar_fill, bar_fill_for, bar_hover, bar_ink, bar_ink_for, bar_is_dark, bar_tab, body_size,
-    border_default, border_strong, border_subtle, bubble_fill, canvas_fill, card_fill, card_stroke, category_color,
-    contrast_ink, contrast_ratio, corner_scale, ctl_h, ctx_caution, ctx_caution_bg, ctx_expr, ctx_expr_bg,
-    ctx_sketch, ctx_sketch_bg, cursor_now, error, error_bg, field_fill, field_fill_for, gap, geom_line_preview,
-    geom_open_curve, geom_solid_preview, gizmo_box, gizmo_plane, gizmo_sphere, hover_fill, hover_fill_for,
-    iface_active, iface_palette, info, info_bg, ink_muted, ink_muted_for, ink_primary, ink_primary_for,
-    ink_secondary, ink_secondary_for, on_solid, order_line, pad, page_fill, page_fill_for, panel_alt_fill,
-    panel_alt_fill_for, panel_fill, panel_fill_for, popover_fill, popover_stroke, press_fill, r_lg, r_md, r_sm,
-    relative_luminance, ribbon_groups_h, row_h, scrim_fill, sel_bg, sel_box_fill_for, sel_box_stroke_for, sel_line,
-    series_line, series_text, shadow_card, shadow_ctl, shadow_sheet, sidebar_fill, solid_accent_bg, solid_error_bg,
-    solid_success_bg, solid_success_hover, subassembly, success, success_bg, tree_accent_for, tree_sel_bg_for,
-    tree_sel_fg, unsaved, visuals, visuals_for, vp_axis, vp_bg, vp_bg_bottom, vp_bg_for, vp_grid_major,
-    vp_grid_minor, vp_edge, vp_select, warn, warn_bg, well_fill, well_fill_for,
+    AccentStyle, AppearancePrefs, Category, ChromeStyle, CornerStyle, Density, FONT_MIN, H_DRAWER, H_STATUS, H_TABS,
+    H_TRANSPORT, InspectorPlacement, LegendPos, MapNodeStyle, PanelLayout, R_LG, R_MD, R_SM, RibbonMode, SP_LG,
+    SP_MD, SP_SM, SP_XS, VpBackdrop, W_INSPECTOR, W_STUDY_BLOCK, W_TREE, accent, adapt_for_theme,
+    adapt_text_for_theme, bar_dim, bar_fill, bar_hover, bar_ink, bar_is_dark, bar_tab, body_size, border_default,
+    border_strong, border_subtle, canvas_fill, card_fill, card_stroke, category_color, contrast_ink, ctl_h,
+    ctx_caution, ctx_expr, ctx_expr_bg, ctx_sketch, ctx_sketch_bg, cursor_now, error, error_bg, field_fill, gap,
+    geom_line_preview, geom_solid_preview, gizmo_box, gizmo_plane, gizmo_sphere, hover_fill, iface_active,
+    iface_palette, info, info_bg, ink_muted, ink_primary, ink_secondary, on_solid, order_line, pad, page_fill,
+    panel_alt_fill, panel_fill, popover_fill, popover_stroke, press_fill, r_lg, r_md, r_sm, relative_luminance,
+    ribbon_groups_h, row_h, scrim_fill, sel_bg, sel_box_fill_for, sel_box_stroke_for, sel_line, series_line,
+    series_text, shadow_card, shadow_ctl, shadow_sheet, solid_accent_bg, solid_error_bg, solid_success_bg,
+    solid_success_hover, subassembly, success, success_bg, tree_accent_for, tree_sel_bg_for, tree_sel_fg, unsaved,
+    vp_axis, vp_bg, vp_bg_bottom, vp_edge, vp_grid_major, vp_grid_minor, vp_select, warn, warn_bg, well_fill,
 };
 
 // ------------------------------------------------------------------------ disk-persisted appearance prefs

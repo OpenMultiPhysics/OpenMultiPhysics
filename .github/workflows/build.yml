@@ -723,6 +723,36 @@ jobs:
           cache-workspace-crates: "true"
           cache-targets: "true"
 
+      # Fallback Cargo target/dist cache checkpointed immediately after `Build omp (dist)`:
+      # restores compiled deps/build/fingerprints when Swatinem/rust-cache missed or failed to save (e.g. Windows
+      # Path Validation Error or a cancelled/timed-out earlier run) without double-downloading when already populated.
+      - name: Check Cargo dist target cache
+        if: '!matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != ''true'' && (steps.omp-bins-cache.outputs.cache-hit != ''true'' || steps.omp-fmu-cache.outputs.cache-hit != ''true'' || steps.omp-gpu-cache.outputs.cache-hit != ''true'' || steps.pyomp-wheel-cache.outputs.cache-hit != ''true'')'
+        id: check-dist-target
+        timeout-minutes: 2
+        run: |
+          if [ -d target/dist/deps ] && [ -n "$(ls -A target/dist/deps 2>/dev/null)" ]; then
+            echo "have_target=true" >> "$GITHUB_OUTPUT"
+            echo "== target/dist/deps already populated by rust-cache"
+          else
+            echo "have_target=false" >> "$GITHUB_OUTPUT"
+            echo "== target/dist/deps empty; will restore omp-dist-target cache"
+          fi
+
+      - name: Restore omp dist cargo cache
+        if: steps.check-dist-target.outputs.have_target == 'false'
+        id: omp-dist-target-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: |
+            target/dist/deps
+            target/dist/build
+            target/dist/.fingerprint
+          key: omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ steps.src-hash.outputs.bins_hash }}
+          restore-keys: |
+            omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-
+            omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-
+
       # ---- Project Chrono: prebuilt release package only (no build from source) --------------------
       - name: Restore prebuilt Chrono cache
         if: steps.prebuilt-cache.outputs.cache-hit != 'true' && !matrix.self_hosted
@@ -942,6 +972,18 @@ jobs:
           BRIDGE="$(scripts/bridge_dir.sh)"
           echo "OMP_BRIDGE_DIR=$BRIDGE" >> "$GITHUB_ENV"
           echo "Exported OMP_BRIDGE_DIR=$BRIDGE"
+
+      # Immediately checkpoint compiled Rust artifacts after Build omp (dist) so future incremental rebuilds
+      # reuse them even if a later stage fails, is cancelled, or Swatinem/rust-cache fails to save at post-job.
+      - name: Save omp dist cargo cache
+        if: '!matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != ''true'' && steps.omp-bins-cache.outputs.cache-hit != ''true'' && steps.omp-dist-target-cache.outputs.cache-hit != ''true'''
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: |
+            target/dist/deps
+            target/dist/build
+            target/dist/.fingerprint
+          key: omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ steps.src-hash.outputs.bins_hash }}
 
       - name: Upload cargo build timings
         if: always() && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-bins-cache.outputs.cache-hit != 'true'

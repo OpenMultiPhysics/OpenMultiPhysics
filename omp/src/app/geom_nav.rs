@@ -135,15 +135,29 @@ pub fn fit(v: &mut View3D, b: Bounds) {
     v.fit_box(b.0, b.1);
 }
 
-/// Eye distance limits for a model with `bounds`: close enough to inspect it, far enough to lose it.
+/// Eye distance limits for a model with `bounds`: always close enough to inspect small bodies
+/// inside a large-travel scene, and far enough to frame the whole domain.
 pub fn limits(bounds: Option<Bounds>) -> (f64, f64) {
     match bounds {
         Some((lo, hi)) => {
             let d = sub(hi, lo);
             let diag = dot(d, d).sqrt();
-            ((0.05 * diag).max(MIN_DIST), (diag * 60.0).max(1.0))
+            (MIN_DIST, (diag * 60.0).max(1.0e3))
         }
         None => (MIN_DIST, 1.0e3),
+    }
+}
+
+/// Applies a multiplicative zoom factor `k` without ever forcing `dist` outward when zooming in
+/// or jumping inward when already farther than `max`.
+pub(crate) fn apply_zoom_factor(dist: f64, k: f64, min: f64, max: f64) -> f64 {
+    let cur = if dist.is_finite() { dist.max(min) } else { min };
+    let hi = max.max(min * 10.0);
+    let next = cur * k;
+    if next < cur {
+        next.max(min)
+    } else {
+        next.clamp(min, hi.max(cur))
     }
 }
 
@@ -154,7 +168,7 @@ fn zoom_at(v: &mut View3D, rect: Rect, at: Pos2, k: f64, min: f64, max: f64) {
     let c = rect.center();
     let off = add(scale(r, (at.x - c.x) as f64 * per_px), scale(u, -((at.y - c.y) as f64) * per_px));
     let old = v.dist;
-    v.dist = (old * k).clamp(min, max.max(min * 10.0));
+    v.dist = apply_zoom_factor(old, k, min, max);
     let eff = v.dist / old;
     v.target = add(v.target, scale(off, 1.0 - eff));
     v.user_panned = true;
@@ -448,7 +462,7 @@ pub fn begin(
                     moved = true;
                 }
                 'z' => {
-                    v.dist = (v.dist * (delta.y as f64 * 0.01).exp()).clamp(min_dist, max_dist.max(min_dist * 10.0));
+                    v.dist = apply_zoom_factor(v.dist, (delta.y as f64 * 0.01).exp(), min_dist, max_dist);
                     moved = true;
                 }
                 _ => {}
@@ -470,7 +484,9 @@ pub fn begin(
             moved = true;
         }
     }
-    v.dist = v.dist.clamp(min_dist, max_dist.max(min_dist * 10.0));
+    if !v.dist.is_finite() || v.dist < min_dist {
+        v.dist = min_dist;
+    }
     if moved {
         // the software renderer drops to a lower resolution while the camera moves
         v.last_motion = ui.input(|i| i.time);
@@ -902,7 +918,11 @@ mod tests {
         assert_eq!(small.0, MIN_DIST, "a 25 mm part can still be framed (fit distance is 1.6 diagonals)");
         assert!(small.0 < 1.6 * 0.025 + 0.03);
         let big = limits(Some(([0.0; 3], [10.0, 0.0, 0.0])));
-        assert!((big.0 - 0.5).abs() < 1e-12 && big.1 >= 600.0);
+        assert_eq!(big.0, MIN_DIST, "small bodies inside larger domains must stay inspectable up close");
+        assert!(big.1 >= 600.0);
+        let huge = limits(Some(([0.0, 0.0, 0.0], [0.2, 0.1, 2500.0])));
+        assert_eq!(huge.0, MIN_DIST);
+        assert!(huge.1 >= 150_000.0);
         assert_eq!(limits(None).0, MIN_DIST);
     }
 

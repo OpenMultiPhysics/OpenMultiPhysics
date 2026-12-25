@@ -32,7 +32,8 @@ use omp::materials::{self, MaterialState};
 use omp::model::Project;
 use omp::run::Snapshot;
 use serde_json::json;
-use solidcraft_embed::{BodyTessSi, EmbeddedCadEditor, HostWorkspace, JointSummarySi, SketchAreaSi, SolidCraftHost};
+use solidcraft_embed::{BodyTessSi, JointSummarySi, SketchAreaSi, SolidCraftHost};
+use solidcraft_embed_ui::{EmbeddedCadEditor, HostSecondarySwitcher, HostWorkspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
@@ -371,17 +372,24 @@ fn load_editor(st: &mut GeomEditorState, json: Option<&str>, render_state: Optio
         ed.set_host_workspaces(vec![
             HostWorkspace {
                 id: "physics_setup".to_string(),
-                label: "Physics setup".to_string(),
+                label: "Physics Setup".to_string(),
                 icon: "gear".to_string(),
                 description: "Materials, physics roles, CAD joints, simulation prep and model conversion".to_string(),
                 tabs: "Assign · Mates · Prepare · Model · Exchange".to_string(),
             },
             HostWorkspace {
+                id: "interfaces_regions".to_string(),
+                label: "Interfaces and Regions".to_string(),
+                icon: "boundary".to_string(),
+                description: "Named boundary interfaces, geometry regions, and face/edge/point selection".to_string(),
+                tabs: "Interfaces · Regions · View · Exchange".to_string(),
+            },
+            HostWorkspace {
                 id: "mesh".to_string(),
                 label: "Mesh".to_string(),
                 icon: "mesh_body".to_string(),
-                description: "Finite-element mesh generation, quality diagnostics and persistent face interfaces".to_string(),
-                tabs: "Mesh · Interfaces · Regions · Check · Exchange".to_string(),
+                description: "Finite-element mesh generation, sizing, refinement, and quality diagnostics".to_string(),
+                tabs: "Mesh · Check · Exchange".to_string(),
             },
         ]);
         ed
@@ -988,10 +996,12 @@ pub fn show_design_viewport(
     ui: &mut egui::Ui,
     d: &mut Doc,
     render_state: Option<&RenderState>,
+    part_label: &str,
+    part_menu_open: bool,
     sub_ribbon_h: f32,
     draw_stage_strip: impl FnOnce(&mut egui::Ui, &mut Doc),
     out: &mut EditorOut,
-) -> (bool, Option<(GeomEditorStage, GeomSubView)>) {
+) -> (bool, Option<(GeomEditorStage, GeomSubView)>, Option<egui::Rect>) {
     let dark = ui.visuals().dark_mode;
     let mut draw_strip = Some(draw_stage_strip);
     let active_doc_id = {
@@ -1001,10 +1011,12 @@ pub fn show_design_viewport(
     let blank = d.project.geometries.is_empty() && d.project.assemblies.is_empty();
     if active_doc_id.is_none() {
         if !blank || render_state.is_none() {
-            if let Some(f) = draw_strip.take() {
+            if sub_ribbon_h > 0.0
+                && let Some(f) = draw_strip.take()
+            {
                 f(ui, d);
             }
-            return (false, None); // the caller shows the features of a geometry, or what to do next
+            return (false, None, None); // the caller shows the features of a geometry, or what to do next
         }
         if !d.geom_editor.cad_ui.scratch {
             load_editor(&mut d.geom_editor, None, render_state);
@@ -1014,9 +1026,17 @@ pub fn show_design_viewport(
 
     if d.geom_editor.embedded_cad.as_ref().is_some_and(|ed| ed.has_wgpu()) {
         let mut requested_stage = None;
+        let mut part_click = None;
         if let Some(mut ed) = d.geom_editor.embedded_cad.take() {
             let themed = ed.set_theme(&cad_theme(dark));
             debug_assert!(themed.is_ok(), "{themed:?}");
+            ed.set_host_secondary_switcher(Some(HostSecondarySwitcher {
+                name: part_label.to_string(),
+                caption: "Part".to_string(),
+                icon: "box".to_string(),
+                tip: "Switch active CAD document, geometry part, or import a file".to_string(),
+                open: part_menu_open,
+            }));
             ed.ui_with_sub_ribbon(ui, sub_ribbon_h, |ui| {
                 if let Some(f) = draw_strip.take() {
                     f(ui, d);
@@ -1024,9 +1044,11 @@ pub fn show_design_viewport(
             });
             requested_stage = ed.take_host_workspace_request().and_then(|id| match id.as_str() {
                 "physics_setup" => Some((GeomEditorStage::AssemblyMaterials, GeomSubView::Assembly)),
+                "interfaces_regions" => Some((GeomEditorStage::InterfacesRegions, GeomSubView::Interfaces)),
                 "mesh" => Some((GeomEditorStage::MeshingInterfaces, GeomSubView::Mesh)),
                 _ => None,
             });
+            part_click = ed.take_host_secondary_switcher_click();
             let selection = ed.selection();
             d.geom_editor.embedded_cad = Some(ed);
             d.geom_editor.last_selection = selection;
@@ -1044,12 +1066,14 @@ pub fn show_design_viewport(
                 out.discrete_commit = true;
             }
         }
-        return (true, requested_stage);
+        return (true, requested_stage, part_click);
     }
-    if let Some(f) = draw_strip.take() {
+    if sub_ribbon_h > 0.0
+        && let Some(f) = draw_strip.take()
+    {
         f(ui, d);
     }
-    let Some(doc_id) = active_doc_id else { return (false, None) };
+    let Some(doc_id) = active_doc_id else { return (false, None, None) };
 
     // Software fallback when wgpu is unavailable (e.g. OMP_RENDERER=glow):
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -1077,7 +1101,7 @@ pub fn show_design_viewport(
         }
         show_cad_software_preview(ui, d, &doc_id, dark);
     });
-    (true, None)
+    (true, None, None)
 }
 
 /// Renders the software `View3D` preview of the active `CadDocument`'s cached bodies (used for both

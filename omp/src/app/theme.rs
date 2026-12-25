@@ -219,11 +219,11 @@ pub fn domain_color(dom: omp::library::Domain, dark: bool) -> Color32 {
 
 // ------------------------------------------------------------------------ embedded CAD UI kit palette sync
 
-/// Synchronizes the embedded CAD UI kit (`solidcraft_embed::theme`) with the active app palette so
+/// Synchronizes the embedded CAD UI kit (`solidcraft_embed_ui::theme`) with the active app palette so
 /// the Geometry tab, CAD ribbon, and timeline match the rest of the workspace.
 pub fn sync_solidcraft(dark: bool) {
-    solidcraft_embed::sync_theme(dark);
-    let mut t = if dark { solidcraft_embed::theme::Tokens::dark() } else { solidcraft_embed::theme::Tokens::light() };
+    solidcraft_embed_ui::sync_theme(dark);
+    let mut t = if dark { solidcraft_embed_ui::theme::Tokens::dark() } else { solidcraft_embed_ui::theme::Tokens::light() };
     t.app_bar = bar_fill(dark);
     t.app_bar_separator = border_subtle(dark);
     t.toolbar = panel_fill(dark);
@@ -256,7 +256,7 @@ pub fn sync_solidcraft(dark: bool) {
     t.form_error_fill = error_bg(dark);
     t.form_success = success(dark);
     t.form_success_fill = success_bg(dark);
-    solidcraft_embed::theme::set_custom(Some(solidcraft_embed::theme::Custom { dark, tokens: t }));
+    solidcraft_embed_ui::theme::set_custom(Some(solidcraft_embed_ui::theme::Custom { dark, tokens: t }));
 }
 
 /// Applies the active appearance preferences to both dark and light egui styles and syncs the CAD UI kit.

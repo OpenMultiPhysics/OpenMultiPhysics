@@ -31,7 +31,7 @@ eframe = { version = "0.37", default-features = false, features = ["glow"] }
 egui_plot = "0.38"
 emath = "0.37"
 exr = "1"
-faer = "0.24"
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 flate2 = "1.1"
 image = { version = "0.25", default-features = false }
 libc = "0.2"

@@ -10,14 +10,14 @@ pub use omp_ui::icons::{
     to_svg_for_kit, tool_button, ui, views,
 };
 
-/// Registers every built-in app icon into `solidcraft_embed` under `"omp-<name>"` (once).
+/// Registers every built-in app icon into `solidcraft_embed_ui` under `"omp-<name>"` (once).
 pub fn register_all_kit_icons() {
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| {
         for set in [ui::ALL, views::ALL] {
             for &ic in set {
                 let key = format!("omp-{}", ic.0);
-                let _ = solidcraft_embed::register_host_icon(&key, &to_svg_for_kit(ic));
+                let _ = solidcraft_embed_ui::register_host_icon(&key, &to_svg_for_kit(ic));
             }
         }
     });

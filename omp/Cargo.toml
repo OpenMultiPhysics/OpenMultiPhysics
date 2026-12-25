@@ -9,7 +9,16 @@ autobins = false
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:egui_plot", "dep:rfd", "solidcraft-embed/editor-ui", "omp-ui/egui"]
+gui = [
+    "dep:eframe",
+    "dep:egui_plot",
+    "dep:rfd",
+    "dep:solidcraft-embed-ui",
+    "dep:omp-ui",
+    "omp-ui/egui",
+    "dep:bytemuck",
+    "dep:rayon",
+]
 # Opt-in on Unix to also compile the GUI entry point into `omp-cli` (always active on Windows when `gui` is enabled).
 cli-gui = ["gui"]
 
@@ -17,9 +26,10 @@ cli-gui = ["gui"]
 omp-core = { path = "../omp-core" }
 omp-env = { path = "../omp-env" }
 omp-demos = { path = "../omp-demos", features = ["expected-values"] }
-omp-ui = { path = "../omp-ui", default-features = false }
+omp-ui = { path = "../omp-ui", default-features = false, optional = true }
 omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
+solidcraft-embed-ui = { path = "../solidcraft/crates/omp-embed-ui", optional = true }
 wbm = { path = "../wbm", default-features = false }
 eframe = { workspace = true, default-features = true, optional = true }
 egui_plot = { workspace = true, optional = true }
@@ -29,14 +39,10 @@ flate2.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 image = { workspace = true, features = ["png", "jpeg", "hdr"] }
 num-complex.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 ureq = { workspace = true, features = ["json"] }
-faer.workspace = true
-rand.workspace = true
-rand_chacha.workspace = true
 ecolor.workspace = true
-emath.workspace = true
-bytemuck = { workspace = true, features = ["derive"] }
+bytemuck = { workspace = true, features = ["derive"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -47,8 +53,6 @@ mimalloc = { version = "0.1", default-features = false }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 omp-render = { path = "../omp-render" }
 wgpu.workspace = true
-pollster.workspace = true
-exr.workspace = true
 
 # Windows: embeds assets/omp.ico (generated resource script) into omp.exe for the taskbar / Explorer icon
 [target.'cfg(windows)'.build-dependencies]
@@ -56,6 +60,10 @@ embed-resource = "3"
 
 [dev-dependencies]
 omp-demos = { path = "../omp-demos", features = ["expected-values"] }
+emath.workspace = true
+faer.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 rand_distr.workspace = true
 roxmltree.workspace = true
 semver = "1"

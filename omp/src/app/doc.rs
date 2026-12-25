@@ -18,7 +18,7 @@ use omp::realtime::RtAssessment;
 use omp::run::{self, CaseResult, Preview, RunMsg};
 use omp::validate::Issue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -506,19 +506,30 @@ impl Doc {
     pub fn loaded(mut p: Project, path: Option<PathBuf>) -> Doc {
         let newer_format = p.format > omp::model::FORMAT;
         let notes = omp::migrate::migrate(&mut p);
+        if is_default_project_name(&p.name)
+            && let Some(stem) = path.as_deref().and_then(file_model_name)
+        {
+            p.name = stem;
+        }
         let mut d = Doc::new(p, path);
         for m in notes {
             let msg = if newer_format || m.starts_with("warning:") { m } else { format!("upgraded: {m}") };
             d.messages.push((false, msg));
         }
-        d.messages.push((false, format!("loaded '{}'", d.project.name)));
+        d.messages.push((false, format!("loaded '{}'", d.title())));
         d
     }
 
     /// Name shown on the tab and in the window title.
     pub fn title(&self) -> String {
         let n = self.project.name.trim();
-        if n.is_empty() { "Untitled".into() } else { n.to_string() }
+        if !is_default_project_name(n) {
+            return n.to_string();
+        }
+        if let Some(stem) = self.path.as_deref().and_then(file_model_name) {
+            return stem;
+        }
+        "Untitled".into()
     }
 
     pub fn running(&self) -> bool {
@@ -1029,7 +1040,7 @@ impl Doc {
     }
 
     /// The live CAD editor while it is on screen.
-    fn shown_cad_editor(&mut self) -> Option<&mut solidcraft_embed::EmbeddedCadEditor> {
+    fn shown_cad_editor(&mut self) -> Option<&mut solidcraft_embed_ui::EmbeddedCadEditor> {
         let st = &mut self.geom_editor;
         let shown = self.workspace == super::ribbon::Workspace::Geometry
             && st.stage == super::geom_editor::GeomEditorStage::SketchCad
@@ -2342,6 +2353,11 @@ impl Doc {
                 return SaveOutcome::CancelledOrFailed;
             }
         }
+        if is_default_project_name(&self.project.name)
+            && let Some(stem) = file_model_name(&path)
+        {
+            self.project.name = stem;
+        }
         let ompr = is_ompr(&path);
         // results are only stored if they belong to this model (tracked by generation, not model name)
         let include_res = ompr && !self.running() && self.results_belong_to_doc();
@@ -2458,6 +2474,28 @@ impl Doc {
         }
         idle
     }
+}
+
+/// True when `name` is empty or the unedited default `"untitled"` placeholder.
+fn is_default_project_name(name: &str) -> bool {
+    let n = name.trim();
+    n.is_empty() || n.eq_ignore_ascii_case("untitled")
+}
+
+/// Extracts the model name from a saved file path, stripping `.omp.json` or a single extension.
+fn file_model_name(path: &Path) -> Option<String> {
+    let fname = path.file_name()?.to_str()?.trim();
+    if fname.is_empty() {
+        return None;
+    }
+    let lower = fname.to_ascii_lowercase();
+    let stem = if lower.ends_with(".omp.json") {
+        &fname[..fname.len() - ".omp.json".len()]
+    } else {
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or(fname)
+    };
+    let stem = stem.trim();
+    (!stem.is_empty()).then(|| stem.to_string())
 }
 
 /// Turns a project name into a safe cross-platform filename stem (without extension) for file dialogs.

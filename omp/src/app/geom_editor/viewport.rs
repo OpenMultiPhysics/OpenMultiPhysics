@@ -301,6 +301,85 @@ pub(super) fn step1_gizmos_for_3d<'a>(
     st.gizmo_cache.as_ref().unwrap()
 }
 
+/// Draws the compact floating display-toggle pill (`Edges`, optional `Vertices`, optional
+/// `Done picking (Esc)` / `Done editing (Esc)`) directly inside the 3D viewport beside the
+/// top-left `[Raster ▾] [🎛] | [Persp]` render controls (wrapping cleanly below on narrow views),
+/// leaving zero vertical gap below the ribbon and never overlapping the orientation compass.
+fn draw_viewport_overlay_pill(
+    ui: &mut egui::Ui,
+    nav_rect: egui::Rect,
+    st: &mut GeomEditorState,
+    has_visuals: bool,
+    show_vertices_toggle: bool,
+    show_done_picking: bool,
+    show_done_node_edit: bool,
+) {
+    let dark = ui.visuals().dark_mode;
+    let live_rect = st.view3d.live_ui_rect(nav_rect);
+    let gizmo_rect = crate::app::geom_nav::gizmo_overlay_rect(nav_rect, None);
+    let show_follow_pill = has_visuals && nav_rect.width() > 340.0;
+    let right_guard = gizmo_rect.left() - if show_follow_pill { 204.0 } else { 8.0 };
+
+    let mut est_w = 78.0_f32;
+    if show_vertices_toggle {
+        est_w += 78.0;
+    }
+    if show_done_picking || show_done_node_edit {
+        est_w += 132.0;
+    }
+
+    let (min_pos, max_x) = match live_rect {
+        Some(lr) if lr.right() + 6.0 + est_w <= right_guard => {
+            (egui::pos2(lr.right() + 6.0, lr.top()), right_guard)
+        }
+        Some(lr) => (
+            egui::pos2(nav_rect.left() + 8.0, lr.bottom() + 6.0),
+            (gizmo_rect.left() - 8.0).max(nav_rect.left() + 180.0),
+        ),
+        None => (
+            egui::pos2(nav_rect.left() + 8.0, nav_rect.top() + 8.0),
+            right_guard.max(nav_rect.left() + 180.0),
+        ),
+    };
+    let bar_rect = egui::Rect::from_min_max(
+        min_pos,
+        egui::pos2(max_x.min(nav_rect.right() - 8.0).max(min_pos.x + 80.0), (min_pos.y + 40.0).min(nav_rect.bottom() - 8.0)),
+    );
+
+    let resp = ui.scope_builder(
+        egui::UiBuilder::new().max_rect(bar_rect).layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            egui::Frame::NONE
+                .fill(theme::scrim_fill(dark))
+                .stroke(egui::Stroke::new(1.0, theme::popover_stroke(dark)))
+                .corner_radius(theme::r_md())
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.checkbox(&mut st.show_edges, "Edges");
+                        if show_vertices_toggle {
+                            ui.checkbox(&mut st.show_vertices, "Vertices");
+                        }
+                        if show_done_picking {
+                            ui.separator();
+                            if ui.add(crate::app::viewkit::mini_button("Done picking (Esc)")).clicked() {
+                                st.pick_mode = GeomPickMode::None;
+                            }
+                        } else if show_done_node_edit {
+                            ui.separator();
+                            if ui.add(crate::app::viewkit::mini_button("Done editing (Esc)")).clicked() {
+                                st.node_edit = false;
+                                st.last_brush_pt = None;
+                            }
+                        }
+                    });
+                });
+        },
+    );
+    st.vp_pill_rect = Some(resp.response.rect);
+}
+
 pub(super) fn viewport_3d(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -313,25 +392,6 @@ pub(super) fn viewport_3d(
 ) -> bool {
     let mut discrete = false;
     let dark = ui.visuals().dark_mode;
-    // Contextual viewport controls aligned right so they never sit under the floating Model Tree
-    let show_ctx_bar = st.pick_mode != GeomPickMode::None || (st.stage == GeomEditorStage::MeshingInterfaces && st.step == GeomStep::Setup);
-    if show_ctx_bar {
-        let bar = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 27.0 + ui.spacing().item_spacing.y));
-        ui.painter().rect_filled(bar, 0.0, theme::panel_alt_fill(dark));
-        ui.horizontal(|ui| {
-            ui.set_min_height(27.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                if st.pick_mode != GeomPickMode::None && ui.add(crate::app::viewkit::mini_button("Done picking (Esc)")).clicked() {
-                    st.pick_mode = GeomPickMode::None;
-                }
-                if st.step == GeomStep::Setup {
-                    ui.checkbox(&mut st.show_vertices, "Vertices");
-                    ui.checkbox(&mut st.show_edges, "Edges");
-                }
-            });
-        });
-    }
 
     if st.step == GeomStep::Meshing
         && let Some(Ok(mesh)) = mesh_res
@@ -470,12 +530,23 @@ pub(super) fn viewport_3d(
         orbit_center,
         ..Default::default()
     };
+    let has_visuals = !vis_slice.is_empty();
+    let show_pill = st.pick_mode != GeomPickMode::None
+        || matches!(st.stage, GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces);
+    let over_pill = show_pill
+        && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| st.vp_pill_rect.is_some_and(|r| r.contains(p)));
     st.view3d.ext_nav = true;
     let nav_rect = crate::app::geom_nav::viewport_rect(ui);
-    crate::app::geom_nav::begin(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, false);
+    crate::app::geom_nav::begin(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, over_pill);
     let mut ev = st.view3d.show(ui, vis_slice, snap_ref, &opts);
     crate::app::geom_nav::finish(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, bounds);
-    if st.nav.claimed() {
+    if show_pill {
+        let show_done_picking = st.pick_mode != GeomPickMode::None;
+        draw_viewport_overlay_pill(ui, nav_rect, st, has_visuals, true, show_done_picking, false);
+    } else {
+        st.vp_pill_rect = None;
+    }
+    if st.nav.claimed() || over_pill {
         ev.clicked = None;
         ev.clicked_sub = None;
         ev.clicked_empty = false;
@@ -594,7 +665,11 @@ pub(super) fn ensure_mesh_render_cache<'a>(
 ) -> &'a MeshRenderCache {
     let color = mat_tint.map(|c| [c.r(), c.g(), c.b()]).unwrap_or([170, 178, 198]);
     let key_matches = st.mesh_render_cache.as_ref().is_some_and(|c| {
-        c.mesh_key == st.last_mesh_key && c.asset_name == asset.name && c.node_edit == st.node_edit && c.color == color
+        c.mesh_key == st.last_mesh_key
+            && c.asset_name == asset.name
+            && c.node_edit == st.node_edit
+            && c.show_edges == st.show_edges
+            && c.color == color
     });
     if !key_matches {
         let snap = Snapshot {
@@ -607,7 +682,7 @@ pub(super) fn ensure_mesh_render_cache<'a>(
             nodes: Arc::new((0..mesh.nodes.len() as i32).collect()),
             tris: Arc::new(mesh.tris.clone()),
             tri_elem: Arc::new(vec![]),
-            lines: Arc::new(element_edges(mesh)),
+            lines: Arc::new(if st.show_edges { element_edges(mesh) } else { Vec::new() }),
             color,
             name: asset.name.clone(),
             stress: None,
@@ -630,6 +705,7 @@ pub(super) fn ensure_mesh_render_cache<'a>(
             mesh_key: st.last_mesh_key.clone(),
             asset_name: asset.name.clone(),
             node_edit: st.node_edit,
+            show_edges: st.show_edges,
             color,
             snap,
             visuals,
@@ -713,7 +789,11 @@ pub(super) fn ensure_mesh_with_model_cache<'a>(
 ) -> &'a MeshWithModelCache {
     let color = mat_tint.map(|c| [c.r(), c.g(), c.b()]).unwrap_or([170, 178, 198]);
     let key_matches = st.mesh_with_model_cache.as_ref().is_some_and(|c| {
-        c.mesh_key == st.last_mesh_key && c.asset_name == asset.name && c.color == color && c.preview_rev == preview_rev
+        c.mesh_key == st.last_mesh_key
+            && c.asset_name == asset.name
+            && c.show_edges == st.show_edges
+            && c.color == color
+            && c.preview_rev == preview_rev
     });
     if !key_matches {
         let mut snap = p.snap.clone();
@@ -726,7 +806,7 @@ pub(super) fn ensure_mesh_with_model_cache<'a>(
             nodes: Arc::new((base_node..base_node + mesh.nodes.len() as i32).collect()),
             tris: Arc::new(mesh.tris.clone()),
             tri_elem: Arc::new(vec![]),
-            lines: Arc::new(element_edges(mesh)),
+            lines: Arc::new(if st.show_edges { element_edges(mesh) } else { Vec::new() }),
             color,
             name: asset.name.clone(),
             stress: None,
@@ -737,6 +817,7 @@ pub(super) fn ensure_mesh_with_model_cache<'a>(
         st.mesh_with_model_cache = Some(MeshWithModelCache {
             mesh_key: st.last_mesh_key.clone(),
             asset_name: asset.name.clone(),
+            show_edges: st.show_edges,
             color,
             preview_rev,
             snap,
@@ -829,6 +910,8 @@ pub(super) fn viewport_3d_mesh(
         orbit_center,
         ..Default::default()
     };
+    let has_visuals = !vis_slice.is_empty();
+    let over_pill = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| st.vp_pill_rect.is_some_and(|r| r.contains(p)));
     st.view3d.ext_nav = true;
     let nav_rect = crate::app::geom_nav::viewport_rect(ui);
     crate::app::geom_nav::begin(
@@ -837,11 +920,13 @@ pub(super) fn viewport_3d_mesh(
         &mut st.nav,
         nav_rect,
         nav_bounds,
-        box_sel || paint_mode,
+        box_sel || paint_mode || over_pill,
     );
     let mut ev = st.view3d.show(ui, vis_slice, snap_ref, &opts);
     crate::app::geom_nav::finish(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, cache_bounds);
-    if st.nav.claimed() {
+    let show_done_node_edit = st.node_edit;
+    draw_viewport_overlay_pill(ui, nav_rect, st, has_visuals, false, false, show_done_node_edit);
+    if st.nav.claimed() || over_pill {
         ev.clicked = None;
         ev.clicked_sub = None;
         ev.clicked_empty = false;

@@ -16,7 +16,7 @@ cad-solidcraft = ["dep:solidcraft-embed"]
 serde = { workspace = true, features = ["rc"] }
 flate2.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-image = { workspace = true, features = ["png", "jpeg", "hdr"] }
+image = { workspace = true, features = ["png", "jpeg"] }
 num-complex.workspace = true
 rayon.workspace = true
 omp-env = { path = "../omp-env" }

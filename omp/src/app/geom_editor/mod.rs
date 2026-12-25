@@ -1,18 +1,16 @@
-//! Unified Geometry Workspace (`Design` | `Physics setup` | `Mesh`):
-//! - Compact Geometry stage strip directly underneath the active main ribbon (SolidCraft's CAD
-//!   ribbon in `Design`, or OMP's ribbon in `Physics setup` / `Mesh` / fallbacks): segmented stage
-//!   tabs (`Design` | `Physics setup` | `Mesh`), active Geometry/CAD document switcher
-//!   (`CadDocument`s, legacy `GeometryAsset`s with inline `Convert to CAD`, `+ New CAD document`,
-//!   `Import CAD file…`), and contextual face quick actions (`Create interface`, `Assign material`,
-//!   `Refine mesh here`).
+//! Unified Geometry Workspace (`Design` | `Physics Setup` | `Interfaces and Regions` | `Mesh`):
+//! - Unified Geometry ribbon (`Workspace` switcher, `Part` switcher, and stage command groups) plus
+//!   a transient contextual strip for face quick actions (`Create interface`, `Assign material`,
+//!   `Refine mesh here`) and brief status messages.
 //! - `Design`: native embedded SolidCraft `SolveApp` (`EmbeddedCadEditor`) when `wgpu` is active,
 //!   read-only software `View3D` fallback when `wgpu` is unavailable, or OMP 3D preview with lazy
-//!   `Edit in CAD (convert to SolidCraft)` conversion for legacy `GeomOp`-only models.
-//! - `Physics setup`: per-occurrence materials, `PhysicsRole`, grounded/fixed flags, joint motors,
+//!   `Edit in CAD` conversion for legacy `GeomOp`-only models.
+//! - `Physics Setup`: per-occurrence materials, `PhysicsRole`, grounded/fixed flags, joint motors,
 //!   native CAD joints, live read-only auto-linked Case parameters, simulation prep, and one-click
 //!   Convert to OMP Model.
-//! - `Mesh`: conforming FE meshing, quality diagnostics, regions, persistent `GeomSelector::FaceName`
-//!   interfaces, and explicit unresolved-face repair (`Re-pick face` / `Snap to nearest face`).
+//! - `Interfaces and Regions`: named boundary interfaces, geometry regions, persistent
+//!   `GeomSelector::FaceName` face/edge/point selection, and explicit unresolved-face repair.
+//! - `Mesh`: conforming FE meshing, sizing, refinement, quality diagnostics, and node overrides.
 
 mod assembly;
 mod inspector;
@@ -32,7 +30,7 @@ use crate::app::doc::Doc;
 use crate::app::geom_nav;
 use crate::app::icons::{self, Icon, ui as ic};
 use crate::app::props::ExprCtx;
-use crate::app::ribbon::{GeomSubView, Workspace};
+use crate::app::ribbon::{self, GeomSubView, InspectorPage, RibbonAction, Workspace};
 use crate::app::theme;
 use crate::app::view3d::DrawOpts;
 use crate::app::viewkit;
@@ -42,7 +40,9 @@ use eframe::egui::{
     self, Align, Color32, Layout, Rect, RichText, Sense, Stroke, UiBuilder, Vec2, ViewportCommand, vec2,
 };
 use eframe::egui_wgpu::RenderState;
-use inspector::{cad_feature_inspector_contents, mesh_interfaces_inspector_contents};
+use inspector::{
+    cad_feature_inspector_contents, interfaces_regions_inspector_contents, mesh_inspector_contents,
+};
 use left_rail::{show_delete_modal, trigger_import_dialog};
 use omp::geom::eval::case_env;
 use omp::geom::mesh::resolve_interfaces;
@@ -88,7 +88,13 @@ pub fn poll_background_watch(ctx: &egui::Context, d: &mut Doc) -> bool {
 }
 
 /// Renders the Geometry workspace directly inside the main window's `Workspace::Geometry` central stage.
-pub fn show_embedded(ui: &mut egui::Ui, d: &mut Doc, render_state: Option<&RenderState>) {
+pub fn show_embedded(
+    ui: &mut egui::Ui,
+    d: &mut Doc,
+    render_state: Option<&RenderState>,
+    inspector: InspectorPage,
+    ribbon_actions: &mut Vec<RibbonAction>,
+) {
     let dark = ui.visuals().dark_mode;
     if d.geom_editor.last_synced_dark != Some(dark) {
         theme::sync_solidcraft(dark);
@@ -103,6 +109,7 @@ pub fn show_embedded(ui: &mut egui::Ui, d: &mut Doc, render_state: Option<&Rende
     d.geom_editor.stage = match d.geom_sub {
         GeomSubView::Cad | GeomSubView::Sketch => GeomEditorStage::SketchCad,
         GeomSubView::Assembly => GeomEditorStage::AssemblyMaterials,
+        GeomSubView::Interfaces => GeomEditorStage::InterfacesRegions,
         GeomSubView::Mesh => GeomEditorStage::MeshingInterfaces,
     };
 
@@ -130,7 +137,7 @@ pub fn show_embedded(ui: &mut egui::Ui, d: &mut Doc, render_state: Option<&Rende
         d.geom_editor.last_brush_pt = None;
     }
 
-    let mut out = editor_contents_impl(ui, d, render_state, true);
+    let mut out = editor_contents_impl(ui, d, render_state, true, inspector, Some(ribbon_actions));
     out.changed |= cmd_out.changed;
     out.discrete_commit |= cmd_out.discrete_commit;
     if out.select_comp.is_none() {
@@ -141,6 +148,7 @@ pub fn show_embedded(ui: &mut egui::Ui, d: &mut Doc, render_state: Option<&Rende
     d.geom_sub = match d.geom_editor.stage {
         GeomEditorStage::SketchCad => GeomSubView::Cad,
         GeomEditorStage::AssemblyMaterials => GeomSubView::Assembly,
+        GeomEditorStage::InterfacesRegions => GeomSubView::Interfaces,
         GeomEditorStage::MeshingInterfaces => GeomSubView::Mesh,
     };
     d.geom_editor.last_geom_sub = Some(d.geom_sub);
@@ -183,7 +191,7 @@ fn dispatch_embedded_cmd(
         }
         "file.import" | "asm.insert" => {
             match d.geom_editor.stage {
-                GeomEditorStage::MeshingInterfaces => {
+                GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces => {
                     let (ch, dc) = trigger_import_dialog(ctx, &mut d.project, &mut d.geom_editor);
                     out.changed |= ch;
                     out.discrete_commit |= dc;
@@ -210,6 +218,11 @@ fn dispatch_embedded_cmd(
         dispatch_asm_cmd(cmd, d, out);
         return;
     }
+    if cmd == "mesh.add_interface" || cmd.starts_with("mesh.pick.") || cmd == "mesh.region" {
+        d.geom_editor.stage = GeomEditorStage::InterfacesRegions;
+        dispatch_mesh_cmd(ctx, cmd, d, out);
+        return;
+    }
     if cmd.starts_with("mesh.") {
         d.geom_editor.stage = GeomEditorStage::MeshingInterfaces;
         dispatch_mesh_cmd(ctx, cmd, d, out);
@@ -218,7 +231,9 @@ fn dispatch_embedded_cmd(
     if cmd == "inspect.section" || cmd == "inspect.measure" {
         match d.geom_editor.stage {
             GeomEditorStage::AssemblyMaterials => dispatch_asm_cmd(cmd, d, out),
-            GeomEditorStage::MeshingInterfaces => dispatch_mesh_cmd(ctx, cmd, d, out),
+            GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces => {
+                dispatch_mesh_cmd(ctx, cmd, d, out)
+            }
             GeomEditorStage::SketchCad => {}
         }
     }
@@ -449,7 +464,7 @@ pub fn geom_editor_window(
             }
         }
 
-        let out = editor_contents_impl(ui, d, render_state, false);
+        let out = editor_contents_impl(ui, d, render_state, false, InspectorPage::None, None);
         changed = out.changed;
         discrete_commit = out.discrete_commit;
         select_comp_id = out.select_comp;
@@ -622,13 +637,426 @@ struct StageStripActions {
     toggle_model_preview: bool,
 }
 
-/// Compact ~30 px Geometry stage strip directly underneath the active main ribbon:
-/// - Left: segmented stage tabs (`Design` | `Physics setup` | `Mesh`)
-/// - Center: active Geometry/CAD document dropdown switcher (`CadDocument`s, legacy `GeometryAsset`s
-///   with inline `Convert to CAD`, `+ New CAD document`, `Import CAD file…`)
-/// - Right (contextual): when a face is selected, quick actions (`Create interface`, `Assign material`,
-///   `Refine mesh here`).
-fn draw_geometry_stage_strip_ui(ui: &mut egui::Ui, d: &mut Doc, show_ws_dropdown: bool) -> StageStripActions {
+const GEOM_RIBBON_H: f32 = 103.0;
+const WS_SWITCHER_W: f32 = 104.0;
+const PART_SWITCHER_W: f32 = 104.0;
+
+#[derive(Clone, Copy, Default)]
+struct SwitcherPopupState {
+    open: bool,
+    anchor: Option<Rect>,
+    opened_frame: u64,
+}
+
+fn current_part_label(d: &Doc) -> String {
+    let active_cad_id = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project);
+    if d.geom_editor.view_target == GeomViewTarget::Assembly
+        && let Some(a) = d.project.assemblies.get(d.geom_editor.cad.selected_asm)
+    {
+        format!("Assembly: {}", a.name)
+    } else if matches!(
+        d.geom_editor.stage,
+        GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces
+    ) && let Some(aid) = d.geom_editor.selected_asset
+        && let Some(g) = d.project.geometry(aid)
+    {
+        g.name.clone()
+    } else if let Some(ref doc_id) = active_cad_id
+        && let Some(doc) = d.project.cad_document(doc_id)
+        && (d.geom_editor.embedded_doc_id.as_deref() == Some(doc_id.as_str())
+            || d.geom_editor.selected_asset.is_none()
+            || d.geom_editor
+                .selected_asset
+                .and_then(|id| d.project.geometry(id))
+                .is_some_and(|g| g.cad_source.is_some()))
+    {
+        doc.name.clone()
+    } else if let Some(aid) = d.geom_editor.selected_asset
+        && let Some(g) = d.project.geometry(aid)
+    {
+        g.name.clone()
+    } else {
+        "New design".to_string()
+    }
+}
+
+fn active_status_remaining(d: &Doc) -> Option<Duration> {
+    let cad_ui = &d.geom_editor.cad_ui;
+    let shown_for = Duration::from_secs(if cad_ui.status_is_err { 30 } else { 8 });
+    cad_ui.status_at.and_then(|t| shown_for.checked_sub(t.elapsed()))
+}
+
+fn needs_contextual_strip(d: &Doc) -> bool {
+    !d.geom_editor.last_selection.faces.is_empty() || active_status_remaining(d).is_some()
+}
+
+/// Paints a tall ribbon switcher block matching SolidCraft's Workspace switcher (icon + bold
+/// truncated title + muted caption with dropdown chevron).
+#[allow(clippy::too_many_arguments)]
+fn draw_geom_switcher_button(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    icon: Icon,
+    name: &str,
+    caption: &str,
+    tip: &str,
+    is_primary: bool,
+    open: bool,
+    dark: bool,
+) -> egui::Response {
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let p = ui.painter();
+    if resp.hovered() || open {
+        p.rect_filled(rect, 0.0, theme::hover_fill(dark));
+    }
+    if is_primary {
+        let accent_bar = Rect::from_min_size(rect.left_top(), vec2(rect.width(), 3.0));
+        p.rect_filled(accent_bar, 0.0, theme::accent(dark));
+    }
+    p.vline(rect.right(), rect.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
+
+    let multiline = name.contains('\n');
+    let icon_cy = if multiline { rect.top() + 30.0 } else { rect.top() + 39.0 };
+    let icon_sz = if multiline { 24.0 } else { 26.0 };
+    let icon_rect = Rect::from_center_size(egui::pos2(rect.center().x, icon_cy), Vec2::splat(icon_sz));
+    let icon_col = if is_primary { theme::accent(dark) } else { theme::ink_primary(dark) };
+    icons::paint_duotone(p, icon_rect, icon, icon_col);
+
+    let name_room = (rect.width() - 10.0).max(20.0);
+    if multiline {
+        let mut lines = name.split('\n');
+        let l1 = lines.next().unwrap_or("");
+        let l2 = lines.next().unwrap_or("");
+        for (line, cy) in [(l1, rect.top() + 55.0), (l2, rect.top() + 69.0)] {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                line.to_string(),
+                theme::font_semibold(11.5),
+                theme::ink_primary(dark),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(name_room);
+            let g = p.layout_job(job);
+            p.galley(
+                egui::pos2(rect.center().x - g.size().x * 0.5, cy - g.size().y * 0.5),
+                g,
+                theme::ink_primary(dark),
+            );
+        }
+    } else {
+        let mut name_job = egui::text::LayoutJob::simple_singleline(
+            name.to_string(),
+            theme::font_semibold(12.5),
+            theme::ink_primary(dark),
+        );
+        name_job.wrap = egui::text::TextWrapping::truncate_at_width(name_room);
+        let name_g = p.layout_job(name_job);
+        p.galley(
+            egui::pos2(rect.center().x - name_g.size().x * 0.5, rect.top() + 69.0 - name_g.size().y * 0.5),
+            name_g,
+            theme::ink_primary(dark),
+        );
+    }
+
+    let cap_room = (rect.width() - 24.0).max(20.0);
+    let mut cap_job = egui::text::LayoutJob::simple_singleline(
+        caption.to_string(),
+        egui::FontId::proportional(11.0),
+        theme::ink_muted(dark),
+    );
+    cap_job.wrap = egui::text::TextWrapping::truncate_at_width(cap_room);
+    let cap_g = p.layout_job(cap_job);
+    let cap_x = rect.center().x - (cap_g.size().x + 12.0) * 0.5;
+    let cap_y = rect.top() + 89.0 - cap_g.size().y * 0.5;
+    let cap_w = cap_g.size().x;
+    p.galley(egui::pos2(cap_x, cap_y), cap_g, theme::ink_muted(dark));
+    let chev_rect = Rect::from_center_size(egui::pos2(cap_x + cap_w + 7.0, rect.top() + 89.5), Vec2::splat(10.0));
+    icons::paint(p, chev_rect, ic::CHEVRON_DOWN, theme::ink_muted(dark));
+
+    resp
+}
+
+fn draw_workspace_switcher_menu_contents(
+    ui: &mut egui::Ui,
+    d: &Doc,
+    dark: bool,
+    actions: &mut StageStripActions,
+) -> bool {
+    let mut close = false;
+    ui.set_min_width(276.0);
+    ui.set_max_width(320.0);
+    ui.label(RichText::new("Workspace").small().strong().color(theme::ink_muted(dark)));
+    ui.separator();
+    for (stage, icon, label, sub, desc, tabs) in [
+        (
+            GeomEditorStage::SketchCad,
+            ic::CUBE,
+            "Design",
+            GeomSubView::Cad,
+            "Parametric 3D CAD and sketching",
+            "Model · Surface · Assemble · Insert · Inspect",
+        ),
+        (
+            GeomEditorStage::AssemblyMaterials,
+            ic::SETTINGS,
+            "Physics Setup",
+            GeomSubView::Assembly,
+            "Materials, physics roles, CAD joints, simulation prep and model conversion",
+            "Assign · Mates · Prepare · Model · Exchange",
+        ),
+        (
+            GeomEditorStage::InterfacesRegions,
+            ic::LINK,
+            "Interfaces and Regions",
+            GeomSubView::Interfaces,
+            "Named boundary interfaces, geometry regions, and face/edge/point selection",
+            "Interfaces · Regions · View · Exchange",
+        ),
+        (
+            GeomEditorStage::MeshingInterfaces,
+            ic::MESH,
+            "Mesh",
+            GeomSubView::Mesh,
+            "Finite-element mesh generation, sizing, refinement, and quality diagnostics",
+            "Mesh · Check · Exchange",
+        ),
+    ] {
+        let sel = d.geom_editor.stage == stage;
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
+        let frame_resp = egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .corner_radius(theme::r_sm())
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let ic_col = if sel { theme::accent(dark) } else { theme::ink_secondary(dark) };
+                    icons::show(ui, icon, 18.0, ic_col);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::semibold(label).size(12.5).color(theme::ink_primary(dark)));
+                            if sel {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::Frame::new()
+                                        .fill(theme::accent(dark).gamma_multiply(0.22))
+                                        .corner_radius(3)
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Current").size(10.0).color(theme::accent(dark)));
+                                        });
+                                });
+                            }
+                        });
+                        ui.label(RichText::new(desc).size(11.0).color(theme::ink_secondary(dark)));
+                        ui.label(RichText::new(tabs).size(10.5).color(theme::ink_muted(dark)));
+                    });
+                });
+            });
+        let row_rect = frame_resp.response.rect;
+        let resp = ui
+            .interact(row_rect, ui.make_persistent_id(("ws_row", label)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let row_fill = if sel {
+            theme::accent(dark).gamma_multiply(if dark { 0.16 } else { 0.10 })
+        } else if resp.hovered() {
+            theme::hover_fill(dark)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if row_fill != Color32::TRANSPARENT {
+            ui.painter().set(
+                bg_idx,
+                egui::Shape::rect_filled(row_rect, egui::CornerRadius::same(theme::r_sm()), row_fill),
+            );
+        }
+        if resp.clicked() {
+            if !sel {
+                actions.switch_stage = Some((stage, sub));
+            }
+            close = true;
+        }
+    }
+    close
+}
+
+fn draw_part_switcher_popup(
+    ctx: &egui::Context,
+    id: egui::Id,
+    d: &Doc,
+    dark: bool,
+    state: &mut SwitcherPopupState,
+    actions: &mut StageStripActions,
+) {
+    if !state.open {
+        return;
+    }
+    let Some(anchor) = state.anchor else {
+        state.open = false;
+        return;
+    };
+    let mut should_close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let area_resp = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor.left_bottom())
+        .constrain(true)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(theme::popover_fill(dark))
+                .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
+                .corner_radius(theme::r_md())
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    if draw_doc_switcher_menu_contents(ui, d, dark, actions) {
+                        should_close = true;
+                    }
+                });
+        });
+    let cur_frame = ctx.cumulative_pass_nr();
+    if !should_close && cur_frame > state.opened_frame {
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| !area_resp.response.rect.contains(p) && !anchor.contains(p))
+        });
+        if clicked_outside {
+            should_close = true;
+        }
+    }
+    if should_close {
+        state.open = false;
+    }
+}
+
+/// Unified Geometry ribbon for Physics setup, Mesh, and legacy feature-based Design fallback:
+/// places the Workspace switcher and Part switcher in the exact same positions as SolidCraft's
+/// Design ribbon, followed by the stage's command groups.
+fn draw_geometry_ribbon(
+    ui: &mut egui::Ui,
+    d: &mut Doc,
+    inspector: InspectorPage,
+    ribbon_actions: Option<&mut Vec<RibbonAction>>,
+) -> StageStripActions {
+    let dark = ui.visuals().dark_mode;
+    let mut actions = StageStripActions::default();
+    let part_label = current_part_label(d);
+    let (ws_icon, ws_label) = match d.geom_editor.stage {
+        GeomEditorStage::SketchCad => (ic::CUBE, "Design"),
+        GeomEditorStage::AssemblyMaterials => (ic::SETTINGS, "Physics Setup"),
+        GeomEditorStage::InterfacesRegions => (ic::LINK, "Interfaces &\nRegions"),
+        GeomEditorStage::MeshingInterfaces => (ic::MESH, "Mesh"),
+    };
+
+    let ws_popup_id = egui::Id::unique(("omp_geom_ws_popup", d.id));
+    let part_popup_id = egui::Id::unique(("omp_geom_part_popup", d.id));
+    let mut ws_state = ui.ctx().data(|m| m.get_temp::<SwitcherPopupState>(ws_popup_id).unwrap_or_default());
+    let mut part_state = ui.ctx().data(|m| m.get_temp::<SwitcherPopupState>(part_popup_id).unwrap_or_default());
+
+    egui::Panel::top("omp_geom_ribbon")
+        .exact_size(GEOM_RIBBON_H)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(theme::panel_fill(dark)))
+        .show(ui, |ui| {
+            let full = ui.max_rect();
+            ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, theme::border_default(dark)));
+
+            let ws_rect = Rect::from_min_size(full.min, vec2(WS_SWITCHER_W, full.height() - 1.0));
+            let part_rect = Rect::from_min_size(egui::pos2(ws_rect.right(), full.top()), vec2(PART_SWITCHER_W, full.height() - 1.0));
+            let grp_rect = Rect::from_min_max(egui::pos2(part_rect.right(), full.top()), egui::pos2(full.right(), full.bottom() - 1.0));
+
+            let ws_resp = draw_geom_switcher_button(
+                ui,
+                egui::Id::unique(("omp_geom_ws_btn", d.id)),
+                ws_rect,
+                ws_icon,
+                ws_label,
+                "Workspace",
+                "Switch Geometry workspace (Design, Physics Setup, Interfaces and Regions, Mesh)",
+                true,
+                ws_state.open,
+                dark,
+            );
+            if ws_resp.clicked() {
+                ws_state.open = !ws_state.open;
+                ws_state.anchor = Some(ws_rect);
+                ws_state.opened_frame = ui.ctx().cumulative_pass_nr();
+                part_state.open = false;
+            }
+
+            let part_resp = draw_geom_switcher_button(
+                ui,
+                egui::Id::unique(("omp_geom_part_btn", d.id)),
+                part_rect,
+                ic::CUBE,
+                &part_label,
+                "Part",
+                "Switch active CAD document, geometry part, or import a file",
+                false,
+                part_state.open,
+                dark,
+            );
+            if part_resp.clicked() {
+                part_state.open = !part_state.open;
+                part_state.anchor = Some(part_rect);
+                part_state.opened_frame = ui.ctx().cumulative_pass_nr();
+                ws_state.open = false;
+            }
+
+            if let Some(r_acts) = ribbon_actions
+                && grp_rect.width() > 24.0
+            {
+                ribbon::draw_geometry_groups(ui, grp_rect, d, inspector, dark, r_acts);
+            }
+        });
+
+    // Workspace dropdown popup
+    if ws_state.open
+        && let Some(anchor) = ws_state.anchor
+    {
+        let mut should_close = ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let area_resp = egui::Area::new(ws_popup_id.with("area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor.left_bottom())
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(theme::popover_fill(dark))
+                    .stroke(Stroke::new(1.0, theme::popover_stroke(dark)))
+                    .corner_radius(theme::r_md())
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        if draw_workspace_switcher_menu_contents(ui, d, dark, &mut actions) {
+                            should_close = true;
+                        }
+                    });
+            });
+        let cur_frame = ui.ctx().cumulative_pass_nr();
+        if !should_close && cur_frame > ws_state.opened_frame {
+            let clicked_outside = ui.ctx().input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| !area_resp.response.rect.contains(p) && !anchor.contains(p))
+            });
+            if clicked_outside {
+                should_close = true;
+            }
+        }
+        if should_close {
+            ws_state.open = false;
+        }
+    }
+
+    draw_part_switcher_popup(ui.ctx(), part_popup_id.with("area"), d, dark, &mut part_state, &mut actions);
+    ui.ctx().data_mut(|m| {
+        m.insert_temp(ws_popup_id, ws_state);
+        m.insert_temp(part_popup_id, part_state);
+    });
+
+    actions
+}
+
+/// Transient ~30 px contextual strip shown ONLY when a face is selected (face quick actions) or
+/// a brief status message is displayed. Workspace and Part selection now live in the main ribbon.
+fn draw_contextual_strip_ui(ui: &mut egui::Ui, d: &mut Doc) -> StageStripActions {
     let dark = ui.visuals().dark_mode;
     let fill = theme::panel_alt_fill(dark);
     let border = theme::border_subtle(dark);
@@ -645,64 +1073,9 @@ fn draw_geometry_stage_strip_ui(ui: &mut egui::Ui, d: &mut Doc, show_ws_dropdown
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                if show_ws_dropdown {
-                    // ---- Left: Workspace dropdown (Design | Physics setup | Mesh) ----
-                    let cur_label = match d.geom_editor.stage {
-                        GeomEditorStage::SketchCad => "Design",
-                        GeomEditorStage::AssemblyMaterials => "Physics setup",
-                        GeomEditorStage::MeshingInterfaces => "Mesh",
-                    };
-                    ui.menu_button(
-                        (
-                            icons::atom_sized(ic::SLIDERS, 13.0),
-                            RichText::new(format!("{cur_label} ▾")).small().strong(),
-                        ),
-                        |ui| {
-                            ui.set_min_width(240.0);
-                            ui.label(RichText::new("Workspace").small().strong().color(theme::ink_muted(dark)));
-                            ui.separator();
-                            for (stage, label, sub, desc) in [
-                                (
-                                    GeomEditorStage::SketchCad,
-                                    "Design",
-                                    GeomSubView::Cad,
-                                    "Parametric 3D CAD and sketching",
-                                ),
-                                (
-                                    GeomEditorStage::AssemblyMaterials,
-                                    "Physics setup",
-                                    GeomSubView::Assembly,
-                                    "Materials, physics roles, joints, and model conversion",
-                                ),
-                                (
-                                    GeomEditorStage::MeshingInterfaces,
-                                    "Mesh",
-                                    GeomSubView::Mesh,
-                                    "Finite-element mesh generation and persistent interfaces",
-                                ),
-                            ] {
-                                let sel = d.geom_editor.stage == stage;
-                                let resp = ui.selectable_label(sel, RichText::new(label).strong()).on_hover_text(desc);
-                                if resp.clicked() {
-                                    if !sel {
-                                        actions.switch_stage = Some((stage, sub));
-                                    }
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
-
-                    ui.separator();
-                }
-
-                // ---- Center: Active Geometry / CAD document dropdown switcher ----
-                draw_doc_switcher(ui, d, dark, &mut actions);
-
-                // ---- What the last action did, for a few seconds ----
-                let cad_ui = &d.geom_editor.cad_ui;
-                let shown_for = std::time::Duration::from_secs(if cad_ui.status_is_err { 30 } else { 8 });
-                if let Some(left) = cad_ui.status_at.and_then(|t| shown_for.checked_sub(t.elapsed())) {
+                // Transient status message
+                if let Some(left) = active_status_remaining(d) {
+                    let cad_ui = &d.geom_editor.cad_ui;
                     let (icon, col) = if cad_ui.status_is_err {
                         (ic::WARNING, theme::warn(dark))
                     } else {
@@ -717,23 +1090,11 @@ fn draw_geometry_stage_strip_ui(ui: &mut egui::Ui, d: &mut Doc, show_ws_dropdown
                     ui.ctx().request_repaint_after(left);
                 }
 
-                // ---- Right: Contextual face quick actions ----
+                // Right: Contextual face quick actions
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if let Some((body_name, face_name)) = d.geom_editor.last_selection.faces.first().cloned() {
                         draw_face_quick_actions(ui, d, &body_name, &face_name, dark, &mut actions);
-                    } else if d.geom_editor.stage != GeomEditorStage::SketchCad {
-                        let preview_on = d.geom_editor.show_model_preview;
-                        if ui
-                            .add(
-                                egui::Button::selectable(preview_on, RichText::new("Model preview").small())
-                                    .frame_when_inactive(false),
-                            )
-                            .on_hover_text("Overlay the full 3D model preview alongside the active geometry")
-                            .clicked()
-                        {
-                            actions.toggle_model_preview = true;
-                        }
                     }
                 });
             });
@@ -863,189 +1224,135 @@ fn apply_stage_strip_actions(
     }
 }
 
-fn draw_geometry_stage_strip(
-    ui: &mut egui::Ui,
-    d: &mut Doc,
-    render_state: Option<&RenderState>,
-    out: &mut EditorOut,
-) {
-    let actions = draw_geometry_stage_strip_ui(ui, d, true);
-    apply_stage_strip_actions(ui.ctx(), d, render_state, actions, out);
-}
-
-fn draw_doc_switcher(
+fn draw_doc_switcher_menu_contents(
     ui: &mut egui::Ui,
     d: &Doc,
     dark: bool,
     actions: &mut StageStripActions,
-) {
+) -> bool {
     let active_cad_id = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project);
-    let current_label = if d.geom_editor.view_target == GeomViewTarget::Assembly
-        && let Some(a) = d.project.assemblies.get(d.geom_editor.cad.selected_asm)
-    {
-        format!("Assembly: {}", a.name)
-    } else if d.geom_editor.stage == GeomEditorStage::MeshingInterfaces
-        && let Some(aid) = d.geom_editor.selected_asset
-        && let Some(g) = d.project.geometry(aid)
-    {
-        g.name.clone()
-    } else if let Some(ref doc_id) = active_cad_id
-        && let Some(doc) = d.project.cad_document(doc_id)
-        && (d.geom_editor.embedded_doc_id.as_deref() == Some(doc_id.as_str())
-            || d.geom_editor.selected_asset.is_none()
-            || d.geom_editor
-                .selected_asset
-                .and_then(|id| d.project.geometry(id))
-                .is_some_and(|g| g.cad_source.is_some()))
-    {
-        doc.name.clone()
-    } else if let Some(aid) = d.geom_editor.selected_asset
-        && let Some(g) = d.project.geometry(aid)
-    {
-        g.name.clone()
+    let mut close = false;
+
+    ui.set_min_width(250.0);
+    ui.set_max_width(320.0);
+
+    // 1. Native SolidCraft CAD documents (sorted alphabetically)
+    let mut cad_docs: Vec<(String, String)> =
+        d.project.cad_documents.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+    cad_docs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+
+    ui.label(RichText::new("CAD documents").small().strong().color(theme::ink_muted(dark)));
+    if cad_docs.is_empty() {
+        ui.label(RichText::new("None yet").small().weak());
     } else {
-        "New design".to_string()
+        for (id, name) in &cad_docs {
+            let sel = active_cad_id.as_deref() == Some(id.as_str())
+                && d.geom_editor.view_target == GeomViewTarget::Asset;
+            if ui.selectable_label(sel, name).clicked() {
+                actions.switch_doc = Some(id.clone());
+                close = true;
+            }
+        }
+    }
+
+    // 2. Geometries of the designs that have several; the only one of a design comes with the design
+    let shows = |doc: &str| {
+        d.project.geometries.iter().filter(|g| g.cad_source.as_ref().is_some_and(|s| s.doc_id == doc)).count()
     };
+    let mut cad_assets: Vec<(u32, String, GeomDim)> = d
+        .project
+        .geometries
+        .iter()
+        .filter(|g| g.cad_source.as_ref().is_some_and(|s| shows(&s.doc_id) > 1))
+        .map(|g| (g.id, g.name.clone(), g.dim))
+        .collect();
+    cad_assets.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+    if !cad_assets.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("From CAD").small().strong().color(theme::ink_muted(dark)));
+        for (aid, name, dim) in &cad_assets {
+            let (tag, col) = theme::dim_badge(*dim, dark);
+            let sel = d.geom_editor.selected_asset == Some(*aid)
+                && d.geom_editor.view_target == GeomViewTarget::Asset;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tag).monospace().small().color(col));
+                if ui.selectable_label(sel, name).clicked() {
+                    actions.select_asset = Some(*aid);
+                    close = true;
+                }
+            });
+        }
+    }
 
-    let mut action_switch_doc: Option<String> = None;
-    let mut action_select_asset: Option<u32> = None;
-    let mut action_convert_asset: Option<u32> = None;
-    let mut action_select_asm: Option<usize> = None;
-    let mut action_new_doc = false;
-    let mut action_import_step = false;
-    let mut action_import_file = false;
-
-    ui.menu_button(
-        (icons::atom_sized(ic::CUBE, 13.0), RichText::new(format!("{current_label} ▾")).small().strong()),
-        |ui| {
-            ui.set_min_width(250.0);
-            ui.set_max_width(320.0);
-
-            // 1. Native SolidCraft CAD documents (sorted alphabetically)
-            let mut cad_docs: Vec<(String, String)> =
-                d.project.cad_documents.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
-            cad_docs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
-
-            ui.label(RichText::new("CAD documents").small().strong().color(theme::ink_muted(dark)));
-            if cad_docs.is_empty() {
-                ui.label(RichText::new("None yet").small().weak());
-            } else {
-                for (id, name) in &cad_docs {
-                    let sel = active_cad_id.as_deref() == Some(id.as_str())
-                        && d.geom_editor.view_target == GeomViewTarget::Asset;
-                    if ui.selectable_label(sel, name).clicked() {
-                        action_switch_doc = Some(id.clone());
-                        ui.close();
+    // 3. Legacy GeometryAssets without cad_source (with inline Convert to CAD button!)
+    let mut legacy_assets: Vec<(u32, String, GeomDim)> = d
+        .project
+        .geometries
+        .iter()
+        .filter(|g| g.cad_source.is_none())
+        .map(|g| (g.id, g.name.clone(), g.dim))
+        .collect();
+    legacy_assets.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+    if !legacy_assets.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("Geometries made from features").small().strong().color(theme::ink_muted(dark)));
+        for (aid, name, dim) in &legacy_assets {
+            let (tag, col) = theme::dim_badge(*dim, dark);
+            let sel = d.geom_editor.selected_asset == Some(*aid)
+                && d.geom_editor.embedded_doc_id.is_none()
+                && d.geom_editor.view_target == GeomViewTarget::Asset;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tag).monospace().small().color(col));
+                if ui.selectable_label(sel, name).clicked() {
+                    actions.select_asset = Some(*aid);
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(*dim != GeomDim::D1, egui::Button::new("Edit in CAD").small())
+                        .on_hover_text("Turn the features of this geometry into a CAD design. The model keeps using the same geometry.")
+                        .clicked()
+                    {
+                        actions.convert_asset = Some(*aid);
+                        close = true;
                     }
-                }
-            }
+                });
+            });
+        }
+    }
 
-            // 2. Geometries of the designs that have several; the only one of a design comes with the design
-            let shows = |doc: &str| {
-                d.project.geometries.iter().filter(|g| g.cad_source.as_ref().is_some_and(|s| s.doc_id == doc)).count()
-            };
-            let mut cad_assets: Vec<(u32, String, GeomDim)> = d
-                .project
-                .geometries
-                .iter()
-                .filter(|g| g.cad_source.as_ref().is_some_and(|s| shows(&s.doc_id) > 1))
-                .map(|g| (g.id, g.name.clone(), g.dim))
-                .collect();
-            cad_assets.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
-            if !cad_assets.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("From CAD").small().strong().color(theme::ink_muted(dark)));
-                for (aid, name, dim) in &cad_assets {
-                    let (tag, col) = theme::dim_badge(*dim, dark);
-                    let sel = d.geom_editor.selected_asset == Some(*aid)
-                        && d.geom_editor.view_target == GeomViewTarget::Asset;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tag).monospace().small().color(col));
-                        if ui.selectable_label(sel, name).clicked() {
-                            action_select_asset = Some(*aid);
-                            ui.close();
-                        }
-                    });
-                }
+    // 4. Legacy AssemblyAssets if any
+    if !d.project.assemblies.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("Imported assemblies").small().strong().color(theme::ink_muted(dark)));
+        for (i, asm) in d.project.assemblies.iter().enumerate() {
+            let sel = d.geom_editor.view_target == GeomViewTarget::Assembly && d.geom_editor.cad.selected_asm == i;
+            if ui.selectable_label(sel, &asm.name).clicked() {
+                actions.select_asm = Some(i);
+                close = true;
             }
+        }
+    }
 
-            // 3. Legacy GeometryAssets without cad_source (with inline Convert to CAD button!)
-            let mut legacy_assets: Vec<(u32, String, GeomDim)> = d
-                .project
-                .geometries
-                .iter()
-                .filter(|g| g.cad_source.is_none())
-                .map(|g| (g.id, g.name.clone(), g.dim))
-                .collect();
-            legacy_assets.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
-            if !legacy_assets.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Geometries made from features").small().strong().color(theme::ink_muted(dark)));
-                for (aid, name, dim) in &legacy_assets {
-                    let (tag, col) = theme::dim_badge(*dim, dark);
-                    let sel = d.geom_editor.selected_asset == Some(*aid)
-                        && d.geom_editor.embedded_doc_id.is_none()
-                        && d.geom_editor.view_target == GeomViewTarget::Asset;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tag).monospace().small().color(col));
-                        if ui.selectable_label(sel, name).clicked() {
-                            action_select_asset = Some(*aid);
-                            ui.close();
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(*dim != GeomDim::D1, egui::Button::new("Edit in CAD").small())
-                                .on_hover_text("Turn the features of this geometry into a CAD design. The model keeps using the same geometry.")
-                                .clicked()
-                            {
-                                action_convert_asset = Some(*aid);
-                                ui.close();
-                            }
-                        });
-                    });
-                }
-            }
+    ui.separator();
+    if ui.add(icons::button(ic::PLUS, "New CAD document")).clicked() {
+        actions.new_doc = true;
+        close = true;
+    }
+    if ui.add(icons::button(ic::IMPORT, "Import CAD file…")).clicked() {
+        actions.import_step = true;
+        close = true;
+    }
+    if ui
+        .add(icons::button(ic::IMPORT, "Import as geometry…"))
+        .on_hover_text("A geometry without a CAD design: BREP, STL, OBJ, Gmsh .msh, Abaqus .inp, Nastran .bdf or CSV points")
+        .clicked()
+    {
+        actions.import_file = true;
+        close = true;
+    }
 
-            // 4. Legacy AssemblyAssets if any
-            if !d.project.assemblies.is_empty() {
-                ui.separator();
-                ui.label(RichText::new("Imported assemblies").small().strong().color(theme::ink_muted(dark)));
-                for (i, asm) in d.project.assemblies.iter().enumerate() {
-                    let sel = d.geom_editor.view_target == GeomViewTarget::Assembly && d.geom_editor.cad.selected_asm == i;
-                    if ui.selectable_label(sel, &asm.name).clicked() {
-                        action_select_asm = Some(i);
-                        ui.close();
-                    }
-                }
-            }
-
-            ui.separator();
-            if ui.add(icons::button(ic::PLUS, "New CAD document")).clicked() {
-                action_new_doc = true;
-                ui.close();
-            }
-            if ui.add(icons::button(ic::IMPORT, "Import CAD file…")).clicked() {
-                action_import_step = true;
-                ui.close();
-            }
-            if ui
-                .add(icons::button(ic::IMPORT, "Import as geometry…"))
-                .on_hover_text("A geometry without a CAD design: BREP, STL, OBJ, Gmsh .msh, Abaqus .inp, Nastran .bdf or CSV points")
-                .clicked()
-            {
-                action_import_file = true;
-                ui.close();
-            }
-        },
-    );
-
-    actions.switch_doc = action_switch_doc;
-    actions.select_asset = action_select_asset;
-    actions.convert_asset = action_convert_asset;
-    actions.select_asm = action_select_asm;
-    actions.new_doc = action_new_doc;
-    actions.import_step = action_import_step;
-    actions.import_file = action_import_file;
+    close
 }
 
 /// Contextual quick actions shown at the right end of the Geometry stage strip whenever
@@ -1109,6 +1416,8 @@ fn editor_contents_impl(
     d: &mut Doc,
     render_state: Option<&RenderState>,
     embedded: bool,
+    inspector: InspectorPage,
+    ribbon_actions: Option<&mut Vec<RibbonAction>>,
 ) -> EditorOut {
     let dark = ui.visuals().dark_mode;
     if d.geom_editor.last_synced_dark != Some(dark) {
@@ -1193,20 +1502,44 @@ fn editor_contents_impl(
 
     // ---- STAGE 1: Design (Native embedded SolidCraft SolveApp or software/empty fallback) ----
     if d.geom_editor.stage == GeomEditorStage::SketchCad && !is_legacy_design {
-        // Place the Geometry stage/part strip underneath SolidCraft's CAD ribbon when live CAD is
-        // active, or directly underneath OMP's main ribbon / detached titlebar in fallback views.
-        let mut strip_actions = StageStripActions::default();
-        let show_strip_ws_dropdown = !cad_workspace::uses_embedded_cad_ribbon(d, render_state.is_some());
-        let (rendered, requested_stage) = cad_workspace::show_design_viewport(
+        let uses_sc_ribbon = cad_workspace::uses_embedded_cad_ribbon(d, render_state.is_some());
+        let mut strip_actions = if !uses_sc_ribbon {
+            draw_geometry_ribbon(ui, d, inspector, ribbon_actions)
+        } else {
+            StageStripActions::default()
+        };
+        let part_popup_id = egui::Id::unique(("omp_geom_design_part_popup", d.id));
+        let mut part_state = ui.ctx().data(|m| m.get_temp::<SwitcherPopupState>(part_popup_id).unwrap_or_default());
+        let part_label = current_part_label(d);
+        let sub_h = if needs_contextual_strip(d) { GEOM_STAGE_STRIP_H } else { 0.0 };
+        let (rendered, requested_stage, part_click) = cad_workspace::show_design_viewport(
             ui,
             d,
             render_state,
-            GEOM_STAGE_STRIP_H,
+            &part_label,
+            part_state.open,
+            sub_h,
             |ui, d| {
-                strip_actions = draw_geometry_stage_strip_ui(ui, d, show_strip_ws_dropdown);
+                let ctx_acts = draw_contextual_strip_ui(ui, d);
+                if ctx_acts.refine_face.is_some() {
+                    strip_actions.refine_face = ctx_acts.refine_face;
+                }
+                if ctx_acts.assign_material.is_some() {
+                    strip_actions.assign_material = ctx_acts.assign_material;
+                }
+                if ctx_acts.create_interface.is_some() {
+                    strip_actions.create_interface = ctx_acts.create_interface;
+                }
             },
             &mut out,
         );
+        if let Some(anchor) = part_click {
+            part_state.open = !part_state.open;
+            part_state.anchor = Some(anchor);
+            part_state.opened_frame = ui.ctx().cumulative_pass_nr();
+        }
+        draw_part_switcher_popup(ui.ctx(), part_popup_id.with("area"), d, dark, &mut part_state, &mut strip_actions);
+        ui.ctx().data_mut(|m| m.insert_temp(part_popup_id, part_state));
         if let Some(req) = requested_stage {
             strip_actions.switch_stage = Some(req);
         }
@@ -1219,14 +1552,14 @@ fn editor_contents_impl(
                         ui,
                         ic::CUBE,
                         "Imported assembly model",
-                        "Switch to Physics setup to configure materials and joints, or create a new CAD document above.",
+                        "Switch to Physics setup to configure materials and joints, or create a new CAD document from the Part switcher.",
                     );
                 } else {
                     viewkit::empty_state(
                         ui,
                         ic::CUBE,
                         "No CAD document yet",
-                        "Choose 'New CAD document' or 'Import CAD file…' in the menu above.",
+                        "Choose 'New CAD document' or 'Import CAD file…' from the Part switcher above.",
                     );
                 }
             });
@@ -1237,13 +1570,42 @@ fn editor_contents_impl(
         return out;
     }
 
-    // Compact Geometry stage strip (~30 px) directly underneath OMP's main ribbon (or detached
-    // titlebar) for Physics setup, Mesh, and legacy feature-based Design preview.
-    draw_geometry_stage_strip(ui, d, render_state, &mut out);
+    // Unified Geometry ribbon (Workspace | Part | stage tools) for Physics setup, Mesh, and
+    // legacy feature-based Design preview — matching Design's ribbon position and switchers.
+    let mut ribbon_stage_actions = draw_geometry_ribbon(ui, d, inspector, ribbon_actions);
+    if needs_contextual_strip(d) {
+        let ctx_acts = draw_contextual_strip_ui(ui, d);
+        if ctx_acts.refine_face.is_some() {
+            ribbon_stage_actions.refine_face = ctx_acts.refine_face;
+        }
+        if ctx_acts.assign_material.is_some() {
+            ribbon_stage_actions.assign_material = ctx_acts.assign_material;
+        }
+        if ctx_acts.create_interface.is_some() {
+            ribbon_stage_actions.create_interface = ctx_acts.create_interface;
+        }
+    }
+    apply_stage_strip_actions(ui.ctx(), d, render_state, ribbon_stage_actions, &mut out);
 
-    // Ensure synced GeometryAsset exists when entering Mesh stage for a CadDocument
-    if d.geom_editor.stage == GeomEditorStage::MeshingInterfaces
-        && d.geom_editor.selected_asset.is_none()
+    // Keep step aligned with the active dedicated stage
+    match d.geom_editor.stage {
+        GeomEditorStage::InterfacesRegions => {
+            d.geom_editor.step = GeomStep::Setup;
+            d.geom_editor.node_edit = false;
+            d.geom_editor.last_brush_pt = None;
+        }
+        GeomEditorStage::MeshingInterfaces => {
+            d.geom_editor.step = GeomStep::Meshing;
+            d.geom_editor.pick_mode = GeomPickMode::None;
+        }
+        GeomEditorStage::SketchCad | GeomEditorStage::AssemblyMaterials => {}
+    }
+
+    // Ensure synced GeometryAsset exists when entering Interfaces & Regions or Mesh stage for a CadDocument
+    if matches!(
+        d.geom_editor.stage,
+        GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces
+    ) && d.geom_editor.selected_asset.is_none()
         && let Some(doc_id) = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project)
     {
         let Doc { project, geom_editor, .. } = d;
@@ -1322,8 +1684,7 @@ fn editor_contents_impl(
             None
         };
 
-        let want_mesh = d.geom_editor.stage == GeomEditorStage::MeshingInterfaces
-            && (d.geom_editor.step == GeomStep::Meshing || d.geom_editor.node_edit);
+        let want_mesh = d.geom_editor.stage == GeomEditorStage::MeshingInterfaces;
         let mesh_res = if want_mesh && (!asset.features.is_empty() || asset.cad_source.is_some()) {
             poll_or_start_mesh(ui.ctx(), &mut d.geom_editor, asset, &d.project.geometries, &env, &mesh_key)
         } else {
@@ -1370,7 +1731,9 @@ fn editor_contents_impl(
     let mut actions: Vec<InspectorAction> = Vec::new();
     let show_right_inspector = match d.geom_editor.stage {
         GeomEditorStage::SketchCad => d.geom_editor.cad_feature_inspector_open && asset_opt.is_some(),
-        GeomEditorStage::AssemblyMaterials | GeomEditorStage::MeshingInterfaces => true,
+        GeomEditorStage::AssemblyMaterials
+        | GeomEditorStage::InterfacesRegions
+        | GeomEditorStage::MeshingInterfaces => true,
     };
 
     if show_right_inspector {
@@ -1426,7 +1789,7 @@ fn editor_contents_impl(
                         });
                 }
                 GeomEditorStage::AssemblyMaterials => {
-                    viewkit::section_header(ui, "Physics setup", None);
+                    viewkit::section_header(ui, "Physics Setup", None);
                     if d.geom_editor.view_target != GeomViewTarget::Assembly
                         && cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project).is_some()
                     {
@@ -1439,9 +1802,51 @@ fn editor_contents_impl(
                             assembly_inspector_contents(ui, d, &mut out);
                         });
                 }
+                GeomEditorStage::InterfacesRegions => {
+                    let badge = asset_opt.as_ref().map(|a| theme::dim_badge(a.dim, dark).0);
+                    viewkit::section_header(ui, "Interfaces and Regions", badge);
+                    egui::ScrollArea::vertical()
+                        .id_salt(if embedded {
+                            "omp_iface_inspector_scroll_emb"
+                        } else {
+                            "omp_iface_inspector_scroll"
+                        })
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(ref mut asset) = asset_opt {
+                                let consumer_names: Vec<String> =
+                                    consumers.iter().map(|(_, _, n, _)| n.clone()).collect();
+                                let (dc, rens) = interfaces_regions_inspector_contents(
+                                    ui,
+                                    asset,
+                                    &mut d.geom_editor,
+                                    &consumer_names,
+                                    &eval_res,
+                                );
+                                out.discrete_commit |= dc;
+                                out.renames.extend(rens);
+                                ui.separator();
+                                let (ch_u, dc_u, sel_c) =
+                                    used_by_and_bind_ui(ui, &mut d.project, &mut d.geom_editor, asset.id);
+                                out.changed |= ch_u;
+                                out.discrete_commit |= dc_u;
+                                if out.select_comp.is_none() {
+                                    out.select_comp = sel_c;
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(
+                                        "No geometry asset selected. Create a CAD document in Design or import a geometry/mesh file.",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        });
+                }
                 GeomEditorStage::MeshingInterfaces => {
                     let badge = asset_opt.as_ref().map(|a| theme::dim_badge(a.dim, dark).0);
-                    viewkit::section_header(ui, "Mesh and interfaces", badge);
+                    viewkit::section_header(ui, "Mesh", badge);
                     egui::ScrollArea::vertical()
                         .id_salt(if embedded { "omp_mesh_inspector_scroll_emb" } else { "omp_mesh_inspector_scroll" })
                         .auto_shrink([false, false])
@@ -1471,21 +1876,17 @@ fn editor_contents_impl(
                                     });
                                     ui.separator();
                                 }
-                                let consumer_names: Vec<String> =
-                                    consumers.iter().map(|(_, _, n, _)| n.clone()).collect();
-                                let (dc, rens) = mesh_interfaces_inspector_contents(
+                                let dc = mesh_inspector_contents(
                                     ui,
                                     asset,
                                     &d.project.geometries,
                                     &mut d.geom_editor,
                                     &env,
                                     needs_mesh,
-                                    &consumer_names,
                                     &eval_res,
                                     &mesh_res,
                                 );
                                 out.discrete_commit |= dc;
-                                out.renames.extend(rens);
                                 ui.separator();
                                 let (ch_u, dc_u, sel_c) =
                                     used_by_and_bind_ui(ui, &mut d.project, &mut d.geom_editor, asset.id);

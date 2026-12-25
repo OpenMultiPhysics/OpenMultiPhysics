@@ -806,6 +806,7 @@ impl OmpApp {
                 "cad" | "design" => doc.geom_sub = ribbon::GeomSubView::Cad,
                 "sketch" => doc.geom_sub = ribbon::GeomSubView::Sketch,
                 "assembly" | "physics" | "physics_setup" => doc.geom_sub = ribbon::GeomSubView::Assembly,
+                "interfaces" | "regions" | "interfaces_regions" => doc.geom_sub = ribbon::GeomSubView::Interfaces,
                 "mesh" => doc.geom_sub = ribbon::GeomSubView::Mesh,
                 "map" => doc.model_sub = ribbon::ModelSubView::Map,
                 "split" => doc.model_sub = ribbon::ModelSubView::Split,
@@ -1068,6 +1069,7 @@ impl OmpApp {
                     d.geom_editor.stage = match sub {
                         GeomSubView::Cad | GeomSubView::Sketch => geom_editor::GeomEditorStage::SketchCad,
                         GeomSubView::Assembly => geom_editor::GeomEditorStage::AssemblyMaterials,
+                        GeomSubView::Interfaces => geom_editor::GeomEditorStage::InterfacesRegions,
                         GeomSubView::Mesh => geom_editor::GeomEditorStage::MeshingInterfaces,
                     };
                 }
@@ -1335,9 +1337,12 @@ impl OmpApp {
                     } else if cmd.starts_with("sketch.") {
                         d.geom_sub = GeomSubView::Sketch;
                         d.geom_editor.stage = geom_editor::GeomEditorStage::SketchCad;
-                    } else if cmd.starts_with("asm.") {
+                    } else if cmd.starts_with("asm.") || cmd.starts_with("prep.") {
                         d.geom_sub = GeomSubView::Assembly;
                         d.geom_editor.stage = geom_editor::GeomEditorStage::AssemblyMaterials;
+                    } else if cmd == "mesh.add_interface" || cmd.starts_with("mesh.pick.") || cmd == "mesh.region" {
+                        d.geom_sub = GeomSubView::Interfaces;
+                        d.geom_editor.stage = geom_editor::GeomEditorStage::InterfacesRegions;
                     } else if cmd.starts_with("mesh.") {
                         d.geom_sub = GeomSubView::Mesh;
                         d.geom_editor.stage = geom_editor::GeomEditorStage::MeshingInterfaces;
@@ -1358,12 +1363,19 @@ impl OmpApp {
                 RibbonAction::AddGeomInterface => {
                     let d = &mut self.docs[self.active];
                     d.set_workspace(Workspace::Geometry);
-                    d.geom_sub = GeomSubView::Mesh;
-                    d.geom_editor.stage = geom_editor::GeomEditorStage::MeshingInterfaces;
+                    d.geom_sub = GeomSubView::Interfaces;
+                    d.geom_editor.stage = geom_editor::GeomEditorStage::InterfacesRegions;
                     ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_cad_cmd"), "mesh.add_interface".to_string()));
                 }
                 RibbonAction::AddGeomToMap => {
                     self.docs[self.active].set_workspace(Workspace::Model);
+                }
+                RibbonAction::ToggleGeomModelPreview => {
+                    let d = &mut self.docs[self.active];
+                    d.geom_editor.show_model_preview = !d.geom_editor.show_model_preview;
+                    if d.geom_editor.show_model_preview {
+                        d.ensure_preview();
+                    }
                 }
                 RibbonAction::ToggleResultFilter(filter) => {
                     let d = &mut self.docs[self.active];
@@ -3038,6 +3050,8 @@ impl OmpApp {
         let ev = d.preview_view.show(ui, &p.visuals, &p.snap, &o);
         if let Some(c) = ev.clicked {
             d.canvas.selected = Some(Selection::Comp(c));
+            d.canvas.props_open = true;
+            d.canvas.props_clicked = true;
         }
     }
 
@@ -4853,7 +4867,15 @@ impl eframe::App for OmpApp {
                 d.sync_workspace_from_view();
                 let nerr_msgs = d.messages.iter().filter(|m| m.0).count();
                 if self.msgs_seen.0 == d.id {
-                    if d.canvas.selected.is_some() && d.canvas.selected != self.msgs_seen.2 && !d.canvas.props_decided {
+                    if d.canvas.props_clicked {
+                        d.canvas.props_clicked = false;
+                        d.canvas.props_open = true;
+                        self.inspector = ribbon::InspectorPage::Selection;
+                        self.lib_open = false;
+                    } else if d.canvas.selected.is_some()
+                        && d.canvas.selected != self.msgs_seen.2
+                        && !d.canvas.props_decided
+                    {
                         d.canvas.props_open = true;
                         self.inspector = ribbon::InspectorPage::Selection;
                         self.lib_open = false;
@@ -4976,6 +4998,12 @@ impl eframe::App for OmpApp {
                     *inspector = ribbon::InspectorPage::ModelInfo;
                     *lib_open = false;
                 }
+                if d.canvas.props_clicked {
+                    d.canvas.props_clicked = false;
+                    d.canvas.props_open = true;
+                    *inspector = ribbon::InspectorPage::Selection;
+                    *lib_open = false;
+                }
             }
             // Compute unobstructed free canvas rectangle for camera/map fitting.
             let insp_active = *lib_open
@@ -5027,7 +5055,7 @@ impl eframe::App for OmpApp {
             }
             match d.workspace {
                 ribbon::Workspace::Geometry => {
-                    geom_editor::show_embedded(ui, d, render_state.as_ref());
+                    geom_editor::show_embedded(ui, d, render_state.as_ref(), *inspector, &mut ribbon_actions);
                 }
                 ribbon::Workspace::Model => {
                     if *inspector == ribbon::InspectorPage::Assistant {
@@ -5157,32 +5185,14 @@ impl eframe::App for OmpApp {
                                     if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
                                         d.touch();
                                     }
-                                    let map_rect = d.canvas.last_rect;
-                                    if map_rect.is_positive() && map_rect.width() >= 220.0 && map_rect.height() >= 140.0 {
-                                        let nav_w = if d.canvas.nav_open { 188.0 } else { 116.0 };
-                                        let est_h = if d.canvas.nav_open {
-                                            (map_rect.height() * 0.22).clamp(64.0, 124.0) + 46.0
-                                        } else {
-                                            34.0
-                                        };
-                                        let anchor = egui::pos2(
-                                            (map_rect.right() - nav_w - 14.0).max(map_rect.left() + 8.0),
-                                            (map_rect.bottom() - est_h - 46.0).max(map_rect.top() + 8.0),
-                                        );
-                                        let q = d.canvas.search.trim().to_lowercase();
-                                        let _ = model_tree::show_navigator(
-                                            ui.ctx(),
-                                            d.id,
-                                            &mut d.canvas,
-                                            &d.project,
-                                            &issues,
-                                            map_rect,
-                                            anchor,
-                                            nav_w,
-                                            &q,
-                                        );
-                                    }
                                 }
+                            }
+                            if d.canvas.props_clicked {
+                                d.canvas.props_clicked = false;
+                                d.canvas.props_open = true;
+                                *inspector = ribbon::InspectorPage::Selection;
+                                *lib_open = false;
+                                ui.ctx().request_repaint();
                             }
                         });
                 }

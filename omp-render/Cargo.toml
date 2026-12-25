@@ -12,7 +12,7 @@ omp-cad = { path = "../cad" }
 solidcraft-embed = { path = "../solidcraft/crates/omp-embed" }
 wbm = { path = "../wbm", default-features = false }
 libloading = "0.8"
-ureq = { workspace = true, features = ["json"] }
+ureq.workspace = true
 sha2.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
@@ -25,8 +25,6 @@ image = { workspace = true, features = ["png", "jpeg", "hdr"] }
 rayon.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-flate2.workspace = true
-faer.workspace = true
 
 [lints]
 workspace = true

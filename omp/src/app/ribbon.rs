@@ -73,6 +73,7 @@ pub enum GeomSubView {
     Cad,
     Sketch,
     Assembly,
+    Interfaces,
     Mesh,
 }
 
@@ -188,6 +189,7 @@ pub enum RibbonAction {
     GenerateMesh,
     AddGeomInterface,
     AddGeomToMap,
+    ToggleGeomModelPreview,
     // Results 3D filters & plot actions
     ToggleResultFilter(&'static str),
     TogglePlotFft,
@@ -472,7 +474,42 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                     ),
                     RGroup::new(
                         "Model",
-                        vec![RItem::large(ic::MAP, "Model\nmap", "Switch to the Model workspace", RibbonAction::AddGeomToMap)],
+                        vec![
+                            RItem::large(ic::MAP, "Model\nmap", "Switch to the Model workspace", RibbonAction::AddGeomToMap),
+                            RItem::small(ic::EYE, "Model preview", "Overlay the full 3D model preview alongside the active geometry", RibbonAction::ToggleGeomModelPreview)
+                                .sel(d.geom_editor.show_model_preview),
+                        ],
+                    ),
+                    exchange_group,
+                ],
+                GeomSubView::Interfaces => vec![
+                    RGroup::new(
+                        "Interfaces",
+                        vec![
+                            RItem::large(ic::LINK, "Add\ninterface", "Create named face/edge/node interface for model map", RibbonAction::AddGeomInterface),
+                            RItem::small(vi::TARGET, "Pick faces", "Select boundary faces", RibbonAction::CadCommand("mesh.pick.faces"))
+                                .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickFace),
+                            RItem::small(ic::EDIT, "Pick edges", "Select boundary edges", RibbonAction::CadCommand("mesh.pick.edges"))
+                                .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickEdge),
+                            RItem::small(ic::DOT, "Pick points", "Select vertices or node points", RibbonAction::CadCommand("mesh.pick.points"))
+                                .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickPoint),
+                        ],
+                    ),
+                    RGroup::new(
+                        "Regions",
+                        vec![
+                            RItem::large(ic::CUBE, "Region", "Partition geometry into material/excitation regions", RibbonAction::CadCommand("mesh.region")),
+                            RItem::large(ic::BRUSH, "Material", "Assign material to geometry regions", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                        ],
+                    ),
+                    RGroup::new(
+                        "View",
+                        vec![
+                            RItem::small(ic::EYE, "Model preview", "Overlay the full 3D model preview alongside the active geometry", RibbonAction::ToggleGeomModelPreview)
+                                .sel(d.geom_editor.show_model_preview),
+                            RItem::small(vi::SECTION, "Mesh edges", "Toggle boundary edge overlay", RibbonAction::CadCommand("inspect.section"))
+                                .sel(d.geom_editor.show_edges),
+                        ],
                     ),
                     exchange_group,
                 ],
@@ -487,26 +524,14 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         ],
                     ),
                     RGroup::new(
-                        "Interfaces",
-                        vec![
-                            RItem::large(ic::LINK, "Add\ninterface", "Create named face/edge/node interface for model map", RibbonAction::AddGeomInterface),
-                            RItem::small(vi::TARGET, "Pick faces", "Select boundary faces", RibbonAction::CadCommand("mesh.pick.faces")),
-                            RItem::small(ic::EDIT, "Pick edges", "Select boundary edges", RibbonAction::CadCommand("mesh.pick.edges")),
-                            RItem::small(ic::DOT, "Pick points", "Select vertices or node points", RibbonAction::CadCommand("mesh.pick.points")),
-                        ],
-                    ),
-                    RGroup::new(
-                        "Regions",
-                        vec![
-                            RItem::large(ic::CUBE, "Region", "Partition mesh into material/excitation regions", RibbonAction::CadCommand("mesh.region")),
-                            RItem::large(ic::BRUSH, "Material", "Assign material to mesh regions", RibbonAction::OpenSheet(ActiveSheet::Materials)),
-                        ],
-                    ),
-                    RGroup::new(
                         "Check",
                         vec![
-                            RItem::small(ic::WARNING, "Bad elements", "Highlight skewed or inverted elements", RibbonAction::CadCommand("mesh.check")),
-                            RItem::small(vi::SECTION, "Mesh edges", "Toggle boundary edge overlay", RibbonAction::CadCommand("inspect.section")),
+                            RItem::small(ic::WARNING, "Bad elements", "Highlight skewed or inverted elements", RibbonAction::CadCommand("mesh.check"))
+                                .sel(d.geom_editor.show_bad_elements),
+                            RItem::small(vi::SECTION, "Mesh edges", "Toggle boundary edge overlay", RibbonAction::CadCommand("inspect.section"))
+                                .sel(d.geom_editor.show_edges),
+                            RItem::small(ic::EYE, "Model preview", "Overlay the full 3D model preview alongside the active geometry", RibbonAction::ToggleGeomModelPreview)
+                                .sel(d.geom_editor.show_model_preview),
                         ],
                     ),
                     exchange_group,
@@ -874,21 +899,34 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
     }
 }
 
+/// Renders the Geometry workspace command groups inside `rect` (used beside the unified
+/// Geometry Workspace and Part switcher buttons in Physics setup, Mesh, and fallback Design).
+pub fn draw_geometry_groups(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    d: &Doc,
+    inspector: InspectorPage,
+    dark: bool,
+    actions: &mut Vec<RibbonAction>,
+) {
+    let groups = build_groups(d, inspector, dark);
+    draw_groups_row(ui, rect, d, &groups, false, dark, actions);
+}
+
 /// Renders the three-part workflow ribbon (Study type block | Tabs + Groups | Run group).
 pub fn show_ribbon(
     ui: &mut egui::Ui,
     d: &Doc,
     inspector: InspectorPage,
-    has_wgpu: bool,
+    _has_wgpu: bool,
     actions: &mut Vec<RibbonAction>,
 ) {
     let dark = ui.visuals().dark_mode;
     let prefs = theme::prefs();
-    // Hybrid ribbon: when Geometry Design renders the live embedded CAD ribbon, collapse OMP's
-    // command-groups row so the CAD ribbon runs directly below OMP's workspace tab strip and the
-    // compact Geometry stage/part strip always sits underneath the main ribbon.
-    let collapse_for_design = super::cad_workspace::uses_embedded_cad_ribbon(d, has_wgpu);
-    let groups_h = if collapse_for_design { 0.0 } else { theme::ribbon_groups_h() };
+    // In Geometry, keep the top workflow bar as a single tab strip across Design, Physics setup,
+    // and Mesh so the Geometry ribbon (Workspace | Part | stage tools) stays in the same place.
+    let collapse_for_geometry = d.workspace == Workspace::Geometry;
+    let groups_h = if collapse_for_geometry { 0.0 } else { theme::ribbon_groups_h() };
     let total_h = theme::H_TABS + groups_h + 1.0;
     let panel_bg = theme::panel_fill(dark);
     let border = theme::border_default(dark);
@@ -1760,7 +1798,8 @@ fn status_hint(d: &Doc) -> &'static str {
     match d.workspace {
         Workspace::Geometry => match d.geom_sub {
             GeomSubView::Sketch => "Click to place sketch entities · Esc finishes active tool · D adds dimension",
-            GeomSubView::Mesh => "Click faces or edges to bind interfaces · Drag orbits, Shift-drag pans",
+            GeomSubView::Interfaces => "Click faces, edges, or points to bind interfaces · Drag orbits, Shift-drag pans",
+            GeomSubView::Mesh => "Generate and inspect the FE mesh · Drag orbits, Shift-drag pans, scroll zooms",
             GeomSubView::Cad if d.geom_editor.embedded_doc_id.is_some() || d.geom_editor.cad_ui.scratch => {
                 "Click selects, drag selects a box · Middle or right drag orbits, Shift+middle drag pans, scroll zooms"
             }

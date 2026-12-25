@@ -252,41 +252,18 @@ pub(crate) fn cad_feature_inspector_contents(
     (discrete, renames, actions)
 }
 
-/// Right-docked Mesh & Interfaces Inspector contents (focused strictly on Regions, Interfaces,
-/// Meshing, Quality Diagnostics, and Node Overrides — feature editing lives in CAD).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mesh_interfaces_inspector_contents(
+/// Right-docked Interfaces & Regions Inspector contents (focused on Regions, Interfaces,
+/// face/edge/point selection, and unresolved persistent-face repair).
+pub(crate) fn interfaces_regions_inspector_contents(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
-    all_assets: &[GeometryAsset],
     st: &mut GeomEditorState,
-    env: &ParamEnv,
-    needs_mesh: bool,
     consumer_names: &[String],
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
-    mesh_res: &Option<Result<Arc<Mesh>, String>>,
 ) -> (bool, Vec<PendingRename>) {
     let mut discrete = false;
     let mut renames = Vec::new();
     let dark = ui.visuals().dark_mode;
-
-    // Clean segmented switcher: Interfaces and regions vs Meshing
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(st.step == GeomStep::Setup, RichText::new("Interfaces and regions").strong())
-            .clicked()
-        {
-            st.step = GeomStep::Setup;
-            st.node_edit = false;
-            st.last_brush_pt = None;
-        }
-        let mesh_lbl = if needs_mesh { "Meshing (required)" } else { "Meshing" };
-        if ui.selectable_label(st.step == GeomStep::Meshing, RichText::new(mesh_lbl).strong()).clicked() {
-            st.step = GeomStep::Meshing;
-            st.pick_mode = GeomPickMode::None;
-        }
-    });
-    ui.separator();
 
     // Check for any broken persistent FaceName interfaces and show explicit repair actions (never silent).
     if let Some(prev) = eval_res
@@ -302,22 +279,49 @@ pub(crate) fn mesh_interfaces_inspector_contents(
         }
     }
 
-    match st.step {
-        GeomStep::Setup => {
-            step1_eval_summary(ui, asset, st, eval_res);
-            let (dc_r, rens_r) = step1_regions_section(ui, asset);
-            discrete |= dc_r;
-            renames.extend(rens_r);
-            let (dc_i, rens_i) = step1_interfaces_section(ui, asset, st, consumer_names);
-            discrete |= dc_i;
-            renames.extend(rens_i);
-        }
-        GeomStep::Meshing => {
-            discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, eval_res, mesh_res);
+    step1_eval_summary(ui, asset, st, eval_res);
+    let (dc_r, rens_r) = step1_regions_section(ui, asset);
+    discrete |= dc_r;
+    renames.extend(rens_r);
+    let (dc_i, rens_i) = step1_interfaces_section(ui, asset, st, consumer_names);
+    discrete |= dc_i;
+    renames.extend(rens_i);
+
+    (discrete, renames)
+}
+
+/// Right-docked Mesh Inspector contents (focused on Meshing, Sizing, Refinement, Quality
+/// Diagnostics, and Node Overrides).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mesh_inspector_contents(
+    ui: &mut egui::Ui,
+    asset: &mut GeometryAsset,
+    all_assets: &[GeometryAsset],
+    st: &mut GeomEditorState,
+    env: &ParamEnv,
+    needs_mesh: bool,
+    eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
+    mesh_res: &Option<Result<Arc<Mesh>, String>>,
+) -> bool {
+    let mut discrete = false;
+    let dark = ui.visuals().dark_mode;
+
+    // Surface unresolved persistent FaceName interfaces even while in Mesh so broken bindings are never silent.
+    if let Some(prev) = eval_res
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .or(st.last_good_eval.as_ref())
+        .map(|o| &o.preview)
+    {
+        let unresolved = check_unresolved_interfaces(asset, prev);
+        if !unresolved.is_empty() {
+            discrete |= show_unresolved_interfaces_banner(ui, asset, st, &unresolved, dark);
+            ui.add_space(4.0);
         }
     }
 
-    (discrete, renames)
+    discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, eval_res, mesh_res);
+    discrete
 }
 
 pub(super) fn step1_eval_summary(
@@ -1496,6 +1500,7 @@ fn show_unresolved_interfaces_banner(
                         .on_hover_text("Select a replacement face directly in the 3D viewport")
                         .clicked()
                     {
+                        st.stage = GeomEditorStage::InterfacesRegions;
                         st.step = GeomStep::Setup;
                         st.node_edit = false;
                         st.selected_iface = Some(item.interface_name.clone());

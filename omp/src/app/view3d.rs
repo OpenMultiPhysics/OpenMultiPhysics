@@ -28,7 +28,7 @@ pub use omp::render::scene::{
 };
 use omp::render::scene::{
     RenderScene, SceneCache, SceneOpts, WorldSeg, WorldSphere, WorldTri, add, append_liquid_cpu_tris,
-    bbox_iter, corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub,
+    corner_normals, cross, dot, mesh_node, norm, project_liquids, scale, sub,
 };
 use omp::run::Snapshot;
 use std::collections::{HashMap, HashSet};
@@ -1849,6 +1849,62 @@ impl View3D {
         expand_bbox_for_1d_meshes(visuals, snap, b)
     }
 
+    /// Bounding box of visible primary physical geometry (`Body`, `Mesh`, `Particles`,
+    /// `Valvetrain`), ignoring world-anchored joint/glyph/marker/link annotations so camera
+    /// follow stays locked onto moving bodies even when an actuator or joint glyph stays pinned
+    /// at the world origin or initial position.
+    fn bbox_primary_fast(&self, visuals: &[Visual], snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
+        let synced = !self.retained.body_local_aabbs.is_empty() && self.retained.is_synced(visuals_geom_key(visuals));
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut addp = |p: [f64; 3]| {
+            if !p.iter().all(|v| v.is_finite()) {
+                return;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        };
+        for (idx, v) in visuals.iter().enumerate() {
+            if self.is_part_hidden(v)
+                || !matches!(
+                    v,
+                    Visual::Body { .. }
+                        | Visual::Mesh { .. }
+                        | Visual::Particles { .. }
+                        | Visual::Valvetrain { .. }
+                )
+            {
+                continue;
+            }
+            if synced
+                && let Visual::Body { id, surf: Some(s), .. } = v
+                && !s.verts.is_empty()
+                && let Some(&(alo, ahi)) = self.retained.body_local_aabbs.get(&idx)
+            {
+                if let Some(b) = snap.bodies.get(*id as usize) {
+                    let pos = [b[0], b[1], b[2]];
+                    let q = [b[3], b[4], b[5], b[6]];
+                    for &cx in &[alo[0], ahi[0]] {
+                        for &cy in &[alo[1], ahi[1]] {
+                            for &cz in &[alo[2], ahi[2]] {
+                                addp(add(pos, qrot(q, [cx, cy, cz])));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((a, b)) = omp::render::scene::bbox_iter_opt(std::iter::once(v), snap) {
+                addp(a);
+                addp(b);
+            }
+        }
+        let b = lo[0].is_finite().then_some((lo, hi));
+        expand_bbox_for_1d_meshes(visuals, snap, b)
+    }
+
     /// Fast GPU-retained scene path: builds ONLY the tiny `Vec<BodyTransform>` pose array (~1-5 KB)
     /// for static rigid bodies, floors, static terrains, and incrementally cached deformable soil
     /// tiles, bypassing CPU `RenderScene::extract` and CPU triangle projection for all cached geometry.
@@ -2504,22 +2560,30 @@ impl View3D {
         if !self.gpu_failed && view3d_gpu::retained_supported() && !self.live_active() {
             self.sync_retained_scene(visuals);
         }
-        if self.follow {
+        let follow_bounds = if self.follow {
             let tracked = |v: &&Visual| {
                 !self.is_part_hidden(v)
                     && matches!(v, Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if Some(*comp) == self.track)
             };
-            let (lo, hi) = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) {
-                bbox_iter(visuals.iter().filter(tracked), snap)
-            } else if !self.hidden_parts.is_empty() {
-                let vis: Vec<Visual> = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
-                bbox_opts_valid(&vis, snap, o)
-                    .unwrap_or_else(|| self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3])))
+            let bounds = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) {
+                omp::render::scene::bbox_iter_opt(visuals.iter().filter(tracked), snap)
             } else {
-                self.bbox_opts_valid_fast(visuals, snap, o).unwrap_or(([-1.0; 3], [1.0; 3]))
+                self.bbox_primary_fast(visuals, snap).or_else(|| {
+                    if !self.hidden_parts.is_empty() {
+                        let vis: Vec<Visual> = visuals.iter().filter(|v| !self.is_part_hidden(v)).cloned().collect();
+                        bbox_opts_valid(&vis, snap, o).or_else(|| self.bbox_opts_valid_fast(visuals, snap, o))
+                    } else {
+                        self.bbox_opts_valid_fast(visuals, snap, o)
+                    }
+                })
             };
-            self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
-        }
+            if let Some((lo, hi)) = bounds {
+                self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+            }
+            bounds
+        } else {
+            None
+        };
         let mut ev = ViewEvents::default();
         let mut avail = ui.available_size();
         if ui.clip_rect().right().is_finite() {
@@ -2538,8 +2602,9 @@ impl View3D {
             theme::vp_bg_bottom(dark)
         };
 
-        let nav_bounds = self.bbox_opts_valid_fast(visuals, snap, o);
-        let (min_dist, max_dist) = geom_nav::limits(nav_bounds);
+        let scene_bounds = self.bbox_opts_valid_fast(visuals, snap, o);
+        let nav_bounds = follow_bounds.or(scene_bounds);
+        let (min_dist, max_dist) = geom_nav::limits(scene_bounds.or(follow_bounds));
         let show_results_nav = !self.ext_nav && rect.width() > 260.0 && rect.height() > 180.0;
         let mut moved = false;
         if show_results_nav {
@@ -2578,7 +2643,7 @@ impl View3D {
         if mid_zoom && !self.ext_nav && !nav_claimed {
             let d = resp.drag_delta();
             if d.y != 0.0 {
-                self.dist = (self.dist * (d.y as f64 * 0.01).exp()).clamp(min_dist, max_dist.max(min_dist * 10.0));
+                self.dist = geom_nav::apply_zoom_factor(self.dist, (d.y as f64 * 0.01).exp(), min_dist, max_dist);
                 moved = true;
             }
         }
@@ -2586,7 +2651,7 @@ impl View3D {
         if resp.hovered() && !self.ext_nav && !nav_claimed {
             let s = ui.input(|i| i.smooth_scroll_delta.y + (i.zoom_delta() - 1.0) * 200.0);
             if s != 0.0 {
-                self.dist = (self.dist * (-(s as f64) * 0.002).exp()).clamp(min_dist, max_dist.max(min_dist * 10.0));
+                self.dist = geom_nav::apply_zoom_factor(self.dist, (-(s as f64) * 0.002).exp(), min_dist, max_dist);
                 moved = true;
             }
         }
@@ -2600,8 +2665,8 @@ impl View3D {
             }
             moved = true;
         }
-        if !self.ext_nav {
-            self.dist = self.dist.clamp(min_dist, max_dist.max(min_dist * 10.0));
+        if !self.ext_nav && (!self.dist.is_finite() || self.dist < min_dist) {
+            self.dist = min_dist;
         }
         let now = ui.input(|i| i.time);
         if moved {

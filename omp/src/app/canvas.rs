@@ -592,6 +592,9 @@ pub struct Canvas {
     pub props_pinned: bool,
     /// the map decided `props_open` for the selection it made this frame (read and cleared by the app)
     pub props_decided: bool,
+    /// the user explicitly clicked an entity on the map (or tree) to open its Properties panel,
+    /// which should take priority over the inline Assistant panel
+    pub props_clicked: bool,
     /// height (px) occupied by the bottom hint/error pill on the last frame (used by Model Tree bottom margin)
     pub last_hint_h: f32,
     /// bend point last clicked, as (connection, point): Del removes only it while its connection is selected (edit-connections mode)
@@ -668,6 +671,7 @@ impl Default for Canvas {
             props_open: false,
             props_pinned: false,
             props_decided: false,
+            props_clicked: false,
             last_hint_h: 0.0,
             bend: None,
             ctx_seg: None,
@@ -937,11 +941,12 @@ impl Canvas {
         }
     }
 
-    /// Selects from the map and opens the properties (double-click, right-click).
+    /// Selects from the map and opens the properties (click, double-click, right-click).
     fn select_open(&mut self, s: Selection) {
         self.selected = Some(s);
         self.props_open = true;
         self.props_decided = true;
+        self.props_clicked = true;
     }
 
     /// The level shown changed (a subassembly was entered or left): nothing selected, view fitted.
@@ -3782,6 +3787,7 @@ impl Canvas {
                 }
                 if ui.button("Properties…").clicked() {
                     self.props_open = true;
+                    self.props_clicked = true;
                     ui.close();
                 }
                 ui.separator();

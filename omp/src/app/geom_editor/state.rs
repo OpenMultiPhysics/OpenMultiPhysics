@@ -28,15 +28,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-/// Top-level 3-stage workflow in the unified Geometry workspace (Design, Physics setup, Mesh).
+/// Top-level 4-stage workflow in the unified Geometry workspace (Design, Physics Setup,
+/// Interfaces and Regions, Mesh).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum GeomEditorStage {
     /// Design stage: embedded parametric 3D CAD and constraint sketching.
     #[default]
     SketchCad,
-    /// Physics setup stage: materials, physics roles, joints, simulation prep, and model conversion.
+    /// Physics Setup stage: materials, physics roles, joints, simulation prep, and model conversion.
     AssemblyMaterials,
-    /// Mesh stage: FE meshing, quality diagnostics, regions, and persistent face interfaces.
+    /// Interfaces and Regions stage: named boundary interfaces, geometry regions, and face/edge/point selection.
+    InterfacesRegions,
+    /// Mesh stage: FE meshing, sizing, refinement, and quality diagnostics.
     MeshingInterfaces,
 }
 
@@ -146,6 +149,7 @@ pub(super) struct MeshRenderCache {
     pub(super) mesh_key: String,
     pub(super) asset_name: String,
     pub(super) node_edit: bool,
+    pub(super) show_edges: bool,
     pub(super) color: [u8; 3],
     pub(super) snap: Snapshot,
     pub(super) visuals: Vec<Visual>,
@@ -157,6 +161,7 @@ pub(super) struct MeshRenderCache {
 pub(super) struct MeshWithModelCache {
     pub(super) mesh_key: String,
     pub(super) asset_name: String,
+    pub(super) show_edges: bool,
     pub(super) color: [u8; 3],
     pub(super) preview_rev: u64,
     pub(super) snap: Snapshot,
@@ -188,11 +193,11 @@ pub struct GeomEditorState {
     /// Boxed to keep `GeomEditorState` / `Doc` stack footprint small.
     pub cad: Box<CadWorkspaceState>,
     /// Native embedded SolidCraft editor (`SolveApp` in `embed_editor` mode), lazily created.
-    pub embedded_cad: Option<solidcraft_embed::EmbeddedCadEditor>,
+    pub embedded_cad: Option<solidcraft_embed_ui::EmbeddedCadEditor>,
     /// Active `CadDocument::id` currently loaded into `embedded_cad`.
     pub embedded_doc_id: Option<String>,
     /// Latest selection snapshot read from `embedded_cad` (or software preview face picking).
-    pub last_selection: solidcraft_embed::EmbeddedSelection,
+    pub last_selection: solidcraft_embed_ui::EmbeddedSelection,
     /// Lean CAD UI state (cached bodies/joints, software preview fallback, material cache, prep).
     pub cad_ui: Box<CadUiState>,
     /// CAD 3D viewport navigation controller shared by software preview, Physics setup, and Mesh.
@@ -268,10 +273,12 @@ pub struct GeomEditorState {
     pub(super) mesh_render_cache: Option<MeshRenderCache>,
     pub(super) mesh_with_model_cache: Option<MeshWithModelCache>,
     pub(super) gizmo_cache: Option<Step1GizmoCache>,
+    /// Last rendered screen rect of the floating viewport overlay pill (Edges/Vertices/Done picking).
+    pub(super) vp_pill_rect: Option<egui::Rect>,
     pub(crate) pending_delete: Option<PendingDeleteModal>,
     /// Offline/high-res still render export dialog for Geometry Editor 3D views.
     pub render_export: RenderExport,
-    /// Last dark-mode state synced to `solidcraft_embed::theme`.
+    /// Last dark-mode state synced to `solidcraft_embed_ui::theme`.
     pub(crate) last_synced_dark: Option<bool>,
     /// Last `Doc::geom_sub` observed by the embedded Geometry workspace (for two-way sketch/stage sync).
     pub(super) last_geom_sub: Option<crate::app::ribbon::GeomSubView>,
@@ -348,6 +355,7 @@ impl Default for GeomEditorState {
             mesh_render_cache: None,
             mesh_with_model_cache: None,
             gizmo_cache: None,
+            vp_pill_rect: None,
             pending_delete: None,
             render_export: RenderExport::default(),
             last_synced_dark: None,

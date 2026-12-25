@@ -132,9 +132,10 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(mut d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-        // a package keeps it in lib/ffmpeg; a build from the source tree (target/release) finds the one of
-        // scripts/fetch_ffmpeg.sh in build/ffmpeg of the repository
+        // a package keeps it in lib/ffmpeg (or Contents/Frameworks/ffmpeg inside a macOS .app bundle);
+        // a build from the source tree (target/release) finds the one of scripts/fetch_ffmpeg.sh in build/ffmpeg
         for _ in 0..4 {
+            dirs.push(d.join("Frameworks").join("ffmpeg"));
             dirs.push(d.join("lib").join("ffmpeg"));
             dirs.push(d.join("build").join("ffmpeg"));
             dirs.push(d.clone());

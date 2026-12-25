@@ -235,7 +235,8 @@ def collect_libraries(pkg, manifest, os_name):
                 sources[os.path.basename(dst)] = native(src)
     out = os.path.join(pkg, "licenses", "bundled")
     inventory, uncovered, forbidden = [], [], []
-    for base, _, files in os.walk(os.path.join(pkg, "lib")):
+    lib_root = os.path.realpath(os.path.join(pkg, "lib"))
+    for base, _, files in os.walk(lib_root):
         for name in sorted(files):
             path = os.path.join(base, name)
             if os.path.islink(path):
@@ -269,7 +270,7 @@ def collect_libraries(pkg, manifest, os_name):
                 uncovered.append(f"{name}: licenses/{', '.join(missing)} is empty")
             elif folders is None and not (found and found[3] > 0):
                 uncovered.append(f"{name}: no license text (source: {src or 'unknown'})")
-            rel = os.path.relpath(path, pkg).replace(os.sep, "/")
+            rel = "lib/" + os.path.relpath(path, lib_root).replace(os.sep, "/")
             origin = f"{found[0]} {found[1]} [{found[2]}]" if found else "see THIRD_PARTY_NOTICES.md"
             if re.match(GCC_RUNTIME, low):
                 origin += " [GPL-3.0 WITH GCC-exception-3.1 / LGPL-2.1+: documented exception, THIRD_PARTY_NOTICES.md]"

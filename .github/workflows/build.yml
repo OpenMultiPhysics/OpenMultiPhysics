@@ -1482,7 +1482,7 @@ jobs:
         run: |
           REPO="$PWD"
           PKG="$(find "$REPO/dist" -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
-          FMULIB="$(find "$PKG/lib/fmu" -maxdepth 1 -type f \( -name 'libomp_fmu.*' -o -name 'omp_fmu.dll' \) | head -1)"
+          FMULIB="$(find "$PKG/lib/fmu/" -maxdepth 1 -type f \( -name 'libomp_fmu.*' -o -name 'omp_fmu.dll' \) | head -1)"
           [ -n "$FMULIB" ] || { echo "::error::omp_fmu library not found in $PKG/lib/fmu"; exit 1; }
           mkdir -p "$RUNNER_TEMP/pyomp-run" && cd "$RUNNER_TEMP/pyomp-run"
           export CLEAN_RUN_PATH="$VBIN"

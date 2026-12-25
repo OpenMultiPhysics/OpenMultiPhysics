@@ -133,9 +133,23 @@ VERSION="$OMP_VERSION"
 case "$VERSION" in *-rolling) VERSION="$VERSION-$(git rev-parse --short HEAD 2>/dev/null || echo local)" ;; esac
 NAME="OpenMultiPhysics-$VERSION-$OS-$ARCH"
 PKG="$ROOT/dist/$NAME"
-LIBDIR="$PKG/lib"
+APP="$PKG/OpenMultiPhysics.app"
 rm -rf "$PKG"
-mkdir -p "$PKG" "$LIBDIR" "$ROOT/dist"
+if [ "$OS" = macos ]; then
+  # Self-contained macOS .app bundle: libraries live in Contents/Frameworks and runtime data in
+  # Contents/Resources/data so Gatekeeper App Translocation (launching from Downloads / an extracted archive)
+  # and dragging OpenMultiPhysics.app to /Applications both work with zero external paths.
+  # Convenience symlinks lib/ and data/ at the package root preserve CLI, CI, and pyomp-wheel compatibility.
+  LIBDIR="$APP/Contents/Frameworks"
+  DATADIR="$APP/Contents/Resources/data"
+  mkdir -p "$PKG" "$LIBDIR" "$DATADIR" "$ROOT/dist"
+  ln -sfn "OpenMultiPhysics.app/Contents/Frameworks" "$PKG/lib"
+  ln -sfn "OpenMultiPhysics.app/Contents/Resources/data" "$PKG/data"
+else
+  LIBDIR="$PKG/lib"
+  DATADIR="$PKG/data"
+  mkdir -p "$PKG" "$LIBDIR" "$DATADIR" "$ROOT/dist"
+fi
 
 die() { echo "error: $*" >&2; exit 1; }
 # where every copied library came from ("<copy><TAB><source>"), for scripts/collect_licenses.py
@@ -158,7 +172,6 @@ fi
 #   * Windows: one core binary (`omp-cli.exe`, console multi-call subsystem with embedded GUI entry point)
 #     plus tiny zero-dependency launcher shims (`omp-gui-shim.exe` packaged as `omp.exe` with
 #     `windows_subsystem = "windows"`, and `omp-shim.exe` for omp-mcp, omp-server, omp-stream, omp-worker).
-APP="$PKG/OpenMultiPhysics.app"
 if [ "$OS" = macos ]; then GUI="$APP/Contents/MacOS/omp"; else GUI="$PKG/omp$EXE"; fi
 mkdir -p "$(dirname "$GUI")"
 
@@ -499,9 +512,10 @@ macos_set_rpaths() { # <file> <executable|library>
       for sub in $(lib_folders); do install_name_tool -add_rpath "@executable_path/../$sub" "$f"; done
     fi
   else
-    # the app's executable sits in <package>/OpenMultiPhysics.app/Contents/MacOS
+    # the app's executable sits in OpenMultiPhysics.app/Contents/MacOS and loads bundled libs from
+    # @executable_path/../Frameworks/<sub/> so the bundle is self-contained under App Translocation
     local base="@executable_path/lib"
-    [ "$f" = "$GUI" ] && base="@executable_path/../../../lib"
+    [ "$f" = "$GUI" ] && base="@executable_path/../Frameworks"
     for sub in $(lib_folders); do install_name_tool -add_rpath "$base/$sub" "$f"; done
   fi
 }
@@ -862,7 +876,7 @@ fi
 # referenced by the built-in examples (hmmwv, sedan, gator, MAN, M113) are bundled, pruning unused Blender / POV-Ray
 # authoring files; the remaining 25 directories ship separately in OpenMultiPhysics-<version>-vehicle-data.zip
 # (OMP_VEHICLE_PACK=1). Set OMP_BUNDLE_ALL_VEHICLES=1 to bundle all 30 directories inline.
-mkdir -p "$PKG/data"
+mkdir -p "$DATADIR"
 DATA_SRC=""
 if [ -d "$CHRONO/data/vehicle" ]; then
   DATA_SRC="$CHRONO/data"
@@ -875,19 +889,19 @@ fi
 CORE_VEHICLES=(hmmwv sedan gator MAN M113)
 if [ -n "$DATA_SRC" ]; then
   if [ "$BUNDLE_ALL_VEHICLES" = 1 ]; then
-    cp -R "$DATA_SRC/vehicle" "$PKG/data/vehicle"
-    rm -rf "$PKG/data/vehicle/cosim" "$PKG/data/vehicle/fmi" "$PKG/data/vehicle/joystick"
+    cp -R "$DATA_SRC/vehicle" "$DATADIR/vehicle"
+    rm -rf "$DATADIR/vehicle/cosim" "$DATADIR/vehicle/fmi" "$DATADIR/vehicle/joystick"
     echo "== data/vehicle: full vehicle dataset (OMP_BUNDLE_ALL_VEHICLES=1)"
   else
-    mkdir -p "$PKG/data/vehicle"
+    mkdir -p "$DATADIR/vehicle"
     for vdir in "${CORE_VEHICLES[@]}"; do
-      [ -d "$DATA_SRC/vehicle/$vdir" ] && cp -R "$DATA_SRC/vehicle/$vdir" "$PKG/data/vehicle/$vdir"
+      [ -d "$DATA_SRC/vehicle/$vdir" ] && cp -R "$DATA_SRC/vehicle/$vdir" "$DATADIR/vehicle/$vdir"
     done
-    find "$PKG/data/vehicle" -name 'POV-Ray' -type d -exec rm -rf {} + 2>/dev/null || true
-    find "$PKG/data/vehicle" -type f \( -name '*.inc' -o -name '*.blend' -o -name '*.blend1' \) -delete
+    find "$DATADIR/vehicle" -name 'POV-Ray' -type d -exec rm -rf {} + 2>/dev/null || true
+    find "$DATADIR/vehicle" -type f \( -name '*.inc' -o -name '*.blend' -o -name '*.blend1' \) -delete
     echo "== data/vehicle: example vehicles (${CORE_VEHICLES[*]}) from $DATA_SRC/vehicle"
   fi
-  [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$PKG/data/colormaps"
+  [ -d "$DATA_SRC/colormaps" ] && cp -R "$DATA_SRC/colormaps" "$DATADIR/colormaps"
 fi
 # Chrono::FSI-TDPF: the hydrodynamic data file of the example hydro_sphere_regular_waves (a hydro_body resolves relative
 # .h5 paths in the Chrono data folder); the other data sets of data/fsi-tdpf (100 MB) are not shipped
@@ -896,23 +910,27 @@ for d in "$CHRONO/data" "$CHRONO/share/chrono/data" "$ROOT/chrono/data"; do
   if [ -f "$d/fsi-tdpf/sphere_5.0/sphere.h5" ]; then TDPF_DATA="$d/fsi-tdpf/sphere_5.0"; break; fi
 done
 if [ -n "$TDPF_DATA" ]; then
-  mkdir -p "$PKG/data/fsi-tdpf"
-  rm -rf "$PKG/data/fsi-tdpf/sphere_5.0"
-  cp -R "$TDPF_DATA" "$PKG/data/fsi-tdpf/sphere_5.0"
+  mkdir -p "$DATADIR/fsi-tdpf"
+  rm -rf "$DATADIR/fsi-tdpf/sphere_5.0"
+  cp -R "$TDPF_DATA" "$DATADIR/fsi-tdpf/sphere_5.0"
   echo "== data/fsi-tdpf/sphere_5.0 from $TDPF_DATA"
 elif [ "$REQUIRE_TDPF" = 1 ]; then
   die "no fsi-tdpf/sphere_5.0/sphere.h5 in the Chrono data folders, but OMP_REQUIRE_TDPF is set"
 fi
 # ffmpeg for the MP4 export of the animations: an LGPL build of the stand-alone program (see
-# scripts/fetch_ffmpeg.sh), run as a separate process and found by the app in lib/ffmpeg. It has no shared libraries.
-# Without it the GUI asks the user to install ffmpeg.
+# scripts/fetch_ffmpeg.sh), run as a separate process and found by the app in lib/ffmpeg (macOS:
+# Contents/Frameworks/ffmpeg). It has no shared libraries. Without it the GUI asks the user to install ffmpeg.
 FF_DIR="${OMP_FFMPEG_DIR:-$ROOT/build/ffmpeg}"
 if [ -f "$FF_DIR/ffmpeg$EXE" ]; then
   mkdir -p "$LIBDIR/ffmpeg"
   cp "$FF_DIR/ffmpeg$EXE" "$LIBDIR/ffmpeg/"
   chmod u+w,a+x "$LIBDIR/ffmpeg/ffmpeg$EXE"
   printf '%s\t%s\n' "$LIBDIR/ffmpeg/ffmpeg$EXE" "$FF_DIR/ffmpeg$EXE" >> "$MANIFEST"
-  for n in SOURCE.txt LICENSE-BtbN.txt; do [ -f "$FF_DIR/$n" ] && cp "$FF_DIR/$n" "$LIBDIR/ffmpeg/$n"; done
+  # On macOS, Contents/Frameworks must hold only signed Mach-O binaries (codesign --strict rejects .txt files there);
+  # SOURCE.txt / LICENSE-BtbN.txt are copied into licenses/ffmpeg/ instead.
+  if [ "$OS" != macos ]; then
+    for n in SOURCE.txt LICENSE-BtbN.txt; do [ -f "$FF_DIR/$n" ] && cp "$FF_DIR/$n" "$LIBDIR/ffmpeg/$n"; done
+  fi
   echo "== ffmpeg: $FF_DIR/ffmpeg$EXE"
 elif [ -n "${OMP_REQUIRE_FFMPEG:-}" ] && [ "${OMP_REQUIRE_FFMPEG}" != 0 ]; then
   die "no ffmpeg in $FF_DIR (scripts/fetch_ffmpeg.sh), but OMP_REQUIRE_FFMPEG is set"
@@ -966,14 +984,14 @@ for d in "$CT_DIR/share/cantera/data" "$CT_DIR/../share/cantera/data" "$ROOT/can
   [ -d "$d" ] && { CT_DATA="$d"; break; }
 done
 if [ -n "$CT_DATA" ]; then
-  mkdir -p "$PKG/data/cantera"
-  cp "$CT_DATA"/*.yaml "$PKG/data/cantera/"
-  echo "== data/cantera: $(ls "$PKG/data/cantera" | wc -l | tr -d ' ') mechanism files from $CT_DATA"
+  mkdir -p "$DATADIR/cantera"
+  cp "$CT_DATA"/*.yaml "$DATADIR/cantera/"
+  echo "== data/cantera: $(ls "$DATADIR/cantera" | wc -l | tr -d ' ') mechanism files from $CT_DATA"
 elif [ "$REQUIRE_CT" = 1 ]; then
   die "no Cantera mechanism files found (looked in $CT_DIR/share/cantera/data and $ROOT/cantera/data)"
 fi
-cp "$ROOT/assets/icon.png" "$PKG/data/icon.png"
-cp "$ROOT/assets/logo-icon.svg" "$PKG/data/icon.svg"
+cp "$ROOT/assets/icon.png" "$DATADIR/icon.png"
+cp "$ROOT/assets/logo-icon.svg" "$DATADIR/icon.svg"
 mkdir -p "$PKG/models"
 cp "$ROOT"/wbm/models/* "$PKG/models/" 2>/dev/null || true
 # documentation: the READMEs, with their links rewritten to the flat names of the package
@@ -1059,17 +1077,32 @@ if [ "$OS" = macos ]; then
   # Sign bundled ffmpeg with the same Developer ID / Hardened Runtime identity so notarization accepts it
   if [ -f "$LIBDIR/ffmpeg/ffmpeg" ]; then
     macos_codesign bin "$LIBDIR/ffmpeg/ffmpeg"
+    mkdir -p "$PKG/licenses/ffmpeg"
+    for n in SOURCE.txt LICENSE-BtbN.txt; do [ -f "$FF_DIR/$n" ] && cp "$FF_DIR/$n" "$PKG/licenses/ffmpeg/$n"; done
   fi
   # Copy (not symlink) notices into the .app bundle: codesign --verify --deep --strict and Apple notarization
   # reject symlinks that escape the .app bundle root, and copying preserves standalone bundle license compliance.
   cp -R "$PKG/LICENSE-MIT" "$PKG/LICENSE-APACHE" "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
   macos_codesign app "$APP"
-  if [ "$MACOS_SIGN_ID" != "-" ]; then
-    codesign --verify --deep --strict --verbose=2 "$APP" || die "codesign verification failed for $APP"
-  fi
+  codesign --verify --deep --strict --verbose=2 "$APP" || die "codesign verification failed for $APP"
 fi
 
 # ---- launchers --------------------------------------------------------------------------------------------
+if [ "$OS" = macos ]; then
+  # Simulate macOS Gatekeeper App Translocation / moving OpenMultiPhysics.app to /Applications:
+  # copy ONLY the .app bundle into an isolated temp directory with no external lib/ or data/ and verify it runs.
+  echo "== macOS isolated .app bundle smoke test (App Translocation simulation)"
+  ISO_DIR="$(mktemp -d)"
+  cp -R "$APP" "$ISO_DIR/OpenMultiPhysics.app"
+  ISO_RC=0
+  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'exec -a omp-cli "$1" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
+  rm -rf "$ISO_DIR"
+  printf '%s\n' "$ISO_OUT"
+  [ "$ISO_RC" -eq 0 ] || die "isolated OpenMultiPhysics.app smoke test failed with exit $ISO_RC (App Translocation regression)"
+  if [ "$REQUIRE_CT" = 1 ]; then
+    printf '%s\n' "$ISO_OUT" | grep -q '^Cantera [0-9]' || die "isolated OpenMultiPhysics.app did not find Cantera"
+  fi
+fi
 if [ "$OS" = linux ]; then
   # In place the launcher finds omp next to itself (%k = location of this file); install-desktop.sh writes a copy with
   # absolute paths into ~/.local/share/applications for the application menu. GNOME asks to "Allow Launching" once.
@@ -1108,13 +1141,13 @@ fi
 case "$OS" in
   macos)
     if [ "$MACOS_SIGN_ID" != "-" ] && [ -n "${OMP_APPLE_NOTARY_KEY_PATH:-}" ]; then
-      START="Open OpenMultiPhysics.app for the GUI (signed and notarized). Do not move the app out of this folder: it finds lib/ and data/ next to
-itself. ./omp-cli (try: omp-cli list) is the command line tool."
+      START="Open OpenMultiPhysics.app for the GUI (signed, notarized, and self-contained — you may open it here or drag it
+into /Applications). ./omp-cli (try: omp-cli list) is the command line tool."
     else
-      START="Open OpenMultiPhysics.app for the GUI (double-click; the first time use right-click > Open, or run
-  xattr -dr com.apple.quarantine <this folder>
-once, because the app is not notarized). Do not move the app out of this folder: it finds lib/ and data/ next to
-itself. ./omp-cli (try: omp-cli list) is the command line tool."
+      START="Open OpenMultiPhysics.app for the GUI (self-contained — you may open it here or drag it into /Applications;
+the first time use right-click > Open, or run
+  xattr -dr com.apple.quarantine OpenMultiPhysics.app
+once, because the app is not notarized). ./omp-cli (try: omp-cli list) is the command line tool."
     fi ;;
   windows) START="Run omp.exe for the GUI or omp-cli.exe (try: omp-cli list)." ;;
   *) START="Run ./omp for the GUI or ./omp-cli (try: omp-cli list). data/linux/install-desktop.sh adds OpenMultiPhysics to the
@@ -1164,7 +1197,22 @@ printf '%s\n' "$SMOKE_OUT" | head -5 || true
 smoke_fail() {
   echo "smoke test FAILED: omp-cli $1 exited with $2 (128+n = killed by signal n; 132 = SIGILL, 139 = SIGSEGV)" >&2
   echo "-- cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null || uname -m)" >&2
-  if [ "$OS" = linux ]; then
+  if [ "$OS" = macos ]; then
+  # Simulate macOS Gatekeeper App Translocation / moving OpenMultiPhysics.app to /Applications:
+  # copy ONLY the .app bundle into an isolated temp directory with no external lib/ or data/ and verify it runs.
+  echo "== macOS isolated .app bundle smoke test (App Translocation simulation)"
+  ISO_DIR="$(mktemp -d)"
+  cp -R "$APP" "$ISO_DIR/OpenMultiPhysics.app"
+  ISO_RC=0
+  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'exec -a omp-cli "$1" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
+  rm -rf "$ISO_DIR"
+  printf '%s\n' "$ISO_OUT"
+  [ "$ISO_RC" -eq 0 ] || die "isolated OpenMultiPhysics.app smoke test failed with exit $ISO_RC (App Translocation regression)"
+  if [ "$REQUIRE_CT" = 1 ]; then
+    printf '%s\n' "$ISO_OUT" | grep -q '^Cantera [0-9]' || die "isolated OpenMultiPhysics.app did not find Cantera"
+  fi
+fi
+if [ "$OS" = linux ]; then
     echo "-- cpu flags: $(grep -m1 '^flags' /proc/cpuinfo | grep -o -w -E 'avx|avx2|avx512f|fma|bmi2' | tr '\n' ' ')" >&2
     echo "-- unresolved libraries:" >&2
     ( cd "$PKG" && env -u LD_LIBRARY_PATH ldd ./omp-cli lib/omp/libomp_chrono.so lib/omp/libomp_cantera.so 2>&1 | grep -i "not found" ) >&2 || echo "   (none)" >&2
@@ -1230,6 +1278,21 @@ for f in ${LBM_EXES[@]+"${LBM_EXES[@]}"}; do
   printf '%s\n' "$SMOKE_OUT" | grep -qE '^@@OMP HELLO proto=3( |$)' || die "$(basename "$f") does not answer HELLO proto=3"
   printf '%s\n' "$SMOKE_OUT" | grep -q '^@@OMP DEVICES [0-9]' || die "$(basename "$f") does not answer DEVICES"
 done
+if [ "$OS" = macos ]; then
+  # Simulate macOS Gatekeeper App Translocation / moving OpenMultiPhysics.app to /Applications:
+  # copy ONLY the .app bundle into an isolated temp directory with no external lib/ or data/ and verify it runs.
+  echo "== macOS isolated .app bundle smoke test (App Translocation simulation)"
+  ISO_DIR="$(mktemp -d)"
+  cp -R "$APP" "$ISO_DIR/OpenMultiPhysics.app"
+  ISO_RC=0
+  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'exec -a omp-cli "$1" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
+  rm -rf "$ISO_DIR"
+  printf '%s\n' "$ISO_OUT"
+  [ "$ISO_RC" -eq 0 ] || die "isolated OpenMultiPhysics.app smoke test failed with exit $ISO_RC (App Translocation regression)"
+  if [ "$REQUIRE_CT" = 1 ]; then
+    printf '%s\n' "$ISO_OUT" | grep -q '^Cantera [0-9]' || die "isolated OpenMultiPhysics.app did not find Cantera"
+  fi
+fi
 if [ "$OS" = linux ]; then
   echo "== checking that every library resolves inside the package"
   BAD=0
@@ -1250,7 +1313,7 @@ if [ "$OS" = macos ] && [ "$MACOS_SIGN_ID" != "-" ] \
   NOTARY_ZIP="$(mktemp -t omp-notary).zip"
   NOTARY_JSON="$(mktemp -t omp-notary).json"
   rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
-  ditto -c -k --keepParent "$PKG" "$NOTARY_ZIP"
+  ditto -c -k --keepParent "$APP" "$NOTARY_ZIP"
   NOTARY_RC=0
   xcrun notarytool submit "$NOTARY_ZIP" \
     --key "$OMP_APPLE_NOTARY_KEY_PATH" \
@@ -1347,16 +1410,30 @@ data_rows = []
 
 for entry in sorted(os.listdir(pkg)):
     full = os.path.join(pkg, entry)
-    if entry == "lib" and os.path.isdir(full):
+    if entry == "lib" and os.path.isdir(full) and not os.path.islink(full):
         for sub in sorted(os.listdir(full)):
             lib_rows.append((f"lib/{sub}", tree_bytes(os.path.join(full, sub))))
-    elif entry == "data" and os.path.isdir(full):
+    elif entry == "data" and os.path.isdir(full) and not os.path.islink(full):
         for sub in sorted(os.listdir(full)):
             sp = os.path.join(full, sub)
             data_rows.append((f"data/{sub}", tree_bytes(sp)))
     elif entry in ("models", "licenses", "assets") and os.path.isdir(full):
         rows.append((f"{entry}/", tree_bytes(full)))
-    elif entry == "OpenMultiPhysics.app" or entry.startswith("omp"):
+    elif entry == "OpenMultiPhysics.app" and os.path.isdir(full):
+        # Self-contained macOS .app: break out Contents/Frameworks (lib/) and Contents/Resources/data (data/)
+        fw = os.path.join(full, "Contents", "Frameworks")
+        rd = os.path.join(full, "Contents", "Resources", "data")
+        app_total = tree_bytes(full)
+        fw_bytes = tree_bytes(fw) if os.path.isdir(fw) else 0
+        rd_bytes = tree_bytes(rd) if os.path.isdir(rd) else 0
+        prog_bytes += max(0, app_total - fw_bytes - rd_bytes)
+        if os.path.isdir(fw):
+            for sub in sorted(os.listdir(fw)):
+                lib_rows.append((f"lib/{sub}", tree_bytes(os.path.join(fw, sub))))
+        if os.path.isdir(rd):
+            for sub in sorted(os.listdir(rd)):
+                data_rows.append((f"data/{sub}", tree_bytes(os.path.join(rd, sub))))
+    elif entry.startswith("omp"):
         prog_bytes += tree_bytes(full)
     else:
         other_root_bytes += tree_bytes(full)

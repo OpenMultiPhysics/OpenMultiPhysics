@@ -610,9 +610,9 @@ fn probe_hdf5() -> Group {
     let ok = crate::chrono::tdpf_available();
     let mut e = BackendStatus::additive("hdf5", ok, "Chrono::FSI-TDPF (the only user of HDF5) is not in this build");
     if ok {
-        'search: for root in crate::platform::roots() {
-            for sub in ["lib/chrono", "lib"] {
-                let Ok(rd) = std::fs::read_dir(root.join(sub)) else { continue };
+        'search: for lib_root in crate::platform::lib_roots() {
+            for dir in [lib_root.join("chrono"), lib_root] {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
                 let mut names: Vec<PathBuf> = rd.flatten().map(|d| d.path()).collect();
                 names.sort();
                 for p in names {
@@ -761,9 +761,10 @@ fn probe_gpu_sph() -> Group {
 
 fn probe_platform() -> PlatformInfo {
     let roots = crate::platform::roots();
+    let lib_roots = crate::platform::lib_roots();
     let lib_subdirs = crate::platform::LIB_SUBDIRS
         .iter()
-        .map(|n| LibSubdir { name: (*n).to_string(), present: roots.iter().any(|r| r.join("lib").join(n).is_dir()) })
+        .map(|n| LibSubdir { name: (*n).to_string(), present: lib_roots.iter().any(|l| l.join(n).is_dir()) })
         .collect();
     PlatformInfo {
         lib_subdirs,

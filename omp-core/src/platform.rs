@@ -25,15 +25,43 @@ pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()))
 }
 
-/// Folders that may hold the package's `lib/` and `data/`: the executable's folder and, when the executable sits
-/// in a macOS app bundle (`<package>/OpenMultiPhysics.app/Contents/MacOS`), the folder that contains the bundle.
+/// Folders that may hold the package's `lib/` and `data/`:
+/// - On macOS inside a self-contained app bundle (`OpenMultiPhysics.app/Contents/MacOS`), checks
+///   `Contents/Resources` (bundled `data/` and `licenses/`), `Contents` (bundled `Frameworks/`),
+///   the executable folder, and the parent folder containing the `.app` bundle.
+/// - Elsewhere, the executable's folder.
 pub fn roots() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(dir) = exe_dir() {
-        let bundle_parent =
-            if dir.ends_with("Contents/MacOS") { dir.ancestors().nth(3).map(|p| p.to_path_buf()) } else { None };
-        v.push(dir);
-        v.extend(bundle_parent);
+        if dir.ends_with("Contents/MacOS") {
+            if let Some(contents) = dir.parent() {
+                v.push(contents.join("Resources"));
+                v.push(contents.to_path_buf());
+            }
+            v.push(dir.clone());
+            if let Some(bundle_parent) = dir.ancestors().nth(3) {
+                v.push(bundle_parent.to_path_buf());
+            }
+        } else {
+            v.push(dir);
+        }
+    }
+    v
+}
+
+/// Candidate parent directories that hold grouped runtime libraries (`omp/`, `chrono/`, `cantera/`,
+/// `gpu/`, `fmu/`, `ffmpeg/`, `oidn/`, ...): `Contents/Frameworks` inside a macOS `.app` bundle,
+/// plus `<root>/lib` for every package root in [`roots`].
+pub fn lib_roots() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(dir) = exe_dir()
+        && dir.ends_with("Contents/MacOS")
+        && let Some(contents) = dir.parent()
+    {
+        v.push(contents.join("Frameworks"));
+    }
+    for r in roots() {
+        v.push(r.join("lib"));
     }
     v
 }

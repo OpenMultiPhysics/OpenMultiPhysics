@@ -208,8 +208,8 @@ fn candidates() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("OMP_OIDN_LIB").filter(|p| !p.is_empty()) {
         v.push(PathBuf::from(p));
     }
-    for root in omp_core::platform::roots() {
-        for dir in [root.join("lib").join("oidn"), root.join("lib").join("oidn").join("lib")] {
+    for lib_root in omp_core::platform::lib_roots() {
+        for dir in [lib_root.join("oidn"), lib_root.join("oidn").join("lib")] {
             v.extend(lib_file_names().iter().map(|n| dir.join(n)));
         }
     }

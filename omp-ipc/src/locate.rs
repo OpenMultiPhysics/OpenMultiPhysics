@@ -11,24 +11,34 @@ pub fn exe_name(stem: &str) -> String {
     if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() }
 }
 
-/// Package root directories matching `omp-core::platform::roots()`: the running executable's
-/// folder and, for a macOS `.app` bundle (`Contents/MacOS`), the folder containing the bundle.
+/// Package root directories matching `omp-core::platform::roots()`: for a macOS `.app` bundle
+/// (`Contents/MacOS`), `Contents/Resources`, `Contents`, the executable folder, and the folder
+/// containing the bundle; elsewhere, the executable's folder.
 pub fn package_roots() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let bundle_parent =
-            if dir.ends_with("Contents/MacOS") { dir.ancestors().nth(3).map(|p| p.to_path_buf()) } else { None };
-        v.push(dir.to_path_buf());
-        v.extend(bundle_parent);
+        if dir.ends_with("Contents/MacOS") {
+            if let Some(contents) = dir.parent() {
+                v.push(contents.join("Resources"));
+                v.push(contents.to_path_buf());
+            }
+            v.push(dir.to_path_buf());
+            if let Some(bundle_parent) = dir.ancestors().nth(3) {
+                v.push(bundle_parent.to_path_buf());
+            }
+        } else {
+            v.push(dir.to_path_buf());
+        }
     }
     v
 }
 
 /// Candidate directories searched for a helper executable:
 /// 1. Explicit environment variable override (`env_var`, if non-empty).
-/// 2. `<root>/lib/<lib_subdir>` and `<root>` for each directory in [`package_roots()`].
+/// 2. `<bundle>/Contents/Frameworks/<lib_subdir>` (self-contained macOS `.app`), `<root>/lib/<lib_subdir>`,
+///    and `<root>` for each directory in [`package_roots()`].
 /// 3. Workspace `target/{dist,release,debug}`.
 pub fn helper_search_dirs(env_var: &str, lib_subdir: &str) -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -36,6 +46,13 @@ pub fn helper_search_dirs(env_var: &str, lib_subdir: &str) -> Vec<PathBuf> {
         && !d.is_empty()
     {
         v.push(PathBuf::from(d));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.ends_with("Contents/MacOS")
+        && let Some(contents) = dir.parent()
+    {
+        v.push(contents.join("Frameworks").join(lib_subdir));
     }
     for r in package_roots() {
         v.push(r.join("lib").join(lib_subdir));

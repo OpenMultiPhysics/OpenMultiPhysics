@@ -136,7 +136,7 @@ pub fn locate_fmu_library() -> Option<PathBuf> {
     let mut dir = exe.parent()?.to_path_buf();
     let name = fmu_lib_file_name();
     for _ in 0..4 {
-        for sub in ["", "lib/fmu", "lib"] {
+        for sub in ["", "Frameworks/fmu", "Frameworks", "lib/fmu", "lib"] {
             let cand = if sub.is_empty() { dir.join(name) } else { dir.join(sub).join(name) };
             if cand.is_file() {
                 return Some(cand);
@@ -794,6 +794,10 @@ fn find_license_root(binary: &Path) -> Option<PathBuf> {
         if is_root(&dir) {
             return Some(dir);
         }
+        let res = dir.join("Resources");
+        if is_root(&res) {
+            return Some(res);
+        }
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut infos: Vec<PathBuf> = rd
                 .flatten()
@@ -948,7 +952,7 @@ fn bundle_libraries(binary: &Path, extra: &[PathBuf]) -> Result<Vec<PathBuf>, St
         .is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off" | "no"));
     if !disabled && let Some(dir) = binary.parent() {
         let in_package = dir.file_name().is_some_and(|n| n == "fmu")
-            && dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "lib");
+            && dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "lib" || n == "Frameworks");
         if in_package && let Some(lib) = dir.parent() {
             let mut groups: Vec<PathBuf> = std::fs::read_dir(lib)
                 .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())

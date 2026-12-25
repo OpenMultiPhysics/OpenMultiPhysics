@@ -789,12 +789,15 @@ impl Mesh {
         self.lines.clear();
         let lin = self.shape.linear();
         let mids = self.shape.mid_edges();
-        // facets keyed by sorted corner nodes
-        let mut count: HashMap<Vec<u32>, (usize, u32, u8)> = HashMap::new();
+        // facets keyed by sorted corner nodes (stack array, zero heap allocations per facet)
+        let mut count: HashMap<[u32; 4], (usize, u32, u8)> = HashMap::new();
         for (ei, e) in self.elems.iter().enumerate() {
             for (fi, f) in lin.faces().iter().enumerate() {
-                let mut key: Vec<u32> = f.iter().map(|k| e[*k]).collect();
-                key.sort();
+                let mut key = [u32::MAX; 4];
+                for (i, &k) in f.iter().enumerate() {
+                    key[i] = e[k];
+                }
+                key[..f.len()].sort_unstable();
                 let ent = count.entry(key).or_insert((0, ei as u32, fi as u8));
                 ent.0 += 1;
             }
@@ -1353,12 +1356,14 @@ impl Mesh {
     /// elements that leaves the boundary as it is, e.g. re-oriented diagonals).
     pub fn finalize_keep_patches(&mut self) {
         let nc = self.facet_corners();
-        let key = |f: &BFace| {
-            let mut k: Vec<u32> = f.nodes[..nc].to_vec();
-            k.sort_unstable();
+        let key = |f: &BFace| -> [u32; 4] {
+            let mut k = [u32::MAX; 4];
+            let m = nc.min(4).min(f.nodes.len());
+            k[..m].copy_from_slice(&f.nodes[..m]);
+            k[..m].sort_unstable();
             k
         };
-        let old: HashMap<Vec<u32>, u32> = if self.face_patch.len() == self.bfaces.len() {
+        let old: HashMap<[u32; 4], u32> = if self.face_patch.len() == self.bfaces.len() {
             self.bfaces.iter().zip(&self.face_patch).map(|(f, p)| (key(f), *p)).collect()
         } else {
             HashMap::new()

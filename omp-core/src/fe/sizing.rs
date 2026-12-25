@@ -29,10 +29,171 @@
 //! energy error although `u ∉ H²`.
 
 use super::Mesh;
-use super::geom::{V3, closest_on_tri, cross, dist, dot, norm, sub, unit};
+use super::geom::{V3, box_dist2, closest_on_tri, cross, dist, dot, norm, sub, unit};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// Bounding-volume hierarchy node used to accelerate gap queries and size-field evaluation.
+#[derive(Clone, Copy, Debug)]
+struct SizeBvhNode {
+    lo: V3,
+    hi: V3,
+    min_h: f64,
+    /// Inner node: right child index (left is `id + 1`). Leaf: start offset in `order`.
+    a: u32,
+    /// Item count for a leaf; 0 for an inner node.
+    n: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SizeBvh {
+    nodes: Vec<SizeBvhNode>,
+    order: Vec<u32>,
+}
+
+const SIZE_BVH_LEAF: usize = 8;
+
+impl SizeBvh {
+    fn build(items: &[(V3, V3, f64)]) -> SizeBvh {
+        if items.is_empty() {
+            return SizeBvh::default();
+        }
+        let mut order: Vec<u32> = (0..items.len() as u32).collect();
+        let mut nodes = Vec::with_capacity(items.len() / 4 + 1);
+        SizeBvh::split(&mut nodes, items, &mut order, 0);
+        SizeBvh { nodes, order }
+    }
+
+    fn split(nodes: &mut Vec<SizeBvhNode>, items: &[(V3, V3, f64)], order: &mut [u32], offset: usize) -> usize {
+        let id = nodes.len();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let (mut clo, mut chi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut min_h = f64::INFINITY;
+        for &idx in order.iter() {
+            let (ilo, ihi, ih) = items[idx as usize];
+            min_h = min_h.min(ih);
+            for k in 0..3 {
+                lo[k] = lo[k].min(ilo[k]);
+                hi[k] = hi[k].max(ihi[k]);
+                let c = 0.5 * (ilo[k] + ihi[k]);
+                clo[k] = clo[k].min(c);
+                chi[k] = chi[k].max(c);
+            }
+        }
+        nodes.push(SizeBvhNode { lo, hi, min_h, a: offset as u32, n: order.len() as u32 });
+        if order.len() <= SIZE_BVH_LEAF {
+            return id;
+        }
+        let axis = (0..3)
+            .max_by(|a, b| (chi[*a] - clo[*a]).partial_cmp(&(chi[*b] - clo[*b])).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0);
+        let mid = order.len() / 2;
+        order.select_nth_unstable_by(mid, |&x, &y| {
+            let cx = 0.5 * (items[x as usize].0[axis] + items[x as usize].1[axis]);
+            let cy = 0.5 * (items[y as usize].0[axis] + items[y as usize].1[axis]);
+            cx.partial_cmp(&cy).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(&y))
+        });
+        let (l, r) = order.split_at_mut(mid);
+        SizeBvh::split(nodes, items, l, offset);
+        let right = SizeBvh::split(nodes, items, r, offset + mid);
+        nodes[id].a = right as u32;
+        nodes[id].n = 0;
+        id
+    }
+
+    /// Visits every leaf item whose bounding box lies within `bound(nd) < *best`, updating
+    /// `best` via `visit(idx, best)`.
+    fn query_size(&self, x: V3, g: f64, best: &mut f64, mut visit: impl FnMut(usize, &mut f64)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let id = stack[sp] as usize;
+            let nd = &self.nodes[id];
+            if nd.min_h + g * box_dist2(nd.lo, nd.hi, x).sqrt() >= *best {
+                continue;
+            }
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    visit(self.order[(nd.a + k) as usize] as usize, best);
+                }
+            } else {
+                let (l, r) = (id + 1, nd.a as usize);
+                let l_lb = self.nodes[l].min_h + g * box_dist2(self.nodes[l].lo, self.nodes[l].hi, x).sqrt();
+                let r_lb = self.nodes[r].min_h + g * box_dist2(self.nodes[r].lo, self.nodes[r].hi, x).sqrt();
+                if l_lb <= r_lb {
+                    if r_lb < *best {
+                        stack[sp] = r as u32;
+                        sp += 1;
+                    }
+                    if l_lb < *best {
+                        stack[sp] = l as u32;
+                        sp += 1;
+                    }
+                } else {
+                    if l_lb < *best {
+                        stack[sp] = l as u32;
+                        sp += 1;
+                    }
+                    if r_lb < *best {
+                        stack[sp] = r as u32;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visits every item whose bounding box is closer than `radius` to `x` (updated dynamically).
+    fn query_within(&self, x: V3, radius: &mut f64, mut visit: impl FnMut(usize, &mut f64)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let id = stack[sp] as usize;
+            let nd = &self.nodes[id];
+            if box_dist2(nd.lo, nd.hi, x) > *radius * *radius {
+                continue;
+            }
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    visit(self.order[(nd.a + k) as usize] as usize, radius);
+                }
+            } else {
+                let (l, r) = (id + 1, nd.a as usize);
+                let dl = box_dist2(self.nodes[l].lo, self.nodes[l].hi, x);
+                let dr = box_dist2(self.nodes[r].lo, self.nodes[r].hi, x);
+                let r2 = *radius * *radius;
+                if dl <= dr {
+                    if dr <= r2 {
+                        stack[sp] = r as u32;
+                        sp += 1;
+                    }
+                    if dl <= r2 {
+                        stack[sp] = l as u32;
+                        sp += 1;
+                    }
+                } else {
+                    if dl <= r2 {
+                        stack[sp] = l as u32;
+                        sp += 1;
+                    }
+                    if dr <= r2 {
+                        stack[sp] = r as u32;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Facets (segments in 2D, triangles in 3D) of the boundary of a mesh with outward unit normals.
 #[derive(Clone, Debug, Default)]
@@ -153,9 +314,38 @@ impl BoundaryGeom {
                 }
             }
         } else {
-            for (_, (a, b, th, l)) in self.edge_turns() {
+            for (_, (a, b, th, l, opp)) in self.edge_turns() {
                 if th > 1e-9 && th <= crease {
-                    let re = l / (2.0 * (0.5 * th).sin());
+                    // For triangle facets, project the two opposite vertices into the plane normal
+                    // to the shared edge and take their circumradius: exact on cylinders of any
+                    // axial strip aspect ratio and on spheres, instead of using edge length `l`
+                    // which overestimates cylinder radii by L / chord_width.
+                    let re = if let Some((o1, o2)) = opp {
+                        let pa = self.pts[a as usize];
+                        let e = sub(self.pts[b as usize], pa);
+                        let el = norm(e);
+                        if el <= 1e-300 {
+                            continue;
+                        }
+                        let eu = [e[0] / el, e[1] / el, e[2] / el];
+                        let proj = |p: V3| -> V3 {
+                            let d = sub(p, pa);
+                            let s = dot(d, eu);
+                            [d[0] - s * eu[0], d[1] - s * eu[1], d[2] - s * eu[2]]
+                        };
+                        let p1 = proj(self.pts[o1 as usize]);
+                        let p2 = proj(self.pts[o2 as usize]);
+                        let l1 = norm(p1);
+                        let l2 = norm(p2);
+                        let l12 = norm(sub(p2, p1));
+                        let ar2 = norm(cross(p1, p2));
+                        if l1 <= 1e-9 * el || l2 <= 1e-9 * el || ar2 <= 1e-12 * l1 * l2 {
+                            continue;
+                        }
+                        (l1 * l2 * l12) / (2.0 * ar2)
+                    } else {
+                        l / (2.0 * (0.5 * th).sin())
+                    };
                     r[a as usize] = r[a as usize].min(re);
                     r[b as usize] = r[b as usize].min(re);
                 }
@@ -164,9 +354,9 @@ impl BoundaryGeom {
         r
     }
 
-    /// 3D: boundary edges shared by two facets with the angle between their normals and the edge
-    /// length. Key: the sorted node pair.
-    fn edge_turns(&self) -> Vec<((u32, u32), (u32, u32, f64, f64))> {
+    /// 3D: boundary edges shared by two facets with the angle between their normals, the edge
+    /// length, and the two opposite vertices when both facets are triangles. Key: the sorted node pair.
+    fn edge_turns(&self) -> Vec<((u32, u32), (u32, u32, f64, f64, Option<(u32, u32)>))> {
         let mut em: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
         for (fi, f) in self.facets.iter().enumerate() {
             let m = f.len();
@@ -183,8 +373,18 @@ impl BoundaryGeom {
             if l.len() != 2 {
                 continue;
             }
+            let f0 = &self.facets[l[0] as usize];
+            let f1 = &self.facets[l[1] as usize];
+            let opp = if f0.len() == 3 && f1.len() == 3 {
+                match (f0.iter().find(|&&v| v != k.0 && v != k.1), f1.iter().find(|&&v| v != k.0 && v != k.1)) {
+                    (Some(&o0), Some(&o1)) => Some((o0, o1)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let th = dot(self.normals[l[0] as usize], self.normals[l[1] as usize]).clamp(-1.0, 1.0).acos();
-            out.push((k, (k.0, k.1, th, dist(self.pts[k.0 as usize], self.pts[k.1 as usize]))));
+            out.push((k, (k.0, k.1, th, dist(self.pts[k.0 as usize], self.pts[k.1 as usize]), opp)));
         }
         out
     }
@@ -278,8 +478,8 @@ impl BoundaryGeom {
                 unit(s)
             })
             .collect();
-        // bounding boxes of the facets
-        let boxes: Vec<(V3, V3)> = self
+        // bounding volume hierarchy of the facets
+        let boxes: Vec<(V3, V3, f64)> = self
             .facets
             .iter()
             .map(|f| {
@@ -292,9 +492,10 @@ impl BoundaryGeom {
                         hi[k] = hi[k].max(p[k]);
                     }
                 }
-                (lo, hi)
+                (lo, hi, 0.0)
             })
             .collect();
+        let bvh = SizeBvh::build(&boxes);
         let used: Vec<bool> = inc.iter().map(|l| !l.is_empty()).collect();
         (0..self.pts.len())
             .into_par_iter()
@@ -305,18 +506,11 @@ impl BoundaryGeom {
                 let x = self.pts[i];
                 let n = nn[i];
                 let mut best = f64::INFINITY;
-                for (fi, f) in self.facets.iter().enumerate() {
+                let mut lim = max_gap;
+                bvh.query_within(x, &mut lim, |fi, lim| {
+                    let f = &self.facets[fi];
                     if f.iter().any(|v| *v as usize == i) {
-                        continue;
-                    }
-                    let (lo, hi) = boxes[fi];
-                    let mut d2 = 0.0;
-                    for k in 0..3 {
-                        let t = (lo[k] - x[k]).max(x[k] - hi[k]).max(0.0);
-                        d2 += t * t;
-                    }
-                    if d2.sqrt() >= best.min(max_gap) {
-                        continue;
+                        return;
                     }
                     let q = if f.len() == 3 {
                         closest_on_tri(x, self.pts[f[0] as usize], self.pts[f[1] as usize], self.pts[f[2] as usize])
@@ -328,15 +522,16 @@ impl BoundaryGeom {
                     };
                     let d = dist(x, q);
                     if d < 1e-12 || d >= best || d > max_gap {
-                        continue;
+                        return;
                     }
                     let dir = unit(sub(q, x));
                     // the facet lies inside the material side of the node (against the outward
                     // normal) and faces the node
                     if dot(dir, n) < -0.5 && dot(self.normals[fi], n) < -0.2 {
                         best = d;
+                        *lim = d.min(max_gap);
                     }
-                }
+                });
                 best
             })
             .collect()
@@ -362,17 +557,32 @@ pub struct SizeField {
     hs: Vec<f64>,
     sing: Vec<Singular>,
     faces: Vec<(Vec<[V3; 3]>, f64)>,
+    pt_bvh: Option<SizeBvh>,
+    face_tris: Vec<([V3; 3], f64)>,
+    face_bvh: Option<SizeBvh>,
 }
 
 impl SizeField {
     pub fn new(h_max: f64, growth: f64) -> SizeField {
-        SizeField { h_max, growth: growth.max(1.0001), l_ref: 1.0, pts: vec![], hs: vec![], sing: vec![], faces: vec![] }
+        SizeField {
+            h_max,
+            growth: growth.max(1.0001),
+            l_ref: 1.0,
+            pts: vec![],
+            hs: vec![],
+            sing: vec![],
+            faces: vec![],
+            pt_bvh: None,
+            face_tris: vec![],
+            face_bvh: None,
+        }
     }
     /// Adds a point source: size `h` at `p`, growing with the growth rate away from it.
     pub fn add_point(&mut self, p: V3, h: f64) {
         if h < self.h_max {
             self.pts.push(p);
             self.hs.push(h.max(1e-12));
+            self.pt_bvh = None;
         }
     }
     pub fn add_singular(&mut self, s: Singular) {
@@ -382,6 +592,41 @@ impl SizeField {
     pub fn add_face(&mut self, tris: Vec<[V3; 3]>, h: f64) {
         if h < self.h_max && !tris.is_empty() {
             self.faces.push((tris, h.max(1e-12)));
+            self.face_bvh = None;
+        }
+    }
+    /// Builds spatial BVH acceleration structures for exact `eval` queries on large source sets.
+    pub fn build_accel(&mut self) {
+        if self.pts.len() >= 32 {
+            let items: Vec<(V3, V3, f64)> =
+                self.pts.iter().zip(&self.hs).map(|(&p, &h)| (p, p, h)).collect();
+            self.pt_bvh = Some(SizeBvh::build(&items));
+        } else {
+            self.pt_bvh = None;
+        }
+        let n_tris: usize = self.faces.iter().map(|(t, _)| t.len()).sum();
+        if n_tris >= 32 {
+            let mut tris = Vec::with_capacity(n_tris);
+            let mut boxes = Vec::with_capacity(n_tris);
+            for (list, hs) in &self.faces {
+                for &t in list {
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for p in &t {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                    tris.push((t, *hs));
+                    boxes.push((lo, hi, *hs));
+                }
+            }
+            self.face_bvh = Some(SizeBvh::build(&boxes));
+            self.face_tris = tris;
+        } else {
+            self.face_tris.clear();
+            self.face_bvh = None;
         }
     }
     pub fn n_sources(&self) -> usize {
@@ -391,17 +636,37 @@ impl SizeField {
     pub fn eval(&self, x: V3) -> f64 {
         let g = self.growth - 1.0;
         let mut h = self.h_max;
-        for (p, hs) in self.pts.iter().zip(&self.hs) {
-            let d = dist(x, *p);
-            let v = hs + g * d;
-            if v < h {
-                h = v;
+        if let Some(bvh) = &self.pt_bvh {
+            bvh.query_size(x, g, &mut h, |i, best| {
+                let v = self.hs[i] + g * dist(x, self.pts[i]);
+                if v < *best {
+                    *best = v;
+                }
+            });
+        } else {
+            for (p, hs) in self.pts.iter().zip(&self.hs) {
+                let v = hs + g * dist(x, *p);
+                if v < h {
+                    h = v;
+                }
             }
         }
-        for (tris, hs) in &self.faces {
-            for t in tris {
-                if *hs < h {
-                    h = h.min(hs + g * dist(x, closest_on_tri(x, t[0], t[1], t[2])));
+        if let Some(bvh) = &self.face_bvh {
+            bvh.query_size(x, g, &mut h, |i, best| {
+                let (t, hs) = &self.face_tris[i];
+                if *hs < *best {
+                    let v = hs + g * dist(x, closest_on_tri(x, t[0], t[1], t[2]));
+                    if v < *best {
+                        *best = v;
+                    }
+                }
+            });
+        } else {
+            for (tris, hs) in &self.faces {
+                for t in tris {
+                    if *hs < h {
+                        h = h.min(hs + g * dist(x, closest_on_tri(x, t[0], t[1], t[2])));
+                    }
                 }
             }
         }
@@ -551,6 +816,7 @@ pub fn build_size_field(bg: &BoundaryGeom, spec: &SizingSpec, h_default: f64) ->
             }
         }
     }
+    f.build_accel();
     f
 }
 

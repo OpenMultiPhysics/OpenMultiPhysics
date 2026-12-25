@@ -133,7 +133,7 @@ struct BvhNode {
 const BVH_LEAF: usize = 4;
 
 /// Squared distance of `p` from the box `[lo, hi]`.
-fn box_dist2(lo: V3, hi: V3, p: V3) -> f64 {
+pub(crate) fn box_dist2(lo: V3, hi: V3, p: V3) -> f64 {
     let mut d2 = 0.0;
     for k in 0..3 {
         let e = (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0);
@@ -429,6 +429,34 @@ impl TriSurface {
         f.sign * dot(sub(p, q), self.tri_n[ti])
     }
 
+    /// Outward unit normal of surface patch `k` at `p`, matching [`patch_value`](Self::patch_value)
+    /// without finite-difference BVH calls.
+    fn patch_normal(&self, k: usize, p: V3) -> Option<V3> {
+        let f = self.fit().get(k)?;
+        if let Some((n, _)) = f.plane {
+            return Some(n);
+        }
+        let b = f.bvh.as_ref()?;
+        let (_, _, ti) = b.closest(&self.verts, &self.tris, p);
+        if ti == usize::MAX {
+            return None;
+        }
+        let tn = self.tri_n[ti];
+        (tn != [0.0; 3]).then(|| scale(tn, f.sign))
+    }
+
+    /// Exact single-step projection onto patch `k` (plane projection for planar patches, closest
+    /// point on the patch triangles for curved patches).
+    fn project_patch(&self, k: usize, p: V3) -> Option<V3> {
+        let f = self.fit().get(k)?;
+        if let Some((n, d)) = f.plane {
+            return Some(sub(p, scale(n, dot(n, p) - d)));
+        }
+        let b = f.bvh.as_ref()?;
+        let (q, _, ti) = b.closest(&self.verts, &self.tris, p);
+        (ti != usize::MAX).then_some(q)
+    }
+
     /// `patch_value` of a merged patch made of the patches `members`: the distance to the tangent
     /// plane of the nearest triangle of any of them.
     fn group_value(&self, members: &[u32], p: V3) -> f64 {
@@ -442,6 +470,41 @@ impl TriSurface {
             let (q, d, ti) = b.closest(&self.verts, &self.tris, p);
             if ti != usize::MAX && d < best.0 {
                 best = (d, f.sign * dot(sub(p, q), self.tri_n[ti]));
+            }
+        }
+        best.1
+    }
+
+    /// Outward unit normal of the nearest triangle across merged patch `members`.
+    fn group_normal(&self, members: &[u32], p: V3) -> Option<V3> {
+        if let [k] = members {
+            return self.patch_normal(*k as usize, p);
+        }
+        let mut best = (f64::INFINITY, None);
+        for k in members {
+            let Some(f) = self.fit().get(*k as usize) else { continue };
+            let Some(b) = &f.bvh else { continue };
+            let (_, d, ti) = b.closest(&self.verts, &self.tris, p);
+            if ti != usize::MAX && d < best.0 && self.tri_n[ti] != [0.0; 3] {
+                best = (d, Some(scale(self.tri_n[ti], f.sign)));
+            }
+        }
+        best.1
+    }
+
+    /// Closest point on the triangles of merged patch `members` (or plane projection for a single
+    /// planar patch).
+    fn project_group(&self, members: &[u32], p: V3) -> Option<V3> {
+        if let [k] = members {
+            return self.project_patch(*k as usize, p);
+        }
+        let mut best = (f64::INFINITY, None);
+        for k in members {
+            let Some(f) = self.fit().get(*k as usize) else { continue };
+            let Some(b) = &f.bvh else { continue };
+            let (q, d, ti) = b.closest(&self.verts, &self.tris, p);
+            if ti != usize::MAX && d < best.0 {
+                best = (d, Some(q));
             }
         }
         best.1
@@ -902,6 +965,165 @@ impl Prim3 {
         }
     }
 
+    /// Outward unit normal of patch `k` at `p`, using exact analytic formulas for primitives and
+    /// direct triangle/plane normals for imported patches (`None` falls back to finite differences).
+    fn patch_normal(&self, k: usize, p: V3) -> Option<V3> {
+        match self {
+            Prim3::Box { r, .. } => {
+                let ax = k / 2;
+                let s = if k % 2 == 0 { -1.0 } else { 1.0 };
+                Some([s * r[ax][0], s * r[ax][1], s * r[ax][2]])
+            }
+            Prim3::Sphere { c, .. } => {
+                let d = sub(p, *c);
+                let l = norm(d);
+                (l > 1e-300).then(|| scale(d, 1.0 / l))
+            }
+            Prim3::Cyl { a, b, .. } => {
+                let l = dist(*a, *b);
+                if l <= 1e-300 {
+                    return None;
+                }
+                let ax = scale(sub(*b, *a), 1.0 / l);
+                match k {
+                    0 => {
+                        let pa = sub(p, *a);
+                        let rad = sub(pa, scale(ax, dot(pa, ax)));
+                        let rl = norm(rad);
+                        (rl > 1e-12 * l).then(|| scale(rad, 1.0 / rl))
+                    }
+                    1 => Some(scale(ax, -1.0)),
+                    _ => Some(ax),
+                }
+            }
+            Prim3::Cone { a, b, ra, rb } => {
+                let l = dist(*a, *b);
+                if l <= 1e-300 {
+                    return None;
+                }
+                let ax = scale(sub(*b, *a), 1.0 / l);
+                match k {
+                    0 => {
+                        let pa = sub(p, *a);
+                        let rad = sub(pa, scale(ax, dot(pa, ax)));
+                        let rl = norm(rad);
+                        if rl <= 1e-12 * l {
+                            return None;
+                        }
+                        let s = (rb - ra) / l;
+                        let g = sub(scale(rad, 1.0 / rl), scale(ax, s));
+                        let gl = norm(g);
+                        (gl > 1e-300).then(|| scale(g, 1.0 / gl))
+                    }
+                    1 => Some(scale(ax, -1.0)),
+                    _ => Some(ax),
+                }
+            }
+            Prim3::Torus { c, r, big, .. } => {
+                let q = mat_vec(*r, sub(p, *c));
+                let rho = q[0].hypot(q[1]);
+                if rho <= 1e-12 * big.max(1e-300) {
+                    return None;
+                }
+                let f = (rho - big) / rho;
+                let w = [q[0] * f, q[1] * f, q[2]];
+                let wl = norm(w);
+                (wl > 1e-300).then(|| mat_t_vec(*r, scale(w, 1.0 / wl)))
+            }
+            Prim3::Ellipsoid { c, s } => {
+                let q = sub(p, *c);
+                let g = [q[0] / (s[0] * s[0]), q[1] / (s[1] * s[1]), q[2] / (s[2] * s[2])];
+                let gl = norm(g);
+                (gl > 1e-300).then(|| scale(g, 1.0 / gl))
+            }
+            Prim3::Mesh(m, Some(g)) => m.group_normal(&g.members[k], p),
+            Prim3::Mesh(_, None) => None,
+        }
+    }
+
+    /// Exact single-step closest-point projection onto patch `k` when available.
+    fn project_single_patch(&self, k: usize, p: V3) -> Option<V3> {
+        match self {
+            Prim3::Box { .. } => {
+                let n = self.patch_normal(k, p)?;
+                Some(sub(p, scale(n, self.patch(k, p))))
+            }
+            Prim3::Sphere { c, r } => {
+                let d = sub(p, *c);
+                let l = norm(d);
+                (l > 1e-300).then(|| add(*c, scale(d, *r / l)))
+            }
+            Prim3::Cyl { a, b, r } => {
+                let l = dist(*a, *b);
+                if l <= 1e-300 {
+                    return None;
+                }
+                let ax = scale(sub(*b, *a), 1.0 / l);
+                let pa = sub(p, *a);
+                let t = dot(pa, ax);
+                match k {
+                    0 => {
+                        let rad = sub(pa, scale(ax, t));
+                        let rl = norm(rad);
+                        (rl > 1e-12 * l).then(|| add(*a, add(scale(ax, t), scale(rad, *r / rl))))
+                    }
+                    1 => Some(sub(p, scale(ax, t))),
+                    _ => Some(sub(p, scale(ax, t - l))),
+                }
+            }
+            Prim3::Cone { a, b, ra, rb } => {
+                let l = dist(*a, *b);
+                if l <= 1e-300 {
+                    return None;
+                }
+                let ax = scale(sub(*b, *a), 1.0 / l);
+                let pa = sub(p, *a);
+                let t = dot(pa, ax);
+                match k {
+                    0 => {
+                        let rad = sub(pa, scale(ax, t));
+                        let rl = norm(rad);
+                        if rl <= 1e-12 * l {
+                            return None;
+                        }
+                        let s = (rb - ra) / l;
+                        let inv = 1.0 / (1.0 + s * s).sqrt();
+                        let d = (rl - (ra + s * t)) * inv;
+                        let n = scale(sub(scale(rad, 1.0 / rl), scale(ax, s)), inv);
+                        // Guard against stepping across the cone axis/apex.
+                        let z = sub(p, scale(n, d));
+                        let pz = sub(z, *a);
+                        let tz = dot(pz, ax);
+                        (ra + s * tz >= 0.0).then_some(z)
+                    }
+                    1 => Some(sub(p, scale(ax, t))),
+                    _ => Some(sub(p, scale(ax, t - l))),
+                }
+            }
+            Prim3::Torus { c, r, big, small } => {
+                let q = mat_vec(*r, sub(p, *c));
+                let rho = q[0].hypot(q[1]);
+                if rho <= 1e-12 * big.max(1e-300) {
+                    return None;
+                }
+                let ring = [q[0] * (big / rho), q[1] * (big / rho), 0.0];
+                let d = sub(q, ring);
+                let dl = norm(d);
+                if dl <= 1e-300 {
+                    return None;
+                }
+                let ql = add(ring, scale(d, *small / dl));
+                Some(add(*c, mat_t_vec(*r, ql)))
+            }
+            Prim3::Mesh(m, Some(g)) => m.project_group(&g.members[k], p),
+            Prim3::Mesh(m, None) => {
+                let (q, _, ti) = m.closest_tri(p);
+                (ti != usize::MAX).then_some(q)
+            }
+            Prim3::Ellipsoid { .. } => None,
+        }
+    }
+
     fn bbox(&self) -> Aabb {
         let mut b = Aabb::empty();
         match self {
@@ -1021,8 +1243,17 @@ impl Solid {
         g
     }
 
-    /// Projects p onto the zero level set (a few Newton steps along the gradient).
+    /// Projects p onto the zero level set (single BVH query for an imported mesh, otherwise a few
+    /// Newton steps along the gradient).
     pub fn project(&self, p: V3, h: f64) -> V3 {
+        if self.items.len() == 1
+            && let (BoolOp::Union, Prim3::Mesh(m, _)) = &self.items[0]
+        {
+            let (q, _, ti) = m.closest_tri(p);
+            if ti != usize::MAX {
+                return q;
+            }
+        }
         let mut x = p;
         for _ in 0..6 {
             let d = self.sdf(x);
@@ -1081,15 +1312,20 @@ impl Solid {
         prim.patch(j, p)
     }
 
-    /// Unit normal of patch `k` at `p` (central differences with step `h`).
+    /// Unit normal of patch `k` at `p` (analytic for primitives, direct triangle/plane normal for
+    /// imported patches, central differences with step `h` only at singularities).
     pub fn patch_normal(&self, k: usize, p: V3, h: f64) -> V3 {
+        let (prim, j) = self.patch_ref(k);
+        if let Some(n) = prim.patch_normal(j, p) {
+            return n;
+        }
         let mut g = [0.0; 3];
         for i in 0..3 {
             let mut a = p;
             let mut b = p;
             a[i] += h;
             b[i] -= h;
-            g[i] = (self.patch_value(k, a) - self.patch_value(k, b)) / (2.0 * h);
+            g[i] = (prim.patch(j, a) - prim.patch(j, b)) / (2.0 * h);
         }
         unit(g)
     }
@@ -1125,6 +1361,12 @@ impl Solid {
         if ks.is_empty() {
             return Some(p);
         }
+        if let [k] = ks {
+            let (prim, j) = self.patch_ref(*k as usize);
+            if let Some(x) = prim.project_single_patch(j, p) {
+                return Some(x);
+            }
+        }
         let step = 1e-7 * h;
         let tol = 1e-11 * h;
         let mut x = p;
@@ -1133,6 +1375,7 @@ impl Solid {
             if f.iter().all(|v| v.abs() <= tol) {
                 return Some(x);
             }
+            let r2: f64 = f.iter().map(|v| v * v).sum();
             // independent constraints (Gram–Schmidt on the normals)
             let mut rows: Vec<(V3, f64)> = vec![];
             let mut basis: Vec<V3> = vec![];
@@ -1147,7 +1390,7 @@ impl Solid {
                     rows.push((g, f[i]));
                 }
             }
-            // x -= Gᵀ (G Gᵀ)⁻¹ f
+            // dx = -Gᵀ (G Gᵀ)⁻¹ f
             let m = rows.len();
             if m == 0 {
                 return None;
@@ -1174,9 +1417,33 @@ impl Solid {
                     }
                 }
             }
+            let mut dx = [0.0; 3];
             for i in 0..m {
-                x = sub(x, scale(rows[i].0, a[i][3] / a[i][i]));
+                dx = sub(dx, scale(rows[i].0, a[i][3] / a[i][i]));
             }
+            let dl = norm(dx);
+            let max_step = 10.0 * h.max(1e-30);
+            if dl > max_step {
+                dx = scale(dx, max_step / dl);
+            }
+            // Backtracking keeps steps stable across piecewise-flat CAD/STL facet seams.
+            let mut next = add(x, dx);
+            if ks.len() >= 2 {
+                let mut accepted = false;
+                for alpha in [1.0, 0.5, 0.25, 0.125] {
+                    let cand = add(x, scale(dx, alpha));
+                    let c2: f64 = ks.iter().map(|k| self.patch_value(*k as usize, cand)).map(|v| v * v).sum();
+                    if c2.is_finite() && (c2 < r2 || alpha == 0.125) {
+                        next = cand;
+                        accepted = true;
+                        break;
+                    }
+                }
+                if !accepted {
+                    return None;
+                }
+            }
+            x = next;
             if dist(x, p) > 1e3 * h {
                 return None;
             }

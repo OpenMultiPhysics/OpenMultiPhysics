@@ -153,7 +153,12 @@ impl TriMesh {
         for k in 0..3 {
             let e = ek(t[k], t[(k + 1) % 3]);
             let l = d2(self.v[e.0 as usize], self.v[e.1 as usize]);
-            if l > best.0 * (1.0 + 1e-9) || ((l - best.0).abs() <= best.0 * 1e-9 && e > best.1) {
+            // Strict total order guarantees Rivara longest-edge propagation terminates.
+            if l != best.0 {
+                if l > best.0 {
+                    best = (l, e);
+                }
+            } else if e > best.1 {
                 best = (l, e);
             }
         }
@@ -172,8 +177,10 @@ impl TriMesh {
                 stack.pop();
                 continue;
             }
-            if let Some(&t) = ts.iter().find(|t| self.longest(**t) != e) {
+            if let Some(l) = ts.iter().find_map(|&t| {
                 let l = self.longest(t);
+                (l != e).then_some(l)
+            }) {
                 if !stack.contains(&l) {
                     stack.push(l);
                     continue;
@@ -241,10 +248,12 @@ fn tri_mesh(region: &Region, p: &MeshParams) -> Result<(Vec<V2>, Vec<[u32; 3]>),
     let hmin = p.min_size.clamp(h * 0.02, h);
     let g = p.growth.max(1.0);
     if hmin < 0.99 * h {
+        let mut skip = vec![false; tm.t.len()];
         for _ in 0..14 {
+            skip.resize(tm.t.len(), false);
             let mut todo = vec![];
             for idt in 0..tm.t.len() as u32 {
-                if !tm.alive[idt as usize] {
+                if !tm.alive[idt as usize] || skip[idt as usize] {
                     continue;
                 }
                 let t = tm.t[idt as usize];
@@ -255,6 +264,10 @@ fn tri_mesh(region: &Region, p: &MeshParams) -> Result<(Vec<V2>, Vec<[u32; 3]>),
                 let e = tm.longest(idt);
                 let l = d2(tm.v[e.0 as usize], tm.v[e.1 as usize]);
                 let sd = region.sdf(c);
+                if sd > 2.5 * l {
+                    skip[idt as usize] = true;
+                    continue;
+                }
                 if sd > l {
                     continue;
                 }
@@ -709,10 +722,89 @@ fn smooth(verts: &mut [V2], tris: &[[u32; 3]], region: &Region) {
                     .fold([0.0, 0.0], |a, w| [a[0] + verts[*w as usize][0] / n, a[1] + verts[*w as usize][1] / n])
             };
             let q0 = star_q(verts, v);
-            verts[v as usize] = target;
-            if star_q(verts, v) <= q0 {
+            let h = hl(verts, v);
+            let mut accepted = false;
+            for alpha in [1.0, 0.5, 0.25] {
+                let cand = if alpha == 1.0 {
+                    target
+                } else {
+                    let raw = [x0[0] + alpha * (target[0] - x0[0]), x0[1] + alpha * (target[1] - x0[1])];
+                    if let Some(pv) = on.get(&v) {
+                        let Some(x) = region.project_patches(pv, raw, h) else { continue };
+                        if region.sdf(x).abs() > 1e-6 * h || bpatches(region, x, h).len() != 1 {
+                            continue;
+                        }
+                        x
+                    } else {
+                        raw
+                    }
+                };
+                verts[v as usize] = cand;
+                if star_q(verts, v) > q0 {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
                 verts[v as usize] = x0;
             }
+        }
+    }
+    // Optimization-based local search for poorly shaped triangles near holes and corners.
+    for _round in 0..3 {
+        let mut improved = 0usize;
+        for &v in &ids {
+            let q0 = star_q(verts, v);
+            if q0 >= 0.35 {
+                continue;
+            }
+            let x0 = verts[v as usize];
+            let h = hl(verts, v);
+            let dirs: Vec<V2> = if let Some(pv) = on.get(&v) {
+                if pv.len() != 1 {
+                    continue;
+                }
+                let n = region.patch_normal(pv[0] as usize, x0, 1e-7 * h);
+                vec![[-n[1], n[0]]]
+            } else {
+                vec![[1.0, 0.0], [0.0, 1.0]]
+            };
+            let mut best = (q0, x0);
+            for frac in [0.15, 0.075, 0.03] {
+                let step = frac * h;
+                for &dir in &dirs {
+                    for sg in [-1.0, 1.0] {
+                        let raw = [x0[0] + sg * step * dir[0], x0[1] + sg * step * dir[1]];
+                        let cand = if let Some(pv) = on.get(&v) {
+                            let Some(x) = region.project_patches(pv, raw, h) else { continue };
+                            if region.sdf(x).abs() > 1e-6 * h
+                                || d2(x, x0) > 0.4 * h
+                                || bpatches(region, x, h).len() != 1
+                            {
+                                continue;
+                            }
+                            x
+                        } else {
+                            raw
+                        };
+                        verts[v as usize] = cand;
+                        let q = star_q(verts, v);
+                        if q > best.0 {
+                            best = (q, cand);
+                        }
+                    }
+                }
+                if best.0 > q0 {
+                    break;
+                }
+            }
+            verts[v as usize] = best.1;
+            if best.0 > q0 {
+                improved += 1;
+            }
+        }
+        if improved == 0 {
+            break;
         }
     }
 }
@@ -831,8 +923,15 @@ fn tri_to_quad(m: &Mesh) -> Mesh {
     Mesh { nodes, elems: quads, shape: ElemShape::Quad4, ..Default::default() }
 }
 
-/// Uniform 1→4 subdivision of a triangle surface until edges are shorter than `h`.
+/// Curvature-preserving 1→4 subdivision of a triangle surface until edges are shorter than `h`.
+/// Uses Vlachos (2001) cubic PN-triangles on smooth patches and 1D cubic Hermite curves along sharp
+/// creases so curved cylinders and spheres keep their radius while flat faces stay exact.
 fn subdivide(m: &mut Mesh, h: f64) {
+    if m.elems.is_empty() {
+        return;
+    }
+    let init_tris: Vec<[u32; 3]> = m.elems.iter().map(|t| [t[0], t[1], t[2]]).collect();
+    let mut proj = super::amr::SurfaceProjector::from_tris(&m.nodes, &init_tris, 45.0);
     for _ in 0..6 {
         let maxe = m
             .elems
@@ -840,22 +939,38 @@ fn subdivide(m: &mut Mesh, h: f64) {
             .map(|t| {
                 dist(m.nodes[t[0] as usize], m.nodes[t[1] as usize])
                     .max(dist(m.nodes[t[1] as usize], m.nodes[t[2] as usize]))
+                    .max(dist(m.nodes[t[2] as usize], m.nodes[t[0] as usize]))
             })
             .fold(0.0, f64::max);
         if maxe <= h * 1.01 || m.elems.len() > 200_000 {
             break;
         }
         let mut mid: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut el = vec![];
+        let mut el = Vec::with_capacity(m.elems.len() * 4);
         for t in &m.elems {
             let mut mm = [0u32; 3];
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
                 mm[k] = *mid.entry(ek(a, b)).or_insert_with(|| {
-                    m.nodes.push(scale(add(m.nodes[a as usize], m.nodes[b as usize]), 0.5));
+                    let (pa, pb) = (m.nodes[a as usize], m.nodes[b as usize]);
+                    let p = match proj.split_midpoint(a, b, pa, pb) {
+                        Some(q) => q,
+                        None => {
+                            proj.push_empty();
+                            scale(add(pa, pb), 0.5)
+                        }
+                    };
+                    m.nodes.push(p);
                     (m.nodes.len() - 1) as u32
                 });
             }
+            let tn = super::geom::unit(super::geom::cross(
+                super::geom::sub(m.nodes[t[1] as usize], m.nodes[t[0] as usize]),
+                super::geom::sub(m.nodes[t[2] as usize], m.nodes[t[0] as usize]),
+            ));
+            proj.register_smooth_edge(mm[0], mm[1], tn);
+            proj.register_smooth_edge(mm[1], mm[2], tn);
+            proj.register_smooth_edge(mm[2], mm[0], tn);
             el.push(vec![t[0], mm[0], mm[2]]);
             el.push(vec![t[1], mm[1], mm[0]]);
             el.push(vec![t[2], mm[2], mm[1]]);
@@ -1504,7 +1619,7 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
                     continue;
                 }
                 let cos_ang = (d0[0] * d1[0] + d0[1] * d1[1]) / (l0 * l1);
-                if cos_ang > -0.92 {
+                if cos_ang > -0.86 {
                     continue;
                 }
                 let c = [(p_prev[0] + p_next[0]) * 0.5, (p_prev[1] + p_next[1]) * 0.5];
@@ -1538,8 +1653,24 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
                 continue;
             };
             let q0 = star_q(verts, v);
-            verts[vu] = target;
-            if star_q(verts, v) <= q0 {
+            let h = hl(verts, v);
+            let mut accepted = false;
+            for alpha in [1.0, 0.5, 0.25] {
+                let cand = if alpha == 1.0 {
+                    target
+                } else {
+                    [x0[0] + alpha * (target[0] - x0[0]), x0[1] + alpha * (target[1] - x0[1])]
+                };
+                if rv.len() == 2 && dom.interface_fn(rv[0], rv[1], cand).abs() > 1e-4 * h {
+                    continue;
+                }
+                verts[vu] = cand;
+                if star_q(verts, v) > q0 {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
                 verts[vu] = x0;
             }
         }

@@ -26,6 +26,288 @@ use super::geom::{V3, add, closest_on_tri, cross, dist, dot, norm, scale, sub, u
 use super::{CadFaceId, ElemShape, Mesh, tet_volume};
 use std::collections::HashMap;
 
+/// Smooth curved-surface edge-midpoint projector (Vlachos et al. 2001 cubic PN-triangles on smooth
+/// patches, 1D cubic Hermite interpolation on sharp crease chains, and pinned corners).
+///
+/// Built from an initial triangle surface mesh and crease angle `[deg]`. On planar faces the
+/// projected midpoint equals the straight chord midpoint identically; on cylinders, cones and
+/// spheres it recovers the true radius to fourth order `O(h⁴)` while keeping sharp rims crisp.
+#[derive(Clone, Debug)]
+pub struct SurfaceProjector {
+    cos_crease: f64,
+    /// Per-vertex smooth normal fans (1: smooth interior, 2: crease edge, ≥3: corner).
+    fans: Vec<Vec<V3>>,
+    /// Per-edge smooth normal pair or crease flag, keyed by sorted vertex pair.
+    edges: HashMap<(u32, u32), EdgeKind>,
+    /// Per-vertex oriented unit tangent along a smooth crease chain (`None` at corners / smooth).
+    crease_tangent: Vec<Option<V3>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EdgeKind {
+    Smooth(V3),
+    Crease,
+}
+
+impl SurfaceProjector {
+    /// Builds a surface projector from triangle connectivity and vertex positions.
+    /// Edges whose dihedral angle exceeds `crease_deg` (or non-manifold edges) are treated as
+    /// sharp creases; vertices at branching junctions or sharp crease turns are pinned as corners.
+    pub fn from_tris(verts: &[V3], tris: &[[u32; 3]], crease_deg: f64) -> Self {
+        let nv = verts.len();
+        let cos_crease = crease_deg.clamp(1.0, 179.0).to_radians().cos();
+        let mut fnrm = Vec::with_capacity(tris.len());
+        let mut farea = Vec::with_capacity(tris.len());
+        let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut v_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        for (ti, t) in tris.iter().enumerate() {
+            let c = cross(
+                sub(verts[t[1] as usize], verts[t[0] as usize]),
+                sub(verts[t[2] as usize], verts[t[0] as usize]),
+            );
+            let l = norm(c);
+            if l > 1e-300 {
+                farea.push(0.5 * l);
+                fnrm.push(scale(c, 1.0 / l));
+            } else {
+                farea.push(0.0);
+                fnrm.push([0.0; 3]);
+            }
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                edge_tris.entry(ek(a, b)).or_default().push(ti);
+                v_tris[a as usize].push(ti);
+            }
+        }
+        let mut edges: HashMap<(u32, u32), EdgeKind> = HashMap::with_capacity(edge_tris.len());
+        let mut crease_nbrs: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        for (&(a, b), list) in &edge_tris {
+            if list.len() == 2 && farea[list[0]] > 0.0 && farea[list[1]] > 0.0 {
+                let d = dot(fnrm[list[0]], fnrm[list[1]]);
+                if d >= cos_crease {
+                    let avg = unit(add(fnrm[list[0]], fnrm[list[1]]));
+                    edges.insert((a, b), EdgeKind::Smooth(avg));
+                    continue;
+                }
+            }
+            edges.insert((a, b), EdgeKind::Crease);
+            crease_nbrs[a as usize].push(b);
+            crease_nbrs[b as usize].push(a);
+        }
+        // Group incident triangles at each vertex into smooth normal fans separated by creases.
+        let mut fans: Vec<Vec<V3>> = vec![Vec::new(); nv];
+        for v in 0..nv {
+            let inc = &v_tris[v];
+            if inc.is_empty() {
+                continue;
+            }
+            let mut visited = vec![false; inc.len()];
+            for start in 0..inc.len() {
+                if visited[start] || farea[inc[start]] <= 0.0 {
+                    continue;
+                }
+                let mut stack = vec![start];
+                visited[start] = true;
+                let mut nsum = [0.0; 3];
+                while let Some(loc) = stack.pop() {
+                    let ti = inc[loc];
+                    nsum = add(nsum, scale(fnrm[ti], farea[ti]));
+                    let t = tris[ti];
+                    for k in 0..3 {
+                        let (a, b) = (t[k], t[(k + 1) % 3]);
+                        if a as usize != v && b as usize != v {
+                            continue;
+                        }
+                        if !matches!(edges.get(&ek(a, b)), Some(EdgeKind::Smooth(_))) {
+                            continue;
+                        }
+                        for &nti in &edge_tris[&ek(a, b)] {
+                            if nti != ti
+                                && let Some(nloc) = inc.iter().position(|&x| x == nti)
+                                && !visited[nloc]
+                                && farea[nti] > 0.0
+                            {
+                                visited[nloc] = true;
+                                stack.push(nloc);
+                            }
+                        }
+                    }
+                }
+                if norm(nsum) > 1e-300 {
+                    fans[v].push(unit(nsum));
+                }
+            }
+        }
+        // Smooth crease tangents only at valence-2 crease vertices with turn <= crease_deg.
+        let mut crease_tangent = vec![None; nv];
+        for v in 0..nv {
+            let nbrs = &mut crease_nbrs[v];
+            nbrs.sort_unstable();
+            nbrs.dedup();
+            if nbrs.len() != 2 {
+                continue;
+            }
+            let d0 = sub(verts[v], verts[nbrs[0] as usize]);
+            let d1 = sub(verts[nbrs[1] as usize], verts[v]);
+            let (l0, l1) = (norm(d0), norm(d1));
+            if l0 <= 1e-300 || l1 <= 1e-300 {
+                continue;
+            }
+            let u0 = scale(d0, 1.0 / l0);
+            let u1 = scale(d1, 1.0 / l1);
+            if dot(u0, u1) >= cos_crease {
+                let t = add(u0, u1);
+                if norm(t) > 1e-12 {
+                    crease_tangent[v] = Some(unit(t));
+                }
+            }
+        }
+        Self { cos_crease, fans, edges, crease_tangent }
+    }
+
+    /// Computes a smooth curved midpoint on edge `(a, b)` and registers the new vertex `m` so
+    /// subsequent refinement passes keep smooth normals and crease tangents.
+    pub fn split_midpoint(&mut self, a: u32, b: u32, pa: V3, pb: V3) -> Option<V3> {
+        let key = ek(a, b);
+        let kind = *self.edges.get(&key)?;
+        let d = sub(pb, pa);
+        let l = norm(d);
+        if l <= 1e-300 {
+            return None;
+        }
+        let chord = scale(add(pa, pb), 0.5);
+        let u = scale(d, 1.0 / l);
+        let orient_pos = |t: V3| if dot(t, u) >= 0.0 { t } else { scale(t, -1.0) };
+        let (mid, new_fans, new_tan) = match kind {
+            EdgeKind::Crease => {
+                let ta = self.crease_tangent.get(a as usize).copied().flatten().map(orient_pos);
+                let tb = self.crease_tangent.get(b as usize).copied().flatten().map(orient_pos);
+                let (m, tm) = match (ta, tb) {
+                    (Some(ta), Some(tb)) if dot(ta, tb) >= self.cos_crease => {
+                        // Cubic Hermite midpoint (exact O(h^4) on circular rims, zero on lines).
+                        let m = add(chord, scale(sub(ta, tb), 0.125 * l));
+                        let deriv = sub(scale(u, 1.5), scale(add(ta, tb), 0.25));
+                        let tm = (norm(deriv) > 1e-12).then(|| unit(deriv));
+                        (m, tm)
+                    }
+                    (Some(ta), None) => {
+                        // One-sided quadratic arc shift away from a pinned corner.
+                        let perp = sub(ta, scale(u, dot(ta, u)));
+                        let m = add(chord, scale(perp, 0.25 * l));
+                        (m, (norm(u) > 1e-12).then_some(u))
+                    }
+                    (None, Some(tb)) => {
+                        let perp = sub(tb, scale(u, dot(tb, u)));
+                        let m = sub(chord, scale(perp, 0.25 * l));
+                        (m, (norm(u) > 1e-12).then_some(u))
+                    }
+                    _ => (chord, None),
+                };
+                let mut f = self.fans.get(a as usize).cloned().unwrap_or_default();
+                if let Some(fb) = self.fans.get(b as usize) {
+                    for &n in fb {
+                        if !f.iter().any(|&x| dot(x, n) > 0.999) {
+                            f.push(n);
+                        }
+                    }
+                }
+                (m, f, tm)
+            }
+            EdgeKind::Smooth(n_edge) => {
+                let pick = |v: u32| -> Option<V3> {
+                    self.fans.get(v as usize)?.iter().copied().max_by(|x, y| {
+                        dot(*x, n_edge).partial_cmp(&dot(*y, n_edge)).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                };
+                let (Some(na), Some(nb)) = (pick(a), pick(b)) else {
+                    return None;
+                };
+                if dot(na, nb) < 0.2 {
+                    return None;
+                }
+                // Vlachos et al. (2001) cubic PN-triangle edge midpoint (exact O(h^4) on arcs).
+                let shift = sub(scale(nb, dot(d, nb)), scale(na, dot(d, na)));
+                let m = add(chord, scale(shift, 0.125));
+                let nm = unit(add(na, nb));
+                (m, vec![nm], None)
+            }
+        };
+        if dist(mid, chord) > 0.2 * l {
+            return None;
+        }
+        let m_id = self.fans.len() as u32;
+        self.fans.push(new_fans);
+        self.crease_tangent.push(new_tan);
+        match kind {
+            EdgeKind::Crease => {
+                self.edges.insert(ek(a, m_id), EdgeKind::Crease);
+                self.edges.insert(ek(m_id, b), EdgeKind::Crease);
+            }
+            EdgeKind::Smooth(n_edge) => {
+                let nm = self.fans[m_id as usize].first().copied().unwrap_or(n_edge);
+                self.edges.insert(ek(a, m_id), EdgeKind::Smooth(nm));
+                self.edges.insert(ek(m_id, b), EdgeKind::Smooth(nm));
+            }
+        }
+        Some(mid)
+    }
+
+    /// Evaluates the curved midpoint of edge `(a, b)` without mutating the projector state (e.g.
+    /// for quadratic `Tet10` / `Tri6` mid-edge node placement).
+    pub fn edge_midpoint(&self, a: u32, b: u32, pa: V3, pb: V3) -> Option<V3> {
+        let key = ek(a, b);
+        let kind = *self.edges.get(&key)?;
+        let d = sub(pb, pa);
+        let l = norm(d);
+        if l <= 1e-300 {
+            return None;
+        }
+        let chord = scale(add(pa, pb), 0.5);
+        let u = scale(d, 1.0 / l);
+        let orient_pos = |t: V3| if dot(t, u) >= 0.0 { t } else { scale(t, -1.0) };
+        let mid = match kind {
+            EdgeKind::Crease => {
+                let ta = self.crease_tangent.get(a as usize).copied().flatten().map(orient_pos);
+                let tb = self.crease_tangent.get(b as usize).copied().flatten().map(orient_pos);
+                match (ta, tb) {
+                    (Some(ta), Some(tb)) if dot(ta, tb) >= self.cos_crease => add(chord, scale(sub(ta, tb), 0.125 * l)),
+                    (Some(ta), None) => add(chord, scale(sub(ta, scale(u, dot(ta, u))), 0.25 * l)),
+                    (None, Some(tb)) => sub(chord, scale(sub(tb, scale(u, dot(tb, u))), 0.25 * l)),
+                    _ => chord,
+                }
+            }
+            EdgeKind::Smooth(n_edge) => {
+                let pick = |v: u32| -> Option<V3> {
+                    self.fans.get(v as usize)?.iter().copied().max_by(|x, y| {
+                        dot(*x, n_edge).partial_cmp(&dot(*y, n_edge)).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                };
+                let (Some(na), Some(nb)) = (pick(a), pick(b)) else {
+                    return None;
+                };
+                if dot(na, nb) < 0.2 {
+                    return None;
+                }
+                add(chord, scale(sub(scale(nb, dot(d, nb)), scale(na, dot(d, na))), 0.125))
+            }
+        };
+        (dist(mid, chord) <= 0.2 * l).then_some(mid)
+    }
+
+    /// Registers an interior or unprojected midpoint vertex with no surface fan so vertex IDs
+    /// remain synchronized with a growing mesh array.
+    pub fn push_empty(&mut self) {
+        self.fans.push(Vec::new());
+        self.crease_tangent.push(None);
+    }
+
+    /// Records the triangle connectivity created during a 1→4 shell subdivision step so newly
+    /// inserted interior edges across curved triangles inherit smooth normals.
+    pub fn register_smooth_edge(&mut self, a: u32, b: u32, n: V3) {
+        self.edges.entry(ek(a, b)).or_insert(EdgeKind::Smooth(n));
+    }
+}
+
 const NONE: u32 = u32::MAX;
 const TRI_E: [(usize, usize); 3] = [(0, 1), (1, 2), (2, 0)];
 const TET_E: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
@@ -160,7 +442,43 @@ impl Bisector {
             && let Some(q) = f(p)
             && dist(p, q) < 0.25 * dist(pa, pb)
         {
-            p = q;
+            // Accept the snapped midpoint only if every resulting simplex stays positively oriented.
+            let ok = ts.iter().all(|&t| {
+                let old = &self.elems[t as usize];
+                let x = |k: u32| if k == b { q } else { self.nodes[k as usize] };
+                let y = |k: u32| if k == a { q } else { self.nodes[k as usize] };
+                if self.dim == 2 {
+                    let s0 = norm(cross(
+                        sub(self.nodes[old[1] as usize], self.nodes[old[0] as usize]),
+                        sub(self.nodes[old[2] as usize], self.nodes[old[0] as usize]),
+                    ));
+                    if s0 <= 1e-300 {
+                        return true;
+                    }
+                    let n0 = cross(
+                        sub(self.nodes[old[1] as usize], self.nodes[old[0] as usize]),
+                        sub(self.nodes[old[2] as usize], self.nodes[old[0] as usize]),
+                    );
+                    let nx = cross(sub(x(old[1]), x(old[0])), sub(x(old[2]), x(old[0])));
+                    let ny = cross(sub(y(old[1]), y(old[0])), sub(y(old[2]), y(old[0])));
+                    dot(nx, n0) > 1e-12 * s0 * s0 && dot(ny, n0) > 1e-12 * s0 * s0
+                } else {
+                    let v0 = tet_volume(
+                        self.nodes[old[0] as usize],
+                        self.nodes[old[1] as usize],
+                        self.nodes[old[2] as usize],
+                        self.nodes[old[3] as usize],
+                    );
+                    if v0 <= 0.0 {
+                        return true;
+                    }
+                    tet_volume(x(old[0]), x(old[1]), x(old[2]), x(old[3])) > 1e-12 * v0
+                        && tet_volume(y(old[0]), y(old[1]), y(old[2]), y(old[3])) > 1e-12 * v0
+                }
+            });
+            if ok {
+                p = q;
+            }
         }
         let m = self.nodes.len() as u32;
         self.nodes.push(p);
@@ -588,23 +906,69 @@ pub fn hanging_nodes(mesh: &Mesh) -> usize {
         }
     }
     let mut bad = vec![false; mesh.nodes.len()];
-    for f in &free {
-        let p: Vec<V3> = f.iter().map(|n| mesh.nodes[*n as usize]).collect();
-        let size = if two_d { dist(p[0], p[1]) } else { dist(p[0], p[1]).max(dist(p[1], p[2])).max(dist(p[2], p[0])) };
-        let tol = 1e-9 * size.max(1e-300);
-        for (i, x) in mesh.nodes.iter().enumerate() {
-            if !cand[i] || f.contains(&(i as u32)) {
+    if !two_d {
+        let ftris: Vec<[u32; 3]> = free.iter().map(|f| [f[0], f[1], f[2]]).collect();
+        let diag = {
+            let bb = mesh.bbox();
+            norm(sub(bb.hi, bb.lo)).max(1e-300)
+        };
+        let bvh = super::geom::Bvh::build(&mesh.nodes, &ftris, (0..ftris.len() as u32).collect(), diag);
+        let fsize: Vec<f64> = ftris
+            .iter()
+            .map(|f| {
+                let (p0, p1, p2) = (mesh.nodes[f[0] as usize], mesh.nodes[f[1] as usize], mesh.nodes[f[2] as usize]);
+                dist(p0, p1).max(dist(p1, p2)).max(dist(p2, p0))
+            })
+            .collect();
+        let max_tol = 1e-9 * fsize.iter().copied().fold(0.0f64, f64::max).max(1e-300);
+        for (i, &x) in mesh.nodes.iter().enumerate() {
+            if !cand[i] {
                 continue;
             }
-            let d = if two_d {
-                let ab = sub(p[1], p[0]);
-                let t = (dot(sub(*x, p[0]), ab) / dot(ab, ab).max(1e-300)).clamp(0.0, 1.0);
-                dist(*x, add(p[0], scale(ab, t)))
-            } else {
-                dist(*x, closest_on_tri(*x, p[0], p[1], p[2]))
-            };
-            if d <= tol {
+            let iu = i as u32;
+            let mut hit = false;
+            bvh.near(&mesh.nodes, &ftris, x, max_tol, &mut |fi| {
+                if hit {
+                    return;
+                }
+                let f = ftris[fi];
+                if f.contains(&iu) {
+                    return;
+                }
+                let tol = 1e-9 * fsize[fi].max(1e-300);
+                let d = dist(x, closest_on_tri(x, mesh.nodes[f[0] as usize], mesh.nodes[f[1] as usize], mesh.nodes[f[2] as usize]));
+                if d <= tol {
+                    hit = true;
+                }
+            });
+            if hit {
                 bad[i] = true;
+            }
+        }
+    } else {
+        for f in &free {
+            let p0 = mesh.nodes[f[0] as usize];
+            let p1 = mesh.nodes[f[1] as usize];
+            let size = dist(p0, p1);
+            let tol = 1e-9 * size.max(1e-300);
+            let (mut lo, mut hi) = ([0.0; 3], [0.0; 3]);
+            for k in 0..3 {
+                lo[k] = p0[k].min(p1[k]) - tol;
+                hi[k] = p0[k].max(p1[k]) + tol;
+            }
+            let ab = sub(p1, p0);
+            let ab2 = dot(ab, ab).max(1e-300);
+            for (i, x) in mesh.nodes.iter().enumerate() {
+                if !cand[i] || f.contains(&(i as u32)) {
+                    continue;
+                }
+                if x[0] < lo[0] || x[0] > hi[0] || x[1] < lo[1] || x[1] > hi[1] || x[2] < lo[2] || x[2] > hi[2] {
+                    continue;
+                }
+                let t = (dot(sub(*x, p0), ab) / ab2).clamp(0.0, 1.0);
+                if dist(*x, add(p0, scale(ab, t))) <= tol {
+                    bad[i] = true;
+                }
             }
         }
     }

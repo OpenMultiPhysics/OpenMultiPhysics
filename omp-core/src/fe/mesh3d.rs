@@ -73,8 +73,8 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
 }
 
 fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> {
-    let build = |p: &MeshParams| -> Result<Mesh, String> {
-        let mut m = if hex { hex_mesh(solid, p)? } else { tet_mesh(solid, p)? };
+    let build = |p: &MeshParams, sources: &[(V3, f64)]| -> Result<Mesh, String> {
+        let mut m = if hex { hex_mesh(solid, p)? } else { tet_mesh_with_sources(solid, p, sources)? };
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
@@ -91,27 +91,23 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
     };
     // A boundary that is too coarse for the geometry (small holes, thin walls, sharp curvature)
     // leaves surface nodes off the true surface: a jagged, spiky boundary. Tetrahedral meshes are
-    // then refined towards the boundary automatically (minimum size halved, up to three times,
-    // within an element budget); what remains jagged is reported with a suggested size.
+    // then refined towards the offending spots first (avoiding 8x refinement across flat faces),
+    // falling back to global minimum-size halving when the entire boundary is coarse.
     let mut pp = *p;
-    let mut m = build(&pp)?;
+    let mut m = build(&pp, &[])?;
     if super::cancelled() {
         return Err(super::CANCELLED.into());
     }
-    let mut q = jaggedness(&m, solid);
+    let (mut q, mut local_pts) = jaggedness_with_pts(&m, solid);
     if super::cancelled() {
         return Err(super::CANCELLED.into());
     }
-    // each refinement multiplies the elements, and the time, by 4 (thin parts) to 8: another pass
-    // is tried only if it can be expected to stay below about 200 000 elements, or 400 000 when
-    // holes or gaps are still closed, since such a mesh has the wrong shape
     let mut last = m.elems.len();
     let first_min = p.min_size.min(p.size);
     let mut tries = 0;
     let mut trial = pp;
     let mut used_min = first_min;
-    // (a few faces across a sharp edge alone are worth refining only on small meshes: refining
-    // rarely removes them, and each pass multiplies the elements)
+    let mut sources: Vec<(V3, f64)> = Vec::new();
     let refine = |q: &Jaggedness, m: &Mesh| {
         q.frac > JAGGED_FRACTION || q.missed > 0 || (q.spanning > 0 && m.elems.len() < 20_000)
     };
@@ -119,9 +115,24 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
-        trial.min_size = trial.min_size.min(trial.size) * 0.5;
+        let next_min = (trial.min_size.min(trial.size) * 0.5).max(trial.size * 0.02);
+        let use_local = !local_pts.is_empty() && local_pts.len() <= 256;
+        let mut trial_sources = sources.clone();
+        let mut trial_min_used = next_min;
+        if use_local {
+            // Merge new localized spots with halved target sizes; keep global min_size untouched so
+            // flat faces stay coarse.
+            for (pt, h_tgt) in &local_pts {
+                let target_h = (0.5 * h_tgt).min(next_min).max(trial.size * 0.02);
+                trial_sources.push((*pt, target_h));
+                trial_min_used = trial_min_used.min(target_h);
+            }
+        } else {
+            trial.min_size = next_min;
+            trial_sources.clear();
+        }
         // too many elements: keep the best mesh so far (reported below if still jagged)
-        let m2 = match build(&trial) {
+        let m2 = match build(&trial, &trial_sources) {
             Ok(m2) => m2,
             Err(e) if e == super::CANCELLED => return Err(e),
             Err(_) => break,
@@ -129,12 +140,13 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
-        let q2 = jaggedness(&m2, solid);
+        let (q2, local_pts2) = jaggedness_with_pts(&m2, solid);
         last = m2.elems.len();
         if std::env::var("OMP_MESH_VERBOSE").is_ok() {
             eprintln!(
-                "mesh refinement: min size {} → jagged {:.4} ({} of {} outside, {} missed, {} elements)",
-                trial.min_size,
+                "mesh refinement: {} min size {} → jagged {:.4} ({} of {} outside, {} missed, {} elements)",
+                if use_local { "local" } else { "global" },
+                trial_min_used,
                 q2.frac,
                 q2.outside,
                 q2.jagged,
@@ -148,7 +160,14 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         if lost2 < lost || (lost2 == lost && q2.frac < 0.7 * q.frac) {
             m = m2;
             q = q2;
-            used_min = trial.min_size;
+            local_pts = local_pts2;
+            sources = trial_sources;
+            used_min = used_min.min(trial_min_used);
+        } else if use_local {
+            // Localized refinement stalled; allow the next try to refine globally.
+            trial.min_size = next_min;
+            local_pts.clear();
+            sources.clear();
         }
     }
     pp.min_size = used_min;
@@ -244,6 +263,12 @@ impl Jaggedness {
 /// Distance of the boundary nodes (tetrahedra: also of the boundary faces, and elements over
 /// voids) from the true surface, relative to the local element size.
 pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
+    jaggedness_with_pts(m, solid).0
+}
+
+/// Computes boundary jaggedness metrics and a deduplicated list of `(point, target_h)` spots
+/// where localized refinement resolves missed features, curved chord errors, or spanning faces.
+fn jaggedness_with_pts(m: &Mesh, solid: &Solid) -> (Jaggedness, Vec<(V3, f64)>) {
     let corners = match m.shape.linear() {
         ElemShape::Hex8 => 8,
         _ => 4,
@@ -260,6 +285,7 @@ pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
         }
     }
     let mut q = Jaggedness::default();
+    let mut raw_spots: Vec<(V3, f64)> = Vec::new();
     for (i, b) in m.boundary.iter().enumerate() {
         if !*b || !hloc[i].is_finite() {
             continue;
@@ -274,6 +300,7 @@ pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
             if sd > 0.0 {
                 q.outside += 1;
             }
+            raw_spots.push((m.nodes[i], hloc[i]));
         }
         if dev > q.max_dev {
             q.max_dev = dev;
@@ -305,59 +332,51 @@ pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
         };
         let centroid =
             |c: &[u32]| scale(c.iter().fold([0.0; 3], |a, k| add(a, m.nodes[*k as usize])), 1.0 / c.len() as f64);
-        for f in &m.bfaces {
+        for (fi, f) in m.bfaces.iter().enumerate() {
             let c = &f.nodes[..3];
             let x = centroid(c);
-            let dev = solid.sdf(x).abs() / size(c);
+            let fsz = size(c);
+            let dev = solid.sdf(x).abs() / fsz;
             q.boundary += 1;
             if dev > 0.1 {
                 q.jagged += 1;
+                raw_spots.push((x, fsz));
+            } else if q.face_patch.get(fi).copied() == Some(u32::MAX) {
+                raw_spots.push((x, fsz));
             }
             if dev > q.max_dev {
                 q.max_dev = dev;
                 q.worst = Some(x);
             }
         }
-        // points of the true surface next to an element must be close to the boundary faces of the
-        // mesh (a hole between the nodes of the lattice leaves no boundary near it at all)
-        let cell = m.mean_edge().max(1e-12);
-        let key = |x: V3| x.map(|c| (c / cell).floor() as i64);
-        let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-        let mut fmax = 0.0f64;
-        for (i, f) in m.bfaces.iter().enumerate() {
-            let c = &f.nodes[..3];
-            grid.entry(key(centroid(c))).or_default().push(i);
-            fmax = fmax.max(size(c));
-        }
-        let near = |x: V3, r: f64| {
-            let c = key(x);
-            let n = ((r + fmax) / cell).ceil() as i64;
-            (-n..=n).any(|i| {
-                (-n..=n).any(|j| {
-                    (-n..=n).any(|k| {
-                        grid.get(&[c[0] + i, c[1] + j, c[2] + k]).is_some_and(|l| {
-                            l.iter().any(|fi| {
-                                let p = |k: usize| m.nodes[m.bfaces[*fi].nodes[k] as usize];
-                                dist(super::geom::closest_on_tri(x, p(0), p(1), p(2)), x) <= r
-                            })
-                        })
-                    })
-                })
-            })
+        // BVH over boundary triangles replaces the unbounded (-n..=n)^3 grid scan on graded meshes.
+        let btris: Vec<[u32; 3]> = m.bfaces.iter().map(|f| [f.nodes[0], f.nodes[1], f.nodes[2]]).collect();
+        let diag = {
+            let bb = m.bbox();
+            if bb.is_valid() { bb.diag() } else { m.mean_edge().max(1e-12) }
+        };
+        let bvh = super::geom::Bvh::build(&m.nodes, &btris, (0..btris.len() as u32).collect(), diag);
+        let near = |x: V3, r: f64| -> bool {
+            let mut hit = false;
+            bvh.near(&m.nodes, &btris, x, r, &mut |_fi| {
+                hit = true;
+            });
+            hit
         };
         for e in &m.elems {
             let c = &e[..4];
             let x = centroid(c);
+            let l = size(c);
             let sd = solid.sdf(x);
-            if sd > 0.1 * size(c) {
+            if sd > 0.1 * l {
                 q.jagged += 1;
                 q.outside += 1;
-                if sd / size(c) > q.max_dev {
-                    q.max_dev = sd / size(c);
+                raw_spots.push((x, l));
+                if sd / l > q.max_dev {
+                    q.max_dev = sd / l;
                     q.worst = Some(x);
                 }
             }
-            let l = size(c);
             if sd.abs() < l {
                 let p = solid.project(x, l);
                 // a point of the surface that bounds the solid (outside on one side, inside on the
@@ -369,6 +388,7 @@ pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
                 };
                 if solid.sdf(p).abs() < 1e-6 * l && !near(p, 0.25 * l) && bounds() {
                     q.missed += 1;
+                    raw_spots.push((p, 0.7 * l));
                     if q.max_dev < 1.0 {
                         q.max_dev = 1.0;
                         q.worst = Some(p);
@@ -378,7 +398,23 @@ pub fn jaggedness(m: &Mesh, solid: &Solid) -> Jaggedness {
         }
     }
     q.frac = q.jagged as f64 / q.boundary.max(1) as f64;
-    q
+    // Deduplicate refinement spots on a coarse spatial grid to keep localized source sets compact.
+    let cell = (0.5 * m.mean_edge()).max(1e-12);
+    let mut grid: HashMap<[i64; 3], (V3, f64)> = HashMap::new();
+    for (pt, h_local) in raw_spots {
+        let k = pt.map(|c| (c / cell).floor() as i64);
+        grid.entry(k)
+            .and_modify(|e| {
+                if h_local < e.1 {
+                    *e = (pt, h_local);
+                }
+            })
+            .or_insert((pt, h_local));
+    }
+    let mut keys: Vec<[i64; 3]> = grid.keys().copied().collect();
+    keys.sort_unstable();
+    let spots: Vec<(V3, f64)> = keys.into_iter().map(|k| grid[&k]).collect();
+    (q, spots)
 }
 
 /// Surface patch of every boundary face of a solid mesh (`u32::MAX` for a face that cuts across a
@@ -545,22 +581,25 @@ impl TetMesh {
             }
         }
     }
-    fn longest(&self, id: u32) -> (u32, u32) {
+    fn longest_with_len(&self, id: u32) -> ((u32, u32), f64) {
         let t = self.t[id as usize];
         let mut best = (f64::NEG_INFINITY, (0, 0));
         for e in TET_EDGES {
             let k = ek(t[e[0]], t[e[1]]);
             let l = dist(self.v[k.0 as usize], self.v[k.1 as usize]);
-            // deterministic tie break on vertex ids
-            if l > best.0 * (1.0 + 1e-9) || ((l - best.0).abs() <= best.0 * 1e-9 && k > best.1) {
+            // Strict total order guarantees Rivara longest-edge propagation terminates.
+            if l != best.0 {
+                if l > best.0 {
+                    best = (l, k);
+                }
+            } else if k > best.1 {
                 best = (l, k);
             }
         }
-        best.1
+        (best.1, best.0)
     }
-    fn longest_len(&self, id: u32) -> f64 {
-        let e = self.longest(id);
-        dist(self.v[e.0 as usize], self.v[e.1 as usize])
+    fn longest(&self, id: u32) -> (u32, u32) {
+        self.longest_with_len(id).0
     }
     fn centroid(&self, id: u32) -> V3 {
         let t = self.t[id as usize];
@@ -585,11 +624,11 @@ impl TetMesh {
                 stack.pop();
                 continue;
             }
-            if let Some(&t) = ts.iter().find(|t| self.longest(**t) != e) {
+            if let Some(l) = ts.iter().find_map(|&t| {
                 let l = self.longest(t);
-                if stack.contains(&l) {
-                    // cannot happen for strictly increasing lengths; bisect anyway
-                } else {
+                (l != e).then_some(l)
+            }) {
+                if !stack.contains(&l) {
                     stack.push(l);
                     continue;
                 }
@@ -635,7 +674,12 @@ fn lattice(lo: V3, hi: V3, h: f64, exact: bool) -> ([usize; 3], V3, V3) {
     (n, o, d)
 }
 
+#[allow(dead_code)]
 fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
+    tet_mesh_with_sources(solid, p, &[])
+}
+
+fn tet_mesh_with_sources(solid: &Solid, p: &MeshParams, sources: &[(V3, f64)]) -> Result<Mesh, String> {
     let bb = solid.bbox();
     if !bb.is_valid() {
         return Err("empty geometry".into());
@@ -691,29 +735,46 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
             }
         }
     }
-    // graded refinement towards the boundary
+    // graded refinement towards the boundary (and any localized refinement sources)
     let hmin = p.min_size.clamp(h * 0.02, h);
     let g = p.growth.max(1.0);
-    if hmin < h * 0.99 {
-        let target = |_x: V3, sd: f64| -> f64 { (hmin + (g - 1.0) * sd.abs()).min(h) };
+    if hmin < h * 0.99 || !sources.is_empty() {
+        let gm1 = g - 1.0;
+        let gm1_src = if gm1 > 1e-6 { gm1 } else { 0.3 };
+        let target = |x: V3, sd: f64| -> f64 {
+            let mut t = (hmin + gm1 * sd.abs()).min(h);
+            for &(sp, sh) in sources {
+                let v = sh + gm1_src * dist(x, sp);
+                if v < t {
+                    t = v;
+                }
+            }
+            t
+        };
+        let mut skip = vec![false; tm.t.len()];
         for _pass in 0..12 {
             if super::cancelled() {
                 return Err(super::CANCELLED.into());
             }
+            skip.resize(tm.t.len(), false);
             let mut todo = vec![];
             for id in 0..tm.t.len() as u32 {
-                if !tm.alive[id as usize] {
+                if !tm.alive[id as usize] || skip[id as usize] {
                     continue;
                 }
+                let (e, l) = tm.longest_with_len(id);
                 let c = tm.centroid(id);
                 let sd = solid.sdf(c);
-                let l = tm.longest_len(id);
+                if sd > 2.5 * l {
+                    skip[id as usize] = true;
+                    continue;
+                }
                 if sd > l {
                     continue;
                 }
                 // Kuhn tets have longest edge √3·h at size h
                 if l > 1.8 * target(c, sd) {
-                    todo.push(tm.longest(id));
+                    todo.push(e);
                 }
             }
             if todo.is_empty() {
@@ -724,34 +785,46 @@ fn tet_mesh(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
                     return Err(super::CANCELLED.into());
                 }
                 tm.refine_edge(e);
-            }
-            if tm.t.len() > 4_000_000 {
-                return Err("graded mesh too large: increase the minimum size or the growth rate".into());
+                if tm.t.len() > 4_000_000 {
+                    return Err("graded mesh too large: increase the minimum size or the growth rate".into());
+                }
             }
         }
     }
-    // keep tets touching the solid
+    // Evaluate SDF in parallel over unique vertices of live tetrahedra, then compact before
+    // stuffing so all downstream feature-recovery and smoothing passes use dense Vec indexing.
     let alive: Vec<u32> = (0..tm.t.len() as u32).filter(|i| tm.alive[*i as usize]).collect();
-    let mut phi: Vec<f64> = vec![f64::NAN; tm.v.len()];
+    let mut remap = vec![u32::MAX; tm.v.len()];
+    let mut active_old: Vec<u32> = Vec::new();
+    for &id in &alive {
+        for &k in &tm.t[id as usize] {
+            let ku = k as usize;
+            if remap[ku] == u32::MAX {
+                remap[ku] = active_old.len() as u32;
+                active_old.push(k);
+            }
+        }
+    }
+    let mut verts: Vec<V3> = active_old.iter().map(|&k| tm.v[k as usize]).collect();
+    let mut phi: Vec<f64> = if exact.is_some() {
+        vec![-1.0; verts.len()]
+    } else {
+        par_map(verts.len(), |i| solid.sdf(verts[i]))
+    };
+    if super::cancelled() {
+        return Err(super::CANCELLED.into());
+    }
     let mut cand: Vec<[u32; 4]> = vec![];
     for id in alive {
-        let t = tm.t[id as usize];
-        let mut any_in = false;
-        for k in t {
-            if phi[k as usize].is_nan() {
-                phi[k as usize] = if exact.is_some() { -1.0 } else { solid.sdf(tm.v[k as usize]) };
-            }
-            any_in |= phi[k as usize] < 0.0;
-        }
-        if any_in {
-            let mut t = t;
-            if tet_volume(tm.v[t[0] as usize], tm.v[t[1] as usize], tm.v[t[2] as usize], tm.v[t[3] as usize]) < 0.0 {
+        let mut t = tm.t[id as usize].map(|k| remap[k as usize]);
+        if t.iter().any(|&k| phi[k as usize] < 0.0) {
+            if tet_volume(verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize], verts[t[3] as usize]) < 0.0
+            {
                 t.swap(1, 2);
             }
             cand.push(t);
         }
     }
-    let mut verts = tm.v;
     let tets = if exact.is_some() {
         cand
     } else {
@@ -852,20 +925,23 @@ fn edge_root(solid: &Solid, a: V3, fa: f64, b: V3, fb: f64) -> V3 {
 /// split along the diagonal through their lowest vertex number, so neighbours conform). Every
 /// boundary vertex of the result lies on the surface.
 fn stuff(verts: &mut Vec<V3>, tets: &[[u32; 4]], phi: &mut Vec<f64>, solid: &Solid) -> Vec<[u32; 4]> {
-    let mut vt: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
+    let nv = verts.len();
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
     for (i, t) in tets.iter().enumerate() {
-        for k in t {
-            vt.entry(*k).or_default().push(i);
+        for &k in t {
+            vt[k as usize].push(i);
         }
         for e in TET_EDGES {
-            nb.entry(t[e[0]]).or_default().push(t[e[1]]);
-            nb.entry(t[e[1]]).or_default().push(t[e[0]]);
+            nb[t[e[0]] as usize].push(t[e[1]]);
+            nb[t[e[1]] as usize].push(t[e[0]]);
         }
     }
-    for l in nb.values_mut() {
-        l.sort_unstable();
-        l.dedup();
+    for l in &mut nb {
+        if l.len() > 1 {
+            l.sort_unstable();
+            l.dedup();
+        }
     }
     let mut roots: HashMap<(u32, u32), V3> = HashMap::new();
     let mut root = |verts: &[V3], phi: &[f64], a: u32, b: u32| -> V3 {
@@ -875,10 +951,9 @@ fn stuff(verts: &mut Vec<V3>, tets: &[[u32; 4]], phi: &mut Vec<f64>, solid: &Sol
         })
     };
     // warp vertices onto nearby cut points, nearest to the surface first
-    let mut order: Vec<u32> = nb.keys().copied().collect();
-    order.sort_unstable();
+    let mut order: Vec<u32> = (0..nv as u32).filter(|&v| !nb[v as usize].is_empty()).collect();
     order.sort_by(|a, b| {
-        phi[*a as usize].abs().partial_cmp(&phi[*b as usize].abs()).unwrap_or(std::cmp::Ordering::Equal)
+        phi[*a as usize].abs().partial_cmp(&phi[*b as usize].abs()).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b))
     });
     for v in order {
         let f = phi[v as usize];
@@ -887,7 +962,7 @@ fn stuff(verts: &mut Vec<V3>, tets: &[[u32; 4]], phi: &mut Vec<f64>, solid: &Sol
         }
         let x0 = verts[v as usize];
         let mut best: Option<(f64, V3)> = None;
-        for &w in &nb[&v] {
+        for &w in &nb[v as usize] {
             let g = phi[w as usize];
             if !(f * g < 0.0) {
                 continue;
@@ -901,7 +976,7 @@ fn stuff(verts: &mut Vec<V3>, tets: &[[u32; 4]], phi: &mut Vec<f64>, solid: &Sol
         let Some((_, c)) = best else { continue };
         verts[v as usize] = c;
         // the tetrahedra that will be kept (any other vertex inside) must stay positive
-        let ok = vt[&v].iter().all(|&ti| {
+        let ok = vt[v as usize].iter().all(|&ti| {
             let t = tets[ti];
             if !t.iter().any(|k| *k != v && phi[*k as usize] < 0.0) {
                 // all its other vertices on the surface or outside: if none is outside and its centre
@@ -1123,45 +1198,50 @@ fn bpatches(solid: &Solid, x: V3, h: f64) -> Vec<u16> {
 /// vertices all lie on it).
 fn conform_features(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
     let faces = boundary_faces(tets);
-    let mut vt: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut hsum: HashMap<u32, (f64, u32)> = HashMap::new();
+    let nv = verts.len();
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut hsum: Vec<(f64, u32)> = vec![(0.0, 0); nv];
     for (i, t) in tets.iter().enumerate() {
-        for k in t {
-            vt.entry(*k).or_default().push(i);
+        for &k in t {
+            vt[k as usize].push(i);
         }
         for e in TET_EDGES {
             let l = dist(verts[t[e[0]] as usize], verts[t[e[1]] as usize]);
             for k in [t[e[0]], t[e[1]]] {
-                let s = hsum.entry(k).or_insert((0.0, 0));
-                s.0 += l;
-                s.1 += 1;
+                hsum[k as usize].0 += l;
+                hsum[k as usize].1 += 1;
             }
         }
     }
-    let hl = |v: u32| hsum[&v].0 / hsum[&v].1 as f64;
-    let mut bnb: HashMap<u32, Vec<u32>> = HashMap::new();
+    let hl = |v: u32| hsum[v as usize].0 / hsum[v as usize].1.max(1) as f64;
+    let mut bnb: Vec<Vec<u32>> = vec![Vec::new(); nv];
     for f in &faces {
         for i in 0..3 {
             for j in 0..3 {
                 if i != j {
-                    bnb.entry(f[i]).or_default().push(f[j]);
+                    bnb[f[i] as usize].push(f[j]);
                 }
             }
         }
     }
-    let mut bv: Vec<u32> = bnb.keys().copied().collect();
-    bv.sort_unstable();
-    for l in bnb.values_mut() {
-        l.sort_unstable();
-        l.dedup();
+    let mut bv: Vec<u32> = Vec::new();
+    for (v, l) in bnb.iter_mut().enumerate() {
+        if !l.is_empty() {
+            l.sort_unstable();
+            l.dedup();
+            bv.push(v as u32);
+        }
     }
-    let mut on: HashMap<u32, Vec<u16>> = bv.iter().map(|&v| (v, bpatches(solid, verts[v as usize], hl(v)))).collect();
+    let mut on: Vec<Vec<u16>> = vec![Vec::new(); nv];
+    for &v in &bv {
+        on[v as usize] = bpatches(solid, verts[v as usize], hl(v));
+    }
     // a move must keep every tetrahedron around the vertex reasonably shaped
     let try_move = |verts: &mut [V3], v: u32, x: V3| -> bool {
         let x0 = verts[v as usize];
-        let q0 = star_quality(verts, tets, &vt[&v]);
+        let q0 = star_quality(verts, tets, &vt[v as usize]);
         verts[v as usize] = x;
-        let q = star_quality(verts, tets, &vt[&v]);
+        let q = star_quality(verts, tets, &vt[v as usize]);
         if q > 0.02f64.min(0.5 * q0) {
             true
         } else {
@@ -1172,15 +1252,16 @@ fn conform_features(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
     // (1) vertices near an edge or a corner onto it
     for _pass in 0..2 {
         for &v in &bv {
-            let pv = on[&v].clone();
+            let vu = v as usize;
+            let pv = on[vu].clone();
             if pv.is_empty() || pv.len() >= 3 {
                 continue;
             }
             let h = hl(v);
-            let x0 = verts[v as usize];
+            let x0 = verts[vu];
             let mut cands: Vec<u16> = vec![];
-            for w in &bnb[&v] {
-                for b in &on[w] {
+            for &w in &bnb[vu] {
+                for b in &on[w as usize] {
                     if !pv.contains(b) && !cands.contains(b) {
                         cands.push(*b);
                     }
@@ -1196,35 +1277,58 @@ fn conform_features(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
                 }
                 opts.push((d, x));
             }
-            opts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            opts.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (_, x) in opts {
                 if try_move(verts, v, x) {
-                    on.insert(v, bpatches(solid, x, h));
+                    on[vu] = bpatches(solid, x, h);
                     break;
                 }
             }
         }
     }
-    // (2) faces spanning an edge: move one vertex onto the edge
+    // (2) faces spanning an edge or cutting a corner: move one vertex onto the edge or corner
     for _pass in 0..6 {
         let mut changed = false;
         for f in &faces {
-            if !common(&common(&on[&f[0]], &on[&f[1]]), &on[&f[2]]).is_empty() {
+            let f0 = &on[f[0] as usize];
+            let f1 = &on[f[1] as usize];
+            let f2 = &on[f[2] as usize];
+            if !common(&common(f0, f1), f2).is_empty() {
                 continue;
             }
+            let all_face_patches = union_of(&union_of(f0, f1), f2);
             let mut opts: Vec<(f64, u32, V3)> = vec![];
+            if all_face_patches.len() == 3 {
+                // Direct 3-patch corner candidate so a face spanning three faces snaps cleanly.
+                for &v in f {
+                    if on[v as usize].len() >= 3 {
+                        continue;
+                    }
+                    let h = hl(v);
+                    let x0 = verts[v as usize];
+                    if let Some(x) = solid.project_patches(&all_face_patches, x0, h) {
+                        let d = dist(x, x0);
+                        if d <= 0.7 * h
+                            && solid.sdf(x).abs() <= 1e-6 * h
+                            && all_face_patches.iter().all(|b| bpatches(solid, x, h).contains(b))
+                        {
+                            opts.push((d / h, v, x));
+                        }
+                    }
+                }
+            }
             for i in 0..3 {
                 let v = f[i];
                 let (w1, w2) = (f[(i + 1) % 3], f[(i + 2) % 3]);
-                let mut shared = common(&on[&w1], &on[&w2]);
+                let mut shared = common(&on[w1 as usize], &on[w2 as usize]);
                 if shared.is_empty() {
-                    shared = union_of(&on[&w1], &on[&w2]);
+                    shared = union_of(&on[w1 as usize], &on[w2 as usize]);
                 }
                 let h = hl(v);
                 let x0 = verts[v as usize];
                 for b in shared {
-                    let ks = union_of(&on[&v], &[b]);
-                    if ks.len() > 3 || on[&v].contains(&b) {
+                    let ks = union_of(&on[v as usize], &[b]);
+                    if ks.len() > 3 || on[v as usize].contains(&b) {
                         continue;
                     }
                     let Some(x) = solid.project_patches(&ks, x0, h) else { continue };
@@ -1232,14 +1336,17 @@ fn conform_features(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
                     if d > 0.7 * h || solid.sdf(x).abs() > 1e-6 * h {
                         continue;
                     }
+                    if !bpatches(solid, x, h).contains(&b) {
+                        continue;
+                    }
                     opts.push((d / h, v, x));
                 }
             }
-            opts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            opts.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (_, v, x) in opts {
                 if try_move(verts, v, x) {
                     let h = hl(v);
-                    on.insert(v, bpatches(solid, x, h));
+                    on[v as usize] = bpatches(solid, x, h);
                     changed = true;
                     break;
                 }
@@ -1262,7 +1369,7 @@ fn tet_faces(t: [u32; 4]) -> [[u32; 3]; 4] {
 /// The ring of vertices around the boundary edge a–b, in order from one boundary face to the
 /// other (None if the tetrahedra around it do not form one open chain).
 fn ring_chain(tets: &[[u32; 4]], around: &[usize], a: u32, b: u32) -> Option<Vec<u32>> {
-    if around.len() < 2 || around.len() > 4 {
+    if around.len() < 2 || around.len() > 6 {
         return None;
     }
     let links: Vec<(u32, u32)> = around
@@ -1387,11 +1494,12 @@ fn remove_edge(
 /// the corner. The new faces each lie on one patch.
 fn split_feature_edges(verts: &mut Vec<V3>, tets: &mut Vec<[u32; 4]>, solid: &Solid) {
     let mut on: HashMap<u32, Vec<u16>> = HashMap::new();
-    let mut patches = |verts: &[V3], v: u32, h: f64| -> Vec<u16> {
+    let patches = |verts: &[V3], on: &mut HashMap<u32, Vec<u16>>, v: u32, h: f64| -> Vec<u16> {
         on.entry(v).or_insert_with(|| bpatches(solid, verts[v as usize], h)).clone()
     };
     let spans = |p: &[Vec<u16>; 3]| common(&common(&p[0], &p[1]), &p[2]).is_empty();
     let mut left = 0;
+    let mut relaxed = false;
     for _round in 0..4 {
         let faces = boundary_faces(tets);
         // edges to split and the patch sets their new vertex must lie on
@@ -1403,7 +1511,7 @@ fn split_feature_edges(verts: &mut Vec<V3>, tets: &mut Vec<[u32; 4]>, solid: &So
                 + dist(verts[f[1] as usize], verts[f[2] as usize])
                 + dist(verts[f[2] as usize], verts[f[0] as usize]))
                 / 3.0;
-            let p = [patches(verts, f[0], h), patches(verts, f[1], h), patches(verts, f[2], h)];
+            let p = [patches(verts, &mut on, f[0], h), patches(verts, &mut on, f[1], h), patches(verts, &mut on, f[2], h)];
             if !spans(&p) {
                 continue;
             }
@@ -1496,8 +1604,12 @@ fn split_feature_edges(verts: &mut Vec<V3>, tets: &mut Vec<[u32; 4]>, solid: &So
             if let Some(chain) = ring_chain(tets, around, a, b) {
                 let (p, q) = (chain[0], chain[chain.len() - 1]);
                 let l = dist(verts[a as usize], verts[b as usize]);
-                let (pp, pq, pa, pb) =
-                    (patches(verts, p, l), patches(verts, q, l), patches(verts, a, l), patches(verts, b, l));
+                let (pp, pq, pa, pb) = (
+                    patches(verts, &mut on, p, l),
+                    patches(verts, &mut on, q, l),
+                    patches(verts, &mut on, a, l),
+                    patches(verts, &mut on, b, l),
+                );
                 let pq_ = common(&pp, &pq);
                 if !common(&pq_, &pa).is_empty()
                     && !common(&pq_, &pb).is_empty()
@@ -1610,6 +1722,15 @@ fn split_feature_edges(verts: &mut Vec<V3>, tets: &mut Vec<[u32; 4]>, solid: &So
             split += 1;
         }
         if split == 0 {
+            // One gentle collapse + smooth pass unlocks blocked feature splits next to tight rims
+            // and corners where the initial quality guard prevented splitting.
+            if left > 0 && !relaxed {
+                relaxed = true;
+                collapse_short_edges(verts, tets, solid);
+                smooth(verts, tets, solid);
+                on.clear();
+                continue;
+            }
             break;
         }
     }
@@ -1623,44 +1744,57 @@ fn split_feature_edges(verts: &mut Vec<V3>, tets: &mut Vec<[u32; 4]>, solid: &So
 /// on (boundary faces stay on their patches), a boundary pair is joined by a boundary edge, the
 /// link condition holds and the worst tetrahedron around them gets better.
 fn collapse_short_edges(verts: &[V3], tets: &mut Vec<[u32; 4]>, solid: &Solid) {
+    let nv = verts.len();
+    let cos_crease = 45f64.to_radians().cos();
     for _pass in 0..3 {
         let faces = boundary_faces(tets);
-        let mut bedge: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        let mut bedge: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(faces.len() * 2);
+        let mut bset = vec![false; nv];
+        let mut bf_normals: Vec<Vec<V3>> = vec![Vec::new(); nv];
         for f in &faces {
+            let fnrm = unit(cross(
+                sub(verts[f[1] as usize], verts[f[0] as usize]),
+                sub(verts[f[2] as usize], verts[f[0] as usize]),
+            ));
             for (i, j) in [(0, 1), (1, 2), (2, 0)] {
                 bedge.insert(ek(f[i], f[j]));
             }
+            for &k in f {
+                bset[k as usize] = true;
+                bf_normals[k as usize].push(fnrm);
+            }
         }
-        let bset: std::collections::HashSet<u32> = faces.iter().flatten().copied().collect();
-        let mut vt: HashMap<u32, Vec<usize>> = HashMap::new();
-        let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut hs: HashMap<u32, (f64, u32)> = HashMap::new();
+        let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        let mut hs: Vec<(f64, u32)> = vec![(0.0, 0); nv];
         for (i, t) in tets.iter().enumerate() {
-            for k in t {
-                vt.entry(*k).or_default().push(i);
+            for &k in t {
+                vt[k as usize].push(i);
             }
             for e in TET_EDGES {
                 let l = dist(verts[t[e[0]] as usize], verts[t[e[1]] as usize]);
                 for (a, b) in [(t[e[0]], t[e[1]]), (t[e[1]], t[e[0]])] {
-                    nb.entry(a).or_default().push(b);
-                    let s = hs.entry(a).or_insert((0.0, 0));
-                    s.0 += l;
-                    s.1 += 1;
+                    nb[a as usize].push(b);
+                    hs[a as usize].0 += l;
+                    hs[a as usize].1 += 1;
                 }
             }
         }
-        for l in nb.values_mut() {
-            l.sort_unstable();
-            l.dedup();
+        for l in &mut nb {
+            if l.len() > 1 {
+                l.sort_unstable();
+                l.dedup();
+            }
         }
-        let mean = |v: u32| hs[&v].0 / hs[&v].1 as f64;
+        let mean = |v: u32| hs[v as usize].0 / hs[v as usize].1.max(1) as f64;
         let mut edges: Vec<(f64, u32, u32)> = vec![];
-        for (&a, l) in &nb {
-            for &b in l {
-                if a < b {
-                    let d = dist(verts[a as usize], verts[b as usize]);
-                    if d < 0.3 * 0.5 * (mean(a) + mean(b)) {
-                        edges.push((d, a, b));
+        for a in 0..nv {
+            let au = a as u32;
+            for &b in &nb[a] {
+                if au < b {
+                    let d = dist(verts[a], verts[b as usize]);
+                    if d < 0.3 * 0.5 * (mean(au) + mean(b)) {
+                        edges.push((d, au, b));
                     }
                 }
             }
@@ -1675,22 +1809,33 @@ fn collapse_short_edges(verts: &[V3], tets: &mut Vec<[u32; 4]>, solid: &Solid) {
                 }
             }
         }
-        edges.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap().then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        edges.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
         edges.dedup_by(|x, y| x.1 == y.1 && x.2 == y.2);
-        let mut on: HashMap<u32, Vec<u16>> = HashMap::new();
+        let mut on: Vec<Option<Vec<u16>>> = vec![None; nv];
         let mut dead = vec![false; tets.len()];
-        let mut busy: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut busy = vec![false; nv];
         let mut done = 0;
+        let is_sharp_v = |v: usize| -> bool {
+            let ns = &bf_normals[v];
+            for i in 0..ns.len() {
+                for j in (i + 1)..ns.len() {
+                    if dot(ns[i], ns[j]).abs() < cos_crease {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
         for (_, a, b) in edges {
             // one collapse per neighbourhood and pass (the adjacency above stays valid)
-            if busy.contains(&a) || busy.contains(&b) {
+            if busy[a as usize] || busy[b as usize] {
                 continue;
             }
-            if bset.contains(&a) && bset.contains(&b) && !bedge.contains(&ek(a, b)) {
+            if bset[a as usize] && bset[b as usize] && !bedge.contains(&ek(a, b)) {
                 continue;
             }
-            let shared: Vec<u32> = nb[&a].iter().copied().filter(|k| nb[&b].contains(k)).collect();
-            let mut ring: Vec<u32> = vt[&a]
+            let shared: Vec<u32> = nb[a as usize].iter().copied().filter(|k| nb[b as usize].contains(k)).collect();
+            let mut ring: Vec<u32> = vt[a as usize]
                 .iter()
                 .filter(|ti| tets[**ti].contains(&b))
                 .flat_map(|ti| tets[*ti])
@@ -1702,20 +1847,29 @@ fn collapse_short_edges(verts: &[V3], tets: &mut Vec<[u32; 4]>, solid: &Solid) {
                 continue;
             }
             let mut pat = |v: u32| -> Vec<u16> {
-                if !bset.contains(&v) {
+                if !bset[v as usize] {
                     return vec![];
                 }
-                on.entry(v).or_insert_with(|| bpatches(solid, verts[v as usize], mean(v))).clone()
+                if let Some(p) = &on[v as usize] {
+                    return p.clone();
+                }
+                let p = bpatches(solid, verts[v as usize], mean(v));
+                on[v as usize] = Some(p.clone());
+                p
             };
             let (pa, pb) = (pat(a), pat(b));
             let mut best: Option<(f64, u32, u32)> = None;
             for (v, w, pv, pw) in [(a, b, &pa, &pb), (b, a, &pb, &pa)] {
-                if (bset.contains(&v) && !bset.contains(&w)) || !pv.iter().all(|k| pw.contains(k)) {
+                if (bset[v as usize] && !bset[w as usize]) || !pv.iter().all(|k| pw.contains(k)) {
+                    continue;
+                }
+                // Protect unsegmented/merged-patch sharp creases from collapsing onto flat neighbors.
+                if pv.len() == 1 && pw.len() == 1 && is_sharp_v(v as usize) && !is_sharp_v(w as usize) {
                     continue;
                 }
                 let mut q_old = f64::INFINITY;
                 let mut q_new = f64::INFINITY;
-                for &ti in &vt[&v] {
+                for &ti in &vt[v as usize] {
                     let t = tets[ti];
                     let p = t.map(|k| verts[k as usize]);
                     q_old = q_old.min(tet_quality(p[0], p[1], p[2], p[3]));
@@ -1730,18 +1884,18 @@ fn collapse_short_edges(verts: &[V3], tets: &mut Vec<[u32; 4]>, solid: &Solid) {
                 }
             }
             let Some((_, v, w)) = best else { continue };
-            for &ti in &vt[&v] {
+            for &ti in &vt[v as usize] {
                 if tets[ti].contains(&w) {
                     dead[ti] = true;
                 } else {
                     tets[ti] = tets[ti].map(|k| if k == v { w } else { k });
                 }
             }
-            for k in nb[&v].iter().chain(nb[&w].iter()) {
-                busy.insert(*k);
+            for &k in nb[v as usize].iter().chain(nb[w as usize].iter()) {
+                busy[k as usize] = true;
             }
-            busy.insert(v);
-            busy.insert(w);
+            busy[v as usize] = true;
+            busy[w as usize] = true;
             done += 1;
         }
         let mut i = 0;
@@ -1756,44 +1910,109 @@ fn collapse_short_edges(verts: &[V3], tets: &mut Vec<[u32; 4]>, solid: &Solid) {
 }
 
 /// Improves the tetrahedra: interior vertices move towards the centroid of their neighbours,
-/// boundary vertices the same way within their surface patch (or along their edge), each move
-/// kept only if the worst tetrahedron around the vertex gets better.
+/// boundary vertices the same way within their surface patch (or along their edge), with damped
+/// backtracking and an optimization-based pattern search for poor elements; corners, branching
+/// crease junctions, and sharp crease turns stay strictly pinned.
 fn smooth(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
     let faces = boundary_faces(tets);
-    let mut vt: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut nb: HashMap<u32, Vec<u32>> = HashMap::new();
+    let nv = verts.len();
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
     for (i, t) in tets.iter().enumerate() {
-        for k in t {
-            vt.entry(*k).or_default().push(i);
+        for &k in t {
+            vt[k as usize].push(i);
         }
         for e in TET_EDGES {
-            nb.entry(t[e[0]]).or_default().push(t[e[1]]);
-            nb.entry(t[e[1]]).or_default().push(t[e[0]]);
+            nb[t[e[0]] as usize].push(t[e[1]]);
+            nb[t[e[1]] as usize].push(t[e[0]]);
         }
     }
-    let mut bnb: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut bnb: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    let mut bf_normals: Vec<Vec<V3>> = vec![Vec::new(); nv];
     for f in &faces {
+        let fnrm = unit(cross(
+            sub(verts[f[1] as usize], verts[f[0] as usize]),
+            sub(verts[f[2] as usize], verts[f[0] as usize]),
+        ));
         for i in 0..3 {
+            bf_normals[f[i] as usize].push(fnrm);
             for j in 0..3 {
                 if i != j {
-                    bnb.entry(f[i]).or_default().push(f[j]);
+                    bnb[f[i] as usize].push(f[j]);
                 }
             }
         }
     }
-    for l in nb.values_mut().chain(bnb.values_mut()) {
-        l.sort_unstable();
-        l.dedup();
+    for l in nb.iter_mut().chain(bnb.iter_mut()) {
+        if l.len() > 1 {
+            l.sort_unstable();
+            l.dedup();
+        }
     }
-    let mut ids: Vec<u32> = nb.keys().copied().collect();
-    ids.sort_unstable();
+    let ids: Vec<u32> = (0..nv as u32).filter(|&v| !nb[v as usize].is_empty()).collect();
     let hl = |verts: &[V3], v: u32| {
-        nb[&v].iter().map(|w| dist(verts[*w as usize], verts[v as usize])).sum::<f64>() / nb[&v].len() as f64
+        nb[v as usize].iter().map(|w| dist(verts[*w as usize], verts[v as usize])).sum::<f64>()
+            / nb[v as usize].len().max(1) as f64
     };
-    let mut on: HashMap<u32, Vec<u16>> = HashMap::new();
-    for v in bnb.keys() {
-        on.insert(*v, bpatches(solid, verts[*v as usize], hl(verts, *v)));
+    let mut is_bnd = vec![false; nv];
+    let mut on: Vec<Vec<u16>> = vec![Vec::new(); nv];
+    let mut pinned = vec![false; nv];
+    let cos_single_sharp = 45f64.to_radians().cos();
+    let cos_crease_turn = 60f64.to_radians().cos();
+    for v in 0..nv {
+        if bnb[v].is_empty() {
+            continue;
+        }
+        is_bnd[v] = true;
+        let pv = bpatches(solid, verts[v], hl(verts, v as u32));
+        if pv.is_empty() || pv.len() >= 3 {
+            pinned[v] = true;
+        } else if pv.len() == 1 {
+            // Guard corners/creases inside a single merged or unsegmented patch.
+            let ns = &bf_normals[v];
+            for i in 0..ns.len() {
+                for j in (i + 1)..ns.len() {
+                    if dot(ns[i], ns[j]).abs() < cos_single_sharp {
+                        pinned[v] = true;
+                        break;
+                    }
+                }
+                if pinned[v] {
+                    break;
+                }
+            }
+        }
+        on[v] = pv;
     }
+    // Pin branching crease junctions and sharp turns along 2-patch crease chains before smoothing.
+    for v in 0..nv {
+        if !is_bnd[v] || pinned[v] || on[v].len() != 2 {
+            continue;
+        }
+        let pv = &on[v];
+        let same: Vec<u32> =
+            bnb[v].iter().copied().filter(|w| pv.iter().all(|k| on[*w as usize].contains(k))).collect();
+        if same.len() != 2 {
+            pinned[v] = true;
+        } else {
+            let x0 = verts[v];
+            let u0 = unit(sub(x0, verts[same[0] as usize]));
+            let u1 = unit(sub(verts[same[1] as usize], x0));
+            if dot(u0, u1) < cos_crease_turn {
+                pinned[v] = true;
+            }
+        }
+    }
+    let project_valid = |raw: V3, x0: V3, h: f64, pv: &[u16]| -> Option<V3> {
+        let x = solid.project_patches(pv, raw, h)?;
+        if dist(x, x0) > 0.5 * h || solid.sdf(x).abs() > 1e-6 * h {
+            return None;
+        }
+        if bpatches(solid, x, h).len() != pv.len() {
+            return None;
+        }
+        Some(x)
+    };
     for _sweep in 0..4 {
         if super::cancelled() {
             return;
@@ -1802,31 +2021,121 @@ fn smooth(verts: &mut [V3], tets: &[[u32; 4]], solid: &Solid) {
             if vi & 127 == 0 && super::cancelled() {
                 return;
             }
-            let x0 = verts[v as usize];
-            let target = if let Some(pv) = on.get(&v) {
-                // boundary: corners stay, edge and face vertices slide within their patches
-                if pv.is_empty() || pv.len() >= 3 {
-                    continue;
-                }
-                let same: Vec<u32> = bnb[&v].iter().copied().filter(|w| pv.iter().all(|k| on[w].contains(k))).collect();
+            let vu = v as usize;
+            if pinned[vu] {
+                continue;
+            }
+            let x0 = verts[vu];
+            let target = if is_bnd[vu] {
+                let pv = &on[vu];
+                let same: Vec<u32> =
+                    bnb[vu].iter().copied().filter(|w| pv.iter().all(|k| on[*w as usize].contains(k))).collect();
                 if same.len() < 2 {
                     continue;
                 }
                 let c = scale(same.iter().fold([0.0; 3], |a, w| add(a, verts[*w as usize])), 1.0 / same.len() as f64);
                 let h = hl(verts, v);
-                let Some(x) = solid.project_patches(pv, c, h) else { continue };
-                if solid.sdf(x).abs() > 1e-6 * h || dist(x, x0) > 0.5 * h || bpatches(solid, x, h).len() != pv.len() {
-                    continue;
-                }
+                let Some(x) = project_valid(c, x0, h, pv) else { continue };
                 x
             } else {
-                scale(nb[&v].iter().fold([0.0; 3], |a, w| add(a, verts[*w as usize])), 1.0 / nb[&v].len() as f64)
+                scale(nb[vu].iter().fold([0.0; 3], |a, w| add(a, verts[*w as usize])), 1.0 / nb[vu].len() as f64)
             };
-            let q0 = star_quality(verts, tets, &vt[&v]);
-            verts[v as usize] = target;
-            if star_quality(verts, tets, &vt[&v]) <= q0 {
-                verts[v as usize] = x0;
+            let q0 = star_quality(verts, tets, &vt[vu]);
+            let h = hl(verts, v);
+            let mut accepted = false;
+            for alpha in [1.0, 0.5, 0.25] {
+                let cand = if alpha == 1.0 {
+                    target
+                } else {
+                    let raw = add(x0, scale(sub(target, x0), alpha));
+                    if is_bnd[vu] {
+                        let Some(x) = project_valid(raw, x0, h, &on[vu]) else { continue };
+                        x
+                    } else {
+                        raw
+                    }
+                };
+                verts[vu] = cand;
+                if star_quality(verts, tets, &vt[vu]) > q0 {
+                    accepted = true;
+                    break;
+                }
             }
+            if !accepted {
+                verts[vu] = x0;
+            }
+        }
+    }
+    // Optimization-based local search raises sliver tetrahedra near curved walls and corners.
+    for _round in 0..2 {
+        if super::cancelled() {
+            return;
+        }
+        let mut improved = 0usize;
+        for (vi, &v) in ids.iter().enumerate() {
+            if vi & 63 == 0 && super::cancelled() {
+                return;
+            }
+            let vu = v as usize;
+            if pinned[vu] {
+                continue;
+            }
+            let q0 = star_quality(verts, tets, &vt[vu]);
+            if q0 >= 0.30 {
+                continue;
+            }
+            let x0 = verts[vu];
+            let h = hl(verts, v);
+            let dirs: Vec<V3> = if is_bnd[vu] {
+                let pv = &on[vu];
+                if pv.len() == 1 {
+                    let n = solid.patch_normal(pv[0] as usize, x0, 1e-7 * h);
+                    let u = unit(cross(n, if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
+                    vec![u, cross(n, u)]
+                } else if pv.len() == 2 {
+                    let n0 = solid.patch_normal(pv[0] as usize, x0, 1e-7 * h);
+                    let n1 = solid.patch_normal(pv[1] as usize, x0, 1e-7 * h);
+                    let t = cross(n0, n1);
+                    if norm(t) < 1e-3 {
+                        continue;
+                    }
+                    vec![unit(t)]
+                } else {
+                    continue;
+                }
+            } else {
+                vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            };
+            let mut best = (q0, x0);
+            for frac in [0.15, 0.075, 0.03] {
+                let step = frac * h;
+                for &d in &dirs {
+                    for sg in [-1.0, 1.0] {
+                        let raw = add(x0, scale(d, sg * step));
+                        let cand = if is_bnd[vu] {
+                            let Some(x) = project_valid(raw, x0, h, &on[vu]) else { continue };
+                            x
+                        } else {
+                            raw
+                        };
+                        verts[vu] = cand;
+                        let q = star_quality(verts, tets, &vt[vu]);
+                        if q > best.0 {
+                            best = (q, cand);
+                        }
+                    }
+                }
+                if best.0 > q0 {
+                    break;
+                }
+            }
+            verts[vu] = best.1;
+            if best.0 > q0 {
+                improved += 1;
+            }
+        }
+        if improved == 0 {
+            break;
         }
     }
 }
@@ -1839,7 +2148,7 @@ fn place_mid_nodes(m: &mut Mesh, solid: &Solid) {
         return;
     }
     let nc = m.shape.n_corners();
-    let mut on: HashMap<u32, Vec<u16>> = HashMap::new();
+    let mut on: Vec<Option<Vec<u16>>> = vec![None; m.nodes.len()];
     let mut done = vec![false; m.nodes.len()];
     for ei in 0..m.elems.len() {
         if ei & 255 == 0 && super::cancelled() {
@@ -1854,11 +2163,11 @@ fn place_mid_nodes(m: &mut Mesh, solid: &Solid) {
             done[c as usize] = true;
             let l = dist(m.nodes[a as usize], m.nodes[b as usize]);
             for k in [a, b] {
-                if !on.contains_key(&k) {
-                    on.insert(k, bpatches(solid, m.nodes[k as usize], l));
+                if on[k as usize].is_none() {
+                    on[k as usize] = Some(bpatches(solid, m.nodes[k as usize], l));
                 }
             }
-            let ks = common(&on[&a], &on[&b]);
+            let ks = common(on[a as usize].as_deref().unwrap(), on[b as usize].as_deref().unwrap());
             if ks.is_empty() {
                 continue;
             }
@@ -1872,19 +2181,19 @@ fn place_mid_nodes(m: &mut Mesh, solid: &Solid) {
         }
     }
     // a curved edge must not (nearly) fold an element: det J at every node above 2 % of the
-    // straight element, else the edges of that element stay straight
-    let mut moved: HashMap<u32, V3> = HashMap::new();
+    // straight element; flatten only the edge(s) with the largest curvature offset until valid
+    let mut moved: Vec<Option<V3>> = vec![None; m.nodes.len()];
     for e in &m.elems {
         for (mi, me) in mids.iter().enumerate() {
             let c = e[nc + mi];
             let chord = scale(add(m.nodes[e[me[0]] as usize], m.nodes[e[me[1]] as usize]), 0.5);
             if dist(chord, m.nodes[c as usize]) > 0.0 {
-                moved.insert(c, chord);
+                moved[c as usize] = Some(chord);
             }
         }
     }
     let mut straight = 0;
-    for _ in 0..4 {
+    for _ in 0..mids.len().max(4) {
         if super::cancelled() {
             return;
         }
@@ -1897,12 +2206,20 @@ fn place_mid_nodes(m: &mut Mesh, solid: &Solid) {
             if quad_min_jacobian(&x) > 0.02 {
                 continue;
             }
-            for mi in 0..mids.len() {
-                if let Some(ch) = moved.remove(&e[nc + mi]) {
-                    m.nodes[e[nc + mi] as usize] = ch;
-                    straight += 1;
-                    any = true;
-                }
+            // Flatten the single curved edge with the largest offset from its chord first so the
+            // remaining curved edges of the element stay on the true cylinder/sphere surface.
+            let culprit = (0..mids.len())
+                .filter_map(|mi| {
+                    let nid = e[nc + mi] as usize;
+                    let ch = moved[nid]?;
+                    Some((dist(ch, m.nodes[nid]), nid, ch))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+            if let Some((_, nid, ch)) = culprit {
+                moved[nid] = None;
+                m.nodes[nid] = ch;
+                straight += 1;
+                any = true;
             }
         }
         if !any {
@@ -4803,7 +5120,7 @@ fn smooth_multiregion_3d<S: SdfEval<V3>>(
                 let mut sharp = false;
                 for i in 0..ns.len() {
                     for j in (i + 1)..ns.len() {
-                        if dot(ns[i], ns[j]).abs() < 0.90 {
+                        if dot(ns[i], ns[j]).abs() < 0.85 {
                             sharp = true;
                             break;
                         }

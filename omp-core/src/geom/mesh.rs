@@ -1099,9 +1099,11 @@ pub struct ResolvedInterface {
     pub unmapped_overrides: Vec<String>,
 }
 
-fn facet_corner_key(f: &BFace, nc: usize) -> Vec<u32> {
-    let mut k = f.nodes[..nc].to_vec();
-    k.sort_unstable();
+fn facet_corner_key(f: &BFace, nc: usize) -> [u32; 4] {
+    let mut k = [u32::MAX; 4];
+    let m = nc.min(4).min(f.nodes.len());
+    k[..m].copy_from_slice(&f.nodes[..m]);
+    k[..m].sort_unstable();
     k
 }
 
@@ -1110,11 +1112,11 @@ fn dedup_facets_preserving(
     rb_facets: &[BFace],
     fs: Vec<usize>,
     nc: usize,
-    auto_facet_by_key: &HashMap<Vec<u32>, usize>,
+    auto_facet_by_key: &HashMap<[u32; 4], usize>,
     pref_regions: &HashSet<u32>,
     pref_normals: &[V3],
 ) -> Vec<usize> {
-    let mut by_key: HashMap<Vec<u32>, (u8, u8, u8, u32, u32, usize)> = HashMap::with_capacity(fs.len());
+    let mut by_key: HashMap<[u32; 4], (u8, u8, u8, u32, u32, usize)> = HashMap::with_capacity(fs.len());
     for fi in fs {
         let Some(f) = rb_facets.get(fi) else {
             continue;
@@ -1145,7 +1147,7 @@ fn dedup_facets_preserving(
 }
 
 fn dedup_facets(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usize) -> Vec<usize> {
-    let mut by_key: HashMap<Vec<u32>, (u32, u32, usize)> = HashMap::with_capacity(fs.len());
+    let mut by_key: HashMap<[u32; 4], (u32, u32, usize)> = HashMap::with_capacity(fs.len());
     for fi in fs {
         let Some(f) = rb_facets.get(fi) else {
             continue;
@@ -1168,7 +1170,7 @@ fn dedup_facets(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usize) -> 
 
 fn dedup_facets_plane(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usize, normal: V3) -> Vec<usize> {
     let n = unit(normal);
-    let mut by_key: HashMap<Vec<u32>, (f64, u32, u32, usize)> = HashMap::with_capacity(fs.len());
+    let mut by_key: HashMap<[u32; 4], (f64, u32, u32, usize)> = HashMap::with_capacity(fs.len());
     for fi in fs {
         let Some(f) = rb_facets.get(fi) else {
             continue;
@@ -1193,113 +1195,58 @@ fn dedup_facets_plane(mesh: &Mesh, rb_facets: &[BFace], fs: Vec<usize>, nc: usiz
     out
 }
 
+/// BVH-backed triangle proximity accelerator (handles elongated CAD cylinder strip triangles in
+/// `O(log N)` without spilling them into a brute-force fallback list).
 struct SpatialTriGrid<'a> {
     verts: &'a [V3],
     tris: Vec<[u32; 3]>,
-    cell: f64,
-    cells: HashMap<[i32; 3], Vec<usize>>,
-    large_tris: Vec<usize>,
+    bvh: fe::geom::Bvh,
 }
 
 impl<'a> SpatialTriGrid<'a> {
     fn new(verts: &'a [V3], tris: Vec<[u32; 3]>, pad: f64) -> Self {
-        let mut edge_sum = 0.0;
-        let mut edge_cnt = 0usize;
-        for t in tris.iter().take(256) {
-            let p0 = verts[t[0] as usize];
-            let p1 = verts[t[1] as usize];
-            let p2 = verts[t[2] as usize];
-            edge_sum += dist(p0, p1) + dist(p1, p2) + dist(p2, p0);
-            edge_cnt += 3;
-        }
-        let avg_edge = if edge_cnt > 0 { edge_sum / edge_cnt as f64 } else { pad };
-        let cell = (pad * 2.0).max(avg_edge * 0.75).max(1e-6);
-        let mut cells: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
-        let mut large_tris = Vec::new();
-        for (ti, t) in tris.iter().enumerate() {
-            let ps = [verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]];
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for p in &ps {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
+        let mut bb = fe::geom::Aabb::empty();
+        for t in &tris {
+            for &k in t {
+                if let Some(&p) = verts.get(k as usize) {
+                    bb.add(p);
                 }
             }
-            let c0 = [
-                ((lo[0] - pad) / cell).floor() as i64,
-                ((lo[1] - pad) / cell).floor() as i64,
-                ((lo[2] - pad) / cell).floor() as i64,
-            ];
-            let c1 = [
-                ((hi[0] + pad) / cell).floor() as i64,
-                ((hi[1] + pad) / cell).floor() as i64,
-                ((hi[2] + pad) / cell).floor() as i64,
-            ];
-            let span = (c1[0] - c0[0] + 1).saturating_mul(c1[1] - c0[1] + 1).saturating_mul(c1[2] - c0[2] + 1);
-            if span <= 512 && c0.iter().chain(c1.iter()).all(|&c| c.abs() <= 1_000_000) {
-                for ix in c0[0]..=c1[0] {
-                    for iy in c0[1]..=c1[1] {
-                        for iz in c0[2]..=c1[2] {
-                            cells.entry([ix as i32, iy as i32, iz as i32]).or_default().push(ti);
-                        }
-                    }
-                }
-            } else {
-                large_tris.push(ti);
-            }
         }
-        Self { verts, tris, cell, cells, large_tris }
+        let diag = if bb.is_valid() { bb.diag() } else { pad.max(1e-6) };
+        let ids: Vec<u32> = (0..tris.len() as u32).collect();
+        let bvh = fe::geom::Bvh::build(verts, &tris, ids, diag);
+        Self { verts, tris, bvh }
     }
 
     fn within_tol(&self, p: V3, tol: f64) -> bool {
-        let c = [
-            (p[0] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
-            (p[1] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
-            (p[2] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
-        ];
-        let check = |ti: usize| {
-            let t = self.tris[ti];
-            dist(
-                p,
-                fe::geom::closest_on_tri(
-                    p,
-                    self.verts[t[0] as usize],
-                    self.verts[t[1] as usize],
-                    self.verts[t[2] as usize],
-                ),
-            ) <= tol
-        };
-        self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check)) || self.large_tris.iter().copied().any(check)
+        let mut hit = false;
+        self.bvh.near(self.verts, &self.tris, p, tol, &mut |_ti| {
+            hit = true;
+        });
+        hit
     }
 
     fn within_tol_with_normal(&self, p: V3, facet_n: Option<V3>, tol: f64, min_abs_dot: f64) -> bool {
-        let c = [
-            (p[0] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
-            (p[1] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
-            (p[2] / self.cell).floor().clamp(-1_000_000.0, 1_000_000.0) as i32,
-        ];
-        let check = |ti: usize| {
-            let t = self.tris[ti];
-            let a = self.verts[t[0] as usize];
-            let b = self.verts[t[1] as usize];
-            let d = self.verts[t[2] as usize];
-            if dist(p, fe::geom::closest_on_tri(p, a, b, d)) > tol {
-                return false;
+        let mut hit = false;
+        self.bvh.near(self.verts, &self.tris, p, tol, &mut |ti| {
+            if hit {
+                return;
             }
             if let Some(fnm) = facet_n {
+                let t = self.tris[ti];
+                let a = self.verts[t[0] as usize];
+                let b = self.verts[t[1] as usize];
+                let d = self.verts[t[2] as usize];
                 let tn = cross(sub(b, a), sub(d, a));
                 let tlen = norm(tn);
-                if tlen > 1e-18 {
-                    let cos_a = (dot(fnm, tn) / tlen).abs();
-                    if cos_a < min_abs_dot {
-                        return false;
-                    }
+                if tlen > 1e-18 && (dot(fnm, tn) / tlen).abs() < min_abs_dot {
+                    return;
                 }
             }
-            true
-        };
-        self.cells.get(&c).is_some_and(|v| v.iter().copied().any(check)) || self.large_tris.iter().copied().any(check)
+            hit = true;
+        });
+        hit
     }
 }
 
@@ -1624,7 +1571,7 @@ pub fn resolve_interfaces(
     let bface_to_rb: Vec<usize> = if rb_facets.len() == mesh.bfaces.len() {
         (0..mesh.bfaces.len()).collect()
     } else {
-        let mut rb_map: HashMap<Vec<u32>, usize> = HashMap::with_capacity(rb_facets.len());
+        let mut rb_map: HashMap<[u32; 4], usize> = HashMap::with_capacity(rb_facets.len());
         for (ri, f) in rb_facets.iter().enumerate() {
             let key = facet_corner_key(f, nc);
             rb_map.entry(key).or_insert(ri);
@@ -1644,7 +1591,7 @@ pub fn resolve_interfaces(
     for iface in &asset.interfaces {
         let mut auto_set: HashSet<u32> = HashSet::new();
         let mut facet_set: HashSet<usize> = HashSet::new();
-        let mut auto_facet_by_key: HashMap<Vec<u32>, usize> = HashMap::new();
+        let mut auto_facet_by_key: HashMap<[u32; 4], usize> = HashMap::new();
         let mut pref_regions: HashSet<u32> = HashSet::new();
         let mut pref_normals: Vec<V3> = Vec::new();
         for sel in &iface.selectors {

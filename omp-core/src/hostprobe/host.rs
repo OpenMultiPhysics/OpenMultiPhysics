@@ -311,7 +311,7 @@ fn linux_performance_cores() -> Option<usize> {
     let max_cap = caps.iter().map(|&(_, c)| c).max()?;
     if max_cap > min_cap {
         let p_cores: BTreeSet<_> =
-            caps.into_iter().filter(|&(_, c)| c == max_cap).map(|(cpu, _)| linux_physical_core_key(cpu)).collect();
+            caps.iter().filter(|&&(_, c)| c == max_cap).map(|&(cpu, _)| linux_physical_core_key(cpu)).collect();
         if !p_cores.is_empty() {
             return Some(p_cores.len());
         }

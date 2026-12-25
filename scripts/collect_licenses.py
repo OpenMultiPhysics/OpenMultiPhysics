@@ -73,6 +73,10 @@ KNOWN = [
     (r"(lib)?(avcodec|avformat|avutil|avdevice|avfilter|swscale|swresample)\b", ["ffmpeg"]),
     (r"(lib)?png", ["libpng"]),
     (r"(lib)?brotli", ["brotli"]),
+    (r"(libz|zlib\d*)[._-]", ["zlib"]),
+    (r"(lib)?(sz|szip|aec)[._-]", ["libaec"]),
+    (r"(lib)?zstd[._-]", ["zstd"]),
+    (r"(lib)?icu(uc|dt|data|i18n)[0-9._-]", ["icu"]),
     (r"(vcruntime|msvcp|concrt|vcomp|vccorlib)", ["msvc-runtime"]),
     (r"(dxcompiler|dxil)\.dll$", ["dxc"]),  # Microsoft DirectX Shader Compiler (DX12 SM 6.5+ on Windows)
     (r".*\.spv$", ["chrono"]),  # Chrono::Sensor compiled Vulkan SPIR-V shaders
@@ -175,7 +179,15 @@ def from_dpkg(src, out):
         found = run("dpkg", "-S", p)
         if not found:
             continue
-        pkg = found.split(":")[0].split(",")[0].strip()
+        pkg = None
+        for line in found.splitlines():
+            if line.startswith(("diversion ", "local diversion ")):
+                continue
+            if ":" in line:
+                pkg = line.split(":")[0].split(",")[0].strip()
+                break
+        if not pkg:
+            continue
         version = (run("dpkg-query", "-W", "-f", "${Version}", pkg) or "?").strip()
         doc = f"/usr/share/doc/{pkg}/copyright"
         n = 0

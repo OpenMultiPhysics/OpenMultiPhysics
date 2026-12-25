@@ -400,32 +400,37 @@ linux_ldpath() {
 bundle_linux() {
   command -v patchelf >/dev/null || die "patchelf is required"
   local skip="/($SKIP_NAMES)\\.so"
-  local changed=1 f dep base miss ldpath
+  local skip_name="^($SKIP_NAMES)\\.so(\\.|$)"
+  local changed=1 f need dep base ldpath ldd_out
   while [ "$changed" = 1 ]; do
     changed=0
     ldpath="$(linux_ldpath)"
     for f in "${ALL_EXES[@]}" ${HELPER_EXES[@]+"${HELPER_EXES[@]}"} $(list_libs); do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
       is_elf "$f" || continue
-      while read -r dep; do
-        [ -n "$dep" ] || continue
-        case "$dep" in "$LIBDIR"/*) continue ;; esac
-        echo "$dep" | grep -Eq "$skip" && continue
-        base="$(basename "$dep")"
-        if ! have_lib "$base"; then place_lib "$dep" >/dev/null; changed=1; echo "   + $base"; fi
-      done < <(LD_LIBRARY_PATH="$ldpath" ldd "$f" 2>/dev/null | awk '/=> \// {print $3}')
-      # Libraries copied out of the Cantera conda environment (libsundials_sunlinsollapack*, ...) lose the $ORIGIN
-      # RUNPATH that pointed at it, so their own dependencies (liblapack.so.3, libblas.so.3, libgfortran ...) show up
-      # as "not found". Resolve those from the conda lib directory.
-      if [ -n "$CT_CONDA_LIB" ] && [ -d "$CT_CONDA_LIB" ]; then
-        while read -r miss; do
-          [ -n "$miss" ] || continue
-          echo "$miss" | grep -Eq "$skip" && continue
-          if [ -e "$CT_CONDA_LIB/$miss" ] && ! have_lib "$miss"; then
-            place_lib "$CT_CONDA_LIB/$miss" cantera >/dev/null; changed=1; echo "   + $miss (Cantera)"
-          fi
-        done < <(LD_LIBRARY_PATH="$ldpath" ldd "$f" 2>/dev/null | awk '/=> not found/ {print $1}')
-      fi
+      # Follow only direct DT_NEEDED entries (BFS) so skipping a system library such as libcurl/libssl/libGL
+      # never pulls in its own system transitive dependencies (e.g. Ubuntu's libgnutls/libgmp/libldap/libffi).
+      ldd_out=""
+      while read -r need; do
+        [ -n "$need" ] || continue
+        base="$(basename "$need")"
+        echo "$base" | grep -Eq "$skip_name" && continue
+        have_lib "$base" && continue
+        if [ -z "$ldd_out" ]; then
+          ldd_out="$(LD_LIBRARY_PATH="$ldpath" ldd "$f" 2>/dev/null || true)"
+        fi
+        dep="$(printf '%s\n' "$ldd_out" | awk -v n="$need" '$1 == n && $2 == "=>" && $3 ~ /^\// {print $3; exit}')"
+        if [ -n "$dep" ]; then
+          case "$dep" in "$LIBDIR"/*) continue ;; esac
+          echo "$dep" | grep -Eq "$skip" && continue
+          place_lib "$dep" >/dev/null; changed=1; echo "   + $(basename "$dep")"
+        elif [ -n "$CT_CONDA_LIB" ] && [ -d "$CT_CONDA_LIB" ] && [ -e "$CT_CONDA_LIB/$base" ]; then
+          # Libraries copied out of the Cantera conda environment (libsundials_sunlinsollapack*, ...) lose the $ORIGIN
+          # RUNPATH that pointed at it, so their own dependencies (liblapack.so.3, libblas.so.3, libgfortran ...) show up
+          # as "not found". Resolve those from the conda lib directory.
+          place_lib "$CT_CONDA_LIB/$base" cantera >/dev/null; changed=1; echo "   + $base (Cantera)"
+        fi
+      done < <(patchelf --print-needed "$f" 2>/dev/null)
     done
   done
   # oneMKL loads its kernels (libmkl_avx2.so.N, libmkl_def.so.N ...) with dlopen.

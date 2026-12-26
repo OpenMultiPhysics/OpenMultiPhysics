@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/accel.c");
     println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=OMP_NO_MKL");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=OMP_SPARSE_NO_MKL");
     println!("cargo:rerun-if-env-changed=WBM_NO_MKL");
     for old in ["OMP_SPARSE_NO_MKL", "WBM_NO_MKL"] {
@@ -26,11 +27,23 @@ fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     if os == "macos" {
-        cc::Build::new()
-            .file("native/accel.c")
-            .flag("-O2")
-            .compile("omp_sparse_accel_native");
+        let mut build = cc::Build::new();
+        build.file("native/accel.c").flag("-O2");
+        let compiler = build.get_compiler();
+        build.compile("omp_sparse_accel_native");
         println!("cargo:rustc-link-lib=framework=Accelerate");
+        // Apple Accelerate's SparseFactor headers emit __builtin_available(...) checks that reference
+        // ___isPlatformVersionAtLeast when MACOSX_DEPLOYMENT_TARGET is below the SDK version. Because
+        // rustc links with -nodefaultlibs, explicitly link clang's runtime archive on macOS.
+        if let Ok(out) = std::process::Command::new(compiler.path()).arg("--print-resource-dir").output()
+            && out.status.success()
+        {
+            let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib/darwin");
+            if dir.join("libclang_rt.osx.a").is_file() {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            }
+        }
         println!("cargo:rustc-cfg=omp_sparse_accelerate");
     }
 

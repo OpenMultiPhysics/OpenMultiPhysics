@@ -185,16 +185,25 @@ LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "LICENSE-chrono", "T
 LICENSE_REQUIRED = ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses/INVENTORY.txt")
 
 
+def _find_pkg_license(package: Path, name: str) -> Path | None:
+    """Finds a license or notice file at `<pkg>/<name>` or `<pkg>/licenses/<name>`."""
+    for cand in (package / name, package / "licenses" / name):
+        if cand.is_file():
+            return cand
+    return None
+
+
 def add_licenses(package: Path, distinfo: Path) -> int:
     """Copies the license files of the package into <dist-info>/licenses and lists them as License-File in METADATA."""
     for need in LICENSE_REQUIRED:
-        if not (package / need).is_file():
+        if _find_pkg_license(package, need) is None:
             sys.exit(f"error: {package / need} not found: the wheel would carry the bundled libraries without their licenses")
     lic = distinfo / "licenses"
     lic.mkdir(exist_ok=True)
     for name in LICENSE_FILES:
-        if (package / name).is_file():
-            shutil.copyfile(package / name, lic / name)
+        src = _find_pkg_license(package, name)
+        if src is not None:
+            shutil.copyfile(src, lic / name)
     shutil.copytree(package / "licenses", lic / "licenses", dirs_exist_ok=True)
     names = sorted(p.relative_to(lic).as_posix() for p in lic.rglob("*") if p.is_file())
     meta = distinfo / "METADATA"

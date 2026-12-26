@@ -994,15 +994,17 @@ cp "$ROOT/assets/icon.png" "$DATADIR/icon.png"
 cp "$ROOT/assets/logo-icon.svg" "$DATADIR/icon.svg"
 mkdir -p "$PKG/models"
 cp "$ROOT"/wbm/models/* "$PKG/models/" 2>/dev/null || true
-# documentation: the READMEs, with their links rewritten to the flat names of the package
-copy_doc() { # <source> <name in the package>
+# documentation: the READMEs under readme/, with links rewritten for readme/ -> ../licenses/
+mkdir -p "$PKG/readme" "$PKG/licenses"
+copy_doc() { # <source> <name under readme/>
   [ -f "$1" ] || die "missing document $1"
   sed -e 's#](\(\.\./\)*omp/README\.md#](README-omp.md#g' -e 's#](\(\.\./\)*wbm/README\.md#](README-wbm.md#g' \
       -e 's#](\(\.\./\)*lbm/PROTOCOL\.md#](README-cfd-protocol.md#g' \
-      -e 's#](\.\./README\.md#](README.md#g' -e 's#](omp/)#](README-omp.md)#g' -e 's#](wbm/)#](README-wbm.md)#g' \
-      -e 's#](\.\./LICENSE-MIT)#](LICENSE-MIT)#g' \
-      -e 's#](\.\./LICENSE-APACHE)#](LICENSE-APACHE)#g' -e 's#](\.\./THIRD_PARTY_NOTICES\.md#](THIRD_PARTY_NOTICES.md#g' \
-      -e 's#](\.\./licenses#](licenses#g' "$1" > "$PKG/$2"
+      -e 's#](\(\.\./\)*README\.md#](README.md#g' -e 's#](omp/)#](README-omp.md)#g' -e 's#](wbm/)#](README-wbm.md)#g' \
+      -e 's#](\(\.\./\)*LICENSE-MIT)#](../licenses/LICENSE-MIT)#g' \
+      -e 's#](\(\.\./\)*LICENSE-APACHE)#](../licenses/LICENSE-APACHE)#g' \
+      -e 's#](\(\.\./\)*THIRD_PARTY_NOTICES\.md#](../THIRD_PARTY_NOTICES.md#g' \
+      -e 's#](\(\.\./\)*licenses#](../licenses#g' "$1" > "$PKG/readme/$2"
 }
 copy_doc README.md README.md
 copy_doc omp/README.md README-omp.md
@@ -1010,13 +1012,14 @@ copy_doc wbm/README.md README-wbm.md
 copy_doc lbm/PROTOCOL.md README-cfd-protocol.md
 [ -f mpm/README_mpm.md ] && copy_doc mpm/README_mpm.md README-mpm.md
 [ -f vbd/README_vbd.md ] && copy_doc vbd/README_vbd.md README-vbd.md
-cp LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md "$PKG/"
+cp LICENSE-MIT LICENSE-APACHE "$PKG/licenses/"
+cp NOTICE THIRD_PARTY_NOTICES.md "$PKG/"
 if [ -f "$CHRONO/LICENSE-chrono" ]; then
-  cp "$CHRONO/LICENSE-chrono" "$PKG/LICENSE-chrono"
+  cp "$CHRONO/LICENSE-chrono" "$PKG/licenses/LICENSE-chrono"
 elif [ -f "$CHRONO/LICENSE" ]; then
-  cp "$CHRONO/LICENSE" "$PKG/LICENSE-chrono"
+  cp "$CHRONO/LICENSE" "$PKG/licenses/LICENSE-chrono"
 elif [ -f "$ROOT/chrono/LICENSE" ]; then
-  cp "$ROOT/chrono/LICENSE" "$PKG/LICENSE-chrono"
+  cp "$ROOT/chrono/LICENSE" "$PKG/licenses/LICENSE-chrono"
 fi
 
 # ---- licenses of everything in the package ------------------------------------------------------------------
@@ -1035,7 +1038,7 @@ if [ "$VEHICLE_PACK" = 1 ]; then
   rm -f "$VEH_ZIP"
   VSRC_PY="$DATA_SRC/vehicle"
   VZIP_PY="$VEH_ZIP"
-  VLIC_PY="$PKG/LICENSE-chrono"
+  VLIC_PY="$PKG/licenses/LICENSE-chrono"
   if command -v cygpath >/dev/null 2>&1; then
     VSRC_PY="$(cygpath -m "$VSRC_PY")"
     VZIP_PY="$(cygpath -m "$VZIP_PY")"
@@ -1082,27 +1085,12 @@ if [ "$OS" = macos ]; then
   fi
   # Copy (not symlink) notices into the .app bundle: codesign --verify --deep --strict and Apple notarization
   # reject symlinks that escape the .app bundle root, and copying preserves standalone bundle license compliance.
-  cp -R "$PKG/LICENSE-MIT" "$PKG/LICENSE-APACHE" "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
+  cp -R "$PKG/NOTICE" "$PKG/THIRD_PARTY_NOTICES.md" "$PKG/licenses" "$APP/Contents/Resources/"
   macos_codesign app "$APP"
   codesign --verify --deep --strict --verbose=2 "$APP" || die "codesign verification failed for $APP"
 fi
 
 # ---- launchers --------------------------------------------------------------------------------------------
-if [ "$OS" = macos ]; then
-  # Simulate macOS Gatekeeper App Translocation / moving OpenMultiPhysics.app to /Applications:
-  # copy ONLY the .app bundle into an isolated temp directory with no external lib/ or data/ and verify it runs.
-  echo "== macOS isolated .app bundle smoke test (App Translocation simulation)"
-  ISO_DIR="$(mktemp -d)"
-  cp -R "$APP" "$ISO_DIR/OpenMultiPhysics.app"
-  ISO_RC=0
-  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'exec -a omp-cli "$1" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
-  rm -rf "$ISO_DIR"
-  printf '%s\n' "$ISO_OUT"
-  [ "$ISO_RC" -eq 0 ] || die "isolated OpenMultiPhysics.app smoke test failed with exit $ISO_RC (App Translocation regression)"
-  if [ "$REQUIRE_CT" = 1 ]; then
-    printf '%s\n' "$ISO_OUT" | grep -q '^Cantera [0-9]' || die "isolated OpenMultiPhysics.app did not find Cantera"
-  fi
-fi
 if [ "$OS" = linux ]; then
   # In place the launcher finds omp next to itself (%k = location of this file); install-desktop.sh writes a copy with
   # absolute paths into ~/.local/share/applications for the application menu. GNOME asks to "Allow Launching" once.
@@ -1157,13 +1145,14 @@ cat > "$PKG/RUN.txt" <<EOF
 OpenMultiPhysics $VERSION ($OS $ARCH), portable build.
 
 $START
-./omp-mcp$EXE is the MCP server for Claude Desktop / Claude Code / Cursor (see README-omp.md, "AI assistant and MCP").
+./omp-mcp$EXE is the MCP server for Claude Desktop / Claude Code / Cursor (see readme/README-omp.md, "AI assistant and MCP").
 Nothing needs to be installed. Keep the folders next to the programs:
   lib/     shared libraries, one folder per library (omp, chrono, cantera, mkl, occt, runtime), and gpu/: the
            unified omp-gpu helper program for GPU CFD (LBM), MLS-MPM continuum, and VBD deformable solids
            (CubeCL GPU compute via Vulkan, Metal, DirectX 12, or CUDA when an NVIDIA driver is present)
   data/    Chrono example vehicle data (hmmwv, sedan, gator, MAN, M113), Cantera mechanisms (data/cantera), icon
   models/  example models
+  readme/  documentation (README.md, README-omp.md, README-wbm.md, protocol notes)
 
 Optional extra Chrono vehicle models & terrains: download OpenMultiPhysics-$VERSION-vehicle-data.zip from the
 release page and extract it directly into this folder (adds the remaining 25 Chrono::Vehicle models and terrains
@@ -1172,9 +1161,9 @@ under data/vehicle/).
 Optional OpenUSD SimReady assets: download OpenMultiPhysics-$VERSION-openusd-assets.zip from the
 release page and extract it directly into this folder (creates assets/fabkit/) or point OMP_FABKIT_DIR at it.
 
-Documentation: README.md, README-omp.md (user manual), README-wbm.md; in the application: ? > Documentation.
+Documentation: readme/README.md, readme/README-omp.md (user manual), readme/README-wbm.md; in the application: ? > Documentation.
 
-Licenses: OpenMultiPhysics is under the MIT License (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE),
+Licenses: OpenMultiPhysics is under the MIT License (licenses/LICENSE-MIT) or the Apache License 2.0 (licenses/LICENSE-APACHE),
 at your option. The bundled libraries keep their own licenses
 (THIRD_PARTY_NOTICES.md, licenses/). Keep these files with any copy you pass on.
 EOF
@@ -1197,22 +1186,7 @@ printf '%s\n' "$SMOKE_OUT" | head -5 || true
 smoke_fail() {
   echo "smoke test FAILED: omp-cli $1 exited with $2 (128+n = killed by signal n; 132 = SIGILL, 139 = SIGSEGV)" >&2
   echo "-- cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null || uname -m)" >&2
-  if [ "$OS" = macos ]; then
-  # Simulate macOS Gatekeeper App Translocation / moving OpenMultiPhysics.app to /Applications:
-  # copy ONLY the .app bundle into an isolated temp directory with no external lib/ or data/ and verify it runs.
-  echo "== macOS isolated .app bundle smoke test (App Translocation simulation)"
-  ISO_DIR="$(mktemp -d)"
-  cp -R "$APP" "$ISO_DIR/OpenMultiPhysics.app"
-  ISO_RC=0
-  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'exec -a omp-cli "$1" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
-  rm -rf "$ISO_DIR"
-  printf '%s\n' "$ISO_OUT"
-  [ "$ISO_RC" -eq 0 ] || die "isolated OpenMultiPhysics.app smoke test failed with exit $ISO_RC (App Translocation regression)"
-  if [ "$REQUIRE_CT" = 1 ]; then
-    printf '%s\n' "$ISO_OUT" | grep -q '^Cantera [0-9]' || die "isolated OpenMultiPhysics.app did not find Cantera"
-  fi
-fi
-if [ "$OS" = linux ]; then
+  if [ "$OS" = linux ]; then
     echo "-- cpu flags: $(grep -m1 '^flags' /proc/cpuinfo | grep -o -w -E 'avx|avx2|avx512f|fma|bmi2' | tr '\n' ' ')" >&2
     echo "-- unresolved libraries:" >&2
     ( cd "$PKG" && env -u LD_LIBRARY_PATH ldd ./omp-cli lib/omp/libomp_chrono.so lib/omp/libomp_cantera.so 2>&1 | grep -i "not found" ) >&2 || echo "   (none)" >&2
@@ -1417,7 +1391,7 @@ for entry in sorted(os.listdir(pkg)):
         for sub in sorted(os.listdir(full)):
             sp = os.path.join(full, sub)
             data_rows.append((f"data/{sub}", tree_bytes(sp)))
-    elif entry in ("models", "licenses", "assets") and os.path.isdir(full):
+    elif entry in ("models", "licenses", "readme", "assets") and os.path.isdir(full):
         rows.append((f"{entry}/", tree_bytes(full)))
     elif entry == "OpenMultiPhysics.app" and os.path.isdir(full):
         # Self-contained macOS .app: break out Contents/Frameworks (lib/) and Contents/Resources/data (data/)

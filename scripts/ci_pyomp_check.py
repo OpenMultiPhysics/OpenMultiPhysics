@@ -121,7 +121,8 @@ def check_fmu(out_dir: Path, versions) -> None:
             assert any(need in n for n in bins), f"{need} library is not in the FMU: it would need the application at run time"
         # the bundled libraries are redistributed: their license texts must travel with the FMU (documentation/)
         for lic in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "licenses/INVENTORY.txt"):
-            assert f"documentation/{lic}" in names, f"documentation/{lic} is missing in the FMU"
+            ok_lic = f"documentation/{lic}" in names or f"documentation/licenses/{lic}" in names
+            assert ok_lic, f"documentation/{lic} (or documentation/licenses/{lic}) is missing in the FMU"
         problems = validate_fmu(str(path))
         assert not problems, f"fmpy validate: {problems}"
         print(f"   {len(bins)} files in binaries/{plat}; fmpy validate: ok")

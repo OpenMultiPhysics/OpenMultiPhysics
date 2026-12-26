@@ -1300,8 +1300,9 @@ jobs:
         run: |
           PKG="$(find dist -mindepth 1 -maxdepth 1 -type d -name 'OpenMultiPhysics-*' | head -1)"
           [ -n "$PKG" ] || { echo "::error::no package folder in dist/"; exit 1; }
-          for f in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md LICENSE-chrono README.md README-omp.md README-wbm.md \
-                   README-cfd-protocol.md README-mpm.md README-vbd.md RUN.txt licenses/INVENTORY.txt licenses/rust/RUST_CRATES.txt \
+          for f in licenses/LICENSE-MIT licenses/LICENSE-APACHE licenses/LICENSE-chrono NOTICE THIRD_PARTY_NOTICES.md \
+                   readme/README.md readme/README-omp.md readme/README-wbm.md readme/README-cfd-protocol.md \
+                   readme/README-mpm.md readme/README-vbd.md RUN.txt licenses/INVENTORY.txt licenses/rust/RUST_CRATES.txt \
                    licenses/chrono/LICENSE.txt licenses/cantera/LICENSE.txt licenses/opencascade/LGPL-2.1.txt; do
             [ -s "$PKG/$f" ] || { echo "::error::$f is missing from the package"; exit 1; }
           done

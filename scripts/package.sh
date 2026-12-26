@@ -1259,7 +1259,7 @@ if [ "$OS" = macos ]; then
   ISO_DIR="$(mktemp -d)"
   cp -R "$APP" "$ISO_DIR/OpenMultiPhysics.app"
   ISO_RC=0
-  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'exec -a omp-cli "$1" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
+  ISO_OUT=$("${SMOKE_ENV[@]}" bash -c 'bin="$1"; shift; exec -a omp-cli "$bin" "$@"' _ "$ISO_DIR/OpenMultiPhysics.app/Contents/MacOS/omp" "${INFO_ARGS[@]}" 2>&1) || ISO_RC=$?
   rm -rf "$ISO_DIR"
   printf '%s\n' "$ISO_OUT"
   [ "$ISO_RC" -eq 0 ] || die "isolated OpenMultiPhysics.app smoke test failed with exit $ISO_RC (App Translocation regression)"

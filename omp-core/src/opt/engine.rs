@@ -705,9 +705,13 @@ pub fn rebuild_opt_summary(res: &mut OptimizationResult, setup: &OptSetup) {
         })
     };
 
+    // best-so-far follows the evaluation order, which is the candidate id: parallel evaluations
+    // can be stored out of order
     res.convergence.clear();
+    let mut by_id: Vec<&Candidate> = res.candidates.iter().collect();
+    by_id.sort_by_key(|c| c.id);
     let mut best_so_far = f64::INFINITY;
-    for c in &res.candidates {
+    for c in by_id {
         if matches!(c.status, EvalStatus::Ok) && c.feasible {
             let s = scalarize_min(&setup.objectives, &c.objectives);
             if s < best_so_far {
@@ -4603,5 +4607,41 @@ mod unit_conversion_tests {
         assert!((ov[1].1 - 293.15).abs() < 1e-12);
         assert_eq!(ov[2].0, "press_unspecified");
         assert!((ov[2].1 - 2.0e5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn convergence_follows_evaluation_order_of_unsorted_candidates() {
+        let setup = OptSetup {
+            objectives: vec![Objective { name: "f".into(), weight: 1.0, ..Default::default() }],
+            ..Default::default()
+        };
+        let cand = |id: usize, f: f64| Candidate {
+            id,
+            params: Vec::new(),
+            objectives: vec![f],
+            constraints: Vec::new(),
+            feasible: true,
+            max_violation: 0.0,
+            status: EvalStatus::Ok,
+            verified: true,
+            wall_time: 0.0,
+            pred_std: Vec::new(),
+        };
+        let mut res = finalize_opt_result(
+            &DomainCodec::new(Vec::new()).expect("empty codec"),
+            &setup,
+            "test".into(),
+            Vec::new(),
+            Vec::new(),
+            0.0,
+            None,
+            Vec::new(),
+        );
+        res.candidates = vec![cand(2, 1.0), cand(0, 5.0), cand(1, 3.0)];
+        rebuild_opt_summary(&mut res, &setup);
+        assert_eq!(res.convergence, vec![(0, 5.0), (1, 3.0), (2, 1.0)]);
+        // the stored order is untouched: best_index and pareto_indices point into it
+        assert_eq!(res.candidates.iter().map(|c| c.id).collect::<Vec<_>>(), vec![2, 0, 1]);
+        assert_eq!(res.best_index, Some(0));
     }
 }

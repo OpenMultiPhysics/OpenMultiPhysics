@@ -21,7 +21,8 @@
 //!   profiles and reference data of the verification cases.
 //! * [`model`]: the `fvm_flow_2d` model component.
 //! * [`multiphase`], [`wall_boiling`], [`cavitation`]: Eulerian two-fluid flow, RPI wall boiling,
-//!   cavitation mass transfer; [`radiation_do`]: discrete-ordinates radiation; [`adjoint`]: discrete
+//!   cavitation mass transfer; [`vof_two_phase`]: sharp-interface 2D VOF with balanced-force CSF;
+//!   [`radiation_do`]: discrete-ordinates radiation; [`adjoint`]: discrete
 //!   adjoint shape sensitivities; [`morph`]: RBF mesh morphing.
 
 pub mod adjoint;
@@ -41,12 +42,15 @@ pub mod solver;
 pub mod sst;
 pub mod turb;
 pub mod twofluid_model;
+pub mod vof_two_phase;
 pub mod wall_boiling;
 pub mod wired;
 
+pub use cavitation::CavitationSettings;
 pub use mesh::{Mesh, MeshBuilder, V3};
 pub use solver::{
-    Algorithm, FlowSolver, HeatSource, Init, PatchBc, Radiation, Residuals, Settings, Thermal, Turbulence,
-    WallTreatment,
+    Algorithm, FlowSolver, HeatSource, Init, PassiveScalarSettings, PatchBc, Radiation, Residuals, Settings, Thermal,
+    Turbulence, WallTreatment,
 };
 pub use turb::{GekoCoeffs, Hybrid, Sgs, Transition, TurbOptions};
+pub use vof_two_phase::{TwoPhaseVofConfig, TwoPhaseVofSolver, TwoPhaseVofStepResult, VofWallBc};

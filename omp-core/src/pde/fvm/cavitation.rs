@@ -140,12 +140,53 @@ pub fn cavitation_number(p_ref: f64, p_v: f64, rho_l: f64, u: f64) -> f64 {
     (p_ref - p_v) / (0.5 * rho_l * u * u).max(1e-300)
 }
 
+/// Settings for homogeneous mixture cavitation (one-way post-processing or full two-way coupled
+/// variable-density/viscosity flow with dilatation and linearized barotropic compressibility).
+#[derive(Clone, Debug)]
+pub struct CavitationSettings {
+    pub model: CavModel,
+    pub fluid: CavFluid,
+    /// Vapour dynamic viscosity μ_v [Pa·s] (water vapour at 20 °C: 9.7 × 10⁻⁶ Pa·s).
+    pub mu_v: f64,
+    /// Reference (ambient) absolute pressure added to the solver's relative static pressure [Pa].
+    pub p_ref: f64,
+    /// Enable full two-way coupling (mixture ρ_m, μ_m, dilatation S_m, linearized compressibility).
+    /// Defaults to `false` so existing one-way workflows remain unchanged.
+    pub two_way: bool,
+    /// Under-relaxation factor for the vapour volume fraction update in `(0, 1]`.
+    pub alpha_relax: f64,
+    /// Enable implicit linearized dilatation compressibility `−∂S_m/∂p ≥ 0` in the pressure matrix.
+    pub barotropic: bool,
+}
+
+impl Default for CavitationSettings {
+    fn default() -> Self {
+        Self {
+            model: CavModel::schnerr_sauer(),
+            fluid: CavFluid { rho_l: 998.0, rho_v: 0.0173, p_v: 2339.0 },
+            mu_v: 9.7e-6,
+            p_ref: 101_325.0,
+            two_way: false,
+            alpha_relax: 0.3,
+            barotropic: true,
+        }
+    }
+}
+
 /// Vapour-fraction transport of a homogeneous liquid–vapour mixture.
 pub struct MixtureCavitation {
     pub model: CavModel,
     pub fluid: CavFluid,
     /// vapour volume fraction per cell
     pub alpha: Vec<f64>,
+    /// enable full two-way mixture density/viscosity/dilatation coupling in `FlowSolver`
+    pub two_way: bool,
+    /// vapour dynamic viscosity μ_v [Pa·s] used when `two_way` is enabled
+    pub mu_v: f64,
+    /// under-relaxation factor applied to α updates in `(0, 1]`
+    pub alpha_relax: f64,
+    /// enable implicit linearized dilatation compressibility `−∂S_m/∂p ≥ 0` in the pressure matrix
+    pub barotropic: bool,
     pub scheme: ConvScheme,
     pub solver: Box<dyn LinearSolver>,
     pub ctrl: SolverControl,
@@ -160,10 +201,30 @@ impl MixtureCavitation {
             model,
             fluid,
             alpha: vec![alpha0.clamp(0.0, 1.0); mesh.n_cells()],
+            two_way: false,
+            mu_v: 9.7e-6,
+            alpha_relax: 1.0,
+            barotropic: false,
             scheme: ConvScheme::Upwind,
             solver: Box::new(PBiCgStab),
             ctrl: SolverControl { tol: 1e-14, rel_tol: 0.0, max_iter: 500 },
         })
+    }
+
+    /// Constructs a mixture cavitation transport model from [`CavitationSettings`].
+    pub fn from_settings(mesh: &Mesh, set: &CavitationSettings, alpha0: f64) -> Result<Self, String> {
+        if !(set.mu_v > 0.0) {
+            return Err("cavitation: vapour viscosity mu_v must be positive".into());
+        }
+        if !(set.alpha_relax > 0.0 && set.alpha_relax <= 1.0) {
+            return Err("cavitation: alpha_relax must be in (0, 1]".into());
+        }
+        let mut m = Self::new(mesh, set.model, set.fluid, alpha0)?;
+        m.two_way = set.two_way;
+        m.mu_v = set.mu_v;
+        m.alpha_relax = set.alpha_relax;
+        m.barotropic = set.barotropic;
+        Ok(m)
     }
 
     /// One implicit Euler step Δt [s] of the α equation with the volume fluxes `flux` [m³/s] (all
@@ -198,9 +259,12 @@ impl MixtureCavitation {
             return Err("cavitation: vapour fraction is not finite".into());
         }
         let mut dmax = 0.0f64;
+        let relax = self.alpha_relax.clamp(1e-3, 1.0);
         for c in 0..nc {
-            next[c] = next[c].clamp(0.0, 1.0);
-            dmax = dmax.max((next[c] - old[c]).abs());
+            let target = next[c].clamp(0.0, 1.0);
+            let updated = if relax < 1.0 { (old[c] + relax * (target - old[c])).clamp(0.0, 1.0) } else { target };
+            dmax = dmax.max((target - old[c]).abs());
+            next[c] = updated;
         }
         self.alpha = next;
         Ok(dmax)
@@ -209,6 +273,11 @@ impl MixtureCavitation {
     /// Mixture density per cell [kg/m³].
     pub fn mixture_density(&self) -> Vec<f64> {
         self.alpha.iter().map(|a| a * self.fluid.rho_v + (1.0 - a) * self.fluid.rho_l).collect()
+    }
+
+    /// Mixture dynamic viscosity per cell `μ_m = (1 − α) μ_l + α μ_v` [Pa·s].
+    pub fn mixture_viscosity(&self, mu_l: f64) -> Vec<f64> {
+        self.alpha.iter().map(|a| a * self.mu_v + (1.0 - a) * mu_l).collect()
     }
 
     /// Net evaporation rate per cell [kg/(m³·s)].
@@ -225,6 +294,29 @@ impl MixtureCavitation {
     pub fn continuity_source(&self, p: &[f64]) -> Vec<f64> {
         let k = 1.0 / self.fluid.rho_v - 1.0 / self.fluid.rho_l;
         self.mass_rate(p).iter().map(|m| m * k).collect()
+    }
+
+    /// Linearized dilatation `(S_m, −∂S_m/∂p)` per cell with `S_m` in [1/s] and
+    /// `−∂S_m/∂p ≥ 0` in [1/(Pa·s)] for implicit pressure-correction stabilization
+    /// (prevents stiff oscillation across `p_v` and enables choked cavitation plateaus).
+    pub fn continuity_source_linearized(&self, p: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let k = 1.0 / self.fluid.rho_v - 1.0 / self.fluid.rho_l;
+        let n = self.alpha.len().min(p.len());
+        let mut s0 = vec![0.0; n];
+        let mut neg_dsdp = vec![0.0; n];
+        for c in 0..n {
+            let a = self.alpha[c];
+            let pc = p[c];
+            if !a.is_finite() || !pc.is_finite() {
+                continue;
+            }
+            s0[c] = self.model.rate(&self.fluid, a, pc) * k;
+            let h = (1e-3 * (self.fluid.p_v - pc).abs()).max(10.0);
+            let s_hi = self.model.rate(&self.fluid, a, pc + h) * k;
+            let s_lo = self.model.rate(&self.fluid, a, pc - h) * k;
+            neg_dsdp[c] = (-(s_hi - s_lo) / (2.0 * h)).max(0.0);
+        }
+        (s0, neg_dsdp)
     }
 
     /// Vapour volume Σ α V [m³].
@@ -252,12 +344,14 @@ pub fn flow2d_params(g: &'static str) -> Vec<crate::library::ParamDef> {
              pressure. One-way by default (post-hoc transport); enable 'Two-way cavitation dilatation' to feed ∇·u = ṁ(1/ρ_v − 1/ρ_l) back \
              into the pressure-correction continuity equation.",
         ),
-        boolean("cav_feedback", "Two-way cavitation dilatation", g, false)
+        boolean("cav_feedback", "Two-way coupled cavitation (ρ_m, μ_m, dilatation)", g, false)
             .when("cavitation", CAV_ON)
-            .help("Feeds the cavitation mass-transfer dilatation ∇·u = ṁ(1/ρ_v − 1/ρ_l) back into the FVM continuity/pressure-correction equation."),
+            .help("Couples mixture density ρ_m, mixture viscosity μ_m, mass-transfer dilatation ∇·u = ṁ(1/ρ_v − 1/ρ_l), and linearized cavitation compressibility back into momentum and pressure correction (captures Venturi/orifice choking with pressure boundaries)."),
         num("p_ref_abs", "Reference (ambient) pressure", g, "Pa", 101_325.0).when("cavitation", CAV_ON).help("Added to the flow pressure (which is relative to the outlet pressure attribute) to give the absolute pressure."),
         num("p_vap", "Vapour pressure p_v", g, "Pa", 2339.0).when("cavitation", CAV_ON).help("Water at 20 °C: 2339 Pa."),
         num("rho_vap", "Vapour density ρ_v", g, "kg/m³", 0.0173).when("cavitation", CAV_ON),
+        num("mu_vap", "Vapour dynamic viscosity μ_v", g, "Pa·s", 9.7e-6).when("cavitation", CAV_ON).help("Water vapour at 20 °C: 9.7e-6 Pa·s. Used in mixture viscosity when two-way coupling is enabled."),
+        num("cav_alpha_relax", "Vapour fraction under-relaxation", g, "-", 0.3).when("cavitation", CAV_ON).help("Under-relaxation factor in (0, 1] for two-way coupled cavitation α updates."),
         num("cav_nb", "Bubble number density n_b", g, "1/m³", 1e13).when("cavitation", CAV_SS).help("Bubbles per unit liquid volume (Schnerr-Sauer default 10¹³)."),
         num("cav_rb", "Nucleus / bubble radius", g, "m", 1e-6).when("cavitation", CAV_ON),
         int("cav_steps", "Vapour transport steps", g, 400).when("cavitation", CAV_ON).help(
@@ -305,13 +399,20 @@ pub fn flow2d_validate(p: &crate::assemble::P, c: &crate::model::Component, out:
             if p.int("cav_steps").unwrap_or(0) < 1 {
                 err(out, "cavitation: at least one vapour transport step".into());
             }
+            if !(p.num("mu_vap").unwrap_or(9.7e-6) > 0.0) {
+                err(out, "cavitation: the vapour viscosity must be positive".into());
+            }
+            let rel = p.num("cav_alpha_relax").unwrap_or(0.3);
+            if !(rel > 0.0 && rel <= 1.0) {
+                err(out, "cavitation: the vapour fraction under-relaxation must be in (0, 1]".into());
+            }
         }
         Err(e) => err(out, e),
     }
 }
 
-/// Attaches two-way cavitation mixture transport and continuity dilatation onto `sv` when
-/// `cavitation != None` and `cav_feedback == true`.
+/// Attaches two-way cavitation mixture transport (`ρ_m`, `μ_m`, dilatation, and linearized
+/// compressibility) onto `sv` when `cavitation != None` and `cav_feedback == true`.
 pub fn flow2d_init(p: &crate::assemble::P, sv: &mut super::solver::FlowSolver) -> Result<(), String> {
     if !p.boolean("cav_feedback") {
         return Ok(());
@@ -319,9 +420,16 @@ pub fn flow2d_init(p: &crate::assemble::P, sv: &mut super::solver::FlowSolver) -
     let Some((model, fl)) = flow2d_model(p)? else {
         return Ok(());
     };
-    let p_ref = p.num("p_ref_abs")?;
-    let cav = MixtureCavitation::new(&sv.mesh, model, fl, 0.0)?;
-    sv.enable_cavitation(cav, p_ref);
+    let set = CavitationSettings {
+        model,
+        fluid: fl,
+        mu_v: p.num("mu_vap").unwrap_or(9.7e-6),
+        p_ref: p.num("p_ref_abs")?,
+        two_way: true,
+        alpha_relax: p.num("cav_alpha_relax").unwrap_or(0.3),
+        barotropic: true,
+    };
+    sv.enable_cavitation_two_way(&set)?;
     Ok(())
 }
 
@@ -374,6 +482,12 @@ pub fn flow2d_post(
     push(res, "vapour volume (cavitation)", vol, "m³");
     push(res, "max vapour fraction (cavitation)", amax, "-");
     push(res, "minimum absolute pressure", pmin, "Pa");
+    if two_way
+        && let Some((cav, _)) = sv.cavitation.as_ref()
+    {
+        let rho_min = cav.mixture_density().into_iter().fold(f64::INFINITY, f64::min);
+        push(res, "minimum mixture density (cavitation)", rho_min, "kg/m³");
+    }
     if u_in > 0.0 {
         let sigma = (p_ref + p.num("p_out").unwrap_or(0.0) - fl.p_v) / (0.5 * fl.rho_l * u_in * u_in);
         push(res, "cavitation number σ (outlet, inlet velocity)", sigma, "-");
@@ -381,7 +495,7 @@ pub fn flow2d_post(
     log(format!(
         "{name}: cavitation ({}, {}) — vapour volume {vol:.4e} m³, max α_v {amax:.4}, p_min {pmin:.1} Pa (p_v {} Pa){}",
         p.choice("cavitation"),
-        if two_way { "two-way dilatation" } else { "one-way" },
+        if two_way { "two-way (ρ_m, μ_m, dilatation)" } else { "one-way" },
         fl.p_v,
         if two_way { String::new() } else { format!(", last change of α {change:.1e}") }
     ));

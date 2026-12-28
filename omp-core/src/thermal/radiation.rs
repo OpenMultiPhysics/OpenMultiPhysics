@@ -410,6 +410,139 @@ impl Scene {
         let (b1, b2) = (r1 * (1.0 - u2), r1 * u2);
         add(t.v0, add(scale(t.e1, b1), scale(t.e2, b2)))
     }
+
+    /// View factors `F_{p -> k}` from an interior infinitesimal sphere at `point` to every surface
+    /// `k`, plus the environment fraction `f_env` (misses and back-side hits), computed by
+    /// quasi-Monte-Carlo Fibonacci-sphere ray casting over the full `4π` solid angle.
+    ///
+    /// Every ray represents an equal solid angle `dΩ = 4π / N`, so `Σ_k F_{p -> k} + f_env = 1`.
+    pub fn point_view_factors(&self, point: [f64; 3], n_rays: usize) -> (Vec<f64>, f64) {
+        let n_surf = self.n_surfaces();
+        let n_rays = n_rays.max(1);
+        let golden_angle = 2.0 * PI / (0.5 * (1.0 + 5.0_f64.sqrt()));
+        let chunk = 4096usize;
+        let n_chunks = n_rays.div_ceil(chunk);
+        let counts: Vec<u64> = (0..n_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let mut cnt = vec![0u64; n_surf + 1];
+                let k0 = c * chunk;
+                let k1 = ((c + 1) * chunk).min(n_rays);
+                for k in k0..k1 {
+                    let z = 1.0 - 2.0 * (k as f64 + 0.5) / n_rays as f64;
+                    let r = (1.0 - z * z).max(0.0).sqrt();
+                    let phi = golden_angle * (k as f64);
+                    let dir = [r * phi.cos(), r * phi.sin(), z];
+                    match self.intersect(point, dir, f64::INFINITY) {
+                        Some((_, h)) => {
+                            let tr = &self.tris[h];
+                            if dot(dir, tr.n) < 0.0 {
+                                cnt[tr.surf as usize] += 1;
+                            } else {
+                                cnt[n_surf] += 1;
+                            }
+                        }
+                        None => cnt[n_surf] += 1,
+                    }
+                }
+                cnt
+            })
+            .reduce(
+                || vec![0u64; n_surf + 1],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x += y;
+                    }
+                    a
+                },
+            );
+        let inv = 1.0 / (n_rays as f64);
+        let f_surf = (0..n_surf).map(|k| counts[k] as f64 * inv).collect();
+        let f_env = counts[n_surf] as f64 * inv;
+        (f_surf, f_env)
+    }
+
+    /// Interior Mean Radiant Temperature `T_MRT` [K] at `point` from per-surface radiosities
+    /// `J_k` [W/m²] (diffuse intensity `I_k = J_k / π`) and blackbody environment radiosity
+    /// `env_radiosity` [W/m²] for rays leaving through openings (`n_rays` Fibonacci-sphere rays
+    /// over `4π` sr):
+    ///
+    /// $$G(\mathbf{p}) = \frac{1}{N}\sum_{r=1}^{N} 4\pi\,\frac{J_{k(r)}}{\pi} = \frac{4}{N}\sum_{r=1}^{N} J_{k(r)},
+    /// \qquad T_{\mathrm{MRT}} = \left(\frac{G(\mathbf{p})}{4\sigma}\right)^{1/4} = \left(\frac{1}{N\sigma}\sum_{r=1}^{N} J_{k(r)}\right)^{1/4}.$$
+    ///
+    /// For black surfaces (`ε = 1`), pass `J_k = σ T_k^4`; for gray-diffuse enclosures, solve
+    /// [`Enclosure::radiosity`] first and pass the resulting `J`.
+    pub fn mean_radiant_temperature_with_env(
+        &self,
+        point: [f64; 3],
+        surface_radiosity: &[f64],
+        env_radiosity: f64,
+        n_rays: usize,
+    ) -> f64 {
+        let (f_surf, f_env) = self.point_view_factors(point, n_rays);
+        let mut g_over_4 = f_env * env_radiosity.max(0.0);
+        for (&fk, &jk) in f_surf.iter().zip(surface_radiosity.iter()) {
+            g_over_4 += fk * jk.max(0.0);
+        }
+        (g_over_4 / SIGMA).max(0.0).powf(0.25)
+    }
+
+    /// Interior Mean Radiant Temperature `T_MRT` [K] at `point` inside a closed enclosure from
+    /// per-surface radiosities `J_k` [W/m²] (`G = (4/N) Σ J_k`, `T_MRT = (G / (4σ))^{1/4}`),
+    /// casting `n_rays` quasi-Monte-Carlo Fibonacci-sphere rays over `4π` sr against the BVH.
+    ///
+    /// Rays that do not hit the radiating front side of any surface contribute zero irradiation;
+    /// for open enclosures with a nonzero environment temperature, use
+    /// [`Self::mean_radiant_temperature_with_env`]. For black surfaces specified by temperature
+    /// `T_k` [K] directly, use [`Self::mean_radiant_temperature_from_temps`].
+    pub fn mean_radiant_temperature(
+        &self,
+        point: [f64; 3],
+        surface_radiosity_or_temps: &[f64],
+        n_rays: usize,
+    ) -> f64 {
+        self.mean_radiant_temperature_with_env(point, surface_radiosity_or_temps, 0.0, n_rays)
+    }
+
+    /// Interior Mean Radiant Temperature `T_MRT` [K] at `point` assuming blackbody surfaces at
+    /// temperatures `surface_temps` [K] and environment at `t_env` [K] (`J_k = σ T_k^4`).
+    pub fn mean_radiant_temperature_from_temps(
+        &self,
+        point: [f64; 3],
+        surface_temps: &[f64],
+        t_env: f64,
+        n_rays: usize,
+    ) -> f64 {
+        let j: Vec<f64> = surface_temps.iter().map(|&t| SIGMA * t.max(0.0).powi(4)).collect();
+        let j_env = SIGMA * t_env.max(0.0).powi(4);
+        self.mean_radiant_temperature_with_env(point, &j, j_env, n_rays)
+    }
+}
+
+/// Exact Mean Radiant Temperature `T_MRT` [K] from known point-to-surface view factors
+/// `f_pt_to_surf` (`Σ F_k = 1` for a closed enclosure) and surface radiosities `J_k` [W/m²]:
+///
+/// $$T_{\mathrm{MRT}} = \left(\frac{1}{\sigma}\sum_k F_{\mathbf{p}\to k}\,J_k\right)^{1/4}.$$
+pub fn mrt_from_view_factors(f_pt_to_surf: &[f64], surface_radiosity: &[f64]) -> f64 {
+    let g_over_4: f64 = f_pt_to_surf
+        .iter()
+        .zip(surface_radiosity.iter())
+        .map(|(&fk, &jk)| fk.max(0.0) * jk.max(0.0))
+        .sum();
+    (g_over_4 / SIGMA).max(0.0).powf(0.25)
+}
+
+/// Exact Mean Radiant Temperature `T_MRT` [K] from known point-to-surface view factors
+/// `f_pt_to_surf` and blackbody surface temperatures `T_k` [K] (`J_k = σ T_k^4`):
+///
+/// $$T_{\mathrm{MRT}} = \left(\sum_k F_{\mathbf{p}\to k}\,T_k^4\right)^{1/4}.$$
+pub fn mrt_from_view_factors_temps(f_pt_to_surf: &[f64], surface_temps: &[f64]) -> f64 {
+    let t4: f64 = f_pt_to_surf
+        .iter()
+        .zip(surface_temps.iter())
+        .map(|(&fk, &tk)| fk.max(0.0) * tk.max(0.0).powi(4))
+        .sum();
+    t4.max(0.0).powf(0.25)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -922,6 +1055,22 @@ impl Enclosure {
         let q = self.net_flux(&t, t_env);
         Ok((t, q, iters))
     }
+
+    /// Interior Mean Radiant Temperature `T_MRT` [K] at `point` inside this gray-diffuse enclosure:
+    /// solves the exact radiosity system `J = (I - ρF)^{-1} ε σ T^4` for `surface_temps` [K] and
+    /// `t_env` [K], then casts `n_rays` Fibonacci-sphere rays against `scene`.
+    pub fn mean_radiant_temperature(
+        &self,
+        scene: &Scene,
+        point: [f64; 3],
+        surface_temps: &[f64],
+        t_env: f64,
+        n_rays: usize,
+    ) -> Result<f64, String> {
+        let (j, _) = self.radiosity(surface_temps, t_env)?;
+        let j_env = SIGMA * t_env.max(0.0).powi(4);
+        Ok(scene.mean_radiant_temperature_with_env(point, &j, j_env, n_rays))
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1304,5 +1453,37 @@ pub fn validate_s2s(project: &crate::model::Project, out: &mut Vec<Issue>) {
         if !(1..=surface_count(c)).any(|i| wired(&format!("s{i}"))) {
             out.push(Issue { error: false, comp: Some(c.id), conn: None, msg: "no surface interface is connected (the surfaces only exchange heat with each other and the environment)".to_string() });
         }
+    }
+}
+
+#[cfg(test)]
+mod mrt_tests {
+    use super::*;
+
+    #[test]
+    fn mrt_isothermal_and_symmetric_cube_exact() {
+        // Unit cube [0, 1]^3 with 6 inward-facing walls.
+        let surfs = box_surfaces([1.0, 1.0, 1.0], [1.0; 6], [1.0; 6]);
+        let scene = Scene::new(&surfs).expect("scene");
+
+        // 1. Isothermal cube at T = 300 K => exact T_MRT = 300 K.
+        let t_iso: f64 = 300.0;
+        let j_iso = [SIGMA * t_iso.powi(4); 6];
+        let mrt_iso = scene.mean_radiant_temperature([0.5, 0.5, 0.5], &j_iso, 4096);
+        assert!((mrt_iso - t_iso).abs() < 1e-9, "isothermal MRT mismatch: {mrt_iso}");
+
+        // 2. Center of cube sees every face with view factor 1/6.
+        //    One hot wall at 400 K, five walls at 290 K => exact T_MRT = ((400^4 + 5*290^4)/6)^(1/4).
+        let temps: [f64; 6] = [400.0, 290.0, 290.0, 290.0, 290.0, 290.0];
+        let j_mix: Vec<f64> = temps.iter().map(|&t| SIGMA * t.powi(4)).collect();
+        let expected = ((400.0_f64.powi(4) + 5.0 * 290.0_f64.powi(4)) / 6.0).powf(0.25);
+        let mrt_ray = scene.mean_radiant_temperature([0.5, 0.5, 0.5], &j_mix, 16384);
+        assert!((mrt_ray - expected).abs() < 0.25, "cube center MRT: ray={mrt_ray}, expected={expected}");
+
+        let f_exact = [1.0 / 6.0; 6];
+        let mrt_vf = mrt_from_view_factors(&f_exact, &j_mix);
+        let mrt_vft = mrt_from_view_factors_temps(&f_exact, &temps);
+        assert!((mrt_vf - expected).abs() < 1e-12);
+        assert!((mrt_vft - expected).abs() < 1e-12);
     }
 }

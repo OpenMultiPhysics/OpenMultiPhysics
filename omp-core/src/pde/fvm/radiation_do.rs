@@ -409,6 +409,15 @@ pub struct DoResult {
     pub converged: bool,
 }
 
+impl DoResult {
+    /// Mean Radiant Temperature `T_MRT = (G / (4σ))^{1/4}` [K] in `cell` (`0.0` if out of bounds).
+    #[inline]
+    pub fn mean_radiant_temperature(&self, cell: usize) -> f64 {
+        let g = self.g.get(cell).copied().unwrap_or(0.0).max(0.0);
+        (g / (4.0 * SIGMA_SB)).powf(0.25)
+    }
+}
+
 /// Discrete-ordinates solver on a fixed mesh.
 pub struct DoSolver {
     pub dirs: Directions,
@@ -420,6 +429,7 @@ pub struct DoSolver {
     /// relative change of the intensity that ends the source iteration
     pub tol: f64,
     pub max_iter: usize,
+    cell_center: Vec<V3>,
     cell_faces: Vec<Vec<(usize, f64)>>,
     order: Vec<Vec<usize>>,
     face_patch: Vec<usize>,
@@ -429,6 +439,8 @@ pub struct DoSolver {
     mirror: Vec<Vec<u32>>,
     /// intensities [band · n_dir + m][cell] (warm start of the next solve)
     pub intensity: Vec<Vec<f64>>,
+    /// total incident radiation `G = Σ_j G_j` [W/m²] from the most recent [`DoSolver::solve`]
+    last_g: Vec<f64>,
 }
 
 impl DoSolver {
@@ -525,17 +537,51 @@ impl DoSolver {
             bc,
             tol: 1e-8,
             max_iter: 500,
+            cell_center: mesh.cell_center.clone(),
             cell_faces,
             order,
             face_patch,
             half,
             mirror,
             intensity: vec![vec![0.0; nc]; nbands * nd],
+            last_g: vec![0.0; nc],
         })
     }
 
     pub fn n_directions(&self) -> usize {
         self.dirs.s.len()
+    }
+
+    /// Mean Radiant Temperature `T_MRT = (G[cell] / (4σ))^{1/4}` [K] in `cell` from the latest
+    /// solved incident radiation field (`0.0` if `cell` is out of bounds or unsolved).
+    ///
+    /// Equivalent to the temperature of a uniform blackbody enclosure producing the same total
+    /// incident irradiation `G = ∫_{4π} I dΩ = 4 σ T_MRT^4` on an infinitesimal black sphere.
+    #[inline]
+    pub fn mean_radiant_temperature(&self, cell: usize) -> f64 {
+        let g = self.last_g.get(cell).copied().unwrap_or(0.0).max(0.0);
+        (g / (4.0 * SIGMA_SB)).powf(0.25)
+    }
+
+    /// Mean Radiant Temperature `T_MRT = (G / (4σ))^{1/4}` [K] at spatial point `pt` [m],
+    /// sampled at the nearest finite-volume cell center (`0.0` if the mesh has no cells).
+    pub fn mean_radiant_temperature_at(&self, pt: [f64; 3]) -> f64 {
+        if self.cell_center.is_empty() {
+            return 0.0;
+        }
+        let mut best_cell = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (c, &cc) in self.cell_center.iter().enumerate() {
+            let dx = pt[0] - cc[0];
+            let dy = pt[1] - cc[1];
+            let dz = pt[2] - cc[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_cell = c;
+            }
+        }
+        self.mean_radiant_temperature(best_cell)
     }
 
     /// Leaving intensity of boundary face i (index from n_internal) in direction m of band j, given
@@ -687,6 +733,34 @@ impl DoSolver {
         }
         res.power_medium = (0..nc).map(|c| res.div_q[c] * mesh.cell_volume[c]).sum();
         res.power_boundary = (0..nb).map(|i| res.wall_flux[i] * mesh.mag_sf[ni + i]).sum();
+        self.last_g.clone_from(&res.g);
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pde::fvm::mesh::structured_3d;
+
+    #[test]
+    fn do_mrt_exact_in_isothermal_enclosure() {
+        // 3x3x3 unit cube with black walls at 310 K, transparent medium (kappa = 0)
+        let xs = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let mesh = structured_3d(&xs, &xs, &xs, false)
+            .build(&|_, _| "walls".to_string(), &[])
+            .expect("mesh build");
+        let t_wall = 310.0;
+        let bc = vec![RadBc::Wall { t: t_wall, emissivity: 1.0 }; mesh.patches.len()];
+        let mut solver = DoSolver::new(&mesh, Quadrature::LevelSymmetric(4), Spectral::Gray { kappa: 0.0 }, 0.0, bc)
+            .expect("DoSolver::new");
+        let t_cells = vec![300.0; mesh.n_cells()];
+        let res = solver.solve(&mesh, &t_cells).expect("DoSolver::solve");
+        assert!(res.converged);
+        let mrt_center = solver.mean_radiant_temperature_at([0.5, 0.5, 0.5]);
+        assert!((mrt_center - t_wall).abs() < 1e-4, "expected {t_wall}, got {mrt_center}");
+        let mrt_cell0 = solver.mean_radiant_temperature(0);
+        assert!((mrt_cell0 - res.mean_radiant_temperature(0)).abs() < 1e-12);
+        assert!((mrt_cell0 - t_wall).abs() < 1e-4);
     }
 }

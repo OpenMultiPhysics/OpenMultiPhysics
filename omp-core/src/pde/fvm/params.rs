@@ -467,3 +467,23 @@ crate::define_params! {
             .help("Off: linear upwind (2nd order) for the momentum and energy equations."),
     }
 }
+
+crate::define_params! {
+    /// Passive scalar transport (e.g. local mean age of fluid) parameters of `fvm_flow_2d`.
+    pub struct FvmFlow2dPassiveScalarParams {
+        passive_scalar: boolean("Passive scalar transport (age of air)", "Passive scalar", false)
+            .help("Solves ∂φ/∂t + ∇·(u φ) = ∇·((D + ν_t/Sc_t) ∇φ) + S with φ = φ_in on inlets and zero gradient on walls, outlets, and symmetry planes. Set S = 1 and φ_in = 0 for local mean age of fluid (τ_out = V/Q)."),
+        scalar_diff: num("Molecular diffusivity D", "Passive scalar", "m²/s", 2.0e-5)
+            .when("passive_scalar", TRUE)
+            .help("Molecular diffusivity D of the passive scalar [m²/s]. Set to 0 for pure advective residence-time transport."),
+        scalar_sc_t: num("Turbulent Schmidt number Sc_t", "Passive scalar", "-", 0.7)
+            .when("passive_scalar", TRUE)
+            .help("Turbulent Schmidt number Sc_t in the effective diffusivity D + ν_t / Sc_t [-]."),
+        scalar_source: num("Volumetric source S", "Passive scalar", "unit/s", 1.0)
+            .when("passive_scalar", TRUE)
+            .help("Constant volumetric source S per unit volume [unit/s] (1.0 for local mean age of fluid [s])."),
+        scalar_inlet: num("Inlet scalar value φ_in", "Passive scalar", "unit", 0.0)
+            .when("passive_scalar", TRUE)
+            .help("Dirichlet scalar value imposed on all velocity-inlet patches (0.0 for local mean age of fluid)."),
+    }
+}

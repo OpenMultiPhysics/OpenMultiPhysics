@@ -663,12 +663,18 @@ impl PBiCgStab {
             }
             let r0n = sum_abs(&sc.r) / nf;
             let mut st = SolveStats { initial_residual: r0n, final_residual: r0n, iterations: 0, converged: false };
+            if !nf.is_finite() || !r0n.is_finite() {
+                return st;
+            }
             let target = ctrl.tol.max(ctrl.rel_tol * r0n);
             if r0n <= ctrl.tol {
                 st.converged = true;
                 return st;
             }
             Dilu::compute_into(&mut sc.rd, a, l, u);
+            if sc.rd.iter().any(|v| !v.is_finite()) {
+                return st;
+            }
             sc.r0.resize(n, 0.0);
             sc.r0.copy_from_slice(&sc.r);
             let (mut rho, mut alpha, mut omega) = (1.0f64, 1.0f64, 1.0f64);
@@ -682,10 +688,13 @@ impl PBiCgStab {
             sc.t.resize(n, 0.0);
             for it in 1..=ctrl.max_iter {
                 let rho_new = dotp(&sc.r0, &sc.r);
-                if rho_new.abs() < 1e-300 {
+                if !rho_new.is_finite() || rho_new.abs() < 1e-300 {
                     break;
                 }
                 let beta = (rho_new / rho) * (alpha / omega);
+                if !beta.is_finite() {
+                    break;
+                }
                 rho = rho_new;
                 for i in 0..n {
                     sc.p[i] = sc.r[i] + beta * (sc.p[i] - omega * sc.v[i]);
@@ -693,19 +702,28 @@ impl PBiCgStab {
                 Dilu::apply_rd(&sc.rd, a, l, u, &sc.p, &mut sc.y);
                 amul(&sc.y, &mut sc.v);
                 let r0v = dotp(&sc.r0, &sc.v);
-                if r0v.abs() < 1e-300 {
+                if !r0v.is_finite() || r0v.abs() < 1e-300 {
                     break;
                 }
                 alpha = rho / r0v;
+                if !alpha.is_finite() {
+                    break;
+                }
                 for i in 0..n {
                     sc.s[i] = sc.r[i] - alpha * sc.v[i];
                 }
-                st.iterations = it;
                 let sres = sum_abs(&sc.s) / nf;
+                if !sres.is_finite() {
+                    break;
+                }
                 if sres <= target {
+                    if x.iter().zip(&sc.y).any(|(&xi, &yi)| !(xi + alpha * yi).is_finite()) {
+                        break;
+                    }
                     for i in 0..n {
                         x[i] += alpha * sc.y[i];
                     }
+                    st.iterations = it;
                     st.final_residual = sres;
                     st.converged = true;
                     break;
@@ -713,12 +731,28 @@ impl PBiCgStab {
                 Dilu::apply_rd(&sc.rd, a, l, u, &sc.s, &mut sc.z);
                 amul(&sc.z, &mut sc.t);
                 let tt = dotp(&sc.t, &sc.t);
+                if !tt.is_finite() {
+                    break;
+                }
                 omega = if tt > 1e-300 { dotp(&sc.t, &sc.s) / tt } else { 0.0 };
+                if !omega.is_finite() {
+                    break;
+                }
                 for i in 0..n {
-                    x[i] += alpha * sc.y[i] + omega * sc.z[i];
                     sc.r[i] = sc.s[i] - omega * sc.t[i];
                 }
-                st.final_residual = sum_abs(&sc.r) / nf;
+                let rres = sum_abs(&sc.r) / nf;
+                if !rres.is_finite() {
+                    break;
+                }
+                if x.iter().enumerate().any(|(i, &xi)| !(xi + (alpha * sc.y[i] + omega * sc.z[i])).is_finite()) {
+                    break;
+                }
+                for i in 0..n {
+                    x[i] += alpha * sc.y[i] + omega * sc.z[i];
+                }
+                st.iterations = it;
+                st.final_residual = rres;
                 if st.final_residual <= target {
                     st.converged = true;
                     break;
@@ -750,5 +784,38 @@ impl LinearSolver for PBiCgStab {
                 Self::solve_with_scratch(&mut local, a, l, u, b, x, ctrl)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pbicgstab_guards_nonfinite_rhs_and_overflow() {
+        let l = [0usize, 1];
+        let u = [1usize, 2];
+        let ctrl = SolverControl { tol: 1e-12, rel_tol: 0.0, max_iter: 20 };
+
+        // Normal asymmetric tridiagonal system still converges to tight tolerance.
+        let a_ok = LduMatrix { diag: vec![4.0, 4.0, 4.0], upper: vec![-1.5, -1.5], lower: vec![-0.5, -0.5] };
+        let b_ok = vec![2.5, 2.0, 3.5];
+        let mut x_ok = vec![0.0; 3];
+        let st_ok = PBiCgStab.solve(&a_ok, &l, &u, &b_ok, &mut x_ok, &ctrl);
+        assert!(st_ok.converged && st_ok.final_residual <= 1e-12);
+        assert!(x_ok.iter().all(|v| (v - 1.0).abs() < 1e-11));
+
+        // Non-finite RHS must leave x untouched and report non-convergence.
+        let mut x_nan = vec![1.0, 2.0, 3.0];
+        let st_nan = PBiCgStab.solve(&a_ok, &l, &u, &[1.0, f64::NAN, 1.0], &mut x_nan, &ctrl);
+        assert!(!st_nan.converged);
+        assert_eq!(x_nan, vec![1.0, 2.0, 3.0]);
+
+        // Huge entries that overflow Krylov inner products must stop before poisoning x.
+        let a_huge = LduMatrix { diag: vec![1e200, 1e200, 1e200], upper: vec![-1e199, 1e199], lower: vec![1e199, -1e199] };
+        let mut x_huge = vec![1e150, -1e150, 1e150];
+        let st_huge = PBiCgStab.solve(&a_huge, &l, &u, &[1e250, -1e250, 1e250], &mut x_huge, &ctrl);
+        assert!(!st_huge.converged);
+        assert!(x_huge.iter().all(|v| v.is_finite()));
     }
 }

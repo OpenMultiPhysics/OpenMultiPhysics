@@ -124,3 +124,91 @@ pub fn f1_f2(k: f64, w: f64, y: f64, nu: f64, cdkw: f64) -> (f64, f64) {
 pub fn nut(k: f64, w: f64, f2: f64, s: f64) -> f64 {
     A1 * k.max(0.0) / (A1 * w).max(B1 * f2 * s).max(1e-300)
 }
+
+// ------------------------------------------------------------------------------------------------
+// Turbulent buoyancy production (SGDH, Boussinesq approximation)
+// ------------------------------------------------------------------------------------------------
+
+/// Kinematic turbulent buoyancy production `G_b = β (ν_t / Pr_t) (g · ∇T)` [m²/s³] under the
+/// Boussinesq approximation `f_b = −β (T − T_ref) g` and simple gradient diffusion hypothesis
+/// `⟨u' T'⟩ = −(ν_t / Pr_t) ∇T` (Henkes, Van Der Vlugt & Hoogendoorn 1991, *Int. J. Heat Mass
+/// Transfer* 34(2):377–388). Positive in unstable stratification (`g · ∇T > 0`, hot fluid below
+/// cold), negative (damping) in stable stratification (`g · ∇T < 0`).
+#[inline]
+pub fn buoyancy_gb(beta: f64, nut: f64, prt: f64, g: [f64; 3], grad_t: [f64; 3]) -> f64 {
+    let gdt = g[0] * grad_t[0] + g[1] * grad_t[1] + g[2] * grad_t[2];
+    beta * (nut.max(0.0) / prt.max(1e-12)) * gdt
+}
+
+/// Flow-to-gravity alignment factor `C_3ε = tanh(|u_∥ / u_⊥|)` (Henkes et al. 1991). When the
+/// perpendicular speed vanishes (e.g. pure vertical boundary layer or fluid at rest), returns
+/// `1.0` for unstable buoyancy (`G_b ≥ 0`) and `0.0` for stable stratification (`G_b < 0`).
+#[inline]
+pub fn buoyancy_c3(u: [f64; 3], g: [f64; 3], gb: f64) -> f64 {
+    let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+    if g2 <= 1e-60 {
+        return 0.0;
+    }
+    let ginv = 1.0 / g2.sqrt();
+    let u_par = (u[0] * g[0] + u[1] * g[1] + u[2] * g[2]).abs() * ginv;
+    let u2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    let u_perp = (u2 - u_par * u_par).max(0.0).sqrt();
+    if u_perp <= 1e-12 * (u_par + 1e-12) {
+        if gb >= 0.0 { 1.0 } else { 0.0 }
+    } else {
+        (u_par / u_perp).tanh()
+    }
+}
+
+/// Buoyancy source in the specific-dissipation-rate equation [1/s²], obtained by transforming
+/// `G_{b,ε} = C_{1ε} (ε/k) C_{3ε} G_b` with `ε = β* k ω` and `C_{1ε} = γ_ω + 1`:
+/// `G_{b,ω} = ((γ_ω + 1) C_{3ε} − 1) (ω / k) G_b`.
+#[inline]
+pub fn buoyancy_omega_source(gamma_w: f64, k: f64, omega: f64, gb: f64, c3: f64) -> f64 {
+    ((gamma_w + 1.0) * c3 - 1.0) * (omega.max(0.0) / k.max(1e-14)) * gb
+}
+
+/// Symmetric Reynolds-stress buoyancy production tensor
+/// `G_{b,ij} = β (ν_t / Pr_t) (g_i ∂T/∂x_j + g_j ∂T/∂x_i)` [m²/s³] in `(xx, yy, zz, xy, xz, yz)`
+/// order. Its half-trace equals [`buoyancy_gb`] identically.
+#[inline]
+pub fn buoyancy_rsm_tensor(beta: f64, nut: f64, prt: f64, g: [f64; 3], grad_t: [f64; 3]) -> [f64; 6] {
+    let c = beta * (nut.max(0.0) / prt.max(1e-12));
+    [
+        2.0 * c * g[0] * grad_t[0],
+        2.0 * c * g[1] * grad_t[1],
+        2.0 * c * g[2] * grad_t[2],
+        c * (g[0] * grad_t[1] + g[1] * grad_t[0]),
+        c * (g[0] * grad_t[2] + g[2] * grad_t[0]),
+        c * (g[1] * grad_t[2] + g[2] * grad_t[1]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buoyancy_production_signs_and_trace() {
+        let g = [0.0, -9.81, 0.0];
+        let beta = 3.4e-3;
+        let nut = 1e-3;
+        let prt = 0.85;
+        // Unstable (hot bottom: dT/dy < 0) -> G_b > 0
+        let gb_u = buoyancy_gb(beta, nut, prt, g, [0.0, -10.0, 0.0]);
+        assert!(gb_u > 0.0);
+        // Stable (hot top: dT/dy > 0) -> G_b < 0
+        let gb_s = buoyancy_gb(beta, nut, prt, g, [0.0, 10.0, 0.0]);
+        assert!(gb_s < 0.0 && (gb_s + gb_u).abs() < 1e-15);
+        // Alignment limits
+        assert!((buoyancy_c3([0.0, 1.0, 0.0], g, gb_u) - 1.0).abs() < 1e-12);
+        assert!((buoyancy_c3([1.0, 0.0, 0.0], g, gb_s) - 0.0).abs() < 1e-12);
+        assert!(buoyancy_omega_source(GAMMA1, 0.1, 2.0, gb_u, 1.0) > 0.0);
+        assert!(buoyancy_omega_source(GAMMA1, 0.1, 2.0, gb_s, 0.0) > 0.0);
+        // RSM half-trace equals G_b
+        let gt = [3.0, -10.0, 2.0];
+        let gb_r = buoyancy_rsm_tensor(beta, nut, prt, g, gt);
+        let half_tr = 0.5 * (gb_r[0] + gb_r[1] + gb_r[2]);
+        assert!((half_tr - buoyancy_gb(beta, nut, prt, g, gt)).abs() < 1e-15);
+    }
+}

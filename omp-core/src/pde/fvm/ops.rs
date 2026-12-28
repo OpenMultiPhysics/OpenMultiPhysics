@@ -414,6 +414,10 @@ fn ho_face_value(mesh: &Mesh, f: usize, flux: f64, phi: &[f64], grad: &[V3], sch
             }
             let pt = 1.0 - diff / den;
             const BETA_M: f64 = 0.1;
+            // Keep the skewness-corrected central value within [phi_U, phi_D] so the NVD blend
+            // preserves boundedness on stretched, skewed meshes.
+            let (lo, hi) = if phi[u] <= phi[dn] { (phi[u], phi[dn]) } else { (phi[dn], phi[u]) };
+            let cd = cd.clamp(lo, hi);
             if pt <= 0.0 || pt >= 1.0 {
                 phi[u]
             } else if pt >= BETA_M {

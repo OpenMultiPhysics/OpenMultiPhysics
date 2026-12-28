@@ -90,6 +90,7 @@ pub fn defs() -> Vec<CompDef> {
     let mut params: Vec<ParamDef> = FvmFlow2dCoreParams::param_defs();
     params.extend(super::shape_adjoint::params("Shape (adjoint)"));
     params.extend(super::cavitation::flow2d_params("Cavitation"));
+    params.extend(super::params::FvmFlow2dPassiveScalarParams::param_defs());
     for p in &mut params {
         if p.help.is_empty() {
             match p.key {
@@ -673,6 +674,15 @@ fn setup(p: &P, study: StudyKind) -> Result<Setup, String> {
             let g = cp.gravity;
             set.boussinesq = Some(Boussinesq { beta: cp.beta, t_ref: cp.t_ref, g: [g[0], g[1], 0.0] });
         }
+    }
+    let ps_params = super::params::FvmFlow2dPassiveScalarParams::try_read(p)?;
+    if ps_params.passive_scalar {
+        set.passive_scalar = Some(super::solver::PassiveScalarSettings {
+            diffusivity: ps_params.scalar_diff.max(0.0),
+            sc_t: ps_params.scalar_sc_t.max(1e-12),
+            source: ps_params.scalar_source,
+            inlet_value: ps_params.scalar_inlet,
+        });
     }
     set.alpha_u = sp.alpha_u.clamp(0.05, 1.0);
     set.alpha_p = sp.alpha_p.clamp(0.01, 1.0);
@@ -1404,6 +1414,17 @@ fn vertex_fields(sv: &FlowSolver, walls: &[usize]) -> Vec<(&'static str, &'stati
             out.push(("radiative source −∇·q_r", "W/m³", f32v(&ops::cell_to_point(mesh, &r.source, None))));
         }
     }
+    if let Some(ps) = sv.set.passive_scalar {
+        let label = if (ps.source - 1.0).abs() < 1e-12 && ps.inlet_value.abs() < 1e-12 {
+            ("local mean age τ", "s")
+        } else {
+            ("passive scalar φ", "-")
+        };
+        out.push((label.0, label.1, f32v(&pt(14, &sv.f.scalar))));
+    }
+    if let Some((ref cav, _)) = sv.cavitation {
+        out.push(("vapour fraction α_v", "-", f32v(&ops::cell_to_point(mesh, &cav.alpha, None))));
+    }
     out
 }
 
@@ -1531,6 +1552,9 @@ fn steady(
     }
     if s.solver.set.energy {
         series.push(("T", hist.iter().map(|h| h.1.t).collect()));
+    }
+    if s.solver.set.passive_scalar.is_some() {
+        series.push(("φ", hist.iter().map(|h| h.1.scalar).collect()));
     }
     for (n, y) in series {
         curve(
@@ -1754,6 +1778,18 @@ fn run_one(
     if study == StudyKind::Static {
         super::shape_adjoint::post_steady(&p, &s.solver, res, log)?;
     }
+    if let Some(ps) = s.solver.set.passive_scalar {
+        let is_age = (ps.source - 1.0).abs() < 1e-12 && ps.inlet_value.abs() < 1e-12;
+        let unit = if is_age { "s" } else { "-" };
+        let mean_v = s.solver.scalar_volume_mean();
+        let max_v = s.solver.f.scalar.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        metric(res, &s.name, if is_age { "mean age (volume)" } else { "passive scalar (volume mean)" }, mean_v, unit);
+        metric(res, &s.name, if is_age { "max age" } else { "passive scalar (max)" }, max_v, unit);
+        if let Some(p_out) = s.solver.mesh.patch("outlet") {
+            let out_v = s.solver.scalar_outlet_mean(p_out);
+            metric(res, &s.name, if is_age { "mean age (outlet)" } else { "passive scalar (outlet bulk)" }, out_v, unit);
+        }
+    }
     super::cavitation::flow2d_post(&p, &s.solver, res, log)?;
     Ok(())
 }
@@ -1957,6 +1993,14 @@ pub fn validate(project: &Project, out: &mut Vec<Issue>) {
         }
         if p.boolean("energy") && p.boolean("boussinesq") && p.num("beta").unwrap_or(0.0) <= 0.0 {
             warn(out, c, "Boussinesq buoyancy with β ≤ 0".into());
+        }
+        if p.boolean("passive_scalar") {
+            if p.num("scalar_diff").unwrap_or(0.0) < 0.0 {
+                err(out, c, "passive scalar: molecular diffusivity D must be non-negative".into());
+            }
+            if !(p.num("scalar_sc_t").unwrap_or(0.7) > 0.0) {
+                err(out, c, "passive scalar: turbulent Schmidt number Sc_t must be positive".into());
+            }
         }
         if p.boolean("energy") && p.choice("radiation") == RADIATION[1] {
             let fixed_t = p.choice("wall_thermal") == WALL_THERMAL[1];

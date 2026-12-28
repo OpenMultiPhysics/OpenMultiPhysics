@@ -23,6 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "chrono/ChVersion.h"
@@ -35,6 +36,7 @@
 #include "chrono/assets/ChVisualShapeModelFile.h"
 #include "chrono/assets/ChVisualShapeSphere.h"
 #include "chrono/assets/ChVisualShapeTriangleMesh.h"
+#include "chrono/collision/ChCollisionSystem.h"
 #include "chrono/core/ChDataPath.h"
 #include "chrono/fea/ChNodeFEAxyz.h"
 #include "chrono/fea/ChNodeFEAxyzP.h"
@@ -50,6 +52,7 @@
 #include "chrono/physics/ChContactMaterialSMC.h"
 #include "chrono/physics/ChConveyor.h"
 #include "chrono/physics/ChFeeder.h"
+#include "chrono/physics/ChLinkLock.h"
 #include "chrono/physics/ChShaftsCouple.h"
 #include "chrono/physics/ChShaftsPlanetary.h"
 #include "chrono/solver/ChDirectSolverLS.h"
@@ -325,13 +328,44 @@ std::shared_ptr<ChContactMaterial> OmpSys::Mat(double friction, double restituti
     return SmcMat(friction, restitution, young, rolling, spinning);
 }
 
-// Bodies that cannot move (fixed, or welded to a fixed body through a chain of fixed joints and fully
-// fixed supports) are kept from colliding with each other: Chrono skips a contact only when both bodies
-// are fixed, so overlapping immobile parts (bin walls meeting at a corner, a dome welded onto the floor)
-// produced large contact forces that act on nothing. They go into collision family 14, the family of
-// Chrono::Vehicle's rigid terrain, which does not collide with itself either; mobile bodies still collide
-// with them. Bodies already in another family (vehicle subsystems, terrain) are left as they are.
-static void SeparateImmobileBodies(ChSystem& sys) {
+// Broadphase filter fallback for mobile welded rigid-body clusters that cannot be assigned a
+// dedicated collision family (when more than 13 mobile welded clusters exist or a member already
+// uses a custom collision family). Chains to any previously registered BroadphaseCallback.
+class WeldedClusterBroadphaseCallback : public ChCollisionSystem::BroadphaseCallback {
+  public:
+    WeldedClusterBroadphaseCallback(std::unordered_map<const ChContactable*, int> clusters,
+                                    std::shared_ptr<ChCollisionSystem::BroadphaseCallback> prev)
+        : m_clusters(std::move(clusters)), m_prev(std::move(prev)) {}
+
+    bool OnBroadphase(ChCollisionModel* modelA, ChCollisionModel* modelB) override {
+        if (modelA && modelB) {
+            auto itA = m_clusters.find(modelA->GetContactable());
+            if (itA != m_clusters.end()) {
+                auto itB = m_clusters.find(modelB->GetContactable());
+                if (itB != m_clusters.end() && itA->second == itB->second)
+                    return false;
+            }
+        }
+        return m_prev ? m_prev->OnBroadphase(modelA, modelB) : true;
+    }
+
+  private:
+    std::unordered_map<const ChContactable*, int> m_clusters;
+    std::shared_ptr<ChCollisionSystem::BroadphaseCallback> m_prev;
+};
+
+// Rigidly welded bodies (connected through a chain of active 6-DOF fixed joints or fully fixed
+// supports) cannot move relative to each other, so any overlap between them is unphysical internal
+// self-collision that fights the weld constraint (and under SMC generates spurious penetration
+// forces and spin-braking torque).
+//   * Immobile clusters (containing a fixed body) share collision family 14 (the family of
+//     Chrono::Vehicle's rigid terrain), which does not self-collide; mobile bodies still collide
+//     with them.
+//   * Mobile clusters with >= 2 colliding bodies each receive a distinct unused collision family
+//     in [1, 13] with self-collision disabled (O(1) broadphase culling in both Bullet and
+//     Chrono::Multicore), falling back to WeldedClusterBroadphaseCallback if no unused family
+//     remains or a member already uses a custom family.
+static void SeparateWeldedBodies(ChSystem& sys) {
     const int kImmobileFamily = 14;
     std::map<ChBody*, ChBody*> parent;
     auto find = [&](ChBody* b) {
@@ -351,19 +385,33 @@ static void SeparateImmobileBodies(ChSystem& sys) {
         return r;
     };
     for (auto& l : sys.GetLinks()) {
-        auto mate = std::dynamic_pointer_cast<ChLinkMateGeneric>(l);
-        if (!mate || !mate->IsActive() || !mate->IsConstrainedX() || !mate->IsConstrainedY() || !mate->IsConstrainedZ() ||
-            !mate->IsConstrainedRx() || !mate->IsConstrainedRy() || !mate->IsConstrainedRz())
-            continue;
-        auto* b1 = dynamic_cast<ChBody*>(mate->GetBody1());
-        auto* b2 = dynamic_cast<ChBody*>(mate->GetBody2());
-        if (b1 && b2)
+        bool is_weld = false;
+        ChBody* b1 = nullptr;
+        ChBody* b2 = nullptr;
+        if (auto mate = std::dynamic_pointer_cast<ChLinkMateGeneric>(l)) {
+            if (mate->IsActive() && mate->IsConstrainedX() && mate->IsConstrainedY() && mate->IsConstrainedZ() &&
+                mate->IsConstrainedRx() && mate->IsConstrainedRy() && mate->IsConstrainedRz()) {
+                is_weld = true;
+                b1 = dynamic_cast<ChBody*>(mate->GetBody1());
+                b2 = dynamic_cast<ChBody*>(mate->GetBody2());
+            }
+        } else if (auto lock = std::dynamic_pointer_cast<ChLinkLockLock>(l)) {
+            if (lock->IsActive()) {
+                is_weld = true;
+                b1 = dynamic_cast<ChBody*>(lock->GetBody1());
+                b2 = dynamic_cast<ChBody*>(lock->GetBody2());
+            }
+        }
+        if (is_weld && b1 && b2)
             parent[find(b1)] = find(b2);
     }
+
     std::set<ChBody*> fixed_roots;
     for (auto& b : sys.GetBodies())
         if (b->IsFixed())
             fixed_roots.insert(find(b.get()));
+
+    // Immobile welded bodies -> family 14, no self-collision.
     for (auto& b : sys.GetBodies()) {
         if (!fixed_roots.count(find(b.get())))
             continue;
@@ -373,12 +421,78 @@ static void SeparateImmobileBodies(ChSystem& sys) {
         model->SetFamily(kImmobileFamily);
         model->DisallowCollisionsWith(kImmobileFamily);
     }
+
+    // Group mobile colliding bodies by welded cluster root.
+    std::map<ChBody*, std::vector<ChBody*>> mobile_clusters;
+    for (auto& b : sys.GetBodies()) {
+        ChBody* root = find(b.get());
+        if (fixed_roots.count(root))
+            continue;
+        if (!b->IsCollisionEnabled() || !b->GetCollisionModel())
+            continue;
+        mobile_clusters[root].push_back(b.get());
+    }
+
+    // Collect families in [1, 13] that are unused and allowed by every existing collision model.
+    int available_mask = 0x3FFE;  // bits 1..13 (0 = default, 14 = immobile)
+    for (auto& b : sys.GetBodies()) {
+        auto model = b->GetCollisionModel();
+        if (!model)
+            continue;
+        int fam = model->GetFamily();
+        if (fam > 0 && fam < kImmobileFamily)
+            available_mask &= ~(1 << fam);
+        available_mask &= static_cast<int>(model->GetFamilyMask());
+    }
+
+    std::unordered_map<const ChContactable*, int> fallback_clusters;
+    int next_cluster_id = 0;
+    for (auto& kv : mobile_clusters) {
+        auto& members = kv.second;
+        if (members.size() < 2)
+            continue;
+        bool all_default = true;
+        for (ChBody* b : members) {
+            auto model = b->GetCollisionModel();
+            if (model->GetFamily() != 0 || model->GetFamilyMask() != 0x7FFF) {
+                all_default = false;
+                break;
+            }
+        }
+        int chosen_family = -1;
+        if (all_default) {
+            for (int f = 1; f < kImmobileFamily; ++f) {
+                if (available_mask & (1 << f)) {
+                    chosen_family = f;
+                    available_mask &= ~(1 << f);
+                    break;
+                }
+            }
+        }
+        if (chosen_family > 0) {
+            for (ChBody* b : members) {
+                auto model = b->GetCollisionModel();
+                model->SetFamily(chosen_family);
+                model->DisallowCollisionsWith(chosen_family);
+            }
+        } else {
+            int cid = next_cluster_id++;
+            for (ChBody* b : members)
+                fallback_clusters[b] = cid;
+        }
+    }
+
+    if (!fallback_clusters.empty() && sys.GetCollisionSystem()) {
+        auto prev = sys.GetCollisionSystem()->GetBroadphaseCallback();
+        sys.GetCollisionSystem()->RegisterBroadphaseCallback(
+            chrono_types::make_shared<WeldedClusterBroadphaseCallback>(std::move(fallback_clusters), std::move(prev)));
+    }
 }
 
 void OmpSys::InitializeSystem() {
     if (sys.IsInitialized())
         return;
-    SeparateImmobileBodies(sys);
+    SeparateWeldedBodies(sys);
 #ifdef OMP_HAVE_MULTICORE
     if (auto m = dynamic_cast<ChSystemMulticoreNSC*>(&sys)) {
         m->Initialize();

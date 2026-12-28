@@ -29,3 +29,4 @@ mod smc_restitution_hooke_hertz;
 mod smc_rolling_sphere_implicit_energy;
 mod smc_trimesh_rest_contact_force;
 mod rolling_friction_sphere_decel;
+mod welded_mobile_collision;

@@ -25,7 +25,7 @@ pub fn build() -> Project {
         "Top",
         300.0,
         160.0,
-        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(m)), ("com", v3(0.0, 0.0, 0.0)), ("inertia", v3(i1, i1, i3)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
+        &[("mass_mode", ch("Given mass, COM and inertia")), ("mass", n(m)), ("com", v3(0.0, 0.0, 0.0)), ("inertia", v3(i1, i1, i3)), ("pos", v3(l * ax[0], l * ax[1], rt + l * ax[2])), ("rot", v3(15.0, 0.0, 0.0)), ("collide", Value::Bool(true)), ("friction", n(0.3)), ("restitution", n(0.0)), ("angvel", v3(w3 * ax[0], w3 * ax[1], w3 * ax[2]))],
     );
     import_step(&mut b, disc, "top_rotor");
     let tip = b.add(

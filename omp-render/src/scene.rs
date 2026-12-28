@@ -2855,7 +2855,18 @@ impl RenderScene {
             let hl_verts: HashSet<u32> = cad.highlight_vertices.iter().copied().collect();
             let face_cols: HashMap<u32, Color32> = cad.face_colors.iter().copied().collect();
             if !m.tris.is_empty() && !m.verts.is_empty() {
-                let adj = adjacency(m.verts.len(), &m.tris);
+                // Vertices at the same position count as one, so that a surface delivered as separate
+                // triangles is smooth shaded like an indexed one.
+                let mut first: HashMap<[u64; 3], u32> = HashMap::with_capacity(m.verts.len());
+                let canon: Vec<u32> = m
+                    .verts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| *first.entry(p.map(|x| (x + 0.0).to_bits())).or_insert(i as u32))
+                    .collect();
+                let welded: Vec<[u32; 3]> =
+                    m.tris.iter().map(|t| t.map(|k| canon.get(k as usize).copied().unwrap_or(k))).collect();
+                let adj = adjacency(m.verts.len(), &welded);
                 let fnorm: Vec<[f64; 3]> = m
                     .tris
                     .iter()
@@ -2876,7 +2887,7 @@ impl RenderScene {
                         face_cols.get(&fid).copied().unwrap_or(cad.base_color)
                     };
                     let ni = funit[ti];
-                    let cn = t.map(|k| {
+                    let cn = welded[ti].map(|k| {
                         let mut acc = [0.0; 3];
                         if let (Some(a), Some(b)) = (adj.start.get(k as usize), adj.start.get(k as usize + 1)) {
                             for &j in &adj.list[*a as usize..*b as usize] {
@@ -2893,8 +2904,9 @@ impl RenderScene {
             }
             sc.comp = u32::MAX;
             if cad.show_edges && !m.edge_segs.is_empty() {
-                let edge_col = if dark { Color32::from_rgb(220, 226, 236) } else { Color32::from_rgb(35, 40, 50) };
-                let base_w = if m.tris.is_empty() { 2.6 } else { 1.6 };
+                // thin dark outlines on solids, as CAD draws them; wireframes are drawn in the part color
+                let edge_col = Color32::from_rgb(35, 40, 50);
+                let base_w = if m.tris.is_empty() { 2.6 } else { 1.1 };
                 for (si, seg) in m.edge_segs.iter().enumerate() {
                     let (Some(&a), Some(&b)) = (m.edge_pts.get(seg[0] as usize), m.edge_pts.get(seg[1] as usize))
                     else {

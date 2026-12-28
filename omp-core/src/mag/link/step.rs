@@ -8,8 +8,9 @@ use crate::fe::Mesh;
 use crate::mag::biotsavart::{BiotSavartField, BiotSavartSource, CircularLoop, CoaxialSolenoid, RectCoilLoop};
 use crate::mag::fem2d::{Fem2dSolution, TransientExcitation};
 use crate::mag::fem3d_edge::{
-    EdgeStaticCache, EdgeStaticConfig, EdgeTransientStepConfig, edge_unit_load_vector, edge_unit_load_dots,
-    force_mst_edge, force_virtual_work_edge, lorentz_force_and_torque, solve_edge_static_cached,
+    EdgeCoilExcitation, EdgeCoilSpec, EdgeStaticCache, EdgeStaticConfig, EdgeTransientStepConfig,
+    edge_unit_load_dots, edge_unit_load_vector, extract_edge_inductance_matrix, force_mst_edge,
+    force_virtual_work_edge, lorentz_force_and_torque, solve_edge_static_cached,
     solve_edge_static_with_windings_cached,
 };
 use crate::mag::fem3d_scalar::{
@@ -858,6 +859,7 @@ impl MagRuntime {
                 ams_cg,
                 dirichlet_a,
                 static_cache,
+                transient,
                 last_b,
                 last_h,
                 last_je,
@@ -906,20 +908,63 @@ impl MagRuntime {
                 };
                 if all_have_f {
                     for (wi, w) in dom.windings.iter_mut().enumerate() {
-                        w.solve_i = cur_slice[wi];
+                        let cur = cur_slice[wi];
+                        let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                        let r_eff = (r_base * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05)).max(1e-6);
+                        w.solve_i = cur;
                         w.edge_psi = w
                             .edge_f_unit
                             .as_ref()
                             .map_or(0.0, |fu| fu.iter().zip(&res.a_edge).map(|(f, a)| f * a).sum());
+                        w.edge_last_v = r_eff * cur;
+                        w.edge_last_cu = r_eff * cur * cur;
+                    }
+                    if want_l && !dom.windings.is_empty() {
+                        let unit_f_refs: Vec<Option<&[f64]>> =
+                            dom.windings.iter().map(|w| w.edge_f_unit.as_deref()).collect();
+                        let l_opt = static_cache.linear_basis_inductance(&unit_f_refs).or_else(|| {
+                            extract_edge_inductance_matrix(
+                                mesh,
+                                edge_mesh,
+                                materials,
+                                region_specs,
+                                *gauge,
+                                dirichlet_a,
+                                &unit_f_refs,
+                                Some(&res.a_edge),
+                                true,
+                            )
+                            .ok()
+                        });
+                        if let Some(mut lmat) = l_opt {
+                            for (wi, w) in dom.windings.iter().enumerate() {
+                                if let Some(row) = lmat.get_mut(w.winding_idx)
+                                    && let Some(diag) = row.get_mut(w.winding_idx)
+                                {
+                                    *diag += w.l_end;
+                                }
+                                let _ = wi;
+                            }
+                            dom.last_inductance = lmat;
+                        }
                     }
                 } else {
                     let unit_js: Vec<Option<&[[f64; 3]]>> =
                         dom.windings.iter().map(|w| w.edge_js_unit.as_deref()).collect();
                     let psi = edge_unit_load_dots(mesh, edge_mesh, materials, region_specs, &unit_js, &res.a_edge)?;
                     for (wi, w) in dom.windings.iter_mut().enumerate() {
-                        w.solve_i = cur_slice[wi];
+                        let cur = cur_slice[wi];
+                        let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                        let r_eff = (r_base * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05)).max(1e-6);
+                        w.solve_i = cur;
                         w.edge_psi = psi[wi];
+                        w.edge_last_v = r_eff * cur;
+                        w.edge_last_cu = r_eff * cur * cur;
                     }
+                }
+                if transient.time == 0.0 && transient.a_prev.len() == res.a_edge.len() {
+                    transient.a_prev = res.a_edge.clone();
+                    transient.set_initial_currents(cur_slice);
                 }
                 if let Some(n) = &res.linear_note
                     && !dom.ams_fallback_noted
@@ -970,6 +1015,7 @@ impl MagRuntime {
                     last_sol.winding_currents.get(w.winding_idx).copied().unwrap_or(0.0),
                     last_sol.winding_flux_linkage.get(w.winding_idx).copied().unwrap_or(0.0),
                 ),
+                DomainSolver::Edge3D { .. } => (w.solve_i, w.edge_psi),
                 _ => (0.0, 0.0),
             };
             cur_psi.push((cur, psi));
@@ -1272,76 +1318,150 @@ impl MagRuntime {
                             last_eddy_loss,
                             ..
                         } => {
-                            let all_have_f =
-                                dom.windings.iter().all(|w| w.edge_js_unit.is_none() || w.edge_f_unit.is_some());
-                            let mut f_j_buf = Vec::new();
-                            let mut elem_js_buf = Vec::new();
-                            let mut cfg = EdgeTransientStepConfig::new(dt, region_specs);
-                            cfg.gauge = *gauge;
-                            cfg.ams_cg = *ams_cg;
-                            cfg.dirichlet_a = dirichlet_a;
-                            if let Some(tol) = dom.rt_newton_tol {
-                                cfg.rel_tol = tol;
-                            }
-                            if all_have_f {
-                                f_j_buf.resize(edge_mesh.n_edges(), 0.0);
-                                for (wi, w) in dom.windings.iter().enumerate() {
-                                    let cur = w_cur[wi];
-                                    if cur != 0.0
-                                        && let Some(fu) = &w.edge_f_unit
-                                    {
-                                        for (e, &fv) in fu.iter().enumerate() {
-                                            f_j_buf[e] += fv * cur;
+                            let has_voltage = w_exc.iter().any(|e| matches!(e, TransientExcitation::Voltage(_)));
+                            if has_voltage {
+                                let mut cfg = EdgeTransientStepConfig::new(dt, region_specs);
+                                cfg.gauge = *gauge;
+                                cfg.ams_cg = *ams_cg;
+                                cfg.dirichlet_a = dirichlet_a;
+                                if let Some(tol) = dom.rt_newton_tol {
+                                    cfg.rel_tol = tol;
+                                }
+                                let coils: Vec<EdgeCoilSpec<'_>> = dom
+                                    .windings
+                                    .iter()
+                                    .map(|w| {
+                                        let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                                        let r_eff = (r_base
+                                            * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05))
+                                        .max(1e-6);
+                                        EdgeCoilSpec {
+                                            resistance: r_eff,
+                                            l_end: w.l_end,
+                                            unit_js: if w.edge_f_unit.is_none() {
+                                                w.edge_js_unit.as_deref()
+                                            } else {
+                                                None
+                                            },
+                                            coupling_vec: w.edge_f_unit.as_deref(),
+                                        }
+                                    })
+                                    .collect();
+                                let exc_3d: Vec<EdgeCoilExcitation> = w_exc
+                                    .iter()
+                                    .map(|&e| match e {
+                                        TransientExcitation::Current(iv) => EdgeCoilExcitation::Current(iv),
+                                        TransientExcitation::Voltage(vv) => EdgeCoilExcitation::Voltage(vv),
+                                    })
+                                    .collect();
+                                let step_res =
+                                    transient.step_voltage(mesh, edge_mesh, materials, &cfg, &coils, &exc_3d)?;
+                                for (wi, w) in dom.windings.iter_mut().enumerate() {
+                                    w.solve_i = step_res.currents[wi];
+                                    w.edge_psi = step_res.flux_linkages[wi];
+                                    w.edge_last_v = step_res.voltages[wi];
+                                    w.edge_last_cu = step_res.copper_losses[wi];
+                                }
+                                *last_b = step_res.state.elem_b;
+                                *last_h = step_res.state.elem_h;
+                                *last_je = step_res.state.elem_je;
+                                *last_loss = step_res.state.elem_loss_density;
+                                *last_energy = step_res.state.energy;
+                                *last_max_b = step_res.state.max_b;
+                                *last_eddy_loss = step_res.eddy_loss_w;
+                            } else {
+                                let all_have_f =
+                                    dom.windings.iter().all(|w| w.edge_js_unit.is_none() || w.edge_f_unit.is_some());
+                                let mut f_j_buf = Vec::new();
+                                let mut elem_js_buf = Vec::new();
+                                let mut cfg = EdgeTransientStepConfig::new(dt, region_specs);
+                                cfg.gauge = *gauge;
+                                cfg.ams_cg = *ams_cg;
+                                cfg.dirichlet_a = dirichlet_a;
+                                if let Some(tol) = dom.rt_newton_tol {
+                                    cfg.rel_tol = tol;
+                                }
+                                if all_have_f {
+                                    f_j_buf.resize(edge_mesh.n_edges(), 0.0);
+                                    for (wi, w) in dom.windings.iter().enumerate() {
+                                        let cur = w_cur[wi];
+                                        if cur != 0.0
+                                            && let Some(fu) = &w.edge_f_unit
+                                        {
+                                            for (e, &fv) in fu.iter().enumerate() {
+                                                f_j_buf[e] += fv * cur;
+                                            }
                                         }
                                     }
-                                }
-                                cfg.precomputed_f_j = Some(&f_j_buf);
-                            } else {
-                                elem_js_buf.resize(mesh.elems.len(), [0.0; 3]);
-                                for (wi, w) in dom.windings.iter().enumerate() {
-                                    let cur = w_cur[wi];
-                                    if let Some(unit_js) = &w.edge_js_unit {
-                                        for (ei, j) in unit_js.iter().enumerate() {
-                                            elem_js_buf[ei][0] += j[0] * cur;
-                                            elem_js_buf[ei][1] += j[1] * cur;
-                                            elem_js_buf[ei][2] += j[2] * cur;
+                                    cfg.precomputed_f_j = Some(&f_j_buf);
+                                } else {
+                                    elem_js_buf.resize(mesh.elems.len(), [0.0; 3]);
+                                    for (wi, w) in dom.windings.iter().enumerate() {
+                                        let cur = w_cur[wi];
+                                        if let Some(unit_js) = &w.edge_js_unit {
+                                            for (ei, j) in unit_js.iter().enumerate() {
+                                                elem_js_buf[ei][0] += j[0] * cur;
+                                                elem_js_buf[ei][1] += j[1] * cur;
+                                                elem_js_buf[ei][2] += j[2] * cur;
+                                            }
                                         }
                                     }
+                                    cfg.elem_js = Some(&elem_js_buf);
                                 }
-                                cfg.elem_js = Some(&elem_js_buf);
+                                let st = transient.step(mesh, edge_mesh, materials, &cfg)?;
+                                let inv_dt = 1.0 / dt.max(1e-12);
+                                if all_have_f {
+                                    for (wi, w) in dom.windings.iter_mut().enumerate() {
+                                        let cur = w_cur[wi];
+                                        let psi_new = w
+                                            .edge_f_unit
+                                            .as_ref()
+                                            .map_or(0.0, |fu| fu.iter().zip(&st.a_edge).map(|(f, a)| f * a).sum());
+                                        let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                                        let r_eff = (r_base
+                                            * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05))
+                                        .max(1e-6);
+                                        let di_dt = if w.has_prev { (cur - w.last_i) * inv_dt } else { 0.0 };
+                                        let dpsi_dt = if w.has_prev { (psi_new - w.last_psi) * inv_dt } else { 0.0 };
+                                        w.solve_i = cur;
+                                        w.edge_psi = psi_new;
+                                        w.edge_last_v = r_eff * cur + w.l_end * di_dt + dpsi_dt;
+                                        w.edge_last_cu = r_eff * cur * cur;
+                                    }
+                                } else {
+                                    let unit_js: Vec<Option<&[[f64; 3]]>> =
+                                        dom.windings.iter().map(|w| w.edge_js_unit.as_deref()).collect();
+                                    let psi = edge_unit_load_dots(
+                                        mesh,
+                                        edge_mesh,
+                                        materials,
+                                        region_specs,
+                                        &unit_js,
+                                        &st.a_edge,
+                                    )?;
+                                    for (wi, w) in dom.windings.iter_mut().enumerate() {
+                                        let cur = w_cur[wi];
+                                        let r_base = if w.solid { w.r_end } else { w.r_dc + w.r_end };
+                                        let r_eff = (r_base
+                                            * (1.0 + w.alpha_r * (w.temp_c - w.t_ref)).max(0.05))
+                                        .max(1e-6);
+                                        let di_dt = if w.has_prev { (cur - w.last_i) * inv_dt } else { 0.0 };
+                                        let dpsi_dt = if w.has_prev { (psi[wi] - w.last_psi) * inv_dt } else { 0.0 };
+                                        w.solve_i = cur;
+                                        w.edge_psi = psi[wi];
+                                        w.edge_last_v = r_eff * cur + w.l_end * di_dt + dpsi_dt;
+                                        w.edge_last_cu = r_eff * cur * cur;
+                                    }
+                                }
+                                transient.set_initial_currents(w_cur.clone());
+                                *last_b = st.elem_b;
+                                *last_h = st.elem_h;
+                                *last_je = st.elem_je;
+                                *last_loss = st.elem_loss_density;
+                                *last_energy = st.energy;
+                                *last_max_b = st.max_b;
+                                *last_eddy_loss = st.total_eddy_loss;
                             }
-                            let st = transient.step(mesh, edge_mesh, materials, &cfg)?;
-                            if all_have_f {
-                                for (wi, w) in dom.windings.iter_mut().enumerate() {
-                                    w.solve_i = w_cur[wi];
-                                    w.edge_psi = w
-                                        .edge_f_unit
-                                        .as_ref()
-                                        .map_or(0.0, |fu| fu.iter().zip(&st.a_edge).map(|(f, a)| f * a).sum());
-                                }
-                            } else {
-                                let unit_js: Vec<Option<&[[f64; 3]]>> =
-                                    dom.windings.iter().map(|w| w.edge_js_unit.as_deref()).collect();
-                                let psi = edge_unit_load_dots(
-                                    mesh,
-                                    edge_mesh,
-                                    materials,
-                                    region_specs,
-                                    &unit_js,
-                                    &st.a_edge,
-                                )?;
-                                for (wi, w) in dom.windings.iter_mut().enumerate() {
-                                    w.solve_i = w_cur[wi];
-                                    w.edge_psi = psi[wi];
-                                }
-                            }
-                            *last_b = st.elem_b;
-                            *last_h = st.elem_h;
-                            *last_je = st.elem_je;
-                            *last_loss = st.elem_loss_density;
-                            *last_energy = st.energy;
-                            *last_max_b = st.max_b;
-                            *last_eddy_loss = st.total_eddy_loss;
                         }
                     }
                     Self::update_domain_motions(dom);
@@ -1369,6 +1489,42 @@ impl MagRuntime {
                             DomainSolver::Axi { model, last_sol, .. } if !model.windings.is_empty() => {
                                 if let Ok(lmat) = inductance_matrix_axi(model, last_sol, true) {
                                     dom.last_inductance = lmat;
+                                }
+                            }
+                            DomainSolver::Edge3D {
+                                mesh,
+                                edge_mesh,
+                                materials,
+                                region_specs,
+                                gauge,
+                                dirichlet_a,
+                                transient,
+                                ..
+                            } if !dom.windings.is_empty() => {
+                                let all_linear = materials.iter().all(|m| m.bh.is_linear());
+                                if dom.last_inductance.is_empty() || !all_linear {
+                                    let unit_f_refs: Vec<Option<&[f64]>> =
+                                        dom.windings.iter().map(|w| w.edge_f_unit.as_deref()).collect();
+                                    if let Ok(mut lmat) = extract_edge_inductance_matrix(
+                                        mesh,
+                                        edge_mesh,
+                                        materials,
+                                        region_specs,
+                                        *gauge,
+                                        dirichlet_a,
+                                        &unit_f_refs,
+                                        Some(&transient.a_prev),
+                                        true,
+                                    ) {
+                                        for w in &dom.windings {
+                                            if let Some(row) = lmat.get_mut(w.winding_idx)
+                                                && let Some(diag) = row.get_mut(w.winding_idx)
+                                            {
+                                                *diag += w.l_end;
+                                            }
+                                        }
+                                        dom.last_inductance = lmat;
+                                    }
                                 }
                             }
                             _ => {}
@@ -1417,6 +1573,7 @@ impl MagRuntime {
                             DomainSolver::Axi { last_sol, .. } => {
                                 last_sol.winding_copper_loss.get(w.winding_idx).copied().unwrap_or(0.0)
                             }
+                            DomainSolver::Edge3D { .. } => w.edge_last_cu,
                             _ => 0.0,
                         };
                         heat_hooks[hi].add_loss_power(cu, dt);
@@ -2038,8 +2195,8 @@ impl MagRuntime {
                         let psi = if separable { 2.0 * last_sol.energy / w.solve_i } else { 0.0 };
                         (w.solve_i, 0.0, psi, 0.0)
                     }
-                    // 3D edge elements: the imposed current and Ψ = ∫ A·J_unit dV from the edge solution
-                    DomainSolver::Edge3D { .. } => (w.solve_i, 0.0, w.edge_psi, 0.0),
+                    // 3D edge elements: solved/imposed current, terminal voltage, Ψ = ∫ A·J_unit dV, and copper loss
+                    DomainSolver::Edge3D { .. } => (w.solve_i, w.edge_last_v, w.edge_psi, w.edge_last_cu),
                 };
                 let l_3d = (matches!(dom.solver, DomainSolver::Scalar3D { .. } | DomainSolver::Edge3D { .. })
                     && n_active_3d == 1

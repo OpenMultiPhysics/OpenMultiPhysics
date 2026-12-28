@@ -15,6 +15,7 @@
 //! - [`chiplet`] — L3 & 2.5D/3D packaging: Timoshenko/Stoney reflow warpage, TSV homogenization, Foster/Cauer `Z_th(t)`, solder/Steinberg fatigue, Ott/Paul relative EMI ranking
 //! - [`optimize`] — AC-adjoint decap optimization, Monte Carlo fab yield (`C_pk`), staged placement Pareto front, synthetic board generator
 //! - [`review`] — severity-ranked `review_pcb` physics violation report
+//! - [`rlc3d`] — 3D multi-conductor parasitic `R_DC`, `L_DC`, `R_AC(f)`, `L_AC(f)`, `Z(f)`, and electrostatic `C` extraction
 
 pub mod board;
 pub mod cavity;
@@ -26,9 +27,15 @@ pub mod l0;
 pub mod optimize;
 pub mod pdn_dc;
 pub mod review;
+pub mod rlc3d;
 pub mod si_pi;
 pub mod thermal;
 pub mod xsec;
+
+pub use rlc3d::{
+    ConductorPort3d, Dielectric3dSpec, EdgeRlMatrix, EdgeRlSweepResult, Rlc3dConfig, Rlc3dResult,
+    extract_3d_capacitance_matrix, extract_3d_rlc, maxwell_to_mutual_capacitance, port_conductor_nodes,
+};
 
 use board::BoardModel;
 use cavity::CavitySpec;

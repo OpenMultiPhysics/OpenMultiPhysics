@@ -7,6 +7,7 @@ mod support;
 mod options_mag_domain;
 
 mod coaxial_loops_mutual_and_force;
+mod edge3d_voltage_forced_coils;
 mod mag_armature_spring_force_balance;
 mod mag_axi_eddy_loss_heat_balance;
 mod mag_biot_savart_solenoid;

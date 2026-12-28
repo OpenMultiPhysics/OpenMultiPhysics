@@ -33,7 +33,7 @@ use faer::sparse::{SparseColMat, SparseColMatRef, SymbolicSparseColMat, Triplet}
 use faer::{MatMut, Side};
 use num_complex::Complex64;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use crate::math::{
     v3_add as add3, v3_cross as cross3, v3_dot as dot3, v3_norm as norm3, v3_scale as scale3, v3_sub as sub3,
@@ -790,6 +790,30 @@ impl EdgeStaticCache {
         self.last_a_edge.clear();
         self.last_r0_norm = 0.0;
         self.linear_basis = None;
+    }
+
+    /// Returns the purely magnetic inductance matrix $L_{ij} = \mathbf{f}_i^T \mathbf{a}_j$ [H]
+    /// directly from the cached linear unit-current basis fields (zero extra sparse solves),
+    /// or `None` when no matching linear basis is cached.
+    pub fn linear_basis_inductance(&self, winding_f_units: &[Option<&[f64]>]) -> Option<Vec<Vec<f64>>> {
+        let basis = self.linear_basis.as_ref()?;
+        let nw = winding_f_units.len();
+        if !self.all_linear || basis.a_unit.len() != nw {
+            return None;
+        }
+        let mut lmat = vec![vec![0.0; nw]; nw];
+        for i in 0..nw {
+            let Some(fi) = winding_f_units[i] else { continue };
+            for j in i..nw {
+                if basis.a_unit[j].is_empty() || basis.a_unit[j].len() != fi.len() {
+                    continue;
+                }
+                let lij: f64 = fi.iter().zip(&basis.a_unit[j]).map(|(f, a)| f * a).sum();
+                lmat[i][j] = lij;
+                lmat[j][i] = lij;
+            }
+        }
+        Some(lmat)
     }
 
     fn compute_prep_key(
@@ -1806,8 +1830,8 @@ fn prepare_conductor_voltage_map(
                 }
             }
         }
-        let mut has_pin: HashMap<usize, bool> = HashMap::new();
-        let mut rep: HashMap<usize, usize> = HashMap::new();
+        let mut has_pin: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut rep: BTreeMap<usize, usize> = BTreeMap::new();
         for i in 0..n_nodes {
             if !is_cond_node[i] {
                 continue;
@@ -2523,14 +2547,76 @@ pub struct EdgeTransientState {
     pub newton_iters: usize,
 }
 
+/// Cached linear constant-dt Schur complement data for voltage-forced stranded coils.
+struct EdgeLinSchurCache {
+    key: u64,
+    n_tot: usize,
+    /// Indices into `coils` that are voltage-driven.
+    volt_indices: Vec<usize>,
+    /// Unit-field responses `z_v = A_mat^{-1} c_{free,v}` (length `n_tot`) for each voltage-driven coil.
+    z_cols: Vec<Vec<f64>>,
+    /// Dense row-major `n_v x n_v` SPD Schur complement matrix `S`.
+    schur_mat: Vec<f64>,
+}
+
+/// Stranded coil specification for coupled 3D voltage- or mixed-mode transient stepping.
+///
+/// The coil enters the weak form via its discretely solenoidal unit-current coupling vector
+/// $\mathbf{c}_w$ with entries $c_{w,e} = \int_{\Omega_w} \mathbf{j}_w \cdot \mathbf{w}_e\, d\Omega$,
+/// giving flux linkage $\Phi_w = \mathbf{c}_w^T \mathbf{a}$ [Wb] and coil source load
+/// $\mathbf{c}_w I_w$ [A], coupled to the circuit equation
+/// $$R_w I_w^{n+1} + L_{\text{end},w}\frac{I_w^{n+1} - I_w^n}{\Delta t}
+///   + \frac{\mathbf{c}_w^T (\mathbf{a}^{n+1} - \mathbf{a}^n)}{\Delta t} = V_w(t^{n+1}).$$
+pub struct EdgeCoilSpec<'a> {
+    /// Total winding DC/series resistance $R_w$ [Ω] ($\ge 0$).
+    pub resistance: f64,
+    /// Optional series end-turn leakage inductance $L_{\text{end},w}$ [H] ($\ge 0$).
+    pub l_end: f64,
+    /// Unit-current element current density $\mathbf{j}_w$ [A/m² per A of terminal current]
+    /// (turns and polarity included). Ignored if `coupling_vec` is `Some`.
+    pub unit_js: Option<&'a [[f64; 3]]>,
+    /// Precomputed edge Galerkin coupling vector $\mathbf{c}_w$ (length `n_edges`).
+    pub coupling_vec: Option<&'a [f64]>,
+}
+
+/// Excitation mode for one stranded coil during a coupled 3D transient step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EdgeCoilExcitation {
+    /// Prescribed terminal current $I_w^{n+1}$ [A].
+    Current(f64),
+    /// Prescribed terminal voltage $V_w^{n+1}$ [V].
+    Voltage(f64),
+}
+
+/// Output snapshot after one coupled 3D edge-FEM + stranded-coil Backward Euler step.
+#[derive(Clone, Debug)]
+pub struct EdgeTransientStep {
+    pub state: EdgeTransientState,
+    /// Solved terminal currents $I_w^{n+1}$ [A].
+    pub currents: Vec<f64>,
+    /// Terminal voltages $V_w^{n+1}$ [V] (imposed for voltage-driven coils, recovered for current-driven).
+    pub voltages: Vec<f64>,
+    /// Total coil flux linkages $\Phi_w^{n+1} = \mathbf{c}_w^T \mathbf{a}^{n+1}$ [Wb].
+    pub flux_linkages: Vec<f64>,
+    /// Winding copper Joule losses $P_{\text{cu},w} = R_w (I_w^{n+1})^2$ [W].
+    pub copper_losses: Vec<f64>,
+    /// Total eddy-current loss in conducting regions [W] (mirrors `state.total_eddy_loss`).
+    pub eddy_loss_w: f64,
+    /// Maximum absolute voltage circuit equation residual across all coils [V].
+    pub max_voltage_residual: f64,
+}
+
 /// Stateful Backward Euler transient 3D MQS solver with persistent element caches, spanning-tree
-/// gauge, symbolic/numeric Cholesky/LU caching, and linear constant-dt fast path.
+/// gauge, symbolic/numeric Cholesky/LU caching, linear constant-dt fast path, and exact
+/// Schur-complement coupling for voltage-forced stranded coils.
 pub struct EdgeTransientSolver {
     pub time: f64,
     pub a_prev: Vec<f64>,
     pub v_prev: Vec<f64>,
+    pub i_prev: Vec<f64>,
     sparse_cache: EdgeRealSparseCache,
     prepared: Option<EdgeTransientPrepared>,
+    lin_schur: Option<EdgeLinSchurCache>,
 }
 
 impl EdgeTransientSolver {
@@ -2539,19 +2625,40 @@ impl EdgeTransientSolver {
             time: 0.0,
             a_prev: vec![0.0; n_edges],
             v_prev: vec![0.0; n_nodes],
+            i_prev: Vec::new(),
             sparse_cache: EdgeRealSparseCache::default(),
             prepared: None,
+            lin_schur: None,
         }
     }
 
     pub fn from_initial(time: f64, a_init: Vec<f64>, v_init: Vec<f64>) -> Self {
-        Self { time, a_prev: a_init, v_prev: v_init, sparse_cache: EdgeRealSparseCache::default(), prepared: None }
+        Self {
+            time,
+            a_prev: a_init,
+            v_prev: v_init,
+            i_prev: Vec::new(),
+            sparse_cache: EdgeRealSparseCache::default(),
+            prepared: None,
+            lin_schur: None,
+        }
     }
 
-    /// Invalidates cached element operators, spanning-tree gauge, and sparse factorizations.
+    /// Sets the previous-step coil terminal currents [A] (for warm starting from a DC equilibrium).
+    pub fn set_initial_currents(&mut self, currents: Vec<f64>) {
+        self.i_prev = currents;
+    }
+
+    /// Returns the stored previous-step coil terminal currents [A].
+    pub fn i_prev(&self) -> &[f64] {
+        &self.i_prev
+    }
+
+    /// Invalidates cached element operators, spanning-tree gauge, sparse factorizations, and Schur data.
     pub fn invalidate(&mut self) {
         self.prepared = None;
         self.sparse_cache.invalidate();
+        self.lin_schur = None;
     }
 
     fn compute_prep_key(
@@ -2654,8 +2761,8 @@ impl EdgeTransientSolver {
                     parent.union(ni, ec.nodes[0]);
                 }
             }
-            let mut has_pin: HashMap<usize, bool> = HashMap::new();
-            let mut rep: HashMap<usize, usize> = HashMap::new();
+            let mut has_pin: BTreeMap<usize, bool> = BTreeMap::new();
+            let mut rep: BTreeMap<usize, usize> = BTreeMap::new();
             for i in 0..n_nodes {
                 if !is_cond_node[i] {
                     continue;
@@ -2728,6 +2835,7 @@ impl EdgeTransientSolver {
         }
 
         self.sparse_cache.invalidate();
+        self.lin_schur = None;
         self.prepared = Some(EdgeTransientPrepared {
             key,
             n_nodes,
@@ -2769,7 +2877,7 @@ impl EdgeTransientSolver {
         }
 
         self.prepare(mesh, edge_mesh, materials, cfg)?;
-        let Self { time, a_prev, v_prev, sparse_cache, prepared } = self;
+        let Self { time, a_prev, v_prev, sparse_cache, prepared, .. } = self;
         let prep = prepared.as_ref().expect("EdgeTransientPrepared initialized");
         let caches = &prep.caches;
         let n_elems = caches.len();
@@ -3330,6 +3438,1990 @@ impl EdgeTransientSolver {
             max_b,
             newton_iters: iters_done,
         })
+    }
+
+    /// Advance one coupled Backward Euler step of duration `cfg.dt` [s] with voltage-forced
+    /// (and/or current-forced) stranded coils.
+    ///
+    /// Solves the coupled field-circuit system:
+    /// $$\mathbf{K}(\mathbf{a}^{n+1})\mathbf{a}^{n+1} + \frac{1}{\Delta t}\mathbf{M}_\sigma(\mathbf{a}^{n+1}-\mathbf{a}^n)
+    ///   + \frac{1}{\Delta t}\mathbf{C}_{AV}\tilde{\mathbf{V}}^{n+1} - \sum_w \mathbf{c}_w I_w^{n+1}
+    ///   = \mathbf{f}_{\text{PM}} + \mathbf{f}_{\text{neu}},$$
+    /// $$\mathbf{C}_{AV}^T \frac{\mathbf{a}^{n+1}-\mathbf{a}^n}{\Delta t}
+    ///   + \mathbf{K}_{VV}\mathbf{V}^{n+1} = 0,$$
+    /// $$R_w I_w^{n+1} + L_{\text{end},w}\frac{I_w^{n+1}-I_w^n}{\Delta t}
+    ///   + \frac{1}{\Delta t}\mathbf{c}_w^T(\mathbf{a}^{n+1}-\mathbf{a}^n) = V_w^{n+1}.$$
+    ///
+    /// For linear materials, uses an exact Schur complement $\mathbf{S}_{uv} = (R_u + L_{\text{end},u}/\Delta t)\delta_{uv}
+    /// + \frac{1}{\Delta t}\mathbf{c}_u^T \mathbf{z}_v$ with cached $\mathbf{z}_v = \mathbf{A}^{-1}\mathbf{c}_v$
+    /// across constant-`dt` steps. For nonlinear $B$–$H$ materials, wraps the exact tangent Schur
+    /// complement inside Newton–Raphson with backtracking line search and exact KVL residual checking.
+    pub fn step_voltage(
+        &mut self,
+        mesh: &Mesh,
+        edge_mesh: &EdgeMesh,
+        materials: &[MagMaterial],
+        cfg: &EdgeTransientStepConfig<'_>,
+        coils: &[EdgeCoilSpec<'_>],
+        excitations: &[EdgeCoilExcitation],
+    ) -> Result<EdgeTransientStep, String> {
+        if !(cfg.dt > 0.0) {
+            return Err(format!("transient time step dt must be positive, got {}", cfg.dt));
+        }
+        if coils.len() != excitations.len() {
+            return Err(format!(
+                "step_voltage coil count {} does not match excitation count {}",
+                coils.len(),
+                excitations.len()
+            ));
+        }
+        let n_nodes = mesh.nodes.len();
+        let n_edges = edge_mesh.n_edges();
+        if self.a_prev.len() != n_edges || self.v_prev.len() != n_nodes {
+            return Err("EdgeTransientSolver state size does not match mesh".into());
+        }
+        let n_coils = coils.len();
+        if self.i_prev.len() != n_coils {
+            self.i_prev.resize(n_coils, 0.0);
+        }
+
+        // Validate parameters and build full-length coupling vectors `c_w` once.
+        let mut c_full: Vec<Vec<f64>> = Vec::with_capacity(n_coils);
+        let mut r_vec = Vec::with_capacity(n_coils);
+        let mut l_end_vec = Vec::with_capacity(n_coils);
+        let mut volt_indices = Vec::new();
+        let mut cur_fixed = vec![0.0; n_coils];
+        let mut v_target = vec![0.0; n_coils];
+
+        for (w, (coil, &exc)) in coils.iter().zip(excitations.iter()).enumerate() {
+            if !coil.resistance.is_finite() || coil.resistance < 0.0 {
+                return Err(format!("coil {w} resistance must be finite and >= 0, got {}", coil.resistance));
+            }
+            if !coil.l_end.is_finite() || coil.l_end < 0.0 {
+                return Err(format!("coil {w} l_end must be finite and >= 0, got {}", coil.l_end));
+            }
+            let cw = if let Some(cv) = coil.coupling_vec {
+                if cv.len() != n_edges {
+                    return Err(format!(
+                        "coil {w} coupling_vec length {} does not match n_edges {n_edges}",
+                        cv.len()
+                    ));
+                }
+                cv.to_vec()
+            } else if let Some(js) = coil.unit_js {
+                edge_unit_load_vector(mesh, edge_mesh, js)?
+            } else {
+                vec![0.0; n_edges]
+            };
+            c_full.push(cw);
+            r_vec.push(coil.resistance);
+            l_end_vec.push(coil.l_end);
+            match exc {
+                EdgeCoilExcitation::Current(iv) => cur_fixed[w] = iv,
+                EdgeCoilExcitation::Voltage(vv) => {
+                    volt_indices.push(w);
+                    v_target[w] = vv;
+                }
+            }
+        }
+
+        // Delegate pure current-driven calls to `step()` and populate voltage/loss channels.
+        if volt_indices.is_empty() {
+            let mut f_j = vec![0.0; n_edges];
+            for (w, cw) in c_full.iter().enumerate() {
+                let iv = cur_fixed[w];
+                if iv != 0.0 {
+                    for (dst, &cv) in f_j.iter_mut().zip(cw.iter()) {
+                        *dst += iv * cv;
+                    }
+                }
+            }
+            let phi_prev: Vec<f64> = c_full.iter().map(|cw| cw.iter().zip(&self.a_prev).map(|(c, a)| c * a).sum()).collect();
+            let i_prev_snap = self.i_prev.clone();
+            let cfg_cur = EdgeTransientStepConfig { precomputed_f_j: Some(&f_j), elem_js: None, ..*cfg };
+            let st = self.step(mesh, edge_mesh, materials, &cfg_cur)?;
+            let inv_dt = 1.0 / cfg.dt;
+            let mut flux_linkages = Vec::with_capacity(n_coils);
+            let mut voltages = Vec::with_capacity(n_coils);
+            let mut copper_losses = Vec::with_capacity(n_coils);
+            for w in 0..n_coils {
+                let phi_new: f64 = c_full[w].iter().zip(&st.a_edge).map(|(c, a)| c * a).sum();
+                let iw = cur_fixed[w];
+                let vw = r_vec[w] * iw
+                    + l_end_vec[w] * (iw - i_prev_snap[w]) * inv_dt
+                    + (phi_new - phi_prev[w]) * inv_dt;
+                flux_linkages.push(phi_new);
+                voltages.push(vw);
+                copper_losses.push(r_vec[w] * iw * iw);
+            }
+            let eddy_loss_w = st.total_eddy_loss;
+            self.i_prev = cur_fixed.clone();
+            return Ok(EdgeTransientStep {
+                state: st,
+                currents: cur_fixed,
+                voltages,
+                flux_linkages,
+                copper_losses,
+                eddy_loss_w,
+                max_voltage_residual: 0.0,
+            });
+        }
+
+        self.prepare(mesh, edge_mesh, materials, cfg)?;
+        let Self { time, a_prev, v_prev, i_prev, sparse_cache, prepared, lin_schur } = self;
+        let prep = prepared.as_ref().expect("EdgeTransientPrepared initialized");
+        let caches = &prep.caches;
+        let n_elems = caches.len();
+        let inv_dt = 1.0 / cfg.dt;
+        let n_a_free = prep.n_a_free;
+        let n_v_free = prep.n_v_free;
+        let n_tot = n_a_free + n_v_free;
+        let n_volt = volt_indices.len();
+        let l_dom = mesh_domain_diag(mesh);
+        let l_dom2 = l_dom * l_dom;
+        let eps_reg = match cfg.gauge {
+            EdgeGauge::TreeCotree => 0.0,
+            EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
+        };
+
+        // Current Dirichlet edge and voltage values (read fresh every step).
+        let mut a_cur = a_prev.clone();
+        for ei in 0..n_edges {
+            if prep.is_tree_edge[ei] && !prep.is_dir_a[ei] {
+                a_cur[ei] = 0.0;
+            }
+        }
+        let mut any_nonzero_dir_a = false;
+        for bc in cfg.dirichlet_a {
+            a_cur[bc.edge] = bc.value;
+            if bc.value != 0.0 {
+                any_nonzero_dir_a = true;
+            }
+        }
+        let mut vt_cur: Vec<f64> = v_prev.iter().map(|v| v * cfg.dt).collect();
+        for i in 0..n_nodes {
+            if prep.is_v_fixed_cond[i] || !prep.is_cond_node[i] {
+                vt_cur[i] = 0.0;
+            }
+        }
+        let mut any_nonzero_dir_v = false;
+        for bc in cfg.dirichlet_v {
+            let i = bc.node as usize;
+            if prep.is_cond_node[i] {
+                vt_cur[i] = bc.value * cfg.dt;
+                if bc.value != 0.0 {
+                    any_nonzero_dir_v = true;
+                }
+            }
+        }
+
+        // Fixed RHS from current-forced coils, optional `precomputed_f_j` / `elem_js` / `js_fn`, and Neumann faces.
+        let (f_j_owned, f_neu) = if let Some(pf) = cfg.precomputed_f_j {
+            if pf.len() != n_edges {
+                return Err(format!("precomputed_f_j length {} does not match n_edges {n_edges}", pf.len()));
+            }
+            let (_, fn_v) = if cfg.neumann_h.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                assemble_static_edge_rhs(mesh, caches, n_edges, None, None, cfg.neumann_h)?
+            };
+            (None, fn_v)
+        } else {
+            let (fj, fn_v) = assemble_static_edge_rhs(mesh, caches, n_edges, cfg.elem_js, cfg.js_fn, cfg.neumann_h)?;
+            (Some(fj), fn_v)
+        };
+        let f_ext: &[f64] = cfg.precomputed_f_j.unwrap_or_else(|| f_j_owned.as_deref().unwrap());
+        let mut f_fixed = f_ext.to_vec();
+        for (w, cw) in c_full.iter().enumerate() {
+            if matches!(excitations[w], EdgeCoilExcitation::Current(_)) && cur_fixed[w] != 0.0 {
+                for (dst, &cv) in f_fixed.iter_mut().zip(cw.iter()) {
+                    *dst += cur_fixed[w] * cv;
+                }
+            }
+        }
+
+        // Previous coil flux linkages Phi_w^n = c_w^T a^n and effective voltage V_eff,w = V_w + (L_end/dt) I_w^n.
+        let phi_prev: Vec<f64> = c_full.iter().map(|cw| cw.iter().zip(a_prev.iter()).map(|(c, a)| c * a).sum()).collect();
+        let d_rl: Vec<f64> = (0..n_coils).map(|w| r_vec[w] + l_end_vec[w] * inv_dt).collect();
+        let v_eff: Vec<f64> = (0..n_coils).map(|w| v_target[w] + l_end_vec[w] * inv_dt * i_prev[w]).collect();
+
+        // Build free-DOF coupling vectors (zeros on `V_tilde` rows).
+        let mut c_free_volt: Vec<Vec<f64>> = Vec::with_capacity(n_volt);
+        let mut c_dir_prev_diff: Vec<f64> = Vec::with_capacity(n_volt);
+        for &w in &volt_indices {
+            let mut cf = vec![0.0; n_tot];
+            let mut dir_dot_new = 0.0;
+            for (ei, fm) in prep.a_free_map.iter().enumerate() {
+                if let Some(da) = *fm {
+                    cf[da] = c_full[w][ei];
+                } else {
+                    dir_dot_new += c_full[w][ei] * a_cur[ei];
+                }
+            }
+            c_free_volt.push(cf);
+            c_dir_prev_diff.push(phi_prev[w] - dir_dot_new);
+        }
+
+        let mut i_sol = cur_fixed.clone();
+        for &w in &volt_indices {
+            i_sol[w] = i_prev[w];
+        }
+        let use_ams_lin = n_v_free == 0 && matches!(cfg.gauge, EdgeGauge::Regularized { .. }) && cfg.ams_cg;
+        let use_ams_nl = n_v_free == 0
+            && matches!(cfg.gauge, EdgeGauge::Regularized { .. })
+            && (cfg.ams_cg || n_a_free > TRANSIENT_AMS_MIN_DOFS);
+
+        let mut iters_done = 0usize;
+        if n_tot == 0 {
+            // Degenerate zero-free-DOF case: purely algebraic RL circuit.
+            for &w in &volt_indices {
+                if d_rl[w] <= 0.0 {
+                    return Err(format!("coil {w} has zero resistance, zero l_end, and no free field DOFs"));
+                }
+                let dir_diff = phi_prev[w]
+                    - c_full[w].iter().zip(a_cur.iter()).map(|(c, a)| c * a).sum::<f64>();
+                i_sol[w] = (v_eff[w] + dir_diff * inv_dt) / d_rl[w];
+            }
+            iters_done = 1;
+        } else if prep.is_linear && !use_ams_lin {
+            // Linear constant-dt Schur fast path: cache numeric factor, z_w = A_mat^{-1} c_w, and S.
+            let lin_dt_key = mix_edge_u64(prep.key, cfg.dt.to_bits());
+            let mut schur_key = mix_edge_u64(lin_dt_key, n_volt as u64);
+            for &w in &volt_indices {
+                schur_key = mix_edge_u64(schur_key, w as u64);
+                schur_key = mix_edge_u64(schur_key, d_rl[w].to_bits());
+                schur_key = mix_edge_u64(schur_key, c_full[w].len() as u64);
+                for &cv in &c_full[w] {
+                    schur_key = mix_edge_u64(schur_key, cv.to_bits());
+                }
+            }
+
+            // Assemble linear RHS b_rhs (history + PM + fixed currents + Neumann + Dirichlet lifting).
+            let mut rhs = vec![0.0; n_tot];
+            rhs[..n_a_free].copy_from_slice(&prep.f_pm_free);
+            if f_neu.is_empty() {
+                for ei in 0..n_edges {
+                    if let Some(da) = prep.a_free_map[ei] {
+                        rhs[da] += f_fixed[ei];
+                    }
+                }
+            } else {
+                for ei in 0..n_edges {
+                    if let Some(da) = prep.a_free_map[ei] {
+                        rhs[da] += f_fixed[ei] + f_neu[ei];
+                    }
+                }
+            }
+            for &ei in &prep.cond_elems {
+                let ec = &caches[ei];
+                let coef = ec.sigma * inv_dt;
+                let ap: [f64; 6] = std::array::from_fn(|m| a_prev[ec.edges[m]]);
+                for m in 0..6 {
+                    if let Some(am) = prep.a_free_map[ec.edges[m]] {
+                        let mut acc = 0.0;
+                        for n in 0..6 {
+                            acc += ec.mass[m][n] * ap[n];
+                        }
+                        rhs[am] += coef * acc;
+                    }
+                }
+                for k in 0..4 {
+                    if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                        let mut acc = 0.0;
+                        for m in 0..6 {
+                            acc += ec.c_av[m][k] * ap[m];
+                        }
+                        rhs[n_a_free + vk] += coef * acc;
+                    }
+                }
+            }
+            if any_nonzero_dir_a {
+                for &ei in &prep.dir_edge_elems {
+                    let ec = &caches[ei];
+                    let ad: [f64; 6] =
+                        std::array::from_fn(|m| if prep.is_dir_a[ec.edges[m]] { a_cur[ec.edges[m]] } else { 0.0 });
+                    if ad.iter().all(|&v| v == 0.0) {
+                        continue;
+                    }
+                    let nu = prep.elem_nu_lin[ei];
+                    let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
+                    let mut b_dir = [0.0; 3];
+                    for m in 0..6 {
+                        b_dir = add3(b_dir, scale3(ec.curls[m], ad[m]));
+                    }
+                    let h_dir = scale3(b_dir, nu);
+                    let m_coef = reg_coef + ec.sigma * inv_dt;
+                    for m in 0..6 {
+                        if let Some(am) = prep.a_free_map[ec.edges[m]] {
+                            let mut val = ec.vol * dot3(h_dir, ec.curls[m]);
+                            if m_coef > 0.0 {
+                                let mut mv = 0.0;
+                                for n in 0..6 {
+                                    mv += ec.mass[m][n] * ad[n];
+                                }
+                                val += m_coef * mv;
+                            }
+                            rhs[am] -= val;
+                        }
+                    }
+                    if ec.sigma > 0.0 {
+                        let coef = ec.sigma * inv_dt;
+                        for k in 0..4 {
+                            if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                let mut acc = 0.0;
+                                for m in 0..6 {
+                                    acc += ec.c_av[m][k] * ad[m];
+                                }
+                                rhs[n_a_free + vk] -= coef * acc;
+                            }
+                        }
+                    }
+                }
+            }
+            if any_nonzero_dir_v {
+                for &ei in &prep.dir_v_elems {
+                    let ec = &caches[ei];
+                    let vd: [f64; 4] = std::array::from_fn(|k| {
+                        if prep.is_v_fixed_cond[ec.nodes[k]] { vt_cur[ec.nodes[k]] } else { 0.0 }
+                    });
+                    if vd.iter().all(|&v| v == 0.0) {
+                        continue;
+                    }
+                    let coef = ec.sigma * inv_dt;
+                    for m in 0..6 {
+                        if let Some(am) = prep.a_free_map[ec.edges[m]] {
+                            let mut acc = 0.0;
+                            for k in 0..4 {
+                                acc += ec.c_av[m][k] * vd[k];
+                            }
+                            rhs[am] -= coef * acc;
+                        }
+                    }
+                    for k in 0..4 {
+                        if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                            let mut acc = 0.0;
+                            for l in 0..4 {
+                                acc += ec.k_vv[k][l] * vd[l];
+                            }
+                            rhs[n_a_free + vk] -= coef * acc;
+                        }
+                    }
+                }
+            }
+
+            let x0 = if let Some(x0) = sparse_cache.solve_cached_numeric_only(n_tot, lin_dt_key, &rhs) {
+                x0
+            } else {
+                let mut trips = Vec::with_capacity(n_elems * 80);
+                for (ei, ec) in caches.iter().enumerate() {
+                    let nu = prep.elem_nu_lin[ei];
+                    let sig = ec.sigma;
+                    let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
+                    let m_coef = reg_coef + sig * inv_dt;
+                    for m in 0..6 {
+                        let Some(am) = prep.a_free_map[ec.edges[m]] else {
+                            continue;
+                        };
+                        let cm = ec.curls[m];
+                        for n in 0..6 {
+                            if let Some(an) = prep.a_free_map[ec.edges[n]] {
+                                let kaa = ec.vol * nu * dot3(cm, ec.curls[n]) + m_coef * ec.mass[m][n];
+                                trips.push(Triplet::new(am, an, kaa));
+                            }
+                        }
+                        if sig > 0.0 {
+                            let coef = sig * inv_dt;
+                            for k in 0..4 {
+                                if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                    let cav = coef * ec.c_av[m][k];
+                                    trips.push(Triplet::new(am, n_a_free + vk, cav));
+                                    trips.push(Triplet::new(n_a_free + vk, am, cav));
+                                }
+                            }
+                        }
+                    }
+                    if sig > 0.0 {
+                        let coef = sig * inv_dt;
+                        for k in 0..4 {
+                            if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                for l in 0..4 {
+                                    if let Some(vl) = prep.v_free_map[ec.nodes[l]] {
+                                        trips.push(Triplet::new(n_a_free + vk, n_a_free + vl, coef * ec.k_vv[k][l]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                *lin_schur = None;
+                solve_real_spd_or_lu_cached(n_tot, &trips, &rhs, sparse_cache, Some(lin_dt_key))?
+            };
+
+            let cache_ok = lin_schur.as_ref().is_some_and(|sc| {
+                sc.key == schur_key && sc.n_tot == n_tot && sc.volt_indices == volt_indices
+            });
+            if !cache_ok {
+                let mut z_cols = Vec::with_capacity(n_volt);
+                for cf in &c_free_volt {
+                    let z = sparse_cache
+                        .solve_cached_numeric_only(n_tot, lin_dt_key, cf)
+                        .ok_or_else(|| "missing cached factor for linear Schur complement".to_string())?;
+                    z_cols.push(z);
+                }
+                let mut schur_mat = vec![0.0; n_volt * n_volt];
+                for u in 0..n_volt {
+                    let wu = volt_indices[u];
+                    for v in u..n_volt {
+                        let ct_z: f64 = c_free_volt[u].iter().zip(&z_cols[v]).map(|(c, z)| c * z).sum();
+                        let val = ct_z * inv_dt + if u == v { d_rl[wu] } else { 0.0 };
+                        schur_mat[u * n_volt + v] = val;
+                        schur_mat[v * n_volt + u] = val;
+                    }
+                }
+                *lin_schur = Some(EdgeLinSchurCache {
+                    key: schur_key,
+                    n_tot,
+                    volt_indices: volt_indices.clone(),
+                    z_cols,
+                    schur_mat,
+                });
+            }
+            let sc = lin_schur.as_ref().unwrap();
+            let mut rhs_i = vec![0.0; n_volt];
+            for u in 0..n_volt {
+                let wu = volt_indices[u];
+                let ct_x0: f64 = c_free_volt[u].iter().zip(&x0).map(|(c, x)| c * x).sum();
+                rhs_i[u] = v_eff[wu] + (c_dir_prev_diff[u] - ct_x0) * inv_dt;
+            }
+            let i_volt = crate::math::solve_dense_real(&sc.schur_mat, &rhs_i, n_volt)
+                .ok_or_else(|| "3D voltage-coil Schur complement matrix is singular".to_string())?;
+            let mut x_final = x0;
+            for (u, &iv) in i_volt.iter().enumerate() {
+                i_sol[volt_indices[u]] = iv;
+                for (dst, &zv) in x_final.iter_mut().zip(&sc.z_cols[u]) {
+                    *dst += zv * iv;
+                }
+            }
+            for (ei, fm) in prep.a_free_map.iter().enumerate() {
+                if let Some(d) = *fm {
+                    a_cur[ei] = x_final[d];
+                }
+            }
+            for (ni, fm) in prep.v_free_map.iter().enumerate() {
+                if let Some(d) = *fm {
+                    vt_cur[ni] = x_final[n_a_free + d];
+                }
+            }
+            iters_done = 1;
+        } else {
+            // Nonlinear B-H (or AMS-CG linear) coupled Newton-Raphson with exact tangent Schur complement.
+            let all_d_rl_pos = volt_indices.iter().all(|&w| d_rl[w] > 0.0);
+            let assemble = |a_c: &[f64],
+                            vt_c: &[f64],
+                            with_tangent: bool|
+             -> (Vec<f64>, f64, Vec<Triplet<usize, usize, f64>>) {
+                let mut r = vec![0.0; n_tot];
+                let mut obj = 0.0;
+                for ei in 0..n_edges {
+                    if let Some(da) = prep.a_free_map[ei] {
+                        let f = f_fixed[ei] + if f_neu.is_empty() { 0.0 } else { f_neu[ei] };
+                        r[da] -= f;
+                        obj -= f * a_c[ei];
+                    }
+                }
+                let mut trips = if with_tangent { Vec::with_capacity(n_elems * 80) } else { Vec::new() };
+                for ec in caches {
+                    let mat = &materials[ec.mat_idx];
+                    let sig = ec.sigma;
+                    let ae: [f64; 6] = std::array::from_fn(|m| a_c[ec.edges[m]]);
+                    let da: [f64; 6] = std::array::from_fn(|m| a_c[ec.edges[m]] - a_prev[ec.edges[m]]);
+                    let vte: [f64; 4] = std::array::from_fn(|k| vt_c[ec.nodes[k]]);
+
+                    let mut b = [0.0; 3];
+                    for m in 0..6 {
+                        b = add3(b, scale3(ec.curls[m], ae[m]));
+                    }
+                    let b2 = dot3(b, b);
+                    let (nu, dnu, w_bh) = eval_mat_nu(mat, b2);
+                    let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
+                    let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
+                    obj += ec.vol * (w_bh - ec.nu_rec * dot3(ec.br_vec, b));
+
+                    let mut diss = 0.0;
+                    for m in 0..6 {
+                        let mut r_m = ec.vol * dot3(h, ec.curls[m]);
+                        if reg_coef > 0.0 {
+                            for n in 0..6 {
+                                let val = reg_coef * ec.mass[m][n] * ae[n];
+                                r_m += val;
+                                obj += 0.5 * ae[m] * val;
+                            }
+                        }
+                        if sig > 0.0 {
+                            for n in 0..6 {
+                                let term = sig * inv_dt * ec.mass[m][n] * da[n];
+                                r_m += term;
+                                diss += da[m] * ec.mass[m][n] * da[n];
+                            }
+                            for k in 0..4 {
+                                let term = sig * inv_dt * ec.c_av[m][k] * vte[k];
+                                r_m += term;
+                                diss += 2.0 * da[m] * ec.c_av[m][k] * vte[k];
+                            }
+                        }
+                        if let Some(am) = prep.a_free_map[ec.edges[m]] {
+                            r[am] += r_m;
+                        }
+                    }
+                    if sig > 0.0 {
+                        for k in 0..4 {
+                            let mut r_k = 0.0;
+                            for m in 0..6 {
+                                r_k += sig * inv_dt * ec.c_av[m][k] * da[m];
+                            }
+                            for l in 0..4 {
+                                r_k += sig * inv_dt * ec.k_vv[k][l] * vte[l];
+                                diss += vte[k] * ec.k_vv[k][l] * vte[l];
+                            }
+                            if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                r[n_a_free + vk] += r_k;
+                            }
+                        }
+                        obj += 0.5 * sig * inv_dt * diss;
+                    }
+
+                    if with_tangent {
+                        let dh_db = nu + 2.0 * b2 * dnu;
+                        let dnu_eff =
+                            if dh_db < 0.05 * nu { (0.05 * nu - nu) / (2.0 * b2.max(1e-30)) } else { dnu };
+                        let d_nu = [
+                            [
+                                nu + 2.0 * dnu_eff * b[0] * b[0],
+                                2.0 * dnu_eff * b[0] * b[1],
+                                2.0 * dnu_eff * b[0] * b[2],
+                            ],
+                            [
+                                2.0 * dnu_eff * b[1] * b[0],
+                                nu + 2.0 * dnu_eff * b[1] * b[1],
+                                2.0 * dnu_eff * b[1] * b[2],
+                            ],
+                            [
+                                2.0 * dnu_eff * b[2] * b[0],
+                                2.0 * dnu_eff * b[2] * b[1],
+                                nu + 2.0 * dnu_eff * b[2] * b[2],
+                            ],
+                        ];
+                        for m in 0..6 {
+                            let Some(am) = prep.a_free_map[ec.edges[m]] else {
+                                continue;
+                            };
+                            let cm = ec.curls[m];
+                            let dcm = [
+                                d_nu[0][0] * cm[0] + d_nu[0][1] * cm[1] + d_nu[0][2] * cm[2],
+                                d_nu[1][0] * cm[0] + d_nu[1][1] * cm[1] + d_nu[1][2] * cm[2],
+                                d_nu[2][0] * cm[0] + d_nu[2][1] * cm[1] + d_nu[2][2] * cm[2],
+                            ];
+                            for n in 0..6 {
+                                if let Some(an) = prep.a_free_map[ec.edges[n]] {
+                                    let kaa =
+                                        ec.vol * dot3(dcm, ec.curls[n]) + (reg_coef + sig * inv_dt) * ec.mass[m][n];
+                                    trips.push(Triplet::new(am, an, kaa));
+                                }
+                            }
+                            if sig > 0.0 {
+                                for k in 0..4 {
+                                    if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                        let cav = sig * inv_dt * ec.c_av[m][k];
+                                        trips.push(Triplet::new(am, n_a_free + vk, cav));
+                                        trips.push(Triplet::new(n_a_free + vk, am, cav));
+                                    }
+                                }
+                            }
+                        }
+                        if sig > 0.0 {
+                            for k in 0..4 {
+                                if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                                    for l in 0..4 {
+                                        if let Some(vl) = prep.v_free_map[ec.nodes[l]] {
+                                            trips.push(Triplet::new(
+                                                n_a_free + vk,
+                                                n_a_free + vl,
+                                                sig * inv_dt * ec.k_vv[k][l],
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (r, obj, trips)
+            };
+
+            let eval_residuals = |a_c: &[f64], vt_c: &[f64], i_c: &[f64], with_tangent: bool| {
+                let (mut r_x, obj_f, trips) = assemble(a_c, vt_c, with_tangent);
+                for (u, &w) in volt_indices.iter().enumerate() {
+                    let iw = i_c[w];
+                    for (d, &cv) in c_free_volt[u].iter().enumerate() {
+                        r_x[d] -= iw * cv;
+                    }
+                }
+                let mut r_i = vec![0.0; n_volt];
+                let mut v_rem = vec![0.0; n_volt];
+                for (u, &w) in volt_indices.iter().enumerate() {
+                    let phi_w: f64 = c_full[w].iter().zip(a_c.iter()).map(|(c, a)| c * a).sum();
+                    let rem = v_eff[w] - (phi_w - phi_prev[w]) * inv_dt;
+                    v_rem[u] = rem;
+                    r_i[u] = d_rl[w] * i_c[w] - rem;
+                }
+                (r_x, r_i, v_rem, obj_f, trips)
+            };
+
+            let mut r0_x_norm = 0.0;
+            let mut r0_i_norm = 0.0;
+            let v_scale = volt_indices.iter().map(|&w| v_eff[w].abs()).fold(0.0_f64, f64::max).max(1.0);
+            let iter_key_base = mix_edge_u64(prep.key, cfg.dt.to_bits());
+
+            for it in 0..cfg.max_newton_iters.max(1) {
+                let iter_key = mix_edge_u64(iter_key_base, it as u64);
+                let (r_x, r_i, v_rem, obj_f, trips) = eval_residuals(&a_cur, &vt_cur, &i_sol, true);
+                let rx_norm = r_x.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let ri_norm = r_i.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if it == 0 {
+                    r0_x_norm = rx_norm.max(1e-30);
+                    r0_i_norm = ri_norm.max(v_scale).max(1e-30);
+                    // Ensure at least one solve if all initial residuals appear zero only due to R_w I = 0
+                }
+                let x_tol = cfg.rel_tol * r0_x_norm + cfg.abs_tol;
+                let v_tol = cfg.rel_tol * r0_i_norm + cfg.abs_tol;
+                if rx_norm <= x_tol && ri_norm <= v_tol {
+                    iters_done = it;
+                    break;
+                }
+
+                let neg_rx: Vec<f64> = r_x.iter().map(|v| -v).collect();
+                let (dx0, z_cols) = if use_ams_nl || use_ams_lin {
+                    let mut used_ams = true;
+                    let dx0_try = ams_solve_with_init(
+                        mesh,
+                        edge_mesh,
+                        &prep.a_free_map,
+                        n_a_free,
+                        &trips,
+                        &neg_rx,
+                        None,
+                        x_tol,
+                        Some((caches, eps_reg, l_dom2, inv_dt)),
+                    );
+                    let mut z_try = Vec::with_capacity(n_volt);
+                    let dx0_res = match dx0_try {
+                        Ok(d) => {
+                            for cf in &c_free_volt {
+                                match ams_solve_with_init(
+                                    mesh,
+                                    edge_mesh,
+                                    &prep.a_free_map,
+                                    n_a_free,
+                                    &trips,
+                                    cf,
+                                    None,
+                                    x_tol,
+                                    Some((caches, eps_reg, l_dom2, inv_dt)),
+                                ) {
+                                    Ok(z) => z_try.push(z),
+                                    Err(_) => {
+                                        used_ams = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(d)
+                        }
+                        Err(_) => {
+                            used_ams = false;
+                            None
+                        }
+                    };
+                    if used_ams && let Some(d) = dx0_res {
+                        (d, z_try)
+                    } else {
+                        let d = solve_real_spd_or_lu_cached(n_tot, &trips, &neg_rx, sparse_cache, Some(iter_key))?;
+                        let mut z_cols = Vec::with_capacity(n_volt);
+                        for cf in &c_free_volt {
+                            z_cols.push(
+                                sparse_cache
+                                    .solve_cached_numeric_only(n_tot, iter_key, cf)
+                                    .ok_or_else(|| "missing cached factor for nonlinear Schur solve".to_string())?,
+                            );
+                        }
+                        (d, z_cols)
+                    }
+                } else {
+                    let d = solve_real_spd_or_lu_cached(n_tot, &trips, &neg_rx, sparse_cache, Some(iter_key))?;
+                    let mut z_cols = Vec::with_capacity(n_volt);
+                    for cf in &c_free_volt {
+                        z_cols.push(
+                            sparse_cache
+                                .solve_cached_numeric_only(n_tot, iter_key, cf)
+                                .ok_or_else(|| "missing cached factor for nonlinear Schur solve".to_string())?,
+                        );
+                    }
+                    (d, z_cols)
+                };
+
+                let mut schur_mat = vec![0.0; n_volt * n_volt];
+                let mut rhs_di = vec![0.0; n_volt];
+                for u in 0..n_volt {
+                    let wu = volt_indices[u];
+                    let ct_dx0: f64 = c_free_volt[u].iter().zip(&dx0).map(|(c, d)| c * d).sum();
+                    rhs_di[u] = -r_i[u] - ct_dx0 * inv_dt;
+                    for v in u..n_volt {
+                        let ct_z: f64 = c_free_volt[u].iter().zip(&z_cols[v]).map(|(c, z)| c * z).sum();
+                        let val = ct_z * inv_dt + if u == v { d_rl[wu] } else { 0.0 };
+                        schur_mat[u * n_volt + v] = val;
+                        schur_mat[v * n_volt + u] = val;
+                    }
+                }
+                let di_volt = crate::math::solve_dense_real(&schur_mat, &rhs_di, n_volt)
+                    .ok_or_else(|| "3D nonlinear voltage-coil Schur complement matrix is singular".to_string())?;
+                if it == 0 {
+                    // Scale field residual baseline by actual coil load ||C * (I + dI)|| so an
+                    // initially quiescent step (a_prev = 0, I_prev = 0, V != 0) never under-scales r0_x.
+                    let mut c_di = vec![0.0; n_tot];
+                    for (u, &w) in volt_indices.iter().enumerate() {
+                        let iw = i_sol[w] + di_volt[u];
+                        for (dst, &cv) in c_di.iter_mut().zip(&c_free_volt[u]) {
+                            *dst += iw * cv;
+                        }
+                    }
+                    let c_di_norm = c_di.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let f_pm_norm = prep.f_pm_free.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    r0_x_norm = r0_x_norm.max(c_di_norm).max(f_pm_norm);
+                }
+                let x_tol = cfg.rel_tol * r0_x_norm + cfg.abs_tol;
+                let mut dx = dx0;
+                for (u, &di) in di_volt.iter().enumerate() {
+                    for (dst, &zv) in dx.iter_mut().zip(&z_cols[u]) {
+                        *dst += zv * di;
+                    }
+                }
+
+                let mut da_full = vec![0.0; n_edges];
+                let mut dvt_full = vec![0.0; n_nodes];
+                for (ei, fm) in prep.a_free_map.iter().enumerate() {
+                    if let Some(d) = *fm {
+                        da_full[ei] = dx[d];
+                    }
+                }
+                for (ni, fm) in prep.v_free_map.iter().enumerate() {
+                    if let Some(d) = *fm {
+                        dvt_full[ni] = dx[n_a_free + d];
+                    }
+                }
+
+                // Condensed strictly-convex potential merit Psi(x) when all D_RL > 0, plus exact
+                // residual reduction acceptance at full Newton step alpha = 1 so IEEE-754 cancellation
+                // in Psi(x) near convergence never stalls quadratic convergence.
+                let merit_cur = 0.5
+                    * (rx_norm * rx_norm / (r0_x_norm * r0_x_norm)
+                        + ri_norm * ri_norm / (r0_i_norm * r0_i_norm));
+                let (psi0, slope_psi) = if all_d_rl_pos {
+                    let mut p = obj_f;
+                    let mut grad_psi = r_x.clone();
+                    for (u, &w) in volt_indices.iter().enumerate() {
+                        p += 0.5 * cfg.dt * v_rem[u] * v_rem[u] / d_rl[w];
+                        let corr = r_i[u] / d_rl[w];
+                        for (d, &cv) in c_free_volt[u].iter().enumerate() {
+                            grad_psi[d] += corr * cv;
+                        }
+                    }
+                    let sl: f64 = grad_psi.iter().zip(&dx).map(|(g, d)| g * d).sum();
+                    (p, sl)
+                } else {
+                    (0.0, 0.0)
+                };
+
+                let mut alpha = 1.0;
+                let mut a_next = a_cur.clone();
+                let mut vt_next = vt_cur.clone();
+                let mut i_next = i_sol.clone();
+                let mut accepted_rx_norm = rx_norm;
+                let mut accepted_ri_norm = ri_norm;
+                for _ in 0..16 {
+                    for i in 0..n_edges {
+                        a_next[i] = a_cur[i] + alpha * da_full[i];
+                    }
+                    for i in 0..n_nodes {
+                        vt_next[i] = vt_cur[i] + alpha * dvt_full[i];
+                    }
+                    if all_d_rl_pos {
+                        for &w in &volt_indices {
+                            let phi_w: f64 = c_full[w].iter().zip(a_next.iter()).map(|(c, a)| c * a).sum();
+                            let rem = v_eff[w] - (phi_w - phi_prev[w]) * inv_dt;
+                            i_next[w] = rem / d_rl[w];
+                        }
+                    } else {
+                        for (u, &w) in volt_indices.iter().enumerate() {
+                            i_next[w] = i_sol[w] + alpha * di_volt[u];
+                        }
+                    }
+                    let (rx_t, ri_t, vrem_t, obj_t, _) = eval_residuals(&a_next, &vt_next, &i_next, false);
+                    let rx_tn = rx_t.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let ri_tn = ri_t.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    let merit_t = 0.5
+                        * (rx_tn * rx_tn / (r0_x_norm * r0_x_norm)
+                            + ri_tn * ri_tn / (r0_i_norm * r0_i_norm));
+                    let psi_ok = if all_d_rl_pos {
+                        let mut psi_t = obj_t;
+                        for (u, &w) in volt_indices.iter().enumerate() {
+                            psi_t += 0.5 * cfg.dt * vrem_t[u] * vrem_t[u] / d_rl[w];
+                        }
+                        psi_t <= psi0 + 1e-4 * alpha * slope_psi
+                    } else {
+                        false
+                    };
+                    if psi_ok
+                        || merit_t <= (1.0 - 1e-4 * alpha) * merit_cur
+                        || (alpha == 1.0 && rx_tn <= 0.5 * rx_norm && ri_tn <= v_tol.max(0.5 * ri_norm))
+                        || (rx_tn <= x_tol && ri_tn <= v_tol)
+                    {
+                        accepted_rx_norm = rx_tn;
+                        accepted_ri_norm = ri_tn;
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+                a_cur = a_next;
+                vt_cur = vt_next;
+                i_sol = i_next;
+                iters_done = it + 1;
+
+                if accepted_rx_norm <= x_tol && accepted_ri_norm <= v_tol {
+                    break;
+                }
+            }
+        }
+
+        // Recover B, H, J_e, eddy loss, and energy.
+        let v_cur: Vec<f64> = vt_cur.iter().map(|vt| vt * inv_dt).collect();
+        let mut elem_b = Vec::with_capacity(n_elems);
+        let mut elem_h = Vec::with_capacity(n_elems);
+        let mut elem_je = Vec::with_capacity(n_elems);
+        let mut elem_loss_density = Vec::with_capacity(n_elems);
+        let mut total_eddy_loss = 0.0;
+        let mut energy = 0.0;
+        let mut max_b = 0.0f64;
+
+        for ec in caches {
+            let mat = &materials[ec.mat_idx];
+            let mut b = [0.0; 3];
+            let mut da_cen = [0.0; 3];
+            let da: [f64; 6] = std::array::from_fn(|m| (a_cur[ec.edges[m]] - a_prev[ec.edges[m]]) * inv_dt);
+            for m in 0..6 {
+                b = add3(b, scale3(ec.curls[m], a_cur[ec.edges[m]]));
+                let [ia, ib] = TET_EDGES[m];
+                let wm_cen = scale3(sub3(ec.grad[ib], ec.grad[ia]), 0.25 * ec.signs[m]);
+                da_cen = add3(da_cen, scale3(wm_cen, da[m]));
+            }
+            let b2 = dot3(b, b);
+            let (nu, _, w_bh) = eval_mat_nu(mat, b2);
+            let h = sub3(scale3(b, nu), scale3(ec.br_vec, ec.nu_rec));
+            let w_e = if mat.pm.is_some() { mat.bh.energy_density(norm3(sub3(b, ec.br_vec))) } else { w_bh };
+            energy += ec.vol * w_e;
+            max_b = max_b.max(norm3(b));
+
+            let mut je = [0.0; 3];
+            let mut p_e = 0.0;
+            if ec.sigma > 0.0 {
+                let mut grad_v = [0.0; 3];
+                for k in 0..4 {
+                    grad_v = add3(grad_v, scale3(ec.grad[k], v_cur[ec.nodes[k]]));
+                }
+                je = scale3(add3(da_cen, grad_v), -ec.sigma);
+                let ve: [f64; 4] = std::array::from_fn(|k| v_cur[ec.nodes[k]]);
+                let mut t_aa = 0.0;
+                let mut t_av = 0.0;
+                let mut t_vv = 0.0;
+                for m in 0..6 {
+                    for n in 0..6 {
+                        t_aa += da[m] * ec.mass[m][n] * da[n];
+                    }
+                    for k in 0..4 {
+                        t_av += da[m] * ec.c_av[m][k] * ve[k];
+                    }
+                }
+                for k in 0..4 {
+                    for l in 0..4 {
+                        t_vv += ve[k] * ec.k_vv[k][l] * ve[l];
+                    }
+                }
+                p_e = ec.sigma * (t_aa + 2.0 * t_av + t_vv);
+            }
+            total_eddy_loss += p_e;
+            elem_loss_density.push(p_e / ec.vol);
+            elem_b.push(b);
+            elem_h.push(h);
+            elem_je.push(je);
+        }
+
+        let mut flux_linkages = Vec::with_capacity(n_coils);
+        let mut voltages = Vec::with_capacity(n_coils);
+        let mut copper_losses = Vec::with_capacity(n_coils);
+        let mut max_voltage_residual = 0.0_f64;
+        for w in 0..n_coils {
+            let phi_new: f64 = c_full[w].iter().zip(a_cur.iter()).map(|(c, a)| c * a).sum();
+            let iw = i_sol[w];
+            let v_kvl =
+                r_vec[w] * iw + l_end_vec[w] * (iw - i_prev[w]) * inv_dt + (phi_new - phi_prev[w]) * inv_dt;
+            match excitations[w] {
+                EdgeCoilExcitation::Voltage(vv) => {
+                    max_voltage_residual = max_voltage_residual.max((v_kvl - vv).abs());
+                    voltages.push(vv);
+                }
+                EdgeCoilExcitation::Current(_) => {
+                    voltages.push(v_kvl);
+                }
+            }
+            flux_linkages.push(phi_new);
+            copper_losses.push(r_vec[w] * iw * iw);
+        }
+
+        *time += cfg.dt;
+        *a_prev = a_cur.clone();
+        *v_prev = v_cur.clone();
+        *i_prev = i_sol.clone();
+
+        let state = EdgeTransientState {
+            time: *time,
+            a_edge: a_cur,
+            v_node: v_cur,
+            elem_b,
+            elem_h,
+            elem_je,
+            elem_loss_density,
+            total_eddy_loss,
+            energy,
+            max_b,
+            newton_iters: iters_done,
+        };
+        Ok(EdgeTransientStep {
+            state,
+            currents: i_sol,
+            voltages,
+            flux_linkages,
+            copper_losses,
+            eddy_loss_w: total_eddy_loss,
+            max_voltage_residual,
+        })
+    }
+}
+
+// ==============================================================================
+// 3b. 3D Inductance & Multi-Conductor R_DC/L_DC/R_AC(f)/L_AC(f) Extraction
+// ==============================================================================
+
+/// Computes the purely magnetic 3D inductance matrix $L_{ij} = \mathbf{c}_i^T \mathbf{K}_t^{-1} \mathbf{c}_j$ [H]
+/// (without external `l_end`) for stranded windings with coupling vectors `winding_f_units`.
+///
+/// When `a_op` is `Some(a_edge)` and `incremental` is `true`, uses the consistent differential
+/// reluctivity tensor $\nu\mathbf{I} + 2\nu'\mathbf{B}\mathbf{B}^T$ evaluated at `a_edge`;
+/// otherwise uses the secant (or initial linear) reluctivity.
+pub fn extract_edge_inductance_matrix(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    regions: &[EdgeRegionSpec],
+    gauge: EdgeGauge,
+    dirichlet_a: &[EdgeDirichletBc],
+    winding_f_units: &[Option<&[f64]>],
+    a_op: Option<&[f64]>,
+    incremental: bool,
+) -> Result<Vec<Vec<f64>>, String> {
+    let nw = winding_f_units.len();
+    if nw == 0 {
+        return Ok(Vec::new());
+    }
+    let caches = build_elem_caches(mesh, edge_mesh, materials, regions, None)?;
+    let (free_map, _a_dir, n_free, _tree) = edge_free_map_static(edge_mesh, gauge, dirichlet_a)?;
+    if n_free == 0 {
+        return Ok(vec![vec![0.0; nw]; nw]);
+    }
+    let eps_reg = match gauge {
+        EdgeGauge::TreeCotree => 0.0,
+        EdgeGauge::Regularized { eps_rel } | EdgeGauge::TreeCotreePlusReg { eps_rel } => eps_rel.max(0.0),
+    };
+    let l_dom = mesh_domain_diag(mesh);
+    let l_dom2 = l_dom * l_dom;
+    let n_edges = edge_mesh.n_edges();
+
+    let mut trips = Vec::with_capacity(caches.len() * 36);
+    for ec in &caches {
+        let mat = &materials[ec.mat_idx];
+        let reg_coef = elem_reg_coef(ec, eps_reg, l_dom2);
+        let mut b = [0.0; 3];
+        if let Some(a_vec) = a_op {
+            for m in 0..6 {
+                b = add3(b, scale3(ec.curls[m], a_vec[ec.edges[m]]));
+            }
+        }
+        let b2 = dot3(b, b);
+        let (nu, dnu, _) = eval_mat_nu(mat, b2);
+        let dnu_eff = if incremental && a_op.is_some() {
+            let dh_db = nu + 2.0 * b2 * dnu;
+            if dh_db < 0.05 * nu { (0.05 * nu - nu) / (2.0 * b2.max(1e-30)) } else { dnu }
+        } else {
+            0.0
+        };
+        let d_nu = [
+            [nu + 2.0 * dnu_eff * b[0] * b[0], 2.0 * dnu_eff * b[0] * b[1], 2.0 * dnu_eff * b[0] * b[2]],
+            [2.0 * dnu_eff * b[1] * b[0], nu + 2.0 * dnu_eff * b[1] * b[1], 2.0 * dnu_eff * b[1] * b[2]],
+            [2.0 * dnu_eff * b[2] * b[0], 2.0 * dnu_eff * b[2] * b[1], nu + 2.0 * dnu_eff * b[2] * b[2]],
+        ];
+        for m in 0..6 {
+            let Some(dm) = free_map[ec.edges[m]] else { continue };
+            let cm = ec.curls[m];
+            let dcm = [
+                d_nu[0][0] * cm[0] + d_nu[0][1] * cm[1] + d_nu[0][2] * cm[2],
+                d_nu[1][0] * cm[0] + d_nu[1][1] * cm[1] + d_nu[1][2] * cm[2],
+                d_nu[2][0] * cm[0] + d_nu[2][1] * cm[1] + d_nu[2][2] * cm[2],
+            ];
+            for n in m..6 {
+                if let Some(dn) = free_map[ec.edges[n]] {
+                    let val = ec.vol * dot3(dcm, ec.curls[n]) + reg_coef * ec.mass[m][n];
+                    trips.push(Triplet::new(dm, dn, val));
+                    if m != n {
+                        trips.push(Triplet::new(dn, dm, val));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sparse_cache = EdgeRealSparseCache::default();
+    let cache_key = 0x1d0c_7a4c_u64;
+    let mut factored = false;
+    let mut a_cols: Vec<Vec<f64>> = vec![Vec::new(); nw];
+    let mut c_free: Vec<Vec<f64>> = vec![Vec::new(); nw];
+
+    for j in 0..nw {
+        let Some(fj) = winding_f_units[j] else { continue };
+        if fj.len() != n_edges {
+            return Err(format!("winding {j} coupling vector len {} != n_edges {n_edges}", fj.len()));
+        }
+        let mut rhs = vec![0.0; n_free];
+        for (ei, fm) in free_map.iter().enumerate() {
+            if let Some(d) = *fm {
+                rhs[d] = fj[ei];
+            }
+        }
+        let sol = if factored {
+            sparse_cache
+                .solve_cached_numeric_only(n_free, cache_key, &rhs)
+                .ok_or_else(|| "inductance backsolve missing cached factor".to_string())?
+        } else {
+            factored = true;
+            solve_real_spd_or_lu_cached(n_free, &trips, &rhs, &mut sparse_cache, Some(cache_key))?
+        };
+        c_free[j] = rhs;
+        a_cols[j] = sol;
+    }
+
+    let mut lmat = vec![vec![0.0; nw]; nw];
+    for i in 0..nw {
+        if c_free[i].is_empty() {
+            continue;
+        }
+        for j in i..nw {
+            if a_cols[j].is_empty() {
+                continue;
+            }
+            let lij: f64 = c_free[i].iter().zip(&a_cols[j]).map(|(c, a)| c * a).sum();
+            lmat[i][j] = lij;
+            lmat[j][i] = lij;
+        }
+    }
+    Ok(lmat)
+}
+
+/// Definition of one 3D conductor port for multi-conductor impedance matrix extraction
+/// ($R_{\text{DC}}, L_{\text{DC}}, R_{\text{AC}}(f), L_{\text{AC}}(f), \mathbf{Z}(f)$).
+///
+/// Two excitation modes are supported (all ports in a single extraction call must use the same mode):
+/// * **Terminal-driven solid conductor** (non-empty `inlet_nodes` and `outlet_nodes`):
+///   applies equipotential Dirichlet voltages ($V_j = 1$ V on `inlet_nodes`, $0$ V on `outlet_nodes`
+///   and all other ports), extracts admittance $\mathbf{Y}(\omega)$, and inverts
+///   $\mathbf{Z}(\omega) = \mathbf{Y}(\omega)^{-1}$ — capturing exact skin effect, proximity effect,
+///   and shared ground-return planes. Open terminal planes carrying normal current require essential
+///   `EdgeDirichletBc` ($\mathbf{A}\times\mathbf{n} = 0$, enforcing $B_n = 0$ and $\mathbf{G}^T\mathbf{f}_{\text{free}} = 0$).
+///   For uniform extruded conductors on `Tet4` meshes, keep the longitudinal slice step $\Delta z$
+///   comparable to the transverse skin-depth spacing (scale a short slice to full length) to avoid
+///   high-aspect-ratio Whitney-1-form damping of high-frequency skin effect.
+/// * **Closed-loop / prescribed-current conductor** (`unit_js: Some(...)` with empty terminal lists):
+///   applies unit solenoidal $\mathbf{j}_j$ with natural $\mathbf{J}_e \cdot \mathbf{n} = 0$ on
+///   conductor walls and extracts $R_{ij} = \operatorname{Re}\int \sigma^{-1} \mathbf{J}_{\text{tot},i}^* \cdot \mathbf{J}_{\text{tot},j}\, d\Omega$
+///   and $L_{ij} = \operatorname{Re}\int \nu \mathbf{B}_i^* \cdot \mathbf{B}_j\, d\Omega$.
+#[derive(Clone, Debug)]
+pub struct ConductorPort3d {
+    pub name: String,
+    /// Mesh region IDs belonging to this conductor (used to associate electrostatic nodes).
+    pub region_ids: Vec<u32>,
+    /// Positive-terminal node indices ($\Gamma_{k,+}$).
+    pub inlet_nodes: Vec<u32>,
+    /// Reference/return-terminal node indices ($\Gamma_{k,-}$).
+    pub outlet_nodes: Vec<u32>,
+    /// Optional unit-current element current density [A/m² per A] for closed-loop conductors.
+    pub unit_js: Option<Vec<[f64; 3]>>,
+}
+
+/// Extracted multi-conductor 3D resistance, inductance, and complex impedance matrix at one frequency
+/// (`freq_hz == 0.0` denotes DC).
+///
+/// Units (SI): `r_ohm` [Ω], `l_h` [H], `z_ohm` [Ω] (`Z = R + j ω L`).
+/// For peak phasor currents $\mathbf{I}$, time-averaged loss is $P = \frac{1}{2}\mathbf{I}^H \mathbf{R} \mathbf{I}$
+/// and time-averaged stored magnetic energy is $W_m = \frac{1}{4}\mathbf{I}^H \mathbf{L} \mathbf{I}$
+/// (at DC: $P = \mathbf{I}^T \mathbf{R}_{\text{DC}} \mathbf{I}$, $W_m = \frac{1}{2}\mathbf{I}^T \mathbf{L}_{\text{DC}} \mathbf{I}$).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeRlMatrix {
+    pub freq_hz: f64,
+    pub n_ports: usize,
+    pub port_names: Vec<String>,
+    pub r_ohm: Vec<Vec<f64>>,
+    pub l_h: Vec<Vec<f64>>,
+    pub z_ohm: Vec<Vec<Complex64>>,
+}
+
+/// Full DC + wideband AC multi-conductor 3D RL extraction result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeRlSweepResult {
+    pub dc: EdgeRlMatrix,
+    pub ac: Vec<EdgeRlMatrix>,
+}
+
+fn validate_rl_ports(
+    n_nodes: usize,
+    n_elems: usize,
+    caches: &[EdgeElemCache],
+    ports: &[ConductorPort3d],
+) -> Result<bool, String> {
+    if ports.is_empty() {
+        return Err("extract_3d_rl requires at least one ConductorPort3d".into());
+    }
+    let mut is_cond_node = vec![false; n_nodes];
+    for ec in caches {
+        if ec.sigma > 0.0 {
+            for &ni in &ec.nodes {
+                is_cond_node[ni] = true;
+            }
+        }
+    }
+    let first_has_terms = !ports[0].inlet_nodes.is_empty() || !ports[0].outlet_nodes.is_empty();
+    for (p, port) in ports.iter().enumerate() {
+        let has_terms = !port.inlet_nodes.is_empty() || !port.outlet_nodes.is_empty();
+        if has_terms != first_has_terms {
+            return Err(format!(
+                "port {p} ('{}') mixes terminal-driven and unit_js modes; all ports must use the same mode",
+                port.name
+            ));
+        }
+        if has_terms {
+            if port.inlet_nodes.is_empty() || port.outlet_nodes.is_empty() {
+                return Err(format!(
+                    "port {p} ('{}') requires non-empty inlet_nodes and outlet_nodes",
+                    port.name
+                ));
+            }
+            let mut in_cond = false;
+            for &nd in &port.inlet_nodes {
+                let i = nd as usize;
+                if i >= n_nodes {
+                    return Err(format!("port {p} inlet node {i} out of bounds ({n_nodes})"));
+                }
+                if is_cond_node[i] {
+                    in_cond = true;
+                }
+            }
+            let mut out_cond = false;
+            for &nd in &port.outlet_nodes {
+                let i = nd as usize;
+                if i >= n_nodes {
+                    return Err(format!("port {p} outlet node {i} out of bounds ({n_nodes})"));
+                }
+                if is_cond_node[i] {
+                    out_cond = true;
+                }
+            }
+            if !in_cond || !out_cond {
+                return Err(format!(
+                    "port {p} ('{}') terminal nodes must touch conducting elements (sigma > 0)",
+                    port.name
+                ));
+            }
+        } else {
+            let Some(js) = port.unit_js.as_ref() else {
+                return Err(format!(
+                    "port {p} ('{}') must provide either (inlet_nodes, outlet_nodes) or unit_js",
+                    port.name
+                ));
+            };
+            if js.len() != n_elems {
+                return Err(format!(
+                    "port {p} ('{}') unit_js length {} does not match element count {n_elems}",
+                    port.name,
+                    js.len()
+                ));
+            }
+        }
+    }
+    Ok(first_has_terms)
+}
+
+/// Solves DC multi-conductor resistance $R_{\text{DC}}$ and inductance $L_{\text{DC}}$ matrices.
+fn extract_3d_rl_dc(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    regions: &[EdgeRegionSpec],
+    gauge: EdgeGauge,
+    dirichlet_a: &[EdgeDirichletBc],
+    ports: &[ConductorPort3d],
+    caches: &[EdgeElemCache],
+    terminal_mode: bool,
+) -> Result<EdgeRlMatrix, String> {
+    let n_nodes = mesh.nodes.len();
+    let n_elems = mesh.elems.len();
+    let n_ports = ports.len();
+    let port_names: Vec<String> = ports.iter().map(|p| p.name.clone()).collect();
+
+    if terminal_mode {
+        // Conductive nodes & fixed terminal node assignment (allow shared outlets at V = 0).
+        let mut is_cond_node = vec![false; n_nodes];
+        let mut cond_elems = Vec::new();
+        for (ei, ec) in caches.iter().enumerate() {
+            if ec.sigma > 0.0 {
+                cond_elems.push(ei);
+                for &ni in &ec.nodes {
+                    is_cond_node[ni] = true;
+                }
+            }
+        }
+        let mut is_fixed = vec![false; n_nodes];
+        let mut inlet_owner: HashMap<usize, usize> = HashMap::new();
+        for (p, port) in ports.iter().enumerate() {
+            for &nd in &port.inlet_nodes {
+                let i = nd as usize;
+                if is_cond_node[i] {
+                    if let Some(&prev) = inlet_owner.get(&i)
+                        && prev != p
+                    {
+                        return Err(format!("node {i} appears in inlet_nodes of both port {prev} and port {p}"));
+                    }
+                    inlet_owner.insert(i, p);
+                    is_fixed[i] = true;
+                }
+            }
+            for &nd in &port.outlet_nodes {
+                let i = nd as usize;
+                if is_cond_node[i] {
+                    if inlet_owner.contains_key(&i) {
+                        return Err(format!("node {i} appears in both inlet_nodes and outlet_nodes"));
+                    }
+                    is_fixed[i] = true;
+                }
+            }
+        }
+
+        // Ground one node on any unpinned floating conducting island.
+        let mut dsu = crate::dsu::Dsu::new(n_nodes);
+        for &ei in &cond_elems {
+            let ec = &caches[ei];
+            for &ni in &ec.nodes[1..] {
+                dsu.union(ni, ec.nodes[0]);
+            }
+        }
+        let mut has_pin: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut rep: BTreeMap<usize, usize> = BTreeMap::new();
+        for i in 0..n_nodes {
+            if !is_cond_node[i] {
+                continue;
+            }
+            let r = dsu.find(i);
+            rep.entry(r).or_insert(i);
+            let e = has_pin.entry(r).or_insert(false);
+            if is_fixed[i] {
+                *e = true;
+            }
+        }
+        for (r, pinned) in has_pin {
+            if !pinned {
+                is_fixed[rep[&r]] = true;
+            }
+        }
+
+        let mut free_map = vec![None; n_nodes];
+        let mut n_free = 0usize;
+        for i in 0..n_nodes {
+            if is_cond_node[i] && !is_fixed[i] {
+                free_map[i] = Some(n_free);
+                n_free += 1;
+            }
+        }
+
+        let mut trips = Vec::with_capacity(cond_elems.len() * 16);
+        for &ei in &cond_elems {
+            let ec = &caches[ei];
+            for k in 0..4 {
+                if let Some(dk) = free_map[ec.nodes[k]] {
+                    for l in 0..4 {
+                        if let Some(dl) = free_map[ec.nodes[l]] {
+                            trips.push(Triplet::new(dk, dl, ec.sigma * ec.k_vv[k][l]));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dc_cache = EdgeRealSparseCache::default();
+        let dc_key = 0xdc01_0001_u64;
+        let mut factored = false;
+        let mut phi_cols: Vec<Vec<f64>> = Vec::with_capacity(n_ports);
+        for j in 0..n_ports {
+            let mut phi = vec![0.0; n_nodes];
+            for &nd in &ports[j].inlet_nodes {
+                let i = nd as usize;
+                if is_cond_node[i] {
+                    phi[i] = 1.0;
+                }
+            }
+            if n_free > 0 {
+                let mut rhs = vec![0.0; n_free];
+                for &ei in &cond_elems {
+                    let ec = &caches[ei];
+                    for k in 0..4 {
+                        if let Some(dk) = free_map[ec.nodes[k]] {
+                            for l in 0..4 {
+                                let nl = ec.nodes[l];
+                                if is_fixed[nl] && phi[nl] != 0.0 {
+                                    rhs[dk] -= ec.sigma * ec.k_vv[k][l] * phi[nl];
+                                }
+                            }
+                        }
+                    }
+                }
+                let sol = if factored {
+                    dc_cache
+                        .solve_cached_numeric_only(n_free, dc_key, &rhs)
+                        .ok_or_else(|| "DC conduction backsolve missing factor".to_string())?
+                } else {
+                    factored = true;
+                    solve_real_spd_or_lu_cached(n_free, &trips, &rhs, &mut dc_cache, Some(dc_key))?
+                };
+                for (i, fm) in free_map.iter().enumerate() {
+                    if let Some(d) = *fm {
+                        phi[i] = sol[d];
+                    }
+                }
+            }
+            phi_cols.push(phi);
+        }
+
+        // Exact weak-form conductance matrix G_ij = sum_{k in inlet_i} (K_sigma phi_j)_k
+        let mut g_mat = vec![0.0; n_ports * n_ports];
+        for j in 0..n_ports {
+            let phi_j = &phi_cols[j];
+            for &ei in &cond_elems {
+                let ec = &caches[ei];
+                for k in 0..4 {
+                    let nk = ec.nodes[k];
+                    if let Some(&pi) = inlet_owner.get(&nk) {
+                        let mut acc = 0.0;
+                        for l in 0..4 {
+                            acc += ec.k_vv[k][l] * phi_j[ec.nodes[l]];
+                        }
+                        g_mat[pi * n_ports + j] += ec.sigma * acc;
+                    }
+                }
+            }
+        }
+        // Symmetrize G_DC and invert R_DC = G_DC^{-1}
+        for i in 0..n_ports {
+            for j in (i + 1)..n_ports {
+                let avg = 0.5 * (g_mat[i * n_ports + j] + g_mat[j * n_ports + i]);
+                g_mat[i * n_ports + j] = avg;
+                g_mat[j * n_ports + i] = avg;
+            }
+        }
+        let mut r_ohm = vec![vec![0.0; n_ports]; n_ports];
+        for j in 0..n_ports {
+            let mut e_j = vec![0.0; n_ports];
+            e_j[j] = 1.0;
+            let col = crate::math::solve_dense_real(&g_mat, &e_j, n_ports)
+                .ok_or_else(|| "DC conductance matrix G_DC is singular (check conductor continuity and terminals)".to_string())?;
+            for i in 0..n_ports {
+                r_ohm[i][j] = col[i];
+            }
+        }
+        for i in 0..n_ports {
+            for j in (i + 1)..n_ports {
+                let avg = 0.5 * (r_ohm[i][j] + r_ohm[j][i]);
+                r_ohm[i][j] = avg;
+                r_ohm[j][i] = avg;
+            }
+        }
+
+        // Unit-current DC current densities: J_j = sum_k R_{DC,kj} * (-sigma grad phi_k)
+        let mut f_units: Vec<Vec<f64>> = Vec::with_capacity(n_ports);
+        for j in 0..n_ports {
+            let mut unit_js = vec![[0.0; 3]; n_elems];
+            for &ei in &cond_elems {
+                let ec = &caches[ei];
+                let mut grad_p = [0.0; 3];
+                for k in 0..n_ports {
+                    let r_kj = r_ohm[k][j];
+                    if r_kj == 0.0 {
+                        continue;
+                    }
+                    let phi_k = &phi_cols[k];
+                    for a in 0..4 {
+                        grad_p = add3(grad_p, scale3(ec.grad[a], r_kj * phi_k[ec.nodes[a]]));
+                    }
+                }
+                unit_js[ei] = scale3(grad_p, -ec.sigma);
+            }
+            f_units.push(edge_unit_load_vector(mesh, edge_mesh, &unit_js)?);
+        }
+        // Verify discrete solenoidal compatibility G^T f_free = 0 (Fredholm alternative for
+        // curl(nu curl A) = J). Leaving terminal faces free of A x n = 0 violates div(J) = 0 on
+        // free terminal nodes, making K_curl a = f inconsistent and gauge-dependent.
+        let mut dir_node = vec![false; n_nodes];
+        for bc in dirichlet_a {
+            if bc.edge < edge_mesh.edges.len() {
+                let [u, v] = edge_mesh.edges[bc.edge];
+                dir_node[u as usize] = true;
+                dir_node[v as usize] = true;
+            }
+        }
+        for (p, fj) in f_units.iter().enumerate() {
+            let f_max = fj.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+            if f_max <= 0.0 {
+                continue;
+            }
+            let gtf = edge_mesh.discrete_div_transpose(fj);
+            let mut gtf_max = 0.0_f64;
+            for i in 0..n_nodes {
+                if !dir_node[i] {
+                    gtf_max = gtf_max.max(gtf[i].abs());
+                }
+            }
+            if gtf_max > 1e-6 * f_max {
+                return Err(format!(
+                    "extract_3d_rl_dc: port {p} ('{}') load is not discretely divergence-free on free nodes \
+                     (||G^T f_free||_inf = {gtf_max:.3e}, ||f||_inf = {f_max:.3e}); apply EdgeDirichletBc \
+                     (A x n = 0, i.e. B_n = 0) on all terminal planes carrying normal current",
+                    ports[p].name
+                ));
+            }
+        }
+        let f_refs: Vec<Option<&[f64]>> = f_units.iter().map(|v| Some(v.as_slice())).collect();
+        let l_h = extract_edge_inductance_matrix(
+            mesh,
+            edge_mesh,
+            materials,
+            regions,
+            gauge,
+            dirichlet_a,
+            &f_refs,
+            None,
+            false,
+        )?;
+        let z_ohm: Vec<Vec<Complex64>> =
+            r_ohm.iter().map(|row| row.iter().map(|&r| Complex64::new(r, 0.0)).collect()).collect();
+        Ok(EdgeRlMatrix { freq_hz: 0.0, n_ports, port_names, r_ohm, l_h, z_ohm })
+    } else {
+        // Closed-loop / prescribed unit_js mode.
+        let mut r_ohm = vec![vec![0.0; n_ports]; n_ports];
+        let mut f_units = Vec::with_capacity(n_ports);
+        for j in 0..n_ports {
+            let js_j = ports[j].unit_js.as_ref().unwrap();
+            f_units.push(edge_unit_load_vector(mesh, edge_mesh, js_j)?);
+            for i in j..n_ports {
+                let js_i = ports[i].unit_js.as_ref().unwrap();
+                let mut acc = 0.0;
+                for (ei, ec) in caches.iter().enumerate() {
+                    let ji = js_i[ei];
+                    let jj = js_j[ei];
+                    let d = dot3(ji, jj);
+                    if d == 0.0 {
+                        continue;
+                    }
+                    if ec.sigma <= 0.0 {
+                        return Err(format!(
+                            "port '{}' carries nonzero unit_js in non-conducting element {ei} (sigma = 0)",
+                            ports[i].name
+                        ));
+                    }
+                    acc += (ec.vol / ec.sigma) * d;
+                }
+                r_ohm[i][j] = acc;
+                r_ohm[j][i] = acc;
+            }
+        }
+        let f_refs: Vec<Option<&[f64]>> = f_units.iter().map(|v| Some(v.as_slice())).collect();
+        let l_h = extract_edge_inductance_matrix(
+            mesh,
+            edge_mesh,
+            materials,
+            regions,
+            gauge,
+            dirichlet_a,
+            &f_refs,
+            None,
+            false,
+        )?;
+        let z_ohm: Vec<Vec<Complex64>> =
+            r_ohm.iter().map(|row| row.iter().map(|&r| Complex64::new(r, 0.0)).collect()).collect();
+        Ok(EdgeRlMatrix { freq_hz: 0.0, n_ports, port_names, r_ohm, l_h, z_ohm })
+    }
+}
+
+/// Extracts the 3D multi-conductor impedance matrix $\mathbf{Z}(f) = \mathbf{R}(f) + j\omega\mathbf{L}(f)$
+/// at a single frequency `freq_hz` (`freq_hz <= 0.0` computes exact DC `R_DC`, `L_DC`).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_3d_rl_matrix(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    regions: &[EdgeRegionSpec],
+    gauge: EdgeGauge,
+    dirichlet_a: &[EdgeDirichletBc],
+    ports: &[ConductorPort3d],
+    freq_hz: f64,
+) -> Result<EdgeRlMatrix, String> {
+    if freq_hz <= 0.0 {
+        let caches = build_elem_caches(mesh, edge_mesh, materials, regions, None)?;
+        let terminal_mode = validate_rl_ports(mesh.nodes.len(), mesh.elems.len(), &caches, ports)?;
+        extract_3d_rl_dc(mesh, edge_mesh, materials, regions, gauge, dirichlet_a, ports, &caches, terminal_mode)
+    } else {
+        let res = extract_3d_rl_sweep(mesh, edge_mesh, materials, regions, gauge, dirichlet_a, ports, &[freq_hz])?;
+        Ok(res.ac.into_iter().next().unwrap())
+    }
+}
+
+/// Extracts DC (`R_DC`, `L_DC`) and wideband AC (`R_AC(f)`, `L_AC(f)`, `Z(f)`) multi-conductor
+/// impedance matrices in one call, reusing element operators, spanning-tree gauge, CSC pattern,
+/// affine `(K_real, M_imag)` arrays, and symbolic complex LU ordering across all frequencies.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_3d_rl_sweep(
+    mesh: &Mesh,
+    edge_mesh: &EdgeMesh,
+    materials: &[MagMaterial],
+    regions: &[EdgeRegionSpec],
+    gauge: EdgeGauge,
+    dirichlet_a: &[EdgeDirichletBc],
+    ports: &[ConductorPort3d],
+    freqs_hz: &[f64],
+) -> Result<EdgeRlSweepResult, String> {
+    let caches = build_elem_caches(mesh, edge_mesh, materials, regions, None)?;
+    let n_nodes = mesh.nodes.len();
+    let n_elems = mesh.elems.len();
+    let n_ports = ports.len();
+    let port_names: Vec<String> = ports.iter().map(|p| p.name.clone()).collect();
+    let terminal_mode = validate_rl_ports(n_nodes, n_elems, &caches, ports)?;
+
+    let dc = extract_3d_rl_dc(mesh, edge_mesh, materials, regions, gauge, dirichlet_a, ports, &caches, terminal_mode)?;
+    if freqs_hz.is_empty() {
+        return Ok(EdgeRlSweepResult { dc, ac: Vec::new() });
+    }
+    for &f in freqs_hz {
+        if !(f > 0.0) || !f.is_finite() {
+            return Err(format!("AC sweep frequency must be finite and positive, got {f} Hz"));
+        }
+    }
+
+    let dir_a_c: Vec<EdgeDirichletComplexBc> = dirichlet_a
+        .iter()
+        .map(|bc| EdgeDirichletComplexBc { edge: bc.edge, value: Complex64::new(bc.value, 0.0) })
+        .collect();
+
+    if terminal_mode {
+        // Build shared voltage-terminal Dirichlet topology: all inlet and outlet nodes are fixed;
+        // column j sets V = 1 V on port j's inlet nodes and 0 V on all other fixed nodes.
+        let mut is_cond_node = vec![false; n_nodes];
+        let mut cond_elems = Vec::new();
+        for (ei, ec) in caches.iter().enumerate() {
+            if ec.sigma > 0.0 {
+                cond_elems.push(ei);
+                for &ni in &ec.nodes {
+                    is_cond_node[ni] = true;
+                }
+            }
+        }
+        let mut inlet_owner: HashMap<usize, usize> = HashMap::new();
+        let mut dirichlet_v: Vec<VoltageDirichletComplexBc> = Vec::new();
+        let mut seen_v = vec![false; n_nodes];
+        for (p, port) in ports.iter().enumerate() {
+            for &nd in &port.inlet_nodes {
+                let i = nd as usize;
+                if is_cond_node[i] {
+                    inlet_owner.insert(i, p);
+                    if !seen_v[i] {
+                        seen_v[i] = true;
+                        dirichlet_v.push(VoltageDirichletComplexBc { node: nd, value: Complex64::new(0.0, 0.0) });
+                    }
+                }
+            }
+            for &nd in &port.outlet_nodes {
+                let i = nd as usize;
+                if is_cond_node[i] && !seen_v[i] {
+                    seen_v[i] = true;
+                    dirichlet_v.push(VoltageDirichletComplexBc { node: nd, value: Complex64::new(0.0, 0.0) });
+                }
+            }
+        }
+
+        let mut base_cfg = EdgeHarmonicConfig::new(freqs_hz[0], regions);
+        base_cfg.gauge = gauge;
+        base_cfg.dirichlet_a = &dir_a_c;
+        base_cfg.dirichlet_v = &dirichlet_v;
+        base_cfg.ground_unpinned_conductors = true;
+        let prep = EdgeHarmonicPrepared::build(mesh, edge_mesh, materials, &base_cfg, 0)?;
+
+        // Precompute column RHS vectors for V_j = 1 V on port j's inlet nodes (0 V on all other fixed V).
+        let n_tot = prep.n_tot;
+        let n_a_free = prep.n_a_free;
+        let mut rhs_cols: Vec<Vec<Complex64>> = vec![vec![Complex64::new(0.0, 0.0); n_tot]; n_ports];
+        for &ei in &cond_elems {
+            let ec = &prep.caches[ei];
+            let sig = ec.sigma;
+            for l in 0..4 {
+                let nl = ec.nodes[l];
+                let Some(&pj) = inlet_owner.get(&nl) else { continue };
+                let rhs_j = &mut rhs_cols[pj];
+                for m in 0..6 {
+                    if let Some(am) = prep.a_free_map[ec.edges[m]] {
+                        rhs_j[am] -= Complex64::new(sig * ec.c_av[m][l], 0.0);
+                    }
+                }
+                for k in 0..4 {
+                    if let Some(vk) = prep.v_free_map[ec.nodes[k]] {
+                        rhs_j[n_a_free + vk] -= Complex64::new(sig * ec.k_vv[k][l], 0.0);
+                    }
+                }
+            }
+        }
+
+        let par = if n_tot > 0 { crate::exec::faer_par_for(n_tot, prep.k_real.len()) } else { faer::Par::Seq };
+        let mut numeric = faer::sparse::linalg::lu::NumericLu::new();
+        let (mut fac_buf, mut sol_buf) = if let Some(sym_lu) = prep.sym_lu.as_ref() {
+            let fac_req = sym_lu.factorize_numeric_lu_scratch::<Complex64>(par, Default::default());
+            let sol_req = sym_lu.solve_in_place_scratch::<Complex64>(1, par);
+            (
+                faer::dyn_stack::MemBuffer::try_new(fac_req)
+                    .map_err(|_| "RL sweep LU scratch allocation failed".to_string())?,
+                faer::dyn_stack::MemBuffer::try_new(sol_req)
+                    .map_err(|_| "RL sweep solve scratch allocation failed".to_string())?,
+            )
+        } else {
+            (
+                faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+                faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+            )
+        };
+        let mut vals = vec![Complex64::new(0.0, 0.0); prep.k_real.len()];
+        let mut rhs_buf = vec![Complex64::new(0.0, 0.0); n_tot];
+        let mut ac = Vec::with_capacity(freqs_hz.len());
+
+        for &f_hz in freqs_hz {
+            let omega = 2.0 * std::f64::consts::PI * f_hz;
+            let jw = Complex64::new(0.0, omega);
+            if n_tot > 0 {
+                for ((v, &kr), &mi) in vals.iter_mut().zip(prep.k_real.iter()).zip(prep.m_imag.iter()) {
+                    *v = Complex64::new(kr, omega * mi);
+                }
+                let sym_csc = prep.sym_csc.as_ref().unwrap();
+                let sym_lu = prep.sym_lu.as_ref().unwrap();
+                let mat_ref = SparseColMatRef::new(sym_csc.as_ref(), &vals);
+                sym_lu
+                    .factorize_numeric_lu::<Complex64>(
+                        &mut numeric,
+                        mat_ref,
+                        par,
+                        faer::dyn_stack::MemStack::new(&mut fac_buf),
+                        Default::default(),
+                    )
+                    .map_err(|e| format!("RL sweep harmonic LU failed at {f_hz} Hz: {e:?}"))?;
+            }
+
+            let mut y_mat = vec![Complex64::new(0.0, 0.0); n_ports * n_ports];
+            for j in 0..n_ports {
+                let mut a_edge = prep.a_dir.clone();
+                let mut v_node = vec![Complex64::new(0.0, 0.0); n_nodes];
+                for (&ni, &owner) in &inlet_owner {
+                    if owner == j {
+                        v_node[ni] = Complex64::new(1.0, 0.0);
+                    }
+                }
+                if n_tot > 0 {
+                    for i in 0..n_tot {
+                        rhs_buf[i] = prep.rhs_dir_0[i] + rhs_cols[j][i] + prep.rhs_dir_1[i] * omega;
+                    }
+                    let sym_lu = prep.sym_lu.as_ref().unwrap();
+                    faer::sparse::linalg::lu::LuRef::new_unchecked(sym_lu, &numeric).solve_in_place_with_conj(
+                        faer::Conj::No,
+                        MatMut::from_column_major_slice_mut(&mut rhs_buf, n_tot, 1),
+                        par,
+                        faer::dyn_stack::MemStack::new(&mut sol_buf),
+                    );
+                    for (ei, fm) in prep.a_free_map.iter().enumerate() {
+                        if let Some(da) = *fm {
+                            a_edge[ei] = rhs_buf[da];
+                        }
+                    }
+                    for (ni, fm) in prep.v_free_map.iter().enumerate() {
+                        if let Some(dv) = *fm {
+                            v_node[ni] = jw * rhs_buf[n_a_free + dv];
+                        }
+                    }
+                }
+
+                // Weak-form admittance column: I_in,i = sum_{k in inlet_i} sigma (C_av^T (jw A) + K_vv V)_k
+                for &ei in &cond_elems {
+                    let ec = &prep.caches[ei];
+                    let sig = ec.sigma;
+                    for k in 0..4 {
+                        let nk = ec.nodes[k];
+                        let Some(&pi) = inlet_owner.get(&nk) else { continue };
+                        let mut acc = Complex64::new(0.0, 0.0);
+                        for m in 0..6 {
+                            acc += (jw * a_edge[ec.edges[m]]) * ec.c_av[m][k];
+                        }
+                        for l in 0..4 {
+                            acc += v_node[ec.nodes[l]] * ec.k_vv[k][l];
+                        }
+                        y_mat[pi * n_ports + j] += acc * sig;
+                    }
+                }
+            }
+
+            // Symmetrize reciprocal Y(omega) and invert Z(omega) = Y(omega)^{-1}.
+            for i in 0..n_ports {
+                for j in (i + 1)..n_ports {
+                    let avg = (y_mat[i * n_ports + j] + y_mat[j * n_ports + i]) * 0.5;
+                    y_mat[i * n_ports + j] = avg;
+                    y_mat[j * n_ports + i] = avg;
+                }
+            }
+            let mut z_ohm = vec![vec![Complex64::new(0.0, 0.0); n_ports]; n_ports];
+            for j in 0..n_ports {
+                let mut e_j = vec![Complex64::new(0.0, 0.0); n_ports];
+                e_j[j] = Complex64::new(1.0, 0.0);
+                let col = crate::math::solve_dense_complex_tol(&y_mat, &e_j, n_ports, 1e-18)
+                    .map_err(|_| format!("admittance matrix Y({f_hz} Hz) is singular"))?;
+                for i in 0..n_ports {
+                    z_ohm[i][j] = col[i];
+                }
+            }
+            let mut r_ohm = vec![vec![0.0; n_ports]; n_ports];
+            let mut l_h = vec![vec![0.0; n_ports]; n_ports];
+            for i in 0..n_ports {
+                for j in i..n_ports {
+                    let z_sym = (z_ohm[i][j] + z_ohm[j][i]) * 0.5;
+                    z_ohm[i][j] = z_sym;
+                    z_ohm[j][i] = z_sym;
+                    r_ohm[i][j] = z_sym.re;
+                    r_ohm[j][i] = z_sym.re;
+                    l_h[i][j] = z_sym.im / omega;
+                    l_h[j][i] = z_sym.im / omega;
+                }
+            }
+            ac.push(EdgeRlMatrix { freq_hz: f_hz, n_ports, port_names: port_names.clone(), r_ohm, l_h, z_ohm });
+        }
+
+        Ok(EdgeRlSweepResult { dc, ac })
+    } else {
+        // Closed-loop / unit_js mode: J_s + free V (natural BC enforces zero net eddy current per conductor).
+        let mut base_cfg = EdgeHarmonicConfig::new(freqs_hz[0], regions);
+        base_cfg.gauge = gauge;
+        base_cfg.dirichlet_a = &dir_a_c;
+        base_cfg.ground_unpinned_conductors = true;
+        let prep = EdgeHarmonicPrepared::build(mesh, edge_mesh, materials, &base_cfg, 0)?;
+
+        let mut f_units = Vec::with_capacity(n_ports);
+        for port in ports {
+            f_units.push(edge_unit_load_vector(mesh, edge_mesh, port.unit_js.as_ref().unwrap())?);
+        }
+
+        let n_tot = prep.n_tot;
+        let n_a_free = prep.n_a_free;
+        let par = if n_tot > 0 { crate::exec::faer_par_for(n_tot, prep.k_real.len()) } else { faer::Par::Seq };
+        let mut numeric = faer::sparse::linalg::lu::NumericLu::new();
+        let (mut fac_buf, mut sol_buf) = if let Some(sym_lu) = prep.sym_lu.as_ref() {
+            let fac_req = sym_lu.factorize_numeric_lu_scratch::<Complex64>(par, Default::default());
+            let sol_req = sym_lu.solve_in_place_scratch::<Complex64>(1, par);
+            (
+                faer::dyn_stack::MemBuffer::try_new(fac_req)
+                    .map_err(|_| "RL sweep LU scratch allocation failed".to_string())?,
+                faer::dyn_stack::MemBuffer::try_new(sol_req)
+                    .map_err(|_| "RL sweep solve scratch allocation failed".to_string())?,
+            )
+        } else {
+            (
+                faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+                faer::dyn_stack::MemBuffer::new(faer::dyn_stack::StackReq::EMPTY),
+            )
+        };
+        let mut vals = vec![Complex64::new(0.0, 0.0); prep.k_real.len()];
+        let mut rhs_buf = vec![Complex64::new(0.0, 0.0); n_tot];
+        let mut ac = Vec::with_capacity(freqs_hz.len());
+
+        for &f_hz in freqs_hz {
+            let omega = 2.0 * std::f64::consts::PI * f_hz;
+            let jw = Complex64::new(0.0, omega);
+            if n_tot > 0 {
+                for ((v, &kr), &mi) in vals.iter_mut().zip(prep.k_real.iter()).zip(prep.m_imag.iter()) {
+                    *v = Complex64::new(kr, omega * mi);
+                }
+                let sym_csc = prep.sym_csc.as_ref().unwrap();
+                let sym_lu = prep.sym_lu.as_ref().unwrap();
+                let mat_ref = SparseColMatRef::new(sym_csc.as_ref(), &vals);
+                sym_lu
+                    .factorize_numeric_lu::<Complex64>(
+                        &mut numeric,
+                        mat_ref,
+                        par,
+                        faer::dyn_stack::MemStack::new(&mut fac_buf),
+                        Default::default(),
+                    )
+                    .map_err(|e| format!("RL sweep harmonic LU failed at {f_hz} Hz: {e:?}"))?;
+            }
+
+            let mut a_cols: Vec<Vec<Complex64>> = Vec::with_capacity(n_ports);
+            let mut v_cols: Vec<Vec<Complex64>> = Vec::with_capacity(n_ports);
+            for j in 0..n_ports {
+                let mut a_edge = prep.a_dir.clone();
+                let mut v_node = prep.v_fixed_val.clone();
+                if n_tot > 0 {
+                    for i in 0..n_tot {
+                        rhs_buf[i] = prep.rhs_dir_0[i] + prep.rhs_dir_1[i] * omega;
+                    }
+                    for (ei, fm) in prep.a_free_map.iter().enumerate() {
+                        if let Some(da) = *fm {
+                            rhs_buf[da] += Complex64::new(f_units[j][ei], 0.0);
+                        }
+                    }
+                    let sym_lu = prep.sym_lu.as_ref().unwrap();
+                    faer::sparse::linalg::lu::LuRef::new_unchecked(sym_lu, &numeric).solve_in_place_with_conj(
+                        faer::Conj::No,
+                        MatMut::from_column_major_slice_mut(&mut rhs_buf, n_tot, 1),
+                        par,
+                        faer::dyn_stack::MemStack::new(&mut sol_buf),
+                    );
+                    for (ei, fm) in prep.a_free_map.iter().enumerate() {
+                        if let Some(da) = *fm {
+                            a_edge[ei] = rhs_buf[da];
+                        }
+                    }
+                    for (ni, fm) in prep.v_free_map.iter().enumerate() {
+                        if let Some(dv) = *fm {
+                            v_node[ni] = jw * rhs_buf[n_a_free + dv];
+                        }
+                    }
+                }
+                a_cols.push(a_edge);
+                v_cols.push(v_node);
+            }
+
+            // Bilinear energy & Joule-power polarization:
+            //   R_ij = Re(int_cond (1/sigma) J_tot,i^* . J_tot,j dV)   (J_tot = J_s - sigma(jw A + grad V))
+            //   L_ij = Re(int_Omega nu B_i^* . B_j dV)
+            let mut r_ohm = vec![vec![0.0; n_ports]; n_ports];
+            let mut l_h = vec![vec![0.0; n_ports]; n_ports];
+            for (ei, ec) in prep.caches.iter().enumerate() {
+                let (nu_lin, _, _) = eval_mat_nu(&materials[ec.mat_idx], 0.0);
+                let b_p: Vec<[Complex64; 3]> = (0..n_ports)
+                    .map(|p| {
+                        let mut b = [Complex64::new(0.0, 0.0); 3];
+                        for m in 0..6 {
+                            let am = a_cols[p][ec.edges[m]];
+                            for d in 0..3 {
+                                b[d] += am * ec.curls[m][d];
+                            }
+                        }
+                        b
+                    })
+                    .collect();
+                for i in 0..n_ports {
+                    for j in i..n_ports {
+                        let mut bb = 0.0;
+                        for d in 0..3 {
+                            bb += (b_p[i][d].conj() * b_p[j][d]).re;
+                        }
+                        l_h[i][j] += ec.vol * nu_lin * bb;
+                    }
+                }
+                if ec.sigma > 0.0 {
+                    let sig = ec.sigma;
+                    let ea_p: Vec<[Complex64; 6]> =
+                        (0..n_ports).map(|p| std::array::from_fn(|m| jw * a_cols[p][ec.edges[m]])).collect();
+                    let ve_p: Vec<[Complex64; 4]> =
+                        (0..n_ports).map(|p| std::array::from_fn(|k| v_cols[p][ec.nodes[k]])).collect();
+                    let js_p: Vec<[f64; 3]> =
+                        (0..n_ports).map(|p| ports[p].unit_js.as_ref().unwrap()[ei]).collect();
+                    let fjs_p: Vec<[f64; 6]> = (0..n_ports)
+                        .map(|p| {
+                            let js = js_p[p];
+                            std::array::from_fn(|m| {
+                                let [ia, ib] = TET_EDGES[m];
+                                ec.signs[m] * (ec.vol / 4.0) * dot3(js, sub3(ec.grad[ib], ec.grad[ia]))
+                            })
+                        })
+                        .collect();
+                    let gv_dot_p: Vec<[f64; 4]> = (0..n_ports)
+                        .map(|p| {
+                            let js = js_p[p];
+                            std::array::from_fn(|k| ec.vol * dot3(js, ec.grad[k]))
+                        })
+                        .collect();
+                    for i in 0..n_ports {
+                        for j in i..n_ports {
+                            let mut val = (ec.vol / sig) * dot3(js_p[i], js_p[j]);
+                            let mut t_ij = 0.0;
+                            for m in 0..6 {
+                                t_ij -= fjs_p[i][m] * ea_p[j][m].re;
+                                t_ij -= ea_p[i][m].re * fjs_p[j][m];
+                                for n in 0..6 {
+                                    t_ij += sig * (ea_p[i][m].conj() * ec.mass[m][n] * ea_p[j][n]).re;
+                                }
+                                for k in 0..4 {
+                                    t_ij += sig * (ea_p[i][m].conj() * ec.c_av[m][k] * ve_p[j][k]).re;
+                                    t_ij += sig * (ve_p[i][k].conj() * ec.c_av[m][k] * ea_p[j][m]).re;
+                                }
+                            }
+                            for k in 0..4 {
+                                t_ij -= gv_dot_p[i][k] * ve_p[j][k].re;
+                                t_ij -= ve_p[i][k].re * gv_dot_p[j][k];
+                                for l in 0..4 {
+                                    t_ij += sig * (ve_p[i][k].conj() * ec.k_vv[k][l] * ve_p[j][l]).re;
+                                }
+                            }
+                            val += t_ij;
+                            r_ohm[i][j] += val;
+                        }
+                    }
+                }
+            }
+            let mut z_ohm = vec![vec![Complex64::new(0.0, 0.0); n_ports]; n_ports];
+            for i in 0..n_ports {
+                for j in i..n_ports {
+                    r_ohm[j][i] = r_ohm[i][j];
+                    l_h[j][i] = l_h[i][j];
+                    let z = Complex64::new(r_ohm[i][j], omega * l_h[i][j]);
+                    z_ohm[i][j] = z;
+                    z_ohm[j][i] = z;
+                }
+            }
+            ac.push(EdgeRlMatrix { freq_hz: f_hz, n_ports, port_names: port_names.clone(), r_ohm, l_h, z_ohm });
+        }
+        Ok(EdgeRlSweepResult { dc, ac })
     }
 }
 

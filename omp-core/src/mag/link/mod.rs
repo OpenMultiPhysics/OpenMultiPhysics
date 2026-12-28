@@ -675,6 +675,10 @@ struct FeWindingMeta {
     solve_i: f64,
     /// Flux linkage Ψ [Wb] of the last 3D edge solve: ∫ A·J_unit dV with the unit-current load of the winding.
     edge_psi: f64,
+    /// Terminal voltage [V] of the last 3D edge solve (imposed in voltage-forced mode or recovered).
+    edge_last_v: f64,
+    /// Copper Joule loss R·I² [W] of the last 3D edge solve.
+    edge_last_cu: f64,
     last_i: f64,
     prev_i: f64,
     last_psi: f64,

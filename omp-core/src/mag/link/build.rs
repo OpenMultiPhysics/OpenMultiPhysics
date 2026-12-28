@@ -1365,6 +1365,8 @@ pub fn build(
                 edge_f_unit: None,
                 solve_i: 0.0,
                 edge_psi: 0.0,
+                edge_last_v: 0.0,
+                edge_last_cu: 0.0,
                 last_i: 0.0,
                 prev_i: 0.0,
                 last_psi: 0.0,

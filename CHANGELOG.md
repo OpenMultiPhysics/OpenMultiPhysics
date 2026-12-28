@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-28
+
+### Added
+* **Out-of-process external CLI meshers (`omp-core/src/fe/external.rs`, `omp-env`):** Gmsh, TetGen, and custom CLI mesher backends executed strictly out-of-process via temporary-directory file interchange, with per-asset `MeshBackendOverride`, cached B-rep export, environment variables (`OMP_MESHER`, `OMP_GMSH_PATH`, `OMP_TETGEN_PATH`, `OMP_MESHER_PATH`), and Preferences / Geometry Inspector configuration.
+* **Persisted engineering workflows (`omp-core/src/model.rs`, `omp-demos`, `omp/src/app`):** `WorkflowKind` (`Analysis`, `Live`, `Optimize`, `Lifecycle`, `ROM / PINN`, `Integrate`) saved with models and automatically inferred/assigned for examples, paired with a refreshed ribbon, workspace chrome, and aligned embedded SolidCraft CAD icons, right-drag pan, feature warnings, and ribbon tab hooks.
+* **CI incremental caching (`.github/workflows/build.yml`, `scripts/restore_git_mtimes.py`):** `sccache` (Rust + C++ bridge) backed by WarpBuild cache, deterministic git-blob mtime restoration across shallow checkouts and submodules, a dedicated `omp-bridge-v1` C++ bridge cache, and `need_rust_build` gating to skip Rust caches on packaging-only runs.
+
+### Changed
+* **2D/3D FE meshing & preflight (`omp-core/src/fe`, `omp-core/src/geom`, `omp-core/src/preflight.rs`):** Faster 2D/3D meshing, thin-wall hexahedral sizing, and expanded geometry/import preflight statistics.
+
+### Fixed
+* **Mobile welded rigid-body self-collision (`omp/bridge/omp_chrono.cpp`):** Cull unphysical internal self-collision within mobile rigid-body clusters joined by active 6-DOF fixed joints or fully fixed supports using unused collision families `[1, 13]` with a broadphase callback fallback (`welded_mobile_collision`).
+* **Optimization convergence order (`omp-core/src/opt/engine.rs`):** Sort candidates by evaluation `id` before computing best-so-far convergence traces when parallel evaluations finish out of order.
+* **CAD smooth shading (`omp-render/src/scene.rs`):** Weld coincident CAD surface vertices before computing smooth vertex normals.
+
 ## [0.7.2] - 2026-12-24
 
 ### Added

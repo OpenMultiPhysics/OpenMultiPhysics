@@ -12,9 +12,9 @@
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat" height="20"></a>
   <img alt="Platforms: Linux | macOS | Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat" height="20">
   <a href="BENCHMARKS.md"><img alt="Open V&amp;V Scorecard: 19/19 Meets Criterion" src="https://img.shields.io/badge/Open%20V%26V%20Scorecard-19%2F19%20meets%20criterion-brightgreen?style=flat" height="20"></a>
-  <img alt="Components: 379" src="https://img.shields.io/badge/components-379-teal?style=flat" height="20">
-  <img alt="Examples: 738" src="https://img.shields.io/badge/examples-738%20built--in-orange?style=flat" height="20">
-  <img alt="MCP Tools: 151" src="https://img.shields.io/badge/AI%20%2F%20MCP%20tools-151-purple?style=flat" height="20">
+  <img alt="Components: 386" src="https://img.shields.io/badge/components-386-teal?style=flat" height="20">
+  <img alt="Examples: 762" src="https://img.shields.io/badge/examples-762%20built--in-orange?style=flat" height="20">
+  <img alt="MCP Tools: 163" src="https://img.shields.io/badge/AI%20%2F%20MCP%20tools-163-purple?style=flat" height="20">
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 
 **OpenMultiPhysics** unifies 0D/1D system modeling and 2D/3D continuum physics inside one fast, self-contained Rust desktop application, headless CLI, Python SDK (`pyomp`), web portal, and MCP server. Built to be **multi-platform and hardware-agnostic**, it runs natively on **Linux, macOS (Apple Silicon), and Windows** across **Apple Metal, Vulkan, DirectX 12, and optional CUDA GPUs** alongside multi-core CPUs (Apple Accelerate, Intel oneMKL, pure-Rust `faer` &amp; Rayon) — avoiding OS, cloud, and GPU vendor lock-in while delivering fast local solves across laptops, desktops, and compute nodes.
 
-For **scriptable and agent-assisted engineering workflows**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **151 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
+For **scriptable and agent-assisted engineering workflows**, OpenMultiPhysics embeds a built-in **LLM assistant** (Anthropic, OpenAI-compatible APIs, or private local Ollama / LM Studio models) and native **ACP &amp; MCP connectors** — letting signed-in coding agents (Claude Code, Codex, Antigravity) and external MCP clients (Claude Desktop, Cursor, custom pipelines) author geometry, wire components, run sweeps, optimize designs, render 3D scenes, and inspect results through **163 structured tools** live in the open window with full undo/redo. Everything an engineer, researcher, student, or AI agent needs locally is **100% open source under `MIT OR Apache-2.0`** — with **zero local CPU-core caps, zero GPU licensing gates, and open file formats throughout**.
 
 ---
 
@@ -190,7 +190,7 @@ Built for practical engineering and automated simulation workflows:
 
 ## Application Areas
 
-OpenMultiPhysics ships with **738 ready-to-run examples** (**37 full-system**, 177 advanced, 388 intermediate, 136 simple) across **48 engineering topics**:
+OpenMultiPhysics ships with **762 ready-to-run examples** (**41 full-system**, 187 advanced, 396 intermediate, 138 simple) across **48 engineering topics**:
 
 | Industry &amp; Application Area | Coupled Physics &amp; Capabilities | Built-In Examples |
 |---|---|---|

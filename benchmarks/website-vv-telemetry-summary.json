@@ -1,47 +1,47 @@
 {
   "schema_version": "omp-website-telemetry-v1",
-  "generated_at": "2026-12-22T20:47:47Z",
-  "omp_version": "0.7.1-rolling",
+  "generated_at": "2026-12-28T01:27:06Z",
+  "omp_version": "0.7.2",
   "chrono_version": "develop",
   "provenance": {
-    "omp_version": "0.7.1-rolling",
+    "omp_version": "0.7.2",
     "chrono_version": "develop",
-    "cantera_available": false,
-    "timestamp_utc": "2026-12-22T20:47:47Z",
-    "git_commit": "13a3e22",
+    "cantera_available": true,
+    "timestamp_utc": "2026-12-28T01:27:06Z",
+    "git_commit": "d40b507c",
     "chrono_commit": "8ce6db065f"
   },
   "disclaimer": "Verification & validation benchmark report only; not a regulatory certification or substitute for independent physical testing and Professional Engineer (PE) sign-off.",
   "counts": {
-    "total": 5055,
-    "meets": 5050,
-    "outside": 5,
+    "total": 3987,
+    "meets": 3987,
+    "outside": 0,
     "skipped": 0,
     "error": 0
   },
   "stats": {
-    "total_tests": 5055,
-    "meets": 5050,
-    "outside": 5,
+    "total_tests": 3987,
+    "meets": 3987,
+    "outside": 0,
     "skipped": 0,
     "error": 0,
-    "scorecard_count": 0,
-    "unit_test_count": 1135,
-    "integration_test_count": 3920,
+    "scorecard_count": 19,
+    "unit_test_count": 1227,
+    "integration_test_count": 2741,
     "by_category": {
-      "cross_solver_agreement": 21,
-      "run": 541,
-      "structural_check": 2039,
-      "unit_test": 1135,
-      "validation": 1319
+      "cross_solver_agreement": 198,
+      "run": 24,
+      "structural_check": 1431,
+      "unit_test": 1227,
+      "validation": 1107
     },
-    "comparisons_count": 32599,
-    "gpu_tests_count": 80,
-    "total_suite_wall_time_s": 2102.8919,
-    "total_record_wall_time_s": 8698.9446,
-    "total_cpu_time_s": 7332.3237,
-    "total_simulated_time_s": 1198946.857,
-    "max_peak_rss_bytes": 16155607040,
+    "comparisons_count": 158185,
+    "gpu_tests_count": 103,
+    "total_suite_wall_time_s": 5335.7762,
+    "total_record_wall_time_s": 14746.1239,
+    "total_cpu_time_s": 18417.0721,
+    "total_simulated_time_s": 21392714.1595,
+    "max_peak_rss_bytes": 19758186496,
     "domains_count": 57,
     "suites_count": 45
   },
@@ -71,7 +71,7 @@
       "error": 0
     },
     "CFD": {
-      "meets": 131,
+      "meets": 164,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -113,13 +113,13 @@
       "error": 0
     },
     "Core": {
-      "meets": 293,
-      "outside": 5,
+      "meets": 393,
+      "outside": 0,
       "skipped": 0,
       "error": 0
     },
     "Cross-Solver": {
-      "meets": 21,
+      "meets": 198,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -131,7 +131,7 @@
       "error": 0
     },
     "Demos": {
-      "meets": 1543,
+      "meets": 21,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -161,7 +161,7 @@
       "error": 0
     },
     "FEA": {
-      "meets": 172,
+      "meets": 194,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -191,7 +191,7 @@
       "error": 0
     },
     "Gas": {
-      "meets": 132,
+      "meets": 133,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -215,7 +215,7 @@
       "error": 0
     },
     "Magnetics": {
-      "meets": 68,
+      "meets": 71,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -239,25 +239,25 @@
       "error": 0
     },
     "Optimization": {
-      "meets": 77,
+      "meets": 79,
       "outside": 0,
       "skipped": 0,
       "error": 0
     },
     "PCB": {
-      "meets": 14,
+      "meets": 16,
       "outside": 0,
       "skipped": 0,
       "error": 0
     },
     "PDE": {
-      "meets": 118,
+      "meets": 125,
       "outside": 0,
       "skipped": 0,
       "error": 0
     },
     "Platform": {
-      "meets": 25,
+      "meets": 35,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -311,7 +311,7 @@
       "error": 0
     },
     "Thermal": {
-      "meets": 95,
+      "meets": 104,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -323,7 +323,7 @@
       "error": 0
     },
     "Unit: lbm": {
-      "meets": 108,
+      "meets": 118,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -335,13 +335,13 @@
       "error": 0
     },
     "Unit: omp": {
-      "meets": 217,
+      "meets": 229,
       "outside": 0,
       "skipped": 0,
       "error": 0
     },
     "Unit: omp-core": {
-      "meets": 748,
+      "meets": 818,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -383,7 +383,7 @@
       "error": 0
     },
     "Vehicle": {
-      "meets": 72,
+      "meets": 73,
       "outside": 0,
       "skipped": 0,
       "error": 0
@@ -397,10 +397,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Acoustics",
-      "wall_time_s": 114.153055,
-      "cpu_user_s": 672.648746,
-      "cpu_system_s": 36.360461,
-      "peak_rss_bytes": 6537363456,
+      "wall_time_s": 109.371908,
+      "cpu_user_s": 682.547894,
+      "cpu_system_s": 31.455786,
+      "peak_rss_bytes": 6842531840,
       "exit_code": 0
     },
     "apps": {
@@ -410,23 +410,23 @@
       "error": 0,
       "kind": "integration",
       "domain": "Applications",
-      "wall_time_s": 71.612151,
-      "cpu_user_s": 105.974344,
-      "cpu_system_s": 1.754835,
-      "peak_rss_bytes": 3662495744,
+      "wall_time_s": 77.973489,
+      "cpu_user_s": 124.047766,
+      "cpu_system_s": 5.705358,
+      "peak_rss_bytes": 4009181184,
       "exit_code": 0
     },
     "cfd": {
-      "meets": 131,
+      "meets": 164,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "CFD",
-      "wall_time_s": 190.349723,
-      "cpu_user_s": 490.828314,
-      "cpu_system_s": 326.947978,
-      "peak_rss_bytes": 3563569152,
+      "wall_time_s": 387.350387,
+      "cpu_user_s": 847.929403,
+      "cpu_system_s": 580.358187,
+      "peak_rss_bytes": 2446360576,
       "exit_code": 0
     },
     "circuit": {
@@ -436,10 +436,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Circuits",
-      "wall_time_s": 14.606309,
-      "cpu_user_s": 24.451707,
-      "cpu_system_s": 2.125828,
-      "peak_rss_bytes": 3560194048,
+      "wall_time_s": 40.625315,
+      "cpu_user_s": 92.172933,
+      "cpu_system_s": 10.23442,
+      "peak_rss_bytes": 4009459712,
       "exit_code": 0
     },
     "contact": {
@@ -449,10 +449,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Contact",
-      "wall_time_s": 126.200016,
-      "cpu_user_s": 70.626443,
-      "cpu_system_s": 122.838757,
-      "peak_rss_bytes": 3552247808,
+      "wall_time_s": 126.514555,
+      "cpu_user_s": 87.319993,
+      "cpu_system_s": 125.879888,
+      "peak_rss_bytes": 4008574976,
       "exit_code": 0
     },
     "continuum": {
@@ -462,10 +462,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Continuum",
-      "wall_time_s": 41.994583,
-      "cpu_user_s": 105.341396,
-      "cpu_system_s": 11.537695,
-      "peak_rss_bytes": 3555508224,
+      "wall_time_s": 44.744218,
+      "cpu_user_s": 122.61088,
+      "cpu_system_s": 16.552197,
+      "peak_rss_bytes": 4006248448,
       "exit_code": 0
     },
     "control": {
@@ -475,37 +475,37 @@
       "error": 0,
       "kind": "integration",
       "domain": "Control",
-      "wall_time_s": 7.724016,
-      "cpu_user_s": 12.317806,
-      "cpu_system_s": 1.82802,
-      "peak_rss_bytes": 3557113856,
+      "wall_time_s": 11.710135,
+      "cpu_user_s": 30.664307,
+      "cpu_system_s": 5.315741,
+      "peak_rss_bytes": 4008804352,
       "exit_code": 0
     },
     "core": {
-      "meets": 293,
-      "outside": 5,
+      "meets": 393,
+      "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Core",
-      "wall_time_s": 17.068406,
-      "cpu_user_s": 53.850425,
-      "cpu_system_s": 7.49461,
-      "peak_rss_bytes": 3696623616,
-      "exit_code": 101
+      "wall_time_s": 17.129854,
+      "cpu_user_s": 89.719995,
+      "cpu_system_s": 14.126861,
+      "peak_rss_bytes": 3476619264,
+      "exit_code": 0
     },
     "cross_solver": {
-      "meets": 21,
+      "meets": 198,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Cross-Solver",
-      "wall_time_s": 19.920764,
-      "cpu_user_s": 31.57966,
-      "cpu_system_s": 2.592462,
-      "peak_rss_bytes": 3577430016,
-      "exit_code": 101
+      "wall_time_s": 163.877259,
+      "cpu_user_s": 999.519027,
+      "cpu_system_s": 572.800455,
+      "peak_rss_bytes": 19758186496,
+      "exit_code": 0
     },
     "daq": {
       "meets": 36,
@@ -514,24 +514,24 @@
       "error": 0,
       "kind": "integration",
       "domain": "DAQ",
-      "wall_time_s": 6.542631,
-      "cpu_user_s": 6.36294,
-      "cpu_system_s": 1.298958,
-      "peak_rss_bytes": 3455860736,
+      "wall_time_s": 16.311941,
+      "cpu_user_s": 25.669787,
+      "cpu_system_s": 5.831904,
+      "peak_rss_bytes": 4013080576,
       "exit_code": 0
     },
     "demos": {
-      "meets": 1543,
+      "meets": 21,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Demos",
-      "wall_time_s": 300.049254,
-      "cpu_user_s": 7.901638,
-      "cpu_system_s": 1.302721,
-      "peak_rss_bytes": 3557277696,
-      "exit_code": 124
+      "wall_time_s": 2753.65374,
+      "cpu_user_s": 4718.611876,
+      "cpu_system_s": 1013.0275,
+      "peak_rss_bytes": 18644811776,
+      "exit_code": 0
     },
     "electrostatics": {
       "meets": 16,
@@ -540,23 +540,23 @@
       "error": 0,
       "kind": "integration",
       "domain": "Electrostatics",
-      "wall_time_s": 86.242906,
-      "cpu_user_s": 353.253566,
-      "cpu_system_s": 13.628837,
-      "peak_rss_bytes": 3555852288,
+      "wall_time_s": 80.910597,
+      "cpu_user_s": 311.15007,
+      "cpu_system_s": 14.085465,
+      "peak_rss_bytes": 4005232640,
       "exit_code": 0
     },
     "fea": {
-      "meets": 172,
+      "meets": 194,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "FEA",
-      "wall_time_s": 83.493957,
-      "cpu_user_s": 582.759514,
-      "cpu_system_s": 35.562511,
-      "peak_rss_bytes": 15442444288,
+      "wall_time_s": 84.544802,
+      "cpu_user_s": 593.164128,
+      "cpu_system_s": 44.044807,
+      "peak_rss_bytes": 16240328704,
       "exit_code": 0
     },
     "fluids": {
@@ -566,10 +566,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Fluids",
-      "wall_time_s": 10.922053,
-      "cpu_user_s": 9.418765,
-      "cpu_system_s": 2.021625,
-      "peak_rss_bytes": 3528212480,
+      "wall_time_s": 15.543512,
+      "cpu_user_s": 27.900623,
+      "cpu_system_s": 5.111191,
+      "peak_rss_bytes": 4005675008,
       "exit_code": 0
     },
     "fmi": {
@@ -579,23 +579,23 @@
       "error": 0,
       "kind": "integration",
       "domain": "FMI",
-      "wall_time_s": 7.026432,
-      "cpu_user_s": 6.738783,
-      "cpu_system_s": 1.406394,
-      "peak_rss_bytes": 3561259008,
+      "wall_time_s": 11.382245,
+      "cpu_user_s": 26.281225,
+      "cpu_system_s": 4.781634,
+      "peak_rss_bytes": 4010262528,
       "exit_code": 0
     },
     "gas": {
-      "meets": 132,
+      "meets": 133,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Gas",
-      "wall_time_s": 72.446917,
-      "cpu_user_s": 473.362657,
-      "cpu_system_s": 78.852143,
-      "peak_rss_bytes": 3564732416,
+      "wall_time_s": 78.507183,
+      "cpu_user_s": 471.598968,
+      "cpu_system_s": 109.773008,
+      "peak_rss_bytes": 4010983424,
       "exit_code": 0
     },
     "hydraulics": {
@@ -605,10 +605,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Hydraulics",
-      "wall_time_s": 7.697369,
-      "cpu_user_s": 9.411532,
-      "cpu_system_s": 1.377081,
-      "peak_rss_bytes": 3555639296,
+      "wall_time_s": 11.458658,
+      "cpu_user_s": 27.494027,
+      "cpu_system_s": 4.788822,
+      "peak_rss_bytes": 4008001536,
       "exit_code": 0
     },
     "life": {
@@ -618,23 +618,23 @@
       "error": 0,
       "kind": "integration",
       "domain": "Life",
-      "wall_time_s": 8.100966,
-      "cpu_user_s": 10.827632,
-      "cpu_system_s": 1.46067,
-      "peak_rss_bytes": 3556818944,
+      "wall_time_s": 11.979281,
+      "cpu_user_s": 27.758517,
+      "cpu_system_s": 4.954549,
+      "peak_rss_bytes": 4011147264,
       "exit_code": 0
     },
     "magnetics": {
-      "meets": 66,
+      "meets": 69,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Magnetics",
-      "wall_time_s": 72.477449,
-      "cpu_user_s": 545.465814,
-      "cpu_system_s": 62.056788,
-      "peak_rss_bytes": 16155607040,
+      "wall_time_s": 77.354588,
+      "cpu_user_s": 676.253016,
+      "cpu_system_s": 78.193286,
+      "peak_rss_bytes": 16935157760,
       "exit_code": 0
     },
     "mechanics": {
@@ -644,10 +644,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Mechanics",
-      "wall_time_s": 29.794158,
-      "cpu_user_s": 101.20607,
-      "cpu_system_s": 62.530632,
-      "peak_rss_bytes": 3568910336,
+      "wall_time_s": 66.259958,
+      "cpu_user_s": 323.625967,
+      "cpu_system_s": 80.835551,
+      "peak_rss_bytes": 7790804992,
       "exit_code": 0
     },
     "mesh": {
@@ -657,62 +657,62 @@
       "error": 0,
       "kind": "integration",
       "domain": "Mesh",
-      "wall_time_s": 16.946009,
-      "cpu_user_s": 49.898856,
-      "cpu_system_s": 4.229611,
-      "peak_rss_bytes": 3677896704,
+      "wall_time_s": 6.840041,
+      "cpu_user_s": 35.33395,
+      "cpu_system_s": 3.065399,
+      "peak_rss_bytes": 1493352448,
       "exit_code": 0
     },
     "opt": {
-      "meets": 77,
+      "meets": 79,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Optimization",
-      "wall_time_s": 18.556509,
-      "cpu_user_s": 75.854091,
-      "cpu_system_s": 3.547778,
-      "peak_rss_bytes": 3671392256,
+      "wall_time_s": 73.882062,
+      "cpu_user_s": 139.610925,
+      "cpu_system_s": 17.470599,
+      "peak_rss_bytes": 4008460288,
       "exit_code": 0
     },
     "pcb": {
-      "meets": 14,
+      "meets": 16,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "PCB",
-      "wall_time_s": 6.547387,
-      "cpu_user_s": 6.645858,
-      "cpu_system_s": 1.398386,
-      "peak_rss_bytes": 3485843456,
+      "wall_time_s": 11.249777,
+      "cpu_user_s": 24.488121,
+      "cpu_system_s": 4.836971,
+      "peak_rss_bytes": 4010475520,
       "exit_code": 0
     },
     "pde": {
-      "meets": 118,
+      "meets": 125,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "PDE",
-      "wall_time_s": 110.886402,
-      "cpu_user_s": 450.600553,
-      "cpu_system_s": 360.857498,
-      "peak_rss_bytes": 3742990336,
+      "wall_time_s": 112.697502,
+      "cpu_user_s": 481.822325,
+      "cpu_system_s": 381.992423,
+      "peak_rss_bytes": 4009656320,
       "exit_code": 0
     },
     "platform": {
-      "meets": 25,
+      "meets": 35,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Platform",
-      "wall_time_s": 17.005332,
-      "cpu_user_s": 35.313032,
-      "cpu_system_s": 4.647396,
-      "peak_rss_bytes": 3670261760,
+      "wall_time_s": 29.204069,
+      "cpu_user_s": 110.357024,
+      "cpu_system_s": 10.822442,
+      "peak_rss_bytes": 4010262528,
       "exit_code": 0
     },
     "post3d": {
@@ -722,10 +722,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Post3D",
-      "wall_time_s": 1.853902,
-      "cpu_user_s": 4.907341,
-      "cpu_system_s": 1.062091,
-      "peak_rss_bytes": 2762801152,
+      "wall_time_s": 8.149167,
+      "cpu_user_s": 22.624207,
+      "cpu_system_s": 4.578094,
+      "peak_rss_bytes": 4009197568,
       "exit_code": 0
     },
     "refrig": {
@@ -735,10 +735,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Refrigeration",
-      "wall_time_s": 9.655562,
-      "cpu_user_s": 26.432766,
-      "cpu_system_s": 3.716621,
-      "peak_rss_bytes": 3555360768,
+      "wall_time_s": 9.827619,
+      "cpu_user_s": 27.801598,
+      "cpu_system_s": 3.036892,
+      "peak_rss_bytes": 3632021504,
       "exit_code": 0
     },
     "render": {
@@ -748,10 +748,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Render",
-      "wall_time_s": 14.109185,
-      "cpu_user_s": 19.331569,
-      "cpu_system_s": 3.828666,
-      "peak_rss_bytes": 3613736960,
+      "wall_time_s": 21.227384,
+      "cpu_user_s": 38.750835,
+      "cpu_system_s": 7.45797,
+      "peak_rss_bytes": 4003282944,
       "exit_code": 0
     },
     "rom": {
@@ -761,10 +761,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "ROM",
-      "wall_time_s": 9.171147,
-      "cpu_user_s": 10.806401,
-      "cpu_system_s": 4.980116,
-      "peak_rss_bytes": 3556933632,
+      "wall_time_s": 13.731006,
+      "cpu_user_s": 31.005393,
+      "cpu_system_s": 8.794201,
+      "peak_rss_bytes": 4003758080,
       "exit_code": 0
     },
     "scorecard": {
@@ -774,7 +774,7 @@
       "error": 0,
       "kind": "scorecard",
       "domain": "Scorecard",
-      "wall_time_s": 9.278164,
+      "wall_time_s": 9.570599,
       "cpu_user_s": null,
       "cpu_system_s": null,
       "peak_rss_bytes": null,
@@ -787,10 +787,10 @@
       "error": 0,
       "kind": "integration",
       "domain": "Solver",
-      "wall_time_s": 11.443875,
-      "cpu_user_s": 29.578931,
-      "cpu_system_s": 4.640963,
-      "peak_rss_bytes": 3668164608,
+      "wall_time_s": 15.549469,
+      "cpu_user_s": 50.419611,
+      "cpu_system_s": 8.577414,
+      "peak_rss_bytes": 4009476096,
       "exit_code": 0
     },
     "stream": {
@@ -800,23 +800,23 @@
       "error": 0,
       "kind": "integration",
       "domain": "Stream",
-      "wall_time_s": 9.437171,
-      "cpu_user_s": 5.854358,
-      "cpu_system_s": 1.13964,
-      "peak_rss_bytes": 2747547648,
+      "wall_time_s": 15.478308,
+      "cpu_user_s": 23.588943,
+      "cpu_system_s": 4.536949,
+      "peak_rss_bytes": 4009476096,
       "exit_code": 0
     },
     "thermal": {
-      "meets": 94,
+      "meets": 103,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Thermal",
-      "wall_time_s": 22.513781,
-      "cpu_user_s": 53.186296,
-      "cpu_system_s": 5.567015,
-      "peak_rss_bytes": 3560882176,
+      "wall_time_s": 29.685932,
+      "cpu_user_s": 85.490973,
+      "cpu_system_s": 11.152241,
+      "peak_rss_bytes": 4009115648,
       "exit_code": 0
     },
     "topopt": {
@@ -826,23 +826,23 @@
       "error": 0,
       "kind": "integration",
       "domain": "Topology Optimization",
-      "wall_time_s": 93.70466,
-      "cpu_user_s": 683.839954,
-      "cpu_system_s": 40.987249,
-      "peak_rss_bytes": 5533990912,
+      "wall_time_s": 174.927898,
+      "cpu_user_s": 906.798351,
+      "cpu_system_s": 46.883186,
+      "peak_rss_bytes": 7778451456,
       "exit_code": 0
     },
     "unit:lbm": {
-      "meets": 108,
+      "meets": 118,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "unit",
       "domain": "Unit: lbm",
-      "wall_time_s": 0.548937,
-      "cpu_user_s": 0.169042,
-      "cpu_system_s": 0.140481,
-      "peak_rss_bytes": 201375744,
+      "wall_time_s": 4.213818,
+      "cpu_user_s": 2.635598,
+      "cpu_system_s": 1.549914,
+      "peak_rss_bytes": 989609984,
       "exit_code": 0
     },
     "unit:mpm": {
@@ -852,36 +852,36 @@
       "error": 0,
       "kind": "unit",
       "domain": "Unit: mpm",
-      "wall_time_s": 1.795472,
-      "cpu_user_s": 11.665007,
-      "cpu_system_s": 6.706322,
-      "peak_rss_bytes": 166985728,
+      "wall_time_s": 6.441905,
+      "cpu_user_s": 29.483652,
+      "cpu_system_s": 7.708259,
+      "peak_rss_bytes": 481230848,
       "exit_code": 0
     },
     "unit:omp": {
-      "meets": 217,
+      "meets": 229,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "unit",
       "domain": "Unit: omp",
-      "wall_time_s": 17.132941,
-      "cpu_user_s": 27.482813,
-      "cpu_system_s": 4.897507,
-      "peak_rss_bytes": 3691626496,
+      "wall_time_s": 11.709381,
+      "cpu_user_s": 28.808133,
+      "cpu_system_s": 2.132284,
+      "peak_rss_bytes": 1757708288,
       "exit_code": 0
     },
     "unit:omp-core": {
-      "meets": 748,
+      "meets": 818,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "unit",
       "domain": "Unit: omp-core",
-      "wall_time_s": 76.243558,
-      "cpu_user_s": 454.126713,
-      "cpu_system_s": 50.284751,
-      "peak_rss_bytes": 8694611968,
+      "wall_time_s": 67.694488,
+      "cpu_user_s": 428.957675,
+      "cpu_system_s": 50.788612,
+      "peak_rss_bytes": 9937027072,
       "exit_code": 0
     },
     "unit:omp-fmu": {
@@ -891,10 +891,10 @@
       "error": 0,
       "kind": "unit",
       "domain": "Unit: omp-fmu",
-      "wall_time_s": 56.695309,
-      "cpu_user_s": 398.907612,
-      "cpu_system_s": 9.59737,
-      "peak_rss_bytes": 8662040576,
+      "wall_time_s": 135.233874,
+      "cpu_user_s": 654.954582,
+      "cpu_system_s": 16.128344,
+      "peak_rss_bytes": 10742235136,
       "exit_code": 0
     },
     "unit:omp-ipc": {
@@ -904,10 +904,10 @@
       "error": 0,
       "kind": "unit",
       "domain": "Unit: omp-ipc",
-      "wall_time_s": 0.305981,
-      "cpu_user_s": 0.098282,
-      "cpu_system_s": 0.056172,
-      "peak_rss_bytes": 167100416,
+      "wall_time_s": 0.654839,
+      "cpu_user_s": 0.488954,
+      "cpu_system_s": 0.169237,
+      "peak_rss_bytes": 182075392,
       "exit_code": 0
     },
     "unit:omp-ui": {
@@ -917,10 +917,10 @@
       "error": 0,
       "kind": "unit",
       "domain": "Unit: omp-ui",
-      "wall_time_s": 0.220765,
-      "cpu_user_s": 0.099024,
-      "cpu_system_s": 0.053589,
-      "peak_rss_bytes": 169984000,
+      "wall_time_s": 12.179477,
+      "cpu_user_s": 74.917187,
+      "cpu_system_s": 3.579031,
+      "peak_rss_bytes": 709885952,
       "exit_code": 0
     },
     "unit:vbd": {
@@ -930,10 +930,10 @@
       "error": 0,
       "kind": "unit",
       "domain": "Unit: vbd",
-      "wall_time_s": 0.270854,
-      "cpu_user_s": 0.381649,
-      "cpu_system_s": 0.055421,
-      "peak_rss_bytes": 167559168,
+      "wall_time_s": 1.496166,
+      "cpu_user_s": 4.985227,
+      "cpu_system_s": 0.360119,
+      "peak_rss_bytes": 364134400,
       "exit_code": 0
     },
     "unit:wbm": {
@@ -943,10 +943,10 @@
       "error": 0,
       "kind": "unit",
       "domain": "Unit: wbm",
-      "wall_time_s": 1.301739,
-      "cpu_user_s": 0.656206,
-      "cpu_system_s": 0.606362,
-      "peak_rss_bytes": 266485760,
+      "wall_time_s": 10.449147,
+      "cpu_user_s": 41.024827,
+      "cpu_system_s": 4.424656,
+      "peak_rss_bytes": 820183040,
       "exit_code": 0
     },
     "valvetrain": {
@@ -956,24 +956,24 @@
       "error": 0,
       "kind": "integration",
       "domain": "Valvetrain",
-      "wall_time_s": 8.806703,
-      "cpu_user_s": 12.15885,
-      "cpu_system_s": 1.3965,
-      "peak_rss_bytes": 3559997440,
+      "wall_time_s": 12.614327,
+      "cpu_user_s": 30.1894,
+      "cpu_system_s": 4.861044,
+      "peak_rss_bytes": 4001972224,
       "exit_code": 0
     },
     "vehicle": {
-      "meets": 72,
+      "meets": 73,
       "outside": 0,
       "skipped": 0,
       "error": 0,
       "kind": "integration",
       "domain": "Vehicle",
-      "wall_time_s": 300.037396,
-      "cpu_user_s": 9.268045,
-      "cpu_system_s": 1.356166,
-      "peak_rss_bytes": 3558260736,
-      "exit_code": 124
+      "wall_time_s": 353.864291,
+      "cpu_user_s": 1386.153824,
+      "cpu_system_s": 117.577511,
+      "peak_rss_bytes": 18568429568,
+      "exit_code": 0
     }
   },
   "environment": {
@@ -990,6 +990,13 @@
         "is_gpu": true,
         "vram_bytes": 30149705728,
         "source": "cfd-devices"
+      },
+      {
+        "name": "Apple M4 Max",
+        "backend": "Metal",
+        "device_type": "IntegratedGpu",
+        "is_gpu": true,
+        "source": "render-caps"
       }
     ]
   },
@@ -997,10 +1004,10 @@
     "domain_descriptors_count": 34,
     "test_modules_count": 36,
     "demo_domains_count": 22,
-    "mcp_tools_count": 157,
+    "mcp_tools_count": 163,
     "ffi": {
-      "chrono_pde_rust_fns": 260,
-      "header_fns": 268,
+      "chrono_pde_rust_fns": 275,
+      "header_fns": 283,
       "cantera_fns": 28,
       "mismatched": 0
     }

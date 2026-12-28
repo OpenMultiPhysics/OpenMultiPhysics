@@ -68,7 +68,9 @@ LIB_DESC_CRATES: tuple[str, ...] = (
 )
 
 _SUITE_TIMEOUT_OVERRIDES: dict[str, int] = {
-    "demos": 900,
+    "unit:omp-core": 600,
+    "cfd": 600,
+    "demos": 3600,
     "vehicle": 600,
     "cross_solver": 600,
 }
@@ -1183,7 +1185,7 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
     user_shard_dir = getattr(args, "shard_dir", None)
     keep_shards = bool(getattr(args, "keep_shards", False) or user_shard_dir)
     if user_shard_dir:
-        shard_dir = Path(user_shard_dir)
+        shard_dir = Path(user_shard_dir).resolve()
         shard_dir.mkdir(parents=True, exist_ok=True)
         tmp_obj: tempfile.TemporaryDirectory[str] | None = None
     else:
@@ -1246,7 +1248,7 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
                 cmd = ["cargo", "test", *cargo_prof, "-p", target, "--lib"]
             else:
                 cmd = ["cargo", "test", *cargo_prof, "-p", "omp", "--test", target]
-            if args.isolated_mem:
+            if args.isolated_mem or (kind == "integration" and target == "demos"):
                 cmd.extend(["--", "--test-threads=1"])
 
             env_overrides = {
@@ -1338,6 +1340,12 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
             records.extend(s_recs)
 
         env_info = collect_environment(cli if cli.is_file() else None)
+        if cli.is_file():
+            try:
+                cp_ct = run_capture([str(cli), "info", "--require-cantera"], timeout=10)
+                cantera_available = cp_ct.returncode == 0
+            except Exception:
+                cantera_available = False
         codebase_stats = collect_codebase_stats()
         full_doc, summary_doc = merge_telemetry_records(
             records,

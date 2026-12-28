@@ -774,22 +774,36 @@ impl CoSim {
 /// without triggering the 2% step-size change refresh guard.
 const MECH_STEP_LADDER: [f64; 6] = [5e-4, 1e-3, 2e-3, 5e-3, 10e-3, 20e-3];
 
-/// Largest rung in `{dt_fine} U (MECH_STEP_LADDER ∩ (dt_fine, dt_coarse)) U {dt_coarse}`
-/// not exceeding `h`.
+/// Largest rung in the discrete adaptive step ladder in `[dt_fine, dt_coarse]` not exceeding `h`.
+/// Uses fixed millisecond rungs when `dt_coarse <= 20 ms` and geometric `1.5^k * dt_fine` rungs
+/// for larger macro-scale steps (e.g. quasi-static creep/thermal runs) so consecutive steps stay
+/// quantized for Chrono Jacobian reuse without jumping 3x-5x directly to `dt_coarse`.
 fn snap_ladder_floor(h: f64, dt_fine: f64, dt_coarse: f64) -> f64 {
     let dt_fine = dt_fine.min(dt_coarse);
-    if !h.is_finite() || !dt_fine.is_finite() || !dt_coarse.is_finite() {
+    if !h.is_finite() || !dt_fine.is_finite() || !dt_coarse.is_finite() || dt_fine <= 0.0 {
         return dt_fine;
     }
     let h_lim = h.clamp(dt_fine, dt_coarse) * (1.0 + 1e-9);
-    let mut best = dt_fine;
-    for &r in &MECH_STEP_LADDER {
-        if r > dt_fine * (1.0 + 1e-9) && r < dt_coarse * (1.0 - 1e-9) && r <= h_lim {
-            best = r;
+    if dt_coarse <= *MECH_STEP_LADDER.last().unwrap() * (1.0 + 1e-9) {
+        let mut best = dt_fine;
+        for &r in &MECH_STEP_LADDER {
+            if r > dt_fine * (1.0 + 1e-9) && r < dt_coarse * (1.0 - 1e-9) && r <= h_lim {
+                best = r;
+            }
         }
+        if dt_coarse <= h_lim {
+            best = dt_coarse;
+        }
+        return best;
     }
     if dt_coarse <= h_lim {
-        best = dt_coarse;
+        return dt_coarse;
+    }
+    let mut best = dt_fine;
+    let mut r = dt_fine * 1.5;
+    while r < dt_coarse * (1.0 - 1e-9) && r <= h_lim {
+        best = r;
+        r *= 1.5;
     }
     best
 }
@@ -803,12 +817,15 @@ fn next_ladder_up(cur: f64, dt_fine: f64, dt_coarse: f64) -> f64 {
     if floored > cur * (1.0 + 1e-9) {
         return floored;
     }
-    for &r in &MECH_STEP_LADDER {
-        if r > cur * (1.0 + 1e-9) && r > dt_fine * (1.0 + 1e-9) && r < dt_coarse * (1.0 - 1e-9) {
-            return r;
+    if dt_coarse <= *MECH_STEP_LADDER.last().unwrap() * (1.0 + 1e-9) {
+        for &r in &MECH_STEP_LADDER {
+            if r > cur * (1.0 + 1e-9) && r > dt_fine * (1.0 + 1e-9) && r < dt_coarse * (1.0 - 1e-9) {
+                return r;
+            }
         }
+        return dt_coarse;
     }
-    dt_coarse
+    target
 }
 
 /// State (angle counted from the start, speed, acceleration) of a motor link shaft relative to its housing.

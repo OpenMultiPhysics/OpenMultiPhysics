@@ -563,6 +563,7 @@ unsafe extern "C" {
         max_nodes: c_int,
     ) -> c_int;
     fn omp_part_init_vel(s: *mut OmpSys, part: c_int, v3: D) -> c_int;
+    fn omp_fea_init_vel(s: *mut OmpSys, part: c_int, v3: D) -> c_int;
     fn omp_mp_init_vel(s: *mut OmpSys, solid: c_int, v3: D) -> c_int;
     fn omp_part_centrifugal_load(
         s: *mut OmpSys,
@@ -591,6 +592,25 @@ unsafe extern "C" {
     fn omp_node_attach(s: *mut OmpSys, node: c_int, body: c_int) -> c_int;
     fn omp_node_weld(s: *mut OmpSys, a: c_int, b: c_int) -> c_int;
     fn omp_node_load(s: *mut OmpSys, node: c_int, f: D, fun: c_int) -> c_int;
+    fn omp_fea_nodal_force_add(
+        s: *mut OmpSys,
+        nodes: *const c_int,
+        forces3: *const c_double,
+        n: c_int,
+        fun: c_int,
+    ) -> c_int;
+    fn omp_fea_nodal_spring_add(s: *mut OmpSys, node_id: c_int, kx: c_double, ky: c_double, kz: c_double) -> c_int;
+    fn omp_fea_node_plane_roller_add(s: *mut OmpSys, node: c_int, normal: D) -> c_int;
+    fn omp_fea_node_cyclic_tie_add(s: *mut OmpSys, master_node: c_int, slave_node: c_int, rot9: D) -> c_int;
+    fn omp_fea_nodes_disp_mask(
+        s: *mut OmpSys,
+        nodes: *const c_int,
+        n: c_int,
+        mask_xyz: c_int,
+        fn_x: c_int,
+        fn_y: c_int,
+        fn_z: c_int,
+    ) -> c_int;
     fn omp_fea_pressure_follower_add(
         s: *mut OmpSys,
         tri_nodes: *const c_int,
@@ -638,6 +658,63 @@ unsafe extern "C" {
         nodes: *const c_int,
         n: c_int,
         mask_xyz: c_int,
+    ) -> c_int;
+    fn omp_mp_nodes_disp_mask(
+        s: *mut OmpSys,
+        solid: c_int,
+        nodes: *const c_int,
+        n: c_int,
+        mask_xyz: c_int,
+        fn_x: c_int,
+        fn_y: c_int,
+        fn_z: c_int,
+    ) -> c_int;
+    fn omp_mp_nodal_force_add(
+        s: *mut OmpSys,
+        solid: c_int,
+        nodes: *const c_int,
+        forces3: *const c_double,
+        n: c_int,
+        fun: c_int,
+    ) -> c_int;
+    fn omp_mp_nodal_spring_add(
+        s: *mut OmpSys,
+        solid: c_int,
+        node_id: c_int,
+        kx: c_double,
+        ky: c_double,
+        kz: c_double,
+    ) -> c_int;
+    fn omp_mp_node_plane_roller_add(s: *mut OmpSys, solid: c_int, node: c_int, normal: D) -> c_int;
+    fn omp_mp_node_cyclic_tie_add(
+        s: *mut OmpSys,
+        master_solid: c_int,
+        master_node: c_int,
+        slave_solid: c_int,
+        slave_node: c_int,
+        rot9: D,
+    ) -> c_int;
+    fn omp_mp_creep_add(
+        s: *mut OmpSys,
+        solid: c_int,
+        rho: c_double,
+        young: c_double,
+        poisson: c_double,
+        a: c_double,
+        n: c_double,
+        m: c_double,
+        law: c_int,
+    ) -> c_int;
+    fn omp_mp_creep_strain(s: *mut OmpSys, solid: c_int, out: *mut c_double, max: c_int) -> c_int;
+    fn omp_mp_creep_strain_max(s: *mut OmpSys, solid: c_int, out_max_eq: *mut c_double) -> c_int;
+    fn omp_mp_signorini_add(
+        s: *mut OmpSys,
+        solid: c_int,
+        rho: c_double,
+        c10: c_double,
+        c01: c_double,
+        c20: c_double,
+        kappa: c_double,
     ) -> c_int;
     fn omp_mp_tie_node_face(
         s: *mut OmpSys,
@@ -3117,6 +3194,65 @@ impl Sim {
         self.check(r)
     }
 
+    /// Batched consistent nodal forces on standard FEA nodes: `f_i(t) = forces[i] * load_scale * fn(t)`.
+    pub fn fea_nodal_force_add(&mut self, nodes: &[i32], forces: &[[f64; 3]], fun: i32) -> R<i32> {
+        if self.is_inert() {
+            return Err("fea_nodal_force_add requires an active Chrono system".into());
+        }
+        if nodes.len() != forces.len() {
+            return Err("fea_nodal_force_add: nodes and forces lengths must match".into());
+        }
+        if nodes.is_empty() {
+            return Ok(0);
+        }
+        let flat: Vec<f64> = forces.iter().flatten().copied().collect();
+        // SAFETY: `self.p` is a live `OmpSys`; `nodes` and `flat` match length `nodes.len()` and `3 * nodes.len()`.
+        let r = unsafe { omp_fea_nodal_force_add(self.p, nodes.as_ptr(), flat.as_ptr(), nodes.len() as c_int, fun) };
+        self.check(r)
+    }
+
+    /// Grounded 3-axis linear nodal spring on an FEA node (`ChLoadCustom` with analytical diagonal `K = diag(kx, ky, kz)`).
+    pub fn fea_nodal_spring_add(&mut self, node_id: i32, k: [f64; 3]) -> R<()> {
+        if self.is_inert() {
+            return Err("fea_nodal_spring_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`.
+        let r = unsafe { omp_fea_nodal_spring_add(self.p, node_id, k[0], k[1], k[2]) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Oblique planar roller 1-DOF linear constraint `n_hat . (x - x0) = 0` on an FEA node.
+    pub fn fea_node_plane_roller_add(&mut self, node: i32, normal: [f64; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("fea_node_plane_roller_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `normal` is a stack `[f64; 3]`.
+        let r = unsafe { omp_fea_node_plane_roller_add(self.p, node, normal.as_ptr()) };
+        self.check(r)
+    }
+
+    /// 3-DOF cyclic symmetry constraint `(x_slave - x0_slave) - R * (x_master - x0_master) = 0` on FEA nodes.
+    pub fn fea_node_cyclic_tie_add(&mut self, master_node: i32, slave_node: i32, rot9: [f64; 9]) -> R<i32> {
+        if self.is_inert() {
+            return Err("fea_node_cyclic_tie_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `rot9` is a stack `[f64; 9]`.
+        let r = unsafe { omp_fea_node_cyclic_tie_add(self.p, master_node, slave_node, rot9.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Per-axis prescribed displacement on standard FEA nodes (`mask_xyz`: 1=ux, 2=uy, 4=uz).
+    pub fn fea_nodes_disp_mask(&mut self, nodes: &[i32], mask_xyz: i32, fns: [i32; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("fea_nodes_disp_mask requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `nodes` is valid for `nodes.len()` entries.
+        let r = unsafe {
+            omp_fea_nodes_disp_mask(self.p, nodes.as_ptr(), nodes.len() as c_int, mask_xyz, fns[0], fns[1], fns[2])
+        };
+        self.check(r)
+    }
+
     pub fn fea_pressure_follower_add(&mut self, tri_nodes: &[i32], p_scale: f64, fn_id: i32) -> R<i32> {
         if self.is_inert() {
             return Err("fea_pressure_follower_add requires an active Chrono system".into());
@@ -3260,6 +3396,141 @@ impl Sim {
         self.check(r).map(|_| ())
     }
 
+    /// Per-axis prescribed displacement on multiphysics solid nodes (`mask_xyz`: 1=ux, 2=uy, 4=uz), leaving
+    /// unchecked transverse axes free for Poisson/incompressible contraction.
+    pub fn mp_nodes_disp_mask(&mut self, solid: i32, nodes: &[i32], mask_xyz: i32, fns: [i32; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_nodes_disp_mask requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `nodes` is valid for `nodes.len()` entries.
+        let r = unsafe {
+            omp_mp_nodes_disp_mask(
+                self.p,
+                solid,
+                nodes.as_ptr(),
+                nodes.len() as c_int,
+                mask_xyz,
+                fns[0],
+                fns[1],
+                fns[2],
+            )
+        };
+        self.check(r)
+    }
+
+    /// Batched consistent nodal forces on multiphysics solid nodes: `f_i(t) = forces[i] * load_scale * fn(t)`.
+    pub fn mp_nodal_force_add(&mut self, solid: i32, nodes: &[i32], forces: &[[f64; 3]], fun: i32) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_nodal_force_add requires an active Chrono system".into());
+        }
+        if nodes.len() != forces.len() {
+            return Err("mp_nodal_force_add: nodes and forces lengths must match".into());
+        }
+        if nodes.is_empty() {
+            return Ok(0);
+        }
+        let flat: Vec<f64> = forces.iter().flatten().copied().collect();
+        // SAFETY: `self.p` is a live `OmpSys`; `nodes` and `flat` match length `nodes.len()` and `3 * nodes.len()`.
+        let r = unsafe {
+            omp_mp_nodal_force_add(self.p, solid, nodes.as_ptr(), flat.as_ptr(), nodes.len() as c_int, fun)
+        };
+        self.check(r)
+    }
+
+    /// Grounded 3-axis linear nodal spring on a multiphysics solid node (`ChLoadCustom` with analytical `K = diag(kx, ky, kz)`).
+    pub fn mp_nodal_spring_add(&mut self, solid: i32, node_id: i32, k: [f64; 3]) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_nodal_spring_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`.
+        let r = unsafe { omp_mp_nodal_spring_add(self.p, solid, node_id, k[0], k[1], k[2]) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Oblique planar roller 1-DOF linear constraint `n_hat . (x - x0) = 0` on a multiphysics solid node.
+    pub fn mp_node_plane_roller_add(&mut self, solid: i32, node: i32, normal: [f64; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_node_plane_roller_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `normal` is a stack `[f64; 3]`.
+        let r = unsafe { omp_mp_node_plane_roller_add(self.p, solid, node, normal.as_ptr()) };
+        self.check(r)
+    }
+
+    /// 3-DOF cyclic symmetry constraint `(x_slave - x0_slave) - R * (x_master - x0_master) = 0` on multiphysics nodes.
+    pub fn mp_node_cyclic_tie_add(
+        &mut self,
+        master_solid: i32,
+        master_node: i32,
+        slave_solid: i32,
+        slave_node: i32,
+        rot9: [f64; 9],
+    ) -> R<i32> {
+        if self.is_inert() {
+            return Err("mp_node_cyclic_tie_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `rot9` is a stack `[f64; 9]`.
+        let r = unsafe {
+            omp_mp_node_cyclic_tie_add(self.p, master_solid, master_node, slave_solid, slave_node, rot9.as_ptr())
+        };
+        self.check(r)
+    }
+
+    /// Attaches a viscoplastic power-law creep material (`ChMaterial3DStressCreep`) to a multiphysics solid.
+    /// `law`: `0` = Norton, `1` = TimeHardening, `2` = StrainHardening.
+    pub fn mp_creep_add(
+        &mut self,
+        solid: i32,
+        rho: f64,
+        young: f64,
+        poisson: f64,
+        a: f64,
+        n: f64,
+        m: f64,
+        law: i32,
+    ) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_creep_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`.
+        let r = unsafe { omp_mp_creep_add(self.p, solid, rho, young, poisson, a, n, m, law) };
+        self.check(r).map(|_| ())
+    }
+
+    /// Per-element mean accumulated equivalent creep strain for a `ChMaterial3DStressCreep` solid.
+    pub fn mp_creep_strain(&mut self, solid: i32, n_elems: usize) -> Vec<f64> {
+        if self.is_inert() || n_elems == 0 {
+            return Vec::new();
+        }
+        let mut o = vec![0.0; n_elems];
+        // SAFETY: `self.p` is a live `OmpSys`; `o` has length `n_elems`.
+        let n = unsafe { omp_mp_creep_strain(self.p, solid, o.as_mut_ptr(), n_elems as c_int) };
+        o.truncate(n.max(0) as usize);
+        o
+    }
+
+    /// Maximum accumulated equivalent creep strain across all material points of a creep solid.
+    pub fn mp_creep_strain_max(&mut self, solid: i32) -> f64 {
+        if self.is_inert() {
+            return 0.0;
+        }
+        let mut mx = 0.0;
+        // SAFETY: `self.p` is a live `OmpSys`; `mx` is a valid stack `f64`.
+        let r = unsafe { omp_mp_creep_strain_max(self.p, solid, &mut mx) };
+        if r == 0 && mx.is_finite() { mx } else { 0.0 }
+    }
+
+    /// Attaches a three-term polynomial Signorini / unconstrained Mooney-Rivlin hyperelastic material
+    /// (`ChMaterial3DStressSignorini`) to a multiphysics solid; any real signs of `c10`, `c01`, `c20` are allowed.
+    pub fn mp_signorini_add(&mut self, solid: i32, rho: f64, c10: f64, c01: f64, c20: f64, kappa: f64) -> R<()> {
+        if self.is_inert() {
+            return Err("mp_signorini_add requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`.
+        let r = unsafe { omp_mp_signorini_add(self.p, solid, rho, c10, c01, c20, kappa) };
+        self.check(r).map(|_| ())
+    }
+
     /// Ties the displacement of `slave_node` (in `slave_solid`) to a weighted combination of `master_nodes`
     /// (in `master_solid`). When `weights` is empty, equal weights `1 / nw` are used.
     pub fn mp_tie_node_face(
@@ -3379,6 +3650,16 @@ impl Sim {
         }
         // SAFETY: `self.p` is a valid live `OmpSim*`; `v` is a stack-allocated `[f64; 3]` valid for the synchronous call.
         let r = unsafe { omp_part_init_vel(self.p, part, v.as_ptr()) };
+        self.check(r)
+    }
+
+    /// Sets initial translational velocity `[vx, vy, vz]` [m/s] on unique nodes of a standard FEA solid part.
+    pub fn fea_init_vel(&mut self, part: i32, v: [f64; 3]) -> R<i32> {
+        if self.is_inert() {
+            return Err("fea_init_vel requires an active Chrono system".into());
+        }
+        // SAFETY: `self.p` is a live `OmpSys`; `v` is a stack `[f64; 3]`.
+        let r = unsafe { omp_fea_init_vel(self.p, part, v.as_ptr()) };
         self.check(r)
     }
 
@@ -3963,6 +4244,12 @@ impl Sim {
             return Vec::new();
         }
         let mut o = vec![0.0; n_elems];
+        // SAFETY: `self.p` is a live `OmpSys`; `o` has capacity `n_elems` matching the passed length.
+        let nc = unsafe { omp_mp_creep_strain(self.p, solid, o.as_mut_ptr(), n_elems as c_int) };
+        if nc > 0 {
+            o.truncate(nc as usize);
+            return o;
+        }
         let n = unsafe { omp_mp_plastic_strain(self.p, solid, o.as_mut_ptr(), n_elems as c_int) };
         o.truncate(n.max(0) as usize);
         o

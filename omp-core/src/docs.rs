@@ -126,6 +126,15 @@ fn specific(kind: &str, key: &str) -> Option<&'static str> {
         ("brake", "tmax") => "Maximum braking torque, modulated by the brake command.",
         ("clutch", "modulation") => "Engagement in [0, 1] versus time.",
         ("brake", "modulation") => "Brake command in [0, 1] versus time.",
+        ("fixed_support", "normal_roller") => {
+            "When enabled on FE nodes or faces, replaces Fix X/Y/Z with a single 1-DOF oblique planar roller constraint n_hat · u = 0 along 'normal', leaving in-plane displacement free."
+        }
+        ("fixed_support", "normal") => {
+            "Normal vector [nx, ny, nz] of the oblique symmetry / roller plane (normalized automatically)."
+        }
+        ("prescribed_motion", "cx" | "cy" | "cz") => {
+            "Enable prescribed displacement along this global axis (uncheck on FE solid faces to leave transverse directions free for Poisson / incompressible contraction)."
+        }
         ("prescribed_motion", "x" | "y" | "z") => "Imposed displacement of the body along the global axis versus time.",
         ("prescribed_motion", "angle") => "Imposed rotation angle about the given axis versus time.",
         ("motor_angle", "angle") => "Imposed shaft angle versus time.",

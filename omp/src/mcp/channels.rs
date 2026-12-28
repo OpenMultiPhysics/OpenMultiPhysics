@@ -266,6 +266,21 @@ fn skipped(kind: &str) -> Option<&'static str> {
             "channels exist after a run: 'reaction Fx' / 'Fy' / 'Fz' [N] and 'reaction Tx' / 'Ty' / 'Tz' [N·m] on the reference body, 'reaction |F|' [N], 'reaction |T|' [N·m], 'constraint violation' [m]",
         );
     }
+    if kind == "fe_body_load" {
+        return Some(
+            "no own result channels: applies centrifugal or spatially varying volumetric body forces directly to the connected FE part (inspect displacements, stresses, and support reactions on the wired FE part and supports)",
+        );
+    }
+    if kind == "fe_elastic_support" {
+        return Some(
+            "no own result channels: attaches grounded Winkler elastic foundation stiffnesses to the connected FE face or node set (inspect deflections, stresses, and modal frequencies on the wired FE part)",
+        );
+    }
+    if kind == "fe_cyclic_tie" {
+        return Some(
+            "no own result channels: enforces rotated cyclic-symmetry displacement tying between the high and low sector faces of the connected FE part (inspect sector stresses and deflections on the wired FE part)",
+        );
+    }
     if kind == "bolt_pretension" {
         return Some("channels exist after a Transient run: 'section closure' [m], 'bolt force' [N]");
     }

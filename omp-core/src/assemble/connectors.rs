@@ -8,7 +8,7 @@ use super::{
 };
 use crate::chrono::{FrameRef, Sim};
 use crate::library;
-use crate::math::{v3_add as add, v3_norm as norm, v3_scale as scale, v3_sub as sub};
+use crate::math::{v3_add as add, v3_cross as cross, v3_norm as norm, v3_scale as scale, v3_sub as sub};
 use crate::model::{FnSpec, Project};
 use std::sync::{
     Arc,
@@ -70,6 +70,19 @@ pub(crate) mod params {
         pub struct NodeFaceTieParams {
             max_gap: num("Max. gap", "Main", "m", 0.01)
                 .help("nodes farther than this from the other surface are not tied"),
+        }
+    }
+
+    crate::define_params! {
+        pub struct FeCyclicTieParams {
+            angle_deg: num("Sector angle", "Main", "deg", 45.0)
+                .help("Rotation angle θ [deg] mapping the master face onto the slave face about 'axis' through 'origin' (enforces u_slave = R(axis, θ) · u_master)."),
+            axis: vec3("Rotation axis", "Main", "-", [0.0, 0.0, 1.0])
+                .help("Cyclic symmetry axis direction (normalized automatically)."),
+            origin: vec3("Axis origin", "Main", "m", [0.0; 3])
+                .help("Point [x0, y0, z0] [m] lying on the cyclic symmetry axis."),
+            tol: num("Matching tolerance", "Main", "m", 1e-3)
+                .help("Maximum distance [m] between rotated master node R·(x_m − x_0) + x_0 and its paired slave node."),
         }
     }
 
@@ -817,6 +830,141 @@ pub(super) fn connector(
                 return Err(format!("no node is within {gap} m of the other surface"));
             }
             cx.log.push(format!("{name}: {tied} node(s) tied to faces"));
+            return Ok(());
+        }
+        "fe_cyclic_tie" => {
+            let ms = match rf("master") {
+                Some(Ref::Set(s)) => s,
+                _ => return Err("connect 'master' to a sector face connection area of an fe_solid".into()),
+            };
+            let ss = match rf("slave") {
+                Some(Ref::Set(s)) => s,
+                _ => return Err("connect 'slave' to the matching sector face connection area of an fe_solid".into()),
+            };
+            if ms.scalar || ss.scalar {
+                return Err("fe_cyclic_tie cannot act on scalar-field parts".into());
+            }
+            if ms.mp.is_some() != ss.mp.is_some() {
+                return Err(
+                    "fe_cyclic_tie requires both 'master' and 'slave' to be standard FEA or both multiphysics FE solids"
+                        .into(),
+                );
+            }
+            let cp = params::FeCyclicTieParams::try_read(p)?;
+            let alen = norm(cp.axis);
+            if !(alen > 1e-12 && alen.is_finite()) {
+                return Err(format!("{name}: cyclic symmetry requires a nonzero rotation axis"));
+            }
+            if !(cp.tol > 0.0 && cp.tol.is_finite()) {
+                return Err(format!("{name}: matching tolerance must be positive"));
+            }
+            let a = scale(cp.axis, 1.0 / alen);
+            let theta = cp.angle_deg.to_radians();
+            let (s_ang, c_ang) = theta.sin_cos();
+            let omc = 1.0 - c_ang;
+            // Rodrigues rotation matrix R(a, theta) in row-major order:
+            //   R v = cos(theta) v + sin(theta) (a x v) + (1 - cos(theta)) (a . v) a
+            let rot9: [f64; 9] = [
+                c_ang + omc * a[0] * a[0],
+                omc * a[0] * a[1] - s_ang * a[2],
+                omc * a[0] * a[2] + s_ang * a[1],
+                omc * a[1] * a[0] + s_ang * a[2],
+                c_ang + omc * a[1] * a[1],
+                omc * a[1] * a[2] - s_ang * a[0],
+                omc * a[2] * a[0] - s_ang * a[1],
+                omc * a[2] * a[1] + s_ang * a[0],
+                c_ang + omc * a[2] * a[2],
+            ];
+            let rot_pt = |pt: [f64; 3]| -> [f64; 3] {
+                let d = sub(pt, cp.origin);
+                let rd = [
+                    rot9[0] * d[0] + rot9[1] * d[1] + rot9[2] * d[2],
+                    rot9[3] * d[0] + rot9[4] * d[1] + rot9[5] * d[2],
+                    rot9[6] * d[0] + rot9[7] * d[1] + rot9[8] * d[2],
+                ];
+                add(cp.origin, rd)
+            };
+            // Orthonormal radial basis (e1, e2) perpendicular to `a` for shared centerline nodes.
+            let seed = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let e1_raw = cross(a, seed);
+            let e1 = scale(e1_raw, 1.0 / norm(e1_raw));
+            let e2 = cross(a, e1);
+
+            let mut used_slave = vec![false; ss.nodes.len()];
+            let mut seen_master = std::collections::HashSet::new();
+            let mut items = Vec::new();
+            let mut tied = 0usize;
+            let mut axis_nodes = 0usize;
+            let mut min_dist = f64::INFINITY;
+            for (&mn, &mp_pos) in ms.nodes.iter().zip(&ms.pos) {
+                if !seen_master.insert(mn) {
+                    continue;
+                }
+                let target = rot_pt(mp_pos);
+                let mut best_j: Option<usize> = None;
+                let mut best_d = f64::INFINITY;
+                for (j, &sp_pos) in ss.pos.iter().enumerate() {
+                    if used_slave[j] {
+                        continue;
+                    }
+                    let d = norm(sub(sp_pos, target));
+                    if d < best_d {
+                        best_d = d;
+                        best_j = Some(j);
+                    }
+                }
+                if best_d < min_dist {
+                    min_dist = best_d;
+                }
+                let Some(j) = best_j else { continue };
+                if best_d > cp.tol {
+                    continue;
+                }
+                used_slave[j] = true;
+                let sn = ss.nodes[j];
+                if mn == sn && ms.mp == ss.mp {
+                    // Shared node on the rotation axis: (I - R) u = 0 has rank 2 (pins radial DOFs,
+                    // leaves axial displacement along `a` free).
+                    if (1.0 - c_ang).abs() > 1e-10 {
+                        match ms.mp {
+                            Some(m) => {
+                                items.push(cx.sim.mp_node_plane_roller_add(m, mn, e1)?);
+                                items.push(cx.sim.mp_node_plane_roller_add(m, mn, e2)?);
+                            }
+                            None => {
+                                items.push(cx.sim.fea_node_plane_roller_add(mn, e1)?);
+                                items.push(cx.sim.fea_node_plane_roller_add(mn, e2)?);
+                            }
+                        }
+                        axis_nodes += 1;
+                    }
+                } else {
+                    let id = match (ms.mp, ss.mp) {
+                        (Some(mm), Some(sm)) => cx.sim.mp_node_cyclic_tie_add(mm, mn, sm, sn, rot9)?,
+                        (None, None) => cx.sim.fea_node_cyclic_tie_add(mn, sn, rot9)?,
+                        _ => unreachable!(),
+                    };
+                    items.push(id);
+                    tied += 1;
+                }
+            }
+            if tied == 0 && axis_nodes == 0 {
+                return Err(format!(
+                    "{name}: no node pairs matched within tol = {} m (closest rotated master-to-slave distance was {:.3e} m; check angle_deg sign, axis, and origin)",
+                    cp.tol, min_dist
+                ));
+            }
+            cx.log.push(format!(
+                "{name}: {tied} cyclic node pair(s) tied ({axis_nodes} centerline node(s) pinned radially)"
+            ));
+            cx.ch(name, "tied node pairs", "-", Probe::Value(tied as f64));
+            cx.support_channels(name, &items, &[], None, false)?;
+            cx.visuals.push(Visual::Marker {
+                at: Anchor { body: -1, local: scale(add(ms.center, ss.center), 0.5) },
+                comp: comp.id,
+                name: name.into(),
+                kind: '↻',
+            });
             return Ok(());
         }
         "beam_sleeve" => {
@@ -2016,9 +2164,9 @@ pub(super) fn connector(
             }
         }
         // ---------------------------------------------------------------- boundary conditions
-        "fixed_support" | "prescribed_motion" | "force" | "pressure" | "temperature_bc" | "heat_flux_bc"
-        | "convection_bc" | "radiation_bc" | "heat_source" | "heat_source_moving" | "voltage_bc" | "space_charge"
-        | "surface_charge" | "dielectric_region" => {
+        "fixed_support" | "prescribed_motion" | "force" | "pressure" | "fe_body_load" | "fe_elastic_support"
+        | "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source"
+        | "heat_source_moving" | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
             if crate::validate::analysis_map::is_wired_to_am_analysis(p.project, comp.id) {
                 return Ok(());
             }

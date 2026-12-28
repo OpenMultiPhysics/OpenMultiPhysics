@@ -4,7 +4,22 @@
 //! `numerics` layer: depends only on `crate::comp_def` (`schema`), `crate::typed_params`
 //! (`schema`), and `crate::params` (`schema`).
 
-use crate::comp_def::{CONTACT_TYPES, PHYSICS_3D};
+use crate::comp_def::CONTACT_TYPES;
+
+/// Complete 3D FE solid physics selections (extends `comp_types::PHYSICS_3D` with Creep and Signorini).
+pub const FE_SOLID_PHYSICS: &[&str] = &[
+    "Elastic (corotational / ANCF)",
+    "Thermal (multiphysics)",
+    "Thermo-elastic (multiphysics)",
+    "Hyperelastic Neo-Hookean (multiphysics)",
+    "Hyperelastic Mooney-Rivlin (multiphysics)",
+    "Hyperelastic Ogden (multiphysics)",
+    "Signorini (multiphysics)",
+    "Elastoplastic J2 (multiphysics)",
+    "Creep (multiphysics)",
+    "Scalar field: heat conduction (Tetra 4_P)",
+    "Scalar field: electrostatics (Tetra 4_P)",
+];
 
 /// Active FE contact surface options (every option other than `"None"`).
 pub const CONTACT_ACTIVE: &[&str] = &["Surface mesh (faces)", "Node cloud", "Segments (beams, cables)"];
@@ -64,6 +79,7 @@ pub const PH_HAS_E: &[&str] = &[
     "Thermo-elastic (multiphysics)",
     "Hyperelastic Neo-Hookean (multiphysics)",
     "Elastoplastic J2 (multiphysics)",
+    "Creep (multiphysics)",
 ];
 
 /// 3D physics selections carrying mass density `rho`.
@@ -74,7 +90,9 @@ pub const PH_HAS_RHO: &[&str] = &[
     "Hyperelastic Neo-Hookean (multiphysics)",
     "Hyperelastic Mooney-Rivlin (multiphysics)",
     "Hyperelastic Ogden (multiphysics)",
+    "Signorini (multiphysics)",
     "Elastoplastic J2 (multiphysics)",
+    "Creep (multiphysics)",
     "Scalar field: heat conduction (Tetra 4_P)",
 ];
 
@@ -85,7 +103,9 @@ pub const PH_HAS_GRAVITY: &[&str] = &[
     "Hyperelastic Neo-Hookean (multiphysics)",
     "Hyperelastic Mooney-Rivlin (multiphysics)",
     "Hyperelastic Ogden (multiphysics)",
+    "Signorini (multiphysics)",
     "Elastoplastic J2 (multiphysics)",
+    "Creep (multiphysics)",
 ];
 
 /// 3D thermal and thermo-elastic physics selections.
@@ -265,7 +285,7 @@ crate::define_params! {
 crate::define_params! {
     /// Leading physics-mode selector for `fe_solid` (precedes the dynamic `element` selector).
     pub struct FeSolidModeParams {
-        physics: choice("Physics", "Elements", PHYSICS_3D, "Elastic (corotational / ANCF)"),
+        physics: choice("Physics", "Elements", FE_SOLID_PHYSICS, "Elastic (corotational / ANCF)"),
     }
 }
 
@@ -330,14 +350,30 @@ crate::define_params! {
             .when("physics", &["Elastoplastic J2 (multiphysics)"])
             .help("Small strain: additive split of the Green-Lagrange strain with the hardening law applied to the 2nd Piola-Kirchhoff stress; valid for large rotations with small strains (a few %). Finite strain: multiplicative split F = F_e·F_p with logarithmic (Hencky) elastic strain and the exponential return mapping (Simo 1992); the hardening law gives the true (Kirchhoff) flow stress, so a tension bar reaches its load maximum and can neck. Use it above a few % plastic strain. Kinematic hardening must be 0 with the finite strain measure."),
         c10: num("C10", "Material", "Pa", 4e5)
-            .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)"])
-            .help("First Mooney–Rivlin deviatoric strain-energy coefficient C10 [Pa] in W_dev = C10·(Ī_1 − 3) + C01·(Ī_2 − 3); small-strain shear modulus is μ = 2·(C10 + C01) with C10 + C01 > 0."),
+            .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)", "Signorini (multiphysics)"])
+            .help("First deviatoric polynomial coefficient C10 [Pa] in W_dev = C10·(Ī_1 − 3) + C01·(Ī_2 − 3) + C20·(Ī_1 − 3)² (any real sign supported; small-strain shear modulus G0 = 2·(C10 + C01))."),
         c01: num("C01", "Material", "Pa", 1e5)
-            .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)"])
-            .help("Second Mooney–Rivlin deviatoric strain-energy coefficient C01 [Pa] in W_dev = C10·(Ī_1 − 3) + C01·(Ī_2 − 3); setting C01 = 0 reduces to Neo-Hookean."),
+            .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)", "Signorini (multiphysics)"])
+            .help("Second deviatoric polynomial coefficient C01 [Pa] in W_dev = C10·(Ī_1 − 3) + C01·(Ī_2 − 3) + C20·(Ī_1 − 3)² (any real sign supported; C01 = C20 = 0 reduces to Neo-Hookean)."),
+        c20: num("C20", "Material", "Pa", 0.0)
+            .when("physics", &["Signorini (multiphysics)"])
+            .help("Quadratic first-invariant Signorini coefficient C20 [Pa] in W_dev = C10·(Ī_1 − 3) + C01·(Ī_2 − 3) + C20·(Ī_1 − 3)² (any real sign supported)."),
         kappa: num("Bulk modulus", "Material", "Pa", 5e7)
-            .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)"])
+            .when("physics", &["Hyperelastic Mooney-Rivlin (multiphysics)", "Hyperelastic Ogden (multiphysics)", "Signorini (multiphysics)"])
             .help("Volumetric bulk modulus κ [Pa] (> 0) controlling compressibility of the hyperelastic solid (nearly incompressible elastomers use κ ≫ μ, typical 10⁷–10⁹ Pa)."),
+        creep_law: choice("Creep law", "Creep", &["Norton", "Time-hardening", "Strain-hardening"], "Norton")
+            .when("physics", &["Creep (multiphysics)"])
+            .help("Power-law viscoplastic creep law: Norton (ε̇_c = A·q^N), Bailey-Norton Time-hardening (ε̇_c = A·q^N·t^M, M > −1), or Strain-hardening (ε̇_c = [A·(M+1)^M·q^N·ε_c^M]^{1/(M+1)}, M > −1)."),
+        creep_a: num("Creep coefficient A", "Creep", "Pa^-N/s", 1e-25)
+            .when("physics", &["Creep (multiphysics)"])
+            .help("Creep pre-factor A ≥ 0 in ε̇_c = A·q^N (or A·q^N·t^M) with equivalent stress q in Pa and time t in s."),
+        creep_n: num("Stress exponent N", "Creep", "-", 3.0)
+            .when("physics", &["Creep (multiphysics)"])
+            .help("Power-law stress exponent N > 0."),
+        creep_m: num("Time / strain exponent M", "Creep", "-", 0.0)
+            .when("physics", &["Creep (multiphysics)"])
+            .when("creep_law", &["Time-hardening", "Strain-hardening"])
+            .help("Bailey-Norton primary creep exponent M > −1 (e.g. −0.5 for decelerating primary creep; 0 reduces to secondary Norton creep)."),
         ogden_mu1: num("Ogden μ1", "Material", "Pa", 6.3e5)
             .when("physics", &["Hyperelastic Ogden (multiphysics)"])
             .help("First Ogden shear coefficient μ1 [Pa] in W_dev = Σ (μ_i/α_i)·(λ̄_1^{α_i} + λ̄_2^{α_i} + λ̄_3^{α_i} − 3); each active pair requires μ_i·α_i > 0."),
@@ -379,6 +415,9 @@ crate::define_params! {
             .help("Compute Maxwell electrostatic surface traction ½εE² on electrodes, transfer forces onto bodies or structural FE parts wired to electrode 'mech' interfaces, and deform the dielectric mesh via harmonic ALE smoothing with live capacitance updates."),
         t0("T0"): num("Initial temperature", "Initial state", "K", 293.0)
             .when("physics", PH_THERMAL),
+        vel: vec3("Initial velocity", "Initial state", "m/s", [0.0; 3])
+            .when("physics", PH_HAS_GRAVITY)
+            .help("Initial translational velocity [vx, vy, vz] [m/s] of every node at t = 0 (for dynamic impact such as Taylor bar or moving flexible solids)."),
         gravity: boolean("Self weight (automatic gravity)", "Material", true)
             .when("physics", PH_HAS_GRAVITY),
     }

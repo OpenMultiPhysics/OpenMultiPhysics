@@ -240,14 +240,33 @@ fn static_free_parts(p: &Project, n: &Net) -> Vec<(u32, String)> {
         }
         match c.kind.as_str() {
             "fixed_support" => {
-                let mask = [flag(c, "cx"), flag(c, "cy"), flag(c, "cz")];
+                let mask = if flag(c, "normal_roller") {
+                    let n = match c.params.get("normal") {
+                        Some(crate::model::Value::Vec3(v)) => *v,
+                        _ => [0.0, 0.0, 1.0],
+                    };
+                    [n[0].abs() > 1e-12, n[1].abs() > 1e-12, n[2].abs() > 1e-12]
+                } else {
+                    [flag(c, "cx"), flag(c, "cy"), flag(c, "cz")]
+                };
+                for &q in &parts {
+                    seeds.push((q, mask));
+                }
+            }
+            "fe_elastic_support" => {
+                let mask = [
+                    num(c, "kx").unwrap_or(0.0) > 0.0,
+                    num(c, "ky").unwrap_or(0.0) > 0.0,
+                    num(c, "kz").unwrap_or(0.0) > 0.0,
+                ];
                 for &q in &parts {
                     seeds.push((q, mask));
                 }
             }
             "prescribed_motion" => {
+                let mask = [flag(c, "cx"), flag(c, "cy"), flag(c, "cz")];
                 for &q in &parts {
-                    seeds.push((q, [true; 3]));
+                    seeds.push((q, mask));
                 }
             }
             _ if def.cat == Cat::Connection => {
@@ -924,7 +943,8 @@ fn explicit_integration_checks(p: &Project, out: &mut Vec<Issue>) {
             if is_link(c) && !is_force_elem(c) {
                 pen.push((c.name.clone(), linked(c.id)));
             } else if c.kind == "fixed_support" {
-                let all = ["cx", "cy", "cz", "crx", "cry", "crz"].iter().all(|k| flag(c, k));
+                let all = !flag(c, "normal_roller")
+                    && ["cx", "cy", "cz", "crx", "cry", "crz"].iter().all(|k| flag(c, k));
                 let l = linked(c.id);
                 if l.iter().any(|x| x.kind == "body") || (!all && l.iter().any(|x| is_fe(x))) {
                     pen.push((c.name.clone(), l));
@@ -1810,6 +1830,7 @@ fn numerical_artifact_checks(p: &Project, active_cases: &[usize], first_case: us
                         "Elastoplastic J2 (multiphysics)"
                             | "Hyperelastic Mooney-Rivlin (multiphysics)"
                             | "Hyperelastic Ogden (multiphysics)"
+                            | "Signorini (multiphysics)"
                     ) =>
                 {
                     Some("J2 plasticity / hyperelasticity requires nonlinear iterations")
@@ -3044,11 +3065,14 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             c.kind.as_str(),
             "fe_tie"
                 | "node_face_tie"
+                | "fe_cyclic_tie"
                 | "fe_rbe2"
                 | "fe_rbe3"
                 | "fixed_support"
+                | "fe_elastic_support"
                 | "force"
                 | "pressure"
+                | "fe_body_load"
                 | "prescribed_motion"
                 | "temperature_bc"
                 | "heat_flux_bc"
@@ -6141,9 +6165,12 @@ pub mod analysis_map {
                 | "fe_shell"
                 | "fe_line"
                 | "fixed_support"
+                | "fe_elastic_support"
                 | "prescribed_motion"
                 | "force"
                 | "pressure"
+                | "fe_body_load"
+                | "fe_cyclic_tie"
                 | "temperature_bc"
                 | "heat_flux_bc"
                 | "convection_bc"

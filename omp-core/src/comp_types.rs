@@ -347,7 +347,9 @@ pub const PHYSICS_3D: &[&str] = &[
     "Hyperelastic Neo-Hookean (multiphysics)",
     "Hyperelastic Mooney-Rivlin (multiphysics)",
     "Hyperelastic Ogden (multiphysics)",
+    "Signorini (multiphysics)",
     "Elastoplastic J2 (multiphysics)",
+    "Creep (multiphysics)",
     "Scalar field: heat conduction (Tetra 4_P)",
     "Scalar field: electrostatics (Tetra 4_P)",
 ];

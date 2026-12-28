@@ -143,7 +143,9 @@ pub(super) fn fe_part(
         "Hyperelastic Neo-Hookean (multiphysics)" => Some(3),
         "Elastoplastic J2 (multiphysics)"
         | "Hyperelastic Mooney-Rivlin (multiphysics)"
-        | "Hyperelastic Ogden (multiphysics)" => Some(2),
+        | "Hyperelastic Ogden (multiphysics)"
+        | "Signorini (multiphysics)"
+        | "Creep (multiphysics)" => Some(2),
         _ => None,
     };
     let scalar = physics.starts_with("Scalar field");
@@ -384,7 +386,11 @@ pub(super) fn fe_part(
     let ct_opt = FeContactParams::read(p).contact;
     let has_contact_opt = ct_opt != "None" && !ct_opt.is_empty();
     let is_plastic_line = matches!(&part_params, PartParams::Line(lp) if lp.plastic);
-    let has_nonzero_vel = matches!(&part_params, PartParams::Line(lp) if lp.vel != [0.0; 3]);
+    let has_nonzero_vel = match &part_params {
+        PartParams::Line(lp) => lp.vel != [0.0; 3],
+        PartParams::Solid(sp) => sp.vel != [0.0; 3],
+        _ => false,
+    };
     let n_boundary = boundary.iter().filter(|&&b| b != 0).count();
     let n_internal = mesh.nodes.len().saturating_sub(n_boundary);
     let can_auto_reduce = cx.opts.rt_auto_reduce_fea
@@ -525,6 +531,9 @@ pub(super) fn fe_part(
         let etype = if shape == ElemShape::Tet4 { 0 } else { 1 };
         let m8 = [sp.rho, sp.e_mod, sp.nu, sp.k, sp.cp, sp.alpha, sp.t0, gravity as i32 as f64];
         let solid = cx.sim.mp_part_add(mode, etype, &xyz, &conn, m8)?;
+        if mode != 0 && sp.vel != [0.0; 3] {
+            cx.sim.mp_init_vel(solid, sp.vel)?;
+        }
         match physics.as_str() {
             "Elastoplastic J2 (multiphysics)" => {
                 // strain formulation: 0 = Green-Lagrange (additive), 1 = Hencky (logarithmic, multiplicative)
@@ -538,7 +547,22 @@ pub(super) fn fe_part(
                 cx.ch(name, "equivalent plastic strain mean", "-", Probe::MpPlastic(solid, mesh.elems.len(), 1));
             }
             "Hyperelastic Mooney-Rivlin (multiphysics)" => {
-                cx.sim.mp_material_set(solid, 1, &[sp.rho, sp.c10, sp.c01, sp.kappa])?
+                // Route Mooney-Rivlin through ChMaterial3DStressSignorini(c10, c01, 0, kappa) so arbitrary real
+                // signs of C10/C01 (including negative C10 or C01 fits) work with closed-form analytic tangents.
+                cx.sim.mp_signorini_add(solid, sp.rho, sp.c10, sp.c01, 0.0, sp.kappa)?;
+            }
+            "Signorini (multiphysics)" => {
+                cx.sim.mp_signorini_add(solid, sp.rho, sp.c10, sp.c01, sp.c20, sp.kappa)?;
+            }
+            "Creep (multiphysics)" => {
+                let law = match sp.creep_law.as_str() {
+                    "Time-hardening" => 1,
+                    "Strain-hardening" => 2,
+                    _ => 0,
+                };
+                cx.sim.mp_creep_add(solid, sp.rho, sp.e_mod, sp.nu, sp.creep_a, sp.creep_n, sp.creep_m, law)?;
+                cx.ch(name, "equivalent creep strain max", "-", Probe::MpPlastic(solid, mesh.elems.len(), 0));
+                cx.ch(name, "equivalent creep strain mean", "-", Probe::MpPlastic(solid, mesh.elems.len(), 1));
             }
             "Hyperelastic Ogden (multiphysics)" => {
                 let mut v = vec![sp.rho, sp.kappa];
@@ -662,6 +686,12 @@ pub(super) fn fe_part(
             && lp.vel != [0.0; 3]
         {
             cx.sim.nodes_set_vel(first, n, lp.vel)?;
+        }
+        if let PartParams::Solid(sp) = &part_params
+            && !scalar
+            && sp.vel != [0.0; 3]
+        {
+            cx.sim.fea_init_vel(pid, sp.vel)?;
         }
         if has_contact {
             let ct_p = FeContactParams::try_read(p)?;

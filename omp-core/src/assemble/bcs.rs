@@ -1,11 +1,11 @@
 //! Boundary conditions and loads on rigid bodies, FEA nodes, and node sets
 //! (supports, prescribed motion, forces, pressures, thermal BCs, electrostatic BCs).
 
-use super::{Anchor, Ctx, P, Probe, Ref, SetRef, Visual, dot3};
+use super::{Anchor, Ctx, NodeSrc, P, Probe, Ref, SetRef, Visual, dot3};
 use crate::chrono::FrameRef;
-use crate::math::{v3_add as add, v3_norm as norm, v3_scale as scale, v3_sub as sub};
+use crate::math::{v3_add as add, v3_cross as cross, v3_norm as norm, v3_scale as scale, v3_sub as sub};
 use crate::model::FnSpec;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) mod params {
@@ -14,9 +14,17 @@ pub(crate) mod params {
 
     crate::define_params! {
         pub struct FixedSupportParams {
-            cx: boolean("Fix X", "DOFs", true),
-            cy: boolean("Fix Y", "DOFs", true),
-            cz: boolean("Fix Z", "DOFs", true),
+            cx: boolean("Fix X", "DOFs", true)
+                .when("normal_roller", &["false"]),
+            cy: boolean("Fix Y", "DOFs", true)
+                .when("normal_roller", &["false"]),
+            cz: boolean("Fix Z", "DOFs", true)
+                .when("normal_roller", &["false"]),
+            normal_roller: boolean("Oblique planar roller (normal · u = 0)", "DOFs", false)
+                .help("When enabled on FE nodes or faces, replaces Fix X/Y/Z with a single 1-DOF linear constraint n_hat · u = 0 along 'normal', leaving in-plane displacement free (e.g. 45° symmetry planes)."),
+            normal: vec3("Roller plane normal", "DOFs", "-", [0.0, 0.0, 1.0])
+                .when("normal_roller", &["true"])
+                .help("Normal vector [nx, ny, nz] of the oblique symmetry / roller plane (normalized automatically)."),
             crx: boolean("Fix rotation X", "DOFs", true)
                 .help("bodies and beam/shell nodes"),
             cry: boolean("Fix rotation Y", "DOFs", true),
@@ -26,11 +34,60 @@ pub(crate) mod params {
 
     crate::define_params! {
         pub struct PrescribedMotionParams {
-            x: func("Displacement X", "Motion", "t [s]", "m", FnSpec::Const { v: 0.0 }),
-            y: func("Displacement Y", "Motion", "t [s]", "m", FnSpec::Const { v: 0.0 }),
-            z: func("Displacement Z", "Motion", "t [s]", "m", FnSpec::Sine { amp: 0.01, freq: 1.0, phase: 0.0, offset: 0.0 }),
+            cx: boolean("Constrain X", "DOFs", true)
+                .help("Constrain X displacement to the X history (uncheck on FE solid faces to leave X free for lateral Poisson contraction)."),
+            cy: boolean("Constrain Y", "DOFs", true)
+                .help("Constrain Y displacement to the Y history (uncheck on FE solid faces to leave Y free for lateral Poisson contraction)."),
+            cz: boolean("Constrain Z", "DOFs", true)
+                .help("Constrain Z displacement to the Z history (uncheck on FE solid faces to leave Z free for lateral Poisson contraction)."),
+            x: func("Displacement X", "Motion", "t [s]", "m", FnSpec::Const { v: 0.0 })
+                .when("cx", &["true"]),
+            y: func("Displacement Y", "Motion", "t [s]", "m", FnSpec::Const { v: 0.0 })
+                .when("cy", &["true"]),
+            z: func("Displacement Z", "Motion", "t [s]", "m", FnSpec::Sine { amp: 0.01, freq: 1.0, phase: 0.0, offset: 0.0 })
+                .when("cz", &["true"]),
             axis: vec3("Rotation axis", "Motion", "-", [0.0, 0.0, 1.0]),
             angle: func("Rotation angle", "Motion", "t [s]", "rad", FnSpec::Const { v: 0.0 }),
+        }
+    }
+
+    crate::define_params! {
+        pub struct FeBodyLoadParams {
+            mode: choice("Mode", "Main", &["Centrifugal", "Volume force"], "Centrifugal")
+                .help("Centrifugal applies consistent rotational body force f(x) = ρ·ω²·r_⊥ about 'axis' through 'origin'; Volume force integrates spatial expressions fx, fy, fz [N/m³] (variables x, y, z, r, theta) over element Gauss points."),
+            omega: num("Angular speed ω", "Centrifugal", "rad/s", 100.0)
+                .when("mode", &["Centrifugal"])
+                .help("Angular speed ω [rad/s] for centrifugal body force density f(x) = ρ·ω²·r_⊥."),
+            axis: vec3("Rotation axis", "Centrifugal", "-", [0.0, 0.0, 1.0])
+                .when("mode", &["Centrifugal"])
+                .help("Rotation axis direction (normalized automatically)."),
+            origin: vec3("Axis origin", "Centrifugal", "m", [0.0; 3])
+                .when("mode", &["Centrifugal"])
+                .help("Point [x0, y0, z0] [m] lying on the rotation axis."),
+            fx: text("Body force fx(x, y, z, r, theta)", "Volume force", "0")
+                .when("mode", &["Volume force"])
+                .help("Spatial X body force density [N/m³] using x, y, z [m], r = √(x²+y²) [m], theta = atan2(y, x) [rad], and case parameters."),
+            fy: text("Body force fy(x, y, z, r, theta)", "Volume force", "0")
+                .when("mode", &["Volume force"])
+                .help("Spatial Y body force density [N/m³] using x, y, z [m], r = √(x²+y²) [m], theta = atan2(y, x) [rad], and case parameters."),
+            fz: text("Body force fz(x, y, z, r, theta)", "Volume force", "0")
+                .when("mode", &["Volume force"])
+                .help("Spatial Z body force density [N/m³] using x, y, z [m], r = √(x²+y²) [m], theta = atan2(y, x) [rad], and case parameters."),
+            fn_spec("fn"): func("Time history", "Main", "t [s]", "-", FnSpec::Const { v: 1.0 })
+                .when("@study", TIME_STUDIES),
+        }
+    }
+
+    crate::define_params! {
+        pub struct FeElasticSupportParams {
+            mode: choice("Mode", "Main", &["Total stiffness", "Distributed (per area)"], "Distributed (per area)")
+                .help("Total stiffness distributes kx, ky, kz [N/m] proportionally by positive tributary face area across selected surface nodes; Distributed (per area) integrates Winkler foundation modulus kx, ky, kz [N/m³] over tributary face area."),
+            kx: num("Stiffness kx", "Main", "N/m | N/m³", 0.0)
+                .help("Grounded X-axis spring stiffness: total [N/m] in 'Total stiffness' mode, or Winkler modulus [N/m³] in 'Distributed (per area)' mode (0 = free along X)."),
+            ky: num("Stiffness ky", "Main", "N/m | N/m³", 0.0)
+                .help("Grounded Y-axis spring stiffness: total [N/m] in 'Total stiffness' mode, or Winkler modulus [N/m³] in 'Distributed (per area)' mode (0 = free along Y)."),
+            kz: num("Stiffness kz", "Main", "N/m | N/m³", 1e6)
+                .help("Grounded Z-axis spring stiffness: total [N/m] in 'Total stiffness' mode, or Winkler modulus [N/m³] in 'Distributed (per area)' mode (0 = free along Z)."),
         }
     }
 
@@ -239,6 +296,8 @@ pub(super) fn boundary_condition(
         "prescribed_motion" => '⇝',
         "force" => 'F',
         "pressure" => 'P',
+        "fe_body_load" => 'B',
+        "fe_elastic_support" => 'E',
         "temperature_bc" => 'T',
         "heat_flux_bc" => 'q',
         "convection_bc" => 'h',
@@ -257,6 +316,45 @@ pub(super) fn boundary_condition(
     match kind {
         "fixed_support" => {
             let fs = params::FixedSupportParams::try_read(p)?;
+            if fs.normal_roller {
+                let nlen = norm(fs.normal);
+                if !(nlen > 1e-12 && nlen.is_finite()) {
+                    return Err(format!("{name}: oblique planar roller requires a nonzero normal vector"));
+                }
+                let nhat = scale(fs.normal, 1.0 / nlen);
+                let mut items = vec![];
+                match r {
+                    Ref::Frame(FrameRef::Ground) => {
+                        cx.log.push(format!("{name}: connected to ground only — nothing to support"));
+                    }
+                    Ref::Frame(FrameRef::Node(n)) | Ref::NodeXyz(n) => {
+                        items.push(cx.sim.fea_node_plane_roller_add(*n, nhat)?);
+                        cx.support_channels(name, &items, &[], None, false)?;
+                    }
+                    Ref::Set(s) => {
+                        if s.scalar {
+                            return Err("scalar-field parts have no displacements to support".into());
+                        }
+                        if let Some(m) = s.mp {
+                            for &n in &s.nodes {
+                                items.push(cx.sim.mp_node_plane_roller_add(m, n, nhat)?);
+                            }
+                        } else {
+                            for &n in &s.nodes {
+                                items.push(cx.sim.fea_node_plane_roller_add(n, nhat)?);
+                            }
+                        }
+                        cx.support_channels(name, &items, &[], None, false)?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{name}: oblique planar roller requires FEA nodes or an FE surface connection area, not {}",
+                            describe(r)
+                        ));
+                    }
+                }
+                return Ok(());
+            }
             let mask: [f64; 6] = [fs.cx, fs.cy, fs.cz, fs.crx, fs.cry, fs.crz].map(|b| b as i32 as f64);
             let all = mask.iter().all(|m| *m > 0.5);
             match r {
@@ -370,6 +468,7 @@ pub(super) fn boundary_condition(
         }
         "prescribed_motion" => {
             let pm = params::PrescribedMotionParams::try_read(p)?;
+            let mask_xyz = (pm.cx as i32) | ((pm.cy as i32) << 1) | ((pm.cz as i32) << 2);
             let all_zero = pm.x == (FnSpec::Const { v: 0.0 })
                 && pm.y == (FnSpec::Const { v: 0.0 })
                 && pm.z == (FnSpec::Const { v: 0.0 })
@@ -390,6 +489,42 @@ pub(super) fn boundary_condition(
             let fz = motion_fn("z", "Displacement Z", "m", -1.0, 1.0, &pm.z)?;
             let fa =
                 motion_fn("angle", "Rotation angle", "rad", -std::f64::consts::PI, std::f64::consts::PI, &pm.angle)?;
+            // Partial per-DOF prescribed displacement on FE solid / multiphysics faces leaves unchecked
+            // transverse axes free (e.g. lateral Poisson / incompressible contraction).
+            if let Ref::Set(s) = r
+                && mask_xyz != 7
+            {
+                if s.scalar {
+                    return Err("scalar-field parts have no displacements to prescribe".into());
+                }
+                if mask_xyz == 0 {
+                    cx.log.push(format!("{name}: no translation axis is constrained; prescribed motion does nothing"));
+                    return Ok(());
+                }
+                if pm.angle != (FnSpec::Const { v: 0.0 }) {
+                    return Err(format!(
+                        "{name}: prescribed rotation on an FE face requires all three translation axes (cx, cy, cz) enabled"
+                    ));
+                }
+                let id = match s.mp {
+                    Some(m) => cx.sim.mp_nodes_disp_mask(m, &s.nodes, mask_xyz, [fx, fy, fz])?,
+                    None => cx.sim.fea_nodes_disp_mask(&s.nodes, mask_xyz, [fx, fy, fz])?,
+                };
+                for (l, spec, fid, on) in [
+                    ("x", &pm.x, fx, pm.cx),
+                    ("y", &pm.y, fy, pm.cy),
+                    ("z", &pm.z, fz, pm.cz),
+                ] {
+                    if !on {
+                        continue;
+                    }
+                    let f = if fid >= 0 { fid } else { cx.func(spec)? };
+                    cx.ch(name, &format!("imposed displacement {l}"), "m", Probe::Func(f, 1.0));
+                    cx.ch(name, &format!("imposed velocity {l}"), "m/s", Probe::FuncDer(f, 1.0));
+                }
+                cx.reaction_channels(name, id, false);
+                return Ok(());
+            }
             let b = match r {
                 Ref::Frame(FrameRef::Body(b)) => *b,
                 Ref::Frame(FrameRef::Ground) => return Err("is connected to ground only: wire it to a body or FE part (a support or load on ground does nothing)".into()),
@@ -706,6 +841,266 @@ pub(super) fn boundary_condition(
                 cx.ch(name, &format!("resultant force {l}"), "N", Probe::Func(fid, total[k]));
             }
             cx.ch(name, "resultant force |F|", "N", Probe::Func(fid, norm(total)));
+        }
+        "fe_body_load" => {
+            let Ref::Set(s) = r else {
+                return Err(format!(
+                    "fe_body_load needs a 3D FE solid volume / all-nodes interface, not {}",
+                    describe(r)
+                ));
+            };
+            if s.scalar {
+                return Err("fe_body_load cannot act on a scalar-field part".into());
+            }
+            if s.elems.is_empty() {
+                return Err(format!(
+                    "{name}: {} contains no 3D solid elements (wire a Volume, Region, or All geometry interface of an fe_solid)",
+                    s.label
+                ));
+            }
+            let vol = cx
+                .fe_volumes
+                .iter()
+                .find(|v| match (s.mp, v.src) {
+                    (Some(m), NodeSrc::Mp(idx)) => cx.mp_solids.get(idx) == Some(&m),
+                    (None, NodeSrc::Global) => s.nodes.first().is_some_and(|n| v.nodes.contains(n)),
+                    _ => false,
+                })
+                .ok_or_else(|| format!("{name}: could not find solid volume elements for {}", s.label))?
+                .clone();
+            let bp = params::FeBodyLoadParams::try_read(p)?;
+            let fid = cx.func_live(
+                p.project,
+                comp.id,
+                name,
+                kind,
+                "fn",
+                "Body load scale",
+                "-",
+                0.0,
+                2.0,
+                false,
+                &bp.fn_spec,
+            )?;
+            let pos_map: HashMap<i32, [f64; 3]> = s.nodes.iter().copied().zip(s.pos.iter().copied()).collect();
+            let elem_set: HashSet<u32> = s.elems.iter().map(|&e| e as u32).collect();
+
+            enum BodyLaw<'a> {
+                Centrifugal {
+                    rho_omega2: f64,
+                    axis: [f64; 3],
+                    origin: [f64; 3],
+                },
+                Spatial {
+                    fx: Option<crate::expr::Node>,
+                    fy: Option<crate::expr::Node>,
+                    fz: Option<crate::expr::Node>,
+                    project: &'a crate::model::Project,
+                    case: usize,
+                },
+            }
+
+            let law = if bp.mode == "Centrifugal" {
+                let solid_comp = p
+                    .project
+                    .comp(vol.comp)
+                    .ok_or_else(|| format!("{name}: parent fe_solid component #{} not found", vol.comp))?;
+                let solid_p = P { comp: solid_comp, project: p.project, case: p.case };
+                let rho = crate::fe::params::FeSolidParams::try_read(&solid_p)?.rho;
+                if !(rho > 0.0 && rho.is_finite()) {
+                    return Err(format!("{name}: centrifugal load requires positive material density rho"));
+                }
+                let alen = norm(bp.axis);
+                if !(alen > 1e-12 && alen.is_finite()) {
+                    return Err(format!("{name}: centrifugal load requires a nonzero rotation axis"));
+                }
+                BodyLaw::Centrifugal {
+                    rho_omega2: rho * bp.omega * bp.omega,
+                    axis: scale(bp.axis, 1.0 / alen),
+                    origin: bp.origin,
+                }
+            } else {
+                let parse_opt = |txt: &str, lbl: &str| -> Result<Option<crate::expr::Node>, String> {
+                    let t = txt.trim();
+                    if t.is_empty() || t == "0" || t == "0.0" {
+                        return Ok(None);
+                    }
+                    let ast = crate::expr::parse(t)
+                        .map_err(|e| format!("{name}: {lbl} expression error: {}", e.msg))?;
+                    Ok(Some(ast))
+                };
+                BodyLaw::Spatial {
+                    fx: parse_opt(&bp.fx, "fx")?,
+                    fy: parse_opt(&bp.fy, "fy")?,
+                    fz: parse_opt(&bp.fz, "fz")?,
+                    project: p.project,
+                    case: p.case,
+                }
+            };
+
+            let eval_body_density = |xq: [f64; 3]| -> Result<[f64; 3], String> {
+                match &law {
+                    BodyLaw::Centrifugal { rho_omega2, axis, origin } => {
+                        let d = sub(xq, *origin);
+                        let proj = dot3(d, *axis);
+                        let r_perp = sub(d, scale(*axis, proj));
+                        Ok(scale(r_perp, *rho_omega2))
+                    }
+                    BodyLaw::Spatial { fx, fy, fz, project, case } => {
+                        let base = project.cases.lookup(*case);
+                        let r_cyl = (xq[0] * xq[0] + xq[1] * xq[1]).sqrt();
+                        let theta = xq[1].atan2(xq[0]);
+                        let lookup = |var: &str| -> Option<(f64, String)> {
+                            match var {
+                                "x" => Some((xq[0], "m".into())),
+                                "y" => Some((xq[1], "m".into())),
+                                "z" => Some((xq[2], "m".into())),
+                                "r" => Some((r_cyl, "m".into())),
+                                "theta" => Some((theta, "rad".into())),
+                                _ => base(var),
+                            }
+                        };
+                        let ctx = crate::expr::ExprContext {
+                            tables: &project.tables,
+                            materials: &project.materials,
+                        };
+                        let eval_one = |ast: &Option<crate::expr::Node>, lbl: &str| -> Result<f64, String> {
+                            let Some(node) = ast else { return Ok(0.0) };
+                            let a = crate::expr::analyze_with_ctx(node, &lookup, "N/m³", &ctx);
+                            if !a.unknown.is_empty() {
+                                return Err(format!(
+                                    "{name}: {lbl} references unknown variable(s): {}",
+                                    a.unknown.join(", ")
+                                ));
+                            }
+                            if a.strict && !a.problems.is_empty() {
+                                return Err(format!("{name}: {lbl} unit error: {}", a.problems[0]));
+                            }
+                            if a.strict && a.mismatch.is_some() {
+                                return Err(format!("{name}: {lbl} does not have unit N/m³"));
+                            }
+                            if !a.value.is_finite() {
+                                return Err(format!("{name}: {lbl} evaluated to non-finite value at {:?}", xq));
+                            }
+                            Ok(a.value)
+                        };
+                        Ok([eval_one(fx, "fx")?, eval_one(fy, "fy")?, eval_one(fz, "fz")?])
+                    }
+                }
+            };
+
+            let mut acc: HashMap<i32, [f64; 3]> = HashMap::new();
+            let mut total_force = [0.0; 3];
+            let mut total_vol = 0.0;
+            for k in 0..vol.vtk_types.len() {
+                if !elem_set.contains(&vol.elem_ids[k]) {
+                    continue;
+                }
+                let start = if k == 0 { 0 } else { vol.offsets[k - 1] as usize };
+                let end = vol.offsets[k] as usize;
+                let loc_nodes = &vol.conn[start..end];
+                let gids: Vec<i32> = loc_nodes.iter().map(|&li| vol.nodes[li as usize]).collect();
+                let mut pts = Vec::with_capacity(gids.len());
+                for &g in &gids {
+                    if let Some(&q) = pos_map.get(&g) {
+                        pts.push(q);
+                    } else {
+                        let q = cx.sim.node_get(g);
+                        pts.push([q[0], q[1], q[2]]);
+                    }
+                }
+                let elem_vol = integrate_solid_body_load(
+                    vol.vtk_types[k],
+                    &gids,
+                    &pts,
+                    &eval_body_density,
+                    &mut acc,
+                    &mut total_force,
+                )?;
+                total_vol += elem_vol;
+            }
+            let mut pairs: Vec<(i32, [f64; 3])> = acc.into_iter().collect();
+            pairs.sort_by_key(|x| x.0);
+            let node_ids: Vec<i32> = pairs.iter().map(|x| x.0).collect();
+            let forces: Vec<[f64; 3]> = pairs.iter().map(|x| x.1).collect();
+            match s.mp {
+                Some(m) => cx.sim.mp_nodal_force_add(m, &node_ids, &forces, fid)?,
+                None => cx.sim.fea_nodal_force_add(&node_ids, &forces, fid)?,
+            };
+            cx.ch(name, "applied load scale", "-", Probe::Func(fid, 1.0));
+            for (k, l) in ["x", "y", "z"].iter().enumerate() {
+                cx.ch(name, &format!("resultant force {l}"), "N", Probe::Func(fid, total_force[k]));
+            }
+            cx.ch(name, "resultant force |F|", "N", Probe::Func(fid, norm(total_force)));
+            cx.ch(name, "loaded volume", "m³", Probe::Value(total_vol));
+        }
+        "fe_elastic_support" => {
+            let Ref::Set(s) = r else {
+                return Err(format!(
+                    "fe_elastic_support needs an FE surface / node set connection area, not {}",
+                    describe(r)
+                ));
+            };
+            if s.scalar {
+                return Err("fe_elastic_support cannot act on a scalar-field part".into());
+            }
+            let ep = params::FeElasticSupportParams::try_read(p)?;
+            let k_in = [ep.kx, ep.ky, ep.kz];
+            if k_in.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                return Err(format!("{name}: elastic support stiffnesses kx, ky, kz must be finite and >= 0"));
+            }
+            let distributed = ep.mode.starts_with("Distributed");
+            let pos_map: HashMap<i32, [f64; 3]> = s.nodes.iter().copied().zip(s.pos.iter().copied()).collect();
+            let (node_areas, total_area) = positive_tributary_areas(&s.facets, &pos_map);
+            let (shares, k_tot): (Vec<(i32, f64)>, [f64; 3]) = if distributed {
+                if !(total_area > 0.0) {
+                    return Err(format!(
+                        "{name}: Distributed (per area) mode requires boundary faces on {}",
+                        s.label
+                    ));
+                }
+                let mut v: Vec<(i32, f64)> = node_areas.into_iter().collect();
+                v.sort_by_key(|x| x.0);
+                (v, scale(k_in, total_area))
+            } else if total_area > 0.0 {
+                let mut v: Vec<(i32, f64)> =
+                    node_areas.into_iter().map(|(n, a)| (n, a / total_area)).collect();
+                v.sort_by_key(|x| x.0);
+                (v, k_in)
+            } else {
+                let w = 1.0 / s.nodes.len().max(1) as f64;
+                (s.nodes.iter().map(|&n| (n, w)).collect(), k_in)
+            };
+            for &(n, w) in &shares {
+                let kn = scale(k_in, w);
+                if kn[0] == 0.0 && kn[1] == 0.0 && kn[2] == 0.0 {
+                    continue;
+                }
+                match s.mp {
+                    Some(m) => cx.sim.mp_nodal_spring_add(m, n, kn)?,
+                    None => cx.sim.fea_nodal_spring_add(n, kn)?,
+                }
+            }
+            cx.ch(name, "loaded area", "m²", Probe::Value(total_area));
+            for (k, ax) in ["kx", "ky", "kz"].iter().enumerate() {
+                cx.ch(name, &format!("total stiffness {ax}"), "N/m", Probe::Value(k_tot[k]));
+            }
+            // Exact total elastic foundation reaction force F_k = -sum_i k_{i,k} u_{i,k} = -K_tot[k] * u_bar_k
+            // where u_bar_k is the tributary-area-weighted mean displacement over the supported nodes.
+            let ref_nodes: Vec<i32> = shares.iter().map(|&(n, _)| n).collect();
+            let ref_pos: Vec<[f64; 3]> = ref_nodes
+                .iter()
+                .map(|n| pos_map.get(n).copied().unwrap_or([0.0; 3]))
+                .collect();
+            let ref_weights: Vec<f64> = shares.iter().map(|&(_, w)| w).collect();
+            let sr = Arc::new(SetRef { nodes: ref_nodes, mp: s.mp, reference: ref_pos, weights: ref_weights });
+            let mut fs = Vec::with_capacity(3);
+            for (k, lbl) in ["Fx", "Fy", "Fz"].iter().enumerate() {
+                let pr = Probe::Scaled(Arc::new(Probe::SetDisp(sr.clone(), k)), -k_tot[k]);
+                cx.ch(name, &format!("foundation force {lbl}"), "N", pr.clone());
+                fs.push(pr);
+            }
+            cx.ch(name, "foundation force |F|", "N", Probe::Norm(Arc::new(fs)));
         }
         "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source" | "heat_source_moving"
         | "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region" => {
@@ -1035,6 +1430,348 @@ fn facet_weights(n: usize) -> Vec<f64> {
         8 => vec![-1.0 / 12.0, -1.0 / 12.0, -1.0 / 12.0, -1.0 / 12.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
         _ => vec![1.0 / n.max(1) as f64; n],
     }
+}
+
+/// Strictly positive HRZ (Hinton–Rock–Zienkiewicz) tributary nodal face areas `A_i > 0` summing
+/// exactly to the total surface area `A_tot` across Tri3, Quad4, Tri6, and Quad8 facets.
+/// Used for grounded Winkler nodal springs so quadratic Tri6/Quad8 corner nodes never receive
+/// zero or negative stiffness.
+fn positive_tributary_areas(
+    facets: &[(Vec<i32>, [f64; 3])],
+    pos_map: &HashMap<i32, [f64; 3]>,
+) -> (HashMap<i32, f64>, f64) {
+    let mut acc: HashMap<i32, f64> = HashMap::new();
+    let mut total_area = 0.0;
+    for (nodes, a_vec) in facets {
+        let fa = norm(*a_vec);
+        if !(fa > 0.0) {
+            continue;
+        }
+        total_area += fa;
+        match nodes.len() {
+            3 => {
+                let w = fa / 3.0;
+                for &n in nodes {
+                    *acc.entry(n).or_insert(0.0) += w;
+                }
+            }
+            4 => {
+                if nodes.iter().all(|n| pos_map.contains_key(n)) {
+                    let pts: Vec<[f64; 3]> = nodes.iter().map(|n| pos_map[n]).collect();
+                    let na = crate::fe::curved_facet_nodal_areas(&pts);
+                    let mags: Vec<f64> = na.iter().map(|v| norm(*v)).collect();
+                    let msum: f64 = mags.iter().sum();
+                    if msum > 0.0 {
+                        for (&n, &m) in nodes.iter().zip(&mags) {
+                            *acc.entry(n).or_insert(0.0) += fa * (m / msum);
+                        }
+                        continue;
+                    }
+                }
+                let w = fa / 4.0;
+                for &n in nodes {
+                    *acc.entry(n).or_insert(0.0) += w;
+                }
+            }
+            6 => {
+                // HRZ positive lumping on Tri6: corner 1/11, mid-edge 8/33 (3/11 + 24/33 = 1).
+                let weights = [1.0 / 11.0, 1.0 / 11.0, 1.0 / 11.0, 8.0 / 33.0, 8.0 / 33.0, 8.0 / 33.0];
+                for (&n, &w) in nodes.iter().zip(&weights) {
+                    *acc.entry(n).or_insert(0.0) += fa * w;
+                }
+            }
+            8 => {
+                // HRZ positive lumping on Quad8: corner 3/76, mid-edge 16/76 (12/76 + 64/76 = 1).
+                let weights = [
+                    3.0 / 76.0,
+                    3.0 / 76.0,
+                    3.0 / 76.0,
+                    3.0 / 76.0,
+                    16.0 / 76.0,
+                    16.0 / 76.0,
+                    16.0 / 76.0,
+                    16.0 / 76.0,
+                ];
+                for (&n, &w) in nodes.iter().zip(&weights) {
+                    *acc.entry(n).or_insert(0.0) += fa * w;
+                }
+            }
+            n => {
+                let w = fa / n.max(1) as f64;
+                for &nd in nodes {
+                    *acc.entry(nd).or_insert(0.0) += w;
+                }
+            }
+        }
+    }
+    (acc, total_area)
+}
+
+/// 3x3 determinant of column vectors `[c0, c1, c2]`.
+fn det3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> f64 {
+    dot3(c0, cross(c1, c2))
+}
+
+/// Consistent Gauss-point integration of a volumetric body force density `b(x)` [N/m³]
+/// over one 3D solid element (VTK types: 10 = Tet4, 24 = Tet10, 12 = Hex8, 25 = Hex20):
+///
+///   f_a^e = \int_{\Omega_e} N_a(\xi) b(x(\xi)) |det J(\xi)| d\xi
+///
+/// Accumulates into `acc` and `total_force` and returns the integrated element volume [m³].
+fn integrate_solid_body_load(
+    vtk_type: u8,
+    gids: &[i32],
+    pts: &[[f64; 3]],
+    eval_b: &dyn Fn([f64; 3]) -> Result<[f64; 3], String>,
+    acc: &mut HashMap<i32, [f64; 3]>,
+    total_force: &mut [f64; 3],
+) -> Result<f64, String> {
+    let mut elem_vol = 0.0;
+    match vtk_type {
+        10 if pts.len() == 4 => {
+            // Tet4: 4-point degree-2 strictly positive Gauss rule (exact for linear b(x) * N_a).
+            const ALPHA: f64 = 0.5854101966249685; // (5 + 3*sqrt(5)) / 20
+            const BETA: f64 = 0.1381966011250105; // (5 - sqrt(5)) / 20
+            const QP: [[f64; 4]; 4] = [
+                [ALPHA, BETA, BETA, BETA],
+                [BETA, ALPHA, BETA, BETA],
+                [BETA, BETA, ALPHA, BETA],
+                [BETA, BETA, BETA, ALPHA],
+            ];
+            let j0 = sub(pts[1], pts[0]);
+            let j1 = sub(pts[2], pts[0]);
+            let j2 = sub(pts[3], pts[0]);
+            let det_j = det3(j0, j1, j2).abs();
+            for l in &QP {
+                let w = (1.0 / 24.0) * det_j;
+                elem_vol += w;
+                let mut xq = [0.0; 3];
+                for a in 0..4 {
+                    xq = add(xq, scale(pts[a], l[a]));
+                }
+                let b = eval_b(xq)?;
+                for a in 0..4 {
+                    let fa = scale(b, w * l[a]);
+                    let e = acc.entry(gids[a]).or_insert([0.0; 3]);
+                    *e = add(*e, fa);
+                    *total_force = add(*total_force, fa);
+                }
+            }
+        }
+        24 if pts.len() == 10 => {
+            // Tet10: 27-point (3x3x3) Duffy conical product rule using Gauss-Jacobi (2,0), (1,0), (0,0).
+            // Strictly positive weights, exact through degree 5 on curved quadratic tetrahedra.
+            const X2: [f64; 3] = [-0.8540119518537007, -0.3059924679232962, 0.41000441977699686];
+            const W2: [f64; 3] = [1.2570908885190928, 1.1699701540789285, 0.2396056240686456];
+            const X1: [f64; 3] = [-0.8228240809745921, -0.18106627111853055, 0.5753189235216941];
+            const W1: [f64; 3] = [0.803727654955838, 0.9169644254383447, 0.27930791960581647];
+            const X0: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834];
+            const W0: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+            for i in 0..3 {
+                let u = 0.5 * (1.0 + X2[i]);
+                for j in 0..3 {
+                    let v = (1.0 - u) * 0.5 * (1.0 + X1[j]);
+                    for k in 0..3 {
+                        let w_c = (1.0 - u - v) * 0.5 * (1.0 + X0[k]);
+                        let wt = (W2[i] / 8.0) * (W1[j] / 4.0) * (W0[k] / 2.0);
+                        let l0 = 1.0 - u - v - w_c;
+                        let (l1, l2, l3) = (u, v, w_c);
+                        let n = [
+                            l0 * (2.0 * l0 - 1.0),
+                            l1 * (2.0 * l1 - 1.0),
+                            l2 * (2.0 * l2 - 1.0),
+                            l3 * (2.0 * l3 - 1.0),
+                            4.0 * l0 * l1,
+                            4.0 * l1 * l2,
+                            4.0 * l2 * l0,
+                            4.0 * l0 * l3,
+                            4.0 * l1 * l3,
+                            4.0 * l2 * l3,
+                        ];
+                        // Derivatives dN/d(u, v, w) where dL0 = (-1, -1, -1).
+                        let dl0 = 4.0 * l0 - 1.0;
+                        let dn_du = [
+                            -dl0,
+                            4.0 * l1 - 1.0,
+                            0.0,
+                            0.0,
+                            4.0 * (l0 - l1),
+                            4.0 * l2,
+                            -4.0 * l2,
+                            -4.0 * l3,
+                            4.0 * l3,
+                            0.0,
+                        ];
+                        let dn_dv = [
+                            -dl0,
+                            0.0,
+                            4.0 * l2 - 1.0,
+                            0.0,
+                            -4.0 * l1,
+                            4.0 * l1,
+                            4.0 * (l0 - l2),
+                            -4.0 * l3,
+                            0.0,
+                            4.0 * l3,
+                        ];
+                        let dn_dw = [
+                            -dl0,
+                            0.0,
+                            0.0,
+                            4.0 * l3 - 1.0,
+                            -4.0 * l1,
+                            0.0,
+                            -4.0 * l2,
+                            4.0 * (l0 - l3),
+                            4.0 * l1,
+                            4.0 * l2,
+                        ];
+                        let (mut xq, mut ju, mut jv, mut jw) = ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]);
+                        for a in 0..10 {
+                            xq = add(xq, scale(pts[a], n[a]));
+                            ju = add(ju, scale(pts[a], dn_du[a]));
+                            jv = add(jv, scale(pts[a], dn_dv[a]));
+                            jw = add(jw, scale(pts[a], dn_dw[a]));
+                        }
+                        let wv = wt * det3(ju, jv, jw).abs();
+                        elem_vol += wv;
+                        let b = eval_b(xq)?;
+                        for a in 0..10 {
+                            let fa = scale(b, wv * n[a]);
+                            let e = acc.entry(gids[a]).or_insert([0.0; 3]);
+                            *e = add(*e, fa);
+                            *total_force = add(*total_force, fa);
+                        }
+                    }
+                }
+            }
+        }
+        12 if pts.len() == 8 => {
+            // Hex8: 2x2x2 Gauss-Legendre rule.
+            const G: [f64; 2] = [-0.5773502691896258, 0.5773502691896258];
+            const SX: [f64; 8] = [-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0];
+            const SY: [f64; 8] = [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0];
+            const SZ: [f64; 8] = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
+            for &xi in &G {
+                for &eta in &G {
+                    for &zeta in &G {
+                        let mut n = [0.0; 8];
+                        let (mut xq, mut j0, mut j1, mut j2) = ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]);
+                        for a in 0..8 {
+                            let fx = 1.0 + SX[a] * xi;
+                            let fy = 1.0 + SY[a] * eta;
+                            let fz = 1.0 + SZ[a] * zeta;
+                            n[a] = 0.125 * fx * fy * fz;
+                            let dxi = 0.125 * SX[a] * fy * fz;
+                            let deta = 0.125 * fx * SY[a] * fz;
+                            let dzeta = 0.125 * fx * fy * SZ[a];
+                            xq = add(xq, scale(pts[a], n[a]));
+                            j0 = add(j0, scale(pts[a], dxi));
+                            j1 = add(j1, scale(pts[a], deta));
+                            j2 = add(j2, scale(pts[a], dzeta));
+                        }
+                        let wv = det3(j0, j1, j2).abs();
+                        elem_vol += wv;
+                        let b = eval_b(xq)?;
+                        for a in 0..8 {
+                            let fa = scale(b, wv * n[a]);
+                            let e = acc.entry(gids[a]).or_insert([0.0; 3]);
+                            *e = add(*e, fa);
+                            *total_force = add(*total_force, fa);
+                        }
+                    }
+                }
+            }
+        }
+        25 if pts.len() == 20 => {
+            // Hex20: 3x3x3 Gauss-Legendre rule (exact through degree 5 per axis).
+            const G3: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834];
+            const W3: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+            // Corners 0..8, then mid-edges (01,12,23,30,45,56,67,74,04,15,26,37)
+            const COORD: [[f64; 3]; 20] = [
+                [-1.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0],
+                [1.0, 1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+                [1.0, -1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [-1.0, 1.0, 1.0],
+                [0.0, -1.0, -1.0],
+                [1.0, 0.0, -1.0],
+                [0.0, 1.0, -1.0],
+                [-1.0, 0.0, -1.0],
+                [0.0, -1.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [-1.0, 0.0, 1.0],
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ];
+            for ix in 0..3 {
+                let xi = G3[ix];
+                for iy in 0..3 {
+                    let eta = G3[iy];
+                    for iz in 0..3 {
+                        let zeta = G3[iz];
+                        let wt = W3[ix] * W3[iy] * W3[iz];
+                        let mut n = [0.0; 20];
+                        let (mut xq, mut j0, mut j1, mut j2) = ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]);
+                        for a in 0..20 {
+                            let [sx, sy, sz] = COORD[a];
+                            let (na, dxi, deta, dzeta) = if a < 8 {
+                                let fx = 1.0 + sx * xi;
+                                let fy = 1.0 + sy * eta;
+                                let fz = 1.0 + sz * zeta;
+                                let s = sx * xi + sy * eta + sz * zeta - 2.0;
+                                (
+                                    0.125 * fx * fy * fz * s,
+                                    0.125 * sx * fy * fz * (s + fx),
+                                    0.125 * fx * sy * fz * (s + fy),
+                                    0.125 * fx * fy * sz * (s + fz),
+                                )
+                            } else if sx == 0.0 {
+                                let fy = 1.0 + sy * eta;
+                                let fz = 1.0 + sz * zeta;
+                                let m = 1.0 - xi * xi;
+                                (0.25 * m * fy * fz, -0.5 * xi * fy * fz, 0.25 * m * sy * fz, 0.25 * m * fy * sz)
+                            } else if sy == 0.0 {
+                                let fx = 1.0 + sx * xi;
+                                let fz = 1.0 + sz * zeta;
+                                let m = 1.0 - eta * eta;
+                                (0.25 * fx * m * fz, 0.25 * sx * m * fz, -0.5 * eta * fx * fz, 0.25 * fx * m * sz)
+                            } else {
+                                let fx = 1.0 + sx * xi;
+                                let fy = 1.0 + sy * eta;
+                                let m = 1.0 - zeta * zeta;
+                                (0.25 * fx * fy * m, 0.25 * sx * fy * m, 0.25 * fx * sy * m, -0.5 * zeta * fx * fy)
+                            };
+                            n[a] = na;
+                            xq = add(xq, scale(pts[a], na));
+                            j0 = add(j0, scale(pts[a], dxi));
+                            j1 = add(j1, scale(pts[a], deta));
+                            j2 = add(j2, scale(pts[a], dzeta));
+                        }
+                        let wv = wt * det3(j0, j1, j2).abs();
+                        elem_vol += wv;
+                        let b = eval_b(xq)?;
+                        for a in 0..20 {
+                            let fa = scale(b, wv * n[a]);
+                            let e = acc.entry(gids[a]).or_insert([0.0; 3]);
+                            *e = add(*e, fa);
+                            *total_force = add(*total_force, fa);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(format!("fe_body_load does not support element VTK type {vtk_type} ({} nodes)", pts.len()));
+        }
+    }
+    Ok(elem_vol)
 }
 
 fn describe(r: &Ref) -> String {

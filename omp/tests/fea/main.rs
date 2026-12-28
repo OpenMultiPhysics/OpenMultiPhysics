@@ -1,15 +1,18 @@
 //! Finite elements (beams, shells, solids, modal, FEA contact and peridynamics) integration tests.
 
 mod arclength_snap_through_truss;
+mod body_loads_winkler_cyclic_and_static_contact;
 mod bolt_pretension_joint_diagram;
 mod buckling_euler_column;
 mod cms_stress_recovery_cantilever;
 #[path = "../common/mod.rs"]
 mod common;
+mod creep_nafems_r27_3d;
 #[path = "../common/component_support.rs"]
 mod support;
 mod options_fe_contact;
 mod options_fe_solid;
+mod signorini_and_per_dof_hyperelastic;
 
 mod am_lpbf_cantilever_compensation;
 mod ancf_hexa_3813_cantilever;
@@ -116,3 +119,7 @@ mod timoshenko_deep_beam;
 mod visual_mesh_line_radius;
 mod weld_birth_kernel_checks;
 mod weld_process_live_fe_handoff;
+mod cantilever_gravity_and_shaft_torque;
+mod harmonic_paving_stone_and_pipe_beam;
+mod plane_strain_cylinder_and_pinned_bar;
+mod ring_modal_and_offcenter_masses;

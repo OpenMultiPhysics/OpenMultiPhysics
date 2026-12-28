@@ -399,6 +399,7 @@ int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_
 // Initial translational velocity v3 [m/s] on unique nodes of an FE part or multiphysics solid.
 // Returns count of nodes updated, or -1 on error.
 int omp_part_init_vel(OmpSys* s, int part, const double v3[3]);
+int omp_fea_init_vel(OmpSys* s, int part, const double v3[3]);
 int omp_mp_init_vel(OmpSys* s, int solid, const double v3[3]);
 // Consistent centrifugal body load F_i = load_scale * fn(t) * omega^2 * sum_j M_ij * (I - u u^T) * (x_j - origin)
 // about axis3 through origin3 [m] at angular speed omega [rad/s] (fn < 0 => constant 1).
@@ -439,6 +440,23 @@ int omp_node_attach(OmpSys* s, int node, int body);
 int omp_node_weld(OmpSys* s, int a, int b);
 // Nodal force f * fn(t), accumulated with other loads on the same node.
 int omp_node_load(OmpSys* s, int node, const double f[3], int fn);
+// Batched consistent nodal forces on standard FEA nodes: f_i(t) = forces3[3*i..3*i+3] * load_scale * fn(t).
+// Registers a single time-load callback for all n nodes (works in Static, Modal pre-stress, Frequency, and Transient).
+int omp_fea_nodal_force_add(OmpSys* s, const int* nodes, const double* forces3, int n, int fn);
+// Grounded 3-axis linear nodal spring on an FEA node (ChLoadCustom with exact analytical diagonal tangent
+// Jacobian K = diag(kx, ky, kz)): Q = -diag(kx, ky, kz) * (x - x0). Works in Static, Modal, Frequency, Transient.
+int omp_fea_nodal_spring_add(OmpSys* s, int node_id, double kx, double ky, double kz);
+// Oblique planar roller 1-DOF linear constraint on an FEA node: n_hat . (x - x0) = 0, leaving in-plane
+// displacement free. Returns item id (>= 0) for reaction readout, or -1 on error.
+int omp_fea_node_plane_roller_add(OmpSys* s, int node, const double normal[3]);
+// Cyclic symmetry 3-DOF linear constraint tying slave_node to master_node via 3x3 row-major rotation rot9:
+// (x_slave - x0_slave) - R * (x_master - x0_master) = 0, exact Jacobian Cq = [-R, +I].
+// Returns item id (>= 0) for reaction readout, or -1 on error.
+int omp_fea_node_cyclic_tie_add(OmpSys* s, int master_node, int slave_node, const double rot9[9]);
+// Per-axis prescribed displacement on standard FEA nodes: mask_xyz bits 1=ux, 2=uy, 4=uz; imposes
+// (x_node[a] - x0_node[a]) = load_scale * fn_a(t) on checked axes only (fn < 0 => constant 0).
+// Returns item id (>= 0) for grouped reaction force readout, or -1 on error.
+int omp_fea_nodes_disp_mask(OmpSys* s, const int* nodes, int n, int mask_xyz, int fn_x, int fn_y, int fn_z);
 // Follower pressure over deformed FE surface triangles (ChLoadCustomMultiple with analytical load-stiffness
 // Jacobian): f_a = (1/6) * p_scale * load_scale * fn(t) * (x1 - x0) x (x2 - x0) for a = 0,1,2.
 // tri_nodes holds 3 * n_tris node indices. Pass p_scale = -p when triangle winding points outward.
@@ -482,6 +500,35 @@ int omp_mp_nodes_bc(OmpSys* s, int solid, const int* nodes, int n, int type, dou
 // Per-axis displacement roller BC on multiphysics solid nodes: mask_xyz bits 1=ux, 2=uy, 4=uz.
 // Uses fast SetFixed(true) when (mask_xyz & 7) == 7, otherwise bilateral linear constraints.
 int omp_mp_nodes_bc_mask(OmpSys* s, int solid, const int* nodes, int n, int mask_xyz);
+// Per-axis prescribed displacement on multiphysics solid nodes: mask_xyz bits 1=ux, 2=uy, 4=uz; imposes
+// (x_node[a] - x0_node[a]) = load_scale * fn_a(t) on checked axes only, leaving unchecked transverse axes free
+// for Poisson/incompressible contraction (fn < 0 => constant 0). Returns item id (>= 0) or -1 on error.
+int omp_mp_nodes_disp_mask(OmpSys* s, int solid, const int* nodes, int n, int mask_xyz, int fn_x, int fn_y, int fn_z);
+// Batched consistent nodal forces on multiphysics solid nodes: f_i(t) = forces3[3*i..3*i+3] * load_scale * fn(t).
+int omp_mp_nodal_force_add(OmpSys* s, int solid, const int* nodes, const double* forces3, int n, int fn);
+// Grounded 3-axis linear nodal spring on a multiphysics solid node (ChLoadCustom with exact analytical
+// diagonal tangent Jacobian K = diag(kx, ky, kz)). Works in Static, Modal, Frequency, and Transient.
+int omp_mp_nodal_spring_add(OmpSys* s, int solid, int node_id, double kx, double ky, double kz);
+// Oblique planar roller 1-DOF linear constraint on a multiphysics solid node: n_hat . (x - x0) = 0.
+// Returns item id (>= 0) for reaction readout, or -1 on error.
+int omp_mp_node_plane_roller_add(OmpSys* s, int solid, int node, const double normal[3]);
+// Cyclic symmetry 3-DOF linear constraint tying multiphysics slave_node to master_node via 3x3 row-major rot9:
+// (x_slave - x0_slave) - R * (x_master - x0_master) = 0, exact Jacobian Cq = [-R, +I].
+// Returns item id (>= 0) for reaction readout, or -1 on error.
+int omp_mp_node_cyclic_tie_add(OmpSys* s, int master_solid, int master_node, int slave_solid, int slave_node,
+                               const double rot9[9]);
+// Viscoplastic power-law creep material (ChMaterial3DStressCreep) on a multiphysics deformation solid:
+// law: 0 = Norton (eps_c_dot = A*q^N), 1 = TimeHardening (A*q^N*t^M), 2 = StrainHardening.
+// Automatically advances SetStepEndTime(t_end) before each step via OmpSys::prestep.
+int omp_mp_creep_add(OmpSys* s, int solid, double rho, double young, double poisson, double A, double N, double M,
+                     int law);
+// Per-element mean accumulated equivalent creep strain for a ChMaterial3DStressCreep solid (returns 0 if not creep).
+int omp_mp_creep_strain(OmpSys* s, int solid, double* out, int max);
+// Maximum accumulated equivalent creep strain across all material points of a ChMaterial3DStressCreep solid.
+int omp_mp_creep_strain_max(OmpSys* s, int solid, double* out_max_eq);
+// Three-term polynomial Signorini / unconstrained Mooney-Rivlin hyperelastic material (ChMaterial3DStressSignorini):
+// W = C10*(I1_bar - 3) + C01*(I2_bar - 3) + C20*(I1_bar - 3)^2 + 0.5*kappa*(J - 1)^2; any real signs of C10, C01, C20 allowed.
+int omp_mp_signorini_add(OmpSys* s, int solid, double rho, double c10, double c01, double c20, double kappa);
 // Tie displacement of slave_node (in slave_solid) to weighted combination of master_nodes (in master_solid):
 // (x_slave - x_slave_0) - sum_k weights[k] * (x_master_k - x_master_k_0) = 0.
 // If weights is NULL, equal weights 1/nw are used. Returns item id (>= 0) or -1 on error.

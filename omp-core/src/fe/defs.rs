@@ -158,6 +158,41 @@ pub fn specific_help(kind: &str, key: &str) -> Option<&'static str> {
         ("fe_solid", "cap_hardening") => {
             "Cap hardening: hydrostatic compression strength p_b [Pa] versus the plastic volumetric compaction α, as 'α:p_b' pairs (commas or lines, α increasing, p_b non-decreasing, at least two pairs). The element's hardening distance is a = (p_b + p_t)/(1 + β) with the cone apex pressure p_t = ξ c / η."
         }
+        ("fe_solid", "vel") => {
+            "Initial translational velocity [vx, vy, vz] [m/s] applied to every node of the solid part at t = 0."
+        }
+        ("fe_solid", "c20") => {
+            "Quadratic first-invariant Signorini hyperelastic coefficient C20 [Pa] in W = C10·(Ī_1 − 3) + C01·(Ī_2 − 3) + C20·(Ī_1 − 3)² + ½κ(J − 1)² (any real sign allowed)."
+        }
+        ("fe_solid", "creep_law") => {
+            "Viscoplastic power-law creep formulation: Norton secondary creep (ε̇_c = A·q^N), Bailey-Norton Time-hardening (ε̇_c = A·q^N·t^M, M > −1), or Strain-hardening."
+        }
+        ("fe_solid", "creep_a") => "Creep pre-factor A ≥ 0 [Pa^-N/s] (or [Pa^-N/s^(M+1)] for Time-hardening).",
+        ("fe_solid", "creep_n") => "Power-law equivalent stress exponent N > 0.",
+        ("fe_solid", "creep_m") => "Bailey-Norton primary creep time/strain exponent M > −1.",
+        ("fe_body_load", "mode") => {
+            "Body force mode: 'Centrifugal' applies consistent rotational inertia f(x) = ρ·ω²·r_⊥ about the axis through origin; 'Volume force' integrates spatial expressions fx(x,y,z,r,theta), fy, fz [N/m³] over element Gauss points."
+        }
+        ("fe_body_load", "omega") => "Angular speed ω [rad/s] for centrifugal body force density f(x) = ρ·ω²·r_⊥.",
+        ("fe_body_load", "axis") => "Rotation axis direction [ax, ay, az] (normalized automatically) for centrifugal loading.",
+        ("fe_body_load", "origin") => "Point [x0, y0, z0] [m] on the rotation axis for centrifugal loading.",
+        ("fe_body_load", "fx" | "fy" | "fz") => {
+            "Spatial volume force density component [N/m³] evaluated at element Gauss points with coordinates x, y, z [m], cylindrical radius r = √(x² + y²) [m], azimuth theta = atan2(y, x) [rad], and case parameters."
+        }
+        ("fe_elastic_support", "mode") => {
+            "'Total stiffness' distributes kx, ky, kz [N/m] proportionally by positive tributary face area across selected surface nodes; 'Distributed (per area)' multiplies Winkler modulus kx, ky, kz [N/m³] by each node's tributary face area."
+        }
+        ("fe_elastic_support", "kx" | "ky" | "kz") => {
+            "Grounded translational spring stiffness along the global axis: total stiffness [N/m] in 'Total stiffness' mode, or Winkler foundation modulus per unit area [N/m³] in 'Distributed (per area)' mode. Contributes exact diagonal tangent stiffness to Static, Modal, Frequency, and Transient solves."
+        }
+        ("fe_cyclic_tie", "angle_deg") => {
+            "Sector rotation angle θ [deg] mapping the master face onto the slave face about 'axis' through 'origin' via Rodrigues rotation R(axis, θ): enforces u_slave = R · u_master."
+        }
+        ("fe_cyclic_tie", "axis") => "Cyclic symmetry rotation axis direction [ax, ay, az] (normalized automatically).",
+        ("fe_cyclic_tie", "origin") => "Point [x0, y0, z0] [m] lying on the cyclic symmetry axis.",
+        ("fe_cyclic_tie", "tol") => {
+            "Maximum matching distance [m] between rotated master node coordinates R·(x_m − x_0) + x_0 and slave face nodes."
+        }
         _ => return None,
     })
 }
@@ -173,6 +208,15 @@ pub fn channel_notes(kind: &str) -> Option<&'static str> {
         }
         "fe_rbe3" => {
             "Distributing (RBE3) coupling: the reference body follows the mean motion of the nodes of the wired face, which stays free to deform. Needs translational FE nodes (corotational / ANCF solids). Channels: reaction forces and moments on the reference body."
+        }
+        "fe_body_load" => {
+            "Consistent volumetric body force on an FE Solid part (Tet4, Tet10, Hex8, Hex20, and multiphysics Tet4/Hex8): 'Centrifugal' applies f(x) = ρ·ω²·r_⊥ about an arbitrary axis/origin, and 'Volume force' integrates spatial expressions fx, fy, fz [N/m³] (variables x, y, z, r, theta) over element Gauss points. Works in Static, Modal pre-stress, Frequency, and Transient studies. Channels: applied load scale, resultant force x/y/z/|F|, loaded volume."
+        }
+        "fe_elastic_support" => {
+            "Grounded 3-axis Winkler elastic foundation on FE surface faces (isotropic or orthotropic kx, ky, kz, in total [N/m] or per-area [N/m³] mode). Assembles exact analytical diagonal tangent stiffness into Static, Modal, Frequency, and Transient solves. Channels: loaded area, total stiffness kx/ky/kz, foundation force Fx/Fy/Fz/|F|."
+        }
+        "fe_cyclic_tie" => {
+            "3D cyclic symmetry tie connecting matching sector faces ('master', 'slave') separated by rotation 'angle_deg' about 'axis' through 'origin'. Matches nodes by rotating master coordinates and enforces exact 3-DOF linear constraint u_slave = R · u_master (and radial pin on shared centerline nodes) across Static, Modal, Frequency, and Transient solves. Channels: tied node pairs, reaction Fx/Fy/Fz/|F|."
         }
         _ => return None,
     })

@@ -78,7 +78,9 @@
 #include "chrono/fea/multiphysics/ChLoaderHeatFlux.h"
 #include "chrono/fea/multiphysics/ChLoaderHeatRadiation.h"
 #include "chrono/fea/multiphysics/ChLoaderHeatVolumetricSource.h"
+#include "chrono/fea/multiphysics/ChMaterial3DStressCreep.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressNeoHookean.h"
+#include "chrono/fea/multiphysics/ChMaterial3DStressSignorini.h"
 #include "chrono/fea/multiphysics/ChMaterial3DStressStVenant.h"
 #include "chrono/fea/multiphysics/ChMaterial3DThermalLinear.h"
 #include "chrono/physics/ChContactContainer.h"
@@ -5503,6 +5505,21 @@ int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_
                 elem_corner_nodes[ei].push_back(it->second);
                 node_elems[(size_t)it->second].push_back((int)ei);
             }
+        }
+
+        std::vector<uint8_t> is_boundary;
+        MarkBoundaryFromFaces(elem_corner_nodes, corner_arity, elem_all_nodes, (size_t)n_total, is_boundary);
+        bool any_interior = false;
+        for (uint8_t b : is_boundary) {
+            if (!b) {
+                any_interior = true;
+                break;
+            }
+        }
+
+        for (size_t ei = 0; ei < ms.elems.size(); ++ei) {
+            auto& el = ms.elems[ei];
+            const unsigned int nn = el->GetNumNodes();
             if (!ready || (!m_td && !m_d))
                 continue;
             ChVectorDynamic<> Fi;
@@ -5531,7 +5548,15 @@ int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_
                 }
                 return false;
             };
+            // For trilinear Hex8 meshes with interior nodes, collapse the 2x2x2 Gauss points to
+            // their volume-weighted element centroid (Barlow 1976 superconvergent point) so
+            // intra-element thermoelastic/bending sawtooth does not bias linear SPR extrapolation.
+            // All-boundary thin plates keep the 8 Gauss points to preserve through-thickness gradients.
+            const bool barlow_hex8 = (ms.etype == 1 && nq == 8 && any_interior);
             const int s0 = (int)samples.size();
+            ChVector3d x_sum(0, 0, 0);
+            std::array<double, 6> sig_sum{0, 0, 0, 0, 0, 0};
+            double w_sum = 0.0;
             for (int q = 0; q < nq; ++q) {
                 ChMatrix33d F;
                 ChStressTensor<> S_pk2;
@@ -5553,7 +5578,22 @@ int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_
                     if (it != nidx.end())
                         xq += N(k) * coords[(size_t)it->second];
                 }
-                samples.push_back({xq, Mat33ToVoigt(sig), std::max(w * detJ, 1e-18)});
+                const auto sv = Mat33ToVoigt(sig);
+                const double wq = std::max(w * detJ, 1e-18);
+                if (barlow_hex8) {
+                    x_sum += wq * xq;
+                    for (int c = 0; c < 6; ++c)
+                        sig_sum[(size_t)c] += wq * sv[(size_t)c];
+                    w_sum += wq;
+                } else {
+                    samples.push_back({xq, sv, wq});
+                }
+            }
+            if (barlow_hex8 && w_sum > 0.0) {
+                const double inv_w = 1.0 / w_sum;
+                for (int c = 0; c < 6; ++c)
+                    sig_sum[(size_t)c] *= inv_w;
+                samples.push_back({x_sum * inv_w, sig_sum, w_sum});
             }
             const int s1 = (int)samples.size();
             for (int nid : elem_all_nodes[ei])
@@ -5561,8 +5601,6 @@ int omp_mp_nodal_stresses(OmpSys* s, int solid, double* out_voigt6, double* out_
                     node_samples[(size_t)nid].push_back(si);
         }
 
-        std::vector<uint8_t> is_boundary;
-        MarkBoundaryFromFaces(elem_corner_nodes, corner_arity, elem_all_nodes, (size_t)n_total, is_boundary);
         const auto nodal =
             ready ? SolveSprRecovery(coords, samples, node_samples, node_elems, elem_all_nodes, is_boundary)
                   : std::vector<std::array<double, 6>>((size_t)n_total, {0, 0, 0, 0, 0, 0});
@@ -6007,6 +6045,1485 @@ int omp_mp_centrifugal_load(OmpSys* s,
             d.SetLoad(d.GetLoad() + r_perp * (sc * e.mij));
         }
     });
+    return 0;
+    OMP_CATCH(-1)
+}
+
+}  // extern "C"
+
+namespace {
+
+// Grounded 3-axis linear nodal spring (Winkler elastic foundation) with exact analytical
+// diagonal tangent stiffness Jacobian K = diag(kx, ky, kz) on any translational ChLoadable
+// (ChNodeFEAxyz, ChNodeFEAxyzrot, or OmpMpNodeLoadable):
+//   Q(x) = -diag(kx, ky, kz) * (x - x0)
+//   K    = -dQ/dx = diag(kx, ky, kz),  R = 0,  M = 0
+// Works identically in Static, Modal, Frequency Response, and Transient analyses.
+class OmpLoadNodalSpring : public ChLoadCustom {
+  public:
+    OmpLoadNodalSpring(std::shared_ptr<ChLoadable> ld, const ChVector3d& x0, const ChVector3d& k)
+        : ChLoadCustom(std::move(ld)), m_x0(x0), m_k(k) {
+        m_n_pos = loadable->GetLoadableNumCoordsPosLevel();
+        m_n_vel = loadable->GetLoadableNumCoordsVelLevel();
+    }
+
+    virtual OmpLoadNodalSpring* Clone() const override { return new OmpLoadNodalSpring(*this); }
+
+    virtual bool IsStiff() override { return true; }
+
+    ChVector3d ReadPos(ChState* state_x) const {
+        if (state_x) {
+            return ChVector3d((*state_x)(0), (*state_x)(1), (*state_x)(2));
+        }
+        ChState x(m_n_pos, nullptr);
+        loadable->LoadableGetStateBlockPosLevel(0, x);
+        return ChVector3d(x(0), x(1), x(2));
+    }
+
+    virtual void ComputeQ(ChState* state_x, ChStateDelta* /*state_w*/) override {
+        const ChVector3d u = ReadPos(state_x) - m_x0;
+        load_Q.setZero();
+        load_Q(0) = -m_k.x() * u.x();
+        load_Q(1) = -m_k.y() * u.y();
+        load_Q(2) = -m_k.z() * u.z();
+    }
+
+    virtual void ComputeJacobian(ChState* state_x, ChStateDelta* /*state_w*/) override {
+        ComputeQ(state_x, nullptr);
+        if (!m_jacobians)
+            return;
+        m_jacobians->K.setZero(m_n_vel, m_n_vel);
+        m_jacobians->R.setZero(m_n_vel, m_n_vel);
+        m_jacobians->M.setZero(m_n_vel, m_n_vel);
+        m_jacobians->K(0, 0) = m_k.x();
+        m_jacobians->K(1, 1) = m_k.y();
+        m_jacobians->K(2, 2) = m_k.z();
+    }
+
+  private:
+    ChVector3d m_x0;
+    ChVector3d m_k;
+    int m_n_pos = 3;
+    int m_n_vel = 3;
+};
+
+// Oblique planar roller 1-DOF linear bilateral constraint on a standard FEA node:
+//   C(x) = n_hat . (x - x0) = 0,   C_q = [n_hat_x, n_hat_y, n_hat_z, (0..)]
+// Leaves the two in-plane displacement DOFs completely unconstrained.
+class OmpFeaPlaneRoller : public ChLinkBase {
+  public:
+    OmpFeaPlaneRoller() : m_n(0, 0, 1), m_x0(VNULL), m_react(0.0) {}
+    OmpFeaPlaneRoller(const OmpFeaPlaneRoller& other)
+        : ChLinkBase(other),
+          m_xyz(other.m_xyz),
+          m_rot(other.m_rot),
+          m_n(other.m_n),
+          m_x0(other.m_x0),
+          m_constraint(other.m_constraint),
+          m_react(other.m_react) {}
+    OmpFeaPlaneRoller* Clone() const override { return new OmpFeaPlaneRoller(*this); }
+
+    void Initialize(std::shared_ptr<ChNodeFEAbase> node, const ChVector3d& normal) {
+        ChVector3d nh = normal;
+        if (!(nh.Length2() > 1e-24))
+            throw std::runtime_error("planar roller requires a nonzero normal vector");
+        nh.Normalize();
+        m_n = nh;
+        ChVariables* vp = nullptr;
+        if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(node)) {
+            m_xyz = nx;
+            m_x0 = nx->GetPos();
+            vp = &nx->Variables();
+        } else if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node)) {
+            m_rot = nr;
+            m_x0 = nr->GetPos();
+            vp = &nr->Variables();
+        } else {
+            throw std::runtime_error("planar roller requires a translational FEA node");
+        }
+        std::vector<ChVariables*> vars = {vp};
+        m_constraint.SetVariables(vars);
+        LoadConstraintJacobians();
+    }
+
+    ChVector3d NodePos() const { return m_xyz ? m_xyz->GetPos() : m_rot->GetPos(); }
+
+    unsigned int GetNumAffectedCoords() override { return m_rot ? 6u : 3u; }
+    unsigned int GetNumConstraintsBilateral() override { return 1; }
+
+    double ViolationScalar() const { return m_n.Dot(NodePos() - m_x0); }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorN<double, 1> c;
+        c(0) = ViolationScalar();
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override { L(off_L) = m_react; }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override { m_react = L(off_L); }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        m_constraint.AddJacobianTransposedTimesScalarInto(R, L(off_L) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        double cres = ViolationScalar() * c;
+        if (do_clamp)
+            cres = std::min(std::max(cres, -recovery_clamp), recovery_clamp);
+        Qc(off_L) += cres;
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        m_constraint.SetLagrangeMultiplier(L(off_L));
+        m_constraint.SetRightHandSide(Qc(off_L));
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        L(off_L) = m_constraint.GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        descriptor.InsertConstraint(&m_constraint);
+    }
+    void ConstraintsBiReset() override { m_constraint.SetRightHandSide(0.0); }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        double res = ViolationScalar() * factor;
+        if (do_clamp)
+            res = std::min(std::max(res, -recovery_clamp), recovery_clamp);
+        m_constraint.SetRightHandSide(m_constraint.GetRightHandSide() + res);
+    }
+    void ConstraintsBiLoad_Ct(double) override {}
+    void LoadConstraintJacobians() override {
+        m_constraint.Get_Cq_N(0).setZero();
+        m_constraint.Get_Cq_N(0)(0) = m_n.x();
+        m_constraint.Get_Cq_N(0)(1) = m_n.y();
+        m_constraint.Get_Cq_N(0)(2) = m_n.z();
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        m_react = m_constraint.GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override { return {m_n * m_react, VNULL}; }
+    ChWrenchd GetReaction2() const override { return {-m_n * m_react, VNULL}; }
+
+    std::shared_ptr<ChNodeFEAxyz> m_xyz;
+    std::shared_ptr<ChNodeFEAxyzrot> m_rot;
+    ChVector3d m_n;
+    ChVector3d m_x0;
+    ChConstraintNgeneric m_constraint;
+    double m_react;
+};
+
+// Oblique planar roller 1-DOF linear bilateral constraint on a multiphysics displacement node:
+//   C(x) = n_hat . (x - x0) = 0,   C_q = [n_hat_x, n_hat_y, n_hat_z]
+class OmpMpPlaneRoller : public ChLinkBase {
+  public:
+    OmpMpPlaneRoller() : m_n(0, 0, 1), m_x0(VNULL), m_react(0.0) {}
+    OmpMpPlaneRoller(const OmpMpPlaneRoller& other)
+        : ChLinkBase(other),
+          m_node(other.m_node),
+          m_df(other.m_df),
+          m_n(other.m_n),
+          m_x0(other.m_x0),
+          m_constraint(other.m_constraint),
+          m_react(other.m_react) {}
+    OmpMpPlaneRoller* Clone() const override { return new OmpMpPlaneRoller(*this); }
+
+    void Initialize(std::shared_ptr<ChNodeFEAfieldXYZ> node,
+                    std::shared_ptr<ChFieldDisplacement3D> df,
+                    const ChVector3d& normal) {
+        if (!node || !df)
+            throw std::runtime_error("multiphysics planar roller requires a displacement node");
+        ChVector3d nh = normal;
+        if (!(nh.Length2() > 1e-24))
+            throw std::runtime_error("planar roller requires a nonzero normal vector");
+        nh.Normalize();
+        m_node = std::move(node);
+        m_df = std::move(df);
+        m_n = nh;
+        m_x0 = m_df->NodeData(m_node).GetPos();
+        std::vector<ChVariables*> vars = {&m_df->NodeData(m_node).GetVariable()};
+        m_constraint.SetVariables(vars);
+        LoadConstraintJacobians();
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3u; }
+    unsigned int GetNumConstraintsBilateral() override { return 1; }
+
+    double ViolationScalar() const { return m_n.Dot(m_df->NodeData(m_node).GetPos() - m_x0); }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorN<double, 1> c;
+        c(0) = ViolationScalar();
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override { L(off_L) = m_react; }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override { m_react = L(off_L); }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        m_constraint.AddJacobianTransposedTimesScalarInto(R, L(off_L) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        double cres = ViolationScalar() * c;
+        if (do_clamp)
+            cres = std::min(std::max(cres, -recovery_clamp), recovery_clamp);
+        Qc(off_L) += cres;
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        m_constraint.SetLagrangeMultiplier(L(off_L));
+        m_constraint.SetRightHandSide(Qc(off_L));
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        L(off_L) = m_constraint.GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        descriptor.InsertConstraint(&m_constraint);
+    }
+    void ConstraintsBiReset() override { m_constraint.SetRightHandSide(0.0); }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        double res = ViolationScalar() * factor;
+        if (do_clamp)
+            res = std::min(std::max(res, -recovery_clamp), recovery_clamp);
+        m_constraint.SetRightHandSide(m_constraint.GetRightHandSide() + res);
+    }
+    void ConstraintsBiLoad_Ct(double) override {}
+    void LoadConstraintJacobians() override {
+        m_constraint.Get_Cq_N(0).setZero();
+        m_constraint.Get_Cq_N(0)(0) = m_n.x();
+        m_constraint.Get_Cq_N(0)(1) = m_n.y();
+        m_constraint.Get_Cq_N(0)(2) = m_n.z();
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        m_react = m_constraint.GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override { return {m_n * m_react, VNULL}; }
+    ChWrenchd GetReaction2() const override { return {-m_n * m_react, VNULL}; }
+
+    std::shared_ptr<ChNodeFEAfieldXYZ> m_node;
+    std::shared_ptr<ChFieldDisplacement3D> m_df;
+    ChVector3d m_n;
+    ChVector3d m_x0;
+    ChConstraintNgeneric m_constraint;
+    double m_react;
+};
+
+// 3-DOF linear cyclic symmetry constraint between a master node and a distinct slave node:
+//   C(x_m, x_s) = (x_s - x0_s) - R * (x_m - x0_m) = 0,   C_q = [-R, +I]
+// Exact constant Jacobian works identically in Static, Modal, Frequency, and Transient solves.
+class OmpFeaCyclicTie : public ChLinkBase {
+  public:
+    OmpFeaCyclicTie() : m_xm0(VNULL), m_xs0(VNULL), m_react(VNULL) { m_R.setIdentity(); }
+    OmpFeaCyclicTie(const OmpFeaCyclicTie& other)
+        : ChLinkBase(other),
+          m_m_xyz(other.m_m_xyz),
+          m_m_rot(other.m_m_rot),
+          m_s_xyz(other.m_s_xyz),
+          m_s_rot(other.m_s_rot),
+          m_xm0(other.m_xm0),
+          m_xs0(other.m_xs0),
+          m_R(other.m_R),
+          m_react(other.m_react) {
+        for (int a = 0; a < 3; ++a)
+            m_c[a] = other.m_c[a];
+    }
+    OmpFeaCyclicTie* Clone() const override { return new OmpFeaCyclicTie(*this); }
+
+    void Initialize(std::shared_ptr<ChNodeFEAbase> master,
+                    std::shared_ptr<ChNodeFEAbase> slave,
+                    const double rot9[9]) {
+        if (!master || !slave || master.get() == slave.get())
+            throw std::runtime_error("cyclic tie requires two distinct translational FEA nodes");
+        ChVariables* vm = nullptr;
+        ChVariables* vs = nullptr;
+        if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(master)) {
+            m_m_xyz = nx;
+            m_xm0 = nx->GetPos();
+            vm = &nx->Variables();
+        } else if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(master)) {
+            m_m_rot = nr;
+            m_xm0 = nr->GetPos();
+            vm = &nr->Variables();
+        } else {
+            throw std::runtime_error("cyclic tie master node has no translational DOFs");
+        }
+        if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(slave)) {
+            m_s_xyz = nx;
+            m_xs0 = nx->GetPos();
+            vs = &nx->Variables();
+        } else if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(slave)) {
+            m_s_rot = nr;
+            m_xs0 = nr->GetPos();
+            vs = &nr->Variables();
+        } else {
+            throw std::runtime_error("cyclic tie slave node has no translational DOFs");
+        }
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                m_R(r, c) = rot9[3 * r + c];
+        for (int a = 0; a < 3; ++a)
+            m_c[a].SetVariables(vm, vs);
+        LoadConstraintJacobians();
+    }
+
+    ChVector3d MasterPos() const { return m_m_xyz ? m_m_xyz->GetPos() : m_m_rot->GetPos(); }
+    ChVector3d SlavePos() const { return m_s_xyz ? m_s_xyz->GetPos() : m_s_rot->GetPos(); }
+
+    unsigned int GetNumAffectedCoords() override { return (m_m_rot ? 6u : 3u) + (m_s_rot ? 6u : 3u); }
+    unsigned int GetNumConstraintsBilateral() override { return 3; }
+
+    ChVector3d ViolationVec() const {
+        const Eigen::Vector3d um = (MasterPos() - m_xm0).eigen();
+        const Eigen::Vector3d us = (SlavePos() - m_xs0).eigen();
+        const Eigen::Vector3d r = us - m_R * um;
+        return ChVector3d(r(0), r(1), r(2));
+    }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorN<double, 3> c;
+        const ChVector3d r = ViolationVec();
+        c << r.x(), r.y(), r.z();
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        L.segment(off_L, 3) = m_react.eigen();
+    }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        m_react = L.segment(off_L, 3);
+    }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            m_c[a].AddJacobianTransposedTimesScalarInto(R, L(off_L + a) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        ChVector3d r = ViolationVec() * c;
+        for (int a = 0; a < 3; ++a) {
+            if (do_clamp)
+                r[a] = std::min(std::max(r[a], -recovery_clamp), recovery_clamp);
+            Qc(off_L + a) += r[a];
+        }
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a) {
+            m_c[a].SetLagrangeMultiplier(L(off_L + a));
+            m_c[a].SetRightHandSide(Qc(off_L + a));
+        }
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            L(off_L + a) = m_c[a].GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            descriptor.InsertConstraint(&m_c[a]);
+    }
+    void ConstraintsBiReset() override {
+        for (int a = 0; a < 3; ++a)
+            m_c[a].SetRightHandSide(0.0);
+    }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        ChVector3d r = ViolationVec() * factor;
+        for (int a = 0; a < 3; ++a) {
+            if (do_clamp)
+                r[a] = std::min(std::max(r[a], -recovery_clamp), recovery_clamp);
+            m_c[a].SetRightHandSide(m_c[a].GetRightHandSide() + r[a]);
+        }
+    }
+    void ConstraintsBiLoad_Ct(double) override {}
+    void LoadConstraintJacobians() override {
+        for (int a = 0; a < 3; ++a) {
+            m_c[a].Get_Cq_a().setZero();
+            m_c[a].Get_Cq_a()(0) = -m_R(a, 0);
+            m_c[a].Get_Cq_a()(1) = -m_R(a, 1);
+            m_c[a].Get_Cq_a()(2) = -m_R(a, 2);
+            m_c[a].Get_Cq_b().setZero();
+            m_c[a].Get_Cq_b()(a) = 1.0;
+        }
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        for (int a = 0; a < 3; ++a)
+            m_react[a] = m_c[a].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override { return {m_react, VNULL}; }
+    ChWrenchd GetReaction2() const override {
+        const Eigen::Vector3d fm = -(m_R.transpose() * m_react.eigen());
+        return {ChVector3d(fm(0), fm(1), fm(2)), VNULL};
+    }
+
+    std::shared_ptr<ChNodeFEAxyz> m_m_xyz, m_s_xyz;
+    std::shared_ptr<ChNodeFEAxyzrot> m_m_rot, m_s_rot;
+    ChVector3d m_xm0, m_xs0;
+    Eigen::Matrix3d m_R;
+    ChConstraintTwoGeneric m_c[3];
+    ChVector3d m_react;
+};
+
+// 3-DOF linear cyclic symmetry constraint on multiphysics displacement nodes:
+//   C(x_m, x_s) = (x_s - x0_s) - R * (x_m - x0_m) = 0,   C_q = [-R, +I]
+class OmpMpCyclicTie : public ChLinkBase {
+  public:
+    OmpMpCyclicTie() : m_xm0(VNULL), m_xs0(VNULL), m_react(VNULL) { m_R.setIdentity(); }
+    OmpMpCyclicTie(const OmpMpCyclicTie& other)
+        : ChLinkBase(other),
+          m_nm(other.m_nm),
+          m_ns(other.m_ns),
+          m_dfm(other.m_dfm),
+          m_dfs(other.m_dfs),
+          m_xm0(other.m_xm0),
+          m_xs0(other.m_xs0),
+          m_R(other.m_R),
+          m_react(other.m_react) {
+        for (int a = 0; a < 3; ++a)
+            m_c[a] = other.m_c[a];
+    }
+    OmpMpCyclicTie* Clone() const override { return new OmpMpCyclicTie(*this); }
+
+    void Initialize(std::shared_ptr<ChNodeFEAfieldXYZ> nm,
+                    std::shared_ptr<ChFieldDisplacement3D> dfm,
+                    std::shared_ptr<ChNodeFEAfieldXYZ> ns,
+                    std::shared_ptr<ChFieldDisplacement3D> dfs,
+                    const double rot9[9]) {
+        if (!nm || !ns || !dfm || !dfs)
+            throw std::runtime_error("multiphysics cyclic tie requires displacement fields on both solids");
+        if (nm.get() == ns.get() && dfm.get() == dfs.get())
+            throw std::runtime_error("cyclic tie requires two distinct nodes");
+        m_nm = std::move(nm);
+        m_dfm = std::move(dfm);
+        m_ns = std::move(ns);
+        m_dfs = std::move(dfs);
+        m_xm0 = m_dfm->NodeData(m_nm).GetPos();
+        m_xs0 = m_dfs->NodeData(m_ns).GetPos();
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                m_R(r, c) = rot9[3 * r + c];
+        ChVariables* vm = &m_dfm->NodeData(m_nm).GetVariable();
+        ChVariables* vs = &m_dfs->NodeData(m_ns).GetVariable();
+        for (int a = 0; a < 3; ++a)
+            m_c[a].SetVariables(vm, vs);
+        LoadConstraintJacobians();
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 6u; }
+    unsigned int GetNumConstraintsBilateral() override { return 3; }
+
+    ChVector3d ViolationVec() const {
+        const Eigen::Vector3d um = (m_dfm->NodeData(m_nm).GetPos() - m_xm0).eigen();
+        const Eigen::Vector3d us = (m_dfs->NodeData(m_ns).GetPos() - m_xs0).eigen();
+        const Eigen::Vector3d r = us - m_R * um;
+        return ChVector3d(r(0), r(1), r(2));
+    }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorN<double, 3> c;
+        const ChVector3d r = ViolationVec();
+        c << r.x(), r.y(), r.z();
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        L.segment(off_L, 3) = m_react.eigen();
+    }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        m_react = L.segment(off_L, 3);
+    }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            m_c[a].AddJacobianTransposedTimesScalarInto(R, L(off_L + a) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        ChVector3d r = ViolationVec() * c;
+        for (int a = 0; a < 3; ++a) {
+            if (do_clamp)
+                r[a] = std::min(std::max(r[a], -recovery_clamp), recovery_clamp);
+            Qc(off_L + a) += r[a];
+        }
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a) {
+            m_c[a].SetLagrangeMultiplier(L(off_L + a));
+            m_c[a].SetRightHandSide(Qc(off_L + a));
+        }
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            L(off_L + a) = m_c[a].GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (int a = 0; a < 3; ++a)
+            descriptor.InsertConstraint(&m_c[a]);
+    }
+    void ConstraintsBiReset() override {
+        for (int a = 0; a < 3; ++a)
+            m_c[a].SetRightHandSide(0.0);
+    }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        ChVector3d r = ViolationVec() * factor;
+        for (int a = 0; a < 3; ++a) {
+            if (do_clamp)
+                r[a] = std::min(std::max(r[a], -recovery_clamp), recovery_clamp);
+            m_c[a].SetRightHandSide(m_c[a].GetRightHandSide() + r[a]);
+        }
+    }
+    void ConstraintsBiLoad_Ct(double) override {}
+    void LoadConstraintJacobians() override {
+        for (int a = 0; a < 3; ++a) {
+            m_c[a].Get_Cq_a().setZero();
+            m_c[a].Get_Cq_a()(0) = -m_R(a, 0);
+            m_c[a].Get_Cq_a()(1) = -m_R(a, 1);
+            m_c[a].Get_Cq_a()(2) = -m_R(a, 2);
+            m_c[a].Get_Cq_b().setZero();
+            m_c[a].Get_Cq_b()(a) = 1.0;
+        }
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        for (int a = 0; a < 3; ++a)
+            m_react[a] = m_c[a].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override { return {m_react, VNULL}; }
+    ChWrenchd GetReaction2() const override {
+        const Eigen::Vector3d fm = -(m_R.transpose() * m_react.eigen());
+        return {ChVector3d(fm(0), fm(1), fm(2)), VNULL};
+    }
+
+    std::shared_ptr<ChNodeFEAfieldXYZ> m_nm, m_ns;
+    std::shared_ptr<ChFieldDisplacement3D> m_dfm, m_dfs;
+    ChVector3d m_xm0, m_xs0;
+    Eigen::Matrix3d m_R;
+    ChConstraintTwoGeneric m_c[3];
+    ChVector3d m_react;
+};
+
+// Rheonomic per-axis prescribed displacement over a set of multiphysics displacement nodes:
+//   C_{i,a}(x, t) = (x_i[a] - x0_i[a]) - load_scale * fn_a(t) = 0,   dC/dt = -load_scale * fn_a'(t)
+// Leaves unchecked axes completely free (Poisson / incompressible lateral contraction).
+class OmpMpDispMaskLink : public ChLinkBase {
+  public:
+    struct Row {
+        std::shared_ptr<ChNodeFEAfieldXYZ> node;
+        int axis = 0;
+        double x0 = 0.0;
+    };
+
+    OmpMpDispMaskLink() = default;
+    OmpMpDispMaskLink(const OmpMpDispMaskLink& other)
+        : ChLinkBase(other),
+          m_sys(other.m_sys),
+          m_df(other.m_df),
+          m_rows(other.m_rows),
+          m_constraints(other.m_constraints),
+          m_react(other.m_react) {
+        for (int a = 0; a < 3; ++a)
+            m_fn[a] = other.m_fn[a];
+    }
+    OmpMpDispMaskLink* Clone() const override { return new OmpMpDispMaskLink(*this); }
+
+    void Initialize(const OmpSys* sys_ptr,
+                    std::shared_ptr<ChFieldDisplacement3D> df,
+                    const std::vector<std::shared_ptr<ChNodeFEAfieldXYZ>>& nodes,
+                    int mask_xyz,
+                    std::shared_ptr<ChFunction> fns[3]) {
+        m_sys = sys_ptr;
+        m_df = std::move(df);
+        for (int a = 0; a < 3; ++a)
+            m_fn[a] = fns[a];
+        m_rows.clear();
+        std::set<std::pair<ChNodeFEAfieldXYZ*, int>> seen;
+        for (const auto& nd : nodes) {
+            if (!nd)
+                continue;
+            const ChVector3d x0 = m_df->NodeData(nd).GetPos();
+            for (int a = 0; a < 3; ++a) {
+                if ((mask_xyz & (1 << a)) == 0)
+                    continue;
+                if (!seen.insert({nd.get(), a}).second)
+                    continue;
+                m_rows.push_back({nd, a, x0[a]});
+            }
+        }
+        m_constraints.resize(m_rows.size());
+        m_react.assign(m_rows.size(), 0.0);
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            std::vector<ChVariables*> vars = {&m_df->NodeData(m_rows[k].node).GetVariable()};
+            m_constraints[k].SetVariables(vars);
+        }
+        LoadConstraintJacobians();
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3u * (unsigned int)m_rows.size(); }
+    unsigned int GetNumConstraintsBilateral() override { return (unsigned int)m_rows.size(); }
+
+    double EvalTime() const { return m_sys ? m_sys->sys.GetChTime() : GetChTime(); }
+    double LoadScale() const { return m_sys ? m_sys->load_scale : 1.0; }
+
+    double ViolationAt(size_t k) const {
+        const auto& row = m_rows[k];
+        const double p = m_df->NodeData(row.node).GetPos()[row.axis];
+        const double target = m_fn[row.axis] ? LoadScale() * m_fn[row.axis]->GetVal(EvalTime()) : 0.0;
+        return (p - row.x0) - target;
+    }
+
+    double CtAt(size_t k) const {
+        const int a = m_rows[k].axis;
+        return m_fn[a] ? (-LoadScale() * m_fn[a]->GetDer(EvalTime())) : 0.0;
+    }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorDynamic<> c((Eigen::Index)m_rows.size());
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            c((Eigen::Index)k) = ViolationAt(k);
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            L(off_L + (unsigned int)k) = m_react[k];
+    }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_react[k] = L(off_L + (unsigned int)k);
+    }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_constraints[k].AddJacobianTransposedTimesScalarInto(R, L(off_L + (unsigned int)k) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            double cres = ViolationAt(k) * c;
+            if (do_clamp)
+                cres = std::min(std::max(cres, -recovery_clamp), recovery_clamp);
+            Qc(off_L + (unsigned int)k) += cres;
+        }
+    }
+    void IntLoadConstraint_Ct(const unsigned int off_L,
+                              ChVectorDynamic<>& Qc,
+                              const double c,
+                              const double) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            Qc(off_L + (unsigned int)k) += CtAt(k) * c;
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            m_constraints[k].SetLagrangeMultiplier(L(off_L + (unsigned int)k));
+            m_constraints[k].SetRightHandSide(Qc(off_L + (unsigned int)k));
+        }
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            L(off_L + (unsigned int)k) = m_constraints[k].GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            descriptor.InsertConstraint(&m_constraints[k]);
+    }
+    void ConstraintsBiReset() override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_constraints[k].SetRightHandSide(0.0);
+    }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            double res = ViolationAt(k) * factor;
+            if (do_clamp)
+                res = std::min(std::max(res, -recovery_clamp), recovery_clamp);
+            m_constraints[k].SetRightHandSide(m_constraints[k].GetRightHandSide() + res);
+        }
+    }
+    void ConstraintsBiLoad_Ct(double factor = 1.0) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_constraints[k].SetRightHandSide(m_constraints[k].GetRightHandSide() + CtAt(k) * factor);
+    }
+    void LoadConstraintJacobians() override {
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            m_constraints[k].Get_Cq_N(0).setZero();
+            m_constraints[k].Get_Cq_N(0)(m_rows[k].axis) = 1.0;
+        }
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_react[k] = m_constraints[k].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override {
+        ChVector3d f(0, 0, 0);
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            f[m_rows[k].axis] += m_react[k];
+        return {f, VNULL};
+    }
+    ChWrenchd GetReaction2() const override {
+        ChVector3d f(0, 0, 0);
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            f[m_rows[k].axis] -= m_react[k];
+        return {f, VNULL};
+    }
+
+    const OmpSys* m_sys = nullptr;
+    std::shared_ptr<ChFieldDisplacement3D> m_df;
+    std::shared_ptr<ChFunction> m_fn[3];
+    std::vector<Row> m_rows;
+    std::vector<ChConstraintNgeneric> m_constraints;
+    std::vector<double> m_react;
+};
+
+// Rheonomic per-axis prescribed displacement over a set of standard FEA nodes (ChNodeFEAxyz / ChNodeFEAxyzrot).
+class OmpFeaDispMaskLink : public ChLinkBase {
+  public:
+    struct Row {
+        std::shared_ptr<ChNodeFEAxyz> xyz;
+        std::shared_ptr<ChNodeFEAxyzrot> rot;
+        int axis = 0;
+        double x0 = 0.0;
+    };
+
+    OmpFeaDispMaskLink() = default;
+    OmpFeaDispMaskLink(const OmpFeaDispMaskLink& other)
+        : ChLinkBase(other),
+          m_sys(other.m_sys),
+          m_rows(other.m_rows),
+          m_constraints(other.m_constraints),
+          m_react(other.m_react) {
+        for (int a = 0; a < 3; ++a)
+            m_fn[a] = other.m_fn[a];
+    }
+    OmpFeaDispMaskLink* Clone() const override { return new OmpFeaDispMaskLink(*this); }
+
+    void Initialize(const OmpSys* sys_ptr,
+                    const std::vector<std::shared_ptr<ChNodeFEAbase>>& nodes,
+                    int mask_xyz,
+                    std::shared_ptr<ChFunction> fns[3]) {
+        m_sys = sys_ptr;
+        for (int a = 0; a < 3; ++a)
+            m_fn[a] = fns[a];
+        m_rows.clear();
+        std::vector<ChVariables*> row_vars;
+        std::set<std::pair<ChNodeFEAbase*, int>> seen;
+        for (const auto& nb : nodes) {
+            if (!nb)
+                continue;
+            auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb);
+            auto nr = nx ? nullptr : std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb);
+            if (!nx && !nr)
+                throw std::runtime_error("per-DOF prescribed motion requires translational FEA nodes");
+            const ChVector3d x0 = nx ? nx->GetPos() : nr->GetPos();
+            ChVariables* vp = nx ? static_cast<ChVariables*>(&nx->Variables())
+                                 : static_cast<ChVariables*>(&nr->Variables());
+            for (int a = 0; a < 3; ++a) {
+                if ((mask_xyz & (1 << a)) == 0)
+                    continue;
+                if (!seen.insert({nb.get(), a}).second)
+                    continue;
+                m_rows.push_back({nx, nr, a, x0[a]});
+                row_vars.push_back(vp);
+            }
+        }
+        m_constraints.resize(m_rows.size());
+        m_react.assign(m_rows.size(), 0.0);
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            std::vector<ChVariables*> vars = {row_vars[k]};
+            m_constraints[k].SetVariables(vars);
+        }
+        LoadConstraintJacobians();
+    }
+
+    unsigned int GetNumAffectedCoords() override { return 3u * (unsigned int)m_rows.size(); }
+    unsigned int GetNumConstraintsBilateral() override { return (unsigned int)m_rows.size(); }
+
+    double EvalTime() const { return m_sys ? m_sys->sys.GetChTime() : GetChTime(); }
+    double LoadScale() const { return m_sys ? m_sys->load_scale : 1.0; }
+
+    double ViolationAt(size_t k) const {
+        const auto& row = m_rows[k];
+        const ChVector3d pos = row.xyz ? row.xyz->GetPos() : row.rot->GetPos();
+        const double target = m_fn[row.axis] ? LoadScale() * m_fn[row.axis]->GetVal(EvalTime()) : 0.0;
+        return (pos[row.axis] - row.x0) - target;
+    }
+
+    double CtAt(size_t k) const {
+        const int a = m_rows[k].axis;
+        return m_fn[a] ? (-LoadScale() * m_fn[a]->GetDer(EvalTime())) : 0.0;
+    }
+
+    ChVectorDynamic<> GetConstraintViolation() const override {
+        ChVectorDynamic<> c((Eigen::Index)m_rows.size());
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            c((Eigen::Index)k) = ViolationAt(k);
+        return c;
+    }
+
+    void Update(double time, UpdateFlags update_flags) override { ChPhysicsItem::Update(time, update_flags); }
+    void IntStateGatherReactions(const unsigned int off_L, ChVectorDynamic<>& L) override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            L(off_L + (unsigned int)k) = m_react[k];
+    }
+    void IntStateScatterReactions(const unsigned int off_L, const ChVectorDynamic<>& L) override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_react[k] = L(off_L + (unsigned int)k);
+    }
+    void IntLoadResidual_CqL(const unsigned int off_L,
+                             ChVectorDynamic<>& R,
+                             const ChVectorDynamic<>& L,
+                             const double c) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_constraints[k].AddJacobianTransposedTimesScalarInto(R, L(off_L + (unsigned int)k) * c);
+    }
+    void IntLoadConstraint_C(const unsigned int off_L,
+                             ChVectorDynamic<>& Qc,
+                             const double c,
+                             const double,
+                             bool do_clamp,
+                             double recovery_clamp) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            double cres = ViolationAt(k) * c;
+            if (do_clamp)
+                cres = std::min(std::max(cres, -recovery_clamp), recovery_clamp);
+            Qc(off_L + (unsigned int)k) += cres;
+        }
+    }
+    void IntLoadConstraint_Ct(const unsigned int off_L,
+                              ChVectorDynamic<>& Qc,
+                              const double c,
+                              const double) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            Qc(off_L + (unsigned int)k) += CtAt(k) * c;
+    }
+    void IntToDescriptor(const unsigned int,
+                         const ChStateDelta&,
+                         const ChVectorDynamic<>&,
+                         const unsigned int off_L,
+                         const ChVectorDynamic<>& L,
+                         const ChVectorDynamic<>& Qc) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            m_constraints[k].SetLagrangeMultiplier(L(off_L + (unsigned int)k));
+            m_constraints[k].SetRightHandSide(Qc(off_L + (unsigned int)k));
+        }
+    }
+    void IntFromDescriptor(const unsigned int,
+                           ChStateDelta&,
+                           const unsigned int off_L,
+                           ChVectorDynamic<>& L) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            L(off_L + (unsigned int)k) = m_constraints[k].GetLagrangeMultiplier();
+    }
+    void InjectConstraints(ChSystemDescriptor& descriptor) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            descriptor.InsertConstraint(&m_constraints[k]);
+    }
+    void ConstraintsBiReset() override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_constraints[k].SetRightHandSide(0.0);
+    }
+    void ConstraintsBiLoad_C(double factor = 1.0, double recovery_clamp = 0.1, bool do_clamp = false) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            double res = ViolationAt(k) * factor;
+            if (do_clamp)
+                res = std::min(std::max(res, -recovery_clamp), recovery_clamp);
+            m_constraints[k].SetRightHandSide(m_constraints[k].GetRightHandSide() + res);
+        }
+    }
+    void ConstraintsBiLoad_Ct(double factor = 1.0) override {
+        if (!IsActive())
+            return;
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_constraints[k].SetRightHandSide(m_constraints[k].GetRightHandSide() + CtAt(k) * factor);
+    }
+    void LoadConstraintJacobians() override {
+        for (size_t k = 0; k < m_rows.size(); ++k) {
+            m_constraints[k].Get_Cq_N(0).setZero();
+            m_constraints[k].Get_Cq_N(0)(m_rows[k].axis) = 1.0;
+        }
+    }
+    void ConstraintsFetch_react(double factor = 1.0) override {
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            m_react[k] = m_constraints[k].GetLagrangeMultiplier() * factor;
+    }
+
+  private:
+    ChFramed GetFrame1Abs() const override { return ChFramed(); }
+    ChFramed GetFrame2Abs() const override { return ChFramed(); }
+    ChWrenchd GetReaction1() const override {
+        ChVector3d f(0, 0, 0);
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            f[m_rows[k].axis] += m_react[k];
+        return {f, VNULL};
+    }
+    ChWrenchd GetReaction2() const override {
+        ChVector3d f(0, 0, 0);
+        for (size_t k = 0; k < m_rows.size(); ++k)
+            f[m_rows[k].axis] -= m_react[k];
+        return {f, VNULL};
+    }
+
+    const OmpSys* m_sys = nullptr;
+    std::shared_ptr<ChFunction> m_fn[3];
+    std::vector<Row> m_rows;
+    std::vector<ChConstraintNgeneric> m_constraints;
+    std::vector<double> m_react;
+};
+
+}  // namespace
+
+extern "C" {
+
+int omp_fea_init_vel(OmpSys* s, int part, const double v3[3]) {
+    return omp_part_init_vel(s, part, v3);
+}
+
+int omp_fea_nodal_force_add(OmpSys* s, const int* nodes, const double* forces3, int n, int fn) {
+    OMP_TRY
+    if (!s || n < 0)
+        throw std::runtime_error("invalid argument in omp_fea_nodal_force_add");
+    if (n == 0)
+        return 0;
+    if (!nodes || !forces3)
+        throw std::runtime_error("null array in omp_fea_nodal_force_add");
+    auto fun = s->Fn(fn, 1.0);
+    std::vector<std::pair<int, ChVector3d>> entries;
+    entries.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const int nid = nodes[i];
+        if (nid < 0 || nid >= (int)s->nodes.size())
+            throw std::runtime_error("invalid node id in omp_fea_nodal_force_add");
+        auto nb = s->nodes[(size_t)nid];
+        if (!std::dynamic_pointer_cast<ChNodeFEAxyz>(nb) && !std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb))
+            throw std::runtime_error("nodal forces require nodes with position degrees of freedom");
+        const ChVector3d F(forces3[3 * i], forces3[3 * i + 1], forces3[3 * i + 2]);
+        if (F.Length2() == 0.0)
+            continue;
+        entries.push_back({nid, F});
+        s->loaded_nodes.insert(nid);
+    }
+    if (entries.empty())
+        return 0;
+    s->loads_fn.push_back([s, entries, fun](double t) {
+        const double sc = s->load_scale * fun->GetVal(t);
+        if (sc == 0.0)
+            return;
+        for (const auto& e : entries) {
+            auto& nb = s->nodes[(size_t)e.first];
+            switch (s->NodeKindOf(e.first)) {
+                case omp::NodeKind::XyzRot: {
+                    auto* nr = static_cast<ChNodeFEAxyzrot*>(nb.get());
+                    nr->SetForce(nr->GetForce() + e.second * sc);
+                    break;
+                }
+                case omp::NodeKind::Xyz: {
+                    auto* nx = static_cast<ChNodeFEAxyz*>(nb.get());
+                    nx->SetForce(nx->GetForce() + e.second * sc);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    });
+    return (int)s->loads_fn.size() - 1;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_nodal_force_add(OmpSys* s, int solid, const int* nodes, const double* forces3, int n, int fn) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("nodal forces require a multiphysics displacement field");
+    if (n < 0)
+        throw std::runtime_error("invalid count in omp_mp_nodal_force_add");
+    if (n == 0)
+        return 0;
+    if (!nodes || !forces3)
+        throw std::runtime_error("null array in omp_mp_nodal_force_add");
+    auto fun = s->Fn(fn, 1.0);
+    std::vector<std::pair<int, ChVector3d>> entries;
+    entries.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const int nid = nodes[i];
+        if (nid < 0 || nid >= (int)ms.nodes.size())
+            throw std::runtime_error("invalid node id in omp_mp_nodal_force_add");
+        const ChVector3d F(forces3[3 * i], forces3[3 * i + 1], forces3[3 * i + 2]);
+        if (F.Length2() == 0.0)
+            continue;
+        entries.push_back({nid, F});
+        ms.loaded.insert(nid);
+    }
+    if (entries.empty())
+        return 0;
+    auto df = ms.df;
+    auto mp_nodes = ms.nodes;
+    s->loads_fn.push_back([s, df, mp_nodes, entries, fun](double t) {
+        const double sc = s->load_scale * fun->GetVal(t);
+        if (sc == 0.0)
+            return;
+        for (const auto& e : entries) {
+            auto& d = df->NodeData(mp_nodes[(size_t)e.first]);
+            d.SetLoad(d.GetLoad() + e.second * sc);
+        }
+    });
+    return (int)s->loads_fn.size() - 1;
+    OMP_CATCH(-1)
+}
+
+int omp_fea_nodal_spring_add(OmpSys* s, int node_id, double kx, double ky, double kz) {
+    OMP_TRY
+    if (!s || node_id < 0 || node_id >= (int)s->nodes.size())
+        throw std::runtime_error("invalid node id in omp_fea_nodal_spring_add");
+    if (kx < 0.0 || ky < 0.0 || kz < 0.0 || !std::isfinite(kx) || !std::isfinite(ky) || !std::isfinite(kz))
+        throw std::runtime_error("nodal spring stiffness must be finite and non-negative");
+    if (kx == 0.0 && ky == 0.0 && kz == 0.0)
+        return 0;
+    auto nb = s->nodes[(size_t)node_id];
+    std::shared_ptr<ChLoadable> ld;
+    ChVector3d x0(VNULL);
+    if (auto nx = std::dynamic_pointer_cast<ChNodeFEAxyz>(nb)) {
+        ld = nx;
+        x0 = nx->GetPos();
+    } else if (auto nr = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(nb)) {
+        ld = nr;
+        x0 = nr->GetPos();
+    } else {
+        throw std::runtime_error("nodal spring requires a translational FEA node");
+    }
+    auto load = chrono_types::make_shared<OmpLoadNodalSpring>(ld, x0, ChVector3d(kx, ky, kz));
+    s->Loads()->Add(load);
+    s->loaded_nodes.insert(node_id);
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_nodal_spring_add(OmpSys* s, int solid, int node_id, double kx, double ky, double kz) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("nodal spring requires a multiphysics displacement field");
+    if (node_id < 0 || node_id >= (int)ms.nodes.size())
+        throw std::runtime_error("invalid node id in omp_mp_nodal_spring_add");
+    if (kx < 0.0 || ky < 0.0 || kz < 0.0 || !std::isfinite(kx) || !std::isfinite(ky) || !std::isfinite(kz))
+        throw std::runtime_error("nodal spring stiffness must be finite and non-negative");
+    if (kx == 0.0 && ky == 0.0 && kz == 0.0)
+        return 0;
+    auto nd = ms.nodes[(size_t)node_id];
+    const ChVector3d x0 = ms.df->NodeData(nd).GetPos();
+    auto ld = chrono_types::make_shared<OmpMpNodeLoadable>(ms.df, nd);
+    auto load = chrono_types::make_shared<OmpLoadNodalSpring>(ld, x0, ChVector3d(kx, ky, kz));
+    s->Loads()->Add(load);
+    ms.loaded.insert(node_id);
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_fea_node_plane_roller_add(OmpSys* s, int node, const double normal[3]) {
+    OMP_TRY
+    if (!s || node < 0 || node >= (int)s->nodes.size() || !normal)
+        throw std::runtime_error("invalid argument in omp_fea_node_plane_roller_add");
+    auto l = chrono_types::make_shared<OmpFeaPlaneRoller>();
+    l->Initialize(s->nodes[(size_t)node], V(normal));
+    s->sys.Add(l);
+    return s->AddItem(ItemKind::NodeLink, 2, l);
+    OMP_CATCH(-1)
+}
+
+int omp_mp_node_plane_roller_add(OmpSys* s, int solid, int node, const double normal[3]) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("planar roller requires a multiphysics displacement field");
+    if (node < 0 || node >= (int)ms.nodes.size() || !normal)
+        throw std::runtime_error("invalid argument in omp_mp_node_plane_roller_add");
+    auto l = chrono_types::make_shared<OmpMpPlaneRoller>();
+    l->Initialize(ms.nodes[(size_t)node], ms.df, V(normal));
+    s->sys.Add(l);
+    return s->AddItem(ItemKind::NodeLink, 2, l);
+    OMP_CATCH(-1)
+}
+
+int omp_fea_node_cyclic_tie_add(OmpSys* s, int master_node, int slave_node, const double rot9[9]) {
+    OMP_TRY
+    if (!s || !rot9 || master_node < 0 || master_node >= (int)s->nodes.size() ||
+        slave_node < 0 || slave_node >= (int)s->nodes.size())
+        throw std::runtime_error("invalid argument in omp_fea_node_cyclic_tie_add");
+    auto l = chrono_types::make_shared<OmpFeaCyclicTie>();
+    l->Initialize(s->nodes[(size_t)master_node], s->nodes[(size_t)slave_node], rot9);
+    s->sys.Add(l);
+    return s->AddItem(ItemKind::NodeLink, 2, l);
+    OMP_CATCH(-1)
+}
+
+int omp_mp_node_cyclic_tie_add(OmpSys* s,
+                               int master_solid,
+                               int master_node,
+                               int slave_solid,
+                               int slave_node,
+                               const double rot9[9]) {
+    OMP_TRY
+    auto& ms_m = GetMp(s, master_solid);
+    auto& ms_s = GetMp(s, slave_solid);
+    if (!ms_m.df || !ms_s.df)
+        throw std::runtime_error("cyclic tie requires displacement fields on both solids");
+    if (!rot9 || master_node < 0 || master_node >= (int)ms_m.nodes.size() ||
+        slave_node < 0 || slave_node >= (int)ms_s.nodes.size())
+        throw std::runtime_error("invalid argument in omp_mp_node_cyclic_tie_add");
+    auto l = chrono_types::make_shared<OmpMpCyclicTie>();
+    l->Initialize(ms_m.nodes[(size_t)master_node], ms_m.df, ms_s.nodes[(size_t)slave_node], ms_s.df, rot9);
+    s->sys.Add(l);
+    return s->AddItem(ItemKind::NodeLink, 2, l);
+    OMP_CATCH(-1)
+}
+
+int omp_mp_nodes_disp_mask(OmpSys* s,
+                           int solid,
+                           const int* nodes,
+                           int n,
+                           int mask_xyz,
+                           int fn_x,
+                           int fn_y,
+                           int fn_z) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!ms.df)
+        throw std::runtime_error("prescribed displacement requires a multiphysics displacement field");
+    const int mask = mask_xyz & 7;
+    if (mask == 0 || n <= 0)
+        throw std::runtime_error("prescribed displacement requires at least one node and one constrained axis");
+    if (!nodes)
+        throw std::runtime_error("null nodes array in omp_mp_nodes_disp_mask");
+    std::vector<std::shared_ptr<ChNodeFEAfieldXYZ>> list;
+    list.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const int ni = nodes[i];
+        if (ni < 0 || ni >= (int)ms.nodes.size())
+            throw std::runtime_error("invalid node id in omp_mp_nodes_disp_mask");
+        list.push_back(ms.nodes[(size_t)ni]);
+    }
+    std::shared_ptr<ChFunction> fns[3] = {s->Fn(fn_x, 0.0), s->Fn(fn_y, 0.0), s->Fn(fn_z, 0.0)};
+    auto l = chrono_types::make_shared<OmpMpDispMaskLink>();
+    l->Initialize(s, ms.df, list, mask, fns);
+    s->sys.Add(l);
+    return s->AddItem(ItemKind::NodeLink, 2, l);
+    OMP_CATCH(-1)
+}
+
+int omp_fea_nodes_disp_mask(OmpSys* s,
+                            const int* nodes,
+                            int n,
+                            int mask_xyz,
+                            int fn_x,
+                            int fn_y,
+                            int fn_z) {
+    OMP_TRY
+    if (!s || !nodes || n <= 0)
+        throw std::runtime_error("invalid argument in omp_fea_nodes_disp_mask");
+    const int mask = mask_xyz & 7;
+    if (mask == 0)
+        throw std::runtime_error("prescribed displacement requires at least one constrained axis");
+    std::vector<std::shared_ptr<ChNodeFEAbase>> list;
+    list.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const int ni = nodes[i];
+        if (ni < 0 || ni >= (int)s->nodes.size())
+            throw std::runtime_error("invalid node id in omp_fea_nodes_disp_mask");
+        list.push_back(s->nodes[(size_t)ni]);
+    }
+    std::shared_ptr<ChFunction> fns[3] = {s->Fn(fn_x, 0.0), s->Fn(fn_y, 0.0), s->Fn(fn_z, 0.0)};
+    auto l = chrono_types::make_shared<OmpFeaDispMaskLink>();
+    l->Initialize(s, list, mask, fns);
+    s->sys.Add(l);
+    return s->AddItem(ItemKind::NodeLink, 2, l);
+    OMP_CATCH(-1)
+}
+
+int omp_mp_creep_add(OmpSys* s,
+                     int solid,
+                     double rho,
+                     double young,
+                     double poisson,
+                     double A,
+                     double N,
+                     double M,
+                     int law) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!(rho > 0.0) || !std::isfinite(rho))
+        throw std::runtime_error("creep material requires positive density");
+    if (!(young > 0.0) || !std::isfinite(young) || !(poisson > -1.0 && poisson < 0.5))
+        throw std::runtime_error("creep material requires E > 0 and -1 < nu < 0.5");
+    if (!(A >= 0.0) || !std::isfinite(A) || !(N > 0.0) || !std::isfinite(N) || !(M > -1.0) || !std::isfinite(M))
+        throw std::runtime_error("creep material requires A >= 0, N > 0, and M > -1");
+    ChMaterial3DStressCreep::CreepLaw claw;
+    switch (law) {
+        case 0: claw = ChMaterial3DStressCreep::CreepLaw::Norton; break;
+        case 1: claw = ChMaterial3DStressCreep::CreepLaw::TimeHardening; break;
+        case 2: claw = ChMaterial3DStressCreep::CreepLaw::StrainHardening; break;
+        default: throw std::runtime_error("unknown creep law (expected 0=Norton, 1=TimeHardening, 2=StrainHardening)");
+    }
+    auto mat = chrono_types::make_shared<ChMaterial3DStressCreep>(young, poisson, A, N, M, claw);
+    mat->SetDensity(rho);
+    mat->SetStepEndTime(0.0);
+    if (auto d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
+        d->material = mat;
+    } else if (auto td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model)) {
+        td->material_thermalstress->material_stress = mat;
+        td->material_thermalstress->SetDensity(rho);
+    } else {
+        throw std::runtime_error("creep material requires a multiphysics deformation solid");
+    }
+    // OmpSys::ApplyTimeLoads(t_n + h) runs right before DoStepDynamics(h) in omp_step and at t0 in omp_static:
+    // updating SetStepEndTime(t_end) automatically supplies exact [t_committed, t_end] intervals with dt = 0 at t0.
+    s->prestep.push_back([mat](double t_end) { mat->SetStepEndTime(t_end); });
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_creep_strain(OmpSys* s, int solid, double* out, int max) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    auto d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model);
+    auto td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+    ChMaterial3DStress* raw_mat = nullptr;
+    if (d)
+        raw_mat = d->material.get();
+    else if (td && td->material_thermalstress)
+        raw_mat = td->material_thermalstress->material_stress.get();
+    if (!dynamic_cast<ChMaterial3DStressCreep*>(raw_mat))
+        return 0;
+    const int n = std::min((int)ms.elems.size(), std::max(0, max));
+    if (n == 0 || !out)
+        return n;
+    for (int e = 0; e < n; ++e) {
+        out[e] = 0.0;
+        std::vector<std::unique_ptr<ChFieldData>>* pts = nullptr;
+        if (d)
+            pts = &d->ElementData(ms.elems[(size_t)e]).matpoints_data;
+        else if (td)
+            pts = &td->ElementData(ms.elems[(size_t)e]).matpoints_data;
+        if (!pts || pts->empty())
+            continue;
+        double sum = 0.0;
+        for (auto& pt : *pts) {
+            if (auto* cd = dynamic_cast<ChFieldDataCreep*>(pt.get()))
+                sum += cd->GetAccumulatedCreepStrain();
+        }
+        out[e] = sum / (double)pts->size();
+    }
+    return n;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_creep_strain_max(OmpSys* s, int solid, double* out_max_eq) {
+    OMP_TRY
+    if (out_max_eq)
+        *out_max_eq = 0.0;
+    auto& ms = GetMp(s, solid);
+    auto d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model);
+    auto td = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(ms.model);
+    double mx = 0.0;
+    for (auto& el : ms.elems) {
+        std::vector<std::unique_ptr<ChFieldData>>* pts = nullptr;
+        if (d)
+            pts = &d->ElementData(el).matpoints_data;
+        else if (td)
+            pts = &td->ElementData(el).matpoints_data;
+        if (!pts)
+            continue;
+        for (auto& pt : *pts) {
+            if (auto* cd = dynamic_cast<ChFieldDataCreep*>(pt.get()))
+                mx = std::max(mx, cd->GetAccumulatedCreepStrain());
+        }
+    }
+    if (out_max_eq)
+        *out_max_eq = mx;
+    return 0;
+    OMP_CATCH(-1)
+}
+
+int omp_mp_signorini_add(OmpSys* s, int solid, double rho, double c10, double c01, double c20, double kappa) {
+    OMP_TRY
+    auto& ms = GetMp(s, solid);
+    if (!(rho > 0.0) || !std::isfinite(rho))
+        throw std::runtime_error("Signorini material requires positive density");
+    if (!(kappa > 0.0) || !std::isfinite(kappa))
+        throw std::runtime_error("Signorini material requires positive bulk modulus kappa");
+    if (!std::isfinite(c10) || !std::isfinite(c01) || !std::isfinite(c20))
+        throw std::runtime_error("Signorini material coefficients C10, C01, C20 must be finite");
+    auto mat = chrono_types::make_shared<ChMaterial3DStressSignorini>(c10, c01, c20, kappa);
+    mat->SetDensity(rho);
+    if (auto d = std::dynamic_pointer_cast<ChFEModelDeformation>(ms.model)) {
+        d->material = mat;
+    } else {
+        throw std::runtime_error("Signorini hyperelastic material requires a multiphysics deformation solid");
+    }
+    ms.hyperelastic = true;
     return 0;
     OMP_CATCH(-1)
 }

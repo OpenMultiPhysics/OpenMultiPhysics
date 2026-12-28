@@ -2401,6 +2401,432 @@ class OmpIncrementalLoads : public ChStaticNonLinearAnalysisIncremental::LoadInc
     ChVector3d g0;
     std::vector<bool> mp_grav;
 };
+
+// Detects active FEA contact surfaces (ChContactSurfaceMesh / NodeCloud / SegmentSet) on any
+// ChMesh in the system (including multiphysics helper meshes "omp_mp_contact_*").
+// Chrono's built-in DoStaticLinear / DoStaticNonlinear never invoke ComputeCollisions(), so
+// static analyses containing FEA contact must use quasi-static continuation with live collision
+// detection at every increment.
+bool HasFeaContactSurfaces(OmpSys* s) {
+    if (!s)
+        return false;
+    for (const auto& item : s->sys.GetOtherPhysicsItems()) {
+        if (auto mesh = std::dynamic_pointer_cast<ChMesh>(item)) {
+            if (mesh->GetNumContactSurfaces() > 0)
+                return true;
+        }
+    }
+    for (const auto& mesh : s->meshes) {
+        if (mesh && mesh->GetNumContactSurfaces() > 0)
+            return true;
+    }
+    return false;
+}
+
+// Local Euler-implicit timestepper for pseudo-static continuation: exposes ResetPredictor()
+// so each velocity-zeroed pseudo-step linearizes about (x_acc, v = 0) instead of extrapolating
+// with the previous step's artificial impulse a_vel = v_prev / h_prev, which would otherwise
+// fling unilateral SMC contacts into delta_guess < 0 (zero contact Jacobian) or past 2*r_c.
+class OmpPseudoStaticEuler : public ChTimestepperEulerImplicit {
+  public:
+    explicit OmpPseudoStaticEuler(ChIntegrableIIorder* intgr) : ChTimestepperEulerImplicit(intgr) {}
+    void ResetPredictor() { a_vel.resize(0); }
+};
+
+// Mass-regularized overdamped pseudo-transient continuation for quasi-static 3D FEA contact:
+//   (1/h^2 * M + 1/h * C + K_elem + K_contact) * dx = F_ext(lam) - F_int(x) + F_contact(x)
+// Zeroing velocities and clearing the implicit velocity-predictor acceleration a_vel before each
+// implicit Euler pseudo-step eliminates inertia overshoot/bounce and stale-predictor contact
+// unloading, while running full collision detection (ComputeCollisions) and full-Newton SMC
+// contact stiffness inside every step. Growing h conservatively once load ramping reaches
+// lam = 1 drives M/h^2 -> 0 so the iteration converges smoothly to static force equilibrium.
+bool SolveStaticWithFeaContact(OmpSys* s) {
+    s->sys.Setup();
+    const double t0 = s->sys.GetChTime();
+    const ChVector3d g0 = s->sys.GetGravitationalAcceleration();
+    const double prev_scale = s->load_scale;
+    auto prev_ts = s->sys.GetTimestepper();
+    auto* smc = dynamic_cast<ChSystemSMC*>(&s->sys);
+    const bool prev_stiff = smc ? smc->IsContactStiff() : false;
+
+    std::vector<bool> mp_grav(s->mp.size(), false);
+    for (size_t i = 0; i < s->mp.size(); ++i) {
+        if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(s->mp[i].model))
+            mp_grav[i] = md->GetAutomaticGravity();
+        else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(s->mp[i].model))
+            mp_grav[i] = mt->GetAutomaticGravity();
+    }
+
+    auto apply_scale = [&](double lam) {
+        s->load_scale = lam;
+        s->sys.SetChTime(t0);
+        const ChVector3d g = g0 * lam;
+        s->sys.SetGravitationalAcceleration(g);
+        for (size_t i = 0; i < s->mp.size() && i < mp_grav.size(); ++i) {
+            if (!mp_grav[i])
+                continue;
+            if (auto md = std::dynamic_pointer_cast<ChFEModelDeformation>(s->mp[i].model))
+                md->SetAutomaticGravity(true, g);
+            else if (auto mt = std::dynamic_pointer_cast<ChFEModelThermoDeformation>(s->mp[i].model))
+                mt->SetAutomaticGravity(true, g);
+        }
+        s->ApplyTimeLoads(t0);
+    };
+
+    ChState x0, x_acc, x_try;
+    ChStateDelta v_zero, v_try;
+    double t_tmp = t0;
+    x0.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
+    v_zero.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+    s->sys.StateGather(x0, v_zero, t_tmp);
+    v_zero.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+    x_acc = x0;
+
+    ChVectorDynamic<> L_acc(s->sys.GetNumConstraints());
+    ChVectorDynamic<> L_try(s->sys.GetNumConstraints());
+    L_acc.setZero();
+    L_try.setZero();
+    s->sys.StateGatherReactions(L_acc);
+
+    // Reference external force scale at full load (lam = 1) before motion.
+    apply_scale(1.0);
+    s->sys.Update(UpdateFlags::UPDATE_ALL);
+    ChVectorDynamic<> R0(s->sys.GetNumCoordsVelLevel());
+    R0.setZero();
+    s->sys.LoadResidual_F(R0, 1.0);
+    const double f0_inf = R0.size() > 0 ? R0.lpNorm<Eigen::Infinity>() : 0.0;
+
+    auto eval_static_residual = [&](double lam, const ChState& x_eval, const ChVectorDynamic<>& L_eval,
+                                    bool refresh_collisions, double& r_inf, double& c_inf, double& f_scale) -> bool {
+        if (!x_eval.allFinite() || !L_eval.allFinite())
+            return false;
+        apply_scale(lam);
+        s->sys.StateScatter(x_eval, v_zero, t0, UpdateFlags::UPDATE_ALL);
+        s->sys.StateScatterReactions(L_eval);
+        if (refresh_collisions)
+            s->sys.ComputeCollisions();
+        s->sys.Update(UpdateFlags::UPDATE_ALL);
+        s->sys.LoadConstraintJacobians();
+        ChVectorDynamic<> R(s->sys.GetNumCoordsVelLevel());
+        ChVectorDynamic<> Qc(s->sys.GetNumConstraints());
+        R.setZero();
+        Qc.setZero();
+        s->sys.LoadResidual_F(R, 1.0);
+        s->sys.LoadConstraint_C(Qc, 1.0, 0.0);
+        ChVectorDynamic<> R_act, Qc_act;
+        if (auto desc = s->sys.GetSystemDescriptor()) {
+            s->sys.IntToDescriptor(0, v_zero, R, 0, L_eval, Qc);
+            desc->UpdateCountsAndOffsets();
+            desc->BuildFbVector(R_act);
+            desc->BuildBiVector(Qc_act);
+            s->sys.LoadResidual_CqL(R_act, L_eval, 1.0);
+        } else {
+            s->sys.LoadResidual_CqL(R, L_eval, 1.0);
+            R_act = R;
+            Qc_act = Qc;
+        }
+        r_inf = R_act.size() > 0 ? R_act.lpNorm<Eigen::Infinity>() : 0.0;
+        c_inf = Qc_act.size() > 0 ? Qc_act.lpNorm<Eigen::Infinity>() : 0.0;
+        const double l_inf = L_eval.size() > 0 ? L_eval.lpNorm<Eigen::Infinity>() : 0.0;
+        f_scale = std::max({1.0, f0_inf * std::abs(lam), l_inf});
+        return std::isfinite(r_inf) && std::isfinite(c_inf);
+    };
+
+    bool keep_step_contacts = false;
+    auto restore = [&]() {
+        if (smc)
+            smc->SetContactStiff(prev_stiff);
+        if (prev_ts)
+            s->sys.SetTimestepper(prev_ts);
+        apply_scale(prev_scale);
+        s->sys.StateScatter(x_acc, v_zero, t0, UpdateFlags::UPDATE_ALL);
+        s->sys.StateScatterReactions(L_acc);
+        if (!keep_step_contacts)
+            s->sys.ComputeCollisions();
+        s->sys.Update(UpdateFlags::UPDATE_ALL);
+        if (auto cc = s->sys.GetContactContainer())
+            cc->ComputeContactForces();
+        ResetSolverCache(s);
+    };
+
+    bool ok = false;
+    try {
+        std::shared_ptr<OmpPseudoStaticEuler> pseudo_ts;
+        std::shared_ptr<ChTimestepperImplicit> ti;
+        if (smc) {
+            smc->SetContactStiff(true);
+            pseudo_ts = chrono_types::make_shared<OmpPseudoStaticEuler>(&s->sys);
+            pseudo_ts->SetJacobianUpdateMethod(ChTimestepperImplicit::JacobianUpdate::EVERY_ITERATION);
+            pseudo_ts->SetMaxIters(20);
+            pseudo_ts->SetAbsTolerances(1e-6);
+            pseudo_ts->SetStepControl(false);
+            pseudo_ts->AcceptTerminatedStep(true);
+            s->sys.SetTimestepper(pseudo_ts);
+            ti = pseudo_ts;
+        } else {
+            s->sys.SetTimestepperType(ChTimestepper::Type::EULER_IMPLICIT_LINEARIZED);
+            ti = std::dynamic_pointer_cast<ChTimestepperImplicit>(s->sys.GetTimestepper());
+            if (ti)
+                ti->SetStepControl(false);
+        }
+        PrepareStepSolver(s);
+
+        const double h_min = 1e-6;
+        double last_r_step = std::numeric_limits<double>::infinity();
+        double last_c_step = std::numeric_limits<double>::infinity();
+        double last_fs_step = 1.0;
+        bool last_step_res_ok = false;
+        auto try_pseudo_step = [&](double lam, double h, int& iters_out, double& dx_out,
+                                   unsigned int& n_before, unsigned int& n_after) -> bool {
+            apply_scale(lam);
+            s->sys.StateScatter(x_acc, v_zero, t0, UpdateFlags::UPDATE_ALL);
+            s->sys.StateScatterReactions(L_acc);
+            n_before = s->sys.ComputeCollisions();
+            if (pseudo_ts)
+                pseudo_ts->ResetPredictor();
+            SyncSolverForStep(s, h);
+            const unsigned int term_before = ti ? ti->GetNumTerminated() : 0;
+            bool stepped = false;
+            try {
+                s->sys.DoStepDynamics(h);
+                stepped = true;
+            } catch (const std::exception&) {
+                if (s->Cancelled())
+                    throw;
+                stepped = false;
+            }
+            if (!stepped)
+                return false;
+            if (ti && ti->GetNumTerminated() != term_before)
+                return false;
+            x_try.setZero(s->sys.GetNumCoordsPosLevel(), &s->sys);
+            v_try.setZero(s->sys.GetNumCoordsVelLevel(), &s->sys);
+            double t_after = t0;
+            s->sys.StateGather(x_try, v_try, t_after);
+            if (!x_try.allFinite() || !v_try.allFinite())
+                return false;
+            L_try.setZero(s->sys.GetNumConstraints());
+            s->sys.StateGatherReactions(L_try);
+            if (!L_try.allFinite())
+                return false;
+            dx_out = (x_try - x_acc).lpNorm<Eigen::Infinity>();
+            iters_out = ti ? static_cast<int>(ti->GetNumStepIterations()) : 1;
+            // Measure static equilibrium on the step's active contact set BEFORE re-colliding.
+            last_step_res_ok =
+                eval_static_residual(lam, x_try, L_try, false, last_r_step, last_c_step, last_fs_step);
+            n_after = s->sys.ComputeCollisions();
+            // Guard against first-touch Hertzian slam and tunneling across thin swept contact layers:
+            // keep free-approach jumps modest and prevent sudden loss of all active contacts.
+            if (h > 4.0 * h_min) {
+                if (n_before == 0 && n_after > 0 && dx_out > 2.0e-4)
+                    return false;
+                if (n_before == 0 && n_after == 0 && dx_out > 5.0e-4)
+                    return false;
+                if (n_before > 0 && n_after == 0 && dx_out > 2.0e-4)
+                    return false;
+            }
+            return true;
+        };
+
+        // Phase 1: Smooth load continuation lam: 0 -> 1.
+        double lam = 0.0;
+        double dlam = 1.0 / 16.0;
+        double h = 5e-4;
+        const double h_max_ramp = 1e-2;
+        const double dlam_min = 1e-3;
+        bool ramp_ok = false;
+        for (int step = 0; step < 400; ++step) {
+            if (s->Cancelled())
+                throw std::runtime_error("stopped");
+            const double target = std::min(1.0, lam + dlam);
+            int iters = 0;
+            double dx_step = 0.0;
+            unsigned int n_before = 0, n_after = 0;
+            if (try_pseudo_step(target, h, iters, dx_step, n_before, n_after)) {
+                x_acc = x_try;
+                L_acc = L_try;
+                lam = target;
+                if (iters <= 6 && (n_before > 0 || n_after == 0))
+                    h = std::min(h_max_ramp, h * 1.25);
+                if (lam >= 1.0 - 1e-12) {
+                    ramp_ok = true;
+                    break;
+                }
+            } else {
+                s->sys.StateScatter(x_acc, v_zero, t0, UpdateFlags::UPDATE_ALL);
+                s->sys.StateScatterReactions(L_acc);
+                ResetSolverCache(s);
+                if (h > h_min * 2.0) {
+                    h *= 0.5;
+                } else if (dlam > dlam_min) {
+                    dlam *= 0.5;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Phase 2: Safeguarded overdamped equilibrium settling at lam = 1 with moderate M/h^2 -> 0.
+        if (ramp_ok) {
+            double best_r_inf = std::numeric_limits<double>::infinity();
+            double best_c_inf = std::numeric_limits<double>::infinity();
+            double best_f_scale = 1.0;
+            double best_dx_inf = std::numeric_limits<double>::infinity();
+            double disp_inf = (x_acc - x0).lpNorm<Eigen::Infinity>();
+            ChState x_best = x_acc;
+            ChVectorDynamic<> L_best = L_acc;
+            {
+                double r0 = 0.0, c0 = 0.0, fs0 = 1.0;
+                if (eval_static_residual(1.0, x_acc, L_acc, true, r0, c0, fs0)) {
+                    best_r_inf = r0;
+                    best_c_inf = c0;
+                    best_f_scale = fs0;
+                    if (r0 <= 1e-3 * fs0 && c0 <= 1e-3)
+                        ok = true;
+                }
+            }
+            double prev_r_inf = best_r_inf;
+            const double h_max_settle = 2.0;
+            h = std::min(h, 2e-2);
+            for (int settle = 0; !ok && settle < 200; ++settle) {
+                if (s->Cancelled())
+                    throw std::runtime_error("stopped");
+                int iters = 0;
+                double dx_inf = std::numeric_limits<double>::infinity();
+                unsigned int n_before = 0, n_after = 0;
+                if (!try_pseudo_step(1.0, h, iters, dx_inf, n_before, n_after)) {
+                    s->sys.StateScatter(x_acc, v_zero, t0, UpdateFlags::UPDATE_ALL);
+                    s->sys.StateScatterReactions(L_acc);
+                    ResetSolverCache(s);
+                    h *= 0.5;
+                    if (h < h_min)
+                        break;
+                    continue;
+                }
+                // Evaluate inertia term ||M * v_try / h||_inf and use step-contact equilibrium
+                // measured inside try_pseudo_step before ComputeCollisions().
+                ChVectorDynamic<> R_mv(s->sys.GetNumCoordsVelLevel());
+                R_mv.setZero();
+                s->sys.LoadResidual_Mv(R_mv, v_try, 1.0 / h);
+                const double mv_inf = R_mv.size() > 0 ? R_mv.lpNorm<Eigen::Infinity>() : 0.0;
+                const double r_step = last_r_step;
+                const double c_step = last_c_step;
+                const double f_scale_step = last_fs_step;
+                const bool step_res_ok = last_step_res_ok;
+
+                double r_try = std::numeric_limits<double>::infinity();
+                double c_try = std::numeric_limits<double>::infinity();
+                double f_scale_try = 1.0;
+                bool finite_res = eval_static_residual(1.0, x_try, L_try, true, r_try, c_try, f_scale_try);
+                // Active-set damping: when a full step crosses a discrete triangle-contact switching
+                // boundary and causes a 2-cycle (r_try >= prev_r_inf or contact count flips without
+                // reducing residual), backtrack along x_acc + omega * (x_try - x_acc) to land smoothly
+                // on the continuous zero-penetration equilibrium manifold.
+                if (finite_res && std::isfinite(prev_r_inf) &&
+                    (r_try >= 0.98 * prev_r_inf || (n_after != n_before && r_try > 1e-3 * f_scale_try))) {
+                    double best_d_r = r_try;
+                    double best_d_c = c_try;
+                    double best_d_fs = f_scale_try;
+                    ChState x_d_best = x_try;
+                    ChVectorDynamic<> L_d_best = L_try;
+                    double best_omega = 1.0;
+                    for (double omega : {0.5, 0.25, 0.125, 0.0625}) {
+                        ChState x_d = x_acc + omega * (x_try - x_acc);
+                        ChVectorDynamic<> L_d = L_acc + omega * (L_try - L_acc);
+                        double rd = 0.0, cd = 0.0, fsd = 1.0;
+                        if (eval_static_residual(1.0, x_d, L_d, true, rd, cd, fsd) && rd < best_d_r &&
+                            cd <= std::max(1e-2, 2.0 * best_d_c)) {
+                            best_d_r = rd;
+                            best_d_c = cd;
+                            best_d_fs = fsd;
+                            x_d_best = x_d;
+                            L_d_best = L_d;
+                            best_omega = omega;
+                        }
+                    }
+                    if (best_omega < 1.0) {
+                        x_try = x_d_best;
+                        L_try = L_d_best;
+                        r_try = best_d_r;
+                        c_try = best_d_c;
+                        f_scale_try = best_d_fs;
+                        dx_inf *= best_omega;
+                    }
+                }
+                // Discrete triangle-triangle active-set chatter plateau: check BEFORE the post-collision
+                // spike rejection guard so a 1-contact toggle in ComputeCollisions() cannot collapse h
+                // once inertia M*v/h has vanished and the step itself is in static equilibrium (< 1e-2).
+                if (settle >= 8 && h >= 0.05 && step_res_ok && r_step <= 1e-2 * f_scale_step && c_step <= 1e-3 &&
+                    mv_inf <= 1e-3 * f_scale_step && dx_inf <= 5e-2 * std::max(1e-6, disp_inf)) {
+                    // Re-run one final polishing step at current x_acc without post-step re-collision
+                    // so the active contact container matches the converged static force balance.
+                    apply_scale(1.0);
+                    s->sys.StateScatter(x_acc, v_zero, t0, UpdateFlags::UPDATE_ALL);
+                    s->sys.StateScatterReactions(L_acc);
+                    s->sys.ComputeCollisions();
+                    if (pseudo_ts)
+                        pseudo_ts->ResetPredictor();
+                    SyncSolverForStep(s, h);
+                    s->sys.DoStepDynamics(h);
+                    double t_fin = t0;
+                    s->sys.StateGather(x_acc, v_try, t_fin);
+                    s->sys.StateGatherReactions(L_acc);
+                    keep_step_contacts = true;
+                    ok = true;
+                    break;
+                }
+                if (!finite_res ||
+                    (!(step_res_ok && r_step <= 1e-2 * f_scale_step) && std::isfinite(best_r_inf) &&
+                     r_try > 5.0 * std::max(best_r_inf, 5e-2 * f_scale_try) && h > 4.0 * h_min)) {
+                    s->sys.StateScatter(x_acc, v_zero, t0, UpdateFlags::UPDATE_ALL);
+                    s->sys.StateScatterReactions(L_acc);
+                    ResetSolverCache(s);
+                    h *= 0.5;
+                    if (h < h_min)
+                        break;
+                    continue;
+                }
+                x_acc = x_try;
+                L_acc = L_try;
+                disp_inf = (x_acc - x0).lpNorm<Eigen::Infinity>();
+                if (r_try < best_r_inf && (!std::isfinite(best_c_inf) || c_try <= std::max(1e-2, 2.0 * best_c_inf))) {
+                    best_r_inf = r_try;
+                    best_c_inf = c_try;
+                    best_f_scale = f_scale_try;
+                    best_dx_inf = dx_inf;
+                    x_best = x_acc;
+                    L_best = L_acc;
+                }
+                if ((r_try <= 1e-3 * f_scale_try && c_try <= 1e-3) ||
+                    (settle >= 4 && r_try <= 1e-2 * f_scale_try && c_try <= 1e-2 &&
+                     dx_inf <= 1e-6 * std::max(1.0, disp_inf))) {
+                    ok = true;
+                    break;
+                }
+                // Grow h steadily whenever Newton converges cleanly; do not halve h on tiny
+                // non-monotonic contact-set readjustments (shrinking h freezes M/h^2).
+                if (iters <= 10)
+                    h = std::min(h_max_settle, h * 1.35);
+                else if (iters >= 16)
+                    h = std::max(h_min, h * 0.5);
+                prev_r_inf = r_try;
+            }
+            if (!ok && std::isfinite(best_r_inf)) {
+                x_acc = x_best;
+                L_acc = L_best;
+            }
+            if (!ok && std::isfinite(best_r_inf) && std::isfinite(best_c_inf) && best_r_inf <= 2e-2 * best_f_scale &&
+                best_c_inf <= 1e-2 && best_dx_inf <= 1e-5 * std::max(1.0, disp_inf)) {
+                ok = true;
+            }
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+    return ok;
+}
 }  // namespace
 
 extern "C" {
@@ -2744,10 +3170,10 @@ int omp_static(OmpSys* s, int nonlinear) {
     s->ApplyTimeLoads(s->sys.GetChTime());
     s->InitializeSystem();
     PeriSetup(s);
-    // Defer modal reduction on nonlinear static solves (including modal_preload) so the static
-    // equilibrium and tangent geometric stiffness are solved on the full unreduced mesh; a
-    // subsequent modal or frequency solve reduces about that pre-loaded state.
-    if (!nonlinear)
+    const bool has_fea_contact = HasFeaContactSurfaces(s);
+    // Defer modal reduction on nonlinear static solves (including modal_preload) and FEA contact
+    // statics so equilibrium and contact surfaces are resolved on the full unreduced mesh.
+    if (!nonlinear && !has_fea_contact)
         ReduceModal(s);
     // the rigid-system VI solvers cannot take stiffness matrices
     if (s->solver_kind < 2 || s->solver_kind > 4)
@@ -2756,7 +3182,9 @@ int omp_static(OmpSys* s, int nonlinear) {
     SetViIterations(s);
     ResetSolverCache(s);
     bool ok;
-    if (nonlinear && !s->limits.empty()) {
+    if (has_fea_contact) {
+        ok = SolveStaticWithFeaContact(s);
+    } else if (nonlinear && !s->limits.empty()) {
         // Chrono's nonlinear statics solves for multiplier increments, whose sign says nothing about
         // a one-sided stop. Repeating the linear analysis is the same Newton iteration written in the
         // total multipliers.

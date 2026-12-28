@@ -301,6 +301,18 @@ fn more_chrono() -> Vec<CompDef> {
             params: connector_params::NodeFaceTieParams::param_defs(),
         },
         CompDef {
+            kind: "fe_cyclic_tie",
+            name: "Cyclic Symmetry Tie",
+            dim: Dim::D3,
+            cat: Cat::Connection,
+            also: &[],
+            icon: "↻",
+            chrono: "OmpFeaCyclicTie / OmpMpCyclicTie (3× ChConstraintTwoGeneric, C_q = [-R, +I])",
+            description: "Connects matching sector faces ('master', 'slave') of a 3D FE solid separated by rotation 'angle_deg' about 'axis' through 'origin'. Matches nodes by rotating master coordinates onto the slave face within 'tol' and enforces u_slave = R(axis, angle_deg) · u_master across Static, Modal, Frequency, and Transient studies (shared centerline nodes are pinned radially while keeping axial motion free).",
+            interfaces: vec![interface("master", Mech, false, Left), interface("slave", Mech, false, Right)],
+            params: connector_params::FeCyclicTieParams::param_defs(),
+        },
+        CompDef {
             kind: "fe_rbe3",
             name: "Distributing Coupling (RBE3)",
             dim: Dim::D3,
@@ -1119,6 +1131,34 @@ fn build_library() -> Vec<CompDef> {
                 p.insert(2, phase_param());
                 p
             },
+        },
+        CompDef {
+            kind: "fe_body_load",
+            name: "FE Body Load",
+            dim: Dim::D3,
+            cat: Cat::Boundary,
+            also: &[],
+            icon: "B",
+            chrono: "consistent Gauss-point nodal forces (omp_fea_nodal_force_add / omp_mp_nodal_force_add)",
+            description: "Consistent volumetric body force integrated over element Gauss points of a 3D FE solid (Tet4, Tet10, Hex8, Hex20, and multiphysics Tet4/Hex8): 'Centrifugal' applies f(x) = ρ·ω²·r_⊥ about an axis and origin; 'Volume force' evaluates spatial expressions fx, fy, fz [N/m³] using coordinates x, y, z, cylindrical radius r, azimuth theta, and case parameters. Works in Static, Modal pre-stress, Frequency, and Transient studies.",
+            interfaces: mech1("region"),
+            params: {
+                let mut p = bc_params::FeBodyLoadParams::param_defs();
+                p.push(phase_param());
+                p
+            },
+        },
+        CompDef {
+            kind: "fe_elastic_support",
+            name: "FE Elastic Support",
+            dim: Dim::D3,
+            cat: Cat::Boundary,
+            also: &[Dim::D2],
+            icon: "E",
+            chrono: "grounded 3-axis ChLoadCustom nodal springs (exact diagonal tangent K = diag(kx, ky, kz))",
+            description: "Grounded 3-axis Winkler elastic foundation on FE surface faces (isotropic or orthotropic kx, ky, kz): 'Distributed (per area)' integrates foundation modulus [N/m³] by positive HRZ tributary face area; 'Total stiffness' distributes total stiffness [N/m] proportionally by tributary area. Contributes exact analytical tangent stiffness to Static, Modal, Frequency, and Transient analyses.",
+            interfaces: mech1("surface"),
+            params: bc_params::FeElasticSupportParams::param_defs(),
         },
         CompDef {
             kind: "temperature_bc",

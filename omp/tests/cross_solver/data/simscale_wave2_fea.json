@@ -1,0 +1,224 @@
+{
+  "case": "simscale_wave2_fea",
+  "solver": "SimScale (Code_Aster)",
+  "solvers": [
+    "SimScale (Code_Aster)",
+    "NAFEMS R0027 (analytic creep benchmarks)",
+    "Code_Aster (SSLA100, HPLA100)",
+    "Schaum's Dynamics (Nelson et al. 2011)",
+    "Roark's Formulas (Budynas, Sadegh & Young 2011)",
+    "Treloar (1944, vulcanised rubber)"
+  ],
+  "version": "SimScale Code_Aster solid mechanics validation docs (pages last updated 2026-11-16)",
+  "source": "https://www.simscale.com/docs/validation-cases/",
+  "date_read": "2026-12-27",
+  "performance": "none published",
+  "nafems_6a_secondary_creep": {
+    "id": "simscale_nafems_test_6a_secondary_creep",
+    "source": "https://www.simscale.com/docs/validation-cases/3d-triaxial-load-secondary-creep-nafems-test-6a/",
+    "benchmark": "NAFEMS R0027 Test 6(a)",
+    "performance": "none published",
+    "cube_edge_m": 0.1,
+    "mesh_tet10_nodes": 235,
+    "material": {
+      "e_pa": 2.0e11,
+      "nu": 0.3,
+      "rho": 7870.0,
+      "creep_a_si": 8.6805556e-48,
+      "creep_n": 5.0,
+      "creep_m": 0.0
+    },
+    "tractions_pa": {
+      "tx": 3.0e8,
+      "ty": 2.0e8,
+      "tz": 1.0e8
+    },
+    "t_ref_s": 3.6e6,
+    "nafems_eps_xx_c_1000h": 4.218,
+    "simscale_eps_xx_c_1000h": 4.21875,
+    "nafems_eps_eff_c_1000h": 4.871,
+    "exact_eps_eff_c_1000h": 4.8713929,
+    "exact_eps_xx_rate_per_s": 1.171875e-6,
+    "exact_eps_eff_rate_per_s": 1.3531647e-6
+  },
+  "nafems_6b_creep_relaxation": {
+    "id": "simscale_nafems_test_6b_creep_relaxation",
+    "source": "https://www.simscale.com/docs/validation-cases/3d-triaxial-displacement-secondary-creep-nafems-test-6b/",
+    "benchmark": "NAFEMS R0027 Test 6(b)",
+    "performance": "none published",
+    "cube_edge_m": 0.1,
+    "mesh_tet10_nodes": 235,
+    "material": {
+      "e_pa": 2.0e11,
+      "nu": 0.3,
+      "rho": 7870.0,
+      "creep_a_si": 8.681e-48,
+      "creep_n": 5.0,
+      "creep_m": 0.0
+    },
+    "prescribed_disp_m": {
+      "dx": 3.0e-4,
+      "dy": 2.0e-4,
+      "dz": 1.0e-4
+    },
+    "t_end_s": 3.6e6,
+    "nafems_sigma_xx_mpa": 1007.7,
+    "simscale_sigma_xx_mpa": 1008.23
+  },
+  "nafems_11_primary_creep": {
+    "id": "simscale_nafems_test_11_primary_creep",
+    "source": "https://www.simscale.com/docs/validation-cases/3d-triaxial-load-primary-creep-nafems-test-11/",
+    "benchmark": "NAFEMS R0027 Test 11",
+    "performance": "none published",
+    "cube_edge_m": 0.1,
+    "mesh_tet10_nodes": 235,
+    "material": {
+      "e_pa": 2.0e11,
+      "nu": 0.3,
+      "rho": 7870.0,
+      "creep_a_si": 2.6041667e-46,
+      "creep_n": 5.0,
+      "creep_m": -0.5
+    },
+    "tractions_pa": {
+      "tx": 3.0e8,
+      "ty": 2.0e8,
+      "tz": 1.0e8
+    },
+    "t_ref_s": 3.6e6,
+    "nafems_eps_xx_c_1000h": 0.133380,
+    "simscale_eps_xx_c_1000h": 0.133107,
+    "exact_eps_xx_c_1000h": 0.1334086,
+    "exact_eps_eff_c_1000h": 0.1540469
+  },
+  "volume_load_cylinder": {
+    "id": "simscale_volume_load_infinite_cylinder",
+    "source": "https://www.simscale.com/docs/validation-cases/volume-load/",
+    "benchmark": "Code_Aster SSLA100",
+    "performance": "none published",
+    "mesh_tet10_nodes": 991445,
+    "geometry_m": {
+      "r_inner": 1.0,
+      "r_outer": 1.4,
+      "thickness": 0.5
+    },
+    "material": {
+      "e_pa": 10.0,
+      "nu": 0.3,
+      "rho": 1.0
+    },
+    "loads": {
+      "inner_pressure_pa": 1.0,
+      "volume_alpha_n_m5": 1.0,
+      "stabilizer_k_n_m": 0.001
+    },
+    "analytic_ur_inner_m": 0.521309,
+    "simscale_ur_inner_m": 0.521259,
+    "analytic_ur_outer_m": 0.442031,
+    "simscale_ur_outer_m": 0.441986
+  },
+  "cylinder_rotational_force": {
+    "id": "simscale_cylinder_under_rotational_force",
+    "source": "https://www.simscale.com/docs/validation-cases/cylinder-under-rotational-force/",
+    "benchmark": "Code_Aster HPLA100 (V7.01.100)",
+    "performance": "none published",
+    "meshes": {
+      "case_a_tet4_nodes": 3242,
+      "case_b_tet10_nodes": 20965
+    },
+    "geometry_m": {
+      "r_inner": 0.0195,
+      "r_outer": 0.0205,
+      "height": 0.01,
+      "sector_deg": 45.0
+    },
+    "material": {
+      "e_pa": 2.0e11,
+      "nu": 0.3,
+      "rho": 8000.0
+    },
+    "omega_rad_s": 1.0,
+    "hpla100_ur_inner_m": 2.9424e-13,
+    "simscale_a_ur_inner_m": 2.939e-13,
+    "simscale_b_ur_inner_m": 2.942e-13,
+    "hpla100_ur_outer_m": 2.8801e-13,
+    "simscale_a_ur_outer_m": 2.877e-13,
+    "simscale_b_ur_outer_m": 2.880e-13,
+    "hpla100_szz_inner_pa": 0.99488,
+    "simscale_a_szz_inner_pa": 0.990826,
+    "simscale_b_szz_inner_pa": 0.995056,
+    "hpla100_szz_outer_pa": 0.92631,
+    "simscale_a_szz_outer_pa": 0.931388,
+    "simscale_b_szz_outer_pa": 0.926469
+  },
+  "elastic_support_vibrations": {
+    "id": "simscale_free_vibrations_on_elastic_support",
+    "source": "https://www.simscale.com/docs/validation-cases/free-vibrations-on-elastic-support/",
+    "benchmark": "Schaum's Outlines: Engineering Mechanics: Dynamics (Nelson et al. 2011, pp. 271-273)",
+    "performance": "none published",
+    "cube_edge_m": 1.0,
+    "material": {
+      "e_pa": 2.05e11,
+      "nu": 0.28,
+      "rho": 10.0
+    },
+    "gravity_m_s2": 9.81,
+    "k_total_n_m": 9810.0,
+    "ref_static_dz_m": 0.01,
+    "simscale_static_dz_m": 0.01,
+    "ref_omega_rad_s": 31.3209195
+  },
+  "quarter_shaft_cyclic_symmetry": {
+    "id": "simscale_quarter_shaft_fixed_rotation",
+    "source": "https://www.simscale.com/docs/validation-cases/quarter-shaft-subjected-to-a-fixed-rotation/",
+    "benchmark": "Roark's Formulas for Stress and Strain (Budynas, Sadegh & Young 2011)",
+    "performance": "none published",
+    "meshes": {
+      "case_a_tet4_nodes": 8682,
+      "case_b_tet10_nodes": 63084
+    },
+    "geometry_m": {
+      "radius": 0.1,
+      "length": 0.5,
+      "sector_deg": 90.0
+    },
+    "material": {
+      "e_pa": 2.05e11,
+      "nu": 0.3
+    },
+    "rotation_rad": 2.0e-3,
+    "roark_tau_max_mpa": 32.0,
+    "exact_isotropic_tau_max_mpa": 31.5384615,
+    "simscale_a_tau_max_mpa": 31.794,
+    "simscale_b_tau_max_mpa": 31.564,
+    "simscale_c_tau_max_mpa": 31.565
+  },
+  "hyperelastic_equibiaxial": {
+    "id": "simscale_hyperelastic_equibiaxial_tension",
+    "source": "https://www.simscale.com/docs/validation-cases/hyperelastic-equibiaxial-tension-test/",
+    "benchmark": "Treloar (1944), Trans. Faraday Soc., 40:59-70",
+    "performance": "none published",
+    "cube_edge_m": 1.0,
+    "mesh_tet4_nodes": 1184,
+    "d1_inv_pa": 1.0e-6,
+    "kappa_pa": 2.0e6,
+    "neo_hooke": { "c10_pa": 2.398 },
+    "mooney_rivlin": { "c10_pa": 1.751, "c01_pa": 4.625e-2 },
+    "signorini": { "c10_pa": 5.365, "c01_pa": -2.477, "c20_pa": 6.337e-1 },
+    "imposed_disp_max_m": 4.0
+  },
+  "hyperelastic_planar": {
+    "id": "simscale_hyperelastic_planar_tension",
+    "source": "https://www.simscale.com/docs/validation-cases/hyperelastic-planar-tension-test/",
+    "benchmark": "Treloar (1944), Trans. Faraday Soc., 40:59-70",
+    "performance": "none published",
+    "cube_edge_m": 1.0,
+    "mesh_tet4_nodes": 1184,
+    "d1_inv_pa": 1.0e-6,
+    "kappa_pa": 2.0e6,
+    "neo_hooke": { "c10_pa": 1.684 },
+    "mooney_rivlin": { "c10_pa": -99.16, "c01_pa": 100.8 },
+    "signorini": { "c10_pa": 1.0, "c01_pa": 0.6809, "c20_pa": 1.19e-4 },
+    "imposed_disp_max_m": 4.0
+  }
+}

@@ -1,0 +1,142 @@
+{
+  "case": "simscale_thermal",
+  "solvers": [
+    "SimScale OpenFOAM (radiation in cylinder)",
+    "SimScale Code_Aster (hollow sphere convection-radiation, hollow sphere volumetric power, thermoelastic cylinder)"
+  ],
+  "version": "SimScale public documentation (pages updated 2026-11-16)",
+  "source": "https://www.simscale.com/docs/validation-cases/",
+  "date_read": "2026-12-27",
+  "performance": "none published",
+  "cases": {
+    "radiation_cylinder": {
+      "case_id": 31,
+      "solver": "OpenFOAM (SimScale)",
+      "version": "SimScale platform (page updated 2026-11-16)",
+      "source": "https://www.simscale.com/docs/validation-cases/radiation-validation-case-1/",
+      "performance": "none published (2.5M tetrahedral cells)",
+      "geometry": {
+        "radius_m": 0.025,
+        "height_m": 0.150
+      },
+      "bc": {
+        "t_a1_bottom_k": 1773.0,
+        "t_a2_side_k": 1773.0,
+        "t_a3_top_k": 300.15,
+        "emissivity": 1.0
+      },
+      "analytic_q_w": {
+        "a1_bottom": -28.95,
+        "a2_side": -1070.36,
+        "a3_top": 1099.31,
+        "balance": 0.0
+      },
+      "simscale_q_w": {
+        "coarse": { "a1_bottom": -28.846, "a2_side": -1073.730, "a3_top": 1099.619, "balance": -2.975 },
+        "moderate": { "a1_bottom": -28.847, "a2_side": -1073.730, "a3_top": 1099.619, "balance": -2.975 },
+        "fine": { "a1_bottom": -28.847, "a2_side": -1073.188, "a3_top": 1099.619, "balance": -2.416 }
+      }
+    },
+    "hollow_sphere_convection_radiation": {
+      "case_id": 83,
+      "benchmark": "Code_Aster TPNV01",
+      "solver": "Code_Aster (SimScale)",
+      "version": "SimScale platform (page updated 2026-11-16)",
+      "source": "https://www.simscale.com/docs/validation-cases/hollow-sphere-convection-radiation/",
+      "performance": "none published (1,372 Tet4 nodes; 9,608 Tet10 nodes)",
+      "geometry": {
+        "r_inner_m": 0.300,
+        "r_outer_m": 0.392
+      },
+      "material": {
+        "k_w_m_k": 40.0,
+        "rho_kg_m3": 1.0,
+        "cp_j_kg_k": 1.0
+      },
+      "bc": {
+        "h_outer_w_m2_k": 133.5,
+        "t_conv_c": 20.0,
+        "emissivity_inner": 0.6,
+        "t_rad_c": 500.0,
+        "sigma_tpnv01_w_m2_k4": 5.73e-8,
+        "sigma_codata_w_m2_k4": 5.670374419e-8
+      },
+      "reference_c": {
+        "t_inner": 91.77,
+        "t_outer": 71.22
+      },
+      "simscale_c": {
+        "tet4_1372n": { "nodes": 1372, "t_inner": 91.743, "t_outer": 71.209 },
+        "tet10_9608n": { "nodes": 9608, "t_inner": 91.771, "t_outer": 71.220 }
+      }
+    },
+    "hollow_sphere_power_release": {
+      "case_id": 84,
+      "benchmark": "Code_Aster TPLV06 (AFNOR VPCS 1990)",
+      "solver": "Code_Aster (SimScale)",
+      "version": "SimScale platform (page updated 2026-11-16)",
+      "source": "https://www.simscale.com/docs/validation-cases/release-of-power-in-a-hollow-sphere/",
+      "performance": "none published (245 Hex8, 515 Hex20, 2,094 Tet4, 14,939 Tet10 nodes)",
+      "geometry": {
+        "r_inner_m": 1.0,
+        "r_outer_m": 2.0
+      },
+      "material": {
+        "k_w_m_k": 1.0,
+        "rho_kg_m3": 1.0,
+        "cp_j_kg_k": 1.0
+      },
+      "bc": {
+        "t_wall_c": 20.0,
+        "q_vol_w_m3": 100.0
+      },
+      "radii_m": [1.25, 1.50, 1.75],
+      "analytic_c": [30.625, 32.500, 28.482],
+      "simscale_c": {
+        "hex8_245n": [30.510, 32.390, 28.418],
+        "hex20_515n": [30.624, 32.499, 28.482],
+        "tet4_2094n": [30.549, 32.426, 28.447],
+        "tet10_14939n": [30.626, 32.500, 28.482]
+      }
+    },
+    "thermoelastic_cylinder": {
+      "case_id": 95,
+      "benchmark": "Code_Aster HPLA100",
+      "solver": "Code_Aster (SimScale)",
+      "version": "SimScale platform (page updated 2026-11-16)",
+      "source": "https://www.simscale.com/docs/validation-cases/thermoelastic-cylinder/",
+      "performance": "none published (22,105 Tet4 nodes; 39,674 Tet10 nodes)",
+      "geometry": {
+        "r_inner_m": 19.5,
+        "r_outer_m": 20.5,
+        "length_m": 10.0
+      },
+      "material": {
+        "e_pa": 2.0e11,
+        "e_note": "SimScale page prints 20 Pa as a unit typo; Code_Aster HPLA100 and the tabulated -0.2 MPa uniform stress at dT = 0.1 C with alpha = 1e-5 /C require E = 200 GPa = 2.0e11 Pa.",
+        "nu": 0.3,
+        "rho_kg_m3": 8000.0,
+        "alpha_1_c": 1.0e-5,
+        "t_ref_c": 0.0
+      },
+      "bending_case": {
+        "t_inner_c": -0.5,
+        "t_outer_c": 0.5,
+        "analytic_sigma_zz_inner_mpa": 1.4321427,
+        "analytic_sigma_zz_outer_mpa": -1.4250001,
+        "simscale_tet4_inner_mpa": 1.1593,
+        "simscale_tet4_outer_mpa": -1.1943,
+        "simscale_tet10_inner_mpa": 1.4342,
+        "simscale_tet10_outer_mpa": -1.4228
+      },
+      "uniform_case": {
+        "t_uniform_c": 0.1,
+        "analytic_sigma_zz_mpa": -0.2000,
+        "simscale_tet4_inner_mpa": -0.20010,
+        "simscale_tet4_outer_mpa": -0.19993,
+        "simscale_tet10_inner_mpa": -0.20000,
+        "simscale_tet10_outer_mpa": -0.20000
+      }
+    }
+  }
+}

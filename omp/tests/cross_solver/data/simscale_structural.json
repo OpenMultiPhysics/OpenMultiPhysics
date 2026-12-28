@@ -1,0 +1,192 @@
+{
+  "case": "simscale_structural",
+  "solver": "SimScale (Code_Aster)",
+  "solvers": [
+    "SimScale (Code_Aster)",
+    "Code_Aster (EDF reference benchmarks)",
+    "SAMCEF (SSNV145 reference)"
+  ],
+  "version": "SimScale Code_Aster structural validation docs (pages updated 2026-11-16 to 2026-12-08)",
+  "source": "https://www.simscale.com/docs/validation-cases/",
+  "date_read": "2026-12-27",
+  "performance": "SimScale #79 ring frequency analysis (informational only; never asserted on): 1st-order Tet4 (24,755 nodes) IRAM-Sorensen 2 min, Lanczos 2 min, Bathe-Wilson 9 min; 2nd-order Tet10 (172,165 nodes) IRAM-Sorensen 13 min, Lanczos 13 min, Bathe-Wilson 139 min. SimScale #68, #71, #76, #80: none published.",
+  "follower_pressure": {
+    "id": "simscale_68_follower_pressure",
+    "source": "https://www.simscale.com/docs/validation-cases/follower-pressure/",
+    "benchmark": "Code_Aster SSNV145",
+    "performance": "none published",
+    "geometry_m": {
+      "length": 10.0,
+      "width": 1.0,
+      "thickness": 0.1,
+      "probe_p": [10.0, 0.0, 0.0]
+    },
+    "material": {
+      "e_pa": 1.2e7,
+      "nu": 0.3,
+      "rho": 1000.0
+    },
+    "meshes": {
+      "case_a_tet10_nodes": 9700,
+      "case_b_hex20_nodes": 4362
+    },
+    "checkpoints": [
+      {
+        "pressure_pa": 11.0,
+        "samcef_dx_m": -7.3664,
+        "case_a_dx_m": -7.0953,
+        "case_b_dx_m": -7.0823,
+        "samcef_dz_m": -8.44920,
+        "case_a_dz_m": -8.3929,
+        "case_b_dz_m": -8.3907
+      },
+      {
+        "pressure_pa": 13.0,
+        "samcef_dx_m": -9.03743,
+        "case_a_dx_m": -8.7143,
+        "case_b_dx_m": -8.6969,
+        "samcef_dz_m": -8.42753,
+        "case_a_dz_m": -8.4310,
+        "case_b_dz_m": -8.4316
+      },
+      {
+        "pressure_pa": 22.0,
+        "samcef_dx_m": -13.5098,
+        "case_a_dx_m": -13.2380,
+        "case_b_dx_m": -13.2169,
+        "samcef_dz_m": -5.78828,
+        "case_a_dz_m": -6.0759,
+        "case_b_dz_m": -6.0972
+      },
+      {
+        "pressure_pa": 26.0,
+        "samcef_dx_m": -14.1513,
+        "case_a_dx_m": -13.9797,
+        "case_b_dx_m": -13.9645,
+        "samcef_dz_m": -4.43375,
+        "case_a_dz_m": -4.7696,
+        "case_b_dz_m": -4.7969
+      }
+    ]
+  },
+  "pin_jointed_plane_truss": {
+    "id": "simscale_71_pin_jointed_plane_truss",
+    "source": "https://www.simscale.com/docs/validation-cases/pin-jointed-plane-truss/",
+    "benchmark": "Code_Aster SSLL11 (V3.01.011)",
+    "performance": "none published",
+    "mesh_tet10_nodes": 1364707,
+    "joints_m": {
+      "A": [0.0, 0.0, 0.0],
+      "B": [1.0, 0.0, 0.0],
+      "C": [0.5, 0.5, 0.0],
+      "D": [2.0, 1.0, 0.0]
+    },
+    "bar_areas_m2": {
+      "AC": 2.0e-4,
+      "BC": 2.0e-4,
+      "CD": 1.0e-4,
+      "BD": 1.0e-4
+    },
+    "material": {
+      "e_pa": 196.2e9,
+      "nu": 0.3
+    },
+    "load_y_d_n": -9810.0,
+    "displacements_mm": {
+      "ssll11": { "ux_c": 0.26517, "uy_c": 0.08839, "ux_d": 3.47902, "uy_d": -5.60084 },
+      "case_a_rbe3": { "ux_c": 0.26662, "uy_c": 0.08867, "ux_d": 3.48215, "uy_d": -5.59542 },
+      "case_b_rbe2": { "ux_c": 0.26185, "uy_c": 0.08710, "ux_d": 3.45021, "uy_d": -5.54523 }
+    },
+    "bar_stresses_mpa": {
+      "ssll11": { "AC": 69.365, "BC": 34.685, "CD": 155.110, "BD": 208.100 },
+      "case_a_rbe3": { "AC": 69.36, "BC": 34.68, "CD": 155.1, "BD": 208.1 },
+      "case_b_rbe2": { "AC": 69.37, "BC": 34.68, "CD": 155.1, "BD": 208.1 }
+    }
+  },
+  "harmonic_paving_stone": {
+    "id": "simscale_76_voluminal_paving_stone_harmonic_pressure",
+    "source": "https://www.simscale.com/docs/validation-cases/voluminal-paving-stone-subjected-to-harmonic-pressure/",
+    "benchmark": "Code_Aster SDLV124",
+    "performance": "none published",
+    "geometry_m": {
+      "lx": 0.35,
+      "ly": 0.25,
+      "lz": 0.01,
+      "probe_e": [0.1575, 0.125, 0.0]
+    },
+    "material": {
+      "e_pa": 180.0e9,
+      "nu": 0.3,
+      "rho": 7800.0,
+      "code_aster_amor_alpha_k_s": 3.0e-5,
+      "code_aster_amor_beta_m_inv_s": 0.001
+    },
+    "load": {
+      "pressure_pa": 1.0e5,
+      "freq_hz": 1500.0
+    },
+    "mesh_tet4_nodes": 16870,
+    "sdlv124_dx_mag_m": 9.0386e-7,
+    "simscale_tet4_dx_mag_m": 8.2366e-7
+  },
+  "frequency_analysis_ring": {
+    "id": "simscale_79_frequency_analysis_ring",
+    "source": "https://www.simscale.com/docs/validation-cases/frequency-analysis-ring/",
+    "benchmark": "Code_Aster SDLS109",
+    "performance": "Tet4 (24,755 nodes): IRAM-Sorensen 2 min, Lanczos 2 min, Bathe-Wilson 9 min; Tet10 (172,165 nodes): IRAM-Sorensen 13 min, Lanczos 13 min, Bathe-Wilson 139 min (informational only; never asserted on).",
+    "geometry_m": {
+      "length": 0.05,
+      "thickness": 0.048,
+      "mean_radius": 0.369
+    },
+    "material": {
+      "e_pa": 185.0e9,
+      "nu": 0.3,
+      "rho": 7800.0
+    },
+    "sdls109_modes_hz": [205.89, 205.89, 210.55, 210.55, 587.92, 587.92, 588.88, 588.88],
+    "simscale_tet4_iram_modes_hz": [210.017, 210.244, 213.332, 213.966, 596.343, 596.698, 599.512, 599.521],
+    "simscale_tet10_modes_hz": [205.143, 205.144, 209.998, 209.998, 586.293, 586.293, 586.975, 586.975],
+    "runtimes_min": {
+      "tet4_nodes": 24755,
+      "tet4_iram": 2,
+      "tet4_lanczos": 2,
+      "tet4_bathe_wilson": 9,
+      "tet10_nodes": 172165,
+      "tet10_iram": 13,
+      "tet10_lanczos": 13,
+      "tet10_bathe_wilson": 139
+    }
+  },
+  "remote_point_mass": {
+    "id": "simscale_80_remote_point_mass",
+    "source": "https://www.simscale.com/docs/validation-cases/remote-point-mass/",
+    "benchmark": "NAFEMS TNSB Rev. 3 Test FV4",
+    "performance": "none published",
+    "geometry_m": {
+      "length": 10.0,
+      "diameter": 0.5,
+      "radius": 0.25,
+      "offset_y_m1": 2.0,
+      "offset_y_m2": -2.0
+    },
+    "masses_kg": {
+      "m1": 10000.0,
+      "m2": 1000.0
+    },
+    "material": {
+      "e_pa": 200.0e9,
+      "nu": 0.3,
+      "rho": 8000.0
+    },
+    "meshes": {
+      "case_a_tet4_nodes": 32663,
+      "case_b_tet4_nodes": 118696,
+      "case_c_tet10_nodes": 240757
+    },
+    "nafems_fv4_modes_hz": [1.723, 1.727, 7.413, 9.972, 18.155, 26.957],
+    "simscale_case_a_tet4_modes_hz": [1.739, 1.750, 7.573, 10.040, 18.344, 26.941],
+    "simscale_case_b_tet4_modes_hz": [1.731, 1.734, 7.448, 9.982, 18.141, 26.768],
+    "simscale_case_c_tet10_modes_hz": [1.767, 1.771, 7.593, 10.186, 18.524, 27.302]
+  }
+}

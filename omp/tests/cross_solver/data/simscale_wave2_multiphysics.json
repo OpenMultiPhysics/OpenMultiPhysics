@@ -1,0 +1,152 @@
+{
+  "case": "simscale_wave2_multiphysics",
+  "solver": "SimScale (OpenFOAM / Multi-purpose / Magnetics & Electrostatics)",
+  "solvers": [
+    "SimScale (OpenFOAM interFoam, CHT v2.0, incompressible SST)",
+    "SimScale (Multi-purpose cavitation solver)",
+    "SimScale (DC/AC Magnetics & Electrostatics)",
+    "TU Dortmund / Hysing et al. (2009) TP2D, FreeLIFE, MooNMD",
+    "Ebrahimi et al. (2017) experimental cavitating orifice",
+    "ASHRAE / CBE MRT Calculator (Arens et al. 2015)",
+    "Martin et al. (2011) IBPSA room age of air",
+    "Qian (2003) Virginia Tech MS thesis PCB parasitic RLC"
+  ],
+  "version": "SimScale multiphysics / CFD / EM validation docs (pages last updated 2026-11-16 to 2026-12-24)",
+  "source": "https://www.simscale.com/docs/validation-cases/",
+  "date_read": "2026-12-27",
+  "performance": "none published",
+  "rising_bubble": {
+    "id": "simscale_multi_phase_flow_rising_bubble",
+    "source": "https://www.simscale.com/docs/validation-cases/multi-phase-flow-rising-bubble/",
+    "benchmark": "Hysing et al. (2009), Int. J. Numer. Methods Fluids 60(11):1259-1288 (TU Dortmund Bubble Benchmark)",
+    "performance": "none published",
+    "simscale_cells": 28800,
+    "domain_m": { "width": 1.0, "height": 2.0, "bubble_cx": 0.5, "bubble_cy": 0.5, "bubble_r": 0.25 },
+    "t_end_s": 3.0,
+    "case1": {
+      "g_m_s2": 0.98,
+      "sigma_n_m": 24.5,
+      "rho1_kg_m3": 1000.0,
+      "nu1_m2_s": 0.01,
+      "rho2_kg_m3": 100.0,
+      "nu2_m2_s": 0.01,
+      "hysing_tp2d_yc_t3_m": 1.0813,
+      "hysing_freelife_yc_t3_m": 1.0817,
+      "hysing_tp2d_vc_max_m_s": 0.2417,
+      "hysing_freelife_vc_max_m_s": 0.2421,
+      "hysing_tp2d_t_vmax_s": 0.9213,
+      "hysing_tp2d_circ_min": 0.9013
+    },
+    "case2": {
+      "g_m_s2": 0.98,
+      "sigma_n_m": 1.96,
+      "rho1_kg_m3": 1000.0,
+      "nu1_m2_s": 0.01,
+      "rho2_kg_m3": 1.0,
+      "nu2_m2_s": 0.1,
+      "hysing_tp2d_yc_t3_m": 1.1380,
+      "hysing_freelife_yc_t3_m": 1.1376,
+      "hysing_tp2d_vc_max1_m_s": 0.2524,
+      "hysing_freelife_vc_max1_m_s": 0.2514
+    }
+  },
+  "choked_flow_cavitation": {
+    "id": "simscale_choked_flow_due_to_cavitation",
+    "source": "https://www.simscale.com/docs/validation-cases/choked-flow-due-to-cavitation/",
+    "benchmark": "Ebrahimi et al. (2017), Int. J. Therm. Sci. 114:229-240",
+    "performance": "none published",
+    "simscale_hex_cells": 1137916,
+    "geometry_mm": {
+      "inlet_diameter": 28.5,
+      "inlet_length": 12.7,
+      "orifice_diameter": 6.35,
+      "orifice_length": 12.7,
+      "outlet_diameter": 28.5,
+      "outlet_length": 44.45
+    },
+    "fluid": {
+      "rho_l_kg_m3": 988.0,
+      "nu_l_m2_s": 5.5668e-7,
+      "p_sat_pa": 12341.62,
+      "temp_c": 48.9
+    },
+    "p_inlet_psi": 5000.0,
+    "operating_points": [
+      { "p_out_psi": 345.0, "ref_gpm": 77.0, "simscale_gpm": 81.8 },
+      { "p_out_psi": 506.0, "ref_gpm": 77.1, "simscale_gpm": 81.8 },
+      { "p_out_psi": 1101.0, "ref_gpm": 77.1, "simscale_gpm": 81.8 },
+      { "p_out_psi": 2052.0, "ref_gpm": 77.0, "simscale_gpm": 81.0 },
+      { "p_out_psi": 2502.0, "ref_gpm": 75.2, "simscale_gpm": 72.4 },
+      { "p_out_psi": 2813.0, "ref_gpm": 70.7, "simscale_gpm": 67.9 }
+    ]
+  },
+  "mean_radiant_temperature": {
+    "id": "simscale_mean_radiant_temperature",
+    "source": "https://www.simscale.com/docs/validation-cases/mean-radiant-temperature/",
+    "benchmark": "ASHRAE / CBE MRT Calculator (Arens et al. 2015)",
+    "performance": "none published",
+    "simscale_hex_cells": 106176,
+    "room_m": { "lx": 10.0, "ly": 5.0, "lz": 2.6 },
+    "wall_bc": {
+      "north_wall_temp_c": 35.0,
+      "other_walls_temp_c": 21.0,
+      "emissivity": 0.9
+    },
+    "n_probes": 14
+  },
+  "mean_age_of_air_room": {
+    "id": "simscale_mean_age_of_fluid_in_a_room",
+    "source": "https://www.simscale.com/docs/validation-cases/validation-case-mean-age-of-fluid-in-a-room/",
+    "benchmark": "Martin et al. (2011), 7th Int. IBPSA Conference",
+    "performance": "none published",
+    "simscale_meshes_cells": {
+      "coarse": 192199,
+      "moderate": 538610,
+      "fine": 2009591
+    },
+    "room_m": { "lx": 4.20, "ly": 3.60, "lz": 3.00 },
+    "inlet_m": { "width_y": 0.30, "height_z": 0.20, "center_y": 1.80, "velocity_x_m_s": 1.68 },
+    "outlet_m": { "length_x": 0.20, "width_y": 0.30, "center_y": 1.80, "east_wall_gap_x": 0.10 },
+    "fluid": {
+      "rho_kg_m3": 1.196,
+      "nu_m2_s": 1.5295e-5,
+      "sc_t": 1.0,
+      "diffusivity_m2_s": 1.0e-9
+    },
+    "theoretical_outlet_age_s": 450.0,
+    "simscale_fine_outlet_age_s": 451.8,
+    "probe_lines_x_m": [1.13, 2.20, 3.20]
+  },
+  "pcb_parasitic_rlc": {
+    "id": "simscale_pcb_parasitic_rlc_extraction",
+    "source": "https://www.simscale.com/docs/validation-cases/pcb-parasitic-rlc-extraction/",
+    "benchmark": "Qian, J. (2003), RF Models for Active IPEMs, MS Thesis, Virginia Tech",
+    "performance": "none published",
+    "materials": {
+      "copper_sigma_s_m": 5.8e7,
+      "fr4_eps_r": 4.4,
+      "air_eps_r": 1.006,
+      "ground_plane_thickness_mils": 5.0
+    },
+    "board_geometry_m": {
+      "trace_length": 0.0508,
+      "trace_width": 0.00127,
+      "trace_thickness": 0.000127,
+      "trace_spacing": 0.00254,
+      "fr4_thickness": 0.00127,
+      "slice_scale_factor": 20.0
+    },
+    "ref_r_dc_mohm": 5.4304,
+    "simscale_r_dc_mohm": 5.4304,
+    "ref_l_dc_loop_nh": 50.742,
+    "simscale_l_dc_loop_nh": 51.333,
+    "ref_c_left_gnd_pf": -4.3047,
+    "simscale_c_left_gnd_pf": -4.4143,
+    "ref_c_right_gnd_pf": -4.3046,
+    "simscale_c_right_gnd_pf": -4.4143,
+    "ref_c_mutual_pf": -0.1673,
+    "simscale_c_mutual_pf": -0.1589,
+    "ac_freq_min_hz": 1.0e3,
+    "ac_freq_max_hz": 1.0e6
+  }
+}

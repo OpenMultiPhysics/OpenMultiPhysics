@@ -1,0 +1,145 @@
+{
+  "case": "simscale_topopt_michell",
+  "solver": "SimScale Topology Optimization (CPU)",
+  "solvers": [
+    "SimScale Topology Optimization (CPU)",
+    "SAA16 SIMP reference (Sigmund, Aage & Andreassen 2016)"
+  ],
+  "version": "SimScale Topology Optimization (runs computed 2026-11-19; page updated 2026-12-09)",
+  "source": "https://www.simscale.com/docs/validation-cases/topology-optimization/",
+  "reference_paper": "Sigmund, O., Aage, N. & Andreassen, E. (2016), On the (non-)optimality of Michell structures, Struct. Multidisc. Optim. 54(2), 361-373, doi:10.1007/s00158-016-1420-7",
+  "date_read": "2026-12-27",
+  "performance": "SimScale CPU hexahedral runs (informational only; never asserted on): 32x64x8 (16,384 elems, 383 iters) 19 min 45 s; 48x96x12 f=0.15 (55,296 elems, 320 iters) 18 min 06 s; 64x128x16 f=0.15 (131,072 elems, 355 iters) 50 min 08 s; 48x96x12 volume-fraction sweep f=0.10..0.50 (55,296 elems, 163-334 iters) 7 min 37 s to 20 min 36 s.",
+  "geometry_mm": {
+    "width": 25.0,
+    "height": 50.0,
+    "thickness": 6.25,
+    "aspect_ratio_a": 2.0,
+    "load_patch_width_fraction": 0.2
+  },
+  "setup": {
+    "load_n": 1000.0,
+    "e_pa": 210.0e9,
+    "nu": 0.3,
+    "penal": 3.0,
+    "r_min_elems": 1.2,
+    "projection_betas": [4.0, 8.0, 16.0],
+    "move_limit": 0.01
+  },
+  "normalization_formula": "Phi = (C * E * t / F^2) * f * a",
+  "mesh_refinement_f015": [
+    {
+      "label": "32x64x8",
+      "grid": [32, 64, 8],
+      "elements": 16384,
+      "vol_frac": 0.15,
+      "r_min_mm": 0.9375,
+      "iterations": 383,
+      "wall_time_s": 1185,
+      "saa16_phi": 54.53,
+      "simscale_phi": 55.01,
+      "simscale_continuous_c_j": 0.1397,
+      "simscale_bw_c_j": 0.1589,
+      "simscale_mnd": 0.044,
+      "simscale_vol_drift_pct": 0.04
+    },
+    {
+      "label": "48x96x12_f015",
+      "grid": [48, 96, 12],
+      "elements": 55296,
+      "vol_frac": 0.15,
+      "r_min_mm": 0.625,
+      "iterations": 320,
+      "wall_time_s": 1086,
+      "saa16_phi": 51.38,
+      "simscale_phi": 52.67,
+      "simscale_continuous_c_j": 0.1338,
+      "simscale_bw_c_j": 0.1399,
+      "simscale_mnd": 0.024,
+      "simscale_vol_drift_pct": 0.05
+    },
+    {
+      "label": "64x128x16",
+      "grid": [64, 128, 16],
+      "elements": 131072,
+      "vol_frac": 0.15,
+      "r_min_mm": 0.46875,
+      "iterations": 355,
+      "wall_time_s": 3008,
+      "saa16_phi": 49.43,
+      "simscale_phi": 50.95,
+      "simscale_continuous_c_j": 0.1294,
+      "simscale_bw_c_j": 0.1374,
+      "simscale_mnd": 0.022,
+      "simscale_vol_drift_pct": -0.03
+    }
+  ],
+  "volume_fraction_sweep_48x96x12": [
+    {
+      "vol_frac": 0.10,
+      "iterations": 334,
+      "wall_time_s": 1236,
+      "saa16_phi": 53.31,
+      "simscale_phi": 53.91,
+      "simscale_continuous_c_j": 0.2054,
+      "simscale_bw_c_j": 0.225,
+      "simscale_mnd": 0.022,
+      "simscale_vol_drift_pct": 0.0
+    },
+    {
+      "vol_frac": 0.15,
+      "iterations": 320,
+      "wall_time_s": 1086,
+      "saa16_phi": 51.38,
+      "simscale_phi": 52.67,
+      "simscale_continuous_c_j": 0.1338,
+      "simscale_bw_c_j": 0.1399,
+      "simscale_mnd": 0.024,
+      "simscale_vol_drift_pct": 0.05
+    },
+    {
+      "vol_frac": 0.20,
+      "iterations": 296,
+      "wall_time_s": 986,
+      "saa16_phi": 50.31,
+      "simscale_phi": 50.95,
+      "simscale_continuous_c_j": 0.09706,
+      "simscale_bw_c_j": 0.1094,
+      "simscale_mnd": 0.031,
+      "simscale_vol_drift_pct": 0.05
+    },
+    {
+      "vol_frac": 0.30,
+      "iterations": 223,
+      "wall_time_s": 735,
+      "saa16_phi": 50.30,
+      "simscale_phi": 50.59,
+      "simscale_continuous_c_j": 0.06424,
+      "simscale_bw_c_j": 0.0673,
+      "simscale_mnd": 0.029,
+      "simscale_vol_drift_pct": 0.06
+    },
+    {
+      "vol_frac": 0.40,
+      "iterations": 172,
+      "wall_time_s": 457,
+      "saa16_phi": 52.51,
+      "simscale_phi": 52.28,
+      "simscale_continuous_c_j": 0.04979,
+      "simscale_bw_c_j": 0.05055,
+      "simscale_mnd": 0.030,
+      "simscale_vol_drift_pct": 0.0
+    },
+    {
+      "vol_frac": 0.50,
+      "iterations": 163,
+      "wall_time_s": 555,
+      "saa16_phi": 55.14,
+      "simscale_phi": 54.72,
+      "simscale_continuous_c_j": 0.04169,
+      "simscale_bw_c_j": 0.04253,
+      "simscale_mnd": 0.028,
+      "simscale_vol_drift_pct": 0.07
+    }
+  ]
+}

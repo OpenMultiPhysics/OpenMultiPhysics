@@ -1,0 +1,151 @@
+{
+  "case": "simscale_cfd",
+  "solvers": [
+    "SimScale Multi-purpose (converging-diverging nozzle, laminar pipe flow)",
+    "SimScale OpenFOAM (NACA 0012 Mach 0.15, Ahmed body 25 deg)",
+    "SimScale Pacefish LBM (Ahmed body 25 deg)"
+  ],
+  "version": "SimScale public documentation (pages updated 2026-11-16 to 2026-12-03)",
+  "source": "https://www.simscale.com/docs/validation-cases/",
+  "date_read": "2026-12-27",
+  "performance": "none published",
+  "cases": {
+    "converging_diverging_nozzle": {
+      "case_id": 25,
+      "solver": "SimScale Multi-purpose (compressible transient)",
+      "version": "SimScale platform (page updated 2026-11-16)",
+      "source": "https://www.simscale.com/docs/validation-cases/converging-diverging-nozzle/",
+      "performance": "none published (163,959 3D hexahedral cells)",
+      "geometry": {
+        "inlet_height_m": 0.8,
+        "throat_height_m": 0.6336,
+        "outlet_height_m": 2.372,
+        "inlet_throat_dist_m": 0.777,
+        "inlet_outlet_dist_m": 3.362
+      },
+      "fluid": {
+        "mu_pa_s": 1.83e-5,
+        "molar_mass_kg_kmol": 28.97,
+        "prandtl": 0.713,
+        "cp_j_kg_k": 1004.0
+      },
+      "bc": {
+        "p0_inlet_pa": 699325.0,
+        "t0_inlet_c": 19.85,
+        "p_outlet_pa": 360201.02,
+        "pb_over_p0": 0.51507
+      },
+      "analytic": {
+        "x_shock_m": 1.5,
+        "m1_pre_shock": 2.38254
+      },
+      "simscale": {
+        "cells": 163959,
+        "x_shock_m": 1.5,
+        "m1_pre_shock": 2.385
+      }
+    },
+    "laminar_pipe_flow": {
+      "case_id": 26,
+      "solver": "SimScale Multi-purpose (incompressible steady laminar)",
+      "version": "SimScale platform (page updated 2026-12-03)",
+      "source": "https://www.simscale.com/docs/validation-cases/laminar-pipe-flow-multi-purpose-solver/",
+      "performance": "none published (83,200 / 665,830 / 5,222,400 Cartesian hex cells)",
+      "geometry": {
+        "length_m": 2.0,
+        "diameter_m": 0.01
+      },
+      "fluid": {
+        "rho_kg_m3": 1.0,
+        "nu_m2_s": 1.0e-6
+      },
+      "bc": {
+        "u_inlet_m_s": 0.1,
+        "p_outlet_pa": 0.0
+      },
+      "analytic": {
+        "u_max_m_s": 0.200,
+        "p_1m_pa": 0.03200,
+        "p_1p5m_pa": 0.01600
+      },
+      "simscale_umax_m_s": {
+        "coarse_83k": 0.188,
+        "moderate_666k": 0.198,
+        "fine_5222k": 0.199
+      },
+      "simscale_fine_pressure_pa": [
+        [1.0, 0.03216],
+        [1.1, 0.02894],
+        [1.2, 0.02573],
+        [1.3, 0.02251],
+        [1.4, 0.01929],
+        [1.5, 0.01608],
+        [1.6, 0.01286],
+        [1.7, 0.00964],
+        [1.8, 0.00642],
+        [1.9, 0.00321],
+        [2.0, 0.00000]
+      ]
+    },
+    "naca0012_mach_0_15": {
+      "case_id": 12,
+      "solver": "OpenFOAM (SimScale, k-omega SST)",
+      "version": "SimScale platform (page updated 2026-11-16)",
+      "source": "https://www.simscale.com/docs/validation-cases/naca-0012-airfoil-mach-0-15/",
+      "performance": "none published (103,434 / 218,499 / 444,101 pseudo-2D cells)",
+      "parameters": {
+        "chord_m": 1.0,
+        "u_inf_m_s": 52.08,
+        "nu_m2_s": 8.6e-6,
+        "reynolds": 6.0e6,
+        "aoa_deg": 10.0,
+        "k_inlet_m2_s2": 1.627,
+        "omega_inlet_1_s": 128.0
+      },
+      "ladson_reference_aoa10": {
+        "cl": 1.066,
+        "cd": 0.012
+      },
+      "simscale_aoa10": {
+        "coarse_103k": { "cells": 103434, "cl": 1.064, "cd": 0.013 },
+        "moderate_218k": { "cells": 218499, "cl": 1.074, "cd": 0.012 },
+        "fine_444k": { "cells": 444101, "cl": 1.074, "cd": 0.012 }
+      }
+    },
+    "ahmed_body_25deg": {
+      "case_ids": [4, 50],
+      "solvers": [
+        "OpenFOAM (SimScale, k-omega SST)",
+        "Pacefish LBM (SimScale, transient k-omega SST)"
+      ],
+      "version": "SimScale platform (pages updated 2026-11-16)",
+      "source_openfoam": "https://www.simscale.com/docs/validation-cases/aerodynamics-flow-around-the-ahmed-body/",
+      "source_lbm": "https://www.simscale.com/docs/validation-cases/aerodynamics-ahmed-body-lbm/",
+      "performance": "none published (OpenFOAM: 3.75M / 6.92M / 10.12M cells; Pacefish LBM: 21.3M / 50.0M / 182.7M cells, 0.4 s physical time)",
+      "parameters": {
+        "length_m": 1.044,
+        "width_m": 0.389,
+        "height_m": 0.288,
+        "ground_clearance_m": 0.050,
+        "slant_length_m": 0.222,
+        "slant_angle_deg": 25.0,
+        "frontal_area_m2": 0.115,
+        "u_inf_m_s": 60.0,
+        "rho_kg_m3": 1.196,
+        "nu_m2_s": 1.5e-5,
+        "reynolds_l": 4.29e6
+      },
+      "ahmed_ramm_1984_cd": 0.2875,
+      "simscale_openfoam": {
+        "mesh1_3p75m": { "cells": 3746887, "fd_n": 73.776, "cd": 0.2985 },
+        "mesh2_6p92m": { "cells": 6915859, "fd_n": 72.043, "cd": 0.2915 },
+        "mesh3_10p12m": { "cells": 10119321, "fd_n": 70.186, "cd": 0.2835 }
+      },
+      "simscale_pacefish_lbm": {
+        "mesh1_21p3m": { "cells": 21282816, "fd_n": 94.31, "cd": 0.3879 },
+        "mesh2_50p0m": { "cells": 50016640, "fd_n": 76.66, "cd": 0.3096 },
+        "mesh3_182p7m": { "cells": 182706176, "fd_n": 74.53, "cd": 0.2997 }
+      }
+    }
+  }
+}

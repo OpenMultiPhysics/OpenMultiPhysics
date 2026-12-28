@@ -4,6 +4,7 @@
 //!
 //! * [`geom`] — CSG signed distance functions and triangle surfaces
 //! * [`mesh1d`], [`mesh2d`], [`mesh3d`] — meshers for lines, planar shells and solids
+//! * [`external`] — out-of-process external CLI meshers (Gmsh, TetGen, custom CLI)
 //! * [`io`] — STL / OBJ / Gmsh / Abaqus / TetGen import
 //! * [`select`] — tangent-chain and surface-patch selection of connection areas
 //! * [`patch`] — surface patches of imported solids (B-rep faces, groups, smooth regions)
@@ -20,6 +21,7 @@ pub mod cache;
 pub mod deck;
 pub mod defs;
 pub mod electro;
+pub mod external;
 pub mod geom;
 pub mod implicit_mesh;
 pub mod inflation;

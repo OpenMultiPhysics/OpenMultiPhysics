@@ -4,7 +4,8 @@
 use super::convert::to_fe_part_env;
 use super::eval::{EvalOutcome, asset_eval_fingerprint, eval_asset_cached, materialize_import_file, write_cached_obj};
 use super::{
-    GeomDim, GeomEntityKind, GeomInterfaceDef, GeomSelector, GeometryAsset, MeshPreset, MeshQuality, MeshSpec, NodeOverride, ParamEnv, PreviewMesh,
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomInterfaceDef, GeomOp, GeomSelector, GeometryAsset, MeshPreset,
+    MeshQuality, MeshSpec, NodeOverride, ParamEnv, PreviewMesh, eval_v3,
 };
 use crate::fe::cache::KeyedOnce;
 use crate::fe::geom::{V3, add, cross, dist, dot, norm, scale, sub, unit};
@@ -141,20 +142,114 @@ fn outcome_geom_scales(dim: GeomDim, outcome: &EvalOutcome) -> (f64, f64, f64) {
     }
 }
 
-/// Automatically computes geometry-aware `(size, min_size, growth)` for a [`MeshPreset`] level
-/// from the evaluated geometry's bounding box, hydraulic thin-wall thickness, dimension, and
-/// element shape.
-pub fn auto_mesh_params(dim: GeomDim, outcome: &EvalOutcome, shape: ElemShape, preset: MeshPreset) -> (f64, f64, f64) {
-    let (diag, _, t_feat) = outcome_geom_scales(dim, outcome);
-
-    // (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div)
-    let (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, floor_div) = match preset {
-        MeshPreset::VeryCoarse => (7.0, 8.0, 8.0, 1.65, 1.50, 0.70, 0.85, 45.0),
-        MeshPreset::Coarse => (10.5, 13.0, 16.0, 1.50, 1.40, 0.60, 0.65, 65.0),
-        MeshPreset::Medium => (15.5, 20.0, 28.0, 1.35, 1.30, 0.50, 0.50, 90.0),
-        MeshPreset::Fine => (22.5, 32.0, 48.0, 1.25, 1.20, 0.42, 0.38, 120.0),
-        MeshPreset::VeryFine => (31.0, 48.0, 80.0, 1.15, 1.12, 0.35, 0.28, 160.0),
+/// Thin-wall thickness estimate for uniform hexahedral meshing: uses raw hydraulic thickness
+/// `2 * V / A` (without the 1.35 inflation used for tetrahedra) and the minimum additive primitive
+/// thickness from `outcome.regions_3d` when available.
+fn outcome_hex_thickness(outcome: &EvalOutcome, diag: f64, min_ext: f64) -> f64 {
+    let vol = outcome.preview.props.volume;
+    let area = outcome.preview.props.area;
+    let t_hyd_raw = if vol.is_finite() && vol > 1e-18 && area.is_finite() && area > 1e-18 {
+        2.0 * vol / area
+    } else {
+        min_ext
     };
+    let t_solid = outcome
+        .regions_3d
+        .iter()
+        .filter_map(|(_, s)| s.min_union_thickness())
+        .fold(f64::INFINITY, f64::min);
+    min_ext.min(t_hyd_raw).min(t_solid).clamp(diag / 80.0, diag)
+}
+
+/// Inspects enabled additive (`Union` / `Partition`) 3D primitives in `asset.features` to detect
+/// the thinnest structural wall or boss (e.g., a 14 mm crankshaft web attached to 50 mm journals)
+/// that volume-averaged hydraulic thickness `2 * V / A` would overestimate.
+fn asset_min_feature_thickness(asset: &GeometryAsset, env: &ParamEnv, diag: f64) -> Option<f64> {
+    if asset.dim != GeomDim::D3 {
+        return None;
+    }
+    let min_valid = (diag * 1e-4).max(1e-9);
+    let mut best = f64::INFINITY;
+    for f in &asset.features {
+        if !f.enabled {
+            continue;
+        }
+        if let GeomOp::Transform { scale, .. } = &f.shape {
+            if let Ok(sc) = scale.eval(env)
+                && sc.is_finite()
+                && sc.abs() > 1e-9
+                && best.is_finite()
+            {
+                best *= sc.abs();
+            }
+            continue;
+        }
+        if !matches!(f.op, BoolOpOrMod::Union | BoolOpOrMod::Partition) {
+            continue;
+        }
+        let t = match &f.shape {
+            GeomOp::Box { size, .. } => {
+                let Ok(s) = eval_v3(size, env, "m") else { continue };
+                s[0].abs().min(s[1].abs()).min(s[2].abs())
+            }
+            GeomOp::Cylinder { a, b, radius } => {
+                let (Ok(pa), Ok(pb), Ok(r)) = (eval_v3(a, env, "m"), eval_v3(b, env, "m"), radius.eval_unit(env, "m"))
+                else {
+                    continue;
+                };
+                dist(pa, pb).min(2.0 * r.abs())
+            }
+            GeomOp::Cone { a, b, ra, rb } => {
+                let (Ok(pa), Ok(pb), Ok(r0), Ok(r1)) =
+                    (eval_v3(a, env, "m"), eval_v3(b, env, "m"), ra.eval_unit(env, "m"), rb.eval_unit(env, "m"))
+                else {
+                    continue;
+                };
+                dist(pa, pb).min(r0.abs() + r1.abs())
+            }
+            GeomOp::Sphere { radius, .. } => {
+                let Ok(r) = radius.eval_unit(env, "m") else { continue };
+                2.0 * r.abs()
+            }
+            GeomOp::Torus { minor, .. } => {
+                let Ok(r) = minor.eval_unit(env, "m") else { continue };
+                2.0 * r.abs()
+            }
+            GeomOp::Ellipsoid { semi, .. } => {
+                let Ok(s) = eval_v3(semi, env, "m") else { continue };
+                2.0 * s[0].abs().min(s[1].abs()).min(s[2].abs())
+            }
+            GeomOp::Extrude2D { dir, .. } => {
+                let Ok(d) = eval_v3(dir, env, "m") else { continue };
+                norm(d)
+            }
+            _ => continue,
+        };
+        if t.is_finite() && t > min_valid {
+            best = best.min(t);
+        }
+    }
+    best.is_finite().then_some(best)
+}
+
+fn auto_mesh_params_inner(
+    dim: GeomDim,
+    outcome: &EvalOutcome,
+    shape: ElemShape,
+    preset: MeshPreset,
+    extra_min_thickness: Option<f64>,
+) -> (f64, f64, f64) {
+    let (diag, min_ext, t_feat) = outcome_geom_scales(dim, outcome);
+
+    // (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, thin_frac_hex, hex_budget, floor_div)
+    let (div_3d, div_2d, div_1d, growth_2d3d, growth_1d, min_frac, thin_frac, thin_frac_hex, hex_budget, floor_div) =
+        match preset {
+            MeshPreset::VeryCoarse => (7.0, 8.0, 8.0, 2.00, 1.80, 0.70, 0.85, 0.42, 12_000.0, 45.0),
+            MeshPreset::Coarse => (10.5, 13.0, 16.0, 1.85, 1.65, 0.60, 0.65, 0.36, 25_000.0, 65.0),
+            MeshPreset::Medium => (15.5, 20.0, 28.0, 1.70, 1.55, 0.50, 0.50, 0.36, 30_000.0, 90.0),
+            MeshPreset::Fine => (22.5, 32.0, 48.0, 1.55, 1.45, 0.42, 0.38, 0.32, 60_000.0, 120.0),
+            MeshPreset::VeryFine => (31.0, 48.0, 80.0, 1.40, 1.30, 0.35, 0.28, 0.26, 120_000.0, 160.0),
+        };
 
     let is_quadratic =
         matches!(shape, ElemShape::Seg3 | ElemShape::Tri6 | ElemShape::Quad8 | ElemShape::Tet10 | ElemShape::Hex20);
@@ -174,10 +269,18 @@ pub fn auto_mesh_params(dim: GeomDim, outcome: &EvalOutcome, shape: ElemShape, p
         GeomDim::D3 => {
             let mut s = (diag / div_3d) * quad_scale;
             if shape.linear() == ElemShape::Hex8 {
-                // Hex mesher uses `size` uniformly; bound `size` by thin-wall thickness so thin
-                // sections get interior core cells without blowing up element counts.
-                let hex_floor = (diag / (floor_div * 0.7)).max(1e-6);
-                let hex_cap = (t_feat * thin_frac.min(0.55) * quad_scale).max(hex_floor);
+                // Hex mesher uses `size` uniformly and requires core cells deeper than 0.4h on
+                // both faces (`h <= t / 2.8 = 0.357 t` guarantees core cells under any lattice
+                // shift). Bound `size` by the thin-section thickness while capping total element
+                // count via `vol / hex_budget` so large thin sheets do not explode.
+                let mut t_hex = outcome_hex_thickness(outcome, diag, min_ext);
+                if let Some(ta) = extra_min_thickness {
+                    t_hex = t_hex.min(ta.clamp(diag / 120.0, diag));
+                }
+                let vol = outcome.preview.props.volume;
+                let vol_floor = if vol.is_finite() && vol > 1e-18 { (vol / hex_budget).cbrt() } else { 0.0 };
+                let hex_floor = (diag / floor_div).max(vol_floor).max(1e-6);
+                let hex_cap = (t_hex * thin_frac_hex * quad_scale).max(hex_floor);
                 s = s.min(hex_cap);
             }
             let ms = (s * min_frac).min(t_feat * thin_frac * quad_scale);
@@ -196,12 +299,41 @@ pub fn auto_mesh_params(dim: GeomDim, outcome: &EvalOutcome, shape: ElemShape, p
     (size, min_size, growth)
 }
 
+/// Automatically computes geometry-aware `(size, min_size, growth)` for a [`MeshPreset`] level
+/// from the evaluated geometry's bounding box, hydraulic thin-wall thickness, dimension, and
+/// element shape.
+pub fn auto_mesh_params(dim: GeomDim, outcome: &EvalOutcome, shape: ElemShape, preset: MeshPreset) -> (f64, f64, f64) {
+    auto_mesh_params_inner(dim, outcome, shape, preset, None)
+}
+
 /// Resolves effective [`MeshParams`] for `spec`, computing geometry-aware sizing whenever
 /// `spec.preset` is `Some(preset)`.
 pub fn resolve_mesh_params(dim: GeomDim, outcome: &EvalOutcome, spec: &MeshSpec) -> MeshParams {
     let mut p = spec_to_params(dim, spec);
     if let Some(preset) = spec.preset {
         let (size, min_size, growth) = auto_mesh_params(dim, outcome, p.shape, preset);
+        p.size = size.max(1e-6);
+        p.min_size = min_size.max(1e-7).min(p.size);
+        p.growth = growth.max(1.0);
+    }
+    p
+}
+
+fn resolve_mesh_params_for_asset(
+    asset: &GeometryAsset,
+    outcome: &EvalOutcome,
+    spec: &MeshSpec,
+    env: &ParamEnv,
+) -> MeshParams {
+    let mut p = spec_to_params(asset.dim, spec);
+    if let Some(preset) = spec.preset {
+        let extra = if asset.dim == GeomDim::D3 && p.shape.linear() == ElemShape::Hex8 {
+            let (diag, _, _) = outcome_geom_scales(asset.dim, outcome);
+            asset_min_feature_thickness(asset, env, diag)
+        } else {
+            None
+        };
+        let (size, min_size, growth) = auto_mesh_params_inner(asset.dim, outcome, p.shape, preset, extra);
         p.size = size.max(1e-6);
         p.min_size = min_size.max(1e-7).min(p.size);
         p.growth = growth.max(1.0);
@@ -236,7 +368,9 @@ fn cache_key(
     env: &ParamEnv,
     all_assets: Option<&[GeometryAsset]>,
 ) -> Result<String, String> {
-    asset_eval_fingerprint(asset, env, all_assets, Some(spec))
+    let base = asset_eval_fingerprint(asset, env, all_assets, Some(spec))?;
+    let ext_fp = crate::fe::external::settings_fingerprint(spec.backend);
+    Ok(format!("{base}:ext={ext_fp:016x}"))
 }
 
 pub fn mesh_asset(asset: &GeometryAsset, env: &ParamEnv) -> Result<Arc<Mesh>, String> {
@@ -382,7 +516,7 @@ pub fn mesh_asset_with_spec_cancel(
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(fe::CANCELLED.into());
             }
-            let params = resolve_mesh_params(asset.dim, &outcome, spec);
+            let params = resolve_mesh_params_for_asset(asset, &outcome, spec, env);
             let m = build_mesh_from_outcome(asset, &outcome, &params, env, spec, cancel)?;
             if !spec.ext.is_active() {
                 return Ok(m);
@@ -434,8 +568,20 @@ fn count_invalid_hex(m: &Mesh) -> usize {
         .count()
 }
 
+fn count_dropped_hex_cells(m: &Mesh) -> usize {
+    if m.shape.linear() != ElemShape::Hex8 {
+        return 0;
+    }
+    m.warnings
+        .iter()
+        .filter(|w| w.contains("too thin for the hexahedral core"))
+        .map(|w| w.split_whitespace().next().and_then(|tok| tok.parse::<usize>().ok()).unwrap_or(1))
+        .sum()
+}
+
 fn is_retryable_mesh_err(e: &str) -> bool {
     e.contains("too thin for hexahedra")
+        || e.contains("too thin for the hexahedral core")
         || e.contains("produced no elements")
         || e.contains("produced no interior elements")
         || e.contains("zero elements")
@@ -454,21 +600,26 @@ fn build_mesh_from_outcome(
         return Err(fe::CANCELLED.into());
     }
     let first = build_mesh_once(asset, outcome, params, env, spec, cancel);
-    let mut best_fallback: Option<(usize, Arc<Mesh>)> = None;
+    let mut best_fallback: Option<((usize, usize), Arc<Mesh>)> = None;
     let first_err: String;
 
     match first {
         Ok(m) => {
-            let n_inv = if spec.auto_refine { count_invalid_hex(&m) } else { 0 };
-            if !m.elems.is_empty() && n_inv == 0 {
+            let (n_inv, n_drop) =
+                if spec.auto_refine { (count_invalid_hex(&m), count_dropped_hex_cells(&m)) } else { (0, 0) };
+            if !m.elems.is_empty() && n_inv == 0 && n_drop == 0 {
                 return Ok(m);
             }
             if !spec.auto_refine {
                 return if m.elems.is_empty() { Err("mesher produced zero elements".into()) } else { Ok(m) };
             }
             if !m.elems.is_empty() {
-                best_fallback = Some((n_inv, m));
-                first_err = "mesh contained inverted hexahedral element(s)".into();
+                best_fallback = Some(((n_inv, n_drop), m));
+                first_err = if n_drop > 0 {
+                    format!("{n_drop} grid cells of the part are too thin for the hexahedral core")
+                } else {
+                    "mesh contained inverted hexahedral element(s)".into()
+                };
             } else {
                 first_err = "mesher produced zero elements".into();
             }
@@ -482,15 +633,25 @@ fn build_mesh_from_outcome(
     }
 
     // Progressive adaptive retry ladder: tighten size, min_size, and growth rate up to 3 times
-    // when initial meshing fails with a size/thinness error or inverted hexahedral elements.
-    // For thin-walled solids (e.g., L-brackets whose outer AABB is much larger than the plate
-    // wall), use the hydraulic feature thickness `t_feat` so a single retry lands directly on a
-    // size that fits an interior hexahedral core (`h <= 0.35 * t_feat` guarantees `t - 0.8h >= 2h`
-    // under any lattice shift) without wasting retries or exploding element counts.
-    let (_, _, t_feat) = outcome_geom_scales(asset.dim, outcome);
+    // when initial meshing fails with a size/thinness error, inverted hexahedra, or unmeshed
+    // thin-core regions. For thin-walled solids (e.g., L-brackets or multi-thickness parts like
+    // crankshaft webs), use the tightest thin-section thickness `t_hex` so a single retry lands
+    // directly on a size that fits an interior hexahedral core (`h <= 0.35 * t_hex` guarantees
+    // `t - 0.8h >= 2h` under any lattice shift) without wasting retries or exploding element counts.
+    let (diag, min_ext, t_feat) = outcome_geom_scales(asset.dim, outcome);
+    let t_hex = if asset.dim == GeomDim::D3 {
+        let mut th = outcome_hex_thickness(outcome, diag, min_ext);
+        if let Some(ta) = asset_min_feature_thickness(asset, env, diag) {
+            th = th.min(ta.clamp(diag / 120.0, diag));
+        }
+        th
+    } else {
+        t_feat
+    };
     let vol = outcome.preview.props.volume;
     let is_hex = params.shape.linear() == ElemShape::Hex8;
-    let max_auto_hex_elems: f64 = if params.shape == ElemShape::Hex20 { 12_000.0 } else { 40_000.0 };
+    let max_auto_hex_elems: f64 = if params.shape == ElemShape::Hex20 { 20_000.0 } else { 80_000.0 };
+    let growth_floor = 1.30_f64.min(params.growth.max(1.0));
 
     let mut last_err = first_err.clone();
     let mut trial = *params;
@@ -498,17 +659,19 @@ fn build_mesh_from_outcome(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(fe::CANCELLED.into());
         }
+        let is_thin_hex =
+            last_err.contains("too thin for hexahedra") || last_err.contains("too thin for the hexahedral core");
         let scale = if is_hex && !last_err.contains("too thin for hexahedra") { 0.65 } else { 0.5 };
         trial.size = (trial.size * scale).max(1e-6);
-        if last_err.contains("too thin for hexahedra") {
-            let thin_cap = (0.35 * t_feat).max(1e-6);
+        if is_thin_hex {
+            let thin_cap = (0.35 * t_hex).max(1e-6);
             trial.size = trial.size.min(thin_cap);
             if params.min_size > 0.0 && params.min_size < params.size {
                 trial.size = trial.size.min(params.min_size);
             }
         }
         trial.min_size = (trial.min_size * scale).max(1e-7).min(trial.size);
-        trial.growth = (trial.growth - 0.08).max(1.12);
+        trial.growth = (trial.growth - 0.08).max(growth_floor);
 
         if is_hex
             && best_fallback.is_some()
@@ -522,17 +685,22 @@ fn build_mesh_from_outcome(
         match build_mesh_once(asset, outcome, &trial, env, spec, cancel) {
             Ok(mut m_arc) => {
                 let n_inv = count_invalid_hex(&m_arc);
-                if !m_arc.elems.is_empty() && n_inv == 0 {
+                let n_drop = count_dropped_hex_cells(&m_arc);
+                if !m_arc.elems.is_empty() && n_inv == 0 && n_drop == 0 {
                     Arc::make_mut(&mut m_arc).warnings.push(format!(
                         "auto-mesher refined element size {:.4} -> {:.4} m (attempt {attempt}) to recover a valid mesh",
                         params.size, trial.size
                     ));
                     return Ok(m_arc);
                 }
-                if !m_arc.elems.is_empty() && best_fallback.as_ref().is_none_or(|(prev_inv, _)| n_inv < *prev_inv) {
-                    best_fallback = Some((n_inv, m_arc));
+                if !m_arc.elems.is_empty()
+                    && best_fallback.as_ref().is_none_or(|(prev, _)| (n_inv, n_drop) < *prev)
+                {
+                    best_fallback = Some(((n_inv, n_drop), m_arc));
                 }
-                last_err = if best_fallback.is_some() {
+                last_err = if n_drop > 0 {
+                    format!("{n_drop} grid cells of the part are too thin for the hexahedral core")
+                } else if best_fallback.is_some() {
                     "mesh contained inverted hexahedral element(s)".into()
                 } else {
                     "mesher produced zero elements".into()
@@ -547,11 +715,20 @@ fn build_mesh_from_outcome(
         }
     }
 
-    if let Some((_, mut m_arc)) = best_fallback {
-        Arc::make_mut(&mut m_arc).warnings.push(
-            "auto-mesher retries could not eliminate all inverted hexahedra; try a finer preset or tetrahedral elements"
-                .into(),
-        );
+    if let Some(((best_inv, best_drop), mut m_arc)) = best_fallback {
+        let msg = match (best_inv > 0, best_drop > 0) {
+            (true, true) => {
+                "auto-mesher retries could not eliminate all inverted or unmeshed thin-core hexahedra; try a finer preset or tetrahedral elements"
+            }
+            (true, false) => {
+                "auto-mesher retries could not eliminate all inverted hexahedra; try a finer preset or tetrahedral elements"
+            }
+            (false, true) => {
+                "auto-mesher retries could not mesh all thin regions with hexahedra; try a finer preset or tetrahedral elements"
+            }
+            (false, false) => unreachable!(),
+        };
+        Arc::make_mut(&mut m_arc).warnings.push(msg.into());
         return Ok(m_arc);
     }
     Err(first_err)
@@ -573,6 +750,59 @@ fn attach_region_and_warnings(mut m_arc: Arc<Mesh>, rid: u32, warnings: &[String
 }
 
 fn build_mesh_once(
+    asset: &GeometryAsset,
+    outcome: &EvalOutcome,
+    params: &MeshParams,
+    env: &ParamEnv,
+    spec: &MeshSpec,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<Mesh>, String> {
+    let is_premeshed_import = match asset.dim {
+        GeomDim::D2 => outcome.imported_shell_mesh.is_some(),
+        GeomDim::D3 => outcome.imported_volume_mesh.is_some(),
+        GeomDim::D1 => false,
+    };
+
+    let mut fallback_warning: Option<String> = None;
+    if !is_premeshed_import {
+        match crate::fe::external::active_external_backend(spec.backend) {
+            Ok(Some(_)) => match crate::fe::external::run_external_mesher(asset, outcome, params, spec, cancel) {
+                Ok(mut m) => {
+                    m.warnings.extend(outcome.warnings.iter().cloned());
+                    return Ok(Arc::new(m));
+                }
+                Err(e) if e == fe::CANCELLED => return Err(e),
+                Err(e) => {
+                    if crate::fe::external::effective_mesher_settings().fallback_to_builtin {
+                        fallback_warning = Some(format!(
+                            "external mesher failed ({e}); falling back to built-in mesher"
+                        ));
+                    } else {
+                        return Err(e);
+                    }
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                if crate::fe::external::effective_mesher_settings().fallback_to_builtin {
+                    fallback_warning = Some(format!(
+                        "external mesher unavailable ({e}); falling back to built-in mesher"
+                    ));
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    let mut mesh_arc = build_mesh_builtin_once(asset, outcome, params, env, spec, cancel)?;
+    if let Some(warn) = fallback_warning {
+        Arc::make_mut(&mut mesh_arc).warnings.push(warn);
+    }
+    Ok(mesh_arc)
+}
+
+fn build_mesh_builtin_once(
     asset: &GeometryAsset,
     outcome: &EvalOutcome,
     params: &MeshParams,
@@ -1862,5 +2092,75 @@ mod tests {
             "expected adaptive retry warning in mesh.warnings, got: {:?}",
             mesh.warnings
         );
+    }
+
+    #[test]
+    fn preset_growth_rates_and_hex_thin_wall_sizing() {
+        let env = ParamEnv::new();
+        assert!((MeshSpec::default().growth - 1.65).abs() < 1e-12);
+
+        let plate = box3d("plate", [0.0; 3], [0.2, 0.2, 0.2], [0.0; 3]);
+        let plate_out = eval_asset_cached(&plate, &env, None).unwrap();
+        let expected_3d = [2.00, 1.85, 1.70, 1.55, 1.40];
+        for (preset, exp_g) in MeshPreset::ALL.into_iter().zip(expected_3d) {
+            let (_, _, gr) = auto_mesh_params(GeomDim::D3, &plate_out, ElemShape::Tet4, preset);
+            assert!((gr - exp_g).abs() < 1e-12, "3D {preset:?}: got {gr}, expected {exp_g}");
+        }
+
+        let beam = line1d("beam", [0.0; 3], [1.0, 0.0, 0.0]);
+        let beam_out = eval_asset_cached(&beam, &env, None).unwrap();
+        let expected_1d = [1.80, 1.65, 1.55, 1.45, 1.30];
+        for (preset, exp_g) in MeshPreset::ALL.into_iter().zip(expected_1d) {
+            let (_, _, gr) = auto_mesh_params(GeomDim::D1, &beam_out, ElemShape::Seg2, preset);
+            assert!((gr - exp_g).abs() < 1e-12, "1D {preset:?}: got {gr}, expected {exp_g}");
+        }
+
+        // Crankshaft-like multi-thickness solid: two 14 mm webs joined by 50 mm journals.
+        let mut crank = box3d("crank_thin_webs", [0.0, 0.0, 0.022], [0.2, 0.05, 0.014], [0.0; 3]);
+        let id2 = crank.alloc_feature_id();
+        crank.features.push(crate::geom::GeomFeature {
+            id: id2,
+            name: "Web rear".into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape: GeomOp::Box {
+                center: crate::geom::v3_num([0.0, 0.0, -0.022]),
+                size: crate::geom::v3_num([0.2, 0.05, 0.014]),
+                rot_deg: crate::geom::v3_num([0.0; 3]),
+            },
+        });
+        let id3 = crank.alloc_feature_id();
+        crank.features.push(crate::geom::GeomFeature {
+            id: id3,
+            name: "Main journal".into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape: GeomOp::Cylinder {
+                a: crate::geom::v3_num([-0.1, 0.0, -0.07]),
+                b: crate::geom::v3_num([-0.1, 0.0, 0.07]),
+                radius: crate::geom::ParamNum::Num(0.025),
+            },
+        });
+        let crank_out = eval_asset_cached(&crank, &env, None).unwrap();
+        let (diag, _, _) = outcome_geom_scales(GeomDim::D3, &crank_out);
+        let t_min = asset_min_feature_thickness(&crank, &env, diag).unwrap();
+        assert!((t_min - 0.014).abs() < 1e-12, "expected 0.014 m web thickness, got {t_min}");
+
+        let spec = MeshSpec { shape: ElemShape::Hex8, preset: Some(MeshPreset::Medium), ..Default::default() };
+        let mp = resolve_mesh_params_for_asset(&crank, &crank_out, &spec, &env);
+        assert!(
+            mp.size <= 0.0055,
+            "Hex8 Medium on 14 mm web crank should choose core-fitting size <= 0.0055 m, got {}",
+            mp.size
+        );
+
+        let mut dummy = Mesh { shape: ElemShape::Hex8, ..Default::default() };
+        dummy.warnings.push(
+            "198 grid cells of the part (near (0, 0, 0.022)) are too thin for the hexahedral core and are not meshed"
+                .into(),
+        );
+        assert_eq!(count_dropped_hex_cells(&dummy), 198);
     }
 }

@@ -159,6 +159,7 @@ fn geom_interface_persistence() {
                 auto_refine: true,
                 crease_angle: DEFAULT_CREASE_ANGLE,
                 ext: Default::default(),
+                backend: Default::default(),
             };
             asset.mesh_spec = Some(spec.clone());
             let mesh = mesh_asset_with_spec(&asset, &spec, &env, None, None).unwrap();
@@ -314,6 +315,7 @@ fn geom_interface_multiregion_selectors() {
             auto_refine: true,
             crease_angle: DEFAULT_CREASE_ANGLE,
             ext: Default::default(),
+            backend: Default::default(),
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,
@@ -403,6 +405,7 @@ fn geom_interface_multiregion_selectors() {
             auto_refine: true,
             crease_angle: DEFAULT_CREASE_ANGLE,
             ext: Default::default(),
+            backend: Default::default(),
         }),
         node_overrides: Vec::new(),
         next_feature_id: 0,

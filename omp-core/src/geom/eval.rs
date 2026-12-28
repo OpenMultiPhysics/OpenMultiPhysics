@@ -251,6 +251,7 @@ pub struct EvalOutcome {
     pub warnings: Vec<String>,
     pub used_occt: bool,
     pub brep_obj_path: Option<String>,
+    pub brep_path: Option<String>,
     pub regions_2d: Vec<(u32, Region)>,
     pub regions_3d: Vec<(u32, Solid)>,
     pub curves_1d: Vec<Vec<[f64; 3]>>,
@@ -268,6 +269,7 @@ impl std::fmt::Debug for EvalOutcome {
             .field("n_regions_3d", &self.regions_3d.len())
             .field("n_curves_1d", &self.curves_1d.len())
             .field("brep_obj_path", &self.brep_obj_path)
+            .field("brep_path", &self.brep_path)
             .field("warnings", &self.warnings)
             .finish()
     }
@@ -2993,11 +2995,18 @@ fn eval_3d(
         })();
 
         match occt_res {
-            Ok((_shape, props, tess)) => {
+            Ok((shape, props, tess)) => {
                 let crease = asset.mesh_spec.as_ref().map_or(DEFAULT_CREASE_ANGLE, |m| m.crease_angle);
                 let mut regions_3d = Vec::new();
                 let mut brep_obj_path = None;
+                let mut brep_path = None;
                 if is_multi_reg || need_solids {
+                    if let Ok(bytes) = shape.to_brep_bytes()
+                        && !bytes.is_empty()
+                        && let Ok(p) = write_cached_brep(&bytes)
+                    {
+                        brep_path = Some(p);
+                    }
                     let (mut built_regs, reg_feats_saved) =
                         match build_rust_3d_regions(&lowered_feats, env, all_assets, &mut warnings) {
                             Ok((r, saved, _)) => (r, saved),
@@ -3064,6 +3073,7 @@ fn eval_3d(
                     warnings,
                     used_occt: true,
                     brep_obj_path,
+                    brep_path,
                     regions_3d,
                     ..Default::default()
                 });
@@ -3580,6 +3590,16 @@ pub fn write_cached_obj(verts: &[V3], tris: &[[u32; 3]], face_ids: &[u32]) -> Re
     if !path.exists() {
         let obj = format_obj_string(verts, tris, face_ids);
         write_atomic(&path, obj.as_bytes())?;
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Writes OpenCASCADE B-rep bytes to a content-hashed `.brep` file in the geometry cache.
+pub fn write_cached_brep(bytes: &[u8]) -> Result<String, String> {
+    let hash = sha256_hex(bytes);
+    let path = geom_cache_dir()?.join(format!("shape_{}.brep", &hash[..24]));
+    if !path.exists() {
+        write_atomic(&path, bytes)?;
     }
     Ok(path.to_string_lossy().to_string())
 }

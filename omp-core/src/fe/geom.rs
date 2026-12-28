@@ -214,13 +214,73 @@ impl Bvh {
             return best;
         }
         let mut best2 = f64::INFINITY;
+        let mut stack = [(0u32, 0.0f64); 128];
+        stack[0] = (0, box_dist2(self.nodes[0].lo, self.nodes[0].hi, p));
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let (id, d2_box) = stack[sp];
+            if d2_box >= best2 {
+                continue;
+            }
+            let nd = &self.nodes[id as usize];
+            if nd.n > 0 {
+                for k in 0..nd.n {
+                    let ti = self.order[(nd.a + k) as usize];
+                    let t = tris[ti as usize];
+                    let q = closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
+                    let dp = sub(p, q);
+                    let d2 = dot(dp, dp);
+                    if d2 < best2 {
+                        best2 = d2;
+                        best = (q, d2, ti as usize);
+                    }
+                }
+            } else {
+                // the nearer child is visited first; pruned children are never pushed
+                let (l, r) = (id as usize + 1, nd.a as usize);
+                let dl = box_dist2(self.nodes[l].lo, self.nodes[l].hi, p);
+                let dr = box_dist2(self.nodes[r].lo, self.nodes[r].hi, p);
+                if dl <= dr {
+                    if dr < best2 {
+                        stack[sp] = (r as u32, dr);
+                        sp += 1;
+                    }
+                    if dl < best2 {
+                        stack[sp] = (l as u32, dl);
+                        sp += 1;
+                    }
+                } else {
+                    if dl < best2 {
+                        stack[sp] = (l as u32, dl);
+                        sp += 1;
+                    }
+                    if dr < best2 {
+                        stack[sp] = (r as u32, dr);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        if best.2 != usize::MAX {
+            best.1 = best2.sqrt();
+        }
+        best
+    }
+
+    /// Calls `f` with the number of every triangle whose closest point to `p` is within `tol`.
+    pub(crate) fn near(&self, verts: &[V3], tris: &[[u32; 3]], p: V3, tol: f64, f: &mut impl FnMut(usize)) {
+        if self.nodes.is_empty() || tol < 0.0 {
+            return;
+        }
+        let tol2 = tol * tol;
         let mut stack = [0u32; 128];
         let mut sp = 1;
         while sp > 0 {
             sp -= 1;
             let id = stack[sp] as usize;
             let nd = &self.nodes[id];
-            if box_dist2(nd.lo, nd.hi, p) >= best2 {
+            if box_dist2(nd.lo, nd.hi, p) > tol2 {
                 continue;
             }
             if nd.n > 0 {
@@ -228,49 +288,8 @@ impl Bvh {
                     let ti = self.order[(nd.a + k) as usize];
                     let t = tris[ti as usize];
                     let q = closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]);
-                    let d2 = dot(sub(p, q), sub(p, q));
-                    if d2 < best2 {
-                        best2 = d2;
-                        best = (q, d2.sqrt(), ti as usize);
-                    }
-                }
-            } else {
-                // the nearer child is visited first
-                let (l, r) = (id + 1, nd.a as usize);
-                let (dl, dr) = (
-                    box_dist2(self.nodes[l].lo, self.nodes[l].hi, p),
-                    box_dist2(self.nodes[r].lo, self.nodes[r].hi, p),
-                );
-                let (first, second) = if dl <= dr { (l, r) } else { (r, l) };
-                stack[sp] = second as u32;
-                stack[sp + 1] = first as u32;
-                sp += 2;
-            }
-        }
-        best
-    }
-
-    /// Calls `f` with the number of every triangle whose closest point to `p` is within `tol`.
-    pub(crate) fn near(&self, verts: &[V3], tris: &[[u32; 3]], p: V3, tol: f64, f: &mut impl FnMut(usize)) {
-        if self.nodes.is_empty() {
-            return;
-        }
-        let mut stack = [0u32; 128];
-        let mut sp = 1;
-        while sp > 0 {
-            sp -= 1;
-            let id = stack[sp] as usize;
-            let nd = &self.nodes[id];
-            if box_dist2(nd.lo, nd.hi, p) > tol * tol {
-                continue;
-            }
-            if nd.n > 0 {
-                for k in 0..nd.n {
-                    let ti = self.order[(nd.a + k) as usize];
-                    let t = tris[ti as usize];
-                    if dist(closest_on_tri(p, verts[t[0] as usize], verts[t[1] as usize], verts[t[2] as usize]), p)
-                        <= tol
-                    {
+                    let dp = sub(q, p);
+                    if dot(dp, dp) <= tol2 {
                         f(ti as usize);
                     }
                 }
@@ -375,7 +394,7 @@ impl TriSurface {
             }
         }
         // near-axis rays: slightly tilted, so that they do not run along an edge of a mesh aligned
-        // with the axes
+        // with the axes; two agreeing rays already decide the 2-of-3 majority
         let mut votes = 0;
         for axis in 0..3 {
             let mut d = [0.0; 3];
@@ -384,6 +403,11 @@ impl TriSurface {
             d[(axis + 2) % 3] = 0.91e-4;
             if self.bvh.crossings(&self.verts, &self.tris, p, d) % 2 == 1 {
                 votes += 1;
+                if votes == 2 {
+                    return true;
+                }
+            } else if axis == 1 && votes == 0 {
+                return false;
             }
         }
         votes >= 2
@@ -793,7 +817,22 @@ pub fn load_surface(path: &str, sc: f64, offset: V3, crease: f64) -> Result<Arc<
 /// Evaluable CSG solid (signed distance, negative inside).
 #[derive(Clone)]
 pub struct Solid {
-    items: Vec<(BoolOp, Prim3)>,
+    items: Vec<SolidItem>,
+    bbox: Aabb,
+    n_patches: usize,
+}
+
+#[derive(Clone)]
+struct SolidItem {
+    op: BoolOp,
+    prim: Prim3,
+    bbox: Aabb,
+    patch_base: usize,
+    n_patches: usize,
+    /// `true` when `prim.sdf(p) >= sqrt(box_dist2(bbox, p))` for every `p` outside `bbox`
+    /// (true for all exact Euclidean primitives and triangle meshes; false only for `Ellipsoid`,
+    /// whose approximate SDF is strictly positive outside `bbox` but can undercut `box_dist`).
+    exact_sdf: bool,
 }
 
 #[derive(Clone)]
@@ -802,6 +841,7 @@ enum Prim3 {
         c: V3,
         h: V3,
         r: [[f64; 3]; 3],
+        axis_aligned: bool,
     },
     Sphere {
         c: V3,
@@ -811,12 +851,24 @@ enum Prim3 {
         a: V3,
         b: V3,
         r: f64,
+        axis: V3,
+        len: f64,
+        half_len: f64,
     },
     Cone {
         a: V3,
         b: V3,
         ra: f64,
         rb: f64,
+        ba: V3,
+        axis: V3,
+        len: f64,
+        baba: f64,
+        inv_baba: f64,
+        rba: f64,
+        inv_k: f64,
+        slope: f64,
+        inv_slope_norm: f64,
     },
     Torus {
         c: V3,
@@ -827,6 +879,9 @@ enum Prim3 {
     Ellipsoid {
         c: V3,
         s: V3,
+        inv_s: V3,
+        inv_s2: V3,
+        min_s: f64,
     },
     /// triangle surface; with patch groups its surface patches are the patches of the solid
     /// (sharp edges are kept), otherwise it is one patch
@@ -860,55 +915,65 @@ pub fn frame_z(z: V3) -> [[f64; 3]; 3] {
 impl Prim3 {
     fn sdf(&self, p: V3) -> f64 {
         match self {
-            Prim3::Box { c, h, r } => {
-                let q = mat_vec(*r, sub(p, *c));
-                let d = [q[0].abs() - h[0], q[1].abs() - h[1], q[2].abs() - h[2]];
-                let o = [d[0].max(0.0), d[1].max(0.0), d[2].max(0.0)];
-                norm(o) + d[0].max(d[1]).max(d[2]).min(0.0)
+            Prim3::Box { c, h, r, axis_aligned } => {
+                let dp = sub(p, *c);
+                let q = if *axis_aligned { dp } else { mat_vec(*r, dp) };
+                let dx = q[0].abs() - h[0];
+                let dy = q[1].abs() - h[1];
+                let dz = q[2].abs() - h[2];
+                let ox = dx.max(0.0);
+                let oy = dy.max(0.0);
+                let oz = dz.max(0.0);
+                let o2 = ox * ox + oy * oy + oz * oz;
+                if o2 > 0.0 {
+                    o2.sqrt()
+                } else {
+                    dx.max(dy).max(dz)
+                }
             }
             Prim3::Sphere { c, r } => dist(p, *c) - r,
-            Prim3::Cyl { a, b, r } => {
-                let ba = sub(*b, *a);
+            Prim3::Cyl { a, r, axis, half_len, .. } => {
                 let pa = sub(p, *a);
-                let baba = dot(ba, ba);
-                let paba = dot(pa, ba);
-                let x = norm(sub(scale(pa, baba), scale(ba, paba))) - r * baba;
-                let y = (paba - baba * 0.5).abs() - baba * 0.5;
-                let x2 = x * x;
-                let y2 = y * y * baba;
-                let d = if x.max(y) < 0.0 {
-                    -x2.min(y2)
+                let t = dot(pa, *axis);
+                let rad = sub(pa, scale(*axis, t));
+                let dx = norm(rad) - *r;
+                let dy = (t - *half_len).abs() - *half_len;
+                let ox = dx.max(0.0);
+                let oy = dy.max(0.0);
+                if ox > 0.0 && oy > 0.0 {
+                    (ox * ox + oy * oy).sqrt()
+                } else if ox > 0.0 {
+                    ox
+                } else if oy > 0.0 {
+                    oy
                 } else {
-                    (if x > 0.0 { x2 } else { 0.0 }) + (if y > 0.0 { y2 } else { 0.0 })
-                };
-                d.signum() * d.abs().sqrt() / baba
+                    dx.max(dy)
+                }
             }
-            Prim3::Cone { a, b, ra, rb } => {
+            Prim3::Cone { a, ra, rb, ba, baba, inv_baba, rba, inv_k, .. } => {
                 // capped cone (Inigo Quilez)
-                let rba = rb - ra;
-                let baba = dot(sub(*b, *a), sub(*b, *a));
-                let papa = dot(sub(p, *a), sub(p, *a));
-                let paba = dot(sub(p, *a), sub(*b, *a)) / baba;
-                let x = (papa - paba * paba * baba).max(0.0).sqrt();
+                let pa = sub(p, *a);
+                let papa = dot(pa, pa);
+                let paba = dot(pa, *ba) * *inv_baba;
+                let x = (papa - paba * paba * *baba).max(0.0).sqrt();
                 let cax = (x - if paba < 0.5 { *ra } else { *rb }).max(0.0);
                 let cay = (paba - 0.5).abs() - 0.5;
-                let k = rba * rba + baba;
-                let f = ((rba * (x - ra) + paba * baba) / k).clamp(0.0, 1.0);
-                let cbx = x - ra - f * rba;
+                let f = ((*rba * (x - *ra) + paba * *baba) * *inv_k).clamp(0.0, 1.0);
+                let cbx = x - *ra - f * *rba;
                 let cby = paba - f;
                 let s = if cbx < 0.0 && cay < 0.0 { -1.0 } else { 1.0 };
-                s * (cax * cax + cay * cay * baba).min(cbx * cbx + cby * cby * baba).sqrt()
+                s * (cax * cax + cay * cay * *baba).min(cbx * cbx + cby * cby * *baba).sqrt()
             }
             Prim3::Torus { c, r, big, small } => {
                 let q = mat_vec(*r, sub(p, *c));
                 let xy = (q[0] * q[0] + q[1] * q[1]).sqrt() - big;
                 (xy * xy + q[2] * q[2]).sqrt() - small
             }
-            Prim3::Ellipsoid { c, s } => {
+            Prim3::Ellipsoid { c, inv_s, inv_s2, min_s, .. } => {
                 let q = sub(p, *c);
-                let k0 = norm([q[0] / s[0], q[1] / s[1], q[2] / s[2]]);
-                let k1 = norm([q[0] / (s[0] * s[0]), q[1] / (s[1] * s[1]), q[2] / (s[2] * s[2])]);
-                if k1 < 1e-300 { -s[0].min(s[1]).min(s[2]) } else { k0 * (k0 - 1.0) / k1 }
+                let k0 = norm([q[0] * inv_s[0], q[1] * inv_s[1], q[2] * inv_s[2]]);
+                let k1 = norm([q[0] * inv_s2[0], q[1] * inv_s2[1], q[2] * inv_s2[2]]);
+                if k1 < 1e-300 { -*min_s } else { k0 * (k0 - 1.0) / k1 }
             }
             Prim3::Mesh(m, _) => m.sdf(p),
         }
@@ -930,34 +995,27 @@ impl Prim3 {
     /// the edges of the patch (planes of box faces and caps, infinite cylinders and cones).
     fn patch(&self, k: usize, p: V3) -> f64 {
         match self {
-            Prim3::Box { c, h, r } => {
-                let q = mat_vec(*r, sub(p, *c));
+            Prim3::Box { c, h, r, axis_aligned } => {
                 let ax = k / 2;
-                if k % 2 == 0 { -q[ax] - h[ax] } else { q[ax] - h[ax] }
+                let qk = if *axis_aligned { p[ax] - c[ax] } else { dot(r[ax], sub(p, *c)) };
+                if k % 2 == 0 { -qk - h[ax] } else { qk - h[ax] }
             }
-            Prim3::Cyl { a, b, r } => {
-                let l = dist(*a, *b);
-                let ax = scale(sub(*b, *a), 1.0 / l);
+            Prim3::Cyl { a, r, axis, len, .. } => {
                 let pa = sub(p, *a);
-                let t = dot(pa, ax);
+                let t = dot(pa, *axis);
                 match k {
-                    0 => norm(sub(pa, scale(ax, t))) - r,
+                    0 => norm(sub(pa, scale(*axis, t))) - *r,
                     1 => -t,
-                    _ => t - l,
+                    _ => t - *len,
                 }
             }
-            Prim3::Cone { a, b, ra, rb } => {
-                let l = dist(*a, *b);
-                let ax = scale(sub(*b, *a), 1.0 / l);
+            Prim3::Cone { a, ra, axis, len, slope, inv_slope_norm, .. } => {
                 let pa = sub(p, *a);
-                let t = dot(pa, ax);
+                let t = dot(pa, *axis);
                 match k {
-                    0 => {
-                        let s = (rb - ra) / l;
-                        (norm(sub(pa, scale(ax, t))) - (ra + s * t)) / (1.0 + s * s).sqrt()
-                    }
+                    0 => (norm(sub(pa, scale(*axis, t))) - (*ra + *slope * t)) * *inv_slope_norm,
                     1 => -t,
-                    _ => t - l,
+                    _ => t - *len,
                 }
             }
             Prim3::Mesh(m, Some(g)) => m.group_value(&g.members[k], p),
@@ -979,44 +1037,38 @@ impl Prim3 {
                 let l = norm(d);
                 (l > 1e-300).then(|| scale(d, 1.0 / l))
             }
-            Prim3::Cyl { a, b, .. } => {
-                let l = dist(*a, *b);
-                if l <= 1e-300 {
+            Prim3::Cyl { a, axis, len, .. } => {
+                if *len <= 1e-300 {
                     return None;
                 }
-                let ax = scale(sub(*b, *a), 1.0 / l);
                 match k {
                     0 => {
                         let pa = sub(p, *a);
-                        let rad = sub(pa, scale(ax, dot(pa, ax)));
+                        let rad = sub(pa, scale(*axis, dot(pa, *axis)));
                         let rl = norm(rad);
-                        (rl > 1e-12 * l).then(|| scale(rad, 1.0 / rl))
+                        (rl > 1e-12 * *len).then(|| scale(rad, 1.0 / rl))
                     }
-                    1 => Some(scale(ax, -1.0)),
-                    _ => Some(ax),
+                    1 => Some(scale(*axis, -1.0)),
+                    _ => Some(*axis),
                 }
             }
-            Prim3::Cone { a, b, ra, rb } => {
-                let l = dist(*a, *b);
-                if l <= 1e-300 {
+            Prim3::Cone { a, axis, len, slope, inv_slope_norm, .. } => {
+                if *len <= 1e-300 {
                     return None;
                 }
-                let ax = scale(sub(*b, *a), 1.0 / l);
                 match k {
                     0 => {
                         let pa = sub(p, *a);
-                        let rad = sub(pa, scale(ax, dot(pa, ax)));
+                        let rad = sub(pa, scale(*axis, dot(pa, *axis)));
                         let rl = norm(rad);
-                        if rl <= 1e-12 * l {
+                        if rl <= 1e-12 * *len {
                             return None;
                         }
-                        let s = (rb - ra) / l;
-                        let g = sub(scale(rad, 1.0 / rl), scale(ax, s));
-                        let gl = norm(g);
-                        (gl > 1e-300).then(|| scale(g, 1.0 / gl))
+                        let g = sub(scale(rad, 1.0 / rl), scale(*axis, *slope));
+                        Some(scale(g, *inv_slope_norm))
                     }
-                    1 => Some(scale(ax, -1.0)),
-                    _ => Some(ax),
+                    1 => Some(scale(*axis, -1.0)),
+                    _ => Some(*axis),
                 }
             }
             Prim3::Torus { c, r, big, .. } => {
@@ -1030,9 +1082,9 @@ impl Prim3 {
                 let wl = norm(w);
                 (wl > 1e-300).then(|| mat_t_vec(*r, scale(w, 1.0 / wl)))
             }
-            Prim3::Ellipsoid { c, s } => {
+            Prim3::Ellipsoid { c, inv_s2, .. } => {
                 let q = sub(p, *c);
-                let g = [q[0] / (s[0] * s[0]), q[1] / (s[1] * s[1]), q[2] / (s[2] * s[2])];
+                let g = [q[0] * inv_s2[0], q[1] * inv_s2[1], q[2] * inv_s2[2]];
                 let gl = norm(g);
                 (gl > 1e-300).then(|| scale(g, 1.0 / gl))
             }
@@ -1053,51 +1105,45 @@ impl Prim3 {
                 let l = norm(d);
                 (l > 1e-300).then(|| add(*c, scale(d, *r / l)))
             }
-            Prim3::Cyl { a, b, r } => {
-                let l = dist(*a, *b);
-                if l <= 1e-300 {
+            Prim3::Cyl { a, r, axis, len, .. } => {
+                if *len <= 1e-300 {
                     return None;
                 }
-                let ax = scale(sub(*b, *a), 1.0 / l);
                 let pa = sub(p, *a);
-                let t = dot(pa, ax);
+                let t = dot(pa, *axis);
                 match k {
                     0 => {
-                        let rad = sub(pa, scale(ax, t));
+                        let rad = sub(pa, scale(*axis, t));
                         let rl = norm(rad);
-                        (rl > 1e-12 * l).then(|| add(*a, add(scale(ax, t), scale(rad, *r / rl))))
+                        (rl > 1e-12 * *len).then(|| add(*a, add(scale(*axis, t), scale(rad, *r / rl))))
                     }
-                    1 => Some(sub(p, scale(ax, t))),
-                    _ => Some(sub(p, scale(ax, t - l))),
+                    1 => Some(sub(p, scale(*axis, t))),
+                    _ => Some(sub(p, scale(*axis, t - *len))),
                 }
             }
-            Prim3::Cone { a, b, ra, rb } => {
-                let l = dist(*a, *b);
-                if l <= 1e-300 {
+            Prim3::Cone { a, ra, axis, len, slope, inv_slope_norm, .. } => {
+                if *len <= 1e-300 {
                     return None;
                 }
-                let ax = scale(sub(*b, *a), 1.0 / l);
                 let pa = sub(p, *a);
-                let t = dot(pa, ax);
+                let t = dot(pa, *axis);
                 match k {
                     0 => {
-                        let rad = sub(pa, scale(ax, t));
+                        let rad = sub(pa, scale(*axis, t));
                         let rl = norm(rad);
-                        if rl <= 1e-12 * l {
+                        if rl <= 1e-12 * *len {
                             return None;
                         }
-                        let s = (rb - ra) / l;
-                        let inv = 1.0 / (1.0 + s * s).sqrt();
-                        let d = (rl - (ra + s * t)) * inv;
-                        let n = scale(sub(scale(rad, 1.0 / rl), scale(ax, s)), inv);
+                        let d = (rl - (*ra + *slope * t)) * *inv_slope_norm;
+                        let n = scale(sub(scale(rad, 1.0 / rl), scale(*axis, *slope)), *inv_slope_norm);
                         // Guard against stepping across the cone axis/apex.
                         let z = sub(p, scale(n, d));
                         let pz = sub(z, *a);
-                        let tz = dot(pz, ax);
-                        (ra + s * tz >= 0.0).then_some(z)
+                        let tz = dot(pz, *axis);
+                        (*ra + *slope * tz >= 0.0).then_some(z)
                     }
-                    1 => Some(sub(p, scale(ax, t))),
-                    _ => Some(sub(p, scale(ax, t - l))),
+                    1 => Some(sub(p, scale(*axis, t))),
+                    _ => Some(sub(p, scale(*axis, t - *len))),
                 }
             }
             Prim3::Torus { c, r, big, small } => {
@@ -1127,11 +1173,16 @@ impl Prim3 {
     fn bbox(&self) -> Aabb {
         let mut b = Aabb::empty();
         match self {
-            Prim3::Box { c, h, r } => {
-                for sx in [-1.0, 1.0] {
-                    for sy in [-1.0, 1.0] {
-                        for sz in [-1.0, 1.0] {
-                            b.add(add(*c, mat_t_vec(*r, [sx * h[0], sy * h[1], sz * h[2]])));
+            Prim3::Box { c, h, r, axis_aligned } => {
+                if *axis_aligned {
+                    b.lo = sub(*c, *h);
+                    b.hi = add(*c, *h);
+                } else {
+                    for sx in [-1.0, 1.0] {
+                        for sy in [-1.0, 1.0] {
+                            for sz in [-1.0, 1.0] {
+                                b.add(add(*c, mat_t_vec(*r, [sx * h[0], sy * h[1], sz * h[2]])));
+                            }
                         }
                     }
                 }
@@ -1140,13 +1191,13 @@ impl Prim3 {
                 b.add(sub(*c, [*r; 3]));
                 b.add(add(*c, [*r; 3]));
             }
-            Prim3::Cyl { a, b: bb, r } => {
+            Prim3::Cyl { a, b: bb, r, .. } => {
                 for p in [*a, *bb] {
                     b.add(sub(p, [*r; 3]));
                     b.add(add(p, [*r; 3]));
                 }
             }
-            Prim3::Cone { a, b: bb, ra, rb } => {
+            Prim3::Cone { a, b: bb, ra, rb, .. } => {
                 let r = ra.max(*rb);
                 for p in [*a, *bb] {
                     b.add(sub(p, [r; 3]));
@@ -1158,7 +1209,7 @@ impl Prim3 {
                 b.add(sub(*c, [r; 3]));
                 b.add(add(*c, [r; 3]));
             }
-            Prim3::Ellipsoid { c, s } => {
+            Prim3::Ellipsoid { c, s, .. } => {
                 b.add(sub(*c, *s));
                 b.add(add(*c, *s));
             }
@@ -1183,19 +1234,58 @@ impl Solid {
     }
 
     fn build(features: &[Feature], import_patches: Option<f64>) -> Result<Solid, String> {
-        let mut items = vec![];
+        let mut items = Vec::with_capacity(features.len());
+        let mut patch_base = 0usize;
         for f in features {
             let p = match &f.shape {
                 Shape::Box { center, size, rot } => {
-                    Prim3::Box { c: *center, h: scale(*size, 0.5), r: transpose(rot_matrix(*rot)) }
+                    let r = transpose(rot_matrix(*rot));
+                    let axis_aligned = (0..3).all(|i| (r[i][i] - 1.0).abs() < 1e-12);
+                    Prim3::Box { c: *center, h: scale(*size, 0.5), r, axis_aligned }
                 }
                 Shape::Sphere { center, r } => Prim3::Sphere { c: *center, r: *r },
-                Shape::Cylinder { a, b, r } => Prim3::Cyl { a: *a, b: *b, r: *r },
-                Shape::Cone { a, b, ra, rb } => Prim3::Cone { a: *a, b: *b, ra: *ra, rb: *rb },
+                Shape::Cylinder { a, b, r } => {
+                    let ba = sub(*b, *a);
+                    let len = norm(ba);
+                    let axis = if len > 1e-300 { scale(ba, 1.0 / len) } else { [0.0, 0.0, 1.0] };
+                    Prim3::Cyl { a: *a, b: *b, r: *r, axis, len, half_len: 0.5 * len }
+                }
+                Shape::Cone { a, b, ra, rb } => {
+                    let ba = sub(*b, *a);
+                    let baba = dot(ba, ba);
+                    let len = baba.sqrt();
+                    let axis = if len > 1e-300 { scale(ba, 1.0 / len) } else { [0.0, 0.0, 1.0] };
+                    let inv_baba = if baba > 0.0 { 1.0 / baba } else { 0.0 };
+                    let rba = *rb - *ra;
+                    let k = rba * rba + baba;
+                    let inv_k = if k > 0.0 { 1.0 / k } else { 0.0 };
+                    let slope = if len > 1e-300 { rba / len } else { 0.0 };
+                    let inv_slope_norm = 1.0 / (1.0 + slope * slope).sqrt();
+                    Prim3::Cone {
+                        a: *a,
+                        b: *b,
+                        ra: *ra,
+                        rb: *rb,
+                        ba,
+                        axis,
+                        len,
+                        baba,
+                        inv_baba,
+                        rba,
+                        inv_k,
+                        slope,
+                        inv_slope_norm,
+                    }
+                }
                 Shape::Torus { center, axis, major, minor } => {
                     Prim3::Torus { c: *center, r: frame_z(*axis), big: *major, small: *minor }
                 }
-                Shape::Ellipsoid { center, semi } => Prim3::Ellipsoid { c: *center, s: *semi },
+                Shape::Ellipsoid { center, semi } => {
+                    let inv_s = [1.0 / semi[0], 1.0 / semi[1], 1.0 / semi[2]];
+                    let inv_s2 = [inv_s[0] * inv_s[0], inv_s[1] * inv_s[1], inv_s[2] * inv_s[2]];
+                    let min_s = semi[0].min(semi[1]).min(semi[2]);
+                    Prim3::Ellipsoid { c: *center, s: *semi, inv_s, inv_s2, min_s }
+                }
                 Shape::SurfaceMesh { path, scale: sc, offset, crease } => {
                     let m = load_surface(path, *sc, *offset, *crease)?;
                     let groups = import_patches
@@ -1207,26 +1297,61 @@ impl Solid {
                 }
                 _ => continue,
             };
-            items.push((f.op, p));
+            let bbox = p.bbox();
+            let n_patches = p.n_patches();
+            let exact_sdf = !matches!(p, Prim3::Ellipsoid { .. });
+            items.push(SolidItem { op: f.op, prim: p, bbox, patch_base, n_patches, exact_sdf });
+            patch_base += n_patches;
         }
         if items.is_empty() {
             return Err("the part has no solid primitive or surface mesh".into());
         }
-        if items[0].0 != BoolOp::Union {
+        if items[0].op != BoolOp::Union {
             return Err("the first feature of a part must be a Union (add material first)".into());
         }
-        Ok(Solid { items })
+        let mut bbox = Aabb::empty();
+        for item in &items {
+            if item.op == BoolOp::Union {
+                bbox.merge(&item.bbox);
+            }
+        }
+        // intersections can only shrink the box
+        for item in &items {
+            if item.op == BoolOp::Intersect {
+                let q = &item.bbox;
+                for k in 0..3 {
+                    bbox.lo[k] = bbox.lo[k].max(q.lo[k]);
+                    bbox.hi[k] = bbox.hi[k].min(q.hi[k]);
+                }
+            }
+        }
+        Ok(Solid { items, bbox, n_patches: patch_base })
     }
 
     pub fn sdf(&self, p: V3) -> f64 {
         let mut d = f64::INFINITY;
-        for (op, prim) in &self.items {
-            let s = prim.sdf(p);
-            d = match op {
-                BoolOp::Union => d.min(s),
-                BoolOp::Subtract => d.max(-s),
-                BoolOp::Intersect => d.max(s),
-            };
+        for item in &self.items {
+            match item.op {
+                BoolOp::Union => {
+                    if d.is_finite() {
+                        let b2 = box_dist2(item.bbox.lo, item.bbox.hi, p);
+                        if b2 > 0.0 && (d <= 0.0 || (item.exact_sdf && b2 > d * d * (1.0 + 1e-12))) {
+                            continue;
+                        }
+                    }
+                    d = d.min(item.prim.sdf(p));
+                }
+                BoolOp::Subtract => {
+                    let b2 = box_dist2(item.bbox.lo, item.bbox.hi, p);
+                    if b2 > 0.0 && (d >= 0.0 || (item.exact_sdf && b2 > d * d * (1.0 + 1e-12))) {
+                        continue;
+                    }
+                    d = d.max(-item.prim.sdf(p));
+                }
+                BoolOp::Intersect => {
+                    d = d.max(item.prim.sdf(p));
+                }
+            }
         }
         d
     }
@@ -1247,7 +1372,8 @@ impl Solid {
     /// Newton steps along the gradient).
     pub fn project(&self, p: V3, h: f64) -> V3 {
         if self.items.len() == 1
-            && let (BoolOp::Union, Prim3::Mesh(m, _)) = &self.items[0]
+            && self.items[0].op == BoolOp::Union
+            && let Prim3::Mesh(m, _) = &self.items[0].prim
         {
             let (q, _, ti) = m.closest_tri(p);
             if ti != usize::MAX {
@@ -1271,37 +1397,45 @@ impl Solid {
     }
 
     pub fn bbox(&self) -> Aabb {
-        let mut b = Aabb::empty();
-        for (op, p) in &self.items {
-            if *op == BoolOp::Union {
-                b.merge(&p.bbox());
+        self.bbox
+    }
+
+    /// Minimum characteristic thickness across `BoolOp::Union` analytic primitives in this solid,
+    /// or `None` when the solid contains only triangle surface meshes.
+    pub(crate) fn min_union_thickness(&self) -> Option<f64> {
+        let diag = self.bbox.diag();
+        let min_valid = if diag.is_finite() && diag > 0.0 { diag * 1e-4 } else { 1e-9 };
+        let mut best = f64::INFINITY;
+        for item in &self.items {
+            if item.op != BoolOp::Union {
+                continue;
+            }
+            let t = match &item.prim {
+                Prim3::Box { h, .. } => 2.0 * h[0].min(h[1]).min(h[2]),
+                Prim3::Sphere { r, .. } => 2.0 * *r,
+                Prim3::Cyl { r, len, .. } => (2.0 * *r).min(*len),
+                Prim3::Cone { ra, rb, len, .. } => (*ra + *rb).min(*len),
+                Prim3::Torus { small, .. } => 2.0 * *small,
+                Prim3::Ellipsoid { min_s, .. } => 2.0 * *min_s,
+                Prim3::Mesh(..) => continue,
+            };
+            if t.is_finite() && t > min_valid {
+                best = best.min(t);
             }
         }
-        // intersections can only shrink the box
-        for (op, p) in &self.items {
-            if *op == BoolOp::Intersect {
-                let q = p.bbox();
-                for k in 0..3 {
-                    b.lo[k] = b.lo[k].max(q.lo[k]);
-                    b.hi[k] = b.hi[k].min(q.hi[k]);
-                }
-            }
-        }
-        b
+        best.is_finite().then_some(best)
     }
 
     /// Number of smooth surface patches of all primitives (see `patches_at`).
     pub fn n_patches(&self) -> usize {
-        self.items.iter().map(|(_, p)| p.n_patches()).sum()
+        self.n_patches
     }
 
     fn patch_ref(&self, k: usize) -> (&Prim3, usize) {
-        let mut k = k;
-        for (_, p) in &self.items {
-            if k < p.n_patches() {
-                return (p, k);
+        for item in &self.items {
+            if k < item.patch_base + item.n_patches {
+                return (&item.prim, k - item.patch_base);
             }
-            k -= p.n_patches();
         }
         panic!("patch index out of range")
     }
@@ -1334,22 +1468,29 @@ impl Solid {
     /// A point on an edge or a corner of the solid lies on two or three patches.
     pub fn patches_at(&self, p: V3, tol: f64) -> Vec<u16> {
         let mut out = vec![];
-        let mut base = 0;
-        for (_, prim) in &self.items {
-            let n = prim.n_patches();
-            if let Prim3::Mesh(m, Some(g)) = prim {
+        if tol < 0.0 {
+            return out;
+        }
+        let tol_pad = tol * (1.0 + 1e-9);
+        let tol2_pad = tol_pad * tol_pad;
+        for item in &self.items {
+            if item.exact_sdf && box_dist2(item.bbox.lo, item.bbox.hi, p) > tol2_pad {
+                continue;
+            }
+            let n = item.n_patches;
+            let base = item.patch_base;
+            if let Prim3::Mesh(m, Some(g)) = &item.prim {
                 let mut near: Vec<u32> = m.patches_near(p, tol).into_iter().map(|k| g.of[k as usize]).collect();
                 near.sort_unstable();
                 near.dedup();
                 out.extend(near.into_iter().map(|j| (base + j as usize) as u16));
-            } else if prim.sdf(p).abs() <= tol {
+            } else if item.prim.sdf(p).abs() <= tol {
                 for j in 0..n {
-                    if n == 1 || prim.patch(j, p).abs() <= tol {
+                    if n == 1 || item.prim.patch(j, p).abs() <= tol {
                         out.push((base + j) as u16);
                     }
                 }
             }
-            base += n;
         }
         out
     }
@@ -1370,28 +1511,70 @@ impl Solid {
         let step = 1e-7 * h;
         let tol = 1e-11 * h;
         let mut x = p;
+        let use_small = ks.len() <= 8;
+        let mut small_refs: [Option<(&Prim3, usize)>; 8] = [None; 8];
+        let mut big_refs: Vec<(&Prim3, usize)> = Vec::new();
+        if use_small {
+            for (i, &k) in ks.iter().enumerate() {
+                small_refs[i] = Some(self.patch_ref(k as usize));
+            }
+        } else {
+            big_refs.extend(ks.iter().map(|&k| self.patch_ref(k as usize)));
+        }
+        let eval_val = |idx: usize, pt: V3| -> f64 {
+            let (prim, j) = if use_small { small_refs[idx].unwrap() } else { big_refs[idx] };
+            prim.patch(j, pt)
+        };
+        let eval_norm = |idx: usize, pt: V3| -> V3 {
+            let (prim, j) = if use_small { small_refs[idx].unwrap() } else { big_refs[idx] };
+            if let Some(n) = prim.patch_normal(j, pt) {
+                return n;
+            }
+            let mut g = [0.0; 3];
+            for i in 0..3 {
+                let mut a = pt;
+                let mut b = pt;
+                a[i] += step;
+                b[i] -= step;
+                g[i] = (prim.patch(j, a) - prim.patch(j, b)) / (2.0 * step);
+            }
+            unit(g)
+        };
+        let mut f_small = [0.0f64; 8];
+        let mut f_big: Vec<f64> = if use_small { Vec::new() } else { vec![0.0; ks.len()] };
         for _ in 0..40 {
-            let f: Vec<f64> = ks.iter().map(|k| self.patch_value(*k as usize, x)).collect();
-            if f.iter().all(|v| v.abs() <= tol) {
+            let f_slice: &mut [f64] = if use_small { &mut f_small[..ks.len()] } else { &mut f_big[..] };
+            let mut all_ok = true;
+            let mut r2 = 0.0;
+            for i in 0..ks.len() {
+                let v = eval_val(i, x);
+                f_slice[i] = v;
+                all_ok &= v.abs() <= tol;
+                r2 += v * v;
+            }
+            if all_ok {
                 return Some(x);
             }
-            let r2: f64 = f.iter().map(|v| v * v).sum();
             // independent constraints (Gram–Schmidt on the normals)
-            let mut rows: Vec<(V3, f64)> = vec![];
-            let mut basis: Vec<V3> = vec![];
-            for (i, k) in ks.iter().enumerate() {
-                let g = self.patch_normal(*k as usize, x, step);
+            let mut rows = [([0.0; 3], 0.0); 3];
+            let mut basis = [[0.0; 3]; 3];
+            let mut m = 0usize;
+            for i in 0..ks.len() {
+                let g = eval_norm(i, x);
                 let mut o = g;
-                for b in &basis {
+                for b in &basis[..m] {
                     o = sub(o, scale(*b, dot(o, *b)));
                 }
-                if norm(o) > 1e-6 && basis.len() < 3 {
-                    basis.push(unit(o));
-                    rows.push((g, f[i]));
+                if norm(o) > 1e-6 {
+                    basis[m] = unit(o);
+                    rows[m] = (g, f_slice[i]);
+                    m += 1;
+                    if m == 3 {
+                        break;
+                    }
                 }
             }
             // dx = -Gᵀ (G Gᵀ)⁻¹ f
-            let m = rows.len();
             if m == 0 {
                 return None;
             }
@@ -1432,7 +1615,11 @@ impl Solid {
                 let mut accepted = false;
                 for alpha in [1.0, 0.5, 0.25, 0.125] {
                     let cand = add(x, scale(dx, alpha));
-                    let c2: f64 = ks.iter().map(|k| self.patch_value(*k as usize, cand)).map(|v| v * v).sum();
+                    let mut c2 = 0.0;
+                    for i in 0..ks.len() {
+                        let v = eval_val(i, cand);
+                        c2 += v * v;
+                    }
                     if c2.is_finite() && (c2 < r2 || alpha == 0.125) {
                         next = cand;
                         accepted = true;
@@ -1448,7 +1635,7 @@ impl Solid {
                 return None;
             }
         }
-        let ok = ks.iter().all(|k| self.patch_value(*k as usize, x).abs() <= 1e3 * tol);
+        let ok = (0..ks.len()).all(|i| eval_val(i, x).abs() <= 1e3 * tol);
         if ok { Some(x) } else { None }
     }
 
@@ -1457,8 +1644,8 @@ impl Solid {
         if self.items.len() != 1 {
             return None;
         }
-        match &self.items[0].1 {
-            Prim3::Box { c, h, r } if (0..3).all(|i| (r[i][i] - 1.0).abs() < 1e-12) => {
+        match &self.items[0].prim {
+            Prim3::Box { c, h, axis_aligned: true, .. } => {
                 Some(Aabb { lo: sub(*c, *h), hi: add(*c, *h) })
             }
             _ => None,
@@ -1468,7 +1655,8 @@ impl Solid {
     /// If this solid is a single oriented box, returns `(center, half_extents, world_to_local_rot)`.
     pub fn single_oriented_box(&self) -> Option<(V3, V3, [[f64; 3]; 3])> {
         if self.items.len() == 1
-            && let (BoolOp::Union, Prim3::Box { c, h, r }) = &self.items[0]
+            && self.items[0].op == BoolOp::Union
+            && let Prim3::Box { c, h, r, .. } = &self.items[0].prim
         {
             Some((*c, *h, *r))
         } else {
@@ -1485,16 +1673,34 @@ pub fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 pub type V2 = [f64; 2];
 
+#[inline]
+fn box2_dist2(lo: V2, hi: V2, p: V2) -> f64 {
+    let ex = (lo[0] - p[0]).max(p[0] - hi[0]).max(0.0);
+    let ey = (lo[1] - p[1]).max(p[1] - hi[1]).max(0.0);
+    ex * ex + ey * ey
+}
+
 #[derive(Clone)]
 pub struct Region {
-    items: Vec<(BoolOp, Prim2)>,
+    items: Vec<RegionItem>,
+    bbox: (V2, V2),
+}
+
+#[derive(Clone)]
+struct RegionItem {
+    op: BoolOp,
+    prim: Prim2,
+    bbox: (V2, V2),
+    patch_base: usize,
+    n_patches: usize,
+    exact_sdf: bool,
 }
 
 #[derive(Clone)]
 enum Prim2 {
     Rect { c: V2, h: V2, cs: (f64, f64) },
     Circle { c: V2, r: f64 },
-    Ellipse { c: V2, s: V2, cs: (f64, f64) },
+    Ellipse { c: V2, s: V2, inv_s: V2, inv_s2: V2, min_s: f64, cs: (f64, f64) },
     Polygon(Vec<V2>),
 }
 
@@ -1514,17 +1720,29 @@ impl Prim2 {
                 let x = p[0] - c[0];
                 let y = p[1] - c[1];
                 let q = [cs.1 * x + cs.0 * y, -cs.0 * x + cs.1 * y];
-                let d = [q[0].abs() - h[0], q[1].abs() - h[1]];
-                (d[0].max(0.0).powi(2) + d[1].max(0.0).powi(2)).sqrt() + d[0].max(d[1]).min(0.0)
+                let dx = q[0].abs() - h[0];
+                let dy = q[1].abs() - h[1];
+                let ox = dx.max(0.0);
+                let oy = dy.max(0.0);
+                let o2 = ox * ox + oy * oy;
+                if o2 > 0.0 {
+                    o2.sqrt()
+                } else {
+                    dx.max(dy)
+                }
             }
-            Prim2::Circle { c, r } => ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt() - r,
-            Prim2::Ellipse { c, s, cs } => {
+            Prim2::Circle { c, r } => {
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                (dx * dx + dy * dy).sqrt() - r
+            }
+            Prim2::Ellipse { c, inv_s, inv_s2, min_s, cs, .. } => {
                 let x = p[0] - c[0];
                 let y = p[1] - c[1];
                 let q = [cs.1 * x + cs.0 * y, -cs.0 * x + cs.1 * y];
-                let k0 = ((q[0] / s[0]).powi(2) + (q[1] / s[1]).powi(2)).sqrt();
-                let k1 = ((q[0] / (s[0] * s[0])).powi(2) + (q[1] / (s[1] * s[1])).powi(2)).sqrt();
-                if k1 < 1e-300 { -s[0].min(s[1]) } else { k0 * (k0 - 1.0) / k1 }
+                let k0 = ((q[0] * inv_s[0]).powi(2) + (q[1] * inv_s[1]).powi(2)).sqrt();
+                let k1 = ((q[0] * inv_s2[0]).powi(2) + (q[1] * inv_s2[1]).powi(2)).sqrt();
+                if k1 < 1e-300 { -*min_s } else { k0 * (k0 - 1.0) / k1 }
             }
             Prim2::Polygon(v) => {
                 let n = v.len();
@@ -1558,9 +1776,9 @@ impl Prim2 {
             Prim2::Rect { c, h, cs } => {
                 let x = p[0] - c[0];
                 let y = p[1] - c[1];
-                let q = [cs.1 * x + cs.0 * y, -cs.0 * x + cs.1 * y];
                 let ax = k / 2;
-                if k % 2 == 0 { -q[ax] - h[ax] } else { q[ax] - h[ax] }
+                let qk = if ax == 0 { cs.1 * x + cs.0 * y } else { -cs.0 * x + cs.1 * y };
+                if k % 2 == 0 { -qk - h[ax] } else { qk - h[ax] }
             }
             Prim2::Polygon(v) => {
                 let (a, b) = (v[k], v[(k + 1) % v.len()]);
@@ -1569,6 +1787,59 @@ impl Prim2 {
                 (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / l
             }
             _ => self.sdf(p),
+        }
+    }
+
+    /// Analytic outward unit normal of outline piece `k` at `p`.
+    fn patch_normal(&self, k: usize, p: V2) -> Option<V2> {
+        match self {
+            Prim2::Rect { cs, .. } => {
+                let ax = k / 2;
+                let s = if k % 2 == 0 { -1.0 } else { 1.0 };
+                Some(if ax == 0 { [s * cs.1, s * cs.0] } else { [-s * cs.0, s * cs.1] })
+            }
+            Prim2::Circle { c, .. } => {
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                let l = (dx * dx + dy * dy).sqrt();
+                (l > 1e-300).then(|| [dx / l, dy / l])
+            }
+            Prim2::Ellipse { c, inv_s2, cs, .. } => {
+                let x = p[0] - c[0];
+                let y = p[1] - c[1];
+                let q = [cs.1 * x + cs.0 * y, -cs.0 * x + cs.1 * y];
+                let g = [q[0] * inv_s2[0], q[1] * inv_s2[1]];
+                let gl = (g[0] * g[0] + g[1] * g[1]).sqrt();
+                if gl <= 1e-300 {
+                    return None;
+                }
+                let u = [g[0] / gl, g[1] / gl];
+                Some([cs.1 * u[0] - cs.0 * u[1], cs.0 * u[0] + cs.1 * u[1]])
+            }
+            Prim2::Polygon(v) => {
+                let (a, b) = (v[k], v[(k + 1) % v.len()]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let l = (dx * dx + dy * dy).sqrt();
+                (l > 1e-300).then(|| [-dy / l, dx / l])
+            }
+        }
+    }
+
+    /// Exact single-step closest-point projection onto outline piece `k` when available.
+    fn project_single_patch(&self, k: usize, p: V2) -> Option<V2> {
+        match self {
+            Prim2::Rect { .. } | Prim2::Polygon(_) => {
+                let n = self.patch_normal(k, p)?;
+                let d = self.patch(k, p);
+                Some([p[0] - n[0] * d, p[1] - n[1] * d])
+            }
+            Prim2::Circle { c, r } => {
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                let l = (dx * dx + dy * dy).sqrt();
+                (l > 1e-300).then(|| [c[0] + dx * (*r / l), c[1] + dy * (*r / l)])
+            }
+            Prim2::Ellipse { .. } => None,
         }
     }
 
@@ -1602,7 +1873,8 @@ impl Prim2 {
 
 impl Region {
     pub fn new(features: &[Feature]) -> Result<Region, String> {
-        let mut items = vec![];
+        let mut items = Vec::with_capacity(features.len());
+        let mut patch_base = 0usize;
         for f in features {
             let p = match &f.shape {
                 Shape::Rect { center, size, angle } => {
@@ -1610,7 +1882,16 @@ impl Region {
                 }
                 Shape::Circle { center, r } => Prim2::Circle { c: *center, r: *r },
                 Shape::Ellipse { center, semi, angle } => {
-                    Prim2::Ellipse { c: *center, s: *semi, cs: angle.to_radians().sin_cos() }
+                    let inv_s = [1.0 / semi[0], 1.0 / semi[1]];
+                    let inv_s2 = [inv_s[0] * inv_s[0], inv_s[1] * inv_s[1]];
+                    Prim2::Ellipse {
+                        c: *center,
+                        s: *semi,
+                        inv_s,
+                        inv_s2,
+                        min_s: semi[0].min(semi[1]),
+                        cs: angle.to_radians().sin_cos(),
+                    }
                 }
                 Shape::Polygon { pts } => {
                     if pts.len() < 3 {
@@ -1620,25 +1901,55 @@ impl Region {
                 }
                 _ => continue,
             };
-            items.push((f.op, p));
+            let bbox = p.bbox();
+            let n_patches = p.n_patches();
+            let exact_sdf = !matches!(p, Prim2::Ellipse { .. });
+            items.push(RegionItem { op: f.op, prim: p, bbox, patch_base, n_patches, exact_sdf });
+            patch_base += n_patches;
         }
         if items.is_empty() {
             return Err("the shell has no planar shape (rectangle, circle, ellipse, polygon)".into());
         }
-        if items[0].0 != BoolOp::Union {
+        if items[0].op != BoolOp::Union {
             return Err("the first feature of a part must be a Union (add material first)".into());
         }
-        Ok(Region { items })
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for item in &items {
+            if item.op == BoolOp::Union {
+                let (a, b) = item.bbox;
+                for k in 0..2 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(b[k]);
+                }
+            }
+        }
+        Ok(Region { items, bbox: (lo, hi) })
     }
     pub fn sdf(&self, p: V2) -> f64 {
         let mut d = f64::INFINITY;
-        for (op, prim) in &self.items {
-            let s = prim.sdf(p);
-            d = match op {
-                BoolOp::Union => d.min(s),
-                BoolOp::Subtract => d.max(-s),
-                BoolOp::Intersect => d.max(s),
-            };
+        for item in &self.items {
+            match item.op {
+                BoolOp::Union => {
+                    if d.is_finite() {
+                        let b2 = box2_dist2(item.bbox.0, item.bbox.1, p);
+                        if b2 > 0.0 && (d <= 0.0 || (item.exact_sdf && b2 > d * d * (1.0 + 1e-12))) {
+                            continue;
+                        }
+                    }
+                    d = d.min(item.prim.sdf(p));
+                }
+                BoolOp::Subtract => {
+                    let b2 = box2_dist2(item.bbox.0, item.bbox.1, p);
+                    if b2 > 0.0 && (d >= 0.0 || (item.exact_sdf && b2 > d * d * (1.0 + 1e-12))) {
+                        continue;
+                    }
+                    d = d.max(-item.prim.sdf(p));
+                }
+                BoolOp::Intersect => {
+                    d = d.max(item.prim.sdf(p));
+                }
+            }
         }
         d
     }
@@ -1663,26 +1974,13 @@ impl Region {
         x
     }
     pub fn bbox(&self) -> (V2, V2) {
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        for (op, p) in &self.items {
-            if *op == BoolOp::Union {
-                let (a, b) = p.bbox();
-                for k in 0..2 {
-                    lo[k] = lo[k].min(a[k]);
-                    hi[k] = hi[k].max(b[k]);
-                }
-            }
-        }
-        (lo, hi)
+        self.bbox
     }
     fn patch_ref(&self, k: usize) -> (&Prim2, usize) {
-        let mut k = k;
-        for (_, p) in &self.items {
-            if k < p.n_patches() {
-                return (p, k);
+        for item in &self.items {
+            if k < item.patch_base + item.n_patches {
+                return (&item.prim, k - item.patch_base);
             }
-            k -= p.n_patches();
         }
         panic!("outline piece index out of range")
     }
@@ -1693,11 +1991,16 @@ impl Region {
         prim.patch(j, p)
     }
 
-    /// Unit normal of outline piece `k` at `p` (central differences with step `h`).
+    /// Unit normal of outline piece `k` at `p` (analytic for all primitives, central differences
+    /// with step `h` only at singularities).
     pub fn patch_normal(&self, k: usize, p: V2, h: f64) -> V2 {
+        let (prim, j) = self.patch_ref(k);
+        if let Some(n) = prim.patch_normal(j, p) {
+            return n;
+        }
         let g = [
-            (self.patch_value(k, [p[0] + h, p[1]]) - self.patch_value(k, [p[0] - h, p[1]])) / (2.0 * h),
-            (self.patch_value(k, [p[0], p[1] + h]) - self.patch_value(k, [p[0], p[1] - h])) / (2.0 * h),
+            (prim.patch(j, [p[0] + h, p[1]]) - prim.patch(j, [p[0] - h, p[1]])) / (2.0 * h),
+            (prim.patch(j, [p[0], p[1] + h]) - prim.patch(j, [p[0], p[1] - h])) / (2.0 * h),
         ];
         let n = (g[0] * g[0] + g[1] * g[1]).sqrt();
         if n < 1e-300 { [1.0, 0.0] } else { [g[0] / n, g[1] / n] }
@@ -1707,15 +2010,24 @@ impl Region {
     /// corner of the region lies on two.
     pub fn patches_at(&self, p: V2, tol: f64) -> Vec<u16> {
         let mut out = vec![];
-        let mut base = 0;
-        for (_, prim) in &self.items {
-            let n = prim.n_patches();
-            if prim.sdf(p).abs() <= tol {
+        if tol < 0.0 {
+            return out;
+        }
+        let tol2 = tol * tol;
+        let tol_pad = tol * (1.0 + 1e-9);
+        let tol2_pad = tol_pad * tol_pad;
+        for item in &self.items {
+            if item.exact_sdf && box2_dist2(item.bbox.0, item.bbox.1, p) > tol2_pad {
+                continue;
+            }
+            let n = item.n_patches;
+            let base = item.patch_base;
+            if item.prim.sdf(p).abs() <= tol {
                 for j in 0..n {
-                    if n == 1 || prim.patch(j, p).abs() <= tol {
+                    if n == 1 || item.prim.patch(j, p).abs() <= tol {
                         // a polygon side only between its end points
-                        let on_seg = match prim {
-                            Prim2::Polygon(v) => seg_dist2(p, v[j], v[(j + 1) % v.len()]).sqrt() <= tol,
+                        let on_seg = match &item.prim {
+                            Prim2::Polygon(v) => seg_dist2(p, v[j], v[(j + 1) % v.len()]) <= tol2,
                             _ => true,
                         };
                         if on_seg {
@@ -1724,7 +2036,6 @@ impl Region {
                     }
                 }
             }
-            base += n;
         }
         out
     }
@@ -1736,37 +2047,91 @@ impl Region {
         if ks.is_empty() {
             return Some(p);
         }
+        if let [k] = ks {
+            let (prim, j) = self.patch_ref(*k as usize);
+            if let Some(x) = prim.project_single_patch(j, p) {
+                return Some(x);
+            }
+        }
         let step = 1e-7 * h;
         let tol = 1e-11 * h;
+        let max_dist2 = (1e3 * h) * (1e3 * h);
         let mut x = p;
+        let use_small = ks.len() <= 8;
+        let mut small_refs: [Option<(&Prim2, usize)>; 8] = [None; 8];
+        let mut big_refs: Vec<(&Prim2, usize)> = Vec::new();
+        if use_small {
+            for (i, &k) in ks.iter().enumerate() {
+                small_refs[i] = Some(self.patch_ref(k as usize));
+            }
+        } else {
+            big_refs.extend(ks.iter().map(|&k| self.patch_ref(k as usize)));
+        }
+        let eval_val = |idx: usize, pt: V2| -> f64 {
+            let (prim, j) = if use_small { small_refs[idx].unwrap() } else { big_refs[idx] };
+            prim.patch(j, pt)
+        };
+        let eval_norm = |idx: usize, pt: V2| -> V2 {
+            let (prim, j) = if use_small { small_refs[idx].unwrap() } else { big_refs[idx] };
+            if let Some(n) = prim.patch_normal(j, pt) {
+                return n;
+            }
+            let g = [
+                (prim.patch(j, [pt[0] + step, pt[1]]) - prim.patch(j, [pt[0] - step, pt[1]])) / (2.0 * step),
+                (prim.patch(j, [pt[0], pt[1] + step]) - prim.patch(j, [pt[0], pt[1] - step])) / (2.0 * step),
+            ];
+            let n = (g[0] * g[0] + g[1] * g[1]).sqrt();
+            if n < 1e-300 { [1.0, 0.0] } else { [g[0] / n, g[1] / n] }
+        };
+        let mut f_small = [0.0f64; 8];
+        let mut f_big: Vec<f64> = if use_small { Vec::new() } else { vec![0.0; ks.len()] };
         for _ in 0..40 {
-            let f: Vec<f64> = ks.iter().map(|k| self.patch_value(*k as usize, x)).collect();
-            if f.iter().all(|v| v.abs() <= tol) {
+            let f_slice: &mut [f64] = if use_small { &mut f_small[..ks.len()] } else { &mut f_big[..] };
+            let mut all_ok = true;
+            for i in 0..ks.len() {
+                let v = eval_val(i, x);
+                f_slice[i] = v;
+                all_ok &= v.abs() <= tol;
+            }
+            if all_ok {
                 return Some(x);
             }
             // independent constraints (at most two in the plane)
-            let mut rows: Vec<(V2, f64)> = vec![];
-            for (i, k) in ks.iter().enumerate() {
-                let g = self.patch_normal(*k as usize, x, step);
-                if rows.is_empty() || (rows.len() == 1 && (rows[0].0[0] * g[1] - rows[0].0[1] * g[0]).abs() > 1e-6) {
-                    rows.push((g, f[i]));
+            let mut rows = [([0.0; 2], 0.0); 2];
+            let mut m = 0usize;
+            for i in 0..ks.len() {
+                let g = eval_norm(i, x);
+                if m == 0 || (m == 1 && (rows[0].0[0] * g[1] - rows[0].0[1] * g[0]).abs() > 1e-6) {
+                    rows[m] = (g, f_slice[i]);
+                    m += 1;
+                    if m == 2 {
+                        break;
+                    }
                 }
             }
-            x = if rows.len() == 1 {
+            if m == 0 {
+                return None;
+            }
+            x = if m == 1 {
                 [x[0] - rows[0].0[0] * rows[0].1, x[1] - rows[0].0[1] * rows[0].1]
             } else {
                 // solve [g0; g1] dx = -f
                 let (a, b) = (rows[0].0, rows[1].0);
                 let det = a[0] * b[1] - a[1] * b[0];
+                if det.abs() < 1e-14 {
+                    return None;
+                }
                 let dx = (-rows[0].1 * b[1] + rows[1].1 * a[1]) / det;
                 let dy = (-a[0] * rows[1].1 + b[0] * rows[0].1) / det;
                 [x[0] + dx, x[1] + dy]
             };
-            if ((x[0] - p[0]).powi(2) + (x[1] - p[1]).powi(2)).sqrt() > 1e3 * h {
+            let dpx = x[0] - p[0];
+            let dpy = x[1] - p[1];
+            if dpx * dpx + dpy * dpy > max_dist2 {
                 return None;
             }
         }
-        let ok = ks.iter().all(|k| self.patch_value(*k as usize, x).abs() <= 1e3 * tol);
+        let ok = (0..ks.len()).all(|i| eval_val(i, x).abs() <= 1e3 * tol);
         if ok { Some(x) } else { None }
     }
 
@@ -1774,7 +2139,7 @@ impl Region {
         if self.items.len() != 1 {
             return None;
         }
-        match &self.items[0].1 {
+        match &self.items[0].prim {
             Prim2::Rect { c, h, cs } if cs.0.abs() < 1e-12 => {
                 Some(([c[0] - h[0], c[1] - h[1]], [c[0] + h[0], c[1] + h[1]]))
             }
@@ -2125,6 +2490,114 @@ mod tests {
             assert!((dom.interface_fn(0, 1, p) - (ps[0] - ps[1])).abs() < 1e-15);
             assert!((dom.interface_fn(1, 3, p) - dom.union_sdf(p)).abs() < 1e-15);
             assert!((dom.interface_fn(3, 1, p) + dom.union_sdf(p)).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn aabb_pruning_and_precomputed_primitives_match_brute_force() {
+        let feats = vec![
+            Feature {
+                op: BoolOp::Union,
+                shape: Shape::Box { center: [0.0, 0.0, 0.022], size: [0.2, 0.05, 0.014], rot: [0.0; 3] },
+            },
+            Feature {
+                op: BoolOp::Union,
+                shape: Shape::Box { center: [0.0, 0.0, -0.022], size: [0.2, 0.05, 0.014], rot: [15.0, -20.0, 30.0] },
+            },
+            Feature {
+                op: BoolOp::Union,
+                shape: Shape::Cylinder { a: [-0.1, 0.0, -0.07], b: [-0.1, 0.0, 0.07], r: 0.025 },
+            },
+            Feature {
+                op: BoolOp::Union,
+                shape: Shape::Cone { a: [0.1, 0.0, -0.03], b: [0.1, 0.04, 0.05], ra: 0.034, rb: 0.018 },
+            },
+            Feature {
+                op: BoolOp::Subtract,
+                shape: Shape::Torus { center: [0.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0], major: 0.05, minor: 0.008 },
+            },
+            Feature {
+                op: BoolOp::Subtract,
+                shape: Shape::Sphere { center: [-0.1, 0.0, 0.0], r: 0.012 },
+            },
+            Feature {
+                op: BoolOp::Union,
+                shape: Shape::Ellipsoid { center: [0.05, -0.04, 0.0], semi: [0.01, 0.08, 0.04] },
+            },
+        ];
+        let solid = Solid::new(&feats).unwrap();
+        assert!((solid.min_union_thickness().unwrap() - 0.014).abs() < 1e-12);
+        let bb = solid.bbox();
+        for p in points(500, add(bb.lo, [-0.08; 3]), add(bb.hi, [0.08; 3])) {
+            let mut brute = f64::INFINITY;
+            for item in &solid.items {
+                let s = item.prim.sdf(p);
+                brute = match item.op {
+                    BoolOp::Union => brute.min(s),
+                    BoolOp::Subtract => brute.max(-s),
+                    BoolOp::Intersect => brute.max(s),
+                };
+            }
+            let fast = solid.sdf(p);
+            assert!((fast - brute).abs() < 1e-14, "p={p:?}: fast={fast} brute={brute}");
+            let tol = 0.015;
+            let mut brute_p = vec![];
+            for item in &solid.items {
+                if item.prim.sdf(p).abs() <= tol {
+                    for j in 0..item.n_patches {
+                        if item.n_patches == 1 || item.prim.patch(j, p).abs() <= tol {
+                            brute_p.push((item.patch_base + j) as u16);
+                        }
+                    }
+                }
+            }
+            assert_eq!(solid.patches_at(p, tol), brute_p, "patches_at mismatch at {p:?}");
+        }
+
+        // Verify 2D Region AABB pruning and analytic normals against brute-force / central differences.
+        let rfeats = vec![
+            Feature { op: BoolOp::Union, shape: Shape::Rect { center: [0.0, 0.0], size: [0.4, 0.2], angle: 25.0 } },
+            Feature { op: BoolOp::Union, shape: Shape::Circle { center: [0.25, 0.05], r: 0.08 } },
+            Feature {
+                op: BoolOp::Subtract,
+                shape: Shape::Ellipse { center: [-0.05, 0.0], semi: [0.03, 0.12], angle: -15.0 },
+            },
+            Feature {
+                op: BoolOp::Union,
+                shape: Shape::Polygon { pts: vec![[0.0, 0.1], [0.15, 0.12], [0.1, 0.25], [-0.05, 0.2]] },
+            },
+        ];
+        let reg = Region::new(&rfeats).unwrap();
+        let (rlo, rhi) = reg.bbox();
+        for p3 in points(300, [rlo[0] - 0.1, rlo[1] - 0.1, 0.0], [rhi[0] + 0.1, rhi[1] + 0.1, 0.0]) {
+            let p = [p3[0], p3[1]];
+            let mut brute = f64::INFINITY;
+            for item in &reg.items {
+                let s = item.prim.sdf(p);
+                brute = match item.op {
+                    BoolOp::Union => brute.min(s),
+                    BoolOp::Subtract => brute.max(-s),
+                    BoolOp::Intersect => brute.max(s),
+                };
+            }
+            assert!((reg.sdf(p) - brute).abs() < 1e-14, "2D sdf mismatch at {p:?}");
+        }
+        // Analytic patch_normal matches finite differences on every 2D primitive (off singularities).
+        let np2: usize = reg.items.iter().map(|it| it.n_patches).sum();
+        for k in 0..np2 {
+            let p = [0.07, 0.13];
+            let n = reg.patch_normal(k, p, 1e-7);
+            let h = 1e-7;
+            let g = [
+                (reg.patch_value(k, [p[0] + h, p[1]]) - reg.patch_value(k, [p[0] - h, p[1]])) / (2.0 * h),
+                (reg.patch_value(k, [p[0], p[1] + h]) - reg.patch_value(k, [p[0], p[1] - h])) / (2.0 * h),
+            ];
+            let gl = (g[0] * g[0] + g[1] * g[1]).sqrt();
+            let fd = [g[0] / gl, g[1] / gl];
+            // Exact for Rect/Circle/Polygon; Ellipse normal matches surface gradient on the zero level set.
+            if !matches!(reg.patch_ref(k).0, Prim2::Ellipse { .. }) {
+                assert!((n[0] - fd[0]).abs() < 1e-6 && (n[1] - fd[1]).abs() < 1e-6, "k={k}: n={n:?} fd={fd:?}");
+            }
         }
     }
 }

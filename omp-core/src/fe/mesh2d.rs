@@ -111,8 +111,15 @@ fn structured(lo: V2, hi: V2, h: f64) -> (Vec<V2>, Vec<Vec<u32>>, ElemShape) {
     (uv, el, ElemShape::Quad4)
 }
 
+#[inline]
+fn d2_sq(a: V2, b: V2) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    dx * dx + dy * dy
+}
+
 pub(crate) fn d2(a: V2, b: V2) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+    d2_sq(a, b).sqrt()
 }
 pub(crate) fn area(a: V2, b: V2, c: V2) -> f64 {
     0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
@@ -170,24 +177,68 @@ impl TriMesh {
             if guard > 1_000_000 {
                 break;
             }
-            let ts = self.et.get(&e).cloned().unwrap_or_default();
-            if ts.is_empty() {
-                stack.pop();
-                continue;
-            }
-            if let Some(l) = ts.iter().find_map(|&t| {
-                let l = self.longest(t);
-                (l != e).then_some(l)
-            }) {
+            let (ts_small, ts_len, ts_extra, next_long) = {
+                let Some(ts) = self.et.get(&e) else {
+                    stack.pop();
+                    continue;
+                };
+                if ts.is_empty() {
+                    stack.pop();
+                    continue;
+                }
+                let next_long = ts.iter().find_map(|&t| {
+                    let l = self.longest(t);
+                    (l != e).then_some(l)
+                });
+                if next_long.is_some() {
+                    ([0u32; 2], 0usize, None, next_long)
+                } else if ts.len() <= 2 {
+                    let mut arr = [0u32; 2];
+                    for (i, &t) in ts.iter().enumerate() {
+                        arr[i] = t;
+                    }
+                    (arr, ts.len(), None, None)
+                } else {
+                    ([0u32; 2], 0, Some(ts.clone()), None)
+                }
+            };
+            if let Some(l) = next_long {
                 if !stack.contains(&l) {
                     stack.push(l);
                     continue;
                 }
+                // Cycle fallback: clone incident list and split `e`.
+                let ts = self.et.get(&e).cloned().unwrap_or_default();
+                let m = self.v.len() as u32;
+                let (a, b) = (self.v[e.0 as usize], self.v[e.1 as usize]);
+                self.v.push([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+                for t in ts {
+                    let old = self.t[t as usize];
+                    self.kill(t);
+                    let mut x = old;
+                    let mut y = old;
+                    for k in 0..3 {
+                        if old[k] == e.1 {
+                            x[k] = m;
+                        }
+                        if old[k] == e.0 {
+                            y[k] = m;
+                        }
+                    }
+                    self.add(x);
+                    self.add(y);
+                }
+                stack.pop();
+                continue;
             }
             let m = self.v.len() as u32;
             let (a, b) = (self.v[e.0 as usize], self.v[e.1 as usize]);
             self.v.push([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
-            for t in ts {
+            let slice: &[u32] = match &ts_extra {
+                Some(v) => v.as_slice(),
+                None => &ts_small[..ts_len],
+            };
+            for &t in slice {
                 let old = self.t[t as usize];
                 self.kill(t);
                 let mut x = old;
@@ -312,8 +363,9 @@ fn tri_mesh(region: &Region, p: &MeshParams) -> Result<(Vec<V2>, Vec<[u32; 3]>),
 /// Shape quality of a triangle: 4√3·A / Σ l² (1 for the equilateral triangle, ≤ 0 if flat or
 /// inverted).
 pub fn tri_quality(a: V2, b: V2, c: V2) -> f64 {
-    let s = d2(a, b).powi(2) + d2(b, c).powi(2) + d2(c, a).powi(2);
-    if s <= 0.0 { 0.0 } else { 4.0 * 3f64.sqrt() * area(a, b, c) / s }
+    const FOUR_SQRT3: f64 = 6.928203230275509;
+    let s = d2_sq(a, b) + d2_sq(b, c) + d2_sq(c, a);
+    if s <= 0.0 { 0.0 } else { FOUR_SQRT3 * area(a, b, c) / s }
 }
 
 /// Cut points closer than this fraction of the edge length to a lattice vertex move the vertex
@@ -429,24 +481,29 @@ fn stuff(verts: &mut Vec<V2>, tris: &[[u32; 3]], phi: &mut Vec<f64>, region: &Re
         }
     }
     let mut cuts: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut out: Vec<[u32; 3]> = vec![];
+    let mut out: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
     for t in tris {
-        let (mut neg, mut zer, mut pos) = (vec![], vec![], vec![]);
+        let (mut neg, mut n_neg) = ([0u32; 3], 0usize);
+        let (mut zer, mut n_zer) = ([0u32; 3], 0usize);
+        let (mut pos, mut n_pos) = ([0u32; 3], 0usize);
         for &k in t {
             let f = phi[k as usize];
             if f < 0.0 {
-                neg.push(k);
+                neg[n_neg] = k;
+                n_neg += 1;
             } else if f > 0.0 {
-                pos.push(k);
+                pos[n_pos] = k;
+                n_pos += 1;
             } else {
-                zer.push(k);
+                zer[n_zer] = k;
+                n_zer += 1;
             }
         }
-        if pos.is_empty() && !neg.is_empty() {
+        if n_pos == 0 && n_neg > 0 {
             out.push(*t);
             continue;
         }
-        if neg.is_empty() {
+        if n_neg == 0 {
             continue;
         }
         let mut cut = |verts: &mut Vec<V2>, phi: &mut Vec<f64>, a: u32, b: u32| -> u32 {
@@ -460,32 +517,36 @@ fn stuff(verts: &mut Vec<V2>, tris: &[[u32; 3]], phi: &mut Vec<f64>, region: &Re
             cuts.insert(ek(a, b), id);
             id
         };
-        let mut pieces: Vec<[u32; 3]> = vec![];
-        match (neg.len(), zer.len(), pos.len()) {
+        let mut pieces = [[0u32; 3]; 2];
+        let mut n_pieces = 0usize;
+        match (n_neg, n_zer, n_pos) {
             (2, 0, 1) => {
                 let (a, b, c) = (neg[0], neg[1], pos[0]);
                 let q = [a, b, cut(verts, phi, b, c), cut(verts, phi, a, c)];
                 // the diagonal of the quad through its lowest vertex number
                 let m = *q.iter().min().unwrap();
                 if m == q[0] || m == q[2] {
-                    pieces.push([q[0], q[1], q[2]]);
-                    pieces.push([q[0], q[2], q[3]]);
+                    pieces[0] = [q[0], q[1], q[2]];
+                    pieces[1] = [q[0], q[2], q[3]];
                 } else {
-                    pieces.push([q[1], q[2], q[3]]);
-                    pieces.push([q[1], q[3], q[0]]);
+                    pieces[0] = [q[1], q[2], q[3]];
+                    pieces[1] = [q[1], q[3], q[0]];
                 }
+                n_pieces = 2;
             }
             (1, 0, 2) => {
                 let a = neg[0];
-                pieces.push([a, cut(verts, phi, a, pos[0]), cut(verts, phi, a, pos[1])]);
+                pieces[0] = [a, cut(verts, phi, a, pos[0]), cut(verts, phi, a, pos[1])];
+                n_pieces = 1;
             }
             (1, 1, 1) => {
                 let a = neg[0];
-                pieces.push([a, zer[0], cut(verts, phi, a, pos[0])]);
+                pieces[0] = [a, zer[0], cut(verts, phi, a, pos[0])];
+                n_pieces = 1;
             }
             _ => {}
         }
-        for mut pc in pieces {
+        for mut pc in pieces[..n_pieces].iter().copied() {
             if area(verts[pc[0] as usize], verts[pc[1] as usize], verts[pc[2] as usize]) < 0.0 {
                 pc.swap(1, 2);
             }

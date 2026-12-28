@@ -869,7 +869,33 @@ fn default_mesh_min_size() -> f64 {
 }
 
 fn default_mesh_growth() -> f64 {
-    1.4
+    1.65
+}
+
+/// Per-asset override selecting whether meshing uses the global Preferences backend,
+/// the built-in OMP mesher, or an out-of-process external mesher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeshBackendOverride {
+    #[default]
+    Default,
+    BuiltIn,
+    External,
+}
+
+impl MeshBackendOverride {
+    pub const ALL: [Self; 3] = [Self::Default, Self::BuiltIn, Self::External];
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default (Preferences)",
+            Self::BuiltIn => "Built-in (OMP)",
+            Self::External => "External mesher",
+        }
+    }
 }
 
 /// FE meshing specification stored directly on a [`GeometryAsset`].
@@ -897,6 +923,9 @@ pub struct MeshSpec {
     /// topology, periodic pairs, swept meshing); omitted from files when unset.
     #[serde(default, skip_serializing_if = "crate::fe::meshops::MeshExt::is_default")]
     pub ext: crate::fe::meshops::MeshExt,
+    /// Per-asset mesher backend override (uses global Preferences when `Default`).
+    #[serde(default, skip_serializing_if = "MeshBackendOverride::is_default")]
+    pub backend: MeshBackendOverride,
 }
 
 impl MeshSpec {
@@ -922,6 +951,7 @@ impl Default for MeshSpec {
             auto_refine: true,
             crease_angle: DEFAULT_CREASE_ANGLE,
             ext: Default::default(),
+            backend: MeshBackendOverride::Default,
         }
     }
 }

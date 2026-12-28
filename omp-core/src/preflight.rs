@@ -6,7 +6,10 @@
 
 use crate::assemble::P;
 use crate::geom::eval::case_env;
-use crate::geom::{BoolOpOrMod, GeomDim, GeomOp, GeometryAsset, MeshPreset, ParamEnv, eval_v2, eval_v3};
+use crate::geom::{
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, ImportSource, MeshPreset, ParamEnv, eval_v2, eval_v3,
+};
+use crate::geom2d::Seg;
 use crate::model::{Component, Project, StudyKind, Value};
 use std::sync::OnceLock;
 
@@ -170,41 +173,451 @@ fn opt_choice(p: &P, key: &str) -> String {
     if p.get_opt(key).is_some() { p.choice(key) } else { String::new() }
 }
 
-/// Fast AABB `[lo, hi]` over primitive features of a `GeometryAsset` (never meshes or evaluates CAD B-reps).
-fn fast_asset_aabb(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f64; 3], [f64; 3])> {
+const MAX_IMPORT_SCAN_BYTES: usize = 6 * 1024 * 1024;
+const MAX_IMPORT_B64_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+struct AssetGeomStats {
+    aabb: Option<([f64; 3], [f64; 3])>,
+    volume: Option<f64>,
+    area: Option<f64>,
+    length: Option<f64>,
+    imported_nodes: Option<usize>,
+}
+
+impl AssetGeomStats {
+    fn size(&self, dim: GeomDim) -> Option<[f64; 3]> {
+        let (lo, hi) = self.aabb?;
+        let sx = (hi[0] - lo[0]).abs().max(1e-6);
+        let sy = (hi[1] - lo[1]).abs().max(1e-6);
+        let sz = if dim == GeomDim::D2 { 0.0 } else { (hi[2] - lo[2]).abs().max(1e-6) };
+        Some([sx, sy, sz])
+    }
+}
+
+fn load_small_import_bytes(src: &ImportSource) -> Option<Vec<u8>> {
+    if let Some(ref b64) = src.embedded_b64 {
+        if b64.len() > MAX_IMPORT_B64_BYTES {
+            return None;
+        }
+        return crate::model::base64_decode(b64);
+    }
+    if src.path.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(&src.path).ok()?;
+    if meta.len() == 0 || meta.len() as usize > MAX_IMPORT_SCAN_BYTES {
+        return None;
+    }
+    std::fs::read(&src.path).ok()
+}
+
+fn scan_obj_stats(bytes: &[u8], scale: f64, offset: [f64; 3], record_nodes: bool) -> Option<AssetGeomStats> {
+    let text = std::str::from_utf8(bytes).ok()?;
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    let mut any = false;
-    let mut add_box = |bmin: [f64; 3], bmax: [f64; 3]| {
-        any = true;
-        for k in 0..3 {
-            lo[k] = lo[k].min(bmin[k]);
-            hi[k] = hi[k].max(bmax[k]);
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let track_tris = bytes.len() <= 4 * 1024 * 1024;
+    let mut v_ref: Option<[f64; 3]> = None;
+    let mut signed_vol = 0.0f64;
+    let mut surf_area = 0.0f64;
+    let mut n_verts = 0usize;
+    let mut any_tri = false;
+    let mut face_idx: Vec<usize> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("v ") {
+            let mut it = rest.split_whitespace();
+            let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) else {
+                continue;
+            };
+            let p = [x * scale + offset[0], y * scale + offset[1], z * scale + offset[2]];
+            if !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+            if v_ref.is_none() {
+                v_ref = Some(p);
+            }
+            n_verts += 1;
+            if track_tris {
+                verts.push(p);
+            }
+        } else if track_tris && let Some(rest) = trimmed.strip_prefix("f ") {
+            face_idx.clear();
+            let nv = verts.len() as i64;
+            for tok in rest.split_whitespace() {
+                let Some(idx_s) = tok.split('/').next() else {
+                    continue;
+                };
+                let Ok(raw) = idx_s.parse::<i64>() else {
+                    continue;
+                };
+                let idx = if raw < 0 { nv + raw } else { raw - 1 };
+                if idx >= 0 && (idx as usize) < verts.len() {
+                    face_idx.push(idx as usize);
+                }
+            }
+            if face_idx.len() >= 3
+                && let Some(vr) = v_ref
+            {
+                let a = verts[face_idx[0]];
+                let a0 = [a[0] - vr[0], a[1] - vr[1], a[2] - vr[2]];
+                for k in 1..face_idx.len() - 1 {
+                    let b = verts[face_idx[k]];
+                    let c = verts[face_idx[k + 1]];
+                    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let cr = [
+                        e1[1] * e2[2] - e1[2] * e2[1],
+                        e1[2] * e2[0] - e1[0] * e2[2],
+                        e1[0] * e2[1] - e1[1] * e2[0],
+                    ];
+                    let cr_norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                    surf_area += 0.5 * cr_norm;
+                    signed_vol += (a0[0] * cr[0] + a0[1] * cr[1] + a0[2] * cr[2]) / 6.0;
+                    any_tri = true;
+                }
+            }
         }
+    }
+
+    if n_verts == 0 {
+        return None;
+    }
+    let aabb_vol = ((hi[0] - lo[0]).abs() * (hi[1] - lo[1]).abs() * (hi[2] - lo[2]).abs()).max(1e-18);
+    let vol = if any_tri && signed_vol.abs() > 1e-18 {
+        Some(signed_vol.abs().min(aabb_vol))
+    } else {
+        None
     };
-    for feat in asset.features.iter().filter(|f| f.enabled) {
-        if matches!(feat.op, BoolOpOrMod::Subtract) {
-            continue;
+    Some(AssetGeomStats {
+        aabb: Some((lo, hi)),
+        volume: vol,
+        area: (any_tri && surf_area > 1e-15).then_some(surf_area),
+        length: None,
+        imported_nodes: record_nodes.then_some(n_verts),
+    })
+}
+
+fn scan_stl_stats(bytes: &[u8], scale: f64, offset: [f64; 3], record_nodes: bool) -> Option<AssetGeomStats> {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut v_ref: Option<[f64; 3]> = None;
+    let mut signed_vol = 0.0f64;
+    let mut surf_area = 0.0f64;
+    let mut n_tris = 0usize;
+
+    let mut add_tri = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        if !(a.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite()) && c.iter().all(|v| v.is_finite())) {
+            return;
         }
+        for p in [a, b, c] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let vr = *v_ref.get_or_insert(a);
+        let a0 = [a[0] - vr[0], a[1] - vr[1], a[2] - vr[2]];
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        surf_area += 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        signed_vol += (a0[0] * cr[0] + a0[1] * cr[1] + a0[2] * cr[2]) / 6.0;
+        n_tris += 1;
+    };
+
+    let is_ascii =
+        bytes.starts_with(b"solid") && String::from_utf8_lossy(&bytes[..bytes.len().min(1000)]).contains("facet");
+    if is_ascii {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut tri = [[0.0f64; 3]; 3];
+        let mut ti = 0usize;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("vertex") {
+                let mut it = rest.split_whitespace();
+                if let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next())
+                    && let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>())
+                {
+                    tri[ti] = [x * scale + offset[0], y * scale + offset[1], z * scale + offset[2]];
+                    ti += 1;
+                    if ti == 3 {
+                        add_tri(tri[0], tri[1], tri[2]);
+                        ti = 0;
+                    }
+                }
+            }
+        }
+    } else if bytes.len() >= 84 {
+        let declared = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        let max_tris = (bytes.len() - 84) / 50;
+        let count = declared.min(max_tris).min(1_000_000);
+        let read_f32 = |pos: usize| -> f64 {
+            f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as f64
+        };
+        for i in 0..count {
+            let base = 84 + i * 50;
+            let mut p = [[0.0f64; 3]; 3];
+            for v in 0..3 {
+                let off = base + 12 + v * 12;
+                p[v] = [
+                    read_f32(off) * scale + offset[0],
+                    read_f32(off + 4) * scale + offset[1],
+                    read_f32(off + 8) * scale + offset[2],
+                ];
+            }
+            add_tri(p[0], p[1], p[2]);
+        }
+    }
+
+    if n_tris == 0 {
+        return None;
+    }
+    let aabb_vol = ((hi[0] - lo[0]).abs() * (hi[1] - lo[1]).abs() * (hi[2] - lo[2]).abs()).max(1e-18);
+    let vol = if signed_vol.abs() > 1e-18 { Some(signed_vol.abs().min(aabb_vol)) } else { None };
+    Some(AssetGeomStats {
+        aabb: Some((lo, hi)),
+        volume: vol,
+        area: (surf_area > 1e-15).then_some(surf_area),
+        length: None,
+        // Closed triangle surface has ~n_tris / 2 unique vertices
+        imported_nodes: record_nodes.then_some((n_tris / 2).max(4)),
+    })
+}
+
+fn scan_volume_mesh_nodes(src: &ImportSource) -> Option<usize> {
+    let bytes = load_small_import_bytes(src)?;
+    let lower = src.path.to_lowercase();
+    let text = std::str::from_utf8(&bytes).ok()?;
+    if lower.ends_with(".msh") {
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() == "$Nodes"
+                && let Some(hdr) = lines.next()
+            {
+                let nums: Vec<usize> = hdr.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if nums.len() == 1 && nums[0] > 0 {
+                    return Some(nums[0]);
+                } else if nums.len() >= 2 && nums[1] > 0 {
+                    return Some(nums[1]);
+                }
+            }
+        }
+    } else if lower.ends_with(".bdf") || lower.ends_with(".nas") || lower.ends_with(".dat") {
+        let count = text
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.len() >= 4
+                    && t.as_bytes()[..4].eq_ignore_ascii_case(b"GRID")
+                    && (t.len() == 4 || matches!(t.as_bytes()[4], b' ' | b',' | b'*' | b'\t'))
+            })
+            .count();
+        if count > 0 {
+            return Some(count);
+        }
+    } else if lower.ends_with(".vtk") {
+        for line in text.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix("POINTS ")
+                && let Some(tok) = rest.split_whitespace().next()
+                && let Ok(n) = tok.parse::<usize>()
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+    } else if lower.ends_with(".vtu")
+        && let Some(pos) = text.find("NumberOfPoints=\"")
+    {
+        let tail = &text[pos + "NumberOfPoints=\"".len()..];
+        if let Some(end) = tail.find('"')
+            && let Ok(n) = tail[..end].parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn scan_surface_import(src: &ImportSource, record_nodes: bool) -> Option<AssetGeomStats> {
+    let lower = src.path.to_lowercase();
+    if !(lower.ends_with(".obj") || lower.ends_with(".stl")) {
+        return None;
+    }
+    let bytes = load_small_import_bytes(src)?;
+    let scale = if src.scale.is_finite() && src.scale.abs() > 1e-12 { src.scale } else { 1.0 };
+    if lower.ends_with(".obj") {
+        scan_obj_stats(&bytes, scale, src.offset, record_nodes)
+    } else {
+        scan_stl_stats(&bytes, scale, src.offset, record_nodes)
+    }
+}
+
+struct GeomAccum {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    any_box: bool,
+    union_vol: f64,
+    sub_vol: f64,
+    any_vol: bool,
+    union_area: f64,
+    sub_area: f64,
+    any_area: bool,
+    total_len: f64,
+    any_len: bool,
+    imported_nodes: Option<usize>,
+}
+
+impl GeomAccum {
+    fn new() -> Self {
+        Self {
+            lo: [f64::INFINITY; 3],
+            hi: [f64::NEG_INFINITY; 3],
+            any_box: false,
+            union_vol: 0.0,
+            sub_vol: 0.0,
+            any_vol: false,
+            union_area: 0.0,
+            sub_area: 0.0,
+            any_area: false,
+            total_len: 0.0,
+            any_len: false,
+            imported_nodes: None,
+        }
+    }
+
+    fn add_box(&mut self, bmin: [f64; 3], bmax: [f64; 3]) {
+        self.any_box = true;
+        for k in 0..3 {
+            self.lo[k] = self.lo[k].min(bmin[k]);
+            self.hi[k] = self.hi[k].max(bmax[k]);
+        }
+    }
+
+    fn accum_vol(&mut self, op: BoolOpOrMod, v: f64) {
+        if !(v.is_finite() && v > 0.0) {
+            return;
+        }
+        self.any_vol = true;
+        match op {
+            BoolOpOrMod::Subtract => self.sub_vol += v,
+            BoolOpOrMod::Intersect => self.union_vol = if self.union_vol > 0.0 { self.union_vol.min(v) } else { v },
+            _ => self.union_vol += v,
+        }
+    }
+
+    fn accum_area(&mut self, op: BoolOpOrMod, a: f64) {
+        if !(a.is_finite() && a > 0.0) {
+            return;
+        }
+        self.any_area = true;
+        match op {
+            BoolOpOrMod::Subtract => self.sub_area += a,
+            BoolOpOrMod::Intersect => self.union_area = if self.union_area > 0.0 { self.union_area.min(a) } else { a },
+            _ => self.union_area += a,
+        }
+    }
+
+    fn scale_by(&mut self, s: f64) {
+        if self.any_box {
+            for k in 0..3 {
+                let mid = 0.5 * (self.lo[k] + self.hi[k]);
+                let half = 0.5 * (self.hi[k] - self.lo[k]) * s;
+                self.lo[k] = mid - half;
+                self.hi[k] = mid + half;
+            }
+        }
+        self.union_vol *= s * s * s;
+        self.sub_vol *= s * s * s;
+        self.union_area *= s * s;
+        self.sub_area *= s * s;
+        self.total_len *= s;
+    }
+
+    fn into_stats(self) -> AssetGeomStats {
+        let volume = if self.any_vol && self.union_vol > 0.0 {
+            Some((self.union_vol - self.sub_vol).max(0.05 * self.union_vol))
+        } else {
+            None
+        };
+        let area = if self.any_area && self.union_area > 0.0 {
+            Some((self.union_area - self.sub_area).max(0.05 * self.union_area))
+        } else {
+            None
+        };
+        AssetGeomStats {
+            aabb: self.any_box.then_some((self.lo, self.hi)),
+            volume,
+            area,
+            length: (self.any_len && self.total_len > 0.0).then_some(self.total_len),
+            imported_nodes: self.imported_nodes,
+        }
+    }
+}
+
+/// Fast AABB, approximate volume/area/length, and pre-meshed node count over a feature list
+/// (never meshes or invokes CAD B-rep kernels; scans small embedded/local OBJ/STL/MSH/BDF headers).
+fn fast_features_stats(
+    project: &Project,
+    features: &[GeomFeature],
+    env: &ParamEnv,
+    depth: u8,
+) -> AssetGeomStats {
+    let mut acc = GeomAccum::new();
+
+    for feat in features.iter().filter(|f| f.enabled) {
+        let is_sub = matches!(feat.op, BoolOpOrMod::Subtract);
         match &feat.shape {
+            GeomOp::Transform { scale, .. } => {
+                if let Ok(s) = scale.eval_unit(env, "-") {
+                    let s = s.abs();
+                    if s.is_finite() && s > 1e-9 && (s - 1.0).abs() > 1e-9 {
+                        acc.scale_by(s);
+                    }
+                }
+            }
             GeomOp::Box { center, size, rot_deg } => {
                 if let (Ok(c), Ok(s)) = (eval_v3(center, env, "m"), eval_v3(size, env, "m")) {
-                    let rot = eval_v3(rot_deg, env, "deg").unwrap_or([0.0; 3]);
-                    if rot.iter().any(|a| a.abs() > 1e-6) {
-                        let r = 0.5 * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
-                        add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
-                    } else {
-                        add_box(
-                            [c[0] - 0.5 * s[0].abs(), c[1] - 0.5 * s[1].abs(), c[2] - 0.5 * s[2].abs()],
-                            [c[0] + 0.5 * s[0].abs(), c[1] + 0.5 * s[1].abs(), c[2] + 0.5 * s[2].abs()],
-                        );
+                    let sx = s[0].abs();
+                    let sy = s[1].abs();
+                    let sz = s[2].abs();
+                    acc.accum_vol(feat.op, sx * sy * sz);
+                    if !is_sub {
+                        let rot = eval_v3(rot_deg, env, "deg").unwrap_or([0.0; 3]);
+                        if rot.iter().any(|a| a.abs() > 1e-6) {
+                            let r = 0.5 * (sx * sx + sy * sy + sz * sz).sqrt();
+                            acc.add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+                        } else {
+                            acc.add_box(
+                                [c[0] - 0.5 * sx, c[1] - 0.5 * sy, c[2] - 0.5 * sz],
+                                [c[0] + 0.5 * sx, c[1] + 0.5 * sy, c[2] + 0.5 * sz],
+                            );
+                        }
                     }
                 }
             }
             GeomOp::Sphere { center, radius } => {
                 if let (Ok(c), Ok(r)) = (eval_v3(center, env, "m"), radius.eval_unit(env, "m")) {
                     let r = r.abs();
-                    add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+                    acc.accum_vol(feat.op, (4.0 / 3.0) * std::f64::consts::PI * r * r * r);
+                    if !is_sub {
+                        acc.add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+                    }
                 }
             }
             GeomOp::Cylinder { a, b, radius } => {
@@ -212,103 +625,363 @@ fn fast_asset_aabb(asset: &GeometryAsset, env: &ParamEnv) -> Option<([f64; 3], [
                     (eval_v3(a, env, "m"), eval_v3(b, env, "m"), radius.eval_unit(env, "m"))
                 {
                     let r = r.abs();
-                    add_box(
-                        [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
-                        [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
-                    );
+                    let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2)).sqrt();
+                    acc.accum_vol(feat.op, std::f64::consts::PI * r * r * len);
+                    if !is_sub {
+                        acc.add_box(
+                            [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
+                            [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
+                        );
+                    }
                 }
             }
             GeomOp::Cone { a, b, ra, rb } => {
                 if let (Ok(pa), Ok(pb), Ok(ra), Ok(rb)) =
                     (eval_v3(a, env, "m"), eval_v3(b, env, "m"), ra.eval_unit(env, "m"), rb.eval_unit(env, "m"))
                 {
-                    let r = ra.abs().max(rb.abs());
-                    add_box(
-                        [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
-                        [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
-                    );
+                    let ra = ra.abs();
+                    let rb = rb.abs();
+                    let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2)).sqrt();
+                    acc.accum_vol(feat.op, (std::f64::consts::PI / 3.0) * len * (ra * ra + ra * rb + rb * rb));
+                    if !is_sub {
+                        let r = ra.max(rb);
+                        acc.add_box(
+                            [pa[0].min(pb[0]) - r, pa[1].min(pb[1]) - r, pa[2].min(pb[2]) - r],
+                            [pa[0].max(pb[0]) + r, pa[1].max(pb[1]) + r, pa[2].max(pb[2]) + r],
+                        );
+                    }
                 }
             }
             GeomOp::Torus { center, major, minor, .. } => {
                 if let (Ok(c), Ok(mj), Ok(mn)) =
                     (eval_v3(center, env, "m"), major.eval_unit(env, "m"), minor.eval_unit(env, "m"))
                 {
-                    let r = mj.abs() + mn.abs();
-                    add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+                    let mj = mj.abs();
+                    let mn = mn.abs();
+                    acc.accum_vol(feat.op, 2.0 * std::f64::consts::PI * std::f64::consts::PI * mj * mn * mn);
+                    if !is_sub {
+                        let r = mj + mn;
+                        acc.add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+                    }
                 }
             }
             GeomOp::Ellipsoid { center, semi } => {
                 if let (Ok(c), Ok(s)) = (eval_v3(center, env, "m"), eval_v3(semi, env, "m")) {
-                    add_box(
-                        [c[0] - s[0].abs(), c[1] - s[1].abs(), c[2] - s[2].abs()],
-                        [c[0] + s[0].abs(), c[1] + s[1].abs(), c[2] + s[2].abs()],
-                    );
+                    let sx = s[0].abs();
+                    let sy = s[1].abs();
+                    let sz = s[2].abs();
+                    acc.accum_vol(feat.op, (4.0 / 3.0) * std::f64::consts::PI * sx * sy * sz);
+                    if !is_sub {
+                        acc.add_box([c[0] - sx, c[1] - sy, c[2] - sz], [c[0] + sx, c[1] + sy, c[2] + sz]);
+                    }
                 }
             }
             GeomOp::Rect { center, size, .. } => {
                 if let (Ok(c), Ok(s)) = (eval_v2(center, env, "m"), eval_v2(size, env, "m")) {
-                    add_box(
-                        [c[0] - 0.5 * s[0].abs(), c[1] - 0.5 * s[1].abs(), 0.0],
-                        [c[0] + 0.5 * s[0].abs(), c[1] + 0.5 * s[1].abs(), 0.0],
-                    );
+                    let sx = s[0].abs();
+                    let sy = s[1].abs();
+                    acc.accum_area(feat.op, sx * sy);
+                    if !is_sub {
+                        acc.add_box(
+                            [c[0] - 0.5 * sx, c[1] - 0.5 * sy, 0.0],
+                            [c[0] + 0.5 * sx, c[1] + 0.5 * sy, 0.0],
+                        );
+                    }
                 }
             }
-            GeomOp::Circle { center, radius } | GeomOp::RegularPolygon { center, radius, .. } => {
+            GeomOp::Circle { center, radius } => {
                 if let (Ok(c), Ok(r)) = (eval_v2(center, env, "m"), radius.eval_unit(env, "m")) {
                     let r = r.abs();
-                    add_box([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]);
+                    acc.accum_area(feat.op, std::f64::consts::PI * r * r);
+                    if !is_sub {
+                        acc.add_box([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]);
+                    }
+                }
+            }
+            GeomOp::RegularPolygon { center, radius, sides, .. } => {
+                if let (Ok(c), Ok(r)) = (eval_v2(center, env, "m"), radius.eval_unit(env, "m")) {
+                    let r = r.abs();
+                    let n = (*sides).max(3) as f64;
+                    acc.accum_area(feat.op, 0.5 * n * r * r * (2.0 * std::f64::consts::PI / n).sin());
+                    if !is_sub {
+                        acc.add_box([c[0] - r, c[1] - r, 0.0], [c[0] + r, c[1] + r, 0.0]);
+                    }
                 }
             }
             GeomOp::Ellipse { center, semi, .. } => {
                 if let (Ok(c), Ok(s)) = (eval_v2(center, env, "m"), eval_v2(semi, env, "m")) {
-                    add_box([c[0] - s[0].abs(), c[1] - s[1].abs(), 0.0], [c[0] + s[0].abs(), c[1] + s[1].abs(), 0.0]);
+                    let sx = s[0].abs();
+                    let sy = s[1].abs();
+                    acc.accum_area(feat.op, std::f64::consts::PI * sx * sy);
+                    if !is_sub {
+                        acc.add_box([c[0] - sx, c[1] - sy, 0.0], [c[0] + sx, c[1] + sy, 0.0]);
+                    }
                 }
             }
             GeomOp::Polygon { pts } => {
+                let mut ev: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
                 for p in pts {
                     if let Ok(q) = eval_v2(p, env, "m") {
-                        add_box([q[0], q[1], 0.0], [q[0], q[1], 0.0]);
+                        ev.push(q);
+                        if !is_sub {
+                            acc.add_box([q[0], q[1], 0.0], [q[0], q[1], 0.0]);
+                        }
+                    }
+                }
+                if ev.len() >= 3 {
+                    let mut a2 = 0.0f64;
+                    for i in 0..ev.len() {
+                        let j = (i + 1) % ev.len();
+                        a2 += ev[i][0] * ev[j][1] - ev[j][0] * ev[i][1];
+                    }
+                    acc.accum_area(feat.op, 0.5 * a2.abs());
+                }
+            }
+            GeomOp::AirfoilNaca { chord, origin, .. } => {
+                if let (Ok(ch), Ok(o)) = (chord.eval_unit(env, "m"), eval_v2(origin, env, "m")) {
+                    let ch = ch.abs();
+                    acc.accum_area(feat.op, 0.08 * ch * ch);
+                    if !is_sub {
+                        acc.add_box([o[0], o[1] - 0.12 * ch, 0.0], [o[0] + ch, o[1] + 0.12 * ch, 0.0]);
+                    }
+                }
+            }
+            GeomOp::Sketch { start, segs, .. } => {
+                if let Ok(p0) = eval_v2(start, env, "m") {
+                    let mut smin = p0;
+                    let mut smax = p0;
+                    let mut pt = |q: [f64; 2]| {
+                        smin[0] = smin[0].min(q[0]);
+                        smin[1] = smin[1].min(q[1]);
+                        smax[0] = smax[0].max(q[0]);
+                        smax[1] = smax[1].max(q[1]);
+                    };
+                    for seg in segs {
+                        match seg {
+                            Seg::Line { to } => pt(*to),
+                            Seg::Arc { mid, to } => {
+                                pt(*mid);
+                                pt(*to);
+                            }
+                            Seg::Quad { c, to } => {
+                                pt(*c);
+                                pt(*to);
+                            }
+                            Seg::Cubic { c1, c2, to } => {
+                                pt(*c1);
+                                pt(*c2);
+                                pt(*to);
+                            }
+                            Seg::Spline { through } => {
+                                for q in through {
+                                    pt(*q);
+                                }
+                            }
+                        }
+                    }
+                    acc.accum_area(feat.op, 0.7 * (smax[0] - smin[0]).abs() * (smax[1] - smin[1]).abs());
+                    if !is_sub {
+                        acc.add_box([smin[0], smin[1], 0.0], [smax[0], smax[1], 0.0]);
                     }
                 }
             }
             GeomOp::Line { a, b } => {
                 if let (Ok(pa), Ok(pb)) = (eval_v3(a, env, "m"), eval_v3(b, env, "m")) {
-                    add_box(
-                        [pa[0].min(pb[0]), pa[1].min(pb[1]), pa[2].min(pb[2])],
-                        [pa[0].max(pb[0]), pa[1].max(pb[1]), pa[2].max(pb[2])],
-                    );
-                }
-            }
-            GeomOp::Polyline { pts, .. } | GeomOp::Spline { ctrl: pts, .. } => {
-                for p in pts {
-                    if let Ok(q) = eval_v3(p, env, "m") {
-                        add_box(q, q);
+                    let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2) + (pb[2] - pa[2]).powi(2)).sqrt();
+                    acc.total_len += len;
+                    acc.any_len = true;
+                    if !is_sub {
+                        acc.add_box(
+                            [pa[0].min(pb[0]), pa[1].min(pb[1]), pa[2].min(pb[2])],
+                            [pa[0].max(pb[0]), pa[1].max(pb[1]), pa[2].max(pb[2])],
+                        );
                     }
                 }
             }
-            GeomOp::Extrude2D { dir, .. } => {
+            GeomOp::Arc { center, start, angle_deg, .. } => {
+                if let (Ok(c), Ok(s), Ok(ang)) =
+                    (eval_v3(center, env, "m"), eval_v3(start, env, "m"), angle_deg.eval_unit(env, "deg"))
+                {
+                    let r = ((s[0] - c[0]).powi(2) + (s[1] - c[1]).powi(2) + (s[2] - c[2]).powi(2)).sqrt();
+                    acc.total_len += r * ang.abs().to_radians();
+                    acc.any_len = true;
+                    if !is_sub {
+                        acc.add_box([c[0] - r, c[1] - r, c[2] - r], [c[0] + r, c[1] + r, c[2] + r]);
+                    }
+                }
+            }
+            GeomOp::Helix { center, radius, pitch, turns, .. } => {
+                if let (Ok(c), Ok(r), Ok(p), Ok(t)) = (
+                    eval_v3(center, env, "m"),
+                    radius.eval_unit(env, "m"),
+                    pitch.eval_unit(env, "m"),
+                    turns.eval_unit(env, "-"),
+                ) {
+                    let r = r.abs();
+                    let t = t.abs();
+                    let h_tot = (p * t).abs();
+                    let turn_len = (2.0 * std::f64::consts::PI * r).hypot(p);
+                    acc.total_len += turn_len * t;
+                    acc.any_len = true;
+                    if !is_sub {
+                        acc.add_box([c[0] - r, c[1] - r, c[2] - h_tot], [c[0] + r, c[1] + r, c[2] + h_tot]);
+                    }
+                }
+            }
+            GeomOp::Polyline { pts, closed } => {
+                let mut prev: Option<[f64; 3]> = None;
+                let mut first: Option<[f64; 3]> = None;
+                for p in pts {
+                    if let Ok(q) = eval_v3(p, env, "m") {
+                        if let Some(pr) = prev {
+                            acc.total_len += ((q[0] - pr[0]).powi(2) + (q[1] - pr[1]).powi(2) + (q[2] - pr[2]).powi(2)).sqrt();
+                            acc.any_len = true;
+                        } else {
+                            first = Some(q);
+                        }
+                        prev = Some(q);
+                        if !is_sub {
+                            acc.add_box(q, q);
+                        }
+                    }
+                }
+                if *closed
+                    && let (Some(f), Some(l)) = (first, prev)
+                {
+                    acc.total_len += ((l[0] - f[0]).powi(2) + (l[1] - f[1]).powi(2) + (l[2] - f[2]).powi(2)).sqrt();
+                }
+            }
+            GeomOp::Spline { ctrl: pts, .. } => {
+                let mut prev: Option<[f64; 3]> = None;
+                for p in pts {
+                    if let Ok(q) = eval_v3(p, env, "m") {
+                        if let Some(pr) = prev {
+                            acc.total_len += ((q[0] - pr[0]).powi(2) + (q[1] - pr[1]).powi(2) + (q[2] - pr[2]).powi(2)).sqrt();
+                            acc.any_len = true;
+                        }
+                        prev = Some(q);
+                        if !is_sub {
+                            acc.add_box(q, q);
+                        }
+                    }
+                }
+            }
+            GeomOp::Extrude2D { profile, origin, dir, .. } => {
                 if let Ok(d) = eval_v3(dir, env, "m") {
-                    let span = d.iter().map(|x| x * x).sum::<f64>().sqrt().max(0.05);
-                    add_box([-0.25, -0.25, 0.0], [0.25, 0.25, span]);
+                    let span = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+                    let prof_stats = if depth < 2 {
+                        match profile.as_ref() {
+                            ExtrudeTarget::Inline { features: pf } => Some(fast_features_stats(project, pf, env, depth + 1)),
+                            ExtrudeTarget::Profile { asset_id, .. } => {
+                                project.geometry(*asset_id).map(|pa| fast_features_stats(project, &pa.features, env, depth + 1))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ps) = prof_stats
+                        && let Some((plo, phi)) = ps.aabb
+                    {
+                        let o = eval_v3(origin, env, "m").unwrap_or([0.0; 3]);
+                        let sx = (phi[0] - plo[0]).abs().max(1e-6);
+                        let sy = (phi[1] - plo[1]).abs().max(1e-6);
+                        let p_area = ps.area.unwrap_or(sx * sy);
+                        acc.accum_vol(feat.op, p_area * span);
+                        if !is_sub {
+                            acc.add_box(
+                                [o[0] + plo[0], o[1] + plo[1], o[2].min(o[2] + d[2])],
+                                [o[0] + phi[0], o[1] + phi[1], o[2].max(o[2] + d[2])],
+                            );
+                            acc.add_box(
+                                [o[0] + plo[0] + d[0], o[1] + plo[1] + d[1], o[2] + d[2]],
+                                [o[0] + phi[0] + d[0], o[1] + phi[1] + d[1], o[2] + d[2]],
+                            );
+                        }
+                    }
+                }
+            }
+            GeomOp::Revolve2D { profile, angle_deg, .. } => {
+                let ang_rad = angle_deg.eval_unit(env, "deg").unwrap_or(360.0).abs().to_radians().clamp(1e-3, 2.0 * std::f64::consts::PI);
+                let prof_stats = if depth < 2 {
+                    match profile.as_ref() {
+                        ExtrudeTarget::Inline { features: pf } => Some(fast_features_stats(project, pf, env, depth + 1)),
+                        ExtrudeTarget::Profile { asset_id, .. } => {
+                            project.geometry(*asset_id).map(|pa| fast_features_stats(project, &pa.features, env, depth + 1))
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(ps) = prof_stats
+                    && let Some((plo, phi)) = ps.aabb
+                {
+                    let r_max = plo[0].abs().max(phi[0].abs()).max(1e-6);
+                    let r_mid = (0.5 * (plo[0].abs() + phi[0].abs())).max(1e-6);
+                    let sx = (phi[0] - plo[0]).abs().max(1e-6);
+                    let sy = (phi[1] - plo[1]).abs().max(1e-6);
+                    let p_area = ps.area.unwrap_or(sx * sy);
+                    acc.accum_vol(feat.op, p_area * ang_rad * r_mid);
+                    if !is_sub {
+                        acc.add_box([-r_max, plo[1], -r_max], [r_max, phi[1], r_max]);
+                    }
+                }
+            }
+            GeomOp::SurfaceImport { src } => {
+                if let Some(st) = scan_surface_import(src, false) {
+                    if let Some(v) = st.volume {
+                        acc.accum_vol(feat.op, v);
+                    }
+                    if let Some(a) = st.area {
+                        acc.accum_area(feat.op, a);
+                    }
+                    if !is_sub
+                        && let Some((slo, shi)) = st.aabb
+                    {
+                        acc.add_box(slo, shi);
+                    }
+                }
+            }
+            GeomOp::ShellMeshImport { src } => {
+                if let Some(st) = scan_surface_import(src, true) {
+                    if let Some(a) = st.area {
+                        acc.accum_area(feat.op, a);
+                    }
+                    if let Some(n) = st.imported_nodes {
+                        acc.imported_nodes = Some(acc.imported_nodes.unwrap_or(0).saturating_add(n));
+                    }
+                    if !is_sub
+                        && let Some((slo, shi)) = st.aabb
+                    {
+                        acc.add_box(slo, shi);
+                    }
+                }
+            }
+            GeomOp::VolumeImport { src } => {
+                if let Some(n) = scan_volume_mesh_nodes(src) {
+                    acc.imported_nodes = Some(acc.imported_nodes.unwrap_or(0).saturating_add(n));
                 }
             }
             _ => {}
         }
     }
-    any.then_some((lo, hi))
+
+    acc.into_stats()
+}
+
+fn fast_asset_stats(project: &Project, comp: &Component, env: &ParamEnv) -> AssetGeomStats {
+    let Some(gr) = &comp.geom else {
+        return AssetGeomStats::default();
+    };
+    let Some(asset) = project.geometry(gr.asset_id) else {
+        return AssetGeomStats::default();
+    };
+    fast_features_stats(project, &asset.features, env, 0)
 }
 
 fn asset_size(project: &Project, comp: &Component, env: &ParamEnv, fallback: [f64; 3]) -> [f64; 3] {
     let Some(gr) = &comp.geom else { return fallback };
     let Some(asset) = project.geometry(gr.asset_id) else { return fallback };
-    if let Some((lo, hi)) = fast_asset_aabb(asset, env) {
-        let sx = (hi[0] - lo[0]).max(1e-4);
-        let sy = (hi[1] - lo[1]).max(1e-4);
-        let sz = if asset.dim == GeomDim::D2 { 0.0 } else { (hi[2] - lo[2]).max(1e-4) };
-        [sx, sy, sz]
-    } else {
-        fallback
-    }
+    fast_features_stats(project, &asset.features, env, 0).size(asset.dim).unwrap_or(fallback)
 }
 
 // --------------------------------------------------------------------------- Domain estimators
@@ -546,13 +1219,61 @@ fn estimate_wbm(project: &Project, case: usize, env: &ParamEnv, host: &HostCapab
     })
 }
 
+fn estimate_standalone(project: &Project, _case: usize, _host: &HostCapabilities) -> Option<DomainFootprint> {
+    let mk = |ram_mb: u64, wall_secs: f64, driver: &str| {
+        Some(DomainFootprint {
+            ram_bytes: ram_mb * MIB,
+            gpu_bytes: 0,
+            wall_secs,
+            driver: driver.into(),
+            wbm_fe_dofs: 0,
+            warnings: Vec::new(),
+        })
+    };
+    if project.study.kind == StudyKind::DcSweep {
+        return mk(32, 0.05, "Circuit DC Sweep");
+    }
+    if crate::soft::cavity_link::soft_only(project) {
+        return mk(64, 0.10, "Soft / Superelastic Mechanics");
+    }
+    if crate::acoustics1d::is_standalone(project) {
+        return mk(32, 0.05, "1D Duct Acoustics");
+    }
+    if crate::electrochem::comps::echem_only(project) {
+        return mk(48, 0.20, "Electrochemistry / Aftertreatment");
+    }
+    if crate::mhd::comps::mhd_only(project) {
+        return mk(48, 0.15, "MHD / Point Kinetics");
+    }
+    if crate::pde::rf_topopt_comps::rf_topopt_only(project) {
+        return mk(96, 0.50, "2D RF Waveguide");
+    }
+    if crate::pde::field2d::pde_only(project) {
+        return mk(96, 0.50, "2D FE PDE Field");
+    }
+    if crate::pde::fvm::model::fvm_only(project) || crate::pde::fvm::twofluid_model::only(project) {
+        return mk(128, 1.50, "2D Finite-Volume Flow");
+    }
+    if crate::pde::solid::model::solid_only(project) {
+        return mk(128, 1.00, "2D / RVE Solid Mechanics");
+    }
+    None
+}
+
 fn estimate_cfd_lbm(
     project: &Project,
     case: usize,
     env: &ParamEnv,
     host: &HostCapabilities,
 ) -> Option<DomainFootprint> {
-    let domains: Vec<&Component> = project.components.iter().filter(|c| c.kind == "cfd_domain").collect();
+    if crate::validate::analysis_map::is_topopt_only(project) {
+        return None;
+    }
+    let domains: Vec<&Component> = project
+        .components
+        .iter()
+        .filter(|c| c.kind == "cfd_domain" && !crate::topopt::map_extract::is_wired_to_topopt(project, c.id))
+        .collect();
     if domains.is_empty() {
         return None;
     }
@@ -675,6 +1396,17 @@ fn estimate_cfd_lbm(
     })
 }
 
+fn fallback_nodes_for_preset(preset: Option<MeshPreset>, default_nodes: f64) -> f64 {
+    match preset {
+        Some(MeshPreset::VeryCoarse) => 400.0,
+        Some(MeshPreset::Coarse) => 1_200.0,
+        Some(MeshPreset::Medium) => 3_500.0,
+        Some(MeshPreset::Fine) => 10_000.0,
+        Some(MeshPreset::VeryFine) => 25_000.0,
+        None => default_nodes,
+    }
+}
+
 fn estimate_fea_and_am_mag(
     project: &Project,
     case: usize,
@@ -682,6 +1414,8 @@ fn estimate_fea_and_am_mag(
     host: &HostCapabilities,
 ) -> Option<DomainFootprint> {
     let mut total_dofs: usize = 0;
+    let mut dofs_3d: usize = 0;
+    let mut dofs_1d_2d: usize = 0;
     let mut total_fe_nodes: usize = 0;
     let mut total_am_nodes: usize = 0;
     let mut total_mag_2d_elems: usize = 0;
@@ -689,6 +1423,9 @@ fn estimate_fea_and_am_mag(
     let mut total_ram: u64 = 0;
     let mut total_wall = 0.0;
     let mut driver = String::new();
+
+    let is_topopt_only = crate::validate::analysis_map::is_topopt_only(project);
+    let is_am_only = crate::am::am_only(project);
 
     let n_frames: f64 = match project.study.kind {
         StudyKind::Transient => (project.study.t_end / project.study.out_dt.max(project.study.dt).max(1e-9))
@@ -704,60 +1441,107 @@ fn estimate_fea_and_am_mag(
         let p = P { comp: c, project, case };
         match c.kind.as_str() {
             "fe_solid" | "fe_shell" | "fe_line" => {
-                let size = asset_size(project, c, env, [0.4, 0.2, 0.2]);
-                let (h, is_tet10, is_hex20) = if let Some(gr) = &c.geom
-                    && let Some(asset) = project.geometry(gr.asset_id)
-                    && let Some(ms) = &asset.mesh_spec
+                // Skip FE donor parts that are not assembled into Chrono FE: TopOpt-only studies
+                // and standalone AM/welding workpieces (matching `assemble/pipeline.rs`).
+                // Other standalone studies (`soft_only`, `pde_only`, `solid_only`, `mhd_only`, …)
+                // are short-circuited earlier by `estimate_standalone`.
+                if is_topopt_only
+                    || ((is_am_only || crate::validate::analysis_map::is_wired_to_am_analysis(project, c.id))
+                        && !crate::am::is_fe_wired_to_live_weld(project, c.id))
                 {
-                    let lmax = size[0].max(size[1]).max(size[2]).max(1e-3);
-                    let h_eff = match ms.preset {
-                        Some(MeshPreset::VeryCoarse) => lmax / 10.0,
-                        Some(MeshPreset::Coarse) => lmax / 16.0,
-                        Some(MeshPreset::Medium) => lmax / 24.0,
-                        Some(MeshPreset::Fine) => lmax / 36.0,
-                        Some(MeshPreset::VeryFine) => lmax / 52.0,
-                        None => ms.size.max(1e-4),
-                    };
-                    let shape_s = format!("{:?}", ms.shape);
-                    (h_eff, shape_s.contains("10"), shape_s.contains("20"))
-                } else {
-                    (0.05, false, false)
-                };
+                    continue;
+                }
+                let stats = fast_asset_stats(project, c, env);
+                let dim = c
+                    .geom
+                    .as_ref()
+                    .and_then(|gr| project.geometry(gr.asset_id))
+                    .map(|a| a.dim)
+                    .unwrap_or(GeomDim::D3);
+                let mesh_spec = c
+                    .geom
+                    .as_ref()
+                    .and_then(|gr| project.geometry(gr.asset_id))
+                    .and_then(|a| a.mesh_spec.as_ref());
+                let (preset, shape_s) = mesh_spec
+                    .map(|ms| (ms.preset, format!("{:?}", ms.shape)))
+                    .unwrap_or((None, String::new()));
                 let elem_choice = opt_choice(&p, "element");
-                let nodes = match c.kind.as_str() {
-                    "fe_solid" => {
-                        let vol = (size[0] * size[1] * size[2]).max(1e-9);
-                        let is_hex = elem_choice.contains("Hexa");
-                        let base_elems = if is_hex { vol / (h * h * h) } else { vol / (0.118 * h * h * h) };
-                        let mut n = if is_hex { base_elems } else { base_elems / 4.8 };
-                        if is_tet10 || elem_choice.contains("10") {
-                            n *= 4.0;
-                        } else if is_hex20 || elem_choice.contains("20") {
-                            n *= 3.0;
+                let is_tet10 = shape_s.contains("10") || elem_choice.contains("10");
+                let is_hex20 = shape_s.contains("20") || elem_choice.contains("20");
+                let order_mult = if is_tet10 { 4.0 } else if is_hex20 { 3.0 } else { 1.0 };
+
+                let nodes = if let Some(n_imp) = stats.imported_nodes {
+                    // Pre-meshed VolumeImport / ShellMeshImport already fixes the mesh node count.
+                    n_imp.clamp(4, 2_000_000)
+                } else if let Some(size) = stats.size(dim) {
+                    let lmax = size[0].max(size[1]).max(size[2]).max(1e-6);
+                    let h = if let Some(ms) = mesh_spec {
+                        match ms.preset {
+                            Some(MeshPreset::VeryCoarse) => lmax / 10.0,
+                            Some(MeshPreset::Coarse) => lmax / 16.0,
+                            Some(MeshPreset::Medium) => lmax / 24.0,
+                            Some(MeshPreset::Fine) => lmax / 36.0,
+                            Some(MeshPreset::VeryFine) => lmax / 52.0,
+                            None => ms.size.max(1e-6),
                         }
-                        n.clamp(8.0, 2.0e6) as usize
+                    } else {
+                        (lmax / 12.0).max(1e-6)
+                    };
+                    match c.kind.as_str() {
+                        "fe_solid" => {
+                            let aabb_vol = (size[0] * size[1] * size[2]).max(1e-18);
+                            let vol = stats.volume.unwrap_or(aabb_vol).max(1e-18);
+                            let is_hex = elem_choice.contains("Hexa");
+                            let base_elems = if is_hex { vol / (h * h * h) } else { vol / (0.118 * h * h * h) };
+                            let mut n = if is_hex { base_elems } else { base_elems / 5.0 };
+                            // Thin-walled / lattice solids (e.g. hollow stents) have surface-driven vertex counts.
+                            if let Some(surf_area) = stats.area {
+                                let surf_nodes = surf_area / (0.866 * h * h);
+                                n = n.max(surf_nodes);
+                            }
+                            n *= order_mult;
+                            n.clamp(8.0, 2.0e6) as usize
+                        }
+                        "fe_shell" => {
+                            let mut dims = size;
+                            dims.sort_by(|a, b| b.total_cmp(a));
+                            let area = stats.area.unwrap_or(dims[0] * dims[1]).max(1e-12);
+                            ((area / (h * h)) * order_mult).clamp(4.0, 5.0e5) as usize
+                        }
+                        _ => {
+                            let diag = (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt();
+                            let len = stats.length.unwrap_or(diag).max(1e-6);
+                            (len / h).clamp(2.0, 1.0e5) as usize
+                        }
                     }
-                    "fe_shell" => {
-                        let area = (size[0] * size[1]).max(1e-6);
-                        (area / (h * h)).clamp(4.0, 5.0e5) as usize
-                    }
-                    _ => {
-                        let len = (size[0] * size[0] + size[1] * size[1] + size[2] * size[2]).sqrt().max(0.05);
-                        (len / h).clamp(2.0, 1.0e5) as usize
-                    }
+                } else {
+                    // Uninspected external CAD / mesh asset: never combine a guessed AABB with a fine explicit h.
+                    let base = match c.kind.as_str() {
+                        "fe_solid" => fallback_nodes_for_preset(preset, 3_500.0) * order_mult,
+                        "fe_shell" => fallback_nodes_for_preset(preset, 1_000.0),
+                        _ => 64.0,
+                    };
+                    base.clamp(4.0, 2.0e6) as usize
                 };
-                let scalar = opt_choice(&p, "physics").starts_with("Scalar field");
-                let dpn = if c.kind == "fe_shell" {
+                let phys = opt_choice(&p, "physics");
+                let dpn = if c.kind == "fe_shell" || c.kind == "fe_line" {
                     6
-                } else if c.kind == "fe_line" {
-                    6
-                } else if scalar {
+                } else if phys.starts_with("Scalar field") || phys.starts_with("Thermal (") {
                     1
+                } else if phys.starts_with("Thermo-elastic") {
+                    4
                 } else {
                     3
                 };
+                let comp_dofs = nodes.saturating_mul(dpn);
                 total_fe_nodes = total_fe_nodes.saturating_add(nodes);
-                total_dofs = total_dofs.saturating_add(nodes * dpn);
+                total_dofs = total_dofs.saturating_add(comp_dofs);
+                if c.kind == "fe_solid" {
+                    dofs_3d = dofs_3d.saturating_add(comp_dofs);
+                } else {
+                    dofs_1d_2d = dofs_1d_2d.saturating_add(comp_dofs);
+                }
                 if driver.is_empty() {
                     driver = format!("3D/Structural FEA (~{} DOFs)", total_dofs);
                 }
@@ -767,25 +1551,38 @@ fn estimate_fea_and_am_mag(
                 let ny = opt_int(&p, "ny").unwrap_or(8).max(2) as usize;
                 let nz = opt_int(&p, "nz").unwrap_or(3).max(1) as usize;
                 let nodes = (nx + 1) * (ny + 1) * (nz + 1);
+                let comp_dofs = nodes * 4;
                 total_am_nodes = total_am_nodes.saturating_add(nodes);
-                total_dofs = total_dofs.saturating_add(nodes * 4);
+                total_dofs = total_dofs.saturating_add(comp_dofs);
+                dofs_3d = dofs_3d.saturating_add(comp_dofs);
                 driver = format!("AM / Welding 3D FEM (~{nodes} nodes)");
             }
             "mag_domain_3d" | "mag_domain_2d" | "mag_domain_axi" => {
-                let size = asset_size(project, c, env, [0.2, 0.2, 0.2]);
-                let h = if let Some(gr) = &c.geom
-                    && let Some(asset) = project.geometry(gr.asset_id)
-                    && let Some(ms) = &asset.mesh_spec
-                {
-                    ms.size.max(1e-4)
-                } else {
-                    0.02
-                };
+                if is_topopt_only || crate::topopt::map_extract::is_wired_to_topopt(project, c.id) {
+                    continue;
+                }
                 let is_3d = c.kind == "mag_domain_3d";
-                let nodes = if is_3d {
-                    ((size[0] * size[1] * size[2]) / (0.12 * h * h * h) / 4.8).clamp(50.0, 1.0e6) as usize
+                let stats = fast_asset_stats(project, c, env);
+                let dim = if is_3d { GeomDim::D3 } else { GeomDim::D2 };
+                let mesh_spec = c
+                    .geom
+                    .as_ref()
+                    .and_then(|gr| project.geometry(gr.asset_id))
+                    .and_then(|a| a.mesh_spec.as_ref());
+                let nodes = if let Some(n_imp) = stats.imported_nodes {
+                    n_imp.clamp(20, 1_000_000)
+                } else if let Some(size) = stats.size(dim) {
+                    let h = mesh_spec.map(|ms| ms.size.max(1e-6)).unwrap_or(0.02);
+                    if is_3d {
+                        let vol = stats.volume.unwrap_or(size[0] * size[1] * size[2]).max(1e-18);
+                        (vol / (0.12 * h * h * h) / 4.8).clamp(50.0, 1.0e6) as usize
+                    } else {
+                        let area = stats.area.unwrap_or(size[0] * size[1]).max(1e-12);
+                        (area / (0.43 * h * h)).clamp(20.0, 5.0e5) as usize
+                    }
                 } else {
-                    ((size[0] * size[1]) / (0.43 * h * h)).clamp(20.0, 5.0e5) as usize
+                    let preset = mesh_spec.and_then(|ms| ms.preset);
+                    fallback_nodes_for_preset(preset, if is_3d { 3_000.0 } else { 1_200.0 }) as usize
                 };
                 if is_3d {
                     total_mag_3d_elems = total_mag_3d_elems.saturating_add((nodes as f64 * 4.8) as usize);
@@ -793,9 +1590,15 @@ fn estimate_fea_and_am_mag(
                     total_mag_2d_elems = total_mag_2d_elems.saturating_add(nodes.saturating_mul(2));
                 }
                 let dpn = if is_3d && opt_choice(&p, "solver").contains("Edge") { 3 } else { 1 };
-                total_dofs = total_dofs.saturating_add(nodes * dpn);
+                let comp_dofs = nodes * dpn;
+                total_dofs = total_dofs.saturating_add(comp_dofs);
+                if is_3d {
+                    dofs_3d = dofs_3d.saturating_add(comp_dofs);
+                } else {
+                    dofs_1d_2d = dofs_1d_2d.saturating_add(comp_dofs);
+                }
                 if driver.is_empty() {
-                    driver = format!("Magnetics FEA (~{} DOFs)", nodes * dpn);
+                    driver = format!("Magnetics FEA (~{} DOFs)", comp_dofs);
                 }
             }
             kind if kind.starts_with("topopt_") => {
@@ -804,6 +1607,11 @@ fn estimate_fea_and_am_mag(
                 let nz = opt_int(&p, "nz").unwrap_or(1).max(1) as usize;
                 let dofs = nx * ny * nz * if nz > 1 { 3 } else { 2 };
                 total_dofs = total_dofs.saturating_add(dofs);
+                if nz > 1 {
+                    dofs_3d = dofs_3d.saturating_add(dofs);
+                } else {
+                    dofs_1d_2d = dofs_1d_2d.saturating_add(dofs);
+                }
                 let evals = opt_int(&p, "max_evals").unwrap_or(40).max(1) as f64;
                 total_wall += evals * (dofs as f64 / 20_000.0).powf(1.4) * 0.15;
                 driver = format!("Topology Optimization (~{dofs} DOFs)");
@@ -819,7 +1627,18 @@ fn estimate_fea_and_am_mag(
     let solver = project.study.effective_solver();
     let direct = solver.is_direct();
     let dofs_f = total_dofs as f64;
-    let sparse_bytes = if direct { (dofs_f.powf(4.0 / 3.0) * 260.0).min(256.0 * GIB as f64) } else { dofs_f * 4_096.0 };
+    let sparse_bytes = if direct {
+        let b3 = if dofs_3d > 0 { (dofs_3d as f64).powf(4.0 / 3.0) * 260.0 } else { 0.0 };
+        let b2 = if dofs_1d_2d > 0 {
+            let n2 = dofs_1d_2d as f64;
+            n2 * n2.max(2.0).log2() * 64.0
+        } else {
+            0.0
+        };
+        (b3 + b2).min(256.0 * GIB as f64)
+    } else {
+        dofs_f * 4_096.0
+    };
     // Recorded 3D snapshot history for FE meshes (~48 B/node structural, ~64 B/node AM/multiphysics)
     // and magnetics field frames (2D MagFrame ~32–48 B/elem, 3D QField Mag3dFrame ~24–32 B/elem).
     let fe_frame_bytes =
@@ -1023,6 +1842,9 @@ pub fn estimate_case_ram_bytes(project: &Project, case: usize) -> u64 {
     let env = case_env(&proj.cases, case);
 
     let mut ram: u64 = 0;
+    if let Some(s) = estimate_standalone(proj, case, &host) {
+        return s.ram_bytes;
+    }
     let mut any = false;
     if let Some(w) = estimate_wbm(proj, case, &env, &host) {
         ram = ram.saturating_add(w.ram_bytes);
@@ -1072,23 +1894,27 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
         let env = case_env(&proj.cases, ci);
 
         let mut footprints = Vec::new();
-        if let Some(w) = estimate_wbm(proj, ci, &env, &host) {
-            if w.wbm_fe_dofs > 4_000 {
-                has_heavy_wbm_fe = true;
+        if let Some(s) = estimate_standalone(proj, ci, &host) {
+            footprints.push(s);
+        } else {
+            if let Some(w) = estimate_wbm(proj, ci, &env, &host) {
+                if w.wbm_fe_dofs > 4_000 {
+                    has_heavy_wbm_fe = true;
+                }
+                footprints.push(w);
             }
-            footprints.push(w);
-        }
-        if let Some(c) = estimate_cfd_lbm(proj, ci, &env, &host) {
-            footprints.push(c);
-        }
-        if let Some(f) = estimate_fea_and_am_mag(proj, ci, &env, &host) {
-            footprints.push(f);
-        }
-        if let Some(p) = estimate_particles(proj, ci, &host) {
-            footprints.push(p);
-        }
-        if footprints.is_empty() {
-            footprints.push(estimate_baseline_chrono(proj, &host));
+            if let Some(c) = estimate_cfd_lbm(proj, ci, &env, &host) {
+                footprints.push(c);
+            }
+            if let Some(f) = estimate_fea_and_am_mag(proj, ci, &env, &host) {
+                footprints.push(f);
+            }
+            if let Some(p) = estimate_particles(proj, ci, &host) {
+                footprints.push(p);
+            }
+            if footprints.is_empty() {
+                footprints.push(estimate_baseline_chrono(proj, &host));
+            }
         }
 
         let case_ram: u64 = footprints.iter().map(|f| f.ram_bytes).fold(0u64, u64::saturating_add);
@@ -1111,8 +1937,37 @@ pub fn assess_run(project: &Project, active_cases: &[usize], eval_multiplier: us
         }
     }
 
-    let has_cfd = project.components.iter().any(|c| c.kind == "cfd_domain");
-    let concurrent_workers = if has_cfd || has_heavy_wbm_fe { 1 } else { n_cases.min(host.logical_cpus.max(1)) };
+    let has_cfd = project.components.iter().any(|c| c.kind == "cfd_domain")
+        && !crate::validate::analysis_map::is_topopt_only(project)
+        && !crate::pde::fvm::model::fvm_only(project)
+        && !crate::pde::fvm::twofluid_model::only(project);
+    let has_sparse_solver = project.components.iter().any(|c| {
+        let k = c.kind.as_str();
+        matches!(k, "fe_line" | "fe_shell" | "fe_solid")
+            || k.starts_with("mag_domain_")
+            || k.starts_with("pde_")
+            || k.starts_with("solid_")
+            || k.starts_with("wbm_")
+    });
+    let max_parallel = omp_env::value("OMP_MAX_PARALLEL_CASES")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let by_cores = host.logical_cpus.max(1);
+    let by_cores_tuned =
+        if cfg!(target_os = "macos") && has_sparse_solver { by_cores.min((by_cores / 3).max(1)) } else { by_cores };
+    let mut concurrent_workers = if let Some(n) = max_parallel {
+        n_cases.min(n).max(1)
+    } else if has_cfd || has_heavy_wbm_fe {
+        1
+    } else {
+        n_cases.min(by_cores_tuned).max(1)
+    };
+    // Match CasePlan's automatic RAM-aware concurrency cap (unless OMP_MAX_PARALLEL_CASES overrides it).
+    if max_parallel.is_none() && concurrent_workers > 1 && worst_case_ram > 0 && host.available_ram_bytes > 0 {
+        let budget = ((host.available_ram_bytes as f64) * 0.75) as u64;
+        let by_ram = ((budget / worst_case_ram) as usize).max(1);
+        concurrent_workers = concurrent_workers.min(by_ram);
+    }
     let total_batches = (n_cases as f64 / concurrent_workers.max(1) as f64).ceil() * eval_mult as f64;
     let peak_ram_bytes = worst_case_ram.saturating_mul(concurrent_workers as u64);
     let gpu_vram_bytes = worst_case_gpu;
@@ -1302,5 +2157,118 @@ mod tests {
             ram_mag_many > ram_mag_few,
             "expected magnetics RAM estimate to grow with frame count ({ram_mag_many} vs {ram_mag_few})"
         );
+    }
+
+    #[test]
+    fn imported_stent_surface_and_standalone_soft_stay_realistic() {
+        use crate::fe::ElemShape;
+        use crate::geom::{GeomFeature, GeomRef, GeometryAsset, MeshSpec};
+        use crate::soft::cavity_link::laser_cut_stent_obj;
+
+        let obj_bytes = laser_cut_stent_obj(0.008, 0.025, 0.00018, 0.00014, 6, 10);
+        let src = ImportSource::from_embedded("stent.obj", &obj_bytes);
+        let asset = GeometryAsset {
+            id: 1,
+            name: "Stent".into(),
+            dim: GeomDim::D3,
+            features: vec![GeomFeature {
+                id: 1,
+                name: "Stent".into(),
+                enabled: true,
+                op: BoolOpOrMod::Union,
+                region: None,
+                shape: GeomOp::SurfaceImport { src },
+            }],
+            mesh_spec: Some(MeshSpec {
+                shape: ElemShape::Tet4,
+                size: 0.0002,
+                min_size: 0.0001,
+                growth: 1.3,
+                preset: None,
+                ..Default::default()
+            }),
+            next_feature_id: 2,
+            ..Default::default()
+        };
+
+        // 1) Solved as a real 3D FE solid: must use the OBJ's real millimeter volume/surface,
+        //    not a 0.4x0.2x0.2 m fallback block (which previously blew up to 256 GB/case).
+        let mut solved = Project::default();
+        solved.study.kind = StudyKind::Static;
+        let aid = solved.add_geometry(asset);
+        let cid = solved.add("fe_solid", [0.0, 0.0]);
+        solved.comp_mut(cid).unwrap().geom = Some(GeomRef { asset_id: aid, ..Default::default() });
+        let solved_ram = estimate_case_ram_bytes(&solved, 0);
+        assert!(
+            solved_ram < 2 * GIB,
+            "real FE stent estimate should be well under 2 GiB, got {}",
+            format_bytes(solved_ram)
+        );
+
+        // 2) Wired to standalone soft_nitinol_stent: FE part is visual-only, must stay tiny (~64 MB).
+        let mut standalone = solved.clone();
+        let sid = standalone.add("soft_nitinol_stent", [200.0, 0.0]);
+        standalone.connect((cid, "all"), (sid, "part"));
+        let assess = assess_run(&standalone, &[0, 1], 1);
+        assert!(
+            assess.estimate.peak_ram_bytes < 512 * MIB,
+            "standalone soft stent estimate should be < 512 MiB, got {}",
+            format_bytes(assess.estimate.peak_ram_bytes)
+        );
+        assert_eq!(assess.severity, PreflightSeverity::Ok);
+    }
+
+    #[test]
+    fn volume_import_and_unreadable_cad_avoid_fallback_explosion() {
+        use crate::fe::ElemShape;
+        use crate::geom::{GeomFeature, GeomRef, GeometryAsset, MeshSpec};
+
+        // Pre-meshed Gmsh v2 .msh with 120 nodes and fine mesh_spec.size = 0.0002.
+        let msh = "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n120\n$EndNodes\n";
+        let src_msh = ImportSource::from_embedded("tiny.msh", msh.as_bytes());
+        let mut p_msh = Project::default();
+        p_msh.study.kind = StudyKind::Static;
+        let aid = p_msh.add_geometry(GeometryAsset {
+            id: 1,
+            name: "TinyMsh".into(),
+            dim: GeomDim::D3,
+            features: vec![GeomFeature {
+                id: 1,
+                name: "Msh".into(),
+                enabled: true,
+                op: BoolOpOrMod::Union,
+                region: None,
+                shape: GeomOp::VolumeImport { src: src_msh },
+            }],
+            mesh_spec: Some(MeshSpec { shape: ElemShape::Tet4, size: 0.0002, min_size: 0.0001, ..Default::default() }),
+            ..Default::default()
+        });
+        let cid = p_msh.add("fe_solid", [0.0, 0.0]);
+        p_msh.comp_mut(cid).unwrap().geom = Some(GeomRef { asset_id: aid, ..Default::default() });
+        let ram_msh = estimate_case_ram_bytes(&p_msh, 0);
+        assert!(ram_msh < 256 * MIB, "120-node VolumeImport should be < 256 MiB, got {}", format_bytes(ram_msh));
+
+        // Unreadable external .step with fine mesh_spec.size = 0.0002 must not divide a fallback block by h^3.
+        let mut p_step = Project::default();
+        p_step.study.kind = StudyKind::Static;
+        let aid2 = p_step.add_geometry(GeometryAsset {
+            id: 1,
+            name: "ExtStep".into(),
+            dim: GeomDim::D3,
+            features: vec![GeomFeature {
+                id: 1,
+                name: "Step".into(),
+                enabled: true,
+                op: BoolOpOrMod::Union,
+                region: None,
+                shape: GeomOp::SurfaceImport { src: ImportSource::from_path("/nonexistent/part.step") },
+            }],
+            mesh_spec: Some(MeshSpec { shape: ElemShape::Tet4, size: 0.0002, min_size: 0.0001, ..Default::default() }),
+            ..Default::default()
+        });
+        let cid2 = p_step.add("fe_solid", [0.0, 0.0]);
+        p_step.comp_mut(cid2).unwrap().geom = Some(GeomRef { asset_id: aid2, ..Default::default() });
+        let ram_step = estimate_case_ram_bytes(&p_step, 0);
+        assert!(ram_step < 512 * MIB, "external STEP fallback should be < 512 MiB, got {}", format_bytes(ram_step));
     }
 }

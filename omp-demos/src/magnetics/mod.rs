@@ -40,4 +40,5 @@ crate::demo_group! {
     mag_magnet_temperature_2d: "2D", "Magnetics", "Permanent magnet field at a temperature step (2D magnetostatics + heat)", "";
     mag_axi_eddy_loss_heat: "2D", "Magnetics", "Axisymmetric eddy-current loss heating a thermal mass (2D axisymmetric + heat)", "", Advanced;
     mag_edge_3d_eddy_loss_heat: "3D", "Magnetics", "3D edge-element eddy-current loss heating a thermal mass (3D + heat)", "", Advanced;
+    mag_voltage_forced_coil_3d: "0D+3D", "Magnetics", "Voltage-forced 3D stranded coil - step RL transient (0D circuit + 3D edge elements)", "", Advanced;
 }

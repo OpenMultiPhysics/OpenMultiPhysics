@@ -29,4 +29,5 @@ crate::demo_group! {
     th_two_fe_parts_via_conduction: "0D+3D", "Heat transfer", "Two FE blocks joined through a Conduction - hot part to cold part on one heat network (cases)", "", Intermediate;
     th_two_identical_units_one_node: "0D", "Heat transfer", "Two identical units on one heat node - resistors into a thermal mass, convections from a held plate", "", Simple;
     th_fe_thermoelastic_bars_network_heated: "0D+3D", "Thermo-elastic", "Thermo-elastic bars heated through the heat network - free expansion and clamped thermal stress (cases)", "", Intermediate;
+    th_fe_spherical_pressure_vessel: "3D", "Thermo-elastic", "Spherical pressure vessel - transient thermo-elastic ramp (1/8 octant)", "", Intermediate;
 }

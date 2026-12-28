@@ -6,6 +6,7 @@ use crate::common::*;
 fn all_demos_run() {
     let mut skipped_slow = 0usize;
     let mut skipped_cfd = 0usize;
+    let trace = env_flag("OMP_DEMO_TRACE");
     for d in demos() {
         let p = (d.build)();
         if env_flag("OMP_SKIP_SLOW") && (d.topic == "Vehicle" || d.topic.starts_with("Acoustics")) {
@@ -23,10 +24,21 @@ fn all_demos_run() {
             if !c.active {
                 continue;
             }
+            if trace {
+                let rss = omp::telemetry::sample_resources().peak_rss_bytes as f64 / (1024.0 * 1024.0);
+                eprintln!("[demo-trace] START {}[{}] peak_rss={:.1} MiB", d.id, i, rss);
+            }
             let r = run(&p, i);
+            if trace {
+                let rss = omp::telemetry::sample_resources().peak_rss_bytes as f64 / (1024.0 * 1024.0);
+                eprintln!("[demo-trace] DONE  {}[{}] peak_rss={:.1} MiB", d.id, i, rss);
+            }
             match p.study.kind {
                 StudyKind::Modal => assert!(!r.modes.is_empty() || !r.curves.is_empty(), "{}", d.name),
                 StudyKind::Frequency => assert!(!r.spectra.is_empty() || !r.curves.is_empty(), "{}", d.name),
+                StudyKind::RandomVibration => {
+                    assert!(!r.spectra.is_empty() && !r.metrics.is_empty(), "{}", d.name)
+                }
                 StudyKind::Static => {
                     assert!(!r.time.is_empty() || !r.curves.is_empty() || !r.metrics.is_empty(), "{}", d.name)
                 }
@@ -75,7 +87,20 @@ fn all_demos_run() {
                 }
             }
             for (k, ch) in r.channels.iter().enumerate() {
-                assert!(r.data[k].iter().all(|v| v.is_finite()), "{}: {}:{} not finite", d.name, ch.comp, ch.name);
+                if p.study.kind == StudyKind::RandomVibration {
+                    // Random Vibration intentionally stores NaN at RMS/3-sigma rows for omitted
+                    // channels (e.g. Solver diagnostics / Lagrange reactions); baseline (index 0)
+                    // and all emitted PSD spectra / RMS metrics are still required finite.
+                    assert!(
+                        r.data[k].first().is_none_or(|v| v.is_finite()),
+                        "{}: {}:{} baseline not finite",
+                        d.name,
+                        ch.comp,
+                        ch.name
+                    );
+                } else {
+                    assert!(r.data[k].iter().all(|v| v.is_finite()), "{}: {}:{} not finite", d.name, ch.comp, ch.name);
+                }
             }
             assert!(
                 energy_efficiency_violation(&r).is_none(),

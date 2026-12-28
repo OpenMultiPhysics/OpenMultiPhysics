@@ -74,4 +74,9 @@ crate::demo_group! {
     quad_evtol_aero_acoustics_epnl: "0D+3D", "Propellers and rotors", "Electric four-rotor aircraft ground run - rotor wakes and tonal noise", "", Flagship;
     fvm_naca_rpi_rve_benchmark: "2D", "Flow past bodies", "NACA-0012 airfoil turbulent aerodynamics - FVM k-omega SST (AoA 0 deg vs 6 deg)", "";
     sph_submerged_block_buoyancy: "2D", "Fluid–structure interaction", "SPH submerged block - Archimedes buoyancy force", "";
+    cfd_ahmed_body_25deg_3d: "3D", "Flow past bodies", "Ahmed body 25-deg slant aerodynamics - wake vortices and drag vs. Ahmed & Ramm (1984)", "", Advanced;
+    cfd_t_junction_mixing_3d: "3D", "Flow past bodies", "Turbulent scalar and thermal mixing in a 3D T-junction pipe (Walker et al., 2009)", "", Advanced;
+    cfd_butterfly_valve_3d: "3D", "Flow past bodies", "Butterfly valve flow and hydrodynamic torque across opening angles (3D CFD, cases)", "", Advanced;
+    cfd_concentric_cylinders_convection_2d: "2D", "Convective heat transfer", "Natural convection in a horizontal concentric annulus - buoyant plume vs. Kuehn & Goldstein (1976)", "";
+    cfd_room_age_of_air_mrt_3d: "3D", "Convective heat transfer", "Ventilated room - Local Mean Age of Air and thermal plume (3D CFD)", "", Advanced;
 }

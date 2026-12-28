@@ -30,7 +30,6 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     // coarse linear solid meshes kept fast for demo runtime (fea_basic explicitly documents Tet4 shear locking; thermo_bar is uniaxial thermal expansion)
     ("block_modal", "shear (parasitic bending) locking"),
     ("fea_basic", "shear (parasitic bending) locking"),
-    ("csg_bracket", "shear (parasitic bending) locking"),
     ("fea_contacts", "shear (parasitic bending) locking"),
     ("fea_contacts_nsc", "shear (parasitic bending) locking"),
     ("thermo_bar", "shear (parasitic bending) locking"),
@@ -63,6 +62,7 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("contact_hooke_stiff", "Newmark (γ = 0.6, β = 0.32)"),
     // ANCF hexahedron static and Drucker-Prager plasticity demos intentionally use single/regular brick geometry
     ("hexa_ancf_3843_static", "ANCF hexahedra assume brick-shaped elements"),
+    ("fea_follower_pressure_cantilever", "ANCF hexahedra assume brick-shaped elements"),
     ("fe_drucker_prager_triaxial", "ANCF hexahedra assume brick-shaped elements"),
     ("fe_drucker_prager_uniaxial_tension_cases", "ANCF hexahedra assume brick-shaped elements"),
     ("fe_drucker_prager_cap_compaction", "ANCF hexahedra assume brick-shaped elements"),
@@ -119,6 +119,7 @@ const EXPECTED_WARNINGS: &[(&str, &str)] = &[
     ("pneumatic_soft_gripper_bending", "will run as a companion standalone analysis"),
     ("pneumatic_soft_gripper_bending", "one-way parameter-donor wire(s)"),
     ("rf_wr90_waveguide_pml_sparams", "will run as a companion standalone analysis"),
+    ("rf_wr90_waveguide_pml_sparams", "one-way parameter-donor wire(s)"),
     ("smr_passive_decay_heat_loop", "will run as a companion standalone analysis"),
     ("smr_passive_decay_heat_loop", "one-way parameter-donor wire(s)"),
     ("topopt_coldplate_cht", "one-way parameter-donor wire(s)"),

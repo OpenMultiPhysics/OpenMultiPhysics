@@ -71,18 +71,11 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
 
     // WR-90 rectangular waveguide cavity (L = 60 mm, broad wall a = 22.86 mm, height b = 10.16 mm)
     let cavity = b.add(
-        "fe_solid",
+        "body",
         "WaveguideCavity",
         130.0,
         145.0,
-        &[
-            ("physics", ch("Elastic (corotational / ANCF)")),
-            ("element", ch("Tetra 4 (corotational)")),
-            ("E", n(68.9e9)),
-            ("nu", n(0.33)),
-            ("rho", n(2700.0)),
-            ("gravity", no()),
-        ],
+        &[("fixed", yes()), ("collide", no())],
     );
     let cavity_geom = GeometryAsset {
         name: "WR90CavityWall".into(),
@@ -102,25 +95,18 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
         interfaces: vec![all_iface("guide")],
         ..Default::default()
     };
-    b.set_geom_mesh(cavity, cavity_geom, ElemShape::Tet4, 0.006, 0.003, 1.3);
+    b.set_geom(cavity, cavity_geom);
     if let Some(c) = b.p.comp_mut(cavity) {
         c.material = Some("wr90_al_cutaway".into());
     }
 
     // Centered 10 mm lossless dielectric slab inside WR-90 guide (x = 25..35 mm)
     let slab = b.add(
-        "fe_solid",
+        "body",
         "DielectricSlab",
         130.0,
         265.0,
-        &[
-            ("physics", ch("Elastic (corotational / ANCF)")),
-            ("element", ch("Tetra 4 (corotational)")),
-            ("E", n(70.0e9)),
-            ("nu", n(0.22)),
-            ("rho", n(2200.0)),
-            ("gravity", no()),
-        ],
+        &[("fixed", no()), ("collide", no())],
     );
     let slab_geom = GeometryAsset {
         name: "DielectricSlabCAD".into(),
@@ -133,7 +119,7 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
         interfaces: vec![all_iface("slab")],
         ..Default::default()
     };
-    b.set_geom_mesh(slab, slab_geom, ElemShape::Tet4, 0.004, 0.002, 1.3);
+    b.set_geom(slab, slab_geom);
     if let Some(c) = b.p.comp_mut(slab) {
         c.material = Some("rf_dielectric_slab".into());
     }
@@ -174,8 +160,11 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
         c.size = Some([140.0, 78.0]);
     }
 
-    b.con(cavity, "guide", wg, "part");
-    b.con(slab, "slab", wg, "part");
+    // Rigidly mount the dielectric slab inside the waveguide cavity so only one body connects to WR90_Waveguide
+    let mount = b.add("fixed_joint", "SlabMount", 255.0, 265.0, &[("pos", v3(0.030, 0.01143, 0.00508))]);
+    b.con(mount, "A", cavity, "frame");
+    b.con(mount, "B", slab, "frame");
+    b.con(cavity, "frame", wg, "part");
     b.con(port1, "p", wg, "port");
     b.con(port1, "n", gnd, "p");
 

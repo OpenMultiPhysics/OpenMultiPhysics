@@ -89,4 +89,11 @@ crate::demo_group! {
     solid_thermal_interface_wiring_cases: "2D+3D", "FEA solids", "Solid analysis components with a thermal boundary wired - thermo-mechanical response at 300 K vs 600 K (cases)", "";
     tie_rbe3_offset_moment: "3D", "FEA solids", "RBE3 coupling with an offset reference point - moment transfer", "";
     tie_rbe2_tip_mass_modal: "3D", "FEA solids", "Cantilever with a tip mass on an RBE2 tie - modal and frequency response", "";
+    fea_follower_pressure_cantilever: "3D", "FEA solids", "Cantilever plate under follower pressure - large-rotation roll-up", "";
+    fea_pin_jointed_plate_truss: "3D", "FEA solids", "Pin-jointed 4-bar plate truss - RBE3 deformable pin couplings", "";
+    fea_cantilever_random_vibration_psd: "3D", "Frequency response", "Cantilever beam random vibration - base acceleration PSD response", "";
+    fea_rotating_flywheel_cyclic_3d: "3D", "FEA solids", "Rotating steel flywheel - 90-deg cyclic sector under centrifugal load (3D FEA)", "";
+    fea_creep_relaxation_block_3d: "3D", "FEA solids", "High-temperature alloy block - triaxial creep and stress relaxation (NAFEMS R27, cases)", "";
+    fea_hyperelastic_equibiaxial_signorini: "3D", "FEA solids", "Signorini rubber sheet - equibiaxial stretch and transverse thinning (3D FEA)", "", Simple;
+    fea_winkler_foundation_modal_3d: "3D", "Modal", "Machine base on a Winkler elastic foundation - bounce and rocking modes (3D modal)", "", Simple;
 }

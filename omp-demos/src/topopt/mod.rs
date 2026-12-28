@@ -9,4 +9,5 @@ crate::demo_group! {
     topopt_wave_inverse_design: "2D", "Frequency response", "RF waveguide and acoustic muffler wave inverse design 2D (Wirtinger adjoint)", "", Advanced;
     topopt_bracket_3d_stress_am: "3D", "FEA solids", "3D topology optimization of a cantilever bracket - stiffness, stress check and 45 deg overhang", "", Flagship;
     topopt_coldplate_cht_3d: "3D", "Convective heat transfer", "Fluid and heat topology optimization in 3D - cold plate and flow splitter", "", Flagship;
+    topopt_michell_cantilever_3d: "3D", "FEA solids", "3D Michell cantilever topology optimization - compliance vs Sigmund-Aage-Andreassen", "", Advanced;
 }

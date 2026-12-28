@@ -421,6 +421,69 @@ fn handle_command<R: BufRead, W: Write>(
                 Err(err) => write_err(writer, &err)?,
             },
         },
+        "TWALL_FIELD" => {
+            // Supports `TWALL_FIELD <id> off`, inline values `TWALL_FIELD <id> nx ny nz ox oy oz dx v0 ...`,
+            // or binary/SHM payload immediately following `TWALL_FIELD <id> nx ny nz ox oy oz dx`.
+            let payload_opt = if tokens.len() == 9 && tokens[2] != "off" {
+                let mut dims = [0_usize; 3];
+                for (k, tok) in tokens[2..5].iter().enumerate() {
+                    let Ok(d) = tok.parse::<i64>() else {
+                        return Err(FrameErr::Framing(format!("TWALL_FIELD: bad grid dim {tok}")));
+                    };
+                    if !(1..=256).contains(&d) {
+                        return Err(FrameErr::Framing(format!("TWALL_FIELD: grid dim out of range: {d}")));
+                    }
+                    dims[k] = d as usize;
+                }
+                let count = dims[0]
+                    .checked_mul(dims[1])
+                    .and_then(|v| v.checked_mul(dims[2]))
+                    .filter(|&n| n <= 1_000_000)
+                    .ok_or_else(|| FrameErr::Framing("TWALL_FIELD: grid cell count exceeds 1,000,000".to_string()))?;
+                Some(read_f32_payload_or_shm(reader, count, state.shm.as_ref(), &mut state.pending_shm_in)?)
+            } else {
+                None
+            };
+            match engine.as_mut() {
+                None => write_err(writer, "TWALL_FIELD needs INIT first")?,
+                Some(eng) => match eng.set_twall_field(tokens, payload_opt.as_deref()) {
+                    Ok(Some((id, cells))) => {
+                        writeln!(writer, "@@OMP TWALL_FIELD {id} {cells}")?;
+                        writeln!(writer, "@@OMP END")?;
+                    }
+                    Ok(None) => writeln!(writer, "@@OMP END")?,
+                    Err(err) => write_err(writer, &err)?,
+                },
+            }
+        }
+        "SCALAR_SOURCE" => match engine.as_mut() {
+            None => write_err(writer, "SCALAR_SOURCE needs INIT first")?,
+            Some(eng) => match eng.set_scalar_source(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "SC_T" => match engine.as_mut() {
+            None => write_err(writer, "SC_T needs INIT first")?,
+            Some(eng) => match eng.set_sc_t(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "ABL_INLET" => match engine.as_mut() {
+            None => write_err(writer, "ABL_INLET needs INIT first")?,
+            Some(eng) => match eng.set_abl_inlet(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
+        "WALL_VEL" => match engine.as_mut() {
+            None => write_err(writer, "WALL_VEL needs INIT first")?,
+            Some(eng) => match eng.set_wall_vel(tokens) {
+                Ok(()) => writeln!(writer, "@@OMP END")?,
+                Err(err) => write_err(writer, &err)?,
+            },
+        },
         "SCALARS" => match engine.as_mut() {
             None => write_err(writer, "SCALARS needs INIT first")?,
             Some(eng) => match eng.set_scalars(tokens) {
@@ -706,6 +769,15 @@ fn handle_command<R: BufRead, W: Write>(
                             fmt_f32(tq[1]),
                             fmt_f32(tq[2]),
                             fmt_f32(*q)
+                        )?;
+                    }
+                    for (id, dims, qbins) in &out.qfields {
+                        let bytes = qbins.len() * std::mem::size_of::<f32>();
+                        write_step_f32_payload(
+                            writer,
+                            state.shm.as_mut(),
+                            &format!("@@OMP QFIELD {id} {} {} {} {bytes}", dims[0], dims[1], dims[2]),
+                            qbins,
                         )?;
                     }
                     if let Some((wf, wt)) = out.wall_force {
@@ -1150,7 +1222,7 @@ pub fn format_hello(version: &str, runtimes: &str) -> String {
          lattices=D2Q9,D3Q19,D3Q27 fp=FP32,FP16S fs=1 part=1 mgpu=1 \
          volume=1 ibm=2 gforce=1 species=1 react=1 heat=2 ibmp=1 save=1 \
          frozen=1 porous=1 rheo=1 contact=1 wave=1 wdecomp=1 startup=1 mhd=1 dep=1 shm=1 pstats=1 comp=1 bulk=1 \
-         ibb=2 ibbmass=1 probe=2 level=4 slip=1"
+         ibb=2 ibbmass=1 probe=2 level=4 slip=1 sct=1 abl=1 twall_field=1"
     )
 }
 
@@ -1250,6 +1322,34 @@ mod tests {
         assert_eq!(lines[0], "@@OMP ERR PROBES needs INIT first");
         assert_eq!(lines[1], "@@OMP ERR unknown command BOGUS");
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn protocol_abl_wall_vel_sct_scalar_source_and_twall_field_framing() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"SCALAR_SOURCE 0 0.01\n");
+        input.extend_from_slice(b"SC_T 0.7\n");
+        input.extend_from_slice(b"ABL_INLET 1 0.08 20.0 0.05 2\n");
+        input.extend_from_slice(b"WALL_VEL z0 0.08 0 0\n");
+        input.extend_from_slice(b"TWALL_FIELD 0 2 1 1 0 0 0 1.0\n");
+        write_f32_le(&mut input, &[1.2, 1.5]).unwrap();
+        input.extend_from_slice(b"TWALL_FIELD 0 2 1 1 0 0 0 1.0 1.2 1.5\n");
+        input.extend_from_slice(b"TWALL_FIELD 0 off\n");
+        input.extend_from_slice(b"BOGUS\nQUIT\n");
+
+        let mut out = Vec::new();
+        run_loop(Cursor::new(&input), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "@@OMP ERR SCALAR_SOURCE needs INIT first");
+        assert_eq!(lines[1], "@@OMP ERR SC_T needs INIT first");
+        assert_eq!(lines[2], "@@OMP ERR ABL_INLET needs INIT first");
+        assert_eq!(lines[3], "@@OMP ERR WALL_VEL needs INIT first");
+        assert_eq!(lines[4], "@@OMP ERR TWALL_FIELD needs INIT first");
+        assert_eq!(lines[5], "@@OMP ERR TWALL_FIELD needs INIT first");
+        assert_eq!(lines[6], "@@OMP ERR TWALL_FIELD needs INIT first");
+        assert_eq!(lines[7], "@@OMP ERR unknown command BOGUS");
+        assert_eq!(lines.len(), 8);
     }
 
     #[test]

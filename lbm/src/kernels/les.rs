@@ -62,14 +62,27 @@ pub fn tau_smagorinsky_host(tau0: f64, rho: f64, pi_norm_f: f64) -> f64 {
 /// `\dot{\gamma} = \sqrt{2 S_{ij} S_{ij}} = \frac{3}{\sqrt{2}\,\rho\,\tau}\,\|\Pi^{\text{neq}}\|_F`,
 /// `\tau = \operatorname{clamp}(3 \nu + 0.5, 0.51, 5.0)`.
 ///
-/// Uses 10 steps of monotone 1D bisection over `[\min(\tau_0, \tau_\infty), \max(\tau_0, \tau_\infty)]`
-/// so both shear-thinning (`n < 1`) and shear-thickening (`n > 1`) regimes converge unconditionally.
+/// Uses 10 steps of monotone 1D bisection so both shear-thinning (`n < 1`, bounded between
+/// `tau_0` and `tau_inf`) and shear-thickening (`n > 1`, rising from `tau_0` toward `tau_inf`
+/// when `nu_inf > nu0` or up to the `tau <= 5.0` stability ceiling) converge unconditionally.
 #[cube]
 pub fn tau_carreau_yasuda(nu0: f32, nu_inf: f32, lambda: f32, cy_n: f32, cy_a: f32, rho: f32, pi_norm_f: f32) -> f32 {
     let t_a = (3.0_f32 * nu0 + 0.5_f32).clamp(0.51_f32, 5.0_f32);
     let t_b = (3.0_f32 * nu_inf + 0.5_f32).clamp(0.51_f32, 5.0_f32);
-    let mut lo = if t_a < t_b { t_a } else { t_b };
-    let mut hi = if t_a > t_b { t_a } else { t_b };
+    let mut lo = if cy_n > 1.0_f32 {
+        t_a
+    } else if t_a < t_b {
+        t_a
+    } else {
+        t_b
+    };
+    let mut hi = if cy_n > 1.0_f32 {
+        if nu_inf > nu0 { t_b } else { 5.0_f32 }
+    } else if t_a > t_b {
+        t_a
+    } else {
+        t_b
+    };
     let a_safe = if cy_a > 1.0e-6_f32 { cy_a } else { 1.0e-6_f32 };
     let exp_p = (cy_n - 1.0_f32) / a_safe;
     let c_strain = comptime!(3.0_f32 / std::f32::consts::SQRT_2) * pi_norm_f / rho;
@@ -81,7 +94,12 @@ pub fn tau_carreau_yasuda(nu0: f32, nu_inf: f32, lambda: f32, cy_n: f32, cy_a: f
         let term_a = if ld > 1.0e-12_f32 { (a_safe * ld.ln()).clamp(-40.0_f32, 40.0_f32).exp() } else { 0.0_f32 };
         let base = 1.0_f32 + term_a;
         let fac = (exp_p * base.ln()).clamp(-40.0_f32, 40.0_f32).exp();
-        let nu_cy = nu_inf + (nu0 - nu_inf) * fac;
+        let nu_cy = if cy_n > 1.0_f32 && nu_inf > nu0 {
+            let nu_raw = nu0 * fac;
+            if nu_raw < nu_inf { nu_raw } else { nu_inf }
+        } else {
+            nu_inf + (nu0 - nu_inf) * fac
+        };
         let t_target = (3.0_f32 * nu_cy + 0.5_f32).clamp(0.51_f32, 5.0_f32);
         if mid < t_target {
             lo = mid;
@@ -108,7 +126,13 @@ pub fn tau_carreau_yasuda_host(
     if pi_norm_f <= 0.0 || lambda <= 0.0 {
         return t_a;
     }
-    let (mut lo, mut hi) = if t_a < t_b { (t_a, t_b) } else { (t_b, t_a) };
+    let (mut lo, mut hi) = if cy_n > 1.0 {
+        (t_a, if nu_inf > nu0 { t_b } else { 5.0 })
+    } else if t_a < t_b {
+        (t_a, t_b)
+    } else {
+        (t_b, t_a)
+    };
     let a_safe = cy_a.max(1.0e-12);
     let exp_p = (cy_n - 1.0) / a_safe;
     let c_strain = (3.0 / std::f64::consts::SQRT_2) * pi_norm_f / rho;
@@ -116,7 +140,12 @@ pub fn tau_carreau_yasuda_host(
         let mid = 0.5 * (lo + hi);
         let ld = lambda * (c_strain / mid);
         let term_a = if ld > 1.0e-18 { ld.powf(a_safe) } else { 0.0 };
-        let nu_cy = nu_inf + (nu0 - nu_inf) * (1.0 + term_a).powf(exp_p);
+        let fac = (1.0 + term_a).powf(exp_p);
+        let nu_cy = if cy_n > 1.0 && nu_inf > nu0 {
+            (nu0 * fac).min(nu_inf)
+        } else {
+            nu_inf + (nu0 - nu_inf) * fac
+        };
         let t_target = (3.0 * nu_cy + 0.5).clamp(0.51, 5.0);
         if mid < t_target {
             lo = mid;
@@ -172,5 +201,20 @@ mod tests {
         assert!((t_low_clamp - 0.51).abs() < 1e-12);
         let t_high_clamp = tau_carreau_yasuda_host(2.0, 0.01, 1.0, 0.5, 2.0, 1.0, 0.0);
         assert!((t_high_clamp - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn carreau_yasuda_shear_thickening_exceeds_zero_shear_tau() {
+        // Bounded shear-thickening (nu_inf > nu0): rises monotonically from tau0 toward tau_inf.
+        let t0 = tau_carreau_yasuda_host(0.02, 0.40, 20.0, 1.5, 2.0, 1.0, 0.0);
+        let t_mid = tau_carreau_yasuda_host(0.02, 0.40, 20.0, 1.5, 2.0, 1.0, 0.05);
+        let t_hi = tau_carreau_yasuda_host(0.02, 0.40, 20.0, 1.5, 2.0, 1.0, 2.0);
+        assert!((t0 - (3.0 * 0.02 + 0.5)).abs() < 1e-9);
+        assert!(t_mid > t0 + 1e-3 && t_mid < t_hi);
+        assert!(t_hi <= 3.0 * 0.40 + 0.5 + 1e-9);
+
+        // Unbounded power-law shear-thickening (nu_inf <= nu0): rises above tau0 up to 5.0 ceiling.
+        let t_unb = tau_carreau_yasuda_host(0.02, 0.005, 20.0, 1.5, 2.0, 1.0, 0.1);
+        assert!(t_unb > t0 + 1e-3 && t_unb <= 5.0);
     }
 }

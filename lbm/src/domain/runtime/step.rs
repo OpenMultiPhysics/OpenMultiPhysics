@@ -1277,4 +1277,34 @@ impl MultiDomainRuntime {
         self.swap_u_halo(clients, self.grid.halo_width)?;
         self.sync_all_clients(clients)
     }
+
+    /// Updates wall velocity `u_wall` on listed global `CELL_SOLID` wall cells across all owning
+    /// sub-domains and exchanges the `u` halo (`WALL_VEL` command).
+    pub fn apply_wall_vel_cells(
+        &mut self,
+        clients: &[Client],
+        wall_cells: &[u32],
+        u_wall: [f32; 3],
+    ) -> Result<(), String> {
+        let grouped = group_global_cells_by_sub(&self.grid, wall_cells);
+        for (sid, entries) in grouped.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let sub = &self.subs[sid];
+            let client = &clients[sub.spec.device_slot];
+            let lcells: Vec<u32> = entries.into_iter().map(|(_, _, lc)| lc).collect();
+            let mut lvals = Vec::with_capacity(lcells.len() * 3);
+            for _ in 0..lcells.len() {
+                lvals.extend_from_slice(&u_wall);
+            }
+            let dc = HostStaging::upload_slice(client, &lcells);
+            let du = HostStaging::upload_slice(client, &lvals);
+            run_kernel("launch_set_u_cells(wall_vel_sub)", || {
+                launch_set_u_cells(client, sub.ccfg, &sub.u, &dc, &du, lcells.len() as u32);
+            })?;
+        }
+        self.swap_u_halo(clients, self.grid.halo_width)?;
+        self.sync_all_clients(clients)
+    }
 }

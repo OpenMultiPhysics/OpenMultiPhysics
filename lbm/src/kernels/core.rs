@@ -53,6 +53,47 @@ pub const LATTICE_D3Q27: u32 = 2;
 /// `[c1, c2, fx_fan, fy_fan, fz_fan, kf, fhat_x, fhat_y, fhat_z]`.
 pub const POROUS_STRIDE: usize = 9;
 
+/// von Kármán constant `\kappa` for neutral atmospheric boundary layer (ABL) log-law velocity profiles.
+pub const ABL_KAPPA: f32 = 0.41;
+
+/// Evaluates the atmospheric boundary layer (ABL) velocity profile `u(z)` in lattice units
+/// at vertical height `z >= 0` [cells] above the ground surface (`ABL_INLET` command):
+///
+/// - `mode = 1` (Log-law, Richards & Hoxey 1993):
+///   `u(z) = (u_* / \kappa) \ln((z + z_0) / z_0)`, where
+///   `u_* = u_{\text{ref}} \kappa / \ln((z_{\text{ref}} + z_0) / z_0)`, `\kappa = 0.41`,
+///   `param = z_0 > 0` [cells].
+/// - `mode = 2` (Power-law):
+///   `u(z) = u_{\text{ref}} (z / z_{\text{ref}})^\alpha`, `param = \alpha >= 0`.
+/// - Any other `mode`: uniform `u_{\text{ref}}`.
+#[inline]
+pub fn eval_abl_velocity(mode: u32, u_ref: f32, z_ref: f32, param: f32, z: f32) -> f32 {
+    let z_pos = z.max(0.0_f32);
+    match mode {
+        1 => {
+            let z0 = param.max(1.0e-6_f32);
+            let zr = z_ref.max(1.0e-6_f32);
+            let denom = ((zr + z0) / z0).ln();
+            if denom <= 1.0e-12_f32 {
+                return u_ref;
+            }
+            let u_star = u_ref * ABL_KAPPA / denom;
+            (u_star / ABL_KAPPA) * ((z_pos + z0) / z0).ln()
+        }
+        2 => {
+            let alpha = param.max(0.0_f32);
+            if alpha == 0.0_f32 {
+                u_ref
+            } else if z_pos <= 0.0_f32 {
+                0.0_f32
+            } else {
+                u_ref * (z_pos / z_ref.max(1.0e-6_f32)).powf(alpha)
+            }
+        }
+        _ => u_ref,
+    }
+}
+
 /// Non-Newtonian Carreau–Yasuda rheology configuration in lattice units (`RHEOLOGY` command).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RheologyCfg {
@@ -4357,5 +4398,26 @@ mod tests {
                 assert_eq!(phi_scattered[c], phi_full[c]);
             }
         }
+    }
+
+    #[test]
+    fn abl_inlet_log_law_and_power_law_profiles_match_exact_formulas() {
+        let u_ref = 0.08_f32;
+        let z_ref = 20.0_f32;
+        let z0 = 0.1_f32;
+        // Log-law: u(0) = 0, u(z_ref) = u_ref, u(z) = (u_star / 0.41) * ln((z + z0) / z0).
+        assert!(eval_abl_velocity(1, u_ref, z_ref, z0, 0.0).abs() < 1e-7);
+        assert!((eval_abl_velocity(1, u_ref, z_ref, z0, z_ref) - u_ref).abs() < 1e-6);
+        let z_mid = 5.0_f32;
+        let u_star = u_ref * ABL_KAPPA / ((z_ref + z0) / z0).ln();
+        let expected_log = (u_star / ABL_KAPPA) * ((z_mid + z0) / z0).ln();
+        assert!((eval_abl_velocity(1, u_ref, z_ref, z0, z_mid) - expected_log).abs() < 1e-6);
+
+        // Power-law: u(0) = 0, u(z_ref) = u_ref, u(z_ref/4) = u_ref * 0.25^0.25 = u_ref * sqrt(0.5).
+        let alpha = 0.25_f32;
+        assert!(eval_abl_velocity(2, u_ref, z_ref, alpha, 0.0).abs() < 1e-7);
+        assert!((eval_abl_velocity(2, u_ref, z_ref, alpha, z_ref) - u_ref).abs() < 1e-6);
+        let expected_pow = u_ref * (0.25_f32).powf(alpha);
+        assert!((eval_abl_velocity(2, u_ref, z_ref, alpha, 0.25 * z_ref) - expected_pow).abs() < 1e-6);
     }
 }

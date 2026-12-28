@@ -27,10 +27,12 @@ pub use diag::StepDiagResult;
 pub use init::{closed_outer_mask_for, finalize_grid_for_start, required_halo_width};
 pub use objects::MovePoolSnapshot;
 
-/// Per-subdomain thermal shell GPU buffers (`TWALL`).
+/// Per-subdomain thermal shell GPU buffers (`TWALL` / `TWALL_FIELD`).
 pub struct SubShellGpu {
     pub local_cells: Vec<u32>,
+    pub global_cells: Vec<u32>,
     pub cells_handle: Handle,
+    pub tw_cells: Option<Handle>,
     pub acc: Handle,
     pub n_cells: u32,
 }
@@ -52,6 +54,7 @@ pub struct SubScalarsGpu {
     pub tab: Handle,
     pub tab_len: usize,
     pub mcell: Handle,
+    pub d_turb: Option<Handle>,
     pub bcells: Option<Handle>,
     pub bacc: Option<Handle>,
     pub nb: u32,

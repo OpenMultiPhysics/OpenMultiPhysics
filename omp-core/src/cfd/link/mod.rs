@@ -9,6 +9,7 @@
 //! deep: its loads are per unit depth times the z size of the box (the span of the 2D model).
 
 mod build;
+pub mod cht_field;
 mod coupling_math;
 mod dom;
 mod helpers;
@@ -17,6 +18,7 @@ mod runtime;
 mod validate;
 
 pub(crate) use build::build;
+pub use cht_field::ChtFieldCoupler;
 pub use helpers::probe_dp_hydro;
 pub(super) use helpers::{InletOpening, asset_to_cfd_geom, domain_bounds, inlet_spec, seed_particle_positions};
 pub use validate::{device_info_list, validate};
@@ -388,6 +390,8 @@ struct Obj {
     /// the pose (lattice units) the helper holds for the object, with a refinement level that moves objects on it (any
     /// `POSE` after `START` makes the helper count an object as moving): a still object is not posed again
     pose_sent: Option<(V3, [f64; 4])>,
+    /// optional spatially-resolved 3D FE ↔ LBM conjugate heat transfer coupler (`TWALL_FIELD` / `@@OMP QFIELD`)
+    cht_field: Option<cht_field::ChtFieldCoupler>,
 }
 
 impl Obj {
@@ -557,6 +561,12 @@ struct Dom {
     passive: bool,
     /// transported species (None: none)
     sp: Option<SpeciesSet>,
+    /// scalar plane index for Local Mean Age of fluid (`age_of_air`, `SCALAR_SOURCE`), if enabled
+    age_idx: Option<usize>,
+    /// moving ground floor on bottom face (`WALL_VEL` at `u_inf`)
+    moving_floor: bool,
+    /// ABL velocity inlet profile active on `x0` (`ABL_INLET`)
+    _abl_active: bool,
     /// hot-gas inlets
     inlets: Vec<Inlet>,
     /// species mass fractions at the sample points (with species)

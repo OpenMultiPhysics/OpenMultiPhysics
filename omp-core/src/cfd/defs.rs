@@ -45,6 +45,8 @@ pub const BCS: &[&str] = &[
     "Parabolic inlet / pressure outlet",
     "Free-slip walls",
 ];
+/// Inlet velocity profile for `cfd_domain` on the `x−` face (`ABL_INLET`).
+pub const ABL_MODES: &[&str] = &["Uniform", "Log-law ABL", "Power-law ABL"];
 /// Choices of the removed attribute 'slice' (old models and example builders still name them; the result view chooses planes now).
 pub const SLICES: &[&str] = &["z (x–y plane)", "y (x–z plane)", "x (y–z plane)"];
 /// Source of a `cfd_body`'s geometry.

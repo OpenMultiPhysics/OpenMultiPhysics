@@ -16,10 +16,11 @@ use super::{
 use crate::assemble::{Ctx, Probe};
 use crate::biomed::dep::{DepMedium, DepParticle, EPS0, clausius_mossotti};
 use crate::cfd::defs::{
-    BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES, HEAT_MODES,
-    INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES, PROBE_SAMPLING, RHEOLOGIES,
-    ROTOR_MODELS, SUBGRID_MODES, WALL_MODES, compressibility_is_auto, compressibility_is_forced_comp, compressibility_is_forced_incomp,
-    detailed, fluid_props, is_cfd, is_dim3, precise_wall, precise_wall_vetoed,
+    ABL_MODES, BCS, BODY_SOURCES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS, FSI_MODES,
+    HEAT_MODES, INLET, INLET_MODES, LIQUID, LIQUID_SOURCES, PARTICLE_MODES, PARTICLES, PRECISIONS, PROBE_MODES,
+    PROBE_SAMPLING, RHEOLOGIES, ROTOR_MODELS, SUBGRID_MODES, WALL_MODES, compressibility_is_auto,
+    compressibility_is_forced_comp, compressibility_is_forced_incomp, detailed, fluid_props, is_cfd, is_dim3,
+    precise_wall, precise_wall_vetoed,
 };
 use crate::cfd::fsi::{self, Flex, FlexKind, mass_props};
 use crate::cfd::geom::{self, Tri, V3, add, cross, dot, norm, qaxis, qconj, qmul, qrot, scale, sub, unit};
@@ -853,6 +854,83 @@ pub(crate) fn build(
                 h.call(&line, None, T_CMD).map_err(ctx)?;
             }
         }
+        // Moving ground floor (`WALL_VEL`) on bottom wall (`z0` in 3D, `y0` in 2D) at free-stream velocity.
+        let moving_floor = dom_p.moving_floor;
+        if moving_floor {
+            if !ver.contains("abl=1") {
+                return Err(ctx(format!(
+                    "moving ground floor requires omp-lbm with abl=1 support ({ver}); rebuild omp-lbm"
+                )));
+            }
+            let floor_face = if dim3 { "z0" } else { "y0" };
+            let floor_bc = if dim3 { dom_p.bc_z.as_str() } else { dom_p.bc_y.as_str() };
+            if floor_bc != BCS[2] {
+                h.call(
+                    &format!("BOUNDARY {floor_face} wall {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2]),
+                    None,
+                    T_CMD,
+                )
+                .map_err(ctx)?;
+            }
+            h.call(&format!("WALL_VEL {floor_face} {:e} {:e} {:e}", ff0[0], ff0[1], ff0[2]), None, T_CMD)
+                .map_err(ctx)?;
+            cx.log.push(format!(
+                "{name}: moving ground floor active on {floor_face} at U∞ = ({}, {}, {}) m/s",
+                fmt(ff0[0] * dx / dt),
+                fmt(ff0[1] * dx / dt),
+                fmt(ff0[2] * dx / dt),
+            ));
+        }
+        // Atmospheric Boundary Layer (ABL) inlet velocity profile (`ABL_INLET`) on `x0`.
+        let abl_mode_code: u32 = if dom_p.abl_mode == ABL_MODES[1] {
+            1
+        } else if dom_p.abl_mode == ABL_MODES[2] {
+            2
+        } else {
+            0
+        };
+        let abl_active = abl_mode_code != 0;
+        if abl_active {
+            if !ver.contains("abl=1") {
+                return Err(ctx(format!(
+                    "ABL inlet profile requires omp-lbm with abl=1 support ({ver}); rebuild omp-lbm"
+                )));
+            }
+            if !(dom_p.abl_z_ref.is_finite() && dom_p.abl_z_ref > 0.0) {
+                return Err(ctx("ABL reference height z_ref must be > 0 m".into()));
+            }
+            if abl_mode_code == 1 && !(dom_p.abl_z0.is_finite() && dom_p.abl_z0 > 0.0) {
+                return Err(ctx("ABL roughness length z₀ must be > 0 m".into()));
+            }
+            if abl_mode_code == 2 && !(dom_p.abl_alpha.is_finite() && dom_p.abl_alpha >= 0.0) {
+                return Err(ctx("ABL power-law exponent α must be >= 0".into()));
+            }
+            let axis_v = if dim3 { 2_u32 } else { 1_u32 };
+            let z_ref_cells = (dom_p.abl_z_ref / dx).max(1.0e-3);
+            let param = if abl_mode_code == 1 { (dom_p.abl_z0 / dx).max(1.0e-6) } else { dom_p.abl_alpha };
+            let u_ref_abl = if ff0[0].abs() > 0.0 { ff0[0] } else { norm(ff0) };
+            h.call(
+                &format!("ABL_INLET {abl_mode_code} {:e} {:e} {:e} {axis_v}", u_ref_abl, z_ref_cells, param),
+                None,
+                T_CMD,
+            )
+            .map_err(ctx)?;
+            cx.log.push(if abl_mode_code == 1 {
+                format!(
+                    "{name}: log-law ABL inlet on x0 (U_ref = {} m/s at z_ref = {} m, z₀ = {} m, κ = 0.41)",
+                    fmt(u_ref_abl * dx / dt),
+                    fmt(dom_p.abl_z_ref),
+                    fmt(dom_p.abl_z0),
+                )
+            } else {
+                format!(
+                    "{name}: power-law ABL inlet on x0 (U_ref = {} m/s at z_ref = {} m, α = {})",
+                    fmt(u_ref_abl * dx / dt),
+                    fmt(dom_p.abl_z_ref),
+                    fmt(dom_p.abl_alpha),
+                )
+            });
+        }
         if dom_p.init_flow {
             if use_comp {
                 h.call(&format!("INITFLOW {:e} {:e} {:e} 1 1", ff0[0], ff0[1], ff0[2]), None, T_CMD).map_err(ctx)?;
@@ -1031,30 +1109,58 @@ pub(crate) fn build(
             Some(species_set(project, case, &dp, &sp_names).map_err(ctx)?)
         };
         let n_sp = sp.as_ref().map_or(0, |s| s.names.len());
-        if n_sp > 16 {
-            return Err(ctx(format!("at most 16 transported species ({n_sp} given)")));
+        let age_of_air = dom_p.age_of_air;
+        let age_idx = age_of_air.then_some(n_sp);
+        let n_sp_total = n_sp + usize::from(age_of_air);
+        let sc_t = dom_p.sc_t;
+        if sc_t < 0.0 || !sc_t.is_finite() {
+            return Err(ctx("turbulent Schmidt number Sc_t must be >= 0".into()));
         }
-        if (n_sp > 0 || passive || has_inlets) && !ver.contains("species=1") {
+        if n_sp_total > 16 {
+            return Err(ctx(format!(
+                "at most 16 transported scalars ({n_sp} species{} = {n_sp_total})",
+                if age_of_air { " + 1 age of air" } else { "" }
+            )));
+        }
+        if (n_sp_total > 0 || passive || has_inlets) && !ver.contains("species=1") {
             return Err(ctx("omp-lbm does not report transported species support (species=1)".into()));
         }
-        if n_sp > 0 || passive {
+        if (age_of_air || sc_t > 0.0) && !ver.contains("sct=1") {
+            return Err(ctx(format!(
+                "Local Mean Age / turbulent Schmidt number requires omp-lbm with sct=1 support ({ver}); rebuild omp-lbm"
+            )));
+        }
+        if n_sp_total > 0 || passive {
             // diffusivities: the species ν/Sc, the temperature k/(ρ·c_p) (lattice units)
             let d_y = nu_lat / dom_p.sc.max(1e-3);
             let d_t = if passive { alpha * dt / (dx * dx) } else { 0.0 };
-            let r =
-                h.call(&format!("SCALARS {n_sp} {} {:e} {:e}", passive as i32, d_y, d_t), None, T_CMD).map_err(ctx)?;
+            let r = h
+                .call(&format!("SCALARS {n_sp_total} {} {:e} {:e}", passive as i32, d_y, d_t), None, T_CMD)
+                .map_err(ctx)?;
             let bpc = r.first("SCALARS").and_then(|f| f.get(2).and_then(|x| x.parse::<f64>().ok())).unwrap_or(0.0);
-            if let Some(s) = sp.as_ref().filter(|s| !s.names.is_empty()) {
-                let y = s.pick(&s.y_amb);
+            let mut y_init = match sp.as_ref().filter(|s| !s.names.is_empty()) {
+                Some(s) => s.pick(&s.y_amb),
+                None => Vec::new(),
+            };
+            if age_of_air {
+                y_init.push(0.0);
+            }
+            if !y_init.is_empty() {
                 h.call(
-                    &format!("SPINIT {}", y.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(" ")),
+                    &format!("SPINIT {}", y_init.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(" ")),
                     None,
                     T_CMD,
                 )
                 .map_err(ctx)?;
             }
+            if let Some(a_idx) = age_idx {
+                h.call(&format!("SCALAR_SOURCE {a_idx} {:e}", dt), None, T_CMD).map_err(ctx)?;
+            }
+            if sc_t > 0.0 {
+                h.call(&format!("SC_T {:e}", sc_t), None, T_CMD).map_err(ctx)?;
+            }
             cx.log.push(format!(
-                "{name}: transported scalars on the lattice flow (bounded finite volumes, {} bytes per cell): {}{}{}",
+                "{name}: transported scalars on the lattice flow (bounded finite volumes, {} bytes per cell): {}{}{}{}{}{}",
                 fmt(bpc),
                 match sp.as_ref() {
                     Some(s) if !s.names.is_empty() => format!(
@@ -1065,9 +1171,16 @@ pub(crate) fn build(
                     ),
                     _ => String::new(),
                 },
-                if n_sp > 0 && passive { "; " } else { "" },
+                if n_sp > 0 && age_of_air { "; " } else { "" },
+                if age_of_air { "local mean age of fluid τ [s] (source = 1 s/s)" } else { "" },
+                if (n_sp > 0 || age_of_air) && passive { "; " } else { "" },
                 if passive {
                     format!("passive temperature, α = {} m²/s (no buoyancy)", fmt(alpha))
+                } else {
+                    String::new()
+                },
+                if sc_t > 0.0 {
+                    format!("; turbulent Schmidt number Sc_t = {} (D_t = ν_sgs / Sc_t)", fmt(sc_t))
                 } else {
                     String::new()
                 }
@@ -1229,6 +1342,9 @@ pub(crate) fn build(
             follow_has_app: false,
             passive,
             sp,
+            age_idx,
+            moving_floor,
+            _abl_active: abl_active,
             inlets: vec![],
             sampled_y: vec![],
             sc_out: vec![],
@@ -2317,6 +2433,7 @@ pub(crate) fn build(
                         stiff_warned: false,
                         rest: None,
                         pose_sent: None,
+                        cht_field: None,
                     };
                     // geometry in object-local coordinates [m]
                     let mut mesh: Vec<Tri> = vec![];
@@ -3730,7 +3847,7 @@ pub(crate) fn build(
                 Some("omp-lbm does not refine the compressible lattice.")
             } else if thermal_on_lbm {
                 Some("omp-lbm does not refine a lattice with heat transfer.")
-            } else if n_sp > 0 || passive || react_on {
+            } else if n_sp_total > 0 || passive || react_on {
                 Some("omp-lbm does not refine a lattice with transported species, reactions or a passive temperature.")
             } else if rheo_cy {
                 Some("omp-lbm does not refine a lattice with a non-Newtonian fluid.")
@@ -3973,6 +4090,14 @@ pub(crate) fn build(
             dom.probes.len()
         ));
         let mut extras = dom.sp.as_ref().filter(|s| !s.names.is_empty()).map(|s| s.metas()).unwrap_or_default();
+        if dom.age_idx.is_some() {
+            extras.push(ExtraMeta {
+                name: "age of air".into(),
+                unit: "s".into(),
+                group: "Ventilation".into(),
+                signed: false,
+            });
+        }
         if free_surface {
             extras.push(ExtraMeta {
                 name: "fill fraction φ".into(),

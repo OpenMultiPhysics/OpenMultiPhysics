@@ -898,3 +898,57 @@ fn cfd_domain_compressibility_modes_forced_incomp_and_comp_produce_drag() {
     measure("compressibility_incomp_drag", drags[0], drags[0]);
     measure("compressibility_comp_drag", drags[1], drags[0]);
 }
+
+#[test]
+fn cfd_domain_abl_inlet_profiles_log_and_power_law() {
+    if !crate::common::require_lbm() {
+        return;
+    }
+    let rows = [
+        ("cfd_domain", "abl_mode", "Log-law ABL"),
+        ("cfd_domain", "abl_mode", "Power-law ABL"),
+    ];
+    for (kind, key, option) in rows {
+        let mut bld = B::new("abl_inlet_profile", "");
+        let dom = bld.add(
+            kind,
+            "Tunnel",
+            0.0,
+            0.0,
+            &[
+                ("dim", ch("2D (D2Q9, x–y plane)")),
+                ("cells", i(48)),
+                ("fluid", ch("Custom")),
+                ("rho", n(1.204)),
+                ("nu", n(1.0e-3)),
+                ("u_inf", f(FnSpec::Const { v: 10.0 })),
+                ("dir", v3(1.0, 0.0, 0.0)),
+                ("bc_x", ch("Far field (free stream)")),
+                ("bc_y", ch("Free-slip walls")),
+                (key, ch(option)),
+                ("abl_z0", n(0.05)),
+                ("abl_z_ref", n(0.8)),
+                ("abl_alpha", n(0.22)),
+                ("u_ref", n(12.0)),
+                ("u_lat", n(0.05)),
+                ("frame_px", i(16)),
+                ("vol_cells", i(0)),
+            ],
+        );
+        bld.set_geom(dom, rect_asset("Tunnel", [0.0, 0.5], [2.0, 1.0], 0.0));
+        let p_lo = bld.add("cfd_probe", "LowProbe", 140.0, -40.0, &[("pos", v3(-0.75, 0.15, 0.0))]);
+        let p_hi = bld.add("cfd_probe", "HighProbe", 140.0, 40.0, &[("pos", v3(-0.75, 0.85, 0.0))]);
+        bld.con(p_lo, "domain", dom, "objects");
+        bld.con(p_hi, "domain", dom, "objects");
+        let mut p = bld.p;
+        transient(&mut p, 0.10, 0.01);
+        let r = run(&p, 0);
+        let u_lo = last(&r, "LowProbe", "velocity x");
+        let u_hi = last(&r, "HighProbe", "velocity x");
+        assert!(
+            u_lo.is_finite() && u_hi.is_finite() && u_lo > 0.0 && u_hi > u_lo,
+            "{option}: expected positive sheared ABL profile u_hi > u_lo, got u_lo={u_lo}, u_hi={u_hi}"
+        );
+        measure(&format!("abl_{option}_ratio"), u_hi / u_lo, u_hi / u_lo);
+    }
+}

@@ -15,7 +15,8 @@ use crate::host::particles::periodic_mask_for;
 use crate::host::react::CH_MAX_REACTIONS;
 use crate::host::scalars::SC_BLOCK;
 use crate::host::thermal::{
-    apply_shell_to_host, clear_shell_on_host, find_object_shell_cells, kahan_fold_pairs, shell_ramp_temperature,
+    apply_shell_field_to_host, apply_shell_to_host, clear_shell_on_host, find_object_shell_cells,
+    fold_shell_pairs_into_field, kahan_fold_pairs, shell_ramp_temperature,
 };
 use crate::kernels::core::{
     CoreLaunchCfg, InteriorBox, launch_copy_u32, launch_gather_u32, launch_macroscopic_update_mhd_opt,
@@ -30,8 +31,13 @@ use crate::kernels::omp_ibm::{
     launch_ibm_force_ext, launch_ibm_mdf_force_sub, launch_ibm_mdf_spread_sub, launch_ibm_spread,
 };
 use crate::kernels::omp_react::launch_ch_react;
-use crate::kernels::omp_scalars::{ScalarsLaunchCfg, enqueue_sc_mass, launch_sc_bflux, launch_sc_set, launch_sc_step};
-use crate::kernels::omp_thermal::{launch_add_heat, launch_comp_shell_step, launch_moving_heat, launch_shell_step};
+use crate::kernels::omp_scalars::{
+    ScalarsLaunchCfg, enqueue_sc_mass_sub_ext, launch_sc_bflux, launch_sc_set, launch_sc_step_sub_ext,
+};
+use crate::kernels::omp_thermal::{
+    launch_add_heat, launch_comp_shell_step, launch_comp_shell_step_field, launch_moving_heat, launch_shell_step,
+    launch_shell_step_field,
+};
 use crate::kernels::particles::{
     DepKernelCfg, ParticleGpuBuffers, ParticlesLaunchCfg, launch_particles_advect_passive_dep,
     launch_particles_couple_stokes_dep, launch_particles_remove_forces,
@@ -54,17 +60,28 @@ impl LbmEngine {
         if obj.vox.is_none() {
             return;
         }
-        let tw_on = self.thermal_state.entry_mut(id).tw_on;
+        let (tw_on, twall, tw_field) = {
+            let st = self.thermal_state.entry_mut(id);
+            (st.tw_on, st.twall, st.tw_field.clone())
+        };
         if !tw_on {
             return;
         }
-        let twall = self.thermal_state.entry_mut(id).twall;
         let shell =
             find_object_shell_cells(&self.faces, self.cfg.nx, self.cfg.ny, self.cfg.nz, &obj.cells, &self.host_flags);
-        apply_shell_to_host(&shell, twall, &mut self.host_flags, t_buf);
+        let shell_tw = if let Some(ref grid) = tw_field {
+            let tws = grid.sample_shell(&shell, self.cfg.nx, self.cfg.ny);
+            apply_shell_field_to_host(&shell, &tws, &mut self.host_flags, t_buf);
+            tws
+        } else {
+            apply_shell_to_host(&shell, twall, &mut self.host_flags, t_buf);
+            Vec::new()
+        };
         let st = self.thermal_state.entry_mut(id);
         st.shell_cells = shell;
+        st.shell_tw = shell_tw;
         st.shell_dirty = true;
+        st.tw_field_dirty = tw_field.is_some();
     }
 
     pub(super) fn release_shell(&mut self, id: u16, sync_gpu: bool) -> Result<(), String> {
@@ -139,10 +156,13 @@ impl LbmEngine {
             Some(o) if o.vox.is_some() => o.cells.clone(),
             _ => return Ok(()),
         };
-        if !self.thermal_state.entry_mut(id).tw_on {
+        let (tw_on, twall, tw_field) = {
+            let st = self.thermal_state.entry_mut(id);
+            (st.tw_on, st.twall, st.tw_field.clone())
+        };
+        if !tw_on {
             return Ok(());
         }
-        let twall = self.thermal_state.entry_mut(id).twall;
         let shell = find_object_shell_cells(
             &self.faces,
             self.cfg.nx,
@@ -154,6 +174,10 @@ impl LbmEngine {
         if shell.is_empty() {
             return Ok(());
         }
+        let shell_tw = match tw_field {
+            Some(ref grid) => grid.sample_shell(&shell, self.cfg.nx, self.cfg.ny),
+            None => Vec::new(),
+        };
         let n_cells = self.n_cells();
         if sync_gpu {
             if self.multi.is_some() {
@@ -162,7 +186,14 @@ impl LbmEngine {
                     self.host_flags[j as usize] |= CELL_TEMP_FIXED;
                 }
                 let mut multi = self.multi.take().unwrap();
-                let res = multi.make_shell_gpu(&self.clients, &self.host_flags, id, twall, &shell);
+                let res = multi.make_shell_gpu(
+                    &self.clients,
+                    &self.host_flags,
+                    id,
+                    twall,
+                    &shell,
+                    (!shell_tw.is_empty()).then_some(shell_tw.as_slice()),
+                );
                 self.multi = Some(multi);
                 res?;
             } else if should_use_bbox_gather_scatter(shell.len(), n_cells) {
@@ -192,7 +223,11 @@ impl LbmEngine {
                     let f_shell: Vec<u32> = shell.iter().map(|&j| self.host_flags[j as usize]).collect();
                     HostStaging::upload_slice(client, &f_shell)
                 };
-                let d_st = HostStaging::upload_slice(client, &vec![twall; shell.len()]);
+                let d_st = if !shell_tw.is_empty() {
+                    HostStaging::upload_slice(client, &shell_tw)
+                } else {
+                    HostStaging::upload_slice(client, &vec![twall; shell.len()])
+                };
                 run_kernel("launch_scatter(make_shell)", || {
                     launch_scatter_u32(client, n_cells, &gpu_flags, &d_sc, &d_sf, ns);
                     launch_scatter_f32(client, n_cells, &gpu_tbuf, &d_sc, &d_st, ns);
@@ -203,7 +238,11 @@ impl LbmEngine {
                 let gpu = self.gpu.as_ref().ok_or("make_shell: missing GPU buffers")?;
                 let client = &self.client;
                 let mut t_buf: Vec<f32> = HostStaging::read_typed(client, gpu.t_buf.as_ref().unwrap().clone())?;
-                apply_shell_to_host(&shell, twall, &mut self.host_flags, &mut t_buf);
+                if !shell_tw.is_empty() {
+                    apply_shell_field_to_host(&shell, &shell_tw, &mut self.host_flags, &mut t_buf);
+                } else {
+                    apply_shell_to_host(&shell, twall, &mut self.host_flags, &mut t_buf);
+                }
                 HostStaging::write_bytes(client, &gpu.flags, bytemuck::cast_slice(&self.host_flags));
                 HostStaging::write_bytes(client, gpu.t_buf.as_ref().unwrap(), bytemuck::cast_slice(&t_buf));
                 HostStaging::sync(client)?;
@@ -213,7 +252,10 @@ impl LbmEngine {
                 self.host_flags[j as usize] |= CELL_TEMP_FIXED;
             }
         }
-        self.thermal_state.entry_mut(id).shell_cells = shell;
+        let st = self.thermal_state.entry_mut(id);
+        st.shell_cells = shell;
+        st.shell_tw = shell_tw;
+        st.tw_field_dirty = tw_field.is_some();
         Ok(())
     }
 
@@ -232,8 +274,18 @@ impl LbmEngine {
         }
         let client = &self.client;
         let pairs: Vec<f32> = HostStaging::read_typed(client, sh.acc.clone())?;
-        let dq = kahan_fold_pairs(&pairs);
-        self.thermal_state.entry_mut(id).sq += dq;
+        let nx = self.cfg.nx;
+        let ny = self.cfg.ny;
+        let st = self.thermal_state.entry_mut(id);
+        let dq = if let Some(ref grid) = st.tw_field {
+            if st.q_field_acc.len() != grid.len() {
+                st.q_field_acc.resize(grid.len(), 0.0);
+            }
+            fold_shell_pairs_into_field(&pairs, &st.shell_cells, nx, ny, grid, &mut st.q_field_acc)
+        } else {
+            kahan_fold_pairs(&pairs)
+        };
+        st.sq += dq;
         let zeros = vec![0.0_f32; (sh.n_cells as usize) * 2];
         HostStaging::write_bytes(client, &sh.acc, bytemuck::cast_slice(&zeros));
         Ok(())
@@ -267,9 +319,20 @@ impl LbmEngine {
             max_f32 = max_f32.max((n_cells as usize) * 2);
         }
         let zeros = vec![0.0_f32; max_f32];
+        let nx = self.cfg.nx;
+        let ny = self.cfg.ny;
         for ((id, acc_handle, n_cells), raw) in items.into_iter().zip(raw_pairs.iter()) {
-            let dq = kahan_fold_pairs(f32::from_bytes(raw));
-            self.thermal_state.entry_mut(id).sq += dq;
+            let pairs = f32::from_bytes(raw);
+            let st = self.thermal_state.entry_mut(id);
+            let dq = if let Some(ref grid) = st.tw_field {
+                if st.q_field_acc.len() != grid.len() {
+                    st.q_field_acc.resize(grid.len(), 0.0);
+                }
+                fold_shell_pairs_into_field(pairs, &st.shell_cells, nx, ny, grid, &mut st.q_field_acc)
+            } else {
+                kahan_fold_pairs(pairs)
+            };
+            st.sq += dq;
             let n_floats = (n_cells as usize) * 2;
             HostStaging::write_bytes(client, &acc_handle, bytemuck::cast_slice(&zeros[..n_floats]));
         }
@@ -292,7 +355,9 @@ impl LbmEngine {
             self.thermal_state.objects.iter().any(|(&id, st)| {
                 st.tw_on
                     && !st.shell_cells.is_empty()
-                    && (st.shell_dirty || !gpu_shells.is_some_and(|m| m.contains_key(&id)))
+                    && (st.shell_dirty
+                        || st.tw_field_dirty
+                        || !gpu_shells.is_some_and(|m| m.contains_key(&id)))
             })
         };
         if need_any_rebuild {
@@ -303,21 +368,47 @@ impl LbmEngine {
                 .filter(|&(&id, ref st)| {
                     st.tw_on
                         && !st.shell_cells.is_empty()
-                        && (st.shell_dirty || !self.gpu.as_ref().is_some_and(|g| g.shells.contains_key(&id)))
+                        && (st.shell_dirty
+                            || st.tw_field_dirty
+                            || !self.gpu.as_ref().is_some_and(|g| g.shells.contains_key(&id)))
                 })
                 .map(|(&id, _)| id)
                 .collect();
+            let nx = self.cfg.nx;
+            let ny = self.cfg.ny;
             for id in dirty_ids {
-                let d_cells = {
+                let rebuild_cells = {
                     let st = &self.thermal_state.objects[&id];
-                    HostStaging::upload_slice(&self.client, &st.shell_cells)
+                    st.shell_dirty || !self.gpu.as_ref().is_some_and(|g| g.shells.contains_key(&id))
                 };
-                let ns = self.thermal_state.objects[&id].shell_cells.len() as u32;
-                let d_acc = HostStaging::upload_slice(&self.client, &vec![0.0_f32; (ns as usize) * 2]);
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.shells.insert(id, ShellGpuBuffers { cells: d_cells, acc: d_acc, n_cells: ns });
+                if let Some(ref grid) = self.thermal_state.objects[&id].tw_field.clone() {
+                    let st = self.thermal_state.entry_mut(id);
+                    if st.shell_tw.len() != st.shell_cells.len() || st.tw_field_dirty {
+                        st.shell_tw = grid.sample_shell(&st.shell_cells, nx, ny);
+                    }
                 }
-                self.thermal_state.entry_mut(id).shell_dirty = false;
+                if rebuild_cells {
+                    let (d_cells, d_tw, ns) = {
+                        let st = &self.thermal_state.objects[&id];
+                        let dc = HostStaging::upload_slice(&self.client, &st.shell_cells);
+                        let dt = (st.tw_field.is_some() && !st.shell_tw.is_empty())
+                            .then(|| HostStaging::upload_slice(&self.client, &st.shell_tw));
+                        (dc, dt, st.shell_cells.len() as u32)
+                    };
+                    let d_acc = HostStaging::upload_slice(&self.client, &vec![0.0_f32; (ns as usize) * 2]);
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.shells.insert(id, ShellGpuBuffers { cells: d_cells, acc: d_acc, tw_cells: d_tw, n_cells: ns });
+                    }
+                } else if let Some(gpu) = self.gpu.as_mut() {
+                    if let Some(sh) = gpu.shells.get_mut(&id) {
+                        let st = &self.thermal_state.objects[&id];
+                        sh.tw_cells = (st.tw_field.is_some() && !st.shell_tw.is_empty())
+                            .then(|| HostStaging::upload_slice(&self.client, &st.shell_tw));
+                    }
+                }
+                let st = self.thermal_state.entry_mut(id);
+                st.shell_dirty = false;
+                st.tw_field_dirty = false;
             }
         }
 
@@ -327,8 +418,41 @@ impl LbmEngine {
             if !st.tw_on || st.shell_cells.is_empty() {
                 continue;
             }
-            let tw = shell_ramp_temperature(st.twall, st.twall1, step_in_call, total_steps);
             let sh = &gpu.shells[&id];
+            if let Some(ref tw_h) = sh.tw_cells {
+                if self.comp.enabled {
+                    let th = gpu.t_buf.as_ref().expect("comp t_buf");
+                    let ce = gpu.comp_e.as_ref().expect("comp comp_e");
+                    run_kernel("launch_comp_shell_step_field", || {
+                        launch_comp_shell_step_field(
+                            client,
+                            self.cfg.nx,
+                            self.cfg.ny,
+                            self.cfg.nz,
+                            &gpu.rho,
+                            &gpu.u,
+                            th,
+                            ce,
+                            &sh.cells,
+                            tw_h,
+                            &sh.acc,
+                            sh.n_cells,
+                            self.comp.gamma,
+                            self.comp.theta0,
+                        );
+                    })?;
+                } else {
+                    let tcfg = self.thermal_cfg();
+                    let t_now = self.t;
+                    let gi = gpu.gi.as_ref().expect("thermal gi");
+                    let th = gpu.t_buf.as_ref().expect("thermal t_buf");
+                    run_kernel("launch_shell_step_field", || {
+                        launch_shell_step_field(client, tcfg, t_now, gi, th, &sh.cells, tw_h, &sh.acc, sh.n_cells);
+                    })?;
+                }
+                continue;
+            }
+            let tw = shell_ramp_temperature(st.twall, st.twall1, step_in_call, total_steps);
             if self.comp.enabled {
                 let th = gpu.t_buf.as_ref().expect("comp t_buf");
                 let ce = gpu.comp_e.as_ref().expect("comp comp_e");
@@ -1330,6 +1454,10 @@ impl LbmEngine {
             (None, None)
         };
 
+        let d_turb = self
+            .scalars
+            .sc_t_active(self.cfg.les)
+            .then(|| HostStaging::upload_slice(&self.client, &vec![0.0_f32; n_cells]));
         let sc_gpu = ScalarsGpuBuffers {
             buf: [
                 HostStaging::upload_slice(&self.client, &init_host),
@@ -1339,6 +1467,7 @@ impl LbmEngine {
             tab: HostStaging::upload_slice(&self.client, &map.tab),
             tab_len: map.tab.len(),
             mcell: HostStaging::upload_slice(&self.client, &vec![1.0_f32; n_cells]),
+            d_turb,
             cmax_buf: HostStaging::upload_slice(&self.client, &[0_u32]),
             bcells,
             bacc,
@@ -1519,6 +1648,7 @@ impl LbmEngine {
                                 tab: dummy.clone(),
                                 tab_len: 1,
                                 mcell: dummy.clone(),
+                                d_turb: None,
                                 cmax_buf: dummy,
                                 bcells: None,
                                 bacc: None,
@@ -1602,15 +1732,31 @@ impl LbmEngine {
         let cfg = self.cfg;
         let t_now = self.t;
         let t_flow = self.t_flow;
-        let sc_cfg =
-            ScalarsLaunchCfg { ns: self.scalars.ns, nt: self.scalars.nt, d_y: self.scalars.dy, d_t: self.scalars.dt };
+        let use_sc_t = self.scalars.sc_t_active(cfg.les);
+        if use_sc_t {
+            let n_cells = self.n_cells();
+            if let Some(sc) = self.gpu.as_mut().and_then(|g| g.sc.as_mut()) {
+                if sc.d_turb.is_none() {
+                    sc.d_turb = Some(HostStaging::upload_slice(&self.client, &vec![0.0_f32; n_cells]));
+                }
+            }
+        }
+        let sc_cfg = ScalarsLaunchCfg {
+            ns: self.scalars.ns,
+            nt: self.scalars.nt,
+            d_y: self.scalars.dy,
+            d_t: self.scalars.dt,
+            sc_t: if use_sc_t { self.scalars.sc_t } else { 0.0 },
+            vol_src_off: self.scalars.vol_src_off,
+            has_vol_src: self.scalars.has_vol_sources(),
+        };
         let d_max = self.scalars.dy.max(self.scalars.dt);
 
         let need_sync_cmax = self.scalars.cached_cmax.is_none() || self.scalars.cmax_sync_warmup > 0;
         let cmax = {
             let gpu = self.gpu.as_ref().ok_or("sc_update: missing GPU buffers")?;
             let sc = gpu.sc.as_ref().ok_or("sc_update: missing scalar GPU buffers")?;
-            enqueue_sc_mass(
+            enqueue_sc_mass_sub_ext(
                 &self.client,
                 cfg,
                 t_flow,
@@ -1623,6 +1769,9 @@ impl LbmEngine {
                 &sc.tab,
                 sc.tab_len,
                 self.scalars.ns,
+                sc.d_turb.as_ref(),
+                sc_cfg.sc_t,
+                InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
             );
             if need_sync_cmax {
                 let bits_vec = HostStaging::read_typed::<u32>(&self.client, sc.cmax_buf.clone())?;
@@ -1685,8 +1834,8 @@ impl LbmEngine {
                         );
                     })?;
                 }
-                run_kernel("launch_sc_step", || {
-                    launch_sc_step(
+                run_kernel("launch_sc_step_sub_ext", || {
+                    launch_sc_step_sub_ext(
                         client,
                         cfg,
                         sc_cfg,
@@ -1700,6 +1849,8 @@ impl LbmEngine {
                         &sc.tab,
                         sc.tab_len,
                         &sc.mcell,
+                        sc.d_turb.as_ref(),
+                        InteriorBox::full(cfg.nx, cfg.ny, cfg.nz),
                     );
                 })?;
                 cur = next;

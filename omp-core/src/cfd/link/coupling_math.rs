@@ -1058,7 +1058,12 @@ fn eval_nu_eff_local(
         let a_safe = a_exp.max(1e-12);
         let ld = lam * s_mag;
         let term = if ld > 1e-18 { ld.powf(a_safe) } else { 0.0 };
-        nu_inf + (nu0 - nu_inf) * (1.0 + term).powf((n_pow - 1.0) / a_safe)
+        let fac = (1.0 + term).powf((n_pow - 1.0) / a_safe);
+        if n_pow > 1.0 && nu_inf > nu0 {
+            (nu0 * fac).min(nu_inf)
+        } else {
+            nu_inf + (nu0 - nu_inf) * fac
+        }
     } else {
         nu_base
     };

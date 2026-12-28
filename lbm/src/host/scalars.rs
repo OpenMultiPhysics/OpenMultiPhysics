@@ -47,20 +47,29 @@ impl Default for SourceEntry {
 }
 
 /// Packed GPU source lookup map (`sid` per cell, 1-based; `0` = none) and row table
-/// (`3 + ns` floats per active source: `[m/nc, (nt>0 ? h/nc : 0.0), T - 1.0, Y_0..Y_{ns-1}]`).
+/// (`3 + ns` floats per active source: `[m/nc, (nt>0 ? h/nc : 0.0), T - 1.0, Y_0..Y_{ns-1}]`),
+/// followed at `vol_src_off` by `ns` constant per-species volumetric source rates (`SCALAR_SOURCE`).
 #[derive(Clone, Debug)]
 pub struct SourceMapData {
     pub sid: Vec<u32>,
     pub tab: Vec<f32>,
+    pub vol_src_off: u32,
 }
 
-/// Host state for transported scalars, `SOURCE`, and `QWALL`.
+/// Host state for transported scalars, `SOURCE`, `QWALL`, `SCALAR_SOURCE`, and `SC_T`.
 #[derive(Clone, Debug)]
 pub struct ScalarsState {
     pub ns: u32,
     pub nt: u32,
     pub dy: f32,
     pub dt: f32,
+    /// Constant volumetric source `s_lat` added per LBM step to species `idx` in fluid cells
+    /// (`SCALAR_SOURCE <idx> <s_lat>`; with `s_lat = dt_phys`, evolves Local Mean Age of Air).
+    pub scalar_sources: [f32; SC_MAX_SPECIES as usize],
+    /// Turbulent Schmidt number `Sc_t` (`<= 0` = disabled; adds `D_t = nu_sgs / Sc_t` when LES is active).
+    pub sc_t: f32,
+    /// Offset in the uploaded GPU `tab` buffer where `scalar_sources[0..ns]` begins.
+    pub vol_src_off: u32,
     pub cur_buf: usize,
     pub init_y: Vec<f32>,
     pub face_y: [Option<Vec<f32>>; 6],
@@ -85,6 +94,9 @@ impl Default for ScalarsState {
             nt: 0,
             dy: 0.0,
             dt: 0.0,
+            scalar_sources: [0.0; SC_MAX_SPECIES as usize],
+            sc_t: 0.0,
+            vol_src_off: 0,
             cur_buf: 0,
             init_y: Vec::new(),
             face_y: [None, None, None, None, None, None],
@@ -115,6 +127,45 @@ impl ScalarsState {
     #[inline]
     pub fn device_bytes_per_cell(&self) -> u32 {
         if self.is_on() { 8 * self.total_scalars() + 8 } else { 0 }
+    }
+
+    #[inline]
+    pub fn has_vol_sources(&self) -> bool {
+        self.scalar_sources[..(self.ns as usize).min(SC_MAX_SPECIES as usize)].iter().any(|&v| v != 0.0)
+    }
+
+    #[inline]
+    pub fn sc_t_active(&self, les: bool) -> bool {
+        les && self.sc_t > 0.0
+    }
+
+    /// Configures `SCALAR_SOURCE <idx> <s_lat>`: adds constant volumetric source `s_lat` per LBM
+    /// step to scalar species `idx` in all fluid cells.
+    pub fn set_scalar_source(&mut self, idx: i64, s_lat: f32) -> Result<(), String> {
+        if self.ns == 0 {
+            return Err("SCALAR_SOURCE needs SCALARS with ns > 0 first".to_string());
+        }
+        if idx < 0 || (idx as u32) >= self.ns {
+            return Err(format!("SCALAR_SOURCE: species index {idx} out of range (0..{})", self.ns));
+        }
+        if !s_lat.is_finite() {
+            return Err("SCALAR_SOURCE: source rate must be finite".to_string());
+        }
+        self.scalar_sources[idx as usize] = s_lat;
+        self.map_dirty = true;
+        Ok(())
+    }
+
+    /// Configures `SC_T <val>` (or `0` / `off` to disable): turbulent Schmidt number for subgrid
+    /// scalar diffusivity `D_t = nu_sgs / Sc_t` when Smagorinsky–Lilly LES is active.
+    pub fn set_sc_t(&mut self, val: f32) -> Result<(), String> {
+        if !val.is_finite() || val < 0.0 {
+            return Err("SC_T: turbulent Schmidt number must be >= 0 (0 disables)".to_string());
+        }
+        self.sc_t = val;
+        self.cached_cmax = None;
+        self.cmax_sync_warmup = self.cmax_sync_warmup.max(1);
+        Ok(())
     }
 
     /// Applies `SCALARS ns nt Dy Dt` (`lbm/PROTOCOL.md`). Returns reported `device bytes per cell`.
@@ -153,6 +204,7 @@ impl ScalarsState {
         self.nt = nt as u32;
         self.dy = dy;
         self.dt = dt;
+        self.scalar_sources = [0.0; SC_MAX_SPECIES as usize];
         self.init_y = vec![0.0; self.ns as usize];
         self.face_y = [None, None, None, None, None, None];
         for src in self.sources.values_mut() {
@@ -472,7 +524,12 @@ impl ScalarsState {
         if tab.is_empty() {
             tab.resize(3 + self.ns as usize, 0.0);
         }
-        SourceMapData { sid, tab }
+        let vol_src_off = tab.len() as u32;
+        for j in 0..self.ns as usize {
+            tab.push(self.scalar_sources[j]);
+        }
+        self.vol_src_off = vol_src_off;
+        SourceMapData { sid, tab, vol_src_off }
     }
 
     /// Clears `pending_steps` and computes `(nsub, dt_sub, ceil_sub_per_step)` from the positivity
@@ -656,10 +713,20 @@ mod tests {
         let map = st.build_source_map(16);
         assert_eq!(map.sid[0], 1);
         assert_eq!(map.sid[1], 1);
-        assert_eq!(map.tab.len(), 5);
+        assert_eq!(map.vol_src_off, 5);
+        assert_eq!(map.tab.len(), 7);
         assert!((map.tab[0] - 0.2).abs() < 1e-6); // m / nc
         assert!((map.tab[1] - 0.3).abs() < 1e-6); // h / nc
         assert!((map.tab[2] - 0.5).abs() < 1e-6); // T - 1
+
+        st.set_scalar_source(0, 0.025).unwrap();
+        st.set_sc_t(0.7).unwrap();
+        assert!(st.has_vol_sources());
+        assert!(st.sc_t_active(true));
+        assert!(!st.sc_t_active(false));
+        let map2 = st.build_source_map(16);
+        assert!((map2.tab[map2.vol_src_off as usize] - 0.025).abs() < 1e-7);
+        assert!((map2.tab[map2.vol_src_off as usize + 1]).abs() < 1e-7);
 
         st.pending_steps = 4;
         let (_k, nsub, dt_sub) = st.take_substep_plan(0.45).unwrap();

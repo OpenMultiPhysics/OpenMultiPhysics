@@ -2,9 +2,9 @@
 //! fluid dynamics components (`cfd_*`, `omp-lbm`).
 
 use super::defs::{
-    BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES, FACES, FLUIDS,
-    FSI_MODES, HEAT_MODES, INLET_MODES, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS, PROBE_MODES,
-    PROBE_SAMPLING, REFINE_MODES, RHEOLOGIES, ROTOR_MODELS, SENSES, SUBGRID_MODES, WALL_MODES,
+    ABL_MODES, BCS, BODY_SOURCES, COMPRESSIBILITY_MODES, COUPLINGS, DEP_CM_MODES, DIMS, EROSION_MODES, EVAP_MODES,
+    FACES, FLUIDS, FSI_MODES, HEAT_MODES, INLET_MODES, LIQUID_SOURCES, PARTICLE_MODES, PARTICLE_REGIONS, PRECISIONS,
+    PROBE_MODES, PROBE_SAMPLING, REFINE_MODES, RHEOLOGIES, ROTOR_MODELS, SENSES, SUBGRID_MODES, WALL_MODES,
 };
 use super::react::REACTIONS;
 use crate::define_params;
@@ -87,6 +87,19 @@ define_params! {
         bc_z: choice("z faces", "Boundaries", BCS, BCS[0])
             .when("dim", &DIMS[1..])
             .help("Boundary condition on the lower and upper z faces of the 3D domain box: Far field (free stream U∞), Periodic, No-slip walls, Parabolic inlet / pressure outlet (a channel: parabolic velocity inlet and pressure outlet along the flow axis), or Free-slip walls (symmetry planes: no flow through the face and no shear, so a wall without a boundary layer, such as the lateral faces of a tunnel or a symmetry plane of the geometry; both faces of the axis alike; the outer cell layer is a solid layer at rest, the plane lies half a cell outside the last fluid layer). Free-slip faces need an omp-lbm with `slip=1` and are not available with free surface, the compressible lattice, particle sets or several devices (the model check says so). Free-slip walls: see the x faces."),
+        abl_mode: choice("Inlet velocity profile", "Boundaries", ABL_MODES, ABL_MODES[0])
+            .help("Velocity profile prescribed on the x− inlet face (`ABL_INLET`): Uniform (default), neutral Atmospheric Boundary Layer Log-law u(z) = (u*/κ) ln((z + z₀)/z₀) with κ = 0.41, or Power-law u(z) = U_ref (z / z_ref)^α along the vertical axis (z in 3D, y in 2D)."),
+        abl_z0: num("ABL roughness length z₀", "Boundaries", "m", 0.03)
+            .when("abl_mode", &ABL_MODES[1..2])
+            .help("Aerodynamic surface roughness length z₀ [m] for the log-law ABL profile (open terrain ≈ 0.03 m, suburban ≈ 0.3 m, urban ≈ 1.0 m)."),
+        abl_z_ref: num("ABL reference height z_ref", "Boundaries", "m", 10.0)
+            .when("abl_mode", &ABL_MODES[1..])
+            .help("Reference elevation z_ref [m] above the ground surface where the ABL inlet speed equals U∞."),
+        abl_alpha: num("ABL power-law exponent α", "Boundaries", "-", 0.16)
+            .when("abl_mode", &ABL_MODES[2..3])
+            .help("Hellmann power-law wind shear exponent α (open terrain ≈ 0.14–0.16, suburban ≈ 0.22, urban ≈ 0.30)."),
+        moving_floor: boolean("Moving ground floor (at U∞)", "Boundaries", false)
+            .help("Prescribes a moving no-slip ground boundary (`WALL_VEL`) at the free-stream velocity U∞ on the bottom face (z− in 3D, y− in 2D) via Ladd moving-wall bounce-back, eliminating ground boundary-layer growth for automotive aerodynamics."),
         thermal: boolean("Heat transfer and buoyancy", "Thermal", false)
             .help("Adds a temperature field (advection–diffusion, D3Q7) with Boussinesq buoyancy from the gravity of the Run Setup. Needed for resolved heat transfer of bodies and natural convection."),
         t0("T0"): num("Fluid temperature", "Thermal", "K", 293.15)
@@ -107,7 +120,11 @@ define_params! {
         y_amb: text("Ambient composition (mole fractions)", "Species", "")
             .help("Composition of the fluid that fills the box at the start and enters through far-field faces, e.g. 'O2:0.21, N2:0.79'. Empty: the oxidizer of the Gas Setup (air)."),
         sc: num("Schmidt number ν/D", "Species", "-", 0.7)
-            .help("Molecular diffusivity of the species D = ν/Sc (gases: 0.6–1). Turbulent mixing comes from the resolved flow; the subgrid model of the lattice does not diffuse the species."),
+            .help("Molecular diffusivity of the species D = ν/Sc (gases: 0.6–1)."),
+        sc_t: num("Turbulent Schmidt number Sc_t (0: off)", "Species", "-", 0.0)
+            .help("Subgrid turbulent Schmidt number Sc_t (`SC_T`): when > 0 and Smagorinsky–Lilly LES is active, adds subgrid turbulent scalar diffusivity D_t = ν_sgs / Sc_t (typical 0.7–0.9) to transported scalars. 0 disables subgrid scalar diffusion (default)."),
+        age_of_air: boolean("Local mean age of fluid (LMA)", "Species", false)
+            .help("Transports an additional passive scalar τ [s] with constant volumetric source 1 s/s (`SCALAR_SOURCE`), τ = 0 at inlets and zero-gradient at walls/outlets, solving ∂τ/∂t + u·∇τ = ∇·(D_eff ∇τ) + 1 for HVAC ventilation effectiveness and dead-zone diagnostics."),
         reaction: choice("Reactions in the flow", "Reactions", REACTIONS, REACTIONS[0])
             .help("Burns the transported fuels in every lattice cell: one global step per fuel, fuel + O2 → CO2 + H2O (+ N2), at the Westbrook–Dryer (1981) rate ω = A·exp(−Ea/RT)·[F]^m·[O2]^n with the concentrations of the ideal gas at the pressure of the Gas Setup and the local temperature, or with A and Ea calibrated to Cantera ignition delays. The fuels, O2, CO2 and H2O are transported automatically. The heat of reaction goes into the fluid temperature ('Passive temperature field' or 'Heat transfer and buoyancy'; without either the kinetics run at T0). The lattice keeps a constant density: valid for low heat release (dilute fuel, afterburning, ΔT_ad ≲ 0.3·T) and volumetric reaction zones; thin premixed flames are not resolved by the lattice (their speed would depend on the cell size). Domain channels: heat release rate, <fuel> burned, <fuel> conversion, chemistry substeps."),
         r_fuels: text("Fuels", "Reactions", "")

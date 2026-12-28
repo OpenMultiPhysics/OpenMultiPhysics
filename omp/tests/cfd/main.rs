@@ -91,3 +91,5 @@ mod schaefer_turek_2d1;
 mod schaefer_turek_2d2;
 mod turek_hron_csm_fsi;
 mod womersley_channel;
+mod les_cylinder_re3900;
+mod taylor_couette_and_non_newtonian_expansion;

@@ -1107,7 +1107,7 @@ fn check_scalars_phase5(client: &Client, dev: &DeviceInfo) -> Result<(), String>
         tau0: 0.8_f32,
         f_vol: [0.0; 3],
     };
-    let sc_cfg = ScalarsLaunchCfg { ns: 1, nt: 1, d_y: 0.01, d_t: 0.01 };
+    let sc_cfg = ScalarsLaunchCfg::new(1, 1, 0.01, 0.01);
 
     let mut flags_host = vec![CELL_FLUID; n_cells];
     let mut bcells_host = Vec::new();

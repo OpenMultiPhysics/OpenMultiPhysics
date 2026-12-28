@@ -68,6 +68,8 @@ pub struct Reply {
     pub ibm: Vec<(Vec<String>, Vec<u8>)>,
     /// payloads of the Lagrangian particle sets: (fields of the PART line after the tag, bytes)
     pub part: Vec<(Vec<String>, Vec<u8>)>,
+    /// payloads of spatially-binned thermal wall heat fluxes: (fields of the QFIELD line after the tag, bytes)
+    pub qfield: Vec<(Vec<String>, Vec<u8>)>,
 }
 
 impl Reply {
@@ -355,6 +357,9 @@ impl Helper {
         for (_, b) in r.part.drain(..) {
             return_pooled_buf(&self.bin_pool, b);
         }
+        for (_, b) in r.qfield.drain(..) {
+            return_pooled_buf(&self.bin_pool, b);
+        }
     }
 
     /// Exposes the persistent scratch read buffer for callers decoding bulk data.
@@ -412,13 +417,15 @@ impl Helper {
                         Some(3)
                     } else if rest.starts_with("VOLUME ") {
                         Some(4)
+                    } else if rest.starts_with("QFIELD ") {
+                        Some(5)
                     } else {
                         None
                     };
                     let bytes: usize =
                         at.and_then(|k| rest.split_whitespace().nth(k).and_then(|b| b.parse().ok())).unwrap_or(0);
                     let shm_desc = if at.is_some() { pending_shm.take() } else { None };
-                    if rest.starts_with("IBMF ") || rest.starts_with("PART ") {
+                    if rest.starts_with("IBMF ") || rest.starts_with("PART ") || rest.starts_with("QFIELD ") {
                         // marker forces / particle state: the line goes with its payload (also an empty one)
                         let mut data = take_pooled_buf(&bin_pool_thread, bytes);
                         if bytes > 0 {
@@ -822,6 +829,8 @@ fn recv_reply_from(rx: &Receiver<Msg>, name: &str, timeout: Duration) -> Result<
                     r.ibm.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
                 } else if tag.starts_with("PART ") {
                     r.part.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
+                } else if tag.starts_with("QFIELD ") {
+                    r.qfield.push((tag.split_whitespace().skip(1).map(str::to_string).collect(), b));
                 } else if r.payload.is_none() {
                     r.payload = Some(b);
                 } else {

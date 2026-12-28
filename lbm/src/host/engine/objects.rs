@@ -2438,6 +2438,8 @@ impl LbmEngine {
             for_face_layer(f, 0, nx, ny, nz, |nu| {
                 let f_u = if is_wave || fc.kind == FaceType::Outlet {
                     [0.0_f32; 3]
+                } else if f == 0 && self.abl.mode != 0 && matches!(fc.kind, FaceType::Farfield | FaceType::Parabolic) {
+                    self.abl_velocity_at(nu, None)
                 } else if fc.kind == FaceType::Parabolic {
                     let s = self.parabolic_profile(f, nu);
                     [s * fc.ux, s * fc.uy, s * fc.uz]

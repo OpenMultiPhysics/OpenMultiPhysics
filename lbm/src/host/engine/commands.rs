@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::FACE_NAMES;
 use crate::domain::decomp::{estimate_device_weights, plan_decomposition_weighted, validate_device_selection};
-use crate::flags::{CELL_EQUIL, CELL_FLUID, MASK_BOUNDARY, OWNER_NONE, POROUS_MASK, POROUS_SHIFT};
+use crate::flags::{CELL_EQUIL, CELL_FLUID, MASK_BOUNDARY, OWNER_NONE, OWNER_WALL_FACE, POROUS_MASK, POROUS_SHIFT};
 use crate::gpu::devices::enumerate_devices;
 use crate::gpu::memory::{init_client, refine_capabilities};
 use crate::gpu::staging::HostStaging;
@@ -19,7 +19,7 @@ use crate::host::probes::{VForceSet, nearest_cell};
 use crate::host::react::ReactState;
 use crate::host::scalars::ScalarsState;
 use crate::host::startup::{StartupState, chunk_factors, ramp_chunk};
-use crate::host::thermal::{ThermalState, TwallCommand};
+use crate::host::thermal::{ThermalState, TwallCommand, TwallFieldGrid};
 use crate::kernels::compressible::{
     CompressibleCfg, build_comp_face_bc, launch_comp_apply_boundary_equil,
 };
@@ -37,7 +37,7 @@ use crate::kernels::voxel::{
 use crate::lattice::LatticeKind;
 
 use super::state_io::{for_face_layer, parse_env_split, parse_f32, parse_f64, parse_i64, run_kernel};
-use super::{FaceConfig, FaceType, LbmEngine, PorousBox};
+use super::{AblInletConfig, FaceConfig, FaceType, LbmEngine, PorousBox};
 
 impl LbmEngine {
     /// Parses and initializes the lattice and CubeCL client (`INIT`).
@@ -441,6 +441,7 @@ impl LbmEngine {
             step_calls: 0,
             last_max_u: 0.0,
             faces: [FaceConfig::default(); 6],
+            abl: AblInletConfig::default(),
             face_backup: BTreeMap::new(),
             host_flags: vec![CELL_FLUID; n_cells],
             host_owner: vec![OWNER_NONE; n_cells],
@@ -854,14 +855,22 @@ impl LbmEngine {
         }
         let mut parab_cells: Vec<u32> = Vec::new();
         let mut parab_u: Vec<f32> = Vec::new();
+        if self.abl.mode != 0 {
+            self.abl.u_ref_lat = ux;
+        }
         for f in 0..6 {
-            if !self.face_active(f) || self.faces[f].kind != FaceType::Parabolic {
+            let is_abl_x0 = f == 0 && self.abl.mode != 0 && matches!(self.faces[0].kind, FaceType::Farfield | FaceType::Parabolic);
+            if !self.face_active(f) || (self.faces[f].kind != FaceType::Parabolic && !is_abl_x0) {
                 continue;
             }
             for_face_layer(f, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |nu| {
                 if (self.host_flags[nu] & MASK_BOUNDARY) == CELL_EQUIL {
-                    let s = self.parabolic_profile(f, nu);
-                    let pu = [s * ux, s * uy, s * uz];
+                    let pu = if is_abl_x0 {
+                        self.abl_velocity_at(nu, Some(ux))
+                    } else {
+                        let s = self.parabolic_profile(f, nu);
+                        [s * ux, s * uy, s * uz]
+                    };
                     if let Some(bk) = self.face_backup.get_mut(&(nu as u32)) {
                         bk.u = pu;
                         if let Some(r) = rho_opt {
@@ -876,8 +885,11 @@ impl LbmEngine {
                 }
             });
         }
-        for bk in self.face_backup.values_mut() {
+        for (&cell_k, bk) in self.face_backup.iter_mut() {
             if (bk.flags & MASK_BOUNDARY) == CELL_EQUIL && (bk.flags & crate::flags::EQUIL_MODE_MASK) == 0 {
+                if self.abl.mode != 0 && (cell_k % self.cfg.nx) == 0 {
+                    continue;
+                }
                 bk.u = [ux, uy, uz];
                 if let Some(r) = rho_opt {
                     bk.rho = r;
@@ -899,7 +911,7 @@ impl LbmEngine {
             }
             let mut face_mask = 0_u32;
             for f in 0..6 {
-                if self.face_active(f) && self.faces[f].kind == FaceType::Farfield {
+                if self.face_active(f) && self.faces[f].kind == FaceType::Farfield && !(f == 0 && self.abl.mode != 0) {
                     face_mask |= 1_u32 << f;
                 }
             }
@@ -1154,7 +1166,15 @@ impl LbmEngine {
                 continue;
             }
             let fc = self.faces[f];
-            if fc.kind == FaceType::Parabolic {
+            if f == 0 && self.abl.mode != 0 {
+                for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
+                    if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
+                        let u_a = self.abl_velocity_at(n, None);
+                        parab_cells.push(n as u32);
+                        parab_u.extend_from_slice(&[s_ff * u_a[0], s_ff * u_a[1], s_ff * u_a[2]]);
+                    }
+                });
+            } else if fc.kind == FaceType::Parabolic {
                 for_face_layer(f, 0, cfg.nx, cfg.ny, cfg.nz, |n| {
                     if (self.host_flags[n] & MASK_BOUNDARY) == CELL_EQUIL {
                         let sp = s_ff * self.parabolic_profile(f, n);
@@ -1646,6 +1666,9 @@ impl LbmEngine {
                 st.tw_on = cmd.enable;
                 st.twall = cmd.t_start;
                 st.twall1 = cmd.t_end;
+                st.tw_field = None;
+                st.shell_tw.clear();
+                st.tw_field_dirty = false;
             }
             self.make_shell(cmd.id, true)?;
             if let Some(ref mut multi) = self.multi {
@@ -1676,6 +1699,9 @@ impl LbmEngine {
             st.tw_on = cmd.enable;
             st.twall = cmd.t_start;
             st.twall1 = cmd.t_end;
+            st.tw_field = None;
+            st.shell_tw.clear();
+            st.tw_field_dirty = false;
             if !self.started || !placed {
                 st.shell_dirty = true;
             }
@@ -1687,6 +1713,374 @@ impl LbmEngine {
         } else {
             Ok(None)
         }
+    }
+
+    /// `TWALL_FIELD <id> <nx> <ny> <nz> <ox> <oy> <oz> <dx> [<values...>]` (or `TWALL_FIELD <id> off`):
+    /// attaches a spatially-resolved 3D wall temperature grid to object `id`, interpolating per-voxel
+    /// wall temperatures onto its thermal shell and reporting binned per-step heat flux via `@@OMP QFIELD`.
+    pub fn set_twall_field(&mut self, tokens: &[&str], payload: Option<&[f32]>) -> Result<Option<(u16, usize)>, String> {
+        if !self.thermal && !self.comp.enabled {
+            return Err("TWALL_FIELD needs thermal=1 or comp=1".to_string());
+        }
+        if tokens.len() < 3 {
+            return Err(
+                "TWALL_FIELD: expected TWALL_FIELD id nx ny nz ox oy oz dx [values...] or TWALL_FIELD id off"
+                    .to_string(),
+            );
+        }
+        let id_i = parse_i64("TWALL_FIELD", tokens[1])?;
+        if !(0..=255).contains(&id_i) {
+            return Err("TWALL_FIELD: id must be 0 ... 255".to_string());
+        }
+        let id = id_i as u16;
+        if !self.objects.contains_key(&id) {
+            return Err(format!("TWALL_FIELD: unknown object id {id}"));
+        }
+
+        if tokens[2] == "off" {
+            if tokens.len() != 3 {
+                return Err("TWALL_FIELD off takes no extra arguments".to_string());
+            }
+            let placed = self.objects[&id].vox.is_some();
+            let prev_on = self.thermal_state.entry_mut(id).tw_on;
+            if self.started && placed && prev_on {
+                self.release_shell(id, true)?;
+            }
+            let st = self.thermal_state.entry_mut(id);
+            st.tw_on = false;
+            st.tw_field = None;
+            st.shell_tw.clear();
+            st.tw_field_dirty = false;
+            st.q_field_acc.clear();
+            st.last_q_field = None;
+            return Ok(if self.started && placed { Some((id, 0)) } else { None });
+        }
+
+        if tokens.len() < 9 {
+            return Err("TWALL_FIELD: expected TWALL_FIELD id nx ny nz ox oy oz dx [values...]".to_string());
+        }
+        let gnx = parse_i64("TWALL_FIELD", tokens[2])?;
+        let gny = parse_i64("TWALL_FIELD", tokens[3])?;
+        let gnz = parse_i64("TWALL_FIELD", tokens[4])?;
+        if !(1..=256).contains(&gnx) || !(1..=256).contains(&gny) || !(1..=256).contains(&gnz) {
+            return Err("TWALL_FIELD: grid dims nx, ny, nz must be in 1..=256".to_string());
+        }
+        let count = (gnx as usize) * (gny as usize) * (gnz as usize);
+        if count > 1_000_000 {
+            return Err("TWALL_FIELD: grid cell count exceeds 1,000,000".to_string());
+        }
+        let ox = parse_f32("TWALL_FIELD", tokens[5])?;
+        let oy = parse_f32("TWALL_FIELD", tokens[6])?;
+        let oz = parse_f32("TWALL_FIELD", tokens[7])?;
+        let dx = parse_f32("TWALL_FIELD", tokens[8])?;
+        if !(dx.is_finite() && dx > 0.0) {
+            return Err("TWALL_FIELD: grid spacing dx must be > 0".to_string());
+        }
+        let values: Vec<f32> = if let Some(p) = payload {
+            if p.len() != count {
+                return Err(format!("TWALL_FIELD: payload length {} != {count}", p.len()));
+            }
+            p.to_vec()
+        } else {
+            if tokens.len() != 9 + count {
+                return Err(format!(
+                    "TWALL_FIELD: expected {count} temperature values, got {}",
+                    tokens.len().saturating_sub(9)
+                ));
+            }
+            let mut v = Vec::with_capacity(count);
+            for tok in &tokens[9..] {
+                v.push(parse_f32("TWALL_FIELD", tok)?);
+            }
+            v
+        };
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err("TWALL_FIELD: temperatures must be finite".to_string());
+        }
+        let mean_t = (values.iter().map(|&v| v as f64).sum::<f64>() / (count as f64)) as f32;
+        let grid = TwallFieldGrid {
+            nx: gnx as u32,
+            ny: gny as u32,
+            nz: gnz as u32,
+            origin: [ox, oy, oz],
+            dx,
+            values,
+        };
+
+        let placed = self.objects[&id].vox.is_some();
+        let prev_on = self.thermal_state.entry_mut(id).tw_on;
+        {
+            let st = self.thermal_state.entry_mut(id);
+            st.tw_on = true;
+            st.twall = mean_t;
+            st.twall1 = mean_t;
+            st.tw_field = Some(grid);
+            st.tw_field_dirty = true;
+        }
+
+        if self.started && placed {
+            if !prev_on {
+                self.make_shell(id, true)?;
+                if let Some(ref mut multi) = self.multi {
+                    let g_dims = [self.cfg.nx, self.cfg.ny, self.cfg.nz];
+                    let h = multi.grid.halo_width;
+                    for sub in &multi.subs {
+                        let client = &self.clients[sub.spec.device_slot];
+                        run_kernel("launch_classify_moving_cells_sub", || {
+                            launch_classify_moving_cells_sub(client, sub.ccfg, &sub.flags, &sub.u, sub.ibox);
+                        })?;
+                    }
+                    multi.swap_flags_halo(&self.clients, h)?;
+                    multi.sync_all_clients(&self.clients)?;
+                    multi.sync_host_flags_from_gpu(&self.clients, g_dims, &mut self.host_flags)?;
+                } else {
+                    let cfg = self.cfg;
+                    let gpu = self.gpu.as_ref().ok_or("TWALL_FIELD: missing GPU buffers")?;
+                    let client = &self.client;
+                    run_kernel("launch_classify_moving_cells", || {
+                        launch_classify_moving_cells(client, cfg, &gpu.flags, &gpu.u);
+                    })?;
+                    HostStaging::sync(client)?;
+                    self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
+                }
+                self.sync_t_frozen_if_needed()?;
+            } else {
+                let (nx, ny) = (self.cfg.nx, self.cfg.ny);
+                let st = self.thermal_state.entry_mut(id);
+                if let Some(ref g) = st.tw_field {
+                    st.shell_tw = g.sample_shell(&st.shell_cells, nx, ny);
+                    st.tw_field_dirty = true;
+                }
+            }
+            let n_shell = self.thermal_state.entry_mut(id).shell_cells.len();
+            Ok(Some((id, n_shell)))
+        } else {
+            self.thermal_state.entry_mut(id).shell_dirty = true;
+            Ok(None)
+        }
+    }
+
+    /// `SCALAR_SOURCE <idx> <s_lat>`: adds constant volumetric source `s_lat` per LBM step to
+    /// scalar species `idx` in all fluid cells (with `s_lat = dt_phys`, evolves Local Mean Age of Air).
+    pub fn set_scalar_source(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() != 3 {
+            return Err(format!("SCALAR_SOURCE expects 2 arguments (<idx> <s_lat>), got {}", tokens.len().saturating_sub(1)));
+        }
+        let idx = parse_i64("SCALAR_SOURCE", tokens[1])?;
+        let s_lat = parse_f32("SCALAR_SOURCE", tokens[2])?;
+        self.scalars.set_scalar_source(idx, s_lat)?;
+        if self.started {
+            self.sc_sync_sources_and_map()?;
+        }
+        Ok(())
+    }
+
+    /// `SC_T <val>` (or `SC_T off`): sets turbulent Schmidt number `Sc_t` adding subgrid scalar
+    /// diffusivity `D_t = nu_sgs / Sc_t` when Smagorinsky–Lilly LES is active (`0` / `off` disables).
+    pub fn set_sc_t(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() != 2 {
+            return Err(format!("SC_T expects 1 argument (<val|off>), got {}", tokens.len().saturating_sub(1)));
+        }
+        let val = if tokens[1] == "off" { 0.0_f32 } else { parse_f32("SC_T", tokens[1])? };
+        self.scalars.set_sc_t(val)
+    }
+
+    /// `ABL_INLET <mode> <u_ref_lat> <z_ref_cells> <param> <axis_v>` (or `ABL_INLET off`):
+    /// prescribes an Atmospheric Boundary Layer velocity profile on the `x0` (`x-`) inlet face.
+    /// - `mode = 0`: disabled.
+    /// - `mode = 1`: Log-law `u(z) = (u_* / 0.41) * ln((z + z0) / z0)`, `param = z0_cells`.
+    /// - `mode = 2`: Power-law `u(z) = u_ref * (z / z_ref)^alpha`, `param = alpha`.
+    pub fn set_abl_inlet(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() == 2 && (tokens[1] == "off" || tokens[1] == "0") {
+            self.abl = AblInletConfig::default();
+            return Ok(());
+        }
+        if tokens.len() != 6 {
+            return Err(format!(
+                "ABL_INLET expects 5 arguments (<mode> <u_ref_lat> <z_ref_cells> <param> <axis_v>), got {}",
+                tokens.len().saturating_sub(1)
+            ));
+        }
+        let mode = parse_i64("ABL_INLET", tokens[1])?;
+        if !(0..=2).contains(&mode) {
+            return Err(format!("ABL_INLET: mode must be 0 (off), 1 (log-law), or 2 (power-law), got {mode}"));
+        }
+        let u_ref_lat = parse_f32("ABL_INLET", tokens[2])?;
+        let z_ref_cells = parse_f32("ABL_INLET", tokens[3])?;
+        let param = parse_f32("ABL_INLET", tokens[4])?;
+        let axis_v = match tokens[5] {
+            "y" | "Y" => 1_u32,
+            "z" | "Z" => 2_u32,
+            other => {
+                let a = parse_i64("ABL_INLET", other)?;
+                if a != 1 && a != 2 {
+                    return Err(format!("ABL_INLET: axis_v must be 1 (y) or 2 (z), got {a}"));
+                }
+                a as u32
+            }
+        };
+        if self.cfg.nz <= 1 && axis_v != 1 {
+            return Err("ABL_INLET: 2D lattices must use vertical axis_v = 1 (y)".to_string());
+        }
+        if mode != 0 {
+            if !(z_ref_cells.is_finite() && z_ref_cells > 0.0) {
+                return Err("ABL_INLET: z_ref_cells must be > 0".to_string());
+            }
+            if mode == 1 && !(param.is_finite() && param > 0.0) {
+                return Err("ABL_INLET: log-law roughness length z0_cells must be > 0".to_string());
+            }
+            if mode == 2 && !(param.is_finite() && param >= 0.0) {
+                return Err("ABL_INLET: power-law exponent alpha must be >= 0".to_string());
+            }
+        }
+        self.abl = AblInletConfig { mode: mode as u32, u_ref_lat, z_ref_cells, param, axis_v };
+
+        if self.started && self.face_active(0) && matches!(self.faces[0].kind, FaceType::Farfield | FaceType::Parabolic) {
+            let mut cells = Vec::new();
+            let mut u_xyz = Vec::new();
+            let fc = self.faces[0];
+            for_face_layer(0, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |nu| {
+                if (self.host_flags[nu] & MASK_BOUNDARY) == CELL_EQUIL {
+                    let pu = if self.abl.mode != 0 {
+                        self.abl_velocity_at(nu, None)
+                    } else if fc.kind == FaceType::Parabolic {
+                        let s = self.parabolic_profile(0, nu);
+                        [s * fc.ux, s * fc.uy, s * fc.uz]
+                    } else {
+                        [fc.ux, fc.uy, fc.uz]
+                    };
+                    if let Some(bk) = self.face_backup.get_mut(&(nu as u32)) {
+                        bk.u = pu;
+                    }
+                    cells.push(nu as u32);
+                    u_xyz.extend_from_slice(&pu);
+                }
+            });
+            if !cells.is_empty() {
+                let cfg = self.cfg;
+                if let Some(ref mut multi) = self.multi {
+                    let groups: Vec<(&[u32], [f32; 3])> = cells
+                        .iter()
+                        .enumerate()
+                        .map(|(k, c)| (std::slice::from_ref(c), [u_xyz[3 * k], u_xyz[3 * k + 1], u_xyz[3 * k + 2]]))
+                        .collect();
+                    multi.apply_farfield_updates(
+                        &self.clients,
+                        cfg,
+                        self.alpha,
+                        self.beta,
+                        self.thermal,
+                        self.t,
+                        &groups,
+                    )?;
+                } else {
+                    let gpu = self.gpu.as_ref().ok_or("ABL_INLET: missing GPU buffers")?;
+                    let client = &self.client;
+                    let dc = HostStaging::upload_slice(client, &cells);
+                    let du = HostStaging::upload_slice(client, &u_xyz);
+                    run_kernel("launch_set_u_cells(abl)", || {
+                        launch_set_u_cells(client, cfg, &gpu.u, &dc, &du, cells.len() as u32);
+                    })?;
+                    if !self.comp.enabled {
+                        run_kernel("launch_apply_boundary_equil(abl)", || {
+                            launch_apply_boundary_equil(client, cfg, self.t, &gpu.fi, &gpu.flags, &gpu.rho, &gpu.u);
+                        })?;
+                    }
+                }
+            }
+            if self.startup.pending() && self.t_flow < self.startup.ramp {
+                let (s_ff, acc) = (self.startup.s_applied, self.startup.acc_applied);
+                self.startup_apply(s_ff, acc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `WALL_VEL <face_id> <ux_lat> <uy_lat> <uz_lat>`: prescribes moving-wall tangential velocity
+    /// on a `wall` or `twall` domain face (e.g., moving ground floor `z0` for automotive aero) via
+    /// Ladd bounce-back momentum transfer `-2 w_q rho (c_q · u_wall) / c_s^2`.
+    pub fn set_wall_vel(&mut self, tokens: &[&str]) -> Result<(), String> {
+        if tokens.len() != 5 {
+            return Err(format!(
+                "WALL_VEL expects 4 arguments (<face_id> <ux_lat> <uy_lat> <uz_lat>), got {}",
+                tokens.len().saturating_sub(1)
+            ));
+        }
+        let face_idx = if let Some(idx) = FACE_NAMES.iter().position(|&n| n == tokens[1]) {
+            idx
+        } else if let Ok(n) = tokens[1].parse::<usize>() {
+            if n < 6 {
+                n
+            } else {
+                return Err(format!("WALL_VEL: face_id out of range (0..5 or x0..z1), got '{}'", tokens[1]));
+            }
+        } else {
+            return Err(format!("WALL_VEL: unknown face '{}' (expected x0 x1 y0 y1 z0 z1 or 0..5)", tokens[1]));
+        };
+        if !self.face_active(face_idx) {
+            return Err(format!("WALL_VEL: face {} is not active in 2D", FACE_NAMES[face_idx]));
+        }
+        if !matches!(self.faces[face_idx].kind, FaceType::Wall | FaceType::Twall) {
+            return Err(format!(
+                "WALL_VEL: face {} must be a wall or twall boundary first",
+                FACE_NAMES[face_idx]
+            ));
+        }
+        let ux = parse_f32("WALL_VEL", tokens[2])?;
+        let uy = parse_f32("WALL_VEL", tokens[3])?;
+        let uz = if self.cfg.nz == 1 { 0.0_f32 } else { parse_f32("WALL_VEL", tokens[4])? };
+        self.faces[face_idx].ux = ux;
+        self.faces[face_idx].uy = uy;
+        self.faces[face_idx].uz = uz;
+
+        let mut wall_cells = Vec::new();
+        for_face_layer(face_idx, 0, self.cfg.nx, self.cfg.ny, self.cfg.nz, |nu| {
+            if let Some(bk) = self.face_backup.get_mut(&(nu as u32)) {
+                if bk.owner_kind == OWNER_WALL_FACE {
+                    bk.u = [ux, uy, uz];
+                }
+            }
+            if self.host_owner[nu] == OWNER_WALL_FACE {
+                wall_cells.push(nu as u32);
+            }
+        });
+
+        if self.started && !wall_cells.is_empty() {
+            let cfg = self.cfg;
+            if let Some(ref mut multi) = self.multi {
+                let g_dims = [cfg.nx, cfg.ny, cfg.nz];
+                let h = multi.grid.halo_width;
+                multi.apply_wall_vel_cells(&self.clients, &wall_cells, [ux, uy, uz])?;
+                for sub in &multi.subs {
+                    let client = &self.clients[sub.spec.device_slot];
+                    run_kernel("launch_classify_moving_cells_sub(wall_vel)", || {
+                        launch_classify_moving_cells_sub(client, sub.ccfg, &sub.flags, &sub.u, sub.ibox);
+                    })?;
+                }
+                multi.swap_flags_halo(&self.clients, h)?;
+                multi.sync_all_clients(&self.clients)?;
+                multi.sync_host_flags_from_gpu(&self.clients, g_dims, &mut self.host_flags)?;
+            } else {
+                let gpu = self.gpu.as_ref().ok_or("WALL_VEL: missing GPU buffers")?;
+                let client = &self.client;
+                let mut u_xyz = Vec::with_capacity(wall_cells.len() * 3);
+                for _ in 0..wall_cells.len() {
+                    u_xyz.extend_from_slice(&[ux, uy, uz]);
+                }
+                let dc = HostStaging::upload_slice(client, &wall_cells);
+                let du = HostStaging::upload_slice(client, &u_xyz);
+                run_kernel("launch_set_u_cells(wall_vel)", || {
+                    launch_set_u_cells(client, cfg, &gpu.u, &dc, &du, wall_cells.len() as u32);
+                })?;
+                run_kernel("launch_classify_moving_cells(wall_vel)", || {
+                    launch_classify_moving_cells(client, cfg, &gpu.flags, &gpu.u);
+                })?;
+                HostStaging::sync(client)?;
+                self.host_flags = HostStaging::read_typed(client, gpu.flags.clone())?;
+            }
+            self.sync_t_frozen_if_needed()?;
+        }
+        Ok(())
     }
 
     pub fn set_scalars(&mut self, tokens: &[&str]) -> Result<(u32, u32, u32), String> {

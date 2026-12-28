@@ -59,21 +59,123 @@ impl TwallCommand {
     }
 }
 
+/// Spatially-resolved 3D wall temperature grid (`TWALL_FIELD`) in global lattice cell coordinates.
+///
+/// Sample point `(ix, iy, iz)` lies at `(origin[0] + (ix + 0.5)*dx, origin[1] + (iy + 0.5)*dx,
+/// origin[2] + (iz + 0.5)*dx)` with linear index `(iz * ny + iy) * nx + ix`, storing lattice
+/// temperature `T_lat = 1 + (T_wall - T0) / T_span`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwallFieldGrid {
+    pub nx: u32,
+    pub ny: u32,
+    pub nz: u32,
+    pub origin: [f32; 3],
+    pub dx: f32,
+    pub values: Vec<f32>,
+}
+
+impl TwallFieldGrid {
+    #[inline]
+    pub fn len(&self) -> usize {
+        (self.nx as usize) * (self.ny as usize) * (self.nz as usize)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn dims(&self) -> [u32; 3] {
+        [self.nx, self.ny, self.nz]
+    }
+
+    /// Trilinearly interpolates lattice wall temperature at global cell coordinate `p` (clamped).
+    pub fn sample(&self, p: [f32; 3]) -> f32 {
+        let (nx, ny, nz) = (self.nx as usize, self.ny as usize, self.nz as usize);
+        if nx == 0 || ny == 0 || nz == 0 || self.values.len() < nx * ny * nz {
+            return 1.0;
+        }
+        let inv_dx = 1.0_f32 / self.dx.max(1.0e-12_f32);
+        let fx = ((p[0] - self.origin[0]) * inv_dx - 0.5_f32).clamp(0.0_f32, (nx - 1) as f32);
+        let fy = ((p[1] - self.origin[1]) * inv_dx - 0.5_f32).clamp(0.0_f32, (ny - 1) as f32);
+        let fz = ((p[2] - self.origin[2]) * inv_dx - 0.5_f32).clamp(0.0_f32, (nz - 1) as f32);
+        let i0 = (fx.floor() as usize).min(nx - 1);
+        let j0 = (fy.floor() as usize).min(ny - 1);
+        let k0 = (fz.floor() as usize).min(nz - 1);
+        let i1 = (i0 + 1).min(nx - 1);
+        let j1 = (j0 + 1).min(ny - 1);
+        let k1 = (k0 + 1).min(nz - 1);
+        let tx = fx - i0 as f32;
+        let ty = fy - j0 as f32;
+        let tz = fz - k0 as f32;
+        let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+        let c000 = self.values[idx(i0, j0, k0)];
+        let c100 = self.values[idx(i1, j0, k0)];
+        let c010 = self.values[idx(i0, j1, k0)];
+        let c110 = self.values[idx(i1, j1, k0)];
+        let c001 = self.values[idx(i0, j0, k1)];
+        let c101 = self.values[idx(i1, j0, k1)];
+        let c011 = self.values[idx(i0, j1, k1)];
+        let c111 = self.values[idx(i1, j1, k1)];
+        let c00 = c000 * (1.0 - tx) + c100 * tx;
+        let c10 = c010 * (1.0 - tx) + c110 * tx;
+        let c01 = c001 * (1.0 - tx) + c101 * tx;
+        let c11 = c011 * (1.0 - tx) + c111 * tx;
+        let c0 = c00 * (1.0 - ty) + c10 * ty;
+        let c1 = c01 * (1.0 - ty) + c11 * ty;
+        c0 * (1.0 - tz) + c1 * tz
+    }
+
+    /// Nearest grid bin index `(iz * ny + iy) * nx + ix` for conservative heat-flux binning.
+    #[inline]
+    pub fn nearest_bin(&self, p: [f32; 3]) -> usize {
+        let (nx, ny, nz) = (self.nx as usize, self.ny as usize, self.nz as usize);
+        let inv_dx = 1.0_f32 / self.dx.max(1.0e-12_f32);
+        let ix = (((p[0] - self.origin[0]) * inv_dx).floor() as isize).clamp(0, nx as isize - 1) as usize;
+        let iy = (((p[1] - self.origin[1]) * inv_dx).floor() as isize).clamp(0, ny as isize - 1) as usize;
+        let iz = (((p[2] - self.origin[2]) * inv_dx).floor() as isize).clamp(0, nz as isize - 1) as usize;
+        (iz * ny + iy) * nx + ix
+    }
+
+    /// Evaluates trilinearly interpolated lattice wall temperatures at all `shell_cells` centers.
+    pub fn sample_shell(&self, shell_cells: &[u32], dom_nx: u32, dom_ny: u32) -> Vec<f32> {
+        shell_cells
+            .iter()
+            .map(|&n| {
+                let (x, y, z) = coords(n, dom_nx, dom_ny);
+                self.sample([x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5])
+            })
+            .collect()
+    }
+}
+
 /// Per-object thermal shell and moving-wall thermal reconciliation state.
 #[derive(Clone, Debug)]
 pub struct ObjectThermalState {
     pub tw_on: bool,
     pub twall: f32,
     pub twall1: f32,
+    /// Optional spatially-resolved 3D wall temperature grid (`TWALL_FIELD`).
+    pub tw_field: Option<TwallFieldGrid>,
+    /// Per-shell-cell lattice wall temperatures sampled from `tw_field` (empty for scalar `TWALL`).
+    pub shell_tw: Vec<f32>,
+    /// True when `tw_field` changed and GPU per-cell wall temperatures need upload.
+    pub tw_field_dirty: bool,
     pub shell_cells: Vec<u32>,
     pub shell_dirty: bool,
     /// Heat accumulated by the shell during the current `STEP` call (lattice `T * cell_vol`).
     pub sq: f64,
+    /// Per-bin heat accumulated during the current `STEP` call when `tw_field` is active
+    /// (`sum(q_field_acc) == sq` identically).
+    pub q_field_acc: Vec<f64>,
     /// Excess heat injected by the moving-wall thermal bounce-back term beyond `T0 = 1`
     /// in the current re-voxelization block (`omp_moving_heat`, reconciled in `move_object`).
     pub hmv: f64,
     /// Mean heat flux per step emitted on `@@OMP F <id> ... <q>`.
     pub last_q: f32,
+    /// Mean per-step binned lattice heat emitted on `@@OMP QFIELD <id> <nx> <ny> <nz> <bytes>`.
+    pub last_q_field: Option<([u32; 3], Vec<f32>)>,
 }
 
 impl Default for ObjectThermalState {
@@ -82,11 +184,16 @@ impl Default for ObjectThermalState {
             tw_on: false,
             twall: 1.0,
             twall1: 1.0,
+            tw_field: None,
+            shell_tw: Vec::new(),
+            tw_field_dirty: false,
             shell_cells: Vec::new(),
             shell_dirty: true,
             sq: 0.0,
+            q_field_acc: Vec::new(),
             hmv: 0.0,
             last_q: 0.0,
+            last_q_field: None,
         }
     }
 }
@@ -113,12 +220,30 @@ impl ThermalState {
     pub fn begin_step_call(&mut self) {
         for st in self.objects.values_mut() {
             st.sq = 0.0;
+            if let Some(ref g) = st.tw_field {
+                st.q_field_acc.resize(g.len(), 0.0);
+                st.q_field_acc.fill(0.0);
+            } else {
+                st.q_field_acc.clear();
+            }
+            st.last_q_field = None;
         }
     }
 
     pub fn finish_step_call(&mut self, n_steps: u64) {
         for st in self.objects.values_mut() {
             st.last_q = if n_steps > 0 { (st.sq / (n_steps as f64)) as f32 } else { 0.0 };
+            if let Some(ref g) = st.tw_field {
+                let inv = if n_steps > 0 { 1.0 / (n_steps as f64) } else { 0.0 };
+                let bins: Vec<f32> = if st.q_field_acc.len() == g.len() {
+                    st.q_field_acc.iter().map(|&q| (q * inv) as f32).collect()
+                } else {
+                    vec![0.0_f32; g.len()]
+                };
+                st.last_q_field = Some((g.dims(), bins));
+            } else {
+                st.last_q_field = None;
+            }
             if n_steps > 0 {
                 st.twall = st.twall1;
             }
@@ -149,6 +274,31 @@ pub fn kahan_fold_pairs(acc_pairs: &[f32]) -> f64 {
     let mut total = 0.0_f64;
     for pair in acc_pairs.chunks_exact(2) {
         total += (pair[0] as f64) - (pair[1] as f64);
+    }
+    total
+}
+
+/// Folds the GPU per-cell Kahan accumulator buffer (`2 * ns` floats) into both the total heat
+/// sum and the conservative per-bin `q_field_acc` accumulator for a `TWALL_FIELD` object.
+///
+/// Guarantees `sum(delta q_field_acc) == return_value` identically.
+pub fn fold_shell_pairs_into_field(
+    acc_pairs: &[f32],
+    global_shell_cells: &[u32],
+    dom_nx: u32,
+    dom_ny: u32,
+    grid: &TwallFieldGrid,
+    q_field_acc: &mut [f64],
+) -> f64 {
+    let mut total = 0.0_f64;
+    for (pair, &cell) in acc_pairs.chunks_exact(2).zip(global_shell_cells.iter()) {
+        let dq = (pair[0] as f64) - (pair[1] as f64);
+        total += dq;
+        let (x, y, z) = coords(cell, dom_nx, dom_ny);
+        let bin = grid.nearest_bin([x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5]);
+        if let Some(slot) = q_field_acc.get_mut(bin) {
+            *slot += dq;
+        }
     }
     total
 }
@@ -187,6 +337,15 @@ pub fn apply_shell_to_host(shell_cells: &[u32], twall: f32, flags: &mut [u32], t
         let ju = j as usize;
         flags[ju] |= CELL_TEMP_FIXED;
         temp[ju] = twall;
+    }
+}
+
+/// Marks `shell_cells` as `CELL_TEMP_FIXED` in host `flags` and assigns per-cell `shell_tw[k]`.
+pub fn apply_shell_field_to_host(shell_cells: &[u32], shell_tw: &[f32], flags: &mut [u32], temp: &mut [f32]) {
+    for (&j, &tw) in shell_cells.iter().zip(shell_tw.iter()) {
+        let ju = j as usize;
+        flags[ju] |= CELL_TEMP_FIXED;
+        temp[ju] = tw;
     }
 }
 
@@ -354,5 +513,30 @@ mod tests {
         assert!((heat.unwrap() - 0.25).abs() < 1e-12);
         // TRANGE excludes CELL_SOLID only: min 0.75, max 2.5.
         assert_eq!(trange, Some((0.75, 2.5)));
+    }
+
+    #[test]
+    fn twall_field_interpolation_and_conservative_flux_binning() {
+        let grid = TwallFieldGrid {
+            nx: 2,
+            ny: 1,
+            nz: 1,
+            origin: [0.0, 0.0, 0.0],
+            dx: 2.0,
+            values: vec![1.0, 2.0],
+        };
+        // Cell centers of bin 0 and bin 1 are at x = 1.0 and x = 3.0.
+        assert!((grid.sample([1.0, 0.5, 0.5]) - 1.0).abs() < 1e-6);
+        assert!((grid.sample([3.0, 0.5, 0.5]) - 2.0).abs() < 1e-6);
+        assert!((grid.sample([2.0, 0.5, 0.5]) - 1.5).abs() < 1e-6);
+
+        let shell_cells = [0_u32, 1, 2, 3]; // x = 0..4 at y = 0, z = 0
+        let pairs = [0.2_f32, 0.0, 0.3, 0.0, 0.5, 0.0, 0.7, 0.0];
+        let mut bins = vec![0.0_f64; 2];
+        let tot = fold_shell_pairs_into_field(&pairs, &shell_cells, 4, 1, &grid, &mut bins);
+        assert!((tot - 1.7).abs() < 1e-6);
+        assert!((bins[0] - 0.5).abs() < 1e-6);
+        assert!((bins[1] - 1.2).abs() < 1e-6);
+        assert!(((bins[0] + bins[1]) - tot).abs() < 1e-12);
     }
 }

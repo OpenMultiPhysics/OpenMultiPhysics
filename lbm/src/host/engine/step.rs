@@ -24,7 +24,7 @@ use crate::host::probes::{PROBE_STENCIL, finish_probe_gather, probe_gather_len};
 use crate::host::react::CH_MAX_REACTIONS;
 use crate::host::scalars::{SC_BLOCK, resolve_all_non_qwall_sources};
 use crate::host::startup::{StartupState, hydrostatic_free_surface, hydrostatic_single_phase, laplace_free_surface};
-use crate::host::thermal::{budget_thermal_pool_adjusted, kahan_fold_pairs};
+use crate::host::thermal::{budget_thermal_pool_adjusted, fold_shell_pairs_into_field, kahan_fold_pairs};
 use crate::kernels::compressible::{
     COMP_BYTES_PER_CELL, build_comp_face_bc, decode_comp_extrema_bits, enqueue_comp_extrema_sub,
     launch_comp_apply_boundary_equil, launch_comp_seed_equil, launch_comp_step_full,
@@ -2085,10 +2085,10 @@ impl LbmEngine {
                         let max_f32 = shell_items.iter().map(|&(_, _, nc, _)| (nc as usize) * 2).max().unwrap_or(0);
                         let zeros = vec![0.0_f32; max_f32];
                         for (id, acc_h, nc, idx) in shell_items {
-                            let dq = kahan_fold_pairs(f32::from_bytes(&bufs[idx]));
+                            let pairs = f32::from_bytes(&bufs[idx]).to_vec();
                             let nf = (nc as usize) * 2;
                             HostStaging::write_bytes(client, &acc_h, bytemuck::cast_slice(&zeros[..nf]));
-                            sh_out.push((id, dq));
+                            sh_out.push((id, pairs));
                         }
                     }
 
@@ -2166,8 +2166,19 @@ impl LbmEngine {
             if deferred_mov_steps > 0 {
                 self.apply_moving_reduce_bytes(mov_raw.as_deref(), deferred_mov_steps);
             }
-            for (id, dq) in shell_results {
-                self.thermal_state.entry_mut(id).sq += dq;
+            for (id, pairs) in shell_results {
+                let nx = self.cfg.nx;
+                let ny = self.cfg.ny;
+                let st = self.thermal_state.entry_mut(id);
+                let dq = if let Some(ref grid) = st.tw_field {
+                    if st.q_field_acc.len() != grid.len() {
+                        st.q_field_acc.resize(grid.len(), 0.0);
+                    }
+                    fold_shell_pairs_into_field(&pairs, &st.shell_cells, nx, ny, grid, &mut st.q_field_acc)
+                } else {
+                    kahan_fold_pairs(&pairs)
+                };
+                st.sq += dq;
             }
             if collect_shells {
                 self.thermal_state.finish_step_call(n_steps_u64);
@@ -2442,6 +2453,13 @@ impl LbmEngine {
             }
         });
 
+        let qfields: Vec<(u16, [u32; 3], Vec<f32>)> = self
+            .thermal_state
+            .objects
+            .iter()
+            .filter_map(|(&id, st)| st.last_q_field.as_ref().map(|(dims, vals)| (id, *dims, vals.clone())))
+            .collect();
+
         Ok(StepOutput {
             t: self.t,
             max_u: self.last_max_u,
@@ -2453,6 +2471,7 @@ impl LbmEngine {
             scal,
             chem,
             forces,
+            qfields,
             ibm: ibm_reports,
             part: part_reports,
             part_stats,

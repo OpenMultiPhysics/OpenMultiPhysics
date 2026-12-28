@@ -11,13 +11,16 @@ use crate::host::engine::{FaceConfig, run_kernel};
 use crate::host::objects::coords;
 use crate::host::react::{CH_MAX_REACTIONS, ReactState};
 use crate::host::scalars::ScalarsState;
-use crate::host::thermal::{ThermalState, kahan_fold_pairs, shell_ramp_temperature};
+use crate::host::thermal::{ThermalState, fold_shell_pairs_into_field, kahan_fold_pairs, shell_ramp_temperature};
 use crate::kernels::core::CoreLaunchCfg;
 use crate::kernels::omp_react::launch_ch_react_sub;
 use crate::kernels::omp_scalars::{
-    ScalarsLaunchCfg, launch_sc_bflux_sub, launch_sc_mass_sub, launch_sc_set, launch_sc_step_sub,
+    ScalarsLaunchCfg, launch_sc_bflux_sub, launch_sc_mass_sub_ext, launch_sc_set, launch_sc_step_sub_ext,
 };
-use crate::kernels::omp_thermal::{launch_add_heat, launch_comp_shell_step, launch_moving_heat, launch_shell_step};
+use crate::kernels::omp_thermal::{
+    launch_add_heat, launch_comp_shell_step, launch_comp_shell_step_field, launch_moving_heat, launch_shell_step,
+    launch_shell_step_field,
+};
 use crate::kernels::thermal::ThermalLaunchCfg;
 use crate::kernels::voxel::launch_add_mass;
 use cubecl::prelude::*;
@@ -29,6 +32,10 @@ impl MultiDomainRuntime {
 
     pub fn fold_shell_id(&self, clients: &[Client], thermal_state: &mut ThermalState, id: u16) -> Result<(), String> {
         let mut per_dom = Vec::new();
+        let g_dims = self.grid.global;
+        let tw_field_opt = thermal_state.objects.get(&id).and_then(|st| st.tw_field.clone());
+        let mut field_bins: Vec<f64> =
+            tw_field_opt.as_ref().map_or_else(Vec::new, |g| vec![0.0_f64; g.len()]);
         for sub in &self.subs {
             let Some(sh) = sub.shells.get(&id) else {
                 continue;
@@ -38,12 +45,26 @@ impl MultiDomainRuntime {
             }
             let client = &clients[sub.spec.device_slot];
             let pairs: Vec<f32> = HostStaging::read_typed(client, sh.acc.clone())?;
-            per_dom.push(kahan_fold_pairs(&pairs));
+            let dq = if let Some(ref grid) = tw_field_opt {
+                fold_shell_pairs_into_field(&pairs, &sh.global_cells, g_dims[0], g_dims[1], grid, &mut field_bins)
+            } else {
+                kahan_fold_pairs(&pairs)
+            };
+            per_dom.push(dq);
             let zeros = vec![0.0_f32; (sh.n_cells as usize) * 2];
             HostStaging::write_bytes(client, &sh.acc, bytemuck::cast_slice(&zeros));
         }
         if !per_dom.is_empty() {
-            thermal_state.entry_mut(id).sq += reduce_heat(&per_dom);
+            let st = thermal_state.entry_mut(id);
+            st.sq += reduce_heat(&per_dom);
+            if !field_bins.is_empty() {
+                if st.q_field_acc.len() != field_bins.len() {
+                    st.q_field_acc.resize(field_bins.len(), 0.0);
+                }
+                for (dst, &src) in st.q_field_acc.iter_mut().zip(field_bins.iter()) {
+                    *dst += src;
+                }
+            }
         }
         Ok(())
     }
@@ -83,6 +104,7 @@ impl MultiDomainRuntime {
         id: u16,
         twall: f32,
         shell: &[u32],
+        shell_tw: Option<&[f32]>,
     ) -> Result<(), String> {
         let g_dims = self.grid.global;
         self.upload_host_flags_and_swap(clients, g_dims, host_flags, self.grid.halo_width)?;
@@ -93,11 +115,16 @@ impl MultiDomainRuntime {
                 sub.shells.remove(&id);
                 continue;
             }
-            let lcells: Vec<u32> = entries.into_iter().map(|(_, _, lc)| lc).collect();
+            let mut lcells = Vec::with_capacity(entries.len());
+            let mut ltws = Vec::with_capacity(entries.len());
+            for (k_orig, _, lc) in entries {
+                lcells.push(lc);
+                ltws.push(shell_tw.and_then(|s| s.get(k_orig).copied()).unwrap_or(twall));
+            }
             let client = &clients[sub.spec.device_slot];
             if let Some(ref th) = sub.t_buf {
                 let dc = HostStaging::upload_slice(client, &lcells);
-                let dv = HostStaging::upload_slice(client, &vec![twall; lcells.len()]);
+                let dv = HostStaging::upload_slice(client, &ltws);
                 run_kernel("launch_sc_set(shell_t)", || {
                     launch_sc_set(client, sub.spec.padded_cells() as usize, th, &dc, &dv, lcells.len() as u32, 1);
                 })?;
@@ -122,28 +149,63 @@ impl MultiDomainRuntime {
             .filter(|&(&id, st)| {
                 st.tw_on
                     && !st.shell_cells.is_empty()
-                    && (st.shell_dirty || self.subs.iter().all(|s| !s.shells.contains_key(&id)))
+                    && (st.shell_dirty
+                        || st.tw_field_dirty
+                        || self.subs.iter().all(|s| !s.shells.contains_key(&id)))
             })
             .map(|(&id, _)| id)
             .collect();
 
+        let g_dims = self.grid.global;
         for id in dirty_ids {
-            let grouped = group_global_cells_by_sub(&self.grid, &thermal_state.objects[&id].shell_cells);
+            if let Some(ref grid) = thermal_state.objects[&id].tw_field.clone() {
+                let st = thermal_state.entry_mut(id);
+                if st.shell_tw.len() != st.shell_cells.len() || st.tw_field_dirty {
+                    st.shell_tw = grid.sample_shell(&st.shell_cells, g_dims[0], g_dims[1]);
+                }
+            }
+            let (shell_cells, shell_tw_opt) = {
+                let st = &thermal_state.objects[&id];
+                let tw_opt = (st.tw_field.is_some() && !st.shell_tw.is_empty()).then(|| st.shell_tw.clone());
+                (st.shell_cells.clone(), tw_opt)
+            };
+            let grouped = group_global_cells_by_sub(&self.grid, &shell_cells);
             for (sid, entries) in grouped.into_iter().enumerate() {
                 let sub = &mut self.subs[sid];
                 if entries.is_empty() {
                     sub.shells.remove(&id);
                     continue;
                 }
-                let lcells: Vec<u32> = entries.into_iter().map(|(_, _, lc)| lc).collect();
+                let mut lcells = Vec::with_capacity(entries.len());
+                let mut gcells = Vec::with_capacity(entries.len());
+                let mut ltws = Vec::with_capacity(if shell_tw_opt.is_some() { entries.len() } else { 0 });
+                for (k_orig, gc, lc) in entries {
+                    lcells.push(lc);
+                    gcells.push(gc);
+                    if let Some(ref stw) = shell_tw_opt {
+                        ltws.push(stw[k_orig]);
+                    }
+                }
                 let client = &clients[sub.spec.device_slot];
                 let d_cells = HostStaging::upload_slice(client, &lcells);
+                let d_tw = (!ltws.is_empty()).then(|| HostStaging::upload_slice(client, &ltws));
                 let nc = lcells.len() as u32;
                 let d_acc = HostStaging::upload_slice(client, &vec![0.0_f32; (nc as usize) * 2]);
-                sub.shells
-                    .insert(id, SubShellGpu { local_cells: lcells, cells_handle: d_cells, acc: d_acc, n_cells: nc });
+                sub.shells.insert(
+                    id,
+                    SubShellGpu {
+                        local_cells: lcells,
+                        global_cells: gcells,
+                        cells_handle: d_cells,
+                        tw_cells: d_tw,
+                        acc: d_acc,
+                        n_cells: nc,
+                    },
+                );
             }
-            thermal_state.entry_mut(id).shell_dirty = false;
+            let st = thermal_state.entry_mut(id);
+            st.shell_dirty = false;
+            st.tw_field_dirty = false;
         }
 
         for (&id, st) in &thermal_state.objects {
@@ -159,6 +221,48 @@ impl MultiDomainRuntime {
                     continue;
                 }
                 let client = &clients[sub.spec.device_slot];
+                if let Some(ref tw_h) = sh.tw_cells {
+                    if self.comp.enabled {
+                        let th = sub.t_buf.as_ref().expect("comp t_buf");
+                        let ce = sub.comp_e.as_ref().expect("comp comp_e");
+                        run_kernel("launch_comp_shell_step_field(sub)", || {
+                            launch_comp_shell_step_field(
+                                client,
+                                sub.ccfg.nx,
+                                sub.ccfg.ny,
+                                sub.ccfg.nz,
+                                &sub.rho,
+                                &sub.u,
+                                th,
+                                ce,
+                                &sh.cells_handle,
+                                tw_h,
+                                &sh.acc,
+                                sh.n_cells,
+                                self.comp.gamma,
+                                self.comp.theta0,
+                            );
+                        })?;
+                    } else {
+                        let tcfg = ThermalLaunchCfg::from_core(sub.ccfg, alpha);
+                        let gi = sub.gi.as_ref().expect("thermal gi");
+                        let th = sub.t_buf.as_ref().expect("thermal t_buf");
+                        run_kernel("launch_shell_step_field(sub)", || {
+                            launch_shell_step_field(
+                                client,
+                                tcfg,
+                                t_now,
+                                gi,
+                                th,
+                                &sh.cells_handle,
+                                tw_h,
+                                &sh.acc,
+                                sh.n_cells,
+                            );
+                        })?;
+                    }
+                    continue;
+                }
                 if self.comp.enabled {
                     let th = sub.t_buf.as_ref().expect("comp t_buf");
                     let ce = sub.comp_e.as_ref().expect("comp comp_e");
@@ -295,12 +399,16 @@ impl MultiDomainRuntime {
             } else {
                 (None, None)
             };
+            let d_turb = scalars
+                .sc_t_active(sub.ccfg.les)
+                .then(|| HostStaging::upload_slice(client, &vec![0.0_f32; n_pad]));
             sub.sc = Some(SubScalarsGpu {
                 buf: [HostStaging::upload_slice(client, &buf_pad), HostStaging::upload_slice(client, &buf_pad)],
                 sid: HostStaging::upload_slice(client, &sid_pad),
                 tab: HostStaging::upload_slice(client, &map.tab),
                 tab_len: map.tab.len(),
                 mcell: HostStaging::upload_slice(client, &vec![1.0_f32; n_pad]),
+                d_turb,
                 bcells,
                 bacc,
                 nb: nb as u32,
@@ -513,6 +621,7 @@ impl MultiDomainRuntime {
                             tab: dummy.clone(),
                             tab_len: 1,
                             mcell: dummy,
+                            d_turb: None,
                             bcells: None,
                             bacc: None,
                             nb: 0,
@@ -587,11 +696,24 @@ impl MultiDomainRuntime {
             return Ok(());
         }
         self.sc_sync_sources_and_map(clients, scalars)?;
+        let use_sc_t = self.subs.first().is_some_and(|s| scalars.sc_t_active(s.ccfg.les));
+        if use_sc_t {
+            for sub in &mut self.subs {
+                let client = &clients[sub.spec.device_slot];
+                let n_pad = sub.spec.padded_cells() as usize;
+                if let Some(ref mut sc) = sub.sc {
+                    if sc.d_turb.is_none() {
+                        sc.d_turb = Some(HostStaging::upload_slice(client, &vec![0.0_f32; n_pad]));
+                    }
+                }
+            }
+        }
+        let sc_t_val = if use_sc_t { scalars.sc_t } else { 0.0 };
         let d_max = scalars.dy.max(scalars.dt);
         let mut cmax = 0.0_f32;
         for sub in &self.subs {
             let sc = sub.sc.as_ref().ok_or("sc_update: missing scalar buffers")?;
-            let c_sub = launch_sc_mass_sub(
+            let c_sub = launch_sc_mass_sub_ext(
                 &clients[sub.spec.device_slot],
                 sub.ccfg,
                 t_flow,
@@ -603,6 +725,8 @@ impl MultiDomainRuntime {
                 &sc.tab,
                 sc.tab_len,
                 scalars.ns,
+                sc.d_turb.as_ref(),
+                sc_t_val,
                 sub.ibox,
             )?;
             if c_sub.is_nan() {
@@ -622,8 +746,21 @@ impl MultiDomainRuntime {
 
         let mcell_hs: Vec<Handle> = self.subs.iter().map(|s| s.sc.as_ref().unwrap().mcell.clone()).collect();
         self.exchanger.exchange_f32_slab(clients, &self.grid, &mcell_hs, 1, 1)?;
+        if use_sc_t {
+            let dturb_hs: Vec<Handle> =
+                self.subs.iter().map(|s| s.sc.as_ref().unwrap().d_turb.as_ref().unwrap().clone()).collect();
+            self.exchanger.exchange_f32_slab(clients, &self.grid, &dturb_hs, 1, 1)?;
+        }
 
-        let sc_cfg = ScalarsLaunchCfg { ns: scalars.ns, nt: scalars.nt, d_y: scalars.dy, d_t: scalars.dt };
+        let sc_cfg = ScalarsLaunchCfg {
+            ns: scalars.ns,
+            nt: scalars.nt,
+            d_y: scalars.dy,
+            d_t: scalars.dt,
+            sc_t: sc_t_val,
+            vol_src_off: scalars.vol_src_off,
+            has_vol_src: scalars.has_vol_sources(),
+        };
         let nsc = scalars.total_scalars();
         let w = self.grid.halo_width.min(2);
         let mut cur = scalars.cur_buf;
@@ -660,8 +797,8 @@ impl MultiDomainRuntime {
                         })?;
                     }
                 }
-                run_kernel("launch_sc_step_sub", || {
-                    launch_sc_step_sub(
+                run_kernel("launch_sc_step_sub_ext", || {
+                    launch_sc_step_sub_ext(
                         client,
                         sub.ccfg,
                         sc_cfg,
@@ -675,6 +812,7 @@ impl MultiDomainRuntime {
                         &sc.tab,
                         sc.tab_len,
                         &sc.mcell,
+                        sc.d_turb.as_ref(),
                         sub.ibox,
                     );
                 })?;

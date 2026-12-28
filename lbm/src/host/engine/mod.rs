@@ -36,7 +36,7 @@ use crate::host::scalars::ScalarsState;
 use crate::host::startup::StartupState;
 use crate::host::thermal::ThermalState;
 use crate::kernels::compressible::{COMP_BYTES_PER_CELL, CompressibleCfg};
-use crate::kernels::core::{CoreLaunchCfg, MhdCfg, POROUS_STRIDE, RheologyCfg, launch_copy_u32};
+use crate::kernels::core::{CoreLaunchCfg, MhdCfg, POROUS_STRIDE, RheologyCfg, eval_abl_velocity, launch_copy_u32};
 use crate::kernels::particles::ParticleGpuBuffers;
 use crate::kernels::thermal::ThermalLaunchCfg;
 
@@ -77,6 +77,21 @@ impl Default for FaceConfig {
     fn default() -> Self {
         Self { kind: FaceType::Periodic, ux: 0.0, uy: 0.0, uz: 0.0, rho: 1.0, temp: 1.0 }
     }
+}
+
+/// Atmospheric boundary layer (ABL) velocity profile applied to the `x0` (`x-`) inlet face (`ABL_INLET`).
+///
+/// - `mode = 0`: disabled.
+/// - `mode = 1`: Log-law `u(z) = (u_* / kappa) * ln((z + z0) / z0)`, `param = z0_cells`.
+/// - `mode = 2`: Power-law `u(z) = u_ref * (z / z_ref)^alpha`, `param = alpha`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AblInletConfig {
+    pub mode: u32,
+    pub u_ref_lat: f32,
+    pub z_ref_cells: f32,
+    pub param: f32,
+    /// Vertical axis index: `1` (`y`) or `2` (`z`).
+    pub axis_v: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +184,9 @@ pub struct StepOutput {
     pub scal: Option<(u32, Vec<f64>, Vec<f64>)>,
     pub chem: Option<(f32, Vec<f64>)>,
     pub forces: Vec<(u16, [f32; 3], [f32; 3], f32)>,
+    /// Spatially-binned per-step heat flux fields emitted as `@@OMP QFIELD <id> <nx> <ny> <nz> <bytes>`
+    /// for objects using `TWALL_FIELD`.
+    pub qfields: Vec<(u16, [u32; 3], Vec<f32>)>,
     pub ibm: Vec<StepIbmReport>,
     pub part: Vec<StepPartReport>,
     pub part_stats: Vec<StepPartStats>,
@@ -189,6 +207,7 @@ pub struct BudgetOutput {
 struct ShellGpuBuffers {
     cells: Handle,
     acc: Handle,
+    tw_cells: Option<Handle>,
     n_cells: u32,
 }
 
@@ -206,6 +225,7 @@ struct ScalarsGpuBuffers {
     tab: Handle,
     tab_len: usize,
     mcell: Handle,
+    d_turb: Option<Handle>,
     cmax_buf: Handle,
     bcells: Option<Handle>,
     bacc: Option<Handle>,
@@ -380,6 +400,7 @@ pub struct LbmEngine {
     step_calls: u64,
     last_max_u: f32,
     faces: [FaceConfig; 6],
+    abl: AblInletConfig,
     face_backup: BTreeMap<u32, FaceCellBackup>,
     host_flags: Vec<u32>,
     host_owner: Vec<u16>,
@@ -542,6 +563,28 @@ impl LbmEngine {
             }
         }
         prof
+    }
+
+    /// Evaluates the configured `ABL_INLET` velocity vector `[u_x(z), 0, 0]` at cell index `nu`
+    /// on the `x0` (`x-`) inlet face (`u_ref_override` replaces `self.abl.u_ref_lat` when set).
+    pub(super) fn abl_velocity_at(&self, nu: usize, u_ref_override: Option<f32>) -> [f32; 3] {
+        let nx = self.cfg.nx as usize;
+        let ny = self.cfg.ny as usize;
+        let cy = (nu / nx) % ny;
+        let cz = nu / (nx * ny);
+        let axis_v = if self.cfg.nz <= 1 { 1usize } else { (self.abl.axis_v as usize).clamp(1, 2) };
+        let coord_v = if axis_v == 2 { cz } else { cy };
+        let bottom_face = 2 * axis_v;
+        let bottom_is_solid = self.face_active(bottom_face)
+            && matches!(self.faces[bottom_face].kind, FaceType::Wall | FaceType::Twall | FaceType::Slip);
+        let z_cells = if bottom_is_solid {
+            ((coord_v as f32) - 0.5_f32).max(0.0_f32)
+        } else {
+            (coord_v as f32) + 0.5_f32
+        };
+        let u_ref = u_ref_override.unwrap_or(self.abl.u_ref_lat);
+        let ux = eval_abl_velocity(self.abl.mode, u_ref, self.abl.z_ref_cells, self.abl.param, z_cells);
+        [ux, 0.0_f32, 0.0_f32]
     }
 
     fn has_moving_thermal_boundary(&self) -> bool {

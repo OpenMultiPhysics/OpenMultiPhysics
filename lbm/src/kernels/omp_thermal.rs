@@ -90,6 +90,111 @@ pub fn comp_shell_step_kernel(
     }
 }
 
+/// Compressible spatially-resolved `TWALL_FIELD` shell heat kernel (7 storage buffers):
+/// sets per-cell `t_buf[cn] = tw_cells[k]`, resyncs total energy `comp_e[cn]`, and accumulates
+/// Kahan-compensated lattice internal energy injection into `acc` (`2 * n_cells` floats).
+#[cube(launch_unchecked)]
+pub fn comp_shell_step_field_kernel(
+    rho: &[f32],
+    u: &[f32],
+    t_buf: &mut [f32],
+    comp_e: &mut [f32],
+    cells: &[u32],
+    tw_cells: &[f32],
+    acc: &mut [f32],
+    gamma: f32,
+    theta0: f32,
+    #[comptime] is_3d: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = t_buf.len();
+    let stride = CUBE_COUNT * comptime!(THERMAL_CELL_WORKGROUP as usize);
+    let inv_gm1 = 1.0_f32 / (gamma - 1.0_f32);
+    let th_min = 0.05_f32 * theta0;
+    let th_max = (60.0_f32 * theta0).min(0.42_f32);
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        let tw = tw_cells[k];
+        let th_w = (tw * theta0).clamp(th_min, th_max);
+        let tw_clamped = th_w / theta0;
+        let r = rho[cn].max(0.02_f32);
+        let ux = u[cn];
+        let uy = u[n_cells_tot + cn];
+        let mut uz = 0.0_f32;
+        if comptime!(is_3d) {
+            uz = u[2usize * n_cells_tot + cn];
+        }
+        let ke = 0.5_f32 * (ux * ux + uy * uy + uz * uz);
+        let e_old = comp_e[cn];
+        let e_target = r * (th_w * inv_gm1 + ke);
+        let q_step = e_target - e_old;
+
+        t_buf[cn] = tw_clamped;
+        comp_e[cn] = e_target;
+
+        let idx_sum = 2usize * k;
+        let idx_comp = idx_sum + 1usize;
+        let sum = acc[idx_sum];
+        let y = q_step - acc[idx_comp];
+        let s = sum + y;
+        acc[idx_comp] = (s - sum) - y;
+        acc[idx_sum] = s;
+
+        k += stride;
+    }
+}
+
+/// Accumulates Kahan-compensated Dirichlet shell heat flux `(Tw[k] - 1) - sum(g_in)` and assigns
+/// spatially varying per-voxel wall temperature `t_buf[c] = tw_cells[k]` (`TWALL_FIELD`).
+#[cube(launch_unchecked)]
+pub fn shell_step_field_kernel(
+    gi: &[f32],
+    t_buf: &mut [f32],
+    cells: &[u32],
+    tw_cells: &[f32],
+    acc: &mut [f32],
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    #[comptime] lattice: u32,
+    #[comptime] parity: bool,
+) {
+    let n_listed = cells.len();
+    let n_cells_tot = t_buf.len();
+    let stride = CUBE_COUNT * comptime!(THERMAL_CELL_WORKGROUP as usize);
+    let q = comptime!(thermal_q(lattice));
+
+    let mut k = ABSOLUTE_POS;
+    while k < n_listed {
+        let cn = cells[k] as usize;
+        let tw = tw_cells[k];
+        let j = thermal_neighbor_indices_linear(cn, nx, ny, nz, lattice);
+
+        let mut t_in_m1 = 0.0_f32;
+        #[unroll]
+        for i in 0usize..q {
+            let src_cell = *Sequence::<usize>::index(&j, comptime!(load_neighbor_idx(i)));
+            let slot = comptime!(esoteric_slot(i, parity));
+            t_in_m1 += gi[src_cell + slot * n_cells_tot];
+        }
+
+        t_buf[cn] = tw;
+        let q_step = (tw - 1.0_f32) - t_in_m1;
+
+        let idx_sum = 2usize * k;
+        let idx_comp = idx_sum + 1usize;
+        let sum = acc[idx_sum];
+        let y = q_step - acc[idx_comp];
+        let s = sum + y;
+        acc[idx_comp] = (s - sum) - y;
+        acc[idx_sum] = s;
+
+        k += stride;
+    }
+}
+
 /// Accumulates Kahan-compensated Dirichlet shell heat flux `(Tw - 1) - sum(g_in)` and assigns
 /// `t_buf[c] = Tw` for fixed-temperature object shell cells (`omp_shell_step`).
 #[cube(launch_unchecked)]
@@ -447,6 +552,92 @@ pub fn launch_comp_shell_step(
             gamma,
             theta0,
             nz > 1,
+        );
+    }
+}
+
+/// Compressible spatially-resolved `TWALL_FIELD` shell heat update over `cells[0..n_cells]`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_comp_shell_step_field(
+    client: &Client,
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    rho: &Handle,
+    u: &Handle,
+    t_buf: &Handle,
+    comp_e: &Handle,
+    cells: &Handle,
+    tw_cells: &Handle,
+    acc: &Handle,
+    n_cells: u32,
+    gamma: f32,
+    theta0: f32,
+) {
+    let n_tot = (nx as usize) * (ny as usize) * (nz as usize);
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = thermal_list_dispatch(n_cells);
+    unsafe {
+        comp_shell_step_field_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(rho.clone(), n_tot),
+            BufferArg::from_raw_parts(u.clone(), 3 * n_tot),
+            BufferArg::from_raw_parts(t_buf.clone(), n_tot),
+            BufferArg::from_raw_parts(comp_e.clone(), n_tot),
+            BufferArg::from_raw_parts(cells.clone(), listed),
+            BufferArg::from_raw_parts(tw_cells.clone(), listed),
+            BufferArg::from_raw_parts(acc.clone(), 2 * listed),
+            gamma,
+            theta0,
+            nz > 1,
+        );
+    }
+}
+
+/// Executes one spatially-resolved thermal shell step (`TWALL_FIELD`) over `cells[0..n_cells]`,
+/// assigning per-voxel wall temperature `t_buf[cells[k]] = tw_cells[k]` and accumulating
+/// Kahan-compensated per-cell heat `(tw_cells[k] - 1) - sum(g_in)` into `acc`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_shell_step_field(
+    client: &Client,
+    cfg: ThermalLaunchCfg,
+    t: u64,
+    gi: &Handle,
+    t_buf: &Handle,
+    cells: &Handle,
+    tw_cells: &Handle,
+    acc: &Handle,
+    n_cells: u32,
+) {
+    let n_tot = cfg.cells();
+    if n_tot == 0 || n_cells == 0 {
+        return;
+    }
+    let q = cfg.q();
+    let lattice = cfg.lattice_code();
+    let parity = (t & 1) != 0;
+    let listed = n_cells as usize;
+    let (cube_count, cube_dim) = thermal_list_dispatch(n_cells);
+    unsafe {
+        shell_step_field_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(gi.clone(), q * n_tot),
+            BufferArg::from_raw_parts(t_buf.clone(), n_tot),
+            BufferArg::from_raw_parts(cells.clone(), listed),
+            BufferArg::from_raw_parts(tw_cells.clone(), listed),
+            BufferArg::from_raw_parts(acc.clone(), 2 * listed),
+            cfg.nx,
+            cfg.ny,
+            cfg.nz,
+            lattice,
+            parity,
         );
     }
 }

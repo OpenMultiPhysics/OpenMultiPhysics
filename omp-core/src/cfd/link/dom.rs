@@ -25,6 +25,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl Dom {
+    #[inline]
+    pub(super) fn n_scalars_sp(&self) -> usize {
+        self.sp.as_ref().map_or(0, |s| s.names.len()) + usize::from(self.age_idx.is_some())
+    }
+
     pub(super) fn to_lat(&self, p: V3) -> V3 {
         let c = scale(sub(p, self.lo), 1.0 / self.dx);
         if self.dim3 { c } else { [c[0], c[1], 0.5] }
@@ -204,7 +209,12 @@ impl Dom {
             && !self.free_surface
             && !self.buoyancy_active
             && self.frozen_flow_after == 0.0
-            && (self.thermal || self.passive || self.sp.is_some() || self.react.is_some() || !self.part_sets.is_empty())
+            && (self.thermal
+                || self.passive
+                || self.sp.is_some()
+                || self.age_idx.is_some()
+                || self.react.is_some()
+                || !self.part_sets.is_empty())
             && self.follow.is_none()
             && !self.part_sets.iter().any(|p| p.coupled)
             && !self.clouds.iter().any(|c| c.two_way)
@@ -332,11 +342,13 @@ impl Dom {
     pub(super) fn apply_pipelined_replies(&mut self, replies: &[Reply]) {
         for r in replies {
             // the size of a thermal shell (the coupling conductance of its wall layer)
-            if let Some(f) = r.first("TWALL") {
-                let id = f.first().and_then(|x| x.parse::<u8>().ok());
-                let nc = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
-                if let Some(o) = self.objs.iter_mut().find(|o| Some(o.id) == id) {
-                    o.shell_cells = nc;
+            for tag in ["TWALL", "TWALL_FIELD"] {
+                if let Some(f) = r.first(tag) {
+                    let id = f.first().and_then(|x| x.parse::<u8>().ok());
+                    let nc = f.get(1).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                    if let Some(o) = self.objs.iter_mut().find(|o| Some(o.id) == id) {
+                        o.shell_cells = nc;
+                    }
                 }
             }
         }
@@ -422,6 +434,7 @@ impl Dom {
         let (vf, dim3) = (self.v_frame, self.dim3);
         let ramp_t = self.ramp_t;
         let mut ibm_cmds: Vec<(String, Vec<f32>)> = vec![];
+        let mut twall_field_cmds: Vec<(String, Vec<f32>)> = vec![];
         let mut pred_vel: Vec<(V3, V3)> = Vec::with_capacity(self.objs.len());
         for o in self.objs.iter_mut() {
             // Save start-of-step power-bond history before updating `o.v`/`o.w`
@@ -726,39 +739,66 @@ impl Dom {
                 }
             }
             if o.heat == HeatMode::Resolved && o.ibm.is_none() {
-                // the lattice wall ramps over the coming call from the present temperature to the one predicted for its end
-                // (linear in time over the call): the function of an unwired body, else the last change of the node
-                // damped by 1/(1 + g·Δt/C), so that a node that relaxes within a step against the fluid is not
-                // over-extrapolated
-                let (tw0, tw1) = match (o.heat_ext, thermal) {
-                    (Some(i), Some(th)) => {
-                        let tw = th.ext_temp(i);
-                        resolved_wall_ramp(
-                            tw,
-                            o.t_prev,
-                            o.cpl_g,
-                            o.cap,
-                            self.step_dt,
-                            o.cpl_dt,
-                            predict_dt.is_some(),
-                        )
+                if let Some(ref cht) = o.cht_field {
+                    // Spatially-resolved 3D FE ↔ LBM wall temperature field (`TWALL_FIELD`).
+                    let mut node_temps = vec![self.t0; cht.node_ids.len()];
+                    let got_mp = cht
+                        .mp_id
+                        .is_some_and(|mp_id| sim.mp_nodes_temp_subset(mp_id, &cht.node_ids, &mut node_temps));
+                    if !got_mp {
+                        let fallback_t = match (o.heat_ext, thermal) {
+                            (Some(i), Some(th)) => th.ext_temp(i),
+                            _ => o.t_wall_fn.eval(t),
+                        };
+                        node_temps.fill(fallback_t);
                     }
-                    (Some(_), None) => {
-                        let tw = if o.t_wall.is_finite() && o.t_wall > 0.0 { o.t_wall } else { self.t0 };
-                        (tw, tw)
+                    let (tlo, thi) = node_temps
+                        .iter()
+                        .copied()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+                    let mean_t = node_temps.iter().sum::<f64>() / (node_temps.len().max(1) as f64);
+                    o.t_prev = mean_t;
+                    o.t_wall = mean_t;
+                    o.tw_ramp = (mean_t, mean_t);
+                    if tlo.is_finite() && thi.is_finite() {
+                        t_sent.push((thi, tlo, o.comp.clone()));
                     }
-                    (None, _) => (o.t_wall_fn.eval(t), o.t_wall_fn.eval(t + self.step_dt)),
-                };
-                o.t_prev = tw0;
-                o.t_wall = tw0;
-                o.tw_ramp = (tw0, tw1);
-                t_sent.push((tw0.max(tw1), tw0.min(tw1), o.comp.clone()));
-                lines.push(format!(
-                    "TWALL {} {:e} {:e}",
-                    o.id,
-                    1.0 + (tw0 - self.t0) / self.t_span,
-                    1.0 + (tw1 - self.t0) / self.t_span
-                ));
+                    twall_field_cmds.push(cht.build_twall_field_cmd(&node_temps, self.t0, self.t_span));
+                } else {
+                    // the lattice wall ramps over the coming call from the present temperature to the one predicted for its end
+                    // (linear in time over the call): the function of an unwired body, else the last change of the node
+                    // damped by 1/(1 + g·Δt/C), so that a node that relaxes within a step against the fluid is not
+                    // over-extrapolated
+                    let (tw0, tw1) = match (o.heat_ext, thermal) {
+                        (Some(i), Some(th)) => {
+                            let tw = th.ext_temp(i);
+                            resolved_wall_ramp(
+                                tw,
+                                o.t_prev,
+                                o.cpl_g,
+                                o.cap,
+                                self.step_dt,
+                                o.cpl_dt,
+                                predict_dt.is_some(),
+                            )
+                        }
+                        (Some(_), None) => {
+                            let tw = if o.t_wall.is_finite() && o.t_wall > 0.0 { o.t_wall } else { self.t0 };
+                            (tw, tw)
+                        }
+                        (None, _) => (o.t_wall_fn.eval(t), o.t_wall_fn.eval(t + self.step_dt)),
+                    };
+                    o.t_prev = tw0;
+                    o.t_wall = tw0;
+                    o.tw_ramp = (tw0, tw1);
+                    t_sent.push((tw0.max(tw1), tw0.min(tw1), o.comp.clone()));
+                    lines.push(format!(
+                        "TWALL {} {:e} {:e}",
+                        o.id,
+                        1.0 + (tw0 - self.t0) / self.t_span,
+                        1.0 + (tw1 - self.t0) / self.t_span
+                    ));
+                }
             }
             // approach-flow samples (the correlation, and the coupling conductance of resolved walls)
             if o.heat != HeatMode::None {
@@ -926,6 +966,9 @@ impl Dom {
             self.t_guard(lo, &format!("the wall temperature of {what}"))?;
         }
         for (l, pay) in ibm_cmds {
+            self.queue_cmd(&l, Some(&pay), T_CMD)?;
+        }
+        for (l, pay) in twall_field_cmds {
             self.queue_cmd(&l, Some(&pay), T_CMD)?;
         }
         for (id, n, pay) in vforces {
@@ -1259,6 +1302,9 @@ impl Dom {
             for v in &ys {
                 line += &format!(" {v:e}");
             }
+            if self.age_idx.is_some() {
+                line += " 0";
+            }
             cmds.push((line, inl.points.clone()));
             let f = inj.f_jet_per_cell;
             let mut pay: Vec<f32> = Vec::with_capacity(6 * npts);
@@ -1311,6 +1357,7 @@ impl Dom {
         // of the last step and the node temperature now, plus what the node gave beyond the earlier predictions
         // (`heat_pending`, booked at the start of the step); unwired bodies: their wall temperature at mid-step
         if carry_t {
+            let n_scalars_sp = self.n_scalars_sp();
             for o in self.objs.iter_mut().filter(|o| o.heat == HeatMode::Corr) {
                 o.q_fluid = 0.0;
                 if nsteps == 0 {
@@ -1342,7 +1389,7 @@ impl Dom {
                     }
                     let npts = pts.len() / 3;
                     let mut line = format!("SOURCE {} {npts} 0 {:e} 1", 30000 + o.id as u32, h_lat);
-                    for _ in 0..self.sp.as_ref().map_or(0, |s| s.names.len()) {
+                    for _ in 0..n_scalars_sp {
                         line += " 0";
                     }
                     cmds.push((line, pts));
@@ -1377,15 +1424,16 @@ impl Dom {
                 for v in &yv {
                     s.push_str(&format!(" {v:e}"));
                 }
+                if self.age_idx.is_some() {
+                    s.push_str(" 0");
+                }
                 s
+            } else if self.age_idx.is_some() {
+                " 0".to_string()
             } else {
                 String::new()
             };
-            let y_zero = if let Some(sp_set) = self.sp.as_ref() {
-                " 0".repeat(sp_set.names.len())
-            } else {
-                String::new()
-            };
+            let y_zero = " 0".repeat(self.n_scalars_sp());
             for sp in self.sprays.iter_mut() {
                 if !sp.two_way {
                     continue;
@@ -1710,6 +1758,11 @@ impl Dom {
                 format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2])
             };
             self.queue_cmd(&cmd, None, T_CMD).map_err(ctx)?;
+            if self.moving_floor {
+                let floor_face = if self.dim3 { "z0" } else { "y0" };
+                self.queue_cmd(&format!("WALL_VEL {floor_face} {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD)
+                    .map_err(ctx)?;
+            }
             self.last_ff = ff;
             ff_changed = true;
         }
@@ -1981,7 +2034,7 @@ impl Dom {
             free_surface: self.free_surface,
             thermal: self.thermal,
             passive: self.passive,
-            has_species: self.sp.is_some(),
+            has_species: self.sp.is_some() || self.age_idx.is_some(),
             has_reactions: self.react.is_some(),
             has_inlets: !self.inlets.is_empty(),
             has_gas_inlets: self.inlets.iter().any(|i| i.gas),
@@ -2065,6 +2118,11 @@ impl Dom {
                 format!("FARFIELD {:e} {:e} {:e}", ff[0], ff[1], ff[2])
             };
             self.queue_cmd(&cmd, None, T_CMD).map_err(ctx)?;
+            if self.moving_floor {
+                let floor_face = if self.dim3 { "z0" } else { "y0" };
+                self.queue_cmd(&format!("WALL_VEL {floor_face} {:e} {:e} {:e}", ff[0], ff[1], ff[2]), None, T_CMD)
+                    .map_err(ctx)?;
+            }
             self.last_ff = ff;
             ff_changed = true;
         }
@@ -2233,7 +2291,7 @@ impl Dom {
         let p_scale = if self.compressible { ps_comp } else { ps };
         // samples
         let mut sampled = vec![[rho, 0.0, 0.0, 0.0, self.t0]; self.samples.len()];
-        let n_sp = self.sp.as_ref().map_or(0, |s| s.names.len());
+        let n_sp = self.n_scalars_sp();
         let mut sampled_y = vec![vec![0.0; n_sp]; self.samples.len()];
         for f in r.all("P") {
             let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(f64::NAN)).collect();
@@ -2332,6 +2390,17 @@ impl Dom {
             let v: Vec<f64> = f.iter().map(|x| x.parse::<f64>().unwrap_or(0.0)).collect();
             if v.len() >= 8 {
                 fmap.insert(v[0] as u8, [v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
+            }
+        }
+        if !r.qfield.is_empty() {
+            let depth_qf = if self.dim3 { 1.0 } else { self.span / dx };
+            for (fields, raw_bytes) in &r.qfield {
+                let Some(oid) = fields.first().and_then(|x| x.parse::<u8>().ok()) else { continue };
+                if let Some(o) = self.objs.iter_mut().find(|o| o.id == oid)
+                    && let Some(cht) = o.cht_field.as_mut()
+                {
+                    let _ = cht.unpack_qfield(raw_bytes, rho, self.cp, self.t_span, dx, depth_qf, dtl);
+                }
             }
         }
         // a voxelized object without a cell of its own inside the box (a slab in a wall layer, or thinner than a cell) has
@@ -3367,6 +3436,11 @@ impl Dom {
                         }
                         None => vec![],
                     };
+                if let Some(a_idx) = self.age_idx
+                    && v.len() >= (7 + a_idx) * np
+                {
+                    frame_extra.push(ExtraPlane { v: plane(6 + a_idx).to_vec() });
+                }
                 if self.free_surface && v.len() >= 7 * np {
                     frame_extra.push(ExtraPlane { v: plane(6).to_vec() });
                 }
@@ -3540,6 +3614,11 @@ impl Dom {
                         }
                         None => vec![],
                     };
+                    if let Some(a_idx) = self.age_idx
+                        && v.len() >= (7 + a_idx) * nv
+                    {
+                        vol_extra.push(QField::new(ch(6 + a_idx)));
+                    }
                     if self.free_surface && v.len() >= 7 * nv {
                         vol_extra.push(QField::new(ch(6)));
                     }

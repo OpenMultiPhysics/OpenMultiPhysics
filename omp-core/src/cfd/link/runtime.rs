@@ -1,3 +1,4 @@
+use super::cht_field;
 use super::coupling_math::{DomainAsyncEligibility, cfd_async_pipeline_diagnostic, rotor_performance};
 use super::helpers::fmt;
 use super::{
@@ -150,7 +151,7 @@ impl CfdRt {
                 put(&d.comp, "coupling residual", "-", d.cpl_res);
             }
             // transported scalars: what leaves through the far-field faces (net, out of the box positive)
-            let n_sp = d.sp.as_ref().map_or(0, |s| s.names.len());
+            let n_sp_total = d.n_scalars_sp();
             if let Some(sp) = d.sp.as_ref() {
                 for (k, nm) in sp.names.iter().enumerate() {
                     put(
@@ -162,9 +163,9 @@ impl CfdRt {
                 }
             }
             if d.passive {
-                put(&d.comp, "heat flow out of the box", "W", d.sc_out.get(n_sp).copied().unwrap_or(0.0));
+                put(&d.comp, "heat flow out of the box", "W", d.sc_out.get(n_sp_total).copied().unwrap_or(0.0));
             }
-            if n_sp > 0 || d.passive {
+            if n_sp_total > 0 || d.passive {
                 put(&d.comp, "scalar substeps per LBM step", "-", d.sc_sub);
             }
             // reactions in the flow: heat release, fuel burned and its conversion (burned / fed through the far-field
@@ -456,6 +457,10 @@ impl CfdRt {
                         }
                         put(&p.comp, "mixture molar mass", "kg/kmol", mm as f64);
                     }
+                }
+                if let Some(a_idx) = d.age_idx {
+                    let age = d.sampled_y.get(p.idx).and_then(|y| y.get(a_idx)).copied().unwrap_or(0.0);
+                    put(&p.comp, "age of air", "s", age);
                 }
                 if p.reference.is_some() {
                     put(&p.comp, "pressure difference", "Pa", p.diff[0]);
@@ -1333,6 +1338,59 @@ impl CfdRt {
             }
         }
         v
+    }
+
+    /// Attaches a spatially-resolved 3D FE ↔ LBM conjugate heat transfer coupler (`TWALL_FIELD` /
+    /// `@@OMP QFIELD`) to the voxelized `HeatMode::Resolved` body named `body_comp`.
+    ///
+    /// Once attached, every subsequent `place_inner` step queries nodal temperatures from
+    /// `mp_id` (via `Sim::mp_nodes_temp_subset`, falling back to the wired thermal node / wall
+    /// temperature function if `mp_id` is `None`), interpolates them onto a compact 3D grid in
+    /// lattice coordinates, and pushes `TWALL_FIELD`; each `finish_step` decodes `@@OMP QFIELD`
+    /// into conservative nodal heat powers `last_q_nodes_w` [W] and heat fluxes `last_q_flux_w_m2`
+    /// [W/m²].
+    pub fn attach_cht_field(
+        &mut self,
+        body_comp: &str,
+        mp_id: Option<i32>,
+        node_ids: Vec<i32>,
+        node_pos_world: Vec<V3>,
+        node_area: Vec<f64>,
+        max_bins_per_axis: u32,
+    ) -> Result<(), String> {
+        for d in &mut self.domains {
+            let (dom_lo, dom_dx) = (d.lo, d.dx);
+            if let Some(o) = d.objs.iter_mut().find(|o| o.comp == body_comp) {
+                if o.heat != HeatMode::Resolved || o.ibm.is_some() {
+                    return Err(format!(
+                        "{body_comp}: spatially-resolved TWALL_FIELD coupling requires voxelized HeatMode::Resolved"
+                    ));
+                }
+                let coupler = cht_field::ChtFieldCoupler::from_surface_nodes(
+                    o.id,
+                    mp_id,
+                    node_ids,
+                    node_pos_world,
+                    node_area,
+                    dom_lo,
+                    dom_dx,
+                    max_bins_per_axis,
+                )?;
+                o.cht_field = Some(coupler);
+                return Ok(());
+            }
+        }
+        Err(format!("CFD body '{body_comp}' not found"))
+    }
+
+    /// Returns the spatially-resolved CHT field coupler (with latest decoded per-bin power,
+    /// conservative nodal powers [W], and local convective heat fluxes [W/m²]) for `body_comp`.
+    pub fn cht_field(&self, body_comp: &str) -> Option<&cht_field::ChtFieldCoupler> {
+        self.domains
+            .iter()
+            .flat_map(|d| d.objs.iter())
+            .find(|o| o.comp == body_comp)
+            .and_then(|o| o.cht_field.as_ref())
     }
 }
 

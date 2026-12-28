@@ -229,7 +229,6 @@ jobs:
           AT_HEAD="$(git tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1)"
           if [ -n "${RELEASE_VERSION_OVERRIDE:-}" ]; then
             EFF_VER="${RELEASE_VERSION_OVERRIDE#v}"
-            echo "OMP_VERSION=${EFF_VER}" >> "$GITHUB_ENV"
           elif [ "${GITHUB_REF:-}" = "refs/tags/rolling" ]; then
             EFF_VER="${LATEST:+${LATEST#v}-rolling}"
             EFF_VER="${EFF_VER:-$CRATE_VER}"
@@ -242,6 +241,10 @@ jobs:
           else
             EFF_VER="$CRATE_VER"
           fi
+          # Always export OMP_VERSION so omp-core/build.rs never watches .git/HEAD or .git/refs/tags
+          # (which have fresh mtimes on every CI checkout) and pre-tag workflow_dispatch runs share
+          # identical Cargo fingerprints with the subsequent v* tag push.
+          echo "OMP_VERSION=${EFF_VER}" >> "$GITHUB_ENV"
           SHORT_SHA=""
           case "$EFF_VER" in *-rolling) SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo local)" ;; esac
           CHRONO_SHA="$(git rev-parse HEAD:chrono 2>/dev/null || echo unknown)"
@@ -305,6 +308,14 @@ jobs:
               omp-core omp-env mpm vbd omp-ipc omp-sparse-accel omp-demos omp-render omp-ui omp cad wbm pyomp \
               | awk -F'\t' '$2 !~ /(^|\/)tests\// && $2 !~ /\.md$/ && $2 !~ /^omp\/src\/bin\//'
           } | hash_stdin)"
+          # Scoped hash for the C++ bridge build directory (target/dist/bridge) so unrelated Rust edits
+          # reuse the compiled C++ bridge directly without recompiling all 14 bridge translation units.
+          BRIDGE_HASH="$({
+            echo "profile=${OMP_PROFILE}"
+            echo "chrono=${CHRONO_SHA}"
+            git ls-tree -r HEAD -- omp/bridge scripts/fetch_cantera.sh scripts/fetch_occt_windows.sh \
+              | awk -F'\t' '$2 !~ /\.md$/'
+          } | hash_stdin)"
           COMPILE_HASH="$({
             echo "bins=${BINS_HASH}"
             echo "gpu=${GPU_HASH}"
@@ -325,6 +336,7 @@ jobs:
               scripts/fetch_occt_windows.sh scripts/bridge_dir.sh scripts/web_licenses.sh
           } | hash_stdin)"
           echo "chrono_sha=${CHRONO_SHA}" >> "$GITHUB_OUTPUT"
+          echo "bridge_hash=${BRIDGE_HASH}" >> "$GITHUB_OUTPUT"
           echo "gpu_hash=${GPU_HASH}" >> "$GITHUB_OUTPUT"
           echo "web_hash=${WEB_HASH}" >> "$GITHUB_OUTPUT"
           echo "fmu_hash=${FMU_HASH}" >> "$GITHUB_OUTPUT"
@@ -335,6 +347,7 @@ jobs:
           echo "effective version: ${EFF_VER}${SHORT_SHA:+ ($SHORT_SHA)}"
           echo "rust toolchain: ${RUST_TOOLCHAIN}"
           echo "chrono sha:     ${CHRONO_SHA}"
+          echo "bridge hash:    ${BRIDGE_HASH}"
           echo "gpu hash:       ${GPU_HASH}"
           echo "web hash:       ${WEB_HASH}"
           echo "fmu hash:       ${FMU_HASH}"
@@ -408,12 +421,21 @@ jobs:
           key: pyomp-wheel-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.pyomp_hash }}
 
       - name: Artifact cache status
+        id: cache-status
         run: |
+          NEED_RUST=false
           if [ "${{ steps.prebuilt-cache.outputs.cache-hit }}" = "true" ]; then
             echo "::notice::Reusing cached package and pyomp wheel (prebuilt-v1) for ${{ matrix.name }}; skipping compile & package steps"
             ls -la dist dist/wheels 2>/dev/null || true
           else
-            echo "Per-step build caches for ${{ matrix.name }}:"
+            if [ "${{ steps.omp-bins-cache.outputs.cache-hit }}" != "true" ] \
+               || [ "${{ steps.omp-fmu-cache.outputs.cache-hit }}" != "true" ] \
+               || [ "${{ steps.omp-gpu-cache.outputs.cache-hit }}" != "true" ] \
+               || [ "${{ steps.pyomp-wheel-cache.outputs.cache-hit }}" != "true" ] \
+               || ( [ "$RUNNER_OS" = "Linux" ] && [ -f web/index.html ] && [ "${{ steps.omp-web-cache.outputs.cache-hit }}" != "true" ] ); then
+              NEED_RUST=true
+            fi
+            echo "Per-step build caches for ${{ matrix.name }} (need_rust_build=${NEED_RUST}):"
             echo "  omp-bins:    ${{ steps.omp-bins-cache.outputs.cache-hit || 'miss' }}"
             echo "  omp-fmu:     ${{ steps.omp-fmu-cache.outputs.cache-hit || 'miss' }}"
             echo "  omp-gpu:     ${{ steps.omp-gpu-cache.outputs.cache-hit || 'miss' }}"
@@ -423,6 +445,7 @@ jobs:
               ls -la target/dist target/dist/bridge 2>/dev/null || true
             fi
           fi
+          echo "need_rust_build=${NEED_RUST}" >> "$GITHUB_OUTPUT"
 
       # Shallow checkout of only the required submodules: solidcraft (Rust path dependency) and chrono (git ref
       # metadata in omp-core/build.rs and license fallback). The cantera submodule is skipped because prebuilt
@@ -732,8 +755,9 @@ jobs:
         with:
           toolchain: ${{ steps.src-hash.outputs.rust_toolchain }}
 
+      # Skip rust-cache entirely when all compiled Rust artifacts hit cache (saves 20-90s on packaging-only runs).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.prebuilt-cache.outputs.cache-hit != 'true'
+        if: steps.cache-status.outputs.need_rust_build == 'true'
         with:
           key: ${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}
           cache-provider: ${{ matrix.self_hosted && 'github' || 'warpbuild' }}
@@ -742,10 +766,10 @@ jobs:
           cache-targets: "true"
 
       # Fallback Cargo target/dist cache checkpointed immediately after `Build omp (dist)`:
-      # restores compiled deps/build/fingerprints when Swatinem/rust-cache missed or failed to save (e.g. Windows
-      # Path Validation Error or a cancelled/timed-out earlier run) without double-downloading when already populated.
+      # restores compiled deps/build/fingerprints + .ci-mtimes.tsv when Swatinem/rust-cache missed or failed to save
+      # (e.g. Windows Path Validation Error or a cancelled/timed-out earlier run) without double-downloading when already populated.
       - name: Check Cargo dist target cache
-        if: '!matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != ''true'' && (steps.omp-bins-cache.outputs.cache-hit != ''true'' || steps.omp-fmu-cache.outputs.cache-hit != ''true'' || steps.omp-gpu-cache.outputs.cache-hit != ''true'' || steps.pyomp-wheel-cache.outputs.cache-hit != ''true'')'
+        if: '!matrix.self_hosted && steps.cache-status.outputs.need_rust_build == ''true'''
         id: check-dist-target
         timeout-minutes: 2
         run: |
@@ -766,10 +790,72 @@ jobs:
             target/dist/deps
             target/dist/build
             target/dist/.fingerprint
-          key: omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ steps.src-hash.outputs.bins_hash }}
+            target/.ci-mtimes.tsv
+          key: omp-dist-target-v2-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ steps.src-hash.outputs.bins_hash }}
           restore-keys: |
-            omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-
-            omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-
+            omp-dist-target-v2-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-
+            omp-dist-target-v2-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-
+
+      # Reuse the compiled C++ bridge (target/dist/bridge) directly when omp-bins missed so Rust-only edits
+      # skip recompiling all 14 C++ bridge translation units.
+      - name: Restore C++ bridge cache
+        if: '!matrix.self_hosted && steps.cache-status.outputs.need_rust_build == ''true'' && steps.omp-bins-cache.outputs.cache-hit != ''true'''
+        id: omp-bridge-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: target/dist/bridge
+          key: omp-bridge-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.bridge_hash }}
+          restore-keys: |
+            omp-bridge-v1-${{ matrix.name }}-
+
+      # ---- sccache: content-addressed compiler cache for Rust crates (.rlib) and C++ bridge (.o/.obj) ----
+      # Works with incremental=false and lto="thin": immune to mtime changes and Cargo.lock bumps, and shares
+      # compiled crates across omp, omp-fmu, omp-gpu, omp-web, and pyomp. Stored in WarpBuilds/cache.
+      - name: Install sccache
+        if: steps.cache-status.outputs.need_rust_build == 'true'
+        timeout-minutes: 10
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: sccache
+
+      - name: Restore sccache cache
+        if: '!matrix.self_hosted && steps.cache-status.outputs.need_rust_build == ''true'''
+        id: sccache-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ steps.src-hash.outputs.compile_hash }}
+          restore-keys: |
+            sccache-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-
+
+      - name: Configure sccache
+        id: configure-sccache
+        if: steps.cache-status.outputs.need_rust_build == 'true'
+        timeout-minutes: 5
+        run: |
+          if [ "${{ matrix.self_hosted }}" = "true" ]; then
+            SC_DIR="$HOME/.cache/omp-sccache"
+          else
+            SC_DIR="$RUNNER_TEMP/sccache"
+          fi
+          mkdir -p "$SC_DIR"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            SC_DIR_NATIVE="$(cygpath -w "$SC_DIR")"
+          else
+            SC_DIR_NATIVE="$SC_DIR"
+          fi
+          {
+            echo "SCCACHE_DIR=$SC_DIR_NATIVE"
+            echo "SCCACHE_CACHE_SIZE=5G"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+            echo "CARGO_INCREMENTAL=0"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+          } >> "$GITHUB_ENV"
+          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE=5G SCCACHE_IDLE_TIMEOUT=0 sccache --version
+          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE=5G SCCACHE_IDLE_TIMEOUT=0 sccache --start-server || true
+          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE=5G SCCACHE_IDLE_TIMEOUT=0 sccache --zero-stats || true
 
       # ---- Project Chrono: prebuilt release package only (no build from source) --------------------
       - name: Restore prebuilt Chrono cache
@@ -972,6 +1058,19 @@ jobs:
         with:
           tool: trunk@0.21.14
 
+      # Restore deterministic mtimes for unchanged git-tracked files (root repo + solidcraft + chrono HEAD + omp/bridge)
+      # so Cargo's .fingerprint and CMake/Ninja treat untouched crates/files as fresh after cache restore, while any
+      # changed or added file is bumped to `now` (guaranteeing zero stale builds).
+      - name: Restore deterministic source mtimes
+        if: steps.cache-status.outputs.need_rust_build == 'true'
+        timeout-minutes: 5
+        run: |
+          python scripts/restore_git_mtimes.py \
+            --state target/.ci-mtimes.tsv \
+            --submodules solidcraft \
+            --git-head-submodules chrono \
+            --dirs omp/bridge
+
       # ---- OpenMultiPhysics (multi-call shared binaries + slim FMU build) ----------------------------
       # Multi-call packaging builds 1 binary on Linux/macOS (`omp`, symlinked as omp-cli/mcp/server/stream/worker)
       # and 1 core binary + 2 tiny zero-dep shims on Windows (`omp-cli.exe` console+GUI core + `omp-gui-shim.exe`
@@ -999,7 +1098,8 @@ jobs:
             target/dist/deps
             target/dist/build
             target/dist/.fingerprint
-          key: omp-dist-target-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ steps.src-hash.outputs.bins_hash }}
+            target/.ci-mtimes.tsv
+          key: omp-dist-target-v2-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ hashFiles('Cargo.lock') }}-${{ steps.src-hash.outputs.bins_hash }}
 
       - name: Upload cargo build timings
         if: always() && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.omp-bins-cache.outputs.cache-hit != 'true'
@@ -1042,6 +1142,14 @@ jobs:
             [ -f "$BRIDGE/omp_cantera_check.log" ] && tail -c 6000 "$BRIDGE/omp_cantera_check.log"
             exit 1
           fi
+
+      # Save verified C++ bridge under its own content key so Rust-only edits reuse it immediately.
+      - name: Save C++ bridge cache
+        if: '!matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != ''true'' && steps.omp-bins-cache.outputs.cache-hit != ''true'' && steps.omp-bridge-cache.outputs.cache-hit != ''true'''
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: target/dist/bridge
+          key: omp-bridge-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.bridge_hash }}
 
       # Save omp core binaries and verified C++ bridge (in-place at target/dist/bridge so CMakeCache.txt paths match).
       - name: Save omp core binaries cache
@@ -1216,6 +1324,22 @@ jobs:
         with:
           path: target/wheels
           key: pyomp-wheel-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.pyomp_hash }}
+
+      # Print sccache hit-rate stats, stop the daemon cleanly (releasing file locks on Windows), and save the
+      # updated sccache directory even if an earlier compile step failed so completed crates are never lost.
+      - name: Show sccache stats and stop server
+        if: (success() || failure()) && steps.configure-sccache.outcome == 'success'
+        timeout-minutes: 2
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Save sccache cache
+        if: '(success() || failure()) && !matrix.self_hosted && steps.configure-sccache.outcome == ''success'' && steps.sccache-cache.outputs.cache-hit != ''true'''
+        uses: WarpBuilds/cache/save@v2
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-v1-${{ matrix.name }}-${{ steps.src-hash.outputs.rust_toolchain }}-${{ steps.src-hash.outputs.compile_hash }}
 
       # ---- macOS Developer ID signing & App Store Connect notarization credentials (optional) ----
       # When APPLE_DEVELOPER_ID_CERT_P12_BASE64 + APPLE_DEVELOPER_ID_CERT_PASSWORD are set, imports the

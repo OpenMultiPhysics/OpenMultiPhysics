@@ -308,6 +308,11 @@ mod tests {
     use super::*;
     use omp::geom::GeomDim;
     use omp::library::{Dim, Domain};
+    use omp_ui::theme::{
+        bar_dim_for, bar_fill_for, bar_ink_for, bubble_fill, contrast_ratio, geom_open_curve, hover_fill_for,
+        ink_secondary_for, page_fill_for, panel_alt_fill_for, panel_fill_for, visuals, visuals_for, vp_bg_for,
+        well_fill_for,
+    };
 
     fn assert_aa_text(name: &str, fg: Color32, bg: Color32) {
         let r = contrast_ratio(fg, bg);

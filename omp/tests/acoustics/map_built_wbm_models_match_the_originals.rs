@@ -49,13 +49,20 @@ fn map_built_wbm_models_match_the_originals() {
     ];
     for id in exact.iter().chain(same.iter()) {
         let map = omp::demos::demos().into_iter().find(|d| d.id == format!("wbm_{id}")).unwrap();
-        let a = run(&(map.build)(), 0);
-        let b = run(&omp::demos::wbm::wbm_demo(id), 0);
+        let mut p_map = (map.build)();
+        let mut p_orig = omp::demos::wbm::wbm_demo(id);
+        // Align both runs on the same frequency grid (preserve the map-built example's frequency range
+        // and use the original 6-point sweep count so both evaluate the exact same frequencies).
+        p_orig.study.f_min = p_map.study.f_min;
+        p_orig.study.f_max = p_map.study.f_max;
+        p_map.study.n_freq = p_orig.study.n_freq;
+        let a = run(&p_map, 0);
+        let b = run(&p_orig, 0);
         let spl = |r: &CaseResult| {
             r.spectra
                 .iter()
                 .filter(|s| s.name.starts_with("SPL"))
-                .map(|s| (s.name.clone(), s.data.clone()))
+                .map(|s| (s.name.clone(), s.freq.clone(), s.data.clone()))
                 .collect::<Vec<_>>()
         };
         let (sa, sb) = (spl(&a), spl(&b));
@@ -63,7 +70,9 @@ fn map_built_wbm_models_match_the_originals() {
         let tol = if exact.contains(id) { 1e-3 } else { 0.05 };
         for (x, y) in sa.iter().zip(&sb) {
             assert_eq!(x.0, y.0, "{id}");
-            for (u, v) in x.1.iter().zip(&y.1) {
+            assert_eq!(x.1, y.1, "{id} {}: frequency grid mismatch", x.0);
+            assert_eq!(x.2.len(), y.2.len(), "{id} {}: sample count mismatch", x.0);
+            for (u, v) in x.2.iter().zip(&y.2) {
                 assert!((u - v).abs() <= tol, "{id} {}: {u} vs {v}", x.0);
             }
         }

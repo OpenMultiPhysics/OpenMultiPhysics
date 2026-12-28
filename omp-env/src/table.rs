@@ -184,6 +184,7 @@ pub const VARS: &[Var] = &[
     v("OMP_RESULT_SPILL_MB", Scope::Run, Kind::Int, "data", "result store: spill to disk above this size in MB (0 disables; ignored when not a whole number)").default("automatic: 25% of the free RAM, between 512 MB and 2 GB").manual(),
     v("OMP_ROM_DIR", Scope::Run, Kind::Path, "data", "folder of reduced-order models").manual(),
     v("OMP_RUN_CFD", Scope::Test, Kind::Flag, "test", "test tier: also run CFD examples; the demos test accepts 1, true, yes, on, the perturbation test only 1"),
+    v("OMP_SAVE_TEST_MODELS", Scope::Test, Kind::Path, "test", "folder where integration tests save their models instead of running them (set by scripts/update_test_models.sh)"),
     v("OMP_SCENE_BASELINE", Scope::Run, Kind::Path, "gui-dev", "GUI: write scene baseline images to this folder and exit (automation)"),
     v("OMP_SCENE_BASELINE_MAG", Scope::Run, Kind::Path, "gui-dev", "scene baseline: magnetics cache file to render instead of the scene set"),
     v("OMP_SCENE_BASELINE_ONLY", Scope::Run, Kind::Str, "gui-dev", "scene baseline: only these scenes, separated by commas"),

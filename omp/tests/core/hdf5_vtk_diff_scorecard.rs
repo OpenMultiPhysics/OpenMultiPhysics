@@ -4,9 +4,9 @@
 //!    signature (`\x89HDF\r\n\x1a\n`) on both outputs and lossless project, channel, time, frame,
 //!    and visual round-trip via `omp::run::load_file_full`.
 //! 2. **`.vtu` export → `fe::io::read_volume_mesh` round-trip**: exports the `csg_bracket`
-//!    unstructured surface grid (triangles) to ASCII `.vtu` and parses it back, checking non-empty
-//!    nodes, exact triangle cell count match, and physical bounding box of the bracket
-//!    ($x \in [0, 0.2]\text{ m}$, $y \in [-0.04, 0.04]\text{ m}$, $z \in [0, 0.16]\text{ m}$).
+//!    unstructured FE grid (`Tet10` volume cells) to ASCII `.vtu` and parses it back, checking
+//!    non-empty nodes, exact cell count match, boundary triangles, and physical bounding box of the
+//!    bracket ($x \in [0, 0.2]\text{ m}$, $y \in [-0.04, 0.04]\text{ m}$, $z \in [0, 0.16]\text{ m}$).
 //! 3. **`omp::diff::diff_targets` regression check**: identical `.ompr` gives 0 regressions and an
 //!    empty diff; perturbing `Support1 | reaction |F|` by $+10\%$ (well above default `rel_tol = 1e-3`)
 //!    produces `regression_count() > 0`.
@@ -98,8 +98,8 @@ fn hdf5_ompr_vtkhdf_vtu_and_diff_roundtrip() {
         .expect("read_volume_mesh on exported .vtu");
     assert!(!imported.nodes.is_empty(), "imported VTU mesh has no nodes");
     assert!(
-        matches!(imported.shape, ElemShape::Tet4 | ElemShape::Tri3),
-        "exported FE grid should import as Tet4 volume or Tri3 surface cells, got {:?}",
+        matches!(imported.shape, ElemShape::Tet4 | ElemShape::Tet10 | ElemShape::Tri3),
+        "exported FE grid should import as Tet4/Tet10 volume or Tri3 surface cells, got {:?}",
         imported.shape
     );
     assert_eq!(

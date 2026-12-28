@@ -432,7 +432,7 @@ fn pulsating_cyl() -> Model {
 fn car2d() -> Model {
     let mut m = base(
         "2D car-like cavity",
-        "The 2D car-like cavity of Pluymers 2006, §4.3 (fig. 4.1): air-filled, excited by a 1 m/s normal velocity \
+        "The 2D car-like cavity of Pluymers 2006, §4.3 (fig. 4.1): air-filled, excited by a 1 mm/s normal velocity \
          on the fire wall (left vertical wall), with an absorbing roof (Z = 441 − 1241j Pa·s/m). The \
          non-convex cavity is partitioned automatically into convex subdomains. The probe p1 corresponds \
          to the driver's ear.",
@@ -447,7 +447,7 @@ fn car2d() -> Model {
         Bc::Rigid,                   // rear window
         z,                           // roof
         Bc::Rigid,                   // windscreen
-        Bc::Velocity { vn: c(1.0) }, // fire wall
+        Bc::Velocity { vn: c(0.001) }, // fire wall
     ];
     m.subdomains =
         build2d::auto_partition(&Region2 { outer: Some(Poly2 { pts, bcs }), holes: vec![], circle: None }).unwrap();

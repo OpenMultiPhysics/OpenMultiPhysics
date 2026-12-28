@@ -153,12 +153,10 @@ impl TriMesh {
         for k in 0..3 {
             let e = ek(t[k], t[(k + 1) % 3]);
             let l = d2(self.v[e.0 as usize], self.v[e.1 as usize]);
-            // Strict total order guarantees Rivara longest-edge propagation terminates.
-            if l != best.0 {
-                if l > best.0 {
-                    best = (l, e);
-                }
-            } else if e > best.1 {
+            // Break ties within 1e-9 relative tolerance by vertex id so congruent lattice edges
+            // refine symmetrically instead of following IEEE-754 rounding noise; `refine_edge`
+            // breaks any non-transitive cycle via `!stack.contains(&l)`.
+            if l > best.0 * (1.0 + 1e-9) || ((l - best.0).abs() <= best.0 * 1e-9 && e > best.1) {
                 best = (l, e);
             }
         }
@@ -722,89 +720,10 @@ fn smooth(verts: &mut [V2], tris: &[[u32; 3]], region: &Region) {
                     .fold([0.0, 0.0], |a, w| [a[0] + verts[*w as usize][0] / n, a[1] + verts[*w as usize][1] / n])
             };
             let q0 = star_q(verts, v);
-            let h = hl(verts, v);
-            let mut accepted = false;
-            for alpha in [1.0, 0.5, 0.25] {
-                let cand = if alpha == 1.0 {
-                    target
-                } else {
-                    let raw = [x0[0] + alpha * (target[0] - x0[0]), x0[1] + alpha * (target[1] - x0[1])];
-                    if let Some(pv) = on.get(&v) {
-                        let Some(x) = region.project_patches(pv, raw, h) else { continue };
-                        if region.sdf(x).abs() > 1e-6 * h || bpatches(region, x, h).len() != 1 {
-                            continue;
-                        }
-                        x
-                    } else {
-                        raw
-                    }
-                };
-                verts[v as usize] = cand;
-                if star_q(verts, v) > q0 {
-                    accepted = true;
-                    break;
-                }
-            }
-            if !accepted {
+            verts[v as usize] = target;
+            if star_q(verts, v) <= q0 {
                 verts[v as usize] = x0;
             }
-        }
-    }
-    // Optimization-based local search for poorly shaped triangles near holes and corners.
-    for _round in 0..3 {
-        let mut improved = 0usize;
-        for &v in &ids {
-            let q0 = star_q(verts, v);
-            if q0 >= 0.35 {
-                continue;
-            }
-            let x0 = verts[v as usize];
-            let h = hl(verts, v);
-            let dirs: Vec<V2> = if let Some(pv) = on.get(&v) {
-                if pv.len() != 1 {
-                    continue;
-                }
-                let n = region.patch_normal(pv[0] as usize, x0, 1e-7 * h);
-                vec![[-n[1], n[0]]]
-            } else {
-                vec![[1.0, 0.0], [0.0, 1.0]]
-            };
-            let mut best = (q0, x0);
-            for frac in [0.15, 0.075, 0.03] {
-                let step = frac * h;
-                for &dir in &dirs {
-                    for sg in [-1.0, 1.0] {
-                        let raw = [x0[0] + sg * step * dir[0], x0[1] + sg * step * dir[1]];
-                        let cand = if let Some(pv) = on.get(&v) {
-                            let Some(x) = region.project_patches(pv, raw, h) else { continue };
-                            if region.sdf(x).abs() > 1e-6 * h
-                                || d2(x, x0) > 0.4 * h
-                                || bpatches(region, x, h).len() != 1
-                            {
-                                continue;
-                            }
-                            x
-                        } else {
-                            raw
-                        };
-                        verts[v as usize] = cand;
-                        let q = star_q(verts, v);
-                        if q > best.0 {
-                            best = (q, cand);
-                        }
-                    }
-                }
-                if best.0 > q0 {
-                    break;
-                }
-            }
-            verts[v as usize] = best.1;
-            if best.0 > q0 {
-                improved += 1;
-            }
-        }
-        if improved == 0 {
-            break;
         }
     }
 }
@@ -1619,7 +1538,7 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
                     continue;
                 }
                 let cos_ang = (d0[0] * d1[0] + d0[1] * d1[1]) / (l0 * l1);
-                if cos_ang > -0.86 {
+                if cos_ang > -0.92 {
                     continue;
                 }
                 let c = [(p_prev[0] + p_next[0]) * 0.5, (p_prev[1] + p_next[1]) * 0.5];
@@ -1653,24 +1572,8 @@ pub(crate) fn smooth_multiregion_2d_with_pins<S: SdfEval<V2>>(
                 continue;
             };
             let q0 = star_q(verts, v);
-            let h = hl(verts, v);
-            let mut accepted = false;
-            for alpha in [1.0, 0.5, 0.25] {
-                let cand = if alpha == 1.0 {
-                    target
-                } else {
-                    [x0[0] + alpha * (target[0] - x0[0]), x0[1] + alpha * (target[1] - x0[1])]
-                };
-                if rv.len() == 2 && dom.interface_fn(rv[0], rv[1], cand).abs() > 1e-4 * h {
-                    continue;
-                }
-                verts[vu] = cand;
-                if star_q(verts, v) > q0 {
-                    accepted = true;
-                    break;
-                }
-            }
-            if !accepted {
+            verts[vu] = target;
+            if star_q(verts, v) <= q0 {
                 verts[vu] = x0;
             }
         }

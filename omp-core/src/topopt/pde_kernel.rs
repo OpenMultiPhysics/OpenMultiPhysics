@@ -1910,13 +1910,17 @@ fn heaviside_beta_at(iter: usize, max_iter: usize, beta_max: f64) -> f64 {
     if beta_max <= 1.0 {
         return beta_max;
     }
-    let start = 10.min((max_iter / 4).max(3));
+    let start = if max_iter >= 60 {
+        (max_iter / 3).clamp(15, 45)
+    } else {
+        10.min((max_iter / 4).max(3))
+    };
     if iter < start {
         return 1.0;
     }
     let n_doublings = (beta_max.log2().ceil() as usize).max(1);
     let avail = max_iter.saturating_sub(start + 6).max(n_doublings);
-    let step = (avail / n_doublings).clamp(5, 14);
+    let step = (avail / n_doublings).clamp(5, 35);
     let k = ((iter - start) / step + 1).min(20) as i32;
     (1.0 * 2.0_f64.powi(k)).min(beta_max)
 }
@@ -2451,7 +2455,8 @@ pub fn solve_topopt_with_config(p: &TopOptProblem, cfg: &TopOptConfig) -> Result
         };
 
         let (move_eff, oc_exp) = if beta > 1.0 {
-            ((p.move_limit / (1.0 + 0.12 * (beta - 1.0))).max(0.04), (0.5 / (1.0 + 0.08 * (beta - 1.0))).max(0.25))
+            let floor = p.move_limit.min(0.02);
+            ((p.move_limit / (1.0 + 0.12 * (beta - 1.0))).max(floor), (0.5 / (1.0 + 0.08 * (beta - 1.0))).max(0.25))
         } else {
             (p.move_limit, 0.5)
         };

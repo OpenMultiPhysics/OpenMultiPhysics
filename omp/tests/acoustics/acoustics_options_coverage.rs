@@ -1606,9 +1606,12 @@ mod merged_options_wbm {
                 .into_iter()
                 .find(|d| d.id == format!("wbm_{id}"))
                 .unwrap_or_else(|| panic!("{title}: no component-built twin wbm_{id}"));
+            let mut ep = example_project(id, title, 3);
             let mut tp = (twin.build)();
+            ep.study.f_min = tp.study.f_min;
+            ep.study.f_max = tp.study.f_max;
             tp.study.n_freq = 3;
-            let (ra, rb) = (run(&example_project(id, title, 3), 0), run(&tp, 0));
+            let (ra, rb) = (run(&ep, 0), run(&tp, 0));
             let (sa, sb) = (spl_spectra(&ra), spl_spectra(&rb));
             assert!(!sa.is_empty(), "{title}: no SPL spectra");
             assert_eq!(sa.len(), sb.len(), "{title}: number of microphones");

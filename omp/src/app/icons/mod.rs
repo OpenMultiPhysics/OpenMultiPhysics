@@ -41,6 +41,7 @@ pub fn physics(p: omp::library::Physics) -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omp_ui::icons::{comp_mech, comp_phys, draw, pen, with_ops};
     use pen::{Op, Pen};
 
     fn check_bounds_and_non_degenerate(name: &str, ops: &[Op]) {

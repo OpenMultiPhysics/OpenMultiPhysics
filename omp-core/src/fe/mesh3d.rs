@@ -73,8 +73,8 @@ pub fn mesh(part: &FePart, p: &MeshParams) -> Result<Mesh, String> {
 }
 
 fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> {
-    let build = |p: &MeshParams, sources: &[(V3, f64)]| -> Result<Mesh, String> {
-        let mut m = if hex { hex_mesh(solid, p)? } else { tet_mesh_with_sources(solid, p, sources)? };
+    let build = |p: &MeshParams| -> Result<Mesh, String> {
+        let mut m = if hex { hex_mesh(solid, p)? } else { tet_mesh(solid, p)? };
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
@@ -91,14 +91,14 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
     };
     // A boundary that is too coarse for the geometry (small holes, thin walls, sharp curvature)
     // leaves surface nodes off the true surface: a jagged, spiky boundary. Tetrahedral meshes are
-    // then refined towards the offending spots first (avoiding 8x refinement across flat faces),
-    // falling back to global minimum-size halving when the entire boundary is coarse.
+    // then refined towards the boundary automatically (minimum size halved, up to three times,
+    // within an element budget); what remains jagged is reported with a suggested size.
     let mut pp = *p;
-    let mut m = build(&pp, &[])?;
+    let mut m = build(&pp)?;
     if super::cancelled() {
         return Err(super::CANCELLED.into());
     }
-    let (mut q, mut local_pts) = jaggedness_with_pts(&m, solid);
+    let mut q = jaggedness(&m, solid);
     if super::cancelled() {
         return Err(super::CANCELLED.into());
     }
@@ -107,7 +107,6 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
     let mut tries = 0;
     let mut trial = pp;
     let mut used_min = first_min;
-    let mut sources: Vec<(V3, f64)> = Vec::new();
     let refine = |q: &Jaggedness, m: &Mesh| {
         q.frac > JAGGED_FRACTION || q.missed > 0 || (q.spanning > 0 && m.elems.len() < 20_000)
     };
@@ -115,24 +114,9 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
-        let next_min = (trial.min_size.min(trial.size) * 0.5).max(trial.size * 0.02);
-        let use_local = !local_pts.is_empty() && local_pts.len() <= 256;
-        let mut trial_sources = sources.clone();
-        let mut trial_min_used = next_min;
-        if use_local {
-            // Merge new localized spots with halved target sizes; keep global min_size untouched so
-            // flat faces stay coarse.
-            for (pt, h_tgt) in &local_pts {
-                let target_h = (0.5 * h_tgt).min(next_min).max(trial.size * 0.02);
-                trial_sources.push((*pt, target_h));
-                trial_min_used = trial_min_used.min(target_h);
-            }
-        } else {
-            trial.min_size = next_min;
-            trial_sources.clear();
-        }
+        trial.min_size = trial.min_size.min(trial.size) * 0.5;
         // too many elements: keep the best mesh so far (reported below if still jagged)
-        let m2 = match build(&trial, &trial_sources) {
+        let m2 = match build(&trial) {
             Ok(m2) => m2,
             Err(e) if e == super::CANCELLED => return Err(e),
             Err(_) => break,
@@ -140,13 +124,12 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
-        let (q2, local_pts2) = jaggedness_with_pts(&m2, solid);
+        let q2 = jaggedness(&m2, solid);
         last = m2.elems.len();
         if std::env::var("OMP_MESH_VERBOSE").is_ok() {
             eprintln!(
-                "mesh refinement: {} min size {} → jagged {:.4} ({} of {} outside, {} missed, {} elements)",
-                if use_local { "local" } else { "global" },
-                trial_min_used,
+                "mesh refinement: min size {} → jagged {:.4} ({} of {} outside, {} missed, {} elements)",
+                trial.min_size,
                 q2.frac,
                 q2.outside,
                 q2.jagged,
@@ -160,14 +143,7 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         if lost2 < lost || (lost2 == lost && q2.frac < 0.7 * q.frac) {
             m = m2;
             q = q2;
-            local_pts = local_pts2;
-            sources = trial_sources;
-            used_min = used_min.min(trial_min_used);
-        } else if use_local {
-            // Localized refinement stalled; allow the next try to refine globally.
-            trial.min_size = next_min;
-            local_pts.clear();
-            sources.clear();
+            used_min = trial.min_size;
         }
     }
     pp.min_size = used_min;
@@ -587,12 +563,10 @@ impl TetMesh {
         for e in TET_EDGES {
             let k = ek(t[e[0]], t[e[1]]);
             let l = dist(self.v[k.0 as usize], self.v[k.1 as usize]);
-            // Strict total order guarantees Rivara longest-edge propagation terminates.
-            if l != best.0 {
-                if l > best.0 {
-                    best = (l, k);
-                }
-            } else if k > best.1 {
+            // Break ties within 1e-9 relative tolerance by vertex id so congruent lattice edges
+            // refine symmetrically instead of following IEEE-754 rounding noise; `refine_edge`
+            // breaks any non-transitive cycle via `!stack.contains(&l)`.
+            if l > best.0 * (1.0 + 1e-9) || ((l - best.0).abs() <= best.0 * 1e-9 && k > best.1) {
                 best = (l, k);
             }
         }

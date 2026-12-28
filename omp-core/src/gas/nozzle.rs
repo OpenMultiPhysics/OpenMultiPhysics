@@ -812,14 +812,16 @@ fn table(iso: &mut Isen, p0: f64, ratio_max: f64) -> Result<Table, String> {
         t_tab.push(s.t);
         warm.push(iso.warm.clone());
         let done = gmax > 0.0 && s.g() < gmax / (1.3 * ratio_max) && g.len() > 3;
-        let cold = s.t < 150.0;
+        let t_floor = if iso.equil { 150.0 } else { 50.0 };
+        let cold = s.t < t_floor;
         if done {
             break;
         }
         if cold {
             return Err(format!(
-                "the expansion to area ratio {} leaves the thermodynamic data (T < 150 K)",
-                crate::model::fmt_num(ratio_max)
+                "the expansion to area ratio {} leaves the thermodynamic data (T < {} K)",
+                crate::model::fmt_num(ratio_max),
+                t_floor as i32
             ));
         }
         // fine steps near the stagnation state (G ∝ √Δp), then uniform in ln p

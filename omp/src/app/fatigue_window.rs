@@ -1,8 +1,8 @@
-//! Fatigue / life window: fatigue damage of any result channel (rainflow + S-N + Palmgren-Miner, spectral
+//! Fatigue / life page: fatigue damage of any result channel (rainflow + S-N + Palmgren-Miner, spectral
 //! methods, Steinberg) through [`omp::life::fatigue_tool`], and quick component-life estimates (bearing L10,
 //! Coffin-Manson, Arrhenius) from [`omp::life`]. Reads results only.
 
-use super::{detach, numfield, theme, viewkit};
+use super::{icons, numfield, theme, viewkit};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use omp::life::bearing::{self, BearingKind};
 use omp::life::thermal;
@@ -22,14 +22,13 @@ const METHODS: [(&str, &str); 5] = [
 ];
 const MEAN: [&str; 5] = ["none", "goodman", "gerber", "soderberg", "morrow"];
 
-#[derive(PartialEq, Clone, Copy)]
-enum Tab {
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum FatigueTab {
     Channel,
     Component,
 }
 
 struct St {
-    tab: Tab,
     case_ix: usize,
     channel: String,
     filter: String,
@@ -66,7 +65,6 @@ struct St {
 impl St {
     fn new() -> Self {
         St {
-            tab: Tab::Channel,
             case_ix: 0,
             channel: String::new(),
             filter: String::new(),
@@ -121,24 +119,8 @@ fn results_key(results: &Arc<Vec<CaseResult>>) -> String {
     format!("res:{:016x}", h.finish())
 }
 
-fn open_id() -> egui::Id {
-    egui::Id::unique("omp_fatigue_window_open")
-}
-
-pub fn is_open(ctx: &egui::Context) -> bool {
-    viewkit::window_open(ctx, open_id())
-}
-
-pub fn set_open(ctx: &egui::Context, open: bool) {
-    viewkit::set_window_open(ctx, open_id(), open);
-}
-
-/// Draws the window when open.
-pub fn show(ctx: &egui::Context, results: &Arc<Vec<CaseResult>>) {
-    let mut open = is_open(ctx);
-    if !open {
-        return;
-    }
+/// Renders the fatigue (default) or component-life page inside an embedded workspace tab.
+pub fn show_contents(ui: &mut egui::Ui, results: &Arc<Vec<CaseResult>>, tab: Option<FatigueTab>) {
     let key = results_key(results);
     let ptr = Arc::as_ptr(results) as usize;
     STATE.with(|s| {
@@ -148,33 +130,25 @@ pub fn show(ctx: &egui::Context, results: &Arc<Vec<CaseResult>>) {
             st.last_results_ptr = ptr;
             st.out = None;
         }
-        detach::native_window(ctx, "fatigue_window", "Fatigue and life", [680.0, 640.0], &mut open, |ui| {
-            body(ui, st, results)
+        viewkit::page_column(ui, |ui| {
+            let tab = tab.unwrap_or(FatigueTab::Channel);
+            let (title, subtitle) = match tab {
+                FatigueTab::Channel => ("Fatigue", "Fatigue damage of a result channel read as a stress history."),
+                FatigueTab::Component => ("Component life", "Quick bearing, thermal cycling and aging estimates."),
+            };
+            viewkit::page_header(ui, title, subtitle);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match tab {
+                FatigueTab::Channel => channel_tab(ui, st, results),
+                FatigueTab::Component => component_tab(ui, st),
+            });
         });
     });
-    if !open {
-        set_open(ctx, false);
-    }
 }
 
-fn row(ui: &mut egui::Ui, label: &str, v: &mut f64, lo: f64, hi: f64, speed: f64, tip: &str) {
-    ui.label(label);
-    let r = numfield::bounded_drag(ui, v, lo, hi, |dv| dv.speed(speed).max_decimals(6));
-    if !tip.is_empty() {
-        r.on_hover_text(tip);
-    }
-    ui.end_row();
-}
-
-fn body(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut st.tab, Tab::Channel, "Result channel");
-        ui.selectable_value(&mut st.tab, Tab::Component, "Component life");
-    });
-    ui.separator();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match st.tab {
-        Tab::Channel => channel_tab(ui, st, results),
-        Tab::Component => component_tab(ui, st),
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut f64, lo: f64, hi: f64, speed: f64, tip: &str) {
+    viewkit::form_row(ui, label, tip, unit, |ui| {
+        numfield::bounded_drag(ui, v, lo, hi, |dv| dv.speed(speed).max_decimals(6));
     });
 }
 
@@ -183,11 +157,15 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     let ok: Vec<usize> =
         (0..results.len()).filter(|&i| results[i].error.is_none() && !results[i].channels.is_empty()).collect();
     if ok.is_empty() {
-        viewkit::status_banner(
+        if viewkit::empty_state_cta(
             ui,
-            viewkit::Severity::Warn,
-            "Run the model first: the channel of a result is treated as a stress history.",
-        );
+            icons::ui::CHART,
+            "No result channels yet",
+            "Run the study: a result channel is read as the stress history.",
+            Some("Run study"),
+        ) {
+            viewkit::request_run(ui.ctx());
+        }
         return;
     }
     if !ok.contains(&st.case_ix) {
@@ -238,59 +216,34 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     ui.add_space(theme::SP_SM);
 
     viewkit::card(ui, "Fatigue parameters", Some("S-N curve, rainflow gate, and mean-stress correction"), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Method");
+        viewkit::form_row(ui, "Method", "How damage is counted", "", |ui| {
             egui::ComboBox::from_id_salt("fat_method").selected_text(METHODS[st.method].1).show_ui(ui, |ui| {
                 for (i, (_, l)) in METHODS.iter().enumerate() {
                     ui.selectable_value(&mut st.method, i, *l);
                 }
             });
-            ui.label("Mean-stress rule");
+        });
+        viewkit::form_row(ui, "Mean-stress rule", "Correction for a non-zero mean stress", "", |ui| {
             egui::ComboBox::from_id_salt("fat_mean").selected_text(MEAN[st.mean]).show_ui(ui, |ui| {
                 for (i, m) in MEAN.iter().enumerate() {
                     ui.selectable_value(&mut st.mean, i, *m);
                 }
             });
         });
-        ui.add_space(theme::SP_XS);
-        egui::Grid::new("fat_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-            row(
-                ui,
-                "Scale",
-                &mut st.scale,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                0.1,
-                "Channel to stress [Pa] (1 when the channel is already a stress in Pa)",
-            );
-            row(ui, "Offset [Pa]", &mut st.offset, f64::NEG_INFINITY, f64::INFINITY, 1e3, "");
-            row(ui, "Skip start [s]", &mut st.t_skip, 0.0, f64::INFINITY, 0.01, "Ignore the start-up transient");
-            row(ui, "Rainflow gate [Pa]", &mut st.gate, 0.0, f64::INFINITY, 1e3, "Ranges below this are dropped");
-            row(ui, "σf' [MPa]", &mut st.sf_mpa, 1e-6, f64::INFINITY, 10.0, "Basquin fatigue strength coefficient (> 0)");
-            row(ui, "Exponent b", &mut st.b, -2.0, -1e-6, 0.005, "Basquin exponent (must be negative)");
-            row(
-                ui,
-                "Ultimate su [MPa]",
-                &mut st.su_mpa,
-                0.0,
-                f64::INFINITY,
-                10.0,
-                "For the mean-stress rule (0 = not set)",
-            );
-            row(ui, "Endurance limit se [MPa]", &mut st.se_mpa, 0.0, f64::INFINITY, 5.0, "0: none");
-            if st.method == 4 {
-                row(
-                    ui,
-                    "z allowed [m]",
-                    &mut st.z_allow,
-                    1e-12,
-                    f64::INFINITY,
-                    1e-4,
-                    "Steinberg allowed displacement (> 0)",
-                );
-                row(ui, "Natural frequency [Hz]", &mut st.fn_hz, 0.0, f64::INFINITY, 1.0, "0: from the PSD");
-            }
-        });
+        let any = (f64::NEG_INFINITY, f64::INFINITY);
+        let scale_tip = "Channel to stress [Pa] (1 when the channel is already a stress in Pa)";
+        row(ui, "Scale", "", &mut st.scale, any.0, any.1, 0.1, scale_tip);
+        row(ui, "Offset", "Pa", &mut st.offset, any.0, any.1, 1e3, "Added to the scaled channel");
+        row(ui, "Skip start", "s", &mut st.t_skip, 0.0, any.1, 0.01, "Ignore the start-up transient");
+        row(ui, "Rainflow gate", "Pa", &mut st.gate, 0.0, any.1, 1e3, "Ranges below this are dropped");
+        row(ui, "σf'", "MPa", &mut st.sf_mpa, 1e-6, any.1, 10.0, "Basquin fatigue strength coefficient (> 0)");
+        row(ui, "Exponent b", "", &mut st.b, -2.0, -1e-6, 0.005, "Basquin exponent (must be negative)");
+        row(ui, "Ultimate su", "MPa", &mut st.su_mpa, 0.0, any.1, 10.0, "For the mean-stress rule (0 = not set)");
+        row(ui, "Endurance limit se", "MPa", &mut st.se_mpa, 0.0, any.1, 5.0, "0: none");
+        if st.method == 4 {
+            row(ui, "z allowed", "m", &mut st.z_allow, 1e-12, any.1, 1e-4, "Steinberg allowed displacement (> 0)");
+            row(ui, "Natural frequency", "Hz", &mut st.fn_hz, 0.0, any.1, 1.0, "0: from the PSD");
+        }
         let chan_valid = st.sf_mpa > 0.0 && st.b < 0.0 && (st.method != 4 || st.z_allow > 0.0);
         if !chan_valid {
             ui.add_space(theme::SP_XS);
@@ -304,7 +257,11 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
         let bg = theme::solid_accent_bg(dark);
         let ink = theme::on_solid(bg);
         let btn = egui::Button::new(theme::semibold("Analyze").color(ink)).fill(bg).corner_radius(theme::r_sm());
-        if ui.add_enabled(!st.channel.is_empty() && chan_valid, btn).clicked() {
+        if ui
+            .add_enabled(!st.channel.is_empty() && chan_valid, btn)
+            .on_disabled_hover_text("Choose a channel and correct the inputs first")
+            .clicked()
+        {
             let a = json!({
                 "channel": st.channel, "method": METHODS[st.method].0, "scale": st.scale, "offset": st.offset,
                 "t_skip": st.t_skip, "gate": st.gate, "sf": st.sf_mpa * 1e6, "b": st.b, "su": st.su_mpa * 1e6,
@@ -340,12 +297,10 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
 fn component_tab(ui: &mut egui::Ui, st: &mut St) {
     let dark = ui.visuals().dark_mode;
     viewkit::card(ui, "Rolling bearing, basic rating life (ISO 281)", None, |ui| {
-        egui::Grid::new("brg").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-            row(ui, "Dynamic rating C [N]", &mut st.brg_c, 1e-6, f64::INFINITY, 100.0, "Must be > 0");
-            row(ui, "Equivalent load P [N]", &mut st.brg_p, 1e-6, f64::INFINITY, 50.0, "Must be > 0");
-            row(ui, "Speed [rpm]", &mut st.brg_rpm, 1e-6, f64::INFINITY, 10.0, "Must be > 0");
-            row(ui, "Reliability [%]", &mut st.brg_rel, 90.0, 99.9, 0.5, "90 … 99.9: life factor a1");
-        });
+        row(ui, "Dynamic rating C", "N", &mut st.brg_c, 1e-6, f64::INFINITY, 100.0, "Must be > 0");
+        row(ui, "Equivalent load P", "N", &mut st.brg_p, 1e-6, f64::INFINITY, 50.0, "Must be > 0");
+        row(ui, "Speed", "rpm", &mut st.brg_rpm, 1e-6, f64::INFINITY, 10.0, "Must be > 0");
+        row(ui, "Reliability", "%", &mut st.brg_rel, 90.0, 99.9, 0.5, "90 … 99.9: life factor a1");
         ui.checkbox(&mut st.brg_roller, "Roller bearing (p = 10/3), off: ball (p = 3)");
         ui.add_space(theme::SP_XS);
         if st.brg_c > 0.0 && st.brg_p > 0.0 && st.brg_rpm > 0.0 {
@@ -373,12 +328,10 @@ fn component_tab(ui: &mut egui::Ui, st: &mut St) {
     ui.add_space(theme::SP_SM);
 
     viewkit::card(ui, "Thermal cycling, Coffin-Manson", Some("N = Nref (ΔTref / ΔT)^n"), |ui| {
-        egui::Grid::new("cm").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-            row(ui, "Nref [cycles]", &mut st.cm_nref, 1.0, f64::INFINITY, 1000.0, "Must be > 0");
-            row(ui, "ΔTref [K]", &mut st.cm_dtref, 1e-6, f64::INFINITY, 1.0, "Must be > 0");
-            row(ui, "ΔT [K]", &mut st.cm_dt, 1e-6, f64::INFINITY, 1.0, "Must be > 0");
-            row(ui, "Exponent n", &mut st.cm_n, 1e-6, 20.0, 0.05, "Must be > 0");
-        });
+        row(ui, "Nref", "cycles", &mut st.cm_nref, 1.0, f64::INFINITY, 1000.0, "Must be > 0");
+        row(ui, "ΔTref", "K", &mut st.cm_dtref, 1e-6, f64::INFINITY, 1.0, "Must be > 0");
+        row(ui, "ΔT", "K", &mut st.cm_dt, 1e-6, f64::INFINITY, 1.0, "Must be > 0");
+        row(ui, "Exponent n", "", &mut st.cm_n, 1e-6, 20.0, 0.05, "Must be > 0");
         ui.add_space(theme::SP_XS);
         if st.cm_nref > 0.0 && st.cm_dtref > 0.0 && st.cm_dt > 0.0 && st.cm_n > 0.0 {
             ui.label(
@@ -400,12 +353,10 @@ fn component_tab(ui: &mut egui::Ui, st: &mut St) {
     ui.add_space(theme::SP_SM);
 
     viewkit::card(ui, "Temperature aging, Arrhenius", None, |ui| {
-        egui::Grid::new("ar").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-            row(ui, "Lref [h]", &mut st.ar_lref, 1e-6, f64::INFINITY, 100.0, "Must be > 0");
-            row(ui, "Tref [K]", &mut st.ar_tref, 1.0, f64::INFINITY, 1.0, "Absolute temperature > 0 K");
-            row(ui, "T [K]", &mut st.ar_t, 1.0, f64::INFINITY, 1.0, "Absolute temperature > 0 K");
-            row(ui, "Ea [eV]", &mut st.ar_ea, 1e-6, 20.0, 0.01, "Activation energy > 0 eV");
-        });
+        row(ui, "Lref", "h", &mut st.ar_lref, 1e-6, f64::INFINITY, 100.0, "Must be > 0");
+        row(ui, "Tref", "K", &mut st.ar_tref, 1.0, f64::INFINITY, 1.0, "Absolute temperature > 0 K");
+        row(ui, "T", "K", &mut st.ar_t, 1.0, f64::INFINITY, 1.0, "Absolute temperature > 0 K");
+        row(ui, "Ea", "eV", &mut st.ar_ea, 1e-6, 20.0, 0.01, "Activation energy > 0 eV");
         ui.add_space(theme::SP_XS);
         if st.ar_lref > 0.0 && st.ar_t > 0.0 && st.ar_tref > 0.0 && st.ar_ea > 0.0 {
             ui.label(

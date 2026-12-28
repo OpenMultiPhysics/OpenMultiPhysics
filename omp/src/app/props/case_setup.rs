@@ -8,80 +8,11 @@ use super::expr_editor::{
     ExprCtx, expr_edit, num_edit_unit_w, open_expr_modal, show_attr_expr_modal, unit_edit, unit_edit_w, verdict_color,
     worst_verdict,
 };
-use super::opt_mc_setup::{mc_setup_ui, opt_setup_ui};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use omp::expr::{Severity, Verdict};
 use omp::library;
 use omp::model::{Project, Value};
 use std::collections::BTreeMap;
-
-/// Action emitted from the Cases / Optimization / Monte Carlo setup tabs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaseSetupAction {
-    None,
-    RunDoe,
-    RunOptimization,
-    RunMonteCarlo,
-    SelectStudy,
-    SelectOptimization,
-    SelectMonteCarlo,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CasesSubTab {
-    Cases,
-    Optimization,
-    MonteCarlo,
-}
-
-#[allow(dead_code)]
-pub fn case_setup(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
-    case_setup_with_actions(ui, project, new_param, false, false, None, None).0
-}
-
-pub fn case_setup_with_actions(
-    ui: &mut egui::Ui,
-    project: &mut Project,
-    new_param: &mut String,
-    opt_running: bool,
-    mc_running: bool,
-    opt_progress: Option<(usize, usize, &str)>,
-    mc_progress: Option<(usize, usize, &str)>,
-) -> (bool, CaseSetupAction) {
-    let dark = ui.visuals().dark_mode;
-    let tab_id = egui::Id::unique("cases_subtab");
-    let prev_subtab = ui.data(|d| d.get_temp::<CasesSubTab>(tab_id)).unwrap_or(CasesSubTab::Cases);
-    let mut subtab = prev_subtab;
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.selectable_value(&mut subtab, CasesSubTab::Cases, "Cases");
-        let n_opt = project.opt.as_ref().map(|o| o.vars.len()).unwrap_or(0);
-        let opt_lbl = if n_opt > 0 { format!("Optimization ({n_opt})") } else { "Optimization".into() };
-        ui.selectable_value(&mut subtab, CasesSubTab::Optimization, opt_lbl);
-        let n_mc = project.mc.as_ref().map(|m| m.vars.len()).unwrap_or(0);
-        let mc_lbl = if n_mc > 0 { format!("Monte Carlo ({n_mc})") } else { "Monte Carlo".into() };
-        ui.selectable_value(&mut subtab, CasesSubTab::MonteCarlo, mc_lbl);
-    });
-    ui.data_mut(|d| d.insert_temp(tab_id, subtab));
-    let r = ui.available_rect_before_wrap();
-    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
-    ui.add_space(8.0);
-
-    let (changed, mut action) = match subtab {
-        CasesSubTab::Cases => (case_setup_cases_tab(ui, project, new_param), CaseSetupAction::None),
-        CasesSubTab::Optimization => opt_setup_ui(ui, project, opt_running, mc_running, opt_progress),
-        CasesSubTab::MonteCarlo => mc_setup_ui(ui, project, opt_running, mc_running, mc_progress),
-    };
-    if action == CaseSetupAction::None && subtab != prev_subtab {
-        action = match subtab {
-            CasesSubTab::Cases => CaseSetupAction::SelectStudy,
-            CasesSubTab::Optimization => CaseSetupAction::SelectOptimization,
-            CasesSubTab::MonteCarlo => CaseSetupAction::SelectMonteCarlo,
-        };
-    }
-    (changed, action)
-}
 
 /// Loads persistent resizable column widths for a table, matching the current column count.
 pub(super) fn load_col_widths(ui: &egui::Ui, id: egui::Id, defaults: &[f32], mins: &[f32]) -> Vec<f32> {
@@ -155,30 +86,21 @@ fn row_divider(ui: &mut egui::Ui, width: f32, col: Color32) {
     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], Stroke::new(1.0, col));
 }
 
+/// Renders only the parametric Cases sweep table and model expression overview (used by the
+/// dedicated `Case Setup` workspace tab).
+pub fn case_setup_cases_only(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
+    case_setup_cases_tab(ui, project, new_param)
+}
+
 fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
     let mut changed = false;
     let dark = ui.visuals().dark_mode;
-    let max_w = ui.available_width().min(1080.0);
 
     egui::ScrollArea::vertical()
         .id_salt("cases_page_vscroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_max_width(max_w);
-
-            // Page header
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::semibold("Cases").size(16.0).color(theme::ink_primary(dark)));
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Each column is a case. Active cases run in parallel and overlay in results.",
-                    )
-                    .size(12.0)
-                    .color(theme::ink_muted(dark)),
-                );
-            });
-            ui.add_space(8.0);
+            viewkit::page_header(ui, "Cases", "Each column is a case. Active cases run in parallel and overlay in results.");
 
             let ncase = project.cases.cases.len();
             let active_n = project.cases.cases.iter().filter(|c| c.active).count();
@@ -192,7 +114,11 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
             let mut remove_param = None;
             let mut remove_choice_param = None;
 
-            let card_sub = format!("{total_params} parameter(s) · {active_n}/{ncase} active case(s)");
+            let card_sub = format!(
+                "{} · {active_n}/{ncase} {}",
+                viewkit::plural(total_params, "parameter"),
+                if ncase == 1 { "active case" } else { "active cases" }
+            );
             viewkit::card(ui, "Parametric sweep table", Some(&card_sub), |ui| {
                 ui.label(
                     RichText::new(
@@ -289,7 +215,7 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                                                         .add(egui::TextEdit::singleline(&mut c.name).desired_width(te_w))
                                                         .changed();
                                                     if ncase > 1
-                                                        && ui.small_button("×").on_hover_text("Remove case").clicked()
+                                                        && viewkit::row_action(ui, ic::TRASH, "Remove case").clicked()
                                                     {
                                                         remove_case = Some(i);
                                                     }
@@ -331,7 +257,7 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                                                 let w0 = widths[0];
                                                 table_cell(ui, w0, row_h, |ui| {
                                                     ui.spacing_mut().item_spacing.x = 3.0;
-                                                    if ui.small_button("×").on_hover_text("Remove parameter").clicked() {
+                                                    if viewkit::row_action(ui, ic::TRASH, "Remove parameter").clicked() {
                                                         remove_param = Some(pi);
                                                     }
                                                     changed |= ui
@@ -397,10 +323,7 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                                                 let w0 = widths[0];
                                                 table_cell(ui, w0, row_h, |ui| {
                                                     ui.spacing_mut().item_spacing.x = 3.0;
-                                                    if ui
-                                                        .small_button("×")
-                                                        .on_hover_text("Remove dropdown parameter")
-                                                        .clicked()
+                                                    if viewkit::row_action(ui, ic::TRASH, "Remove dropdown parameter").clicked()
                                                     {
                                                         remove_choice_param = Some(cpi);
                                                     }
@@ -745,7 +668,7 @@ pub(super) fn expression_overview(ui: &mut egui::Ui, project: &mut Project, salt
     let mut changed = false;
 
     ui.add_space(10.0);
-    let sub = format!("{} expression(s) evaluated on active case", sites.len());
+    let sub = format!("{} evaluated on the active case", viewkit::plural(sites.len(), "expression"));
     viewkit::card(ui, "Expressions on the model map", Some(&sub), |ui| {
         egui::CollapsingHeader::new(theme::medium("Show expression table").size(12.0))
             .id_salt((salt, "case_expr_overview"))

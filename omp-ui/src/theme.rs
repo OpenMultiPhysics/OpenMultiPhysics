@@ -45,6 +45,11 @@ pub const H_DRAWER: f32 = 216.0;
 pub const W_STUDY_BLOCK: f32 = 92.0;
 pub const W_TREE: f32 = 264.0;
 pub const W_INSPECTOR: f32 = 324.0;
+/// Widest column of a form page.
+pub const W_PAGE: f32 = 960.0;
+/// Label and field columns of a form row.
+pub const W_FORM_LABEL: f32 = 170.0;
+pub const W_FORM_FIELD: f32 = 150.0;
 pub const FLOAT_MARGIN: f32 = 10.0;
 pub const NARROW_TREE_BREAKPOINT: f32 = 1240.0;
 

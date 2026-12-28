@@ -1,69 +1,270 @@
 //! Workflow ribbon, workspace/sub-view model, shared command registry, and bottom status bar.
 //!
 //! Layout structure:
-//! - Left: 92 px Study Type selector block (always visible, opens study kind menu)
-//! - Center: 24 px tab strip (`Geometry`, `Model`, `Study`, `Optimize`, `Results`, `Live`, plus
-//!   contextual `Sketch` / `Sub-assembly` tabs and `Search commands ⌘K`) over a responsive
-//!   command-groups row (72 px full, 32 px compact, 0 px tabs-only; collapses groups from the right
-//!   into dropdown buttons without ever crowding the Run group)
+//! - Left: 100 px Workflow selector block + 92 px Study Type selector block (both always visible)
+//! - Center: 24 px workflow-filtered tab strip (short tab names: `Geometry`, `Model`, `Study`,
+//!   `Case Setup`, `Optimization`, `Lifecycle`, `ROM`, `Integrate`, `Results`, `Live`, plus
+//!   contextual `Sub-assembly` tab and `Search app ⌘K`) over a responsive command-groups row
+//!   (72 px full, 32 px compact, 0 px tabs-only; collapses groups from the right into dropdown
+//!   buttons without ever crowding the Run group)
 //! - Right: Run / Stop split button with case count & time-span readout (never collapses)
 //! - Bottom: 26 px status bar with Model check / Log / Jobs drawer triggers, live progress bar,
 //!   contextual one-line hint, unit system, and hardware summary.
 
-use super::canvas::MapColorMode;
-use super::doc::Doc;
+use super::canvas::{MapColorMode, Selection};
+use super::doc::{Doc, RunMode};
+use super::export_menu::ExportKind;
 use super::icons::{self, Icon, ui as ic, views as vi};
 use super::results::RTab;
-use super::{BottomTab, theme};
+use super::{BottomTab, PrefsTab, theme, viewkit};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke,
     StrokeKind, UiBuilder, Vec2, pos2, vec2,
 };
-use omp::model::StudyKind;
+use omp::model::{StudyKind, WorkflowKind};
 
-/// Top-level workflow tabs in workflow order (`Cmd/Ctrl+1..6`).
+/// Temp-data key of the empty groups area that the ribbon leaves for the Geometry switchers and tools.
+pub const GEOM_GROUPS_RECT: &str = "omp_geom_groups_rect";
+
+/// A shortcut with the platform command key.
+macro_rules! cmd {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("⌘", $key) } else { concat!("Ctrl+", $key) }
+    };
+}
+
+/// Width of the leftmost Workflow switcher block in the ribbon.
+pub const W_WORKFLOW_BLOCK: f32 = 100.0;
+
+/// High-level engineering workflow selected from the leftmost ribbon dropdown.
+/// Tailors visible ribbon tabs, command groups, and quick-setup controls to the active task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Workflow {
+    #[default]
+    Analysis,
+    Realtime,
+    Optimization,
+    Lifecycle,
+    Rom,
+    Integration,
+}
+
+impl Workflow {
+    pub const ALL: [Workflow; 6] = [
+        Workflow::Analysis,
+        Workflow::Realtime,
+        Workflow::Optimization,
+        Workflow::Lifecycle,
+        Workflow::Rom,
+        Workflow::Integration,
+    ];
+
+    pub const fn to_model(self) -> WorkflowKind {
+        match self {
+            Workflow::Analysis => WorkflowKind::Analysis,
+            Workflow::Realtime => WorkflowKind::Realtime,
+            Workflow::Optimization => WorkflowKind::Optimization,
+            Workflow::Lifecycle => WorkflowKind::Lifecycle,
+            Workflow::Rom => WorkflowKind::Rom,
+            Workflow::Integration => WorkflowKind::Integration,
+        }
+    }
+
+    pub const fn from_model(k: WorkflowKind) -> Self {
+        match k {
+            WorkflowKind::Analysis => Workflow::Analysis,
+            WorkflowKind::Realtime => Workflow::Realtime,
+            WorkflowKind::Optimization => Workflow::Optimization,
+            WorkflowKind::Lifecycle => Workflow::Lifecycle,
+            WorkflowKind::Rom => Workflow::Rom,
+            WorkflowKind::Integration => Workflow::Integration,
+        }
+    }
+
+    /// The one display name of the workflow.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Workflow::Analysis => "Analysis",
+            Workflow::Realtime => "Live",
+            Workflow::Optimization => "Optimize",
+            Workflow::Lifecycle => "Lifecycle",
+            Workflow::Rom => "ROM / PINN",
+            Workflow::Integration => "Integrate",
+        }
+    }
+
+    /// Concise one-line description shown in the Workflow dropdown menu for discoverability.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Workflow::Analysis => "Multiphysics modeling, simulation studies, sweeps & results",
+            Workflow::Realtime => "Interactive live simulation, controls, gamepad, sensors & HIL",
+            Workflow::Optimization => "Parametric & topology optimization, DOE & Monte Carlo UQ",
+            Workflow::Lifecycle => "Fatigue & bearing life, ASME structural codes & reliability",
+            Workflow::Rom => "PINNs, 3D field ROMs (POD/DMD), surrogates & DOE training",
+            Workflow::Integration => "FMU co-sim, SPICE/Touchstone, DAQ calibration, code & workers",
+        }
+    }
+
+    pub const fn icon(self) -> Icon {
+        match self {
+            Workflow::Analysis => vi::ANIMATION,
+            Workflow::Realtime => ic::GAMEPAD,
+            Workflow::Optimization => vi::OPTIMIZE,
+            Workflow::Lifecycle => vi::LOOP,
+            Workflow::Rom => vi::SURFACE,
+            Workflow::Integration => ic::LINK,
+        }
+    }
+
+    pub fn accent(self, dark: bool) -> Color32 {
+        match self {
+            Workflow::Analysis => theme::accent(dark),
+            Workflow::Realtime => theme::success(dark),
+            Workflow::Optimization => theme::domain_color(omp::library::Domain::Acoustic, dark),
+            Workflow::Lifecycle => theme::domain_color(omp::library::Domain::Heat, dark),
+            Workflow::Rom => theme::domain_color(omp::library::Domain::Gas, dark),
+            Workflow::Integration => theme::domain_color(omp::library::Domain::Shaft, dark),
+        }
+    }
+
+    /// Ordered workspace tabs applicable to this workflow (before model-specific `Geometry` filtering).
+    pub const fn workspaces(self) -> &'static [Workspace] {
+        match self {
+            Workflow::Analysis => &[
+                Workspace::Geometry,
+                Workspace::Model,
+                Workspace::Study,
+                Workspace::CaseSetup,
+                Workspace::Results,
+            ],
+            Workflow::Realtime => &[
+                Workspace::Geometry,
+                Workspace::Model,
+                Workspace::Study,
+                Workspace::Live,
+                Workspace::Results,
+            ],
+            Workflow::Optimization => &[
+                Workspace::Geometry,
+                Workspace::Model,
+                Workspace::CaseSetup,
+                Workspace::Optimize,
+                Workspace::Results,
+            ],
+            Workflow::Lifecycle => &[
+                Workspace::Geometry,
+                Workspace::Model,
+                Workspace::Study,
+                Workspace::Lifecycle,
+                Workspace::Results,
+            ],
+            Workflow::Rom => &[
+                Workspace::Model,
+                Workspace::CaseSetup,
+                Workspace::Rom,
+                Workspace::Results,
+            ],
+            Workflow::Integration => &[
+                Workspace::Model,
+                Workspace::Study,
+                Workspace::Integrate,
+                Workspace::Results,
+            ],
+        }
+    }
+
+    /// Run modes offered in the Run split-button dropdown for this workflow.
+    pub const fn allowed_run_modes(self) -> &'static [RunMode] {
+        match self {
+            Workflow::Analysis => &[RunMode::Study],
+            Workflow::Realtime => &[RunMode::Live, RunMode::Study],
+            Workflow::Optimization => &[RunMode::Optimization, RunMode::Doe, RunMode::MonteCarlo, RunMode::Study],
+            Workflow::Lifecycle => &[RunMode::Study, RunMode::MonteCarlo],
+            Workflow::Rom => &[RunMode::Doe, RunMode::Study],
+            Workflow::Integration => &[RunMode::Study],
+        }
+    }
+
+    pub fn includes(self, ws: Workspace) -> bool {
+        self.workspaces().contains(&ws)
+    }
+
+    /// Primary setup tab opened when switching to this workflow.
+    pub const fn default_workspace(self) -> Workspace {
+        match self {
+            Workflow::Analysis => Workspace::Model,
+            Workflow::Realtime => Workspace::Live,
+            Workflow::Optimization => Workspace::Optimize,
+            Workflow::Lifecycle => Workspace::Lifecycle,
+            Workflow::Rom => Workspace::Rom,
+            Workflow::Integration => Workspace::Integrate,
+        }
+    }
+
+    /// Natural owning workflow when jumping directly to a workspace (e.g. from Command Palette or tree).
+    pub const fn for_workspace(ws: Workspace) -> Workflow {
+        match ws {
+            Workspace::Live => Workflow::Realtime,
+            Workspace::Optimize => Workflow::Optimization,
+            Workspace::Lifecycle => Workflow::Lifecycle,
+            Workspace::Rom => Workflow::Rom,
+            Workspace::Integrate => Workflow::Integration,
+            Workspace::Geometry
+            | Workspace::Model
+            | Workspace::Study
+            | Workspace::CaseSetup
+            | Workspace::Results => Workflow::Analysis,
+        }
+    }
+}
+
+/// Top-level workspace tabs (short labels; filtered per active [`Workflow`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Workspace {
     Geometry,
     #[default]
     Model,
     Study,
+    CaseSetup,
     Optimize,
+    Lifecycle,
+    Rom,
+    Integrate,
     Results,
     Live,
 }
 
 impl Workspace {
-    pub const ALL: [Workspace; 6] = [
-        Workspace::Geometry,
-        Workspace::Model,
-        Workspace::Study,
-        Workspace::Optimize,
-        Workspace::Results,
-        Workspace::Live,
-    ];
-
     pub const fn label(self) -> &'static str {
         match self {
             Workspace::Geometry => "Geometry",
             Workspace::Model => "Model",
             Workspace::Study => "Study",
-            Workspace::Optimize => "Case Setup & Optimization",
+            Workspace::CaseSetup => "Case setup",
+            Workspace::Optimize => "Optimize",
+            Workspace::Lifecycle => "Lifecycle",
+            Workspace::Rom => "ROM / PINN",
+            Workspace::Integrate => "Integrate",
             Workspace::Results => "Results",
             Workspace::Live => "Live",
         }
     }
+}
 
-    pub const fn shortcut_num(self) -> &'static str {
-        match self {
-            Workspace::Geometry => "1",
-            Workspace::Model => "2",
-            Workspace::Study => "3",
-            Workspace::Optimize => "4",
-            Workspace::Results => "5",
-            Workspace::Live => "6",
-        }
-    }
+/// Ordered ribbon tabs currently visible for `d` (filtered by active workflow and model capabilities).
+pub fn visible_workspaces(d: &Doc) -> Vec<Workspace> {
+    let show_geom = d.has_geometry() || d.workspace == Workspace::Geometry || d.geom_editor.cad_ui.scratch;
+    d.workflow
+        .workspaces()
+        .iter()
+        .copied()
+        .filter(|&ws| match ws {
+            Workspace::Geometry => show_geom,
+            // Live needs a transient study
+            Workspace::Live => d.project.study.kind == StudyKind::Transient || d.rt_running(),
+            _ => true,
+        })
+        .collect()
 }
 
 /// Sub-view inside the `Geometry` workspace.
@@ -92,15 +293,24 @@ pub enum ModelSubView {
 pub enum StudySubView {
     #[default]
     Run,
+    Outputs,
+}
+
+/// Sub-view inside the `Case Setup` workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaseSubView {
+    #[default]
     Cases,
     Outputs,
 }
 
-/// Sub-view inside the `Optimize` workspace.
+/// Sub-view inside the `Optimization` workspace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OptSubView {
     #[default]
     Problem,
+    McSetup,
+    Calibrate,
     Designs,
     Compare,
     Surface,
@@ -109,6 +319,36 @@ pub enum OptSubView {
     Sensitivity,
     Matrix,
     Uncertainty,
+}
+
+/// Sub-view inside the `Lifecycle` workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LifeSubView {
+    #[default]
+    Fatigue,
+    ComponentLife,
+    Codes,
+    Reliability,
+    UqSetup,
+}
+
+/// Sub-view inside the `ROM` workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RomSubView {
+    #[default]
+    Explorer,
+    Surrogates,
+    Training,
+}
+
+/// Sub-view inside the `Integrate` workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IntegrateSubView {
+    #[default]
+    Calibrate,
+    Code,
+    Scripts,
+    Workers,
 }
 
 /// Content shown inside the single floating/docked right-hand inspector.
@@ -142,11 +382,16 @@ pub enum ActiveSheet {
 /// Unified action emitted by the workflow ribbon, command palette, or status bar.
 #[derive(Clone, Debug)]
 pub enum RibbonAction {
+    SetWorkflow(Workflow),
     SwitchWorkspace(Workspace),
     SetGeomSub(GeomSubView),
     SetModelSub(ModelSubView),
     SetStudySub(StudySubView),
+    SetCaseSub(CaseSubView),
     SetOptSub(OptSubView),
+    SetLifeSub(LifeSubView),
+    SetRomSub(RomSubView),
+    SetIntegrateSub(IntegrateSubView),
     SetResultsTab(RTab),
     SetStudyKind(StudyKind),
     OpenSheet(ActiveSheet),
@@ -192,21 +437,37 @@ pub enum RibbonAction {
     ToggleGeomModelPreview,
     // Results 3D filters & plot actions
     ToggleResultFilter(&'static str),
-    TogglePlotFft,
     OpenRenderExport,
     CopyScreenshot,
-    ExportReport,
     // Dialogs
-    OpenCalibration,
-    OpenFatigue,
-    OpenReliability,
-    OpenStructuralCodes,
     OpenRobotImport,
+    OpenExport(ExportKind),
+    Preferences(PrefsTab),
+    // File, edit and view commands
+    NewModel,
+    OpenModel,
+    Save,
+    SaveAs,
+    SaveWithResults,
+    CloseTab,
+    GoHome,
+    Undo,
+    Redo,
+    CopySelected,
+    PasteClipboard,
+    DuplicateSelected,
+    ToggleModelPreview,
     // Live session controls
     LiveTogglePause,
     LiveReset,
     LiveToggleRecord,
     LiveToggleOption(&'static str),
+}
+
+const NEEDS_TRANSIENT: &str = "Needs a transient study";
+
+fn transient(d: &Doc) -> bool {
+    d.project.study.kind == StudyKind::Transient
 }
 
 /// One ribbon button descriptor.
@@ -270,6 +531,19 @@ impl RItem {
         self
     }
 
+    /// Pressed state of a live view option; needs a session.
+    fn live_option(self, d: &Doc, key: &str) -> Self {
+        self.sel(d.rt.option_on(key)).enabled_or(d.rt.has_session(), "Start a live session first")
+    }
+
+    /// Disabled with the reason when the results have nothing for this 3D filter.
+    fn filter_of(self, d: &Doc, filter: &str) -> Self {
+        match d.rview.filter_support(&d.results, filter) {
+            Ok(()) => self,
+            Err(reason) => self.enabled_or(false, reason),
+        }
+    }
+
     fn tint(mut self, col: Color32) -> Self {
         self.accent_override = Some(col);
         self
@@ -305,32 +579,31 @@ impl RGroup {
         self
     }
 
-    fn estimated_width(&self) -> f32 {
-        let large_w: f32 = self
-            .items
-            .iter()
-            .filter(|i| !i.small)
-            .map(|i| (i.label.len() as f32 * 5.2 + 22.0).clamp(54.0, 82.0) + 2.0)
-            .sum();
+    fn estimated_width(&self, p: &egui::Painter) -> f32 {
+        let large_w: f32 = self.items.iter().filter(|i| !i.small).map(|i| large_item_width(p, i) + 2.0).sum();
         let smalls: Vec<&RItem> = self.items.iter().filter(|i| i.small).collect();
-        let small_cols = smalls.len().div_ceil(3);
-        let mut small_w = 0.0f32;
-        for col in 0..small_cols {
-            let max_l = smalls
-                .iter()
-                .skip(col * 3)
-                .take(3)
-                .map(|i| i.label.len())
-                .max()
-                .unwrap_or(6);
-            small_w += (max_l as f32 * 6.2 + 30.0).clamp(76.0, 128.0) + 2.0;
-        }
-        (large_w + small_w + 14.0).max(66.0)
+        let small_w: f32 = smalls.chunks(3).map(|col| small_column_width(p, col.iter().copied()) + 2.0).sum();
+        let title = text_width(p, &format!("{} ▾", self.name)) + 8.0;
+        (large_w + small_w + 4.0).max(title).max(48.0)
     }
 
-    fn collapsed_width(&self) -> f32 {
-        (self.name.len() as f32 * 5.8 + 26.0).clamp(58.0, 86.0)
+    fn collapsed_width(&self, p: &egui::Painter) -> f32 {
+        (text_width(p, &format!("{} ▾", self.name)) + 14.0).max(52.0)
     }
+}
+
+fn text_width(p: &egui::Painter, text: &str) -> f32 {
+    p.layout_no_wrap(text.into(), FontId::proportional(11.0), Color32::WHITE).size().x
+}
+
+fn large_item_width(p: &egui::Painter, item: &RItem) -> f32 {
+    let w = item.label.split('\n').map(|l| text_width(p, l)).fold(0.0, f32::max);
+    (w + 10.0).clamp(48.0, 96.0)
+}
+
+fn small_column_width<'a>(p: &egui::Painter, items: impl Iterator<Item = &'a RItem>) -> f32 {
+    let w = items.map(|i| text_width(p, &i.label.replace('\n', " "))).fold(0.0, f32::max);
+    (w + 26.0).clamp(64.0, 150.0)
 }
 
 /// Human-friendly name and icon for every `RTab` in the Results ribbon `Viewers` group.
@@ -430,25 +703,63 @@ const ALL_RESULT_TABS: &[RTab] = &[
     RTab::Log,
 ];
 
-/// Builds the ribbon command groups for the active workspace and sub-view.
-fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
-    match d.workspace {
+/// The parts of the view state that decide which command groups a workspace shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Page {
+    ws: Workspace,
+    geom_sub: GeomSubView,
+    /// Results shows the 3D filters instead of the plot commands
+    result_3d: bool,
+}
+
+impl Page {
+    fn current(d: &Doc) -> Page {
+        Page { ws: d.workspace, geom_sub: d.geom_sub, result_3d: matches!(d.rview.tab, RTab::Animation | RTab::Modes) }
+    }
+}
+
+/// Every page of the visible workspaces, the shown one first.
+fn pages(d: &Doc) -> Vec<Page> {
+    let current = Page::current(d);
+    let mut pages = vec![current];
+    for ws in visible_workspaces(d) {
+        let base = Page { ws, ..current };
+        let variants = match ws {
+            Workspace::Geometry => [GeomSubView::Cad, GeomSubView::Assembly, GeomSubView::Interfaces, GeomSubView::Mesh]
+                .into_iter()
+                .map(|geom_sub| Page { geom_sub, ..base })
+                .collect(),
+            Workspace::Results => vec![Page { result_3d: true, ..base }, Page { result_3d: false, ..base }],
+            _ => vec![base],
+        };
+        for page in variants {
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
+        }
+    }
+    pages
+}
+
+/// Builds the ribbon command groups of `page`.
+fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
+    match page.ws {
         Workspace::Geometry => {
             // the stages (Design, Physics setup, Mesh) are in the strip under the ribbon
             let exchange_group = RGroup::new(
                 "Exchange",
                 vec![
                     RItem::large(ic::IMPORT, "Import", "Import a STEP, IGES, FreeCAD, Rhino or mesh file", RibbonAction::ImportGeometry),
-                    RItem::large(ic::EXPORT, "Export", "Export geometry, mesh, or glTF", RibbonAction::OpenSheet(ActiveSheet::Export)),
+                    RItem::large(ic::EXPORT, "Export…", "Export geometry, mesh, or glTF", RibbonAction::OpenSheet(ActiveSheet::Export)),
                 ],
             );
-            match d.geom_sub {
+            match page.geom_sub {
                 GeomSubView::Cad | GeomSubView::Sketch => vec![exchange_group],
                 GeomSubView::Assembly => vec![
                     RGroup::new(
                         "Assign",
                         vec![
-                            RItem::large(ic::BRUSH, "Material", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                            RItem::large(ic::BRUSH, "Materials", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
                             RItem::large(ic::PHYS_MECHANICS, "Physics\nrole", "Cycle body physics role (rigid, FE, thermal, CFD)", RibbonAction::CadCommand("asm.role")),
                             RItem::large(ic::PIN, "Ground", "Fix selected body to world frame", RibbonAction::CadCommand("asm.ground")),
                         ],
@@ -459,7 +770,6 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                             RItem::large(ic::LINK, "Joint", "Add a joint between two parts in Design", RibbonAction::CadCommand("asm.joint")),
                             RItem::small(ic::PLUS, "Insert part", "Add a STEP, IGES, FreeCAD, Rhino or mesh file to the design", RibbonAction::CadCommand("asm.insert")),
                             RItem::small(ic::WARNING, "Interference", "Find bodies that overlap", RibbonAction::CadCommand("asm.interference")),
-                            RItem::small(vi::SECTION, "Ortho view", "Toggle orthographic inspection view", RibbonAction::CadCommand("inspect.section")),
                         ],
                     )
                     .with_more(),
@@ -487,7 +797,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         "Interfaces",
                         vec![
                             RItem::large(ic::LINK, "Add\ninterface", "Create named face/edge/node interface for model map", RibbonAction::AddGeomInterface),
-                            RItem::small(vi::TARGET, "Pick faces", "Select boundary faces", RibbonAction::CadCommand("mesh.pick.faces"))
+                            RItem::small(ic::CUBE, "Pick faces", "Select boundary faces", RibbonAction::CadCommand("mesh.pick.faces"))
                                 .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickFace),
                             RItem::small(ic::EDIT, "Pick edges", "Select boundary edges", RibbonAction::CadCommand("mesh.pick.edges"))
                                 .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickEdge),
@@ -499,7 +809,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         "Regions",
                         vec![
                             RItem::large(ic::CUBE, "Region", "Partition geometry into material/excitation regions", RibbonAction::CadCommand("mesh.region")),
-                            RItem::large(ic::BRUSH, "Material", "Assign material to geometry regions", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                            RItem::large(ic::BRUSH, "Materials", "Assign material to geometry regions", RibbonAction::OpenSheet(ActiveSheet::Materials)),
                         ],
                     ),
                     RGroup::new(
@@ -507,7 +817,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         vec![
                             RItem::small(ic::EYE, "Model preview", "Overlay the full 3D model preview alongside the active geometry", RibbonAction::ToggleGeomModelPreview)
                                 .sel(d.geom_editor.show_model_preview),
-                            RItem::small(vi::SECTION, "Mesh edges", "Toggle boundary edge overlay", RibbonAction::CadCommand("inspect.section"))
+                            RItem::small(ic::MESH, "Mesh edges", "Show element and face edges", RibbonAction::CadCommand("inspect.edges"))
                                 .sel(d.geom_editor.show_edges),
                         ],
                     ),
@@ -518,9 +828,9 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         "Mesh",
                         vec![
                             RItem::large(ic::MESH, "Generate\nmesh", "Build tetrahedral/hexahedral mesh", RibbonAction::GenerateMesh),
-                            RItem::small(ic::SLIDERS, "Size field", "Configure global element size", RibbonAction::CadCommand("mesh.size")),
-                            RItem::small(vi::ISO, "Refinement", "Add local mesh refinement box or face", RibbonAction::CadCommand("mesh.refine")),
-                            RItem::small(ic::CHART, "Quality", "Inspect Jacobian and aspect-ratio histogram", RibbonAction::CadCommand("mesh.quality")),
+                            RItem::small(ic::SLIDERS, "Size field", "Edit the element size", RibbonAction::CadCommand("mesh.size")),
+                            RItem::small(vi::ISO, "Automatic sizing", "Replace the size field with sizing from curvature and gaps. Faces refined with \"Refine mesh here\" are kept.", RibbonAction::CadCommand("mesh.auto_size")),
+                            RItem::small(ic::CHART, "Quality", "Open the mesh quality histograms", RibbonAction::CadCommand("mesh.quality")),
                         ],
                     ),
                     RGroup::new(
@@ -528,8 +838,10 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         vec![
                             RItem::small(ic::WARNING, "Bad elements", "Highlight skewed or inverted elements", RibbonAction::CadCommand("mesh.check"))
                                 .sel(d.geom_editor.show_bad_elements),
-                            RItem::small(vi::SECTION, "Mesh edges", "Toggle boundary edge overlay", RibbonAction::CadCommand("inspect.section"))
+                            RItem::small(ic::MESH, "Mesh edges", "Show element and face edges", RibbonAction::CadCommand("inspect.edges"))
                                 .sel(d.geom_editor.show_edges),
+                            RItem::small(vi::SECTION, "Section cut", "Cut the mesh view to look at the elements inside", RibbonAction::CadCommand("mesh.section"))
+                                .sel(d.geom_editor.section.on),
                             RItem::small(ic::EYE, "Model preview", "Overlay the full 3D model preview alongside the active geometry", RibbonAction::ToggleGeomModelPreview)
                                 .sel(d.geom_editor.show_model_preview),
                         ],
@@ -571,14 +883,34 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                     .finish(theme::subassembly(dark)),
                 ]
             } else {
-                vec![
+                let mut data_items = vec![
+                    RItem::large(ic::BRUSH, "Materials", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                    RItem::large(vi::TABLE, "Tables", "Open Lookup Tables sheet", RibbonAction::OpenSheet(ActiveSheet::Tables)),
+                ];
+                if matches!(d.workflow, Workflow::Analysis | Workflow::Integration) {
+                    data_items.push(RItem::large(
+                        ic::SLIDERS,
+                        "PLC and code",
+                        "Open PLC programs & scripts sheet",
+                        RibbonAction::OpenSheet(ActiveSheet::Code),
+                    ));
+                }
+                if d.workflow.includes(Workspace::CaseSetup) {
+                    data_items.push(RItem::large(
+                        ic::PARAM,
+                        "Parameters",
+                        "Edit case parameters and sweeps",
+                        RibbonAction::SetCaseSub(CaseSubView::Cases),
+                    ));
+                }
+                let mut groups = vec![
                     RGroup::new(
                         "View",
                         if d.has_geometry() {
                             vec![
                                 RItem::large(ic::MAP, "Map", "2D system diagram canvas", RibbonAction::SetModelSub(ModelSubView::Map))
                                     .sel(d.model_sub == ModelSubView::Map),
-                                RItem::large(ic::SPLIT, "Split", "Side-by-side Model Map and live 3D preview", RibbonAction::SetModelSub(ModelSubView::Split))
+                                RItem::large(ic::SPLIT, "Split", "Side-by-side model map and live 3D preview", RibbonAction::SetModelSub(ModelSubView::Split))
                                     .sel(d.model_sub == ModelSubView::Split),
                                 RItem::large(ic::CUBE, "3D", "Full-canvas 3D assembly preview", RibbonAction::SetModelSub(ModelSubView::View3d))
                                     .sel(d.model_sub == ModelSubView::View3d),
@@ -617,30 +949,21 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                             RItem::small(ic::LINK, "Auto-connect", "Route wires cleanly to facing sides", RibbonAction::AutoConnect)
                                 .sel(d.canvas.tidy_lines),
                             RItem::small(ic::CLOSE, "Disconnect", "Remove selected connection", RibbonAction::DisconnectSelected)
-                                .enabled_or(d.canvas.selected.is_some(), "Select a connection first"),
+                                .enabled_or(matches!(d.canvas.selected, Some(Selection::Conn(_))), "Select a connection first"),
                         ],
                     ),
                     RGroup::new(
                         "Arrange",
                         vec![
                             RItem::large(ic::TIDY, "Tidy map", "Auto-layout components to reduce overlaps and crossings", RibbonAction::TidyMap),
-                            RItem::small(ic::SLIDERS, "Align", "Align selected components", RibbonAction::AlignSelected)
+                            RItem::small(ic::MENU, "Align", "Align selected components", RibbonAction::AlignSelected)
                                 .enabled_or(d.canvas.multi.len() > 1, "Shift-select two or more components"),
                             RItem::small(ic::FIT, "Zoom to fit", "Fit model map into the free canvas area (F)", RibbonAction::ZoomFitMap).key("F"),
-                            RItem::small(vi::TARGET, "Snap", "Toggle alignment guide snapping", RibbonAction::ToggleSnap)
+                            RItem::small(vi::DOT_CROSS, "Snap", "Toggle alignment guide snapping", RibbonAction::ToggleSnap)
                                 .sel(d.canvas.snap),
                         ],
                     ),
-                    RGroup::new(
-                        "Data",
-                        vec![
-                            RItem::large(ic::BRUSH, "Materials", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
-                            RItem::large(vi::TABLE, "Tables", "Open Lookup Tables sheet", RibbonAction::OpenSheet(ActiveSheet::Tables)),
-                            RItem::large(ic::SLIDERS, "PLC and code", "Open PLC programs & scripts sheet", RibbonAction::OpenSheet(ActiveSheet::Code)),
-                            RItem::large(ic::PARAM, "Parameters", "Edit case parameters", RibbonAction::SetStudySub(StudySubView::Cases)),
-                        ],
-                    )
-                    .with_more(),
+                    RGroup::new("Data", data_items).with_more(),
                     RGroup::new(
                         "Review",
                         vec![
@@ -651,39 +974,101 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                                 .with_menu(ItemMenu::ColorBy),
                         ],
                     ),
-                ]
+                ];
+                // Workflow-tailored quick-setup shortcut group in Model
+                match d.workflow {
+                    Workflow::Analysis => {}
+                    Workflow::Realtime => groups.push(RGroup::new(
+                        "Live",
+                        vec![
+                            RItem::small(ic::PLAY, "Start live", "Launch interactive real-time simulation", RibbonAction::RunLive)
+                                .enabled_or(d.live_supported(), "Requires a Transient study with real-time compatible physics"),
+                            RItem::small(ic::GAMEPAD, "Live view", "Open the Live real-time cockpit", RibbonAction::SwitchWorkspace(Workspace::Live))
+                                .enabled_or(transient(d), NEEDS_TRANSIENT),
+                            RItem::small(vi::TIMING, "Time step", "Configure transient real-time step size", RibbonAction::SetStudySub(StudySubView::Run)),
+                        ],
+                    )),
+                    Workflow::Optimization => groups.push(RGroup::new(
+                        "Optimize",
+                        vec![
+                            RItem::small(vi::OPTIMIZE, "Opt setup", "Define design variables, objectives & constraints", RibbonAction::SetOptSub(OptSubView::Problem)),
+                            RItem::small(vi::HIST, "UQ setup", "Configure Monte Carlo uncertain variables", RibbonAction::SetOptSub(OptSubView::McSetup)),
+                            RItem::small(vi::TOPOLOGY, "Topology", "Structural topology optimization", RibbonAction::SetOptSub(OptSubView::Topology)),
+                        ],
+                    )),
+                    Workflow::Lifecycle => groups.push(RGroup::new(
+                        "Lifecycle",
+                        vec![
+                            RItem::small(vi::LOOP, "Fatigue", "Rainflow & spectral fatigue analysis", RibbonAction::SetLifeSub(LifeSubView::Fatigue)),
+                            RItem::small(ic::CHECK, "Codes", "ASME stress linearization & load combinations", RibbonAction::SetLifeSub(LifeSubView::Codes)),
+                            RItem::small(ic::WARNING, "Reliability", "FORM / SORM failure probability", RibbonAction::SetLifeSub(LifeSubView::Reliability)),
+                        ],
+                    )),
+                    Workflow::Rom => groups.push(RGroup::new(
+                        "ROM / PINN",
+                        vec![
+                            RItem::small(vi::SURFACE, "PINN & ROM", "Explore PINNs, 3D field ROMs, and GP response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                            RItem::small(ic::PATTERN, "Train PINN", "Configure PINN & DOE surrogate training", RibbonAction::SetRomSub(RomSubView::Training)),
+                            RItem::small(vi::COMPARE, "Surrogates", "Run MOP cross-validated surrogate tournament", RibbonAction::SetRomSub(RomSubView::Surrogates)),
+                        ],
+                    )),
+                    Workflow::Integration => groups.push(RGroup::new(
+                        "Integrate",
+                        vec![
+                            RItem::small(ic::EXPORT, "Export FMU…", "Package model as FMI 2.0 / 3.0 Co-Simulation FMU", RibbonAction::OpenExport(ExportKind::Fmu)),
+                            RItem::small(vi::CALIB, "DAQ calibrate", "Fit parameters to experimental measurements", RibbonAction::SetIntegrateSub(IntegrateSubView::Calibrate)),
+                            RItem::small(ic::SEND, "Workers", "Configure remote omp-worker cluster pool", RibbonAction::SetIntegrateSub(IntegrateSubView::Workers)),
+                        ],
+                    )),
+                }
+                groups
             }
         }
-        Workspace::Study => vec![
-            RGroup::new(
+        Workspace::Study => {
+            let mut groups = vec![RGroup::new(
                 "Setup",
                 vec![
-                    RItem::large(ic::SLIDERS, "Solver and\ntime", "Time span, integrator, tolerances, and physics solvers", RibbonAction::SetStudySub(StudySubView::Run))
+                    RItem::large(vi::TIMING, "Solver and\ntime", "Time span, integrator, tolerances, and physics solvers", RibbonAction::SetStudySub(StudySubView::Run))
                         .sel(d.study_sub == StudySubView::Run),
-                    RItem::large(ic::CASES, "Cases", "Parametric cases and sweep table", RibbonAction::SetStudySub(StudySubView::Cases))
-                        .sel(d.study_sub == StudySubView::Cases),
                     RItem::large(ic::CHART, "Outputs", "Output sampling, channels, and field storage", RibbonAction::SetStudySub(StudySubView::Outputs))
                         .sel(d.study_sub == StudySubView::Outputs),
                 ],
-            ),
-            RGroup::new(
-                "Cases",
-                vec![
-                    RItem::large(ic::PLUS, "Add case", "Append a new simulation case", RibbonAction::AddCase),
-                    RItem::small(ic::PARAM, "Add parameter", "Add a parametric sweep variable", RibbonAction::AddParameter),
-                    RItem::small(ic::IMPORT, "Import table", "Open Tables sheet", RibbonAction::OpenSheet(ActiveSheet::Tables)),
-                    RItem::small(ic::PATTERN, "Full factorial", "Switch to Cases to generate parameter combinations", RibbonAction::SetStudySub(StudySubView::Cases)),
-                ],
-            ),
-            RGroup::new(
+            )];
+            if d.workflow == Workflow::Realtime {
+                groups.push(RGroup::new(
+                    "Live",
+                    vec![
+                        RItem::large(ic::GAMEPAD, "Live\ncockpit", "Switch to interactive real-time simulation view", RibbonAction::SwitchWorkspace(Workspace::Live))
+                            .enabled_or(transient(d), NEEDS_TRANSIENT),
+                        RItem::small(vi::TIMING, "Transient", "Live mode requires a transient study", RibbonAction::SetStudyKind(StudyKind::Transient))
+                            .sel(transient(d)),
+                        RItem::small(ic::PLAY, "Start live", "Launch live real-time session", RibbonAction::RunLive)
+                            .enabled_or(d.live_supported(), "Requires a Transient study with real-time compatible physics"),
+                    ],
+                ));
+            }
+            if d.workflow == Workflow::Lifecycle {
+                groups.push(RGroup::new(
+                    "Duty cycle",
+                    vec![
+                        RItem::small(vi::TIMING, "Transient", "Time-history load cycle for rainflow fatigue", RibbonAction::SetStudyKind(StudyKind::Transient))
+                            .sel(d.project.study.kind == StudyKind::Transient),
+                        RItem::small(vi::SPECTRUM, "Random vib.", "PSD random vibration for Steinberg / Dirlik fatigue", RibbonAction::SetStudyKind(StudyKind::RandomVibration))
+                            .sel(d.project.study.kind == StudyKind::RandomVibration),
+                        RItem::small(vi::MODES, "Modal", "Natural frequencies and mode shapes", RibbonAction::SetStudyKind(StudyKind::Modal))
+                            .sel(d.project.study.kind == StudyKind::Modal),
+                    ],
+                ));
+            }
+            groups.push(RGroup::new(
                 "Compute",
                 vec![
                     RItem::large(ic::COMPUTE, "Hardware", "Configure local CPU, GPU, and memory compute settings", RibbonAction::OpenHardware),
                     RItem::large(ic::SEND, "Remote\nworkers", "Configure remote omp-worker pool", RibbonAction::OpenRemoteWorkers),
-                    RItem::large(ic::SAVE, "Export", "Export model or solver input", RibbonAction::OpenSheet(ActiveSheet::Export)),
+                    RItem::large(ic::EXPORT, "Export…", "Open the Export sheet", RibbonAction::OpenSheet(ActiveSheet::Export)),
                 ],
-            ),
-            RGroup::new(
+            ));
+            groups.push(RGroup::new(
                 "Automate",
                 vec![
                     RItem::large(
@@ -696,16 +1081,68 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                     .tint(if d.recorder.recording { theme::error(dark) } else { theme::ink_primary(dark) }),
                     RItem::large(ic::BOOK, "View script", "Inspect, copy, or save recorded script", RibbonAction::OpenScriptDialog),
                 ],
-            ),
-        ],
+            ));
+            groups
+        }
+        Workspace::CaseSetup => {
+            let mut groups = vec![
+                RGroup::new(
+                    "Cases",
+                    vec![
+                        RItem::large(ic::CASES, "Sweep\ntable", "Parametric cases, parameters, and expressions", RibbonAction::SetCaseSub(CaseSubView::Cases))
+                            .sel(d.case_sub == CaseSubView::Cases),
+                        RItem::large(ic::PLUS, "Add case", "Append a new simulation case", RibbonAction::AddCase),
+                        RItem::large(ic::PARAM, "Add\nparameter", "Add a sweep parameter to the case table", RibbonAction::AddParameter),
+                    ],
+                ),
+                RGroup::new(
+                    "Data",
+                    vec![
+                        RItem::large(vi::TABLE, "Tables", "Open Lookup Tables sheet", RibbonAction::OpenSheet(ActiveSheet::Tables)),
+                        RItem::large(ic::BRUSH, "Materials", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                        RItem::large(ic::CHART, "Outputs", "Output sampling, channels, and field storage", RibbonAction::SetCaseSub(CaseSubView::Outputs))
+                            .sel(d.case_sub == CaseSubView::Outputs),
+                    ],
+                ),
+            ];
+            match d.workflow {
+                Workflow::Optimization => groups.push(RGroup::new(
+                    "Next step",
+                    vec![
+                        RItem::large(vi::OPTIMIZE, "Opt setup", "Define design variables, objectives, and constraints", RibbonAction::SetOptSub(OptSubView::Problem)),
+                        RItem::large(vi::HIST, "UQ setup", "Configure Monte Carlo uncertain variables", RibbonAction::SetOptSub(OptSubView::McSetup)),
+                    ],
+                )),
+                Workflow::Rom => groups.push(RGroup::new(
+                    "Next step",
+                    vec![
+                        RItem::large(ic::PATTERN, "Train\nPINN / DOE", "Configure PINN and DOE surrogate training", RibbonAction::SetRomSub(RomSubView::Training)),
+                        RItem::large(vi::SURFACE, "PINN &\nROM view", "Inspect PINNs, 3D field ROMs, and GP response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                    ],
+                )),
+                _ => groups.push(RGroup::new(
+                    "Compute",
+                    vec![
+                        RItem::large(vi::TIMING, "Solver and\ntime", "Configure study time span and solver tolerances", RibbonAction::SetStudySub(StudySubView::Run)),
+                        RItem::large(ic::COMPUTE, "Hardware", "Configure local CPU, GPU, and memory settings", RibbonAction::OpenHardware),
+                    ],
+                )),
+            }
+            groups
+        }
         Workspace::Optimize => vec![
             RGroup::new(
                 "Define",
                 vec![
-                    RItem::large(ic::SLIDERS, "Problem", "Case setup, parameters, design variables, objectives, and constraints", RibbonAction::SetOptSub(OptSubView::Problem))
+                    RItem::large(vi::OPTIMIZE, "Opt setup", "Design variables, objectives, constraints, and DOE sampler", RibbonAction::SetOptSub(OptSubView::Problem))
                         .sel(d.opt_sub == OptSubView::Problem),
+                    RItem::large(vi::HIST, "UQ setup", "Uncertain variables, probability distributions, and Monte Carlo constraints", RibbonAction::SetOptSub(OptSubView::McSetup))
+                        .sel(d.opt_sub == OptSubView::McSetup),
                     RItem::large(vi::TOPOLOGY, "Topology", "SIMP / level-set structural topology optimization", RibbonAction::SetOptSub(OptSubView::Topology))
                         .sel(d.opt_sub == OptSubView::Topology),
+                    RItem::small(vi::CALIB, "Calibrate", "Fit model parameters to experimental data", RibbonAction::SetOptSub(OptSubView::Calibrate))
+                        .sel(d.opt_sub == OptSubView::Calibrate),
+                    RItem::small(ic::CASES, "Cases", "Edit base parametric cases and expressions", RibbonAction::SetCaseSub(CaseSubView::Cases)),
                 ],
             ),
             RGroup::new(
@@ -715,7 +1152,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         .sel(d.opt_sub == OptSubView::Designs),
                     RItem::large(vi::COMPARE, "Compare", "Side-by-side candidate comparison with synced cameras", RibbonAction::SetOptSub(OptSubView::Compare))
                         .sel(d.opt_sub == OptSubView::Compare),
-                    RItem::large(vi::SURFACE, "Response\nsurface", "Surrogate / ROM live response explorer", RibbonAction::SetOptSub(OptSubView::Surface))
+                    RItem::large(vi::SURFACE, "Response\nsurface", "Surrogate / GP live response surface explorer", RibbonAction::SetOptSub(OptSubView::Surface))
                         .sel(d.opt_sub == OptSubView::Surface),
                 ],
             ),
@@ -728,24 +1165,105 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                         .sel(d.opt_sub == OptSubView::Sensitivity),
                     RItem::large(ic::PATTERN, "Pair matrix", "Correlation and scatter matrix", RibbonAction::SetOptSub(OptSubView::Matrix))
                         .sel(d.opt_sub == OptSubView::Matrix),
-                    RItem::large(vi::HIST, "Uncertainty", "Monte Carlo UQ distributions and quantiles", RibbonAction::SetOptSub(OptSubView::Uncertainty))
+                    RItem::large(vi::HIST, "UQ results", "Monte Carlo UQ distributions and quantiles", RibbonAction::SetOptSub(OptSubView::Uncertainty))
                         .sel(d.opt_sub == OptSubView::Uncertainty),
                 ],
             ),
+        ],
+        Workspace::Lifecycle => vec![
             RGroup::new(
-                "Assess",
+                "Durability",
                 vec![
-                    RItem::large(vi::CALIB, "Calibrate", "Fit model parameters to experimental data", RibbonAction::OpenCalibration),
-                    RItem::large(vi::TARGET, "Reliability", "FORM / SORM failure probability and MOP surrogates", RibbonAction::OpenReliability),
+                    RItem::large(vi::LOOP, "Fatigue", "Rainflow + S-N, Dirlik, narrow-band, and Steinberg fatigue damage", RibbonAction::SetLifeSub(LifeSubView::Fatigue))
+                        .sel(d.life_sub == LifeSubView::Fatigue),
+                    RItem::large(ic::PHYS_MECHANICS, "Component\nlife", "ISO 281 bearing L10, Coffin-Manson thermal cycling, and Arrhenius aging", RibbonAction::SetLifeSub(LifeSubView::ComponentLife))
+                        .sel(d.life_sub == LifeSubView::ComponentLife),
                 ],
             ),
             RGroup::new(
-                "Apply",
+                "Codes",
                 vec![
-                    RItem::large(ic::PLAY, "Run\noptimization", "Execute optimization or DOE study", RibbonAction::RunOptimization),
-                    RItem::small(ic::CUBE, "Export", "Export optimized geometry or results", RibbonAction::OpenSheet(ActiveSheet::Export)),
-                    RItem::small(ic::PLAY, "Verify model", "Run full physics verification", RibbonAction::RunStudy),
-                    RItem::small(ic::REPORT, "Report", "Generate HTML/Markdown V&V report", RibbonAction::ExportReport),
+                    RItem::large(ic::CHECK, "Structural\ncodes", "ASME Sec. VIII Div. 2 stress linearization, load combinations, and MAC", RibbonAction::SetLifeSub(LifeSubView::Codes))
+                        .sel(d.life_sub == LifeSubView::Codes),
+                ],
+            ),
+            RGroup::new(
+                "Reliability",
+                vec![
+                    RItem::large(ic::WARNING, "FORM /\nSORM", "Limit-state reliability (FORM/SORM, importance, directional & subset sampling)", RibbonAction::SetLifeSub(LifeSubView::Reliability))
+                        .sel(d.life_sub == LifeSubView::Reliability),
+                    RItem::large(vi::HIST, "UQ inputs", "Define uncertain variables, distributions, and limit-state constraints", RibbonAction::SetLifeSub(LifeSubView::UqSetup))
+                        .sel(d.life_sub == LifeSubView::UqSetup),
+                ],
+            ),
+            RGroup::new(
+                "Share",
+                vec![
+                    RItem::large(ic::BRUSH, "Materials", "Inspect or edit S-N curves and material properties", RibbonAction::OpenSheet(ActiveSheet::Materials)),
+                    RItem::small(ic::EXPORT, "Export…", "Open the Export sheet", RibbonAction::OpenSheet(ActiveSheet::Export)),
+                ],
+            ),
+        ],
+        Workspace::Rom => vec![
+            RGroup::new(
+                "Explore",
+                vec![
+                    RItem::large(vi::SURFACE, "PINN &\nROM view", "Interactive PINN, 3D field ROM (POD/DMD/OpInf), and GP response surface viewer", RibbonAction::SetRomSub(RomSubView::Explorer))
+                        .sel(d.rom_sub == RomSubView::Explorer),
+                    RItem::large(vi::COMPARE, "Surrogate\ntournament", "Cross-validated MOP tournament comparing PINN, GP, PCE, and RBF surrogates", RibbonAction::SetRomSub(RomSubView::Surrogates))
+                        .sel(d.rom_sub == RomSubView::Surrogates),
+                ],
+            ),
+            RGroup::new(
+                "Train",
+                vec![
+                    RItem::large(ic::PATTERN, "PINN &\nsurrogates", "Configure design variables, DOE snapshots, and Physics-Informed Neural Network (PINN) / surrogate kernels", RibbonAction::SetRomSub(RomSubView::Training))
+                        .sel(d.rom_sub == RomSubView::Training),
+                    RItem::small(ic::CASES, "Cases", "Edit base parametric sweep cases", RibbonAction::SetCaseSub(CaseSubView::Cases)),
+                    RItem::small(ic::SEND, "Remote workers", "Distribute PINN / DOE evaluations across omp-worker pool", RibbonAction::OpenRemoteWorkers),
+                ],
+            ),
+            RGroup::new(
+                "Deploy",
+                vec![
+                    RItem::large(ic::EXPORT, "Export\nROM…", "Export a reduced-order model, ONNX / PINN network, or dataset", RibbonAction::OpenExport(ExportKind::Rom)),
+                    RItem::small(ic::COMPUTE, "Hardware", "Configure local CPU/GPU settings for PINN training", RibbonAction::OpenHardware),
+                ],
+            ),
+        ],
+        Workspace::Integrate => vec![
+            RGroup::new(
+                "Co-sim",
+                vec![
+                    RItem::large(ic::EXPORT, "Export…", "FMU package, SPICE netlist, Touchstone, VTU / ParaView, glTF or HTML 3D", RibbonAction::OpenExport(ExportKind::Fmu)),
+                ],
+            ),
+            RGroup::new(
+                "Data & HIL",
+                vec![
+                    RItem::large(vi::CALIB, "DAQ\ncalibrate", "Load TDMS / MDF4 / HDF5 / CSV measurements and calibrate parameters", RibbonAction::SetIntegrateSub(IntegrateSubView::Calibrate))
+                        .sel(d.int_sub == IntegrateSubView::Calibrate),
+                    RItem::large(ic::SLIDERS, "PLC &\ncode", "Edit Structured Text, Ladder, SFC, JSON, and custom scripts", RibbonAction::SetIntegrateSub(IntegrateSubView::Code))
+                        .sel(d.int_sub == IntegrateSubView::Code),
+                    RItem::small(ic::IMPORT, "Import robot", "Import MJCF, URDF, or UsdPhysics robot model", RibbonAction::OpenRobotImport),
+                    RItem::small(vi::TABLE, "Tables", "Manage lookup & measured data tables", RibbonAction::OpenSheet(ActiveSheet::Tables)),
+                ],
+            ),
+            RGroup::new(
+                "Automate",
+                vec![
+                    RItem::large(ic::BOOK, "pyomp &\nCLI", "Inspect, copy, or save reproducible Python / CLI scripts", RibbonAction::SetIntegrateSub(IntegrateSubView::Scripts))
+                        .sel(d.int_sub == IntegrateSubView::Scripts),
+                    RItem::large(
+                        if d.recorder.recording { ic::STOP } else { ic::RECORD },
+                        if d.recorder.recording { "Stop\nrecording" } else { "Record\nscript" },
+                        "Record GUI actions to a pyomp Python script",
+                        RibbonAction::ToggleRecordScript,
+                    )
+                    .sel(d.recorder.recording)
+                    .tint(if d.recorder.recording { theme::error(dark) } else { theme::ink_primary(dark) }),
+                    RItem::large(ic::SEND, "Remote\nworkers", "Monitor and configure distributed omp-worker daemons", RibbonAction::SetIntegrateSub(IntegrateSubView::Workers))
+                        .sel(d.int_sub == IntegrateSubView::Workers),
                 ],
             ),
         ],
@@ -784,7 +1302,7 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
             let mut viewers_grp = RGroup::new("Viewers", viewer_items).with_more();
             viewers_grp.viewers_menu = true;
 
-            let is_3d = matches!(d.rview.tab, RTab::Animation | RTab::Modes);
+            let is_3d = page.result_3d;
             let mut groups = vec![viewers_grp];
             if is_3d {
                 let cfd = d.rview.cfd3.as_deref().map(|c| &c.cfg);
@@ -797,59 +1315,78 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
                     RGroup::new(
                         "Filters",
                         vec![
-                            RItem::large(vi::SECTION, "Section", "Toggle 3D section cut plane", RibbonAction::ToggleResultFilter("section")),
+                            RItem::large(vi::SECTION, "Section", "Toggle 3D section cut plane", RibbonAction::ToggleResultFilter("section"))
+                                .filter_of(d, "section"),
                             RItem::large(vi::SLICE_SQUARE, "Slices", "Add or manage 3D CFD slice planes", RibbonAction::ToggleResultFilter("slices"))
+                                .filter_of(d, "slices")
                                 .sel(has_slices),
                             RItem::large(vi::ISO, "Iso-surface", "Toggle 3D volume isosurface", RibbonAction::ToggleResultFilter("iso"))
+                                .filter_of(d, "iso")
                                 .sel(has_iso),
                             RItem::large(vi::VECTOR, "Vectors", "Toggle 3D force / velocity vectors", RibbonAction::ToggleResultFilter("vectors"))
+                                .filter_of(d, "vectors")
                                 .sel(has_vectors),
                             RItem::small(vi::STREAM, "Streamlines", "Toggle 3D flow streamlines", RibbonAction::ToggleResultFilter("streamlines"))
+                                .filter_of(d, "streamlines")
                                 .sel(has_streams),
                             RItem::small(ic::DOT, "Particles", "Toggle tracer / Lagrangian particles", RibbonAction::ToggleResultFilter("particles"))
+                                .filter_of(d, "particles")
                                 .sel(has_particles),
-                            RItem::small(vi::DEFORM, "Deformation", "Toggle FEA deformation amplification", RibbonAction::ToggleResultFilter("deform")),
-                            RItem::small(vi::TARGET, "Probe", "Pick a point on the 3D model to inspect values", RibbonAction::ToggleResultFilter("probe")),
+                            RItem::small(vi::DEFORM, "Deformation", "Toggle FEA deformation amplification", RibbonAction::ToggleResultFilter("deform"))
+                                .filter_of(d, "deform"),
+                            RItem::small(ic::MEASURE, "Probe", "Pick a point on the 3D model to inspect values", RibbonAction::ToggleResultFilter("probe"))
+                                .filter_of(d, "probe"),
                         ],
                     )
                     .with_more(),
                 );
-            } else {
-                let has_spectra = d.results.iter().any(|r| !r.spectra.is_empty());
-                let has_curves = super::curves::has_curves(&d.results);
-                let fft_sel = if has_spectra {
-                    d.rview.tab == RTab::Spectra
-                } else {
-                    d.rview.tab == RTab::Plots && d.rview.fft
-                };
-                groups.push(RGroup::new(
-                    "Plot",
-                    vec![
-                        RItem::small(vi::SPECTRUM, "FFT", if has_spectra { "Switch to FFT spectrum view" } else { "Toggle FFT on Plots" }, RibbonAction::TogglePlotFft)
-                            .sel(fft_sel),
-                        RItem::small(vi::TABLE, "Summary", "Channel min / max / RMS table", RibbonAction::SetResultsTab(RTab::Table))
-                            .sel(d.rview.tab == RTab::Table),
-                        RItem::small(vi::CURVES, "Curves", "Parametric curves and maps", RibbonAction::SetResultsTab(RTab::Curves))
-                            .sel(d.rview.tab == RTab::Curves)
-                            .enabled_or(has_curves, "No curve data in the current results"),
-                    ],
-                ));
             }
-            groups.push(RGroup::new(
-                "Assess",
-                vec![
-                    RItem::small(vi::TIMING, "Fatigue & life", "Rainflow fatigue and bearing life analysis", RibbonAction::OpenFatigue),
-                    RItem::small(ic::CHECK, "Structural codes", "ASME stress linearization and load combinations", RibbonAction::OpenStructuralCodes),
-                    RItem::small(vi::TARGET, "Reliability", "Reliability & surrogate evaluation", RibbonAction::OpenReliability),
-                ],
-            ));
+            match d.workflow {
+                Workflow::Lifecycle => groups.push(RGroup::new(
+                    "Lifecycle",
+                    vec![
+                        RItem::small(vi::LOOP, "Fatigue & life", "Rainflow fatigue and bearing life analysis", RibbonAction::SetLifeSub(LifeSubView::Fatigue)),
+                        RItem::small(ic::CHECK, "Structural codes", "ASME stress linearization and load combinations", RibbonAction::SetLifeSub(LifeSubView::Codes)),
+                        RItem::small(ic::WARNING, "Reliability", "FORM / SORM limit-state reliability", RibbonAction::SetLifeSub(LifeSubView::Reliability)),
+                    ],
+                )),
+                Workflow::Optimization => groups.push(RGroup::new(
+                    "Optimize",
+                    vec![
+                        RItem::small(vi::PARETO, "Design space", "Inspect Pareto front and candidates", RibbonAction::SetOptSub(OptSubView::Designs)),
+                        RItem::small(vi::SURFACE, "Response surface", "Open live GP response surface", RibbonAction::SetOptSub(OptSubView::Surface)),
+                        RItem::small(vi::CALIB, "Calibrate", "Fit parameters to measured data", RibbonAction::SetOptSub(OptSubView::Calibrate)),
+                    ],
+                )),
+                Workflow::Rom => groups.push(RGroup::new(
+                    "ROM / PINN",
+                    vec![
+                        RItem::small(vi::SURFACE, "PINN & ROM view", "Explore PINNs, 3D field ROMs, and response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                        RItem::small(vi::COMPARE, "Surrogates", "Run MOP PINN & surrogate tournament", RibbonAction::SetRomSub(RomSubView::Surrogates)),
+                    ],
+                )),
+                Workflow::Integration => groups.push(RGroup::new(
+                    "Integrate",
+                    vec![
+                        RItem::small(vi::CALIB, "DAQ calibrate", "Calibrate against experimental data", RibbonAction::SetIntegrateSub(IntegrateSubView::Calibrate)),
+                    ],
+                )),
+                Workflow::Realtime => groups.push(RGroup::new(
+                    "Live",
+                    vec![
+                        RItem::small(ic::GAMEPAD, "Live cockpit", "Return to interactive real-time simulation", RibbonAction::SwitchWorkspace(Workspace::Live))
+                            .enabled_or(transient(d), NEEDS_TRANSIENT),
+                        RItem::small(ic::PLAY, "Start live", "Launch a new interactive live session", RibbonAction::RunLive)
+                            .enabled_or(d.live_supported(), "Requires a Transient study with real-time compatible physics"),
+                    ],
+                )),
+                Workflow::Analysis => {}
+            }
             groups.push(RGroup::new(
                 "Share",
                 vec![
-                    RItem::large(ic::VIDEO, "Render", "Offline high-quality image / video renderer", RibbonAction::OpenRenderExport),
-                    RItem::small(ic::CAMERA, "Screenshot", "Copy or save current viewport image", RibbonAction::CopyScreenshot),
-                    RItem::small(ic::EXPORT, "Export data…", "Open Export Center (CSV, VTU, glTF, HTML 3D, FMU)", RibbonAction::OpenSheet(ActiveSheet::Export)),
-                    RItem::small(ic::REPORT, "Report…", "Export verification report", RibbonAction::ExportReport),
+                    RItem::large(ic::EXPORT, "Export…", "Results, report, image or video, and model files", RibbonAction::OpenSheet(ActiveSheet::Export)),
+                    RItem::small(ic::CAMERA, "Screenshot", "Copy the window to the clipboard and save it to Pictures", RibbonAction::CopyScreenshot),
                 ],
             ));
             groups
@@ -881,18 +1418,18 @@ fn build_groups(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
             RGroup::new(
                 "Input",
                 vec![
-                    RItem::large(ic::PHYS_MECHANICS, "Controls", "On-screen live actuators and sliders", RibbonAction::LiveToggleOption("controls")).sel(true),
-                    RItem::small(ic::GAMEPAD, "Gamepad", "Use connected controller for steering/throttle", RibbonAction::LiveToggleOption("gamepad")),
-                    RItem::small(ic::VEHICLE, "Driver model", "Autonomous path-following driver", RibbonAction::LiveToggleOption("driver")),
+                    RItem::large(vi::MOTOR, "Controls", "On-screen live actuators and sliders", RibbonAction::LiveToggleOption("controls")).live_option(d, "controls"),
+                    RItem::small(ic::GAMEPAD, "Gamepad", "Use connected controller for steering/throttle", RibbonAction::LiveToggleOption("gamepad")).live_option(d, "gamepad"),
+                    RItem::small(ic::VEHICLE, "Driver model", "Autonomous path-following driver", RibbonAction::LiveToggleOption("driver")).live_option(d, "driver"),
                 ],
             ),
             RGroup::new(
                 "Show",
                 vec![
-                    RItem::large(ic::CHART, "Live plots", "Toggle live telemetry plot strip", RibbonAction::LiveToggleOption("plots")),
-                    RItem::small(ic::CAMERA, "Chase camera", "Follow active vehicle or body", RibbonAction::LiveToggleOption("chase")),
-                    RItem::small(vi::TARGET, "Sensors", "Overlay LiDAR / camera sensors", RibbonAction::LiveToggleOption("sensors")),
-                    RItem::small(vi::VECTOR, "Forces", "Overlay contact and joint force vectors", RibbonAction::LiveToggleOption("forces")),
+                    RItem::large(ic::CHART, "Live plots", "Toggle live telemetry plot strip", RibbonAction::LiveToggleOption("plots")).live_option(d, "plots"),
+                    RItem::small(ic::CAMERA, "Chase camera", "Follow active vehicle or body", RibbonAction::LiveToggleOption("chase")).live_option(d, "chase"),
+                    RItem::small(vi::TARGET, "Sensors", "Overlay LiDAR / camera sensors", RibbonAction::LiveToggleOption("sensors")).live_option(d, "sensors"),
+                    RItem::small(vi::VECTOR, "Forces", "Overlay contact and joint force vectors", RibbonAction::LiveToggleOption("forces")).live_option(d, "forces"),
                 ],
             ),
         ],
@@ -909,24 +1446,33 @@ pub fn draw_geometry_groups(
     dark: bool,
     actions: &mut Vec<RibbonAction>,
 ) {
-    let groups = build_groups(d, inspector, dark);
-    draw_groups_row(ui, rect, d, &groups, false, dark, actions);
+    let groups = build_groups(d, Page::current(d), inspector, dark);
+    let compact = theme::prefs().ribbon == theme::RibbonMode::Compact || rect.height() < 50.0;
+    draw_groups_row(ui, rect, d, &groups, compact, dark, actions);
 }
 
-/// Renders the three-part workflow ribbon (Study type block | Tabs + Groups | Run group).
+/// Renders the four-part workflow ribbon (Workflow block | Study type block | Tabs + Groups | Run group).
 pub fn show_ribbon(
     ui: &mut egui::Ui,
     d: &Doc,
     inspector: InspectorPage,
-    _has_wgpu: bool,
+    has_wgpu: bool,
     actions: &mut Vec<RibbonAction>,
 ) {
     let dark = ui.visuals().dark_mode;
     let prefs = theme::prefs();
-    // In Geometry, keep the top workflow bar as a single tab strip across Design, Physics setup,
-    // and Mesh so the Geometry ribbon (Workspace | Part | stage tools) stays in the same place.
-    let collapse_for_geometry = d.workspace == Workspace::Geometry;
-    let groups_h = if collapse_for_geometry { 0.0 } else { theme::ribbon_groups_h() };
+    // Geometry draws its switchers and tools into the groups area of this ribbon, so that all tabs
+    // have the same height. Where SolidCraft's own ribbon sits below, only the tab strip is kept.
+    let geometry = d.workspace == Workspace::Geometry;
+    let cad_ribbon = super::cad_workspace::uses_embedded_cad_ribbon(d, has_wgpu);
+    let groups_h = if cad_ribbon {
+        0.0
+    } else if geometry {
+        theme::ribbon_groups_h().max(omp_ui::theme::H_GROUPS_COMPACT)
+    } else {
+        theme::ribbon_groups_h()
+    };
+    ui.ctx().data_mut(|m| m.remove::<Rect>(egui::Id::unique(GEOM_GROUPS_RECT)));
     let total_h = theme::H_TABS + groups_h + 1.0;
     let panel_bg = theme::panel_fill(dark);
     let border = theme::border_default(dark);
@@ -940,33 +1486,139 @@ pub fn show_ribbon(
             // Bottom hairline separating ribbon from workspace.
             ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, border));
 
+            let wf_w = W_WORKFLOW_BLOCK;
             let study_w = theme::W_STUDY_BLOCK;
             let run_w = 136.0;
-            let study_rect = Rect::from_min_max(full.min, pos2((full.left() + study_w).min(full.right()), full.bottom() - 1.0));
+            let wf_rect = Rect::from_min_max(full.min, pos2((full.left() + wf_w).min(full.right()), full.bottom() - 1.0));
+            let study_rect = Rect::from_min_max(pos2(wf_rect.right(), full.top()), pos2((wf_rect.right() + study_w).min(full.right()), full.bottom() - 1.0));
             let run_rect = Rect::from_min_max(pos2((full.right() - run_w).max(study_rect.right()), full.top()), pos2(full.right(), full.bottom() - 1.0));
             let center_rect = Rect::from_min_max(pos2(study_rect.right(), full.top()), pos2(run_rect.left(), full.bottom() - 1.0));
 
-            // Vertical separators framing left Study block and right Run block.
+            // Vertical separators framing left Workflow & Study blocks and right Run block.
+            ui.painter().vline(wf_rect.right(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
             ui.painter().vline(study_rect.right(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
             ui.painter().vline(run_rect.left(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
 
-            // 1) Left: Study type block
+            // 1) Far-left: Workflow switcher block
+            draw_workflow_block(ui, wf_rect, d, dark, actions);
+
+            // 2) Left: Study type block
             draw_study_block(ui, study_rect, d, dark, actions);
 
-            // 2) Right: Run / Stop split button + cases/time metadata (never collapses)
+            // 3) Right: Run / Stop split button + cases/time metadata (never collapses)
             draw_run_block(ui, run_rect, d, dark, actions);
 
-            // 3) Center: Tab strip (24 px) + Groups row (72 / 32 / 0 px)
+            // 4) Center: Tab strip (24 px) + Groups row (72 / 32 / 0 px)
             let tabs_rect = Rect::from_min_max(center_rect.min, pos2(center_rect.right(), (center_rect.top() + theme::H_TABS).min(center_rect.bottom())));
             draw_tabs_row(ui, tabs_rect, d, dark, actions);
 
             if groups_h > 1.0 {
                 ui.painter().hline(center_rect.x_range(), tabs_rect.bottom(), Stroke::new(1.0, theme::border_subtle(dark)));
                 let grp_rect = Rect::from_min_max(pos2(center_rect.left(), tabs_rect.bottom() + 1.0), center_rect.max);
-                let groups = build_groups(d, inspector, dark);
-                draw_groups_row(ui, grp_rect, d, &groups, prefs.ribbon == theme::RibbonMode::Compact, dark, actions);
+                if geometry {
+                    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::unique(GEOM_GROUPS_RECT), grp_rect));
+                } else {
+                    let groups = build_groups(d, Page::current(d), inspector, dark);
+                    draw_groups_row(ui, grp_rect, d, &groups, prefs.ribbon == theme::RibbonMode::Compact, dark, actions);
+                }
             }
         });
+}
+
+fn draw_workflow_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &mut Vec<RibbonAction>) {
+    let child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::centered_and_justified(egui::Direction::TopDown)));
+    let compact = rect.height() < 70.0;
+    let id = egui::Id::unique("ribbon_workflow_menu");
+    let resp = child.interact(rect.shrink(4.0), id, Sense::click());
+    let wf = d.workflow;
+    let wf_acc = wf.accent(dark);
+
+    if resp.hovered() {
+        child.painter().rect_filled(rect.shrink(4.0), theme::r_sm() as f32, theme::hover_fill(dark));
+    }
+    // Subtle left accent indicator when a specialized workflow is active.
+    if wf != Workflow::Analysis {
+        let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 3.0), pos2(rect.left() + 2.5, rect.bottom() - 3.0));
+        child.painter().rect_filled(bar, 1.0, wf_acc);
+    }
+
+    let ink = theme::ink_primary(dark);
+    let muted = theme::ink_muted(dark);
+    if compact {
+        let lbl = format!("{} ▾", wf.title());
+        let g = child.painter().layout_no_wrap(lbl, theme::font_medium(11.0), ink);
+        let icon_sz = 12.0;
+        let gap = 4.0;
+        let tot = icon_sz + gap + g.size().x;
+        let x0 = rect.center().x - tot * 0.5;
+        icons::paint_duotone(
+            child.painter(),
+            Rect::from_center_size(pos2(x0 + icon_sz * 0.5, rect.center().y), Vec2::splat(icon_sz)),
+            wf.icon(),
+            wf_acc,
+        );
+        child.painter().galley(pos2(x0 + icon_sz + gap, rect.center().y - g.size().y * 0.5), g, ink);
+    } else {
+        let icon_r = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 16.0), Vec2::splat(22.0));
+        icons::paint_duotone(child.painter(), icon_r, wf.icon(), wf_acc);
+        let g1 = child.painter().layout_no_wrap(wf.title().to_string(), theme::font_semibold(11.5), ink);
+        child.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, rect.center().y + 1.0), g1, ink);
+        let g2 = child.painter().layout_no_wrap("Workflow ▾".to_string(), FontId::proportional(11.0), muted);
+        child.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, rect.center().y + 16.0), g2, muted);
+    }
+
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{} — switch engineering workflow", wf.title()));
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(292.0);
+        ui.label(theme::semibold("Workflow").size(12.0).color(theme::ink_primary(dark)));
+        ui.label(RichText::new("Tailors visible ribbon tabs and setup tools to your task").size(11.0).color(theme::ink_muted(dark)));
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(2.0);
+        for candidate in Workflow::ALL {
+            let sel = d.workflow == candidate;
+            let acc = candidate.accent(dark);
+            let (row_r, row_resp) = ui.allocate_exact_size(vec2(288.0, 40.0), Sense::click());
+            let bg = if sel {
+                theme::sel_bg(dark)
+            } else if row_resp.hovered() {
+                theme::hover_fill(dark)
+            } else {
+                Color32::TRANSPARENT
+            };
+            let stroke = if sel { Stroke::new(1.0, theme::sel_line(dark)) } else { Stroke::NONE };
+            ui.painter().rect(row_r, theme::r_sm() as f32, bg, stroke, StrokeKind::Inside);
+
+            let ir = Rect::from_center_size(pos2(row_r.left() + 18.0, row_r.center().y), Vec2::splat(16.0));
+            icons::paint_duotone(ui.painter(), ir, candidate.icon(), acc);
+
+            let text_x = row_r.left() + 34.0;
+            let text_max_w = (row_r.right() - text_x - if sel { 24.0 } else { 8.0 }).max(80.0);
+            let title_col = if sel { acc } else { theme::ink_primary(dark) };
+            let gt = ui.painter().layout_no_wrap(candidate.title().into(), theme::font_semibold(12.0), title_col);
+            ui.painter().galley(pos2(text_x, row_r.top() + 5.0), gt, title_col);
+
+            let mut desc_job = egui::text::LayoutJob::simple_singleline(
+                candidate.description().into(),
+                FontId::proportional(11.0),
+                theme::ink_muted(dark),
+            );
+            desc_job.wrap = egui::text::TextWrapping::truncate_at_width(text_max_w);
+            let gd = ui.painter().layout_job(desc_job);
+            ui.painter().galley(pos2(text_x, row_r.top() + 22.0), gd, theme::ink_muted(dark));
+
+            if sel {
+                let cr = Rect::from_center_size(pos2(row_r.right() - 12.0, row_r.center().y), Vec2::splat(12.0));
+                icons::paint(ui.painter(), cr, ic::CHECK, acc);
+            }
+            if row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                actions.push(RibbonAction::SetWorkflow(candidate));
+                ui.close();
+            }
+        }
+    });
 }
 
 fn draw_study_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &mut Vec<RibbonAction>) {
@@ -981,17 +1633,28 @@ fn draw_study_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions:
     let ink = theme::ink_primary(dark);
     let muted = theme::ink_muted(dark);
     let acc = theme::accent(dark);
+    let kind_icon = study_kind_icon(d.project.study.kind);
     if compact {
         let lbl = format!("{} ▾", short_study_name(d.project.study.kind));
         let g = child.painter().layout_no_wrap(lbl, theme::font_medium(11.0), ink);
-        child.painter().galley(pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, ink);
+        let icon_sz = 12.0;
+        let gap = 4.0;
+        let tot = icon_sz + gap + g.size().x;
+        let x0 = rect.center().x - tot * 0.5;
+        icons::paint_duotone(
+            child.painter(),
+            Rect::from_center_size(pos2(x0 + icon_sz * 0.5, rect.center().y), Vec2::splat(icon_sz)),
+            kind_icon,
+            acc,
+        );
+        child.painter().galley(pos2(x0 + icon_sz + gap, rect.center().y - g.size().y * 0.5), g, ink);
     } else {
         let icon_r = Rect::from_center_size(pos2(rect.center().x, rect.center().y - 16.0), Vec2::splat(22.0));
-        icons::paint_duotone(child.painter(), icon_r, vi::TIMING, acc);
+        icons::paint_duotone(child.painter(), icon_r, kind_icon, acc);
         let name = short_study_name(d.project.study.kind);
         let g1 = child.painter().layout_no_wrap(name.to_string(), theme::font_semibold(11.5), ink);
         child.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, rect.center().y + 1.0), g1, ink);
-        let g2 = child.painter().layout_no_wrap("Study ▾".to_string(), FontId::proportional(10.5), muted);
+        let g2 = child.painter().layout_no_wrap("Study ▾".to_string(), FontId::proportional(11.0), muted);
         child.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, rect.center().y + 16.0), g2, muted);
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change study type or open Study settings");
@@ -1003,7 +1666,7 @@ fn draw_study_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions:
         let kinds: &[StudyKind] = if allowed.is_empty() { &StudyKind::ALL } else { &allowed };
         for &kind in kinds {
             let sel = d.project.study.kind == kind;
-            if ui.selectable_label(sel, kind.name()).clicked() {
+            if ui.add(icons::selectable(sel, study_kind_icon(kind), kind.name())).clicked() {
                 actions.push(RibbonAction::SetStudyKind(kind));
                 ui.close();
             }
@@ -1017,6 +1680,18 @@ fn draw_study_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions:
     });
 }
 
+fn study_kind_icon(k: StudyKind) -> Icon {
+    match k {
+        StudyKind::Transient => vi::TIMING,
+        StudyKind::Static => ic::PIN,
+        StudyKind::Modal => vi::MODES,
+        StudyKind::Frequency => vi::WAVE,
+        StudyKind::RandomVibration => vi::SPECTRUM,
+        StudyKind::DcSweep => vi::CURVES,
+        StudyKind::Buckling => vi::DEFORM,
+    }
+}
+
 fn short_study_name(k: StudyKind) -> &'static str {
     match k {
         StudyKind::Transient => "Transient",
@@ -1027,6 +1702,58 @@ fn short_study_name(k: StudyKind) -> &'static str {
         StudyKind::DcSweep => "DC sweep",
         StudyKind::Buckling => "Buckling",
     }
+}
+
+fn topopt_only(d: &Doc) -> bool {
+    !omp::scope::RunScope::of(&d.project).has_study()
+        && d.project.components.iter().any(|c| omp::topopt::comps::is_topopt_comp(&c.kind))
+}
+
+fn run_study_label(d: &Doc) -> &'static str {
+    if topopt_only(d) {
+        return "Run topology study";
+    }
+    match d.project.study.kind {
+        StudyKind::Transient => "Run transient study",
+        StudyKind::Static => "Run static study",
+        StudyKind::Modal => "Run modal study",
+        StudyKind::Frequency => "Run frequency study",
+        StudyKind::RandomVibration => "Run random vibration study",
+        StudyKind::DcSweep => "Run DC sweep",
+        StudyKind::Buckling => "Run buckling study",
+    }
+}
+
+/// The run modes of the workflow.
+fn run_mode_items(d: &Doc) -> Vec<(RunMode, RItem)> {
+    d.workflow
+        .allowed_run_modes()
+        .iter()
+        .map(|&m| {
+            let item = match m {
+                RunMode::Study => RItem::large(ic::PLAY, run_study_label(d), "Run the study", RibbonAction::RunStudy),
+                RunMode::Live => RItem::large(ic::GAMEPAD, "Run live", "Run a live session", RibbonAction::RunLive)
+                    .enabled_or(d.live_supported(), "Requires a Transient study with real-time compatible physics"),
+                RunMode::Optimization => RItem::large(
+                    vi::OPTIMIZE,
+                    "Run optimization",
+                    "Run the parametric optimization",
+                    RibbonAction::RunOptimization,
+                ),
+                RunMode::Doe => {
+                    let label = if d.workflow == Workflow::Rom { "Run DOE (train PINN / ROM)" } else { "Run DOE" };
+                    RItem::large(ic::PATTERN, label, "Run the design of experiments", RibbonAction::RunDoe)
+                }
+                RunMode::MonteCarlo => RItem::large(
+                    vi::HIST,
+                    "Run Monte Carlo",
+                    "Run Monte Carlo uncertainty quantification",
+                    RibbonAction::RunMonteCarlo,
+                ),
+            };
+            (m, item)
+        })
+        .collect()
 }
 
 fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &mut Vec<RibbonAction>) {
@@ -1122,8 +1849,7 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
 
     let mode = d.effective_run_mode();
     let study_name = short_study_name(d.project.study.kind);
-    let has_topopt_only = !omp::scope::RunScope::of(&d.project).has_study()
-        && d.project.components.iter().any(|c| omp::topopt::comps::is_topopt_comp(&c.kind));
+    let has_topopt_only = topopt_only(d);
     let study_mode_label = if has_topopt_only { "Topology" } else { study_name };
     let mode_title = match mode {
         super::doc::RunMode::Study => study_mode_label,
@@ -1150,27 +1876,23 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
     if main_resp.clicked() {
         actions.push(if running { RibbonAction::StopRun } else { RibbonAction::RunSelected });
     }
-    let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Select study run mode");
+    let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Select run mode for this workflow");
     egui::Popup::menu(&drop_resp).show(|ui| {
-        use super::doc::RunMode;
-        let mut mode_btn = |ui: &mut egui::Ui, m: RunMode, icon: icons::Icon, label: String, act: RibbonAction| {
-            let sel = mode == m;
-            let mut b = icons::button(icon, label);
-            if sel {
+        for (m, item) in run_mode_items(d) {
+            let mut b = icons::button(item.icon, item.label);
+            if mode == m {
                 b = b.shortcut_text("F5").selected(true);
             }
-            if ui.add(b).clicked() {
-                actions.push(act);
+            let resp = ui.add_enabled(item.enabled, b);
+            let resp = match item.disabled_reason {
+                Some(reason) => resp.on_disabled_hover_text(reason),
+                None => resp,
+            };
+            if resp.clicked() {
+                actions.extend(item.action);
                 ui.close();
             }
-        };
-        mode_btn(ui, RunMode::Study, ic::PLAY, format!("Run {study_mode_label} study"), RibbonAction::RunStudy);
-        if d.live_supported() {
-            mode_btn(ui, RunMode::Live, ic::VEHICLE, "Run live".into(), RibbonAction::RunLive);
         }
-        mode_btn(ui, RunMode::Optimization, vi::OPTIMIZE, "Run optimization".into(), RibbonAction::RunOptimization);
-        mode_btn(ui, RunMode::Doe, ic::PATTERN, "Run DOE".into(), RibbonAction::RunDoe);
-        mode_btn(ui, RunMode::MonteCarlo, vi::HIST, "Run Monte Carlo".into(), RibbonAction::RunMonteCarlo);
         ui.separator();
         if ui.add(icons::button(ic::COMPUTE, "Hardware settings…")).clicked() {
             actions.push(RibbonAction::OpenHardware);
@@ -1186,7 +1908,7 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
         use super::doc::RunMode;
         let max_w = (rect.width() - 10.0).max(40.0);
         let active_cases = d.project.cases.cases.iter().filter(|c| c.active).count().max(1);
-        let cases_short = format!("{active_cases} {}", if active_cases == 1 { "case" } else { "cases" });
+        let cases_short = viewkit::plural(active_cases, "case");
 
         let (dot_col, line1) = if d.rt_running() {
             (
@@ -1264,7 +1986,7 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
         job1.wrap = egui::text::TextWrapping::truncate_at_width((max_w - dot_r * 2.0 - dot_gap).max(24.0));
         let g1 = ui.painter().layout_job(job1);
 
-        let mut job2 = egui::text::LayoutJob::simple_singleline(line2, FontId::proportional(10.0), theme::ink_muted(dark));
+        let mut job2 = egui::text::LayoutJob::simple_singleline(line2, FontId::proportional(11.0), theme::ink_muted(dark));
         job2.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
         let g2 = ui.painter().layout_job(job2);
 
@@ -1280,7 +2002,7 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
 fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &mut Vec<RibbonAction>) {
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
     child.set_clip_rect(rect);
-    let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+    let m = viewkit::cmd_key();
 
     // Reserve right side for Search Commands pill when width allows.
     let search_w = if rect.width() > 700.0 { 184.0 } else if rect.width() > 540.0 { 32.0 } else { 0.0 };
@@ -1288,17 +2010,9 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
 
     let mut x = rect.left() + 8.0;
     let in_subasm = d.workspace == Workspace::Model && (!d.project.nav.is_empty() || d.model_sub == ModelSubView::Subassembly);
+    let visible = visible_workspaces(d);
 
-    let show_geom_tab = d.has_geometry() || d.workspace == Workspace::Geometry || d.geom_editor.cad_ui.scratch;
-    let show_live_tab = d.live_supported() || d.rt_running();
-
-    for ws in Workspace::ALL {
-        if ws == Workspace::Geometry && !show_geom_tab {
-            continue;
-        }
-        if ws == Workspace::Live && !show_live_tab {
-            continue;
-        }
+    for (idx, ws) in visible.into_iter().enumerate() {
         let active = d.workspace == ws && !(ws == Workspace::Model && in_subasm);
         let live_on = ws == Workspace::Live && d.rt_running();
         let dot_extra = if live_on { 12.0 } else { 0.0 };
@@ -1329,9 +2043,13 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
                 theme::accent(dark),
             );
         }
-        let resp = resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{} ({m}{}) · Double-click to collapse ribbon", ws.label(), ws.shortcut_num()));
+        let shortcut_num = idx + 1;
+        let tip = if shortcut_num <= 6 {
+            format!("{} ({m}{shortcut_num}) · Double-click to collapse ribbon", ws.label())
+        } else {
+            format!("{} · Double-click to collapse ribbon", ws.label())
+        };
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
         if resp.double_clicked() {
             let ctx = child.ctx().clone();
             theme::update_prefs(&ctx, |p| {
@@ -1378,7 +2096,7 @@ fn draw_tabs_row(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &m
         if search_w > 100.0 {
             let g = child.painter().layout_no_wrap("Search app".into(), FontId::proportional(11.0), theme::ink_muted(dark));
             child.painter().galley(pos2(sr.left() + 23.0, sr.center().y - g.size().y * 0.5), g, theme::ink_muted(dark));
-            let k = child.painter().layout_no_wrap(format!("{m}K"), FontId::monospace(10.0), theme::ink_muted(dark));
+            let k = child.painter().layout_no_wrap(format!("{m}K"), FontId::monospace(11.0), theme::ink_muted(dark));
             child.painter().galley(pos2(sr.right() - k.size().x - 7.0, sr.center().y - k.size().y * 0.5), k, theme::ink_muted(dark));
         }
         if sresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Search commands, components, and settings ({m}K)")).clicked() {
@@ -1400,64 +2118,19 @@ fn draw_groups_row(
     child.set_clip_rect(rect);
 
     if compact_mode {
-        // Compact 32 px single-row strip: icon + short label per command, collapsing right groups.
-        let mut x = rect.left() + 6.0;
-        let max_x = rect.right() - 6.0;
-        for (gi, g) in groups.iter().enumerate() {
-            if gi > 0 && x + 8.0 < max_x {
-                child.painter().vline(x + 2.0, (rect.top() + 5.0)..=(rect.bottom() - 5.0), Stroke::new(1.0, theme::border_subtle(dark)));
-                x += 8.0;
-            }
-            let overflow_item = g
-                .items
-                .iter()
-                .enumerate()
-                .find(|(_, it)| matches!(it.menu_kind, Some(ItemMenu::ResultsViewers)));
-            let overflow_w = overflow_item.map(|(_, it)| (it.label.len() as f32 * 5.8 + 30.0).clamp(72.0, 112.0)).unwrap_or(0.0);
-            let mut overflow_drawn = false;
-            for (ii, item) in g.items.iter().enumerate() {
-                let is_overflow = matches!(item.menu_kind, Some(ItemMenu::ResultsViewers));
-                if is_overflow && overflow_drawn {
-                    continue;
-                }
-                let lbl = item.label.replace('\n', " ");
-                let tw = if is_overflow {
-                    overflow_w
-                } else {
-                    (lbl.len() as f32 * 5.8 + 30.0).clamp(62.0, 124.0)
-                };
-                let limit_x = if !is_overflow && overflow_item.is_some() { max_x - overflow_w - 3.0 } else { max_x };
-                if x + tw > limit_x {
-                    if let Some((oi, oit)) = overflow_item
-                        && !overflow_drawn
-                        && x + overflow_w <= max_x
-                    {
-                        let br = Rect::from_center_size(pos2(x + overflow_w * 0.5, rect.center().y), vec2(overflow_w, 24.0));
-                        draw_small_ribbon_btn(&mut child, br, oit, d, dark, actions, ("rcmp", gi, oi));
-                        x += overflow_w + 3.0;
-                    }
-                    break;
-                }
-                let br = Rect::from_center_size(pos2(x + tw * 0.5, rect.center().y), vec2(tw, 24.0));
-                draw_small_ribbon_btn(&mut child, br, item, d, dark, actions, ("rcmp", gi, ii));
-                x += tw + 3.0;
-                if is_overflow {
-                    overflow_drawn = true;
-                }
-            }
-        }
+        draw_compact_groups(&mut child, rect, d, groups, dark, actions);
         return;
     }
 
     // Full 72 px ribbon: collapse groups from the right one at a time until everything fits.
     let avail_w = (rect.width() - 12.0).max(60.0);
     let mut collapsed = vec![false; groups.len()];
+    let widths: Vec<(f32, f32)> = {
+        let p = child.painter();
+        groups.iter().map(|g| (g.estimated_width(p), g.collapsed_width(p))).collect()
+    };
     let total_w = |coll: &[bool]| -> f32 {
-        groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| if coll[i] { g.collapsed_width() } else { g.estimated_width() } + 8.0)
-            .sum()
+        widths.iter().zip(coll).map(|(&(full, short), &c)| if c { short } else { full } + 9.0).sum()
     };
     for i in (0..groups.len()).rev() {
         if total_w(&collapsed) <= avail_w {
@@ -1468,7 +2141,7 @@ fn draw_groups_row(
 
     let mut x = rect.left() + 6.0;
     for (gi, g) in groups.iter().enumerate() {
-        let gw = if collapsed[gi] { g.collapsed_width() } else { g.estimated_width() };
+        let gw = if collapsed[gi] { widths[gi].1 } else { widths[gi].0 };
         let gr = Rect::from_min_max(pos2(x, rect.top() + 1.0), pos2((x + gw).min(rect.right()), rect.bottom() - 1.0));
         if collapsed[gi] {
             draw_collapsed_group(&mut child, gr, g, d, dark, actions, gi);
@@ -1479,6 +2152,82 @@ fn draw_groups_row(
         if gi + 1 < groups.len() && x < rect.right() - 4.0 {
             child.painter().vline(x, (rect.top() + 6.0)..=(rect.bottom() - 6.0), Stroke::new(1.0, theme::border_subtle(dark)));
             x += 5.0;
+        }
+    }
+}
+
+/// Compact 32 px single-row strip: icon and short label per command. A group that does not fit
+/// ends in a menu button that lists all of its commands.
+fn draw_compact_groups(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    d: &Doc,
+    groups: &[RGroup],
+    dark: bool,
+    actions: &mut Vec<RibbonAction>,
+) {
+    const GAP: f32 = 3.0;
+    const SEP: f32 = 8.0;
+    const ARROW_W: f32 = 22.0;
+    let (names, widths): (Vec<f32>, Vec<Vec<f32>>) = {
+        let p = ui.painter();
+        groups
+            .iter()
+            .map(|g| {
+                let name = text_width(p, &format!("{} ▾", g.name)) + 14.0;
+                let items =
+                    g.items.iter().map(|i| (text_width(p, &i.label.replace('\n', " ")) + 28.0).min(160.0)).collect();
+                (name, items)
+            })
+            .unzip()
+    };
+    let max_x = rect.right() - 6.0;
+    let mut x = rect.left() + 6.0;
+    // room kept for the groups still to come: their menu buttons, by name where that fits
+    let named = names.iter().sum::<f32>() + SEP * groups.len() as f32 <= max_x - x;
+    let mins: Vec<f32> = names.iter().map(|&w| if named { w } else { ARROW_W }).collect();
+    for (gi, g) in groups.iter().enumerate() {
+        if gi > 0 {
+            ui.painter().vline(
+                x + 2.0,
+                (rect.top() + 5.0)..=(rect.bottom() - 5.0),
+                Stroke::new(1.0, theme::border_subtle(dark)),
+            );
+            x += SEP;
+        }
+        let reserve: f32 = mins[gi + 1..].iter().map(|w| w + SEP).sum();
+        let room = max_x - x - reserve;
+        let all: f32 = widths[gi].iter().map(|w| w + GAP).sum();
+        let fits_all = all <= room;
+        let mut used = 0.0;
+        let mut drawn = 0;
+        for (ii, item) in g.items.iter().enumerate() {
+            let w = widths[gi][ii];
+            if !fits_all && used + w + GAP + ARROW_W > room {
+                break;
+            }
+            let br = Rect::from_center_size(pos2(x + used + w * 0.5, rect.center().y), vec2(w, 24.0));
+            draw_small_ribbon_btn(ui, br, item, d, dark, actions, ("rcmp", gi, ii));
+            used += w + GAP;
+            drawn += 1;
+        }
+        x += used;
+        if drawn < g.items.len() {
+            let w = if drawn == 0 { mins[gi] } else { ARROW_W };
+            let br = Rect::from_center_size(pos2(x + w * 0.5, rect.center().y), vec2(w, 24.0));
+            let resp = ui.interact(br, egui::Id::unique(("rcmp_more", gi, g.name)), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(br, theme::r_sm() as f32, theme::hover_fill(dark));
+            }
+            let text = if drawn == 0 && named { format!("{} ▾", g.name) } else { "▾".to_string() };
+            let ink = theme::ink_primary(dark);
+            let galley = ui.painter().layout_no_wrap(text, FontId::proportional(11.0), ink);
+            ui.painter().galley(br.center() - galley.size() * 0.5, galley, ink);
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("All {} commands", g.name.to_lowercase()));
+            egui::Popup::menu(&resp).show(|ui| show_group_menu(ui, g, d, dark, actions));
+            x += w + GAP;
         }
     }
 }
@@ -1501,7 +2250,7 @@ fn draw_expanded_group(
         if item.small {
             continue;
         }
-        let bw = (item.label.len() as f32 * 5.2 + 22.0).clamp(54.0, 82.0);
+        let bw = large_item_width(ui.painter(), item);
         let br = Rect::from_min_max(pos2(x, items_rect.top() + 1.0), pos2(x + bw, items_rect.bottom() - 1.0));
         draw_large_ribbon_btn(ui, br, item, g.finish_accent, d, dark, actions, ("rlg", gi, ii));
         x += bw + 2.0;
@@ -1510,8 +2259,7 @@ fn draw_expanded_group(
     let smalls: Vec<(usize, &RItem)> = g.items.iter().enumerate().filter(|(_, i)| i.small).collect();
     let row_h = ((items_rect.height() - 2.0) / 3.0).floor().clamp(17.0, 20.0);
     for (col_idx, chunk) in smalls.chunks(3).enumerate() {
-        let max_l = chunk.iter().map(|(_, i)| i.label.len()).max().unwrap_or(6);
-        let cw = (max_l as f32 * 6.2 + 30.0).clamp(76.0, 128.0);
+        let cw = small_column_width(ui.painter(), chunk.iter().map(|(_, i)| *i));
         for (ri, (ii, item)) in chunk.iter().enumerate() {
             let y0 = items_rect.top() + 1.0 + ri as f32 * row_h;
             let br = Rect::from_min_size(pos2(x, y0), vec2(cw, row_h - 1.0));
@@ -1528,14 +2276,14 @@ fn draw_expanded_group(
             ui.painter().rect_filled(label_rect.shrink(1.0), 3.0, theme::hover_fill(dark));
         }
         let txt = format!("{} ▾", g.name);
-        let gl = ui.painter().layout_no_wrap(txt, FontId::proportional(10.0), if resp.hovered() { theme::ink_primary(dark) } else { lcol });
+        let gl = ui.painter().layout_no_wrap(txt, FontId::proportional(11.0), if resp.hovered() { theme::ink_primary(dark) } else { lcol });
         ui.painter().galley(pos2(label_rect.center().x - gl.size().x * 0.5, label_rect.center().y - gl.size().y * 0.5), gl, lcol);
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("All {} commands", g.name.to_lowercase()));
         egui::Popup::menu(&resp).show(|ui| {
             show_group_menu(ui, g, d, dark, actions);
         });
     } else {
-        let gl = ui.painter().layout_no_wrap(g.name.into(), FontId::proportional(10.0), lcol);
+        let gl = ui.painter().layout_no_wrap(g.name.into(), FontId::proportional(11.0), lcol);
         ui.painter().galley(pos2(label_rect.center().x - gl.size().x * 0.5, label_rect.center().y - gl.size().y * 0.5), gl, lcol);
     }
 }
@@ -1549,27 +2297,27 @@ fn draw_collapsed_group(
     actions: &mut Vec<RibbonAction>,
     gi: usize,
 ) {
-    let any_sel = g.items.iter().any(|i| i.selected);
     let rep = g.items.iter().find(|i| i.selected).or_else(|| g.items.first());
     let br = rect.shrink2(vec2(2.0, 2.0));
     let resp = ui.interact(br, egui::Id::unique(("rgrp_coll", gi, g.name)), Sense::click());
-    let bg = if any_sel {
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let bg = if open {
         theme::sel_bg(dark)
     } else if resp.hovered() {
         theme::hover_fill(dark)
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if any_sel { Stroke::new(1.0, theme::sel_line(dark)) } else { Stroke::NONE };
+    let stroke = if open { Stroke::new(1.0, theme::sel_line(dark)) } else { Stroke::NONE };
     ui.painter().rect(br, theme::r_sm() as f32, bg, stroke, StrokeKind::Inside);
 
     let accent = g.finish_accent.unwrap_or_else(|| theme::accent(dark));
-    let icon_col = if any_sel { accent } else { theme::ink_primary(dark) };
+    let icon_col = if open { accent } else { theme::ink_primary(dark) };
     if let Some(it) = rep {
         icons::paint_duotone(ui.painter(), Rect::from_center_size(pos2(br.center().x, br.top() + 17.0), Vec2::splat(20.0)), it.icon, icon_col);
     }
     let lbl = format!("{} ▾", g.name);
-    let gl = ui.painter().layout_no_wrap(lbl, FontId::proportional(10.5), if any_sel { accent } else { theme::ink_secondary(dark) });
+    let gl = ui.painter().layout_no_wrap(lbl, FontId::proportional(11.0), if open { accent } else { theme::ink_secondary(dark) });
     ui.painter().galley(pos2(br.center().x - gl.size().x * 0.5, br.bottom() - gl.size().y - 4.0), gl, icon_col);
 
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(g.name);
@@ -1611,6 +2359,10 @@ fn show_group_menu(ui: &mut egui::Ui, g: &RGroup, d: &Doc, dark: bool, actions: 
     }
     for item in &g.items {
         let lbl = item.label.replace('\n', " ");
+        if let Some(ItemMenu::ColorBy) = item.menu_kind {
+            ui.menu_button(lbl, |ui| color_by_menu(ui, d, actions));
+            continue;
+        }
         let mut btn = icons::selectable(item.selected, item.icon, lbl);
         if let Some(k) = item.shortcut {
             btn = btn.shortcut_text(k);
@@ -1625,6 +2377,15 @@ fn show_group_menu(ui: &mut egui::Ui, g: &RGroup, d: &Doc, dark: bool, actions: 
             if let Some(act) = &item.action {
                 actions.push(act.clone());
             }
+            ui.close();
+        }
+    }
+}
+
+fn color_by_menu(ui: &mut egui::Ui, d: &Doc, actions: &mut Vec<RibbonAction>) {
+    for mode in MapColorMode::ALL {
+        if ui.selectable_label(d.canvas.color_mode == mode, mode.name()).clicked() {
+            actions.push(RibbonAction::SetMapColorMode(mode));
             ui.close();
         }
     }
@@ -1675,13 +2436,13 @@ fn draw_large_ribbon_btn(
     let mut lines = item.label.split('\n');
     let l1 = lines.next().unwrap_or("");
     let l2 = lines.next();
-    let font = if item.selected { theme::font_medium(10.5) } else { FontId::proportional(10.5) };
+    let font = if item.selected { theme::font_medium(11.0) } else { FontId::proportional(11.0) };
     if let Some(second) = l2 {
         let g1 = ui.painter().layout_no_wrap(l1.into(), font.clone(), text_col);
         let g2 = ui.painter().layout_no_wrap(second.into(), font, text_col);
-        let y0 = rect.top() + 27.0;
+        let y0 = rect.top() + 26.0;
         ui.painter().galley(pos2(rect.center().x - g1.size().x * 0.5, y0), g1, text_col);
-        ui.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, y0 + 12.0), g2, text_col);
+        ui.painter().galley(pos2(rect.center().x - g2.size().x * 0.5, y0 + 11.5), g2, text_col);
     } else {
         let g1 = ui.painter().layout_no_wrap(l1.into(), font, text_col);
         let y0 = rect.top() + 33.0;
@@ -1774,14 +2535,7 @@ fn attach_rich_tooltip(resp: egui::Response, item: &RItem, dark: bool) -> egui::
 fn handle_ribbon_item_click(resp: egui::Response, item: &RItem, d: &Doc, actions: &mut Vec<RibbonAction>) {
     if let Some(mk) = item.menu_kind {
         egui::Popup::menu(&resp).show(|ui| match mk {
-            ItemMenu::ColorBy => {
-                for mode in MapColorMode::ALL {
-                    if ui.selectable_label(d.canvas.color_mode == mode, mode.name()).clicked() {
-                        actions.push(RibbonAction::SetMapColorMode(mode));
-                        ui.close();
-                    }
-                }
-            }
+            ItemMenu::ColorBy => color_by_menu(ui, d, actions),
             ItemMenu::ResultsViewers => {
                 show_results_viewers_menu(ui, d, ui.visuals().dark_mode, actions);
             }
@@ -1793,29 +2547,37 @@ fn handle_ribbon_item_click(resp: egui::Response, item: &RItem, d: &Doc, actions
     }
 }
 
-/// Contextual one-line hint for the bottom status bar.
-fn status_hint(d: &Doc) -> &'static str {
+/// Contextual one-line hint for the bottom status bar. The 3D views draw their own navigation hint.
+fn status_hint(d: &Doc) -> String {
+    use viewkit::{NavMode, nav_hint};
+    let m = viewkit::cmd_key();
+    // the macOS symbol has no separator of its own
+    let plus = if m.ends_with('+') { "" } else { "+" };
     match d.workspace {
         Workspace::Geometry => match d.geom_sub {
-            GeomSubView::Sketch => "Click to place sketch entities · Esc finishes active tool · D adds dimension",
-            GeomSubView::Interfaces => "Click faces, edges, or points to bind interfaces · Drag orbits, Shift-drag pans",
-            GeomSubView::Mesh => "Generate and inspect the FE mesh · Drag orbits, Shift-drag pans, scroll zooms",
+            GeomSubView::Sketch => "Click to place sketch entities · Esc finishes the active tool · D adds a dimension".into(),
+            GeomSubView::Interfaces => "Click faces, edges, or points to bind interfaces".into(),
+            GeomSubView::Mesh => "Generate and inspect the FE mesh".into(),
             GeomSubView::Cad if d.geom_editor.embedded_doc_id.is_some() || d.geom_editor.cad_ui.scratch => {
-                "Click selects, drag selects a box · Middle or right drag orbits, Shift+middle drag pans, scroll zooms"
+                nav_hint(NavMode::Cad).into()
             }
-            _ => "Click a face or edge to select · Drag orbits, Shift-drag pans, scroll zooms",
+            _ => "Build and prepare the geometry".into(),
         },
         Workspace::Model => match d.model_sub {
-            ModelSubView::Map | ModelSubView::Subassembly => {
-                "Drag from one interface to another to connect · Shift-drag selects · Scroll pans, ⌘/Ctrl+scroll zooms"
-            }
-            ModelSubView::Split => "Selection is shared between the model map and the 3D view",
-            ModelSubView::View3d => "Click a part to select it · Double-click fits the scene",
+            ModelSubView::Map | ModelSubView::Subassembly => format!(
+                "Drag from one interface to another to connect · Shift-drag selects · Scroll pans, {m}{plus}scroll zooms"
+            ),
+            ModelSubView::Split => "Selection is shared between the model map and the 3D view".into(),
+            ModelSubView::View3d => "Click a part to select it".into(),
         },
-        Workspace::Study => "Values accept expressions and units, such as 2.5[mm] or [param] * 2",
-        Workspace::Optimize => "Click a design to inspect it across scatter, 3D preview, and parallel coordinates",
-        Workspace::Results => "Space plays · Click a legend bound to type a custom range",
-        Workspace::Live => "Drive with arrow keys or W A S D · Space pauses or brakes",
+        Workspace::Study => "Configure study time span, solver tolerances, and output sampling".into(),
+        Workspace::CaseSetup => "Values accept expressions and units, such as 2.5[mm] or [param] * 2".into(),
+        Workspace::Optimize => "Define design variables or inspect Pareto candidates, sensitivity, and uncertainty".into(),
+        Workspace::Lifecycle => "Evaluate fatigue damage, bearing and thermal life, ASME codes, and FORM/SORM reliability".into(),
+        Workspace::Rom => "Drag parameter sliders to evaluate PINNs, 3D field ROMs, and Gaussian process surrogates live".into(),
+        Workspace::Integrate => "Export FMU, SPICE or Touchstone, calibrate against DAQ data, edit PLC code, or manage workers".into(),
+        Workspace::Results => "Space plays · Double-click a plot or view to fit".into(),
+        Workspace::Live => "Drive with arrow keys or W A S D · Space pauses or brakes".into(),
     }
 }
 
@@ -1827,6 +2589,8 @@ pub fn show_status_bar(
     drawer_open: bool,
     drawer_tab: BottomTab,
     hw_label: &str,
+    unseen_errors: usize,
+    cad_problem: Option<&str>,
     actions: &mut Vec<RibbonAction>,
 ) {
     let dark = ui.visuals().dark_mode;
@@ -1845,9 +2609,11 @@ pub fn show_status_bar(
                     let nerr = d.issues.iter().filter(|i| i.error).count();
                     let nwarn = d.issues.len() - nerr;
                     let (check_ic, check_col, check_lbl) = if nerr > 0 {
-                        (ic::ERROR, theme::error(dark), format!("{nerr} {}", if nerr == 1 { "error" } else { "errors" }))
+                        (ic::ERROR, theme::error(dark), viewkit::plural(nerr, "error"))
                     } else if nwarn > 0 {
-                        (ic::WARNING, theme::warn(dark), format!("{nwarn} {}", if nwarn == 1 { "warning" } else { "warnings" }))
+                        (ic::WARNING, theme::warn(dark), viewkit::plural(nwarn, "warning"))
+                    } else if let Some(text) = cad_problem {
+                        (ic::WARNING, theme::warn(dark), text.to_string())
                     } else {
                         (ic::CHECK, theme::success(dark), "Model ready".to_string())
                     };
@@ -1864,12 +2630,22 @@ pub fn show_status_bar(
                     }
 
                     let sel_log = drawer_open && drawer_tab == BottomTab::Messages;
-                    if ui
-                        .add(
-                            egui::Button::selectable(sel_log, (icons::atom_sized(vi::LOG, 13.0), RichText::new("Log").size(11.5)))
-                                .frame_when_inactive(false),
+                    let (log_text, log_tip) = if unseen_errors == 0 {
+                        (RichText::new("Log").size(11.5), "Toggle Run log drawer".to_string())
+                    } else {
+                        (
+                            theme::semibold(&format!("Log ({unseen_errors})")).size(11.5).color(theme::error(dark)),
+                            format!("Toggle Run log drawer · {}", viewkit::plural(unseen_errors, "new error")),
                         )
-                        .on_hover_text("Toggle Run log drawer")
+                    };
+                    let log_icon = if unseen_errors == 0 {
+                        icons::atom_sized(vi::LOG, 13.0)
+                    } else {
+                        icons::atom_colored(vi::LOG, 13.0, theme::error(dark))
+                    };
+                    if ui
+                        .add(egui::Button::selectable(sel_log, (log_icon, log_text)).frame_when_inactive(false))
+                        .on_hover_text(log_tip)
                         .clicked()
                     {
                         actions.push(RibbonAction::ToggleDrawer(BottomTab::Messages));
@@ -1913,7 +2689,7 @@ pub fn show_status_bar(
                 let hint_w = (avail_w - right_w - 12.0).max(0.0);
                 if !home && hint_w > 120.0 {
                     let hint = status_hint(d);
-                    let mut job = egui::text::LayoutJob::simple_singleline(hint.to_string(), FontId::proportional(11.5), theme::ink_muted(dark));
+                    let mut job = egui::text::LayoutJob::simple_singleline(hint, FontId::proportional(11.5), theme::ink_muted(dark));
                     job.wrap = egui::text::TextWrapping::truncate_at_width(hint_w);
                     let hg = ui.painter().layout_job(job);
                     let hx = ui.cursor().left() + ((hint_w - hg.size().x) * 0.5).max(8.0);
@@ -1935,4 +2711,253 @@ pub fn show_status_bar(
                 }
             });
         });
+}
+
+/// One command palette row, taken from the ribbon's own descriptors.
+pub struct PaletteCommand {
+    pub group: &'static str,
+    pub icon: Icon,
+    pub label: String,
+    /// where the command lives
+    pub detail: &'static str,
+    pub shortcut: Option<&'static str>,
+    /// why the command cannot be used now
+    pub disabled: Option<&'static str>,
+    /// what picking the row dispatches, in order
+    pub actions: Vec<RibbonAction>,
+}
+
+/// File, edit, run and view commands, which do not belong to one ribbon page.
+fn app_commands(d: &Doc) -> Vec<(&'static str, RItem)> {
+    use RibbonAction as A;
+    let item = RItem::large;
+    let toggle = A::ToggleInspector;
+    let drawer = A::ToggleDrawer;
+    let saving = "Saving in the background";
+    let mut v = vec![
+        ("File", item(ic::PLUS, "New model", "", A::NewModel).key(cmd!("N"))),
+        ("File", item(ic::FOLDER_OPEN, "Open…", "", A::OpenModel).key(cmd!("O"))),
+        ("File", item(ic::SAVE, "Save", "", A::Save).key(cmd!("S")).enabled_or(!d.saving(), saving)),
+        ("File", item(ic::SAVE, "Save as…", "", A::SaveAs).key(cmd!("⇧S")).enabled_or(!d.saving(), saving)),
+        (
+            "File",
+            item(ic::SAVE, "Save with results…", "", A::SaveWithResults)
+                .enabled_or(!d.saving() && d.has_saveable_results(), "Run the model first"),
+        ),
+        ("File", item(ic::IMPORT, "Import robot", "", A::OpenRobotImport)),
+        ("File", item(ic::EXPORT, "Export…", "", A::OpenSheet(ActiveSheet::Export))),
+        ("File", item(ic::REPORT, "Export report…", "", A::OpenExport(ExportKind::Report))),
+        ("File", item(ic::VIDEO, "Render image or video…", "", A::OpenRenderExport)),
+        ("File", item(ic::CLOSE, "Close tab", "", A::CloseTab).key(cmd!("W"))),
+        ("File", item(ic::HOME, "Home", "", A::GoHome)),
+        ("Edit", item(ic::UNDO, "Undo", "", A::Undo).key(cmd!("Z")).enabled_or(d.can_undo_flag, "Nothing to undo")),
+        ("Edit", item(ic::REDO, "Redo", "", A::Redo).key(cmd!("⇧Z")).enabled_or(!d.redo.is_empty(), "Nothing to redo")),
+        (
+            "Edit",
+            item(ic::COPY, "Copy components", "", A::CopySelected)
+                .key(cmd!("C"))
+                .enabled_or(d.canvas.has_component_selection(), "Select a component first"),
+        ),
+        ("Edit", item(ic::COPY, "Paste components", "", A::PasteClipboard).key(cmd!("V"))),
+        (
+            "Edit",
+            item(ic::COPY, "Duplicate components", "", A::DuplicateSelected)
+                .key(cmd!("D"))
+                .enabled_or(d.canvas.has_component_selection(), "Select a component first"),
+        ),
+        ("Run", item(ic::STOP, "Stop", "", A::StopRun).enabled_or(d.running() || d.rt_running(), "No run is active")),
+        ("View", item(ic::LIBRARY, "Components", "", toggle(InspectorPage::Library))),
+        ("View", item(ic::ASSISTANT, "Assistant", "", toggle(InspectorPage::Assistant))),
+        ("View", item(ic::CUBE, "3D model preview window", "", A::ToggleModelPreview)),
+        ("View", item(ic::CHECK, "Model check", "", drawer(BottomTab::Checks))),
+        ("View", item(vi::LOG, "Run log", "", drawer(BottomTab::Messages))),
+        ("View", item(vi::TIMING, "Jobs", "", drawer(BottomTab::Jobs))),
+        ("View", item(ic::CASES, "All models log", "", drawer(BottomTab::AllModels))),
+        ("Tools", item(ic::SETTINGS, "Preferences…", "", A::Preferences(PrefsTab::Appearance))),
+        ("Tools", item(ic::COMPUTE, "Hardware", "", A::OpenHardware)),
+        ("Tools", item(ic::SEND, "Remote workers", "", A::OpenRemoteWorkers)),
+        ("Help", item(ic::HELP, "Keyboard shortcuts…", "", A::Preferences(PrefsTab::Shortcuts))),
+        ("Help", item(ic::BOOK, "Documentation", "", A::OpenSheet(ActiveSheet::Manual))),
+    ];
+    v.extend(run_mode_items(d).into_iter().map(|(m, it)| {
+        let it = if m == d.effective_run_mode() { it.key("F5") } else { it };
+        ("Run", it)
+    }));
+    v
+}
+
+/// Commands that act on the page they are listed on: picking one from elsewhere goes there first.
+fn needs_page(action: &RibbonAction) -> bool {
+    use RibbonAction as A;
+    matches!(
+        action,
+        A::ToggleConnectMode
+            | A::ToggleEditRoutes
+            | A::AutoConnect
+            | A::DisconnectSelected
+            | A::TidyMap
+            | A::AlignSelected
+            | A::ZoomFitMap
+            | A::ToggleSnap
+            | A::AddNote
+            | A::EnterSubassembly
+            | A::FinishSubassembly
+            | A::OpenSubExposure
+            | A::SetMapColorMode(_)
+            | A::ToggleResultFilter(_)
+            | A::ToggleGeomModelPreview
+    )
+}
+
+/// Every command of the palette: the app commands, workflows, tabs, study types, and the commands of
+/// every ribbon page of the visible workspaces, one row per action.
+pub fn palette_commands(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<PaletteCommand> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut add = |group: &'static str, detail: &'static str, it: RItem, before: Vec<RibbonAction>| {
+        let Some(action) = it.action else { return };
+        if !seen.insert(format!("{action:?}")) {
+            return;
+        }
+        let mut actions = before;
+        actions.push(action);
+        out.push(PaletteCommand {
+            group,
+            icon: it.icon,
+            label: it.label.replace('\n', " "),
+            detail,
+            shortcut: it.shortcut,
+            disabled: if it.enabled { None } else { it.disabled_reason },
+            actions,
+        });
+    };
+    for (group, it) in app_commands(d) {
+        add(group, "", it, Vec::new());
+    }
+    for wf in Workflow::ALL {
+        let it = RItem::large(wf.icon(), wf.title(), "", RibbonAction::SetWorkflow(wf));
+        add("Workflow", "", it, Vec::new());
+    }
+    let visible = visible_workspaces(d);
+    for &ws in &visible {
+        let icon = match ws {
+            Workspace::Geometry => icons::GEOM,
+            Workspace::Model => ic::MAP,
+            Workspace::Study => vi::TIMING,
+            Workspace::CaseSetup => ic::CASES,
+            Workspace::Optimize => vi::OPTIMIZE,
+            Workspace::Lifecycle => vi::LOOP,
+            Workspace::Rom => vi::SURFACE,
+            Workspace::Integrate => ic::LINK,
+            Workspace::Results => ic::CHART,
+            Workspace::Live => ic::GAMEPAD,
+        };
+        add("Tab", "", RItem::large(icon, ws.label(), "", RibbonAction::SwitchWorkspace(ws)), Vec::new());
+    }
+    if !visible.contains(&Workspace::Geometry) {
+        add("Tab", "", RItem::large(icons::GEOM, "Add geometry", "", RibbonAction::AddGeometry), Vec::new());
+    }
+    let allowed = omp::scope::RunScope::of(&d.project).study_kinds();
+    for &kind in if allowed.is_empty() { &StudyKind::ALL[..] } else { &allowed[..] } {
+        let it = RItem::large(study_kind_icon(kind), kind.name(), "", RibbonAction::SetStudyKind(kind));
+        add("Study type", "", it, Vec::new());
+    }
+    let shown = Page::current(d);
+    for page in pages(d) {
+        for group in build_groups(d, page, inspector, dark) {
+            for it in group.items {
+                let mut before = Vec::new();
+                if it.action.as_ref().is_some_and(needs_page) && page != shown {
+                    if page.ws != shown.ws {
+                        before.push(RibbonAction::SwitchWorkspace(page.ws));
+                    }
+                    if page.ws == Workspace::Geometry {
+                        before.push(RibbonAction::SetGeomSub(page.geom_sub));
+                    }
+                }
+                if let Some(ItemMenu::ColorBy) = it.menu_kind {
+                    for mode in MapColorMode::ALL {
+                        let it = RItem::large(it.icon, mode.name(), "", RibbonAction::SetMapColorMode(mode));
+                        let go = if shown.ws == page.ws {
+                            Vec::new()
+                        } else {
+                            vec![RibbonAction::SwitchWorkspace(page.ws)]
+                        };
+                        add("Color by", page.ws.label(), it, go);
+                    }
+                } else {
+                    add(group.name, page.ws.label(), it, before);
+                }
+            }
+        }
+    }
+    if visible.contains(&Workspace::Results) {
+        for tab in available_result_tabs(d) {
+            let (label, icon) = rtab_meta(tab);
+            let it = RItem::large(icon, label, "", RibbonAction::SetResultsTab(tab));
+            add("Viewers", Workspace::Results.label(), it, Vec::new());
+        }
+    }
+    out
+}
+
+/// Keys that are not commands of the palette: map, viewport, Geometry and Live keys.
+fn other_keys() -> [(&'static str, &'static str); 20] {
+    [
+        ("Command palette", cmd!("K")),
+        ("Next / previous model tab", "Ctrl+Tab / Ctrl+⇧Tab"),
+        ("Workspace tabs, in the order shown", cmd!("1 … 6")),
+        ("Filter the project tree", cmd!("F")),
+        ("Model map: fit to view", "F"),
+        ("Model map: group into sub-assembly", cmd!("G")),
+        ("Model map: select all", cmd!("A")),
+        ("Model map: delete selection", "Delete / Backspace"),
+        ("Model map: cancel placement or selection", "Esc"),
+        ("Model map: drag without snapping", "Alt"),
+        ("3D views: fit", "F"),
+        ("Results: play or pause", "Space"),
+        ("Results: previous / next frame, first / last frame", "Left / Right, Home / End"),
+        ("Results: previous / next viewer", "Alt+[ / Alt+]"),
+        ("Geometry: finish the active tool", "Esc"),
+        ("Sketch: add a dimension", "D"),
+        ("Live: drive", "Arrow keys or W A S D"),
+        ("Live: pause or brake", "Space"),
+        ("Live: pause the session / reset", "P / R"),
+        ("Live: release the controls", "X"),
+    ]
+}
+
+/// Rows of the shortcuts page: (action, keys).
+pub fn shortcut_rows(d: &Doc) -> Vec<(&'static str, &'static str)> {
+    let mut rows: Vec<(&'static str, &'static str)> =
+        app_commands(d).into_iter().filter_map(|(_, it)| Some((it.label, it.shortcut?))).collect();
+    rows.extend(other_keys());
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_ribbon_action_is_in_the_palette() {
+        let mut d = Doc::new(omp::model::Project::default(), None);
+        for wf in Workflow::ALL {
+            d.set_workflow(wf);
+            let listed: std::collections::HashSet<String> = palette_commands(&d, InspectorPage::None, false)
+                .iter()
+                .filter_map(|c| c.actions.last().map(|a| format!("{a:?}")))
+                .collect();
+            for page in pages(&d) {
+                for group in build_groups(&d, page, InspectorPage::None, false) {
+                    for item in &group.items {
+                        if let Some(action) = &item.action {
+                            let key = format!("{action:?}");
+                            assert!(listed.contains(&key), "{} is missing: {key}", item.label);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

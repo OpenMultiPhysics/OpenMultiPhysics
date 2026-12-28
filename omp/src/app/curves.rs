@@ -481,7 +481,7 @@ impl CurveView {
                     ui.label(RichText::new(meta).size(11.5).color(theme::ink_muted(dark)));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Fit all").on_hover_text("Fit every curve plot back to its data").clicked() {
+                        if ui.small_button("Fit").on_hover_text("Fit every curve plot back to its data").clicked() {
                             fit_all = true;
                         }
                         if has_vtc {
@@ -592,11 +592,33 @@ impl CurveView {
                     &card_title,
                     card_unit,
                     |ui| {
+                        viewkit::chart_menu(ui, &card_title, (xn, xs.shown.as_str()), || {
+                            let mut series = vec![];
+                            for (ci, r) in results.iter().enumerate().filter(|(ci, _)| enabled(*ci)) {
+                                for c in r.curves.iter().filter(|c| {
+                                    c.x_name == xn && c.x_unit == xu && c.unit == unit && self.sel.contains(&key(c))
+                                }) {
+                                    let label = if ncases > 1 {
+                                        format!("{}: {} — {}", c.comp, c.name, results[ci].case_name)
+                                    } else {
+                                        format!("{}: {}", c.comp, c.name)
+                                    };
+                                    series.push(viewkit::ChartSeries {
+                                        name: label,
+                                        unit: ys.shown.clone(),
+                                        pts: std::sync::Arc::new(
+                                            c.x.iter().zip(&c.y).map(|(x, y)| [xs.v(*x), ys.v(*y)]).collect(),
+                                        ),
+                                    });
+                                }
+                            }
+                            series
+                        });
                         if ui.small_button("Fit").on_hover_text("Fit plot bounds to data").clicked() {
                             card_reset = true;
                         }
-                        ui.checkbox(&mut ly, "Log Y");
-                        ui.checkbox(&mut lx, "Log X");
+                        viewkit::log_chip(ui, &mut ly, "Y");
+                        viewkit::log_chip(ui, &mut lx, "X");
                     },
                     |ui| {
                         let (lx, ly) = (cur_lx, cur_ly);

@@ -915,26 +915,6 @@ impl Explorer {
                             }
                         }
                     }
-                    if let Source::Field(m) = &self.source {
-                        let can_save = !self.is_demo;
-                        let resp = ui
-                            .add_enabled(can_save, egui::Button::new("Save ROM…").small())
-                            .on_hover_text("Write this field ROM as a .omprom file (reload with 'Open ROM file…')")
-                            .on_disabled_hover_text("The built-in demo surrogate cannot be saved");
-                        if resp.clicked()
-                            && let Some(path) = viewkit::save_dialog("Reduced-order model", &["omprom"], format!("{}.omprom", self.label.replace(['/', '\\', ' '], "_")))
-                        {
-                            let path = if path.extension().is_none() { path.with_extension("omprom") } else { path };
-                            match m.save_rom(&path) {
-                                Some(Ok(())) => {
-                                    self.error = None;
-                                    self.notice = Some(format!("Saved ROM to {}", path.display()));
-                                }
-                                Some(Err(e)) => self.error = Some(format!("Save ROM: {e}")),
-                                None => self.error = Some("This surrogate cannot be saved as a ROM file".into()),
-                            }
-                        }
-                    }
                     if !self.is_demo
                         && ui
                             .small_button("3D field demo")
@@ -1292,7 +1272,7 @@ impl Explorer {
             changed = true;
         }
         ui.checkbox(&mut self.view.ortho, "Orthographic");
-        if ui.button("Fit view").clicked() {
+        if ui.button("Fit").clicked() {
             self.view.fitted = false;
         }
         ui.separator();
@@ -1339,96 +1319,58 @@ impl Explorer {
     fn show_empty(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>) {
         let dark = ui.visuals().dark_mode;
         egui::ScrollArea::vertical().id_salt("rom_explorer_empty_scroll").show(ui, |ui| {
-            viewkit::card(
+            viewkit::page_header(
                 ui,
-                "Response surface and ROM explorer",
-                Some("Interactive surrogate predictions and uncertainty"),
-                |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Explore a trained surrogate model interactively: drag design-parameter sliders to \
-                             inspect predicted responses and prediction uncertainty (standard deviation) in real time.",
-                        )
-                        .color(theme::ink_primary(dark)),
-                    );
-                    ui.add_space(theme::SP_SM);
-                    ui.label(theme::semibold("Two ways to use this view").size(12.5).color(theme::ink_primary(dark)));
-                    ui.label(
-                        RichText::new(
-                            "• Optimization or DOE surrogate: run an optimization or DOE study from Optimize → Problem, \
-                             then load its evaluated points here to explore a live 3D Gaussian Process response surface \
-                             and multi-KPI predictions across all design variables.",
-                        )
-                        .color(theme::ink_secondary(dark)),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "• 3D field surrogate (ROM): load a spatial field surrogate (POD / DMD / GP on a 3D surface mesh) \
-                             to re-color a 3D mesh live as parameters move.",
-                        )
-                        .color(theme::ink_secondary(dark)),
-                    );
-                    ui.add_space(theme::SP_MD);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if let Some(opt) = active_opt {
-                            let n_ok = opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count();
-                            let lbl = format!("Load from active optimization run ({n_ok} pts)");
-                            let bg = theme::solid_accent_bg(dark);
-                            let ink = theme::on_solid(bg);
-                            if ui
-                                .add(
-                                    egui::Button::new(theme::semibold(lbl).color(ink))
-                                        .fill(bg)
-                                        .corner_radius(theme::r_sm()),
-                                )
-                                .clicked()
-                            {
-                                self.load_opt(opt.clone());
-                            }
-                            if !opt_usable(opt) {
-                                ui.label(
-                                    RichText::new("Needs at least 3 evaluated points and 1 objective to fit a GP response surface.")
-                                        .small()
-                                        .color(theme::ink_muted(dark)),
-                                );
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("No completed optimization run in this model yet — define variables and run from Optimize → Problem.")
-                                    .small()
-                                    .color(theme::ink_muted(dark)),
-                            );
-                        }
-                    });
-                    ui.add_space(theme::SP_XS);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        if ui
-                            .button("Open ROM file…")
-                            .on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom")
-                            .clicked()
-                            && let Some(path) = rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
-                        {
-                            match omp::rom::FieldRom::load(&path) {
-                                Ok(rom) => submit(Box::new(rom)),
-                                Err(e) => self.error = Some(format!("{}: {e}", path.display())),
-                            }
-                        }
-                        if ui
-                            .button("Load demo 3D field surrogate")
-                            .on_hover_text("A synthetic heated block: 3D temperature field over three design parameters, with uncertainty growing away from the training region")
-                            .clicked()
-                        {
-                            self.load_field(Box::new(DemoBlock::new()), true);
-                        }
-                    });
-                    if let Some(e) = &self.error {
-                        ui.add_space(theme::SP_SM);
-                        viewkit::status_banner(ui, viewkit::Severity::Error, e);
-                    }
-                },
+                "Response surface and ROM",
+                "Move parameter sliders to see the predicted response and its uncertainty.",
             );
+            ui.add_space(theme::SP_MD);
+            let usable = active_opt.filter(|o| opt_usable(o));
+            let hint = if usable.is_some() {
+                "Load the optimization run of this model, or open a field ROM file."
+            } else {
+                "Open a field ROM file, or run an optimization (Opt setup in the Optimize ribbon) with at least \
+                 3 evaluated points."
+            };
+            ui.label(RichText::new(hint).color(theme::ink_secondary(dark)));
+            ui.add_space(theme::SP_SM);
+            ui.horizontal_wrapped(|ui| {
+                let bg = theme::solid_accent_bg(dark);
+                let ink = theme::on_solid(bg);
+                let primary = |text: &str| {
+                    egui::Button::new(theme::semibold(text).color(ink)).fill(bg).corner_radius(theme::r_sm())
+                };
+                if let Some(opt) = usable
+                    && ui.add(primary("Load optimization run")).clicked()
+                {
+                    self.load_opt(opt.clone());
+                }
+                let open = if usable.is_some() {
+                    ui.button("Open ROM file…")
+                } else {
+                    ui.add(primary("Open ROM file…"))
+                };
+                if open.on_hover_text("Load a parametric field ROM (.omprom)").clicked()
+                    && let Some(path) =
+                        rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
+                {
+                    match omp::rom::FieldRom::load(&path) {
+                        Ok(rom) => submit(Box::new(rom)),
+                        Err(e) => self.error = Some(format!("{}: {e}", path.display())),
+                    }
+                }
+                if ui
+                    .button("Load demo")
+                    .on_hover_text("A synthetic heated block: 3D temperature field over three design parameters")
+                    .clicked()
+                {
+                    self.load_field(Box::new(DemoBlock::new()), true);
+                }
+            });
+            if let Some(e) = &self.error {
+                ui.add_space(theme::SP_SM);
+                viewkit::status_banner(ui, viewkit::Severity::Error, e);
+            }
         });
     }
 
@@ -1653,6 +1595,47 @@ pub fn show_embedded_contents(ui: &mut egui::Ui) {
         let mut s = s.borrow_mut();
         let ex = s.entry(key).or_insert_with(Explorer::new);
         ex.ui(ui, active_opt, true);
+    });
+}
+
+/// The ROM part of the Export sheet: writes the field ROM loaded in the active model's explorer.
+pub fn export_rom_ui(ui: &mut egui::Ui) {
+    let (doc, _) = active_snapshot();
+    let key = doc.map(|(id, _)| id).unwrap_or(0);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let ex = s.entry(key).or_insert_with(Explorer::new);
+        let Source::Field(m) = &ex.source else {
+            ui.label("Open or train a field ROM in the response surface explorer to export it.");
+            return;
+        };
+        if ex.is_demo {
+            ui.label("The built-in demo surrogate cannot be saved.");
+            return;
+        }
+        ui.label(&ex.label);
+        if ui
+            .button("Save ROM…")
+            .on_hover_text("Write this field ROM as a .omprom file (reload with 'Open ROM file…')")
+            .clicked()
+        {
+            let name = format!("{}.omprom", ex.label.replace(['/', '\\', ' '], "_"));
+            let Some(path) = viewkit::save_dialog("Reduced-order model", &["omprom"], name) else { return };
+            let path = if path.extension().is_none() { path.with_extension("omprom") } else { path };
+            match m.save_rom(&path) {
+                Some(Ok(())) => {
+                    ex.error = None;
+                    ex.notice = Some(format!("Saved ROM to {}", path.display()));
+                }
+                Some(Err(e)) => ex.error = Some(format!("Save ROM: {e}")),
+                None => ex.error = Some("This surrogate cannot be saved as a ROM file".into()),
+            }
+        }
+        if let Some(e) = &ex.error {
+            viewkit::status_banner(ui, viewkit::Severity::Error, e);
+        } else if let Some(n) = &ex.notice {
+            viewkit::status_banner(ui, viewkit::Severity::Success, n);
+        }
     });
 }
 

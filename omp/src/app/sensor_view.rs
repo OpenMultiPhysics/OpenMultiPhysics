@@ -4,8 +4,8 @@
 //! `sens_camera` or `sens_lidar` components:
 //! * **Camera RGBA8 (`SensorRawData::CameraRgba`)**: aspect-preserving RGB viewer with cached GPU
 //!   texture, pixel hover readout, brightness statistics, frame scrubber, and PNG export.
-//! * **Camera Depth (`SensorRawData::CameraDepth`)**: false-color metric depth map via
-//!   [`super::view3d::colormap`], colorbar legend (`m`), min/median/max statistics, pixel depth hover
+//! * **Camera Depth (`SensorRawData::CameraDepth`)**: false-color metric depth map (viridis by
+//!   default), colorbar legend (`m`), min/median/max statistics, pixel depth hover
 //!   readout, and PNG export.
 //! * **LiDAR XYZI (`SensorRawData::Lidar`)**: interactive 3D orbit / Top XY / Side XZ point-cloud
 //!   canvas with ground grid, tri-axis orientation indicator, point-size control, and coloring by
@@ -16,7 +16,6 @@
 
 use super::icons;
 use super::theme;
-use super::view3d;
 use super::viewkit::{self, ColorScaleCfg, Hover, LiveNumFormat, PlaybackState, Severity, Trace, UnitSel, fmt_unit, fmt2};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -367,8 +366,8 @@ impl Default for SensorView {
             lidar_color: LidarColorMode::HeightZ,
             lidar_point_size: 2.8,
             lidar_budget: CANVAS_LIDAR_MAX_PTS,
-            depth_scale: ColorScaleCfg { cmap: Colormap::Turbo, auto_cmap: true, ..ColorScaleCfg::default() },
-            lidar_scale: ColorScaleCfg { cmap: Colormap::Turbo, auto_cmap: true, ..ColorScaleCfg::default() },
+            depth_scale: ColorScaleCfg { cmap: Colormap::Viridis, auto_cmap: true, ..ColorScaleCfg::default() },
+            lidar_scale: ColorScaleCfg { cmap: Colormap::Viridis, auto_cmap: true, ..ColorScaleCfg::default() },
             yaw: -0.85,
             pitch: 0.42,
             zoom: 1.0,
@@ -429,6 +428,12 @@ impl SensorView {
     fn reset_img_cam(&mut self) {
         self.img_zoom = 1.0;
         self.img_pan = Vec2::ZERO;
+    }
+
+    /// Fits the camera image and the LiDAR canvas again (selection and settings stay).
+    pub fn reset_views(&mut self) {
+        self.reset_lidar_cam();
+        self.reset_img_cam();
     }
 
     /// Updates the reference animation time used when `sync_to_anim` is enabled.
@@ -802,7 +807,7 @@ impl SensorView {
                     // 4. Stacked unit-grouped Sensor Telemetry strip with inline Time | FFT Spectrum | Spectrogram toggle
                     if has_telemetry {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::semibold("Sensor Telemetry").size(12.5).color(theme::ink_primary(dark)));
+                            ui.label(theme::semibold("Sensor telemetry").size(12.5).color(theme::ink_primary(dark)));
                             if !has_raw {
                                 ui.label(
                                     RichText::new("(channel telemetry — no raw 2D camera/LiDAR/radar captures stored)")
@@ -1109,13 +1114,12 @@ impl SensorView {
             {
                 self.reset_img_cam();
             }
-            if ui
-                .add_enabled(valid_buf, icons::button(icons::ui::EXPORT, "Save PNG…"))
-                .on_hover_text("Save the current RGBA8 camera frame as a PNG image")
-                .clicked()
-            {
-                self.save_rgba_png(comp, fi, frame.width, frame.height, &frame.rgba);
-            }
+            card_menu(ui, |ui| {
+                if ui.add_enabled(valid_buf, egui::Button::new("Save PNG…")).on_hover_text("Save the current RGBA8 camera frame as a PNG image").clicked() {
+                    self.save_rgba_png(comp, fi, frame.width, frame.height, &frame.rgba);
+                    ui.close();
+                }
+            });
         });
 
         if !valid_buf {
@@ -1179,7 +1183,7 @@ impl SensorView {
                 "{status_txt} · {:.1} × {:.1} mm · {} blobs / {} gaps",
                 ov.length_mm, ov.width_mm, ov.blob_count, ov.gap_count
             );
-            let g = painter.layout_no_wrap(badge_txt, FontId::monospace(10.5), box_col);
+            let g = painter.layout_no_wrap(badge_txt, FontId::monospace(super::theme::FONT_MIN), box_col);
             let br = Rect::from_min_size(Pos2::new(img_rect.left() + 6.0, img_rect.bottom() - g.size().y - 10.0), g.size() + Vec2::new(10.0, 4.0));
             img_painter.rect_filled(br, CornerRadius::same(theme::R_SM), theme::scrim_fill(dark));
             img_painter.rect_stroke(br, CornerRadius::same(theme::R_SM), Stroke::new(1.0, box_col), StrokeKind::Inside);
@@ -1294,7 +1298,7 @@ impl SensorView {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Colormap:");
-                        viewkit::scale_cmap_combo(ui, "depth_cmap_pop", None, "Turbo (default)", &mut self.depth_scale);
+                        viewkit::scale_cmap_combo(ui, "depth_cmap_pop", None, "Viridis (default)", &mut self.depth_scale);
                     });
                     ui.checkbox(&mut self.depth_scale.manual, "Manual depth clamp [m]");
                     if self.depth_scale.manual {
@@ -1324,14 +1328,13 @@ impl SensorView {
             {
                 self.reset_img_cam();
             }
-            if ui
-                .add_enabled(valid_buf, icons::button(icons::ui::EXPORT, "Save PNG…"))
-                .on_hover_text("Save the false-color metric depth image as a PNG")
-                .clicked()
-            {
-                let rgba = build_depth_rgba_cfg(frame, d_lo, d_hi, depth_cfg);
-                self.save_rgba_png(comp, fi, frame.width, frame.height, &rgba);
-            }
+            card_menu(ui, |ui| {
+                if ui.add_enabled(valid_buf, egui::Button::new("Save PNG…")).on_hover_text("Save the false-color metric depth image as a PNG").clicked() {
+                    let rgba = build_depth_rgba_cfg(frame, d_lo, d_hi, depth_cfg);
+                    self.save_rgba_png(comp, fi, frame.width, frame.height, &rgba);
+                    ui.close();
+                }
+            });
         });
 
         if !valid_buf {
@@ -1481,27 +1484,23 @@ impl SensorView {
                     ui.checkbox(&mut self.lidar_scale.log_scale, "Log color scale");
                 });
             if ui
-                .add(icons::button(icons::ui::RESET, "Reset"))
-                .on_hover_text("Reset LiDAR camera (or double-click)")
+                .add(icons::button(icons::ui::FIT, "Fit"))
+                .on_hover_text("Fit the LiDAR view (or double-click)")
                 .clicked()
             {
                 self.reset_lidar_cam();
             }
             ui.separator();
-            if ui
-                .add_enabled(stats.count > 0, icons::button(icons::ui::EXPORT, "Save CSV…"))
-                .on_hover_text("Export current LiDAR scan as CSV (x,y,z,range,intensity)")
-                .clicked()
-            {
-                self.save_lidar_csv(comp, fi, scan);
-            }
-            if ui
-                .add_enabled(stats.count > 0, icons::button(icons::ui::EXPORT, "Save PLY…"))
-                .on_hover_text("Export current LiDAR scan as ASCII PLY point cloud")
-                .clicked()
-            {
-                self.save_lidar_ply(comp, fi, scan);
-            }
+            card_menu(ui, |ui| {
+                if ui.add_enabled(stats.count > 0, egui::Button::new("Save CSV…")).on_hover_text("Export current LiDAR scan as CSV (x,y,z,range,intensity)").clicked() {
+                    self.save_lidar_csv(comp, fi, scan);
+                    ui.close();
+                }
+                if ui.add_enabled(stats.count > 0, egui::Button::new("Save PLY…")).on_hover_text("Export current LiDAR scan as ASCII PLY point cloud").clicked() {
+                    self.save_lidar_ply(comp, fi, scan);
+                    ui.close();
+                }
+            });
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -2386,9 +2385,9 @@ fn sorted_capture_indices(r: &CaseResult) -> Vec<usize> {
 fn capture_badge(data: &SensorRawData, dark: bool) -> (&'static str, Color32) {
     match data {
         SensorRawData::CameraRgba(_) => ("Camera RGBA", theme::info(dark)),
-        SensorRawData::CameraDepth(_) => ("Camera Depth", theme::subassembly(dark)),
+        SensorRawData::CameraDepth(_) => ("Camera depth", theme::subassembly(dark)),
         SensorRawData::Lidar(_) => ("LiDAR XYZI", theme::success(dark)),
-        SensorRawData::Radar(_) => ("Radar Doppler", theme::warn(dark)),
+        SensorRawData::Radar(_) => ("Radar doppler", theme::warn(dark)),
     }
 }
 
@@ -2527,12 +2526,9 @@ fn eval_sensor_color(val: f32, lo: f32, hi: f32, cfg: ColorScaleCfg) -> Color32 
     } else {
         ((val - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0)
     };
-    if cfg.auto_cmap {
-        view3d::colormap(t)
-    } else {
-        let c = cfg.cmap.eval(t as f64);
-        Color32::from_rgb(c[0], c[1], c[2])
-    }
+    let cmap = if cfg.auto_cmap { Colormap::Viridis } else { cfg.cmap };
+    let c = cmap.eval(t as f64);
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 fn build_depth_rgba_cfg(frame: &CameraDepthFrame, d_min: f32, d_max: f32, cfg: ColorScaleCfg) -> Vec<u8> {
@@ -2679,6 +2675,14 @@ fn nice_grid_step(radius: f32) -> f32 {
         10.0
     };
     m * exp
+}
+
+/// The "⋯" menu of a sensor card: its file exports.
+fn card_menu(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let button = egui::Button::new(icons::atom_sized(icons::ui::MORE, 13.0))
+        .frame_when_inactive(false)
+        .min_size(Vec2::new(20.0, 18.0));
+    egui::containers::menu::MenuButton::from_button(button).ui(ui, add).0.on_hover_text("Export");
 }
 
 fn draw_lidar_grid(painter: &egui::Painter, proj: &LidarProj, center: [f32; 3], radius: f32, dark: bool) {
@@ -3076,7 +3080,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             });
         }
         if has_vision_meas {
-            viewkit::card(ui, "Vision Metrology", Some("ctl_vision_measure"), |ui| {
+            viewkit::card(ui, "Vision metrology", Some("ctl_vision_measure"), |ui| {
                 ui.set_min_width(200.0);
                 for (ci, ch) in r.channels.iter().enumerate() {
                     if !matches!(
@@ -3150,7 +3154,7 @@ fn draw_radar_card(
             let col = if tgt.radial_speed_m_s < -0.5 { theme::error(dark) } else { theme::warn(dark) };
             p.circle_filled(Pos2::new(px, py), 4.0, col);
         }
-        p.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, format!("max R = {:.1} m", max_r), FontId::monospace(10.5), tc.gamma_multiply(0.8));
+        p.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, format!("max R = {:.1} m", max_r), FontId::monospace(super::theme::FONT_MIN), tc.gamma_multiply(0.8));
     });
 }
 
@@ -3226,7 +3230,8 @@ fn draw_inline_spectrogram(ui: &mut egui::Ui, tr: &Trace, w: f32, h: f32, dark: 
     for c in 0..cols {
         for r in 0..rows {
             let t = (mags[c * rows + r] / vmax).sqrt().clamp(0.0, 1.0);
-            let col = view3d::colormap(t);
+            let [cr, cg, cb] = Colormap::Viridis.eval(t as f64);
+            let col = Color32::from_rgb(cr, cg, cb);
             let cell = Rect::from_min_size(
                 Pos2::new(rect.left() + c as f32 * cw, rect.bottom() - (r + 1) as f32 * rh),
                 Vec2::new(cw + 0.5, rh + 0.5),
@@ -3234,7 +3239,7 @@ fn draw_inline_spectrogram(ui: &mut egui::Ui, tr: &Trace, w: f32, h: f32, dark: 
             p.rect_filled(cell, 0.0, col);
         }
     }
-    p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, format!("STFT · {}", tr.label), FontId::monospace(10.5), Color32::WHITE);
+    p.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, format!("STFT · {}", tr.label), FontId::monospace(super::theme::FONT_MIN), Color32::WHITE);
 }
 
 #[allow(dead_code)]

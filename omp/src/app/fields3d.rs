@@ -696,15 +696,7 @@ impl Fields3d {
             "Robust range (1st–99th percentile) of the shown values; fixed over the cycle while animating",
         );
         if !self.auto_range {
-            let span = (self.range.1 - self.range.0).abs().max(1e-6);
-            super::numfield::bounded_range_pair(
-                ui,
-                &mut self.range.0,
-                &mut self.range.1,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                span * 0.01,
-            );
+            super::render_panel::range_row(ui, &mut self.range.0, &mut self.range.1, "");
         }
 
         // harmonic animation

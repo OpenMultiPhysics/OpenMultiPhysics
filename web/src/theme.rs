@@ -2,10 +2,36 @@
 //! and scientific number formatting for `omp-web`, re-exported from `omp-ui`.
 
 pub use omp_ui::num::{fmt_sci, fmt_tick, fmt2, log_tick, parse_sci};
-pub use omp_ui::theme::{
-    accent, bar_fill, card_fill, card_stroke, error, info, install, page_fill, panel_alt_fill, panel_fill,
-    series_line, series_text, solid_accent_bg, success, warn, well_fill,
-};
+pub use omp_ui::theme::{accent, card_fill, card_stroke, error, info, series_line, series_text, success, warn};
+
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
+
+/// The shared theme and the typefaces of the desktop application.
+pub fn install(ctx: &egui::Context) {
+    install_fonts(ctx);
+    omp_ui::theme::install(ctx);
+}
+
+/// Puts Ubuntu and IBM Plex Mono in front of the egui fallback fonts.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    for (family, name, bytes) in [
+        (
+            FontFamily::Proportional,
+            "ubuntu_regular",
+            include_bytes!("../../omp/assets/fonts/Ubuntu-Regular.ttf").as_slice(),
+        ),
+        (
+            FontFamily::Monospace,
+            "plex_mono",
+            include_bytes!("../../omp/assets/fonts/IBMPlexMono-Regular.ttf").as_slice(),
+        ),
+    ] {
+        fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
+        fonts.families.entry(family).or_default().insert(0, name.into());
+    }
+    ctx.set_fonts(fonts);
+}
 
 /// Compact Light / Dark / System theme picker for the top bar.
 pub fn picker(ui: &mut eframe::egui::Ui) {

@@ -5,8 +5,12 @@ use super::canvas::{Canvas, Selection};
 use super::geom_editor::GeomEditorState;
 use super::realtime_view::RealtimeView;
 use super::results::{self, ResultsView};
-use super::ribbon::{GeomSubView, ModelSubView, OptSubView, StudySubView, Workspace};
+use super::ribbon::{
+    CaseSubView, GeomSubView, IntegrateSubView, LifeSubView, ModelSubView, OptSubView, RomSubView, StudySubView,
+    Workflow, Workspace,
+};
 use super::view3d::{self, View3D};
+use super::viewkit;
 use super::{BottomTab, View};
 use eframe::egui;
 use omp::mcp::bridge::UiJob;
@@ -298,6 +302,8 @@ fn case_display_name(project: &Project, ci: usize) -> String {
 pub struct SaveJob {
     pub path: PathBuf,
     saved_project: Project,
+    /// `results_rev` of the results the job is writing
+    results_rev: u64,
     parts: Vec<String>,
     rx: Receiver<Result<(), String>>,
 }
@@ -338,13 +344,18 @@ pub struct Doc {
     pub base: Project,
     pub edit_at: Instant,
     pub view: View,
+    pub workflow: Workflow,
     pub workspace: Workspace,
     pub geom_sub: GeomSubView,
     pub model_sub: ModelSubView,
     /// Horizontal split ratio (`0.18..=0.82`) between Map and 3D preview in `ModelSubView::Split`.
     pub model_split: f32,
     pub study_sub: StudySubView,
+    pub case_sub: CaseSubView,
     pub opt_sub: OptSubView,
+    pub life_sub: LifeSubView,
+    pub rom_sub: RomSubView,
+    pub int_sub: IntegrateSubView,
     /// Selected execution mode for the primary Run button and `F5`.
     pub run_mode: RunMode,
     pub canvas: Canvas,
@@ -388,6 +399,10 @@ pub struct Doc {
     results_rev: u64,
     /// Cached `(geom_rev, results_rev, completed_case_indices)` for Run Setup status display.
     completed_cache: (u64, u64, BTreeSet<usize>),
+    /// `results_rev` at the last load or successful save
+    saved_results_rev: u64,
+    /// a failed save or open that the app has not shown yet
+    pub alert: Option<String>,
     pub surrogates: BTreeMap<String, SurrogateModel>,
     pub design_log: Vec<DesignLogEntry>,
     pub opt_rx: Option<Receiver<OptMsg>>,
@@ -426,6 +441,21 @@ pub struct Doc {
 
 impl Doc {
     pub fn new(project: Project, path: Option<PathBuf>) -> Doc {
+        let init_wf = Workflow::from_model(project.infer_workflow());
+        let init_run_mode = match init_wf {
+            Workflow::Realtime => RunMode::Live,
+            Workflow::Optimization => {
+                if project.opt.is_some() {
+                    RunMode::Optimization
+                } else if project.mc.is_some() {
+                    RunMode::MonteCarlo
+                } else {
+                    RunMode::Study
+                }
+            }
+            Workflow::Rom => RunMode::Doe,
+            Workflow::Analysis | Workflow::Lifecycle | Workflow::Integration => RunMode::Study,
+        };
         Doc {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             issues: omp::subassembly::validate(&project),
@@ -446,13 +476,18 @@ impl Doc {
             project,
             path,
             view: View::Map,
+            workflow: init_wf,
             workspace: Workspace::Model,
             geom_sub: GeomSubView::Cad,
             model_sub: ModelSubView::Map,
             model_split: 0.5,
             study_sub: StudySubView::Run,
+            case_sub: CaseSubView::Cases,
             opt_sub: OptSubView::Problem,
-            run_mode: RunMode::Study,
+            life_sub: LifeSubView::Fatigue,
+            rom_sub: RomSubView::Explorer,
+            int_sub: IntegrateSubView::Calibrate,
+            run_mode: init_run_mode,
             canvas: Canvas::default(),
             results: Arc::new(vec![]),
             results_project: None,
@@ -473,6 +508,8 @@ impl Doc {
             opt_run_fps: BTreeMap::new(),
             mc_run_fps: BTreeMap::new(),
             results_rev: 1,
+            saved_results_rev: 1,
+            alert: None,
             completed_cache: (0, 0, BTreeSet::new()),
             surrogates: BTreeMap::new(),
             design_log: vec![],
@@ -546,39 +583,91 @@ impl Doc {
         }
     }
 
-    /// Returns the effective Run button mode, falling back to `Study` if `Live` is unsupported.
+    /// Returns the effective Run button mode allowed by the active workflow (falling back when
+    /// `Live` is unsupported for the current study/physics).
     pub fn effective_run_mode(&self) -> RunMode {
-        if self.run_mode == RunMode::Live && !self.live_supported() {
-            RunMode::Study
+        let allowed = self.workflow.allowed_run_modes();
+        let mode_ok = |m: RunMode| allowed.contains(&m) && (m != RunMode::Live || self.live_supported());
+        if mode_ok(self.run_mode) {
+            return self.run_mode;
+        }
+        allowed.iter().copied().find(|&m| mode_ok(m)).unwrap_or(RunMode::Study)
+    }
+
+    /// Switches the active engineering workflow and lands on a relevant visible workspace tab.
+    /// The workflow is view state: it is written to the project only when the model is saved.
+    pub fn set_workflow(&mut self, wf: Workflow) {
+        self.workflow = wf;
+        let target = if wf == Workflow::Analysis {
+            if wf.includes(self.workspace) {
+                self.workspace
+            } else {
+                Workspace::Model
+            }
+        } else if wf.default_workspace() == Workspace::Live && self.project.study.kind != omp::model::StudyKind::Transient
+        {
+            Workspace::Model
         } else {
-            self.run_mode
+            wf.default_workspace()
+        };
+        self.set_workspace(target);
+        match wf {
+            Workflow::Realtime => {
+                self.run_mode = if self.live_supported() { RunMode::Live } else { RunMode::Study };
+            }
+            Workflow::Optimization => {
+                self.run_mode = if self.project.opt.is_some() {
+                    RunMode::Optimization
+                } else if self.project.mc.is_some() {
+                    RunMode::MonteCarlo
+                } else {
+                    RunMode::Doe
+                };
+            }
+            Workflow::Rom => {
+                self.run_mode = RunMode::Doe;
+            }
+            Workflow::Analysis | Workflow::Lifecycle | Workflow::Integration => {
+                self.run_mode = RunMode::Study;
+            }
         }
     }
 
-    /// Switches the active workflow workspace and keeps legacy `self.view` synchronized.
+    /// Switches the active workflow workspace and keeps legacy `self.view` and active `workflow` synchronized.
     pub fn set_workspace(&mut self, ws: Workspace) {
+        if !self.workflow.includes(ws) {
+            self.workflow = Workflow::for_workspace(ws);
+        }
         self.workspace = ws;
         self.view = match ws {
             Workspace::Geometry | Workspace::Model => View::Map,
-            Workspace::Study => match self.study_sub {
-                StudySubView::Cases => View::Cases,
-                StudySubView::Run | StudySubView::Outputs => View::RunSetup,
-            },
-            Workspace::Optimize => View::Results,
-            Workspace::Results => View::Results,
+            Workspace::Study => View::RunSetup,
+            Workspace::CaseSetup => View::Cases,
+            Workspace::Optimize | Workspace::Lifecycle | Workspace::Rom | Workspace::Integrate | Workspace::Results => {
+                View::Results
+            }
             Workspace::Live => View::Realtime,
         };
         match ws {
             Workspace::Live if self.live_supported() => self.run_mode = RunMode::Live,
             Workspace::Optimize => {
                 self.run_mode = match self.opt_sub {
-                    OptSubView::Uncertainty => RunMode::MonteCarlo,
+                    OptSubView::McSetup | OptSubView::Uncertainty => RunMode::MonteCarlo,
                     OptSubView::Topology => RunMode::Study,
                     _ if self.project.opt.is_some() => RunMode::Optimization,
                     _ => self.run_mode,
                 };
             }
-            Workspace::Study if matches!(self.study_sub, StudySubView::Run | StudySubView::Outputs) => {
+            Workspace::Lifecycle => {
+                self.run_mode = match self.life_sub {
+                    LifeSubView::UqSetup => RunMode::MonteCarlo,
+                    _ => RunMode::Study,
+                };
+            }
+            Workspace::Rom => {
+                self.run_mode = RunMode::Doe;
+            }
+            Workspace::Study | Workspace::CaseSetup | Workspace::Integrate => {
                 self.run_mode = RunMode::Study;
             }
             _ => {}
@@ -594,22 +683,34 @@ impl Doc {
                 }
             }
             View::Cases => {
-                self.workspace = Workspace::Study;
-                self.study_sub = StudySubView::Cases;
+                self.workspace = Workspace::CaseSetup;
+                if !self.workflow.includes(Workspace::CaseSetup) {
+                    self.workflow = Workflow::Analysis;
+                }
             }
             View::RunSetup => {
                 self.workspace = Workspace::Study;
-                if self.study_sub == StudySubView::Cases {
-                    self.study_sub = StudySubView::Run;
+                if !self.workflow.includes(Workspace::Study) {
+                    self.workflow = Workflow::Analysis;
                 }
             }
             View::Results => {
-                if !matches!(self.workspace, Workspace::Results | Workspace::Optimize) {
+                if !matches!(
+                    self.workspace,
+                    Workspace::Results
+                        | Workspace::Optimize
+                        | Workspace::Lifecycle
+                        | Workspace::Rom
+                        | Workspace::Integrate
+                ) {
                     self.workspace = Workspace::Results;
                 }
             }
             View::Realtime => {
                 self.workspace = Workspace::Live;
+                if !self.workflow.includes(Workspace::Live) {
+                    self.workflow = Workflow::Realtime;
+                }
             }
         }
     }
@@ -619,7 +720,11 @@ impl Doc {
     pub fn is_canvas_view(&self) -> bool {
         match self.workspace {
             Workspace::Geometry | Workspace::Model | Workspace::Live => true,
-            Workspace::Study => false,
+            Workspace::Study
+            | Workspace::CaseSetup
+            | Workspace::Lifecycle
+            | Workspace::Rom
+            | Workspace::Integrate => false,
             Workspace::Optimize => matches!(self.opt_sub, OptSubView::Topology),
             Workspace::Results => matches!(
                 self.rview.tab,
@@ -819,6 +924,27 @@ impl Doc {
         !omp::subassembly::same_model(&self.project, &self.saved)
     }
 
+    /// Results were computed or changed since the model was last saved or loaded.
+    pub fn results_unsaved(&self) -> bool {
+        self.results_rev != self.saved_results_rev
+            && (self.results_belong_to_doc()
+                || !self.opt_results.is_empty()
+                || !self.mc_results.is_empty()
+                || self.opt_result.is_some()
+                || self.mc_result.is_some())
+    }
+
+    /// Closing this tab would lose changes or results, or stop a run.
+    pub fn has_unsaved_work(&self) -> bool {
+        self.dirty() || self.results_unsaved() || self.running() || self.rt_running()
+    }
+
+    /// Records a failed save or open for the message log and the error banner.
+    fn fail(&mut self, text: String) {
+        self.alert = Some(text.clone());
+        self.messages.push((true, text));
+    }
+
     /// Nothing was done in this tab: a model nobody edited, no results, no run.
     pub fn pristine(&self) -> bool {
         self.fresh
@@ -859,7 +985,7 @@ impl Doc {
 
     /// Stores results loaded from an .ompr file as the results of this model.
     pub fn set_loaded_results(&mut self, results: Vec<CaseResult>) {
-        self.messages.push((false, format!("Loaded {} saved result case(s)", results.len())));
+        self.messages.push((false, format!("Loaded {}", viewkit::plural(results.len(), "saved result case"))));
         self.case_fingerprints.clear();
         for r in &results {
             if r.error.is_none() {
@@ -871,6 +997,7 @@ impl Doc {
         self.results_gen = Some(self.model_gen);
         self.results_project = Some(self.project.clone());
         self.results_rev = self.results_rev.wrapping_add(1);
+        self.saved_results_rev = self.results_rev;
         self.rview.reset(&self.results);
     }
 
@@ -930,6 +1057,7 @@ impl Doc {
             self.rview.opt_view.sync_mc(self.mc_result.as_deref());
         }
         self.results_rev = self.results_rev.wrapping_add(1);
+        self.saved_results_rev = self.results_rev;
         if !self.opt_results.is_empty() || !self.mc_results.is_empty() {
             self.rview.tab = results::RTab::DesignSpace;
         }
@@ -1362,7 +1490,7 @@ impl Doc {
         self.issues = omp::subassembly::validate(&self.project);
         let errors: Vec<String> = self.issues.iter().filter(|i| i.error).map(|i| i.text(&self.project)).collect();
         if !errors.is_empty() {
-            self.messages.push((true, format!("cannot run: {} error(s) in the model — see Model check", errors.len())));
+            self.messages.push((true, format!("cannot run: {} in the model — see Model check", viewkit::plural(errors.len(), "error"))));
             for e in errors {
                 self.messages.push((true, format!("  • {e}")));
             }
@@ -1371,7 +1499,7 @@ impl Doc {
         if cases.is_empty() {
             self.messages.push((
                 true,
-                "cannot run: no active cases selected — enable at least one case in Case Setup or Run Setup".into(),
+                "cannot run: no active cases selected — enable at least one case in Case setup or Run setup".into(),
             ));
             return None;
         }
@@ -1453,8 +1581,8 @@ impl Doc {
             self.messages.push((
                 false,
                 format!(
-                    "running {} case(s) of '{}' ({}) …",
-                    cases.len(),
+                    "running {} of '{}' ({}) …",
+                    viewkit::plural(cases.len(), "case"),
                     self.project.name,
                     self.project.study.kind.name()
                 ),
@@ -1471,7 +1599,7 @@ impl Doc {
         let errors: Vec<String> = self.issues.iter().filter(|i| i.error).map(|i| i.text(&self.project)).collect();
         if !errors.is_empty() {
             self.messages
-                .push((true, format!("cannot run {what}: {} error(s) in the model — see Model check", errors.len())));
+                .push((true, format!("cannot run {what}: {} in the model — see Model check", viewkit::plural(errors.len(), "error"))));
             for e in errors {
                 self.messages.push((true, format!("  • {e}")));
             }
@@ -1525,7 +1653,7 @@ impl Doc {
         if cases.is_empty() {
             self.messages.push((
                 true,
-                "cannot run DOE: no active cases selected — enable at least one case in Case Setup or Run Setup".into(),
+                "cannot run DOE: no active cases selected — enable at least one case in Case setup or Run setup".into(),
             ));
             return None;
         }
@@ -1592,7 +1720,7 @@ impl Doc {
             return None;
         }
         if cases.is_empty() {
-            self.messages.push((true, "cannot run optimization: no active cases selected — enable at least one case in Case Setup or Run Setup".into()));
+            self.messages.push((true, "cannot run optimization: no active cases selected — enable at least one case in Case setup or Run setup".into()));
             return None;
         }
         self.retain_unmodified_opt_results(&cases);
@@ -1663,7 +1791,7 @@ impl Doc {
             return None;
         }
         if cases.is_empty() {
-            self.messages.push((true, "cannot run Monte Carlo: no active cases selected — enable at least one case in Case Setup or Run Setup".into()));
+            self.messages.push((true, "cannot run Monte Carlo: no active cases selected — enable at least one case in Case setup or Run setup".into()));
             return None;
         }
 
@@ -2174,19 +2302,23 @@ impl Doc {
                     ));
                     self.path = Some(job.path.clone());
                     self.saved = job.saved_project;
+                    self.saved_results_rev = job.results_rev;
                     self.saved_rev = self.saved_rev.wrapping_add(1);
                     self.dirty_flag = self.dirty();
                     self.dirty_cache = Some((self.geom_rev, self.saved_rev));
                     self.just_saved = Some(job.path);
                 }
                 Ok(Err(e)) => {
-                    self.messages.push((true, format!("save failed: {e}")));
+                    self.fail(format!("Could not save {}: {e}", job.path.display()));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.save_job = Some(job);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.messages.push((true, "save failed: background writer stopped unexpectedly".into()));
+                    self.fail(format!(
+                        "Could not save {}: the background writer stopped unexpectedly",
+                        job.path.display()
+                    ));
                 }
             }
         }
@@ -2349,7 +2481,7 @@ impl Doc {
             path.set_extension(if with_results { "ompr" } else { "omp.json" });
             // the file dialog did not ask about overwriting this name
             if path.exists() {
-                self.messages.push((true, format!("not saved: {} already exists", path.display())));
+                self.fail(format!("Not saved: {} already exists", path.display()));
                 return SaveOutcome::CancelledOrFailed;
             }
         }
@@ -2358,6 +2490,9 @@ impl Doc {
         {
             self.project.name = stem;
         }
+        // Always persist the active workflow so reopening this model restores the same workspace.
+        self.project.workflow = Some(self.workflow.to_model());
+        self.base.workflow = self.project.workflow;
         let ompr = is_ompr(&path);
         // results are only stored if they belong to this model (tracked by generation, not model name)
         let include_res = ompr && !self.running() && self.results_belong_to_doc();
@@ -2391,7 +2526,7 @@ impl Doc {
             let n = if include_res { self.results.len() } else { 0 };
             let mut parts = Vec::new();
             if n > 0 {
-                parts.push(format!("{n} result case(s)"));
+                parts.push(viewkit::plural(n, "result case"));
             }
             if opt_arc.is_some() {
                 if self.opt_results.len() > 1 {
@@ -2423,11 +2558,12 @@ impl Doc {
                 Ok(_) => {
                     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("model.ompr");
                     self.messages.push((false, format!("saving {fname} in background…")));
-                    self.save_job = Some(SaveJob { path, saved_project, parts, rx });
+                    let results_rev = self.results_rev;
+                    self.save_job = Some(SaveJob { path, saved_project, results_rev, parts, rx });
                     SaveOutcome::StartedAsync
                 }
                 Err(e) => {
-                    self.messages.push((true, format!("save failed: could not spawn background thread ({e})")));
+                    self.fail(format!("Could not save {}: {e}", path.display()));
                     SaveOutcome::CancelledOrFailed
                 }
             }
@@ -2437,13 +2573,14 @@ impl Doc {
                     self.messages.push((false, format!("saved {}", path.display())));
                     self.path = Some(path.clone());
                     self.saved = self.project.clone();
+                    self.saved_results_rev = self.results_rev;
                     self.saved_rev = self.saved_rev.wrapping_add(1);
                     self.dirty_flag = false;
                     self.dirty_cache = Some((self.geom_rev, self.saved_rev));
                     SaveOutcome::Saved(path)
                 }
                 Err(e) => {
-                    self.messages.push((true, format!("save failed: {e}")));
+                    self.fail(format!("Could not save {}: {e}", path.display()));
                     SaveOutcome::CancelledOrFailed
                 }
             }

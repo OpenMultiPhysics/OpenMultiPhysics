@@ -12,6 +12,7 @@ use super::geom_editor::{
     EditorOut, GeomEditorStage, GeomEditorState, GeomPickMode, GeomStep, GeomViewTarget, default_mesh_spec,
 };
 use super::geom_nav::{self, Bounds};
+use super::viewkit::Severity;
 use super::icons::{self, ui as ic};
 use super::ribbon::GeomSubView;
 use super::theme;
@@ -154,8 +155,12 @@ pub struct CadUiState {
     pub enclosure_pad: [f64; 3],
     // Transient status message
     pub status_msg: String,
-    pub status_is_err: bool,
+    pub status_severity: Severity,
     pub status_at: Option<std::time::Instant>,
+    /// The message reports a change that it offers to take back.
+    pub status_undo: bool,
+    /// Editor revision and the text of [`cad_problem`] at it.
+    feature_problem: Option<(u64, Option<String>)>,
 }
 
 impl Default for CadUiState {
@@ -185,17 +190,20 @@ impl Default for CadUiState {
             midsurface_max_t: 0.02,
             enclosure_pad: [0.2, 0.2, 0.2],
             status_msg: String::new(),
-            status_is_err: false,
+            status_severity: Severity::Info,
+            status_undo: false,
+            feature_problem: None,
             status_at: None,
         }
     }
 }
 
 impl CadUiState {
-    pub fn set_status(&mut self, msg: impl Into<String>, is_err: bool) {
+    pub fn set_status(&mut self, msg: impl Into<String>, severity: Severity) {
         self.status_at = Some(std::time::Instant::now());
         self.status_msg = msg.into();
-        self.status_is_err = is_err;
+        self.status_severity = severity;
+        self.status_undo = false;
     }
 
     /// Takes the message away once what it tells is no longer true.
@@ -209,6 +217,32 @@ impl CadUiState {
         self.cached_sw_body_faces.clear();
         self.cached_sw_bounds = None;
     }
+}
+
+/// What Model check and the status bar say about the features of the open CAD design: how many could not
+/// be built, else how many have a warning. None when all are fine.
+pub fn cad_problem(st: &mut GeomEditorState) -> Option<String> {
+    let ed = st.embedded_cad.as_ref()?;
+    let revision = ed.revision();
+    if let Some((r, text)) = &st.cad_ui.feature_problem
+        && *r == revision
+    {
+        return text.clone();
+    }
+    let (mut failed, mut warned) = (0, 0);
+    for f in ed.features().iter().filter(|f| !f.suppressed && !f.rolled_back) {
+        failed += usize::from(f.has_error);
+        warned += usize::from(!f.has_error && f.warning.is_some());
+    }
+    let text = if failed > 0 {
+        Some(format!("CAD: {} could not be built", super::viewkit::plural(failed, "feature")))
+    } else if warned > 0 {
+        Some(format!("CAD: {}", super::viewkit::plural(warned, "feature warning")))
+    } else {
+        None
+    };
+    st.cad_ui.feature_problem = Some((revision, text.clone()));
+    text
 }
 
 /// Builds a combined [`PreviewMesh`] (with persistent `face_names`) and per-body face ranges from
@@ -372,14 +406,14 @@ fn load_editor(st: &mut GeomEditorState, json: Option<&str>, render_state: Optio
         ed.set_host_workspaces(vec![
             HostWorkspace {
                 id: "physics_setup".to_string(),
-                label: "Physics Setup".to_string(),
+                label: "Physics setup".to_string(),
                 icon: "gear".to_string(),
                 description: "Materials, physics roles, CAD joints, simulation prep and model conversion".to_string(),
                 tabs: "Assign · Mates · Prepare · Model · Exchange".to_string(),
             },
             HostWorkspace {
                 id: "interfaces_regions".to_string(),
-                label: "Interfaces and Regions".to_string(),
+                label: "Interfaces and regions".to_string(),
                 icon: "boundary".to_string(),
                 description: "Named boundary interfaces, geometry regions, and face/edge/point selection".to_string(),
                 tabs: "Interfaces · Regions · View · Exchange".to_string(),
@@ -397,7 +431,7 @@ fn load_editor(st: &mut GeomEditorState, json: Option<&str>, render_state: Optio
     ed.ensure_wgpu(render_state);
     if let Some(j) = json {
         if let Err(e) = ed.load_design_json(j) {
-            st.cad_ui.set_status(format!("The CAD document cannot be read: {e}"), true);
+            st.cad_ui.set_status(format!("The CAD document cannot be read: {e}"), Severity::Error);
             ed.load_empty();
         }
     } else {
@@ -666,7 +700,8 @@ pub fn convert_legacy_asset_to_cad(
     if !lost.is_empty() {
         msg += &format!(". Interfaces to pick again: {}", lost.join(", "));
     }
-    st.cad_ui.set_status(msg, !lost_params.is_empty() || !lost.is_empty());
+    let lost_any = !lost_params.is_empty() || !lost.is_empty();
+    st.cad_ui.set_status(msg, if lost_any { Severity::Warn } else { Severity::Success });
     Ok(doc_id)
 }
 
@@ -686,7 +721,7 @@ pub fn use_sketch_as_geometry(st: &mut GeomEditorState, project: &mut Project, f
     };
     let id = project.add_geometry(asset);
     sync_cad_document_sketches(project, &doc_id, std::slice::from_ref(&area));
-    st.cad_ui.set_status(format!("Sketch '{}' is now a 2D geometry", area.name), false);
+    st.cad_ui.set_status(format!("Sketch '{}' is now a 2D geometry", area.name), Severity::Success);
     Some(id)
 }
 
@@ -734,7 +769,7 @@ pub fn import_into_cad(
             ". Its parts are held together. To add joints between them, right-click '{name}' in Design and choose Unlock Contents."
         ));
     }
-    st.cad_ui.set_status(text, false);
+    st.cad_ui.set_status(text, Severity::Success);
     Ok(true)
 }
 
@@ -836,7 +871,7 @@ pub fn create_interface_for_face(
     if let Some(existing) = asset.interfaces.iter().find(|i| on_face(i)).map(|i| i.name.clone()) {
         st.selected_asset = Some(aid);
         st.selected_iface = Some(existing.clone());
-        st.cad_ui.set_status(format!("This face already has the interface '{existing}'"), false);
+        st.cad_ui.set_status(format!("This face already has the interface '{existing}'"), Severity::Info);
         return None;
     }
     let mut n = 1;
@@ -861,7 +896,7 @@ pub fn create_interface_for_face(
     st.resolved_key = 0;
     let msg = format!("Created interface '{iface_name}' on '{body_name}'");
     st.set_status(msg.clone());
-    st.cad_ui.set_status(msg, false);
+    st.cad_ui.set_status(msg, Severity::Success);
     Some(iface_name)
 }
 
@@ -887,7 +922,7 @@ pub fn assign_material_to_body(
     sync_cad_document_bodies(project, &doc_id, &st.cad_ui.cached_bodies);
     st.set_status(format!("Assigned material '{material_id}' to '{body_name}'"));
     st.cad_ui
-        .set_status(format!("Assigned material '{material_id}' to '{body_name}'"), false);
+        .set_status(format!("Assigned material '{material_id}' to '{body_name}'"), Severity::Success);
     true
 }
 
@@ -1107,15 +1142,19 @@ pub fn show_design_viewport(
 /// Renders the software `View3D` preview of the active `CadDocument`'s cached bodies (used for both
 /// the `!has_wgpu()` Design fallback and the Physics setup 3D viewport).
 pub fn show_cad_software_preview(ui: &mut egui::Ui, d: &mut Doc, doc_id: &str, dark: bool) {
-    let Doc { project, geom_editor, .. } = d;
+    let Doc { project, geom_editor, geom_sub, .. } = d;
     refresh_cached_bodies(geom_editor, project, true);
     if geom_editor.cad_ui.cached_bodies.is_empty() || geom_editor.cad_ui.cached_sw_preview.is_none() {
-        super::viewkit::empty_state(
+        if super::viewkit::empty_state_cta(
             ui,
             ic::CUBE,
             "Empty CAD document",
-            "Create geometry in Design or import a CAD file.",
-        );
+            "Create geometry or import a CAD file in Design.",
+            Some("Go to Design"),
+        ) {
+            *geom_sub = GeomSubView::Cad;
+            geom_editor.stage = GeomEditorStage::SketchCad;
+        }
         return;
     }
 
@@ -1188,6 +1227,7 @@ pub fn show_cad_software_preview(ui: &mut egui::Ui, d: &mut Doc, doc_id: &str, d
     }
 
     geom_editor.view3d.ext_nav = true;
+    geom_editor.nav.left_is_pick = false;
     geom_nav::begin(ui, &mut geom_editor.view3d, &mut geom_editor.nav, rect, nav_bounds, false);
     let empty_snap = Snapshot::default();
     let mut ev = {
@@ -1207,12 +1247,29 @@ pub fn show_cad_software_preview(ui: &mut egui::Ui, d: &mut Doc, doc_id: &str, d
             lines3d,
             points,
             bounds: nav_bounds,
-            hint: Some("drag: orbit · shift+drag: pan · wheel: zoom · click face: select".into()),
+            hint: Some(format!(
+                "{} · Click a face: select",
+                super::viewkit::nav_hint(super::viewkit::NavMode::Geometry)
+            )),
             ..Default::default()
         };
         geom_editor.view3d.show(ui, &[], &empty_snap, &opts)
     };
-    geom_nav::finish(ui, &mut geom_editor.view3d, &mut geom_editor.nav, rect, nav_bounds, nav_bounds);
+    let sel = &geom_editor.last_selection;
+    let cad_ui = &geom_editor.cad_ui;
+    // picked faces, otherwise the picked bodies
+    let picked = || {
+        let preview = cad_ui.cached_sw_preview.as_ref();
+        if let Some(preview) = preview.filter(|_| !hl_faces.is_empty()) {
+            return geom_nav::face_bounds(preview, &hl_faces);
+        }
+        let bodies = cad_ui.cached_bodies.iter().filter(|b| sel.bodies.contains(&b.name));
+        let verts: Vec<[f64; 3]> = bodies.flat_map(|b| b.verts_m.iter().copied()).collect();
+        geom_nav::verts_bounds(&verts)
+    };
+    let any = !hl_faces.is_empty() || !sel.bodies.is_empty();
+    let picked: &dyn Fn() -> Option<Bounds> = &picked;
+    geom_nav::finish(ui, &mut geom_editor.view3d, &mut geom_editor.nav, rect, nav_bounds, any.then_some(picked));
     if geom_editor.nav.claimed() {
         ev.clicked = None;
         ev.clicked_sub = None;
@@ -1665,7 +1722,7 @@ pub fn show_cad_convert_modal(ctx: &egui::Context, d: &mut Doc, out: &mut Editor
             let latest_doc = project.cad_document(&doc_id).cloned().unwrap_or(doc_clone);
             match apply_cad_doc_conversion(&latest_doc, project, mode, &mut geom_editor.selected_asset) {
                 Ok(msg) => {
-                    geom_editor.cad_ui.set_status(msg.clone(), false);
+                    geom_editor.cad_ui.set_status(msg.clone(), Severity::Success);
                     d.messages.push((false, msg));
                     d.canvas.fit_request = true;
                     out.changed = true;
@@ -1673,7 +1730,7 @@ pub fn show_cad_convert_modal(ctx: &egui::Context, d: &mut Doc, out: &mut Editor
                 }
                 Err(e) => {
                     let msg = format!("Convert to model failed: {e}");
-                    geom_editor.cad_ui.set_status(msg.clone(), true);
+                    geom_editor.cad_ui.set_status(msg.clone(), Severity::Error);
                     d.messages.push((true, msg));
                 }
             }

@@ -596,6 +596,9 @@ pub(super) fn mag_comp_groups(r: &CaseResult) -> Vec<(String, Vec<Qty>)> {
         }
     }
 
+    for (comp, qs) in map.iter_mut() {
+        viewkit::link_channels(r, comp, qs, &[]);
+    }
     map.into_iter().collect()
 }
 
@@ -1312,17 +1315,9 @@ pub(super) fn compute_kpi(
 // =================================================================================================
 
 impl MagView {
-    pub fn refit(&mut self) {
+    /// Refits the camera of the circuit schematic; the selection, cuts and checked quantities stay.
+    pub fn reset_views(&mut self) {
         self.cam_0d.fitted = false;
-        self.init = None;
-        self.geom_cache = None;
-        self.slice3d_cache = None;
-        self.summary_cache = None;
-        self.gap_radius_init = None;
-        self.cut_init = None;
-        self.cut3d_custom = false;
-        self.selected_comp = None;
-        self.qs.reset();
     }
 
     pub(super) fn available_modes(r: &CaseResult) -> (bool, bool, bool, bool) {
@@ -1387,7 +1382,16 @@ impl MagView {
         if self.init == Some(key) {
             return;
         }
+        // another case of the same model keeps the view choices and checked quantities (new results come
+        // through `refit`, which clears `init`)
+        let same_model = self.init.is_some_and(|k| k.1 == key.1);
         self.init = Some(key);
+        self.geom_cache = None;
+        self.slice3d_cache = None;
+        self.summary_cache = None;
+        if same_model {
+            return;
+        }
         self.domain = 0;
         self.domain_3d = 0;
         self.device_idx = 0;
@@ -1395,9 +1399,6 @@ impl MagView {
         self.psi_idx = 0;
         self.selected_comp = None;
         self.cam_0d.fitted = false;
-        self.geom_cache = None;
-        self.slice3d_cache = None;
-        self.summary_cache = None;
         self.cut_init = None;
         self.cut3d_custom = false;
         self.qs.reset();

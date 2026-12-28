@@ -2,7 +2,7 @@
 
 use super::super::{icons, numfield, theme, viewkit};
 use super::case_setup::{
-    CaseSetupAction, col_resize_handle, expression_overview, load_col_widths, table_cell, table_row_h,
+    col_resize_handle, expression_overview, load_col_widths, table_cell, table_row_h,
 };
 use super::expr_editor::{num_edit, num_edit_range, open_expr_modal, show_meas_expr_modal, unit_edit_w};
 use eframe::egui::{self, Color32, RichText, Stroke};
@@ -52,7 +52,7 @@ fn surrogate_kind_label(k: SurrogateKind) -> &'static str {
         SurrogateKind::GpMatern52 => "Gaussian Process (Matérn 5/2)",
         SurrogateKind::Pce => "Polynomial Chaos (PCE)",
         SurrogateKind::Rbf => "Radial Basis Function (RBF)",
-        SurrogateKind::MlpPinn => "Neural Network / PINN",
+        SurrogateKind::MlpPinn => "Physics-Informed Neural Network (PINN)",
         SurrogateKind::ExternalOnnx => "External ONNX Model",
     }
 }
@@ -314,7 +314,7 @@ fn constraint_table_ui(
                         col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
 
                         table_cell(ui, del_w, row_h, |ui| {
-                            if ui.small_button("×").on_hover_text("Remove constraint").clicked() {
+                            if viewkit::row_action(ui, icons::ui::TRASH, "Remove constraint").clicked() {
                                 remove_idx = Some(i);
                             }
                         });
@@ -352,50 +352,88 @@ fn default_bounds_for(v: f64) -> (f64, f64) {
     }
 }
 
-/// Focus-aware comma-separated float list buffer keyed by stable identity, syncing back to
-/// canonical values whenever unfocused so row deletions / tab switches never leave stale text.
-fn synced_f64_list_edit(
+/// Number list field ([`numfield::f64_list_edit`]); a list that needs entries keeps its values while the text is
+/// blank. True when `vals` changed.
+fn float_list(
     ui: &mut egui::Ui,
-    buf_id: egui::Id,
+    id: egui::Id,
     vals: &mut Vec<f64>,
     width: f32,
-    hint: &str,
+    tip: &str,
     allow_empty: bool,
-    non_negative: bool,
 ) -> bool {
-    let canonical = vals.iter().map(|v| omp::model::fmt_sci(*v)).collect::<Vec<_>>().join(", ");
-    let mut txt = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| canonical.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(width).hint_text(hint));
-    let mut changed = false;
-    if r.changed() {
-        let parsed: Vec<f64> = txt
-            .split([',', ';', ' '])
-            .filter_map(|s| omp::model::parse_sci(s.trim()))
-            .filter(|v| v.is_finite() && (!non_negative || *v >= 0.0))
-            .collect();
-        if allow_empty || !parsed.is_empty() {
-            *vals = parsed;
-            changed = true;
-        }
-        ui.data_mut(|d| d.insert_temp(buf_id, txt));
-    } else if !r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(buf_id, canonical));
+    let before = vals.clone();
+    numfield::f64_list_edit(ui, id, vals, width).on_hover_text(tip);
+    if !allow_empty && vals.is_empty() {
+        vals.clone_from(&before);
     }
-    changed
+    *vals != before
 }
 
-pub(super) fn opt_setup_ui(
+/// Title of a setup page with "Clear setup" (`clear_tip`) and the progress of a running study (`running`).
+/// Returns `true` when the setup is to be cleared.
+fn setup_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    clear_tip: Option<&str>,
+    running: Option<Option<(usize, usize, &str)>>,
+) -> bool {
+    let mut clear = false;
+    viewkit::page_header(ui, title, subtitle);
+    if clear_tip.is_none() && running.is_none() {
+        return false;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(tip) = clear_tip {
+            clear = ui.small_button("Clear setup").on_hover_text(tip).clicked();
+        }
+        if let Some(progress) = running {
+            ui.spinner();
+            if let Some((done, total, stage)) = progress {
+                let frac = done as f32 / total.max(1) as f32;
+                ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
+            } else {
+                ui.label("Running…");
+            }
+        }
+    });
+    ui.add_space(theme::SP_SM);
+    clear
+}
+
+pub fn opt_setup_ui(
     ui: &mut egui::Ui,
     project: &mut Project,
     opt_running: bool,
     mc_running: bool,
     opt_progress: Option<(usize, usize, &str)>,
-) -> (bool, CaseSetupAction) {
+) -> bool {
+    viewkit::page_column(ui, |ui| opt_setup_page(ui, project, opt_running, mc_running, opt_progress))
+}
+
+fn opt_setup_page(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    opt_running: bool,
+    _mc_running: bool,
+    opt_progress: Option<(usize, usize, &str)>,
+) -> bool {
     let mut changed = false;
     let mut expr_changed = false;
     let mut cleared = false;
-    let mut action = CaseSetupAction::None;
     let had_opt = project.opt.is_some();
+    if setup_header(
+        ui,
+        "Optimization",
+        "Design variables, objectives, constraints and solver budget.",
+        had_opt.then_some("Remove the optimization setup from the project"),
+        opt_running.then_some(opt_progress),
+    ) {
+        cleared = true;
+        changed = true;
+    }
     let mut opt = project.opt.clone().unwrap_or_default();
     let dkey = doc_key(project);
     let channels = project_channel_hints(project);
@@ -406,73 +444,6 @@ pub(super) fn opt_setup_ui(
 
     let dark = ui.visuals().dark_mode;
     egui::ScrollArea::vertical().id_salt("opt_setup_scroll").show(ui, |ui| {
-        viewkit::card(
-            ui,
-            "Optimization and DOE setup",
-            Some("Define design variables, scalar measurement objectives, constraints, and solver budget."),
-            |ui| {
-                let busy = opt_running || mc_running;
-                let can_doe = !busy && !opt.vars.is_empty();
-                let can_opt = can_doe && !opt.objectives.is_empty();
-                ui.horizontal_wrapped(|ui| {
-                    let doe_tip = if busy {
-                        "A run is already in progress"
-                    } else if opt.vars.is_empty() {
-                        "Add at least one design variable first"
-                    } else {
-                        "Sample design space with DOE"
-                    };
-                    if ui
-                        .add_enabled(can_doe, egui::Button::new("Run DOE"))
-                        .on_hover_text(doe_tip)
-                        .on_disabled_hover_text(doe_tip)
-                        .clicked()
-                    {
-                        action = CaseSetupAction::RunDoe;
-                    }
-                    let opt_tip = if busy {
-                        "A run is already in progress"
-                    } else if opt.vars.is_empty() || opt.objectives.is_empty() {
-                        "Add at least one design variable and one objective"
-                    } else {
-                        "Run parametric optimization"
-                    };
-                    let run_bg = theme::solid_accent_bg(dark);
-                    let run_ink = theme::on_solid(run_bg);
-                    let run_btn = egui::Button::new(theme::semibold("Run optimization").color(run_ink))
-                        .fill(run_bg)
-                        .corner_radius(theme::r_sm());
-                    if ui
-                        .add_enabled(can_opt, run_btn)
-                        .on_hover_text(opt_tip)
-                        .on_disabled_hover_text(opt_tip)
-                        .clicked()
-                    {
-                        action = CaseSetupAction::RunOptimization;
-                    }
-                    if had_opt
-                        && ui
-                            .small_button("Clear setup")
-                            .on_hover_text("Remove optimization setup from the project")
-                            .clicked()
-                    {
-                        cleared = true;
-                        changed = true;
-                    }
-                    if opt_running {
-                        ui.spinner();
-                        if let Some((done, total, stage)) = opt_progress {
-                            let frac = done as f32 / total.max(1) as f32;
-                            ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
-                            ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
-                        } else {
-                            ui.label("Running…");
-                        }
-                    }
-                });
-            },
-        );
-        ui.add_space(theme::SP_SM);
 
         // Design variables
         section(ui, &format!("Design variables ({})", opt.vars.len()), "Continuous, integer, or discrete parameters bound to case parameters.", |ui| {
@@ -527,7 +498,7 @@ pub(super) fn opt_setup_ui(
                                         let pick_w = if project.cases.params.is_empty() { 0.0 } else { 26.0 };
                                         changed |= ui.add(egui::TextEdit::singleline(&mut dv.param).desired_width((w0 - pick_w - 6.0).max(40.0))).changed();
                                         if !project.cases.params.is_empty() {
-                                            egui::ComboBox::from_id_salt(("opt_dv_pick", i)).selected_text("▾").width(20.0).show_ui(ui, |ui| {
+                                            egui::ComboBox::from_id_salt(("opt_dv_pick", i)).selected_text("").width(20.0).show_ui(ui, |ui| {
                                                 for cp in &project.cases.params {
                                                     if ui.selectable_label(dv.param == cp.name, &cp.name).clicked() {
                                                         dv.param = cp.name.clone();
@@ -599,13 +570,12 @@ pub(super) fn opt_setup_ui(
                                             }
                                             VarKind::Discrete(vals) => {
                                                 let buf_id = egui::Id::unique(("opt_disc_buf", &row_key));
-                                                changed |= synced_f64_list_edit(
+                                                changed |= float_list(
                                                     ui,
                                                     buf_id,
                                                     vals,
                                                     (w3 - 8.0).max(80.0),
-                                                    "e.g. 1, 2, 5",
-                                                    false,
+                                                    "Values, e.g. 1, 2, 5",
                                                     false,
                                                 );
                                             }
@@ -638,7 +608,7 @@ pub(super) fn opt_setup_ui(
                                     col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
 
                                     table_cell(ui, del_w, row_h, |ui| {
-                                        if ui.small_button("×").on_hover_text("Remove design variable").clicked() {
+                                        if viewkit::row_action(ui, icons::ui::TRASH, "Remove design variable").clicked() {
                                             rem = Some(i);
                                         }
                                     });
@@ -657,7 +627,7 @@ pub(super) fn opt_setup_ui(
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut new_dv).desired_width(120.0).hint_text("param name"));
                 if !project.cases.params.is_empty() {
-                    egui::ComboBox::from_id_salt("opt_add_dv_combo").selected_text("from Case Setup").show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("opt_add_dv_combo").selected_text("from Case setup").show_ui(ui, |ui| {
                         for cp in &project.cases.params {
                             if ui.selectable_label(new_dv == cp.name, &cp.name).clicked() {
                                 new_dv = cp.name.clone();
@@ -810,7 +780,7 @@ pub(super) fn opt_setup_ui(
                                     col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
 
                                     table_cell(ui, del_w, row_h, |ui| {
-                                        if ui.small_button("×").on_hover_text("Remove objective").clicked() {
+                                        if viewkit::row_action(ui, icons::ui::TRASH, "Remove objective").clicked() {
                                             rem = Some(i);
                                         }
                                     });
@@ -874,8 +844,7 @@ pub(super) fn opt_setup_ui(
 
         // Solver & budget settings
         section(ui, "Solver and budget settings", "Method selection, DOE sampler, parallelism, gradients, surrogates, and RDO.", |ui| {
-            egui::Grid::new("opt_settings_grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Method");
+            viewkit::form_row(ui, "Method", "Optimization algorithm", "", |ui| {
                 egui::ComboBox::from_id_salt("opt_method")
                     .selected_text(opt_method_label(opt.settings.method))
                     .show_ui(ui, |ui| {
@@ -892,63 +861,66 @@ pub(super) fn opt_setup_ui(
                             changed |= ui.selectable_value(&mut opt.settings.method, m, opt_method_label(m)).changed();
                         }
                     });
-                ui.label("DOE sampler");
+            });
+            viewkit::form_row(ui, "DOE sampler", "How the initial design points are placed", "", |ui| {
                 egui::ComboBox::from_id_salt("opt_doe_sampler")
                     .selected_text(doe_sampler_label(opt.settings.doe_sampler))
                     .show_ui(ui, |ui| {
                         for s in [DoeSampler::MaximinLhs, DoeSampler::Sobol, DoeSampler::Halton, DoeSampler::Ccd] {
-                            changed |= ui.selectable_value(&mut opt.settings.doe_sampler, s, doe_sampler_label(s)).changed();
+                            changed |=
+                                ui.selectable_value(&mut opt.settings.doe_sampler, s, doe_sampler_label(s)).changed();
                         }
                     });
-                ui.end_row();
-
-                ui.label("DOE samples");
+            });
+            viewkit::form_row(ui, "DOE samples", "Number of design points of the DOE", "", |ui| {
                 changed |= numfield::bounded_drag(ui, &mut opt.settings.doe_samples, 1.0, 10000.0, |dv| dv).changed();
-                ui.label("Max evals");
+            });
+            viewkit::form_row(ui, "Max evaluations", "Model runs the optimizer may use", "", |ui| {
                 changed |= numfield::bounded_drag(ui, &mut opt.settings.max_evals, 1.0, 100000.0, |dv| dv).changed();
-                ui.end_row();
-
-                ui.label("Max wall [s]");
+            });
+            viewkit::form_row(ui, "Max wall time", "The run stops after this time", "s", |ui| {
                 changed |= num_edit_range(ui, &mut opt.settings.max_wall_s, 1.0, 1e6);
-                ui.label("Batch size (0=auto)");
+            });
+            viewkit::form_row(ui, "Batch size", "Designs evaluated together (0 = automatic)", "", |ui| {
                 changed |= numfield::bounded_drag(ui, &mut opt.settings.batch_size, 0.0, 256.0, |dv| dv).changed();
-                ui.end_row();
-
-                ui.label("Seed");
-                changed |= numfield::bounded_drag(ui, &mut opt.settings.seed, 0.0, 4_294_967_295.0, |dv| dv).changed();
-                ui.label("Gradient mode");
+            });
+            viewkit::form_row(ui, "Seed", "Seed of the random number generator", "", |ui| {
+                changed |=
+                    numfield::bounded_drag(ui, &mut opt.settings.seed, 0.0, 4_294_967_295.0, |dv| dv).changed();
+            });
+            viewkit::form_row(ui, "Gradient mode", "Whether gradients of the model are used", "", |ui| {
                 egui::ComboBox::from_id_salt("opt_grad_mode")
                     .selected_text(grad_mode_label(opt.settings.use_gradients))
                     .show_ui(ui, |ui| {
                         for g in [GradMode::Auto, GradMode::On, GradMode::Off] {
-                            changed |= ui.selectable_value(&mut opt.settings.use_gradients, g, grad_mode_label(g)).changed();
+                            changed |=
+                                ui.selectable_value(&mut opt.settings.use_gradients, g, grad_mode_label(g)).changed();
                         }
                     });
-                ui.end_row();
-
-                ui.label("Surrogate");
+            });
+            viewkit::form_row(ui, "Surrogate", "Model fitted to the evaluated designs", "", |ui| {
                 egui::ComboBox::from_id_salt("opt_surrogate")
                     .selected_text(surrogate_kind_label(opt.settings.surrogate.kind))
                     .show_ui(ui, |ui| {
-                        for k in [
-                            SurrogateKind::GpMatern52,
-                            SurrogateKind::Pce,
-                            SurrogateKind::Rbf,
-                            SurrogateKind::MlpPinn,
-                        ] {
-                            changed |= ui.selectable_value(&mut opt.settings.surrogate.kind, k, surrogate_kind_label(k)).changed();
+                        for k in
+                            [SurrogateKind::GpMatern52, SurrogateKind::Pce, SurrogateKind::Rbf, SurrogateKind::MlpPinn]
+                        {
+                            changed |= ui
+                                .selectable_value(&mut opt.settings.surrogate.kind, k, surrogate_kind_label(k))
+                                .changed();
                         }
                     });
-                ui.label("RDO σ weight");
-                ui.horizontal_wrapped(|ui| {
-                    changed |= num_edit_range(ui, &mut opt.settings.rdo_sigma_weight, 0.0, 20.0);
-                    if opt.settings.rdo_sigma_weight > 0.0 {
-                        ui.label("samples");
-                        changed |= numfield::bounded_drag(ui, &mut opt.settings.rdo_samples, 2.0, 512.0, |dv| dv).changed();
-                    }
-                });
-                ui.end_row();
             });
+            let sigma_tip = "Weight of the standard deviation in a robust design optimization (0 = off)";
+            viewkit::form_row(ui, "Robustness weight σ", sigma_tip, "", |ui| {
+                changed |= num_edit_range(ui, &mut opt.settings.rdo_sigma_weight, 0.0, 20.0);
+            });
+            if opt.settings.rdo_sigma_weight > 0.0 {
+                viewkit::form_row(ui, "Robustness samples", "Samples used to estimate the spread", "", |ui| {
+                    changed |=
+                        numfield::bounded_drag(ui, &mut opt.settings.rdo_samples, 2.0, 512.0, |dv| dv).changed();
+                });
+            }
         });
         expr_changed |= expression_overview(ui, project, "opt", false);
     });
@@ -959,21 +931,40 @@ pub(super) fn opt_setup_ui(
     } else if changed {
         project.opt = Some(opt);
     }
-    (changed || expr_changed, action)
+    changed || expr_changed
 }
 
-pub(super) fn mc_setup_ui(
+pub fn mc_setup_ui(
     ui: &mut egui::Ui,
     project: &mut Project,
     opt_running: bool,
     mc_running: bool,
     mc_progress: Option<(usize, usize, &str)>,
-) -> (bool, CaseSetupAction) {
+) -> bool {
+    viewkit::page_column(ui, |ui| mc_setup_page(ui, project, opt_running, mc_running, mc_progress))
+}
+
+fn mc_setup_page(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    _opt_running: bool,
+    mc_running: bool,
+    mc_progress: Option<(usize, usize, &str)>,
+) -> bool {
     let mut changed = false;
     let mut expr_changed = false;
     let mut cleared = false;
-    let mut action = CaseSetupAction::None;
     let had_mc = project.mc.is_some();
+    if setup_header(
+        ui,
+        "Uncertainty quantification",
+        "Input distributions, correlations, outputs and reliability settings.",
+        had_mc.then_some("Remove the Monte Carlo setup from the project"),
+        mc_running.then_some(mc_progress),
+    ) {
+        cleared = true;
+        changed = true;
+    }
     let mut mc = project.mc.clone().unwrap_or_default();
     let dkey = doc_key(project);
     let channels = project_channel_hints(project);
@@ -984,57 +975,6 @@ pub(super) fn mc_setup_ui(
 
     let dark = ui.visuals().dark_mode;
     egui::ScrollArea::vertical().id_salt("mc_setup_scroll").show(ui, |ui| {
-        viewkit::card(
-            ui,
-            "Monte Carlo uncertainty quantification",
-            Some("Specify uncertain input distributions, copula correlations, output KPIs, and reliability settings."),
-            |ui| {
-                let busy = opt_running || mc_running;
-                let can_mc = !busy && !mc.vars.is_empty();
-                ui.horizontal_wrapped(|ui| {
-                    let tip = if busy {
-                        "A run is already in progress"
-                    } else if mc.vars.is_empty() {
-                        "Add at least one uncertain variable first"
-                    } else {
-                        "Run Monte Carlo UQ study"
-                    };
-                    let run_bg = theme::solid_accent_bg(dark);
-                    let run_ink = theme::on_solid(run_bg);
-                    let run_btn = egui::Button::new(theme::semibold("Run Monte Carlo").color(run_ink))
-                        .fill(run_bg)
-                        .corner_radius(theme::r_sm());
-                    if ui
-                        .add_enabled(can_mc, run_btn)
-                        .on_hover_text(tip)
-                        .on_disabled_hover_text(tip)
-                        .clicked()
-                    {
-                        action = CaseSetupAction::RunMonteCarlo;
-                    }
-                    if had_mc
-                        && ui
-                            .small_button("Clear setup")
-                            .on_hover_text("Remove Monte Carlo setup from the project")
-                            .clicked()
-                    {
-                        cleared = true;
-                        changed = true;
-                    }
-                    if mc_running {
-                        ui.spinner();
-                        if let Some((done, total, stage)) = mc_progress {
-                            let frac = done as f32 / total.max(1) as f32;
-                            ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
-                            ui.label(RichText::new(format!("{stage} ({done}/{total})")).small());
-                        } else {
-                            ui.label("Running…");
-                        }
-                    }
-                });
-            },
-        );
-        ui.add_space(theme::SP_SM);
 
         // Uncertain variables
         section(ui, &format!("Uncertain variables ({})", mc.vars.len()), "Marginal probability distributions over case parameters.", |ui| {
@@ -1089,7 +1029,7 @@ pub(super) fn mc_setup_ui(
                                         let pick_w = if project.cases.params.is_empty() { 0.0 } else { 26.0 };
                                         changed |= ui.add(egui::TextEdit::singleline(&mut uv.param).desired_width((w0 - pick_w - 6.0).max(40.0))).changed();
                                         if !project.cases.params.is_empty() {
-                                            egui::ComboBox::from_id_salt(("mc_uv_pick", i)).selected_text("▾").width(20.0).show_ui(ui, |ui| {
+                                            egui::ComboBox::from_id_salt(("mc_uv_pick", i)).selected_text("").width(20.0).show_ui(ui, |ui| {
                                                 for cp in &project.cases.params {
                                                     if ui.selectable_label(uv.param == cp.name, &cp.name).clicked() {
                                                         uv.param = cp.name.clone();
@@ -1195,32 +1135,35 @@ pub(super) fn mc_setup_ui(
                                                 let vw = ((w3 - 76.0) * 0.58).max(60.0);
                                                 let ww = ((w3 - 76.0) * 0.42).max(48.0);
                                                 ui.label("vals");
-                                                changed |= synced_f64_list_edit(
+                                                changed |= float_list(
                                                     ui,
                                                     egui::Id::unique(("mc_emp_v", &row_key)),
                                                     values,
                                                     vw,
-                                                    "e.g. 0, 0.5, 1",
-                                                    false,
+                                                    "Values, e.g. 0, 0.5, 1",
                                                     false,
                                                 );
                                                 ui.label("wts");
-                                                changed |= synced_f64_list_edit(
+                                                let before = weights.clone();
+                                                float_list(
                                                     ui,
                                                     egui::Id::unique(("mc_emp_w", &row_key)),
                                                     weights,
                                                     ww,
-                                                    "equal",
-                                                    true,
+                                                    "Weights, none may be negative; empty means equal weights",
                                                     true,
                                                 );
+                                                if weights.iter().any(|&w| w < 0.0) {
+                                                    weights.clone_from(&before);
+                                                }
+                                                changed |= *weights != before;
                                             }
                                         }
                                     });
                                     col_resize_handle(ui, &mut widths[3], mins[3], defaults[3], row_h, false);
 
                                     table_cell(ui, del_w, row_h, |ui| {
-                                        if ui.small_button("×").on_hover_text("Remove uncertain variable").clicked() {
+                                        if viewkit::row_action(ui, icons::ui::TRASH, "Remove uncertain variable").clicked() {
                                             rem = Some(i);
                                         }
                                     });
@@ -1239,7 +1182,7 @@ pub(super) fn mc_setup_ui(
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut new_uv).desired_width(120.0).hint_text("param name"));
                 if !project.cases.params.is_empty() {
-                    egui::ComboBox::from_id_salt("mc_add_uv_combo").selected_text("from Case Setup").show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("mc_add_uv_combo").selected_text("from Case setup").show_ui(ui, |ui| {
                         for cp in &project.cases.params {
                             if ui.selectable_label(new_uv == cp.name, &cp.name).clicked() {
                                 new_uv = cp.name.clone();
@@ -1348,7 +1291,7 @@ pub(super) fn mc_setup_ui(
                                     col_resize_handle(ui, &mut widths[2], mins[2], defaults[2], row_h, false);
 
                                     table_cell(ui, del_w, row_h, |ui| {
-                                        if ui.small_button("×").on_hover_text("Remove correlation").clicked() {
+                                        if viewkit::row_action(ui, icons::ui::TRASH, "Remove correlation").clicked() {
                                             rem = Some(i);
                                         }
                                     });
@@ -1363,7 +1306,11 @@ pub(super) fn mc_setup_ui(
                 changed = true;
             }
             let can_corr = mc.vars.len() >= 2;
-            if ui.add_enabled(can_corr, egui::Button::new("+ Add correlation")).clicked() {
+            if ui
+                .add_enabled(can_corr, egui::Button::new("+ Add correlation"))
+                .on_disabled_hover_text("A correlation needs at least two uncertain variables")
+                .clicked()
+            {
                 mc.correlations.pairs.push((mc.vars[0].param.clone(), mc.vars[1].param.clone(), 0.0));
                 changed = true;
             }
@@ -1476,7 +1423,7 @@ pub(super) fn mc_setup_ui(
                                     col_resize_handle(ui, &mut widths[4], mins[4], defaults[4], row_h, false);
 
                                     table_cell(ui, del_w, row_h, |ui| {
-                                        if ui.small_button("×").on_hover_text("Remove output").clicked() {
+                                        if viewkit::row_action(ui, icons::ui::TRASH, "Remove output").clicked() {
                                             rem = Some(i);
                                         }
                                     });
@@ -1540,8 +1487,7 @@ pub(super) fn mc_setup_ui(
 
         // MC settings
         section(ui, "Sampling and surrogate settings", "Sampler, sample count, PCE/GP surrogate acceleration, Sobol sensitivity, and waveform envelopes.", |ui| {
-            egui::Grid::new("mc_settings_grid").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Sampler");
+            viewkit::form_row(ui, "Sampler", "How the samples are drawn", "", |ui| {
                 egui::ComboBox::from_id_salt("mc_sampler")
                     .selected_text(mc_sampler_label(mc.settings.sampler))
                     .show_ui(ui, |ui| {
@@ -1549,54 +1495,60 @@ pub(super) fn mc_setup_ui(
                             changed |= ui.selectable_value(&mut mc.settings.sampler, s, mc_sampler_label(s)).changed();
                         }
                     });
-                ui.label("Samples (N)");
+            });
+            viewkit::form_row(ui, "Samples (N)", "Number of samples", "", |ui| {
                 changed |= numfield::bounded_drag(ui, &mut mc.settings.n_samples, 4.0, 100000.0, |dv| dv).changed();
-                ui.end_row();
-
-                ui.label("Seed");
+            });
+            viewkit::form_row(ui, "Seed", "Seed of the random number generator", "", |ui| {
                 changed |= numfield::bounded_drag(ui, &mut mc.settings.seed, 0.0, 4_294_967_295.0, |dv| dv).changed();
-                ui.label("Max wall [s]");
+            });
+            viewkit::form_row(ui, "Max wall time", "The run stops after this time", "s", |ui| {
                 changed |= num_edit_range(ui, &mut mc.settings.max_wall_s, 1.0, 1e6);
-                ui.end_row();
-
-                changed |= ui.checkbox(&mut mc.settings.use_surrogate, "Use surrogate").changed();
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(mc.settings.use_surrogate, |ui| {
-                        ui.label("Train N");
-                        changed |= numfield::bounded_drag(ui, &mut mc.settings.surrogate_train_samples, 4.0, 5000.0, |dv| dv).changed();
-                    });
+            });
+            viewkit::form_row(ui, "Use surrogate", "Sample a model fitted to fewer runs", "", |ui| {
+                changed |= ui.checkbox(&mut mc.settings.use_surrogate, "").changed();
+            });
+            if mc.settings.use_surrogate {
+                viewkit::form_row(ui, "Training samples", "Model runs the surrogate is fitted to", "", |ui| {
+                    changed |= numfield::bounded_drag(ui, &mut mc.settings.surrogate_train_samples, 4.0, 5000.0, |dv| dv)
+                        .changed();
                 });
-                ui.label("Surrogate kind");
-                ui.add_enabled_ui(mc.settings.use_surrogate, |ui| {
+                viewkit::form_row(ui, "Surrogate kind", "Type of the fitted model", "", |ui| {
                     egui::ComboBox::from_id_salt("mc_surr_kind")
                         .selected_text(surrogate_kind_label(mc.settings.surrogate_kind))
                         .show_ui(ui, |ui| {
-                            for k in [SurrogateKind::Pce, SurrogateKind::GpMatern52, SurrogateKind::Rbf, SurrogateKind::MlpPinn] {
-                                changed |= ui.selectable_value(&mut mc.settings.surrogate_kind, k, surrogate_kind_label(k)).changed();
+                            for k in [
+                                SurrogateKind::Pce,
+                                SurrogateKind::GpMatern52,
+                                SurrogateKind::Rbf,
+                                SurrogateKind::MlpPinn,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut mc.settings.surrogate_kind, k, surrogate_kind_label(k))
+                                    .changed();
                             }
                         });
                 });
-                ui.end_row();
-
-                changed |= ui.checkbox(&mut mc.settings.compute_sobol, "Compute Sobol indices").changed();
-                ui.label("Tracked channels");
+            }
+            viewkit::form_row(ui, "Sobol indices", "Compute the sensitivity of each output to each input", "", |ui| {
+                changed |= ui.checkbox(&mut mc.settings.compute_sobol, "").changed();
+            });
+            viewkit::form_row(ui, "Tracked channels", "Channels whose envelopes are recorded", "", |ui| {
                 let ch_id = egui::Id::unique(("mc_tracked_ch_buf", &dkey));
                 let canonical = mc.settings.tracked_channels.join(", ");
                 let mut ch_txt = ui.data(|d| d.get_temp::<String>(ch_id)).unwrap_or_else(|| canonical.clone());
-                let ch_resp = ui.add(egui::TextEdit::singleline(&mut ch_txt).desired_width(220.0).hint_text("e.g. Body.z, Motor.torque"));
+                let w = ui.available_width();
+                let ch_resp = ui.add(
+                    egui::TextEdit::singleline(&mut ch_txt).desired_width(w).hint_text("e.g. Body.z, Motor.torque"),
+                );
                 if ch_resp.changed() {
-                    mc.settings.tracked_channels = ch_txt
-                        .split([',', ';'])
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    mc.settings.tracked_channels =
+                        ch_txt.split([',', ';']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                     changed = true;
                     ui.data_mut(|d| d.insert_temp(ch_id, ch_txt));
                 } else if !ch_resp.has_focus() {
                     ui.data_mut(|d| d.insert_temp(ch_id, canonical));
                 }
-                ui.label("");
-                ui.end_row();
             });
         });
         expr_changed |= expression_overview(ui, project, "mc", false);
@@ -1608,5 +1560,5 @@ pub(super) fn mc_setup_ui(
     } else if changed {
         project.mc = Some(mc);
     }
-    (changed || expr_changed, action)
+    changed || expr_changed
 }

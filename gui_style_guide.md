@@ -38,7 +38,7 @@ The desktop application is built with **Rust**, **eframe / egui**, and **wgpu** 
    - Text and semantic labels: `>= 4.5:1` against panels, cards, hover fills, and application bars.
    - Non-text UI strokes, domain wires, categories, axes, and plot series: `>= 3.0:1` against canvases and viewports.
 3. **Dense engineering clarity without cramping**
-   Compact density (`24 px` controls, `23 px` rows, `12.5 px` body) and tight corners (`2 / 2 / 4 px`) maximize canvas area across six workflow workspaces (`Geometry`, `Model`, `Study`, `Optimize`, `Results`, `Live`). Canvases bleed edge-to-edge under floating panels, ribbon command groups collapse right-to-left without crowding Run, and the `Model` Project Tree auto-collapses below `1240 px` down to the `1000 × 640` minimum window size.
+   Compact density (`24 px` controls, `23 px` rows, `12.5 px` body) and tight corners (`2 / 2 / 4 px`) maximize canvas area in every workspace, while forms stay in one readable column of at most `960 px`. Canvases bleed edge-to-edge under floating panels, ribbon command groups collapse right-to-left without crowding Run, and the `Model` Project Tree auto-collapses below `1240 px` down to the `1000 × 640` minimum window size.
 4. **Resolution-independent consistency**
    Every UI and component icon is rendered procedurally on a shared `24 × 24` vector grid with uniform stroke weight (`1.75` grid units), round caps/joins, and automatic 16%-alpha duotone fills on closed primary shapes at `>= 18 px`, ensuring identical crispness across macOS, Linux, Windows, and arbitrary zoom levels.
 5. **Non-destructive, reversible feedback**
@@ -343,38 +343,50 @@ Sources: `omp/src/main.rs`, `omp/src/app/titlebar.rs`, `omp/src/app/ribbon.rs`, 
 ### 8.1 Main window (`omp/src/main.rs`)
 - **Default size**: `1600 × 980` (overridable via `OMP_WINDOW_SIZE=WxH`); **minimum size**: `1000 × 640`.
 - **Platform framing**:
-  - **macOS**: Native decorations with `fullsize_content_view(true)` and hidden OS titlebar/title; native traffic lights sit inside the custom `38 px` application bar (`MAC_PAD = 76.0 px` leading inset).
-  - **Windows / Linux**: Frameless (`decorations = false`), custom `1 px` outer border hairline, 8 invisible resize zones (`edge = 5 px`, `corner = 12 px`), and right-aligned `46 × 38 px` minimize / maximize-restore / close buttons (close hover fills `solid_error_bg`).
+  - **macOS**: Native decorations with `fullsize_content_view(true)` and hidden OS titlebar/title; native traffic lights sit inside the custom `30 px` application bar (`MAC_PAD = 76.0 px` leading inset).
+  - **Windows / Linux**: Frameless (`decorations = false`), custom `1 px` outer border hairline, 8 invisible resize zones (`edge = 5 px`, `corner = 12 px`), and right-aligned `46 px` wide, full-height minimize / maximize-restore / close buttons (close hover fills `solid_error_bg`).
 
-### 8.2 Top application bar (`titlebar.rs`, `H_APP = 38.0 px`)
+### 8.2 Top application bar (`titlebar.rs`, `H_APP = 30.0 px`)
 - Fill: `theme::bar_fill(dark)` with a `1 px` bottom hairline. Dragging empty bar space moves the window; double-clicking maximizes/restores.
 - **Left-to-right**:
   1. Brand/Home button (`20 × 20 px` icon + `"OpenMultiPhysics"` wordmark; collapses to `32 px` icon-only below `1400 px`).
-  2. `File` menu (`40 px`) + Save, Undo, Redo icon buttons (`28 × 38 px`) + `1 × 18 px` divider.
-  3. **Document tab strip**: Tabs span `bar.top() + 6` to `bar.bottom()` (`32 px` tall, top radius `r_md()`, square bottom) and size proportionally in `[72, 200] px`; overflow enables `18 px` left/right scroll arrows. Active tab fills with `bar_tab(dark)` and a `2 px` top `accent` indicator bar. Tabs display a `12 px` spinner while running, a `3.0 px` `unsaved` dot when dirty, truncated title, and hover/active `17 × 17 px` close button.
-  4. `+` New tab button (`30 × 38 px`).
+  2. `File` menu (`40 px`) + Save, Undo, Redo icon buttons (full bar height) + `1 × 18 px` divider.
+  3. **Document tab strip**: Tabs stand on the bottom edge of the bar (top radius `r_md()`, square bottom) and size proportionally in `[72, 200] px`; overflow enables `18 px` left/right scroll arrows. Active tab fills with `bar_tab(dark)` and a `2 px` top `accent` indicator bar. Tabs display a `12 px` spinner while running, a `3.0 px` `unsaved` dot when dirty, truncated title, and hover/active `17 × 17 px` close button.
+  4. `+` New tab button.
 - **Right-to-left**: Window controls (Win/Linux) → `Help` menu (`30 px`) → `Preferences` gear (`30 px`, toggles Preferences sheet) → `Assistant` toggle (`92 px`, collapses to `30 px` below `1400 px`, opens Assistant in the right Inspector) → active `pyomp` script recording dot (when recording).
 
 ### 8.3 Three-part workflow ribbon (`ribbon.rs`, hidden on Home)
-Total height is `H_TABS + ribbon_groups_h() + 1 px`, where `H_TABS = 32.0 px` and `ribbon_groups_h()` is `86.0 px` (`RibbonMode::Full`), `42.0 px` (`RibbonMode::Compact`), or `0.0 px` (`RibbonMode::TabsOnly`):
+Total height is `H_TABS + ribbon_groups_h() + 1 px`, where `H_TABS = 24.0 px` and `ribbon_groups_h()` is `72.0 px` (`RibbonMode::Full`), `32.0 px` (`RibbonMode::Compact`), or `0.0 px` (`RibbonMode::TabsOnly`):
 
-1. **Left — Study block (`W_STUDY_BLOCK = 92.0 px`)**: Displays the active `StudyKind` with a `24 px` duotone icon and `"Study ▾"` menu (`Transient`, `Static`, `Modal`, `Frequency`, `Random vibration`, `DC sweep`, `Buckling`, plus `"Study settings…"`). Compresses to single-line text in Compact/TabsOnly modes.
-2. **Center — Tab strip (`32 px`) + responsive command groups (`86 / 42 / 0 px`)**:
-   - **Six primary workspaces** in workflow order (`Cmd/Ctrl+1..6`): `Geometry`, `Model`, `Study`, `Optimize`, `Results`, `Live` (with green live indicator dot when running). Double-clicking any tab toggles between `Full` and `TabsOnly` ribbon modes.
-   - **Contextual tabs**: Appear dynamically at the right of the workspace tabs with tinted backgrounds and colored underlines:
-     - **`Sketch`** (`ctx_sketch` / `ctx_sketch_bg` green) while editing a 2D sketch in `Geometry`.
-     - **`Sub-assembly`** (`subassembly` / `ctx_expr_bg` violet) while editing inside a sub-assembly in `Model`.
-   - **Search commands pill**: Right-aligned inside the tab row (`184 px` pill showing `"Search commands"` + `⌘K` / `Ctrl+K` when width `> 620 px`; `32 px` icon button when `> 480 px`), opening the Command Palette.
-   - **Responsive command groups**: In `Full` (`86 px`) mode, groups combine large vertical `24 px` duotone buttons (`54..82 px` wide) and 3-row columns of small `14 px` horizontal buttons (`76..128 px` wide) above an `11 pt` muted group label (with `▾` menu when `.with_more()` is set). When horizontal space narrows, groups collapse **from right to left** one at a time into `58..86 px` dropdown buttons so left primary groups and the right Run block never crowd or clip. In `Compact` (`42 px`) mode, commands render in a single horizontal strip.
-3. **Right — Run / Stop split button (`136.0 px`, never collapses)**:
-   - Solid `solid_success_bg` (`Run`) or `solid_error_bg` (`Stop`) split button (`32 px` tall in Full, `24 px` in Compact; `24 px` right dropdown segment for `Run study (F5)`, `Run live`, `Run optimization`, `Run Monte Carlo`, and `Remote workers…`).
-   - Below the button in Full mode, displays active case count and study span (e.g., `1 case`, `0 to 10 s`, frequency range, or mode count).
+1. **Left: Workflow selector (`W_WORKFLOW_BLOCK = 100.0 px`)**. It shows the icon and name of the active workflow and opens a menu with a one-line description of each. The workflow decides which workspace tabs are shown and which run modes the Run button offers:
+
+   | Workflow | Workspace tabs, in order | Run modes |
+   | :--- | :--- | :--- |
+   | **Analysis** (default) | Geometry, Model, Study, Case setup, Results | Study |
+   | **Live** | Geometry, Model, Study, Live, Results | Live, Study |
+   | **Optimize** | Geometry, Model, Case setup, Optimize, Results | Optimization, DOE, Monte Carlo, Study |
+   | **Lifecycle** | Geometry, Model, Study, Lifecycle, Results | Study, Monte Carlo |
+   | **ROM / PINN** | Model, Case setup, ROM / PINN, Results | DOE, Study |
+   | **Integrate** | Model, Study, Integrate, Results | Study |
+
+   - `Geometry` is shown only when the model has geometry or its workspace is open.
+   - The workflow is stored in the model file, so a model opens where it was left. It is a view setting: choosing another workflow does **not** mark the model as changed and is not an undo step.
+   - A command that needs another workflow (palette, tree, link in a banner) switches to the workflow that owns the target tab.
+2. **Center: tab strip (`24 px`) and command groups (`72 / 32 / 0 px`)**:
+   - `Cmd/Ctrl+1..n` follow the **visible** tabs from left to right, never a fixed list. Double-clicking a tab toggles between `Full` and `TabsOnly`.
+   - A contextual **`Sub-assembly`** tab (`subassembly` / `ctx_expr_bg` violet) appears while a sub-assembly is edited. Sketching has no app tab of its own; the CAD editor shows its contextual tools inside the Geometry workspace.
+   - The **`Search app`** pill (`184 px`, icon only when the ribbon is narrow) opens the Command Palette.
+   - **Groups** combine large vertical buttons (`24 px` duotone icon) with columns of small buttons above an `11 pt` muted group label. Groups collapse **from right to left** into dropdown buttons when the width runs out, so nothing is clipped at `1000 px`.
+   - Every ribbon command is also in the Command Palette, with the same label, shortcut and reason when it is disabled. A unit test checks this.
+   - **One command, one place**: a command appears once per tab. There is no second button for it in a toolbar, a transport bar or a card.
+   - A disabled command says why in its tooltip ("Run the model first"). It never does nothing silently.
+3. **Right: Run / Stop split button (never collapses)**: `solid_success_bg` (`Run`) or `solid_error_bg` (`Stop`). It starts the run mode that belongs to the open page (the Optimize page runs the optimization, the uncertainty page Monte Carlo); the dropdown offers the other modes of the workflow. Pages have no Run button of their own; only empty states offer one.
 
 ### 8.4 Bottom status bar and collapsible drawer (`ribbon.rs`, `model_info.rs`)
 
 - **Bottom status bar (`H_STATUS = 26.0 px`)**: Fill `panel_alt_fill(dark)` with a `1 px` top `border_default` hairline.
   - **Left**: `Model check` (`Model ready` in `success`, or error/warning count in `error`/`warn`), `Log`, and `Jobs` drawer toggle buttons; while running, adds a spinner, `96 × 6 px` progress bar (`solid_accent_bg` on `well_fill`), and monospace percentage.
-  - **Center**: Contextual one-line workspace hint (`status_hint(d)`, truncated cleanly if narrow, hidden below `120 px` available width).
+  - **Center**: Contextual one-line workspace hint (`status_hint(d)`, truncated cleanly if narrow, hidden below `120 px` available width). Modifier keys are written for the platform: `⌘+scroll` on macOS, `Ctrl+scroll` elsewhere (`viewkit::cmd_key`).
   - **Right**: `SI units` and hardware summary (`hw_label`).
 - **Collapsible bottom drawer (`H_DRAWER = 216.0 px`, resizable `120 px..45%`)**: Docks directly above the status bar when toggled from the status bar or ribbon, with four tabs: `Model check`, `Log`, `Jobs`, and `Open models`.
 
@@ -382,23 +394,22 @@ Total height is `H_TABS + ribbon_groups_h() + 1 px`, where `H_TABS = 32.0 px` an
 
 ```text
 +-----------------------------------------------------------------------------+
-| Application Bar (38 px): Brand/Home | File | Save/Undo/Redo | Tabs | + |... |
-+--------+-----------------------------------------------------------+--------+
-| Study  | Tabs (32 px): Geometry|Model|Study|Optimize|Results|Live  |  Run   |
-| (92px) |   [+ Sketch / Sub-assembly]           [Search commands ⌘K]| (136px)|
-|        | Command Groups (86/42/0 px, collapse right-to-left)       |  Split |
-+--------+-------------+----------------------------------+----------+--------+
-| Left Panel (tab-     | Central Stage                    | Single Inspector  |
-| specific)            | - Geometry / Model Map & Split   | (324 px)          |
-| - Model: Project Tree|   (draggable horizontal divider) | Selection|Library |
-|   (264 px, <1240px   | - Study / Optimize / Results /   | Assistant|Info    |
-|   auto-collapse)     |   Live                           |                   |
-| - Results: Left ctrl |                                  |                   |
-|   & 3D inspector     |                                  |                   |
-+----------------------+----------------------------------+-------------------+
-| Collapsible Bottom Drawer (216 px): [Model check] [Log] [Jobs] [Open models]|
+| Application bar (30 px): Home | File | Save/Undo/Redo | Model tabs | + |... |
++----------+---------------------------------------------------------+--------+
+| Workflow | Workspace tabs of the workflow (24 px)  [Search app ⌘K] |  Run   |
+| selector | Command groups (72/32/0 px, collapse right to left)     |  split |
+| (100 px) |                                                         |        |
++----------+--+--------------------------------------------+---------+--------+
+| Left panel  | Central stage                              | Inspector        |
+| - Model:    | - Geometry stages, model map / split / 3D  | (324 px)         |
+|   tree      | - forms: one centered column, <= 960 px    | Selection|Library|
+| - Results:  | - tables, charts, 3D: full width           | Assistant|Info   |
+|   selector  |                                            |                  |
+|   and cards |                                            |                  |
++-------------+--------------------------------------------+------------------+
+| Bottom drawer (216 px): [Model check] [Log] [Jobs] [Open models]            |
 +-----------------------------------------------------------------------------+
-| Status Bar (26 px): Check | Log | Jobs | Progress | Hint | SI units · HW    |
+| Status bar (26 px): Check | Log | Jobs | Progress | Hint | SI units · HW    |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -426,7 +437,7 @@ A single right-hand inspector (`InspectorPage`) prevents competing sidebars and 
 Placement over canvases is configurable in Advanced appearance (`Right` floating default, `ByTree`, or `Docked`). `viewkit::free_canvas_rect` reserves space for open floating panels so Fit-to-View centers geometry and maps in the unobstructed area.
 
 ### 9.3 Sheets, floating dialogs, and centered modals (`detach.rs`)
-- **Full-height inline Sheets (`detach::modal_sheet`, `ActiveSheet`)**: Secondary editors open as centered inline Sheets over a dismissible backdrop scrim (`rgba(0,0,0,112)` dark / `rgba(0,0,0,64)` light) with `r_lg()` corners, `shadow_sheet`, a `panel_alt_fill` header bar, a **`Pop out`** button (`ic::POP_OUT`) to detach into a native OS window (`detach::native_window`, or embedded fallback with `OMP_EMBED_WINDOWS=1`), and `Esc` dismissal:
+- **Full-height inline Sheets (`detach::modal_sheet`, `ActiveSheet`)**: Secondary editors open as centered inline Sheets over a dismissible backdrop scrim (`rgba(0,0,0,112)` dark / `rgba(0,0,0,64)` light) with `r_lg()` corners, `shadow_sheet`, a `panel_alt_fill` header bar, a **`Pop out`** button (`ic::POP_OUT`) to detach into a native OS window (`detach::native_window`, or embedded fallback with `OMP_EMBED_WINDOWS=1`), and `Esc` dismissal. Default sizes are listed in the table below.
 - **Floating dialog windows (`detach::styled_window`) and centered modals (`detach::styled_modal`)**: Every floating dialog (expression editors, function/signal editor, magnetic regions editor, semiconductor importer, subassembly exposure, render export, 3D CFD inspector) and confirmation/action modal uses the shared `detach::styled_window` / `detach::styled_modal` framing — a `panel_alt_fill` header bar with `theme::semibold` sentence-case title, crisp `ic::CLOSE` button, draggable header on floating windows, no egui collapse triangle, `1 px` `border_subtle` header divider, `panel_fill` body, `border_default` outline, `r_lg()` radius, and `shadow_sheet`. Primary confirmation buttons use `solid_accent_bg` + `on_solid` (destructive actions use `solid_error_bg` + `on_solid`).
 
 | Sheet (`ActiveSheet`) | Default size | First-item auto-selection |
@@ -434,12 +445,29 @@ Placement over canvases is configurable in Advanced appearance (`Right` floating
 | **Materials** (`Materials`) | `1000 × 680 px` | Auto-selects the first visible material (`first_visible_material`) |
 | **Tables** (`Tables`) | `940 × 640 px` | Auto-selects the first table when none is selected |
 | **PLC and code** (`Code`) | `980 × 660 px` | Auto-selects the first code asset or inline script |
-| **Export center** (`Export`) | `660 × 560 px` | Opens to the active export format |
-| **Preferences** (`Preferences`) | `720 × 560 px` | Opens to the requested `PrefsTab` (default `Appearance`) |
+| **Export** (`Export`) | `660 × 560 px` | Opens at the kind the command asked for |
+| **Preferences** (`Preferences`) | `880 × 620 px` | Opens to the requested `PrefsTab` (default `Appearance`) |
 | **Manual** (`Manual`) | Dedicated viewer | Opens to section 0 or requested help section |
 
+#### Export sheet (`export_menu.rs`)
+The Export sheet is the **only** place that exports a model or its results. Every other export command (ribbon, File menu, palette) opens this sheet at the right kind.
+- **Kinds**: results as CSV, report, image or video, VTU, HTML 3D, glTF, FMU, reduced-order model, SPICE, Touchstone, `pyomp` script, topology.
+- A kind that cannot be used now stays visible and disabled; one banner says why.
+- **A single chart** is exported from the `⋯` menu of its card (`viewkit::chart_menu`: copy image, save image, save CSV). This menu is only for the data shown in the card.
+- Reports carry the V&V / professional-engineer review disclaimer.
+
+#### Confirmations (`detach::confirm`)
+- `Cancel` stands at the left, the primary button at the right, an optional second choice beside it.
+- `Esc` and the close button always cancel. `Enter` chooses the primary button only when that is not destructive.
+- Buttons name the action (`Save`, `Don't save`, `Stop and close`), never `Yes` / `No` / `OK`.
+- Closing a tab or quitting asks when changes **or results** are unsaved, or when a run is active, and names what would be lost.
+- Deleting a row in a list uses the two-step inline button `viewkit::confirm_action`, not a dialog.
+
+#### Keyboard focus behind sheets
+While a sheet, dialog or popup is open, shortcuts of the view behind it are blocked (`detach::blocks_shortcuts`). `Delete` in the Materials sheet must never delete a component on the map.
+
 ### 9.4 Preferences (`PrefsTab`)
-Four tabs: `Appearance`, `Canvas`, `Shortcuts`, and `Remote workers`.
+Five tabs: `Appearance`, `Canvas`, `Hardware`, `Shortcuts`, and `Remote workers`. The Shortcuts tab is generated from the command registry (`ribbon::shortcut_rows`).
 - **Primary Appearance controls** (always visible, minimal):
   1. **Theme** (`System`, `Light`, `Dark`)
   2. **Interface scale** (egui zoom controls + current percentage)
@@ -468,18 +496,28 @@ Sources: `omp/src/app/viewkit.rs`, `omp/src/app/numfield.rs`, `omp/src/app/props
 
 ### 10.1 Standard reusable widgets (`viewkit.rs`)
 - **`card(ui, title, subtitle, add_body)` / `chart_card(...)`**: Bordered `panel_fill` container with `1 px` `border_default` outline, `r_md()` corners, `10 × 8 px` margin, `12.5 pt` semibold title, and optional right-aligned header controls or monospace unit badge.
+- **`page_column(ui, add)` / `page_header(ui, title, subtitle)`**: Every form page is one centered column of at most `W_PAGE = 960 px` with a title and a one-line subtitle. Only tables, charts and 3D views use the full width.
+- **`form_row(ui, label, tip, unit, add_field)`**: One row of a form with fixed columns: label `W_FORM_LABEL = 170 px`, field `W_FORM_FIELD = 150 px`, unit. In narrow panels the label takes its own line.
+- **`segmented(ui, &mut value, options)`**: One of a few exclusive choices (up to about five). Use a combo box for more. Never build it from selectable labels.
+- **`toggle_chip(ui, &mut on, label, tip)`** and **`log_chip`**: On / off pills of card headers and toolbars.
+- **`row_action(ui, icon, tip)`**: Frameless `22 px` icon button for the actions of a row, always with a tooltip.
+- **`confirm_action(...)`**: Two-step inline confirmation of a destructive action; it returns to normal after 6 s.
+- **`rename_field(...)`**: Commits on `Enter` or when focus leaves, `Esc` restores the old name and does not close the sheet around it.
+- **`fit_button`**, **`nav_hint(mode)`**, **`opacity_slider`**, **`plural(n, noun)`**, **`cmd_key()`**: The one form of the Fit button, navigation hint, opacity control, counts ("1 case", "2 cases") and modifier key.
 - **`filter_card(ui, id_salt, icon, title, enabled, default_open, add_body)`**: Collapsible card with disclosure chevron, `14 px` icon, `12.5 pt` semibold title, and right-aligned `28 × 15 px` pill toggle switch (`solid_accent_bg` when enabled, `sel_line` card border). Toggling on automatically expands the card.
 - **`clean_table_header(ui, cols)`**: `row_h()` table header strip (`panel_alt_fill`, top `r_sm()` corners, `1 px` bottom `border_default` rule) paired with `1 px` `border_subtle` row dividers and **no zebra striping**.
 - **`status_banner(ui, Severity, msg)`**: Full-width alert (`Info`, `Success`, `Warn`, `Error`), `r_md()` radius, semantic `*_bg` fill, `1 px` border, `15 px` severity icon + wrapped message.
-- **`empty_state(ui, icon, title, hint)`**: Centered card (`max_width = 380 px`), `card_fill`, `card_stroke`, `r_lg()`, `28 px` weak icon, `14 pt` bold title, weak wrapped hint.
+- **`empty_state(ui, icon, title, hint)`**: Centered card (`max_width = 380 px`), `card_fill`, `card_stroke`, `r_lg()`, `28 px` weak icon, `14 pt` bold title, weak wrapped hint. **`empty_state_cta(...)`** adds one button that leads out of the state (run the study, open the setup page). An empty page always says what is missing and offers this step.
+- **`error_state(ui, headline, error)`**: Panel of a failed case with the solver message and a `Show log` button.
+- **`QSel`**: The shared quantity selector on the left of every result viewer: a filter, one node per component with check boxes, a "Zero value" section, and colors that stay the same in all plots. By default it checks at most two quantities, state variables first (position, speed, force, voltage, current, temperature, pressure). Checks survive a change of the shown case.
 - **`kpi_card(ui, label, value, unit, accent)`**: `card_fill`, `card_stroke`, `r_md()`, `small().weak()` label, `15 pt` monospace value (`adapt_text_for_theme`), unit, and optional `2.5 px` left accent bar.
 - **`search_box(ui, id, query, hint, match_label)`**: Full-width search input with `14 px` `ui::SEARCH` icon (`accent` when active), single-line `TextEdit`, optional match count badge, and `13 px` clear button (`Esc` while focused clears query).
 - **`tip(painter, rect, pos, text, dark)`**: Floating canvas/plot tooltip (`12 pt`, `6 px` padding, `R_SM`, `popover_fill`, `1 px` `popover_stroke`), offset `(+16, +12)` and clamped to all four edges.
 
 ### 10.2 Uniform Study and Optimize pages (`props/run_setup.rs`, `props/case_setup.rs`)
-- Study (`Solver and time`, `Cases`, `Outputs`) and Optimize (`Problem`) pages organize configuration into **uniform-width bordered cards** (`viewkit::card`, main column `max_width = 720 px`) paired with a **`280 px` right summary rail** (`RAIL_WIDTH = 280.0`, `16 px` gutter) on viewports `>= 960 px`, stacking into a single column below `960 px`.
+- Study (`Solver and time`, `Outputs`), Case setup and Optimize (`Problem`) pages organize configuration into **bordered cards** (`viewkit::card`) inside `viewkit::page_column`, with the summary of the run beside them on wide windows and below them on narrow ones.
 - Transient studies default to `Auto-adaptive` (`Standard` accuracy preset), surfaced under `"Time stepping"` and summarized in the right `"What will run"` rail; `"Per-physics time steps (multi-rate)"` stays collapsed by default unless opened or customized.
-- Form rows use clean `132..176 px` labels with hover tooltips attached directly to labels and controls (no trailing inline info icons), `1 px` `border_subtle` dividers, right-aligned monospace numbers, and **no zebra striping**.
+- Form rows use `viewkit::form_row`, with hover tooltips attached directly to labels and controls (no trailing inline info icons), `1 px` `border_subtle` dividers, right-aligned monospace numbers, and **no zebra striping**.
 
 ### 10.3 Property Inspector, deferred validation, and expressions (`props/`, `numfield.rs`)
 - **Inspector rows**: Modified attributes show a leading `accent` dot; numeric fields pair with a unit switcher (`omp::units::alternatives`) and parameter action menu (Promote to Case Parameter, Write Expression, Design/Uncertain Variable, Reset to Default).
@@ -535,10 +573,28 @@ All viewport overlays float on translucent plates clamped inside the unobstructe
 
 | Region | Overlay element | Notes |
 | :--- | :--- | :--- |
-| **Top-left** | Unified render mode controls (`Raster \| Enhanced \| Path traced` + settings popover), `Persp/Ortho`, view presets, telemetry text | Exposes quality/SPP/denoise, Tone mode (`Data-faithful`, `Data-flat`, `Cinematic AgX`), EV, and HDRI environment. |
+| **Top-left** | Unified render mode controls (`Raster \| Enhanced \| Path traced` + settings popover), `Persp/Ortho`, view presets | Exposes quality/SPP/denoise, Tone mode (`Data-faithful`, `Data-flat`, `Cinematic AgX`), EV, and HDRI environment. |
 | **Top-right** | Camera tracking/following pill immediately to the left of the tri-axis orbit orientation compass (`arm = 30 px`) + Home chip + `Fit` / `Zoom sel` buttons | Click an axis handle to snap view; drag `> 4 px` to orbit. Camera tracking/following sits directly beside the compass (no bottom-right view tools pill). |
 | **Bottom-center (default) or Right edge** | Floating Colorbar Legend (`LegendPos::Bottom` `264 × 44 px` horizontal pill; `LegendPos::Right` `72 × 186 px` vertical card) | Switches in Preferences or legend popover; interactive legend configures Colormap, Range (`Auto`/`Global`/`Manual`), and Scale (`Linear`/`Log`). |
 | **Bottom-right** | Monospace performance status pill (`render_panel::status_line`) | `preset \| tier \| geom \| spp \| ms \| res% \| converged/refining` (performance telemetry only; no view tools pill). |
+
+**Navigation** is the same in every 3D view, and `viewkit::nav_hint` is the only text that describes it:
+
+| Input | 3D results, interfaces, mesh | CAD editor |
+| :--- | :--- | :--- |
+| Drag | Orbit | Select or sketch |
+| Right-drag | Pan | Pan |
+| `Shift` + drag | Pan | |
+| Middle-drag | | Orbit |
+| Wheel | Zoom | Zoom |
+| Double-click, `F` | Fit | |
+
+A right-**click** without dragging still opens the context menu.
+
+- The same part has the same shading and edge color in all geometry stages. Feature edges are always drawn; mesh edges only when `Mesh edges` is on.
+- Text on the scene (badges, axis names) uses dark ink with a colored border in the light theme, never the bright trace color as ink.
+- While geometry is evaluated the viewport keeps its normal backdrop and shows a spinner with a text.
+- `Reset views` restores cameras and zoom only. It never clears checked quantities or display settings.
 
 ### 12.3 Unified scientific colormaps (`omp-core/src/colormap.rs`)
 
@@ -561,7 +617,8 @@ Shared identically across 2D/3D renderers, CFD/FE slices, glTF exports, and HTML
 Sources: `omp/src/app/results/`, `omp/src/app/viewkit.rs`, `omp/src/app/cfd3d.rs`, `omp/src/app/render_export.rs`.
 
 ### 13.1 Results 3D inspector, filter cards, and shared transport bar
-- **Ribbon `Viewers` group**: Surfaces up to 8 relevant result viewers for the current run (`Plots`, `3D view`, `CFD 3D`, `Nozzle`, `Fields`, `Modes`, `Spectra`, `Curves`, `Flow`, `Engine`, `PDE`, `Magnetics`, `Circuit`, `Timing`, `PLC`, `Motor`, `Mechanics`, `Thermal`, `Chemistry`, `Vehicle`, `Sensors`, `Audio`, `Summary`, `Log`), with a `Viewers ▾` menu listing all viewers split into `"In this run"` and `"Needs other components"`.
+- **Ribbon `Viewers` group**: Surfaces the viewers that have data in the current run, with a `Viewers ▾` menu that lists all of them under `"In this run"` and `"Needs other components"`. `Alt+[` and `Alt+]` step through them.
+- **Left side**: every viewer has its selector on the left: `QSel` for plots and domain viewers, cards for 3D views.
 - **Left Results controls & collapsible filter cards (`results/tree.rs`)**: All Results controls — including the 3D Results inspector — live consistently on the left side of the Results workspace. In Results 3D views, the left inspector hosts `viewkit::filter_card` cards with inline toggle switches (collapsed by default where secondary to avoid clutter):
   - `Field & display` (open by default: field selector, 7-colormap picker + `Auto (match field)`, follow camera, labels, ground, joint axes/glyphs)
   - `Slices` (CFD 3D slice planes)
@@ -571,12 +628,15 @@ Sources: `omp/src/app/results/`, `omp/src/app/viewkit.rs`, `omp/src/app/cfd3d.rs
   - `Vectors` (unified CFD velocity arrows and mechanical joint/contact forces and moments)
   - `Section cut` (3D magnetics cut plane)
   - `Deformation` (harmonic, modal, and FEA displacement scaling)
-  - `Render mode` (`Raster` / `Enhanced` / `Path traced` inline controls + `Render image / video…` CTA)
   - `Parts tree` (hierarchical visibility tree with tri-state checkboxes, swatches, search filter, isolate/focus/follow menu, synced across Raster, Enhanced, Path traced, and offline Render Export)
-- **Shared 42 px bottom transport bar (`H_TRANSPORT = 42.0 px`, `results/anim.rs`)**: Docked along the bottom of 3D and animated views (`panel_fill`, `1 px` top `border_default` hairline), consolidating `Skip Start`, `Step Back`, `Play / Pause` (`Space`), `Step Forward`, `Loop`, speed selector, dynamic-width frame scrubber, time/phase readout, camera controls, and `Export…`.
+- **Cards on demand**: slices, iso-surfaces, streamlines, particles and vectors are added with `Add` and each has reset and remove actions, so only what is used takes room.
+- **Shared 42 px bottom transport bar (`H_TRANSPORT = 42.0 px`, `results/anim.rs`)**: Docked along the bottom of 3D and animated views (`panel_fill`, `1 px` top `border_default` hairline), consolidating `Skip Start`, `Step Back`, `Play / Pause` (`Space`), `Step Forward`, `Loop`, speed selector, dynamic-width frame scrubber, time/phase readout, and camera controls. There is one transport bar per view, and it has no export button.
 
 ### 13.2 2D plot conventions (`viewkit.rs` and `results/`)
 - **Chart cards and strokes**: Plots sit inside `viewkit::chart_card` containers on `canvas_fill` with `1.8 px` traces from `series_line`, `1.0 px` synchronized vertical hover hairline, `5.5 / 3.6 px` point markers, and a clamped readout popover (max 12 rows + `+N more`).
+- **Ticks**: `viewkit::plot` places labelled ticks at 1-2-5 steps, about 3 to 7 per axis at any size. No two ticks may show the same label; add decimals instead.
+- **Legends**: a small legend sits inside the plot. When it would cover more than a quarter of the plot, or there are more than four curves in a small plot, it becomes a wrapped row of color keys below the plot; a click hides or shows a curve. Never show both, and show none when the header already names the curves.
+- **Key figures** (`viewkit::kpi_strip`) state what they are: `now` at the playhead, `run peak`, `mean` or `final`.
 - **Direct axis manipulation**: `18 px` bottom X-axis strip and `56 px` left Y-axis strip show resize cursors; dragging scales that axis while keeping `0` visible where appropriate; scrolling zooms/pans.
 - **Interactive unit chips (`axis_chips`)**: Floating `11 pt` `scrim_fill` pills switch display units in-place.
 - **Analysis overlays**: `Y vs Time`, `X vs Y`, `Split Subplots`, `Log Y`, dual `A` (`accent`) / `B` (`warn`) measurement cursors (`Δx`, `Δy`), `FFT` + harmonic order lines, `RMS/THD` table, 2D contour maps (`81 × 61` heatmap + marching squares), and Bode / Nyquist / Phasor views.
@@ -586,12 +646,14 @@ Sources: `omp/src/app/results/`, `omp/src/app/viewkit.rs`, `omp/src/app/cfd3d.rs
 ## 14. Geometry workspace and sheets
 
 ### 14.1 Geometry workspace (`omp/src/app/geom_editor/`, `solidcraft_ui.rs`)
-- Integrated directly as Workspace 1 (`Cmd/Ctrl+1`) with three ribbon stages (`CAD` / contextual `Sketch`, `Assembly`, `Mesh and interfaces`) plus optional detached window support.
-- The embedded SolidCraft CAD UI kit receives live palette and density synchronization via `theme::sync_solidcraft(dark)` (matching app chrome, accent, sketch green, control height `ctl_h()`, and radii `r_sm / r_md / r_lg`).
-- Stage 1 CAD displays a bottom feature timeline and right inspector over the studio-gradient 3D viewport; Stage 3 provides 3D face/edge/point picking and a 2D profile editor for binding named interfaces to Model Map components.
+- First workspace tab of the workflows that use geometry, with four stages in the ribbon: **`Design`**, **`Physics setup`**, **`Interfaces and regions`**, and **`Mesh`**, plus optional detached window support.
+- **Design** hosts the embedded SolidCraft editor. Its first tab is `Solid`; its own search is hidden, because `Search app` covers it. It receives the palette and density of the app through `theme::sync_solidcraft(dark)` (chrome, accent, sketch green, control height `ctl_h()`, radii `r_sm / r_md / r_lg`).
+- **Physics setup** assigns materials, physics roles and joints. **Interfaces and regions** names faces, edges and points for binding to components. **Mesh** covers sizing, refinement and quality; quality histograms scroll into view when opened.
+- Map shortcuts (duplicate, delete, copy) do not act on the model while Geometry is open.
 
 ### 14.2 Materials, Tables, and PLC/Code sheets
 - **Materials (`materials_editor.rs`)**: Opened as a `1000 × 680 px` Sheet with pop-out, auto-selecting the first visible material. Includes `Library` and `Assignments` tabs, 7 physics filters, `12 × 12 px` swatches (with checkerboard behind translucent materials `alpha < 245`), `96 × 96 px` PBR preview sphere (GPU path-traced at `160 × 160` / `64 spp` debounced `300 ms`), finish/IOR presets, texture slots, and temperature-dependent tables.
+- Changes to a library material are written to the user library at once; a backup of the previous file is kept.
 - **Tables (`tables_window.rs`)** and **PLC and code (`code_editor.rs`)**: Opened as inline Sheets (`940 × 640 px` and `980 × 660 px`) with pop-out and first-item auto-selection so users land immediately on editable content rather than an empty detail pane.
 
 ---
@@ -617,46 +679,43 @@ Sources: `omp/src/app/assistant.rs`, `omp/src/app/markdown.rs`.
 
 ### 16.1 Keyboard shortcuts
 
-Source: `omp/src/app/mod.rs` (`handle_keys` and `PrefsTab::Shortcuts`).
+Source: `omp/src/app/ribbon.rs`. Command shortcuts live in one registry (`app_commands`, plus `other_keys` for map, viewport and Live keys). Menus, tooltips, the Command Palette and `Preferences > Shortcuts` all read it, so add a shortcut there and nowhere else, and never write one into a label by hand.
 
 | Scope | Shortcut | Action |
 | :--- | :--- | :--- |
-| **Global** | `Cmd/Ctrl + K` | Toggle Command Palette and Quick Insert |
-| | `Cmd/Ctrl + N` | New model tab |
-| | `Cmd/Ctrl + O` | Open model file |
+| **Global** | `Cmd/Ctrl + K` | Command Palette and quick insert |
+| | `Cmd/Ctrl + N` / `O` / `W` | New model / Open / Close tab |
 | | `Cmd/Ctrl + S` / `Cmd/Ctrl + Shift + S` | Save / Save as |
-| | `Cmd/Ctrl + W` | Close active tab |
-| | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Next / Previous model tab |
-| | `Esc` | Precedence dismissal: `Palette → Dialog → Sheet → Home → active tool` |
-| **Workspaces** | `Cmd/Ctrl + 1` | Switch to **Geometry** workspace |
-| | `Cmd/Ctrl + 2` | Switch to **Model** workspace |
-| | `Cmd/Ctrl + 3` | Switch to **Study** workspace |
-| | `Cmd/Ctrl + 4` | Switch to **Optimize** workspace |
-| | `Cmd/Ctrl + 5` | Switch to **Results** workspace |
-| | `Cmd/Ctrl + 6` | Switch to **Live** workspace |
-| | `F5` | Run active study |
-| | `Cmd/Ctrl + F` | Expand Project Tree and focus project filter (or Manual search in Manual) |
+| | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Next / previous model tab |
+| | `Cmd/Ctrl + 1..n` | Workspace tabs, in the order shown |
+| | `F5` | Run the mode of the open page |
 | | `Cmd/Ctrl + Z` / `Cmd/Ctrl + Shift + Z` (`Cmd/Ctrl + Y`) | Undo / Redo |
-| **Model Map** | `F` | Fit Model Map to unobstructed canvas area |
-| | `Cmd/Ctrl + C` / `Cmd/Ctrl + V` | Copy / Paste selected component(s) |
-| | `Cmd/Ctrl + D` | Duplicate selected component(s) |
-| | `Cmd/Ctrl + G` | Group selection into a sub-assembly |
-| | `Cmd/Ctrl + A` | Select all components at current level |
-| | `Delete` / `Backspace` | Delete selected bend point, component(s), wire, or note |
-| | `Shift + Drag` | Marquee box select (`Cmd/Ctrl` merges/toggles) |
-| | `Hold Alt` (while dragging/resizing) | Temporarily bypass alignment and grid snapping |
-| **Geometry** | `S` / `E` / `V` / `H` / `F` / `M` / `J` | New sketch / Extrude / Revolve / Hole / Fillet / Measure / Joint |
-| | `L` / `C` / `R` / `D` (in Sketch) | Line / Circle / Rectangle / Driving dimension |
-| **Results / Live** | `Space` | Play / Pause animation or pause/brake Live session (when no input/popup has focus) |
-| | `Esc` | Cancel active offline render export |
+| | `Cmd/Ctrl + F` | Filter the project tree (search in the Manual) |
+| **Model map** | `F` | Fit to view |
+| | `Cmd/Ctrl + C` / `V` / `D` | Copy / Paste / Duplicate components |
+| | `Cmd/Ctrl + G` / `Cmd/Ctrl + A` | Group into a sub-assembly / Select all |
+| | `Delete` / `Backspace` | Delete the selection |
+| | `Shift + drag` | Box select |
+| | `Alt` while dragging | Drag without snapping |
+| **3D views** | `F` | Fit |
+| **Results** | `Space` | Play or pause |
+| | `Left` / `Right`, `Home` / `End` | Previous / next frame, first / last frame |
+| | `Alt + [` / `Alt + ]` | Previous / next viewer |
+| **Live** | Arrow keys or `W A S D` | Drive |
+| | `Space`, `P`, `R`, `X` | Pause or brake, pause the session, reset, release the controls |
+| **Sketch** | `D` | Add a dimension |
 
 ### 16.2 Dismissal and focus rules
 - **`Esc` precedence (`handle_keys`)**:
-  1. **Command Palette** (`cmd_palette_open`)
-  2. **Modal dialog** (`doc_kind`, confirmation, or import modal)
-  3. **Active Sheet** (`ActiveSheet`: Materials, Tables, PLC and code, Export center, Preferences, Manual)
-  4. **Home screen** (`home` → returns to active model)
-  5. **Active canvas / sketch tool** (`pick` → `edit_conn` → placement/selection)
+  1. **Text field being edited** (restores the old value)
+  2. **Open popup or menu**
+  3. **Command Palette** (`cmd_palette_open`)
+  4. **Modal dialog** (confirmation, import; same as `Cancel`)
+  5. **Active Sheet** (`ActiveSheet`)
+  6. **Home screen** (returns to the active model)
+  7. **Active canvas / sketch tool** (`pick` → `edit_conn` → placement/selection)
+- One press of `Esc` undoes one level only.
+- **Errors**: a failed open, save or export shows a red banner with `Show log`, on Home as well. A message in the log alone is not enough.
 - **Single Inspector**: Clicking empty canvas background clears selection and closes `Selection` / `ModelInfo` unless pinned. Switching inspector tabs (`Library`, `Assistant`, `ModelInfo`) replaces the previous inspector content cleanly.
 - **Popovers and menus**: Colorbar configuration popovers and ribbon menus use `CloseOnClickOutside` except where iterative adjustments are expected (such as offline render export quality settings).
 
@@ -707,10 +766,13 @@ When adding or modifying any screen, panel, or widget in `omp/src/app/`:
 - [ ] **Respect pure neutral chrome (`R == G == B`)** under `ChromeStyle::Neutral`; reserve color for semantic states, component categories, interface domains, contextual modes, plots, and scientific colormaps.
 - [ ] **Meet WCAG 2.1 AA contrast**: `>= 4.5:1` for text and `>= 3.0:1` for strokes/markers. Use `theme::on_solid(bg)` on filled pills/buttons and `theme::adapt_for_theme` / `theme::adapt_text_for_theme` for dynamic colors.
 - [ ] **Stay at or above `FONT_MIN` (`11.0 pt`)** and use `theme::body_size()`, `theme::ctl_h()`, `theme::row_h()`, `theme::r_sm()` / `r_md()` / `r_lg()` so Compact / Regular / Roomy density and Tight / Regular / Round corners scale uniformly.
-- [ ] **Use `viewkit::*` primitives** (`card`, `chart_card`, `filter_card`, `clean_table_header`, `status_banner`, `empty_state`, `kpi_card`, `search_box`, `paint_viewport_backdrop`, `paint_floating_legend`, `tip`) and avoid zebra-striped setup tables.
+- [ ] **Use `viewkit::*` primitives** (`card`, `chart_card`, `filter_card`, `clean_table_header`, `page_column`, `form_row`, `segmented`, `row_action`, `confirm_action`, `status_banner`, `empty_state_cta`, `error_state`, `kpi_card`, `search_box`, `plot`, `paint_viewport_backdrop`, `paint_floating_legend`, `tip`) and avoid zebra-striped setup tables.
 - [ ] **Use `detach::styled_window` / `detach::styled_modal` (or `detach::modal_sheet`)** for every floating dialog, popup editor, and confirmation modal — never raw `egui::Window::new` or `egui::Modal::new` — so all dialogs share the unified `panel_alt_fill` header bar, semibold sentence-case title, and close button without egui's collapse triangle.
 - [ ] **Draw new icons with `icons::Pen` on the `24 × 24` grid (`STROKE = 1.75`)** rather than embedding raster icons or raw emoji/Unicode symbols, and register them in `ALL` / `BY_KIND`. Use closed primary paths so `>= 18 px` icons gain automatic 16% duotone fills cleanly.
 - [ ] **Use `numfield::*` for bounded numeric inputs** and `ctx_expr` / `ctx_expr_bg` for expression-driven parameters.
 - [ ] **Use "interfaces" (never "ports")** in UI copy and docs, sentence case for labels, and `"meets criterion"` (never regulatory pass/fail verdicts) in V&V readouts.
+- [ ] **Register commands in `ribbon.rs`** so that ribbon, palette and shortcut list agree, and give a reason (`enabled_or`) when a command can be disabled.
+- [ ] **Never call `ctx` methods inside a `ctx.data` / `ctx.input` / `ctx.memory` closure** (`viewport_id`, `memory`, helpers that call them): the context lock is not reentrant and the app freezes. Read the value first.
+- [ ] **Send exports to the Export sheet**; a card may only offer its own chart through `chart_menu`.
 - [ ] **Guard against horizontal overflow** in ribbon groups, toolbars, and overlays, and verify layout down to `1000 × 640` (including Project Tree auto-collapse `< 1240 px`).
 - [ ] **Keep `theme.rs`, `web/src/theme.rs`, and `icons/mod.rs` unit tests green** when adding new tokens, domains, or component icons.

@@ -59,7 +59,7 @@ pub enum TopOptViewAction {
 /// Color ramp selection for 2D scalar field heatmaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ColorRamp {
-    /// Automatically selects Coolwarm for signed / temperature / margin fields, Plasma for
+    /// Automatically selects Coolwarm for signed / margin fields, Plasma for
     /// magnitude fields (stress, flux density, velocity), and Viridis otherwise.
     #[default]
     Auto,
@@ -291,9 +291,11 @@ pub struct TopOptInspectorView {
     pub pitch: f32,
     /// 3D orbit camera zoom factor.
     pub zoom: f32,
+    /// 3D view pan in screen points.
+    pan_3d: Vec2,
     /// Overlay subtle triangle wireframe strokes in 3D view.
     pub show_wireframe: bool,
-    /// Color 3D mesh faces by active 3D scalar field (`vertex_fields` or `vertex_scalars`) through Turbo colormap.
+    /// Color 3D mesh faces by active 3D scalar field (`vertex_fields` or `vertex_scalars`) (viridis, coolwarm when signed).
     pub show_3d_scalars: bool,
     /// Active key selected in `mesh.vertex_fields` (`""` = auto-select primary field).
     pub active_3d_field: String,
@@ -366,6 +368,7 @@ impl Default for TopOptInspectorView {
             looping: true,
             color_scale: ColorScaleCfg { cmap: Colormap::Viridis, auto_cmap: true, ..Default::default() },
             slice_pan: Vec2::ZERO,
+            pan_3d: Vec2::ZERO,
             slice_zoom: 1.0,
             reset_plots: false,
             reset_pareto: false,
@@ -396,6 +399,7 @@ impl TopOptInspectorView {
         self.iso_threshold_3d = 0.5;
         self.slice_pan = Vec2::ZERO;
         self.slice_zoom = 1.0;
+        self.pan_3d = Vec2::ZERO;
     }
 
     /// Synchronizes selection, 2D/3D view mode, and axis state when a new [`TopOptStudyResult`] is loaded.
@@ -418,6 +422,7 @@ impl TopOptInspectorView {
         self.clip_z_frac = 1.0;
         self.iso_threshold_3d = 0.5;
         self.show_3d_scalars = true;
+        self.pan_3d = Vec2::ZERO;
         self.slice_pan = Vec2::ZERO;
         self.slice_zoom = 1.0;
         let Some(study) = study else {
@@ -485,19 +490,10 @@ impl TopOptInspectorView {
             self.playing = !self.playing;
             self.last_step_t = ui.input(|i| i.time);
         }
-        if seq.len() >= 2 && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
-            let (step_prev, step_next) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
-                )
-            });
-            if step_prev || step_next {
-                self.playing = false;
-                let cur_pos = seq.iter().position(|&idx| idx == sel_idx).unwrap_or(0);
-                let next_pos = if step_prev { cur_pos.saturating_sub(1) } else { (cur_pos + 1).min(seq.len() - 1) };
-                self.selected_idx = Some(seq[next_pos]);
-            }
+        let mut pos = seq.iter().position(|&idx| idx == sel_idx).unwrap_or(0);
+        if viewkit::transport_keys(ui, &mut pos, seq.len()) {
+            self.playing = false;
+            self.selected_idx = Some(seq[pos]);
         }
         if self.playing && seq.len() >= 2 {
             let now = ui.input(|i| i.time);
@@ -778,7 +774,7 @@ impl TopOptInspectorView {
             if active_3d {
                 if has_3d_scalars {
                     ui.checkbox(&mut self.show_3d_scalars, "Scalars")
-                        .on_hover_text("Color the 3D surface mesh by the selected physics scalar field (Turbo colormap)");
+                        .on_hover_text("Color the 3D surface mesh by the selected physics scalar field (viridis, coolwarm when signed)");
                     if active_mesh_fields.len() > 1 {
                         let cur_label = if !self.active_3d_field.is_empty()
                             && active_mesh_fields.iter().any(|k| k == &self.active_3d_field)
@@ -832,11 +828,11 @@ impl TopOptInspectorView {
                 }
                 ui.spacing_mut().slider_width = prev_sw;
 
-                if ui
-                    .button("Reset camera")
-                    .on_hover_text("Reset 3D orbit orientation, zoom, clip plane, and iso-threshold")
+                if viewkit::fit_button(ui)
+                    .on_hover_text("Reset 3D orbit orientation, pan, zoom, clip plane, and iso-threshold")
                     .clicked()
                 {
+                    self.pan_3d = Vec2::ZERO;
                     self.yaw = DEFAULT_YAW;
                     self.pitch = DEFAULT_PITCH;
                     self.zoom = DEFAULT_ZOOM;
@@ -895,7 +891,7 @@ impl TopOptInspectorView {
                 ui.checkbox(&mut self.smooth_texture, "Smooth")
                     .on_hover_text("Bilinear field smoothing (uncheck for crisp cell-by-cell grid)");
                 if (self.slice_zoom - 1.0).abs() > 1e-3 || self.slice_pan.length_sq() > 1.0 {
-                    if ui.small_button("Fit 2D").on_hover_text("Reset 2D slice pan and zoom (or double-click canvas)").clicked() {
+                    if ui.small_button("Fit").on_hover_text("Reset 2D slice pan and zoom (or double-click canvas)").clicked() {
                         self.slice_pan = Vec2::ZERO;
                         self.slice_zoom = 1.0;
                     }
@@ -999,11 +995,29 @@ impl TopOptInspectorView {
         let (bg, tc, wall) = viewkit::theme(dark);
         let painter = ui.painter_at(rect);
 
-        // Orbit with primary mouse drag, zoom with scroll wheel or +/-, double-click to reset.
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        // Same gestures and directions as the 3D result views: drag or middle drag orbits, right
+        // drag or Shift drag pans, scroll or +/- zooms, double-click fits, a gizmo axis snaps.
+        let shift = ui.input(|i| i.modifiers.shift);
+        let left_or_mid = resp.dragged_by(egui::PointerButton::Primary) || resp.dragged_by(egui::PointerButton::Middle);
+        if left_or_mid && !shift {
             let delta = resp.drag_delta();
-            self.yaw += delta.x * 0.01;
+            self.yaw -= delta.x * 0.01;
             self.pitch = (self.pitch + delta.y * 0.01).clamp(-1.45, 1.45);
+        }
+        if resp.dragged_by(egui::PointerButton::Secondary) || (left_or_mid && shift) {
+            self.pan_3d += resp.drag_delta();
+        }
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+            && let Some((yaw, pitch)) = gizmo_axis_view(
+                Pos2::new(rect.left() + 36.0, rect.bottom() - 36.0),
+                21.0,
+                viewkit::orbit_basis(self.yaw, self.pitch),
+                p,
+            )
+        {
+            self.yaw = yaw;
+            self.pitch = pitch;
         }
         if resp.hovered() {
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y + (i.zoom_delta() - 1.0) * 200.0);
@@ -1024,6 +1038,7 @@ impl TopOptInspectorView {
             self.yaw = DEFAULT_YAW;
             self.pitch = DEFAULT_PITCH;
             self.zoom = DEFAULT_ZOOM;
+            self.pan_3d = Vec2::ZERO;
         }
 
         painter.rect_filled(rect, CornerRadius::same(6), bg);
@@ -1105,7 +1120,8 @@ impl TopOptInspectorView {
                 (rect.right() - right_pad).max(rect.left() + 40.0),
                 (rect.bottom() - 22.0).max(rect.top() + 40.0),
             ),
-        );
+        )
+        .translate(self.pan_3d);
         let center = bounds_cache.center;
         let radius = bounds_cache.radius;
         let inv_r = 1.0 / radius.max(1e-6);
@@ -1163,7 +1179,7 @@ impl TopOptInspectorView {
                 c: draw_rect.center(),
                 view: draw_rect,
             };
-            let mut rs = omp::render::scene::RenderScene::new(&r_cam, false, Some(Colormap::Turbo));
+            let mut rs = omp::render::scene::RenderScene::new(&r_cam, false, Some(Colormap::Viridis));
 
             let base_alpha = if mesh.color[3] == 0 { 255u8 } else { mesh.color[3] };
             let fallback_col = if mesh.color[3] == 0 {
@@ -1192,7 +1208,7 @@ impl TopOptInspectorView {
                 let cols = if use_scalars {
                     let c_at = |vi: usize| {
                         let s = active_scalars.get(vi).copied().unwrap_or(0.0);
-                        let rgba = scalar_to_turbo_rgba(s, s_min, s_max, base_alpha);
+                        let rgba = scalar_to_ramp_rgba(s, s_min, s_max, base_alpha);
                         Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
                     };
                     [c_at(i0), c_at(i1), c_at(i2)]
@@ -1291,13 +1307,13 @@ impl TopOptInspectorView {
             paint_annotations_3d(&clip_painter, &snap.annotations_3d, &proj, radius, dark);
         }
 
-        // Compact vertical Turbo colorbar legend when 3D physics scalar overlay is active.
+        // Compact vertical colorbar legend when 3D physics scalar overlay is active.
         if use_scalars {
             let legend_title = format_3d_scalar_title(active_scalar_label, active_scalar_unit);
             let s_min = bounds_cache.scalar_min;
             let s_max = bounds_cache.scalar_max;
             viewkit::legend(&painter, rect, &legend_title, s_min, s_max, tc, &|v| {
-                let c = scalar_to_turbo_rgba(v, s_min, s_max, 255);
+                let c = scalar_to_ramp_rgba(v, s_min, s_max, 255);
                 Color32::from_rgb(c[0], c[1], c[2])
             });
         }
@@ -1339,7 +1355,7 @@ impl TopOptInspectorView {
             let weak_col = ui.visuals().weak_text_color();
             let mut bottom_parts: Vec<String> =
                 snap.summary_metrics.iter().take(3).map(|(k, v)| format!("{k}: {}", fmt2(*v))).collect();
-            bottom_parts.push("Drag: orbit · Scroll/±: zoom".to_string());
+            bottom_parts.push(viewkit::nav_hint(viewkit::NavMode::Results).to_string());
             let mut chosen = String::new();
             while !bottom_parts.is_empty() {
                 let cand_txt = bottom_parts.join(" · ");
@@ -1417,7 +1433,7 @@ impl TopOptInspectorView {
         let resolved_cmap = if self.color_scale.auto_cmap {
             match auto_ramp_for_field(active_label) {
                 ResolvedRamp::Coolwarm => Colormap::Diverging,
-                ResolvedRamp::Plasma => Colormap::Turbo,
+                ResolvedRamp::Plasma => Colormap::Viridis,
                 ResolvedRamp::Viridis => Colormap::Viridis,
             }
         } else {
@@ -1756,10 +1772,8 @@ impl TopOptInspectorView {
 
                 ui.horizontal_wrapped(|ui| {
                     // Skip to start.
-                    if ui
-                        .add_enabled(seq_len > 1, egui::Button::new(icons::atom(icons::views::SKIP_START)))
-                        .on_hover_text("Jump to first candidate in timeline")
-                        .clicked()
+                    let first_icon = icons::views::SKIP_START;
+                    if viewkit::transport_button(ui, seq_len > 1, first_icon, "First candidate (Home)").clicked()
                     {
                         self.playing = false;
                         if let Some(&first) = seq.first() {
@@ -1768,10 +1782,8 @@ impl TopOptInspectorView {
                     }
 
                     // Step back.
-                    if ui
-                        .add_enabled(pos > 0, egui::Button::new(icons::atom(icons::ui::CHEVRON_LEFT)))
-                        .on_hover_text("Previous candidate")
-                        .clicked()
+                    let prev_icon = icons::ui::CHEVRON_LEFT;
+                    if viewkit::transport_button(ui, pos > 0, prev_icon, "Previous candidate (Left)").clicked()
                     {
                         self.playing = false;
                         self.selected_idx = Some(seq[pos - 1]);
@@ -1779,25 +1791,16 @@ impl TopOptInspectorView {
 
                     // Play / Pause button.
                     let play_icon = if self.playing { icons::ui::PAUSE } else { icons::ui::PLAY };
-                    let play_tip = if self.playing {
-                        "Pause topology morph playback (Space)"
-                    } else {
-                        "Animate topology morphing across optimization iterations (Space)"
-                    };
-                    if ui
-                        .add_enabled(seq_len > 1, egui::Button::new(icons::atom(play_icon)))
-                        .on_hover_text(play_tip)
-                        .clicked()
+                    let play_tip = if self.playing { viewkit::TIP_PAUSE } else { viewkit::TIP_PLAY };
+                    if viewkit::transport_button(ui, seq_len > 1, play_icon, play_tip).clicked()
                     {
                         self.playing = !self.playing;
                         self.last_step_t = ui.input(|i| i.time);
                     }
 
                     // Step forward.
-                    if ui
-                        .add_enabled(pos + 1 < seq_len, egui::Button::new(icons::atom(icons::ui::CHEVRON_RIGHT)))
-                        .on_hover_text("Next candidate")
-                        .clicked()
+                    let next_icon = icons::ui::CHEVRON_RIGHT;
+                    if viewkit::transport_button(ui, pos + 1 < seq_len, next_icon, "Next candidate (Right)").clicked()
                     {
                         self.playing = false;
                         self.selected_idx = Some(seq[pos + 1]);
@@ -1894,7 +1897,7 @@ impl TopOptInspectorView {
             "Pareto front",
             None,
             |ui| {
-                if icons::tool_button(ui, icons::ui::RESET, 13.0, "Reset Pareto plot zoom").clicked() {
+                if icons::tool_button(ui, icons::ui::FIT, 13.0, "Fit Pareto plot").clicked() {
                     reset_req = true;
                 }
                 ui.label(RichText::new("Click point to morph").small().color(theme::ink_muted(dark)));
@@ -2102,7 +2105,7 @@ impl TopOptInspectorView {
             "Optimization convergence",
             Some(obj0_name),
             |ui| {
-                if icons::tool_button(ui, icons::ui::RESET, 13.0, "Reset convergence plot zoom").clicked() {
+                if icons::tool_button(ui, icons::ui::FIT, 13.0, "Fit convergence plot").clicked() {
                     reset_req = true;
                 }
             },
@@ -2179,6 +2182,44 @@ impl TopOptInspectorView {
         }
     }
 
+    /// Geometry and field files of the selected candidate, for the Export sheet.
+    pub fn export_ui(&self, ui: &mut egui::Ui, study: &TopOptStudyResult) -> Option<TopOptViewAction> {
+        let Some(n) = study.candidates.len().checked_sub(1) else {
+            ui.label("This study has no candidates.");
+            return None;
+        };
+        let idx = self.selected_idx.unwrap_or(0).min(n);
+        let cand = &study.candidates[idx];
+        ui.label(format!("Candidate #{} (selected in Results)", cand.id));
+        let snap = cand.snapshot.as_ref();
+        let has_snap = snap.is_some();
+        let has_grid =
+            snap.is_some_and(|s| s.grid_nx >= 2 && s.grid_ny >= 2 && s.primary_field.len() == s.grid_nx * s.grid_ny);
+        let surface = snap.is_some_and(has_surface);
+        let formats = [
+            ("STEP…", has_snap, "CAD geometry (AP214 / AP242)", TopOptViewAction::ExportStep(idx)),
+            ("STL…", surface, "Binary surface mesh, 3D or extruded 2D", TopOptViewAction::ExportStl(idx)),
+            ("3MF…", surface, "Surface mesh in mm", TopOptViewAction::Export3mf(idx)),
+            ("GLB…", surface, "Binary glTF, with scalar colors when present", TopOptViewAction::ExportGlb(idx)),
+            ("DXF…", has_snap, "2D contour profile in mm", TopOptViewAction::ExportDxf(idx)),
+            ("VTU…", has_grid, "2D scalar field snapshot", TopOptViewAction::ExportVtu(idx)),
+        ];
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            for (label, enabled, tip, a) in formats {
+                if ui
+                    .add_enabled(enabled, egui::Button::new(label))
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text("This candidate has no snapshot with the data this format needs")
+                    .clicked()
+                {
+                    action = Some(a);
+                }
+            }
+        });
+        action
+    }
+
     fn show_constraints_and_actions(
         &mut self,
         ui: &mut egui::Ui,
@@ -2221,61 +2262,10 @@ impl TopOptInspectorView {
 
         ui.add_space(6.0);
 
-        // Compact Export, CAD Promotion, and Verification Action Bar.
-        let snap = cand.snapshot.as_ref();
-        let has_snap = snap.is_some();
-        let has_grid =
-            snap.is_some_and(|s| s.grid_nx >= 2 && s.grid_ny >= 2 && s.primary_field.len() == s.grid_nx * s.grid_ny);
-        let can_export_3d = snap.is_some_and(|s| {
-            s.mesh_3d.as_ref().is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty())
-                || !s.contours.is_empty()
-                || has_grid
-        });
+        // CAD promotion and verification; file export is in the Export sheet ([`Self::export_ui`]).
+        let can_export_3d = cand.snapshot.as_ref().is_some_and(has_surface);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            if ui
-                .add_enabled(has_snap, egui::Button::new("STEP"))
-                .on_hover_text("Export exact B-Rep CAD geometry to STEP (AP214/AP242)")
-                .clicked()
-            {
-                action = Some(TopOptViewAction::ExportStep(active_idx));
-            }
-            if ui
-                .add_enabled(can_export_3d, egui::Button::new("STL"))
-                .on_hover_text("Export 3D or extruded 2D surface mesh to binary STL")
-                .clicked()
-            {
-                action = Some(TopOptViewAction::ExportStl(active_idx));
-            }
-            if ui
-                .add_enabled(can_export_3d, egui::Button::new("3MF"))
-                .on_hover_text("Export 3D or extruded 2D surface mesh to OPC-ZIP 3MF (mm)")
-                .clicked()
-            {
-                action = Some(TopOptViewAction::Export3mf(active_idx));
-            }
-            if ui
-                .add_enabled(can_export_3d, egui::Button::new("GLB"))
-                .on_hover_text("Export 3D or extruded 2D mesh (with scalar colors when present) to binary glTF (GLB)")
-                .clicked()
-            {
-                action = Some(TopOptViewAction::ExportGlb(active_idx));
-            }
-            if ui
-                .add_enabled(has_snap, egui::Button::new("DXF"))
-                .on_hover_text("Export cleaned 2D contour profile to millimeter DXF")
-                .clicked()
-            {
-                action = Some(TopOptViewAction::ExportDxf(active_idx));
-            }
-            if ui
-                .add_enabled(has_grid, egui::Button::new("VTU"))
-                .on_hover_text("Export 2D multiphysics scalar field snapshot to VTU")
-                .clicked()
-            {
-                action = Some(TopOptViewAction::ExportVtu(active_idx));
-            }
-            ui.separator();
             if ui
                 .add_enabled(can_export_3d, egui::Button::new("Send to CAD"))
                 .on_hover_text("Promote this topology candidate into a CAD assembly in the active project")
@@ -2303,6 +2293,13 @@ impl TopOptInspectorView {
 
         action
     }
+}
+
+/// Whether a snapshot holds a surface to export: a 3D mesh, or contours or a grid to extrude.
+fn has_surface(s: &TopologySnapshot) -> bool {
+    s.mesh_3d.as_ref().is_some_and(|m| !m.verts.is_empty() && !m.tris.is_empty())
+        || !s.contours.is_empty()
+        || (s.grid_nx >= 2 && s.grid_ny >= 2 && s.primary_field.len() == s.grid_nx * s.grid_ny)
 }
 
 // =============================================================================
@@ -2997,12 +2994,21 @@ pub(crate) fn tri_average_scalar(vertex_scalars: &[f32], tri: [u32; 3]) -> f32 {
     if cnt > 0.0 { sum / cnt } else { 0.0 }
 }
 
-/// Evaluates the Turbo colormap in sRGB for a scalar value normalized to `[s_min, s_max]`.
+/// Color of a surface scalar in sRGB for a value of the range `[s_min, s_max]`: viridis, or
+/// coolwarm centered on zero when the range changes sign.
 #[inline]
-pub(crate) fn scalar_to_turbo_rgba(val: f32, s_min: f32, s_max: f32, alpha: u8) -> [u8; 4] {
-    let span = s_max - s_min;
-    let t = if val.is_finite() && span.abs() > 1e-12 { ((val - s_min) / span).clamp(0.0, 1.0) } else { 0.5 };
-    let rgb = omp::colormap::eval_srgb(omp::colormap::Colormap::Turbo, t as f64);
+pub(crate) fn scalar_to_ramp_rgba(val: f32, s_min: f32, s_max: f32, alpha: u8) -> [u8; 4] {
+    let signed = s_min < 0.0 && s_max > 0.0;
+    let (lo, hi) = if signed {
+        let a = s_max.max(-s_min);
+        (-a, a)
+    } else {
+        (s_min, s_max)
+    };
+    let span = hi - lo;
+    let t = if val.is_finite() && span.abs() > 1e-12 { ((val - lo) / span).clamp(0.0, 1.0) } else { 0.5 };
+    let cmap = if signed { omp::colormap::Colormap::Coolwarm } else { omp::colormap::Colormap::Viridis };
+    let rgb = omp::colormap::eval_srgb(cmap, t as f64);
     [
         (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
         (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -3202,6 +3208,23 @@ fn paint_tri_axis_gizmo(
         let lbl_pos = tip + dir * 7.5;
         painter.text(lbl_pos, Align2::CENTER_CENTER, lbl, FontId::proportional(theme::FONT_MIN), alpha_col);
     }
+}
+
+/// View along the gizmo axis whose tip is under `p` as (yaw, pitch), the front-most axis first.
+fn gizmo_axis_view(origin: Pos2, arm_len: f32, basis: ([f32; 3], [f32; 3], [f32; 3]), p: Pos2) -> Option<(f32, f32)> {
+    let (right, up, eye_dir) = basis;
+    let axes = [
+        ([1.0_f32, 0.0, 0.0], 0.0, 0.0),
+        ([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2, 0.0),
+        ([0.0, 0.0, 1.0], -std::f32::consts::FRAC_PI_2, 1.45),
+    ];
+    axes.iter()
+        .filter(|(a, _, _)| {
+            let tip = Pos2::new(origin.x + dot3_f32(*a, right) * arm_len, origin.y - dot3_f32(*a, up) * arm_len);
+            tip.distance(p) <= 10.0
+        })
+        .max_by(|a, b| dot3_f32(a.0, eye_dir).total_cmp(&dot3_f32(b.0, eye_dir)))
+        .map(|&(_, yaw, pitch)| (yaw, pitch))
 }
 
 fn default_candidate_index(study: &TopOptStudyResult) -> Option<usize> {
@@ -3510,7 +3533,6 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 /// Auto-selects a perceptually suitable color ramp based on the field's name.
 pub(crate) fn auto_ramp_for_field(field_key: &str) -> ResolvedRamp {
     if contains_ascii_ci(field_key, "sdf")
-        || contains_ascii_ci(field_key, "temp")
         || contains_ascii_ci(field_key, "margin")
         || contains_ascii_ci(field_key, "phi")
         || contains_ascii_ci(field_key, "pressure")
@@ -3680,7 +3702,7 @@ mod tests {
 
         // Auto ramp dispatch covers stress, SDF, and density keys cleanly.
         assert_eq!(auto_ramp_for_field("rotor_sdf_m"), ResolvedRamp::Coolwarm);
-        assert_eq!(auto_ramp_for_field("temp_k"), ResolvedRamp::Coolwarm);
+        assert_eq!(auto_ramp_for_field("temp_k"), ResolvedRamp::Viridis);
         assert_eq!(auto_ramp_for_field("von_mises_mpa"), ResolvedRamp::Plasma);
         assert_eq!(auto_ramp_for_field("b_mag_t"), ResolvedRamp::Plasma);
         assert_eq!(auto_ramp_for_field("fluid_density"), ResolvedRamp::Viridis);
@@ -3961,18 +3983,18 @@ mod tests {
         assert!((resolved[1] - 0.6).abs() < 1e-5 && (resolved[2] - 0.8).abs() < 1e-5);
         assert_eq!(resolve_tri_normal_3d(flat_n, tri_low, &[]), flat_n);
 
-        // Physics scalar averaging + Turbo colormap shading distinguishes low, mid, and high values.
+        // Physics scalar averaging + ramp shading distinguishes low, mid, and high values.
         let scalars = [10.0_f32, 20.0, 30.0, 180.0, 200.0, 220.0];
         let s_low = tri_average_scalar(&scalars, tri_low);
         let s_high = tri_average_scalar(&scalars, tri_high);
         assert!((s_low - 20.0).abs() < 1e-5);
         assert!((s_high - 200.0).abs() < 1e-5);
-        let rgba_low = scalar_to_turbo_rgba(s_low, 10.0, 220.0, 255);
-        let rgba_mid = scalar_to_turbo_rgba(115.0, 10.0, 220.0, 255);
-        let rgba_high = scalar_to_turbo_rgba(s_high, 10.0, 220.0, 255);
+        let rgba_low = scalar_to_ramp_rgba(s_low, 10.0, 220.0, 255);
+        let rgba_mid = scalar_to_ramp_rgba(115.0, 10.0, 220.0, 255);
+        let rgba_high = scalar_to_ramp_rgba(s_high, 10.0, 220.0, 255);
         assert_ne!(rgba_low, rgba_high);
         assert_ne!(rgba_low, rgba_mid);
-        // Turbo low is cool blue-dominant; high is warm red-dominant.
+        // Viridis low is blue-dominant; high is yellow (red over blue).
         assert!(rgba_low[2] > rgba_low[0]);
         assert!(rgba_high[0] > rgba_high[2]);
         // Shaded scalar color remains visible and respects lighting direction.

@@ -3,7 +3,7 @@
 
 use super::home::{THUMB_ASPECT, detail_panel, library_header, one_line, open_button, paint_thumb, row_background};
 use super::icons::{self, ui as ic};
-use super::{BottomTab, OmpApp, theme};
+use super::{BottomTab, OmpApp, theme, viewkit};
 use eframe::egui::{self, Color32, FontId, Rect, RichText, Sense, pos2, vec2};
 use omp::demos::test_models::{TestModel, test_models};
 use std::borrow::Cow;
@@ -194,7 +194,7 @@ impl OmpApp {
         };
         let models = index.models;
         if models.is_empty() {
-            ui.label(RichText::new("No test models are included in this build.").weak());
+            viewkit::empty_state(ui, ic::CUBE, "No test models", "No test models are included in this build.");
             return None;
         }
         self.tests_toolbar(ui, index);
@@ -206,8 +206,7 @@ impl OmpApp {
         let accent = theme::accent(dark);
         ui.spacing_mut().item_spacing.y = 2.0;
         if view.rows.is_empty() {
-            ui.add_space(20.0);
-            ui.label(RichText::new("No test model matches").weak());
+            viewkit::empty_state(ui, ic::CUBE, "No test model matches", "Change the search text or the module filter.");
             return load;
         }
         // a search or a single module keeps every group open

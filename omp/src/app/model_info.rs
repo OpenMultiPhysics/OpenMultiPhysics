@@ -3,6 +3,7 @@
 
 use super::doc::Doc;
 use super::icons::{self, ui as ic};
+use super::viewkit::{empty_state_cta, plural, request_run};
 use super::{BottomTab, Selection, View, theme};
 use eframe::egui::{self, AtomExt as _, RichText};
 
@@ -11,7 +12,7 @@ use eframe::egui::{self, AtomExt as _, RichText};
 const MAX_MSG_TAB_NAME_W: f32 = 120.0;
 
 /// Description of the model: rendered markdown with an Edit button; editing switches to a monospace
-/// text box with Done / Cancel. Returns true when the description changed (the caller commits it
+/// text box with Apply / Cancel. Returns true when the description changed (the caller commits it
 /// through the usual dirty / undo path). `doc_kind` receives a component link to open its documentation.
 pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<&'static str>) -> bool {
     let mut changed = false;
@@ -35,7 +36,7 @@ pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<
         );
         let (mut done, mut cancel) = (false, false);
         ui.horizontal(|ui| {
-            done = ui.button("Done").clicked();
+            done = ui.button("Apply").clicked();
             cancel = ui.button("Cancel").clicked();
         });
         if done {
@@ -52,7 +53,7 @@ pub(super) fn description(ui: &mut egui::Ui, d: &mut Doc, doc_kind: &mut Option<
         ui.label(RichText::new("No description yet. Use Edit to add one (Markdown).").weak());
     } else {
         let id = format!("model_desc_{}", d.id);
-        match super::markdown::show(ui, &id, &d.project.description) {
+        match super::markdown::show_compact(ui, &id, &d.project.description) {
             Some(super::markdown::DocLink::Url(u)) => {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(u));
             }
@@ -95,18 +96,18 @@ pub(super) fn diagnostics_summary(ui: &mut egui::Ui, d: &Doc, tab: &mut BottomTa
         let status = if nerr == 0 && nwarn == 0 {
             "No issues — ready to run".to_string()
         } else {
-            format!("{nerr} error(s), {nwarn} warning(s)")
+            format!("{}, {}", plural(nerr, "error"), plural(nwarn, "warning"))
         };
         ui.label(RichText::new(status).color(col));
     });
     ui.horizontal_wrapped(|ui| {
-        if ui.small_button("Open Model Check").on_hover_text("Open the Diagnostics drawer on Model Check").clicked() {
+        if ui.small_button("Open model check").on_hover_text("Open the diagnostics drawer on the model check").clicked() {
             *tab = BottomTab::Checks;
             *drawer_open = true;
         }
         if ui
-            .small_button(format!("Open Run Log ({})", d.messages.len()))
-            .on_hover_text("Open the Diagnostics drawer on Run Log")
+            .small_button(format!("Open run log ({})", d.messages.len()))
+            .on_hover_text("Open the diagnostics drawer on the run log")
             .clicked()
         {
             *tab = BottomTab::Messages;
@@ -198,6 +199,16 @@ fn issue_tooltip(i: &omp::validate::Issue, switch_model: bool) -> Option<&'stati
 
 fn checks_list(ui: &mut egui::Ui, d: &mut Doc) -> Option<IssueFocus> {
     let dark = ui.visuals().dark_mode;
+    if let Some(text) = super::cad_workspace::cad_problem(&mut d.geom_editor) {
+        ui.horizontal(|ui| {
+            let warn = theme::warn(dark);
+            icons::show(ui, ic::WARNING, 15.0, warn);
+            ui.label(RichText::new(text).color(warn));
+        });
+        if d.issues.is_empty() {
+            return None;
+        }
+    }
     if d.issues.is_empty() {
         ui.horizontal(|ui| {
             let ok = theme::success(dark);
@@ -268,7 +279,7 @@ pub(super) fn bottom_drawer(
         } else {
             ic::CHECK
         };
-        let chk_lbl = format!("Model check ({nerr} errors, {nwarn} warnings)");
+        let chk_lbl = format!("Model check ({}, {})", plural(nerr, "error"), plural(nwarn, "warning"));
         if ui
             .selectable_label(
                 *tab == BottomTab::Checks,
@@ -320,7 +331,7 @@ pub(super) fn bottom_drawer(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = icons::tool_button(ui, ic::CHEVRON_DOWN, 14.0, "Minimize Diagnostics & Console drawer").clicked();
+            close = icons::tool_button(ui, ic::CHEVRON_DOWN, 14.0, "Minimize the diagnostics drawer").clicked();
             match *tab {
                 BottomTab::Messages => {
                     if ui.small_button("Clear").on_hover_text("Clear run log of this model").clicked() {
@@ -392,7 +403,7 @@ fn jobs_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize, goto: &mut Opti
         .spacing(egui::vec2(14.0, 6.0))
         .min_col_width(80.0)
         .show(ui, |ui| {
-            for h in ["Job", "Model", "Status / Progress", "Wall time", "Action"] {
+            for h in ["Job", "Model", "Status / progress", "Wall time", "Action"] {
                 ui.label(theme::semibold(h).size(11.0).color(theme::ink_muted(dark)));
             }
             ui.end_row();
@@ -456,9 +467,10 @@ fn jobs_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize, goto: &mut Opti
                 }
             }
         });
-    if !any {
-        ui.add_space(6.0);
-        ui.label(RichText::new("No active or completed jobs yet. Click Run (F5) to start.").weak());
+    if !any
+        && empty_state_cta(ui, ic::PLAY, "No jobs yet", "Running and finished jobs appear here.", Some("Run study"))
+    {
+        request_run(ui.ctx());
     }
 }
 
@@ -511,7 +523,7 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> (Optio
                     };
                     let tip = format!(
                         "Messages and model check of '{name}'{}",
-                        if nerr > 0 { format!(": {nerr} error(s)") } else { String::new() }
+                        if nerr > 0 { format!(": {}", plural(nerr, "error")) } else { String::new() }
                     );
                     let label = (
                         style(name).atom_max_width(MAX_MSG_TAB_NAME_W),
@@ -553,7 +565,7 @@ fn all_models_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize) -> (Optio
                     }
                     if nerr + nwarn > 0 {
                         let col = if nerr > 0 { theme::error(dark) } else { theme::warn(dark) };
-                        ui.label(RichText::new(format!("{nerr} error(s), {nwarn} warning(s)")).small().color(col));
+                        ui.label(RichText::new(format!("{}, {}", plural(nerr, "error"), plural(nwarn, "warning"))).small().color(col));
                     }
                 });
                 // Clickable model check issues (work in both "All" and single-model tabs!)

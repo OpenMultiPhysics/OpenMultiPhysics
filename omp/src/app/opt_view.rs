@@ -163,7 +163,7 @@ impl DesignSpaceView {
     pub fn set_preferred_subview(&mut self, sub: OptSubView) {
         self.preferred_subview = Some(sub);
         self.tab = match sub {
-            OptSubView::Problem => self.tab,
+            OptSubView::Problem | OptSubView::McSetup | OptSubView::Calibrate => self.tab,
             OptSubView::Designs | OptSubView::Compare => DsTab::Pareto,
             OptSubView::Surface => DsTab::ResponseSurface,
             OptSubView::Topology => DsTab::TopologyMorph,
@@ -283,10 +283,10 @@ impl DesignSpaceView {
         topopt: Option<&TopOptStudyResult>,
     ) {
         let dark = ui.visuals().dark_mode;
-        ui.label(RichText::new("Design Space").strong());
+        ui.label(RichText::new("Design space").strong());
         if let Some(study) = topopt {
             let n_feas = study.candidates.iter().filter(|c| c.feasible).count();
-            egui::CollapsingHeader::new(RichText::new("Topology Optimization").strong())
+            egui::CollapsingHeader::new(RichText::new("Topology optimization").strong())
                 .id_salt("ds_tree_topopt")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -424,8 +424,8 @@ impl DesignSpaceView {
                         }
                         ui.label(
                             RichText::new(format!(
-                                "  Pf={:.2}% · β={} · n={}",
-                                mc.pf * 100.0,
+                                "  Pf={} · β={} · n={}",
+                                viewkit::fmt_pct(mc.pf * 100.0),
                                 fmt2(mc.reliability_beta),
                                 mc.samples_x.len()
                             ))
@@ -513,25 +513,25 @@ impl DesignSpaceView {
                 Some(OptSubView::Topology) => (
                     icons::views::TOPOLOGY,
                     "No topology optimization results",
-                    "Run a topology optimization study to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
+                    "Set up a topology problem under Topology in the Optimize ribbon and run it to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
                 ),
                 Some(OptSubView::Uncertainty) => (
                     icons::views::HIST,
                     "No Monte Carlo uncertainty results",
-                    "Configure uncertain variables in Optimize → Problem (Monte Carlo) and run a study to inspect distributions and quantiles.",
+                    "Add uncertain variables under UQ setup in the Optimize ribbon and run a study to inspect distributions and quantiles.",
                 ),
                 Some(OptSubView::Compare) => (
                     icons::views::COMPARE,
                     "No candidates to compare",
-                    "Run an optimization or DOE study from Optimize → Problem to compare design candidates side by side.",
+                    "Define design variables under Opt setup in the Optimize ribbon, then run a study to compare design candidates side by side.",
                 ),
                 _ => (
                     icons::ui::CHART,
                     "No design space results",
-                    "Run an optimization, DOE, topology optimization, or Monte Carlo study from Optimize → Problem to explore trade-offs here.",
+                    "Set up the study under Opt setup, UQ setup or Topology in the Optimize ribbon, then run it to explore trade-offs here.",
                 ),
             };
-            viewkit::empty_state(ui, icon, title, hint);
+            run_empty_state(ui, icon, title, hint);
             self.reset = false;
             return None;
         }
@@ -644,10 +644,10 @@ impl DesignSpaceView {
                     let resp = ui
                         .add(egui::Button::selectable(sel, (RichText::new("●").color(col), RichText::new(lbl))))
                         .on_hover_text(format!(
-                            "n={} ({} feasible) · Pf={:.3}% · β={}",
+                            "n={} ({} feasible) · Pf={} · β={}",
                             m.samples_x.len(),
                             m.n_feasible,
-                            m.pf * 100.0,
+                            viewkit::fmt_pct(m.pf * 100.0),
                             fmt2(m.reliability_beta),
                         ));
                     if resp.clicked() && !sel {
@@ -730,22 +730,6 @@ impl DesignSpaceView {
                             }
                         }
                     }
-                    if ui
-                        .add(icons::button(icons::ui::EXPORT, "Export CSV…"))
-                        .on_hover_text("Save candidates table (all or Pareto) as CSV")
-                        .clicked()
-                        && let Some(path) = viewkit::save_dialog("CSV", &["csv"], if self.tab == DsTab::Pareto {
-                                "pareto_candidates.csv"
-                            } else {
-                                "design_space_candidates.csv"
-                            })
-                    {
-                        let csv = build_candidates_csv(opt, self.tab == DsTab::Pareto && !opt.pareto_indices.is_empty());
-                        self.export_status = Some(match std::fs::write(&path, csv) {
-                            Ok(()) => (true, format!("Exported CSV to {}", path.display())),
-                            Err(e) => (false, format!("Failed to export CSV: {e}")),
-                        });
-                    }
                 }
             });
             if let Some((ok, msg)) = &self.export_status {
@@ -788,11 +772,11 @@ impl DesignSpaceView {
                         action = Some(a);
                     }
                 } else {
-                    viewkit::empty_state(
+                    run_empty_state(
                         ui,
                         icons::views::PARETO,
                         "No optimization or DOE results",
-                        "Run an optimization or DOE study from Optimize → Problem to explore the Pareto scatter, candidate preview, and parallel coordinates.",
+                        "Define design variables under Opt setup in the Optimize ribbon, then run a study to explore the Pareto scatter, candidate preview, and parallel coordinates.",
                     );
                 }
             }
@@ -805,11 +789,11 @@ impl DesignSpaceView {
                 if let Some(study) = topopt {
                     action = self.topopt.show(ui, study).map(DesignSpaceAction::TopOpt);
                 } else {
-                    viewkit::empty_state(
+                    run_empty_state(
                         ui,
                         icons::views::TOPOLOGY,
                         "No topology optimization results",
-                        "Run a topology optimization study to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
+                        "Set up a topology problem under Topology in the Optimize ribbon and run it to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
                     );
                 }
             }
@@ -824,11 +808,11 @@ impl DesignSpaceView {
                         .or_else(|| mc_results.first().filter(|_| mc_results.len() == 1).map(|m| m.as_ref()));
                     self.show_convergence(ui, opt, matching_mc);
                 } else {
-                    viewkit::empty_state(
+                    run_empty_state(
                         ui,
                         icons::views::CURVES,
                         "No convergence history",
-                        "Run an optimization study from Optimize → Problem to inspect objective convergence.",
+                        "Define design variables under Opt setup in the Optimize ribbon, then run a study to inspect objective convergence.",
                     );
                 }
             }
@@ -858,11 +842,11 @@ impl DesignSpaceView {
                 if let Some(opt) = active_opt {
                     self.show_pair_matrix(ui, opt);
                 } else {
-                    viewkit::empty_state(
+                    run_empty_state(
                         ui,
                         icons::ui::PATTERN,
                         "No pair matrix data",
-                        "Run an optimization or DOE study from Optimize → Problem to inspect correlations across design variables and objectives.",
+                        "Define design variables under Opt setup in the Optimize ribbon, then run a study to inspect correlations across design variables and objectives.",
                     );
                 }
             }
@@ -870,16 +854,16 @@ impl DesignSpaceView {
                 if let Some(mc) = active_mc {
                     self.show_monte_carlo(ui, mc_results, mc);
                 } else {
-                    viewkit::empty_state(
+                    run_empty_state(
                         ui,
                         icons::views::HIST,
                         "No Monte Carlo uncertainty results",
-                        "Configure uncertain variables in Optimize → Problem (Monte Carlo) and run a study to inspect distributions and quantiles.",
+                        "Add uncertain variables under UQ setup in the Optimize ribbon and run a study to inspect distributions and quantiles.",
                     );
                 }
             }
             Some(OptSubView::Surface) => {}
-            None | Some(OptSubView::Problem) => match self.tab {
+            None | Some(OptSubView::Problem | OptSubView::McSetup | OptSubView::Calibrate) => match self.tab {
                 DsTab::Convergence => {
                     if compare_opt {
                         self.show_convergence_compare(ui, opt_results);
@@ -1050,11 +1034,11 @@ impl DesignSpaceView {
                 stat_card(ui, "Cases", &opt_results.len().to_string(), "multi-case comparison");
                 stat_card(
                     ui,
-                    "Total Evaluations",
+                    "Total evaluations",
                     &total_evals.to_string(),
                     &format!("{total_feas} feasible across all cases"),
                 );
-                stat_card(ui, "Total Wall Time", &fmt_time(total_wall), "sum across cases");
+                stat_card(ui, "Total wall time", &fmt_time(total_wall), "sum across cases");
             });
             ui.add_space(8.0);
 
@@ -1074,40 +1058,53 @@ impl DesignSpaceView {
                     .unwrap_or(("Objective", ""));
                 let ys = viewkit::UnitSel::get(ui.ctx(), obj0_unit);
                 let h = 300.0_f32.min((ui.available_height() * 0.5).max(200.0));
-                ui.label(RichText::new("Overlaid Convergence Curves").strong());
-                let mut plot = viewkit::with_legend(
+                let reset = self.reset;
+                viewkit::chart_card(
                     ui,
-                    viewkit::plot(("opt_conv_cmp_plot", opt_results.len(), &ys.shown)).height(h),
-                );
-                if self.reset {
-                    plot = plot.reset();
-                }
-                let resp = plot.show(ui, |pu| {
-                    let mut hv = viewkit::Hover::begin(pu, None);
-                    for (i, opt) in opt_results.iter().enumerate() {
-                        let pts: Vec<[f64; 2]> = opt
-                            .convergence
-                            .iter()
-                            .filter(|(_, y)| y.is_finite())
-                            .map(|&(id, y)| [id as f64, ys.v(y)])
-                            .collect();
-                        if pts.is_empty() {
-                            continue;
+                    "Overlaid convergence curves",
+                    None,
+                    |ui| {
+                        viewkit::chart_menu(ui, "Overlaid convergence curves", ("evaluation", ""), || {
+                            opt_results
+                                .iter()
+                                .map(|r| {
+                                    let pts = conv_points(&r.convergence, &ys);
+                                    series(&format!("Case {}: {}", r.case + 1, r.case_name), &ys.shown, pts)
+                                })
+                                .collect()
+                        });
+                    },
+                    |ui| {
+                        let mut plot = viewkit::with_legend(
+                            ui,
+                            viewkit::plot(("opt_conv_cmp_plot", opt_results.len(), &ys.shown)).height(h),
+                        );
+                        if reset {
+                            plot = plot.reset();
                         }
-                        let col = theme::series_line(i, dark);
-                        let lbl = opt_case_label(opt);
-                        hv.line(pu, lbl, col, 2.2, LineStyle::Solid, &ys.shown, pts.clone());
-                        pu.points(Points::new("", pts).radius(3.2).color(col));
-                    }
-                    hv
-                });
-                resp.inner.paint(ui, &resp.transform, "Evaluation", "");
-                viewkit::axis_chips(
-                    ui,
-                    &resp.response,
-                    &resp.transform,
-                    Some(("Evaluation", "")),
-                    Some((obj0_name, obj0_unit)),
+                        let resp = plot.show(ui, |pu| {
+                            let mut hv = viewkit::Hover::begin(pu, None);
+                            for (i, opt) in opt_results.iter().enumerate() {
+                                let pts = conv_points(&opt.convergence, &ys);
+                                if pts.is_empty() {
+                                    continue;
+                                }
+                                let col = theme::series_line(i, dark);
+                                let lbl = opt_case_label(opt);
+                                hv.line(pu, lbl, col, 2.2, LineStyle::Solid, &ys.shown, pts.clone());
+                                pu.points(Points::new("", pts).radius(3.2).color(col));
+                            }
+                            hv
+                        });
+                        resp.inner.paint(ui, &resp.transform, "Evaluation", "");
+                        viewkit::axis_chips(
+                            ui,
+                            &resp.response,
+                            &resp.transform,
+                            Some(("Evaluation", "")),
+                            Some((obj0_name, obj0_unit)),
+                        );
+                    },
                 );
             } else {
                 ui.label(RichText::new("No scalar convergence traces recorded across these cases.").weak());
@@ -1216,7 +1213,7 @@ impl DesignSpaceView {
                     let hdr = if shown_u.is_empty() { name.clone() } else { format!("{name} [{shown_u}]") };
                     ui.label(RichText::new(hdr).strong());
                 }
-                ui.label(RichText::new("Best Design").strong());
+                ui.label(RichText::new("Best design").strong());
                 ui.label(RichText::new("Wall time").strong());
                 ui.label("");
                 ui.end_row();
@@ -1316,7 +1313,7 @@ impl DesignSpaceView {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
-                "No Pareto Candidates",
+                "No Pareto candidates",
                 "Evaluate designs to compare Pareto fronts across cases.",
             );
             return;
@@ -1504,7 +1501,7 @@ impl DesignSpaceView {
                     &opt.candidates.len().to_string(),
                     &format!("{n_ok} ok · {n_feas} feasible · {n_fail} failed"),
                 );
-                stat_card(ui, "Pareto Set", &opt.pareto_indices.len().to_string(), "non-dominated feasible");
+                stat_card(ui, "Pareto set", &opt.pareto_indices.len().to_string(), "non-dominated feasible");
                 if let Some(bi) = opt.best_index
                     && let Some(c) = opt.candidates.get(bi)
                 {
@@ -1531,32 +1528,40 @@ impl DesignSpaceView {
                 let obj0_name = opt.obj_names.first().map(|s| s.as_str()).unwrap_or("Objective");
                 let obj0_unit = opt.obj_units.first().map(|s| s.as_str()).unwrap_or("");
                 let ys = viewkit::UnitSel::get(ui.ctx(), obj0_unit);
-                let pts: Vec<[f64; 2]> = opt
-                    .convergence
-                    .iter()
-                    .filter(|(_, y)| y.is_finite())
-                    .map(|&(id, y)| [id as f64, ys.v(y)])
-                    .collect();
+                let pts = conv_points(&opt.convergence, &ys);
                 let h = 280.0_f32.min((ui.available_height() * 0.45).max(180.0));
                 let col = theme::accent(dark);
-                let mut plot =
-                    viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", opt.case, &ys.shown)).height(h));
-                if self.reset {
-                    plot = plot.reset();
-                }
-                let resp = plot.show(ui, |pu| {
-                    let mut hv = viewkit::Hover::begin(pu, None);
-                    hv.line(pu, "Best feasible objective", col, 2.2, LineStyle::Solid, &ys.shown, pts.clone());
-                    pu.points(Points::new("Improvements", pts).radius(3.5).color(col));
-                    hv
-                });
-                resp.inner.paint(ui, &resp.transform, "Evaluation", "");
-                viewkit::axis_chips(
+                let reset = self.reset;
+                viewkit::chart_card(
                     ui,
-                    &resp.response,
-                    &resp.transform,
-                    Some(("Evaluation", "")),
-                    Some((obj0_name, obj0_unit)),
+                    "Convergence",
+                    None,
+                    |ui| {
+                        viewkit::chart_menu(ui, "Convergence", ("evaluation", ""), || {
+                            vec![series("Best feasible objective", &ys.shown, pts.clone())]
+                        });
+                    },
+                    |ui| {
+                        let mut plot =
+                            viewkit::with_legend(ui, viewkit::plot(("opt_conv_plot", opt.case, &ys.shown)).height(h));
+                        if reset {
+                            plot = plot.reset();
+                        }
+                        let resp = plot.show(ui, |pu| {
+                            let mut hv = viewkit::Hover::begin(pu, None);
+                            hv.line(pu, "Best feasible objective", col, 2.2, LineStyle::Solid, &ys.shown, pts.clone());
+                            pu.points(Points::new("Improvements", pts.clone()).radius(3.5).color(col));
+                            hv
+                        });
+                        resp.inner.paint(ui, &resp.transform, "Evaluation", "");
+                        viewkit::axis_chips(
+                            ui,
+                            &resp.response,
+                            &resp.transform,
+                            Some(("Evaluation", "")),
+                            Some((obj0_name, obj0_unit)),
+                        );
+                    },
                 );
                 ui.add_space(8.0);
             } else {
@@ -1617,19 +1622,6 @@ impl DesignSpaceView {
                         if ui.add(icons::button(icons::ui::COPY, "Copy CSV")).clicked() {
                             ui.ctx().copy_text(build_candidates_csv(opt, self.table_pareto_only));
                             self.export_status = Some((true, "Copied candidates CSV to clipboard.".into()));
-                        }
-                        if ui.add(icons::button(icons::ui::EXPORT, "Save CSV…")).clicked()
-                            && let Some(path) = viewkit::save_dialog("CSV", &["csv"], if self.table_pareto_only {
-                                    "pareto_candidates.csv"
-                                } else {
-                                    "all_candidates.csv"
-                                })
-                        {
-                            let csv = build_candidates_csv(opt, self.table_pareto_only);
-                            self.export_status = Some(match std::fs::write(&path, csv) {
-                                Ok(()) => (true, format!("Saved CSV to {}", path.display())),
-                                Err(e) => (false, format!("Failed to write CSV: {e}")),
-                            });
                         }
                     });
                     let q = self.cand_search.trim().trim_start_matches('#').to_ascii_lowercase();
@@ -1853,6 +1845,11 @@ impl DesignSpaceView {
             let sel_col = theme::error(dark);
 
             let has_colorbar = c_max > c_min && c_min.is_finite() && c_max.is_finite();
+            ui.horizontal(|ui| {
+                viewkit::chart_menu(ui, "Pareto scatter", (x_name.as_str(), xs.shown.as_str()), || {
+                    vec![series(&y_name, &ys.shown, plotted.iter().map(|p| p.1).collect())]
+                });
+            });
             let mut plot =
                 viewkit::plot(("opt_pareto_plot", opt.case, self.pareto_x, self.pareto_y, &xs.shown, &ys.shown))
                     .height(h);
@@ -2040,7 +2037,7 @@ impl DesignSpaceView {
             .filter(|(_, c)| matches!(c.status, EvalStatus::Ok) && (self.pc_include_infeasible || c.feasible))
             .collect();
         if ok_cands.is_empty() {
-            viewkit::empty_state(ui, icons::ui::FILTER, "No Matching Candidates", "Try enabling 'Include Infeasible' to view evaluated designs.");
+            viewkit::empty_state(ui, icons::ui::FILTER, "No matching candidates", "Try enabling 'Include infeasible' to view evaluated designs.");
             return;
         }
 
@@ -2430,11 +2427,11 @@ impl DesignSpaceView {
         let dark = ui.visuals().dark_mode;
         let mut action = None;
         let Some(opt) = active_opt else {
-            viewkit::empty_state(
+            run_empty_state(
                 ui,
                 icons::views::COMPARE,
                 "No candidates to compare",
-                "Run an optimization or DOE study from Optimize → Problem to compare candidates side by side.",
+                "Define design variables under Opt setup in the Optimize ribbon, then run a study to compare candidates side by side.",
             );
             return None;
         };
@@ -2553,7 +2550,7 @@ impl DesignSpaceView {
                     ui,
                     icons::views::COMPARE,
                     "No candidates pinned",
-                    "Use '+ Add candidate…' above or pin designs from Optimize → Designs.",
+                    "Use '+ Add candidate…' above or pin designs from the Designs view.",
                 );
                 return;
             }
@@ -3395,7 +3392,7 @@ impl DesignSpaceView {
             viewkit::empty_state(
                 ui,
                 icons::ui::CHART,
-                "Response Surface Unavailable",
+                "Response surface unavailable",
                 "At least 1 design variable and 1 objective are required.",
             );
             return;
@@ -3825,7 +3822,7 @@ impl DesignSpaceView {
                             }
                         });
                         ui.label(RichText::new(format!("{} ({} feas)", mc.samples_x.len(), mc.n_feasible)).monospace());
-                        let pf_txt = format!("{:.3}%", mc.pf * 100.0);
+                        let pf_txt = viewkit::fmt_pct(mc.pf * 100.0);
                         if best_pf_ci == Some(i) {
                             ui.colored_label(theme::success(dark), RichText::new(pf_txt).monospace().strong())
                                 .on_hover_text("Lowest failure probability across cases");
@@ -3891,15 +3888,15 @@ impl DesignSpaceView {
                 );
                 let pf_sub = if let Some(pf_p) = mc.pf_pessimistic {
                     format!(
-                        "95% CI [{:.3}%, {:.3}%] · pess {:.3}%",
-                        mc.pf_ci95[0] * 100.0,
-                        mc.pf_ci95[1] * 100.0,
-                        pf_p * 100.0
+                        "95% CI [{}, {}] · pess {}",
+                        viewkit::fmt_pct(mc.pf_ci95[0] * 100.0),
+                        viewkit::fmt_pct(mc.pf_ci95[1] * 100.0),
+                        viewkit::fmt_pct(pf_p * 100.0)
                     )
                 } else {
-                    format!("95% CI [{:.3}%, {:.3}%]", mc.pf_ci95[0] * 100.0, mc.pf_ci95[1] * 100.0)
+                    format!("95% CI [{}, {}]", viewkit::fmt_pct(mc.pf_ci95[0] * 100.0), viewkit::fmt_pct(mc.pf_ci95[1] * 100.0))
                 };
-                stat_card(ui, "Failure Prob. Pf", &format!("{:.3}%", mc.pf * 100.0), &pf_sub);
+                stat_card(ui, "Failure Prob. Pf", &viewkit::fmt_pct(mc.pf * 100.0), &pf_sub);
                 stat_card(ui, "Reliability β", &fmt2(mc.reliability_beta), "-Φ⁻¹(Pf)");
             });
             if let Some(reason) = &mc.stopped_reason {
@@ -3963,8 +3960,12 @@ impl DesignSpaceView {
                 let draw_hist = |ui: &mut egui::Ui, w: f32| {
                     ui.vertical(|ui| {
                         ui.set_width(w);
-                        ui.label(RichText::new("Histogram").strong());
                         let xs = viewkit::UnitSel::get(ui.ctx(), &stat.unit);
+                        chart_title_row(ui, "Histogram", &stat.name, || {
+                            let counts = stat.hist_counts.iter().zip(stat.hist_edges.windows(2));
+                            let pts = counts.map(|(&n, e)| [xs.v(0.5 * (e[0] + e[1])), n as f64]).collect();
+                            vec![series("Count", "", pts)]
+                        });
                         let bars: Vec<Bar> = stat
                             .hist_counts
                             .iter()
@@ -4002,7 +4003,6 @@ impl DesignSpaceView {
                 let draw_cdf = |ui: &mut egui::Ui, w: f32| {
                     ui.vertical(|ui| {
                         ui.set_width(w);
-                        ui.label(RichText::new("Empirical CDF").strong());
                         let xs = viewkit::UnitSel::get(ui.ctx(), &stat.unit);
                         let mut ys: Vec<f64> = mc
                             .samples_y
@@ -4016,6 +4016,9 @@ impl DesignSpaceView {
                             .enumerate()
                             .map(|(i, &v)| [xs.v(v), (i as f64 + 0.5) / n.max(1) as f64])
                             .collect();
+                        chart_title_row(ui, "Empirical CDF", &stat.name, || {
+                            vec![series("Empirical CDF", "", pts.clone())]
+                        });
                         let mut plot =
                             viewkit::plot(("mc_cdf", mc.case, self.mc_kpi, &xs.shown)).width(w).height(plot_h);
                         if self.reset {
@@ -4084,6 +4087,12 @@ impl DesignSpaceView {
                     let p95: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p95[i])]).collect();
                     let p25: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p25[i])]).collect();
                     let p75: Vec<[f64; 2]> = (0..m).map(|i| [band.grid[i], ys.v(band.p75[i])]).collect();
+                    chart_title_row(ui, "Percentile envelope", "t", || {
+                        [("P5", &p5), ("P25", &p25), ("P50", &p50), ("P75", &p75), ("P95", &p95)]
+                            .into_iter()
+                            .map(|(name, pts)| series(name, &ys.shown, pts.clone()))
+                            .collect()
+                    });
                     let col = theme::accent(dark);
                     let c_outer = col.gamma_multiply(0.12);
                     let c_inner = col.gamma_multiply(0.22);
@@ -4162,15 +4171,15 @@ fn render_mc_tree_details(ui: &mut egui::Ui, mc: &MonteCarloResult) {
     );
     ui.label(
         RichText::new(format!(
-            "Pf: {:.3}% (95% CI [{:.3}%, {:.3}%])",
-            mc.pf * 100.0,
-            mc.pf_ci95[0] * 100.0,
-            mc.pf_ci95[1] * 100.0
+            "Pf: {} (95% CI [{}, {}])",
+            viewkit::fmt_pct(mc.pf * 100.0),
+            viewkit::fmt_pct(mc.pf_ci95[0] * 100.0),
+            viewkit::fmt_pct(mc.pf_ci95[1] * 100.0)
         ))
         .small(),
     );
     if let Some(pf_p) = mc.pf_pessimistic {
-        ui.label(RichText::new(format!("Pessimistic Pf: {:.3}%", pf_p * 100.0)).small());
+        ui.label(RichText::new(format!("Pessimistic Pf: {}", viewkit::fmt_pct(pf_p * 100.0))).small());
     }
     ui.label(RichText::new(format!("Reliability β: {}", fmt2(mc.reliability_beta))).small());
     ui.label(RichText::new(format!("Wall time: {}", fmt_time(mc.wall_time))).small());
@@ -4243,7 +4252,7 @@ fn surrogate_kind_label(kind: SurrogateKind) -> &'static str {
     }
 }
 
-fn build_candidates_csv(opt: &OptimizationResult, pareto_only: bool) -> String {
+pub(super) fn build_candidates_csv(opt: &OptimizationResult, pareto_only: bool) -> String {
     let mut out = String::new();
     let esc = |s: &str| {
         if s.contains(',') || s.contains('"') || s.contains('\n') {
@@ -4378,9 +4387,36 @@ fn format_candidate_tooltip(ctx: &egui::Context, opt: &OptimizationResult, idx: 
     lines.join("\n")
 }
 
-/// Blue -> cyan -> green -> yellow -> red perceptual gradient on `t in [0, 1]`,
-/// backed by the shared [`omp::colormap::Colormap::Default`] LUT.
+/// One exported series of a chart.
+fn series(name: &str, unit: &str, pts: Vec<[f64; 2]>) -> viewkit::ChartSeries {
+    viewkit::ChartSeries { name: name.to_string(), unit: unit.to_string(), pts: Arc::new(pts) }
+}
+
+/// Title of a chart with its export menu; `data` runs only when a menu item is used.
+fn chart_title_row(ui: &mut egui::Ui, title: &str, x_name: &str, data: impl FnOnce() -> Vec<viewkit::ChartSeries>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong());
+        viewkit::chart_menu(ui, title, (x_name, ""), data);
+    });
+}
+
+/// Convergence trace `(evaluation, best objective)` in the shown unit, ordered by evaluation.
+fn conv_points(trace: &[(usize, f64)], unit: &viewkit::UnitSel) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> =
+        trace.iter().filter(|(_, y)| y.is_finite()).map(|&(id, y)| [id as f64, unit.v(y)]).collect();
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    pts
+}
+
+/// Empty state of a study without results, with the button that runs it.
+fn run_empty_state(ui: &mut egui::Ui, icon: icons::Icon, title: &str, hint: &str) {
+    if viewkit::empty_state_cta(ui, icon, title, hint, Some("Run study")) {
+        viewkit::request_run(ui.ctx());
+    }
+}
+
+/// Viridis on `t in [0, 1]`, for the magnitudes colored in the optimization charts.
 fn colormap(t: f32) -> Color32 {
-    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Default, t as f64);
+    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Viridis, t as f64);
     Color32::from_rgb(r, g, b)
 }

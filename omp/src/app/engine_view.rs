@@ -1,6 +1,7 @@
 //! Engine view: indicators of the combustion engine cylinders (`gas_cylinder`) of a transient gas run.
-//! The tree picks the cylinders (several overlay in the plots, in the colors of the tree) and the cycle
-//! (the last complete one, the one under the playback frame, or a number); the plots are the p–V diagram
+//! The component selector picks the cylinders (several overlay in the diagrams) and the recorded quantities
+//! of the "Checked quantities" card; the schematic card picks the cycle (the last complete one, the one under
+//! the playback frame, or a number). The diagrams are the p–V diagram
 //! (linear or log–log, optionally with the other cycles faded behind), pressure, temperature, heat release
 //! rate, burned fraction and valve lifts over the crank angle of the chosen cycle, the indicated torque and
 //! engine speed over time, and IMEP / peak pressure from cycle to cycle. Above them a table lists IMEP,
@@ -18,7 +19,7 @@
 use super::icons::{self, ui as ui_icons};
 use super::theme;
 use super::viewkit::fmt2;
-use super::viewkit::{self, Hover, Severity, UnitSel};
+use super::viewkit::{self, Hover, QSel, Qty, Severity, Trace, UnitSel};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -89,7 +90,7 @@ impl Pl {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CycleSel {
     Last,
     Follow,
@@ -182,6 +183,8 @@ struct Cache {
 pub struct EngineView {
     /// shown cylinders (by position in name order)
     sel: Vec<bool>,
+    /// checked quantities of the cylinders
+    qs: QSel,
     cycle: CycleSel,
     /// cycle number of [`CycleSel::Number`] (from 1)
     number: usize,
@@ -204,6 +207,7 @@ impl Default for EngineView {
         }
         EngineView {
             sel: vec![],
+            qs: QSel::default(),
             cycle: CycleSel::Last,
             number: 1,
             plots,
@@ -733,6 +737,89 @@ fn draw_plot(ui: &mut egui::Ui, s: PlotSpec, w: f32, h: f32) {
     viewkit::axis_chips(ui, &resp.response, &tr, Some((s.x.0, s.x.1)), Some((s.y.0, s.y.1)));
 }
 
+/// The recorded channels of a cylinder or rotor as checkable quantities.
+fn channel_qtys(r: &CaseResult, comp: &str) -> Vec<Qty> {
+    let mut defaults = 0;
+    // the pressure is recorded in Pa and in bar: list it once, in bar
+    let has_bar = r.channels.iter().any(|c| c.comp == comp && c.name == "pressure (bar)");
+    let mut qs: Vec<Qty> = r
+        .channels
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.comp == comp && !(has_bar && c.name == "pressure"))
+        .map(|(i, c)| {
+            let label = if c.name == "pressure (bar)" { "pressure" } else { c.name.as_str() };
+            let q = Qty::new(format!("ch:{i}"), label, c.unit.clone())
+                .near_zero(viewkit::is_near_zero_iter(r.channel_cow(i).iter().copied()));
+            let name = c.name.to_ascii_lowercase();
+            if defaults < 2 && !q.near_zero && (name.contains("pressure") || name.contains("temperature")) {
+                defaults += 1;
+                q.primary()
+            } else {
+                q
+            }
+        })
+        .collect();
+    viewkit::link_channels(r, comp, &mut qs, &[]);
+    qs
+}
+
+/// The component selector: a click on a component shows or hides it in the diagrams, its quantities are
+/// checked for the "Checked quantities" card.
+fn selector(ui: &mut egui::Ui, qs: &mut QSel, r: &CaseResult, title: &str, names: &[String], sel: &mut [bool]) {
+    qs.header(ui, title, names.len());
+    if let Some(i) = sel.iter().position(|s| *s).filter(|i| *i < names.len()) {
+        qs.ensure_defaults(i, &channel_qtys(r, &names[i]));
+    }
+    qs.begin_tree(r.sample_count());
+    let mut clicked = None;
+    for (i, n) in names.iter().enumerate() {
+        if qs.node(ui, i, n, sel.get(i).copied().unwrap_or(false), &|| channel_qtys(r, n)) {
+            clicked = Some(i);
+        }
+    }
+    clicked = qs.zero_section(ui).or(clicked);
+    if let Some(s) = clicked.and_then(|i| sel.get_mut(i)) {
+        *s = !*s;
+    }
+}
+
+/// The checked quantities over time, with the playback time marked.
+fn checked_card(ui: &mut egui::Ui, qs: &mut QSel, r: &CaseResult, names: &[String], now: Option<f64>) {
+    let dark = ui.visuals().dark_mode;
+    viewkit::viz_card_with(
+        ui,
+        "Checked quantities",
+        None,
+        qs,
+        |ui, qs| qs.plot_controls(ui, None),
+        |ui, qs| {
+            let time = r.time_cow();
+            let traces: Vec<Trace> = qs
+                .items()
+                .iter()
+                .filter_map(|(ci, key)| {
+                    let i: usize = key.strip_prefix("ch:")?.parse().ok()?;
+                    let c = r.channels.get(i)?;
+                    Some(Trace {
+                        label: format!("{}: {}", names.get(*ci)?, c.name),
+                        unit: c.unit.clone(),
+                        pts: time.iter().zip(r.channel_cow(i).iter()).map(|(t, y)| [*t, *y]).collect(),
+                        color: qs.color(*ci, key, dark),
+                    })
+                })
+                .collect();
+            if traces.is_empty() {
+                super::mech_view::no_quantities_state(ui, qs, || {
+                    names.iter().enumerate().map(|(i, n)| (i, channel_qtys(r, n))).collect()
+                });
+            } else {
+                viewkit::trace_plots_by(ui, "engine_trace", &traces, ("time", "s"), now, 230.0, qs.each);
+            }
+        },
+    );
+}
+
 impl EngineView {
     /// Triggers a one-frame reset of plotted cylinder diagrams.
     pub fn reset_views(&mut self) {
@@ -743,6 +830,7 @@ impl EngineView {
     /// New results: forgets the choices and shows the first cylinder.
     pub fn reset(&mut self, r: &CaseResult) {
         self.cache = None;
+        self.qs.reset();
         self.rot.reset(r);
         let n = r.flow.as_ref().map_or(0, |l| l.cyls.len());
         self.sel = (0..n).map(|i| i == 0).collect();
@@ -796,48 +884,22 @@ impl EngineView {
             return;
         }
         self.ensure(r.case, r);
-        let dark = ui.visuals().dark_mode;
         let names = Self::names(r);
         if self.sel.len() != names.len() {
             self.sel = (0..names.len()).map(|i| i == 0).collect();
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::semibold("Cylinders").size(12.0).color(theme::ink_primary(dark)));
-            if ui.small_button("All").clicked() {
-                self.sel.iter_mut().for_each(|s| *s = true);
-            }
-            if ui.small_button("None").clicked() {
-                self.sel.iter_mut().for_each(|s| *s = false);
-            }
-            icons::tool_button(
-                ui,
-                ui_icons::HELP,
-                14.0,
-                "Derived from recorded cylinder states (cycle angle, pressure, temperature, piston position, burned fraction, heat release rate, valve lifts) and indicated torque channels.\nIMEP = ∮p dV / V_d; efficiency = work / heat released.\nClick cylinder names in the summary table to toggle traces.",
-            );
-        });
-        for (i, n) in names.iter().enumerate() {
-            ui.checkbox(&mut self.sel[i], RichText::new(n).color(viewkit::pal_text(i, dark)));
-        }
-        viewkit::section_header(ui, "Cycle", None);
-        ui.radio_value(&mut self.cycle, CycleSel::Last, "Last complete cycle");
-        ui.radio_value(&mut self.cycle, CycleSel::Follow, "Cycle under playback frame")
-            .on_hover_text("Automatically switches to the cycle containing the current playback frame");
-        ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.cycle, CycleSel::Number, "Cycle no.");
-            let max =
-                self.cache.as_ref().map_or(10_000, |c| c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1)).max(1);
-            if super::numfield::bounded_drag(ui, &mut self.number, 1.0, max as f64, |dv| dv).changed() {
-                self.cycle = CycleSel::Number;
-            }
-        });
-        ui.checkbox(&mut self.others, "Other cycles faded behind")
-            .on_hover_text("Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run");
+        selector(ui, &mut self.qs, r, "Cylinders", &names, &mut self.sel);
+        icons::tool_button(
+            ui,
+            ui_icons::HELP,
+            14.0,
+            "Derived from recorded cylinder states (cycle angle, pressure, temperature, piston position, burned fraction, heat release rate, valve lifts) and indicated torque channels.\nIMEP = ∮p dV / V_d; efficiency = work / heat released.\nClick cylinder names in the summary table to toggle traces.",
+        );
         let zero_flags: [bool; 9] =
             std::array::from_fn(|i| self.cache.as_ref().is_some_and(|c| Self::plot_is_near_zero(c, PLOTS[i])));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::semibold("Plots").size(12.0).color(theme::ink_primary(dark)));
+            ui.label(theme::semibold("Diagrams").size(12.0).color(theme::ink_primary(ui.visuals().dark_mode)));
             if ui.small_button("Primary").clicked() {
                 for (i, p) in PLOTS.iter().enumerate() {
                     self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque) && !zero_flags[i];
@@ -891,7 +953,7 @@ impl EngineView {
         }
         self.ensure(case, r);
         let Some(cache) = self.cache.take() else {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 ui_icons::CHART,
                 "No engine cylinder states",
@@ -1130,7 +1192,7 @@ impl EngineView {
                                     this,
                                     |ui, this| {
                                         if pl == Pl::Pv {
-                                            ui.checkbox(&mut this.loglog, "Log–log");
+                                            viewkit::toggle_chip(ui, &mut this.loglog, "Log–log", "Logarithmic pressure and volume axes");
                                         }
                                     },
                                     |ui, this| {
@@ -1162,12 +1224,26 @@ impl EngineView {
                                     Some(&cyc_sub),
                                     this,
                                     |ui, this| {
-                                        ui.checkbox(&mut this.marks, "Markers");
-                                        ui.checkbox(&mut this.others, "Fade cycles");
-                                        ui.selectable_value(&mut this.cycle, CycleSel::Follow, "Follow")
-                                            .on_hover_text("Follow cycle under playback frame");
-                                        ui.selectable_value(&mut this.cycle, CycleSel::Last, "Last")
-                                            .on_hover_text("Last complete cycle");
+                                        viewkit::toggle_chip(ui, &mut this.marks, "Markers", "Markers at the playback frame");
+                                        viewkit::toggle_chip(
+                                            ui,
+                                            &mut this.others,
+                                            "Fade cycles",
+                                            "Every complete cycle of the shown cylinders as a faint curve: cycle-to-cycle variation and the transient of the run",
+                                        );
+                                        if this.cycle == CycleSel::Number {
+                                            let max = c.cyls.iter().map(|x| x.cycles.len()).max().unwrap_or(1).max(1);
+                                            super::numfield::bounded_drag(ui, &mut this.number, 1.0, max as f64, |dv| dv);
+                                        }
+                                        viewkit::segmented(
+                                            ui,
+                                            &mut this.cycle,
+                                            &[
+                                                (CycleSel::Last, "Last cycle"),
+                                                (CycleSel::Follow, "At playback"),
+                                                (CycleSel::Number, "Cycle no."),
+                                            ],
+                                        );
                                     },
                                     |ui, this| {
                                         let inner_w = ui.available_width().max(180.0);
@@ -1213,19 +1289,24 @@ impl EngineView {
 
                         if on.is_empty() {
                             ui.add_space(gap);
-                            viewkit::empty_state(
+                            if viewkit::empty_state_cta(
                                 ui,
                                 ui_icons::CHART,
-                                "No plots selected",
-                                "Tick one or more plots in the sidebar on the left.",
-                            );
+                                "No diagrams selected",
+                                "Check diagrams in the selector on the left.",
+                                Some("Check the main diagrams"),
+                            ) {
+                                for (i, p) in PLOTS.iter().enumerate() {
+                                    self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
+                                }
+                            }
                         } else if sel.is_empty() {
                             ui.add_space(gap);
                             viewkit::empty_state(
                                 ui,
                                 ui_icons::CHART,
                                 "No cylinders selected",
-                                "Tick one or more cylinders in the sidebar or click a cylinder name in the table below.",
+                                "Click a cylinder in the selector on the left or in the table below.",
                             );
                         } else if !extra_plots.is_empty() {
                             ui.add_space(gap);
@@ -1242,6 +1323,8 @@ impl EngineView {
                             }
                         }
 
+                        ui.add_space(gap);
+                        checked_card(ui, &mut self.qs, r, &Self::names(r), c.t.get(k).copied());
                         ui.add_space(gap);
                         self.table(ui, c, &cycles);
                     });
@@ -1371,10 +1454,10 @@ impl EngineView {
             let bore_l = cx - bore_w * 0.5;
             let bore_r = cx + bore_w * 0.5;
 
-            // Gas charge rectangle colored by temperature via Plasma colormap
+            // Gas charge rectangle colored by temperature
             let piston_top = head_y + clearance_h + stroke_frac * stroke_h;
             let t01 = ((t_now - t_lo) / t_span).clamp(0.0, 1.0);
-            let rgb = omp::colormap::eval_rgb(omp::colormap::Colormap::Plasma, t01 as f64);
+            let rgb = omp::colormap::eval_rgb(omp::colormap::Colormap::Viridis, t01 as f64);
             let gas_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], if dark { 205 } else { 185 });
             let gas_rect = Rect::from_min_max(Pos2::new(bore_l + 2.0, head_y + 2.0), Pos2::new(bore_r - 2.0, piston_top));
             p.rect_filled(gas_rect, 0.0, gas_col);
@@ -2206,6 +2289,8 @@ fn rot_stats(t: &[f64], d: &RotData, s: usize, e: usize) -> Option<RotStats> {
 
 struct RotState {
     sel: Vec<bool>,
+    /// checked quantities of the rotors
+    qs: QSel,
     /// window of the frame under playback instead of the last 1080°
     follow: bool,
     /// all three chambers of a rotor instead of the first
@@ -2221,6 +2306,7 @@ impl Default for RotState {
     fn default() -> Self {
         RotState {
             sel: vec![],
+            qs: QSel::default(),
             follow: false,
             all_ch: false,
             marks: true,
@@ -2241,6 +2327,7 @@ const ROT_PLOTS: [&str; 4] = [
 impl RotState {
     fn reset(&mut self, r: &CaseResult) {
         self.cache = None;
+        self.qs.reset();
         let n = r.flow.as_ref().map_or(0, |l| l.rotors.len());
         self.sel = (0..n).map(|i| i == 0).collect();
         self.follow = false;
@@ -2259,37 +2346,18 @@ impl RotState {
 
     fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
         self.ensure(r.case, r);
-        let dark = ui.visuals().dark_mode;
         let names: Vec<String> = self.cache.as_ref().map(|c| c.rotors.iter().map(|d| d.name.clone()).collect()).unwrap_or_default();
         if self.sel.len() != names.len() {
             self.sel = (0..names.len()).map(|i| i == 0).collect();
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::semibold("Rotors").size(12.0).color(theme::ink_primary(dark)));
-            if ui.small_button("All").clicked() {
-                self.sel.iter_mut().for_each(|s| *s = true);
-            }
-            if ui.small_button("None").clicked() {
-                self.sel.iter_mut().for_each(|s| *s = false);
-            }
-            icons::tool_button(
-                ui,
-                ui_icons::HELP,
-                14.0,
-                "Derived from the recorded chamber pressures and the eccentric-shaft angle of each rotor; chamber volumes follow from the housing geometry.\nWork is the sum of the three chambers' p dV over the last 1080° of shaft rotation; IMEP = work per chamber / chamber displacement.",
-            );
-        });
-        for (i, n) in names.iter().enumerate() {
-            ui.checkbox(&mut self.sel[i], RichText::new(n).color(viewkit::pal_text(i, dark)));
-        }
-        viewkit::section_header(ui, "Window", None);
-        ui.radio_value(&mut self.follow, false, "Last 1080° of rotation");
-        ui.radio_value(&mut self.follow, true, "1080° before playback frame")
-            .on_hover_text("Indicators and diagrams of the cycle that ends at the current playback frame");
-        ui.checkbox(&mut self.all_ch, "All three chambers")
-            .on_hover_text("Each chamber of a rotor is 360° of shaft rotation behind the previous one; they trace the same cycle");
-        ui.checkbox(&mut self.marks, "Markers at playback frame");
-        viewkit::section_header(ui, "Plots", None);
+        selector(ui, &mut self.qs, r, "Rotors", &names, &mut self.sel);
+        icons::tool_button(
+            ui,
+            ui_icons::HELP,
+            14.0,
+            "Derived from the recorded chamber pressures and the eccentric-shaft angle of each rotor; chamber volumes follow from the housing geometry.\nWork is the sum of the three chambers' p dV over the last 1080° of shaft rotation; IMEP = work per chamber / chamber displacement.",
+        );
+        viewkit::section_header(ui, "Diagrams", None);
         for (i, n) in ROT_PLOTS.iter().enumerate() {
             ui.checkbox(&mut self.plots[i], *n);
         }
@@ -2298,7 +2366,7 @@ impl RotState {
     fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         self.ensure(case, r);
         let Some(cache) = self.cache.take() else {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 ui_icons::CHART,
                 "No rotary engine states",
@@ -2449,7 +2517,20 @@ impl RotState {
                                                 "Rotor and housing",
                                                 Some(&sub),
                                                 self,
-                                                |_, _| {},
+                                                |ui, this| {
+                                                    viewkit::toggle_chip(ui, &mut this.marks, "Markers", "Markers at the playback frame");
+                                                    viewkit::toggle_chip(
+                                                        ui,
+                                                        &mut this.all_ch,
+                                                        "All chambers",
+                                                        "Each chamber of a rotor is 360° of shaft rotation behind the previous one; they trace the same cycle",
+                                                    );
+                                                    viewkit::segmented(
+                                                        ui,
+                                                        &mut this.follow,
+                                                        &[(false, "Last 1080°"), (true, "At playback")],
+                                                    );
+                                                },
                                                 |ui, this| {
                                                     let inner_w = ui.available_width().max(180.0);
                                                     this.schematic(ui, c, first_sel, k, inner_w, h + 40.0, dark);
@@ -2465,7 +2546,7 @@ impl RotState {
                                                 self,
                                                 |ui, this| {
                                                     if pi == 0 {
-                                                        ui.checkbox(&mut this.loglog, "Log–log");
+                                                        viewkit::toggle_chip(ui, &mut this.loglog, "Log–log", "Logarithmic pressure and volume axes");
                                                     }
                                                 },
                                                 |ui, this| {
@@ -2488,9 +2569,12 @@ impl RotState {
                             ui,
                             ui_icons::CHART,
                             "No rotors selected",
-                            "Tick one or more rotors in the sidebar on the left.",
+                            "Click a rotor in the selector on the left.",
                         );
                     }
+                    let names: Vec<String> = c.rotors.iter().map(|d| d.name.clone()).collect();
+                    checked_card(ui, &mut self.qs, r, &names, c.t.get(k).copied());
+                    ui.add_space(gap);
                     self.table(ui, c, &stats);
                 });
             });

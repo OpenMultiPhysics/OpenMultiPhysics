@@ -333,7 +333,7 @@ pub(super) fn expr_help(unit: &str) -> String {
     format!(
         "Case parameters by name, + - * / ^ ( ), pi and functions: {}. Write a unit in square brackets right after a number or a bracketed \
          sub-expression: 2.5[N/m^2], L*0.5[m], (a+b)[mm]. Without any [unit] the numbers are in the attribute's unit{base} and parameters take \
-         the values typed in the Case Setup; with units everything is converted and the dimension of the result is checked against the attribute.",
+         the values typed in Case setup; with units everything is converted and the dimension of the result is checked against the attribute.",
         expr::function_names().join(" ")
     )
 }
@@ -756,6 +756,7 @@ pub(super) fn show_attr_expr_modal_help(
                     if ui
                         .add_enabled(ok, egui::Button::new("Create"))
                         .on_hover_text("Create a case parameter with the evaluated value and replace this expression")
+                        .on_disabled_hover_text("Enter a name that is not in use: letters, digits and _, not starting with a digit")
                         .clicked()
                     {
                         ctx.data_mut(|d| d.insert_temp(expr_promote_req_id(modal_key), pname.trim().to_string()));
@@ -780,7 +781,7 @@ pub(super) fn show_attr_expr_modal_help(
                 if can_promote && !promo_open {
                     if ui
                         .button("Promote to Case Parameter…")
-                        .on_hover_text("Promote this expression's current value to a named Case Setup parameter")
+                        .on_hover_text("Promote this expression's current value to a named Case setup parameter")
                         .clicked()
                     {
                         ctx.data_mut(|d| d.insert_temp(promo_open_id, true));
@@ -789,7 +790,7 @@ pub(super) fn show_attr_expr_modal_help(
             });
         });
 
-    if !open || close_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !open || close_clicked {
         close_expr_modal(ctx);
     }
     changed
@@ -921,7 +922,7 @@ pub(super) fn show_meas_expr_modal(
             }
         });
 
-    if !open || close_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !open || close_clicked {
         close_expr_modal(ctx);
     }
     changed

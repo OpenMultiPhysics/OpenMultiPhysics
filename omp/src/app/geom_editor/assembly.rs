@@ -12,7 +12,7 @@ use crate::app::doc::Doc;
 use crate::app::icons::{self, ui as ic};
 use crate::app::numfield;
 use crate::app::theme;
-use crate::app::viewkit;
+use crate::app::viewkit::{self, Severity};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, StrokeKind, vec2};
 use omp::geom::solidcraft_bridge::collect_cad_document_params;
 
@@ -25,11 +25,11 @@ fn ask_for_import(ctx: &egui::Context) {
 pub(super) fn run_interference_check(d: &mut Doc) {
     if d.geom_editor.view_target != GeomViewTarget::Assembly || d.project.assemblies.is_empty() {
         let Doc { project, geom_editor, .. } = d;
-        let (text, bad) = match cad_workspace::interference_summary(geom_editor, project) {
-            Ok(text) => (text, false),
-            Err(e) => (format!("The overlap check failed: {e}"), true),
+        let (text, severity) = match cad_workspace::interference_summary(geom_editor, project) {
+            Ok(text) => (text, Severity::Info),
+            Err(e) => (format!("The overlap check failed: {e}"), Severity::Error),
         };
-        geom_editor.cad_ui.set_status(text, bad);
+        geom_editor.cad_ui.set_status(text, severity);
         return;
     }
     let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
@@ -37,8 +37,11 @@ pub(super) fn run_interference_check(d: &mut Doc) {
     let solids = eval_assembly_solids(&d.project.assemblies[ai]);
     let pairs = omp_cad::measure_interference(&d.project.assemblies[ai], &solids);
     let n_hit = pairs.iter().filter(|p| p.intersects).count();
-    d.geom_editor.cad.asm_status =
-        format!("Interference check: {n_hit} colliding pair(s) / {} checked", pairs.len());
+    d.geom_editor.set_status(format!(
+        "Interference check: {} of {} checked",
+        viewkit::plural(n_hit, "colliding pair"),
+        viewkit::plural(pairs.len(), "pair")
+    ));
     d.geom_editor.cad.asm_eval_cache = solids;
     d.geom_editor.cad.asm_mesh_cache = None;
     d.geom_editor.cad.interference = pairs;
@@ -87,7 +90,7 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
                 let idx = d.project.assemblies.len() + 1;
                 d.project.assemblies.push(omp_cad::AssemblyAsset::new(format!("Assembly {idx}")));
                 d.geom_editor.cad.selected_asm = 0;
-                d.geom_editor.cad.asm_status = "Created assembly — add parts to define joints".into();
+                d.geom_editor.set_status("Created assembly: add parts to define joints");
                 out.changed = true;
                 out.discrete_commit = true;
                 return;
@@ -95,7 +98,7 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
             let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
             let asm = &mut d.project.assemblies[ai];
             if asm.instances.is_empty() {
-                d.geom_editor.cad.asm_status = "Import or insert at least one part before creating a joint".into();
+                d.geom_editor.set_status_as(Severity::Warn, "Import or insert at least one part before creating a joint");
                 return;
             }
             let n_inst = asm.instances.len();
@@ -121,7 +124,7 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
                 offset_param: None,
                 source_mate: "GUI Revolute".into(),
             });
-            d.geom_editor.cad.asm_status = format!("Added joint Revolute_{jn}");
+            d.geom_editor.set_status_as(Severity::Success, format!("Added joint Revolute_{jn}"));
             out.changed = true;
             out.discrete_commit = true;
         }
@@ -138,20 +141,20 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
                     let fixed = !doc.body_fixed(&body.name, body.grounded);
                     doc.edit_body_physics(&body.name, |p| p.fixed = Some(fixed));
                     let state = if fixed { "Grounded" } else { "Ungrounded" };
-                    geom_editor.cad_ui.set_status(format!("{state} '{}'", body.name), false);
+                    geom_editor.cad_ui.set_status(format!("{state} '{}'", body.name), Severity::Success);
                     out.changed = true;
                     out.discrete_commit = true;
                     return;
                 }
             }
             if d.project.assemblies.is_empty() {
-                d.geom_editor.cad.asm_status = "No body or assembly part to ground".into();
+                d.geom_editor.set_status_as(Severity::Warn, "No body or assembly part to ground");
                 return;
             }
             let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
             let asm = &mut d.project.assemblies[ai];
             if asm.instances.is_empty() {
-                d.geom_editor.cad.asm_status = "No part instance to ground".into();
+                d.geom_editor.set_status_as(Severity::Warn, "No part instance to ground");
                 return;
             }
             let ii = d.geom_editor.cad.selected_inst.unwrap_or(0).min(asm.instances.len() - 1);
@@ -159,7 +162,7 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
             asm.instances[ii].fixed = !asm.instances[ii].fixed;
             let nm = asm.instances[ii].name.clone();
             let state = if asm.instances[ii].fixed { "Grounded" } else { "Ungrounded" };
-            d.geom_editor.cad.asm_status = format!("{state} '{nm}'");
+            d.geom_editor.set_status(format!("{state} '{nm}'"));
             d.geom_editor.cad.asm_mesh_cache = None;
             out.changed = true;
             out.discrete_commit = true;
@@ -175,30 +178,30 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
                 {
                     let role = next_physics_role(doc.body_role(&body.name, body.is_surface));
                     doc.edit_body_physics(&body.name, |p| p.physics_role = Some(role));
-                    geom_editor.cad_ui.set_status(format!("Set '{}' role to {}", body.name, role_label(role)), false);
+                    geom_editor.cad_ui.set_status(format!("Set '{}' role to {}", body.name, role_label(role)), Severity::Success);
                     out.changed = true;
                     out.discrete_commit = true;
                     return;
                 }
             }
             if d.project.assemblies.is_empty() {
-                d.geom_editor.cad.asm_status = "No body or assembly part to assign a physics role".into();
+                d.geom_editor.set_status_as(Severity::Warn, "No body or assembly part to assign a physics role");
                 return;
             }
             let ai = d.geom_editor.cad.selected_asm.min(d.project.assemblies.len() - 1);
             let asm = &mut d.project.assemblies[ai];
             if asm.instances.is_empty() {
-                d.geom_editor.cad.asm_status = "No part instance to assign a physics role".into();
+                d.geom_editor.set_status_as(Severity::Warn, "No part instance to assign a physics role");
                 return;
             }
             let ii = d.geom_editor.cad.selected_inst.unwrap_or(0).min(asm.instances.len() - 1);
             d.geom_editor.cad.selected_inst = Some(ii);
             asm.instances[ii].physics_role = next_physics_role(asm.instances[ii].physics_role);
-            d.geom_editor.cad.asm_status = format!(
+            d.geom_editor.set_status(format!(
                 "Set '{}' role to {}",
                 asm.instances[ii].name,
                 role_label(asm.instances[ii].physics_role)
-            );
+            ));
             out.changed = true;
             out.discrete_commit = true;
         }
@@ -229,23 +232,15 @@ pub(super) fn dispatch_asm_cmd(cmd: &str, d: &mut Doc, out: &mut EditorOut) {
                 match res {
                     Ok(msg) => {
                         geom_editor.cad_ui.prep_log = msg.clone();
-                        geom_editor.cad_ui.set_status(msg, false);
+                        geom_editor.cad_ui.set_status(msg, Severity::Success);
                         out.changed = true;
                         out.discrete_commit = true;
                     }
-                    Err(e) => geom_editor.cad_ui.set_status(format!("Prep failed: {e}"), true),
+                    Err(e) => geom_editor.cad_ui.set_status(format!("Prep failed: {e}"), Severity::Error),
                 }
             } else {
-                geom_editor.cad_ui.set_status("Select a CAD body first for simulation prep", true);
+                geom_editor.cad_ui.set_status("Select a CAD body first for simulation prep", Severity::Warn);
             }
-        }
-        "inspect.section" => {
-            d.geom_editor.view3d.ortho = !d.geom_editor.view3d.ortho;
-            d.geom_editor.cad.asm_status = if d.geom_editor.view3d.ortho {
-                "Orthographic inspection view enabled".into()
-            } else {
-                "Perspective view restored".into()
-            };
         }
         _ => {}
     }
@@ -872,10 +867,10 @@ fn legacy_assembly_inspector(
     }
     if run_migrate {
         let rep = omp_cad::migrate_joints(&d.project.assemblies[ai]);
-        d.geom_editor.cad.asm_status = format!(
+        d.geom_editor.set_status(format!(
             "Mate migration: Grübler DOF M = {} ({} constraints, over-constrained = {})",
             rep.grubler_dof, rep.total_constraints, rep.over_constrained
-        );
+        ));
         d.geom_editor.cad.mate_report = Some(rep);
     }
 
@@ -1054,7 +1049,7 @@ fn legacy_assembly_inspector(
                         ))
                         .small(),
                     );
-                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
+                    if crate::app::viewkit::row_action(ui, crate::app::icons::ui::CLOSE, "Remove").clicked() {
                         rm_j = Some(ji);
                     }
                 });
@@ -1179,14 +1174,14 @@ pub(crate) fn show_assembly_convert_modal(ctx: &egui::Context, d: &mut Doc, out:
                 &mut d.geom_editor.selected_asset,
             ) {
                 Ok(msg) => {
-                    d.geom_editor.cad.asm_status = msg.clone();
+                    d.geom_editor.set_status_as(Severity::Success, msg.clone());
                     d.messages.push((false, msg));
                     out.changed = true;
                     out.discrete_commit = true;
                 }
                 Err(e) => {
                     let msg = format!("Convert to model failed: {e}");
-                    d.geom_editor.cad.asm_status = msg.clone();
+                    d.geom_editor.set_status_as(Severity::Error, msg.clone());
                     d.messages.push((true, msg));
                 }
             }

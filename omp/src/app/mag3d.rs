@@ -18,6 +18,7 @@
 //! * **3D hover field readout**: point-in-tet lookup for 3D FE domains and projected point-in-triangle
 //!   lookup for 2D planar & axisymmetric domains.
 
+use super::cfd3d::{CardAction, card_actions};
 use super::render_panel::{self, MediaInput, VolumeUi};
 use super::theme;
 use super::view3d::{Mag3dField, Mag3dOpts};
@@ -394,6 +395,8 @@ pub struct MagOverlay3d {
     /// quantity of the volume drawn by the Enhanced and Path traced presets, and its transfer function
     pub live_q: MagQuantity,
     pub volume: VolumeUi,
+    /// filter cards in the list, one bit per [`MagFilter`]
+    added: u16,
 
     media_cache: Option<(u64, Option<MediaInput>)>,
     range_cache: Option<((usize, usize, Mag2dField3d), (f32, f32))>,
@@ -433,6 +436,7 @@ impl Default for MagOverlay3d {
             show_devices: true,
             live_q: MagQuantity::BMag,
             volume: VolumeUi::default(),
+            added: 0,
             media_cache: None,
             range_cache: None,
             pot_range_cache: None,
@@ -442,6 +446,92 @@ impl Default for MagOverlay3d {
             tet_accel_cache: Mutex::new(None),
         }
     }
+}
+
+/// A magnetics filter that has its own card in the results inspector.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MagFilter {
+    Plane,
+    Flux,
+    Regions,
+    Surface,
+    Vectors,
+    Streamlines,
+    Iso,
+    Devices,
+    Volume,
+}
+
+impl MagFilter {
+    const ALL: [MagFilter; 9] = [
+        MagFilter::Plane,
+        MagFilter::Flux,
+        MagFilter::Regions,
+        MagFilter::Surface,
+        MagFilter::Vectors,
+        MagFilter::Streamlines,
+        MagFilter::Iso,
+        MagFilter::Devices,
+        MagFilter::Volume,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MagFilter::Plane => "Field plane",
+            MagFilter::Flux => "Flux lines",
+            MagFilter::Regions => "Regions and mesh",
+            MagFilter::Surface => "Surface heatmap",
+            MagFilter::Vectors => "Magnetic vectors",
+            MagFilter::Streamlines => "Flux streamlines",
+            MagFilter::Iso => "Iso-surface |B|",
+            MagFilter::Devices => "Coils, probes and actuators",
+            MagFilter::Volume => "Rendered volume",
+        }
+    }
+
+    fn salt(self) -> &'static str {
+        match self {
+            MagFilter::Plane => "r3d_mag_plane",
+            MagFilter::Flux => "r3d_mag_flux",
+            MagFilter::Regions => "r3d_mag_outline",
+            MagFilter::Surface => "r3d_mag_surface",
+            MagFilter::Vectors => "r3d_mag_vectors",
+            MagFilter::Streamlines => "r3d_mag_stream",
+            MagFilter::Iso => "r3d_mag_iso",
+            MagFilter::Devices => "r3d_mag_devs",
+            MagFilter::Volume => "r3d_mag_volume",
+        }
+    }
+}
+
+/// Which magnetics data a result has.
+#[derive(Clone, Copy)]
+struct MagOffers {
+    planar: bool,
+    solid: bool,
+    devices: bool,
+}
+
+impl MagOffers {
+    fn has(self, f: MagFilter) -> bool {
+        match f {
+            MagFilter::Plane | MagFilter::Flux | MagFilter::Regions => self.planar,
+            MagFilter::Surface | MagFilter::Streamlines | MagFilter::Iso | MagFilter::Volume => self.solid,
+            MagFilter::Vectors => self.planar || self.solid,
+            MagFilter::Devices => self.devices,
+        }
+    }
+}
+
+/// Axis and position of a section plane (also used by the Geometry mesh view).
+pub fn section_plane_ui(ui: &mut egui::Ui, axis: &mut usize, pos: &mut f32) {
+    ui.horizontal(|ui| {
+        ui.label("Axis");
+        ui.selectable_value(axis, 0, "X");
+        ui.selectable_value(axis, 1, "Y");
+        ui.selectable_value(axis, 2, "Z");
+    });
+    ui.add(egui::Slider::new(pos, 0.02..=0.98).text("Position").max_decimals(2));
 }
 
 impl MagOverlay3d {
@@ -657,14 +747,7 @@ impl MagOverlay3d {
                 let scale = us.v(1.0);
                 let scale = if scale.is_finite() && scale.abs() > 1e-30 { scale } else { 1.0 };
                 let (mut lo, mut hi) = (self.range_min * scale, self.range_max * scale);
-                let speed = (hi - lo).abs().max(1e-9) * 0.01;
-                ui.horizontal(|ui| {
-                    ui.label("Min");
-                    ui.add(egui::DragValue::new(&mut lo).speed(speed));
-                    ui.label("Max");
-                    ui.add(egui::DragValue::new(&mut hi).speed(speed));
-                    ui.label(RichText::new(&us.shown).weak());
-                });
+                render_panel::range_row(ui, &mut lo, &mut hi, &us.shown);
                 self.range_min = lo / scale;
                 self.range_max = hi / scale;
             }
@@ -691,16 +774,131 @@ impl MagOverlay3d {
         }
         let mut on = m3d_opts.show_slice;
         viewkit::filter_card(ui, salt, views::SECTION, "Section cut", &mut on, false, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Axis");
-                ui.selectable_value(&mut m3d_opts.slice_axis, 0, "X");
-                ui.selectable_value(&mut m3d_opts.slice_axis, 1, "Y");
-                ui.selectable_value(&mut m3d_opts.slice_axis, 2, "Z");
-            });
-            ui.add(egui::Slider::new(&mut m3d_opts.slice_pos, 0.02..=0.98).text("Position").max_decimals(2));
-            ui.add(egui::Slider::new(&mut m3d_opts.slice_alpha, 0.1..=1.0).text("Opacity").max_decimals(2));
+            section_plane_ui(ui, &mut m3d_opts.slice_axis, &mut m3d_opts.slice_pos);
+            viewkit::opacity_slider(ui, &mut m3d_opts.slice_alpha, "Opacity");
         });
         m3d_opts.show_slice = on;
+    }
+
+    /// Whether the filter draws something now.
+    fn filter_active(&self, f: MagFilter, m3d: &Mag3dOpts, offers: MagOffers) -> bool {
+        match f {
+            MagFilter::Plane => self.show_plane,
+            MagFilter::Flux => self.show_contours,
+            MagFilter::Regions => self.show_outlines || self.show_mesh,
+            MagFilter::Surface => m3d.show_surface,
+            MagFilter::Vectors if offers.solid => m3d.show_vectors,
+            MagFilter::Vectors => self.show_vectors,
+            MagFilter::Streamlines => m3d.show_streamlines,
+            MagFilter::Iso => m3d.show_isosurface,
+            MagFilter::Devices => self.show_3d_coils || self.show_3d_probes || self.show_devices,
+            MagFilter::Volume => self.volume.on,
+        }
+    }
+
+    /// Switches a filter on or off without changing its settings.
+    fn set_filter(&mut self, f: MagFilter, on: bool, m3d: &mut Mag3dOpts) {
+        match f {
+            MagFilter::Plane => self.show_plane = on,
+            MagFilter::Flux => self.show_contours = on,
+            MagFilter::Regions => {
+                self.show_outlines = on;
+                self.show_mesh = false;
+            }
+            MagFilter::Surface => m3d.show_surface = on,
+            MagFilter::Vectors => {
+                self.show_vectors = on;
+                m3d.show_vectors = on;
+            }
+            MagFilter::Streamlines => m3d.show_streamlines = on,
+            MagFilter::Iso => m3d.show_isosurface = on,
+            MagFilter::Devices => {
+                self.show_3d_coils = on;
+                self.show_3d_probes = on;
+                self.show_devices = on;
+            }
+            MagFilter::Volume => self.volume.on = on,
+        }
+    }
+
+    /// Default settings of one filter; whether it is on stays as it is.
+    fn reset_filter(&mut self, f: MagFilter, m3d: &mut Mag3dOpts) {
+        let d = MagOverlay3d::default();
+        let o = Mag3dOpts::default();
+        match f {
+            MagFilter::Plane => {
+                self.plane_alpha = d.plane_alpha;
+                self.hide_air = d.hide_air;
+                self.show_3d_geom = d.show_3d_geom;
+            }
+            MagFilter::Flux => self.n_contours = d.n_contours,
+            MagFilter::Regions | MagFilter::Devices => {}
+            MagFilter::Surface => m3d.skip_air_surface = o.skip_air_surface,
+            MagFilter::Vectors => {
+                self.vector_h = d.vector_h;
+                self.vector_density = d.vector_density;
+                m3d.vector_h = o.vector_h;
+                m3d.max_vectors = o.max_vectors;
+            }
+            MagFilter::Streamlines => m3d.n_streamlines = o.n_streamlines,
+            MagFilter::Iso => {
+                m3d.iso_levels = o.iso_levels;
+                m3d.iso_alpha = o.iso_alpha;
+            }
+            MagFilter::Volume => {
+                let on = self.volume.on;
+                self.volume = d.volume;
+                self.volume.on = on;
+                self.live_q = d.live_q;
+            }
+        }
+    }
+
+    /// Whether the card of a filter is listed: added from the menu or drawing something.
+    fn card_listed(&mut self, f: MagFilter, m3d: &Mag3dOpts, offers: MagOffers) -> bool {
+        if self.filter_active(f, m3d, offers) {
+            self.added |= 1 << f as u16;
+        }
+        self.added & (1 << f as u16) != 0
+    }
+
+    fn apply_card_action(&mut self, f: MagFilter, action: Option<CardAction>, m3d: &mut Mag3dOpts) {
+        match action {
+            Some(CardAction::Reset) => self.reset_filter(f, m3d),
+            Some(CardAction::Remove) => {
+                self.set_filter(f, false, m3d);
+                self.reset_filter(f, m3d);
+                self.added &= !(1 << f as u16);
+            }
+            None => {}
+        }
+    }
+
+    /// "Add filter" menu listing the magnetics filters of this result that have no card yet.
+    fn add_filter_menu(&mut self, ui: &mut egui::Ui, m3d: &mut Mag3dOpts, offers: MagOffers) {
+        let missing: Vec<MagFilter> = MagFilter::ALL
+            .into_iter()
+            .filter(|f| offers.has(*f) && !self.card_listed(*f, m3d, offers))
+            .collect();
+        let mut chosen = None;
+        ui.add_enabled_ui(!missing.is_empty(), |ui| {
+            ui.menu_button("+ Add magnetics filter", |ui| {
+                for f in &missing {
+                    if ui.button(f.label()).clicked() {
+                        chosen = Some(*f);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_disabled_hover_text("Every magnetics filter of this result is already listed");
+        });
+        if let Some(f) = chosen {
+            self.added |= 1 << f as u16;
+            self.set_filter(f, true, m3d);
+            let oid = ui.make_persistent_id(f.salt()).with("open");
+            ui.ctx().data_mut(|d| d.insert_temp(oid, true));
+        }
     }
 
     /// Filter cards for the magnetics layer of the 3D scene panel: field plane or surface, flux
@@ -724,48 +922,70 @@ impl MagOverlay3d {
         let has_probes = mag_3d.is_some_and(|m3| m3.domains.iter().any(|d| !d.probes.is_empty()))
             || mag.is_some_and(|m| m.domains.iter().any(|d| !d.probes.is_empty()));
 
-        if has_2d {
+        let offers = MagOffers { planar: has_2d, solid: has_3d, devices: has_coils || has_probes || has_devs };
+        self.add_filter_menu(ui, m3d_opts, offers);
+        ui.add_space(card_gap);
+
+        if has_2d && self.card_listed(MagFilter::Plane, m3d_opts, offers) {
+            let mut action = None;
             let mut on = self.show_plane;
             viewkit::filter_card(ui, "r3d_mag_plane", views::SLICE_SQUARE, "Field plane", &mut on, false, |ui| {
-                ui.add(egui::Slider::new(&mut self.plane_alpha, 0.05..=1.0).text("Opacity").max_decimals(2));
+                card_actions(ui, &mut action);
+                viewkit::opacity_slider(ui, &mut self.plane_alpha, "Opacity");
                 ui.checkbox(&mut self.hide_air, "Hide air region");
                 ui.checkbox(&mut self.show_3d_geom, "3D region geometry").on_hover_text(
                     "Extrude 2D planar regions along depth, or revolve axisymmetric regions into a 270° cutaway shell",
                 );
             });
             self.show_plane = on;
+            self.apply_card_action(MagFilter::Plane, action, m3d_opts);
             ui.add_space(card_gap);
+        }
 
+        if has_2d && self.card_listed(MagFilter::Flux, m3d_opts, offers) {
+            let mut action = None;
             let mut on = self.show_contours;
             viewkit::filter_card(ui, "r3d_mag_flux", views::ISO, "Flux lines", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 ui.add(egui::Slider::new(&mut self.n_contours, 4..=48).text("Levels"));
             });
             self.show_contours = on;
+            self.apply_card_action(MagFilter::Flux, action, m3d_opts);
             ui.add_space(card_gap);
+        }
 
+        if has_2d && self.card_listed(MagFilter::Regions, m3d_opts, offers) {
+            let mut action = None;
             let mut on = self.show_outlines || self.show_mesh;
             if viewkit::filter_card(ui, "r3d_mag_outline", views::SURFACE, "Regions and mesh", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 ui.checkbox(&mut self.show_outlines, "Region outlines");
                 ui.checkbox(&mut self.show_mesh, "Triangle mesh");
             }) {
                 self.show_outlines = on;
                 self.show_mesh = false;
             }
+            self.apply_card_action(MagFilter::Regions, action, m3d_opts);
             ui.add_space(card_gap);
         }
 
-        if has_3d {
+        if has_3d && self.card_listed(MagFilter::Surface, m3d_opts, offers) {
+            let mut action = None;
             let mut on = m3d_opts.show_surface;
             viewkit::filter_card(ui, "r3d_mag_surface", views::SURFACE, "Surface heatmap", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 ui.checkbox(&mut m3d_opts.skip_air_surface, "Hide outer air boundary");
             });
             m3d_opts.show_surface = on;
+            self.apply_card_action(MagFilter::Surface, action, m3d_opts);
             ui.add_space(card_gap);
         }
 
-        if has_2d || has_3d {
+        if (has_2d || has_3d) && self.card_listed(MagFilter::Vectors, m3d_opts, offers) {
+            let mut action = None;
             let mut on = if has_3d { m3d_opts.show_vectors } else { self.show_vectors };
             viewkit::filter_card(ui, "r3d_mag_vectors", views::VECTOR, "Magnetic vectors", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 ui.horizontal(|ui| {
                     ui.label("Vector");
                     ui.selectable_value(&mut self.vector_h, false, "B");
@@ -781,32 +1001,43 @@ impl MagOverlay3d {
             self.show_vectors = on;
             m3d_opts.show_vectors = self.show_vectors;
             m3d_opts.vector_h = self.vector_h;
+            self.apply_card_action(MagFilter::Vectors, action, m3d_opts);
             ui.add_space(card_gap);
         }
 
-        if has_3d {
+        if has_3d && self.card_listed(MagFilter::Streamlines, m3d_opts, offers) {
+            let mut action = None;
             let mut on = m3d_opts.show_streamlines;
             viewkit::filter_card(ui, "r3d_mag_stream", views::STREAM, "Flux streamlines", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 ui.add(egui::Slider::new(&mut m3d_opts.n_streamlines, 6..=96).text("Seeds"));
             });
             m3d_opts.show_streamlines = on;
-            ui.add_space(card_gap);
-
-            let mut on = m3d_opts.show_isosurface;
-            viewkit::filter_card(ui, "r3d_mag_iso", views::ISO, "Iso-surface |B|", &mut on, false, |ui| {
-                ui.add(egui::Slider::new(&mut m3d_opts.iso_levels, 2..=10).text("Levels"))
-                    .on_hover_text("Number of nested |B| contour surfaces colored by field value");
-                ui.add(egui::Slider::new(&mut m3d_opts.iso_alpha, 0.1..=1.0).text("Opacity").max_decimals(2));
-            });
-            m3d_opts.show_isosurface = on;
+            self.apply_card_action(MagFilter::Streamlines, action, m3d_opts);
             ui.add_space(card_gap);
         }
 
-        if has_coils || has_probes || has_devs {
+        if has_3d && self.card_listed(MagFilter::Iso, m3d_opts, offers) {
+            let mut action = None;
+            let mut on = m3d_opts.show_isosurface;
+            viewkit::filter_card(ui, "r3d_mag_iso", views::ISO, "Iso-surface |B|", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
+                ui.add(egui::Slider::new(&mut m3d_opts.iso_levels, 2..=10).text("Levels"))
+                    .on_hover_text("Number of nested |B| contour surfaces colored by field value");
+                viewkit::opacity_slider(ui, &mut m3d_opts.iso_alpha, "Opacity");
+            });
+            m3d_opts.show_isosurface = on;
+            self.apply_card_action(MagFilter::Iso, action, m3d_opts);
+            ui.add_space(card_gap);
+        }
+
+        if offers.devices && self.card_listed(MagFilter::Devices, m3d_opts, offers) {
+            let mut action = None;
             let mut on = (has_coils && self.show_3d_coils)
                 || (has_probes && self.show_3d_probes)
                 || (has_devs && self.show_devices);
             if viewkit::filter_card(ui, "r3d_mag_devs", views::TARGET, "Coils, probes and actuators", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 if has_coils {
                     ui.checkbox(&mut self.show_3d_coils, "Coils");
                 }
@@ -821,12 +1052,15 @@ impl MagOverlay3d {
                 self.show_3d_probes = on;
                 self.show_devices = on;
             }
+            self.apply_card_action(MagFilter::Devices, action, m3d_opts);
             ui.add_space(card_gap);
         }
 
-        if has_3d {
+        if has_3d && self.card_listed(MagFilter::Volume, m3d_opts, offers) {
+            let mut action = None;
             let mut on = self.volume.on;
             let toggled = viewkit::filter_card(ui, "r3d_mag_volume", views::FIELD, "Rendered volume", &mut on, false, |ui| {
+                card_actions(ui, &mut action);
                 ui.label(RichText::new("Translucent volume for the Enhanced and Path traced presets.").small().weak());
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Field");
@@ -850,6 +1084,7 @@ impl MagOverlay3d {
             if toggled {
                 self.volume.on = on;
             }
+            self.apply_card_action(MagFilter::Volume, action, m3d_opts);
             ui.add_space(card_gap);
         }
     }

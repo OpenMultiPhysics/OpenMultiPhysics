@@ -318,6 +318,8 @@ pub struct Cfg {
     pub part_n: usize,
     pub part_size: f32,
     pub part_seed: Seed,
+    /// stored frames drawn as a fading trail behind each tracer particle (0: no trails)
+    pub part_trail: usize,
     /// color of streamlines, arrows and particles (None: plain)
     pub flow_color: Option<VField>,
     /// the primary field visuals (volume isosurface / point cloud, pressure on the flexible parts) can be hidden to
@@ -372,6 +374,7 @@ impl Default for Cfg {
             particles: false,
             part_n: 2000,
             part_size: 3.0,
+            part_trail: 0,
             part_seed: Seed::Upstream,
             flow_color: Some(VField::Speed),
             vis: FieldVis::default(),
@@ -1264,6 +1267,9 @@ enum Slot {
     Probe(usize, usize),
 }
 
+/// Upper bound of the line segments of the tracer trails of one domain.
+const MAX_TRAIL_SEGMENTS: usize = 60_000;
+
 /// `fi` of a slice drawn from the time average of the run.
 const MEAN: usize = usize::MAX;
 
@@ -1421,6 +1427,8 @@ pub struct Cfd3d {
     units: HashMap<String, UnitSel>,
     /// last computed `(min, max)` per active field (for physical readouts on 0..1 sliders)
     last_ranges: HashMap<VField, (f32, f32)>,
+    /// filter cards in the list, indexed by [`Filter`]
+    added: [bool; 4],
 }
 
 impl Default for Cfd3d {
@@ -1433,6 +1441,115 @@ impl Default for Cfd3d {
             last_live_on: false,
             units: HashMap::new(),
             last_ranges: HashMap::new(),
+            added: [false; 4],
+        }
+    }
+}
+
+/// A filter that has its own card in the results inspector.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Filter {
+    Slices,
+    Particles,
+    Iso,
+    Streamlines,
+}
+
+impl Filter {
+    const ALL: [Filter; 4] = [Filter::Slices, Filter::Particles, Filter::Iso, Filter::Streamlines];
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::Slices => "Slices",
+            Filter::Particles => "Particles",
+            Filter::Iso => "Iso-surface and volume",
+            Filter::Streamlines => "Streamlines",
+        }
+    }
+
+    fn salt(self) -> &'static str {
+        match self {
+            Filter::Slices => "r3d_card_slices",
+            Filter::Particles => "r3d_card_particles",
+            Filter::Iso => "r3d_card_iso",
+            Filter::Streamlines => "r3d_card_streamlines",
+        }
+    }
+}
+
+/// What the result can offer to the filters.
+#[derive(Clone, Copy)]
+struct Offers {
+    volume: bool,
+    three_d: bool,
+    liquid: bool,
+    parts: bool,
+}
+
+impl Offers {
+    fn of(ds: &[DomainViz]) -> Offers {
+        Offers {
+            volume: ds.iter().any(has_volume),
+            three_d: ds.iter().any(|d| d.dim3),
+            liquid: ds.iter().any(is_liquid_domain),
+            parts: ds.iter().any(|d| {
+                d.part_sets.iter().any(|p| !p.is_liquid)
+                    || (!is_sph_domain(d) && d.frames.iter().any(|f| !f.particles.is_empty()))
+            }),
+        }
+    }
+
+    fn has(self, f: Filter) -> bool {
+        match f {
+            Filter::Slices => true,
+            Filter::Particles => self.volume || self.liquid || self.parts,
+            Filter::Iso | Filter::Streamlines => self.volume,
+        }
+    }
+}
+
+/// Request of the buttons at the top of a filter card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardAction {
+    Reset,
+    Remove,
+}
+
+pub(super) fn card_actions(ui: &mut egui::Ui, action: &mut Option<CardAction>) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        if super::viewkit::row_action(ui, ui_icons::TRASH, "Remove this filter from the list").clicked() {
+            *action = Some(CardAction::Remove);
+        }
+        if super::viewkit::row_action(ui, ui_icons::RESET, "Reset this filter to its default settings").clicked() {
+            *action = Some(CardAction::Reset);
+        }
+    });
+}
+
+/// Segments of the tracer trails at frame `fi`, newest first: `history[j]` holds x, y, z per particle at frame `j`
+/// (NaN: not released). A trail ends where a step is longer than `max_step[j]` (the particle was released again).
+/// `push` receives (start, end, age in frames from 0).
+fn trail_segments(
+    history: &[Vec<f32>],
+    fi: usize,
+    len: usize,
+    stride: usize,
+    max_step: impl Fn(usize) -> f64,
+    mut push: impl FnMut([f64; 3], [f64; 3], usize),
+) {
+    let Some(now) = history.get(fi) else { return };
+    let at = |j: usize, i: usize| [0, 1, 2].map(|k| history[j][3 * i + k] as f64);
+    for i in (0..now.len() / 3).step_by(stride.max(1)) {
+        for age in 0..len.min(fi) {
+            let j = fi - age;
+            let (a, b) = (at(j - 1, i), at(j, i));
+            let d2: f64 = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum();
+            let lim = max_step(j);
+            // NaN positions fail the comparison and end the trail too
+            if !(d2 <= lim * lim) {
+                break;
+            }
+            push(a, b, age);
         }
     }
 }
@@ -1739,7 +1856,159 @@ impl Cfd3d {
         }
     }
 
-    /// Collapsible `Slices` filter card for the Results 3D right inspector.
+    /// Whether the filter draws something now.
+    fn filter_active(&self, f: Filter, offers: Offers) -> bool {
+        let c = &self.cfg;
+        match f {
+            Filter::Slices => c.slices.iter().any(|s| s.on),
+            Filter::Particles => {
+                c.particles || (offers.parts && c.lag_particles) || (offers.liquid && c.liquid_show)
+            }
+            Filter::Iso => c.vol_mode != VolMode::None || (self.last_live_on && c.volume.on),
+            Filter::Streamlines => c.streams,
+        }
+    }
+
+    /// Switches a filter on or off without changing its settings.
+    fn set_filter(&mut self, f: Filter, on: bool, offers: Offers) {
+        let c = &mut self.cfg;
+        match f {
+            Filter::Slices => {
+                if on && c.slices.is_empty() {
+                    let axis = if offers.three_d { SliceAxis::Y } else { SliceAxis::Plane };
+                    c.slices.push(SliceCfg { on: true, axis, pos: 0.5, field: VField::Speed });
+                }
+                for s in &mut c.slices {
+                    s.on = on;
+                }
+            }
+            Filter::Particles => {
+                if !on {
+                    c.particles = false;
+                    c.lag_particles = false;
+                    if offers.liquid {
+                        c.liquid_show = false;
+                    }
+                } else if offers.liquid {
+                    c.liquid_show = true;
+                } else if offers.parts {
+                    c.lag_particles = true;
+                } else if offers.volume {
+                    c.particles = true;
+                }
+            }
+            Filter::Iso => {
+                if !on {
+                    c.vol_mode = VolMode::None;
+                    c.volume.on = false;
+                } else if c.vol_mode == VolMode::None {
+                    c.vol_mode = if offers.three_d { VolMode::Iso } else { VolMode::Cloud };
+                }
+            }
+            Filter::Streamlines => c.streams = on,
+        }
+    }
+
+    /// Default settings of one filter; whether it is on stays as it is.
+    fn reset_filter(&mut self, f: Filter) {
+        let d = Cfg::default();
+        let c = &mut self.cfg;
+        match f {
+            Filter::Slices => {
+                c.slices = d.slices;
+                c.res = d.res;
+                c.overlay = d.overlay;
+                c.mean = d.mean;
+                c.vis.slice_alpha = d.vis.slice_alpha;
+            }
+            Filter::Particles => {
+                c.part_n = d.part_n;
+                c.part_size = d.part_size;
+                c.part_seed = d.part_seed;
+                c.part_trail = d.part_trail;
+                c.lag_part_size = d.lag_part_size;
+                c.lag_part_by_speed = d.lag_part_by_speed;
+                c.lag_part_scalar = d.lag_part_scalar;
+                c.lag_true_size = d.lag_true_size;
+                c.lag_size_scale = d.lag_size_scale;
+                c.liquid_preset = d.liquid_preset;
+                c.liquid_color_by = d.liquid_color_by;
+                c.liquid_opacity = d.liquid_opacity;
+                c.liquid_smooth = d.liquid_smooth;
+                c.liquid_foam = d.liquid_foam;
+                c.sph_mode = d.sph_mode;
+                c.sph_surface_res = d.sph_surface_res;
+                c.sph_splash_thresh = d.sph_splash_thresh;
+                c.flow_color = d.flow_color;
+            }
+            Filter::Iso => {
+                c.vol_field = d.vol_field;
+                c.iso_levels = d.iso_levels;
+                c.iso_opacity = d.iso_opacity;
+                c.iso_color = d.iso_color;
+                c.cloud_min = d.cloud_min;
+                c.cloud_size = d.cloud_size;
+                c.cloud_alpha = d.cloud_alpha;
+            }
+            Filter::Streamlines => {
+                c.stream_n = d.stream_n;
+                c.stream_seed = d.stream_seed;
+                c.flow_color = d.flow_color;
+            }
+        }
+    }
+
+    /// Whether the card of a filter is listed: added from the menu, drawing something, or asked for by the caller.
+    fn card_listed(&mut self, f: Filter, offers: Offers, force: bool) -> bool {
+        let active = self.filter_active(f, offers);
+        let listed = &mut self.added[f as usize];
+        *listed |= active || force;
+        *listed
+    }
+
+    fn apply_card_action(&mut self, f: Filter, action: Option<CardAction>, offers: Offers) {
+        match action {
+            Some(CardAction::Reset) => self.reset_filter(f),
+            Some(CardAction::Remove) => {
+                self.set_filter(f, false, offers);
+                self.reset_filter(f);
+                if f == Filter::Slices {
+                    self.cfg.slices.clear();
+                }
+                self.added[f as usize] = false;
+            }
+            None => {}
+        }
+    }
+
+    /// "Add filter" menu listing the filters of this result that have no card yet.
+    fn add_filter_menu(&mut self, ui: &mut egui::Ui, offers: Offers) {
+        let missing: Vec<Filter> = Filter::ALL
+            .into_iter()
+            .filter(|f| offers.has(*f) && !self.added[*f as usize] && !self.filter_active(*f, offers))
+            .collect();
+        let mut chosen = None;
+        ui.add_enabled_ui(!missing.is_empty(), |ui| {
+            ui.menu_button("+ Add filter", |ui| {
+                for f in &missing {
+                    if ui.button(f.label()).clicked() {
+                        chosen = Some(*f);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_disabled_hover_text("Every filter of this result is already listed");
+        });
+        if let Some(f) = chosen {
+            self.added[f as usize] = true;
+            self.set_filter(f, true, offers);
+            let oid = ui.make_persistent_id(f.salt()).with("open");
+            ui.ctx().data_mut(|d| d.insert_temp(oid, true));
+        }
+    }
+
+    /// The "Add filter" menu and the collapsible `Slices` filter card for the Results 3D right inspector.
     pub fn slices_card_ui(&mut self, ui: &mut egui::Ui, r: &CaseResult, force_open: bool) {
         if !has_data(r) {
             return;
@@ -1757,7 +2026,9 @@ impl Cfd3d {
             .find(|d| d.dim3 && d.size[0] > 0.0 && !d.frames.is_empty())
             .map(|d| (d.frames[0].lo(d.axes), d.size));
 
-        let card_salt = "r3d_card_slices";
+        let offers = Offers::of(ds);
+        self.add_filter_menu(ui, offers);
+        let card_salt = Filter::Slices.salt();
         if force_open {
             let oid = ui.make_persistent_id(card_salt).with("open");
             ui.ctx().data_mut(|d| d.insert_temp(oid, true));
@@ -1775,9 +2046,13 @@ impl Cfd3d {
                 }
             }
         }
+        if !self.card_listed(Filter::Slices, offers, force_open) {
+            return;
+        }
         let active_n = self.cfg.slices.iter().filter(|s| s.on).count();
         let mut enabled = active_n > 0;
         let title = if active_n > 0 { format!("Slices ({active_n})") } else { "Slices".into() };
+        let mut action = None;
         let toggled = super::viewkit::filter_card(
             ui,
             card_salt,
@@ -1786,8 +2061,10 @@ impl Cfd3d {
             &mut enabled,
             !all_liquid,
             |ui| {
+                card_actions(ui, &mut action);
                 let c = &mut self.cfg;
                 let mut remove = None;
+                let mut duplicate = None;
                 for (i, s) in c.slices.iter_mut().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut s.on, "");
@@ -1804,7 +2081,10 @@ impl Cfd3d {
                                 }
                             });
                         combo_field(ui, ("cfd3d_sf", i), &mut s.field, ds, extras);
-                        if ui.small_button("×").on_hover_text("Remove slice").clicked() {
+                        if super::viewkit::row_action(ui, ui_icons::COPY, "Duplicate slice").clicked() {
+                            duplicate = Some(i);
+                        }
+                        if super::viewkit::row_action(ui, ui_icons::CLOSE, "Remove slice").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -1822,6 +2102,10 @@ impl Cfd3d {
                             }
                         });
                     }
+                }
+                if let Some(i) = duplicate {
+                    let copy = c.slices[i].clone();
+                    c.slices.insert(i + 1, copy);
                 }
                 if let Some(i) = remove {
                     c.slices.remove(i);
@@ -1873,7 +2157,7 @@ impl Cfd3d {
                 );
                 ui.add(egui::Slider::new(&mut c.res, 40..=480).text("Resolution"))
                     .on_hover_text("Grid points per side along each slice's longer axis");
-                ui.add(egui::Slider::new(&mut c.vis.slice_alpha, 0.05..=1.0).text("Opacity").max_decimals(2))
+                super::viewkit::opacity_slider(ui, &mut c.vis.slice_alpha, "Opacity")
                     .on_hover_text("Opacity of flow slices (lower values reveal immersed geometry behind slices)");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("In-plane overlay");
@@ -1884,25 +2168,9 @@ impl Cfd3d {
             },
         );
         if toggled {
-            if enabled {
-                if self.cfg.slices.is_empty() {
-                    self.cfg.slices.push(SliceCfg {
-                        on: true,
-                        axis: if any3 { SliceAxis::Y } else { SliceAxis::Plane },
-                        pos: 0.5,
-                        field: VField::Speed,
-                    });
-                } else {
-                    for s in &mut self.cfg.slices {
-                        s.on = true;
-                    }
-                }
-            } else {
-                for s in &mut self.cfg.slices {
-                    s.on = false;
-                }
-            }
+            self.set_filter(Filter::Slices, enabled, offers);
         }
+        self.apply_card_action(Filter::Slices, action, offers);
     }
 
     /// Collapsible `Particles` filter card (tracers, Lagrangian particles, and SPH / VOF liquid surface).
@@ -1925,15 +2193,18 @@ impl Cfd3d {
         if !any_vol && !any_liquid && !any_non_liq_parts {
             return;
         }
-        let card_salt = "r3d_card_particles";
+        let offers = Offers::of(ds);
+        if !self.card_listed(Filter::Particles, offers, force_open) {
+            return;
+        }
+        let card_salt = Filter::Particles.salt();
         if force_open {
             let oid = ui.make_persistent_id(card_salt).with("open");
             ui.ctx().data_mut(|d| d.insert_temp(oid, true));
         }
-        let mut enabled = self.cfg.particles
-            || (any_non_liq_parts && self.cfg.lag_particles)
-            || (any_liquid && self.cfg.liquid_show);
+        let mut enabled = self.filter_active(Filter::Particles, offers);
         let title = if any_liquid { "Particles & liquid" } else { "Particles" };
+        let mut action = None;
         let toggled = super::viewkit::filter_card(
             ui,
             card_salt,
@@ -1942,6 +2213,7 @@ impl Cfd3d {
             &mut enabled,
             all_liquid,
             |ui| {
+                card_actions(ui, &mut action);
                 let c = &mut self.cfg;
                 if any_vol {
                     ui.checkbox(&mut c.particles, "Tracer particles")
@@ -1949,6 +2221,8 @@ impl Cfd3d {
                     if c.particles {
                         ui.add(egui::Slider::new(&mut c.part_n, 100..=20000).logarithmic(true).text("Count"));
                         ui.add(egui::Slider::new(&mut c.part_size, 1.0..=10.0).text("Size"));
+                        ui.add(egui::Slider::new(&mut c.part_trail, 0..=20).text("Trail frames"))
+                            .on_hover_text("Stored frames drawn as a fading trail behind each particle (0: no trails)");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Seed");
                             ui.selectable_value(&mut c.part_seed, Seed::Upstream, "Upstream face");
@@ -2058,22 +2332,9 @@ impl Cfd3d {
             },
         );
         if toggled {
-            if enabled {
-                if any_liquid {
-                    self.cfg.liquid_show = true;
-                } else if any_non_liq_parts {
-                    self.cfg.lag_particles = true;
-                } else if any_vol {
-                    self.cfg.particles = true;
-                }
-            } else {
-                self.cfg.particles = false;
-                self.cfg.lag_particles = false;
-                if any_liquid {
-                    self.cfg.liquid_show = false;
-                }
-            }
+            self.set_filter(Filter::Particles, enabled, offers);
         }
+        self.apply_card_action(Filter::Particles, action, offers);
     }
 
     /// Collapsible `Iso-surface & volume` filter card for the Results 3D right inspector.
@@ -2090,12 +2351,17 @@ impl Cfd3d {
         let vol_rg = self.field_range_hint(self.cfg.vol_field);
         let live_on = self.last_live_on;
 
-        let card_salt = "r3d_card_iso";
+        let offers = Offers::of(ds);
+        if !self.card_listed(Filter::Iso, offers, force_open) {
+            return;
+        }
+        let card_salt = Filter::Iso.salt();
         if force_open {
             let oid = ui.make_persistent_id(card_salt).with("open");
             ui.ctx().data_mut(|d| d.insert_temp(oid, true));
         }
-        let mut enabled = self.cfg.vol_mode != VolMode::None || (live_on && self.cfg.volume.on);
+        let mut enabled = self.filter_active(Filter::Iso, offers);
+        let mut action = None;
         let toggled = super::viewkit::filter_card(
             ui,
             card_salt,
@@ -2104,6 +2370,7 @@ impl Cfd3d {
             &mut enabled,
             false,
             |ui| {
+                card_actions(ui, &mut action);
                 if !any_vol {
                     super::viewkit::status_banner(
                         ui,
@@ -2140,7 +2407,7 @@ impl Cfd3d {
                         let fracs = iso_level_fractions(c.iso_levels, signed);
                         ui.add(egui::Slider::new(&mut c.iso_levels, 2..=10).text("Levels"))
                             .on_hover_text("Number of nested contour surfaces colored by field value");
-                        ui.add(egui::Slider::new(&mut c.iso_opacity, 0.15..=1.0).text("Opacity").max_decimals(2))
+                        super::viewkit::opacity_slider(ui, &mut c.iso_opacity, "Opacity")
                             .on_hover_text("Base opacity for nested isosurfaces (stronger contours stay more opaque)");
                         if let (Some(&f0), Some(&f1)) = (fracs.first(), fracs.last()) {
                             if is_phi {
@@ -2182,7 +2449,7 @@ impl Cfd3d {
                             }
                         });
                         ui.add(egui::Slider::new(&mut c.cloud_size, 1.0..=12.0).text("Point size"));
-                        ui.add(egui::Slider::new(&mut c.cloud_alpha, 0.05..=1.0).text("Opacity"));
+                        super::viewkit::opacity_slider(ui, &mut c.cloud_alpha, "Opacity");
                     }
                     VolMode::None => {}
                 }
@@ -2215,15 +2482,9 @@ impl Cfd3d {
             },
         );
         if toggled && any_vol {
-            if enabled {
-                if self.cfg.vol_mode == VolMode::None {
-                    self.cfg.vol_mode = if any3 { VolMode::Iso } else { VolMode::Cloud };
-                }
-            } else {
-                self.cfg.vol_mode = VolMode::None;
-                self.cfg.volume.on = false;
-            }
+            self.set_filter(Filter::Iso, enabled, offers);
         }
+        self.apply_card_action(Filter::Iso, action, offers);
     }
 
     /// Collapsible `Streamlines` filter card for the Results 3D right inspector.
@@ -2239,12 +2500,17 @@ impl Cfd3d {
         let extras = self.extras.clone();
         let extras = &extras;
 
-        let card_salt = "r3d_card_streamlines";
+        let offers = Offers::of(ds);
+        if !self.card_listed(Filter::Streamlines, offers, force_open) {
+            return;
+        }
+        let card_salt = Filter::Streamlines.salt();
         if force_open {
             let oid = ui.make_persistent_id(card_salt).with("open");
             ui.ctx().data_mut(|d| d.insert_temp(oid, true));
         }
         let c = &mut self.cfg;
+        let mut action = None;
         super::viewkit::filter_card(
             ui,
             card_salt,
@@ -2253,6 +2519,7 @@ impl Cfd3d {
             &mut c.streams,
             false,
             |ui| {
+                card_actions(ui, &mut action);
                 ui.add(egui::Slider::new(&mut c.stream_n, 10..=2000).logarithmic(true).text("Lines"));
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Seed");
@@ -2265,6 +2532,7 @@ impl Cfd3d {
                 });
             },
         );
+        self.apply_card_action(Filter::Streamlines, action, offers);
     }
 
     /// CFD 3D velocity arrows controls rendered inside the unified `Vectors` filter card.
@@ -2280,7 +2548,15 @@ impl Cfd3d {
         let extras = self.extras.clone();
         let extras = &extras;
         let c = &mut self.cfg;
-        ui.checkbox(&mut c.arrows, "CFD velocity arrows");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut c.arrows, "CFD velocity arrows");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if super::viewkit::row_action(ui, ui_icons::RESET, "Reset the velocity arrows to their defaults").clicked() {
+                    let d = Cfg::default();
+                    (c.arrows_n, c.arrows_scale, c.flow_color) = (d.arrows_n, d.arrows_scale, d.flow_color);
+                }
+            });
+        });
         if c.arrows {
             ui.add(egui::Slider::new(&mut c.arrows_n, 3..=40).text("Count along side"));
             ui.add(egui::Slider::new(&mut c.arrows_scale, 0.1..=5.0).logarithmic(true).text("Length ×"));
@@ -3653,6 +3929,23 @@ impl Cfd3d {
                 if !tr.done {
                     let t = out.tracing.get_or_insert((tr.out.len(), d.frames.len()));
                     t.0 = t.0.min(tr.out.len());
+                }
+                if self.cfg.part_trail > 0 && fi < tr.out.len() {
+                    // thin the trails of large particle counts so that the segment count stays bounded
+                    let stride = (self.cfg.part_n * self.cfg.part_trail).div_ceil(MAX_TRAIL_SEGMENTS).max(1);
+                    let cell = g.h.iter().copied().fold(0.0, f64::max);
+                    let umax = g.umax_flow() as f64;
+                    let plain = super::viewkit::theme(dark).1;
+                    let len = self.cfg.part_trail;
+                    let max_step = |j: usize| 2.0 * umax * (d.frames[j].t - d.frames[j - 1].t) + cell;
+                    trail_segments(&tr.out, fi, len, stride, max_step, |a, b, age| {
+                        let alpha = (200 * (len - age) / len) as u8;
+                        let col = match fcol {
+                            Some(_) => color_at(b, alpha),
+                            None => Color32::from_rgba_unmultiplied(plain.r(), plain.g(), plain.b(), alpha),
+                        };
+                        out.lines.push((a, b, col));
+                    });
                 }
                 if let Some(pos) = tr.out.get(fi) {
                     for q in pos.chunks_exact(3) {
@@ -5031,5 +5324,23 @@ mod tests {
         assert_eq!(cache.len(), 2);
         let v0 = cache.get_or_insert_with(0, || unreachable!(), |v| v.len());
         assert_eq!(v0[0], 1);
+    }
+
+    #[test]
+    fn trails_stop_at_release_and_jumps() {
+        let frames: Vec<Vec<f32>> = [[f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [9.0, 0.0, 0.0]]
+            .iter()
+            .chain([[10.0, 0.0, 0.0]].iter())
+            .map(|p| p.to_vec())
+            .collect();
+        let count = |fi: usize, len: usize| {
+            let mut n = 0;
+            trail_segments(&frames, fi, len, 1, |_| 2.0, |_, _, _| n += 1);
+            n
+        };
+        assert_eq!(count(2, 10), 1);
+        assert_eq!(count(3, 10), 0);
+        assert_eq!(count(4, 10), 1);
+        assert_eq!(count(9, 10), 0);
     }
 }

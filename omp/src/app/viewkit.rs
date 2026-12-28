@@ -16,31 +16,547 @@
 use super::icons::{self, ui};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 use egui_plot::{
-    Bar, BarChart, GridInput, GridMark, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi,
+    AxisHints, Bar, BarChart, Corner, GridInput, GridMark, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, PlotTransform, PlotUi,
     Points,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+
+// ------------------------------------------------------------------------ shared controls
+
+/// The platform's command modifier, as written in tooltips and menus.
+pub fn cmd_key() -> &'static str {
+    if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
+}
+
+/// "1 case", "2 cases": a count with its noun, plural by adding "s".
+pub fn plural(n: usize, one: &str) -> String {
+    plural_with(n, one, &format!("{one}s"))
+}
+
+/// [`plural`] for nouns with an irregular plural ("1 mesh", "2 meshes").
+pub fn plural_with(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Frameless icon button for the actions of a row (delete, duplicate, move).
+pub fn row_action(ui: &mut egui::Ui, icon: icons::Icon, tip: &str) -> egui::Response {
+    ui.add(egui::Button::new(icons::atom_sized(icon, 14.0)).frame_when_inactive(false).min_size(Vec2::splat(22.0)))
+        .on_hover_text(tip)
+}
+
+/// How long an armed [`confirm_action`] waits for the second click [s].
+const CONFIRM_TIMEOUT: f64 = 6.0;
+
+/// Two-step inline confirmation. The first click replaces the button by a red `confirm_label` and
+/// "Cancel" in place; returns true when confirmed. An empty `label` with an icon gives an icon button.
+pub fn confirm_action(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    icon: Option<icons::Icon>,
+    label: &str,
+    confirm_label: &str,
+    tip: &str,
+) -> bool {
+    let now = ui.input(|i| i.time);
+    let armed = ui.ctx().data(|d| d.get_temp::<f64>(id)).filter(|t| now - t < CONFIRM_TIMEOUT);
+    let mut confirmed = false;
+    if let Some(since) = armed {
+        let dark = ui.visuals().dark_mode;
+        let bg = super::theme::error(dark);
+        ui.horizontal(|ui| {
+            let yes = egui::Button::new(egui::RichText::new(confirm_label).color(super::theme::on_solid(bg)))
+                .fill(bg)
+                .min_size(Vec2::new(22.0, 22.0));
+            if ui.add(yes).on_hover_text(tip).clicked() {
+                confirmed = true;
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(22.0, 22.0))).clicked() {
+                ui.ctx().data_mut(|d| d.remove::<f64>(id));
+                ui.ctx().request_repaint();
+            }
+        });
+        if confirmed {
+            ui.ctx().data_mut(|d| d.remove::<f64>(id));
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CONFIRM_TIMEOUT - (now - since)));
+        }
+    } else {
+        let resp = match icon {
+            Some(ic) if label.is_empty() => row_action(ui, ic, tip),
+            Some(ic) => ui.add(icons::button(ic, label).min_size(Vec2::new(22.0, 22.0))).on_hover_text(tip),
+            None => ui.add(egui::Button::new(label).min_size(Vec2::new(22.0, 22.0))).on_hover_text(tip),
+        };
+        if resp.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(id, now));
+            ui.ctx().request_repaint();
+        }
+    }
+    confirmed
+}
+
+/// The segmented control: one of a few exclusive choices side by side. True when the choice changed.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(theme::well_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_md())
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                // keep the reading order inside the right-to-left controls of a card header
+                let rtl = ui.layout().prefer_right_to_left();
+                for i in 0..options.len() {
+                    let (option, label) = options[if rtl { options.len() - 1 - i } else { i }];
+                    let button = egui::Button::selectable(*value == option, label).min_size(Vec2::new(22.0, 20.0));
+                    if ui.add(button).clicked() && *value != option {
+                        *value = option;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// The on / off pill of card headers and toolbars.
+pub fn toggle_chip(ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str) -> egui::Response {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let (fill, line, ink) = if *on {
+        (theme::sel_bg(dark), theme::sel_line(dark), theme::ink_primary(dark))
+    } else {
+        (Color32::TRANSPARENT, theme::border_default(dark), theme::ink_secondary(dark))
+    };
+    let button = egui::Button::new(egui::RichText::new(label).size(12.0).color(ink))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, line))
+        .corner_radius(CornerRadius::same(11))
+        .min_size(Vec2::new(28.0, 22.0));
+    let mut resp = ui.add(button).on_hover_text(tip);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp
+}
+
+/// The "Fit" button of 2D and 3D views.
+pub fn fit_button(ui: &mut egui::Ui) -> egui::Response {
+    ui.add(icons::button(ui::FIT, "Fit").min_size(Vec2::new(22.0, 22.0))).on_hover_text("Fit everything into the view")
+}
+
+/// Opacity of a layer, 0.05 (almost clear) to 1 (opaque).
+pub fn opacity_slider(ui: &mut egui::Ui, value: &mut f32, label: &str) -> egui::Response {
+    ui.add(egui::Slider::new(value, 0.05..=1.0).text(label).max_decimals(2))
+}
+
+/// Column of a form page: centered, at most [`super::theme::W_PAGE`] wide.
+pub fn page_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let avail = ui.available_rect_before_wrap();
+    let width = avail.width().min(super::theme::W_PAGE);
+    let left = avail.left() + ((avail.width() - width) * 0.5).floor().max(0.0);
+    let column = Rect::from_min_size(Pos2::new(left, avail.top()), Vec2::new(width, avail.height()));
+    let builder = egui::UiBuilder::new().max_rect(column).layout(egui::Layout::top_down(egui::Align::Min));
+    ui.scope_builder(builder, |ui| {
+        ui.set_width(width);
+        add(ui)
+    })
+    .inner
+}
+
+/// Title of a page with a one-line subtitle ("" for none).
+pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    ui.add_space(theme::SP_SM);
+    ui.label(theme::semibold(title).size(18.0).color(theme::ink_primary(dark)));
+    if !subtitle.is_empty() {
+        ui.label(egui::RichText::new(subtitle).size(12.5).color(theme::ink_muted(dark)));
+    }
+    ui.add_space(theme::SP_MD);
+}
+
+/// One row of a form: label, field and unit in fixed columns ("" for no unit). The field closure gets
+/// a ui of the field column's width; narrow panels put the label on a line of its own.
+pub fn form_row<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    tip: &str,
+    unit: &str,
+    add_field: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let narrow = ui.available_width() < theme::W_FORM_LABEL + theme::W_FORM_FIELD + 48.0;
+    let row_h = theme::ctl_h();
+    let add_label = |ui: &mut egui::Ui| {
+        let resp = ui.add(egui::Label::new(label).truncate());
+        if !tip.is_empty() {
+            resp.on_hover_text(tip);
+        }
+    };
+    if narrow {
+        add_label(ui);
+    }
+    ui.horizontal(|ui| {
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        if !narrow {
+            ui.allocate_ui_with_layout(Vec2::new(theme::W_FORM_LABEL, row_h), left, |ui| {
+                ui.set_min_width(theme::W_FORM_LABEL);
+                add_label(ui);
+            });
+        }
+        let reserve = if unit.is_empty() { 0.0 } else { 44.0 };
+        let width = theme::W_FORM_FIELD.min((ui.available_width() - reserve).max(60.0));
+        let inner = ui
+            .allocate_ui_with_layout(Vec2::new(width, row_h), left, |ui| {
+                ui.set_width(width);
+                let spacing = ui.spacing_mut();
+                spacing.interact_size.x = width;
+                spacing.text_edit_width = width;
+                spacing.combo_width = width;
+                add_field(ui)
+            })
+            .inner;
+        if !unit.is_empty() {
+            ui.label(egui::RichText::new(unit).color(theme::ink_muted(dark)));
+        }
+        inner
+    })
+    .inner
+}
+
+fn request_flag(ctx: &egui::Context, key: &'static str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(key), true));
+    ctx.request_repaint();
+}
+
+fn take_flag(ctx: &egui::Context, key: &'static str) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(key))).unwrap_or(false)
+}
+
+/// Asks the application to open the run log.
+pub fn request_show_log(ctx: &egui::Context) {
+    request_flag(ctx, "omp_request_show_log");
+}
+
+/// Whether the run log was asked for since the last call.
+pub fn take_show_log_request(ctx: &egui::Context) -> bool {
+    take_flag(ctx, "omp_request_show_log")
+}
+
+/// Asks the application to run the study (the button of an empty state).
+pub fn request_run(ctx: &egui::Context) {
+    request_flag(ctx, "omp_request_run");
+}
+
+/// Whether a run was asked for since the last call.
+pub fn take_run_request(ctx: &egui::Context) -> bool {
+    take_flag(ctx, "omp_request_run")
+}
+
+/// Panel of a failed case: what failed, the solver's message and "Show log" (true when clicked).
+pub fn error_state(ui: &mut egui::Ui, headline: &str, error: &str) -> bool {
+    use super::theme;
+    let dark = ui.visuals().dark_mode;
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(28.0);
+        icons::show(ui, ui::ERROR, 32.0, theme::error(dark));
+        ui.add_space(8.0);
+        ui.label(theme::semibold(headline).size(14.0).color(theme::ink_primary(dark)));
+        if !error.is_empty() {
+            ui.add_space(4.0);
+            ui.scope(|ui| {
+                ui.set_max_width(ui.available_width().min(560.0));
+                let text = egui::RichText::new(error).size(12.5).color(theme::ink_secondary(dark));
+                ui.add(egui::Label::new(text).wrap().selectable(true));
+            });
+        }
+        ui.add_space(12.0);
+        if ui.add(egui::Button::new("Show log").min_size(Vec2::new(110.0, theme::ctl_h() + 4.0))).clicked() {
+            clicked = true;
+        }
+    });
+    clicked
+}
+
+/// The "Log X" / "Log Y" pill of a chart card header (`axis` is "X" or "Y").
+pub fn log_chip(ui: &mut egui::Ui, on: &mut bool, axis: &str) -> egui::Response {
+    toggle_chip(ui, on, &format!("Log {axis}"), &format!("Logarithmic {axis} axis"))
+}
+
+/// Name field of a row. Returns the new (trimmed) name on Enter or blur when it differs from
+/// `current`; Esc restores `current` and returns None.
+pub fn rename_field(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    buf: &mut String,
+    current: &str,
+    width: f32,
+) -> (egui::Response, Option<String>) {
+    let editing_id = id.with("editing");
+    let editing = ui.ctx().data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
+    if !editing && !ui.memory(|m| m.has_focus(id)) && buf != current {
+        current.clone_into(buf);
+    }
+    let resp = ui.add(egui::TextEdit::singleline(buf).id(id).desired_width(width));
+    let mut renamed = None;
+    if resp.has_focus() {
+        ui.ctx().data_mut(|d| d.insert_temp(editing_id, true));
+    } else if editing || resp.lost_focus() {
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(editing_id));
+        let name = buf.trim();
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || name.is_empty() {
+            current.clone_into(buf);
+        } else if name != current {
+            renamed = Some(name.to_string());
+        }
+    }
+    (resp, renamed)
+}
+
+/// What a navigation hint describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavMode {
+    /// 3D result scenes
+    Results,
+    /// geometry, interface and mesh views
+    Geometry,
+    /// the CAD editor
+    Cad,
+}
+
+/// The one navigation hint text of each kind of view.
+pub fn nav_hint(mode: NavMode) -> &'static str {
+    match mode {
+        NavMode::Results | NavMode::Geometry => {
+            "Drag: orbit · Right- or Shift-drag: pan · Wheel: zoom · Double-click: fit"
+        }
+        NavMode::Cad => "Middle-drag: orbit · Right-drag: pan · Wheel: zoom",
+    }
+}
+
+// ------------------------------------------------------------------------ chart export
+
+/// One curve of a chart, as written to CSV.
+pub struct ChartSeries {
+    pub name: String,
+    pub unit: String,
+    pub pts: std::sync::Arc<Vec<[f64; 2]>>,
+}
+
+fn csv_cell(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.into() }
+}
+
+fn csv_head(name: &str, unit: &str) -> String {
+    csv_cell(&if unit.is_empty() { name.to_string() } else { format!("{name} [{unit}]") })
+}
+
+/// CSV of the curves: one shared x column when they all have the same abscissae, else an x and a y
+/// column per curve.
+fn chart_csv(x: (&str, &str), series: &[ChartSeries]) -> String {
+    let shared = series.windows(2).all(|w| {
+        w[0].pts.len() == w[1].pts.len() && w[0].pts.iter().zip(w[1].pts.iter()).all(|(a, b)| a[0] == b[0])
+    });
+    let x_head = csv_head(x.0, x.1);
+    let mut head = vec![];
+    if shared {
+        head.push(x_head.clone());
+    }
+    for s in series {
+        if !shared {
+            head.push(x_head.clone());
+        }
+        head.push(csv_head(&s.name, &s.unit));
+    }
+    let mut out = head.join(",");
+    out.push('\n');
+    let rows = series.iter().map(|s| s.pts.len()).max().unwrap_or(0);
+    for i in 0..rows {
+        let mut row = vec![];
+        if shared {
+            row.push(series[0].pts[i][0].to_string());
+        }
+        for s in series {
+            let p = s.pts.get(i);
+            if !shared {
+                row.push(p.map(|p| p[0].to_string()).unwrap_or_default());
+            }
+            row.push(p.map(|p| p[1].to_string()).unwrap_or_default());
+        }
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// A chart image waiting for the menu that asked for it to close.
+#[derive(Clone)]
+struct ChartImage {
+    viewport: egui::ViewportId,
+    rect: Rect,
+    path: PathBuf,
+    frame: u64,
+}
+
+fn chart_image_id() -> egui::Id {
+    egui::Id::unique("omp_chart_image")
+}
+
+fn current_card_id() -> egui::Id {
+    egui::Id::unique("omp_chart_card_rect")
+}
+
+/// Makes the previous frame's rectangle of the card about to be drawn the one [`chart_menu`] saves;
+/// returns where to store this frame's.
+fn card_rect_slot(ui: &egui::Ui) -> egui::Id {
+    let id = ui.next_auto_id().with("card_rect");
+    if let Some(rect) = ui.ctx().data(|d| d.get_temp::<Rect>(id)) {
+        ui.ctx().data_mut(|d| d.insert_temp(current_card_id(), rect));
+    }
+    id
+}
+
+/// Takes the screenshot asked for by a chart menu and saves the chart's rectangle; call once per frame.
+pub fn poll_chart_image(ctx: &egui::Context) {
+    let Some(shot) = ctx.data(|d| d.get_temp::<ChartImage>(chart_image_id())) else { return };
+    if shot.viewport != ctx.viewport_id() {
+        return;
+    }
+    // two frames later, so that the menu is no longer on screen
+    if ctx.cumulative_frame_nr() < shot.frame + 2 {
+        ctx.request_repaint();
+        return;
+    }
+    ctx.data_mut(|d| d.remove::<ChartImage>(chart_image_id()));
+    let ppp = ctx.pixels_per_point();
+    let reply = ctx.clone();
+    ctx.request_screenshot(move |img| {
+        let [w, h] = img.size;
+        let px = |v: f32, max: usize| ((v * ppp).round().max(0.0) as usize).min(max);
+        let (x0, x1) = (px(shot.rect.left(), w), px(shot.rect.right(), w));
+        let (y0, y1) = (px(shot.rect.top(), h), px(shot.rect.bottom(), h));
+        let mut bytes = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            bytes.extend(img.pixels[y * w + x0..y * w + x1].iter().flat_map(|c| c.to_array()));
+        }
+        let buf = image::RgbaImage::from_raw((x1 - x0) as u32, (y1 - y0) as u32, bytes).filter(|_| x1 > x0 && y1 > y0);
+        let msg = match buf.map(|b| b.save(&shot.path)) {
+            Some(Ok(())) => (false, format!("Saved chart image to {}", shot.path.display())),
+            Some(Err(e)) => (true, format!("Could not save {}: {e}", shot.path.display())),
+            None => (true, "The chart was not visible, no image saved".to_string()),
+        };
+        reply.data_mut(|m| m.insert_temp(egui::Id::unique("omp_shot_msg"), msg));
+        reply.request_repaint();
+    });
+}
+
+fn report_file_error(ctx: &egui::Context, path: &std::path::Path, result: std::io::Result<()>) {
+    let msg = match result {
+        Ok(()) => (false, format!("Saved {}", path.display())),
+        Err(e) => (true, format!("Could not save {}: {e}", path.display())),
+    };
+    ctx.data_mut(|m| m.insert_temp(egui::Id::unique("omp_shot_msg"), msg));
+}
+
+fn file_stem(title: &str) -> String {
+    let s: String = title.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    if s.is_empty() { "chart".into() } else { s }
+}
+
+fn chart_menu_at(
+    ui: &mut egui::Ui,
+    card: Rect,
+    title: &str,
+    x: (&str, &str),
+    series: impl FnOnce() -> Vec<ChartSeries>,
+) {
+    poll_chart_image(ui.ctx());
+    let button = egui::Button::new(icons::atom_sized(ui::MORE, 13.0))
+        .frame_when_inactive(false)
+        .min_size(Vec2::new(20.0, 18.0));
+    let (resp, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        if ui.button("Export CSV…").clicked() {
+            if let Some(path) = save_dialog("CSV", &["csv"], format!("{}.csv", file_stem(title))) {
+                let result = std::fs::write(&path, chart_csv(x, &series()));
+                report_file_error(ui.ctx(), &path, result);
+            }
+            ui.close();
+        } else if ui.button("Copy CSV").clicked() {
+            ui.ctx().copy_text(chart_csv(x, &series()));
+            ui.close();
+        } else if ui.button("Save image…").clicked() {
+            if let Some(path) = save_dialog("PNG image", &["png"], format!("{}.png", file_stem(title))) {
+                let ctx = ui.ctx().clone();
+                let shot = ChartImage {
+                    viewport: ctx.viewport_id(),
+                    rect: card,
+                    path,
+                    frame: ctx.cumulative_frame_nr(),
+                };
+                ctx.data_mut(|d| d.insert_temp(chart_image_id(), shot));
+                ctx.request_repaint();
+            }
+            ui.close();
+        }
+    });
+    resp.on_hover_text("Export this chart");
+}
+
+/// The "⋯" menu of a chart card header: export CSV, copy CSV, save image. `series` runs only when a
+/// CSV item is clicked. The image is the card (else the area of `ui`).
+pub fn chart_menu(ui: &mut egui::Ui, title: &str, x: (&str, &str), series: impl FnOnce() -> Vec<ChartSeries>) {
+    let card = ui.ctx().data(|d| d.get_temp::<Rect>(current_card_id())).filter(|r| r.contains(ui.max_rect().min));
+    let card = card.unwrap_or_else(|| ui.max_rect());
+    chart_menu_at(ui, card, title, x, series);
+}
+
+/// [`chart_menu`] for a plot without a card: centered in the strip below the plot.
+fn plot_menu(
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    frame: Rect,
+    title: &str,
+    x: (&str, &str),
+    series: impl FnOnce() -> Vec<ChartSeries>,
+) {
+    let slot = Rect::from_center_size(Pos2::new(frame.center().x, frame.bottom() + CHIP_STRIP), Vec2::new(24.0, 18.0));
+    let area = Rect::from_min_max(frame.min - Vec2::new(36.0, 0.0), Pos2::new(frame.right(), slot.bottom()));
+    let builder = egui::UiBuilder::new().id_salt(resp.id.with("chart_menu")).max_rect(slot);
+    let mut child = ui.new_child(builder);
+    chart_menu_at(&mut child, area, title, x, series);
+}
 
 /// Pan / zoom camera over canvas units.
 pub struct Cam {
     pub pan: Vec2,
     pub zoom: f32,
     pub fitted: bool,
+    /// View size of the last fit, until the user pans or zooms.
+    fit_size: Option<Vec2>,
 }
 
 impl Default for Cam {
     fn default() -> Self {
-        Cam { pan: Vec2::ZERO, zoom: 1.0, fitted: false }
+        Cam { pan: Vec2::ZERO, zoom: 1.0, fitted: false, fit_size: None }
     }
 }
 
 impl Cam {
     /// Fits the box `lo`..`hi` (leaving `margin_r` pixels on the right for a legend) on the first
-    /// call after `fitted` was cleared, then applies drag panning and scroll / pinch zooming.
+    /// call after `fitted` was cleared and when the view changes size before the user moved it, then
+    /// applies drag panning and scroll / pinch zooming.
     pub fn handle(&mut self, ui: &egui::Ui, resp: &egui::Response, lo: [f32; 2], hi: [f32; 2], margin_r: f32) {
         let rect = resp.rect;
-        if !self.fitted {
+        if !self.fitted || self.fit_size.is_some_and(|s| (s - rect.size()).abs().max_elem() > 0.5) {
             let (a, b) = (Pos2::new(lo[0], lo[1]), Pos2::new(hi[0], hi[1]));
             let sz = (b - a).max(Vec2::splat(10.0));
             let free = Vec2::new((rect.width() - margin_r).max(100.0), rect.height() - 30.0);
@@ -48,9 +564,11 @@ impl Cam {
             self.pan =
                 Vec2::new(free.x * 0.5, rect.height() * 0.5 + 10.0) - (a.to_vec2() + b.to_vec2()) * 0.5 * self.zoom;
             self.fitted = true;
+            self.fit_size = Some(rect.size());
         }
         if resp.dragged() {
             self.pan += resp.drag_delta();
+            self.fit_size = None;
         }
         if resp.hovered() {
             let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
@@ -61,6 +579,7 @@ impl Cam {
                 let before = (p - rect.min - self.pan) / self.zoom;
                 self.zoom = (self.zoom * z).clamp(0.05, 40.0);
                 self.pan = p - rect.min - before * self.zoom;
+                self.fit_size = None;
             }
         }
         if resp.double_clicked() {
@@ -284,13 +803,52 @@ pub fn transport_button(
 /// True when Spacebar was pressed (without modifiers) to toggle playback in a result viewer,
 /// ignoring presses while typing, while a widget holds keyboard focus, or while a popup is open.
 pub fn playback_space_pressed(ui: &egui::Ui) -> bool {
+    transport_keys_free(ui) && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+}
+
+/// Whether player keys may act: no widget has focus, no popup or sheet is open.
+fn transport_keys_free(ui: &egui::Ui) -> bool {
     let ctx = ui.ctx();
     ui.is_enabled()
         && !ctx.egui_wants_keyboard_input()
         && ctx.memory(|m| m.focused().is_none())
         && !egui::Popup::is_any_open(ctx)
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        && !super::detach::blocks_shortcuts(ctx)
 }
+
+/// Frame keys of a player: Left / Right step one frame, Home / End jump to the ends. True when
+/// `frame` changed (the caller then stops its playback).
+pub fn transport_keys(ui: &egui::Ui, frame: &mut usize, n_frames: usize) -> bool {
+    if n_frames < 2 || !transport_keys_free(ui) {
+        return false;
+    }
+    let last = n_frames - 1;
+    let key = |k| ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+    let mut f = (*frame).min(last);
+    if key(egui::Key::ArrowLeft) {
+        f = f.saturating_sub(1);
+    }
+    if key(egui::Key::ArrowRight) {
+        f = (f + 1).min(last);
+    }
+    if key(egui::Key::Home) {
+        f = 0;
+    }
+    if key(egui::Key::End) {
+        f = last;
+    }
+    let changed = f != *frame;
+    *frame = f;
+    changed
+}
+
+/// Tooltips of the transport buttons, shared by every player.
+pub const TIP_FIRST: &str = "First frame (Home)";
+pub const TIP_PREVIOUS: &str = "Previous frame (Left)";
+pub const TIP_PLAY: &str = "Play (Space)";
+pub const TIP_PAUSE: &str = "Pause (Space)";
+pub const TIP_NEXT: &str = "Next frame (Right)";
+pub const TIP_SCRUB: &str = "Drag to choose the frame (Left / Right, Home / End)";
 
 /// Tooltip box at the pointer, clamped to all four edges of `rect`.
 pub fn tip(painter: &egui::Painter, rect: Rect, p: Pos2, text: &str, dark: bool) {
@@ -339,7 +897,7 @@ pub struct ColorScaleCfg {
 impl Default for ColorScaleCfg {
     fn default() -> Self {
         ColorScaleCfg {
-            cmap: wbm::render::Colormap::Turbo,
+            cmap: wbm::render::Colormap::Viridis,
             global_range: false,
             log_scale: false,
             manual: false,
@@ -962,22 +1520,33 @@ pub fn nice_length(v: f64) -> f64 {
     }
 }
 
-/// Label of a plot axis tick at `v` on a grid of spacing `step`: [`fmt2`], using compact scientific
-/// notation for small-signal grids (`step < 0.01`, `|v| < 0.01`) so plots never print `0.000000125`,
-/// while keeping extra decimals when zoomed into a larger value so neighboring ticks stay distinct.
+/// Label of a plot axis tick at `v` on a grid of spacing `step`, with as many decimals as the step
+/// needs so that neighboring ticks always differ; compact scientific notation for small signals (no
+/// `0.000000125`) and from 1e5.
 pub fn fmt_tick(v: f64, step: f64) -> String {
-    if !(step > 0.0) || step >= 0.01 || !v.is_finite() || v == 0.0 {
+    if !(step > 0.0) || !step.is_finite() || !v.is_finite() || v == 0.0 {
         return fmt2(v);
     }
-    if v.abs() < 0.01 {
-        let mdec = (v.abs().log10().floor() - step.log10().floor()).max(2.0).clamp(2.0, 6.0) as usize;
-        let s = format!("{v:.mdec$e}");
+    if v.abs() < step * 1e-6 {
+        return "0".into();
+    }
+    let small = v.abs() < 0.01 && step < 0.01;
+    if small || v.abs() >= 1e5 {
+        let lo = if small { 2.0 } else { 0.0 };
+        let digits = (v.abs().log10().floor() - step.log10().floor()).clamp(lo, 9.0) as usize;
+        let s = format!("{v:.digits$e}");
         return match s.split_once('e') {
             Some((m, e)) => format!("{}e{e}", trim_zeros(m)),
             None => s,
         };
     }
-    let dec = (-step.log10()).ceil().clamp(2.0, 9.0) as usize;
+    // the fewest decimals that write the step itself exactly (0.25 needs two, 0.5 one)
+    let dec = (0..15)
+        .find(|&d| {
+            let scaled = step * 10f64.powi(d);
+            scaled >= 0.5 && (scaled - scaled.round()).abs() < 1e-6 * scaled
+        })
+        .unwrap_or(15) as usize;
     trim_zeros(&format!("{v:.dec$}"))
 }
 
@@ -1078,10 +1647,67 @@ pub fn quiet(plot: Plot<'_>) -> Plot<'_> {
 /// mark a position (pointer line, "now" cursor) must be painted ([`Hover::paint`], [`now_line`]),
 /// never added as `VLine`s inside the plot closure.
 pub fn plot<'a>(salt: impl egui::AsIdSalt) -> Plot<'a> {
-    // tick labels follow the number policy; plots with their own axis formatter replace these
+    // every mark of the 1-2-5 spacer is labelled (an axis formatter or spacer set later replaces these);
+    // the empty x axis label keeps a strip below the ticks for the unit chips of [`axis_chips`]
+    let x = AxisHints::new_x()
+        .label(" ")
+        .label_spacing(egui::Rangef::new(36.0, 37.0))
+        .formatter(|m, _| fmt_tick(m.value, m.step_size));
+    let y = AxisHints::new_y()
+        .label_spacing(egui::Rangef::new(14.0, 15.0))
+        .formatter(|m, _| fmt_tick(m.value, m.step_size));
     calm(quiet(Plot::new(salt)))
-        .x_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
-        .y_axis_formatter(|m, _| fmt_tick(m.value, m.step_size))
+        // weak grid, the same in both themes
+        .grid_color(Color32::from_rgba_unmultiplied(128, 128, 128, 40))
+        .grid_spacing(egui::Rangef::new(GRID_MIN_PX, GRID_MIN_PX + 1.0))
+        .custom_x_axes(vec![x])
+        .custom_y_axes(vec![y])
+        .x_grid_spacer(|input| tick_marks(input, 64.0))
+        .y_grid_spacer(|input| tick_marks(input, 32.0))
+}
+
+/// Grid spacing given to egui_plot, which scales [`GridInput::base_step_size`] with it.
+const GRID_MIN_PX: f32 = 12.0;
+
+/// The smallest of 1, 2, 5 times a power of ten that is not below `raw` (> 0).
+fn nice_step_above(raw: f64) -> f64 {
+    let p = 10f64.powf(raw.log10().floor());
+    let m = raw / p;
+    p * [1.0, 2.0, 5.0].into_iter().find(|&n| m <= n * (1.0 + 1e-9)).unwrap_or(10.0)
+}
+
+/// Multiples of `step` within `lo..=hi`, as the first and last factor.
+fn multiples(lo: f64, hi: f64, step: f64) -> (i64, i64) {
+    ((lo / step - 1e-6).ceil() as i64, (hi / step + 1e-6).floor() as i64)
+}
+
+/// Tick step of an axis showing `lo..hi` with room for `intervals` (2 to 6) label spacings: 1, 2 or 5
+/// times a power of ten that gives 3 to 7 ticks. None for an empty or non-finite range.
+fn tick_step(lo: f64, hi: f64, intervals: usize) -> Option<f64> {
+    let range = hi - lo;
+    if !(range > 0.0 && range.is_finite()) || range < 1e-12 * lo.abs().max(hi.abs()) {
+        return None;
+    }
+    let mut step = nice_step_above(range / intervals.clamp(2, 6) as f64);
+    for _ in 0..3 {
+        let (a, b) = multiples(lo, hi, step);
+        if b - a >= 2 {
+            break;
+        }
+        step = nice_step_above(step * 0.39);
+    }
+    Some(step)
+}
+
+/// Grid marks of a linear axis whose labels want `label_px` of room each. All marks have the same
+/// step size, so all are labelled with the same strength.
+fn tick_marks(input: GridInput, label_px: f64) -> Vec<GridMark> {
+    let (lo, hi) = input.bounds;
+    let px = (hi - lo) / input.base_step_size * f64::from(GRID_MIN_PX);
+    let intervals = if px.is_finite() { (px / label_px).clamp(2.0, 6.0) as usize } else { 2 };
+    let Some(step) = tick_step(lo, hi, intervals) else { return vec![] };
+    let (a, b) = multiples(lo, hi, step);
+    (a..=b).map(|k| GridMark { value: k as f64 * step, step_size: step }).collect()
 }
 
 /// Only the interaction settings of [`plot`] (no scroll panning, no scroll/pinch axis zooming, no
@@ -1133,19 +1759,236 @@ pub fn set_legend_on(ctx: &egui::Context, on: bool) {
     edit_prefs(ctx, |p| p.0 = on);
 }
 
-/// Adds the legend to `plot` unless it is switched off ([`legend_checkbox`], right-click menu).
-pub fn with_legend<'a>(ui: &egui::Ui, plot: Plot<'a>) -> Plot<'a> {
-    if legend_on(ui.ctx()) { plot.legend(Legend::default()) } else { plot }
+/// What the last frame of a plot showed, to place its legend: named curves, how many of their
+/// samples lie near each corner (in the order of [`LEGEND_CORNERS`]), the keys and the plot size.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LegendData {
+    curves: u32,
+    near: [u32; 4],
+    keys: Vec<LegendKey>,
+    /// width and height of the plot area [pt], the height including the rows of keys below it
+    size: [f32; 2],
+    /// rows of keys below the plot (0: legend box inside it)
+    rows: usize,
 }
 
-/// The "legend" check box for the toolbar of a plot view.
+/// One entry of the key strip.
+#[derive(Clone, Debug, PartialEq)]
+struct LegendKey {
+    name: String,
+    color: Color32,
+    /// added by [`Hover::line`], so a click can hide it
+    toggles: bool,
+}
+
+/// Row height of the keys below a plot.
+const KEY_ROW: f32 = 16.0;
+/// Longest key name shown before it is cut off (the full name is in the hover text).
+const KEY_MAX_TEXT: f32 = 170.0;
+
+/// Whether a legend box of `n` entries with names up to `text_w` wide would hide too much of a plot
+/// of `size`; `below` keeps a legend that is already below from flipping at the limit.
+fn needs_key_strip(n: usize, text_w: f32, size: [f32; 2], below: bool) -> bool {
+    let [w, h] = size;
+    if n < 2 || !(w > 0.0 && h > 0.0) {
+        return false;
+    }
+    let area = (text_w + 34.0) * (n as f32 * 18.0 + 10.0);
+    let limit = if below { 0.22 } else { 0.25 };
+    area > limit * w * h || (n > 4 && (h < 280.0 || w < 480.0))
+}
+
+/// Row and x offset of each key of the given text widths, wrapped into `width`.
+fn wrap_keys(text_w: &[f32], width: f32) -> Vec<(usize, f32)> {
+    let (mut row, mut x) = (0, 0.0);
+    text_w
+        .iter()
+        .map(|w| {
+            let w = w.min(KEY_MAX_TEXT) + 22.0;
+            if x > 0.0 && x + w > width {
+                row += 1;
+                x = 0.0;
+            }
+            let at = (row, x);
+            x += w;
+            at
+        })
+        .collect()
+}
+
+fn key_widths(ui: &egui::Ui, keys: &[LegendKey]) -> Vec<f32> {
+    let font = FontId::proportional(super::theme::FONT_MIN);
+    keys.iter()
+        .map(|k| ui.painter().layout_no_wrap(k.name.clone(), font.clone(), Color32::WHITE).size().x)
+        .collect()
+}
+
+/// Rows of keys a plot needs below it, 0 for a legend box inside.
+fn key_rows(ui: &egui::Ui, data: &LegendData) -> usize {
+    let widths = key_widths(ui, &data.keys);
+    let widest = widths.iter().copied().fold(0.0, f32::max);
+    if !needs_key_strip(data.keys.len(), widest, data.size, data.rows > 0) {
+        return 0;
+    }
+    let rows = wrap_keys(&widths, data.size[0]).last().map_or(1, |k| k.0 + 1);
+    // the strip takes at most about 30 % of a low plot
+    rows.min(((data.size[1] * 0.3 / KEY_ROW) as usize).clamp(1, 3))
+}
+
+fn hidden_keys_id(key: egui::Id) -> egui::Id {
+    key.with("hidden")
+}
+
+/// Draws the keys below the plot area `frame`; a click hides or shows a curve.
+fn paint_keys(ui: &egui::Ui, frame: Rect, key: egui::Id, rows: usize, keys: &[LegendKey]) {
+    let dark = ui.visuals().dark_mode;
+    let mut hidden: Vec<String> = ui.ctx().data(|d| d.get_temp(hidden_keys_id(key))).unwrap_or_default();
+    let widths = key_widths(ui, keys);
+    let mut at = wrap_keys(&widths, frame.width());
+    let overflow = at.last().is_some_and(|k| k.0 >= rows);
+    if overflow {
+        // room for "+N more" at the end of the last row
+        at = wrap_keys(&widths, (frame.width() - 64.0).max(40.0));
+    }
+    let top = frame.bottom() + CHIP_STRIP + 16.0;
+    let shown = at.iter().take_while(|k| k.0 < rows).count();
+    let mut end = frame.left();
+    for (i, (entry, (row, x))) in keys.iter().zip(&at).take(shown).enumerate() {
+        let w = widths[i].min(KEY_MAX_TEXT) + 22.0;
+        let rect = Rect::from_min_size(
+            Pos2::new(frame.left() + x, top + *row as f32 * KEY_ROW),
+            Vec2::new(w, KEY_ROW),
+        );
+        end = rect.right();
+        let off = hidden.contains(&entry.name);
+        let sense = if entry.toggles { egui::Sense::click() } else { egui::Sense::hover() };
+        let resp = ui.interact(rect, key.with(("key", i)), sense).on_hover_text(&entry.name);
+        if resp.clicked() {
+            if off {
+                hidden.retain(|n| *n != entry.name);
+            } else {
+                hidden.push(entry.name.clone());
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(hidden_keys_id(key), hidden.clone()));
+            ui.ctx().request_repaint();
+        }
+        let ink = if off { super::theme::ink_muted(dark) } else { super::theme::ink_primary(dark) };
+        let mut job = egui::text::LayoutJob::single_section(
+            entry.name.clone(),
+            egui::TextFormat { font_id: FontId::proportional(super::theme::FONT_MIN), color: ink, ..Default::default() },
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(KEY_MAX_TEXT);
+        let text = ui.painter().layout_job(job);
+        let dot = Pos2::new(rect.left() + 6.0, rect.center().y);
+        let color = super::theme::adapt_for_theme(entry.color, dark);
+        if off {
+            ui.painter().circle_stroke(dot, 3.5, Stroke::new(1.0, color));
+        } else {
+            ui.painter().circle_filled(dot, 3.5, color);
+        }
+        ui.painter().galley(Pos2::new(rect.left() + 13.0, rect.center().y - text.size().y * 0.5), text, ink);
+    }
+    if shown < keys.len() {
+        let rect = Rect::from_min_size(
+            Pos2::new(end, top + rows.saturating_sub(1) as f32 * KEY_ROW),
+            Vec2::new(60.0, KEY_ROW),
+        );
+        ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            format!("+{} more", keys.len() - shown),
+            FontId::proportional(super::theme::FONT_MIN),
+            super::theme::ink_muted(dark),
+        );
+        let rest: Vec<&str> = keys[shown..].iter().map(|k| k.name.as_str()).collect();
+        ui.interact(rect, key.with("more_keys"), egui::Sense::hover()).on_hover_text(rest.join("\n"));
+    }
+}
+
+/// Corners a legend may take, preferred first.
+const LEGEND_CORNERS: [Corner; 4] = [Corner::RightTop, Corner::LeftTop, Corner::RightBottom, Corner::LeftBottom];
+
+/// The corner with the fewest samples (the first of equals).
+fn legend_corner(near: [u32; 4]) -> Corner {
+    let mut best = 0;
+    for i in 1..4 {
+        if near[i] < near[best] {
+            best = i;
+        }
+    }
+    LEGEND_CORNERS[best]
+}
+
+/// Adds the samples of a curve to the corner counts; `bounds` is (min, max) of the shown plot.
+fn count_near(near: &mut [u32; 4], pts: &[[f64; 2]], min: [f64; 2], max: [f64; 2]) {
+    let (w, h) = (max[0] - min[0], max[1] - min[1]);
+    if !(w > 0.0 && h > 0.0) || pts.is_empty() {
+        return;
+    }
+    let mut add = |x: f64, y: f64| {
+        let (u, v) = ((x - min[0]) / w, (y - min[1]) / h);
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return;
+        }
+        let (left, right) = (u < 0.4, u > 0.6);
+        let (bottom, top) = (v < 0.4, v > 0.6);
+        for (i, hit) in [right && top, left && top, right && bottom, left && bottom].into_iter().enumerate() {
+            near[i] += u32::from(hit);
+        }
+    };
+    if pts.len() < 64 {
+        // few points: sample along the segments, which may cross a corner between them
+        for s in pts.windows(2) {
+            for k in 0..16 {
+                let t = f64::from(k) / 16.0;
+                add(s[0][0] + (s[1][0] - s[0][0]) * t, s[0][1] + (s[1][1] - s[0][1]) * t);
+            }
+        }
+    } else {
+        for p in pts.iter().step_by((pts.len() / 512).max(1)) {
+            add(p[0], p[1]);
+        }
+    }
+}
+
+fn pending_legend_id() -> egui::Id {
+    egui::Id::unique("omp_pending_legend")
+}
+
+/// For a plot that takes no legend: keeps its curves from being counted for an earlier plot.
+fn no_legend(ui: &egui::Ui) {
+    no_legend_pending(ui.ctx());
+}
+
+fn no_legend_pending(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(egui::Id, usize)>(pending_legend_id()));
+}
+
+/// Adds the legend to `plot` unless it is switched off ([`legend_checkbox`], right-click menu), none
+/// for a single curve. It is a semi opaque box in the corner with the least data of the previous
+/// frame, or, when that box would cover too much, a row of keys below the plot (painted by
+/// [`Hover::paint`]).
+pub fn with_legend<'a>(ui: &egui::Ui, plot: Plot<'a>) -> Plot<'a> {
+    let key = ui.next_auto_id().with("legend");
+    let data = ui.ctx().data(|d| d.get_temp::<LegendData>(key)).unwrap_or_default();
+    let shown = legend_on(ui.ctx()) && data.curves != 1;
+    let rows = if shown { key_rows(ui, &data) } else { 0 };
+    ui.ctx().data_mut(|d| d.insert_temp(pending_legend_id(), (key, rows)));
+    if !shown {
+        plot
+    } else if rows == 0 {
+        plot.legend(Legend::default().position(legend_corner(data.near)).background_alpha(0.75))
+    } else {
+        // blank lines of the axis label reserve the room of the keys
+        let room = format!("{} ", "\n".repeat(rows));
+        plot.x_axis_label(egui::RichText::new(room).size(super::theme::FONT_MIN))
+    }
+}
+
+/// The "Legend" chip for the toolbar of a plot view.
 pub fn legend_checkbox(ui: &mut egui::Ui) {
     let mut on = legend_on(ui.ctx());
-    if ui
-        .checkbox(&mut on, "legend")
-        .on_hover_text("Show / hide the legend of the plots (also: right-click a plot)")
-        .changed()
-    {
+    if toggle_chip(ui, &mut on, "Legend", "Show / hide the legend of the plots (also: right-click a plot)").changed() {
         set_legend_on(ui.ctx(), on);
     }
 }
@@ -1387,6 +2230,9 @@ fn unit_rows(ui: &mut egui::Ui, sel: &UnitSel) {
     }
 }
 
+/// Distance of the center of the unit chips below the plot area.
+const CHIP_STRIP: f32 = 24.0;
+
 /// Axis labels of a plot as clickable chips plus the plot's right-click menu. Call right after
 /// `show`, with the plot's `resp.response` and `resp.transform`. `x` / `y` are `(quantity name, native
 /// unit of the data)`; the chip shows the unit the data are currently displayed in ([`UnitSel`]) and a
@@ -1410,14 +2256,15 @@ pub fn axis_chips(
         let sel = UnitSel::get(&ctx, native);
         let text = axis_text(name, &sel.shown);
         let editable = !omp::units::alternatives(native).is_empty();
-        let painter = ui.painter_at(frame.expand(2.0));
+        let painter = ui.painter().clone();
         let g = painter.layout_no_wrap(text, FontId::proportional(super::theme::FONT_MIN), tc);
         let size = g.size() + Vec2::new(if editable { 22.0 } else { 10.0 }, 4.0);
-        // X chip at bottom-right; Y chip at top-left (avoids colliding with curves near y = 0 or the X chip).
+        // both chips in the strip below the tick labels, so they cover neither data nor ticks
+        let top = frame.bottom() + CHIP_STRIP - size.y * 0.5;
         let pos = if bottom_right {
-            Pos2::new((frame.right() - size.x - 4.0).max(frame.left() + 4.0), frame.bottom() - size.y - 4.0)
+            Pos2::new((frame.right() - size.x).max(frame.left()), top)
         } else {
-            Pos2::new(frame.left() + 4.0, frame.top() + 4.0)
+            Pos2::new(frame.left(), top)
         };
         let r = Rect::from_min_size(pos, size);
         let id = resp.id.with(("axis_chip", which));
@@ -1546,6 +2393,11 @@ pub fn axis_input(pu: &mut PlotUi<'_>, keep0: [bool; 2]) {
 pub struct Hover {
     x: Option<f64>,
     rows: Vec<(String, Color32, f64, String)>,
+    /// legend of this plot and its rows of keys, see [`with_legend`]
+    legend: Option<(egui::Id, usize)>,
+    data: LegendData,
+    /// curves hidden by a click on their key
+    hidden: Vec<String>,
 }
 
 impl Hover {
@@ -1575,14 +2427,40 @@ impl Hover {
                 x = Some(xv);
             }
         }
-        Hover { x, rows: vec![] }
+        let legend = ctx.data(|d| d.get_temp::<(egui::Id, usize)>(pending_legend_id()));
+        no_legend_pending(&ctx);
+        let mut data = LegendData::default();
+        let mut hidden = vec![];
+        if let Some((key, rows)) = legend {
+            data.rows = rows;
+            data.size = [frame.width(), frame.height() + rows as f32 * KEY_ROW];
+            if rows > 0 {
+                hidden = ctx.data(|d| d.get_temp(hidden_keys_id(key))).unwrap_or_default();
+            }
+        }
+        Hover { x, rows: vec![], legend, data, hidden }
     }
 
     /// Marks the curve `pts` (x ascending) at the pointer and lists its value.
-    pub fn track(&mut self, _pu: &mut PlotUi<'_>, name: &str, color: Color32, unit: &str, pts: &[[f64; 2]]) {
+    pub fn track(&mut self, pu: &mut PlotUi<'_>, name: &str, color: Color32, unit: &str, pts: &[[f64; 2]]) {
+        if self.legend.is_some() && !name.is_empty() {
+            self.data.curves += 1;
+            self.data.keys.push(LegendKey { name: name.to_string(), color, toggles: false });
+            if !self.is_hidden(name) {
+                let bounds = pu.plot_bounds();
+                count_near(&mut self.data.near, pts, bounds.min(), bounds.max());
+            }
+        }
         let Some(x) = self.x else { return };
+        if self.is_hidden(name) {
+            return;
+        }
         let Some(y) = sample(pts, x) else { return };
         self.rows.push((name.to_string(), color, y, unit.to_string()));
+    }
+
+    fn is_hidden(&self, name: &str) -> bool {
+        self.hidden.iter().any(|h| h == name)
     }
 
     /// Adds the curve to the plot and tracks it.
@@ -1597,8 +2475,35 @@ impl Hover {
         pts: Vec<[f64; 2]>,
     ) {
         let name = name.into();
+        let keys = self.data.keys.len();
         self.track(pu, &name, color, unit, &pts);
-        pu.line(Line::new(name, PlotPoints::from(pts)).color(color).width(width).style(style));
+        if self.data.keys.len() > keys
+            && let Some(key) = self.data.keys.last_mut()
+        {
+            key.toggles = true;
+        }
+        if !self.is_hidden(&name) {
+            pu.line(Line::new(name, PlotPoints::from(pts)).color(color).width(width).style(style));
+        }
+    }
+
+    /// Draws the keys below the plot and remembers what the legend of the next frame needs.
+    fn finish_legend(&self, ui: &egui::Ui, frame: Rect) {
+        let Some((key, rows)) = self.legend else { return };
+        if rows > 0 {
+            paint_keys(ui, frame, key, rows, &self.data.keys);
+        }
+        let old = ui.ctx().data(|d| d.get_temp::<LegendData>(key)).unwrap_or_default();
+        if old != self.data {
+            // a change of the near counts alone moves the box only when another corner gets emptier
+            let redraw = old.keys != self.data.keys
+                || old.size != self.data.size
+                || legend_corner(old.near) != legend_corner(self.data.near);
+            ui.ctx().data_mut(|d| d.insert_temp(key, self.data.clone()));
+            if redraw {
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     /// The box with the listed values next to the vertical line.
@@ -1616,6 +2521,7 @@ impl Hover {
         show: &dyn Fn(f64) -> f64,
         show_y: &dyn Fn(f64) -> f64,
     ) {
+        self.finish_legend(ui, *tr.frame());
         let Some(x) = self.x else { return };
         let dark = ui.visuals().dark_mode;
         let (bg, tc, _) = theme(dark);
@@ -1749,11 +2655,14 @@ pub struct Qty {
     pub unit: String,
     pub primary: bool,
     pub near_zero: bool,
+    /// (component, name) of the result channel the quantity shows; None for derived quantities, which are
+    /// local to their viewer
+    pub channel: Option<(String, String)>,
 }
 
 impl Qty {
     pub fn new(key: impl Into<String>, name: impl Into<String>, unit: impl Into<String>) -> Qty {
-        Qty { key: key.into(), name: name.into(), unit: unit.into(), primary: false, near_zero: false }
+        Qty { key: key.into(), name: name.into(), unit: unit.into(), primary: false, near_zero: false, channel: None }
     }
 
     /// Marks the quantity as one of the defaults of its component.
@@ -1767,6 +2676,83 @@ impl Qty {
         self.near_zero = z;
         self
     }
+}
+
+/// Links the quantities of component `comp` to result channels, so that their checks are shared with the Plots
+/// tab: a key `ch:<index>` names a channel, any other key is looked up as a channel name of `comp`, first under
+/// its `aliases` `(key, channel name)`.
+pub fn link_channels(r: &omp::run::CaseResult, comp: &str, qs: &mut [Qty], aliases: &[(&str, &str)]) {
+    for q in qs {
+        let found = match q.key.strip_prefix("ch:").and_then(|i| i.parse::<usize>().ok()) {
+            Some(i) => r.channels.get(i),
+            None => aliases
+                .iter()
+                .filter(|(k, _)| *k == q.key)
+                .map(|(_, name)| *name)
+                .chain([q.key.as_str()])
+                .find_map(|name| r.channels.iter().find(|c| c.comp == comp && c.name == name)),
+        };
+        q.channel = found.map(|c| (c.comp.clone(), c.name.clone()));
+    }
+}
+
+/// The user's choice of result channels, one per results view, shared by the Plots tab and the viewers:
+/// what was checked or unchecked by hand, and the color slot of every checked channel. Defaults are not
+/// stored here, so opening a viewer does not change the Plots selection.
+#[derive(Default)]
+pub struct SharedSel {
+    user: BTreeMap<(String, String), bool>,
+    slots: HashMap<(String, String), usize>,
+}
+
+impl SharedSel {
+    /// Records a check (or uncheck) made by the user.
+    pub fn decide(&mut self, ch: &(String, String), on: bool) {
+        self.user.insert(ch.clone(), on);
+        if on {
+            self.slot(ch);
+        } else {
+            self.slots.remove(ch);
+        }
+    }
+
+    /// The user's choices, `(channel, checked)`.
+    pub fn choices(&self) -> impl Iterator<Item = (&(String, String), bool)> {
+        self.user.iter().map(|(k, &on)| (k, on))
+    }
+
+    /// Color slot of a checked channel, assigned on first use (lowest free slot).
+    pub fn slot(&mut self, ch: &(String, String)) -> usize {
+        if let Some(&n) = self.slots.get(ch) {
+            return n;
+        }
+        let mut n = 0;
+        while self.slots.values().any(|s| *s == n) {
+            n += 1;
+        }
+        self.slots.insert(ch.clone(), n);
+        n
+    }
+
+    /// Releases the slots of channels that are neither in `shown` nor checked by the user.
+    pub fn release_unused(&mut self, shown: &std::collections::BTreeSet<(String, String)>) {
+        let user = &self.user;
+        self.slots.retain(|k, _| shown.contains(k) || user.get(k) == Some(&true));
+    }
+}
+
+thread_local! {
+    static SHARED_SEL: std::cell::RefCell<Option<std::rc::Rc<std::cell::RefCell<SharedSel>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `sel` the store of the viewers drawn from now on (each results view passes its own).
+pub fn use_shared_sel(sel: &std::rc::Rc<std::cell::RefCell<SharedSel>>) {
+    SHARED_SEL.with(|s| *s.borrow_mut() = Some(sel.clone()));
+}
+
+fn with_shared<R>(f: impl FnOnce(&mut SharedSel) -> R) -> Option<R> {
+    SHARED_SEL.with(|s| s.borrow().as_ref().map(|sel| f(&mut sel.borrow_mut())))
 }
 
 /// The quantities checked in the nested tree of a viewer: pairs (component index, quantity key) in the
@@ -1788,6 +2774,8 @@ pub struct QSel {
     /// series slot of every checked quantity: assigned when it is checked (lowest free slot), released
     /// when it is unchecked, so the other traces keep their colors
     slots: HashMap<(usize, String), usize>,
+    /// result channel of each quantity that is one (see [`SharedSel`])
+    linked: HashMap<(usize, String), (String, String)>,
     /// text of the filter field of [`QSel::header`]: components and quantities whose names contain it
     pub filter: String,
     /// the checked-quantities plots show one plot per quantity instead of one per unit
@@ -1825,7 +2813,40 @@ impl QSel {
         self.on.iter().any(|(c, k)| *c == ci && k == key)
     }
 
+    /// Checks or unchecks a quantity on behalf of the user.
     pub fn set(&mut self, ci: usize, key: &str, on: bool) {
+        if let Some(ch) = self.linked.get(&(ci, key.to_string())) {
+            with_shared(|s| s.decide(ch, on));
+        }
+        self.set_local(ci, key, on);
+    }
+
+    /// Checks a default quantity of a viewer, unless the user has unchecked it.
+    pub fn set_default(&mut self, ci: usize, key: &str) {
+        if self.choice(ci, key) != Some(false) {
+            self.set_local(ci, key, true);
+        }
+    }
+
+    fn choice(&self, ci: usize, key: &str) -> Option<bool> {
+        let ch = self.linked.get(&(ci, key.to_string()))?;
+        with_shared(|s| s.user.get(ch).copied()).flatten()
+    }
+
+    /// Learns the channels of the quantities of `ci` and takes over what the user chose elsewhere.
+    fn link(&mut self, ci: usize, qs: &[Qty]) {
+        for q in qs {
+            let Some(ch) = &q.channel else { continue };
+            if !self.linked.contains_key(&(ci, q.key.clone())) {
+                self.linked.insert((ci, q.key.clone()), ch.clone());
+            }
+            if let Some(on) = with_shared(|s| s.user.get(ch).copied()).flatten() {
+                self.set_local(ci, &q.key, on);
+            }
+        }
+    }
+
+    fn set_local(&mut self, ci: usize, key: &str, on: bool) {
         let at = self.on.iter().position(|(c, k)| *c == ci && k == key);
         match (on, at) {
             (true, None) => self.push(ci, key.to_string()),
@@ -1839,7 +2860,8 @@ impl QSel {
 
     fn push(&mut self, ci: usize, key: String) {
         let mut n = 0;
-        while self.slots.values().any(|s| *s == n) {
+        let taken: Vec<usize> = with_shared(|s| s.slots.values().copied().collect()).unwrap_or_default();
+        while self.slots.values().any(|s| *s == n) || taken.contains(&n) {
             n += 1;
         }
         self.slots.insert((ci, key.clone()), n);
@@ -1848,7 +2870,9 @@ impl QSel {
 
     /// Series slot of a checked quantity (stable while it stays checked); 0 when it is not checked.
     pub fn slot(&self, ci: usize, key: &str) -> usize {
-        self.slots.get(&(ci, key.to_string())).copied().unwrap_or(0)
+        let id = (ci, key.to_string());
+        let shared = self.linked.get(&id).and_then(|ch| with_shared(|s| s.slots.get(ch).copied()).flatten());
+        shared.or_else(|| self.slots.get(&id).copied()).unwrap_or(0)
     }
 
     /// Trace color of a checked quantity: follows the quantity, not its position in the list.
@@ -1899,22 +2923,12 @@ impl QSel {
     /// is selected) only its quantities or all checked ones. Put it in the card header.
     pub fn plot_controls(&mut self, ui: &mut egui::Ui, sel_name: Option<&str>) {
         if let Some(n) = sel_name {
-            let mut only = self.sel_only;
-            if ui.selectable_label(!only, "All checked").clicked() {
-                only = false;
-            }
-            if ui.selectable_label(only, format!("{n} only")).clicked() {
-                only = true;
-            }
-            self.sel_only = only;
+            let only = format!("{n} only");
+            segmented(ui, &mut self.sel_only, &[(false, "All checked"), (true, only.as_str())]);
             ui.separator();
         }
-        if ui.selectable_label(!self.each, "By unit").on_hover_text("One plot per unit: quantities of the same unit share an axis").clicked() {
-            self.each = false;
-        }
-        if ui.selectable_label(self.each, "Each").on_hover_text("One plot per quantity").clicked() {
-            self.each = true;
-        }
+        // one plot per unit (quantities of the same unit share an axis), or one per quantity
+        segmented(ui, &mut self.each, &[(false, "By unit"), (true, "Each")]);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1923,6 +2937,11 @@ impl QSel {
 
     /// Unchecks every quantity while keeping component default-tracking and caches intact.
     pub fn clear_all(&mut self) {
+        for id in &self.on {
+            if let Some(ch) = self.linked.get(id) {
+                with_shared(|s| s.decide(ch, false));
+            }
+        }
         self.on.clear();
         self.slots.clear();
     }
@@ -1933,16 +2952,20 @@ impl QSel {
             return;
         }
         self.defaulted.push(ci);
+        self.link(ci, qs);
         if self.count(ci) == 0 {
-            let mut picked = 0;
-            for q in qs.iter().filter(|q| q.primary && !q.near_zero).take(2) {
-                self.push(ci, q.key.clone());
-                picked += 1;
+            // state variables (position, speed, force, ...) before derived and diagnostic quantities
+            let ranked = |keep: fn(&Qty) -> bool| -> Vec<String> {
+                let mut main: Vec<&Qty> = qs.iter().filter(|q| q.primary && keep(q)).collect();
+                main.sort_by_key(|q| super::mech_view::kind_rank(&q.name));
+                main.into_iter().take(2).map(|q| q.key.clone()).collect()
+            };
+            let mut keys = ranked(|q| !q.near_zero);
+            if keys.is_empty() {
+                keys = ranked(|_| true);
             }
-            if picked == 0 {
-                for q in qs.iter().filter(|q| q.primary).take(2) {
-                    self.push(ci, q.key.clone());
-                }
+            for key in keys {
+                self.set_default(ci, &key);
             }
         }
     }
@@ -1966,6 +2989,7 @@ impl QSel {
         qty: &dyn Fn() -> Vec<Qty>,
     ) -> bool {
         let qs = self.qty_cache.entry(ci).or_insert_with(qty).clone();
+        self.link(ci, &qs);
         let f = self.filter.trim().to_lowercase();
         let filtering = !f.is_empty();
         let title_hit = !filtering || title.to_lowercase().contains(&f);
@@ -2167,7 +3191,12 @@ pub fn trace_plots_by(
                     if reset_all {
                         p = p.reset();
                     }
-                    let resp = with_legend(ui, p).show(ui, |pu| {
+                    if ts.len() > 1 {
+                        p = with_legend(ui, p);
+                    } else {
+                        no_legend(ui);
+                    }
+                    let resp = p.show(ui, |pu| {
                         let mut hv = Hover::begin(pu, Some(axis));
                         for t in ts {
                             let col = super::theme::adapt_for_theme(t.color, dark);
@@ -2188,6 +3217,16 @@ pub fn trace_plots_by(
                     }
                     resp.inner.paint(ui, &resp.transform, x.0, &xs.shown);
                     axis_chips(ui, &resp.response, &resp.transform, Some((x.0, x.1)), Some(("", unit)));
+                    let title = ts.first().map(|t| t.label.as_str()).unwrap_or(salt);
+                    plot_menu(ui, &resp.response, *resp.transform.frame(), title, (x.0, &xs.shown), || {
+                        ts.iter()
+                            .map(|t| ChartSeries {
+                                name: t.label.clone(),
+                                unit: ys.shown.clone(),
+                                pts: std::sync::Arc::new(ys.xy(&xs, t.pts.iter().map(|p| (p[0], p[1])))),
+                            })
+                            .collect()
+                    });
                 }
             });
         }
@@ -2263,13 +3302,13 @@ pub fn static_panel(ui: &mut egui::Ui, salt: &str, cols: &[&str], rows: &[StatRo
             ui,
             |ui| {
                 egui::Grid::new((salt, "static_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
-                    ui.label(egui::RichText::new("quantity").strong());
+                    ui.label(egui::RichText::new("Quantity").strong());
                     for c in cols {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(egui::RichText::new(*c).strong());
                         });
                     }
-                    ui.label(egui::RichText::new("unit").strong());
+                    ui.label(egui::RichText::new("Unit").strong());
                     ui.end_row();
                     for r in rows {
                         let ys = UnitSel::get(&ctx, &r.unit);
@@ -2472,7 +3511,11 @@ pub fn bode_ex_click(
         if reset || reset_views_active(&ctx) {
             base = base.reset();
         }
-        let base = if part == 0 { with_legend(ui, base) } else { base };
+        if part == 0 && curves.len() > 1 {
+            base = with_legend(ui, base);
+        } else {
+            no_legend(ui);
+        }
         let resp = base.show(ui, |pu| {
             let mut hv = Hover::begin_scaled(pu, Some(cur), [false, true]);
             for (ci, c) in curves.iter().enumerate() {
@@ -2514,6 +3557,26 @@ pub fn bode_ex_click(
             if part == 1 { Some(("frequency", "Hz")) } else { None },
             Some((name, "")),
         );
+        let unit = if part == 0 { "dB" } else { "deg" };
+        plot_menu(ui, &resp.response, *resp.transform.frame(), name, ("frequency", &xs.shown), || {
+            curves
+                .iter()
+                .zip(&phase)
+                .map(|(c, ph)| ChartSeries {
+                    name: c.label.clone(),
+                    unit: unit.into(),
+                    pts: std::sync::Arc::new(
+                        c.f.iter()
+                            .zip(&c.z)
+                            .zip(ph)
+                            .map(|((f, z), p)| {
+                                [xs.v(*f), if part == 0 { 20.0 * z[0].hypot(z[1]).max(1e-30).log10() } else { *p }]
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect()
+        });
     }
     clicked_hz
 }
@@ -2567,7 +3630,13 @@ pub fn nyquist_ex_click(
     if reset || reset_views_active(&ctx) {
         base = base.reset();
     }
-    let resp = with_legend(ui, base).show(ui, |pu| {
+    // one curve needs no legend, except when the critical point is marked too
+    if curves.len() > 1 || unit.is_empty() {
+        base = with_legend(ui, base);
+    } else {
+        no_legend(ui);
+    }
+    let resp = base.show(ui, |pu| {
         axis_input(pu, [true, true]);
         for (c, d) in curves.iter().zip(&data) {
             let col = super::theme::adapt_for_theme(c.color, dark);
@@ -2648,6 +3717,17 @@ pub fn nyquist_ex_click(
         }
     }
     axis_chips(ui, &resp.response, &resp.transform, Some(("real part", unit)), Some(("imaginary part", unit)));
+    plot_menu(ui, &resp.response, *resp.transform.frame(), "nyquist", ("real part", &ys.shown), || {
+        curves
+            .iter()
+            .zip(&data)
+            .map(|(c, d)| ChartSeries {
+                name: c.label.clone(),
+                unit: ys.shown.clone(),
+                pts: std::sync::Arc::new(d.clone()),
+            })
+            .collect()
+    });
     clicked_hz
 }
 
@@ -3027,8 +4107,8 @@ pub fn ee_table(ui: &mut egui::Ui, salt: &str, rows: &[EeRow], h: f32) {
     };
     egui::ScrollArea::both().id_salt((salt, "ee_scroll")).max_height(h).auto_shrink([false, true]).show(ui, |ui| {
         egui::Grid::new((salt, "ee_grid")).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
-            ui.label(egui::RichText::new("quantity").strong());
-            for hd in ["mean", "RMS", "AC RMS", "pk–pk", "ripple", f0_hdr.as_str(), "fundamental", "phase", "THD"] {
+            ui.label(egui::RichText::new("Quantity").strong());
+            for hd in ["Mean", "RMS", "AC RMS", "Pk–pk", "Ripple", f0_hdr.as_str(), "Fundamental", "Phase", "THD"] {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(hd).strong());
                 });
@@ -3255,8 +4335,12 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
         *st.frame = last;
     }
 
+    if transport_keys(ui, st.frame, st.n_frames) {
+        *st.playing = false;
+        changed = true;
+    }
     if st.n_frames > 1 && playback_space_pressed(ui) {
-        if !*st.playing && *st.frame >= last && !*st.looping {
+        if !*st.playing && *st.frame >= last {
             *st.frame = 0;
         }
         *st.playing = !*st.playing;
@@ -3274,29 +4358,29 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
         ui.spacing_mut().item_spacing.x = if compact { 2.0 } else { super::theme::SP_XS };
 
         if !ultra_compact
-            && transport_button(ui, st.n_frames > 1, super::icons::views::SKIP_START, "Jump to first frame").clicked()
+            && transport_button(ui, st.n_frames > 1, super::icons::views::SKIP_START, TIP_FIRST).clicked()
         {
             *st.frame = 0;
             changed = true;
         }
         if !compact
-            && transport_button(ui, st.n_frames > 1 && *st.frame > 0, ui::CHEVRON_LEFT, "Previous frame").clicked()
+            && transport_button(ui, st.n_frames > 1 && *st.frame > 0, ui::CHEVRON_LEFT, TIP_PREVIOUS).clicked()
         {
             *st.playing = false;
             *st.frame = st.frame.saturating_sub(1);
             changed = true;
         }
         let play_icon = if *st.playing { ui::PAUSE } else { ui::PLAY };
-        let play_tip = if *st.playing { "Pause playback (Space)" } else { "Play animation (Space)" };
+        let play_tip = if *st.playing { TIP_PAUSE } else { TIP_PLAY };
         if transport_button(ui, st.n_frames > 1, play_icon, play_tip).clicked() {
-            if !*st.playing && *st.frame >= last && !*st.looping {
+            if !*st.playing && *st.frame >= last {
                 *st.frame = 0;
             }
             *st.playing = !*st.playing;
             changed = true;
         }
         if !compact
-            && transport_button(ui, st.n_frames > 1 && *st.frame < last, ui::CHEVRON_RIGHT, "Next frame").clicked()
+            && transport_button(ui, st.n_frames > 1 && *st.frame < last, ui::CHEVRON_RIGHT, TIP_NEXT).clicked()
         {
             *st.playing = false;
             *st.frame = (*st.frame + 1).min(last);
@@ -3344,7 +4428,7 @@ pub fn playback_bar(ui: &mut egui::Ui, st: &mut PlaybackState<'_>) -> bool {
             let rem = row_right - ui.cursor().min.x;
             ui.spacing_mut().slider_width = (rem - right_reserve).max(40.0);
             let mut f_idx = *st.frame;
-            if scrubber(ui, &mut f_idx, last).on_hover_text("Scrub animation frame").changed() {
+            if scrubber(ui, &mut f_idx, last).on_hover_text(TIP_SCRUB).changed() {
                 *st.frame = f_idx;
                 changed = true;
             }
@@ -3459,10 +4543,10 @@ pub fn card<R>(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if !title.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(theme::semibold(title).size(14.0).color(theme::ink_primary(dark)));
                     if let Some(sub) = subtitle {
-                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(sub).size(11.5).color(theme::ink_muted(dark)));
                     }
                 });
@@ -3637,7 +4721,8 @@ pub fn chart_card_with<S: ?Sized, R>(
 ) -> egui::InnerResponse<R> {
     use super::theme;
     let dark = ui.visuals().dark_mode;
-    egui::Frame::new()
+    let rect_id = card_rect_slot(ui);
+    let shown = egui::Frame::new()
         .fill(theme::panel_fill(dark))
         .stroke(Stroke::new(1.0, theme::border_default(dark)))
         .corner_radius(theme::r_md())
@@ -3661,7 +4746,9 @@ pub fn chart_card_with<S: ?Sized, R>(
                 add_body(ui, state)
             })
             .inner
-        })
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(rect_id, shown.response.rect));
+    shown
 }
 
 /// Header row of a card: the title on the left and the controls right-aligned beside it. When the
@@ -3767,9 +4854,11 @@ pub fn kpi_strip(ui: &mut egui::Ui, items: &[KpiItem<'_>]) {
     }
     let dark = ui.visuals().dark_mode;
     let gap = 8.0;
-    let avail = ui.available_width();
-    let cols = items.len().min(((avail / 132.0).floor() as usize).max(1));
-    let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(110.0);
+    // inside a horizontal scroll area the available width exceeds the visible one
+    let avail = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left()).max(0.0);
+    let cols = items.len().min((((avail + gap) / (132.0 + gap)).floor() as usize).max(1));
+    // 2 pt: the tile's outline
+    let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32 - 2.0).max(100.0);
 
     for row in items.chunks(cols) {
         let any_note = row.iter().any(|it| it.note.is_some());
@@ -3821,7 +4910,7 @@ pub fn kpi_strip(ui: &mut egui::Ui, items: &[KpiItem<'_>]) {
                             });
                             if let Some((note, col)) = item.note {
                                 let mut rt = egui::RichText::new(note)
-                                    .size(10.5)
+                                    .size(theme::FONT_MIN)
                                     .color(col.unwrap_or_else(|| theme::ink_muted(dark)));
                                 if note.bytes().any(|b| b.is_ascii_digit()) {
                                     rt = rt.monospace();
@@ -3861,7 +4950,8 @@ pub fn viz_card_with<S: ?Sized, R>(
 ) -> egui::InnerResponse<R> {
     use super::theme;
     let dark = ui.visuals().dark_mode;
-    egui::Frame::new()
+    let rect_id = card_rect_slot(ui);
+    let shown = egui::Frame::new()
         .fill(theme::panel_fill(dark))
         .stroke(Stroke::new(1.0, theme::border_default(dark)))
         .corner_radius(theme::r_md())
@@ -3897,7 +4987,9 @@ pub fn viz_card_with<S: ?Sized, R>(
                 egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| add_body(ui, state)).inner
             })
             .inner
-        })
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(rect_id, shown.response.rect));
+    shown
 }
 
 /// Compact inline trend sparkline (e.g. for Summary table rows).
@@ -3949,6 +5041,16 @@ pub fn sparkline(ui: &mut egui::Ui, values: &[f64], width: f32, height: f32, col
 /// Call this **before** the viewer's main body / `ScrollArea` (matching `egui::Panel::bottom`
 /// ordering) so the bar stays pinned cleanly along the bottom edge of the viewer.
 pub fn bottom_transport_bar(ui: &mut egui::Ui, id_salt: &str, st: &mut PlaybackState<'_>) -> bool {
+    bottom_transport_bar_with(ui, id_salt, st, |_| {})
+}
+
+/// [`bottom_transport_bar`] with more controls (a case selector) at its right end.
+pub fn bottom_transport_bar_with(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    st: &mut PlaybackState<'_>,
+    extra: impl FnOnce(&mut egui::Ui),
+) -> bool {
     use super::theme;
     let dark = ui.visuals().dark_mode;
     let mut changed = false;
@@ -3959,10 +5061,13 @@ pub fn bottom_transport_bar(ui: &mut egui::Ui, id_salt: &str, st: &mut PlaybackS
         .show(ui, |ui| {
             let r = ui.max_rect();
             ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, theme::border_default(dark)));
-            ui.horizontal_centered(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
-                changed = playback_bar(ui, st);
-                ui.add_space(10.0);
+                extra(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    changed = playback_bar(ui, st);
+                });
             });
         });
     changed
@@ -4266,6 +5371,78 @@ mod tests {
         assert_eq!(fmt_tick(0.0005, 0.0001), "5e-4");
         assert_eq!(fmt_tick(1.25e-7, 1e-8), "1.25e-7");
         assert_eq!(fmt_tick(1.001e-4, 1e-7), "1.001e-4");
+    }
+
+    #[test]
+    fn fmt_tick_follows_the_step() {
+        assert_eq!(fmt_tick(24.2, 0.2), "24.2");
+        assert_eq!(fmt_tick(24.25, 0.25), "24.25");
+        assert_eq!(fmt_tick(400.02, 0.02), "400.02");
+        assert_eq!(fmt_tick(120_000.0, 10_000.0), "1.2e5");
+        assert_eq!(fmt_tick(100_100.0, 100.0), "1.001e5");
+        assert_eq!(fmt_tick(1e-17, 0.5), "0");
+        // solver noise on a constant: enough decimals to tell the ticks apart
+        assert_ne!(fmt_tick(24.0, 5e-10), fmt_tick(24.000_000_000_5, 5e-10));
+    }
+
+    #[test]
+    fn plurals() {
+        assert_eq!(plural(1, "case"), "1 case");
+        assert_eq!(plural(0, "case"), "0 cases");
+        assert_eq!(plural_with(2, "mesh", "meshes"), "2 meshes");
+    }
+
+    #[test]
+    fn legend_takes_the_emptiest_corner() {
+        assert_eq!(legend_corner([0, 0, 0, 0]), Corner::RightTop);
+        assert_eq!(legend_corner([5, 0, 3, 1]), Corner::LeftTop);
+        assert_eq!(legend_corner([5, 4, 3, 1]), Corner::LeftBottom);
+        let mut near = [0; 4];
+        // a rising line passes the lower left and upper right corners
+        count_near(&mut near, &[[0.0, 0.0], [1.0, 1.0]], [0.0, 0.0], [1.0, 1.0]);
+        assert!(near[0] > 0 && near[3] > 0 && near[1] == 0 && near[2] == 0);
+        assert_eq!(legend_corner(near), Corner::LeftTop);
+    }
+
+    #[test]
+    fn chart_csv_shares_the_x_column() {
+        let s = |name: &str, pts: Vec<[f64; 2]>| ChartSeries {
+            name: name.into(),
+            unit: "V".into(),
+            pts: std::sync::Arc::new(pts),
+        };
+        let a = s("a", vec![[0.0, 1.0], [1.0, 2.0]]);
+        let b = s("b, c", vec![[0.0, 3.0], [1.0, 4.0]]);
+        assert_eq!(chart_csv(("t", "s"), &[a, b]), "t [s],a [V],\"b, c [V]\"\n0,1,3\n1,2,4\n");
+        let a = s("a", vec![[0.0, 1.0]]);
+        let b = s("b", vec![[2.0, 3.0], [4.0, 5.0]]);
+        assert_eq!(chart_csv(("t", "s"), &[a, b]), "t [s],a [V],t [s],b [V]\n0,1,2,3\n,,4,5\n");
+    }
+
+    #[test]
+    fn tick_steps_give_3_to_7_ticks() {
+        for (lo, hi) in [(0.0, 1e6), (23.9, 24.1), (399.6, 400.4), (-36.0, 23.0), (0.0, 0.4)] {
+            for intervals in 2..=6 {
+                let step = tick_step(lo, hi, intervals).unwrap();
+                let m = step / 10f64.powf(step.log10().floor());
+                assert!([1.0, 2.0, 5.0].iter().any(|n| (m - n).abs() < 1e-6), "step {step}");
+                let (a, b) = multiples(lo, hi, step);
+                assert!((3..=7).contains(&(b - a + 1)), "{lo}..{hi} / {intervals}: {} ticks", b - a + 1);
+                let mut labels: Vec<String> = (a..=b).map(|k| fmt_tick(k as f64 * step, step)).collect();
+                labels.dedup();
+                assert_eq!(labels.len() as i64, b - a + 1, "{lo}..{hi}: {labels:?}");
+            }
+        }
+        assert_eq!(tick_step(1.0, 1.0, 4), None);
+    }
+
+    #[test]
+    fn large_legends_go_below_the_plot() {
+        assert!(!needs_key_strip(2, 80.0, [600.0, 300.0], false));
+        assert!(needs_key_strip(4, 260.0, [500.0, 200.0], false));
+        assert!(needs_key_strip(6, 60.0, [400.0, 250.0], false));
+        assert!(!needs_key_strip(1, 900.0, [100.0, 100.0], false));
+        assert_eq!(wrap_keys(&[50.0, 50.0, 500.0], 150.0), vec![(0, 0.0), (0, 72.0), (1, 0.0)]);
     }
 
     #[test]

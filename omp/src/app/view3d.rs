@@ -37,98 +37,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// Component and depth per pixel of a software-rendered frame.
 pub(super) type CpuPick = PickBuffer;
 
-/// Egui controls of [`Mag3dOpts`] (the options themselves live in the render library).
-pub trait Mag3dOptsUi {
-    #[allow(dead_code)]
-    fn ui(&mut self, ui: &mut egui::Ui);
-    fn ui_display_opts(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>);
-    fn ui_for(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>);
-}
-
-impl Mag3dOptsUi for Mag3dOpts {
-    /// Draws the complete 3D magnetics display controls (field selector, surface heatmap,
-    /// cut slice plane, B/H vector glyphs, RK4 B-field streamlines, and |B| isosurface).
-    #[allow(dead_code)]
-    fn ui(&mut self, ui: &mut egui::Ui) {
-        self.ui_for(ui, None);
-    }
-
-    /// Draws 3D magnetic tet-mesh display controls without the flat field ComboBox
-    /// (used below the unified nested component -> quantity dropdown in `MagOverlay3d`).
-    fn ui_display_opts(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>) {
-        let fr0 = m3d
-            .and_then(|m| self.active_domain.and_then(|i| m.domains.get(i)).or_else(|| m.domains.first()))
-            .and_then(|d| d.frames.first());
-        ui.checkbox(&mut self.global_range, "global color range")
-            .on_hover_text("Fix the color range across all frames instead of auto-ranging per frame");
-        if fr0.is_some_and(|fr| {
-            fr.freq.is_some() && (!fr.bx_im.is_empty() || !fr.by_im.is_empty() || !fr.bz_im.is_empty())
-        }) {
-            ui.checkbox(&mut self.animate_harmonic, "animate harmonic phase (AC)");
-        }
-        ui.checkbox(&mut self.show_surface, "surface heatmap");
-        if self.show_surface {
-            ui.checkbox(&mut self.skip_air_surface, "hide outer air boundary");
-        }
-        ui.checkbox(&mut self.show_slice, "cut slice plane");
-        if self.show_slice {
-            ui.horizontal(|ui| {
-                ui.label("Axis");
-                ui.selectable_value(&mut self.slice_axis, 0, "X");
-                ui.selectable_value(&mut self.slice_axis, 1, "Y");
-                ui.selectable_value(&mut self.slice_axis, 2, "Z");
-            });
-            ui.add(egui::Slider::new(&mut self.slice_pos, 0.02..=0.98).text("slice pos").max_decimals(2));
-            ui.add(egui::Slider::new(&mut self.slice_alpha, 0.1..=1.0).text("opacity").max_decimals(2));
-        }
-        ui.checkbox(&mut self.show_vectors, "field vector glyphs");
-        if self.show_vectors && fr0.is_none_or(|fr| !fr.hx.is_empty()) {
-            ui.horizontal(|ui| {
-                ui.label("Vector");
-                ui.radio_value(&mut self.vector_h, false, "B");
-                ui.radio_value(&mut self.vector_h, true, "H");
-            });
-        }
-        ui.checkbox(&mut self.show_streamlines, "B-field streamlines (RK4)").on_hover_text(
-            "Bidirectional RK4 magnetic flux streamlines seeded around magnets, coils, cores, and high-|B| zones",
-        );
-        if self.show_streamlines {
-            ui.add(egui::Slider::new(&mut self.n_streamlines, 6..=96).text("seeds"));
-        }
-        ui.checkbox(&mut self.show_isosurface, "|B| isosurfaces")
-            .on_hover_text("Marching-tetrahedra constant-|B| contour surfaces colored by field value");
-        if self.show_isosurface {
-            ui.add(egui::Slider::new(&mut self.iso_levels, 2..=10).text("levels"));
-            ui.add(egui::Slider::new(&mut self.iso_alpha, 0.1..=1.0).text("iso opacity").max_decimals(2));
-        }
-    }
-
-    /// Context-aware 3D magnetics controls filtered by available fields in `m3d`.
-    #[allow(dead_code)]
-    fn ui_for(&mut self, ui: &mut egui::Ui, m3d: Option<&omp::mag::viz::Mag3dViz>) {
-        let fr0 = m3d.and_then(|m| m.domains.first()).and_then(|d| d.frames.first());
-        if let Some(fr) = fr0
-            && !self.field.available(fr)
-        {
-            self.field = Mag3dField::BMag;
-        }
-        ui.horizontal(|ui| {
-            ui.label("Field");
-            egui::ComboBox::from_id_salt("mag3d_field").selected_text(self.field.label()).width(150.0).show_ui(
-                ui,
-                |ui| {
-                    for &f in Mag3dField::ALL.iter() {
-                        if fr0.is_none_or(|fr| f.available(fr)) {
-                            ui.selectable_value(&mut self.field, f, f.label());
-                        }
-                    }
-                },
-            );
-        });
-        self.ui_display_opts(ui, m3d);
-    }
-}
-
 /// Stable identity of a toggleable part entry in the 3D Animation parts tree.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PartKey {
@@ -961,7 +869,7 @@ impl View3D {
     /// Screen rectangle occupied by the top-left render preset + View/Persp controls bar, or `None` when hidden.
     pub fn live_ui_rect(&self, rect: Rect) -> Option<Rect> {
         let show_render = self.live_ui && view3d_gpu::available() && rect.width() > 220.0;
-        let show_nav_vp = self.ext_nav;
+        let show_nav_vp = rect.width() > 220.0;
         if !show_render && !show_nav_vp {
             return None;
         }
@@ -982,6 +890,29 @@ impl View3D {
             Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
             Pos2::new(rect.left() + 8.0 + w, rect.top() + 40.0),
         ))
+    }
+
+    /// Applies the choices made in the popover of the legend `label`.
+    fn apply_legend_edit(&mut self, ctx: &egui::Context, label: &str, edit: LegendEdit) {
+        if let Some(range) = edit.range {
+            match range {
+                Some(pair) => {
+                    self.legend_ranges.insert(label.to_string(), pair);
+                }
+                None => {
+                    self.legend_ranges.remove(label);
+                }
+            }
+            ctx.request_repaint();
+        }
+        if let Some(c) = edit.cmap {
+            self.set_colormap(c);
+            self.colormap_manual = true;
+            ctx.request_repaint();
+        }
+        if let Some(pos) = edit.pos {
+            theme::update_prefs(ctx, |p| p.legend_pos = pos);
+        }
     }
 
     /// Whether `p` lies over any rendered colorbar legend card or collapsed side tab.
@@ -2616,21 +2547,20 @@ impl View3D {
 
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
         let primary_tool = o.paint_mode || o.box_select;
-        let orbit_btn = if primary_tool { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+        // a brush or box tool owns the left button; the right button always pans
+        let left_drag = !primary_tool && resp.dragged_by(egui::PointerButton::Primary);
         let mid_orbit = resp.dragged_by(egui::PointerButton::Middle) && !shift && !ctrl;
         let mid_pan = resp.dragged_by(egui::PointerButton::Middle) && shift;
         let mid_zoom = resp.dragged_by(egui::PointerButton::Middle) && ctrl;
 
-        if !self.ext_nav && !nav_claimed && ((resp.dragged_by(orbit_btn) && !shift) || mid_orbit) {
+        if !self.ext_nav && !nav_claimed && ((left_drag && !shift) || mid_orbit) {
             let d = resp.drag_delta();
             self.yaw -= d.x as f64 * 0.008;
             self.pitch = (self.pitch + d.y as f64 * 0.008).clamp(-1.55, 1.55);
             moved |= d != Vec2::ZERO;
         }
         let (r, u, f, mut eye) = self.basis();
-        let pan = mid_pan
-            || (resp.dragged_by(orbit_btn) && shift)
-            || (!primary_tool && resp.dragged_by(egui::PointerButton::Secondary));
+        let pan = mid_pan || (left_drag && shift) || resp.dragged_by(egui::PointerButton::Secondary);
         if pan && !self.ext_nav && !nav_claimed {
             let d = resp.drag_delta();
             if d != Vec2::ZERO {
@@ -2655,7 +2585,10 @@ impl View3D {
                 moved = true;
             }
         }
-        if resp.double_clicked() && !self.ext_nav && !nav_claimed {
+        let fit_asked = resp.double_clicked()
+            || resp.double_clicked_by(egui::PointerButton::Middle)
+            || (resp.hovered() && !self.ext_nav && geom_nav::fit_key(ui));
+        if fit_asked && !self.ext_nav && !nav_claimed {
             if let Some((lo, hi)) = nav_bounds {
                 self.fit_box(lo, hi);
             }
@@ -3077,7 +3010,7 @@ impl View3D {
             results_gizmo_rect.or_else(|| self.ext_nav.then(|| geom_nav::gizmo_overlay_rect(rect, None)));
         let show_follow_pill = gizmo_rect.is_some() && !visuals.is_empty() && rect.width() > 340.0;
         let show_render = self.live_ui && view3d_gpu::available() && rect.width() > 220.0;
-        let show_vp_top = self.ext_nav;
+        let show_vp_top = rect.width() > 220.0;
         if show_render || show_vp_top {
             let right_guard = gizmo_rect
                 .map(|g| g.left() - if show_follow_pill { 176.0 } else { 8.0 })
@@ -3220,6 +3153,8 @@ impl View3D {
         let mut corner_y = left_y;
         let clamp_bounds = rect.shrink(4.0);
         for (c, t, col) in &o.tags {
+            // the colors are picked for the dark viewport: darkened on the light one, as ink and as border
+            let col = &if dark { *col } else { readable_on_light(*col, theme::vp_bg(false)) };
             let at = c.and_then(|c| fr_anchors.get(&c).copied().map(|p| (c, p)));
             let galley = painter.layout_no_wrap(t.clone(), FontId::monospace(12.0), *col);
             let pad = Vec2::new(4.0, 3.0);
@@ -3364,7 +3299,7 @@ impl View3D {
                         Pos2::new(leg_rect.right() - 12.0, leg_rect.top() + 10.0),
                         Align2::CENTER_CENTER,
                         "▾",
-                        FontId::proportional(10.5),
+                        FontId::proportional(theme::FONT_MIN),
                         muted,
                     );
                     let bar = Rect::from_min_max(
@@ -3385,23 +3320,21 @@ impl View3D {
                         );
                     }
                     painter.rect_stroke(bar, 1.5, Stroke::new(1.0, border), StrokeKind::Inside);
-                    let g_lo = painter.layout_no_wrap(super::viewkit::fmt2(lo as f64), FontId::monospace(10.5), muted);
+                    let g_lo = painter.layout_no_wrap(super::viewkit::fmt2(lo as f64), FontId::monospace(theme::FONT_MIN), muted);
                     let g_mid = painter.layout_no_wrap(
                         super::viewkit::fmt2(0.5 * (lo as f64 + hi as f64)),
-                        FontId::monospace(10.5),
+                        FontId::monospace(theme::FONT_MIN),
                         muted,
                     );
-                    let g_hi = painter.layout_no_wrap(super::viewkit::fmt2(hi as f64), FontId::monospace(10.5), muted);
+                    let g_hi = painter.layout_no_wrap(super::viewkit::fmt2(hi as f64), FontId::monospace(theme::FONT_MIN), muted);
                     painter.galley(Pos2::new(bar.left(), bar.bottom() + 2.0), g_lo, muted);
                     if bar.width() > 140.0 {
                         painter.galley(Pos2::new(bar.center().x - g_mid.size().x * 0.5, bar.bottom() + 2.0), g_mid, muted);
                     }
                     painter.galley(Pos2::new(bar.right() - g_hi.size().x, bar.bottom() + 2.0), g_hi, muted);
                 }
-                let mut picked_cm: Option<omp::colormap::Colormap> = None;
+                let mut edit = LegendEdit::default();
                 let mut toggle_collapse = false;
-                let mut next_pos: Option<theme::LegendPos> = None;
-                let mut range_edit: Option<Option<(f32, f32)>> = None;
                 let cur_custom = self.legend_ranges.get(&lab).copied();
                 let unit_str = lab
                     .rsplit_once('[')
@@ -3409,63 +3342,7 @@ impl View3D {
                     .unwrap_or("");
                 let u_sel = super::viewkit::UnitSel::get(ui.ctx(), unit_str);
                 popup.show(|ui| {
-                    ui.set_min_width(196.0);
-                    ui.label(theme::semibold("Field legend").size(12.0));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Colormap");
-                        egui::ComboBox::from_id_salt((&view_salt, "bot_cm"))
-                            .selected_text(eff_cmap.label())
-                            .width(116.0)
-                            .show_ui(ui, |ui| {
-                                for c in omp::colormap::Colormap::ALL {
-                                    if ui.selectable_label(eff_cmap == c, c.label()).clicked() {
-                                        picked_cm = Some(c);
-                                    }
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Position");
-                        if ui.selectable_label(true, "Bottom").clicked() {
-                            next_pos = Some(theme::LegendPos::Bottom);
-                        }
-                        if ui.selectable_label(false, "Right").clicked() {
-                            next_pos = Some(theme::LegendPos::Right);
-                        }
-                    });
-                    ui.separator();
-                    let mut auto_r = cur_custom.is_none();
-                    if ui.checkbox(&mut auto_r, "Auto range").changed() {
-                        range_edit = Some(if auto_r { None } else { Some((lo, hi.max(lo + 1e-6))) });
-                    }
-                    if !auto_r {
-                        let (mut rlo, mut rhi) = cur_custom.unwrap_or((lo, hi));
-                        let mut dlo = u_sel.v(rlo as f64);
-                        let mut dhi = u_sel.v(rhi as f64);
-                        let mut changed = false;
-                        let step = ((dhi - dlo).abs() * 0.01).max(1e-6);
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Min{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
-                            if ui.add(egui::DragValue::new(&mut dlo).speed(step).max_decimals(4)).changed() {
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Max{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
-                            if ui.add(egui::DragValue::new(&mut dhi).speed(step).max_decimals(4)).changed() {
-                                changed = true;
-                            }
-                        });
-                        if changed && u_sel.a.abs() > 1e-30 {
-                            rlo = ((dlo - u_sel.b) / u_sel.a) as f32;
-                            rhi = ((dhi - u_sel.b) / u_sel.a) as f32;
-                            if rhi <= rlo {
-                                rhi = rlo + 1e-6;
-                            }
-                            range_edit = Some(Some((rlo, rhi)));
-                        }
-                    }
+                    edit = legend_config_ui(ui, (&view_salt, "bot_cm"), eff_cmap, legend_pos, cur_custom, (lo, hi), &u_sel);
                     ui.separator();
                     let col_lbl = if collapsed { "Expand legend" } else { "Minimize legend" };
                     if ui.button(col_lbl).clicked() {
@@ -3473,28 +3350,10 @@ impl View3D {
                         ui.close();
                     }
                 });
-                if let Some(re) = range_edit {
-                    match re {
-                        Some(pair) => {
-                            self.legend_ranges.insert(lab.clone(), pair);
-                        }
-                        None => {
-                            self.legend_ranges.remove(&lab);
-                        }
-                    }
-                    ui.ctx().request_repaint();
-                }
-                if let Some(c) = picked_cm {
-                    self.set_colormap(c);
-                    self.colormap_manual = true;
-                    ui.ctx().request_repaint();
-                }
+                self.apply_legend_edit(ui.ctx(), &lab, edit);
                 if toggle_collapse {
                     self.legend_collapsed.insert(lab, !collapsed);
                     ui.ctx().request_repaint();
-                }
-                if let Some(np) = next_pos {
-                    theme::update_prefs(ui.ctx(), |p| p.legend_pos = np);
                 }
                 self.legend_rects.push(leg_rect);
                 bottom_legend_rect = Some(leg_rect);
@@ -3596,9 +3455,7 @@ impl View3D {
                                 StrokeKind::Inside,
                             );
                         }
-                        let mut picked_cm: Option<omp::colormap::Colormap> = None;
-                        let mut next_pos: Option<theme::LegendPos> = None;
-                        let mut range_edit: Option<Option<(f32, f32)>> = None;
+                        let mut edit = LegendEdit::default();
                         let cur_custom = self.legend_ranges.get(&lab).copied();
                         let unit_str = lab
                             .rsplit_once('[')
@@ -3606,83 +3463,10 @@ impl View3D {
                             .unwrap_or("");
                         let u_sel = super::viewkit::UnitSel::get(ui.ctx(), unit_str);
                         rpop.show(|ui| {
-                            ui.set_min_width(196.0);
-                            ui.label(theme::semibold("Field legend").size(12.0));
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Colormap");
-                                egui::ComboBox::from_id_salt((&view_salt, "rcm", i))
-                                    .selected_text(eff_cmap.label())
-                                    .width(116.0)
-                                    .show_ui(ui, |ui| {
-                                        for c in omp::colormap::Colormap::ALL {
-                                            if ui.selectable_label(eff_cmap == c, c.label()).clicked() {
-                                                picked_cm = Some(c);
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Position");
-                                if ui.selectable_label(legend_pos == theme::LegendPos::Bottom, "Bottom").clicked() {
-                                    next_pos = Some(theme::LegendPos::Bottom);
-                                }
-                                if ui.selectable_label(legend_pos == theme::LegendPos::Right, "Right").clicked() {
-                                    next_pos = Some(theme::LegendPos::Right);
-                                }
-                            });
-                            ui.separator();
-                            let mut auto_r = cur_custom.is_none();
-                            if ui.checkbox(&mut auto_r, "Auto range").changed() {
-                                range_edit = Some(if auto_r { None } else { Some((lo, hi.max(lo + 1e-6))) });
-                            }
-                            if !auto_r {
-                                let (mut rlo, mut rhi) = cur_custom.unwrap_or((lo, hi));
-                                let mut dlo = u_sel.v(rlo as f64);
-                                let mut dhi = u_sel.v(rhi as f64);
-                                let mut changed = false;
-                                let step = ((dhi - dlo).abs() * 0.01).max(1e-6);
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("Min{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
-                                    if ui.add(egui::DragValue::new(&mut dlo).speed(step).max_decimals(4)).changed() {
-                                        changed = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("Max{}", if u_sel.shown.is_empty() { String::new() } else { format!(" [{}]", u_sel.shown) }));
-                                    if ui.add(egui::DragValue::new(&mut dhi).speed(step).max_decimals(4)).changed() {
-                                        changed = true;
-                                    }
-                                });
-                                if changed && u_sel.a.abs() > 1e-30 {
-                                    rlo = ((dlo - u_sel.b) / u_sel.a) as f32;
-                                    rhi = ((dhi - u_sel.b) / u_sel.a) as f32;
-                                    if rhi <= rlo {
-                                        rhi = rlo + 1e-6;
-                                    }
-                                    range_edit = Some(Some((rlo, rhi)));
-                                }
-                            }
+                            let salt = (&view_salt, "rcm", i);
+                            edit = legend_config_ui(ui, salt, eff_cmap, legend_pos, cur_custom, (lo, hi), &u_sel);
                         });
-                        if let Some(re) = range_edit {
-                            match re {
-                                Some(pair) => {
-                                    self.legend_ranges.insert(lab.clone(), pair);
-                                }
-                                None => {
-                                    self.legend_ranges.remove(&lab);
-                                }
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                        if let Some(c) = picked_cm {
-                            self.set_colormap(c);
-                            self.colormap_manual = true;
-                            ui.ctx().request_repaint();
-                        }
-                        if let Some(np) = next_pos {
-                            theme::update_prefs(ui.ctx(), |p| p.legend_pos = np);
-                        }
+                        self.apply_legend_edit(ui.ctx(), &lab, edit);
 
                         // Collapse button placed cleanly below the tick text
                         let btn_font = FontId::proportional(theme::FONT_MIN);
@@ -3770,9 +3554,7 @@ impl View3D {
         }
 
         // Bottom-left shortcut hint pill (clamped so it never overlaps the bottom legend or performance pill)
-        let hint = o.hint.clone().unwrap_or_else(|| {
-            "Drag: orbit · Shift/Right: pan · Wheel: zoom · Double-click: fit".into()
-        });
+        let hint = o.hint.clone().unwrap_or_else(|| super::viewkit::nav_hint(super::viewkit::NavMode::Results).into());
         let mut hint_max_right = rect.right() - 10.0;
         if let Some(p) = perf_rect {
             hint_max_right = hint_max_right.min(p.left() - 10.0);
@@ -4074,6 +3856,93 @@ fn zbuffer_image(
 
 /// Draws part labels without overlap, caching the ring-search placement across frames when
 /// `(frame_key, dark, view)` are unchanged.
+/// What the user changed in a legend's popover.
+#[derive(Default)]
+struct LegendEdit {
+    cmap: Option<omp::colormap::Colormap>,
+    pos: Option<theme::LegendPos>,
+    /// `Some(None)` returns to the automatic range.
+    range: Option<Option<(f32, f32)>>,
+}
+
+/// Body of the popover of a field legend: color map, placement and range.
+fn legend_config_ui(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    cmap: omp::colormap::Colormap,
+    legend_pos: theme::LegendPos,
+    custom: Option<(f32, f32)>,
+    (lo, hi): (f32, f32),
+    unit: &super::viewkit::UnitSel,
+) -> LegendEdit {
+    let mut edit = LegendEdit::default();
+    ui.set_min_width(196.0);
+    ui.label(theme::semibold("Field legend").size(12.0));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Color map");
+        egui::ComboBox::from_id_salt(salt).selected_text(cmap.label()).width(116.0).show_ui(ui, |ui| {
+            for c in omp::colormap::Colormap::ALL {
+                if ui.selectable_label(cmap == c, c.label()).clicked() {
+                    edit.cmap = Some(c);
+                }
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Position");
+        for (pos, label) in [(theme::LegendPos::Bottom, "Bottom"), (theme::LegendPos::Right, "Right")] {
+            if ui.selectable_label(legend_pos == pos, label).clicked() {
+                edit.pos = Some(pos);
+            }
+        }
+    });
+    ui.separator();
+    let mut auto = custom.is_none();
+    if ui.checkbox(&mut auto, "Auto range").changed() {
+        edit.range = Some(if auto { None } else { Some((lo, hi.max(lo + 1e-6))) });
+    }
+    if !auto {
+        let (rlo, rhi) = custom.unwrap_or((lo, hi));
+        let (mut dlo, mut dhi) = (unit.v(rlo as f64), unit.v(rhi as f64));
+        let step = ((dhi - dlo).abs() * 0.01).max(1e-6);
+        let suffix = if unit.shown.is_empty() { String::new() } else { format!(" [{}]", unit.shown) };
+        let mut changed = false;
+        for (label, v) in [("Min", &mut dlo), ("Max", &mut dhi)] {
+            ui.horizontal(|ui| {
+                ui.label(format!("{label}{suffix}"));
+                changed |= ui.add(egui::DragValue::new(v).speed(step).max_decimals(4)).changed();
+            });
+        }
+        if changed && unit.a.abs() > 1e-30 {
+            let rlo = ((dlo - unit.b) / unit.a) as f32;
+            let rhi = (((dhi - unit.b) / unit.a) as f32).max(rlo + 1e-6);
+            edit.range = Some(Some((rlo, rhi)));
+        }
+    }
+    edit
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Color32) -> f32 {
+    let f = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+/// `col` darkened as far as needed for a contrast of 4.5 against the light background `bg`.
+fn readable_on_light(col: Color32, bg: Color32) -> Color32 {
+    let limit = (luminance(bg) + 0.05) / 4.5 - 0.05;
+    let mut c = Color32::from_rgb(col.r(), col.g(), col.b());
+    while luminance(c) > limit && c != Color32::BLACK {
+        let d = |v: u8| (v as u32 * 9 / 10) as u8;
+        c = Color32::from_rgb(d(c.r()), d(c.g()), d(c.b()));
+    }
+    c
+}
+
 fn draw_labels_cached(
     painter: &egui::Painter,
     view: Rect,
@@ -4090,9 +3959,11 @@ fn draw_labels_cached(
     let pad = 2.0;
     let hit = cache.as_ref().is_some_and(|c| c.key == frame_key && c.dark == dark && c.rect == view);
     if !hit {
+        // Label colors are chosen for the dark viewport; on the light one they are darkened until readable.
+        let ink = |c: Color32| if dark { c } else { readable_on_light(c, theme::vp_bg(false)) };
         let mut items: Vec<_> = labels
             .iter()
-            .map(|(p, t, c)| (*p, t.clone(), painter.layout_no_wrap(t.clone(), FontId::proportional(12.0), *c), *c))
+            .map(|(p, t, c)| (*p, t.clone(), painter.layout_no_wrap(t.clone(), FontId::proportional(12.0), *c), ink(*c)))
             .collect();
         items.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
         let bounds = view.shrink(2.0);
@@ -4787,4 +4658,19 @@ fn build_soil_tile_mesh(
         }
     }
     (out, rad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_stay_readable_on_the_light_viewport() {
+        let bg = Color32::from_gray(0xF6);
+        for col in [Color32::from_rgb(0x66, 0xE0, 0xF0), Color32::YELLOW, Color32::WHITE, Color32::from_gray(40)] {
+            let c = readable_on_light(col, bg);
+            assert!((luminance(bg) + 0.05) / (luminance(c) + 0.05) >= 4.5, "{col:?} -> {c:?}");
+        }
+        assert_eq!(readable_on_light(Color32::BLACK, bg), Color32::BLACK);
+    }
 }

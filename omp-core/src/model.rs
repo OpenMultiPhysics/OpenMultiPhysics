@@ -2032,6 +2032,19 @@ impl PhysicsFlags {
     }
 }
 
+/// High-level engineering workflow persisted with a model so saved files and example models open
+/// in the right analysis workspace by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowKind {
+    Analysis,
+    Realtime,
+    Optimization,
+    Lifecycle,
+    Rom,
+    Integration,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
@@ -2085,6 +2098,9 @@ pub struct Project {
     /// First-class embedded SolidCraft parametric CAD documents (`FORMAT = 5`; see [`crate::geom::CadDocument`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cad_documents: Vec<CadDocument>,
+    /// Active engineering workflow saved with the model (`None` for legacy files; inferred on load).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowKind>,
 }
 
 fn one_u32() -> u32 {
@@ -2122,7 +2138,44 @@ impl Default for Project {
             scripts: vec![],
             assemblies: vec![],
             cad_documents: vec![],
+            workflow: None,
         }
+    }
+}
+
+impl Project {
+    /// Returns the model's explicit [`WorkflowKind`] if saved, otherwise infers the most relevant
+    /// workflow from the model's setups, components, and tables.
+    pub fn infer_workflow(&self) -> WorkflowKind {
+        if let Some(wf) = self.workflow {
+            return wf;
+        }
+        let has_pinn = self
+            .opt
+            .as_ref()
+            .is_some_and(|o| o.settings.surrogate.kind == crate::opt::schema::SurrogateKind::MlpPinn)
+            || self.mc.as_ref().is_some_and(|m| {
+                m.settings.use_surrogate
+                    && m.settings.surrogate_kind == crate::opt::schema::SurrogateKind::MlpPinn
+            });
+        if has_pinn || self.components.iter().any(|c| c.kind.starts_with("rom_")) {
+            return WorkflowKind::Rom;
+        }
+        if self.components.iter().any(|c| crate::life::is_life(&c.kind)) {
+            return WorkflowKind::Lifecycle;
+        }
+        let has_topopt = crate::topopt::comps::has_topopt_comp(self)
+            || self.components.iter().any(|c| c.kind == crate::pde::rf_topopt_comps::TOPOPT_SIMP_2D);
+        if self.opt.is_some() || self.mc.is_some() || has_topopt {
+            return WorkflowKind::Optimization;
+        }
+        let has_ext = self.components.iter().any(|c| {
+            matches!(c.kind.as_str(), "ctl_fmu" | "ctl_wasm") || c.kind.starts_with("stream_")
+        }) || self.tables.iter().any(|t| t.name.starts_with("meas_"));
+        if has_ext {
+            return WorkflowKind::Integration;
+        }
+        WorkflowKind::Analysis
     }
 }
 

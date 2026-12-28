@@ -140,7 +140,6 @@ struct MatUi {
     status: Option<(viewkit::Severity, String)>,
     overwrite: bool,
     pending_restore: Option<MaterialLibraryFile>,
-    confirm_delete: Option<usize>,
     asg_sel: Vec<u32>,
     asg_pick: Option<String>,
     asg_filter: String,
@@ -160,7 +159,6 @@ impl Default for MatUi {
             status: None,
             overwrite: false,
             pending_restore: None,
-            confirm_delete: None,
             asg_sel: Vec::new(),
             asg_pick: None,
             asg_filter: String::new(),
@@ -186,11 +184,72 @@ fn user_library_path() -> std::path::PathBuf {
     omp::mcp::config::config_dir().join("user_materials.json")
 }
 
+/// The user library `old` with the model's materials merged in by id: an entry with the same id is replaced, the
+/// others are kept. Returns the merged library and the `(added, replaced, kept)` material counts.
+fn merge_user_library(
+    mut old: MaterialLibraryFile,
+    mats: &[MaterialDef],
+    tables: &[materials::TableAsset],
+) -> (MaterialLibraryFile, (usize, usize, usize)) {
+    let used: Vec<String> = mats.iter().flat_map(|m| m.referenced_tables()).collect();
+    let incoming = MaterialLibraryFile {
+        materials: mats.to_vec(),
+        tables: tables.iter().filter(|t| used.iter().any(|u| u.eq_ignore_ascii_case(&t.name))).cloned().collect(),
+        ..Default::default()
+    };
+    let before = old.materials.len();
+    let (added, replaced) = materials::merge_library(&mut old.materials, &mut old.tables, incoming, true);
+    (old, (added, replaced, before.saturating_sub(replaced)))
+}
+
+/// Saves the model's materials into the user library file. The previous file is copied to `<name>.json.bak`,
+/// the new one is written beside it and renamed over it. A file that cannot be read is left alone.
+fn save_user_library(
+    path: &std::path::Path,
+    mats: &[MaterialDef],
+    tables: &[materials::TableAsset],
+) -> Result<(usize, usize, usize), String> {
+    let at = |p: &std::path::Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let old = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| at(path, e))?;
+        match materials::parse_library_json(&text) {
+            Ok(file) => file,
+            // a library saved without any material is valid, though not importable
+            Err(e) => serde_json::from_str::<MaterialLibraryFile>(&text)
+                .ok()
+                .filter(|f| f.kind == "omp-material-library" && f.materials.is_empty() && f.tables.is_empty())
+                .ok_or_else(|| format!("{} is not a readable material library ({e})", path.display()))?,
+        }
+    } else {
+        MaterialLibraryFile::default()
+    };
+    let (merged, counts) = merge_user_library(old, mats, tables);
+    let text = materials::export_library_json(&merged.materials, &merged.tables, true);
+    if path.exists() {
+        let bak = path.with_extension("json.bak");
+        std::fs::copy(path, &bak).map_err(|e| at(&bak, e))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    write_file(&tmp, &text)?;
+    std::fs::rename(&tmp, path).map_err(|e| at(path, e))?;
+    Ok(counts)
+}
+
+/// Status banner with a close button. True when it was dismissed.
+pub(super) fn dismiss_banner(ui: &mut egui::Ui, sev: viewkit::Severity, msg: &str) -> bool {
+    ui.horizontal_top(|ui| {
+        let close = viewkit::row_action(ui, icons::ui::CLOSE, "Dismiss").clicked();
+        viewkit::status_banner(ui, sev, msg);
+        close
+    })
+    .inner
+}
+
 fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut MatUi) -> bool {
     let mut changed = false;
     if let Some(r) = ctx.data_mut(|d| d.remove_temp::<Req>(req_id())) {
         st.tab = Tab::Library;
-        st.confirm_delete = None;
+        st.status = None;
         if r.create {
             let m = materials::new_user_material(&project.materials);
             project.materials.push(m);
@@ -301,7 +360,10 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
         {
             let text = materials::export_library_json(&project.materials, &project.tables, false);
             match write_file(&path, &text) {
-                Ok(()) => st.set_ok(format!("Exported {} materials to {}", project.materials.len(), path.display())),
+                Ok(()) => {
+                    let n = viewkit::plural(project.materials.len(), "material");
+                    st.set_ok(format!("Exported {n} to {}", path.display()));
+                }
                 Err(e) => st.set_err(format!("Export failed: {e}")),
             }
         }
@@ -355,10 +417,17 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             }
             ui.separator();
             let p = user_library_path();
-            if ui.button("Save my materials to the user library").on_hover_text(format!("{}", p.display())).clicked() {
-                let text = materials::export_library_json(&project.materials, &project.tables, false);
-                match write_file(&p, &text) {
-                    Ok(()) => st.set_ok(format!("Saved {} materials to {}", project.materials.len(), p.display())),
+            if ui
+                .add_enabled(!project.materials.is_empty(), egui::Button::new("Save my materials to the user library"))
+                .on_hover_text(format!("Adds or replaces them by id in {}; other entries are kept", p.display()))
+                .on_disabled_hover_text("The model has no materials of its own to save")
+                .clicked()
+            {
+                match save_user_library(&p, &project.materials, &project.tables) {
+                    Ok((added, replaced, kept)) => st.set_ok(format!(
+                        "Saved to the user library: {added} added, {replaced} replaced, {kept} kept ({})",
+                        p.display()
+                    )),
                     Err(e) => st.set_err(format!("Save failed: {e}")),
                 }
                 ui.close();
@@ -366,6 +435,7 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             if ui
                 .add_enabled(p.exists(), egui::Button::new("Load the user library into this model"))
                 .on_hover_text("Adds the materials saved in the user library to this model")
+                .on_disabled_hover_text("No user library has been saved yet")
                 .clicked()
             {
                 match read_library(&p) {
@@ -403,7 +473,6 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
                 project.materials = file.materials.clone();
                 project.tables = file.tables.clone();
                 st.sel = Sel::None;
-                st.confirm_delete = None;
                 st.pending_restore = None;
                 st.set_ok("Model materials and tables replaced from the backup");
                 changed = true;
@@ -413,8 +482,10 @@ fn window_body(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
             }
         });
     }
-    if let Some((sev, msg)) = &st.status {
-        viewkit::status_banner(ui, *sev, msg);
+    if let Some((sev, msg)) = &st.status
+        && dismiss_banner(ui, *sev, msg)
+    {
+        st.status = None;
     }
     ui.separator();
     match st.tab {
@@ -448,19 +519,6 @@ fn passes(st: &MatUi, m: &MaterialDef) -> bool {
         }
     }
     true
-}
-
-/// Short (<= 4 char) label for physics filter buttons.
-fn physics_short(d: PhysicsDomain) -> &'static str {
-    match d {
-        PhysicsDomain::Mechanical => "Mech",
-        PhysicsDomain::Thermal => "Ther",
-        PhysicsDomain::Electrical => "Elec",
-        PhysicsDomain::Magnetic => "Mag",
-        PhysicsDomain::Fluid => "Flow",
-        PhysicsDomain::Acoustic => "Acou",
-        PhysicsDomain::Optical => "Opt",
-    }
 }
 
 /// Distinct domain color for physics tags from the shared theme palette (WCAG AA text contrast).
@@ -782,6 +840,7 @@ fn pbr_controls(ui: &mut egui::Ui, app: &mut MaterialAppearance, base: Option<&s
         ui.add_enabled_ui(app.uv_mode != UvMode::Uv, |ui| {
             ed |= numfield::bounded_drag(ui, &mut app.uv_scale, 0.001, 1000.0, |dv| dv.speed(0.01).suffix(" m"))
                 .on_hover_text("Size of one texture tile in meters (triplanar mapping)")
+                .on_disabled_hover_text("Unused with mesh UV mapping")
                 .changed();
         });
     });
@@ -988,12 +1047,13 @@ fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("has properties for").small().weak());
             for (i, d) in PhysicsDomain::ALL.iter().enumerate() {
-                ui.toggle_value(&mut st.phys[i], physics_short(*d)).on_hover_text(format!(
-                    "{} — show only materials that define properties for every selected physics",
-                    d.label()
-                ));
+                ui.toggle_value(&mut st.phys[i], d.label())
+                    .on_hover_text("Show only materials that define properties for every selected physics");
             }
         });
+        let key: Vec<String> =
+            PhysicsDomain::ALL.iter().map(|d| format!("{} {}", d.tag(), d.label().to_lowercase())).collect();
+        ui.label(RichText::new(format!("Tags: {}", key.join(" · "))).small().weak());
         if ui.button("+ New material").on_hover_text("A new user material (copy of the first preset) to edit").clicked()
         {
             let m = materials::new_user_material(&project.materials);
@@ -1029,7 +1089,7 @@ fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
         });
         if let Some(s) = clicked {
             st.sel = s;
-            st.confirm_delete = None;
+            st.status = None;
         }
     });
     egui::ScrollArea::vertical().id_salt("mat_ed_detail").show(ui, |ui| {
@@ -1040,47 +1100,21 @@ fn library_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool
 
 fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
     let mut changed = false;
-    let dark = ui.visuals().dark_mode;
     match st.sel.clone() {
         Sel::User(i) if i < project.materials.len() => {
             let (mut dup, mut del, mut exp) = (false, false, false);
             ui.horizontal_wrapped(|ui| {
                 dup = ui.button("Duplicate").clicked();
                 exp = ui.button("Export…").clicked();
-                if ui
-                    .button("Delete")
-                    .on_hover_text("Remove this material from the model (components keep the values they were given)")
-                    .clicked()
-                {
-                    st.confirm_delete = Some(i);
-                }
-            });
-            if st.confirm_delete == Some(i) {
-                viewkit::status_banner(
+                del = viewkit::confirm_action(
                     ui,
-                    viewkit::Severity::Warn,
-                    &format!(
-                        "Delete material '{}'? Components using it keep their current parameter values.",
-                        project.materials[i].name
-                    ),
+                    egui::Id::unique(("mat_ed_delete", &project.materials[i].id)),
+                    Some(icons::ui::TRASH),
+                    "Delete",
+                    "Delete material",
+                    "Remove this material from the model (components keep the values they were given)",
                 );
-                ui.horizontal_wrapped(|ui| {
-                    let err_bg = theme::solid_error_bg(dark);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Confirm delete").color(theme::on_solid(err_bg)))
-                                .fill(err_bg),
-                        )
-                        .clicked()
-                    {
-                        del = true;
-                        st.confirm_delete = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        st.confirm_delete = None;
-                    }
-                });
-            }
+            });
             let tables = &project.tables;
             let m = &mut project.materials[i];
             changed |= material_form(ui, st, m, tables, true);
@@ -1098,13 +1132,11 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
                 let d = project.materials[i].duplicate(&project.materials);
                 project.materials.push(d);
                 st.sel = Sel::User(project.materials.len() - 1);
-                st.confirm_delete = None;
                 changed = true;
             } else if del {
                 let name = project.materials[i].name.clone();
                 project.materials.remove(i);
                 st.sel = Sel::None;
-                st.confirm_delete = None;
                 st.set_info(format!("Deleted material '{name}'"));
                 changed = true;
             }
@@ -1217,7 +1249,7 @@ fn material_form(
             changed |= ui.add(egui::TextEdit::singleline(&mut m.description).desired_width(w)).changed();
         });
     });
-    egui::CollapsingHeader::new(RichText::new("Appearance (CAD & Animations)").strong())
+    egui::CollapsingHeader::new(RichText::new("Appearance in CAD and animations").strong())
         .id_salt("mat_ed_appearance")
         .default_open(true)
         .show(ui, |ui| {
@@ -1292,6 +1324,7 @@ fn material_form(
                             if ui
                                 .add_enabled(m.appearance.is_some(), egui::Button::new("Reset default").small())
                                 .on_hover_text("Restore the default appearance for this material")
+                                .on_disabled_hover_text("This material already uses the default appearance")
                                 .clicked()
                             {
                                 reset_default = true;
@@ -1609,11 +1642,7 @@ fn law_edit(
                         ui.horizontal(|ui| {
                             changed |= sci(ui, &mut p[0]);
                             changed |= sci(ui, &mut p[1]);
-                            if ui
-                                .add_enabled(true, egui::Button::new("×").small())
-                                .on_hover_text("Delete the point")
-                                .clicked()
-                            {
+                            if viewkit::row_action(ui, icons::ui::TRASH, "Delete the point").clicked() {
                                 del = Some(k);
                             }
                         });
@@ -1669,13 +1698,16 @@ fn law_edit(
                     ui.label(RichText::new(format!("c{k}")).small().weak());
                     changed |= sci(ui, c);
                 }
-                if ui.small_button("+").on_hover_text("Add a coefficient").clicked() {
+                if viewkit::row_action(ui, icons::ui::PLUS, "Add a coefficient").clicked() {
                     coeffs.push(0.0);
                     changed = true;
                 }
                 if ui
-                    .add_enabled(coeffs.len() > 1, egui::Button::new("−").small())
-                    .on_hover_text("Remove the last coefficient")
+                    .add_enabled_ui(coeffs.len() > 1, |ui| {
+                        viewkit::row_action(ui, icons::ui::MINUS, "Remove the last coefficient")
+                    })
+                    .inner
+                    .on_disabled_hover_text("A polynomial needs at least one coefficient")
                     .clicked()
                 {
                     coeffs.pop();
@@ -2287,8 +2319,11 @@ fn edit_assignment_param(
                                 let r1 = numfield::bounded_sci(ui, &mut pt[1], f64::NEG_INFINITY, f64::INFINITY, sp1);
                                 ed |= props::attach_help(r1, &format!("Table value ({y_lbl})")).changed();
                                 if ui
-                                    .add_enabled(can_del, egui::Button::new("×").small())
-                                    .on_hover_text("Delete this table point (at least 2 points required)")
+                                    .add_enabled_ui(can_del, |ui| {
+                                        viewkit::row_action(ui, icons::ui::TRASH, "Delete this table point")
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text("A table needs at least 2 points")
                                     .clicked()
                                 {
                                     del = Some(k);
@@ -2423,7 +2458,7 @@ fn assignment_detail(
                 }
             });
         if ui
-            .button("Save as new material…")
+            .button("Save as new material")
             .on_hover_text("Create a reusable user material in the Library from this component's current property values")
             .clicked()
         {
@@ -2583,7 +2618,10 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
             });
             let n_sel = st.asg_sel.len();
             let can = n_sel > 0 && st.asg_pick.is_some();
-            if ui.add_enabled(can, egui::Button::new(format!("to {n_sel} selected"))).clicked()
+            if ui
+                .add_enabled(can, egui::Button::new(format!("to {n_sel} selected")))
+                .on_disabled_hover_text("Select components in the list and choose a material first")
+                .clicked()
                 && let Some(name) = &st.asg_pick
             {
                 apply = materials::find_material(&project.materials, name);
@@ -2611,6 +2649,7 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
                     }
                     if ui.selectable_label(st.asg_inspect == Some(r.id), &r.name).on_hover_text("Inspect and edit this component's material properties").clicked() {
                         st.asg_inspect = Some(r.id);
+                        st.status = None;
                     }
                     ui.label(RichText::new(&r.kind).small().weak());
                     ui.horizontal(|ui| {
@@ -2659,8 +2698,44 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
                 c.material = Some(m.id.clone());
             }
         }
-        st.set_ok(format!("Assigned material to {n} component(s)"));
+        st.set_ok(format!("Assigned material to {}", viewkit::plural(n, "component")));
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mat(id: &str, name: &str) -> MaterialDef {
+        let mut m = materials::new_user_material(&[]);
+        m.id = id.into();
+        m.name = name.into();
+        m
+    }
+
+    #[test]
+    fn saving_to_the_user_library_merges_by_id() {
+        let old = MaterialLibraryFile { materials: vec![mat("a", "old a"), mat("b", "b")], ..Default::default() };
+        let (lib, counts) = merge_user_library(old, &[mat("a", "new a"), mat("c", "c")], &[]);
+        assert_eq!(counts, (1, 1, 1));
+        let names: Vec<&str> = lib.materials.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["new a", "b", "c"]);
+    }
+
+    #[test]
+    fn user_library_file_keeps_other_entries_and_a_backup() {
+        let dir = std::env::temp_dir().join(format!("omp_user_materials_{}", std::process::id()));
+        let path = dir.join("user_materials.json");
+        save_user_library(&path, &[mat("a", "a")], &[]).unwrap();
+        let counts = save_user_library(&path, &[mat("b", "b")], &[]).unwrap();
+        assert_eq!(counts, (1, 0, 1));
+        assert_eq!(read_library(&path).unwrap().materials.len(), 2);
+        assert_eq!(read_library(&path.with_extension("json.bak")).unwrap().materials.len(), 1);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(save_user_library(&path, &[mat("c", "c")], &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

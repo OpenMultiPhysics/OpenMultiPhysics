@@ -41,7 +41,11 @@ struct Cache {
     /// largest |deflection| of every spring, largest |speed| of every shaft, largest |v| of bodies
     defl_max: Vec<f32>,
     w_max: Vec<f32>,
+    /// largest rotational speed of the run [rad/s]
+    rot_max: f32,
+    /// largest force [N] and torque [N·m] of the run
     f_max: f32,
+    t_max: f32,
     /// fields of the run that have a place on the geometry (chips of the "in the 3D scene" row)
     scene: Vec<(&'static str, &'static str)>,
 }
@@ -172,6 +176,74 @@ fn ch(r: &CaseResult, g: &MechGeo, name: &str, k: usize) -> Option<f32> {
     r.channel_at(i, k).map(|v| v as f32).filter(|v| v.is_finite())
 }
 
+/// Largest |value| in `unit` of those channels `names` of `g` whose unit converts to it (forces and torques
+/// share names, and so do linear and rotational speeds).
+fn ch_max_in(r: &CaseResult, g: &MechGeo, names: &[&str], unit: &str) -> f32 {
+    names.iter().fold(0.0, |m, n| {
+        let recorded = g.ch.iter().find(|x| x.0 == *n).and_then(|x| r.channels.get(x.1));
+        let factor = recorded.and_then(|c| omp::units::convert(1.0, &c.unit, unit));
+        factor.map_or(m, |f| m.max(ch_max(r, g, n) * f as f32))
+    })
+}
+
+/// Order in which quantities are offered as defaults: the state variables of a component come before derived
+/// and diagnostic ones.
+pub(super) fn kind_rank(name: &str) -> u8 {
+    const KINDS: [&[&str]; 7] = [
+        &["position", "angle", "displacement"],
+        &["speed", "velocity"],
+        &["force", "torque"],
+        &["voltage"],
+        &["current"],
+        &["temperature"],
+        &["pressure"],
+    ];
+    let name = name.to_ascii_lowercase();
+    KINDS.iter().position(|words| words.iter().any(|w| name.contains(w))).map_or(KINDS.len() as u8, |i| i as u8)
+}
+
+/// What to check for "Check the main quantities": the non-zero primary quantities (at most two) of the first
+/// component that has any.
+fn main_quantities(candidates: &[(usize, Vec<Qty>)]) -> Vec<(usize, String)> {
+    candidates
+        .iter()
+        .find_map(|(ci, qs)| {
+            let mut main: Vec<&Qty> = qs.iter().filter(|q| q.primary && !q.near_zero).collect();
+            main.sort_by_key(|q| kind_rank(&q.name));
+            let picked: Vec<_> = main.into_iter().take(2).map(|q| (*ci, q.key.clone())).collect();
+            (!picked.is_empty()).then_some(picked)
+        })
+        .unwrap_or_default()
+}
+
+/// Empty state of a "Checked quantities" card, with a button that checks the main quantities of the first of
+/// `candidates` (component index and its quantities; the selected component first).
+pub(super) fn no_quantities_state(
+    ui: &mut egui::Ui,
+    qs: &mut QSel,
+    candidates: impl FnOnce() -> Vec<(usize, Vec<Qty>)>,
+) {
+    if viewkit::empty_state_cta(
+        ui,
+        icons::ui::CHART,
+        "No quantities checked",
+        "Check quantities in the selector on the left.",
+        Some("Check the main quantities"),
+    ) {
+        for (ci, key) in main_quantities(&candidates()) {
+            qs.set(ci, &key, true);
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Empty state of a result view whose states were not recorded, with a "Run study" button.
+pub(super) fn not_recorded_state(ui: &mut egui::Ui, icon: icons::Icon, title: &str, hint: &str) {
+    if viewkit::empty_state_cta(ui, icon, title, hint, Some("Run study")) {
+        viewkit::request_run(ui.ctx());
+    }
+}
+
 fn ch_max(r: &CaseResult, g: &MechGeo, name: &str) -> f32 {
     let Some(i) = g.ch.iter().find(|x| x.0 == name).map(|x| x.1) else { return 0.0 };
     if let Some(cs) = r.channel_summary(i)
@@ -184,13 +256,9 @@ fn ch_max(r: &CaseResult, g: &MechGeo, name: &str) -> f32 {
 }
 
 impl MechView {
-    pub fn refit(&mut self) {
+    /// Refits the camera and the plots; the selection and the checked quantities stay.
+    pub fn reset_views(&mut self) {
         self.cam.fitted = false;
-        self.sel = None;
-        self.qs.reset();
-        self.ref_sel = None;
-        self.ptab = PTab::Quantities;
-        self.cache = None;
     }
 
     fn ensure_cache(&mut self, case: usize, r: &CaseResult, mv: &MechViz) {
@@ -241,20 +309,12 @@ impl MechView {
             })
             .collect();
         let w_max = mv.layout.comps.iter().map(|g| ch_max(r, g, "speed").max(ch_max(r, g, "speed |v|"))).collect();
-        let f_max = mv
-            .layout
-            .comps
-            .iter()
-            .map(|g| {
-                ch_max(r, g, "applied force")
-                    .max(ch_max(r, g, "motor torque"))
-                    .max(ch_max(r, g, "applied torque"))
-                    .max(ch_max(r, g, "torque"))
-                    .max(ch_max(r, g, "force"))
-                    .max(ch_max(r, g, "contact force"))
-            })
-            .fold(0.0, f32::max)
-            .max(1e-9);
+        let rot_max = mv.layout.comps.iter().fold(0.0f32, |m, g| m.max(ch_max_in(r, g, &["speed"], "rad/s")));
+        let (f_max, t_max) = mv.layout.comps.iter().fold((0.0f32, 0.0f32), |(f, t), g| {
+            const NAMES: [&str; 6] =
+                ["applied force", "motor torque", "applied torque", "torque", "force", "contact force"];
+            (f.max(ch_max_in(r, g, &NAMES, "N")), t.max(ch_max_in(r, g, &NAMES, "N·m")))
+        });
         // the part exchanging most power is shown until another one is picked (without power flow: the first body or joint)
         if self.sel.is_none() {
             let nc = mv.layout.comps.len();
@@ -267,7 +327,7 @@ impl MechView {
                 best.filter(|c| peak(*c) > 1e-12).or_else(|| (0..nc).find(|c| mv.layout.comps[*c].role != "ground"));
         }
         let scene = scene_fields(r, &["displacement", "stress", "plastic", "modes"]);
-        self.cache = Some(Cache { key, p_max, phase, defl_max, w_max, f_max, scene });
+        self.cache = Some(Cache { key, p_max, phase, defl_max, w_max, rot_max, f_max, t_max, scene });
     }
 
     pub fn tree(&mut self, ui: &mut egui::Ui, r: &CaseResult) {
@@ -283,7 +343,7 @@ impl MechView {
         self.qs.track(self.sel);
         self.qs.begin_tree(m.energy.len().max(r.sample_count()).max(r.spectra.first().map_or(0, |s| s.data.len())));
         for (i, g) in m.layout.comps.iter().enumerate().filter(|(_, g)| g.role != "ground") {
-            if self.qs.node(ui, i, &format!("{} — {}", g.name, g.kind), self.sel == Some(i), &|| qtys(r, m, i, freq))
+            if self.qs.node(ui, i, &format!("{} — {}", g.name, kind_title(&g.kind)), self.sel == Some(i), &|| qtys(r, m, i, freq))
             {
                 self.sel = Some(i);
             }
@@ -296,7 +356,7 @@ impl MechView {
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(mv) = &r.mech else { return };
         if !has_data(r) {
-            viewkit::empty_state(
+            not_recorded_state(
                 ui,
                 icons::ui::PHYS_MECHANICS,
                 "No mechanical states stored",
@@ -319,12 +379,13 @@ impl MechView {
         let j_sel = UnitSel::get(&ui_ctx, "J");
         let w_sel = UnitSel::get(&ui_ctx, "rad/s");
         let n_sel = UnitSel::get(&ui_ctx, "N");
+        let nm_sel = UnitSel::get(&ui_ctx, "N·m");
+        let timed = r.kind == omp::model::StudyKind::Transient;
         let hz_sel = UnitSel::get(&ui_ctx, "Hz");
 
         let flow = mv.flow.get(k).cloned().unwrap_or_default();
         let power = mv.power.get(k).cloned().unwrap_or_default();
         let peak_flow_now = flow.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-        let peak_w_run = cache.w_max.iter().copied().fold(0.0_f32, f32::max);
         let energy_now = mv.energy.get(k).copied().unwrap_or([0.0; 7]);
         let ke_now = (energy_now[0] + energy_now[1]) as f64;
         let pe_now = (energy_now[2] + energy_now[3]) as f64;
@@ -334,25 +395,34 @@ impl MechView {
 
         let run_peak_p_note = format!("run peak {}", fmt_unit(p_sel.v(cache.p_max as f64), &p_sel.shown));
         let diss_note = format!("dissipated {}", fmt_unit(j_sel.v(diss_now), &j_sel.shown));
-        let parts_note = format!("{} components", mv.layout.comps.len());
+        let now = |a: &'static str, b: &'static str| if timed { a } else { b };
 
         let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
-            viewkit::KpiItem::new("Peak power flow", fmt2(p_sel.v(peak_flow_now as f64)), &p_sel.shown)
+            viewkit::KpiItem::new(now("Power flow now", "Power flow"), fmt2(p_sel.v(peak_flow_now as f64)), &p_sel.shown)
                 .with_note(&run_peak_p_note, None),
-            viewkit::KpiItem::new("Kinetic energy", fmt2(j_sel.v(ke_now)), &j_sel.shown)
+            viewkit::KpiItem::new(now("Kinetic energy now", "Kinetic energy"), fmt2(j_sel.v(ke_now)), &j_sel.shown)
                 .with_note("body + shaft", None),
-            viewkit::KpiItem::new("Potential and elastic", fmt2(j_sel.v(pe_now)), &j_sel.shown),
-            viewkit::KpiItem::new("Source work", fmt2(j_sel.v(work_now)), &j_sel.shown)
-                .with_note(&diss_note, None),
+            viewkit::KpiItem::new(
+                now("Potential and elastic now", "Potential and elastic"),
+                fmt2(j_sel.v(pe_now)),
+                &j_sel.shown,
+            ),
         ];
-        if peak_w_run > 1e-6 {
-            kpis.push(viewkit::KpiItem::new("Peak angular speed", fmt2(w_sel.v(peak_w_run as f64)), &w_sel.shown));
+        // energy exchanged over time: only a transient run has it
+        if timed {
+            kpis.push(
+                viewkit::KpiItem::new("Source work to now", fmt2(j_sel.v(work_now)), &j_sel.shown)
+                    .with_note(&diss_note, None),
+            );
+        }
+        if cache.rot_max > 1e-6 {
+            kpis.push(viewkit::KpiItem::new("Run peak angular speed", fmt2(w_sel.v(cache.rot_max as f64)), &w_sel.shown));
         }
         if cache.f_max > 1e-6 {
-            kpis.push(
-                viewkit::KpiItem::new("Peak force / torque", fmt2(n_sel.v(cache.f_max as f64)), &n_sel.shown)
-                    .with_note(&parts_note, None),
-            );
+            kpis.push(viewkit::KpiItem::new("Run peak force", fmt2(n_sel.v(cache.f_max as f64)), &n_sel.shown));
+        }
+        if cache.t_max > 1e-6 {
+            kpis.push(viewkit::KpiItem::new("Run peak torque", fmt2(nm_sel.v(cache.t_max as f64)), &nm_sel.shown));
         }
         if contacts_now > 0.5 {
             kpis.push(viewkit::KpiItem::new("Active contacts", format!("{}", contacts_now.round() as i64), ""));
@@ -398,17 +468,19 @@ impl MechView {
                     Some(&sub_title),
                     this,
                     |ui, this| {
-                        if ui.small_button("Fit").on_hover_text("Fit schematic to view (or double-click)").clicked() {
+                        if viewkit::fit_button(ui).on_hover_text("Fit the schematic to the view (or double-click)").clicked() {
                             this.cam.fitted = false;
                         }
-                        ui.checkbox(&mut this.labels, "Labels");
-                        ui.add_enabled(this.labels, egui::Checkbox::new(&mut this.values, "Values"))
-                            .on_hover_text("Angle / deflection / speed next to the parts");
-                        ui.checkbox(&mut this.detail, "Detail").on_hover_text("Toothed gears with tooth counts, belt wrapped around the pulleys, planetary sets (sun, planets, ring, carrier) and motors with housing and rotor, turning with the recorded angles");
-                        ui.checkbox(&mut this.flows, "Power flow").on_hover_text("Line width ∝ √|P| of the power carried, arrow in the direction of the energy transfer");
-                        ui.add_enabled(this.flows, egui::Checkbox::new(&mut this.dots, "Dots"))
-                            .on_hover_text("Dots moving with the power flow (speed ∝ √|P|)");
-                        ui.checkbox(&mut this.panel, "Plots").on_hover_text("Show the plots of the checked quantities next to the schematic");
+                        viewkit::toggle_chip(ui, &mut this.labels, "Labels", "Names of the parts");
+                        ui.add_enabled_ui(this.labels, |ui| {
+                            viewkit::toggle_chip(ui, &mut this.values, "Values", "Angle / deflection / speed next to the parts");
+                        });
+                        viewkit::toggle_chip(ui, &mut this.detail, "Detail", "Toothed gears with tooth counts, belt wrapped around the pulleys, planetary sets (sun, planets, ring, carrier) and motors with housing and rotor, turning with the recorded angles");
+                        viewkit::toggle_chip(ui, &mut this.flows, "Power flow", "Line width ∝ √|P| of the power carried, arrow in the direction of the energy transfer");
+                        ui.add_enabled_ui(this.flows, |ui| {
+                            viewkit::toggle_chip(ui, &mut this.dots, "Dots", "Dots moving with the power flow (speed ∝ √|P|)");
+                        });
+                        viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Show the plots of the checked quantities next to the schematic");
                     },
                     |ui, this| {
                         let lay = &mv.layout;
@@ -424,7 +496,7 @@ impl MechView {
                         let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
                         let painter = painter.with_clip_rect(rect);
                         let pointer = resp.hover_pos();
-                        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
+                        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 13.0));
                         let font = FontId::proportional((11.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 15.0));
                         let mut tips: Vec<(f32, String)> = vec![];
                         let shaft_col = theme::warn(dark);
@@ -498,11 +570,21 @@ impl MechView {
                         }
 
                         // Components
-                        let ctx = Ctx { p: &painter, zoom, dark, tc, wall, font: font.clone(), small: small.clone() };
+                        let ctx = Ctx { p: &painter, zoom, dark, tc, wall, font: font.clone(), small: small.clone(), kind_at: Default::default() };
+                        // Kind labels are placed after every part and name label, so they can keep clear of them.
+                        let mut taken: Vec<Rect> = lay
+                            .comps
+                            .iter()
+                            .map(|g| Rect::from_center_size(to(g.pos), Vec2::new(g.size[0], g.size[1]) * zoom).expand(2.0))
+                            .collect();
+                        let mut kinds: Vec<(usize, Pos2)> = Vec::new();
                         let angles = lay.comps.iter().any(|g| g.role == "gear").then(|| derive_angles(r, mv, k));
                         let mut hit: Option<(usize, f32)> = None;
                         for (ci, g) in lay.comps.iter().enumerate() {
                             this.draw_comp(&ctx, r, mv, &cache, ci, g, k, angles.as_deref(), &to);
+                            if let Some(at) = ctx.kind_at.take() {
+                                kinds.push((ci, at));
+                            }
                             let c = to(g.pos);
                             let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
                             if this.sel == Some(ci) {
@@ -551,11 +633,33 @@ impl MechView {
                                 let rr = Align2::CENTER_BOTTOM.anchor_size(pos, gl.size());
                                 painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), theme::scrim_fill(dark));
                                 painter.galley(rr.min, gl, tc);
+                                taken.push(rr.expand(2.0));
+                            }
+                        }
+                        if this.labels {
+                            // the selected part first; only it may move beside its frame
+                            kinds.sort_by_key(|(ci, _)| this.sel != Some(*ci));
+                            for (ci, below) in kinds {
+                                let g = &lay.comps[ci];
+                                let ink = tc.gamma_multiply(0.7);
+                                let gl = painter.layout_no_wrap(kind_title(&g.kind).to_owned(), small.clone(), ink);
+                                let c = to(g.pos);
+                                let side = g.size[0] * zoom * 0.5 + 6.0;
+                                let mut places = vec![Align2::CENTER_TOP.anchor_size(below, gl.size())];
+                                if this.sel == Some(ci) {
+                                    places.push(Align2::LEFT_CENTER.anchor_size(c + Vec2::new(side, 0.0), gl.size()));
+                                    places.push(Align2::RIGHT_CENTER.anchor_size(c - Vec2::new(side, 0.0), gl.size()));
+                                }
+                                if let Some(rr) = places.into_iter().find(|rr| !taken.iter().any(|t| t.intersects(*rr))) {
+                                    painter.rect_filled(rr.expand(1.0), CornerRadius::same(3), theme::scrim_fill(dark));
+                                    painter.galley(rr.min, gl, ink);
+                                    taken.push(rr);
+                                }
                             }
                         }
                         if let Some((ci, _)) = hit {
                             let g = &lay.comps[ci];
-                            let mut s = format!("{}  ({})", g.name, g.kind);
+                            let mut s = format!("{}  ({})", g.name, kind_title(&g.kind));
                             let pw = power.get(ci).copied().unwrap_or(0.0);
                             if !matches!(g.role.as_str(), "ground" | "joint" | "other") || pw != 0.0 {
                                 s += &format!(
@@ -682,11 +786,11 @@ impl MechView {
                     viewkit::viz_card_with(
                         ui,
                         "Checked quantities",
-                        Some("Select parts in the sidebar"),
+                        Some("Select parts in the selector on the left"),
                         this,
                         |ui, this| {
-                            ui.selectable_value(&mut this.ptab, PTab::Energy, "Energy only");
-                            ui.selectable_value(&mut this.ptab, PTab::Quantities, "Split");
+                            let tabs = [(PTab::Energy, "Energy only"), (PTab::Quantities, "Split")];
+                            viewkit::segmented(ui, &mut this.ptab, &tabs);
                             ui.separator();
                             this.qs.plot_controls(ui, sel_name.as_deref());
                         },
@@ -707,8 +811,8 @@ impl MechView {
                         None,
                         this,
                         |ui, this| {
-                            ui.selectable_value(&mut this.ptab, PTab::Energy, "System energy");
-                            ui.selectable_value(&mut this.ptab, PTab::Quantities, "Quantities");
+                            let tabs = [(PTab::Energy, "System energy"), (PTab::Quantities, "Quantities")];
+                            viewkit::segmented(ui, &mut this.ptab, &tabs);
                             if this.ptab == PTab::Quantities {
                                 ui.separator();
                                 this.qs.plot_controls(ui, sel_name.as_deref());
@@ -813,12 +917,18 @@ impl MechView {
         };
         let dark = ui.visuals().dark_mode;
         if let Some(f) = fr {
+            if items.is_empty() {
+                let sel = self.sel;
+                no_quantities_state(ui, &mut self.qs, || {
+                    sel.into_iter().chain(0..nc).filter(|c| *c < nc).map(|c| (c, qtys(r, mv, c, kf.is_some()))).collect()
+                });
+                return;
+            }
             let now = f.get(kf.unwrap_or(0)).copied();
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.ftab, FTab::Bode, "Bode");
-                ui.selectable_value(&mut self.ftab, FTab::Nyquist, "Nyquist");
+                viewkit::segmented(ui, &mut self.ftab, &[(FTab::Bode, "Bode"), (FTab::Nyquist, "Nyquist")]);
                 ui.separator();
-                ui.label("reference");
+                ui.label("Reference");
                 let cur = match &self.ref_sel {
                     Some((c, k)) if items.iter().any(|(ic, ik)| ic == c && ik == k) => info(*c, k).0,
                     _ => "none (absolute)".to_string(),
@@ -918,6 +1028,13 @@ impl MechView {
                 .unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", mv.layout.comps[ci].name, q.name), q)
         };
+        if items.is_empty() && r.kind != omp::model::StudyKind::Modal {
+            let sel = self.sel;
+            no_quantities_state(ui, &mut self.qs, || {
+                sel.into_iter().chain(0..nc).filter(|c| *c < nc).map(|c| (c, qtys(r, mv, c, kf.is_some()))).collect()
+            });
+            return;
+        }
         let dark = ui.visuals().dark_mode;
         let body = h.max(80.0);
         if self.ptab == PTab::Energy {
@@ -927,7 +1044,7 @@ impl MechView {
         match r.kind {
             omp::model::StudyKind::Static | omp::model::StudyKind::Modal | omp::model::StudyKind::Frequency => {
                 let cols: &[&str] =
-                    if r.kind == omp::model::StudyKind::Static { &["initial", "equilibrium"] } else { &["base state"] };
+                    if r.kind == omp::model::StudyKind::Static { &["Initial", "Equilibrium"] } else { &["base state"] };
                 let rows: Vec<StatRow> = items
                     .iter()
                     .map(|(ci, key)| {
@@ -1000,7 +1117,8 @@ impl MechView {
                         Trace { label: l, unit: q.unit, pts: series(r, mv, *ci, key), color: self.qs.color(*ci, key, dark) }
                     })
                     .collect();
-                viewkit::trace_plots_by(ui, "mech_trace", &traces, ("time", "s"), r.time_at(k), body - 4.0, self.qs.each);
+                let each = self.qs.each;
+                viewkit::trace_plots_by(ui, "mech_trace", &traces, ("time", "s"), r.time_at(k), body - 4.0, each);
             }
         }
     }
@@ -1038,7 +1156,7 @@ impl MechView {
         let single = r.kind != omp::model::StudyKind::Transient || mv.energy.len() <= 2 || r.sample_count() <= 2;
         if single {
             let cols: &[&str] = if r.kind == omp::model::StudyKind::Static && mv.energy.len() >= 2 {
-                &["initial", "equilibrium"]
+                &["Initial", "Equilibrium"]
             } else {
                 &["base state"]
             };
@@ -1066,7 +1184,14 @@ impl MechView {
                     color: viewkit::pal_for(j, dark),
                 })
                 .collect();
+            // the row of values above names every series in its color: no legend in the plot as well
+            let ctx = ui.ctx().clone();
+            let legend = viewkit::legend_on(&ctx);
+            viewkit::set_legend_on(&ctx, false);
             viewkit::trace_plots(ui, "mech_energy", &traces, ("time", "s"), time.get(k).copied(), body);
+            if !viewkit::legend_on(&ctx) {
+                viewkit::set_legend_on(&ctx, legend);
+            }
         }
     }
 
@@ -1287,13 +1412,8 @@ impl MechView {
                         StrokeKind::Inside,
                     );
                 }
-                p.text(
-                    c + Vec2::new(0.0, hh + 8.0 * z),
-                    Align2::CENTER_CENTER,
-                    g.kind.as_str(),
-                    ctx.small.clone(),
-                    ctx.tc.gamma_multiply(0.7),
-                );
+                // below the glyph and outside the selection frame
+                ctx.kind_at.set(Some(c + Vec2::new(0.0, (half.y + 5.0).max(hh + 8.0 * z - 5.0))));
             }
             "source" | "load" => {
                 leads(c, &[]);
@@ -1385,13 +1505,8 @@ impl MechView {
                         arrow(p, pts[pts.len() - 2], pts[pts.len() - 1], arrow_col, 2.4, 8.0 * z.sqrt());
                     }
                 }
-                p.text(
-                    c + Vec2::new(0.0, rad + 7.0 * z),
-                    Align2::CENTER_CENTER,
-                    g.kind.as_str(),
-                    ctx.small.clone(),
-                    ctx.tc.gamma_multiply(0.7),
-                );
+                // below the glyph and outside the selection frame
+                ctx.kind_at.set(Some(c + Vec2::new(0.0, (half.y + 5.0).max(rad + 7.0 * z - 5.0))));
             }
             "joint" => {
                 leads(c, &[]);
@@ -1459,13 +1574,8 @@ impl MechView {
                     rad * 1.5,
                     Stroke::new(1.0 + 2.5 * a, theme::series_line(1, ctx.dark).gamma_multiply(0.25 + 0.75 * a)),
                 );
-                p.text(
-                    c + Vec2::new(0.0, rad * 2.6),
-                    Align2::CENTER_CENTER,
-                    g.kind.as_str(),
-                    ctx.small.clone(),
-                    ctx.tc.gamma_multiply(0.7),
-                );
+                // below the glyph and outside the selection frame
+                ctx.kind_at.set(Some(c + Vec2::new(0.0, (half.y + 5.0).max(rad * 2.6 - 5.0))));
             }
             "vt_cam" => {
                 leads(c, &[]);
@@ -1644,7 +1754,8 @@ impl MechView {
                 leads(c, &[]);
                 let r_ = Rect::from_center_size(c, half * 1.4);
                 p.rect(r_, CornerRadius::same(4), fill, stroke, StrokeKind::Inside);
-                p.text(c, Align2::CENTER_CENTER, g.kind.as_str(), ctx.small.clone(), ctx.tc.gamma_multiply(0.8));
+                // below the selection frame: the middle of the box is where the kind's glyph goes
+                ctx.kind_at.set(Some(c + Vec2::new(0.0, half.y + 5.0)));
             }
         }
         let _ = (viewkit::theme, ctx.font.clone(), ctx.wall);
@@ -1659,6 +1770,8 @@ struct Ctx<'a> {
     wall: Color32,
     font: FontId,
     small: FontId,
+    /// Where the part just drawn wants its kind label.
+    kind_at: std::cell::Cell<Option<Pos2>>,
 }
 
 fn gpar(g: &MechGeo, k: &str) -> Option<f32> {
@@ -2136,6 +2249,11 @@ fn preferred(g: &MechGeo) -> &'static [&'static str] {
 /// Quantities of part `ci`: its recorded channels (preferred ones first; in a frequency response only
 /// those with amplitude and phase spectra) and the absorbed power of the energy-storing / dissipating
 /// parts. The first two of the preferred list are the defaults (shafts: speed and absorbed power).
+/// Display name of a component kind (its id when the library has none).
+fn kind_title(kind: &str) -> &str {
+    omp::library::def(kind).map_or(kind, |d| d.name)
+}
+
 fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
     let g = &mv.layout.comps[ci];
     let mut names: Vec<&str> = preferred(g).iter().copied().filter(|n| g.ch.iter().any(|c| c.0 == *n)).collect();
@@ -2169,6 +2287,8 @@ fn qtys(r: &CaseResult, mv: &MechViz, ci: usize, freq: bool) -> Vec<Qty> {
         q.primary = true;
     }
     for q in &mut out {
+        let meta = g.ch.iter().find(|x| x.0 == q.key).and_then(|x| r.channels.get(x.1));
+        q.channel = meta.map(|c| (c.comp.clone(), c.name.clone()));
         q.near_zero = if freq {
             freq_series(r, g, &q.key)
                 .is_some_and(|(_, z)| viewkit::is_near_zero_iter(z.iter().map(|p| p[0].hypot(p[1]))))
@@ -2198,4 +2318,19 @@ fn series(r: &CaseResult, mv: &MechViz, ci: usize, key: &str) -> Vec<[f64; 2]> {
     let Some(i) = g.ch.iter().find(|x| x.0 == key).map(|x| x.1) else { return vec![] };
     let vals = r.channel_cow(i);
     time.iter().zip(vals.iter()).map(|(t, y)| [*t, *y]).collect()
+}
+
+#[cfg(test)]
+mod quantity_tests {
+    use super::*;
+
+    #[test]
+    fn main_quantities_skip_near_zero_and_stop_at_the_first_component() {
+        let c = vec![
+            (0, vec![Qty::new("a", "a", "W").primary().near_zero(true)]),
+            (3, vec![Qty::new("b", "b", "W"), Qty::new("c", "c", "W").primary()]),
+            (4, vec![Qty::new("d", "d", "W").primary()]),
+        ];
+        assert_eq!(main_quantities(&c), vec![(3, "c".to_string())]);
+    }
 }

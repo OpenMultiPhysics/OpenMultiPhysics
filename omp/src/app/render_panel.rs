@@ -128,6 +128,20 @@ pub fn volume_wanted() -> bool {
 
 // ---- the selector -----------------------------------------------------------------------------------------------------
 
+/// "Range" row of a fixed color range: the two bounds and their unit (empty: none). Returns true on a change.
+pub fn range_row(ui: &mut egui::Ui, lo: &mut f64, hi: &mut f64, unit: &str) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        let speed = 0.01 * (*hi - *lo).abs().max(1e-9);
+        ui.label("Range");
+        let changed = numfield::bounded_range_pair(ui, lo, hi, f64::NEG_INFINITY, f64::INFINITY, speed);
+        if !unit.is_empty() {
+            ui.label(unit);
+        }
+        changed
+    })
+    .inner
+}
+
 pub fn preset_name(p: LivePreset) -> &'static str {
     match p {
         LivePreset::Raster => "Raster",
@@ -417,7 +431,7 @@ fn ground_label(g: GroundMode) -> &'static str {
 pub fn env_controls(ui: &mut egui::Ui, env: &mut EnvSettings, salt: &str) -> bool {
     let before = env.clone();
     ui.horizontal(|ui| {
-        ui.label("lighting");
+        ui.label("Lighting");
         egui::ComboBox::from_id_salt((salt, "env_preset")).selected_text(env_label(&env.preset)).width(170.0).show_ui(
             ui,
             |ui| {
@@ -462,28 +476,28 @@ pub fn env_controls(ui: &mut egui::Ui, env: &mut EnvSettings, salt: &str) -> boo
     let hdri = matches!(env.preset, EnvPreset::Hdri(_) | EnvPreset::PhysicalSky { .. } | EnvPreset::SolarVacuum { .. });
     match &mut env.preset {
         EnvPreset::SolarVacuum { elevation_deg, azimuth_deg, irradiance_w_m2, angular_diam_deg } => {
-            ui.add(egui::Slider::new(elevation_deg, -10.0..=89.0).text("sun elevation").suffix("°").max_decimals(1));
-            ui.add(egui::Slider::new(azimuth_deg, 0.0..=360.0).text("sun azimuth").suffix("°").max_decimals(0));
-            ui.add(egui::Slider::new(irradiance_w_m2, 0.0..=2500.0).text("irradiance").suffix(" W/m²").max_decimals(0));
-            ui.add(egui::Slider::new(angular_diam_deg, 0.1..=5.0).text("sun diameter").suffix("°").max_decimals(3));
+            ui.add(egui::Slider::new(elevation_deg, -10.0..=89.0).text("Sun elevation").suffix("°").max_decimals(1));
+            ui.add(egui::Slider::new(azimuth_deg, 0.0..=360.0).text("Sun azimuth").suffix("°").max_decimals(0));
+            ui.add(egui::Slider::new(irradiance_w_m2, 0.0..=2500.0).text("Irradiance").suffix(" W/m²").max_decimals(0));
+            ui.add(egui::Slider::new(angular_diam_deg, 0.1..=5.0).text("Sun diameter").suffix("°").max_decimals(3));
         }
         EnvPreset::PhysicalSky { elevation_deg, azimuth_deg, turbidity, ground_albedo } => {
-            ui.add(egui::Slider::new(elevation_deg, 0.0..=89.0).text("sun elevation").suffix("°").max_decimals(1));
-            ui.add(egui::Slider::new(azimuth_deg, 0.0..=360.0).text("sun azimuth").suffix("°").max_decimals(0));
-            ui.add(egui::Slider::new(turbidity, 1.0..=10.0).text("turbidity").max_decimals(1));
-            ui.add(egui::Slider::new(ground_albedo, 0.0..=1.0).text("ground albedo").max_decimals(2));
+            ui.add(egui::Slider::new(elevation_deg, 0.0..=89.0).text("Sun elevation").suffix("°").max_decimals(1));
+            ui.add(egui::Slider::new(azimuth_deg, 0.0..=360.0).text("Sun azimuth").suffix("°").max_decimals(0));
+            ui.add(egui::Slider::new(turbidity, 1.0..=10.0).text("Turbidity").max_decimals(1));
+            ui.add(egui::Slider::new(ground_albedo, 0.0..=1.0).text("Ground albedo").max_decimals(2));
         }
         _ => {}
     }
-    ui.add(egui::Slider::new(&mut env.intensity, 0.0..=10.0).text("intensity").max_decimals(2));
+    ui.add(egui::Slider::new(&mut env.intensity, 0.0..=10.0).text("Intensity").max_decimals(2));
     ui.add_enabled(
         hdri,
-        egui::Slider::new(&mut env.rotation_deg, 0.0..=360.0).text("rotation").suffix("°").max_decimals(0),
+        egui::Slider::new(&mut env.rotation_deg, 0.0..=360.0).text("Rotation").suffix("°").max_decimals(0),
     )
     .on_disabled_hover_text("Rotation applies to HDRI environments");
-    ui.checkbox(&mut env.sun, "sun").on_hover_text("Add a directional sun light to the environment");
+    ui.checkbox(&mut env.sun, "Sun").on_hover_text("Add a directional sun light to the environment");
     ui.horizontal(|ui| {
-        ui.label("ground");
+        ui.label("Ground");
         egui::ComboBox::from_id_salt((salt, "env_ground")).selected_text(ground_label(env.ground)).show_ui(ui, |ui| {
             for g in [GroundMode::None, GroundMode::Plane, GroundMode::ShadowCatcher] {
                 ui.selectable_value(&mut env.ground, g, ground_label(g));
@@ -506,12 +520,12 @@ pub fn status_text(st: &LiveSettings, info: PanelInfo, dark: bool) -> Option<(St
     match (info.note, info.status) {
         (Some(n), _) => Some((format!("raster: {n}"), theme::warn(dark))),
         (None, Some(s)) if st.preset != LivePreset::Raster && s.preparing => {
-            let weak = if dark { Color32::from_gray(176) } else { Color32::from_gray(96) };
+            let weak = theme::ink_muted(dark);
             let msg = if s.note.is_empty() { "Preparing GPU renderer…".to_string() } else { s.note.clone() };
             Some((msg, weak))
         }
         (None, Some(s)) if st.preset != LivePreset::Raster => {
-            let weak = if dark { Color32::from_gray(176) } else { Color32::from_gray(96) };
+            let weak = theme::ink_muted(dark);
             Some((status_line(st.preset, s), weak))
         }
         _ => None,
@@ -568,12 +582,12 @@ impl Default for VolumeUi {
 }
 
 const COLORMAPS: [(&str, &str); 6] = [
-    ("auto", "auto (viridis; diverging for signed)"),
-    ("default", "blue-red"),
-    ("viridis", "viridis"),
-    ("turbo", "turbo"),
-    ("diverging", "diverging"),
-    ("phase", "phase"),
+    ("auto", "Auto (viridis; diverging for signed)"),
+    ("default", "Blue-red"),
+    ("viridis", "Viridis"),
+    ("turbo", "Turbo"),
+    ("diverging", "Diverging"),
+    ("phase", "Phase"),
 ];
 
 impl VolumeUi {
@@ -656,12 +670,12 @@ impl VolumeUi {
         if show_liquid_abs {
             liquid_absorption_ui(ui, &mut self.liquid_absorption);
         }
-        ui.checkbox(&mut self.on, "volume rendering").on_hover_text("Draw the quantity as a translucent volume with the Enhanced and Path traced presets. The Raster preset shows the slices, isosurfaces and point clouds of this panel as before.");
+        ui.checkbox(&mut self.on, "Volume rendering").on_hover_text("Draw the quantity as a translucent volume with the Enhanced and Path traced presets. The Raster preset shows the slices, isosurfaces and point clouds of this panel as before.");
         if !self.on {
             return *self != before;
         }
         ui.horizontal(|ui| {
-            ui.label("colormap");
+            ui.label("Colormap");
             let cur = COLORMAPS.iter().find(|c| c.0 == self.colormap).map_or(self.colormap.as_str(), |c| c.1);
             egui::ComboBox::from_id_salt((salt, "vol_cmap")).selected_text(cur).width(190.0).show_ui(ui, |ui| {
                 for (k, label) in COLORMAPS {
@@ -669,20 +683,12 @@ impl VolumeUi {
                 }
             });
         });
-        ui.checkbox(&mut self.auto_range, "range: auto (percentile)").on_hover_text("From the data: magnitudes from 0 to the 99.5th percentile, signed quantities symmetric about zero, fractions 0 to 1");
+        ui.checkbox(&mut self.auto_range, "Range: auto (percentile)").on_hover_text("From the data: magnitudes from 0 to the 99.5th percentile, signed quantities symmetric about zero, fractions 0 to 1");
         if !self.auto_range {
-            ui.horizontal_wrapped(|ui| {
-                let speed = 0.01 * (self.range[1] - self.range[0]).abs().max(1e-3) as f64;
-                ui.label("range");
-                let mut lo = self.range[0] as f64;
-                let mut hi = self.range[1] as f64;
-                if numfield::bounded_range_pair(ui, &mut lo, &mut hi, f64::NEG_INFINITY, f64::INFINITY, speed) {
-                    self.range = [lo as f32, hi as f32];
-                }
-                if !unit.is_empty() {
-                    ui.label(unit);
-                }
-            });
+            let (mut lo, mut hi) = (self.range[0] as f64, self.range[1] as f64);
+            if range_row(ui, &mut lo, &mut hi, &unit) {
+                self.range = [lo as f32, hi as f32];
+            }
         }
         ui.label(
             RichText::new("opacity over the range (drag the points; double-click adds, right-click removes)")
@@ -694,14 +700,14 @@ impl VolumeUi {
             self.edited = true;
         }
         ui.horizontal(|ui| {
-            if ui.small_button("reset curve").clicked() {
+            if ui.small_button("Reset curve").clicked() {
                 self.opacity = TransferFunction::default_for(shape).opacity;
                 self.edited = false;
             }
         });
-        ui.add(egui::Slider::new(&mut self.scale, 0.1..=10.0).logarithmic(true).text("opacity scale"))
+        ui.add(egui::Slider::new(&mut self.scale, 0.1..=10.0).logarithmic(true).text("Opacity scale"))
             .on_hover_text("Factor on the density of the volume");
-        ui.checkbox(&mut self.shadows, "volume casts shadows");
+        ui.checkbox(&mut self.shadows, "Volume casts shadows");
         *self != before
     }
 }
@@ -715,7 +721,7 @@ pub fn liquid_absorption_ui(ui: &mut egui::Ui, scale: &mut f32) -> bool {
             egui::Slider::new(scale, 0.05..=10.0)
                 .logarithmic(true)
                 .max_decimals(2)
-                .text("liquid absorption"),
+                .text("Liquid absorption"),
         )
         .on_hover_text("Multiplier on Beer-Lambert optical absorption for free-surface liquids in Enhanced and Path traced modes (lower = clearer, higher = deeper tint)");
         if (*scale - 1.0).abs() > 1e-3 && ui.small_button("1×").on_hover_text("Reset liquid absorption to physical preset (1.0×)").clicked() {

@@ -13,7 +13,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId,
 pub use omp_ui::theme::{
     AccentStyle, AppearancePrefs, Category, ChromeStyle, CornerStyle, Density, FONT_MIN, H_DRAWER, H_STATUS, H_TABS,
     H_TRANSPORT, InspectorPlacement, LegendPos, MapNodeStyle, PanelLayout, R_LG, R_MD, R_SM, RibbonMode, SP_LG,
-    SP_MD, SP_SM, SP_XS, VpBackdrop, W_INSPECTOR, W_STUDY_BLOCK, W_TREE, accent, adapt_for_theme,
+    SP_MD, SP_SM, SP_XS, VpBackdrop, W_FORM_FIELD, W_FORM_LABEL, W_INSPECTOR, W_PAGE, W_STUDY_BLOCK, W_TREE, accent, adapt_for_theme,
     adapt_text_for_theme, bar_dim, bar_fill, bar_hover, bar_ink, bar_is_dark, bar_tab, body_size, border_default,
     border_strong, border_subtle, canvas_fill, card_fill, card_stroke, category_color, contrast_ink, ctl_h,
     ctx_caution, ctx_expr, ctx_expr_bg, ctx_sketch, ctx_sketch_bg, cursor_now, error, error_bg, field_fill, gap,
@@ -291,16 +291,102 @@ pub fn picker(ui: &mut egui::Ui) {
     } else {
         "System"
     };
-    for (pref, label) in [
+    let mut pref = current;
+    let options = [
         (egui::ThemePreference::System, sys_label),
         (egui::ThemePreference::Light, "Light"),
         (egui::ThemePreference::Dark, "Dark"),
-    ] {
-        if ui.selectable_label(current == pref, label).clicked() {
-            ui.ctx().set_theme(pref);
-            sync_solidcraft(ui.ctx().style_of(ui.ctx().theme()).visuals.dark_mode);
-        }
+    ];
+    if super::viewkit::segmented(ui, &mut pref, &options) {
+        ui.ctx().set_theme(pref);
+        sync_solidcraft(ui.ctx().style_of(ui.ctx().theme()).visuals.dark_mode);
     }
+}
+
+/// Category of a component kind: the one rule behind the colors of the model map, the project tree,
+/// the component library and the map legend (see [`category_color`]).
+pub fn component_category(d: &omp::library::CompDef) -> Category {
+    use omp::library::Cat;
+    let k = d.kind;
+    if omp::control::is_control(k) {
+        return Category::Control;
+    }
+    if d.cat == Cat::Analysis
+        || k.contains("probe")
+        || k.ends_with("_mic")
+        || k.starts_with("ac_")
+        || k.starts_with("wbm_")
+    {
+        return Category::Analysis;
+    }
+    if k.starts_with("motor_")
+        || k.contains("actuator")
+        || matches!(
+            k,
+            "force"
+                | "torque_source"
+                | "applied_torque"
+                | "engine"
+                | "prescribed_motion"
+                | "vehicle_driver"
+                | "el_vsource"
+                | "el_isource"
+                | "el_clock"
+                | "el_pattern"
+                | "el_foc"
+                | "el_dc_ctrl"
+                | "el_vhz"
+                | "mag_mmf"
+                | "th_heat"
+                | "gas_source"
+                | "vt_actuator"
+        )
+    {
+        return Category::Drive;
+    }
+    if d.cat == Cat::Boundary
+        || k.ends_with("_bc")
+        || matches!(
+            k,
+            "fix" | "ground"
+                | "el_ground"
+                | "el_gnd"
+                | "mag_ground"
+                | "th_amb"
+                | "gas_ambient"
+                | "cfd_inlet"
+                | "cfd_outlet"
+                | "vehicle_terrain"
+        )
+    {
+        return Category::Boundary;
+    }
+    if d.cat == Cat::Flexible || d.is_family("fe") || k == "peri_solid" {
+        return Category::Flexible;
+    }
+    let link = ["valve", "pipe", "duct", "spring", "damper", "gear", "clutch", "brake", "bushing"];
+    if d.cat == Cat::Connection
+        || link.iter().any(|w| k.contains(w))
+        || matches!(
+            k,
+            "th_cond"
+                | "th_conv"
+                | "th_rad"
+                | "el_r"
+                | "el_l"
+                | "el_c"
+                | "el_switch"
+                | "el_diode"
+                | "mag_reluctance"
+                | "mag_core"
+                | "mag_pm"
+                | "mag_motion_link"
+                | "mag_winding"
+        )
+    {
+        return Category::Constraint;
+    }
+    Category::Body
 }
 
 #[cfg(test)]

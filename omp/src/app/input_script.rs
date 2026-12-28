@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! move 400 300             click 400 300            right 400 300           double 400 300
-//! drag 400 300 500 350     middrag 400 300 500 350  scroll 400 300 0 -40    key cmd+shift+Z
+//! drag 400 300 500 350     middrag 400 300 500 350  rightdrag 400 300 500 350  scroll 400 300 0 -40    key cmd+shift+Z
 //! text 12.5 mm             wait 20                  shot /tmp/a.png         quit
 //! ```
 
@@ -113,8 +113,12 @@ impl InputScript {
                 }
                 self.idle(2);
             }
-            ("drag" | "middrag", &[x0, y0, x1, y1]) => {
-                let b = if cmd == "drag" { PointerButton::Primary } else { PointerButton::Middle };
+            ("drag" | "middrag" | "rightdrag", &[x0, y0, x1, y1]) => {
+                let b = match cmd {
+                    "drag" => PointerButton::Primary,
+                    "middrag" => PointerButton::Middle,
+                    _ => PointerButton::Secondary,
+                };
                 let (p0, p1) = (pos2(x0, y0), pos2(x1, y1));
                 self.events(vec![Event::PointerMoved(p0)], mods);
                 self.events(vec![button(p0, b, true, mods)], mods);

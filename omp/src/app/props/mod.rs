@@ -8,7 +8,8 @@ mod expr_editor;
 mod opt_mc_setup;
 mod run_setup;
 
-pub use case_setup::{CaseSetupAction, case_setup_with_actions};
+pub use case_setup::case_setup_cases_only;
+pub use opt_mc_setup::{mc_setup_ui, opt_setup_ui};
 pub use expr_editor::{ExprCtx, display_affine, num_with_unit, shown_unit, unit_selector, verdict_color};
 pub(super) use expr_editor::{attach_help, expr_edit, num_edit};
 pub use run_setup::{outputs_setup, run_setup_with_status};
@@ -148,15 +149,26 @@ fn func_modal_id() -> egui::Id {
 // Attribute editor (`value_edit`) — compact single-menu design + responsive narrow layout
 // ---------------------------------------------------------------------------------------------
 
-/// Estimated horizontal width reserved for a trailing unit selector / unit label in a single-column value row.
-fn unit_reserve_w(unit: &str) -> f32 {
-    if !omp::units::alternatives(unit).is_empty() {
-        48.0
+/// Width of a trailing unit dropdown or unit label in a single-column value row.
+fn unit_reserve_w(ui: &egui::Ui, unit: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    let alts = omp::units::alternatives(unit);
+    if !alts.is_empty() {
+        // the whole dropdown: its longest unit, the arrow and the button padding
+        let spacing = ui.spacing();
+        let longest = alts.iter().map(|u| text_w(u)).fold(0.0, f32::max);
+        (longest + spacing.icon_spacing + spacing.icon_width).max(42.0) + 2.0 * spacing.button_padding.x
     } else if !unit.is_empty() && unit != "-" {
-        (unit.chars().count() as f32 * 6.8 + 8.0).clamp(18.0, 58.0)
+        text_w(unit)
     } else {
         0.0
     }
+}
+
+/// Width taken by the trailing options menu of a value row, with its gaps and the scroll bar over the panel edge.
+fn menu_reserve_w(ui: &egui::Ui) -> f32 {
+    12.5 + 2.0 * ui.spacing().button_padding.x + 8.0 + ui.spacing().scroll.bar_width
 }
 
 /// Single-row left-aligned container for component input controls.
@@ -188,10 +200,10 @@ fn value_edit(
         ParamKind::Num(unit) => {
             input_row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let u_w = unit_reserve_w(unit);
+                let u_w = unit_reserve_w(ui, unit);
                 match val {
                     Value::Param(name) => {
-                        let ew = (ui.available_width() - u_w - 28.0).max(72.0);
+                        let ew = (ui.available_width() - u_w - menu_reserve_w(ui)).max(72.0);
                         changed |= expr_edit_help(ui, name, ex, unit, ew, "name or expression", help);
                         if !unit.is_empty() && *unit != "-" {
                             ui.label(RichText::new(*unit).weak()).on_hover_text(format!("Expected unit: {unit}"));
@@ -207,7 +219,7 @@ fn value_edit(
                                 let pname = name.trim().to_string();
                                 let cur_val = ex.cases.value(&pname, ex.case).unwrap_or(0.0);
                                 ui.separator();
-                                if ui.button("Promote to optimization (DesignVar)").clicked() {
+                                if ui.button("Promote to optimization (design variable)").clicked() {
                                     project_params.push(NewParam::Num(
                                         pname.clone(),
                                         cur_val,
@@ -263,7 +275,7 @@ fn value_edit(
                         }
                     }
                     Value::Num(v) => {
-                        let dv_w = (ui.available_width() - u_w - 28.0).max(72.0);
+                        let dv_w = (ui.available_width() - u_w - menu_reserve_w(ui)).max(72.0);
                         if *unit == "s" && matches!(key, "step" | "ts") {
                             let (a, b) = display_affine(unit, disp);
                             let u = shown_unit(unit, disp);
@@ -322,7 +334,7 @@ fn value_edit(
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Promote to optimization (DesignVar)").clicked() {
+                            if ui.button("Promote to optimization (design variable)").clicked() {
                                 promote_pick = Some(OptPromote::DesignVar);
                                 ui.close();
                             }
@@ -395,8 +407,8 @@ fn value_edit(
                 let mut reset_def = false;
                 input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let u_w = unit_reserve_w(unit);
-                    let ew = (ui.available_width() - u_w - 28.0).max(72.0);
+                    let u_w = unit_reserve_w(ui, unit);
+                    let ew = (ui.available_width() - u_w - menu_reserve_w(ui)).max(72.0);
                     changed |= expr_edit_help(ui, &mut t, ex, unit, ew, "x; y; z", help);
                     if !unit.is_empty() && *unit != "-" {
                         ui.label(RichText::new(*unit).weak()).on_hover_text(format!("Expected unit: {unit}"));
@@ -441,8 +453,8 @@ fn value_edit(
                 let mut reset_def = false;
                 input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let u_w = unit_reserve_w(unit);
-                    let comp_w = ((ui.available_width() - u_w - 28.0 - 12.0) / 3.0).max(46.0);
+                    let u_w = unit_reserve_w(ui, unit);
+                    let comp_w = ((ui.available_width() - u_w - menu_reserve_w(ui) - 12.0) / 3.0).max(46.0);
                     changed |= vec3_with_unit_help_w(ui, format!("{id}_unit"), &mut v, unit, disp, help, comp_w);
                     let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                     ui.menu_button(icons::atom_sized(ic::SLIDERS, 12.5), |ui| {
@@ -452,7 +464,7 @@ fn value_edit(
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Promote X, Y, Z to Optimization (DesignVar)").clicked() {
+                        if ui.button("Promote X, Y, Z to optimization variables").clicked() {
                             for (k, ax) in ["x", "y", "z"].iter().enumerate() {
                                 project_params.push(NewParam::Num(
                                     format!("{base_name}_{ax}"),
@@ -478,7 +490,7 @@ fn value_edit(
                         }
                         ui.separator();
                         for (k, ax) in ["x", "y", "z"].iter().enumerate() {
-                            if ui.button(format!("Promote {ax} only to DesignVar")).clicked() {
+                            if ui.button(format!("Promote {ax} only to a design variable")).clicked() {
                                 let pn = format!("{base_name}_{ax}");
                                 project_params.push(NewParam::Num(
                                     pn.clone(),
@@ -539,7 +551,7 @@ fn value_edit(
                 ui.vertical(|ui| {
                     input_row(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let te_w = (ui.available_width() - 28.0).max(72.0);
+                        let te_w = (ui.available_width() - menu_reserve_w(ui)).max(72.0);
                         let te = ui
                             .scope(|ui| {
                                 let v = ui.visuals_mut();
@@ -642,7 +654,7 @@ fn value_edit(
                 let mut reset_def = false;
                 input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let combo_w = (ui.available_width() - 28.0).max(72.0);
+                    let combo_w = (ui.available_width() - menu_reserve_w(ui)).max(72.0);
                     let cb = egui::ComboBox::from_id_salt(id).selected_text(&cur).width(combo_w).show_ui(ui, |ui| {
                         for o in opts.iter() {
                             if ui.selectable_label(cur == *o, *o).clicked() {
@@ -739,8 +751,8 @@ fn value_edit(
                 let mut reset_def = false;
                 input_row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let u_w = unit_reserve_w(yl);
-                    let ew = (ui.available_width() - u_w - 28.0).max(72.0);
+                    let u_w = unit_reserve_w(ui, yl);
+                    let ew = (ui.available_width() - u_w - menu_reserve_w(ui)).max(72.0);
                     changed |= expr_edit_help(ui, name, ex, yl, ew, "name or expression", help);
                     if !yl.is_empty() && *yl != "-" {
                         ui.label(RichText::new(*yl).weak()).on_hover_text(format!("Expected unit: {yl}"));
@@ -851,7 +863,7 @@ fn value_edit(
                         }
                     });
 
-                    if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if !open || close_clicked {
                         ui.ctx().data_mut(|d| d.remove_temp::<String>(func_modal_id()));
                     }
                     let exprs_changed = fx_opt.map(|x| *x.map != before).unwrap_or(false);
@@ -994,7 +1006,7 @@ fn fn_edit_x(
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("+ term")
+                        .small_button("Add term")
                         .on_hover_text("Append a higher-degree polynomial term")
                         .clicked()
                     {
@@ -1002,10 +1014,7 @@ fn fn_edit_x(
                         changed = true;
                     }
                     if c.len() > 1
-                        && ui
-                            .add(egui::Button::new((icons::atom_sized(ic::MINUS, 14.0), "term")).small())
-                            .on_hover_text("Remove the highest-degree polynomial term")
-                            .clicked()
+                        && viewkit::row_action(ui, ic::MINUS, "Remove the highest-degree polynomial term").clicked()
                     {
                         if let Some(x) = fx.as_mut() {
                             let k = format!("{}poly.c{}", x.prefix, c.len() - 1);
@@ -1032,9 +1041,7 @@ fn fn_edit_x(
                         let ky = base.as_ref().map(|b| format!("{b}{i}.y"));
                         changed |= fn_field(ui, kx, fx, &mut p[0], false, (1.0, 0.0), &xu, &x_cell_help);
                         changed |= fn_field(ui, ky, fx, &mut p[1], true, ya_yb, yl, &y_cell_help);
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Delete this table row (at least one row must remain)")
+                        if viewkit::row_action(ui, ic::TRASH, "Delete this table row (at least one row must remain)")
                             .clicked()
                         {
                             remove = Some(i);
@@ -1054,7 +1061,7 @@ fn fn_edit_x(
                     }
                 });
                 if ui
-                    .small_button("+ row")
+                    .small_button("Add row")
                     .on_hover_text("Append a new (x, y) point to the lookup table")
                     .clicked()
                 {
@@ -1260,7 +1267,7 @@ fn mag_regions_section(ui: &mut egui::Ui, id: u32, comp: &mut Component) -> bool
                     .map(|a| a.len())
                     .or_else(|| v.get("regions").and_then(|r| r.as_array()).map(|a| a.len()))
                     .unwrap_or(0);
-                (format!("{n} region(s) defined (valid JSON)"), theme::success(dark))
+                (format!("{} defined (valid JSON)", viewkit::plural(n, "region")), theme::success(dark))
             }
             Err(_) => ("Invalid regions JSON — click Edit to fix".to_string(), theme::error(dark)),
         }
@@ -1414,7 +1421,7 @@ fn mag_regions_section(ui: &mut egui::Ui, id: u32, comp: &mut Component) -> bool
                                                             }
                                                         });
                                                     attach_help(cb.response, REG_MAT_HELP);
-                                                    ui.label(RichText::new(format!("{n_feats} shape(s)")).small().weak());
+                                                    ui.label(RichText::new(viewkit::plural(n_feats, "shape")).small().weak());
                                                     if icons::tool_button(ui, ic::TRASH, 13.0, "Remove region").clicked() {
                                                         remove_idx = Some(ri);
                                                     }
@@ -1514,7 +1521,7 @@ fn mag_regions_section(ui: &mut egui::Ui, id: u32, comp: &mut Component) -> bool
                         match serde_json::from_str::<serde_json::Value>(&buf) {
                             Ok(v) => {
                                 let n = v.as_array().map(|a| a.len()).or_else(|| v.get("regions").and_then(|r| r.as_array()).map(|a| a.len())).unwrap_or(0);
-                                viewkit::status_banner(ui, viewkit::Severity::Success, &format!("Valid JSON ({n} region(s))"));
+                                viewkit::status_banner(ui, viewkit::Severity::Success, &format!("Valid JSON ({})", viewkit::plural(n, "region")));
                             }
                             Err(e) => {
                                 viewkit::status_banner(ui, viewkit::Severity::Error, &format!("JSON error: {e}"));
@@ -1552,7 +1559,7 @@ fn mag_regions_section(ui: &mut egui::Ui, id: u32, comp: &mut Component) -> bool
             }
             changed = true;
         }
-        if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open || close_clicked {
             ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
         }
     }
@@ -1753,7 +1760,7 @@ pub(super) fn stacked_field<R>(
                     ui.label(
                         RichText::new("fx")
                             .monospace()
-                            .size(10.0)
+                            .size(11.0)
                             .color(theme::ctx_expr(dark)),
                     )
                     .on_hover_text("Driven by a parameter or expression");
@@ -1761,7 +1768,7 @@ pub(super) fn stacked_field<R>(
                 if let Some(iface) = opts.wired_iface {
                     ui.label(
                         RichText::new(format!("(from '{iface}')"))
-                            .size(10.5)
+                            .size(11.0)
                             .color(theme::ink_muted(dark)),
                     )
                     .on_hover_text(format!("Ignored: the '{iface}' interface is wired."));
@@ -1842,7 +1849,7 @@ pub(super) fn stacked_bool_field(
                 changed = true;
             }
             if let Some(iface) = wired_iface {
-                ui.label(RichText::new(format!("(from '{iface}')")).size(10.5).color(theme::ink_muted(dark)));
+                ui.label(RichText::new(format!("(from '{iface}')")).size(11.0).color(theme::ink_muted(dark)));
             }
             if modified && icons::tool_button(ui, ic::RESET, 12.0, "Reset to default").clicked() {
                 *val = default_val.clone();
@@ -2024,8 +2031,8 @@ pub fn component_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: 
     };
     let mut comp = comp;
     ui.horizontal(|ui| {
-        let c = def.dim.color();
-        icons::show(ui, icons::kind(def.kind), 26.0, Color32::from_rgb(c[0], c[1], c[2]));
+        let color = theme::category_color(theme::component_category(def), ui.visuals().dark_mode);
+        icons::show(ui, icons::kind(def.kind), 26.0, color);
         ui.vertical(|ui| {
             ui.label(RichText::new(format!("{} · {}", def.cat.name(), def.physics_ref())).small().weak());
         });
@@ -2796,7 +2803,7 @@ fn cfd_body_wired_notice(ui: &mut egui::Ui, project: &Project, id: u32) {
     if !wired_names.is_empty() {
         let dark = ui.visuals().dark_mode;
         ui.label(
-            RichText::new(format!("Using geometry from wired part(s): {}", wired_names.join(", ")))
+            RichText::new(format!("Using geometry from the wired parts: {}", wired_names.join(", ")))
                 .small()
                 .color(theme::info(dark)),
         );
@@ -3013,10 +3020,10 @@ fn component_geometry_controls(
         };
         ui.label(
             RichText::new(format!(
-                "{} · {} feature(s) · {} interface(s) · {}",
+                "{} · {} · {} · {}",
                 theme::dim_badge(asset.dim, dark).0,
-                asset.features.len(),
-                asset.interfaces.len(),
+                viewkit::plural(asset.features.len(), "feature"),
+                viewkit::plural(asset.interfaces.len(), "interface"),
                 mesh_txt
             ))
             .small()
@@ -3039,8 +3046,10 @@ fn pending_geom_rebind_modal(ui: &egui::Ui, comp: &mut Component, confirm_id: eg
             |ui| {
                 let dark = ui.visuals().dark_mode;
                 ui.label(format!(
-                    "Changing geometry on '{}' to {} will remove {} connected wire(s) whose interfaces no longer exist. Continue?",
-                    comp.name, pending.label, pending.dropped
+                    "Changing geometry on '{}' to {} will remove {} whose interfaces no longer exist. Continue?",
+                    comp.name,
+                    pending.label,
+                    viewkit::plural(pending.dropped, "connected wire")
                 ));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -3148,18 +3157,18 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
             )
         })
     else {
-        ui.colored_label(theme::error(dark), format!("the subassembly '{def_name}' does not exist in this model"));
+        ui.colored_label(theme::error(dark), format!("the sub-assembly '{def_name}' does not exist in this model"));
         return false;
     };
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Subassembly").strong().color(theme::subassembly(dark)));
+        ui.label(RichText::new("Sub-assembly").strong().color(theme::subassembly(dark)));
         ui.label(
             RichText::new(format!("· instance of '{def_name}' · {n_comp} components, {n_conn} connections inside"))
                 .small()
                 .weak(),
         );
     });
-    const SUB_NAME_HELP: &str = "Display name of this subassembly instance on the model map and in result channels.";
+    const SUB_NAME_HELP: &str = "Display name of this sub-assembly instance on the model map and in result channels.";
     changed |= component_name_edit(ui, project, id, &mut comp, SUB_NAME_HELP, dark);
     if !description.is_empty() {
         egui::CollapsingHeader::new(RichText::new("Description").small().weak())
@@ -3180,7 +3189,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
         if ui
             .button("Edit inside")
             .on_hover_text(
-                "Open the subassembly on the model map (double-click the block). Changes apply to every instance.",
+                "Open the sub-assembly on the model map (double-click the block). Changes apply to every instance.",
             )
             .clicked()
         {
@@ -3195,14 +3204,14 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
         }
         if ui
             .button("Save to library")
-            .on_hover_text("Store the subassembly in your library to insert it into other models")
+            .on_hover_text("Store the sub-assembly in your library to insert it into other models")
             .clicked()
         {
             *ctx.sub_action = Some((id, SubAct::SaveLibrary));
         }
         if ui
             .button("Save to file…")
-            .on_hover_text("Export this subassembly definition to a standalone file for sharing or reuse")
+            .on_hover_text("Export this sub-assembly definition to a standalone file for sharing or reuse")
             .clicked()
         {
             *ctx.sub_action = Some((id, SubAct::SaveFile));
@@ -3210,7 +3219,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
     });
     ui.separator();
     if !variant_names.is_empty() {
-        const FIDELITY_HELP: &str = "Swappable-fidelity implementation for this subassembly instance (stored in params[\"fidelity\"]). Choose a named variant, 'default', or bind to a Case Setup choice parameter [name].";
+        const FIDELITY_HELP: &str = "Swappable-fidelity implementation for this sub-assembly instance (stored in params[\"fidelity\"]). Choose a named variant, 'default', or bind to a Case setup choice parameter [name].";
         let cur_val = comp.params.get("fidelity").cloned();
         let is_param = matches!(cur_val, Some(Value::Param(_)));
         stacked_field(
@@ -3230,7 +3239,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
                     let mut use_param = is_param;
                     if ui
                         .selectable_label(use_param, "[p]")
-                        .on_hover_text("Toggle between direct variant selection and a Case Setup choice parameter [name]")
+                        .on_hover_text("Toggle between direct variant selection and a Case setup choice parameter [name]")
                         .clicked()
                     {
                         use_param = !use_param;
@@ -3262,7 +3271,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
                         );
                         if attach_help(
                             te,
-                            "Case Setup choice parameter name selecting the fidelity variant for each case.",
+                            "Case setup choice parameter name selecting the fidelity variant for each case.",
                         )
                         .changed()
                         {
@@ -3324,7 +3333,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
     if params.is_empty() {
         ui.label(
             RichText::new(
-                "No exposed parameters: open the subassembly and expose attributes of its components in their panels.",
+                "No exposed parameters: open the sub-assembly and expose attributes of its components in their panels.",
             )
             .small()
             .weak(),
@@ -3340,7 +3349,7 @@ fn instance_editor(ui: &mut egui::Ui, project: &mut Project, id: u32, ctx: &mut 
                     let is_expr = matches!(val, Value::Param(_));
                     let sp_label = if sp.label.is_empty() { &sp.name } else { &sp.label };
                     let sp_help = if sp.help.trim().is_empty() {
-                        "Exposed parameter of this subassembly instance."
+                        "Exposed parameter of this sub-assembly instance."
                     } else {
                         sp.help.as_str()
                     };
@@ -3507,10 +3516,14 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
         .corner_radius(theme::R_MD)
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.label(RichText::new(format!("Subassembly '{def}' exposure")).strong().color(theme::subassembly(dark)));
+            ui.label(RichText::new(format!("Sub-assembly '{def}' exposure")).strong().color(theme::subassembly(dark)));
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("{n_ports} interface(s), {n_params} parameter(s) exposed"))
+                    RichText::new(format!(
+                        "{}, {} exposed",
+                        viewkit::plural(n_ports, "interface"),
+                        viewkit::plural(n_params, "parameter")
+                    ))
                         .small()
                         .weak(),
                 );
@@ -3658,7 +3671,7 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
             });
 
         ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
-        if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open || close_clicked {
             ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
         }
     }
@@ -3678,7 +3691,7 @@ pub fn definition_editor(ui: &mut egui::Ui, project: &mut Project) -> bool {
     ui.label(RichText::new(format!("Subassembly '{def}'")).strong().color(theme::subassembly(dark)));
     ui.label(RichText::new(omp::subassembly::breadcrumb(project).join("  ▸  ")).small().weak());
     const SUB_DESC_HELP: &str =
-        "Description shown in the Properties panel and library for this subassembly definition.";
+        "Description shown in the Properties panel and library for this sub-assembly definition.";
     label_info(ui, "Description", SUB_DESC_HELP);
     let desc_te = ui
         .add(egui::TextEdit::multiline(&mut project.subs[di].description).desired_rows(2).desired_width(f32::INFINITY));

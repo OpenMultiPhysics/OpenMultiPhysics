@@ -386,6 +386,10 @@ pub struct NozzleView {
     ranges: HashMap<(usize, usize, usize, usize, NField, Option<usize>, bool), (f32, f32)>,
     init: Option<(usize, usize, usize, usize, usize)>,
     cache3: Option<(Key3, Vec<Surf3>, Vec<Line3>)>,
+    /// pose of the mount body (position, quaternion) the nozzle was last placed at, for the read-out
+    pose: ([f64; 3], [f64; 4]),
+    /// cell values of the plane's field for the read-out: (domain, frame, field, frames ptr)
+    probe: Option<((usize, usize, NField, usize), Vec<f32>)>,
 }
 
 /// A line of the nozzle in its own frame: end points and kind (0: sonic line, 1: throat).
@@ -437,6 +441,8 @@ impl Default for NozzleView {
             ranges: Default::default(),
             init: None,
             cache3: None,
+            pose: ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
+            probe: None,
         }
     }
 }
@@ -445,6 +451,7 @@ impl NozzleView {
     pub fn reset(&mut self) {
         self.init = None;
         self.cache3 = None;
+        self.probe = None;
         self.ranges.clear();
         self.domain = 0;
         self.field = NField::Stored(0);
@@ -475,6 +482,7 @@ impl NozzleView {
         }
         self.init = Some(key);
         self.cache3 = None;
+        self.probe = None;
         self.ranges.clear();
         if let Some(f) = self.dom(r) {
             if let Some(m) = field_named(f, "mach").or_else(|| field_named(f, "pressure")) {
@@ -794,8 +802,15 @@ impl NozzleView {
             ("Shock x", chan_val("shock position (from throat)").or_else(|| metric_val(&["shock position"]))),
         ];
 
+        // largest recorded value of a channel with a time history (its figure then reads "now")
+        let run_peak = |name: &str| -> Option<f64> {
+            let idx = r.channels.iter().position(|c| (c.comp == comp || c.comp == base_comp) && c.name == name)?;
+            let d = r.channel_cow(idx);
+            (d.len() > 1).then(|| d.iter().copied().filter(|v| v.is_finite()).reduce(f64::max))?
+        };
+
         // Collect up to 5 populated KPI tiles with owned formatted strings
-        let mut owned: Vec<(&str, String, String)> = Vec::with_capacity(5);
+        let mut owned: Vec<(String, String, String, Option<String>)> = Vec::with_capacity(5);
         for (label, val) in candidates {
             if owned.len() >= 5 {
                 break;
@@ -803,12 +818,29 @@ impl NozzleView {
             if let Some((v, u)) = val {
                 let u_nat = if u == "-" { "" } else { u.as_str() };
                 let sel = UnitSel::get(ui.ctx(), u_nat);
-                owned.push((label, fmt2(sel.v(v)), sel.shown));
+                let peak = match label {
+                    "Thrust" => run_peak("thrust"),
+                    "Specific impulse" => run_peak("specific impulse"),
+                    "Mass flow" => run_peak("mass flow"),
+                    "Chamber pressure" => run_peak("chamber pressure"),
+                    _ => None,
+                };
+                let title = if peak.is_some() { format!("{label} now") } else { label.to_string() };
+                let note = peak.map(|p| format!("run peak {}", fmt2(sel.v(p))));
+                owned.push((title, fmt2(sel.v(v)), sel.shown, note));
             }
         }
         if !owned.is_empty() {
-            let items: Vec<KpiItem<'_>> =
-                owned.iter().map(|(l, v, u)| KpiItem::new(l, v.as_str(), u.as_str())).collect();
+            let items: Vec<KpiItem<'_>> = owned
+                .iter()
+                .map(|(l, v, u, note)| {
+                    let item = KpiItem::new(l, v.as_str(), u.as_str());
+                    match note {
+                        Some(n) => item.with_note(n, None),
+                        None => item,
+                    }
+                })
+                .collect();
             viewkit::kpi_strip(ui, &items);
             ui.add_space(4.0);
         }
@@ -879,6 +911,7 @@ impl NozzleView {
         if src.is_empty() {
             return;
         }
+        let nozzle_comps: Vec<&str> = src.iter().map(|c| c.comp.as_str()).collect();
         // Group by (y unit, log_y)
         let mut groups: Vec<(String, bool)> = vec![];
         for c in &src {
@@ -887,6 +920,8 @@ impl NozzleView {
                 groups.push(g);
             }
         }
+        let shown_t = fv.filter(|_| using_live).map(|(f, fi, _)| f.frames[fi].t);
+        let shock = self.shock_x(r, fv.map(|(f, _, _)| f), comp, shown_t);
         let avail = ui.available_width().max(220.0);
         let gap = 10.0;
         let cols = if avail >= 740.0 { groups.len().min(2) } else { 1 };
@@ -923,9 +958,25 @@ impl NozzleView {
                             card_title,
                             Some(&ys.shown),
                             |ui| {
+                                viewkit::chart_menu(ui, card_title, ("x from inlet", &xs.shown), || {
+                                    members
+                                        .iter()
+                                        .map(|c| viewkit::ChartSeries {
+                                            name: series_label(&c.name, &c.comp, &nozzle_comps),
+                                            unit: ys.shown.clone(),
+                                            pts: std::sync::Arc::new(
+                                                c.x.iter().zip(&c.y).map(|(x, y)| [xs.v(*x), ys.v(*y)]).collect(),
+                                            ),
+                                        })
+                                        .collect()
+                                });
                                 if is_first && using_live {
-                                    ui.checkbox(&mut self.wall_profile, "Wall profile")
-                                        .on_hover_text("Overlay wall-ring values (r = r_wall) on the axial plots");
+                                    viewkit::toggle_chip(
+                                        ui,
+                                        &mut self.wall_profile,
+                                        "Wall profile",
+                                        "Overlay wall-ring values (r = r_wall) on the axial plots",
+                                    );
                                 }
                             },
                             |ui| {
@@ -968,7 +1019,7 @@ impl NozzleView {
                                             .collect();
                                         hv.line(
                                             pu,
-                                            format!("{} ({})", c.name, c.comp),
+                                            series_label(&c.name, &c.comp, &nozzle_comps),
                                             viewkit::pal_for(ci, dark),
                                             1.8,
                                             LineStyle::Solid,
@@ -978,6 +1029,21 @@ impl NozzleView {
                                     }
                                     hv
                                 });
+                                if let Some(sx) = shock {
+                                    let col = theme::warn(dark);
+                                    viewkit::now_line(ui, &resp.transform, xs.v(sx), col);
+                                    let px = resp.transform.position_from_point_x(xs.v(sx));
+                                    let frame = *resp.transform.frame();
+                                    if frame.x_range().contains(px) {
+                                        ui.painter_at(frame).text(
+                                            egui::pos2(px + 3.0, frame.top() + 2.0),
+                                            egui::Align2::LEFT_TOP,
+                                            "shock",
+                                            egui::FontId::proportional(theme::FONT_MIN),
+                                            col,
+                                        );
+                                    }
+                                }
                                 resp.inner.paint_with(ui, &resp.transform, "x", &xs.shown, &|x| x, &move |y| {
                                     if ly { 10f64.powf(y) } else { y }
                                 });
@@ -1221,6 +1287,7 @@ impl NozzleView {
             Some(p) => ([p[0], p[1], p[2]], [p[3], p[4], p[5], p[6]]),
             None => ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
         };
+        self.pose = (bp, bq);
         let place = |p: V3| -> V3 {
             let b = [0, 1, 2].map(|k| tp[k] + ax[k] * (p[0] - xt) + ry[k] * p[1] + nz[k] * p[2]);
             let w = omp::assemble::qrot(bq, b);
@@ -1270,6 +1337,87 @@ impl NozzleView {
         }
         out
     }
+
+    /// Value of the plane's field (and of the cross-section) at the world point `p` under the pointer, for the
+    /// frame last drawn by [`NozzleView::frame3`]; `None` away from those surfaces.
+    pub fn readout(&mut self, ctx: &egui::Context, r: &CaseResult, p: [f64; 3]) -> Option<String> {
+        if !self.show3 || !(self.plane3 || self.cross3) {
+            return None;
+        }
+        let (key, _, _) = self.cache3.as_ref()?;
+        let (domain, fi, field) = (key.domain, key.fi, key.field);
+        let f = r.nozzle_fields.get(domain).filter(|f| usable(f))?;
+        let lay = Layout::new(f);
+        // world → body → nozzle frame (the inverse of the placement in `frame3`)
+        let (bp, bq) = self.pose;
+        let b = omp::assemble::qrot([bq[0], -bq[1], -bq[2], -bq[3]], [0, 1, 2].map(|k| p[k] - bp[k]));
+        let ax = f.axis.map(|x| x as f64);
+        let ry = f.ref_dir.map(|x| x as f64);
+        let nz = [ax[1] * ry[2] - ax[2] * ry[1], ax[2] * ry[0] - ax[0] * ry[2], ax[0] * ry[1] - ax[1] * ry[0]];
+        let d = [0, 1, 2].map(|k| b[k] - f.throat_pos[k] as f64);
+        let dot = |u: V3| u[0] * d[0] + u[1] * d[1] + u[2] * d[2];
+        let q = [dot(ax) + f.x_throat as f64, dot(ry), dot(nz)];
+        let (x0, x1) = (f.x[0] as f64, *f.x.last()? as f64);
+        let tol = 2e-3 * (x1 - x0).abs().max(1e-9);
+        let n_slabs = f.ni + f.ni_ext;
+        let slab = |x: f64| (0..n_slabs).find(|&i| x >= f.x[i] as f64 && x <= f.x[i + 1] as f64);
+        let station = x0 + self.slice_x.clamp(0.0, 1.0) * (x1 - x0);
+        let centre = |i: usize| 0.5 * (f.x[i] + f.x[i + 1]) as f64;
+        let cut = (0..n_slabs).min_by(|a, b| (centre(*a) - station).abs().total_cmp(&(centre(*b) - station).abs()));
+        // (slab, radius, azimuth [deg]) on the meridional plane, else on the cross-section
+        let on_cross = self.cross3 && f.dim3 && cut.is_some_and(|i| (q[0] - centre(i)).abs() < tol);
+        let (i, rad, az) = if self.plane3 && q[2].abs() < tol {
+            let az = if q[1] >= 0.0 { self.az_deg } else { self.az_deg + 180.0 };
+            (slab(q[0])?, q[1].abs(), az)
+        } else if on_cross {
+            (cut?, q[1].hypot(q[2]), q[2].atan2(q[1]).to_degrees())
+        } else {
+            return None;
+        };
+        let t = ((q[0] - f.x[i] as f64) / (f.x[i + 1] - f.x[i]).max(f32::MIN_POSITIVE) as f64).clamp(0.0, 1.0);
+        let wall = f.r_wall[i] as f64 + t * (f.r_wall[i + 1] - f.r_wall[i]) as f64;
+        let eta = rad / wall.max(1e-12);
+        let j = (0..Layout::rings(f, i)).find(|&j| eta >= f.eta[j] as f64 && eta <= f.eta[j + 1] as f64)?;
+        let cell = lay.cell_az(f, i, j, az, true);
+        let pkey = (domain, fi, field, f.frames.as_ptr() as usize);
+        if self.probe.as_ref().is_none_or(|(k, _)| *k != pkey) {
+            self.probe = Some((pkey, eval_field(f, &lay, fi, field)?));
+        }
+        let v = *self.probe.as_ref()?.1.get(cell)? as f64;
+        let unit = field.unit(f);
+        let u = UnitSel::get(ctx, if unit == "-" { "" } else { unit.as_str() });
+        let len = UnitSel::get(ctx, "m");
+        Some(format!(
+            "{} · x = {} {}, r = {} {}\n{} = {} {}",
+            f.comp,
+            fmt2(len.v(q[0] - x0)),
+            len.shown,
+            fmt2(len.v(rad)),
+            len.shown,
+            field.name(f),
+            fmt2(u.v(v)),
+            u.shown
+        ))
+    }
+
+    /// Axial position of the normal shock from the nozzle inlet [m] at time `t`, from the recorded shock
+    /// position channel (at `t`) or metric (end of the run); `None` without a shock downstream of the throat.
+    fn shock_x(&self, r: &CaseResult, fv: Option<&FieldViz>, comp: &str, t: Option<f64>) -> Option<f64> {
+        const NAME: &str = "shock position (from throat)";
+        let base = comp.split(" (").next().unwrap_or(comp);
+        let is_comp = |c: &str| c == comp || c == base;
+        let at_time = t.and_then(|t| {
+            let i = r.channels.iter().position(|c| is_comp(&c.comp) && c.name == NAME)?;
+            let k = r.time_cow().partition_point(|x| *x < t).min(r.sample_count().checked_sub(1)?);
+            r.channel_at(i, k)
+        });
+        let pos = at_time.or_else(|| r.metrics.iter().find(|m| is_comp(&m.0) && m.1 == NAME).map(|m| m.2))?;
+        let throat = match fv {
+            Some(f) => (f.x_throat - f.x.first()?) as f64,
+            None => r.flow.as_ref()?.pipes.iter().find(|p| is_comp(&p.comp))?.outline.as_ref()?.throat? as f64,
+        };
+        (pos.is_finite() && pos > 0.0).then_some(throat + pos)
+    }
 }
 
 /// What the nozzle adds to the 3D Animation.
@@ -1281,4 +1429,37 @@ pub struct Nozzle3 {
     /// wall pressure and the plane's field (when it is another one): label, lo, hi
     pub legend: Option<(String, f32, f32)>,
     pub legend_plane: Option<(String, f32, f32)>,
+}
+
+/// Legend name of an axial curve among the curves of `comps`: the quantity alone for one model of one
+/// nozzle, else with a short form of the component ("2D", "quasi-1D", or the nozzle and its model).
+fn series_label(name: &str, comp: &str, comps: &[&str]) -> String {
+    fn split(c: &str) -> (&str, &str) {
+        c.split_once(" (").map_or((c, ""), |(base, model)| (base, model.split([' ', ',', ')']).next().unwrap_or("")))
+    }
+    if comps.iter().all(|c| *c == comp) {
+        return name.to_string();
+    }
+    let (base, model) = split(comp);
+    let one_nozzle = comps.iter().all(|c| split(c).0 == base);
+    match (one_nozzle, model) {
+        (true, "") => format!("{name} ({base})"),
+        (true, _) => format!("{name} ({model})"),
+        (false, "") => format!("{name} ({base})"),
+        (false, _) => format!("{name} ({base}, {model})"),
+    }
+}
+
+#[cfg(test)]
+mod series_tests {
+    use super::series_label;
+
+    #[test]
+    fn series_names_drop_what_the_curves_share() {
+        let two = "Nozzle (2D axisymmetric)";
+        let one = "Nozzle (quasi-1D steady)";
+        assert_eq!(series_label("pressure", two, &[two, two]), "pressure");
+        assert_eq!(series_label("pressure", two, &[two, one]), "pressure (2D)");
+        assert_eq!(series_label("pressure", one, &[two, "B"]), "pressure (Nozzle, quasi-1D)");
+    }
 }

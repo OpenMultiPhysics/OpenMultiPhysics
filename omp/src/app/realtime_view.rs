@@ -218,6 +218,20 @@ impl RealtimeView {
         self.handle.is_some() || self.init.is_some()
     }
 
+    /// Whether a ribbon Live toggle is on, by the key passed to `apply_live_toggle`.
+    pub fn option_on(&self, key: &str) -> bool {
+        match key {
+            "controls" => self.show_controls,
+            "gamepad" => self.gamepad_enabled,
+            "driver" => self.veh_inputs.get(self.active_vehicle).is_some_and(|st| !st.manual),
+            "plots" => self.show_plots,
+            "chase" => self.view3d.follow,
+            "sensors" => self.show_sensors,
+            "forces" => self.show_forces,
+            _ => false,
+        }
+    }
+
     fn clear_history(&mut self) {
         self.history_time.clear();
         self.history_cols.clear();
@@ -761,6 +775,7 @@ impl RealtimeView {
                             .fill(bg)
                             .corner_radius(theme::r_sm()),
                         )
+                        .on_disabled_hover_text("Start a live session first")
                         .clicked()
                     {
                         start = true;
@@ -1675,35 +1690,14 @@ impl RealtimeView {
         ui.spacing_mut().interact_size.y = ctl_h;
 
         // Segmented tab switcher (Controls | Channels)
-        egui::Frame::new()
-            .fill(theme::well_fill(dark))
-            .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
-            .corner_radius(CornerRadius::same(theme::r_sm()))
-            .inner_margin(egui::Margin::same(2))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if show_controls_tab {
-                        let n_ctrl = vehicles.len() + controls.len();
-                        let lbl = if n_ctrl > 0 { format!("Controls ({n_ctrl})") } else { "Display".into() };
-                        let active = *left_tab == RtLeftTab::Controls;
-                        let btn = egui::Button::selectable(active, theme::medium(lbl).size(theme::body_size() - 0.5))
-                            .corner_radius(theme::r_sm())
-                            .min_size(Vec2::new(0.0, ctl_h - 2.0));
-                        if ui.add(btn).clicked() {
-                            *left_tab = RtLeftTab::Controls;
-                        }
-                    }
-                    let ch_lbl = format!("Channels ({}/{})", selected_channels.len(), channels.len());
-                    let active = *left_tab == RtLeftTab::Channels;
-                    let btn = egui::Button::selectable(active, theme::medium(ch_lbl).size(theme::body_size() - 0.5))
-                        .corner_radius(theme::r_sm())
-                        .min_size(Vec2::new(0.0, ctl_h - 2.0));
-                    if ui.add(btn).clicked() {
-                        *left_tab = RtLeftTab::Channels;
-                    }
-                });
-            });
+        let n_ctrl = vehicles.len() + controls.len();
+        let ctrl_lbl = if n_ctrl > 0 { format!("Controls ({n_ctrl})") } else { "Display".into() };
+        let ch_lbl = format!("Channels ({}/{})", selected_channels.len(), channels.len());
+        let mut tabs = vec![(RtLeftTab::Channels, ch_lbl.as_str())];
+        if show_controls_tab {
+            tabs.insert(0, (RtLeftTab::Controls, ctrl_lbl.as_str()));
+        }
+        viewkit::segmented(ui, left_tab, &tabs);
         ui.add_space(theme::SP_SM);
 
         match *left_tab {
@@ -1741,21 +1735,16 @@ impl RealtimeView {
                                     |ui| {
                                         // [Manual drive | Driver model]
                                         ui.horizontal_wrapped(|ui| {
-                                            if ui.selectable_label(st.manual, "Manual drive").clicked() && !st.manual {
-                                                st.manual = true;
+                                            let mut manual = st.manual;
+                                            if viewkit::segmented(
+                                                ui,
+                                                &mut manual,
+                                                &[(true, "Manual drive"), (false, "Driver model")],
+                                            ) {
+                                                st.manual = manual;
                                                 send_rt(RtCmd::SetVehicle {
                                                     index: v.index,
-                                                    manual: true,
-                                                    throttle: st.throttle,
-                                                    steering: st.steering,
-                                                    braking: st.braking,
-                                                });
-                                            }
-                                            if ui.selectable_label(!st.manual, "Driver model").clicked() && st.manual {
-                                                st.manual = false;
-                                                send_rt(RtCmd::SetVehicle {
-                                                    index: v.index,
-                                                    manual: false,
+                                                    manual,
                                                     throttle: st.throttle,
                                                     steering: st.steering,
                                                     braking: st.braking,
@@ -1770,32 +1759,18 @@ impl RealtimeView {
                                                     .size(theme::FONT_MIN)
                                                     .color(theme::ink_muted(dark)),
                                             );
-                                            for (mode, lbl) in [(0, "D"), (1, "N"), (2, "R")] {
-                                                if ui
-                                                    .selectable_label(
-                                                        st.drive_mode == mode,
-                                                        theme::semibold(lbl).size(theme::FONT_MIN),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    st.drive_mode = mode;
-                                                    send_rt(RtCmd::SetVehicleDriveMode { index: v.index, mode });
-                                                }
+                                            let mut mode = st.drive_mode;
+                                            if viewkit::segmented(ui, &mut mode, &[(0, "D"), (1, "N"), (2, "R")]) {
+                                                st.drive_mode = mode;
+                                                send_rt(RtCmd::SetVehicleDriveMode { index: v.index, mode });
                                             }
                                             ui.separator();
                                             let following = view3d.follow && view3d.track == Some(v.comp_id);
-                                            if ui
-                                                .selectable_label(
-                                                    following,
-                                                    if following { "Follow" } else { "Free orbit" },
-                                                )
-                                                .on_hover_text("Toggle chase camera tracking on this vehicle")
-                                                .clicked()
-                                            {
-                                                if following {
-                                                    view3d.follow = false;
-                                                } else {
-                                                    view3d.follow = true;
+                                            let mut follow = following;
+                                            let tip = "Chase camera on this vehicle";
+                                            if viewkit::toggle_chip(ui, &mut follow, "Follow", tip).clicked() {
+                                                view3d.follow = !following;
+                                                if !following {
                                                     view3d.track = Some(v.comp_id);
                                                 }
                                             }
@@ -1961,44 +1936,26 @@ impl RealtimeView {
                                     ui.add_space(theme::SP_XS);
                                     if is_switch {
                                         ui.horizontal_wrapped(|ui| {
-                                            if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
-                                                cst.manual = true;
-                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
-                                            }
-                                            if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
-                                                cst.manual = false;
-                                                send_rt(RtCmd::SetControl {
-                                                    id: c.id,
-                                                    manual: false,
-                                                    value: cst.value,
-                                                });
+                                            let mut manual = cst.manual;
+                                            if viewkit::segmented(ui, &mut manual, &[(true, "Manual"), (false, "Auto")]) {
+                                                cst.manual = manual;
+                                                send_rt(RtCmd::SetControl { id: c.id, manual, value: cst.value });
                                             }
                                             ui.separator();
                                             let is_on = cst.value >= 0.5;
-                                            if ui.selectable_label(!is_on, "Off").clicked() {
-                                                cst.value = 0.0;
+                                            let mut on = is_on;
+                                            if viewkit::segmented(ui, &mut on, &[(false, "Off"), (true, "On")]) {
+                                                cst.value = if on { 1.0 } else { 0.0 };
                                                 cst.manual = true;
-                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: 0.0 });
-                                            }
-                                            if ui.selectable_label(is_on, theme::semibold("On")).clicked() {
-                                                cst.value = 1.0;
-                                                cst.manual = true;
-                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: 1.0 });
+                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
                                             }
                                         });
                                     } else {
                                         ui.horizontal_wrapped(|ui| {
-                                            if ui.selectable_label(cst.manual, "Manual").clicked() && !cst.manual {
-                                                cst.manual = true;
-                                                send_rt(RtCmd::SetControl { id: c.id, manual: true, value: cst.value });
-                                            }
-                                            if ui.selectable_label(!cst.manual, "Auto").clicked() && cst.manual {
-                                                cst.manual = false;
-                                                send_rt(RtCmd::SetControl {
-                                                    id: c.id,
-                                                    manual: false,
-                                                    value: cst.value,
-                                                });
+                                            let mut manual = cst.manual;
+                                            if viewkit::segmented(ui, &mut manual, &[(true, "Manual"), (false, "Auto")]) {
+                                                cst.manual = manual;
+                                                send_rt(RtCmd::SetControl { id: c.id, manual, value: cst.value });
                                             }
                                             if ui.small_button("0").on_hover_text("Set to zero").clicked() {
                                                 cst.value = 0.0_f64.clamp(cst.min, cst.max);
@@ -2062,12 +2019,6 @@ impl RealtimeView {
                         viewkit::card(ui, "", None, |ui| {
                             if has_3d {
                                 egui::Grid::new("rt_display_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                                    ui.checkbox(&mut view3d.show_ground, "Ground");
-                                    ui.checkbox(&mut view3d.show_names, "Labels");
-                                    ui.end_row();
-                                    ui.checkbox(&mut view3d.show_axes, "Axes");
-                                    ui.checkbox(&mut view3d.show_glyphs, "Glyphs");
-                                    ui.end_row();
                                     if ui.checkbox(show_sensors, "Sensors").changed()
                                         && (live_mag.is_some() || live_mag_3d.is_some())
                                     {
@@ -2261,23 +2212,20 @@ impl RealtimeView {
             ui.label(theme::semibold("Live outputs").color(theme::ink_primary(dark)));
             ui.separator();
             ui.label(RichText::new("Window:").size(theme::FONT_MIN).color(theme::ink_muted(dark)));
-            for w in win_presets {
-                let sel = (self.window_s - w).abs() <= w * 0.05;
-                if ui.selectable_label(sel, RichText::new(fmt_span(w)).monospace().size(theme::FONT_MIN)).clicked() {
-                    self.window_s = w;
-                    reset_now = true;
-                }
+            let labels = win_presets.map(fmt_span);
+            let options: Vec<(usize, &str)> = labels.iter().map(String::as_str).enumerate().collect();
+            let near = |w: &f64| (self.window_s - w).abs() <= w * 0.05;
+            let mut preset = win_presets.iter().position(near).unwrap_or(usize::MAX);
+            if viewkit::segmented(ui, &mut preset, &options) {
+                self.window_s = win_presets[preset];
+                reset_now = true;
             }
             if ui.small_button("Clear history").clicked() {
                 self.history_time.clear();
                 self.history_cols.clear();
             }
             if interactive_plots {
-                if ui
-                    .add(icons::button(ic::RESET, "Reset zoom"))
-                    .on_hover_text("Fit plot bounds to recorded history")
-                    .clicked()
-                {
+                if viewkit::fit_button(ui).clicked() {
                     reset_now = true;
                 }
             } else {
@@ -2290,8 +2238,12 @@ impl RealtimeView {
             viewkit::legend_checkbox(ui);
             if expanded && multi_unit {
                 ui.separator();
-                ui.toggle_value(&mut self.split_by_unit, "Split by unit")
-                    .on_hover_text("Plot channels with different physical units on separate stacked axes");
+                viewkit::toggle_chip(
+                    ui,
+                    &mut self.split_by_unit,
+                    "Split by unit",
+                    "Plot channels with different physical units on separate stacked axes",
+                );
             }
             if !expanded {
                 ui.separator();
@@ -2386,7 +2338,7 @@ impl RealtimeView {
                 if mt.max_em_force_or_torque > 1e-9 {
                     ui.label(
                         RichText::new(format!(
-                            "F/T_em = {}",
+                            "F/T_em = {} N / N·m",
                             viewkit::fmt_live(mt.max_em_force_or_torque, 1.0)
                         ))
                         .monospace()
@@ -2403,7 +2355,7 @@ impl RealtimeView {
                 ui,
                 ic::CHART,
                 "No channels selected",
-                "Switch to the Channels tab on the left and check signals to plot them live.",
+                "Check signals in the selector on the left to plot them live.",
             );
             return;
         }
@@ -2412,6 +2364,9 @@ impl RealtimeView {
         let t_lo = (t_now - self.window_s).max(0.0);
         let t_hi = t_lo + self.window_s;
         let (t_scale, x_unit) = time_axis_scale(self.window_s);
+        // the traces are drawn in the units that the axis chips show
+        let ctx = ui.ctx().clone();
+        let xs = viewkit::UnitSel::get(&ctx, x_unit);
         let t_margin = 0.05 * self.window_s;
         let plot_w_px = (ui.available_width() * ui.ctx().pixels_per_point()).max(128.0);
         let t_min_filter = (!interactive_plots).then_some(t_lo - t_margin);
@@ -2422,12 +2377,13 @@ impl RealtimeView {
             let each_h = ((avail_h - (n_groups as f32) * 56.0) / n_groups as f32).max(130.0);
             egui::ScrollArea::vertical().id_salt("rt_split_plots_scroll").show(ui, |ui| {
                 for (gi, (unit_lbl, traces)) in unit_groups.iter().enumerate() {
+                    let shown = viewkit::UnitSel::get(&ctx, unit_lbl).shown;
                     let card_title = if unit_lbl.is_empty() {
                         format!("Signals ({})", traces.len())
                     } else {
-                        format!("Signals ({})", unit_lbl)
+                        format!("Signals ({shown})")
                     };
-                    let unit_opt = (!unit_lbl.is_empty()).then_some(unit_lbl.as_str());
+                    let unit_opt = (!unit_lbl.is_empty()).then_some(shown.as_str());
                     viewkit::chart_card(ui, &card_title, unit_opt, |_| {}, |ui| {
                         let mut plot = viewkit::with_legend(
                             ui,
@@ -2442,21 +2398,25 @@ impl RealtimeView {
                         }
                         let resp = plot.show(ui, |pu| {
                             if !interactive_plots {
-                                pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
+                                pu.set_plot_bounds_x(xs.v(t_lo * t_scale)..=xs.v(t_hi * t_scale));
                             }
                             let mut hv = viewkit::Hover::begin(pu, None);
                             for &(trace_i, ch_idx) in traces {
                                 let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                                let ys = viewkit::UnitSel::get(&ctx, unit);
                                 let label = if unit.is_empty() {
                                     format!("{comp}: {name}")
                                 } else {
-                                    format!("{comp}: {name} [{unit}]")
+                                    format!("{comp}: {name} [{}]", ys.shown)
                                 };
-                                let pts = self
+                                let pts: Vec<[f64; 2]> = self
                                     .history_cols
                                     .get(&ch_idx)
                                     .map(|col| {
                                         decimate_minmax_series(&self.history_time, col, t_min_filter, t_scale, plot_w_px)
+                                            .into_iter()
+                                            .map(|[x, y]| [xs.v(x), ys.v(y)])
+                                            .collect()
                                     })
                                     .unwrap_or_default();
                                 hv.line(
@@ -2465,15 +2425,15 @@ impl RealtimeView {
                                     theme::series_line(trace_i, dark),
                                     1.8,
                                     LineStyle::Solid,
-                                    unit,
+                                    &ys.shown,
                                     pts,
                                 );
                             }
                             hv
                         });
-                        resp.inner.paint(ui, &resp.transform, "t", x_unit);
+                        resp.inner.paint(ui, &resp.transform, "t", &xs.shown);
                         let x_ax = (gi + 1 == n_groups).then_some(("time", x_unit));
-                        let y_ax = (!unit_lbl.is_empty()).then_some((unit_lbl.as_str(), unit_lbl.as_str()));
+                        let y_ax = (!unit_lbl.is_empty()).then_some(("", unit_lbl.as_str()));
                         viewkit::axis_chips(ui, &resp.response, &resp.transform, x_ax, y_ax);
                     });
                     ui.add_space(theme::SP_XS);
@@ -2485,11 +2445,12 @@ impl RealtimeView {
                 .filter(|_| unit_groups.len() == 1 && !unit_groups[0].0.is_empty())
                 .map(|(u, _)| u.as_str());
             let card_title = if expanded { "Telemetry time series" } else { "Rolling trace" };
+            let shown_u = single_u.map(|u| viewkit::UnitSel::get(&ctx, u).shown);
             let span_txt = format!("window {}", fmt_span(self.window_s));
             viewkit::chart_card(
                 ui,
                 card_title,
-                single_u,
+                shown_u.as_deref(),
                 |ui| {
                     ui.label(RichText::new(span_txt).monospace().size(theme::FONT_MIN).color(theme::ink_muted(dark)));
                 },
@@ -2505,29 +2466,33 @@ impl RealtimeView {
                     }
                     let resp = plot.show(ui, |pu| {
                         if !interactive_plots {
-                            pu.set_plot_bounds_x((t_lo * t_scale)..=(t_hi * t_scale));
+                            pu.set_plot_bounds_x(xs.v(t_lo * t_scale)..=xs.v(t_hi * t_scale));
                         }
                         let mut hv = viewkit::Hover::begin(pu, None);
                         for (trace_i, &ch_idx) in self.selected_channels.iter().enumerate() {
                             let Some((comp, name, unit)) = init.channels.get(ch_idx) else { continue };
+                            let ys = viewkit::UnitSel::get(&ctx, unit);
                             let label = if unit.is_empty() {
                                 format!("{comp}: {name}")
                             } else {
-                                format!("{comp}: {name} [{unit}]")
+                                format!("{comp}: {name} [{}]", ys.shown)
                             };
-                            let pts = self
+                            let pts: Vec<[f64; 2]> = self
                                 .history_cols
                                 .get(&ch_idx)
                                 .map(|col| {
                                     decimate_minmax_series(&self.history_time, col, t_min_filter, t_scale, plot_w_px)
+                                        .into_iter()
+                                        .map(|[x, y]| [xs.v(x), ys.v(y)])
+                                        .collect()
                                 })
                                 .unwrap_or_default();
-                            hv.line(pu, label, theme::series_line(trace_i, dark), 1.8, LineStyle::Solid, unit, pts);
+                            hv.line(pu, label, theme::series_line(trace_i, dark), 1.8, LineStyle::Solid, &ys.shown, pts);
                         }
                         hv
                     });
-                    resp.inner.paint(ui, &resp.transform, "t", x_unit);
-                    let y_ax = single_u.map(|u| (u, u));
+                    resp.inner.paint(ui, &resp.transform, "t", &xs.shown);
+                    let y_ax = single_u.map(|u| ("", u));
                     viewkit::axis_chips(ui, &resp.response, &resp.transform, Some(("time", x_unit)), y_ax);
                 },
             );
@@ -2558,10 +2523,10 @@ impl RealtimeView {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().interact_size.y = theme::ctl_h();
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.view3d.show_ground, "Ground");
-                    ui.checkbox(&mut self.view3d.show_names, "Labels");
-                    ui.checkbox(&mut self.view3d.show_axes, "Axes");
-                    ui.checkbox(&mut self.view3d.show_glyphs, "Glyphs");
+                    viewkit::toggle_chip(ui, &mut self.view3d.show_ground, "Ground", "Show the ground");
+                    viewkit::toggle_chip(ui, &mut self.view3d.show_names, "Labels", "Show component names");
+                    viewkit::toggle_chip(ui, &mut self.view3d.show_axes, "Axes", "Show the coordinate axes");
+                    viewkit::toggle_chip(ui, &mut self.view3d.show_glyphs, "Glyphs", "Show joint and load symbols");
                     if has_live_m3d || has_live_mag_ov {
                         ui.menu_button("Magnetics", |ui| {
                             ui.set_max_width(300.0);
@@ -2581,8 +2546,7 @@ impl RealtimeView {
                             });
                         });
                     }
-                    self.view3d.follow_menu(ui, "rt_follow", &init.visuals);
-                    if ui.add(icons::button(ic::FIT, "Fit")).on_hover_text("Fit camera to scene").clicked() {
+                    if viewkit::fit_button(ui).clicked() {
                         self.view3d.fitted = false;
                     }
                 });
@@ -2651,7 +2615,7 @@ impl RealtimeView {
             animating: !self.paused,
             overlay: String::new(),
             hint: if init.vehicles.is_empty() {
-                Some("drag: orbit · scroll: zoom · double-click: fit".into())
+                Some(viewkit::nav_hint(viewkit::NavMode::Results).into())
             } else {
                 Some(String::new())
             },

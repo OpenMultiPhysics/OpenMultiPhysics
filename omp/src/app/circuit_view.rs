@@ -75,6 +75,8 @@ pub struct CircuitView {
     ref_init: bool,
     ee: EeCache,
     cam: Cam,
+    /// Layout bounds widened so that the schematic fit also holds the text labels.
+    label_box: Option<([f32; 2], [f32; 2])>,
     scale_cfg: ColorScaleCfg,
     cache: Option<Cache>,
 }
@@ -98,6 +100,7 @@ impl Default for CircuitView {
             ref_init: false,
             ee: EeCache::default(),
             cam: Cam::default(),
+            label_box: None,
             scale_cfg: ColorScaleCfg {
                 cmap: Colormap::Diverging,
                 global_range: true,
@@ -110,14 +113,10 @@ impl Default for CircuitView {
 }
 
 impl CircuitView {
-    pub fn refit(&mut self) {
+    /// Refits the camera and the plots; the selection and the checked quantities stay.
+    pub fn reset_views(&mut self) {
         self.cam.fitted = false;
-        self.sel = None;
-        self.qs.reset();
-        self.ee.clear();
-        self.ref_sel = None;
-        self.ref_init = false;
-        self.cache = None;
+        self.label_box = None;
     }
 
     /// Checks the default quantities of the selected component the first time it is selected.
@@ -328,6 +327,9 @@ fn qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
             }
         }
     }
+    let aliases = [("v", "voltage"), ("i", "current"), ("p", "power"), ("temp", "temperature")];
+    let aliases = [aliases.as_slice(), &[("temp", "junction temperature")]].concat();
+    viewkit::link_channels(r, &g.name, &mut out, &aliases);
     for q in &mut out {
         let pts = series(r, circ, ci, &q.key);
         q.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[1]));
@@ -376,6 +378,7 @@ fn ac_qtys(r: &CaseResult, circ: &CircuitViz, ci: usize) -> Vec<Qty> {
     if is_zprobe && !has_z_sp {
         out.push(Qty::new("z", "impedance V/I", "Ω").primary());
     }
+    viewkit::link_channels(r, &g.name, &mut out, &[]);
     for q in &mut out {
         let pts = ac_series(r, circ, ci, &q.key);
         q.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[0].hypot(p[1])));
@@ -626,7 +629,7 @@ impl CircuitView {
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(circ) = &r.circ else { return };
         if !has_data(r) {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 icons::ui::PHYS_ELECTRIC,
                 "No circuit states stored",
@@ -767,20 +770,22 @@ impl CircuitView {
                         "at playhead".to_string()
                     };
                     let extra_note: String;
+                    let timed = r.kind == omp::model::StudyKind::Transient;
+                    let now = |a: &'static str, b: &'static str| if timed { a } else { b };
                     let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
                         viewkit::KpiItem::new(
-                            "Peak node voltage",
+                            now("Max node voltage now", "Max node voltage"),
                             viewkit::fmt_live(u_vol.v(frame_vmax), u_vol.v(cache_vmax as f64)),
                             &u_vol.shown,
                         )
                         .with_note(&v_peak_note, None),
                         viewkit::KpiItem::new(
-                            "Peak branch current",
+                            now("Max branch current now", "Max branch current"),
                             viewkit::fmt_live(u_cur.v(frame_imax), u_cur.v(cache_imax as f64)),
                             &u_cur.shown,
                         )
                         .with_note(&i_peak_note, None),
-                        viewkit::KpiItem::new("Device loss", viewkit::fmt_live(u_pwr.v(total_loss_w), 0.0), &u_pwr.shown)
+                        viewkit::KpiItem::new(now("Device loss now", "Device loss"), viewkit::fmt_live(u_pwr.v(total_loss_w), 0.0), &u_pwr.shown)
                             .with_note(&loss_note, None),
                     ];
                     if ac_mode {
@@ -792,7 +797,7 @@ impl CircuitView {
                     } else if sw_total > 0 {
                         extra_note = "conducting at playhead".to_string();
                         kpis.push(
-                            viewkit::KpiItem::new("Active switches", format!("{sw_on} / {sw_total}"), "")
+                            viewkit::KpiItem::new(now("Switches on now", "Switches on"), format!("{sw_on} / {sw_total}"), "")
                                 .with_note(&extra_note, (sw_on > 0).then(|| theme::success(dark))),
                         );
                     } else {
@@ -834,35 +839,20 @@ impl CircuitView {
                                 Some(&schem_sub),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    if ui
-                                        .small_button("Fit")
-                                        .on_hover_text("Fit schematic to card (or double-click)")
+                                    if viewkit::fit_button(ui)
+                                        .on_hover_text("Fit the schematic to the card (or double-click)")
                                         .clicked()
                                     {
                                         fit_req = true;
                                     }
-                                    if ui.selectable_label(next_values, "Values").clicked() {
-                                        next_values = !next_values;
+                                    viewkit::toggle_chip(ui, &mut next_values, "Values", "Voltage and current next to the parts");
+                                    viewkit::toggle_chip(ui, &mut next_labels, "Labels", "Names of the parts");
+                                    viewkit::toggle_chip(ui, &mut next_heat, "Heat", "Glow of the lossy devices");
+                                    viewkit::toggle_chip(ui, &mut next_dots, "Dots", "Dots moving with the current");
+                                    if has_dig && !ac_mode {
+                                        viewkit::toggle_chip(ui, &mut next_logic, "Logic", "Color the wires by logic level");
                                     }
-                                    if ui.selectable_label(next_labels, "Labels").clicked() {
-                                        next_labels = !next_labels;
-                                    }
-                                    if ui.selectable_label(next_heat, "Heat").clicked() {
-                                        next_heat = !next_heat;
-                                    }
-                                    if ui.selectable_label(next_dots, "Dots").clicked() {
-                                        next_dots = !next_dots;
-                                    }
-                                    if has_dig && !ac_mode && ui.selectable_label(next_logic, "Logic").clicked() {
-                                        next_logic = !next_logic;
-                                    }
-                                    if ui
-                                        .selectable_label(next_panel, "Plots")
-                                        .on_hover_text("Plots of the checked quantities below the schematic")
-                                        .clicked()
-                                    {
-                                        next_panel = !next_panel;
-                                    }
+                                    viewkit::toggle_chip(ui, &mut next_panel, "Plots", "Plots of the checked quantities below the schematic");
                                 },
                                 |ui| {
                                     let auto_vr = if this.scale_cfg.global_range {
@@ -910,9 +900,12 @@ impl CircuitView {
                                         } else {
                                             ((v - v_lo) / (v_hi - v_lo).max(1e-12)).clamp(0.0, 1.0) as f64
                                         };
+                                        // weight of the pale middle of the signed map (0 V)
+                                        let zero = if cmap == Colormap::Diverging { 1.0 - (2.0 * t - 1.0).abs() } else { 0.0 };
                                         let t = if cmap == Colormap::Diverging { 0.08 + 0.84 * t } else { t };
                                         let c = cmap.eval(t);
-                                        Color32::from_rgb(c[0], c[1], c[2])
+                                        let col = Color32::from_rgb(c[0], c[1], c[2]);
+                                        if dark { col } else { mix(col, Color32::from_gray(96), (zero * zero) as f32 * 0.75) }
                                     };
 
                                     let canvas_w = ui.available_width().max(180.0);
@@ -921,13 +914,15 @@ impl CircuitView {
                                     let rect = resp.rect;
                                     let (bg, tc, wall) = viewkit::theme(dark);
                                     painter.rect_filled(rect, CornerRadius::same(theme::r_sm()), bg);
-                                    this.cam.handle(ui, &resp, lay.lo, lay.hi, 112.0);
+                                    let fitting = !this.cam.fitted;
+                                    let (fit_lo, fit_hi) = this.label_box.unwrap_or((lay.lo, lay.hi));
+                                    this.cam.handle(ui, &resp, fit_lo, fit_hi, 112.0);
                                     let (zoom, pan, origin) = (this.cam.zoom, this.cam.pan, rect.min);
                                     let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
                                     let painter = painter.with_clip_rect(rect);
                                     let pointer = resp.hover_pos();
                                     let font = FontId::proportional((11.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 15.0));
-                                    let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
+                                    let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 13.0));
                                     let lw = (2.2 * zoom.sqrt()).clamp(1.6, 4.0);
                                     let mut tips: Vec<(f32, String)> = vec![];
                                     let mut hit_comp: Option<usize> = None;
@@ -1058,6 +1053,7 @@ impl CircuitView {
                                         font: font.clone(),
                                         small: small.clone(),
                                     };
+                                    let mut labels: Vec<usize> = vec![];
                                     for (ci, g) in lay.comps.iter().enumerate() {
                                         let st = draw.cs.get(ci).cloned().unwrap_or_default();
                                         let heat = if this.heat && cache_p_global_max > 0.0 && is_lossy_kind(&g.kind) {
@@ -1087,7 +1083,25 @@ impl CircuitView {
                                             }
                                         }
                                         if this.labels && g.kind != "el_ground" {
-                                            label(
+                                            labels.push(ci);
+                                        }
+                                    }
+                                    if !labels.is_empty() {
+                                        let boxes: Vec<Rect> = lay
+                                            .comps
+                                            .iter()
+                                            .map(|g| Rect::from_center_size(to(g.pos), Vec2::new(g.size[0], g.size[1]) * zoom))
+                                            .collect();
+                                        let wires: Vec<[Pos2; 2]> = lay
+                                            .wires
+                                            .iter()
+                                            .flat_map(|w| w.pts.windows(2).map(|p| [to(p[0]), to(p[1])]))
+                                            .collect();
+                                        let mut placed: Vec<Rect> = vec![];
+                                        for ci in labels {
+                                            let g = &lay.comps[ci];
+                                            let st = draw.cs.get(ci).cloned().unwrap_or_default();
+                                            let (galley, cands) = label(
                                                 &ctx,
                                                 g,
                                                 &st,
@@ -1099,6 +1113,26 @@ impl CircuitView {
                                                 &u_cur,
                                                 &u_pwr,
                                             );
+                                            let r = place_label(&cands, &placed, &boxes, ci, &wires);
+                                            painter.rect_filled(r.expand(2.0), CornerRadius::same(3), theme::scrim_fill(dark));
+                                            painter.galley(r.min, galley, ctx.tc);
+                                            placed.push(r);
+                                        }
+                                        // labels keep their size on screen: after a fit that cuts one off, fit
+                                        // once more with their extents in the layout bounds
+                                        let free = Rect::from_min_max(rect.min, rect.max - Vec2::new(112.0, 0.0));
+                                        if fitting && this.label_box.is_none() && placed.iter().any(|r| !free.contains_rect(*r))
+                                        {
+                                            let (mut lo, mut hi) = (lay.lo, lay.hi);
+                                            for r in &placed {
+                                                let a = (r.min - origin - pan) / zoom;
+                                                let b = (r.max - origin - pan) / zoom;
+                                                lo = [lo[0].min(a.x), lo[1].min(a.y)];
+                                                hi = [hi[0].max(b.x), hi[1].max(b.y)];
+                                            }
+                                            this.label_box = Some((lo, hi));
+                                            this.cam.fitted = false;
+                                            ui.ctx().request_repaint();
                                         }
                                     }
                                     if let Some(ci) = hit_comp {
@@ -1177,12 +1211,7 @@ impl CircuitView {
                                 Some(&loss_sub),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    if ui.selectable_label(next_loss_all, "All").clicked() {
-                                        next_loss_all = true;
-                                    }
-                                    if ui.selectable_label(!next_loss_all, "Lossy").clicked() {
-                                        next_loss_all = false;
-                                    }
+                                    viewkit::segmented(ui, &mut next_loss_all, &[(true, "All"), (false, "Lossy")]);
                                 },
                                 |ui| {
                                     let mut shown: Vec<&(usize, String, String, f64, bool)> = dev_rows
@@ -1456,6 +1485,18 @@ impl CircuitView {
         let gap = 10.0;
         let wide = avail_w >= 760.0;
 
+        if items.is_empty() && (ac_mode || r.kind == omp::model::StudyKind::Static) {
+            let sel = self.sel;
+            super::mech_view::no_quantities_state(ui, &mut self.qs, || {
+                sel.into_iter()
+                    .chain(0..nc)
+                    .filter(|c| *c < nc)
+                    .map(|c| (c, if ac_mode { ac_qtys(r, circ, c) } else { qtys(r, circ, c) }))
+                    .collect()
+            });
+            return;
+        }
+
         if r.kind == omp::model::StudyKind::Static && !ac_mode {
             let rows: Vec<StatRow> = items
                 .iter()
@@ -1476,7 +1517,7 @@ impl CircuitView {
                 Some("Initial vs equilibrium"),
                 |ui| self.qs.plot_controls(ui, sel_name.as_deref()),
                 |ui| {
-                    viewkit::static_panel(ui, "circ_static", &["initial", "equilibrium"], &rows, h);
+                    viewkit::static_panel(ui, "circ_static", &["Initial", "Equilibrium"], &rows, h);
                 },
             );
             return;
@@ -1493,6 +1534,7 @@ impl CircuitView {
                     Trace { label: l, unit: q.unit, pts: series(r, circ, *ci, key), color: colors[n] }
                 })
                 .collect();
+            let (sel, qs) = (self.sel, &mut self.qs);
             paint_trace_chart_cards(
                 ui,
                 "circ_dc_sweep",
@@ -1504,6 +1546,12 @@ impl CircuitView {
                 wide,
                 h,
                 each,
+                |ui| {
+                    super::mech_view::no_quantities_state(ui, qs, || {
+                        let n = circ.layout.comps.len();
+                        sel.into_iter().chain(0..n).filter(|c| *c < n).map(|c| (c, qtys(r, circ, c))).collect()
+                    });
+                },
             );
             return;
         }
@@ -1548,22 +1596,20 @@ impl CircuitView {
                 sel_sub.as_deref(),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (t, name) in tabs.iter().rev() {
-                        ui.selectable_value(&mut next_ptab, *t, *name);
-                    }
+                    viewkit::segmented(ui, &mut next_ptab, tabs);
                     if matches!(next_ptab, PTab::Bode | PTab::Nyquist) {
                         ui.separator();
                         let cur = match next_ref {
                             Some((c, i)) if c < nc => {
                                 format!("{} {}", circ.layout.comps[c].name, if i { "current" } else { "voltage" })
                             }
-                            _ => "none (absolute)".to_string(),
+                            _ => "None (absolute)".to_string(),
                         };
                         egui::ComboBox::from_id_salt("circ_ref")
                             .selected_text(cur)
                             .width(150.0)
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(next_ref.is_none(), "none (absolute)").clicked() {
+                                if ui.selectable_label(next_ref.is_none(), "None (absolute)").clicked() {
                                     next_ref = None;
                                 }
                                 for (c, g) in circ
@@ -1699,9 +1745,7 @@ impl CircuitView {
         // Transient bottom section: compact sub-mode bar + 2-column chart cards or analysis viz_card
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (t, name) in tabs {
-                ui.selectable_value(&mut self.ptab, *t, *name);
-            }
+            viewkit::segmented(ui, &mut self.ptab, tabs);
             if let Some(ref sub) = sel_sub {
                 ui.separator();
                 ui.label(RichText::new(sub).small().color(theme::ink_muted(dark)));
@@ -1727,6 +1771,7 @@ impl CircuitView {
                         }
                     })
                     .collect();
+                let (sel, qs) = (self.sel, &mut self.qs);
                 paint_trace_chart_cards(
                     ui,
                     "circ_trace",
@@ -1738,6 +1783,12 @@ impl CircuitView {
                     wide,
                     h,
                     each,
+                    |ui| {
+                        super::mech_view::no_quantities_state(ui, qs, || {
+                            let n = circ.layout.comps.len();
+                            sel.into_iter().chain(0..n).filter(|c| *c < n).map(|c| (c, qtys(r, circ, c))).collect()
+                        });
+                    },
                 );
             }
             PTab::Readouts => {
@@ -1835,6 +1886,7 @@ fn paint_trace_chart_cards(
     wide: bool,
     plot_h: f32,
     each: bool,
+    on_empty: impl FnOnce(&mut egui::Ui),
 ) {
     // one card per unit, or one per trace (`each`): (unit, indices of its traces)
     let mut groups: Vec<(&str, Vec<usize>)> = vec![];
@@ -1845,12 +1897,7 @@ fn paint_trace_chart_cards(
         }
     }
     if groups.is_empty() {
-        viewkit::viz_card(ui, "Waveforms", None, |_| {}, |ui| {
-            ui.label(
-                RichText::new("Select a component on the schematic or check quantities in the sidebar to plot waveforms.")
-                    .color(theme::ink_muted(ui.visuals().dark_mode)),
-            );
-        });
+        viewkit::viz_card(ui, "Waveforms", None, |_| {}, on_empty);
         return;
     }
     // Order currents ("A") and voltages ("V") first so the bottom row matches Current + Voltage side by side
@@ -1876,7 +1923,19 @@ fn paint_trace_chart_cards(
             let ys = UnitSel::get(&ctx, unit);
             let title = if each { traces[idx[0]].label.as_str() } else { unit_card_title(unit) };
             ui.allocate_ui(Vec2::new(w, plot_h + 44.0), |ui| {
-                viewkit::chart_card(ui, title, Some(&ys.shown), |_| {}, |ui| {
+                let menu = |ui: &mut egui::Ui| {
+                    viewkit::chart_menu(ui, title, (x.0, &xs.shown), || {
+                        idx.iter()
+                            .map(|i| &traces[*i])
+                            .map(|t| viewkit::ChartSeries {
+                                name: t.label.clone(),
+                                unit: ys.shown.clone(),
+                                pts: std::sync::Arc::new(ys.xy(&xs, t.pts.iter().map(|p| (p[0], p[1])))),
+                            })
+                            .collect()
+                    });
+                };
+                viewkit::chart_card(ui, title, Some(&ys.shown), menu, |ui| {
                     let inner_w = ui.available_width().max(160.0);
                     let resp = viewkit::with_legend(
                         ui,
@@ -2148,7 +2207,7 @@ fn label(
     u_vol: &UnitSel,
     u_cur: &UnitSel,
     u_pwr: &UnitSel,
-) {
+) -> (std::sync::Arc<egui::Galley>, Vec<Rect>) {
     let c = to(g.pos);
     let two = g.pins.iter().filter(|p| p.node >= 0).count() == 2;
     let vertical = two
@@ -2209,15 +2268,60 @@ fn label(
             }
         }
     }
-    let (pos, al) = if vertical {
-        (c + Vec2::new((g.size[0] * 0.5 + 4.0) * ctx.zoom * 0.5 + 14.0 * ctx.zoom, 0.0), Align2::LEFT_CENTER)
-    } else {
-        (Pos2::new(c.x, c.y - (g.size[1] * 0.5 + 2.0) * ctx.zoom), Align2::CENTER_BOTTOM)
+    let galley = ctx.painter.layout_no_wrap(text, ctx.small.clone(), ctx.tc);
+    let side = (g.size[0] * 0.5 + 4.0) * ctx.zoom * 0.5 + 14.0 * ctx.zoom;
+    let up = (g.size[1] * 0.5 + 2.0) * ctx.zoom;
+    let right = (c + Vec2::new(side, 0.0), Align2::LEFT_CENTER);
+    let left = (c - Vec2::new(side, 0.0), Align2::RIGHT_CENTER);
+    let above = (c - Vec2::new(0.0, up), Align2::CENTER_BOTTOM);
+    let below = (c + Vec2::new(0.0, up), Align2::CENTER_TOP);
+    let order = if vertical { [right, left, above, below] } else { [above, below, right, left] };
+    // the four sides, then the same further out
+    let step = Vec2::new(0.0, galley.size().y * 0.7);
+    let mut cands: Vec<Rect> = order.iter().map(|(p, al)| al.anchor_size(*p, galley.size())).collect();
+    for i in 0..4 {
+        let r = cands[i];
+        cands.push(r.translate(if r.center().y <= c.y { -step } else { step }));
+    }
+    (galley, cands)
+}
+
+/// Does the segment `a`–`b` pass through `r`? (Liang–Barsky clipping)
+fn segment_hits(r: Rect, a: Pos2, b: Pos2) -> bool {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [(-d.x, a.x - r.left()), (d.x, r.right() - a.x), (-d.y, a.y - r.top()), (d.y, r.bottom() - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    t0 <= t1
+}
+
+/// The candidate that covers the least: earlier labels weigh more than other glyphs (`own` is the labelled
+/// one) and crossed wires; the first candidate wins ties.
+fn place_label(cands: &[Rect], placed: &[Rect], boxes: &[Rect], own: usize, wires: &[[Pos2; 2]]) -> Rect {
+    let overlap = |a: Rect, b: &Rect| if a.intersects(*b) { a.intersect(*b).area() } else { 0.0 };
+    let cost = |r: Rect| {
+        let labels: f32 = placed.iter().map(|o| overlap(r, o)).sum();
+        let glyphs: f32 = boxes.iter().enumerate().filter(|(i, _)| *i != own).map(|(_, o)| overlap(r, o)).sum();
+        let crossed = wires.iter().filter(|w| segment_hits(r, w[0], w[1])).count();
+        4.0 * labels + 2.0 * glyphs + 150.0 * crossed as f32
     };
-    let g_ = ctx.painter.layout_no_wrap(text, ctx.small.clone(), ctx.tc);
-    let r = al.anchor_size(pos, g_.size());
-    ctx.painter.rect_filled(r.expand(2.0), CornerRadius::same(3), theme::scrim_fill(ctx.dark));
-    ctx.painter.galley(r.min, g_, ctx.tc);
+    let mut best = (f32::INFINITY, cands.first().copied().unwrap_or(Rect::NOTHING));
+    for &r in cands {
+        let c = cost(r);
+        if c < best.0 {
+            best = (c, r);
+        }
+    }
+    best.1
 }
 
 fn draw_glyph(
@@ -3185,4 +3289,18 @@ fn draw_glyph(
         }
     }
     let _ = viewkit::theme;
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn labels_move_off_wires_and_earlier_labels() {
+        let rect = |x: f32| Rect::from_min_size(Pos2::new(x, 0.0), Vec2::new(10.0, 10.0));
+        let cands = [rect(0.0), rect(20.0), rect(40.0)];
+        let wire = [[Pos2::new(5.0, -5.0), Pos2::new(5.0, 15.0)]];
+        assert_eq!(place_label(&cands, &[rect(22.0)], &[], 0, &wire), rect(40.0));
+        assert_eq!(place_label(&cands, &[], &[], 0, &[]), rect(0.0));
+    }
 }

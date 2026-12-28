@@ -1014,7 +1014,7 @@ impl Assistant {
         let overflow = self.tabs_max_scroll > 1.0;
         const SCROLL_STEP: f32 = 120.0;
 
-        let log_label = if log_count > 0 { format!("Design Log ({log_count})") } else { "Design Log".to_string() };
+        let log_label = if log_count > 0 { format!("Design log ({log_count})") } else { "Design log".to_string() };
         let traces_label = if trace_count > 0 { format!("Traces ({trace_count})") } else { "Traces".to_string() };
         let narrow = ui.available_width() < 470.0;
 
@@ -1040,7 +1040,7 @@ impl Assistant {
             let log_on = *view == View::DesignLog;
             if ui
                 .add(egui::Button::new((icons::atom_sized(ic::BOOK, 13.0), RichText::new(&log_label).size(12.5))).selected(log_on).frame_when_inactive(log_on))
-                .on_hover_text("Engineering Design Log (immutable traceability of DOE, optimization, surrogates, MC, verification & apply)")
+                .on_hover_text("Engineering design log (immutable traceability of DOE, optimization, surrogates, MC, verification & apply)")
                 .clicked()
             {
                 *view = if log_on { View::Chat } else { View::DesignLog };
@@ -1048,7 +1048,7 @@ impl Assistant {
             let traces_on = *view == View::Traces;
             if ui
                 .add(egui::Button::new((icons::atom_sized(ic::LINK, 13.0), RichText::new(&traces_label).size(12.5))).selected(traces_on).frame_when_inactive(traces_on))
-                .on_hover_text("Searchable Agent Traces (prompts, plans, decisions, problems, engineer corrections, linked models & runs)")
+                .on_hover_text("Searchable agent traces (prompts, plans, decisions, problems, engineer corrections, linked models & runs)")
                 .clicked()
             {
                 *view = if traces_on { View::Chat } else { View::Traces };
@@ -1086,6 +1086,7 @@ impl Assistant {
                         egui::Button::new(icons::atom_sized(ic::CHEVRON_LEFT, 13.0)).frame_when_inactive(false),
                     )
                     .on_hover_text("Scroll tabs left")
+                    .on_disabled_hover_text("Already at the first tab")
                     .clicked()
                 {
                     self.tabs_scroll_to = Some((self.tabs_scroll - SCROLL_STEP).max(0.0));
@@ -1147,13 +1148,20 @@ impl Assistant {
                                 }
                             });
                         }
-                        if can_close
-                            && ui
-                                .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).frame(false))
-                                .on_hover_text(format!("Close {}", chat.title))
-                                .clicked()
-                        {
-                            close_idx = Some(idx);
+                        if can_close {
+                            let tip = format!("Close {}", chat.title);
+                            // a chat with work or messages asks first: closing stops its agent
+                            let close = if chat.busy || !chat.history.is_empty() {
+                                let id = egui::Id::unique(("assistant_chat_close", chat.id));
+                                viewkit::confirm_action(ui, id, Some(ic::CLOSE), "", "Close chat", &tip)
+                            } else {
+                                ui.add(egui::Button::new(icons::atom_sized(ic::CLOSE, 12.0)).frame(false))
+                                    .on_hover_text(tip)
+                                    .clicked()
+                            };
+                            if close {
+                                close_idx = Some(idx);
+                            }
                         }
                     }
                 });
@@ -1169,6 +1177,7 @@ impl Assistant {
                         egui::Button::new(icons::atom_sized(ic::CHEVRON_RIGHT, 13.0)).frame_when_inactive(false),
                     )
                     .on_hover_text("Scroll tabs right")
+                    .on_disabled_hover_text("Already at the last tab")
                     .clicked()
                 {
                     self.tabs_scroll_to = Some((self.tabs_scroll + SCROLL_STEP).min(self.tabs_max_scroll));
@@ -1274,7 +1283,7 @@ impl Assistant {
                         ))
                         .frame_when_inactive(false),
                     )
-                    .on_hover_text(format!("Open Agent Trace {tid} in the Traces tab"))
+                    .on_hover_text(format!("Open agent trace {tid} in the Traces tab"))
                     .clicked()
                 {
                     open_trace_id = Some(tid.clone());
@@ -1306,7 +1315,8 @@ impl Assistant {
                     }
                 } else if ui
                     .add_enabled(can_clear, icons::button(ic::TRASH, "Clear"))
-                    .on_hover_text("Clear this conversation (the saved Agent Trace remains in the Traces tab)")
+                    .on_hover_text("Clear this conversation (the saved agent trace remains in the Traces tab)")
+                    .on_disabled_hover_text("Nothing to clear")
                     .clicked()
                 {
                     chat.confirm_clear = true;
@@ -1637,11 +1647,11 @@ impl Assistant {
                             if ui.add(icons::button(ic::STOP, "Stop")).on_hover_text("Stop the assistant (a running study is cancelled)").clicked() {
                                 stopped = true;
                             }
-                        } else if ui.add_enabled(!chat.input.trim().is_empty() || !chat.pending.is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).clicked() {
+                        } else if ui.add_enabled(!chat.input.trim().is_empty() || !chat.pending.is_empty(), egui::Button::new(("Send", icons::atom(ic::SEND)))).on_disabled_hover_text("Type a message or attach a file first").clicked() {
                             send = true;
                         }
                         let room = chat.pending.len() < attach::MAX_PER_MESSAGE;
-                        if ui.add_enabled(room, icons::button(ic::IMPORT, "Attach")).on_hover_text(format!("Attach an image or a file (PDF, text, data, an OpenMultiPhysics model; up to {} each). You can also paste an image with Ctrl/Cmd+V or drop files on this window.", attach::fmt_size(attach::MAX_FILE_BYTES))).clicked()
+                        if ui.add_enabled(room, icons::button(ic::IMPORT, "Attach")).on_hover_text(format!("Attach an image or a file (PDF, text, data, an OpenMultiPhysics model; up to {} each). You can also paste an image with {}V or drop files on this window.", attach::fmt_size(attach::MAX_FILE_BYTES), viewkit::cmd_key())).on_disabled_hover_text("No more attachments fit in this message").clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_file()
                         {
                             let r = Attachment::from_path(&path);
@@ -1674,7 +1684,7 @@ impl Assistant {
         let scroll_out = sa.show(ui, |ui| {
             if chat.history.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new("Ask for a model, a change or an analysis. The assistant edits the model open in this window; every change can be undone (Ctrl/Cmd+Z).").weak());
+                ui.label(RichText::new(format!("Ask for a model, a change or an analysis. The assistant edits the model open in this window; every change can be undone ({}Z).", viewkit::cmd_key())).weak());
                 ui.add_space(6.0);
                 for e in EXAMPLES {
                     if ui.add(egui::Button::new(RichText::new(*e).small()).wrap().min_size(egui::vec2(ui.available_width(), 0.0))).clicked() {
@@ -1991,17 +2001,16 @@ impl Assistant {
                 .on_hover_text("Thinking token budget of the agent (some models only distinguish off and on). A change restarts the agent");
         }
         let label = if offered.is_empty() { "Load models" } else { "Refresh" };
-        let dark = ui.visuals().dark_mode;
-        let (button, tip) = if stale {
-            let bg = theme::warn(dark);
-            (
-                egui::Button::new(RichText::new(label).color(theme::on_solid(bg))).fill(bg),
-                "Start the agent to get the models and options it offers now",
-            )
+        let tip = if stale {
+            "Start the agent to get the models and options it offers now"
         } else {
-            (egui::Button::new(label), "Start the agent and list the models and options it offers")
+            "Start the agent and list the models and options it offers"
         };
-        ui.add_enabled(cfg.exe().is_some(), button).on_hover_text(tip).clicked()
+        let button = egui::Button::new(label);
+        ui.add_enabled(cfg.exe().is_some(), button)
+            .on_hover_text(tip)
+            .on_disabled_hover_text("Set up the agent first (Settings tab)")
+            .clicked()
     }
 
     /// Limits and sampling of the API modes (Chat and Settings tabs).
@@ -2082,11 +2091,15 @@ impl Assistant {
             ui.label(RichText::new("Language model").strong());
             ui.horizontal_wrapped(|ui| {
                 // the same choice as the mode dropdown of the Chat tab
-                for p in [Provider::Acp, Provider::Anthropic, Provider::OpenAi] {
-                    if ui.selectable_label(self.settings.provider == p, p.label()).clicked() {
-                        if p == Provider::Acp { self.settings.set_acp_mode(true) } else { self.settings.set_api_provider(p) }
-                        self.test_conn_res = None;
+                let mut p = self.settings.provider;
+                let options = [Provider::Acp, Provider::Anthropic, Provider::OpenAi].map(|p| (p, p.label()));
+                if viewkit::segmented(ui, &mut p, &options) {
+                    if p == Provider::Acp {
+                        self.settings.set_acp_mode(true);
+                    } else {
+                        self.settings.set_api_provider(p);
                     }
+                    self.test_conn_res = None;
                 }
             });
             ui.label(RichText::new("Setup steps for each way (Node.js, sign-in, API keys) are on the Info tab.").small().weak());
@@ -2146,7 +2159,7 @@ impl Assistant {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let testing = self.test_conn_rx.is_some();
-                if ui.add_enabled(!testing, egui::Button::new("Test connection")).clicked() {
+                if ui.add_enabled(!testing, egui::Button::new("Test connection")).on_disabled_hover_text("A test is running").clicked() {
                     self.start_test_connection(&ctx);
                 }
                 if testing {
@@ -2207,9 +2220,7 @@ impl Assistant {
         let cfg = &mut self.settings.acp;
         ui.horizontal_wrapped(|ui| {
             ui.label("Agent");
-            for a in AcpAgent::ALL {
-                ui.selectable_value(&mut cfg.agent, a, a.label());
-            }
+            viewkit::segmented(ui, &mut cfg.agent, &AcpAgent::ALL.map(|a| (a, a.label())));
         });
         let cmd_w = (ui.available_width() - 96.0).clamp(140.0, 380.0);
         egui::Grid::new("acp_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -2301,7 +2312,7 @@ impl Assistant {
                 }
                 if ui
                     .add(egui::Button::new(icons::atom_sized(ic::IMPORT, 14.0)).frame_when_inactive(false))
-                    .on_hover_text("Import an exported Agent Trace (.json)")
+                    .on_hover_text("Import an exported agent trace (.json)")
                     .clicked()
                 {
                     do_import = true;
@@ -2371,7 +2382,7 @@ impl Assistant {
         }
 
         if do_import {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Agent Trace JSON", &["json"]).pick_file() {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Agent trace JSON", &["json"]).pick_file() {
                 match trace::import_trace(&trace::traces_dir(), &path) {
                     Ok(t) => {
                         let id = t.id.clone();
@@ -2564,7 +2575,7 @@ impl Assistant {
                 {
                     let dflt = format!("trace_{}.json", t.id);
                     if let Some(path) =
-                        viewkit::save_dialog("Agent Trace JSON", &["json"], dflt)
+                        viewkit::save_dialog("Agent trace JSON", &["json"], dflt)
                     {
                         let res = serde_json::to_string_pretty(t)
                             .map_err(|e| format!("serialize trace: {e}"))
@@ -2695,16 +2706,17 @@ impl Assistant {
     fn design_log_tab(&mut self, ui: &mut egui::Ui, log: &[omp::opt::DesignLogEntry]) {
         let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Engineering Design Log ({})", log.len())).strong());
+            ui.label(RichText::new(format!("Engineering design log ({})", log.len())).strong());
             ui.label(RichText::new("Immutable audit trail · true physics vs surrogate predictions").small().weak());
         });
         ui.add_space(4.0);
         if log.is_empty() {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("No design-space stages recorded yet.").weak());
-                ui.label(RichText::new("Run DOE, Optimization, Surrogate training, Verification, Monte Carlo UQ, or Apply Design to record entries here.").small().weak());
-            });
+            viewkit::empty_state(
+                ui,
+                ic::CHART,
+                "No design-space stages recorded yet",
+                "Run DOE, optimization, surrogate training, verification, Monte Carlo UQ or apply a design to record entries here.",
+            );
             return;
         }
         egui::ScrollArea::vertical().id_salt("assistant_design_log").auto_shrink([false; 2]).show(ui, |ui| {
@@ -3238,17 +3250,12 @@ fn render_trace_list(
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if total_count == 0 {
-                ui.label(RichText::new("No Agent Traces saved yet.").strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Agent Traces automatically record prompts, execution plans, design decisions & alternatives considered, problems & resolutions, auto-detected engineer corrections, linked models (SHA-256), and simulation runs.",
-                    )
-                    .small()
-                    .weak(),
+                viewkit::empty_state(
+                    ui,
+                    ic::CHART,
+                    "No agent traces saved yet",
+                    "Start a conversation in Chat (or connect an MCP client). Traces record prompts, plans, decisions, problems, corrections, linked models and runs.",
                 );
-                ui.add_space(4.0);
-                ui.label(RichText::new("Start a conversation in Chat (or connect an MCP client) and traces will accumulate here automatically.").small().weak());
             } else {
                 ui.label(RichText::new("No traces match the current search or filters.").weak());
                 if ui.small_button("Clear search & filters").clicked() {
@@ -3556,7 +3563,7 @@ fn render_trace_detail(
             if !trace.plan.is_empty() {
                 let done = trace.plan.iter().filter(|s| s.status == PlanStatus::Done).count();
                 egui::CollapsingHeader::new(
-                    RichText::new(format!("Execution Plan ({done}/{} done)", trace.plan.len())).strong(),
+                    RichText::new(format!("Execution plan ({done}/{} done)", trace.plan.len())).strong(),
                 )
                 .id_salt(("trace_plan", tid))
                 .default_open(true)
@@ -3717,6 +3724,7 @@ fn render_trace_detail(
                                                         !buf.trim().is_empty(),
                                                         egui::Button::new(RichText::new("Save resolution").small()),
                                                     )
+                                                    .on_disabled_hover_text("Enter the resolution first")
                                                     .clicked()
                                                 {
                                                     *action =
@@ -3742,7 +3750,7 @@ fn render_trace_detail(
 
             // 5. Engineer Corrections
             egui::CollapsingHeader::new(
-                RichText::new(format!("Engineer Corrections ({})", trace.corrections.len())).strong(),
+                RichText::new(format!("Engineer corrections ({})", trace.corrections.len())).strong(),
             )
             .id_salt(("trace_corrections", tid))
             .default_open(!trace.corrections.is_empty())
@@ -3854,7 +3862,8 @@ fn render_trace_detail(
                         }
                         ui.horizontal(|ui| {
                             let ok = !edit.corr_summary.trim().is_empty();
-                            if ui.add_enabled(ok, egui::Button::new(RichText::new("Save note").small())).clicked() {
+                            let save = ui.add_enabled(ok, egui::Button::new(RichText::new("Save note").small()));
+                            if save.on_disabled_hover_text("Enter a summary first").clicked() {
                                 *action = Some(TraceAction::RecordCorrection {
                                     id: tid.clone(),
                                     summary: edit.corr_summary.clone(),
@@ -3874,7 +3883,7 @@ fn render_trace_detail(
             ui.add_space(4.0);
 
             // 6. Linked Designs & Simulation Runs
-            let links_hdr = format!("Linked Designs ({}) & Runs ({})", trace.model_links.len(), trace.run_links.len());
+            let links_hdr = format!("Linked designs ({}) & runs ({})", trace.model_links.len(), trace.run_links.len());
             egui::CollapsingHeader::new(RichText::new(links_hdr).strong())
                 .id_salt(("trace_links", tid))
                 .default_open(!trace.model_links.is_empty() || !trace.run_links.is_empty())
@@ -3950,7 +3959,7 @@ fn render_trace_detail(
                         ui.add_space(6.0);
                     }
                     if !trace.run_links.is_empty() {
-                        ui.label(RichText::new("Simulation Runs").small().strong().weak());
+                        ui.label(RichText::new("Simulation runs").small().strong().weak());
                         for r in &trace.run_links {
                             egui::Frame::new()
                                 .fill(sub_card_bg)
@@ -4024,7 +4033,7 @@ fn render_trace_detail(
             let steps_default_open = !trace.steps.is_empty() && trace.steps.len() <= 12;
             egui::CollapsingHeader::new(
                 RichText::new(format!(
-                    "Execution Timeline ({} step{})",
+                    "Execution timeline ({} step{})",
                     trace.steps.len(),
                     if trace.steps.len() == 1 { "" } else { "s" }
                 ))
@@ -4098,7 +4107,7 @@ fn render_trace_detail(
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Final Summary").small().strong().weak());
+                    ui.label(RichText::new("Final summary").small().strong().weak());
                     ui.add(egui::Label::new(trace.final_summary.as_str()).wrap().selectable(true));
                 });
             }

@@ -161,18 +161,33 @@ fn net_c(tv: &ThermViz, k: usize, net: Option<usize>) -> Option<f32> {
     net.and_then(|n| tv.temp.get(k).and_then(|r| r.get(n))).map(|t| t - K0)
 }
 
+/// Every temperature the schematic shows at frame `k` [°C], with the name of its node or component: the
+/// thermal nodes, and the recorded temperatures of pins without one (open, fluid and refrigerant pins).
+fn shown_temps<'a>(r: &'a CaseResult, tv: &'a ThermViz, k: usize) -> impl Iterator<Item = (f32, &'a str)> + 'a {
+    let nodes = tv.temp.get(k).into_iter().flatten().enumerate().filter_map(|(n, &t)| {
+        Some((t - K0, tv.layout.nets.get(n).map_or("", |s| s.as_str()))).filter(|x| x.0.is_finite())
+    });
+    let pins = tv.layout.comps.iter().flat_map(move |g| {
+        g.pins
+            .iter()
+            .filter(move |p| net_c(tv, k, p.net).is_none_or(|t| !t.is_finite()))
+            .filter_map(move |p| pin_c(r, tv, g, &p.name, k).filter(|t| t.is_finite()).map(|t| (t, g.name.as_str())))
+    });
+    nodes.chain(pins)
+}
+
 /// Temperature at a pin [°C]: its node, or via `thermviz::pin_temp_channel` for open/fluid/refrigerant pins.
 fn pin_c(r: &CaseResult, tv: &ThermViz, g: &ThermGeo, pin: &str, k: usize) -> Option<f32> {
     let p = g.pins.iter().find(|p| p.name == pin)?;
-    net_c(tv, k, p.net).or_else(|| {
+    net_c(tv, k, p.net).filter(|t| t.is_finite()).or_else(|| {
         let name = omp::thermviz::pin_temp_channel(&g.kind, pin)?;
         ch_temp_c(r, g, name, k)
     })
 }
 
-/// Temperature colormap on 0..1: blue → cyan → green → amber → red, backed by [`omp::colormap::Colormap::Default`].
+/// Temperature colormap on 0..1 (viridis, like every magnitude).
 fn cm(t: f32) -> Color32 {
-    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Default, t as f64);
+    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Viridis, t as f64);
     Color32::from_rgb(r, g, b)
 }
 
@@ -185,13 +200,9 @@ fn heat_arrow_col(dark: bool) -> Color32 {
 }
 
 impl ThermView {
-    pub fn refit(&mut self) {
+    /// Refits the camera and the plots; the selection and the checked quantities stay.
+    pub fn reset_views(&mut self) {
         self.cam.fitted = false;
-        self.sel = None;
-        self.cache = None;
-        self.ring_idx = 0;
-        self.cycle_idx = 0;
-        self.qs.reset();
     }
 
     fn ensure_cache(&mut self, case: usize, r: &CaseResult, tv: &ThermViz) {
@@ -223,6 +234,12 @@ impl ThermView {
                 if n < nn {
                     peak[n] = peak[n].max(c);
                 }
+            }
+        }
+        for k in 0..tv.temp.len() {
+            for (t, _) in shown_temps(r, tv, k) {
+                lo = lo.min(t);
+                hi = hi.max(t);
             }
         }
         if !lo.is_finite() || !hi.is_finite() {
@@ -384,7 +401,7 @@ impl ThermView {
         let has_therm = r.therm.as_ref().is_some_and(|t| !t.layout.comps.is_empty() && !t.temp.is_empty());
         let refrig = has_refrig(r);
         if !has_therm && !refrig {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 ui_icons::PHYS_THERMAL,
                 "No thermal states recorded",
@@ -400,8 +417,8 @@ impl ThermView {
                 ui.set_min_size(ui.available_size());
                 if refrig && has_therm {
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.tab, ThermTab::Schematic, "Schematic");
-                        ui.selectable_value(&mut self.tab, ThermTab::Cycle, "Refrigeration cycle");
+                        let tabs = [(ThermTab::Schematic, "Schematic"), (ThermTab::Cycle, "Refrigeration cycle")];
+                        viewkit::segmented(ui, &mut self.tab, &tabs);
                     });
                     ui.add_space(6.0);
                 }
@@ -455,16 +472,11 @@ impl ThermView {
         // Precompute KPIs & heat breakdown at frame k
         let (mut t_min_c, mut t_max_c) = (f32::INFINITY, f32::NEG_INFINITY);
         let mut hot_name = String::new();
-        for (ni, &tk) in tv.temp[k].iter().enumerate() {
-            if tk.is_finite() {
-                let tc_v = tk - K0;
-                if tc_v < t_min_c {
-                    t_min_c = tc_v;
-                }
-                if tc_v > t_max_c {
-                    t_max_c = tc_v;
-                    hot_name = lay.nets.get(ni).cloned().unwrap_or_default();
-                }
+        for (tc_v, name) in shown_temps(r, tv, k) {
+            t_min_c = t_min_c.min(tc_v);
+            if tc_v > t_max_c {
+                t_max_c = tc_v;
+                hot_name = name.to_string();
             }
         }
         let heat_gen: f32 = lay
@@ -516,23 +528,25 @@ impl ThermView {
         };
         let refrig_kpis = if has_refrig(r) { collect_refrig_kpis(r, "", k, &ts, &ps, &ws) } else { vec![] };
 
+        let timed = r.kind == omp::model::StudyKind::Transient;
+        let now = |a: &'static str, b: &'static str| if timed { a } else { b };
         let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
             {
                 let v = if t_max_c.is_finite() { fmt2(ts.v(t_max_c as f64)) } else { "–".into() };
-                let item = viewkit::KpiItem::new("Peak temperature", v, &ts.shown);
+                let item = viewkit::KpiItem::new(now("Max temperature now", "Max temperature"), v, &ts.shown);
                 if !hot_name.is_empty() { item.with_note(&hot_name, None) } else { item }
             },
             {
                 let v = if t_min_c.is_finite() { fmt2(ts.v(t_min_c as f64)) } else { "–".into() };
-                let item = viewkit::KpiItem::new("Min temperature", v, &ts.shown);
+                let item = viewkit::KpiItem::new(now("Min temperature now", "Min temperature"), v, &ts.shown);
                 if !dt_note.is_empty() { item.with_note(&dt_note, None) } else { item }
             },
-            viewkit::KpiItem::new("Heat load", fmt2(ws.v(heat_gen as f64)), &ws.shown),
+            viewkit::KpiItem::new(now("Heat load now", "Heat load"), fmt2(ws.v(heat_gen as f64)), &ws.shown),
         ];
         if let Some(q) = coolant_q {
-            kpis.push(viewkit::KpiItem::new("Coolant flow", fmt2(qs_u.v(q as f64)), &qs_u.shown));
+            kpis.push(viewkit::KpiItem::new(now("Coolant flow now", "Coolant flow"), fmt2(qs_u.v(q as f64)), &qs_u.shown));
         } else if peak_path_q > 1e-6 {
-            kpis.push(viewkit::KpiItem::new("Peak heat transfer", fmt2(ws.v(peak_path_q)), &ws.shown));
+            kpis.push(viewkit::KpiItem::new(now("Largest heat flow now", "Largest heat flow"), fmt2(ws.v(peak_path_q)), &ws.shown));
         }
         for (lbl, val) in refrig_kpis.iter().take(2) {
             kpis.push(viewkit::KpiItem::new(lbl.as_str(), val.clone(), ""));
@@ -541,13 +555,9 @@ impl ThermView {
         // Color scale range in displayed temperature units (global, per-frame, or manual)
         let (frame_lo_c, frame_hi_c) = if !self.scale.global_range && !self.scale.manual {
             let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for g in &lay.comps {
-                for p in &g.pins {
-                    if let Some(t) = net_c(tv, k, p.net) {
-                        lo = lo.min(t);
-                        hi = hi.max(t);
-                    }
-                }
+            for (t, _) in shown_temps(r, tv, k) {
+                lo = lo.min(t);
+                hi = hi.max(t);
             }
             if lo.is_finite() && hi.is_finite() {
                 let lo = lo.floor();
@@ -602,19 +612,16 @@ impl ThermView {
                     Some(&title_str),
                     this,
                     |ui, this| {
-                        if ui.small_button("Fit").on_hover_text("Fit thermal schematic (or double-click)").clicked() {
+                        if viewkit::fit_button(ui).on_hover_text("Fit the schematic to the view (or double-click)").clicked() {
                             this.cam.fitted = false;
                         }
-                        ui.checkbox(&mut this.labels, "Labels");
-                        ui.add_enabled(this.labels, egui::Checkbox::new(&mut this.values, "Values"))
-                            .on_hover_text("Temperature, flow rate and heat flow next to the parts");
-                        ui.checkbox(&mut this.heat, "Heat").on_hover_text("Arrows on heat transfer paths, width ∝ √|Q|");
-                        ui.checkbox(&mut this.flows, "Flows").on_hover_text(
-                            "Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin",
-                        );
-                        ui.checkbox(&mut this.panel, "Graphs").on_hover_text(
-                            "Temperature profile around the coolant ring and the plots of the checked quantities",
-                        );
+                        viewkit::toggle_chip(ui, &mut this.labels, "Labels", "Names of the parts");
+                        ui.add_enabled_ui(this.labels, |ui| {
+                            viewkit::toggle_chip(ui, &mut this.values, "Values", "Temperature, flow rate and heat flow next to the parts");
+                        });
+                        viewkit::toggle_chip(ui, &mut this.heat, "Heat", "Arrows on heat transfer paths, width ∝ √|Q|");
+                        viewkit::toggle_chip(ui, &mut this.flows, "Flows", "Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin");
+                        viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Temperature profile around the coolant ring and the plots of the checked quantities");
                     },
                     |ui, this| {
                         let inner_w = ui.available_width().max(200.0);
@@ -630,7 +637,7 @@ impl ThermView {
                         let painter = painter.with_clip_rect(rect);
                         let pointer = resp.hover_pos();
                         let zs = zoom.sqrt();
-                        let small = FontId::proportional((10.5 * zs).clamp(10.5, 13.0));
+                        let small = FontId::proportional((10.5 * zs).clamp(app_theme::FONT_MIN, 13.0));
                         let font = FontId::proportional((11.5 * zs).clamp(11.0, 15.0));
                         let col_of = |t_c: Option<f32>| {
                             t_c.map(|tc_val| eval_color_u(ts.v(tc_val as f64) as f32))
@@ -865,7 +872,7 @@ impl ThermView {
                     "Heat flow breakdown",
                     Some(&ws.shown),
                     |ui| {
-                        ui.label(RichText::new("current frame").small().weak()).on_hover_text(&sum_str);
+                        ui.label(RichText::new("Current frame").small().weak()).on_hover_text(&sum_str);
                     },
                     |ui| {
                         let inner_w = ui.available_width().max(160.0);
@@ -998,7 +1005,7 @@ impl ThermView {
         self.cache = Some(cache);
     }
 
-    /// Temperature profile around the coolant ring and the graphs of the selected component.
+    /// Temperature profile around the coolant ring and the plots of the selected component.
     fn graph_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -1178,6 +1185,7 @@ impl ThermView {
             let q = qtys(r, tv, ci).into_iter().find(|q| q.key == key).unwrap_or_else(|| Qty::new(key, key, ""));
             (format!("{}: {}", lay.comps[ci].name, q.name), q)
         };
+        let sel = self.sel;
         let draw_traces = |ui: &mut egui::Ui, qs: &mut QSel, card_w: f32, body_h: f32| {
             ui.vertical(|ui| {
                 ui.set_width(card_w);
@@ -1188,9 +1196,14 @@ impl ThermView {
                     "Temperature and heat traces"
                 };
                 viewkit::chart_card_with(ui, title, None, qs, |ui, qs| qs.plot_controls(ui, sel_name.as_deref()), |ui, qs| {
-                    if r.kind != omp::model::StudyKind::Transient || tv.temp.len() < 2 {
+                    if items.is_empty() {
+                        super::mech_view::no_quantities_state(ui, qs, || {
+                            let n = lay.comps.len();
+                            sel.into_iter().chain(0..n).filter(|c| *c < n).map(|c| (c, qtys(r, tv, c))).collect()
+                        });
+                    } else if r.kind != omp::model::StudyKind::Transient || tv.temp.len() < 2 {
                         let cols: &[&str] = match r.kind {
-                            omp::model::StudyKind::Static => &["initial", "equilibrium"],
+                            omp::model::StudyKind::Static => &["Initial", "Equilibrium"],
                             _ => &["base state"],
                         };
                         let rows: Vec<StatRow> = items
@@ -2279,6 +2292,8 @@ fn qtys(r: &CaseResult, tv: &ThermViz, ci: usize) -> Vec<Qty> {
         q.primary = true;
     }
     for q in &mut out {
+        let meta = g.ch.iter().find(|x| x.0 == q.key).and_then(|x| r.channels.get(x.1));
+        q.channel = meta.map(|c| (c.comp.clone(), c.name.clone()));
         let pts = series(r, tv, ci, &q.key);
         q.near_zero = viewkit::is_near_zero_iter(pts.iter().map(|p| p[1]));
     }

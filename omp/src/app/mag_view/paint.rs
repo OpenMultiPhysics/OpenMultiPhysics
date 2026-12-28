@@ -778,6 +778,14 @@ pub(super) fn paint_bh_plot(ui: &mut egui::Ui, core: &CoreBhViz, k: usize, cur_t
                 ui.label(RichText::new(format!("· ∮ H dB ≈ {} J/m³", fmt2(area))).small().weak());
             }
         });
+        plot_menu(ui, "B–H loop", ("H", &xs.shown), &ys.shown, || {
+            let pts = |v: &mut dyn Iterator<Item = (f64, f64)>| ys.xy(&xs, v);
+            vec![
+                ("Material B-H".to_string(), pts(&mut core.curve.iter().map(|p| (p[0] as f64, p[1] as f64)))),
+                ("Trajectory".to_string(), pts(&mut traj.iter().map(|p| (p[0], p[1])))),
+            ]
+        });
+        let h = h - 22.0;
         let resp = viewkit::with_legend(
             ui,
             viewkit::plot(("mag_bh_plot", &core.comp, &xs.shown, &ys.shown)).width(w).height((h - 22.0).max(100.0)),
@@ -814,6 +822,27 @@ pub(super) fn paint_bh_plot(ui: &mut egui::Ui, core: &CoreBhViz, k: usize, cur_t
     });
 }
 
+/// The export menu of a plot that has no card header of its own: right-aligned above it. `lines` are
+/// (name, points in the shown units) and run only when an item is chosen.
+pub(super) fn plot_menu(
+    ui: &mut egui::Ui,
+    title: &str,
+    x: (&str, &str),
+    unit: &str,
+    lines: impl FnOnce() -> Vec<(String, Vec<[f64; 2]>)>,
+) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            viewkit::chart_menu(ui, title, x, || {
+                lines()
+                    .into_iter()
+                    .map(|(name, pts)| viewkit::ChartSeries { name, unit: unit.to_string(), pts: std::sync::Arc::new(pts) })
+                    .collect()
+            });
+        });
+    });
+}
+
 pub(super) fn paint_psi_i_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_t: f64, w: f32, h: f32) {
     let dark = ui.visuals().dark_mode;
     let ctx = ui.ctx().clone();
@@ -836,6 +865,10 @@ pub(super) fn paint_psi_i_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur_
                 );
             }
         });
+        plot_menu(ui, "ψ–i curve", ("i", &xs.shown), &ys.shown, || {
+            vec![("ψ(i)".to_string(), ys.xy(&xs, s.i.iter().copied().zip(s.psi.iter().copied())))]
+        });
+        let h = h - 22.0;
         let resp = viewkit::with_legend(
             ui,
             viewkit::plot(("mag_psi_i_plot", &s.comp, &xs.shown, &ys.shown)).width(w).height((h - 22.0).max(100.0)),
@@ -880,6 +913,10 @@ pub(super) fn paint_l_diff_plot(ui: &mut egui::Ui, s: &PsiISeries, k: usize, cur
                 );
             }
         });
+        plot_menu(ui, "Differential inductance", ("i", &xs.shown), &ys.shown, || {
+            vec![("L_diff(i)".to_string(), ys.xy(&xs, s.i.iter().copied().zip(s.l_diff.iter().copied())))]
+        });
+        let h = h - 22.0;
         let resp = viewkit::with_legend(
             ui,
             viewkit::plot(("mag_ldiff_plot", &s.comp, &xs.shown, &ys.shown)).width(w).height((h - 22.0).max(100.0)),

@@ -285,7 +285,7 @@ impl OmpApp {
             let (undo, redo) = d.history_flags();
             (undo, redo, d.saving())
         };
-        let m = if MAC { "⌘" } else { "Ctrl+" };
+        let m = super::viewkit::cmd_key();
         if icon_button(ui, vec2(28.0, BAR_H), !saving, false, &format!("Save ({m}S)"), ic::SAVE).clicked() {
             self.save_active(false, false);
         }
@@ -417,7 +417,7 @@ impl OmpApp {
             }
             ui.add_space(4.0);
         }
-        let m = if MAC { "⌘" } else { "Ctrl+" };
+        let m = super::viewkit::cmd_key();
         bar_menu(
             ui,
             30.0,
@@ -445,7 +445,7 @@ impl OmpApp {
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new(format!("{m}K Command Palette · {m}1–6 Workspaces · F5 Run")).small().weak(),
+                    RichText::new(format!("{m}K Command palette · {m}1–6 workspaces · F5 Run")).small().weak(),
                 );
                 for l in &self.version_lines {
                     ui.label(RichText::new(l).small().weak());
@@ -509,7 +509,7 @@ impl OmpApp {
 
     /// Contents of the File menu.
     fn file_menu(&mut self, ui: &mut egui::Ui) {
-        let m = if MAC { "⌘" } else { "Ctrl+" };
+        let m = super::viewkit::cmd_key();
         if ui.add(egui::Button::new("New model").shortcut_text(format!("{m}N"))).clicked() {
             ui.close();
             self.new_tab();
@@ -518,7 +518,7 @@ impl OmpApp {
             ui.close();
             self.open_dialog();
         }
-        if ui.button("Import Robot (MJCF / URDF / UsdPhysics)…").clicked() {
+        if ui.button("Import robot (MJCF / URDF / UsdPhysics)…").clicked() {
             ui.close();
             self.import_robot_dialog();
         }
@@ -573,7 +573,6 @@ impl OmpApp {
             for k in super::export_menu::ExportKind::ALL {
                 if ui.button(format!("{}…", k.label())).clicked() {
                     super::export_menu::open(ui.ctx(), k);
-                    self.sheet = super::ribbon::ActiveSheet::Export;
                     ui.close();
                 }
             }

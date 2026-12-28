@@ -4,12 +4,13 @@
 //!
 //! * a strip of key figures of the frame at the shown time (largest velocity, pressure span, the main load, grid);
 //! * the rotor tonal sound summary, when the domain has rotors;
+//! * the field of the 2D slice along a straight line across the domain (line profile);
 //! * the quantities checked in the component list (the domain, its bodies, rotors and probes) over time, one plot per
 //!   unit or one per quantity, with a cursor at the shown frame.
 
 use super::icons::ui as ui_icons;
 use super::theme;
-use super::viewkit::{self, KpiItem, QSel, Qty, Trace, UnitSel, fmt2};
+use super::viewkit::{self, ChartSeries, Hover, KpiItem, QSel, Qty, Trace, UnitSel, fmt2};
 use eframe::egui::{self, Align2, Color32, ColorImage, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use omp::cfd::viz::{DomainViz, FieldFrame};
 use omp::colormap::{self, Colormap};
@@ -41,6 +42,62 @@ enum SliceField {
 /// Texture cache key for the embedded 2D CFD slice image.
 type SliceTexKey = (usize, usize, usize, usize, usize, SliceField, bool);
 
+/// Direction of the line the profile card samples.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CutDir {
+    Horizontal,
+    Vertical,
+    Custom,
+}
+
+/// End points of the profile line in plane coordinates (from the lower-left corner) [m].
+fn cut_ends(dir: CutDir, frac: f64, custom: [[f64; 2]; 2], extent: [f64; 2]) -> [[f64; 2]; 2] {
+    let f = frac.clamp(0.0, 1.0);
+    match dir {
+        CutDir::Horizontal => [[0.0, f * extent[1]], [extent[0], f * extent[1]]],
+        CutDir::Vertical => [[f * extent[0], 0.0], [f * extent[0], extent[1]]],
+        CutDir::Custom => custom,
+    }
+}
+
+/// Samples `value(cell)` at `n` points along the line `ends`, as runs of (position, value) that stop at solid
+/// or outside points. The position is the plane coordinate along the line's axis, or the distance from the
+/// first end for a slanted line (`along == None`).
+fn sample_line(
+    ends: [[f64; 2]; 2],
+    along: Option<usize>,
+    extent: [f64; 2],
+    (w, h): (usize, usize),
+    n: usize,
+    value: impl Fn(usize) -> Option<f32>,
+) -> Vec<Vec<(f64, f64)>> {
+    let [a, b] = ends;
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let mut runs: Vec<Vec<(f64, f64)>> = vec![vec![]];
+    if len <= 0.0 || extent[0] <= 0.0 || extent[1] <= 0.0 || w == 0 || h == 0 || n < 2 {
+        return vec![];
+    }
+    for i in 0..n {
+        let f = i as f64 / (n - 1) as f64;
+        let p = [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+        let (u, v) = (p[0] / extent[0], p[1] / extent[1]);
+        let inside = (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+        let cell = ((v * h as f64) as usize).min(h - 1) * w + ((u * w as f64) as usize).min(w - 1);
+        match inside.then(|| value(cell)).flatten().filter(|y| y.is_finite()) {
+            Some(y) => {
+                let x = along.map_or(f * len, |k| p[k]);
+                if let Some(r) = runs.last_mut() {
+                    r.push((x, y as f64));
+                }
+            }
+            None if runs.last().is_some_and(|r| !r.is_empty()) => runs.push(vec![]),
+            None => {}
+        }
+    }
+    runs.retain(|r| !r.is_empty());
+    runs
+}
+
 pub struct CfdView {
     pub domain: usize,
     qs: QSel,
@@ -53,6 +110,10 @@ pub struct CfdView {
     slice_field: SliceField,
     /// cached GPU texture + `(min, max)` scalar range for the embedded 2D slice
     slice_tex: Option<(SliceTexKey, TextureHandle, f32, f32)>,
+    /// line of the profile card: direction, position across the domain and the ends of a custom line [m]
+    cut_dir: CutDir,
+    cut_frac: f64,
+    cut_custom: [[f64; 2]; 2],
 }
 
 impl Default for CfdView {
@@ -65,10 +126,12 @@ impl Default for CfdView {
             kpi_cache: None,
             slice_field: SliceField::Speed,
             slice_tex: None,
+            cut_dir: CutDir::Horizontal,
+            cut_frac: 0.5,
+            cut_custom: [[0.0; 2]; 2],
         }
     }
 }
-
 
 pub fn has_data(r: &CaseResult) -> bool {
     omp::cfd::viz::has_frames(&r.cfd)
@@ -339,6 +402,7 @@ fn qtys(r: &CaseResult, comp: &str) -> Vec<Qty> {
             if PRIMARY.contains(&c.name.as_str()) || c.name.ends_with(" conversion") { q.primary() } else { q }
         })
         .collect();
+    viewkit::link_channels(r, comp, &mut v, &[]);
     v.sort_by_key(|q| !q.primary);
     v
 }
@@ -356,13 +420,9 @@ fn series(r: &CaseResult, comp: &str, key: &str) -> Vec<[f64; 2]> {
 }
 
 impl CfdView {
-    pub fn reset(&mut self) {
-        self.init = None;
-        self.kpi_cache = None;
-        self.slice_tex = None;
-        self.qs.reset();
-        self.sel = None;
-    }
+    /// The fields are drawn in the shared 3D scene and the histories reset themselves, so there is no
+    /// view of its own to refit; the checked quantities and the selection stay.
+    pub fn reset_views(&mut self) {}
 
     /// Defaults for a domain shown for the first time: the main loads of its bodies and rotors plotted.
     fn ensure_init(&mut self, case: usize, r: &CaseResult) {
@@ -372,9 +432,13 @@ impl CfdView {
         if self.init == Some(key) {
             return;
         }
+        // another case of the same domain keeps the checked quantities; new results come through `reset`
+        let same_domain = self.init.is_some_and(|k| k.1 == key.1);
         self.init = Some(key);
-        self.qs.reset();
-        self.sel = None;
+        if !same_domain {
+            self.qs.reset();
+            self.sel = None;
+        }
         let mut any_default = false;
         for (i, o) in d.objects.iter().enumerate() {
             let q = qtys(r, o);
@@ -631,6 +695,7 @@ impl CfdView {
                 if fr.w >= 2 && fr.h >= 2 {
                     self.draw_slice_card(ui, case, fptr, flen, fi, d, fr, dark);
                     ui.add_space(6.0);
+                    self.draw_profile_card(ui, d, fr);
                 }
 
                 if !bpf_rows.is_empty() {
@@ -778,9 +843,10 @@ impl CfdView {
         let (vmin, vmax) = (*vmin, *vmax);
         let subtitle = if !d.plane.is_empty() { d.plane.as_str() } else { "2D domain slice" };
         let mut next_field = field;
+        let cut = cut_ends(self.cut_dir, self.cut_frac, self.cut_custom, d.extent);
         viewkit::viz_card(
             ui,
-            &format!("2D Field Slice — {f_name}"),
+            &format!("2D field slice: {f_name}"),
             Some(subtitle),
             |ui| {
                 if has_speed {
@@ -790,7 +856,7 @@ impl CfdView {
                     ui.selectable_value(&mut next_field, SliceField::Pressure, "Pressure");
                 }
                 if has_temp {
-                    ui.selectable_value(&mut next_field, SliceField::Temperature, "Temp");
+                    ui.selectable_value(&mut next_field, SliceField::Temperature, "Temperature");
                 }
                 for &ei in &avail_extras {
                     ui.selectable_value(&mut next_field, SliceField::Extra(ei), &d.extras[ei].name);
@@ -815,6 +881,17 @@ impl CfdView {
                     Stroke::new(1.0, theme::border_subtle(dark)),
                     StrokeKind::Inside,
                 );
+                if d.extent[0] > 0.0 && d.extent[1] > 0.0 {
+                    let at = |q: [f64; 2]| {
+                        egui::pos2(
+                            rect.left() + (q[0] / d.extent[0]) as f32 * rect.width(),
+                            rect.bottom() - (q[1] / d.extent[1]) as f32 * rect.height(),
+                        )
+                    };
+                    let [a, b] = cut.map(at);
+                    p.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(150)));
+                    p.line_segment([a, b], Stroke::new(1.2, Color32::WHITE));
+                }
                 if let Some(mp) = resp.hover_pos()
                     && rect.contains(mp)
                 {
@@ -868,6 +945,113 @@ impl CfdView {
             },
         );
         self.slice_field = next_field;
+    }
+
+    /// The field of the slice along a straight line across the domain.
+    fn draw_profile_card(&mut self, ui: &mut egui::Ui, d: &DomainViz, fr: &FieldFrame) {
+        if d.extent[0] <= 0.0 || d.extent[1] <= 0.0 {
+            return;
+        }
+        let np = fr.w * fr.h;
+        let field = self.slice_field;
+        let (f_name, f_unit) = match field {
+            SliceField::Speed => ("Speed |u|", "m/s"),
+            SliceField::Pressure => ("Pressure", "Pa"),
+            SliceField::Temperature => ("Temperature", "K"),
+            SliceField::Extra(ei) => match d.extras.get(ei) {
+                Some(em) => (em.name.as_str(), em.unit.as_str()),
+                None => return,
+            },
+        };
+        let axis_name = ["x", "y", "z"];
+        let (hn, vn) = (axis_name[d.axes[0].min(2)], axis_name[d.axes[1].min(2)]);
+        let ends = cut_ends(self.cut_dir, self.cut_frac, self.cut_custom, d.extent);
+        let (along, x_name) = match self.cut_dir {
+            CutDir::Horizontal => (Some(0), hn),
+            CutDir::Vertical => (Some(1), vn),
+            CutDir::Custom => (None, "distance"),
+        };
+        let value = |i: usize| -> Option<f32> {
+            if i >= np || fr.solid.get(i).is_some_and(|&s| s > 127) {
+                return None;
+            }
+            match field {
+                SliceField::Speed => {
+                    let (ua, ub) = (*fr.ua.get(i)?, *fr.ub.get(i)?);
+                    let un = fr.un.get(i).copied().unwrap_or(0.0);
+                    Some((ua * ua + ub * ub + un * un).sqrt())
+                }
+                SliceField::Pressure => fr.p.get(i).copied(),
+                SliceField::Temperature => fr.temp.get(i).copied(),
+                SliceField::Extra(ei) => fr.extra.get(ei).and_then(|e| e.v.get(i)).copied(),
+            }
+        };
+        let runs = sample_line(ends, along, d.extent, (fr.w, fr.h), fr.w.max(fr.h).clamp(16, 400), value);
+
+        let xs = UnitSel::get(ui.ctx(), "m");
+        let ys = UnitSel::get(ui.ctx(), if f_unit == "-" { "" } else { f_unit });
+        let shown: Vec<Vec<[f64; 2]>> = runs.iter().map(|r| ys.xy(&xs, r.iter().copied())).collect();
+        let title = format!("Line profile: {f_name}");
+        let dark = ui.visuals().dark_mode;
+        let series = || {
+            vec![ChartSeries {
+                name: f_name.to_string(),
+                unit: ys.shown.clone(),
+                pts: std::sync::Arc::new(shown.concat()),
+            }]
+        };
+        let shown_ref = &shown;
+        viewkit::chart_card(
+            ui,
+            &title,
+            None,
+            |ui| viewkit::chart_menu(ui, &title, (x_name, &xs.shown), series),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let was = self.cut_dir;
+                    viewkit::segmented(
+                        ui,
+                        &mut self.cut_dir,
+                        &[(CutDir::Horizontal, "Horizontal"), (CutDir::Vertical, "Vertical"), (CutDir::Custom, "Custom")],
+                    );
+                    if self.cut_dir == CutDir::Custom {
+                        // a new custom line starts where the last straight one was
+                        if was != CutDir::Custom {
+                            self.cut_custom = cut_ends(was, self.cut_frac, self.cut_custom, d.extent);
+                        }
+                        let speed = xs.v(d.extent[0].max(d.extent[1])).abs().max(1e-9) * 0.005;
+                        for (name, end) in ["A", "B"].into_iter().zip(self.cut_custom.iter_mut()) {
+                            ui.label(format!("{name} [{}]", xs.shown));
+                            for (k, c) in end.iter_mut().enumerate() {
+                                let mut v = xs.v(*c);
+                                if ui.add(egui::DragValue::new(&mut v).speed(speed)).changed() && xs.v(1.0) != 0.0 {
+                                    *c = (v / xs.v(1.0)).clamp(0.0, d.extent[k]);
+                                }
+                            }
+                        }
+                    } else {
+                        ui.label("Position");
+                        ui.add(egui::Slider::new(&mut self.cut_frac, 0.0..=1.0).show_value(false))
+                            .on_hover_text("Position of the line across the domain");
+                    }
+                });
+                if shown_ref.is_empty() {
+                    ui.label(RichText::new("The line crosses no fluid cells.").weak());
+                    return;
+                }
+                let resp = viewkit::plot(("cfd_profile", &xs.shown, &ys.shown)).height(220.0).show(ui, |pu| {
+                    let mut hv = Hover::begin(pu, None);
+                    for run in shown_ref {
+                        let color = viewkit::pal_for(0, dark);
+                        hv.line(pu, f_name, color, 2.0, egui_plot::LineStyle::Solid, &ys.shown, run.clone());
+                    }
+                    hv
+                });
+                resp.inner.paint(ui, &resp.transform, x_name, &xs.shown);
+                viewkit::axis_chips(ui, &resp.response, &resp.transform, Some((x_name, "m")), Some(("", f_unit)));
+            },
+        );
+        ui.add_space(6.0);
     }
 }
 
@@ -931,4 +1115,17 @@ fn draw_bpf_bars(ui: &mut egui::Ui, rows: &[(String, f64)], dark: bool) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_samples_split_at_solid_cells() {
+        let ends = cut_ends(CutDir::Horizontal, 0.5, [[0.0; 2]; 2], [3.0, 1.0]);
+        assert_eq!(ends, [[0.0, 0.5], [3.0, 0.5]]);
+        let runs = sample_line(ends, Some(0), [3.0, 1.0], (3, 1), 3, |i| (i != 1).then_some(i as f32));
+        assert_eq!(runs, vec![vec![(0.0, 0.0)], vec![(3.0, 2.0)]]);
+    }
 }

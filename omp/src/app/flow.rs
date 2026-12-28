@@ -17,7 +17,7 @@
 
 use super::icons::{self, ui as ui_icons, views};
 use super::theme;
-use super::viewkit::{self, ColorScaleCfg, Hover, KpiItem, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
+use super::viewkit::{self, ChartSeries, ColorScaleCfg, Hover, KpiItem, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
@@ -26,6 +26,7 @@ use omp::gas::viz::{CELL_STRIDE, FlowFrame, FlowLayout, OutlineGeo, PipeGeo};
 use omp::library::Domain;
 use omp::run::CaseResult;
 use omp::colormap::{self, Colormap};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum FField {
@@ -493,7 +494,7 @@ impl FlowView {
         ];
         fields.extend((0..l.species.len()).map(FField::Species));
         for f in fields {
-            let us = UnitSel::get(ui.ctx(), if f.unit() == "-" { "" } else { f.unit() });
+            let us = field_sel(ui.ctx(), f);
             let lbl = if us.shown.is_empty() { f.name(l) } else { format!("{} [{}]", f.name(l), us.shown) };
             if ui.radio(self.field == f, lbl).clicked() {
                 self.field = f;
@@ -605,11 +606,11 @@ impl FlowView {
                 self.show_hyd(ui, case, r, k);
                 return;
             }
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 ui_icons::PHYS_FLUIDS,
                 "No flow states stored",
-                "Run the simulation to record gas-network flow frames.",
+                "Run the study to record gas-network flow frames.",
             );
             return;
         }
@@ -624,10 +625,9 @@ impl FlowView {
         }
         let fr = &r.flow_frames[k];
         // Unit selections for schematic readouts, labels, hover & colorbar
-        let f_unit_raw = if self.field.unit() == "-" { "" } else { self.field.unit() };
-        let u_field = UnitSel::get(ui.ctx(), f_unit_raw);
-        let u_p = UnitSel::get(ui.ctx(), "Pa");
-        let u_bar = UnitSel::get(ui.ctx(), "bar");
+        let u_field = field_sel(ui.ctx(), self.field);
+        let u_p = pressure_sel(ui.ctx());
+        let u_pa = UnitSel::get(ui.ctx(), "Pa"); // sound pressure
         let u_t = UnitSel::get(ui.ctx(), "K");
         let u_vel = UnitSel::get(ui.ctx(), "m/s");
         let u_rho = UnitSel::get(ui.ctx(), "kg/m³");
@@ -717,19 +717,7 @@ impl FlowView {
         } else {
             format!("{} · {} · t = {}", r.case_name, self.field.name(l), tf.fmt_with_unit(fr.t))
         };
-        let mut all_fields = vec![
-            FField::Pressure,
-            FField::Acoustic,
-            FField::Temperature,
-            FField::Velocity,
-            FField::Mach,
-            FField::Density,
-        ];
-        for si in 0..l.species.len() {
-            all_fields.push(FField::Species(si));
-        }
         let mut do_fit = false;
-        let mut hdr_field = self.field;
         let old_cmap = self.cmap;
         let mut hdr_cmap = self.cmap;
         let mut hdr_markers = self.markers;
@@ -762,18 +750,14 @@ impl FlowView {
                             "Flow network",
                             Some(&subtitle),
                             |ui| {
-                                if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                                if viewkit::fit_button(ui).clicked() {
                                     do_fit = true;
                                 }
-                                ui.toggle_value(&mut hdr_markers, "Markers")
-                                    .on_hover_text("Show moving gas-velocity direction markers");
-                                ui.toggle_value(&mut hdr_labels, "Labels")
-                                    .on_hover_text("Show component name labels on the schematic");
-                                ui.toggle_value(&mut hdr_values, "Values")
-                                    .on_hover_text("State values next to volumes, cylinders and flow elements");
-                                ui.toggle_value(&mut hdr_panel, "Plots")
-                                    .on_hover_text("Result panel: checked quantities, profile and x–t diagram");
-                                ui.menu_button("View", |ui| {
+                                viewkit::toggle_chip(ui, &mut hdr_markers, "Markers", "Show moving gas-velocity direction markers");
+                                viewkit::toggle_chip(ui, &mut hdr_labels, "Labels", "Show component name labels on the schematic");
+                                viewkit::toggle_chip(ui, &mut hdr_values, "Values", "State values next to volumes, cylinders and flow elements");
+                                viewkit::toggle_chip(ui, &mut hdr_panel, "Plots", "Result panel: checked quantities, profile and x–t diagram");
+                                ui.menu_button("Display", |ui| {
                                     ui.checkbox(&mut hdr_global, "Range over the whole run")
                                         .on_hover_text("Stable colors over the animation; off: the range of the shown frame");
                                     if has_cyl {
@@ -799,14 +783,7 @@ impl FlowView {
                                     }
                                 });
                                 viewkit::colormap_option_combo(ui, "flow_hdr_cmap", 92.0, "Auto", &mut hdr_cmap);
-                                egui::ComboBox::from_id_salt("flow_hdr_field")
-                                    .selected_text(hdr_field.name(l))
-                                    .width(138.0)
-                                    .show_ui(ui, |ui| {
-                                        for ff in &all_fields {
-                                            ui.selectable_value(&mut hdr_field, *ff, ff.name(l));
-                                        }
-                                    });
+                                ui.label("Colormap");
                             },
                             |ui| {
                                 let canvas_h = if show_bottom {
@@ -848,7 +825,7 @@ impl FlowView {
         let dscale = self.width * 11.0 / d_med;
         let half_w = |d: f32| (0.5 * d * dscale).min(24.0 * self.width) * zoom;
         let font = FontId::proportional((11.5 * zoom.sqrt()).clamp(11.0, 14.5));
-        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
+        let small = FontId::proportional((10.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 13.0));
         let mut labels: Vec<(Pos2, String)> = vec![];
         let mut tips: Vec<(f32, String)> = vec![];
         let mut clicked_pipe: Option<usize> = None;
@@ -865,7 +842,7 @@ impl FlowView {
             );
         }
         // ECU read-outs (boxes are laid out first: hovering one reveals its control wires)
-        let ecu_font = FontId::monospace((10.5 * zoom.sqrt()).clamp(10.5, 13.0));
+        let ecu_font = FontId::monospace((10.5 * zoom.sqrt()).clamp(theme::FONT_MIN, 13.0));
         let ecu_boxes: Vec<(Rect, Vec<String>, f64)> = l
             .ecus
             .iter()
@@ -876,7 +853,7 @@ impl FlowView {
                 let lines = vec![
                     format!("{} rpm", fmt2(g(0))),
                     format!("pedal {} %  thr {} %", fmt2(g(1)), fmt2(g(2))),
-                    format!("MAP {} {}", fmt2(u_bar.v(g(3))), u_bar.shown),
+                    format!("MAP {} {}", fmt2(u_p.v(g(3) * 1e5)), u_p.shown),
                     format!("spark {}° BTDC", fmt2(g(4))),
                     format!("fuel {} mg / {} ms", fmt2(g(5)), fmt2(g(6))),
                     if g(7).is_finite() && g(7) > 0.0 {
@@ -1019,15 +996,13 @@ impl FlowView {
                         tips.push((
                             dh,
                             format!(
-                                "{} at x = {} {} (cell {})\np = {} {}  ({} {})\nT = {} {}\nu = {} {},  Ma = {}\nρ = {} {}\nd = {} mm",
+                                "{} at x = {} {} (cell {})\np = {} {}\nT = {} {}\nu = {} {},  Ma = {}\nρ = {} {}\nd = {} mm",
                                 p.comp,
                                 fmt2(u_len.v(p.len * (cell as f64 + 0.5) / p.n as f64)),
                                 u_len.shown,
                                 cell + 1,
                                 fmt2(u_p.v(v[0] as f64)),
                                 u_p.shown,
-                                fmt2(u_bar.v(v[0] as f64 * 1e-5)),
-                                u_bar.shown,
                                 fmt2(u_t.v(v[1] as f64)),
                                 u_t.shown,
                                 fmt2(u_vel.v(v[2] as f64)),
@@ -1217,13 +1192,11 @@ impl FlowView {
                 tips.push((
                     0.0,
                     format!(
-                        "{}{}\np = {} {} ({} {})\nT = {} {}\nρ = {} {}\nφ = {}{}\nV = {} L",
+                        "{}{}\np = {} {}\nT = {} {}\nρ = {} {}\nφ = {}{}\nV = {} L",
                         v.comp,
                         if v.tag.is_empty() { String::new() } else { format!(" {}", v.tag) },
                         fmt2(u_p.v(st[0] as f64)),
                         u_p.shown,
-                        fmt2(u_bar.v(st[0] as f64 * 1e-5)),
-                        u_bar.shown,
                         fmt2(u_t.v(st[1] as f64)),
                         u_t.shown,
                         fmt2(u_rho.v(st[2] as f64)),
@@ -1244,8 +1217,8 @@ impl FlowView {
                         Align2::CENTER_CENTER,
                         format!(
                             "{} {}\n{} {}",
-                            fmt2(u_bar.v((st[0] as f64) * 1e-5)),
-                            u_bar.shown,
+                            fmt2(u_p.v(st[0] as f64)),
+                            u_p.shown,
                             fmt2(u_t.v(st[1] as f64)),
                             u_t.shown
                         ),
@@ -1705,8 +1678,8 @@ impl FlowView {
                         cy.comp,
                         stroke_name(st[6], cy.period),
                         fmt2(st[6] as f64),
-                        fmt2(u_bar.v(vs[0] as f64 * 1e-5)),
-                        u_bar.shown,
+                        fmt2(u_p.v(vs[0] as f64)),
+                        u_p.shown,
                         fmt2(u_t.v(vs[1] as f64)),
                         u_t.shown,
                         fmt2(vol * 1e6),
@@ -1721,13 +1694,14 @@ impl FlowView {
             }
             if self.values {
                 painter.text(
-                    Pos2::new(xr + 6.0 * zoom, y_h + 4.0),
+                    // clear of the selection frame around the cylinder
+                    Pos2::new(xr + 5.0 * zoom.sqrt() + 8.0, y_h + 4.0),
                     Align2::LEFT_TOP,
                     format!(
                         "{}°\n{} {}\n{} {}\n{}",
                         fmt2(st[6] as f64),
-                        fmt2(u_bar.v((vs[0] as f64) * 1e-5)),
-                        u_bar.shown,
+                        fmt2(u_p.v(vs[0] as f64)),
+                        u_p.shown,
                         fmt2(u_t.v(vs[1] as f64)),
                         u_t.shown,
                         stroke_name(st[6], cy.period)
@@ -1790,7 +1764,13 @@ impl FlowView {
                 painter.text(
                     c + Vec2::new(38.0 * zoom, -18.0 * zoom),
                     Align2::LEFT_TOP,
-                    format!("{} bar\n{} K\n{} N·m", fmt2(st[1] as f64 * 1e-5), fmt2(st[4] as f64), fmt2(st[6] as f64)),
+                    format!(
+                        "{} {}\n{} K\n{} N·m",
+                        fmt2(u_p.v(st[1] as f64)),
+                        u_p.shown,
+                        fmt2(st[4] as f64),
+                        fmt2(st[6] as f64)
+                    ),
                     small.clone(),
                     tc,
                 );
@@ -1931,9 +1911,9 @@ impl FlowView {
             if self.values {
                 let spl = 20.0 * ((p.abs() as f64).max(1e-9) / 2e-5).log10();
                 painter.text(
-                    c + Vec2::new(12.0 * zoom, 0.0),
-                    Align2::LEFT_CENTER,
-                    format!("{} {}\n{} dB", fmt2(u_p.v(p as f64)), u_p.shown, fmt2(spl)),
+                    c + Vec2::new(0.0, 12.0 * zoom),
+                    Align2::CENTER_TOP,
+                    format!("{} {}\n{} dB", fmt2(u_pa.v(p as f64)), u_pa.shown, fmt2(spl)),
                     small.clone(),
                     tc,
                 );
@@ -1952,8 +1932,8 @@ impl FlowView {
                         m.comp,
                         fmt2(u_len.v(m.r)),
                         u_len.shown,
-                        fmt2(u_p.v(p as f64)),
-                        u_p.shown
+                        fmt2(u_pa.v(p as f64)),
+                        u_pa.shown
                     ),
                 ));
             }
@@ -2055,10 +2035,6 @@ impl FlowView {
                             self.cam.fitted = false;
                             ui.ctx().request_repaint();
                         }
-                        if hdr_field != self.field {
-                            self.field = hdr_field;
-                            self.xt = None;
-                        }
                         if hdr_cmap != old_cmap {
                             self.cmap = hdr_cmap;
                             self.xt = None;
@@ -2092,7 +2068,7 @@ impl FlowView {
 
     /// Top KPI summary strip computed from the active gas-network frame.
     fn render_kpi_strip(&self, ui: &mut egui::Ui, l: &FlowLayout, fr: &FlowFrame) {
-        let u_bar = UnitSel::get(ui.ctx(), "bar");
+        let u_p = pressure_sel(ui.ctx());
         let u_t = UnitSel::get(ui.ctx(), "K");
         let u_vel = UnitSel::get(ui.ctx(), "m/s");
         let (mut p_min, mut p_max) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -2139,14 +2115,14 @@ impl FlowView {
                 has_mdot = true;
             }
         }
-        let p_val = if p_max.is_finite() { viewkit::fmt_live(u_bar.v(p_max * 1e-5), 0.0) } else { "–".into() };
+        let p_val = if p_max.is_finite() { viewkit::fmt_live(u_p.v(p_max), 0.0) } else { "–".into() };
         let p_note = if p_min.is_finite() && p_max.is_finite() {
             format!(
                 "min {} {} · ΔP {} {}",
-                viewkit::fmt_live(u_bar.v(p_min * 1e-5), u_bar.v(p_max * 1e-5)),
-                u_bar.shown,
-                viewkit::fmt_live(u_bar.v((p_max - p_min) * 1e-5), u_bar.v(p_max * 1e-5)),
-                u_bar.shown
+                viewkit::fmt_live(u_p.v(p_min), u_p.v(p_max)),
+                u_p.shown,
+                viewkit::fmt_live(u_p.a * (p_max - p_min), u_p.v(p_max)),
+                u_p.shown
             )
         } else {
             String::new()
@@ -2155,17 +2131,17 @@ impl FlowView {
         let mach_note = format!("max |u| {} {}", viewkit::fmt_live(u_vel.v(u_max), 0.0), u_vel.shown);
         let net_note = format!("{} pipes · {} vols", l.pipes.len(), l.vols.len());
 
-        let mut k1 = KpiItem::new("Peak pressure", p_val, &u_bar.shown);
+        let mut k1 = KpiItem::new("Max pressure now", p_val, &u_p.shown);
         if !p_note.is_empty() {
             k1 = k1.with_note(&p_note, None);
         }
-        let k2 = KpiItem::new("Peak temperature", t_val, &u_t.shown);
+        let k2 = KpiItem::new("Max temperature now", t_val, &u_t.shown);
         let k3 = if has_mdot {
-            KpiItem::new("Peak mass flow", viewkit::fmt_live(mdot_max, 0.0), "kg/s").with_note(&net_note, None)
+            KpiItem::new("Max mass flow now", viewkit::fmt_live(mdot_max, 0.0), "kg/s").with_note(&net_note, None)
         } else {
             KpiItem::new("Network", format!("{} pipes", l.pipes.len()), "").with_note(&net_note, None)
         };
-        let k4 = KpiItem::new("Max Mach", viewkit::fmt_live(mach_max, 1.0), "").with_note(&mach_note, None);
+        let k4 = KpiItem::new("Max Mach now", viewkit::fmt_live(mach_max, 1.0), "").with_note(&mach_note, None);
         viewkit::kpi_strip(ui, &[k1, k2, k3, k4]);
         ui.add_space(4.0);
     }
@@ -2185,9 +2161,8 @@ impl FlowView {
         let Some(l) = r.flow.as_ref() else { return };
         let (p, fr) = (&l.pipes[pi], &r.flow_frames[k]);
         let Some(o) = p.outline.as_ref() else { return };
-        let f_unit_raw = if self.field.unit() == "-" { "" } else { self.field.unit() };
-        let u_field = UnitSel::get(ui.ctx(), f_unit_raw);
-        let u_p = UnitSel::get(ui.ctx(), "Pa");
+        let u_field = field_sel(ui.ctx(), self.field);
+        let u_p = pressure_sel(ui.ctx());
         let u_t = UnitSel::get(ui.ctx(), "K");
         let u_vel = UnitSel::get(ui.ctx(), "m/s");
         let (auto_lo, auto_hi) = range;
@@ -2225,20 +2200,8 @@ impl FlowView {
 
         let dark = ui.visuals().dark_mode;
         let vp_h = ui.available_height();
-        let mut all_fields = vec![
-            FField::Pressure,
-            FField::Acoustic,
-            FField::Temperature,
-            FField::Velocity,
-            FField::Mach,
-            FField::Density,
-        ];
-        for si in 0..l.species.len() {
-            all_fields.push(FField::Species(si));
-        }
         let mut do_back = false;
         let mut do_fit = false;
-        let mut hdr_field = self.field;
         let old_cmap = self.cmap;
         let mut hdr_cmap = self.cmap;
         let card_title = format!("{} — to scale", p.comp);
@@ -2267,18 +2230,11 @@ impl FlowView {
                                 if ui.small_button("Back to network").clicked() {
                                     do_back = true;
                                 }
-                                if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                                if viewkit::fit_button(ui).clicked() {
                                     do_fit = true;
                                 }
                                 viewkit::colormap_option_combo(ui, "flow_det_cmap", 92.0, "Auto", &mut hdr_cmap);
-                                egui::ComboBox::from_id_salt("flow_det_field")
-                                    .selected_text(hdr_field.name(l))
-                                    .width(138.0)
-                                    .show_ui(ui, |ui| {
-                                        for ff in &all_fields {
-                                            ui.selectable_value(&mut hdr_field, *ff, ff.name(l));
-                                        }
-                                    });
+                                ui.label("Colormap");
                             },
                             |ui| {
                                 let canvas_h = if panel_h > 0.0 {
@@ -2401,10 +2357,6 @@ impl FlowView {
                             self.detail_cam.fitted = false;
                             ui.ctx().request_repaint();
                         }
-                        if hdr_field != self.field {
-                            self.field = hdr_field;
-                            self.xt = None;
-                        }
                         if hdr_cmap != old_cmap {
                             self.cmap = hdr_cmap;
                             self.xt = None;
@@ -2505,7 +2457,7 @@ impl FlowView {
         };
         let is_static = frames.len() < 3 || r.kind != omp::model::StudyKind::Transient;
         let static_cols: &[&str] = match (r.kind, frames.len()) {
-            (omp::model::StudyKind::Static, _) => &["initial", "equilibrium"],
+            (omp::model::StudyKind::Static, _) => &["Initial", "Equilibrium"],
             (_, 1) => &["state"],
             _ => &["first frame", "last frame"],
         };
@@ -2514,13 +2466,13 @@ impl FlowView {
                 .iter()
                 .map(|(ci, key)| {
                     let (lb, q) = info(*ci, key);
-                    let s = series(r, l, frames, *ci, key);
+                    let (unit, s) = in_bar(&q.unit, key, series(r, l, frames, *ci, key));
                     let vals: Vec<f64> = if static_cols.len() == 1 {
                         s.last().map(|p| vec![p[1]]).unwrap_or_default()
                     } else {
                         [s.first(), s.last()].into_iter().flatten().map(|p| p[1]).collect()
                     };
-                    StatRow { label: lb, unit: q.unit, vals, color: self.qs.color(*ci, key, dark) }
+                    StatRow { label: lb, unit, vals, color: self.qs.color(*ci, key, dark) }
                 })
                 .collect()
         } else {
@@ -2531,10 +2483,11 @@ impl FlowView {
                 .iter()
                 .map(|(ci, key)| {
                     let (lb, q) = info(*ci, key);
+                    let (unit, pts) = in_bar(&q.unit, key, series(r, l, frames, *ci, key));
                     Trace {
                         label: lb,
-                        unit: q.unit,
-                        pts: series(r, l, frames, *ci, key),
+                        unit,
+                        pts,
                         color: self.qs.color(*ci, key, dark),
                     }
                 })
@@ -2563,19 +2516,40 @@ impl FlowView {
                 format!("{} — spatial profile", p.comp)
             };
             let left_sub = view.field.name(l);
+            let field = view.field;
+            // one point per cell of the shown frame, for the profile card's export menu
+            let profile_export = view.cache.as_ref().filter(|_| cur_fpanel != FPanel::Wave).map(|cache| {
+                let u = field_sel(ui.ctx(), field);
+                let pts: Vec<[f64; 2]> = (0..p.n)
+                    .map(|c| {
+                        let x = p.len * (c as f64 + 0.5) / p.n as f64;
+                        [x, u.v(cell_val(field, &frames[k], pi, c, &cache.mean_pipe) as f64)]
+                    })
+                    .collect();
+                (u.shown, pts)
+            });
             viewkit::viz_card(
                 ui,
                 &left_title,
                 Some(&left_sub),
                 |ui| {
+                    if let Some((unit, pts)) = profile_export {
+                        let title = format!("{} profile", p.comp);
+                        viewkit::chart_menu(ui, &title, ("x", "m"), || {
+                            vec![ChartSeries { name: field.name(l), unit, pts: Arc::new(pts) }]
+                        });
+                    }
                     if has_seek
                         && ui.small_button("Reset seek").on_hover_text("Return to the playback slider frame").clicked()
                     {
                         do_reset_seek = true;
                     }
                     if has_xt {
-                        ui.selectable_value(&mut next_fpanel, FPanel::Profile, "Profile");
-                        ui.selectable_value(&mut next_fpanel, FPanel::Wave, "x–t wave");
+                        viewkit::segmented(
+                            ui,
+                            &mut next_fpanel,
+                            &[(FPanel::Profile, "Profile"), (FPanel::Wave, "x–t wave")],
+                        );
                     }
                     if l.pipes.len() > 1 {
                         egui::ComboBox::from_id_salt("flow_left_pipe")
@@ -2601,6 +2575,8 @@ impl FlowView {
         };
 
         let sel_label = self.sel_index(l).map(|ci| comp_name(l, ci));
+        // what "Check the main quantities" offers: the selected component, else the first pipe or vessel
+        let cta_ci = self.sel_index(l).unwrap_or(0);
         let each = self.qs.each;
         let mut qsel = std::mem::take(&mut self.qs);
         let draw_right = |ui: &mut egui::Ui, qsel: &mut QSel| {
@@ -2611,8 +2587,10 @@ impl FlowView {
                 sel_label.as_deref(),
                 qsel,
                 |ui, qs| qs.plot_controls(ui, sel_label.as_deref()),
-                |ui, _| {
-                    if is_static {
+                |ui, qs| {
+                    if traces.is_empty() && static_rows.is_empty() {
+                        super::mech_view::no_quantities_state(ui, qs, || vec![(cta_ci, qtys(r, l, cta_ci))]);
+                    } else if is_static {
                         viewkit::static_panel(ui, "flow_static", static_cols, &static_rows, chart_h);
                     } else {
                         viewkit::trace_plots_by(
@@ -2692,8 +2670,14 @@ impl FlowView {
         let unit = self.field.unit();
         let (xs, ys) = (
             viewkit::UnitSel::get(ui.ctx(), "m"),
-            viewkit::UnitSel::get(ui.ctx(), if unit == "-" { "" } else { unit }),
+            field_sel(ui.ctx(), self.field),
         );
+        // the unit the axis chip offers choices from (pressure: bar, see `pressure_sel`)
+        let y_native = match self.field {
+            FField::Pressure => "bar",
+            _ if unit == "-" => "",
+            _ => unit,
+        };
         let env_col = theme::ink_muted(dark);
         let resp = viewkit::with_legend(ui, viewkit::plot(("flow_profile", pi, &xs.shown, &ys.shown)).height(h)).show(
             ui,
@@ -2742,7 +2726,7 @@ impl FlowView {
             &resp.response,
             &resp.transform,
             Some((format!("x along {}", p.comp).as_str(), "m")),
-            Some((name.as_str(), if unit == "-" { "" } else { unit })),
+            Some((name.as_str(), y_native)),
         );
     }
 
@@ -2805,7 +2789,7 @@ impl FlowView {
             self.xt = Some((key, tex));
         }
         let u_len = UnitSel::get(ui.ctx(), "m");
-        let u_field = UnitSel::get(ui.ctx(), if field.unit() == "-" { "" } else { field.unit() });
+        let u_field = field_sel(ui.ctx(), field);
         let (resp, raw_painter) = ui.allocate_painter(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
         let painter = raw_painter.with_clip_rect(resp.rect);
         let dark = ui.visuals().dark_mode;
@@ -3061,6 +3045,7 @@ fn push_channels(r: &CaseResult, comp: &str, tag: &str, skip: &[&str], q: &mut V
             continue;
         }
         let mut item = Qty::new(format!("@ch:{}", c.name), name.to_string(), c.unit.clone());
+        item.channel = Some((c.comp.clone(), c.name.clone()));
         if matches!(
             name,
             "thrust"
@@ -3074,6 +3059,32 @@ fn push_channels(r: &CaseResult, comp: &str, tag: &str, skip: &[&str], q: &mut V
         }
         q.push(item);
     }
+}
+
+/// Display unit of the gas pressure (data in Pa): one choice, "bar" by default, for the schematic, its
+/// color bar, the key figures and the plots.
+fn pressure_sel(ctx: &egui::Context) -> UnitSel {
+    let bar = UnitSel::get(ctx, "bar");
+    UnitSel { native: "Pa".into(), shown: bar.shown, a: bar.a * 1e-5, b: bar.b }
+}
+
+/// Display unit of a field's values.
+fn field_sel(ctx: &egui::Context, field: FField) -> UnitSel {
+    match field {
+        FField::Pressure => pressure_sel(ctx),
+        f => UnitSel::get(ctx, if f.unit() == "-" { "" } else { f.unit() }),
+    }
+}
+
+/// Plotted data of a pressure in Pa moved to bar, the unit its plot axis offers choices from.
+fn in_bar(unit: &str, key: &str, mut pts: Vec<[f64; 2]>) -> (String, Vec<[f64; 2]>) {
+    if unit != "Pa" || key == "mic" {
+        return (unit.to_string(), pts);
+    }
+    for p in &mut pts {
+        p[1] *= 1e-5;
+    }
+    ("bar".to_string(), pts)
 }
 
 /// Quantities of a pipe (at its inlet, middle and outlet cell), vessel, flow element, ECU or microphone.
@@ -3895,11 +3906,11 @@ impl FlowView {
             String::new()
         };
         let kpis = [
-            KpiItem::new("Peak flow", fmt2(u_q.v(q_max)), &u_q.shown),
+            KpiItem::new("Max flow now", fmt2(u_q.v(q_max)), &u_q.shown),
             if dp_note.is_empty() {
-                KpiItem::new("Pressure span", dp_txt, &u_p.shown)
+                KpiItem::new("Pressure span now", dp_txt, &u_p.shown)
             } else {
-                KpiItem::new("Pressure span", dp_txt, &u_p.shown).with_note(&dp_note, None)
+                KpiItem::new("Pressure span now", dp_txt, &u_p.shown).with_note(&dp_note, None)
             },
             KpiItem::new("Components", format!("{}", comps.len()), ""),
             KpiItem::new("Time", t_str.as_str(), ""),
@@ -4020,7 +4031,7 @@ impl FlowView {
                                 Pos2::new(c.x, box_r.top() + 68.0),
                                 Align2::CENTER_CENTER,
                                 pq,
-                                FontId::monospace(10.0),
+                                FontId::monospace(theme::FONT_MIN),
                                 theme::ink_muted(dark),
                             );
                             if let Some(ei) = hc.extra_ch
@@ -4032,7 +4043,7 @@ impl FlowView {
                                     Pos2::new(c.x, box_r.bottom() - 8.0),
                                     Align2::CENTER_CENTER,
                                     format!("{} {}", fmt2(ev), ec.unit),
-                                    FontId::monospace(9.5),
+                                    FontId::monospace(theme::FONT_MIN),
                                     theme::ink_muted(dark),
                                 );
                             }

@@ -83,7 +83,9 @@ macro_rules! demo_group {
                 build_raw: $m::build,
                 build: {
                     fn arranged() -> omp_core::model::Project {
-                        crate::cad_designs::link(stringify!($m), crate::layout::arrange_demo(stringify!($m), $m::build()))
+                        let mut p = crate::cad_designs::link(stringify!($m), crate::layout::arrange_demo(stringify!($m), $m::build()));
+                        crate::assign_demo_workflow(stringify!($m), &mut p);
+                        p
                     }
                     arranged
                 },
@@ -103,7 +105,9 @@ macro_rules! demo_group {
                 build_raw: $m::build,
                 build: {
                     fn arranged() -> omp_core::model::Project {
-                        crate::cad_designs::link(stringify!($m), crate::layout::arrange_demo(stringify!($m), $m::build()))
+                        let mut p = crate::cad_designs::link(stringify!($m), crate::layout::arrange_demo(stringify!($m), $m::build()));
+                        crate::assign_demo_workflow(stringify!($m), &mut p);
+                        p
                     }
                     arranged
                 },
@@ -112,6 +116,23 @@ macro_rules! demo_group {
     };
 }
 pub(crate) use demo_group;
+
+/// Stamps the default [`omp_core::model::WorkflowKind`] onto every registered example model so
+/// examples open directly in the appropriate engineering workflow.
+pub(crate) fn assign_demo_workflow(id: &str, p: &mut Project) {
+    use omp_core::model::WorkflowKind;
+    if p.workflow.is_some() {
+        return;
+    }
+    let wf = match id {
+        "rom_heat_spreader_cases" => WorkflowKind::Rom,
+        "rel_cantilever_form_sorm" => WorkflowKind::Lifecycle,
+        "opt_robot_swingup_ilqr" | "opt_quadruped_gait_trajopt" => WorkflowKind::Optimization,
+        "cal_thermal_rc_bench" => WorkflowKind::Integration,
+        _ => p.infer_workflow(),
+    };
+    p.workflow = Some(wf);
+}
 
 /// CAD designs of the parts of the examples.
 pub mod cad_designs;

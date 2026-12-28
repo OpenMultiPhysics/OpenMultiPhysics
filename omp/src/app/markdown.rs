@@ -91,6 +91,23 @@ pub fn show(ui: &mut egui::Ui, id_salt: impl Hash + std::fmt::Debug, text: &str)
     show_search(ui, id_salt, text, &mut none)
 }
 
+/// Like [`show`], but no text is larger than the body text (headings differ by weight only); for side panels.
+pub fn show_compact(ui: &mut egui::Ui, id_salt: impl Hash + std::fmt::Debug, text: &str) -> Option<DocLink> {
+    let flag = compact_id();
+    ui.ctx().data_mut(|d| d.insert_temp(flag, true));
+    let clicked = show(ui, id_salt, text);
+    ui.ctx().data_mut(|d| d.remove_temp::<bool>(flag));
+    clicked
+}
+
+fn compact_id() -> egui::Id {
+    egui::Id::unique("omp_markdown_compact")
+}
+
+fn compact(ui: &egui::Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false)
+}
+
 /// Renders `text` with optional search highlighting and match navigation, returning any clicked link.
 pub fn show_search(
     ui: &mut egui::Ui,
@@ -959,7 +976,11 @@ fn conv(c: &[char], out: &mut Runs, pos: i8, force_upright: bool) {
 // ---------------------------------------------------------------------------------------------------------------
 
 fn body_size(ui: &egui::Ui) -> f32 {
-    ui.text_style_height(&egui::TextStyle::Body)
+    if compact(ui) {
+        egui::TextStyle::Body.resolve(ui.style()).size
+    } else {
+        ui.text_style_height(&egui::TextStyle::Body)
+    }
 }
 
 fn append_runs(job: &mut LayoutJob, ui: &egui::Ui, runs: &Runs, size: f32, color: Color32) {
@@ -1214,6 +1235,7 @@ fn render_block(
                 ui.add_space(if *level == 1 { 12.0 } else { 8.0 });
             }
             let s = match level {
+                _ if compact(ui) => size,
                 1 => size * 1.55,
                 2 => size * 1.3,
                 3 => size * 1.12,

@@ -1,6 +1,8 @@
 //! Magnetics post-processing sub-panels: traces, quantities breakdown, B-H / psi-i, and profiles.
 
-use super::paint::{paint_bh_plot, paint_demag_status, paint_l_diff_plot, paint_psi_i_plot, paint_stacked_bar};
+use super::paint::{
+    paint_bh_plot, paint_demag_status, paint_l_diff_plot, paint_psi_i_plot, paint_stacked_bar, plot_menu,
+};
 use super::state::*;
 use crate::app::theme as app_theme;
 use crate::app::viewkit::{self, Hover, Qty, StatRow, Trace, UnitSel, fmt2};
@@ -18,7 +20,7 @@ impl MagView {
     // =============================================================================================
 
     pub(super) fn show_traces(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         r: &CaseResult,
         mag: &MagViz,
@@ -30,6 +32,13 @@ impl MagView {
         let comp_groups = mag_comp_groups(r);
         let sel_idx = self.selected_comp.as_deref().and_then(|sc| comp_groups.iter().position(|(name, _)| name == sc));
         let items = self.qs.plotted(sel_idx);
+        if items.is_empty() {
+            crate::app::mech_view::no_quantities_state(ui, &mut self.qs, || {
+                let n = comp_groups.len();
+                sel_idx.into_iter().chain(0..n).map(|c| (c, comp_groups[c].1.clone())).collect()
+            });
+            return;
+        }
 
         let lookup_qty = |ci: usize, key: &str| -> Option<(&str, &Qty)> {
             let (cname, qs) = comp_groups.get(ci)?;
@@ -124,7 +133,7 @@ impl MagView {
                 })
                 .collect();
             let n_cols = rows.iter().map(|row| row.vals.len()).max().unwrap_or(1);
-            let cols: Vec<&str> = if n_cols == 2 { vec!["initial", "equilibrium"] } else { vec!["value"] };
+            let cols: Vec<&str> = if n_cols == 2 { vec!["Initial", "Equilibrium"] } else { vec!["value"] };
             viewkit::static_panel(ui, "mag_static", &cols, &rows, h);
             return;
         }
@@ -864,10 +873,11 @@ impl MagView {
                     ui.add(egui::DragValue::new(&mut self.cut_end[1]).speed(spd));
                 }
                 ui.separator();
-                ui.selectable_value(&mut self.profile_qty, ProfileQty::BComp, "B components");
-                ui.selectable_value(&mut self.profile_qty, ProfileQty::BMag, "|B|");
-                ui.selectable_value(&mut self.profile_qty, ProfileQty::HMag, "|H|");
-                ui.selectable_value(&mut self.profile_qty, ProfileQty::JMag, "|J|");
+                viewkit::segmented(
+                    ui,
+                    &mut self.profile_qty,
+                    &[(ProfileQty::BComp, "B components"), (ProfileQty::BMag, "|B|"), (ProfileQty::HMag, "|H|"), (ProfileQty::JMag, "|J|")],
+                );
             }
         });
 
@@ -936,6 +946,11 @@ impl MagView {
         let ys = UnitSel::get(&ctx, y_native);
 
         let dark = ui.visuals().dark_mode;
+        let lines = profile_lines(self.profile_qty, g.axisymmetric, [&s_bmag, &s_bx, &s_by, &s_hmag, &s_jmag]);
+        plot_menu(ui, "Line profile", (x_lbl, &xs.shown), &ys.shown, || {
+            lines.iter().map(|(n, p)| (n.to_string(), ys.xy(&xs, p.iter().copied()))).collect()
+        });
+        let h = (h - 22.0).max(100.0);
         let resp = viewkit::with_legend(
             ui,
             viewkit::plot(("mag_2d_profile", &xs.shown, &ys.shown, self.profile_qty as u8)).height(h),
@@ -1094,10 +1109,11 @@ impl MagView {
                 ui.add(egui::Slider::new(&mut self.cut3d_frac, 0.05..=0.95).max_decimals(2).text("offset"));
             }
             ui.separator();
-            ui.selectable_value(&mut self.profile_qty, ProfileQty::BComp, "Bx/By/Bz");
-            ui.selectable_value(&mut self.profile_qty, ProfileQty::BMag, "|B|");
-            ui.selectable_value(&mut self.profile_qty, ProfileQty::HMag, "|H|");
-            ui.selectable_value(&mut self.profile_qty, ProfileQty::JMag, "|J|");
+            viewkit::segmented(
+                ui,
+                &mut self.profile_qty,
+                &[(ProfileQty::BComp, "Bx/By/Bz"), (ProfileQty::BMag, "|B|"), (ProfileQty::HMag, "|H|"), (ProfileQty::JMag, "|J|")],
+            );
         });
 
         let Some(sc) = &self.slice3d_cache else {
@@ -1150,7 +1166,16 @@ impl MagView {
             ProfileQty::JMag => "A/m²",
         };
         let ys = UnitSel::get(&ctx, y_native);
-        let ph = (h - 32.0).max(120.0);
+        let ph = (h - 54.0).max(100.0);
+        plot_menu(ui, "Line profile", (x_lbl, &xs.shown), &ys.shown, || {
+            let lines: Vec<(&str, &Vec<(f64, f64)>)> = match self.profile_qty {
+                ProfileQty::BComp => vec![("|B|", &s_bm), ("B_x", &s_bx), ("B_y", &s_by), ("B_z", &s_bz)],
+                ProfileQty::BMag => vec![("|B|", &s_bm)],
+                ProfileQty::HMag => vec![("|H|", &s_hm)],
+                ProfileQty::JMag => vec![("|J|", &s_jm)],
+            };
+            lines.into_iter().map(|(n, p)| (n.to_string(), ys.xy(&xs, p.iter().copied()))).collect()
+        });
 
         let resp = viewkit::with_legend(
             ui,
@@ -1305,7 +1330,7 @@ impl MagView {
                 dv.speed(max_r * 0.005)
             });
             if let Some(gc) = &self.geom_cache
-                && ui.small_button("auto").clicked()
+                && ui.small_button("Auto").clicked()
             {
                 self.gap_radius = gc.default_gap_r;
             }
@@ -1335,6 +1360,13 @@ impl MagView {
         let avail_w = ui.available_width();
         let stack = avail_w < 360.0;
         let paint_wave = |ui: &mut egui::Ui, w: f32, height: f32| {
+            plot_menu(ui, "Air-gap flux density", ("θ", &xs_deg.shown), &ys_b.shown, || {
+                [("B_r(θ)", &br_pts), ("B_θ(θ)", &bt_pts)]
+                    .into_iter()
+                    .map(|(n, p)| (n.to_string(), ys_b.xy(&xs_deg, p.iter().map(|p| (p[0], p[1])))))
+                    .collect()
+            });
+            let height = (height - 22.0).max(90.0);
             let w_resp = viewkit::with_legend(
                 ui,
                 viewkit::plot(("mag_gap_wave", &xs_deg.shown, &ys_b.shown)).width(w).height(height),
@@ -1365,6 +1397,10 @@ impl MagView {
             viewkit::axis_chips(ui, &w_resp.response, &w_resp.transform, Some(("θ", "deg")), Some(("B", "T")));
         };
         let paint_fft = |ui: &mut egui::Ui, w: f32, height: f32| {
+            plot_menu(ui, "Air-gap spatial spectrum", ("order n", ""), &ys_b.shown, || {
+                vec![("|B_r,n|".to_string(), bar_pts.clone())]
+            });
+            let height = (height - 22.0).max(90.0);
             let f_resp = viewkit::with_legend(ui, viewkit::plot(("mag_gap_fft", &ys_b.shown)).width(w).height(height))
                 .show(ui, |pu| {
                     let mut hv = Hover::begin(pu, None);
@@ -1496,7 +1532,19 @@ impl MagView {
             let title = if mu == "N·m" { "Torque trace" } else { "Force trace" };
             let xs = UnitSel::get(&ctx, "s");
             let ys = UnitSel::get(&ctx, mu);
-            viewkit::chart_card(ui, title, Some(&ys.shown), |_| {}, |ui| {
+            let menu = |ui: &mut egui::Ui| {
+                viewkit::chart_menu(ui, title, ("time", &xs.shown), || {
+                    mech_traces
+                        .iter()
+                        .map(|t| viewkit::ChartSeries {
+                            name: t.label.clone(),
+                            unit: ys.shown.clone(),
+                            pts: std::sync::Arc::new(ys.xy(&xs, t.pts.iter().map(|p| (p[0], p[1])))),
+                        })
+                        .collect()
+                });
+            };
+            viewkit::chart_card(ui, title, Some(&ys.shown), menu, |ui| {
                 let w = ui.available_width().max(160.0);
                 let resp = viewkit::with_legend(
                     ui,
@@ -1589,5 +1637,19 @@ impl MagView {
                 }
             });
         }
+    }
+}
+
+/// The curves the line profile shows for `qty`, from the sampled |B|, B components, |H| and J.
+fn profile_lines(qty: ProfileQty, axi: bool, s: [&Vec<(f64, f64)>; 5]) -> Vec<(&'static str, Vec<(f64, f64)>)> {
+    let [bmag, bx, by, hmag, jmag] = s;
+    match qty {
+        ProfileQty::BComp => {
+            let (la, lb) = if axi { ("B_r", "B_z") } else { ("B_x", "B_y") };
+            vec![("|B|", bmag.clone()), (la, bx.clone()), (lb, by.clone())]
+        }
+        ProfileQty::BMag => vec![("|B|", bmag.clone())],
+        ProfileQty::HMag => vec![("|H|", hmag.clone())],
+        ProfileQty::JMag => vec![("|J|", jmag.clone())],
     }
 }

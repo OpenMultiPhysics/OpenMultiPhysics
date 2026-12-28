@@ -368,7 +368,7 @@ fn lang_badge_colors(lang: ScriptLang, dark: bool) -> (Color32, Color32) {
 fn lang_badge(ui: &mut egui::Ui, lang: ScriptLang, dark: bool) {
     let (bg, fg) = lang_badge_colors(lang, dark);
     egui::Frame::NONE.fill(bg).corner_radius(theme::R_SM).inner_margin(egui::Margin::symmetric(5, 1)).show(ui, |ui| {
-        ui.label(RichText::new(lang.short()).font(FontId::monospace(10.5)).strong().color(fg));
+        ui.label(RichText::new(lang.short()).font(FontId::monospace(11.0)).strong().color(fg));
     });
 }
 
@@ -443,8 +443,10 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
         }
     });
 
-    if let Some((sev, msg)) = &st.status {
-        viewkit::status_banner(ui, *sev, msg);
+    if let Some((sev, msg)) = &st.status
+        && super::materials_editor::dismiss_banner(ui, *sev, msg)
+    {
+        st.status = None;
     }
     ui.separator();
 
@@ -495,7 +497,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
                 let lines = line_count(&s.source);
                 let refs = usage_counts.get(&s.name.to_ascii_lowercase()).copied().unwrap_or(0);
                 let meta = if refs > 0 {
-                    format!("{lines}L · {refs} ref{}", if refs == 1 { "" } else { "s" })
+                    format!("{lines}L · {}", viewkit::plural(refs, "ref"))
                 } else {
                     format!("{lines}L")
                 };
@@ -506,6 +508,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
                         st.selected = Selection::Asset(i);
                         st.name_for = None;
                         st.confirm_delete = None;
+                        st.status = None;
                     }
                     if !s.description.is_empty() {
                         resp.on_hover_text(&s.description);
@@ -563,6 +566,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
                                 key: site.key.clone(),
                             };
                             st.confirm_delete = None;
+                            st.status = None;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -616,6 +620,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
         if ui
             .add_enabled(has, egui::Button::new("Duplicate"))
             .on_hover_text("Duplicate the selected centralized script")
+            .on_disabled_hover_text("Select a centralized script first")
             .clicked()
         {
             dup = asset_idx;
@@ -624,6 +629,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
         if ui
             .add_enabled(has, egui::Button::new("Delete"))
             .on_hover_text("Delete the selected centralized script")
+            .on_disabled_hover_text("Select a centralized script first")
             .clicked()
             && let Some(i) = asset_idx
         {
@@ -645,7 +651,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Project) -
             }
             st.confirm_delete = None;
             st.usage_cache = None;
-            st.set_ok(format!("Centralized {n} inline script{}", if n == 1 { "" } else { "s" }));
+            st.set_ok(format!("Centralized {}", viewkit::plural(n, "inline script")));
             changed = true;
         }
     } else if let Some((comp_id, key)) = centralize_one
@@ -743,7 +749,7 @@ fn inline_preview_panel(
             let accent_bg = theme::solid_accent_bg(dark);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Centralize into PLC/Code…").color(theme::on_solid(accent_bg)))
+                    egui::Button::new(RichText::new("Centralize into PLC/Code").color(theme::on_solid(accent_bg)))
                         .fill(accent_bg),
                 )
                 .on_hover_text("Create a centralized ScriptAsset from this inline code and link the component")
@@ -762,7 +768,7 @@ fn inline_preview_panel(
         ui,
         viewkit::Severity::Info,
         &format!(
-            "Read-only preview of inline text stored on '{}'. Click \"Centralize into PLC/Code…\" to edit and share it across components.",
+            "Read-only preview of inline text stored on '{}'. Click \"Centralize into PLC/Code\" to edit and share it across components.",
             site.comp_name
         ),
     );
@@ -811,20 +817,21 @@ fn asset_editor_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Pr
     let mut rename: Option<(String, String)> = None;
     ui.horizontal_wrapped(|ui| {
         ui.label("Name");
-        let r = ui.add(egui::TextEdit::singleline(&mut st.name_buf).desired_width(190.0));
         let cur = project.scripts[si].name.clone();
-        let nb = st.name_buf.trim().to_string();
-        let commit = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-        if commit && nb != cur {
+        let id = ui.make_persistent_id(("code_editor_name", si));
+        let (r, renamed) = viewkit::rename_field(ui, id, &mut st.name_buf, &cur, 190.0);
+        if let Some(nb) = renamed {
             let taken = project.scripts.iter().enumerate().any(|(i, s)| i != si && s.name.eq_ignore_ascii_case(&nb));
-            if nb.is_empty() || taken {
-                st.set_err(format!("Name '{nb}' is empty or already used"));
+            if taken {
+                st.set_err(format!("The name '{nb}' is already used"));
                 st.name_buf = cur;
             } else {
                 rename = Some((cur, nb));
             }
         }
-        r.on_hover_text("Press Enter to rename. Linked component parameters follow automatically.");
+        r.on_hover_text(
+            "Enter or clicking elsewhere renames, Esc keeps the old name. Linked component parameters follow.",
+        );
 
         ui.label("Language");
         let prev_lang = project.scripts[si].lang;
@@ -937,7 +944,7 @@ fn syntax_status_bar(
     let mut format_clicked = false;
     let lines = line_count(source);
     let chars = source.chars().count();
-    let strip_bg = if dark { Color32::from_gray(28) } else { Color32::from_gray(240) };
+    let strip_bg = theme::panel_alt_fill(dark);
 
     egui::Frame::NONE
         .fill(strip_bg)
@@ -990,9 +997,9 @@ fn code_editor_widget<T: egui::TextBuffer>(
     tok_cache: &mut Option<TokCache>,
 ) -> bool {
     let editor_bg = theme::canvas_fill(dark);
-    let gutter_bg = if dark { Color32::from_gray(26) } else { Color32::from_gray(242) };
+    let gutter_bg = theme::panel_alt_fill(dark);
     let gutter_fg = ui.visuals().weak_text_color();
-    let active_gutter_bg = if dark { Color32::from_gray(38) } else { Color32::from_gray(228) };
+    let active_gutter_bg = theme::well_fill(dark);
     let active_gutter_fg = theme::accent(dark);
     let font = FontId::monospace(12.5);
     let gutter_font = FontId::monospace(11.5);
@@ -1189,7 +1196,7 @@ pub fn script_field(
 
                 ui.separator();
                 if ui
-                    .button("New script…")
+                    .button("New script")
                     .on_hover_text("Create a new script in PLC/Code and link this parameter")
                     .clicked()
                 {
@@ -1198,7 +1205,7 @@ pub fn script_field(
                 }
                 if inline_non_empty
                     && ui
-                        .button("Centralize inline text…")
+                        .button("Centralize inline text")
                         .on_hover_text("Move the current inline text into PLC/Code and link this parameter")
                         .clicked()
                 {

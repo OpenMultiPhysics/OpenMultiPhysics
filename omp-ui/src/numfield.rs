@@ -385,6 +385,55 @@ pub fn bounded_range_pair(
     changed
 }
 
+/// The entries of a comma, semicolon or space separated list of finite numbers, or the first entry
+/// that is not one.
+pub fn parse_f64_list(text: &str) -> Result<Vec<f64>, String> {
+    text.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|e| !e.is_empty())
+        .map(|e| e.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| e.to_string()))
+        .collect()
+}
+
+fn list_text(values: &[f64]) -> String {
+    let entry = |v: &f64| {
+        if *v != 0.0 && (v.abs() < 1e-4 || v.abs() >= 1e15) { format!("{v:e}") } else { v.to_string() }
+    };
+    values.iter().map(entry).collect::<Vec<_>>().join(", ")
+}
+
+/// Editor of a list of numbers. Text that does not parse stays as typed, with a red frame and a
+/// tooltip naming the bad entry; `values` is written only when every entry parses. The response is
+/// marked changed when `values` changed.
+pub fn f64_list_edit(ui: &mut egui::Ui, id: egui::Id, values: &mut Vec<f64>, width: f32) -> egui::Response {
+    // the typed text and the values it was last in step with
+    let stored = ui.data(|d| d.get_temp::<(String, Vec<f64>)>(id)).filter(|(_, seen)| seen == values);
+    let focused = ui.memory(|m| m.has_focus(id));
+    let mut text = match stored {
+        // bad text is kept until it is fixed; good text is tidied once the field is left
+        Some((text, _)) if focused || parse_f64_list(&text).is_err() => text,
+        _ => list_text(values),
+    };
+    let mut resp = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width));
+    let mut wrote = false;
+    match parse_f64_list(&text) {
+        Ok(parsed) => {
+            if resp.changed() && parsed != *values {
+                *values = parsed;
+                wrote = true;
+            }
+        }
+        Err(bad) => {
+            let color = ui.visuals().error_fg_color;
+            let stroke = egui::Stroke::new(1.5, color);
+            ui.painter().rect_stroke(resp.rect, 2.0, stroke, egui::StrokeKind::Outside);
+            resp = resp.on_hover_text(format!("\"{bad}\" is not a number"));
+        }
+    }
+    resp.flags.set(egui::response::Flags::CHANGED, wrote);
+    ui.data_mut(|d| d.insert_temp(id, (text, values.clone())));
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +577,14 @@ mod tests {
         assert!(r.matches_base(f64::NAN));
         assert!(!r.matches_base(0.0));
         assert!(!accept(f64::NAN, f64::NEG_INFINITY, f64::INFINITY, false));
+    }
+
+    #[test]
+    fn number_lists_parse_whole_or_not_at_all() {
+        assert_eq!(super::parse_f64_list("1, 2;3  4e-1"), Ok(vec![1.0, 2.0, 3.0, 0.4]));
+        assert_eq!(super::parse_f64_list(""), Ok(vec![]));
+        assert_eq!(super::parse_f64_list("1, 2,"), Ok(vec![1.0, 2.0]));
+        assert_eq!(super::parse_f64_list("1, 2, 3o"), Err("3o".to_string()));
+        assert_eq!(super::parse_f64_list("inf"), Err("inf".to_string()));
     }
 }

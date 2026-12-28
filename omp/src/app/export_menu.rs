@@ -1,5 +1,6 @@
-//! Unified Export Center: ParaView VTU / PVD, Touchstone, SPICE netlist, FMU (Co-Simulation),
-//! glTF 2.0 (.glb), interactive HTML 3D viewer, and pyomp / CLI script export.
+//! The Export sheet, the one place for result and model files: CSV, report, image / video, ParaView VTU / PVD,
+//! interactive HTML 3D viewer, glTF, FMU (Co-Simulation), ROM, SPICE netlist, Touchstone, pyomp script and
+//! topology design. CSV, report, image, ROM and topology are drawn by the caller (`extra`).
 //! Files are written on a background thread; the pinned bottom footer shows progress and status.
 
 use super::detach;
@@ -19,43 +20,79 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// What the Export Center exports.
+/// What the Export sheet exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportKind {
+    ResultsCsv,
+    Report,
+    Image,
     Vtu,
-    Touchstone,
-    Spice,
-    Fmu,
-    Gltf,
     Html3d,
+    Gltf,
+    Fmu,
+    Rom,
+    Spice,
+    Touchstone,
     Pyomp,
+    Topology,
 }
 
 impl ExportKind {
-    pub const ALL: [ExportKind; 7] = [
+    pub const ALL: [ExportKind; 12] = [
+        ExportKind::ResultsCsv,
+        ExportKind::Report,
+        ExportKind::Image,
         ExportKind::Vtu,
-        ExportKind::Touchstone,
-        ExportKind::Spice,
-        ExportKind::Fmu,
-        ExportKind::Gltf,
         ExportKind::Html3d,
+        ExportKind::Gltf,
+        ExportKind::Fmu,
+        ExportKind::Rom,
+        ExportKind::Spice,
+        ExportKind::Touchstone,
         ExportKind::Pyomp,
+        ExportKind::Topology,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            ExportKind::ResultsCsv => "CSV",
+            ExportKind::Report => "Report",
+            ExportKind::Image => "Image / video",
             ExportKind::Vtu => "VTU / PVD (ParaView)",
-            ExportKind::Touchstone => "Touchstone (.s1p / .s2p)",
-            ExportKind::Spice => "SPICE netlist (.cir)",
-            ExportKind::Fmu => "FMU (Co-Simulation)",
-            ExportKind::Gltf => "glTF 2.0 (.glb)",
             ExportKind::Html3d => "HTML 3D (.html)",
-            ExportKind::Pyomp => "pyomp / CLI Script",
+            ExportKind::Gltf => "glTF 2.0 (.glb)",
+            ExportKind::Fmu => "FMU (Co-Simulation)",
+            ExportKind::Rom => "ROM",
+            ExportKind::Spice => "SPICE netlist (.cir)",
+            ExportKind::Touchstone => "Touchstone (.s1p / .s2p)",
+            ExportKind::Pyomp => "pyomp script",
+            ExportKind::Topology => "Topology design",
         }
     }
 
+    /// Whether the kind belongs to the "Results" group of the sheet (the others are "Model").
+    fn is_result_file(self) -> bool {
+        matches!(
+            self,
+            ExportKind::ResultsCsv
+                | ExportKind::Report
+                | ExportKind::Image
+                | ExportKind::Vtu
+                | ExportKind::Html3d
+                | ExportKind::Gltf
+        )
+    }
+
     fn needs_results(self) -> bool {
-        matches!(self, ExportKind::Vtu | ExportKind::Touchstone | ExportKind::Gltf | ExportKind::Html3d)
+        self.is_result_file() || self == ExportKind::Touchstone
+    }
+
+    /// Whether the caller draws the body of this kind, with its own export button.
+    fn is_external(self) -> bool {
+        matches!(
+            self,
+            ExportKind::ResultsCsv | ExportKind::Report | ExportKind::Image | ExportKind::Rom | ExportKind::Topology
+        )
     }
 }
 
@@ -113,7 +150,7 @@ struct St {
 impl St {
     fn new() -> Self {
         St {
-            kind: ExportKind::Vtu,
+            kind: ExportKind::ResultsCsv,
             result_ix: 0,
             vtk_source: VtkSource::Auto,
             vtu_mode: VtuFrameMode::Single,
@@ -165,7 +202,27 @@ pub fn set_open(ctx: &egui::Context, open: bool) {
     viewkit::set_window_open(ctx, open_id(), open);
 }
 
-/// Opens the window on the tab of `kind`.
+fn request_id() -> egui::Id {
+    egui::Id::unique("omp_export_sheet_request")
+}
+
+fn request_sheet(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(request_id(), true));
+    ctx.request_repaint();
+}
+
+/// True once after [`open`] / [`open_for_case`]: the caller opens the Export sheet.
+pub fn take_open_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(request_id())).unwrap_or(false)
+}
+
+/// Opens the Export sheet as a window of its own, on the same kind.
+pub fn pop_out(ctx: &egui::Context) {
+    set_open(ctx, true);
+    ctx.request_repaint();
+}
+
+/// Selects `kind` and requests the Export sheet.
 pub fn open(ctx: &egui::Context, kind: ExportKind) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -175,27 +232,7 @@ pub fn open(ctx: &egui::Context, kind: ExportKind) {
         }
         st.kind = kind;
     });
-    ctx.data_mut(|d| d.insert_temp(open_id(), true));
-    ctx.request_repaint();
-}
-
-/// Opens the window on the tab of `kind`, pre-selecting result case `result_ix`.
-pub fn open_for_case(ctx: &egui::Context, kind: ExportKind, result_ix: usize) {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.get_or_insert_with(St::new);
-        if st.kind != kind || st.result_ix != result_ix {
-            st.answer = None;
-        }
-        st.kind = kind;
-        st.result_ix = result_ix;
-    });
-    ctx.data_mut(|d| d.insert_temp(open_id(), true));
-    ctx.request_repaint();
-}
-
-fn close(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), false));
+    request_sheet(ctx);
 }
 
 fn opt(s: &str) -> Option<String> {
@@ -203,41 +240,71 @@ fn opt(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-/// Renders the Export Center body inline (for modal sheets or embedded containers).
-/// Returns `true` if the user clicked the launcher to open the detached Action Recorder window.
+/// Renders the Export sheet body, optionally locked to one [`ExportKind`]. `extra` draws the kinds the caller
+/// owns (CSV, report, image / video, ROM, topology design).
+/// Returns `true` if the user asked for the Action Recorder window.
+pub fn show_contents_kind(
+    ui: &mut egui::Ui,
+    kind: Option<ExportKind>,
+    project: &Project,
+    results: &Arc<Vec<CaseResult>>,
+    model_path: Option<&Path>,
+    recorded_actions: usize,
+    extra: &mut dyn FnMut(&mut egui::Ui, ExportKind),
+) -> bool {
+    STATE.with(|s| {
+        // taken out while drawing, so that `extra` may call back into this module
+        let mut st = s.borrow_mut().take().unwrap_or_else(St::new);
+        if let Some(k) = kind
+            && st.kind != k
+        {
+            st.kind = k;
+            st.answer = None;
+        }
+        let open_recorder = body(ui, &mut st, project, results, model_path, recorded_actions, kind.is_some(), extra);
+        let mut slot = s.borrow_mut();
+        // a selection made by `extra` (another kind) wins over the state drawn here
+        if let Some(newer) = slot.take() {
+            st.kind = newer.kind;
+            st.result_ix = newer.result_ix;
+        }
+        *slot = Some(st);
+        open_recorder
+    })
+}
+
+/// [`show_contents_kind`] with all kinds to choose from.
 pub fn show_contents(
     ui: &mut egui::Ui,
     project: &Project,
     results: &Arc<Vec<CaseResult>>,
     model_path: Option<&Path>,
     recorded_actions: usize,
+    extra: &mut dyn FnMut(&mut egui::Ui, ExportKind),
 ) -> bool {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.get_or_insert_with(St::new);
-        body(ui, st, project, results, model_path, recorded_actions)
-    })
+    show_contents_kind(ui, None, project, results, model_path, recorded_actions, extra)
 }
 
-/// Draws the Export Center window when open.
-/// Returns `true` if the user clicked the launcher to open the detached Action Recorder window.
+/// Draws the popped-out Export window when open.
+/// Returns `true` if the user asked for the Action Recorder window.
 pub fn show(
     ctx: &egui::Context,
     project: &Project,
     results: &Arc<Vec<CaseResult>>,
     model_path: Option<&Path>,
     recorded_actions: usize,
+    extra: &mut dyn FnMut(&mut egui::Ui, ExportKind),
 ) -> bool {
     let mut open = is_open(ctx);
     if !open {
         return false;
     }
     let mut open_recorder = false;
-    detach::native_window(ctx, "export_window", "Export Center", [620.0, 560.0], &mut open, |ui| {
-        open_recorder |= show_contents(ui, project, results, model_path, recorded_actions);
+    detach::native_window(ctx, "export_window", "Export", [660.0, 560.0], &mut open, |ui| {
+        open_recorder |= show_contents(ui, project, results, model_path, recorded_actions, extra);
     });
     if !open {
-        close(ctx);
+        set_open(ctx, false);
     }
     open_recorder
 }
@@ -346,6 +413,8 @@ fn body(
     results: &Arc<Vec<CaseResult>>,
     model_path: Option<&Path>,
     recorded_actions: usize,
+    hide_tabs: bool,
+    extra: &mut dyn FnMut(&mut egui::Ui, ExportKind),
 ) -> bool {
     let dark = ui.visuals().dark_mode;
     let mut open_recorder = false;
@@ -368,21 +437,20 @@ fn body(
     let n_cases = project.cases.cases.len().max(1);
     st.case = st.case.min(n_cases - 1);
 
-    let mut ready = !st.kind.needs_results() || !usable.is_empty();
-    if st.kind == ExportKind::Spice
-        && !project.components.iter().any(|c| omp::library::is_kind_family(&c.kind, "circuit"))
-    {
-        ready = false;
-    }
-    if st.kind == ExportKind::Fmu && !matches!(project.study.kind, omp::model::StudyKind::Transient) {
-        ready = false;
-    }
-    if matches!(st.kind, ExportKind::Gltf | ExportKind::Html3d)
-        && !usable.is_empty()
+    let has_circuit = project.components.iter().any(|c| omp::library::is_kind_family(&c.kind, "circuit"));
+    let blocked: Option<&str> = if st.kind.needs_results() && usable.is_empty() {
+        Some("Run the study first: this export reads its results")
+    } else if st.kind == ExportKind::Spice && !has_circuit {
+        Some("The model has no electrical (el_*) components")
+    } else if st.kind == ExportKind::Fmu && !matches!(project.study.kind, omp::model::StudyKind::Transient) {
+        Some("An FMU needs a Transient study (Study tab)")
+    } else if matches!(st.kind, ExportKind::Gltf | ExportKind::Html3d)
         && !results.get(st.result_ix).is_some_and(omp::html3d::has_exportable_3d)
     {
-        ready = false;
-    }
+        Some("The selected result case has no 3D bodies or FE meshes")
+    } else {
+        None
+    };
 
     // Reserve footer first using Panel::bottom so Export button and status banner never clip.
     egui::Panel::bottom("export_center_footer")
@@ -406,7 +474,7 @@ fn body(
                         .add(
                             egui::Button::new((
                                 icons::atom_colored(ic::POP_OUT, 14.0, ink),
-                                RichText::new("Open Action Recorder Window…").color(ink).strong(),
+                                RichText::new("Open action recorder").color(ink).strong(),
                             ))
                             .fill(accent_bg),
                         )
@@ -414,9 +482,10 @@ fn body(
                     {
                         open_recorder = true;
                     }
-                } else {
+                } else if !st.kind.is_external() || blocked.is_some() {
                     let accent_bg = theme::solid_accent_bg(dark);
                     let ink = theme::on_solid(accent_bg);
+                    let ready = blocked.is_none();
                     let btn = if ready && !busy {
                         egui::Button::new((
                             icons::atom_colored(ic::EXPORT, 14.0, ink),
@@ -426,7 +495,11 @@ fn body(
                     } else {
                         egui::Button::new((icons::atom(ic::EXPORT), RichText::new("Export…").strong()))
                     };
-                    if ui.add_enabled(ready && !busy, btn).clicked() {
+                    if ui
+                        .add_enabled(ready && !busy, btn)
+                        .on_disabled_hover_text(blocked.unwrap_or("An export is being written"))
+                        .clicked()
+                    {
                         start(ui.ctx(), st, project, results, model_path, dark);
                     }
                     if busy {
@@ -437,26 +510,49 @@ fn body(
             });
         });
 
-    // Top tab strip
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        for k in ExportKind::ALL {
-            if ui.selectable_label(st.kind == k, k.label()).clicked() && st.kind != k {
-                st.kind = k;
-                st.answer = None;
-            }
+    // Kind selector, in two groups (hidden when locked to one kind, such as the FMU page)
+    if hide_tabs {
+        ui.label(theme::semibold(st.kind.label()).size(16.0).color(theme::ink_primary(dark)));
+        ui.add_space(4.0);
+    } else {
+        for (group, results_group) in [("Results", true), ("Model", false)] {
+            ui.horizontal_top(|ui| {
+                // a fixed label column keeps the wrapped kinds of both groups aligned
+                ui.allocate_ui_with_layout(
+                    egui::vec2(56.0, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(56.0);
+                        ui.label(RichText::new(group).strong());
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for k in ExportKind::ALL.into_iter().filter(|k| k.is_result_file() == results_group) {
+                        if ui.selectable_label(st.kind == k, k.label()).clicked() && st.kind != k {
+                            st.kind = k;
+                            st.answer = None;
+                        }
+                    }
+                });
+            });
         }
-    });
+    }
     ui.separator();
 
     egui::ScrollArea::vertical().id_salt("export_center_body").auto_shrink([false, false]).show(ui, |ui| {
+        // the one place that says why Export is disabled
+        if let Some(why) = blocked {
+            viewkit::status_banner(ui, Severity::Warn, &format!("{why}."));
+        }
         if st.kind.needs_results() {
             if usable.is_empty() {
-                viewkit::status_banner(ui, Severity::Warn, "Run the model first: this export reads simulation results.");
-                ui.add_space(theme::SP_SM);
-            } else {
+                return;
+            }
+            // the CSV export and the report have their own choice of cases
+            if !matches!(st.kind, ExportKind::ResultsCsv | ExportKind::Report | ExportKind::Image) {
                 ui.horizontal(|ui| {
-                    ui.label("Result case:");
+                    ui.label("Result case");
                     let cur = case_label(&results[st.result_ix], st.result_ix);
                     egui::ComboBox::from_id_salt("export_case").selected_text(cur).show_ui(ui, |ui| {
                         for &i in &usable {
@@ -469,6 +565,11 @@ fn body(
         }
 
         match st.kind {
+            ExportKind::ResultsCsv
+            | ExportKind::Report
+            | ExportKind::Image
+            | ExportKind::Rom
+            | ExportKind::Topology => extra(ui, st.kind),
             ExportKind::Vtu => {
                 ui.label(RichText::new("Unstructured-grid fields (FE, magnetic, CFD, harmonic, PDE) for ParaView and PyVista. Multi-frame exports also write a .pvd collection.").small().weak());
                 ui.add_space(theme::SP_XS);
@@ -505,11 +606,15 @@ fn body(
                     ui.end_row();
 
                     ui.label("Frames");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut st.vtu_mode, VtuFrameMode::Single, "Single");
-                        ui.selectable_value(&mut st.vtu_mode, VtuFrameMode::All, "All (+ .pvd)");
-                        ui.selectable_value(&mut st.vtu_mode, VtuFrameMode::Range, "Range (+ .pvd)");
-                    });
+                    viewkit::segmented(
+                        ui,
+                        &mut st.vtu_mode,
+                        &[
+                            (VtuFrameMode::Single, "Single"),
+                            (VtuFrameMode::All, "All (+ .pvd)"),
+                            (VtuFrameMode::Range, "Range (+ .pvd)"),
+                        ],
+                    );
                     ui.end_row();
 
                     match st.vtu_mode {
@@ -526,7 +631,7 @@ fn body(
                         }
                         VtuFrameMode::All => {
                             ui.label("Output");
-                            ui.label(RichText::new(format!("All {} frame(s) + ParaView .pvd collection", max_f + 1)).small().weak());
+                            ui.label(RichText::new(format!("All {} + ParaView .pvd collection", viewkit::plural(max_f + 1, "frame"))).small().weak());
                             ui.end_row();
                         }
                         VtuFrameMode::Range => {
@@ -537,7 +642,7 @@ fn body(
                                     st.frame_end = st.frame_start;
                                 }
                                 numfield::bounded_drag(ui, &mut st.frame_end, st.frame_start as f64, max_f as f64, |dv| dv.prefix("to ").speed(0.2));
-                                ui.label(RichText::new(format!("({} frame(s))", st.frame_end.saturating_sub(st.frame_start) + 1)).small().weak());
+                                ui.label(RichText::new(viewkit::plural(st.frame_end.saturating_sub(st.frame_start) + 1, "frame")).small().weak());
                             });
                             ui.end_row();
                         }
@@ -559,8 +664,8 @@ fn body(
                     }
                 }
                 egui::Grid::new("ts_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Reference impedance Z0 [Ω]");
-                    numfield::bounded_drag(ui, &mut st.ts.z0, 0.001, 1e6, |dv| dv.speed(0.5));
+                    ui.label("Reference impedance Z0");
+                    numfield::bounded_drag(ui, &mut st.ts.z0, 0.001, 1e6, |dv| dv.speed(0.5).suffix(" Ω"));
                     ui.end_row();
                     ui.label("Parameter");
                     ui.horizontal(|ui| {
@@ -588,11 +693,7 @@ fn body(
                     });
                     ui.end_row();
                     ui.label("Ports");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut st.ts_ports, 0, "Auto");
-                        ui.selectable_value(&mut st.ts_ports, 1, "1 (.s1p)");
-                        ui.selectable_value(&mut st.ts_ports, 2, "2 (.s2p)");
-                    });
+                    viewkit::segmented(ui, &mut st.ts_ports, &[(0, "Auto"), (1, "1 (.s1p)"), (2, "2 (.s2p)")]);
                     ui.end_row();
                     ui.label("Port 1 probe");
                     optional_combo(ui, "ts_probe1", &mut st.ts_probe, &probes, "Auto (first el_zprobe)");
@@ -623,20 +724,13 @@ fn body(
                 });
                 ui.checkbox(&mut st.include_analysis, "Analysis directives (.OP, .TRAN, .AC, .DC)");
                 ui.checkbox(&mut st.include_node_map, "Node map comment (SPICE node → component pin)");
-                if !project.components.iter().any(|c| omp::library::is_kind_family(&c.kind, "circuit")) {
-                    ui.add_space(theme::SP_XS);
-                    viewkit::status_banner(ui, Severity::Warn, "The model has no electrical (el_*) components.");
-                }
             }
             ExportKind::Fmu => {
                 ui.label(RichText::new("FMI Co-Simulation FMU of the model: live controls are inputs, result channels are outputs, and case parameters are FMU parameters. Requires a Transient study.").small().weak());
                 ui.add_space(theme::SP_XS);
                 egui::Grid::new("fmu_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("FMI version");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut st.fmu_version, FmiVersion::V2, "2.0");
-                        ui.selectable_value(&mut st.fmu_version, FmiVersion::V3, "3.0");
-                    });
+                    viewkit::segmented(ui, &mut st.fmu_version, &[(FmiVersion::V2, "2.0"), (FmiVersion::V3, "3.0")]);
                     ui.end_row();
                     ui.label("Model case");
                     model_case_combo(ui, "fmu_case_combo", project, &mut st.case);
@@ -655,23 +749,38 @@ fn body(
                 let lib = st.fmu_lib.get_or_insert_with(fmu_export::locate_fmu_library).clone();
                 match lib {
                     Some(p) => viewkit::status_banner(ui, Severity::Success, &format!("omp-fmu library found: {}", p.display())),
-                    None => viewkit::status_banner(ui, Severity::Warn, "omp-fmu library not found (build with cargo build --release -p omp-fmu, or set OMP_FMU_LIB): the FMU will contain description and resources only."),
-                }
-                if !matches!(project.study.kind, omp::model::StudyKind::Transient) {
-                    ui.add_space(theme::SP_XS);
-                    viewkit::status_banner(ui, Severity::Warn, "The active study is not Transient: switch to Transient in Run Setup first.");
+                    None => {
+                        viewkit::status_banner(
+                            ui,
+                            Severity::Warn,
+                            "The FMU runtime library was not found: the FMU will contain the description and resources only.",
+                        );
+                        egui::CollapsingHeader::new(RichText::new("More").small()).id_salt("fmu_lib_help").show(
+                            ui,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Release packages include it. In a source build, build the omp-fmu package or set \
+                                         OMP_FMU_LIB to the library file.",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                            },
+                        );
+                    }
                 }
             }
             ExportKind::Gltf => {
                 ui.label(RichText::new("Binary glTF 2.0 (.glb) with 3D rigid bodies, FE meshes, scalar vertex colors, materials, and optional animation keyframes.").small().weak());
                 ui.add_space(theme::SP_XS);
                 if let Some(res) = results.get(st.result_ix) {
-                    if !omp::html3d::has_exportable_3d(res) {
-                        viewkit::status_banner(ui, Severity::Warn, "The selected result case has no exportable 3D bodies or FE meshes.");
-                    } else {
+                    if omp::html3d::has_exportable_3d(res) {
                         let n_frames = res.frame_count();
                         let has_anim = n_frames > 1;
-                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.gltf_animate, format!("Include keyframe animation ({n_frames} frame(s))")));
+                        let text = format!("Include keyframe animation ({})", viewkit::plural(n_frames, "frame"));
+                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.gltf_animate, text))
+                            .on_disabled_hover_text("The result has a single frame");
                     }
                 }
             }
@@ -679,12 +788,12 @@ fn body(
                 ui.label(RichText::new("Self-contained interactive 3D HTML viewer (.html) with 3D assets, selected result quantities, playback controls, and offline ray-traced export.").small().weak());
                 ui.add_space(theme::SP_XS);
                 if let Some(res) = results.get(st.result_ix) {
-                    if !omp::html3d::has_exportable_3d(res) {
-                        viewkit::status_banner(ui, Severity::Warn, "The selected result case has no exportable 3D bodies or FE meshes.");
-                    } else {
+                    if omp::html3d::has_exportable_3d(res) {
                         let n_frames = res.frame_count();
                         let has_anim = n_frames > 1;
-                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.html_animate, format!("Include animation playback ({n_frames} frame(s))")));
+                        let text = format!("Include animation playback ({})", viewkit::plural(n_frames, "frame"));
+                        ui.add_enabled(has_anim, egui::Checkbox::new(&mut st.html_animate, text))
+                            .on_disabled_hover_text("The result has a single frame");
                         let html_dark = st.html_dark.get_or_insert(dark);
                         ui.checkbox(html_dark, "Dark viewer background");
 
@@ -840,7 +949,7 @@ fn body(
                 viewkit::status_banner(
                     ui,
                     Severity::Info,
-                    &format!("Currently {recorded_actions} recorded action(s) in this model. Use the Action Recorder window to start/stop recording, inspect code, copy, or save .py / .sh scripts."),
+                    &format!("{} recorded in this model. Use the action recorder to start or stop recording, read the code, copy it, or save .py / .sh scripts.", viewkit::plural(recorded_actions, "action")),
                 );
             }
         }
@@ -876,7 +985,13 @@ fn start(
         ExportKind::Fmu => ("FMU", &["fmu"], ".fmu"),
         ExportKind::Gltf => ("glTF 2.0 Binary", &["glb"], ".glb"),
         ExportKind::Html3d => ("HTML 3D Viewer", &["html"], "_3d.html"),
-        ExportKind::Pyomp => return,
+        // drawn and written by the caller
+        ExportKind::Pyomp
+        | ExportKind::ResultsCsv
+        | ExportKind::Report
+        | ExportKind::Image
+        | ExportKind::Rom
+        | ExportKind::Topology => return,
     };
     let dflt = format!("{stem}{suffix}");
     let Some(path) = viewkit::save_dialog(filter_name, exts, dflt) else {
@@ -954,13 +1069,13 @@ fn start(
             ExportKind::Spice => export::export_spice(&path, &project, &spice).map(summary),
             ExportKind::Fmu => fmu_export::write_fmu(&project, &fmu, &path).map(|o| {
                 let mut s = format!(
-                    "Wrote {} ({} bytes): FMI {}, {} input(s), {} output(s), {} parameter(s){}.",
+                    "Wrote {} ({} bytes): FMI {}, {}, {}, {}{}.",
                     path.display(),
                     o.bytes.len(),
                     o.version.text(),
-                    o.spec.inputs.len(),
-                    o.spec.outputs.len(),
-                    o.spec.params.len(),
+                    viewkit::plural(o.spec.inputs.len(), "input"),
+                    viewkit::plural(o.spec.outputs.len(), "output"),
+                    viewkit::plural(o.spec.params.len(), "parameter"),
                     if o.has_binary {
                         format!(", binary for {}", o.platform)
                     } else {
@@ -1005,7 +1120,12 @@ fn start(
                     })
                 })
             }
-            ExportKind::Pyomp => Ok(String::new()),
+            ExportKind::Pyomp
+            | ExportKind::ResultsCsv
+            | ExportKind::Report
+            | ExportKind::Image
+            | ExportKind::Rom
+            | ExportKind::Topology => Ok(String::new()),
         };
         *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         ctx.request_repaint();
@@ -1044,15 +1164,21 @@ fn export_vtu_range(
     pvd.push_str("  </Collection>\n</VTKFile>\n");
     std::fs::write(&pvd_path, pvd.as_bytes()).map_err(|e| format!("Could not write {}: {e}", pvd_path.display()))?;
     Ok(format!(
-        "Wrote {} frame(s) ({start}..={hi}, {:.1} KB) and ParaView collection {}",
-        datasets.len(),
+        "Wrote {} (frames {start} to {hi}, {:.1} KB) and ParaView collection {}",
+        viewkit::plural(datasets.len(), "frame"),
         total_bytes as f64 / 1024.0,
         pvd_path.display()
     ))
 }
 
 fn summary(s: export::ExportSummary) -> String {
-    let mut t = format!("Wrote {} ({} bytes, {} record(s)). {}", s.path.display(), s.bytes, s.records, s.note);
+    let mut t = format!(
+        "Wrote {} ({} bytes, {}). {}",
+        s.path.display(),
+        s.bytes,
+        viewkit::plural(s.records, "record"),
+        s.note
+    );
     for f in &s.extra_files {
         t.push_str(&format!("\nAlso {}", f.display()));
     }

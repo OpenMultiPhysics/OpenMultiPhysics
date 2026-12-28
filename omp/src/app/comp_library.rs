@@ -83,11 +83,11 @@ impl AnalysisModule {
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            AnalysisModule::TopologyOpt => "Topology Optimization",
-            AnalysisModule::AdditiveWelding => "Additive Manufacturing & Welding",
-            AnalysisModule::FatigueLife => "Fatigue & Durability",
-            AnalysisModule::Rom => "Reduced-Order Models (ROM)",
-            AnalysisModule::ContinuumPde => "Continuum PDE, Fracture & RF",
+            AnalysisModule::TopologyOpt => "Topology optimization",
+            AnalysisModule::AdditiveWelding => "Additive manufacturing & welding",
+            AnalysisModule::FatigueLife => "Fatigue & durability",
+            AnalysisModule::Rom => "Reduced-order models (ROM)",
+            AnalysisModule::ContinuumPde => "Continuum PDE, fracture & RF",
         }
     }
 }
@@ -130,18 +130,18 @@ impl AnalysisWorkflow {
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            AnalysisWorkflow::TopologyOpt => "Topology Optimization",
+            AnalysisWorkflow::TopologyOpt => "Topology optimization",
             AnalysisWorkflow::StructuralFea => "Structural & FEA",
-            AnalysisWorkflow::Multibody => "Multibody, Mechanisms & Driveline",
-            AnalysisWorkflow::CfdFluids => "Fluid Dynamics & CFD",
-            AnalysisWorkflow::Thermal => "Thermal & Heat Transfer",
-            AnalysisWorkflow::Acoustics => "Acoustics & Vibroacoustics",
-            AnalysisWorkflow::Electromagnetics => "Electromagnetics, Circuits & Drives",
-            AnalysisWorkflow::Chemistry => "Chemistry & Electrochemistry",
-            AnalysisWorkflow::Controls => "Controls, PLC & Co-Simulation",
-            AnalysisWorkflow::AdditiveWelding => "Additive Manufacturing & Welding",
-            AnalysisWorkflow::FatigueLife => "Fatigue & Durability",
-            AnalysisWorkflow::Rom => "Reduced-Order Models (ROM)",
+            AnalysisWorkflow::Multibody => "Multibody, mechanisms & driveline",
+            AnalysisWorkflow::CfdFluids => "Fluid dynamics & CFD",
+            AnalysisWorkflow::Thermal => "Thermal & heat transfer",
+            AnalysisWorkflow::Acoustics => "Acoustics & vibroacoustics",
+            AnalysisWorkflow::Electromagnetics => "Electromagnetics, circuits & drives",
+            AnalysisWorkflow::Chemistry => "Chemistry & electrochemistry",
+            AnalysisWorkflow::Controls => "Controls, PLC & co-simulation",
+            AnalysisWorkflow::AdditiveWelding => "Additive manufacturing & welding",
+            AnalysisWorkflow::FatigueLife => "Fatigue & durability",
+            AnalysisWorkflow::Rom => "Reduced-order models (ROM)",
             AnalysisWorkflow::Vehicle => "Vehicle · Chrono::Vehicle",
         }
     }
@@ -351,24 +351,6 @@ pub(super) fn index() -> &'static [Entry] {
     })
 }
 
-fn comp_category(d: &CompDef) -> theme::Category {
-    match d.cat {
-        Cat::Rigid | Cat::Vehicle => theme::Category::Body,
-        Cat::Flexible => theme::Category::Flexible,
-        Cat::Connection => theme::Category::Constraint,
-        Cat::Boundary => theme::Category::Boundary,
-        Cat::Analysis => theme::Category::Analysis,
-        _ => match comp_type(d) {
-            CompType::Body => theme::Category::Body,
-            CompType::Connection => theme::Category::Constraint,
-            CompType::Source | CompType::Device => theme::Category::Drive,
-            CompType::Boundary => theme::Category::Boundary,
-            CompType::Control | CompType::Sensor => theme::Category::Control,
-            CompType::Analysis => theme::Category::Analysis,
-        },
-    }
-}
-
 fn lib_chip(
     ui: &mut egui::Ui,
     selected: bool,
@@ -480,7 +462,7 @@ impl OmpApp {
             return;
         }
         let accent = super::theme::subassembly(ui.visuals().dark_mode);
-        egui::CollapsingHeader::new(RichText::new(format!("CMOS Standard Cells ({})", entries.len())).strong().color(accent))
+        egui::CollapsingHeader::new(RichText::new(format!("CMOS standard cells ({})", entries.len())).strong().color(accent))
             .id_salt("lib_cmos_stdcells")
             .default_open(auto_expand)
             .open(auto_expand.then_some(true))
@@ -516,7 +498,7 @@ impl OmpApp {
         }
         let accent = theme::accent(dark);
         egui::CollapsingHeader::new(
-            RichText::new(format!("Analysis Modules ({})", mod_items.len())).strong().color(accent),
+            RichText::new(format!("Analysis modules ({})", mod_items.len())).strong().color(accent),
         )
         .id_salt("lib_analysis_modules")
         .default_open(true)
@@ -553,7 +535,7 @@ impl OmpApp {
     fn library_item(ui: &mut egui::Ui, doc: &mut Doc, branch: &str, d: &'static CompDef) {
         let dark = ui.visuals().dark_mode;
         let sel = doc.canvas.placing == Some(d.kind);
-        let icon_col = theme::category_color(comp_category(d), dark);
+        let icon_col = theme::category_color(theme::component_category(d), dark);
         let dnd_id = ui.make_persistent_id(("lib_dnd", branch, d.kind));
         let dnd = ui.dnd_drag_source(dnd_id, d.kind, |ui| {
             let h = theme::row_h();

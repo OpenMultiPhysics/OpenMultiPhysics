@@ -280,9 +280,8 @@ impl ResultsView {
         let match_lbl =
             if f.trim().is_empty() { format!("{n_all} quantities") } else { format!("{n_hit} of {n_all} quantities") };
 
-        // Top header row: Summary title, search filter, One case | Compare cases toggle, Copy & Export CSV
+        // Top header row: Summary title, search filter, One case | Compare cases toggle, Copy CSV
         let mut copy_csv = false;
-        let mut do_export_csv = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(theme::semibold("Summary").size(16.0).color(theme::ink_primary(dark)));
@@ -290,13 +289,6 @@ impl ResultsView {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if ui
-                    .add(icons::button(ic::EXPORT, "Export CSV"))
-                    .on_hover_text("Export summary and simulation results to a CSV file")
-                    .clicked()
-                {
-                    do_export_csv = true;
-                }
                 if ui
                     .add(icons::button(ic::COPY, "Copy CSV"))
                     .on_hover_text("Copy the filtered summary table as CSV to clipboard")
@@ -334,9 +326,6 @@ impl ResultsView {
             });
         });
 
-        if do_export_csv {
-            self.export_csv(&ctx, results);
-        }
         if copy_csv {
             let mut csv = String::from("section,component,name,unit");
             for r in &shown_cases {

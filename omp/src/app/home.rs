@@ -184,7 +184,7 @@ impl OmpApp {
     // ---- sidebar -----------------------------------------------------------------------------
 
     fn home_sidebar(&mut self, ui: &mut egui::Ui, go: &mut Option<Go>) {
-        let m = if super::titlebar::MAC { "⌘" } else { "Ctrl+" };
+        let m = viewkit::cmd_key();
         // name and versions at the bottom, in a panel of their own: the space is reserved before the nav items
         // are laid out, so a long version list never runs under "Documentation" or "Assistant"
         egui::Panel::bottom("home_versions")
@@ -198,9 +198,15 @@ impl OmpApp {
                     ui.label(RichText::new("OpenMultiPhysics").strong());
                 });
                 ui.add_space(4.0);
-                for l in &self.version_lines {
-                    ui.label(RichText::new(l).small().weak());
-                }
+                egui::CollapsingHeader::new(RichText::new("About").small().weak())
+                    .id_salt("home_about")
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for l in &self.version_lines {
+                                ui.label(RichText::new(l).small().weak());
+                            }
+                        });
+                    });
             });
         ui.spacing_mut().item_spacing.y = 2.0;
         // back to the model shown before
@@ -290,7 +296,6 @@ impl OmpApp {
 
     fn start_page(&mut self, ui: &mut egui::Ui, go: &mut Option<Go>) {
         let demos = omp::demos::demos();
-        let dark = ui.visuals().dark_mode;
         let w = ui.available_width().min(1240.0);
         ui.set_max_width(w);
         page_title(
@@ -333,15 +338,7 @@ impl OmpApp {
             *go = Some(Go::Tab(HomeTab::Recent));
         }
         if recent.is_empty() {
-            table_frame(dark).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_space(14.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("No recent models yet").strong());
-                    ui.label(RichText::new("Models you open or save show up here.").weak());
-                });
-                ui.add_space(14.0);
-            });
+            viewkit::empty_state(ui, ic::CUBE, "No recent models yet", "Models you open or save show up here.");
         } else {
             self.recent_table(ui, &recent[..recent.len().min(START_RECENT)], false, go);
         }
@@ -410,19 +407,24 @@ impl OmpApp {
             .cloned()
             .collect();
         if list.is_empty() {
-            table_frame(ui.visuals().dark_mode).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_space(14.0);
-                ui.vertical_centered(|ui| {
-                    if self.recent.is_empty() {
-                        ui.label(RichText::new("No recent models yet").strong());
-                        ui.label(RichText::new("Models you open or save show up here.").weak());
-                    } else {
-                        ui.label(RichText::new("No recent model matches the filter").weak());
-                    }
-                });
-                ui.add_space(14.0);
-            });
+            if self.recent.is_empty() {
+                if viewkit::empty_state_cta(
+                    ui,
+                    ic::CUBE,
+                    "No recent models yet",
+                    "Models you open or save show up here.",
+                    Some("Open a model…"),
+                ) {
+                    *go = Some(Go::Open);
+                }
+            } else {
+                viewkit::empty_state(
+                    ui,
+                    ic::CUBE,
+                    "No recent model matches the filter",
+                    "Change or clear the filter above.",
+                );
+            }
         } else {
             self.recent_table(ui, &list, true, go);
         }
@@ -808,8 +810,12 @@ impl OmpApp {
                 }
             }
             if list.is_empty() {
-                ui.add_space(20.0);
-                ui.label(RichText::new("No example matches").weak());
+                viewkit::empty_state(
+                    ui,
+                    ic::CUBE,
+                    "No example matches",
+                    "Change the search text or remove a filter.",
+                );
             }
             ui.add_space(16.0);
         });
@@ -858,6 +864,7 @@ impl OmpApp {
                 if ui
                     .add_enabled(!selected.is_empty(), egui::Button::new("Clear").small())
                     .on_hover_text("Clear all selected components")
+                    .on_disabled_hover_text("No component is selected")
                     .clicked()
                 {
                     selected.clear();
@@ -876,10 +883,9 @@ impl OmpApp {
                 }
                 ui.separator();
                 ui.label(RichText::new("Match:").small().weak());
-                ui.selectable_value(match_all, false, "Any")
-                    .on_hover_text("Show examples containing at least one selected component");
-                ui.selectable_value(match_all, true, "All")
-                    .on_hover_text("Show examples containing every selected component simultaneously");
+                ui.scope(|ui| viewkit::segmented(ui, match_all, &[(false, "Any"), (true, "All")]))
+                    .response
+                    .on_hover_text("Any: at least one selected component. All: every selected component");
             });
             // row 3: dimension / physics sub-filter chips matching the model builder sidebar
             let idx = comp_index();
@@ -954,7 +960,7 @@ impl OmpApp {
             egui::ScrollArea::vertical().id_salt("ex_comp_tree").max_height(420.0).show(ui, |ui| {
                 let mut any_shown = false;
 
-                // 1. CMOS Standard Cells (shown when Electrical or All physics, and 0D or All dims)
+                // 1. CMOS standard cells (shown when Electrical or All physics, and 0D or All dims)
                 let stdcells_allowed = (phys_sub.is_empty() || phys_sub.contains(&Physics::Electric)) && (dims_sub == 0 || dims_sub & 1 != 0);
                 if stdcells_allowed {
                     let std_entries: Vec<(&'static str, &'static str, &'static str)> = omp::circuit::stdcells::STDCELL_NAMES
@@ -984,7 +990,7 @@ impl OmpApp {
                             selected,
                             &desc_keys,
                             None,
-                            RichText::new("CMOS Standard Cells").strong().color(sub_col),
+                            RichText::new("CMOS standard cells").strong().color(sub_col),
                             |ui, selected| {
                                 for (name, label, summary) in &std_entries {
                                     let key = stdcell_filter_key(name);
@@ -1098,7 +1104,7 @@ impl OmpApp {
             });
         });
         btn.on_hover_text(
-            "Filter examples by specific components (same hierarchy as the model builder's Component Library)",
+            "Filter examples by specific components (same hierarchy as the model builder's component library)",
         );
 
         if !self.examples.components.is_empty() {
@@ -1720,24 +1726,29 @@ fn chip(ui: &mut egui::Ui, selected: bool, icon: Option<Icon>, text: &str) -> eg
 }
 
 /// Paints the thumbnail of example `i` into `rect`: the 3D rendering, the model-map sketch of a
-/// model without 3D geometry, or a placeholder while it is rendered on demand.
+/// model without 3D geometry, or a spinner while it is rendered on demand.
 pub(super) fn paint_thumb(ui: &mut egui::Ui, ex: &mut ExampleBrowser, i: usize, rect: Rect, radius: u8) {
     let dark = ui.visuals().dark_mode;
     match (ex.thumbs.get(&i), ex.sketches.get(&i)) {
         (Some(Some(t)), _) => egui::Image::new(t).corner_radius(radius).paint_at(ui, rect),
         (Some(None), Some(sk)) => draw_sketch(ui, sk, rect),
-        _ => {
+        (state, _) => {
             if ui.is_rect_visible(rect) && !ex.thumb_wanted.contains(&i) {
                 ex.thumb_wanted.push(i);
             }
             ui.painter().rect_filled(rect, radius as f32, theme::well_fill(dark));
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "…",
-                FontId::proportional((rect.height() * 0.3).min(28.0)),
-                theme::ink_muted(dark),
-            );
+            if state.is_some() {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "No preview",
+                    FontId::proportional(theme::FONT_MIN),
+                    theme::ink_muted(dark),
+                );
+            } else {
+                let side = (rect.height() * 0.3).min(24.0);
+                egui::Spinner::new().paint_at(ui, Rect::from_center_size(rect.center(), vec2(side, side)));
+            }
         }
     }
 }

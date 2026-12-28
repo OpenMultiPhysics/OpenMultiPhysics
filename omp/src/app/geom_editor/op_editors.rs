@@ -31,7 +31,7 @@ pub(super) fn param_num_edit(ui: &mut egui::Ui, p: &mut ParamNum, unit: &str, ex
                         ui.data_mut(|d| d.insert_temp(uid, disp));
                     }
                 }
-                if ui.add(crate::app::viewkit::mini_button("fx"))
+                if ui.add(egui::Button::selectable(false, "fx"))
                     .on_hover_text("Enter parametric expression using Case Setup parameters or [units]")
                     .clicked()
                 {
@@ -44,7 +44,7 @@ pub(super) fn param_num_edit(ui: &mut egui::Ui, p: &mut ParamNum, unit: &str, ex
                 let eval_res = ex.cases.eval_attr(s, ex.case, unit);
                 let valid = eval_res.as_ref().is_ok_and(|v| v.is_finite());
                 let btn = ui
-                    .add_enabled(valid, egui::Button::new("#").small())
+                    .add_enabled(valid, egui::Button::selectable(true, "fx"))
                     .on_hover_text("Switch back to fixed number")
                     .on_disabled_hover_text(match &eval_res {
                         Ok(_) => "Cannot convert: expression evaluates to a non-finite value".to_string(),
@@ -256,7 +256,7 @@ pub(super) fn geom_op_1d_editor(
                     discrete |= param_num_edit(ui, &mut p[0], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[1], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[2], "m", ex);
-                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
+                    if crate::app::viewkit::row_action(ui, ic::CLOSE, "Remove").clicked() {
                         rm = Some(k);
                     }
                 });
@@ -301,7 +301,7 @@ pub(super) fn geom_op_1d_editor(
                     discrete |= param_num_edit(ui, &mut p[0], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[1], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[2], "m", ex);
-                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
+                    if crate::app::viewkit::row_action(ui, ic::CLOSE, "Remove").clicked() {
                         rm = Some(k);
                     }
                 });
@@ -363,7 +363,7 @@ pub(super) fn geom_op_2d_editor(
                     ui.label(RichText::new(format!("p{k}")).small());
                     discrete |= param_num_edit(ui, &mut p[0], "m", ex);
                     discrete |= param_num_edit(ui, &mut p[1], "m", ex);
-                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
+                    if crate::app::viewkit::row_action(ui, ic::CLOSE, "Remove").clicked() {
                         rm = Some(k);
                     }
                 });
@@ -414,7 +414,7 @@ pub(super) fn geom_op_2d_editor(
             for (k, s) in segs.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}. {}", k + 1, s.kind())).small().strong());
-                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
+                    if crate::app::viewkit::row_action(ui, ic::CLOSE, "Remove").clicked() {
                         rm = Some(k);
                     }
                 });
@@ -798,7 +798,7 @@ pub(super) fn extrude_target_editor(
                     if k + 1 < n && ui.add(crate::app::viewkit::mini_button("↓")).clicked() {
                         mv = Some((k, 1));
                     }
-                    if ui.add(crate::app::viewkit::mini_button("×")).clicked() {
+                    if crate::app::viewkit::row_action(ui, ic::CLOSE, "Remove").clicked() {
                         rm = Some(k);
                     }
                 });

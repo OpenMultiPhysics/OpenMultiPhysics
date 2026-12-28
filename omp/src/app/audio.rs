@@ -284,7 +284,7 @@ impl Default for AudioView {
             drawer_tab: AudioDrawerTab::Synthesis,
             reset_plots: false,
             message: String::new(),
-            spec_cmap: Colormap::Plasma,
+            spec_cmap: Colormap::Viridis,
             spec_tex: None,
             oct_a_weighted: true,
         }
@@ -581,14 +581,14 @@ impl AudioView {
         let q = self.tree_search.trim().to_ascii_lowercase();
         let groups: [(&str, &str, fn(&Source) -> bool); 3] = [
             (
-                "Recorded Signals",
+                "Recorded signals",
                 "Recorded at every study step; microphones give the radiated sound, others are internal pressures",
                 |s| matches!(s.kind, audio::SourceKind::Track(_)),
             ),
-            ("Output Channels", "Pressure channels at the output interval", |s| {
+            ("Output channels", "Pressure channels at the output interval", |s| {
                 matches!(s.kind, audio::SourceKind::Channel(_))
             }),
-            ("Frequency Responses", "Acoustic spectra rendered as filters", |s| s.is_spectrum()),
+            ("Frequency responses", "Acoustic spectra rendered as filters", |s| s.is_spectrum()),
         ];
         egui::ScrollArea::vertical().id_salt("audio_tree").show(ui, |ui| {
             let mut any_shown = false;
@@ -836,7 +836,7 @@ impl AudioView {
                                             Err(e) => errs.push(format!("{}: {e}", s.label())),
                                         }
                                     }
-                                    self.message = format!("{n} WAV file(s) written to {}", dir.display());
+                                    self.message = format!("{} written to {}", viewkit::plural(n, "WAV file"), dir.display());
                                     self.error = (!errs.is_empty()).then(|| errs.join("\n"));
                                 }
                                 ui.separator();
@@ -1239,6 +1239,16 @@ impl AudioView {
                             "Sound pressure",
                             Some(&wave_sub),
                             |ui| {
+                                viewkit::chart_menu(ui, "Sound pressure", ("clip time", t_sel.shown.as_str()), || {
+                                    [("max", &cached.env_hi), ("min", &cached.env_lo)]
+                                        .into_iter()
+                                        .map(|(name, env)| viewkit::ChartSeries {
+                                            name: name.into(),
+                                            unit: String::new(),
+                                            pts: std::sync::Arc::new(env.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect()),
+                                        })
+                                        .collect()
+                                });
                                 if ui.small_button("Fit").on_hover_text("Fit waveform bounds to clip").clicked() {
                                     req_reset = true;
                                 }
@@ -1293,6 +1303,25 @@ impl AudioView {
                             "Spectrogram",
                             Some("Time–frequency magnitude [dB SPL]"),
                             |ui| {
+                                if let Some(stft) = stft_ref {
+                                    viewkit::chart_menu(ui, "Spectrogram", ("clip time", t_sel.shown.as_str()), || {
+                                        stft.freq_hz
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(bin, f)| viewkit::ChartSeries {
+                                                name: format!("{f:.0} Hz"),
+                                                unit: "dB SPL".into(),
+                                                pts: std::sync::Arc::new(
+                                                    stft.time_s
+                                                        .iter()
+                                                        .zip(&stft.mag_db_spl)
+                                                        .filter_map(|(&t, row)| row.get(bin).map(|&v| [t_sel.v(t), v]))
+                                                        .collect(),
+                                                ),
+                                            })
+                                            .collect()
+                                    });
+                                }
                                 egui::ComboBox::from_id_salt("audio_spec_cmap")
                                     .selected_text(next_cmap.label())
                                     .width(88.0)
@@ -1371,6 +1400,14 @@ impl AudioView {
                             "Narrowband spectrum",
                             Some("dB"),
                             |ui| {
+                                let x = (x_axis.0, xs.shown.as_str());
+                                viewkit::chart_menu(ui, "Narrowband spectrum", x, || {
+                                    vec![viewkit::ChartSeries {
+                                        name: "clip spectrum".into(),
+                                        unit: "dB".into(),
+                                        pts: std::sync::Arc::new(spec_hz.iter().map(|p| [xs.v(p[0]), p[1]]).collect()),
+                                    }]
+                                });
                                 if ui.small_button("Fit").on_hover_text("Fit spectrum plot bounds").clicked() {
                                     *req_rst = true;
                                 }

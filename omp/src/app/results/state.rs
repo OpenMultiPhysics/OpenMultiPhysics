@@ -245,6 +245,8 @@ impl StructPostState {
 
 pub struct ResultsView {
     pub selected: BTreeSet<(String, String)>,
+    /// hand-made checks and trace colors, shared with the viewers' selectors
+    pub(super) shared: std::rc::Rc<std::cell::RefCell<viewkit::SharedSel>>,
     pub case_on: Vec<bool>,
     pub tab: RTab,
     /// set by the "reset views" button: the plots of the Plots tab return to their automatic bounds
@@ -361,7 +363,7 @@ pub struct ResultsView {
     /// FEA deformation amplification controls for Static/Transient 3D views.
     pub(super) deform_auto: bool,
     pub(super) deform_scale: f32,
-    /// video / GIF / PNG frame export of the animations (see [`playback`](ResultsView::playback))
+    /// screen capture (video / GIF) of the animations (see [`playback`](ResultsView::playback))
     pub(super) export: anim_export::State,
     /// dialog of the render export (headless renderer) of the 3D animation tab
     pub(super) render_export: crate::app::render_export::RenderExport,
@@ -397,6 +399,8 @@ pub struct ResultsView {
     /// CSV export mode & last I/O status banner `(is_ok, message)`
     pub(super) csv_single_table: bool,
     pub(super) io_status: Option<(bool, String)>,
+    /// Optimization results shown by the last frame, for the candidate tables of the Export sheet.
+    pub(super) export_opt: Vec<std::sync::Arc<omp::opt::schema::OptimizationResult>>,
     /// Cached FFT spectra keyed by `(case_idx, channel_idx, store_key, sample_len)` with hard byte cap.
     pub(super) fft_cache: ByteLruCache<(usize, usize, StoreKey, usize), Vec<[f64; 2]>>,
     /// Cached downsampled plot curve buffers keyed by `(StoreKey, channel, mode, units, x_range, width_px)`.
@@ -505,7 +509,7 @@ pub(super) fn study_kind_label(kind: StudyKind) -> &'static str {
         StudyKind::Static => "Static",
         StudyKind::Modal => "Modal",
         StudyKind::Buckling => "Buckling",
-        StudyKind::Frequency => "Frequency Response",
+        StudyKind::Frequency => "Frequency response",
         StudyKind::RandomVibration => "Random Vibration (PSD)",
         StudyKind::DcSweep => "DC Sweep",
     }
@@ -563,6 +567,7 @@ impl Default for ResultsView {
     fn default() -> Self {
         ResultsView {
             selected: BTreeSet::new(),
+            shared: Default::default(),
             case_on: vec![],
             tab: RTab::Plots,
             reset_plots: false,
@@ -655,6 +660,7 @@ impl Default for ResultsView {
             log_sev_filter: 0,
             csv_single_table: false,
             io_status: None,
+            export_opt: Vec::new(),
             fft_cache: ByteLruCache::new(FFT_CACHE_MAX_BYTES),
             plot_curve_cache: ByteLruCache::new(PLOT_CURVE_CACHE_MAX_BYTES),
             plot_last_view: HashMap::new(),
@@ -663,6 +669,51 @@ impl Default for ResultsView {
             pending_filter_focus: None,
         }
     }
+}
+
+/// Channels about the solver itself, never shown by default.
+fn is_solver_diagnostic(comp: &str) -> bool {
+    comp.starts_with("Solver")
+}
+
+/// A channel name without a unit suffix: `speed (rpm)` shows the same quantity as `speed`.
+fn base_quantity(name: &str) -> &str {
+    ["rpm", "bar", "°C", "km/h", "deg"]
+        .iter()
+        .find_map(|u| name.strip_suffix(')')?.strip_suffix(u)?.strip_suffix(" ("))
+        .unwrap_or(name)
+}
+
+/// The default plot quantities, at most 4, from `(index, component, name, unit)` entries in order of
+/// preference: varying state quantities of different units and components first; the other kinds
+/// (temperature, pressure, derived) only while fewer than two were found, the constant ones last.
+fn pick_defaults(
+    varying: &[(usize, &str, &str, &str)],
+    fallback: &[(usize, &str, &str, &str)],
+) -> Vec<(String, String)> {
+    const MAX_AUTO: usize = 4;
+    let mut chosen: Vec<(usize, &str, &str, &str)> = Vec::with_capacity(MAX_AUTO);
+    let state = |e: &(usize, &str, &str, &str)| crate::app::mech_view::kind_rank(e.2) <= 4;
+    for (pass, pool) in [(0, varying), (1, varying), (2, varying), (3, varying), (4, fallback)] {
+        for e in pool {
+            let limit = if pass >= 3 { 2 } else { MAX_AUTO };
+            if chosen.len() >= limit {
+                break;
+            }
+            let wanted = match pass {
+                0 => state(e) && !chosen.iter().any(|c| c.3 == e.3 || c.1 == e.1),
+                1 => state(e) && !chosen.iter().any(|c| c.1 == e.1),
+                2 => state(e),
+                _ => true,
+            };
+            // one quantity is not shown twice: not for the same component, nor in a second unit
+            let repeat = |c: &(usize, &str, &str, &str)| (c.1 == e.1 || c.3 != e.3) && base_quantity(c.2) == base_quantity(e.2);
+            if wanted && !chosen.iter().any(repeat) {
+                chosen.push(*e);
+            }
+        }
+    }
+    chosen.iter().map(|c| (c.1.to_string(), c.2.to_string())).collect()
 }
 
 /// Search match: every word of `filter` (case-insensitive) occurs in one of `parts`.
@@ -845,6 +896,40 @@ impl ResultsView {
         }
     }
 
+    /// Takes over what was checked or unchecked in a viewer, and keeps a color slot for every shown quantity.
+    pub(super) fn sync_selection(&mut self, results: &[CaseResult]) {
+        viewkit::use_shared_sel(&self.shared);
+        let mut shared = self.shared.borrow_mut();
+        for (key, on) in shared.choices() {
+            if !on {
+                self.selected.remove(key);
+            } else if !self.selected.contains(key)
+                && results.iter().any(|r| r.channels.iter().any(|c| c.comp == key.0 && c.name == key.1))
+            {
+                self.selected.insert(key.clone());
+                self.user_cleared_selected = false;
+            }
+        }
+        shared.release_unused(&self.selected);
+        for key in &self.selected {
+            shared.slot(key);
+        }
+    }
+
+    /// Records what the user changed in the Plots selection since it was `before`.
+    pub(super) fn record_selection(&mut self, before: &BTreeSet<(String, String)>) {
+        if *before == self.selected {
+            return;
+        }
+        let mut shared = self.shared.borrow_mut();
+        for key in before.difference(&self.selected) {
+            shared.decide(key, false);
+        }
+        for key in self.selected.difference(before) {
+            shared.decide(key, true);
+        }
+    }
+
     /// Selects up to 4 informative primary channels when `self.selected` is empty so `Results → Plots`
     /// always opens populated. Prefers non-constant channels across distinct units and components.
     pub(super) fn auto_select_channels(&mut self, results: &[CaseResult]) {
@@ -864,10 +949,15 @@ impl ResultsView {
 
         let mut varying: Vec<(usize, &str, &str, &str)> = Vec::new();
         let mut fallback: Vec<(usize, &str, &str, &str)> = Vec::new();
+        let mut zeros: Vec<(usize, &str, &str, &str)> = Vec::new();
         for (k, ch) in r.channels.iter().enumerate() {
-            if ch.comp.eq_ignore_ascii_case("Solver convergence") {
+            if is_solver_diagnostic(&ch.comp) {
                 continue;
             }
+            let zero = match r.channel_summary(k) {
+                Some(cs) if cs.finite_count > 0 => is_near_zero_range(cs.min, cs.max),
+                _ => false,
+            };
             let is_varying = match r.channel_summary(k) {
                 Some(cs) if cs.finite_count > 1 => (cs.max - cs.min).abs() > 1e-12 * cs.max.abs().max(cs.min.abs()).max(1.0),
                 Some(cs) if cs.finite_count == 1 => cs.final_val.abs() > 1e-12,
@@ -886,62 +976,26 @@ impl ResultsView {
                 }
             };
             let entry = (k, ch.comp.as_str(), ch.name.as_str(), ch.unit.as_str());
-            if is_varying {
+            if zero {
+                zeros.push(entry);
+            } else if is_varying {
                 varying.push(entry);
             } else {
                 fallback.push(entry);
             }
         }
 
-        const MAX_AUTO: usize = 4;
-        let mut chosen: Vec<(String, String)> = Vec::with_capacity(MAX_AUTO);
-        let mut used_units: Vec<&str> = Vec::new();
-        let mut used_comps: Vec<&str> = Vec::new();
+        // state quantities first (position, speed, force, voltage, current), derived ones (power, energy)
+        // last; the sort keeps the channel order
+        let rank = |e: &(usize, &str, &str, &str)| (unit_rank(e.3), crate::app::mech_view::kind_rank(e.2));
+        varying.sort_by_key(rank);
+        fallback.sort_by_key(rank);
+        // only when every channel is zero is there nothing better to show
+        if varying.is_empty() && fallback.is_empty() {
+            fallback = zeros;
+        }
 
-        // Pass 1: non-constant channels with both a new unit and a new component
-        for &(_, comp, name, unit) in &varying {
-            if chosen.len() >= MAX_AUTO {
-                break;
-            }
-            if !used_units.contains(&unit) && !used_comps.contains(&comp) {
-                chosen.push((comp.to_string(), name.to_string()));
-                used_units.push(unit);
-                used_comps.push(comp);
-            }
-        }
-        // Pass 2: non-constant channels with a new unit
-        for &(_, comp, name, unit) in &varying {
-            if chosen.len() >= MAX_AUTO {
-                break;
-            }
-            let key = (comp.to_string(), name.to_string());
-            if !used_units.contains(&unit) && !chosen.contains(&key) {
-                chosen.push(key);
-                used_units.push(unit);
-            }
-        }
-        // Pass 3: non-constant channels with a new component
-        for &(_, comp, name, _) in &varying {
-            if chosen.len() >= MAX_AUTO {
-                break;
-            }
-            let key = (comp.to_string(), name.to_string());
-            if !used_comps.contains(&comp) && !chosen.contains(&key) {
-                chosen.push(key);
-                used_comps.push(comp);
-            }
-        }
-        // Pass 4: remaining non-constant channels, then fallback to first channels if all constant
-        for &(_, comp, name, _) in varying.iter().chain(fallback.iter()) {
-            if chosen.len() >= MAX_AUTO {
-                break;
-            }
-            let key = (comp.to_string(), name.to_string());
-            if !chosen.contains(&key) {
-                chosen.push(key);
-            }
-        }
-        self.selected.extend(chosen);
+        self.selected.extend(pick_defaults(&varying, &fallback));
     }
 
     /// Opens the 3D scene for a field key of [`viewkit::in_3d_row`]: Modes for `modes`, otherwise the
@@ -996,15 +1050,9 @@ impl ResultsView {
         self.last_pushed_timing = None;
         self.mode = self.mode.min(r.modes.len().saturating_sub(1));
         self.view.fitted = false;
+        // the viewers' caches are keyed by case, so their checked quantities stay
         if let Some(v) = &mut self.flow {
             v.fitted = false;
-            v.reset_sel(r);
-        }
-        if let Some(v) = &mut self.engine {
-            v.reset(r);
-        }
-        if let Some(v) = &mut self.cfd {
-            v.reset();
         }
         if let Some(v) = &mut self.cfd3 {
             v.reset();
@@ -1016,29 +1064,26 @@ impl ResultsView {
             v.reset();
         }
         self.audio.reset();
-        if let Some(v) = &mut self.mag {
-            v.refit();
-        }
         if let Some(v) = &mut self.timing {
-            v.refit();
-        }
-        if let Some(v) = &mut self.circuit {
-            v.refit();
-        }
-        if let Some(v) = &mut self.motor {
-            v.refit();
-        }
-        if let Some(v) = &mut self.mechanics {
-            v.refit();
-        }
-        if let Some(v) = &mut self.thermal {
-            v.refit();
-        }
-        if let Some(v) = &mut self.vehicle {
             v.refit();
         }
         if let Some(v) = &mut self.sensor {
             v.reset();
+        }
+        if let Some(v) = &mut self.circuit {
+            v.reset_views();
+        }
+        if let Some(v) = &mut self.motor {
+            v.reset_views();
+        }
+        if let Some(v) = &mut self.mechanics {
+            v.reset_views();
+        }
+        if let Some(v) = &mut self.thermal {
+            v.reset_views();
+        }
+        if let Some(v) = &mut self.vehicle {
+            v.reset_views();
         }
     }
 
@@ -1077,7 +1122,6 @@ impl ResultsView {
     pub fn reset(&mut self, results: &[CaseResult]) {
         self.case_on = vec![true; results.len()];
         self.struct_post.reset();
-        self.export.reset_range();
         self.frame = results
             .first()
             .filter(|r| r.kind == StudyKind::Static)
@@ -1183,6 +1227,14 @@ impl ResultsView {
                 Some(RTab::Mechanics)
             } else if crate::app::thermal_view::has_data(r) {
                 Some(RTab::Thermal)
+            } else if crate::app::motor_view::has_data(r) {
+                Some(RTab::Motor)
+            } else if crate::app::engine_view::has_data(r) {
+                Some(RTab::Engine)
+            } else if crate::app::nozzle_view::has_data(r) {
+                Some(RTab::Nozzle)
+            } else if crate::app::vehicle_view::has_data(r) {
+                Some(RTab::Vehicle)
             } else {
                 None
             }
@@ -1201,23 +1253,27 @@ impl ResultsView {
                     RTab::Spectra
                 } else if has_animation(r) {
                     RTab::Animation
-                } else if !has_vis && crate::app::mech_view::has_data(r) {
-                    RTab::Mechanics
+                } else if let Some(t) = schematic(r) {
+                    t
                 } else if !r.modes.is_empty() {
                     RTab::Modes
+                } else if r.sample_count() < 2 {
+                    RTab::Table
                 } else {
                     fallback_tab(results)
                 }
             }
             StudyKind::Frequency => {
-                if crate::app::mag_view::has_data(r)
+                if !r.spectra.is_empty() {
+                    RTab::Spectra
+                } else if crate::app::mag_view::has_data(r)
                     && r.mag.as_ref().is_some_and(|m| !m.domains.is_empty())
                     && r.circ.is_none()
                 {
                     RTab::Magnetics
                 } else if crate::app::circuit_view::has_data(r) {
                     RTab::Circuit
-                } else if r.spectra.is_empty() && !has_vis {
+                } else if !has_vis {
                     if crate::app::pde_view::has_data(r) {
                         RTab::PdeField
                     } else if crate::app::cfd_view::has_data(r) {
@@ -1225,8 +1281,6 @@ impl ResultsView {
                     } else {
                         schematic(r).unwrap_or_else(|| fallback_tab(results))
                     }
-                } else if !r.spectra.is_empty() {
-                    RTab::Spectra
                 } else if has_animation(r) {
                     RTab::Animation
                 } else {
@@ -2211,6 +2265,22 @@ pub(super) fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTa
     .unwrap_or(RTab::Table)
 }
 
+/// Whether a channel with this range is zero throughout (numerical noise included).
+fn is_near_zero_range(min: f64, max: f64) -> bool {
+    min.abs().max(max.abs()) <= crate::app::viewkit::NEAR_ZERO_TOL
+}
+
+/// Order of preference of a unit for the default plots: state quantities of a model, then others,
+/// then power and energy.
+fn unit_rank(unit: &str) -> u8 {
+    match unit {
+        "m" | "m/s" | "rad" | "rad/s" | "rpm" | "N" | "N·m" | "V" | "A" | "K" | "°C" | "degC" | "Pa" | "bar"
+        | "kg/s" => 0,
+        "W" | "kW" | "J" | "kJ" => 2,
+        _ => 1,
+    }
+}
+
 /// Single-sided amplitude spectrum of a (possibly non-uniformly) sampled signal; the mean
 /// is removed and a Hann window with coherent-gain amplitude correction is applied.
 /// Uses an in-place O(N log N) radix-2 Cooley-Tukey FFT on a uniform power-of-two resampling (≤ 8192 points).
@@ -2452,4 +2522,30 @@ pub fn freq_groups(r: &CaseResult) -> Vec<FreqGroup> {
         out.push(FreqGroup { comp: key.0, base: key.1, unit, f, z, members });
     }
     out
+}
+
+#[cfg(test)]
+mod default_plot_tests {
+    #[test]
+    fn defaults_are_state_quantities_listed_once() {
+        let v = [
+            (0, "Vin", "voltage", "V"),
+            (1, "M", "speed", "rad/s"),
+            (2, "M", "speed (rpm)", "rpm"),
+            (3, "D1", "junction temperature", "°C"),
+        ];
+        let picked = super::pick_defaults(&v, &[]);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[1], ("M".to_string(), "speed".to_string()));
+    }
+
+    use super::{is_near_zero_range, unit_rank};
+
+    #[test]
+    fn states_rank_before_power_and_zero_channels_are_skipped() {
+        assert!(unit_rank("V") < unit_rank("-"));
+        assert!(unit_rank("-") < unit_rank("W"));
+        assert!(is_near_zero_range(-3e-10, 3e-10));
+        assert!(!is_near_zero_range(0.0, 1e-3));
+    }
 }

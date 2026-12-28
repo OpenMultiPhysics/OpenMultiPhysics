@@ -622,11 +622,10 @@ pub(super) fn semiconductor_custom_section(ui: &mut egui::Ui, id: u32, comp: &mu
             .clicked()
         {
             modal_open = true;
+            // refill from the component, so that an old draft cannot overwrite newer values
             ui.ctx().data_mut(|d| {
                 d.insert_temp(open_id, true);
-                if d.get_temp::<String>(buf_id).is_none() {
-                    d.insert_temp(buf_id, device_json_template(comp, true));
-                }
+                d.insert_temp(buf_id, device_json_template(comp, true));
             });
         }
         let presets = clone_preset_options(comp);
@@ -792,9 +791,10 @@ pub(super) fn semiconductor_custom_section(ui: &mut egui::Ui, id: u32, comp: &mu
                 if ui
                     .add_enabled(
                         live_parse.is_ok(),
-                        egui::Button::new(theme::semibold("Validate & Apply to component").color(ink)).fill(bg),
+                        egui::Button::new(theme::semibold("Apply to component").color(ink)).fill(bg),
                     )
                     .on_hover_text("Parse JSON and write parameters into this component's Custom fields")
+                    .on_disabled_hover_text("The JSON above is not a valid device; see the message")
                     .clicked()
                 {
                     match devices::import_device_json(&json_buf).and_then(|p| apply_imported_device(comp, p)) {
@@ -806,6 +806,7 @@ pub(super) fn semiconductor_custom_section(ui: &mut egui::Ui, id: u32, comp: &mu
                                 format!("Applied '{dev_name}' (switched to Custom).")
                             };
                             ui.ctx().data_mut(|d| d.insert_temp(msg_id, (true, summary)));
+                            close_clicked = true;
                         }
                         Err(err) => {
                             ui.ctx().data_mut(|d| d.insert_temp(msg_id, (false, err)));
@@ -816,7 +817,7 @@ pub(super) fn semiconductor_custom_section(ui: &mut egui::Ui, id: u32, comp: &mu
                     ui.ctx().copy_text(json_buf.clone());
                     ui.ctx().data_mut(|d| d.insert_temp(msg_id, (true, "Copied device JSON to clipboard.".to_string())));
                 }
-                if ui.button("Close").clicked() {
+                if ui.button("Cancel").clicked() {
                     close_clicked = true;
                 }
             });
@@ -853,7 +854,7 @@ pub(super) fn semiconductor_custom_section(ui: &mut egui::Ui, id: u32, comp: &mu
         });
 
         ui.ctx().data_mut(|d| d.insert_temp(buf_id, json_buf));
-        if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open || close_clicked {
             ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
         }
     }
@@ -1476,10 +1477,11 @@ pub(super) fn life_custom_presets_section(ui: &mut egui::Ui, id: u32, comp: &mut
             ui.separator();
 
             // Existing saved presets for the active category
+            let tab = draft.tab;
             let cur_lib = cached_life_presets(false);
             let mut to_delete: Option<String> = None;
             egui::CollapsingHeader::new(RichText::new("Saved presets in library").small().strong())
-                .id_salt(("life_saved_list", id, draft.tab as u8))
+                .id_salt(("life_saved_list", id, tab as u8))
                 .default_open(true)
                 .show(ui, |ui| {
                     let mut count = 0usize;
@@ -1491,7 +1493,14 @@ pub(super) fn life_custom_presets_section(ui: &mut egui::Ui, id: u32, comp: &mut
                                 ui.label(RichText::new(format!("· {desc}")).small().weak());
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icons::tool_button(ui, ic::TRASH, 12.0, "Delete from library").clicked() {
+                                if viewkit::confirm_action(
+                                    ui,
+                                    egui::Id::unique(("life_preset_delete", id, tab as u8, name)),
+                                    Some(ic::TRASH),
+                                    "",
+                                    "Delete preset",
+                                    "Delete from library",
+                                ) {
                                     to_delete = Some(name.to_string());
                                 }
                                 if ui.small_button("Apply").clicked() {
@@ -1794,7 +1803,7 @@ pub(super) fn life_custom_presets_section(ui: &mut egui::Ui, id: u32, comp: &mut
                         }
                     }
                 }
-                if ui.button("Close").clicked() {
+                if ui.button("Done").clicked() {
                     close_clicked = true;
                 }
             });
@@ -1810,7 +1819,7 @@ pub(super) fn life_custom_presets_section(ui: &mut egui::Ui, id: u32, comp: &mut
         });
 
         ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
-        if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open || close_clicked {
             ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
         }
     }
@@ -1870,12 +1879,13 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
             let has_data = !cur.trim().is_empty();
             let lbl = if has_data { format!("{} (set)", slot.button) } else { slot.button.to_string() };
             if ui.button(lbl).on_hover_text(slot.help).clicked() {
+                let start = if cur.trim().is_empty() { slot.template.to_string() } else { cur.clone() };
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(open_id, true);
-                    d.insert_temp(
-                        buf_id,
-                        if cur.trim().is_empty() { slot.template.to_string() } else { cur.clone() },
-                    );
+                    d.insert_temp(buf_id.with("start"), start.clone());
+                    d.insert_temp(buf_id, start);
+                    d.remove_temp::<bool>(buf_id.with("ask"));
+                    d.remove_temp::<String>(buf_id.with("error"));
                 });
             }
         }
@@ -1890,21 +1900,52 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
         }
         let mut open = true;
         let mut close_clicked = false;
+        let mut applied = false;
         let mut buf: String =
             ui.ctx().data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| slot.template.to_string());
         let win_title = format!("{} — {}", slot.title, comp.name);
+        let start: String = ui.ctx().data(|d| d.get_temp(buf_id.with("start"))).unwrap_or_default();
+        let mut asking = ui.ctx().data(|d| d.get_temp::<bool>(buf_id.with("ask"))).unwrap_or(false);
+        // drawn before the window, so that Escape answers the question first
+        if asking {
+            let ask = detach::Confirm {
+                title: "Discard changes?",
+                primary: "Discard",
+                primary_destructive: true,
+                secondary: None,
+                secondary_destructive: false,
+                enter_primary: false,
+            };
+            match detach::confirm(ui.ctx(), ("inline_json_lut_discard", id, slot.key), &ask, |ui| {
+                ui.label("The edited JSON has not been applied to the component.");
+            }) {
+                Some(detach::ConfirmChoice::Primary) => {
+                    ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+                    continue;
+                }
+                Some(_) => asking = false,
+                None => {}
+            }
+        }
+        let mut load_error: Option<String> = ui.ctx().data(|d| d.get_temp(buf_id.with("error")));
         detach::styled_window(ui.ctx(), ("inline_json_lut_win", id, slot.key), &win_title, [520.0, 420.0], &mut open, |ui| {
             ui.label(RichText::new(slot.help).small().weak());
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Load template").clicked() {
                     buf = slot.template.to_string();
+                    load_error = None;
                 }
                 if ui.button("Load JSON file…").clicked()
                     && let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file()
-                    && let Ok(raw) = std::fs::read_to_string(&path)
                 {
-                    buf = raw;
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => {
+                            buf = raw;
+                            load_error = None;
+                        }
+                        Err(e) => load_error = Some(format!("Could not read {}: {e}", path.display())),
+                    }
                 }
                 if ui.button("Clear").clicked() {
                     buf.clear();
@@ -1915,6 +1956,9 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
                 ui.add(egui::TextEdit::multiline(&mut buf).code_editor().desired_rows(11).desired_width(f32::INFINITY));
             });
             ui.add_space(4.0);
+            if let Some(e) = &load_error {
+                viewkit::status_banner(ui, viewkit::Severity::Error, e);
+            }
             let valid = buf.trim().is_empty() || serde_json::from_str::<serde_json::Value>(&buf).is_ok();
             if !valid {
                 if let Err(e) = serde_json::from_str::<serde_json::Value>(&buf) {
@@ -1929,6 +1973,7 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
                 let ink = theme::on_solid(bg);
                 if ui
                     .add_enabled(valid, egui::Button::new(theme::semibold("Apply").color(ink)).fill(bg))
+                    .on_disabled_hover_text("Fix the JSON syntax error first")
                     .clicked()
                 {
                     let compact = if buf.trim().is_empty() {
@@ -1940,15 +1985,32 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
                     };
                     comp.params.insert(slot.key.to_string(), Value::Text(compact));
                     changed = true;
-                    close_clicked = true;
+                    applied = true;
                 }
-                if ui.button("Close").clicked() {
+                if ui.button("Cancel").clicked() {
                     close_clicked = true;
                 }
             });
         });
-        ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
-        if !open || close_clicked || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        // closing with edits that were not applied asks first
+        if !applied && (!open || close_clicked) && buf != start {
+            asking = true;
+            open = true;
+            close_clicked = false;
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(buf_id, buf);
+            d.insert_temp(buf_id.with("ask"), asking);
+            match load_error {
+                Some(e) => {
+                    d.insert_temp(buf_id.with("error"), e);
+                }
+                None => {
+                    d.remove_temp::<String>(buf_id.with("error"));
+                }
+            }
+        });
+        if applied || !open || close_clicked {
             ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
         }
     }

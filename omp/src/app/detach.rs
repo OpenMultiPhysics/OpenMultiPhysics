@@ -206,6 +206,92 @@ pub fn native_window_custom_titlebar(
     }
 }
 
+fn blocker_id() -> egui::Id {
+    egui::Id::unique("omp_blocking_surface_frame")
+}
+
+/// Records that a sheet or modal is on screen this frame.
+fn mark_blocking(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(blocker_id(), frame));
+}
+
+/// True if a sheet or modal was drawn in this or the previous frame: keys meant for what lies behind
+/// it (delete, undo of the map, playback) must not act then.
+pub fn blocks_shortcuts(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(blocker_id())).is_some_and(|at| at + 1 >= frame)
+}
+
+/// Whether a text field had focus, in the last two frames that asked.
+#[derive(Clone, Copy, Default)]
+struct TextFocus {
+    frame: u64,
+    now: bool,
+    before: bool,
+}
+
+fn text_focus_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("omp_text_focus", ctx.viewport_id()))
+}
+
+/// Whether a text field had focus when this frame began. Escape drops the focus before any widget
+/// runs, so this is remembered from the previous frame ([`note_text_focus`]).
+fn text_focus_at_frame_start(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let id = text_focus_id(ctx);
+    let f = ctx.data(|d| d.get_temp::<TextFocus>(id)).unwrap_or_default();
+    if f.frame == frame {
+        f.before
+    } else {
+        f.frame + 1 == frame && f.now
+    }
+}
+
+/// Remembers the text focus of this frame; call after a surface drew its contents.
+fn note_text_focus(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let before = text_focus_at_frame_start(ctx);
+    let now = ctx.text_edit_focused();
+    let id = text_focus_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, TextFocus { frame, now, before }));
+}
+
+fn escape_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// Takes the Escape key press for a surface that wants to close on it: false when there is none, or
+/// when it only left a text field (the next press then closes).
+fn take_escape(ctx: &egui::Context, popup_was_open: bool) -> bool {
+    if !escape_pressed(ctx) || popup_was_open {
+        return false;
+    }
+    let pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    pressed && !text_focus_at_frame_start(ctx) && !ctx.text_edit_focused()
+}
+
+fn floating_ids() -> egui::Id {
+    egui::Id::unique("omp_floating_windows")
+}
+
+/// Whether `layer` is the frontmost of the [`styled_window`]s on screen.
+fn is_topmost_window(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    let open: Vec<(egui::LayerId, u64)> = ctx.data(|d| d.get_temp(floating_ids())).unwrap_or_default();
+    ctx.memory(|m| m.layer_ids().filter(|l| open.iter().any(|(o, at)| o == l && at + 1 >= frame)).last())
+        == Some(layer)
+}
+
+fn note_window(ctx: &egui::Context, layer: egui::LayerId) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let open = d.get_temp_mut_or_default::<Vec<(egui::LayerId, u64)>>(floating_ids());
+        open.retain(|(l, at)| *l != layer && at + 1 >= frame);
+        open.push((layer, frame));
+    });
+}
+
 /// Result returned by [`modal_sheet`] for the current frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SheetAction {
@@ -226,6 +312,8 @@ pub fn modal_sheet(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> SheetAction {
     let mut act = SheetAction::default();
+    mark_blocking(ctx);
+    let popup_was_open = egui::Popup::is_any_open(ctx);
     let dark = ctx.global_style().visuals.dark_mode;
     let cr = ctx.content_rect();
 
@@ -247,70 +335,104 @@ pub fn modal_sheet(
     let sheet_w = size[0].min(max_w);
     let sheet_h = size[1].min(max_h);
     let pos = pos2(cr.center().x - sheet_w * 0.5, cr.center().y - sheet_h * 0.5);
+    let sheet_rect = Rect::from_min_size(pos, vec2(sheet_w, sheet_h));
+    let header_h = 38.0;
+    let header_rect = Rect::from_min_size(sheet_rect.min, vec2(sheet_w, header_h));
+    let body_rect = Rect::from_min_max(
+        pos2(sheet_rect.left() + 1.0, header_rect.bottom() + 1.0),
+        pos2(sheet_rect.right() - 1.0, sheet_rect.bottom() - 1.0),
+    );
 
     egui::Area::new(egui::Id::unique(("sheet_body", id)))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .constrain(true)
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(theme::panel_fill(dark))
-                .stroke(Stroke::new(1.0, theme::border_default(dark)))
-                .corner_radius(theme::r_lg())
-                .shadow(theme::shadow_sheet(dark))
-                .show(ui, |ui| {
-                    ui.set_min_size(vec2(sheet_w, sheet_h));
-                    ui.set_max_size(vec2(sheet_w, sheet_h));
-                    // Sheet header bar
-                    egui::Frame::new()
-                        .fill(theme::panel_alt_fill(dark))
-                        .corner_radius(egui::CornerRadius { nw: theme::r_lg(), ne: theme::r_lg(), sw: 0, se: 0 })
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(sheet_w - 24.0);
-                            ui.horizontal(|ui| {
-                                ui.label(theme::semibold(title).size(13.5).color(theme::ink_primary(dark)));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(icons::atom_sized(icons::ui::CLOSE, 13.0))
-                                                .frame_when_inactive(false),
-                                        )
-                                        .on_hover_text("Close sheet (Esc)")
-                                        .clicked()
-                                    {
-                                        act.closed = true;
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new((
-                                                icons::atom_sized(icons::ui::POP_OUT, 13.0),
-                                                egui::RichText::new("Pop out").size(12.0),
-                                            ))
-                                            .frame_when_inactive(false),
-                                        )
-                                        .on_hover_text("Open in a separate window")
-                                        .clicked()
-                                    {
-                                        act.popped_out = true;
-                                    }
-                                });
-                            });
-                        });
-                    let sep = ui.available_rect_before_wrap();
-                    ui.painter().hline(sep.x_range(), sep.top(), Stroke::new(1.0, theme::border_subtle(dark)));
-                    egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
-                        let body_h = (sheet_h - 46.0).max(160.0);
-                        ui.set_min_size(vec2(sheet_w - 20.0, body_h));
-                        ui.set_max_size(vec2(sheet_w - 20.0, body_h));
-                        add_contents(ui);
-                    });
-                });
+            // Allocate exact sheet bounds so wide inner widgets can never push the sheet past the header bar.
+            let (outer, _) = ui.allocate_exact_size(vec2(sheet_w, sheet_h), Sense::hover());
+            let radius = theme::r_lg();
+            ui.painter().add(theme::shadow_sheet(dark).as_shape(outer, egui::CornerRadius::same(radius)));
+            ui.painter().rect(
+                outer,
+                egui::CornerRadius::same(radius),
+                theme::panel_fill(dark),
+                Stroke::new(1.0, theme::border_default(dark)),
+                StrokeKind::Inside,
+            );
+
+            // Sheet header bar (flush with outer top/left/right)
+            let hdr = Rect::from_min_size(outer.min, vec2(outer.width(), header_h));
+            ui.painter().rect_filled(
+                hdr.shrink2(vec2(1.0, 0.0)),
+                egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
+                theme::panel_alt_fill(dark),
+            );
+            ui.painter().hline(
+                (outer.left() + 1.0)..=(outer.right() - 1.0),
+                hdr.bottom(),
+                Stroke::new(1.0, theme::border_subtle(dark)),
+            );
+
+            let hdr_inner = hdr.shrink2(vec2(14.0, 6.0));
+            let mut hdr_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(hdr_inner)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            hdr_ui.set_clip_rect(hdr_inner);
+            hdr_ui.label(theme::semibold(title).size(13.5).color(theme::ink_primary(dark)));
+            hdr_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(icons::atom_sized(icons::ui::CLOSE, 13.0))
+                            .frame_when_inactive(false),
+                    )
+                    .on_hover_text("Close sheet (Esc)")
+                    .clicked()
+                {
+                    act.closed = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new((
+                            icons::atom_sized(icons::ui::POP_OUT, 13.0),
+                            egui::RichText::new("Pop out").size(12.0),
+                        ))
+                        .frame_when_inactive(false),
+                    )
+                    .on_hover_text("Open in a separate window")
+                    .clicked()
+                {
+                    act.popped_out = true;
+                }
+            });
+
+            // Clipped sheet body container
+            let _ = body_rect;
+            let body = Rect::from_min_max(
+                pos2(outer.left() + 1.0, hdr.bottom() + 1.0),
+                pos2(outer.right() - 1.0, outer.bottom() - 1.0),
+            );
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(body)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            body_ui.set_clip_rect(body);
+            egui::Frame::new().inner_margin(Margin::same(10)).show(&mut body_ui, |ui| {
+                let inner_w = (body.width() - 20.0).max(160.0);
+                let inner_h = (body.height() - 20.0).max(120.0);
+                ui.set_min_size(vec2(inner_w, inner_h));
+                ui.set_max_size(vec2(inner_w, inner_h));
+                add_contents(ui);
+            });
         });
 
-    if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // a modal above the sheet takes Escape itself
+    if ctx.memory(|m| m.top_modal_layer()).is_none() && take_escape(ctx, popup_was_open) {
         act.closed = true;
     }
+    note_text_focus(ctx);
     act
 }
 
@@ -338,6 +460,7 @@ pub fn styled_window(
         (cr.center().y - clamped.y * 0.5).max(cr.top() + 44.0),
     );
     let mut keep_open = true;
+    let popup_was_open = egui::Popup::is_any_open(ctx);
     let frame = egui::Frame::new()
         .fill(theme::panel_fill(dark))
         .stroke(Stroke::new(1.0, theme::border_default(dark)))
@@ -399,6 +522,17 @@ pub fn styled_window(
             ctx.memory_mut(|m| m.areas_mut().set_state(egui::LayerId::new(egui::Order::Middle, wid), st));
         }
     }
+    let layer = egui::LayerId::new(egui::Order::Middle, wid);
+    note_window(ctx, layer);
+    // only the frontmost window closes, and not while a sheet or modal is above it
+    if escape_pressed(ctx)
+        && !blocks_shortcuts(ctx)
+        && is_topmost_window(ctx, layer)
+        && take_escape(ctx, popup_was_open)
+    {
+        keep_open = false;
+    }
+    note_text_focus(ctx);
     if !keep_open {
         *open = false;
     }
@@ -416,6 +550,7 @@ pub fn styled_modal(
 ) -> bool {
     let dark = ctx.global_style().visuals.dark_mode;
     let mut closed = false;
+    mark_blocking(ctx);
     let frame = egui::Frame::new()
         .fill(theme::panel_fill(dark))
         .stroke(Stroke::new(1.0, theme::border_default(dark)))
@@ -458,4 +593,72 @@ pub fn styled_modal(
             });
         });
     closed
+}
+
+/// The user's answer to a [`confirm`] dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmChoice {
+    Primary,
+    Secondary,
+    Cancel,
+}
+
+/// Texts and behaviour of a [`confirm`] dialog.
+pub struct Confirm<'a> {
+    pub title: &'a str,
+    pub primary: &'a str,
+    pub primary_destructive: bool,
+    pub secondary: Option<&'a str>,
+    pub secondary_destructive: bool,
+    /// Enter chooses the primary button
+    pub enter_primary: bool,
+}
+
+/// Modal question with "Cancel" at the left, an optional second choice and the primary button at the
+/// right. Escape and the close button cancel. None while unanswered.
+pub fn confirm(
+    ctx: &egui::Context,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    c: &Confirm<'_>,
+    body: impl FnOnce(&mut egui::Ui),
+) -> Option<ConfirmChoice> {
+    let popup_was_open = egui::Popup::is_any_open(ctx);
+    let mut choice = None;
+    let closed = styled_modal(ctx, id_salt, c.title, 440.0, |ui| {
+        body(ui);
+        ui.add_space(theme::SP_MD);
+        let dark = ui.visuals().dark_mode;
+        let size = vec2(88.0, theme::ctl_h() + 4.0);
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() {
+                choice = Some(ConfirmChoice::Cancel);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let fill = if c.primary_destructive { theme::error(dark) } else { theme::solid_accent_bg(dark) };
+                let text = egui::RichText::new(c.primary).color(theme::on_solid(fill));
+                if ui.add(egui::Button::new(text).fill(fill).min_size(size)).clicked() {
+                    choice = Some(ConfirmChoice::Primary);
+                }
+                if let Some(label) = c.secondary {
+                    let mut text = egui::RichText::new(label);
+                    if c.secondary_destructive {
+                        text = text.color(theme::error(dark));
+                    }
+                    if ui.add(egui::Button::new(text).min_size(size)).clicked() {
+                        choice = Some(ConfirmChoice::Secondary);
+                    }
+                }
+            });
+        });
+    });
+    if choice.is_none() && c.enter_primary && !popup_was_open {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            choice = Some(ConfirmChoice::Primary);
+        }
+    }
+    if choice.is_none() && (closed || take_escape(ctx, popup_was_open)) {
+        choice = Some(ConfirmChoice::Cancel);
+    }
+    note_text_focus(ctx);
+    choice
 }

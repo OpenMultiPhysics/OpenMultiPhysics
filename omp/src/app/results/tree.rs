@@ -175,7 +175,11 @@ impl ResultsView {
                 self.audio.tree(ui, results, c);
             }
             RTab::Plots if self.plot_mode == PlotMode::Contour2d => self.contour_tree(ui, results),
-            _ => self.channel_tree(ui, results),
+            _ => {
+                let before = self.selected.clone();
+                self.channel_tree(ui, results);
+                self.record_selection(&before);
+            }
         }
     }
 
@@ -198,7 +202,7 @@ impl ResultsView {
             ui.horizontal(|ui| {
                 let sev = if ok { viewkit::Severity::Success } else { viewkit::Severity::Error };
                 viewkit::status_banner(ui, sev, &msg);
-                if ui.small_button("×").clicked() {
+                if viewkit::row_action(ui, crate::app::icons::ui::CLOSE, "Dismiss").clicked() {
                     sp.export_status = None;
                 }
             });
@@ -224,7 +228,7 @@ impl ResultsView {
 
         egui::ScrollArea::vertical().id_salt("struct_post_win_scroll").auto_shrink([false, false]).show(ui, |ui| {
             // 1. ASME Sec. VIII Div. 2 Stress Linearization
-            egui::CollapsingHeader::new(RichText::new("ASME Sec. VIII Div. 2 Stress Linearization").strong())
+            egui::CollapsingHeader::new(RichText::new("ASME Sec. VIII Div. 2 stress linearization").strong())
                 .id_salt("g1_asme_scl")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -465,7 +469,7 @@ impl ResultsView {
                 if sp.comb_factors.len() != results.len() {
                     sp.comb_factors = vec![1.0; results.len()];
                 }
-                egui::CollapsingHeader::new(RichText::new("Load Combination").strong())
+                egui::CollapsingHeader::new(RichText::new("Load combination").strong())
                     .id_salt("g1_load_comb")
                     .default_open(results.len() >= 2)
                     .show(ui, |ui| {
@@ -473,8 +477,8 @@ impl ResultsView {
                             CombinationRule::Linear => "Linear (Σ α·v)",
                             CombinationRule::Srss => "SRSS (√Σ (α·v)²)",
                             CombinationRule::Abs => "Abs (Σ |α·v|)",
-                            CombinationRule::Min => "Min Envelope",
-                            CombinationRule::Max => "Max Envelope",
+                            CombinationRule::Min => "Min envelope",
+                            CombinationRule::Max => "Max envelope",
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Rule");
@@ -492,7 +496,7 @@ impl ResultsView {
                                         ui.selectable_value(&mut sp.comb_rule, r, rule_name(r));
                                     }
                                 });
-                            if ui.button("Combine Load Cases").clicked() {
+                            if ui.button("Combine load cases").clicked() {
                                 let weighted: Vec<(f64, &CaseResult)> = results
                                     .iter()
                                     .enumerate()
@@ -695,25 +699,41 @@ impl ResultsView {
             .map(|(comp, name, _)| (comp.to_string(), name.to_string()))
             .collect();
         let was_non_empty = !self.selected.is_empty();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Quantities").strong());
-            if ui
-                .small_button("Select All Matching")
-                .on_hover_text("Show every quantity matching the current filter")
-                .clicked()
-            {
-                self.selected.extend(matching_keys.iter().cloned());
-                self.user_cleared_selected = false;
-            }
-            if ui.small_button("Key").on_hover_text("Select key varying primary channels across distinct units").clicked() {
-                self.selected.clear();
-                self.user_cleared_selected = false;
-                self.auto_select_channels(results);
-            }
-            if ui.small_button("Clear").on_hover_text("Hide every quantity").clicked() {
-                self.selected.clear();
-                self.user_cleared_selected = true;
-            }
+        ui.horizontal(|ui| {
+            ui.label(crate::app::theme::semibold("Quantities"));
+            ui.label(RichText::new(n_all_ch.to_string()).small().weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let more = egui::Button::new(icons::atom_sized(ui::MORE, 13.0))
+                    .frame_when_inactive(false)
+                    .min_size(egui::vec2(20.0, 18.0));
+                egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
+                    if ui
+                        .button("Select all matching")
+                        .on_hover_text("Show every quantity matching the current filter")
+                        .clicked()
+                    {
+                        self.selected.extend(matching_keys.iter().cloned());
+                        self.user_cleared_selected = false;
+                        ui.close();
+                    }
+                    if ui
+                        .button("Key quantities")
+                        .on_hover_text("Select key varying primary channels across distinct units")
+                        .clicked()
+                    {
+                        self.selected.clear();
+                        self.user_cleared_selected = false;
+                        self.auto_select_channels(results);
+                        ui.close();
+                    }
+                });
+                if !self.selected.is_empty()
+                    && ui.small_button("Clear").on_hover_text("Uncheck every plotted quantity").clicked()
+                {
+                    self.selected.clear();
+                    self.user_cleared_selected = true;
+                }
+            });
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Group by").weak());
@@ -763,6 +783,7 @@ impl ResultsView {
         };
         ui.label(RichText::new(ch_count_label).small().weak());
         let by_type = self.by_type;
+        let shared = self.shared.clone();
         let render_group = |ui: &mut egui::Ui,
                             selected: &mut BTreeSet<(String, String)>,
                             id_tag: &'static str,
@@ -806,13 +827,22 @@ impl ResultsView {
                     let key = (comp.to_string(), name.to_string());
                     let mut on = selected.contains(&key);
                     let label = if by_type { format!("{comp}: {name} [{unit}]") } else { format!("{name} [{unit}]") };
-                    if ui.checkbox(&mut on, label).changed() {
-                        if on {
-                            selected.insert(key);
-                        } else {
-                            selected.remove(&key);
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut on, label).changed() {
+                            if on {
+                                selected.insert(key.clone());
+                            } else {
+                                selected.remove(&key);
+                            }
                         }
-                    }
+                        if on {
+                            // the color of its trace
+                            let slot = shared.borrow_mut().slot(&key);
+                            let color = viewkit::pal_for(slot, ui.visuals().dark_mode);
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 4.0), egui::Sense::hover());
+                            ui.painter().rect_filled(r, 2.0, color);
+                        }
+                    });
                 }
             });
         };
@@ -904,7 +934,7 @@ impl ResultsView {
         let hit_snap = |a: &(&str, &str, &str)| matches_filter(&f_snap, &[a.0, a.1, a.2]);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Spectra").strong());
-            if ui.small_button("All Matching").on_hover_text("Select every spectrum matching the filter").clicked() {
+            if ui.small_button("All matching").on_hover_text("Select every spectrum matching the filter").clicked() {
                 self.spec_sel.extend(all.iter().filter(|a| hit_snap(a)).map(|a| (a.0.to_string(), a.1.to_string())));
             }
             if ui.small_button("Clear").clicked() {
@@ -1933,36 +1963,6 @@ impl ResultsView {
             viewkit::card(ui, "Sensors", None, |ui| self.sensor_mut().anim_controls(ui, r));
             ui.add_space(card_gap);
         }
-
-        // Render card: offline image and video export (the render mode itself is set in the
-        // viewport toolbar, as in the model 3D view)
-        viewkit::card(ui, "Render", None, |ui| {
-            if !crate::app::view3d_gpu::available() {
-                ui.label(
-                    RichText::new("Software rasterizer active (GPU ray tracing unavailable on this device).")
-                        .size(crate::app::theme::FONT_MIN)
-                        .color(crate::app::theme::ink_muted(dark)),
-                );
-                ui.add_space(6.0);
-            }
-            let bg = crate::app::theme::solid_accent_bg(dark);
-            let ink = crate::app::theme::on_solid(bg);
-            if ui
-                .add(
-                    egui::Button::new((
-                        icons::atom_colored(ui::VIDEO, 14.0, ink),
-                        crate::app::theme::semibold("Render image / video…").size(12.0).color(ink),
-                    ))
-                    .fill(bg)
-                    .corner_radius(crate::app::theme::r_sm())
-                    .min_size(egui::vec2(ui.available_width(), crate::app::theme::ctl_h() + 2.0)),
-                )
-                .on_hover_text("Open offline high-quality image and video renderer")
-                .clicked()
-            {
-                self.render_export.open();
-            }
-        });
     }
 
     /// Sidebar single-select Z quantity / metric picker shown when `RTab::Plots` is in 2D Contour mode.

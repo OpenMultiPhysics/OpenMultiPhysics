@@ -6,8 +6,8 @@
 //! leaves the camera alone and this module drives it, using the bindings of the embedded CAD viewport:
 //!
 //! * middle drag: orbit, Shift + middle drag: pan, Ctrl + middle drag: zoom, middle double-click: fit;
-//! * left drag on empty space: orbit (Shift: pan), right drag: pan (unless a pick / sketch tool runs);
-//! * wheel / pinch: zoom toward the point under the cursor;
+//! * left drag on empty space: orbit (Shift: pan; a brush or box tool takes it), right drag: pan;
+//! * wheel / pinch: zoom toward the point under the cursor; F or a free left double-click: fit;
 //! * a tri-axis orientation gizmo (X / Y / Z arms with clickable ±X / ±Y / ±Z handles that snap the
 //!   view to that axis, drag on it to orbit, Home chip);
 //! * a small view bar: Fit all, Zoom to selection, standard views, Persp / Ortho.
@@ -63,6 +63,8 @@ pub struct NavState {
     pub bar_left_inset: f32,
     /// Actual rendered screen rect of the top-left view bar on the previous frame (avoids dead-zone padding).
     last_bar_rect: Option<Rect>,
+    /// Set by the host while left clicks pick or edit something, so a left double-click is not "Fit".
+    pub left_is_pick: bool,
 }
 
 impl NavState {
@@ -349,7 +351,7 @@ pub fn begin(
     let live_ui = v.live_ui_rect(rect);
     let lay = overlay_layout(rect, live_ui, st.bar_left_inset, st.last_bar_rect);
 
-    let (hover, interact_pos, pressed, down, delta, mods, decided, mid_dbl, scroll, pinch) = ui.input(|i| {
+    let (hover, interact_pos, pressed, down, delta, mods, decided, mid_dbl, left_dbl, scroll, pinch) = ui.input(|i| {
         let p = &i.pointer;
         let pressed = [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle]
             .into_iter()
@@ -364,6 +366,7 @@ pub fn begin(
             i.modifiers,
             p.is_decidedly_dragging(),
             p.button_double_clicked(PointerButton::Middle),
+            p.button_double_clicked(PointerButton::Primary),
             i.smooth_scroll_delta.y,
             i.zoom_delta(),
         )
@@ -441,7 +444,6 @@ pub fn begin(
                 PointerButton::Middle if ctrl => 'z',
                 PointerButton::Middle if shift => 'p',
                 PointerButton::Middle => 'o',
-                PointerButton::Secondary if tool_active && !shift => 'o',
                 PointerButton::Secondary => 'p',
                 PointerButton::Primary if tool_active => ' ',
                 PointerButton::Primary if shift => 'p',
@@ -479,7 +481,8 @@ pub fn begin(
             zoom_at(v, rect, p, k, min_dist, max_dist);
             moved = true;
         }
-        if mid_dbl && let Some(b) = bounds {
+        let dbl = mid_dbl || (left_dbl && !tool_active && !st.left_is_pick);
+        if (dbl || fit_key(ui)) && let Some(b) = bounds {
             fit(v, b);
             moved = true;
         }
@@ -495,15 +498,21 @@ pub fn begin(
     moved
 }
 
+/// The "F" key fits the view under the pointer unless a text field has the keyboard.
+pub fn fit_key(ui: &egui::Ui) -> bool {
+    !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F))
+}
+
 /// Orientation gizmo and view bar over the viewport (call after `View3D::show`); applies their clicks.
-/// `selection`: bounds of the selected entity for Zoom to selection.
+/// `selection`: bounds of the picked entity for Zoom to selection, computed when clicked; `None` while
+/// nothing is picked.
 pub fn finish(
     ui: &mut egui::Ui,
     v: &mut View3D,
     st: &mut NavState,
     rect: Rect,
     bounds: Option<Bounds>,
-    selection: Option<Bounds>,
+    selection: Option<&dyn Fn() -> Option<Bounds>>,
 ) -> bool {
     let mut moved = false;
     let dark = ui.visuals().dark_mode;
@@ -530,7 +539,7 @@ pub fn finish(
         .show(&mut bar_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if ui.add(crate::app::viewkit::mini_button("Fit")).on_hover_text("Fit all (middle double-click)").clicked()
+                if ui.add(crate::app::viewkit::mini_button("Fit")).on_hover_text("Fit all (F or double-click)").clicked()
                     && let Some(b) = bounds
                 {
                     fit(v, b);
@@ -538,11 +547,14 @@ pub fn finish(
                 }
                 if ui
                     .add_enabled(selection.is_some(), crate::app::viewkit::mini_button("Zoom to selection"))
-                    .on_hover_text("Zoom to the selected body / feature")
+                    .on_hover_text("Zoom to the picked face, body or interface")
+                    .on_disabled_hover_text("Pick a face, body or interface first")
                     .clicked()
-                    && let Some(b) = selection
+                    && let Some(b) = selection.and_then(|bounds_of| bounds_of())
                 {
                     fit(v, b);
+                    // stay on the selection: an unmoved view goes back to the orbit center of the model
+                    v.user_panned = true;
                     moved = true;
                 }
             });
@@ -772,7 +784,15 @@ fn draw_axis_gizmo(
     moved
 }
 
-/// Bounds of one body's vertices (metres), for Zoom to selection.
+/// Bounds of the listed faces of a preview mesh, for Zoom to selection.
+pub fn face_bounds(mesh: &omp::geom::PreviewMesh, faces: &[u32]) -> Option<Bounds> {
+    let tris = mesh.tris.iter().zip(&mesh.face_ids).filter(|(_, f)| faces.contains(f));
+    let verts: Vec<[f64; 3]> =
+        tris.flat_map(|(t, _)| t.iter().filter_map(|&i| mesh.verts.get(i as usize).copied())).collect();
+    verts_bounds(&verts)
+}
+
+/// Bounds of a set of vertices (metres), for Zoom to selection.
 pub fn verts_bounds(verts: &[[f64; 3]]) -> Option<Bounds> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];

@@ -275,7 +275,8 @@ fn node_qsel_qtys(r: &CaseResult, v: &VehicleViz, c: &Cache, node: Node) -> Vec<
                 || ch.ends_with(" tire force Fz")
                 || ch.ends_with(" tire force Fx")
                 || ch.ends_with(" tire force Fy");
-            let mut q = Qty::new(ch, label, unit).near_zero(nz);
+            let mut q = Qty::new(ch.clone(), label, unit).near_zero(nz);
+            q.channel = c.idx.get(&ch).and_then(|i| r.channels.get(*i)).map(|m| (m.comp.clone(), m.name.clone()));
             if is_primary {
                 q = q.primary();
             }
@@ -349,16 +350,8 @@ fn node_qtys(v: &VehicleViz, c: &Cache, node: Node) -> Vec<(String, String)> {
 }
 
 impl VehicleView {
-    pub fn refit(&mut self) {
-        self.cache = None;
-        self.sel = None;
-        self.qs.reset();
-        self.defaulted_veh.clear();
-        self.cam.fitted = false;
-    }
-
-    #[allow(dead_code)]
-    pub fn refit_view(&mut self) {
+    /// Refits the plan-view camera; the selection and the checked quantities stay.
+    pub fn reset_views(&mut self) {
         self.cam.fitted = false;
     }
 
@@ -379,12 +372,12 @@ impl VehicleView {
                 if let Some(ch_sub) = SUBSYSTEMS.iter().position(|s| *s == "Chassis")
                     && c.idx.contains_key("speed")
                 {
-                    self.qs.set(node_ci(self.veh, Node::Sub(ch_sub)), "speed", true);
+                    self.qs.set_default(node_ci(self.veh, Node::Sub(ch_sub)), "speed");
                 }
                 for (wi, w) in v.wheels.iter().enumerate() {
                     let fz_ch = format!("{} tire force Fz", w.label);
                     if c.idx.contains_key(&fz_ch) {
-                        self.qs.set(node_ci(self.veh, Node::Wheel(wi)), &fz_ch, true);
+                        self.qs.set_default(node_ci(self.veh, Node::Wheel(wi)), &fz_ch);
                     }
                 }
                 if v.tracked
@@ -392,7 +385,7 @@ impl VehicleView {
                 {
                     for n in ["sprocket torque L", "sprocket torque R"] {
                         if c.idx.contains_key(n) {
-                            self.qs.set(node_ci(self.veh, Node::Sub(tr_sub)), n, true);
+                            self.qs.set_default(node_ci(self.veh, Node::Sub(tr_sub)), n);
                         }
                     }
                 }
@@ -517,7 +510,7 @@ impl VehicleView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         if !has_data(r) {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 icons::ui::VEHICLE,
                 "No vehicle results",
@@ -565,25 +558,27 @@ impl VehicleView {
             })
             .collect();
 
+        let timed = r.kind != StudyKind::Static;
+        let now = |a: &'static str, b: &'static str| if timed { a } else { b };
         let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![{
             let spd_s = val("speed").map(|s| viewkit::fmt_live(u_spd.v(s), 0.0)).unwrap_or_else(|| "–".into());
-            let item = viewkit::KpiItem::new("Speed", spd_s, &u_spd.shown);
+            let item = viewkit::KpiItem::new(now("Speed now", "Speed"), spd_s, &u_spd.shown);
             if !gear_note.is_empty() { item.with_note(&gear_note, None) } else { item }
         }];
         if let Some(a_lat) = val("lateral acceleration") {
-            let item = viewkit::KpiItem::new("Lateral acceleration", viewkit::fmt_live(u_alat.v(a_lat), 10.0), &u_alat.shown);
+            let item = viewkit::KpiItem::new(now("Lateral acceleration now", "Lateral acceleration"), viewkit::fmt_live(u_alat.v(a_lat), 10.0), &u_alat.shown);
             kpis.push(if !along_note.is_empty() { item.with_note(&along_note, None) } else { item });
         }
         if let Some(yr) = val("yaw rate") {
-            kpis.push(viewkit::KpiItem::new("Yaw rate", viewkit::fmt_live(u_yawr.v(yr), 1.0), &u_yawr.shown));
+            kpis.push(viewkit::KpiItem::new(now("Yaw rate now", "Yaw rate"), viewkit::fmt_live(u_yawr.v(yr), 1.0), &u_yawr.shown));
         }
         if let Some(rl) = val("roll") {
-            kpis.push(viewkit::KpiItem::new("Roll", viewkit::fmt_live(u_roll.v(rl), 1.0), &u_roll.shown));
+            kpis.push(viewkit::KpiItem::new(now("Roll now", "Roll"), viewkit::fmt_live(u_roll.v(rl), 1.0), &u_roll.shown));
         }
         if let Some(sl) = val("sideslip angle") {
-            kpis.push(viewkit::KpiItem::new("Sideslip", viewkit::fmt_live(u_slip.v(sl), 1.0), &u_slip.shown));
+            kpis.push(viewkit::KpiItem::new(now("Sideslip now", "Sideslip"), viewkit::fmt_live(u_slip.v(sl), 1.0), &u_slip.shown));
         } else if let Some(d) = val("distance travelled") {
-            kpis.push(viewkit::KpiItem::new("Distance", viewkit::fmt_live(u_dist.v(d), 0.0), &u_dist.shown));
+            kpis.push(viewkit::KpiItem::new(now("Distance now", "Distance"), viewkit::fmt_live(u_dist.v(d), 0.0), &u_dist.shown));
         }
         if kpis.len() < 5 {
             for (lbl, val_s, unit_s) in &extra_kpi_disp {
@@ -618,20 +613,18 @@ impl VehicleView {
                     Some(&sub_title),
                     this,
                     |ui, this| {
-                        if ui.small_button("Fit").on_hover_text("Fit plan view (or double-click)").clicked() {
+                        if viewkit::fit_button(ui).on_hover_text("Fit the plan view (or double-click)").clicked() {
                             this.cam.fitted = false;
                         }
-                        ui.checkbox(&mut this.path, "Path");
+                        viewkit::toggle_chip(ui, &mut this.path, "Path", "Driven path inset");
                         if has_wheels {
-                            ui.checkbox(&mut this.gauges, "Gauges");
-                            ui.checkbox(&mut this.loads, "Loads");
-                            ui.checkbox(&mut this.forces, "Forces");
+                            viewkit::toggle_chip(ui, &mut this.gauges, "Gauges", "Suspension travel gauges at the wheels");
+                            viewkit::toggle_chip(ui, &mut this.loads, "Loads", "Vertical tire loads");
+                            viewkit::toggle_chip(ui, &mut this.forces, "Forces", "Tire forces at the contact patches");
                         }
-                        ui.checkbox(&mut this.panel, "Plots")
-                            .on_hover_text("Plots of the checked quantities next to the plan view");
+                        viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Plots of the checked quantities next to the plan view");
                         if c.has_friction_circle {
-                            ui.checkbox(&mut this.friction_circle, "Friction circle")
-                                .on_hover_text("Lateral vs longitudinal tire force envelope (Fx vs Fy) next to the plan view");
+                            viewkit::toggle_chip(ui, &mut this.friction_circle, "Friction circle", "Lateral vs longitudinal tire force envelope (Fx vs Fy) next to the plan view");
                         }
                         if r.vehicles.len() > 1 {
                             egui::ComboBox::from_id_salt("veh_hdr_sel")
@@ -981,8 +974,18 @@ impl VehicleView {
 
                 if this.panel {
                     let title = if single { "Vehicle state values" } else { "Wheel loads and telemetry" };
-                    viewkit::chart_card_with(ui, title, None, &mut this.qs, |ui, qs| qs.plot_controls(ui, sel_name.as_deref()), |ui, _| {
-                        if single {
+                    let (sel, veh) = (this.sel, this.veh);
+                    viewkit::chart_card_with(ui, title, None, &mut this.qs, |ui, qs| qs.plot_controls(ui, sel_name.as_deref()), |ui, qs| {
+                        if items.is_empty() {
+                            super::mech_view::no_quantities_state(ui, qs, || {
+                                let chassis = SUBSYSTEMS.iter().position(|s| *s == "Chassis").map(Node::Sub);
+                                sel.into_iter()
+                                    .chain(chassis)
+                                    .chain((0..v.wheels.len()).map(Node::Wheel))
+                                    .map(|n| (node_ci(veh, n), node_qsel_qtys(r, &v, &c, n)))
+                                    .collect()
+                            });
+                        } else if single {
                             let rows: Vec<StatRow> = items
                                 .iter()
                                 .enumerate()
@@ -996,7 +999,7 @@ impl VehicleView {
                                 })
                                 .collect();
                             let cols: &[&str] =
-                                if r.kind == StudyKind::Static { &["initial", "equilibrium"] } else { &["value"] };
+                                if r.kind == StudyKind::Static { &["Initial", "Equilibrium"] } else { &["value"] };
                             viewkit::static_panel(ui, "veh_static", cols, &rows, tr_h);
                         } else {
                             let time = r.time_cow();
@@ -1033,7 +1036,29 @@ impl VehicleView {
                     if this.panel {
                         ui.add_space(10.0);
                     }
-                    viewkit::chart_card(ui, "Tire friction circle", Some(&u_f_fc.shown), |_| {}, |ui| {
+                    let title = "Tire friction circle";
+                    let menu = |ui: &mut egui::Ui| {
+                        viewkit::chart_menu(ui, title, ("lateral Fy", &u_f_fc.shown), || {
+                            v.wheels
+                                .iter()
+                                .filter_map(|wh| {
+                                    let (ix, iy) = (
+                                        c.idx.get(&format!("{} tire force Fx", wh.label))?,
+                                        c.idx.get(&format!("{} tire force Fy", wh.label))?,
+                                    );
+                                    let (fx, fy) = (r.channel_cow(*ix), r.channel_cow(*iy));
+                                    Some(viewkit::ChartSeries {
+                                        name: format!("{} longitudinal Fx", wh.label),
+                                        unit: u_f_fc.shown.clone(),
+                                        pts: std::sync::Arc::new(
+                                            fx.iter().zip(fy.iter()).map(|(x, y)| [u_f_fc.v(*y), u_f_fc.v(*x)]).collect(),
+                                        ),
+                                    })
+                                })
+                                .collect()
+                        });
+                    };
+                    viewkit::chart_card(ui, title, Some(&u_f_fc.shown), menu, |ui| {
                         let inner_w = ui.available_width().max(180.0);
                         draw_friction_circle(ui, case, this.veh, inner_w, fc_h, r, &c, &v, this.sel, k, dark);
                     });
@@ -1177,7 +1202,7 @@ impl VehicleView {
 
                                 if let Some(st) = val("steering input") {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("steering").small().weak());
+                                        ui.label(RichText::new("Steering").small().weak());
                                         let (r_dial, p_dial) = ui.allocate_painter(Vec2::splat(38.0), Sense::hover());
                                         let cpos = r_dial.rect.center();
                                         let rad = 16.0;
@@ -1303,12 +1328,8 @@ fn draw_friction_circle(
 
 /// Fill color of a wheel by its vertical load (0: no load, 1: the largest load of the run).
 fn load_color(f: f32, base: Color32) -> Color32 {
-    let hot = if f < 0.5 {
-        mix(Color32::from_rgb(70, 130, 240), Color32::from_rgb(240, 200, 70), f * 2.0)
-    } else {
-        mix(Color32::from_rgb(240, 200, 70), Color32::from_rgb(235, 80, 60), (f - 0.5) * 2.0)
-    };
-    mix(base, hot, 0.25 + 0.75 * f)
+    let [r, g, b] = omp::colormap::eval_rgb(omp::colormap::Colormap::Viridis, f.clamp(0.0, 1.0) as f64);
+    mix(base, Color32::from_rgb(r, g, b), 0.25 + 0.75 * f)
 }
 
 fn chassis_text(ctx: &egui::Context, r: &CaseResult, c: &Cache, k: usize) -> String {
@@ -1374,7 +1395,7 @@ fn path_inset(
     );
     let ip = painter.with_clip_rect(ir);
     let f_min = FontId::proportional(theme::FONT_MIN);
-    ip.text(ir.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, "path", f_min.clone(), tc.gamma_multiply(0.8));
+    ip.text(ir.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, "Path", f_min.clone(), tc.gamma_multiply(0.8));
     let pts: Vec<(usize, [f64; 2])> = px
         .iter()
         .zip(py.iter())
@@ -1462,7 +1483,7 @@ fn legend(
         entries.push((brake_col(dark), "sprocket brake torque"));
     }
     if loads {
-        entries.push((theme::error(dark), "wheel fill: vertical load"));
+        entries.push((load_color(0.75, Color32::TRANSPARENT), "wheel fill: vertical load"));
     }
     let max_w = entries
         .iter()

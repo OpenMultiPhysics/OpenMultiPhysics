@@ -191,7 +191,6 @@ impl ResultsView {
             self.harmonic_animation(ui, results);
             return;
         }
-        self.export.render_ok = true;
         self.export.view_3d = true;
         self.view.live_ui = true;
         let aux_times = if n_frames <= 1 {
@@ -577,6 +576,7 @@ impl ResultsView {
                         .flatten()
                 })
                 .or_else(|| self.fields3.as_ref().and_then(|f| f.readout(p)))
+                .or_else(|| self.nozzle.as_mut().and_then(|n| n.readout(ui.ctx(), r, p)))
                 .or_else(|| probe_fe_surface(ui.ctx(), r.visuals.as_slice(), raw_snap, ref_snap, p, self.view.field, &r.field_name, r.size))
         {
             crate::app::viewkit::tip(&ui.painter().with_clip_rect(view_rect), view_rect, pos, &text, dark);
@@ -594,7 +594,6 @@ impl ResultsView {
         short: bool,
         results: &[CaseResult],
     ) -> Option<usize> {
-        let dark = ui.visuals().dark_mode;
         let n = times.len();
         let mut picked_case: Option<usize> = None;
 
@@ -634,185 +633,51 @@ impl ResultsView {
             1.0
         };
 
-        egui::Panel::bottom("res_3d_transport")
-            .exact_size(crate::app::theme::H_TRANSPORT)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(crate::app::theme::panel_fill(dark)))
-            .show(ui, |ui| {
-                let r = ui.max_rect();
-                ui.painter().hline(
-                    r.x_range(),
-                    r.top() + 0.5,
-                    egui::Stroke::new(1.0, crate::app::theme::border_default(dark)),
-                );
-                let clip_r = ui.clip_rect().right();
-                let row_right = if clip_r.is_finite() { r.right().min(clip_r) } else { r.right() };
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(10.0);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if n > 1 {
-                        if viewkit::transport_button(ui, true, views::SKIP_START, "Jump to start (frame 0)").clicked() {
-                            self.frame = 0;
-                            self.play_t = idx_time(0);
-                            if !uniform_idx {
-                                self.play_time = self.play_t;
-                            }
-                            self.playing = false;
-                        }
-                        if viewkit::transport_button(ui, self.frame > 0, ui::CHEVRON_LEFT, "Step back one frame")
-                            .clicked()
-                        {
-                            self.frame = self.frame.saturating_sub(1);
-                            self.play_t = idx_time(self.frame);
-                            if !uniform_idx {
-                                self.play_time = self.play_t;
-                            }
-                            self.playing = false;
-                        }
-                        if viewkit::transport_button(
-                            ui,
-                            true,
-                            if self.playing { ui::PAUSE } else { ui::PLAY },
-                            "Play / Pause (Space)",
-                        )
-                        .clicked()
-                            || (!exporting && viewkit::playback_space_pressed(ui))
-                        {
-                            self.playing = !self.playing;
-                            if self.frame + 1 >= n {
-                                self.frame = 0;
-                            }
-                            self.play_t = idx_time(self.frame);
-                            if !uniform_idx {
-                                self.play_time = self.play_t;
-                            }
-                        }
-                        if viewkit::transport_button(ui, self.frame + 1 < n, ui::CHEVRON_RIGHT, "Step forward one frame")
-                            .clicked()
-                        {
-                            self.frame = (self.frame + 1).min(n - 1);
-                            self.play_t = idx_time(self.frame);
-                            if !uniform_idx {
-                                self.play_time = self.play_t;
-                            }
-                            self.playing = false;
-                        }
-
-                        ui.add_space(4.0);
-
-                        // Fixed-width tabular time / frame readout (anchored to timeline span so scrubber never shifts)
-                        let (t_lbl, t_sample) = if uniform_idx {
-                            (
-                                viewkit::fmt_frame_progress(self.frame, n),
-                                viewkit::fmt_frame_progress(n.saturating_sub(1), n),
-                            )
-                        } else {
-                            let tf = viewkit::TimeFormat::for_span(times[0], times[n - 1], n);
-                            (tf.fmt_progress(times[self.frame], times[n - 1]), tf.sample_progress(times[n - 1]))
-                        };
-                        viewkit::fixed_mono_label(
-                            ui,
-                            &t_lbl,
-                            &t_sample,
-                            crate::app::theme::FONT_MIN,
-                            crate::app::theme::ink_primary(dark),
-                        );
-
-                        ui.add_space(4.0);
-
-                        // Scrubber slider fills remaining space cleanly
-                        let case_reserve = if results.len() > 1 { 126.0 } else { 0.0 };
-                        let export_reserve = if self.export.full_quality_active() {
-                            224.0
-                        } else if self.export.active() || self.export.is_encoding() {
-                            174.0
-                        } else {
-                            84.0
-                        };
-                        let right_controls_w = 158.0 + case_reserve + export_reserve;
-                        let rem = row_right - ui.cursor().min.x;
-                        let mut f = self.frame;
-                        ui.spacing_mut().slider_width = (rem - right_controls_w).max(56.0);
-                        if viewkit::scrubber(ui, &mut f, n - 1).changed() {
-                            self.frame = f;
-                            self.play_t = idx_time(f);
-                            if !uniform_idx {
-                                self.play_time = self.play_t;
-                            }
-                            self.playing = false;
-                        }
-
-                        ui.add_space(4.0);
-
-                        // Speed + loop
-                        ui.scope(|ui| {
-                            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                            ui.spacing_mut().slider_width = 52.0;
-                            ui.add(
-                                egui::Slider::new(&mut self.speed, 0.05..=20.0)
-                                    .logarithmic(true)
-                                    .suffix("×")
-                                    .max_decimals(2),
-                            )
-                            .on_hover_text(if uniform_idx {
-                                format!("Playback speed (at 1× advances at {} frames/s)", viewkit::fmt2(rate))
-                            } else if (rate - 1.0).abs() > 1e-12 {
-                                format!("Playback speed (at 1× plays at {} × real time)", viewkit::fmt2(rate))
-                            } else {
-                                "Playback speed (1× = real time)".into()
-                            });
-                        });
-                        viewkit::loop_toggle(ui, &mut self.loop_play);
-
-                        // Case selector
-                        if results.len() > 1 {
-                            ui.add_space(4.0);
-                            let cur_case = self.anim_case.min(results.len() - 1);
-                            egui::ComboBox::from_id_salt("r3d_case_sel")
-                                .selected_text(&results[cur_case].case_name)
-                                .width(114.0)
-                                .show_ui(ui, |ui| {
-                                    for (ci, cr) in results.iter().enumerate() {
-                                        if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
-                                            picked_case = Some(ci);
-                                        }
-                                    }
-                                });
-                        }
-                        ui.add_space(4.0);
-                        if let Some((f, p)) = self.export.controls(ui, n, times, self.frame, self.playing) {
-                            self.frame = f.min(n - 1);
-                            self.play_t = idx_time(self.frame);
-                            if !uniform_idx {
-                                self.play_time = self.play_t;
-                            }
-                            self.playing = p;
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new("Single frame")
-                                .size(crate::app::theme::FONT_MIN)
-                                .color(crate::app::theme::ink_muted(dark)),
-                        );
-                        if results.len() > 1 {
-                            ui.separator();
-                            let cur_case = self.anim_case.min(results.len() - 1);
-                            ui.label("Case");
-                            egui::ComboBox::from_id_salt("r3d_case_sel_single")
-                                .selected_text(&results[cur_case].case_name)
-                                .width(140.0)
-                                .show_ui(ui, |ui| {
-                                    for (ci, cr) in results.iter().enumerate() {
-                                        if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
-                                            picked_case = Some(ci);
-                                        }
-                                    }
-                                });
-                        }
-                    }
-                    ui.add_space(10.0);
-                });
-            });
+        let (time_s, total_s) = if n > 1 && !uniform_idx {
+            (Some(times[self.frame]), Some(times[n - 1]))
+        } else {
+            (None, None)
+        };
+        let cur_case = self.anim_case.min(results.len() - 1);
+        let (frame_before, playing_before) = (self.frame, self.playing);
+        let mut st = viewkit::PlaybackState {
+            playing: &mut self.playing,
+            looping: &mut self.loop_play,
+            frame: &mut self.frame,
+            n_frames: n,
+            speed: &mut self.speed,
+            time_s,
+            total_s,
+        };
+        let export = &mut self.export;
+        let mut export_back = None;
+        let changed = viewkit::bottom_transport_bar_with(ui, "results", &mut st, |ui| {
+            // laid out from the right edge
+            if n > 1 {
+                export_back = export.controls(ui);
+            }
+            if results.len() > 1 {
+                picked_case = case_combo(ui, "r3d_case_sel", results, cur_case);
+            }
+        });
+        if changed {
+            // moving the frame by hand stops playback, the Play button keeps its own state
+            if self.frame != frame_before && self.playing == playing_before {
+                self.playing = false;
+            }
+            self.play_t = idx_time(self.frame);
+            if !uniform_idx {
+                self.play_time = self.play_t;
+            }
+        }
+        if let Some((f, p)) = export_back {
+            self.frame = f.min(n - 1);
+            self.play_t = idx_time(self.frame);
+            if !uniform_idx {
+                self.play_time = self.play_t;
+            }
+            self.playing = p;
+        }
 
         if n > 1 {
             if exporting && self.export.active() {
@@ -864,9 +729,8 @@ impl ResultsView {
     }
 
     pub(super) fn state_toggle_inline(&mut self, ui: &mut egui::Ui) {
-        ui.label("state");
-        ui.selectable_value(&mut self.frame, 0, "initial");
-        ui.selectable_value(&mut self.frame, 1, "equilibrium");
+        self.frame = self.frame.min(1);
+        crate::app::viewkit::segmented(ui, &mut self.frame, &[(0, "Initial"), (1, "Equilibrium")]);
         self.playing = false;
     }
 
@@ -918,6 +782,7 @@ impl ResultsView {
                         h.animate = !h.animate;
                     }
                     ui.add_space(4.0);
+                    viewkit::transport_keys(ui, &mut h.freq, nf);
                     harmonic::freq_slider(ui, h, &r.harmonics);
                     ui.add_space(4.0);
                     ui.scope(|ui| {
@@ -950,16 +815,7 @@ impl ResultsView {
                     if results.len() > 1 {
                         ui.add_space(4.0);
                         let cur_case = self.anim_case.min(results.len() - 1);
-                        egui::ComboBox::from_id_salt("r3d_harm_case")
-                            .selected_text(&results[cur_case].case_name)
-                            .width(104.0)
-                            .show_ui(ui, |ui| {
-                                for (ci, cr) in results.iter().enumerate() {
-                                    if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
-                                        picked_case = Some(ci);
-                                    }
-                                }
-                            });
+                        picked_case = case_combo(ui, "r3d_harm_case", results, cur_case);
                     }
                     ui.add_space(4.0);
                     if let Some(f) = self.export.cycle_controls(ui, h.phase / std::f64::consts::TAU) {
@@ -1115,6 +971,9 @@ impl ResultsView {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(10.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    if viewkit::transport_keys(ui, &mut self.mode, r.modes.len()) {
+                        self.mode_phase = 0.0;
+                    }
                     if viewkit::transport_button(ui, true, views::SKIP_START, "Reset phase to 0").clicked() {
                         self.mode_phase = 0.0;
                         self.playing = false;
@@ -1123,7 +982,7 @@ impl ResultsView {
                         ui,
                         true,
                         if self.playing { ui::PAUSE } else { ui::PLAY },
-                        "Play / Pause (Space)",
+                        "Play / pause (Space)",
                     )
                     .clicked()
                         || (!exporting && viewkit::playback_space_pressed(ui))
@@ -1145,16 +1004,7 @@ impl ResultsView {
                     if results.len() > 1 {
                         ui.add_space(4.0);
                         let cur_case = self.anim_case.min(results.len() - 1);
-                        egui::ComboBox::from_id_salt("r3d_mode_case")
-                            .selected_text(&results[cur_case].case_name)
-                            .width(114.0)
-                            .show_ui(ui, |ui| {
-                                for (ci, cr) in results.iter().enumerate() {
-                                    if ui.selectable_label(cur_case == ci, &cr.case_name).clicked() && ci != cur_case {
-                                        picked_case = Some(ci);
-                                    }
-                                }
-                            });
+                        picked_case = case_combo(ui, "r3d_mode_case", results, cur_case);
                     }
                     // Mode picker in bottom transport bar
                     ui.add_space(4.0);
@@ -1456,4 +1306,17 @@ fn probe_fe_surface(
         }
     }
     best_label
+}
+
+/// Case selector of the transport bars and empty states; the newly picked case.
+pub(super) fn case_combo(ui: &mut egui::Ui, salt: &str, results: &[CaseResult], current: usize) -> Option<usize> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(salt).selected_text(&results[current].case_name).width(114.0).show_ui(ui, |ui| {
+        for (ci, r) in results.iter().enumerate() {
+            if ui.selectable_label(current == ci, &r.case_name).clicked() && ci != current {
+                picked = Some(ci);
+            }
+        }
+    });
+    picked
 }

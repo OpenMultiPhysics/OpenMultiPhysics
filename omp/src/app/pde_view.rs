@@ -5,7 +5,7 @@
 
 use super::icons;
 use super::theme;
-use super::viewkit::{self, Cam, Hover, KpiItem, UnitSel, fmt2};
+use super::viewkit::{self, Cam, ChartSeries, Hover, KpiItem, UnitSel, fmt2};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use egui_plot::LineStyle;
 use omp::colormap::{self, Colormap};
@@ -141,12 +141,6 @@ impl PdeView {
         if shown == 0 && !q.is_empty() {
             ui.label(RichText::new("No matching fields.").small().weak());
         }
-        viewkit::section_header(ui, "Display", None);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Colormap");
-            viewkit::colormap_option_combo(ui, "pde_cmap", 110.0, "Default", &mut self.cmap);
-        });
-        ui.checkbox(&mut self.fixed, "One color scale for the whole run");
     }
 
     fn range(&mut self, case: usize, f: &PdeFieldViz, fi: usize) -> (f32, f32) {
@@ -309,11 +303,10 @@ impl PdeView {
                             &card_title,
                             Some(&card_sub),
                             |ui| {
-                                if ui.small_button("Fit").on_hover_text("Reset zoom and center").clicked() {
+                                if viewkit::fit_button(ui).clicked() {
                                     do_fit = true;
                                 }
-                                ui.toggle_value(&mut hdr_fixed, "Global scale")
-                                    .on_hover_text("Use one color scale across all frames");
+                                viewkit::toggle_chip(ui, &mut hdr_fixed, "Global scale", "One color scale for all frames");
                                 viewkit::colormap_option_combo(ui, "pde_hdr_cmap", 96.0, "Auto", &mut hdr_cmap);
                                 if usable_fields.len() > 1 {
                                     let cur_lbl = usable_fields
@@ -345,7 +338,8 @@ impl PdeView {
                                 let (w, h) = ((b_hi[0] - b_lo[0]).max(1e-12), (b_hi[1] - b_lo[1]).max(1e-12));
                                 let k = 560.0 / w.max(h);
                                 let (cw, ch) = (w * k, h * k);
-                                self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch], 100.0);
+                                // the room below holds the x labels
+                                self.cam.handle(ui, &resp, [0.0, 0.0], [cw, ch + 60.0], 100.0);
                                 let cp = painter.with_clip_rect(rect);
                                 let org = rect.min + self.cam.pan;
                                 let z = self.cam.zoom;
@@ -562,20 +556,14 @@ impl PdeView {
                                     ui.spacing_mut().slider_width = 76.0;
                                     ui.add(egui::Slider::new(&mut next_frac, 0.0..=1.0).show_value(false))
                                         .on_hover_text("Move slice position across the domain");
-                                    if ui
-                                        .selectable_label(next_vert, "X")
-                                        .on_hover_text("Vertical slice (constant x)")
-                                        .clicked()
-                                    {
-                                        next_vert = true;
-                                    }
-                                    if ui
-                                        .selectable_label(!next_vert, "Y")
-                                        .on_hover_text("Horizontal slice (constant y)")
-                                        .clicked()
-                                    {
-                                        next_vert = false;
-                                    }
+                                    viewkit::segmented(ui, &mut next_vert, &[(false, "Y"), (true, "X")]);
+                                    viewkit::chart_menu(ui, "PDE slice", (if cur_vert { "y" } else { "x" }, &u_len.shown), || {
+                                        let pts = sample_mesh_slice(f, &fr.values, cur_vert, slice_pos)
+                                            .iter()
+                                            .map(|&[s, v]| [u_len.v(s), u_field.v(v)])
+                                            .collect();
+                                        vec![series(f.field.clone(), &u_field.shown, pts)]
+                                    });
                                 },
                                 |ui| {
                                     let pts = sample_mesh_slice(f, &fr.values, cur_vert, slice_pos);
@@ -645,6 +633,18 @@ impl PdeView {
                                     &title,
                                     Some(&u_field.shown),
                                     |ui| {
+                                        let x = (axis_name(&f.axis), ux.shown.as_str());
+                                        viewkit::chart_menu(ui, &title, x, || {
+                                            let node: Vec<[f64; 2]> = f
+                                                .frames
+                                                .iter()
+                                                .filter_map(|g| {
+                                                    let v = *g.values.get(active_probe)?;
+                                                    v.is_finite().then(|| [ux.v(g.t), u_field.v(v as f64)])
+                                                })
+                                                .collect();
+                                            vec![series(format!("Node {active_probe}"), &u_field.shown, node)]
+                                        });
                                         if view.probe_node.is_some()
                                             && ui
                                                 .small_button("Peak node")
@@ -750,6 +750,16 @@ impl PdeView {
                                     "Nodal field distribution",
                                     Some("% of nodes"),
                                     |ui| {
+                                        viewkit::chart_menu(ui, "Nodal values", ("node", ""), || {
+                                            let pts = fr
+                                                .values
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, v)| v.is_finite())
+                                                .map(|(i, &v)| [i as f64, u_field.v(v as f64)])
+                                                .collect();
+                                            vec![series(f.field.clone(), &u_field.shown, pts)]
+                                        });
                                         if let Some(&pv) = fr.values.get(active_probe) {
                                             ui.label(
                                                 RichText::new(format!(
@@ -849,6 +859,11 @@ impl PdeView {
                     });
             });
     }
+}
+
+/// One series of a chart card's export menu.
+fn series(name: String, unit: &str, pts: Vec<[f64; 2]>) -> ChartSeries {
+    ChartSeries { name, unit: unit.to_string(), pts: std::sync::Arc::new(pts) }
 }
 
 /// Samples nodal scalar `values` along a horizontal (`vertical == false`, `y = coord`) or vertical

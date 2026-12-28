@@ -66,6 +66,7 @@ pub const ARROW_UP: Icon = Icon("arrow_up");
 pub const MINUS: Icon = Icon("minus");
 pub const MENU: Icon = Icon("menu");
 pub const DOT: Icon = Icon("dot");
+pub const MORE: Icon = Icon("more");
 pub const VEHICLE: Icon = Icon("vehicle");
 pub const PHYS_ACOUSTICS: Icon = Icon("phys_acoustics");
 pub const PHYS_CHEMISTRY: Icon = Icon("phys_chemistry");
@@ -160,6 +161,7 @@ pub const ALL: &[Icon] = &[
     MINUS,
     MENU,
     DOT,
+    MORE,
     VEHICLE,
     Icon("component"),
     PHYS_ACOUSTICS,
@@ -514,6 +516,11 @@ pub fn draw(name: &str, p: &mut Pen) -> bool {
             }
         }
         "dot" => p.dot([12.0, 12.0], 5.0),
+        "more" => {
+            for x in [5.0, 12.0, 19.0] {
+                p.dot([x, 12.0], 1.8);
+            }
+        }
         "vehicle" => return super::comp_mech::draw("car", p),
         "phys_acoustics" => {
             p.closed(&[[3.5, 9.5], [7.5, 9.5], [12.5, 5.0], [12.5, 19.0], [7.5, 14.5], [3.5, 14.5]]);

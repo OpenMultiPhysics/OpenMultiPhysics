@@ -153,7 +153,10 @@ pub(crate) fn show_delete_modal(ctx: &egui::Context, project: &mut Project, st: 
                 ui.label("This geometry asset is unused and will be removed.");
             } else {
                 ui.label(format!(
-                    "Removing this asset will unbind {n_comp} component(s), affect {n_prof} referencing 3D asset(s), and remove {n_conn} connection(s)."
+                    "Removing this asset will unbind {}, affect {}, and remove {}.",
+                    crate::app::viewkit::plural(n_comp, "component"),
+                    crate::app::viewkit::plural(n_prof, "referencing 3D asset"),
+                    crate::app::viewkit::plural(n_conn, "connection")
                 ));
                 if !pending.usage.components.is_empty() {
                     let names: Vec<&str> = pending.usage.components.iter().take(5).map(|(_, n)| n.as_str()).collect();
@@ -186,8 +189,11 @@ pub(crate) fn show_delete_modal(ctx: &egui::Context, project: &mut Project, st: 
     if confirmed {
         if let Some(report) = project.remove_geometry(pending.asset_id) {
             st.set_status(format!(
-                "Deleted '{}': unbound {}, affected {} asset(s), pruned {} connection(s)",
-                report.name, report.unbound_components, report.affected_assets, report.pruned_connections
+                "Deleted '{}': unbound {}, affected {}, pruned {}",
+                report.name,
+                crate::app::viewkit::plural(report.unbound_components, "component"),
+                crate::app::viewkit::plural(report.affected_assets, "asset"),
+                crate::app::viewkit::plural(report.pruned_connections, "connection")
             ));
         }
         st.selected_asset = project.geometries.first().map(|g| g.id);

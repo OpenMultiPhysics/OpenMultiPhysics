@@ -23,13 +23,47 @@ fn tab_action_strip(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui))
 }
 
 impl ResultsView {
+    /// What a viewer shows when the shown case has nothing to draw: the solver error of a failed case,
+    /// else `title` and `hint`. The case selector stays reachable, since no transport bar is drawn.
+    pub(super) fn no_viewer_data(
+        &mut self,
+        ui: &mut egui::Ui,
+        results: &[CaseResult],
+        icon: crate::app::icons::Icon,
+        title: &str,
+        hint: &str,
+    ) {
+        let case = self.anim_case.min(results.len() - 1);
+        if results.len() > 1 {
+            let mut picked = None;
+            tab_action_strip(ui, |ui| {
+                ui.label("Case");
+                picked = super::anim::case_combo(ui, "viewer_empty_case", results, case);
+            });
+            if let Some(i) = picked {
+                self.select_anim_case(i, results);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
+        match &results[case].error {
+            Some(e) => {
+                if viewkit::error_state(ui, "This case failed", e) {
+                    viewkit::request_show_log(ui.ctx());
+                }
+            }
+            None => viewkit::empty_state(ui, icon, title, hint),
+        }
+    }
+
     /// Gas network or hydraulic (`hyd_*`) flow view with pinned bottom transport bar.
     pub(super) fn flow_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::flow::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::FLOW,
                 "No flow network in this case",
                 "Add gas network (tubes, vessels, cylinders) or hydraulic (hyd_*) components and run a study to inspect flow results.",
@@ -90,8 +124,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::engine_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::ENGINE,
                 "No engine cylinder results",
                 "Run a transient study with Engine Cylinder or Rotary Engine Rotor components to inspect p–V diagrams and crank- or shaft-angle traces.",
@@ -119,8 +154,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::cfd_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::FLOW,
                 "No CFD flow-field frames",
                 "This case has no stored CFD domain frames to inspect.",
@@ -147,8 +183,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::nozzle_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::NOZZLE,
                 "No nozzle field frames",
                 "This case has no rocket nozzle field frames to inspect.",
@@ -177,8 +214,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::pde_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::FIELD,
                 "No PDE field frames",
                 "This case has no 2D finite-element PDE field frames to inspect.",
@@ -201,7 +239,17 @@ impl ResultsView {
                 tab_action_strip(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(if kind == "mode" { "Mode" } else { "Frequency" });
-                    viewkit::scrubber(ui, &mut self.frame, axis.len() - 1);
+                    let n = axis.len();
+                    let prev = crate::app::icons::ui::CHEVRON_LEFT;
+                    if viewkit::transport_button(ui, self.frame > 0, prev, "Previous (Left)").clicked() {
+                        self.frame -= 1;
+                    }
+                    viewkit::scrubber(ui, &mut self.frame, n - 1);
+                    let next = crate::app::icons::ui::CHEVRON_RIGHT;
+                    if viewkit::transport_button(ui, self.frame + 1 < n, next, "Next (Right)").clicked() {
+                        self.frame += 1;
+                    }
+                    viewkit::transport_keys(ui, &mut self.frame, n);
                     let dark = ui.visuals().dark_mode;
                     let (lbl, sample) = if kind == "mode" {
                         (
@@ -231,8 +279,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::mag_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::MAGNET,
                 "No magnetics field data",
                 "This case has no magnetics field or B–H trajectory data to inspect.",
@@ -261,8 +310,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::timing_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::TIMING,
                 "No digital timing signals",
                 "This case has no digital timing or logic signals to inspect.",
@@ -330,8 +380,9 @@ impl ResultsView {
             ),
         };
         if !ok {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 icon,
                 "No viewer data for this case",
                 &format!("This case has no {what} with results to show."),
@@ -392,8 +443,9 @@ impl ResultsView {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];
         if !crate::app::vehicle_view::has_data(r) {
-            viewkit::empty_state(
+            self.no_viewer_data(
                 ui,
+                results,
                 views::VEHICLE,
                 "No vehicle results",
                 "This case has no vehicle subsystem data to inspect.",

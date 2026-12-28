@@ -4,7 +4,7 @@
 //! the attribute editor ([`table_field`]); other code reaches it through [`request_open`] / [`request_new`]
 //! (egui memory), so no window state has to be threaded through the app.
 
-use super::{detach, icons, numfield, theme, viewkit};
+use super::{detach, icons, materials_editor, numfield, theme, viewkit};
 use eframe::egui::{self, RichText};
 use egui_plot::{Line, PlotPoints, Points};
 use omp::library::{self, ParamKind};
@@ -1159,15 +1159,15 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
             }
         }
         ui.label(RichText::new("as").small().weak());
-        for n in 1..=3usize {
-            ui.selectable_value(&mut st.import_dim, n, format!("{n}D"));
-        }
+        super::viewkit::segmented(ui, &mut st.import_dim, &[(1, "1D"), (2, "2D"), (3, "3D")]);
     });
     ui.label(
         RichText::new("1D: x,y columns · 2D: matrix, column axis in row 1 · 3D: x,y,z,value columns").small().weak(),
     );
-    if let Some((sev, msg)) = &st.status {
-        viewkit::status_banner(ui, *sev, msg);
+    if let Some((sev, msg)) = &st.status
+        && materials_editor::dismiss_banner(ui, *sev, msg)
+    {
+        st.status = None;
     }
     ui.separator();
     let q = st.filter.trim().to_lowercase();
@@ -1196,6 +1196,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
                 st.selected_inline = None;
                 st.name_for = None;
                 st.confirm_delete = None;
+                st.status = None;
             }
         }
         if !inline_sites.is_empty() {
@@ -1246,6 +1247,7 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
                             st.selected_inline = Some((site.comp_id, site.key.clone()));
                             st.name_for = None;
                             st.confirm_delete = None;
+                            st.status = None;
                             st.slice = 0;
                         }
                     });
@@ -1280,11 +1282,16 @@ fn list_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> bo
     }
     ui.horizontal_wrapped(|ui| {
         let has = st.selected.is_some();
-        if ui.add_enabled(has, egui::Button::new("Duplicate")).clicked() {
+        if ui.add_enabled(has, egui::Button::new("Duplicate")).on_disabled_hover_text("Select a table first").clicked()
+        {
             dup = st.selected;
             st.confirm_delete = None;
         }
-        if ui.add_enabled(has, egui::Button::new("Delete")).on_hover_text("Delete the selected table").clicked()
+        if ui
+            .add_enabled(has, egui::Button::new("Delete"))
+            .on_hover_text("Delete the selected table")
+            .on_disabled_hover_text("Select a table first")
+            .clicked()
             && let Some(i) = st.selected
             && i < project.tables.len()
         {
@@ -1414,10 +1421,10 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
             |name: &str| project.tables.iter().enumerate().any(|(i, t)| i != ti && t.name.eq_ignore_ascii_case(name));
         ui.horizontal_wrapped(|ui| {
             ui.label("Name");
-            let r = ui.add(egui::TextEdit::singleline(&mut st.name_buf).desired_width(200.0));
             let cur = project.tables[ti].name.clone();
-            let nb = st.name_buf.trim().to_string();
-            if r.lost_focus() && nb != cur {
+            let id = ui.make_persistent_id(("tables_win_rename", ti));
+            let (r, renamed) = viewkit::rename_field(ui, id, &mut st.name_buf, &cur, 200.0);
+            if let Some(nb) = renamed {
                 if nb.is_empty() || others_taken(&nb) {
                     st.set_err(format!("Name '{nb}' is empty or already used"));
                     st.name_buf = cur;
@@ -1509,8 +1516,7 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
             }
         }
         if ui.button("Export CSV…").clicked()
-            && let Some(path) =
-                viewkit::save_dialog("CSV", &["csv"], format!("{}.csv", t.name))
+            && let Some(path) = viewkit::save_dialog("CSV", &["csv"], format!("{}.csv", t.name))
         {
             match std::fs::write(&path, t.to_csv()) {
                 Ok(()) => st.set_ok(format!("Saved {}", path.display())),
@@ -1523,7 +1529,8 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
         }
     });
     if st.paste_open {
-        ui.label(RichText::new("Paste the CSV here (Ctrl/Cmd+V), then press Apply.").small().weak());
+        let hint = format!("Paste the CSV here ({}+V), then press Apply.", super::viewkit::cmd_key());
+        ui.label(RichText::new(hint).small().weak());
         ui.add(
             egui::TextEdit::multiline(&mut st.paste_text).code_editor().desired_rows(6).desired_width(f32::INFINITY),
         );
@@ -1565,11 +1572,11 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
                 changed |=
                     numfield::bounded_sci(ui, &mut t.axes[0].coords[st.slice], f64::NEG_INFINITY, f64::INFINITY, 0.01)
                         .changed();
-                if ui.small_button("+ slice").on_hover_text("Insert a slice after this one").clicked() {
+                if viewkit::row_action(ui, icons::ui::PLUS, "Insert a slice after this one").clicked() {
                     insert_along(t, 0, st.slice);
                     st.slice += 1;
                     changed = true;
-                } else if ui.small_button("× slice").on_hover_text("Delete this slice").clicked() {
+                } else if delete_action(ui, n0 > 1, "Delete this slice").clicked() {
                     remove_along(t, 0, st.slice);
                     changed = true;
                 }
@@ -1631,6 +1638,13 @@ fn editor_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Project) -> 
     changed
 }
 
+/// Delete button of a table row, column or slice; the last one cannot be removed.
+fn delete_action(ui: &mut egui::Ui, enabled: bool, tip: &str) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| viewkit::row_action(ui, icons::ui::TRASH, tip))
+        .inner
+        .on_disabled_hover_text("A table keeps at least one entry along each axis")
+}
+
 /// Editable x / y list of a 1D table.
 fn grid_1d(ui: &mut egui::Ui, t: &mut TableAsset) -> bool {
     let mut changed = false;
@@ -1668,11 +1682,10 @@ fn grid_1d(ui: &mut egui::Ui, t: &mut TableAsset) -> bool {
                 )
                 .changed();
                 ui.horizontal(|ui| {
-                    if ui.small_button("+").on_hover_text("Insert a row after this one").clicked() {
+                    if viewkit::row_action(ui, icons::ui::PLUS, "Insert a row after this one").clicked() {
                         ins = Some(r);
                     }
-                    if ui.add_enabled(n > 1, egui::Button::new("×").small()).on_hover_text("Delete this row").clicked()
-                    {
+                    if delete_action(ui, n > 1, "Delete this row").clicked() {
                         del = Some(r);
                     }
                 });
@@ -1707,14 +1720,10 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
             ui.label("");
             for c in 0..nc {
                 ui.horizontal(|ui| {
-                    if ui.small_button("+").on_hover_text("Insert a column after this one").clicked() {
+                    if viewkit::row_action(ui, icons::ui::PLUS, "Insert a column after this one").clicked() {
                         ins_c = Some(c);
                     }
-                    if ui
-                        .add_enabled(nc > 1, egui::Button::new("×").small())
-                        .on_hover_text("Delete this column")
-                        .clicked()
-                    {
+                    if delete_action(ui, nc > 1, "Delete this column").clicked() {
                         del_c = Some(c);
                     }
                 });
@@ -1763,11 +1772,10 @@ fn grid_2d(ui: &mut egui::Ui, t: &mut TableAsset, ra: usize, ca: usize, base: us
                     }
                 }
                 ui.horizontal(|ui| {
-                    if ui.small_button("+").on_hover_text("Insert a row after this one").clicked() {
+                    if viewkit::row_action(ui, icons::ui::PLUS, "Insert a row after this one").clicked() {
                         ins_r = Some(r);
                     }
-                    if ui.add_enabled(nr > 1, egui::Button::new("×").small()).on_hover_text("Delete this row").clicked()
-                    {
+                    if delete_action(ui, nr > 1, "Delete this row").clicked() {
                         del_r = Some(r);
                     }
                 });
@@ -1916,7 +1924,7 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
         let acc = theme::solid_accent_bg(dark);
         if ui
             .add(
-                egui::Button::new(RichText::new("Centralize into Tables…").strong().color(theme::on_solid(acc)))
+                egui::Button::new(RichText::new("Centralize into Tables").strong().color(theme::on_solid(acc)))
                     .fill(acc),
             )
             .on_hover_text(

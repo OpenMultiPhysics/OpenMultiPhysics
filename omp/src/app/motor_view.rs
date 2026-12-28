@@ -86,10 +86,8 @@ impl Default for MotorView {
 }
 
 impl MotorView {
-    pub fn refit(&mut self) {
-        self.sel = 0;
-        self.qs.reset();
-        self.im_fs_cache.clear();
+    /// Refits the camera and the plots; the selection and the checked quantities stay.
+    pub fn reset_views(&mut self) {
         self.reset_ts = true;
     }
 
@@ -116,7 +114,7 @@ impl MotorView {
             "Rotor angle, flux and current vectors turn with the simulated motion. Torque–speed plot supports pan/zoom (double-click or Fit to reset) and overlays torque limits, steady-state IM curve, and efficiency bands.",
         );
         if let Some(m) = c.machines.get(self.sel) {
-            let qs = qtys(c, self.sel, m);
+            let qs = linked_qtys(r, c, self.sel, m);
             self.qs.ensure_defaults(self.sel, &qs);
         }
         self.qs.track(Some(self.sel));
@@ -128,7 +126,7 @@ impl MotorView {
                 _ => "DC",
             };
             let drive = if m.ctrl.is_empty() { String::new() } else { format!(", {}", m.ctrl) };
-            if self.qs.node(ui, i, &format!("{} — {kind}{drive}", m.comp), self.sel == i, &|| qtys(c, i, m)) {
+            if self.qs.node(ui, i, &format!("{} — {kind}{drive}", m.comp), self.sel == i, &|| linked_qtys(r, c, i, m)) {
                 self.sel = i;
             }
         }
@@ -140,13 +138,13 @@ impl MotorView {
             let mut rows: Vec<(String, String)> = vec![];
             match m.kind.as_str() {
                 "pmsm" => {
-                    rows.push(("pole pairs".into(), fmt2(m.pp)));
+                    rows.push(("Pole pairs".into(), fmt2(m.pp)));
                     rows.push(("R_s".into(), format!("{} Ω", fmt2(m.rs))));
                     rows.push(("L_d / L_q".into(), format!("{} / {} mH", fmt2(m.ld * 1e3), fmt2(m.lq * 1e3))));
                     rows.push(("ψ_f".into(), format!("{} Wb", fmt2(m.psif))));
                 }
                 "im" => {
-                    rows.push(("pole pairs".into(), fmt2(m.pp)));
+                    rows.push(("Pole pairs".into(), fmt2(m.pp)));
                     rows.push(("R_s / R_R".into(), format!("{} / {} Ω", fmt2(m.rs), fmt2(m.rr))));
                     rows.push(("L_σ / L_M".into(), format!("{} / {} mH", fmt2(m.lsgm * 1e3), fmt2(m.lm * 1e3))));
                 }
@@ -155,12 +153,12 @@ impl MotorView {
                     rows.push(("k".into(), format!("{} N·m/A", fmt2(m.psif))));
                 }
             }
-            rows.push(("rotor inertia".into(), format!("{} kg·m²", fmt2(m.j))));
+            rows.push(("Rotor inertia".into(), format!("{} kg·m²", fmt2(m.j))));
             if !m.ctrl.is_empty() {
-                rows.push(("controller".into(), format!("{} ({})", m.ctrl_comp, m.ctrl)));
+                rows.push(("Controller".into(), format!("{} ({})", m.ctrl_comp, m.ctrl)));
             }
             if m.coupled {
-                rows.push(("shaft".into(), "coupled to a Chrono shaft".into()));
+                rows.push(("Shaft".into(), "coupled to a Chrono shaft".into()));
             }
             egui::Grid::new("motor_params").num_columns(2).show(ui, |ui| {
                 for (a, b) in rows {
@@ -175,7 +173,7 @@ impl MotorView {
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         let Some(circ) = &r.circ else { return };
         if circ.machines.is_empty() || circ.motor_frames.is_empty() {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 icons::ui::PHYS_ELECTRIC,
                 "No machine states stored",
@@ -188,7 +186,7 @@ impl MotorView {
         let k = k.min(circ.motor_frames.len() - 1);
         let st: Vec<&MState> = circ.motor_frames.iter().filter_map(|f| f.m.get(mi)).collect();
         if st.is_empty() {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 icons::ui::PHYS_ELECTRIC,
                 "No machine frames available",
@@ -262,7 +260,7 @@ impl MotorView {
         let i_peak = if m.kind == "dcm" { cur.idq[0].abs() as f64 } else { cur.iab[0].hypot(cur.iab[1]) as f64 };
         let i_disp = if m.kind == "dcm" { cur.idq[0] as f64 } else { i_peak / std::f64::consts::SQRT_2 };
         let cur_label = if m.kind == "dcm" { "Armature current" } else { "Line current (rms)" };
-        let peak_cur_note = format!("peak {}", fmt_unit(u_cur.v(i_peak), &u_cur.shown));
+        let peak_cur_note = format!("amplitude {}", fmt_unit(u_cur.v(i_peak), &u_cur.shown));
         let pf_val: Option<f64> = if m.kind != "dcm" {
             let s_app = 1.5 * (cur.vdq[0].hypot(cur.vdq[1]) as f64) * i_peak;
             (s_app > 1e-6).then(|| (cur.p_el as f64 / s_app).clamp(-1.0, 1.0))
@@ -279,11 +277,18 @@ impl MotorView {
         let spd_scale = u_rpm.v((ranges.w_max.abs().max(ranges.w_min.abs()) * rpm_f) as f64);
         let pwr_scale = u_pwr.v(ranges.p_max as f64);
         let cur_scale = u_cur.v(ranges.i_amp as f64);
+        let timed = r.kind == omp::model::StudyKind::Transient;
+        let now = |a: &'static str, b: &'static str| if timed { a } else { b };
+        let cur_label = match (cur_label, timed) {
+            ("Armature current", true) => "Armature current now",
+            ("Line current (rms)", true) => "Line current now (rms)",
+            (l, _) => l,
+        };
         let mut kpis: Vec<viewkit::KpiItem<'_>> = vec![
-            viewkit::KpiItem::new("Torque", viewkit::fmt_live(u_trq.v(cur.te as f64), trq_scale), &u_trq.shown)
+            viewkit::KpiItem::new(now("Torque now", "Torque"), viewkit::fmt_live(u_trq.v(cur.te as f64), trq_scale), &u_trq.shown)
                 .with_note(&load_note, None),
-            viewkit::KpiItem::new("Speed", viewkit::fmt_live(u_rpm.v((cur.w * rpm_f) as f64), spd_scale), &u_rpm.shown),
-            viewkit::KpiItem::new("Shaft power", viewkit::fmt_live(u_pwr.v(cur.p_mech as f64), pwr_scale), &u_pwr.shown)
+            viewkit::KpiItem::new(now("Speed now", "Speed"), viewkit::fmt_live(u_rpm.v((cur.w * rpm_f) as f64), spd_scale), &u_rpm.shown),
+            viewkit::KpiItem::new(now("Shaft power now", "Shaft power"), viewkit::fmt_live(u_pwr.v(cur.p_mech as f64), pwr_scale), &u_pwr.shown)
                 .with_note(&elec_note, None),
             match eta_val {
                 Some(e) => {
@@ -294,9 +299,9 @@ impl MotorView {
                     } else {
                         None
                     };
-                    viewkit::KpiItem::new("Efficiency", viewkit::fmt_live(e, 100.0), "%").with_note(&loss_note, col)
+                    viewkit::KpiItem::new(now("Efficiency now", "Efficiency"), viewkit::fmt_live(e, 100.0), "%").with_note(&loss_note, col)
                 }
-                None => viewkit::KpiItem::new("Efficiency", "–", "%").with_note(&loss_note, None),
+                None => viewkit::KpiItem::new(now("Efficiency now", "Efficiency"), "–", "%").with_note(&loss_note, None),
             },
             {
                 let item = viewkit::KpiItem::new(
@@ -308,10 +313,10 @@ impl MotorView {
             },
         ];
         if let Some(pf) = pf_val {
-            kpis.push(viewkit::KpiItem::new("Power factor", viewkit::fmt_live(pf, 1.0), ""));
+            kpis.push(viewkit::KpiItem::new(now("Power factor now", "Power factor"), viewkit::fmt_live(pf, 1.0), ""));
         }
         if let Some(temp) = cur.temp {
-            kpis.push(viewkit::KpiItem::new("Winding temp", viewkit::fmt_live(u_tmp.v(temp as f64), 0.0), &u_tmp.shown));
+            kpis.push(viewkit::KpiItem::new(now("Winding temperature now", "Winding temperature"), viewkit::fmt_live(u_tmp.v(temp as f64), 0.0), &u_tmp.shown));
         }
 
         let t_now = times.get(k).copied().unwrap_or(0.0);
@@ -360,12 +365,12 @@ impl MotorView {
                                     Some(&state_sub),
                                     this,
                                     |ui, this| {
-                                        ui.checkbox(&mut this.labels, "Labels");
+                                        viewkit::toggle_chip(ui, &mut this.labels, "Labels", "Names of the parts");
                                         if m.kind != "dcm" {
-                                            ui.checkbox(&mut this.vectors, "Vectors");
+                                            viewkit::toggle_chip(ui, &mut this.vectors, "Vectors", "Current, voltage and flux space vectors");
                                         }
                                         if has_fe {
-                                            ui.checkbox(&mut this.fe_flux, "FE flux");
+                                            viewkit::toggle_chip(ui, &mut this.fe_flux, "FE flux", "Flux density of the finite-element solution");
                                         }
                                         if circ.machines.len() > 1 {
                                             egui::ComboBox::from_id_salt("motor_hdr_sel")
@@ -535,12 +540,27 @@ impl MotorView {
                                     Some(&u_trq.shown),
                                     this,
                                     |ui, this| {
-                                        if ui.small_button("Reset").on_hover_text("Reset torque–speed bounds").clicked()
-                                        {
+                                        viewkit::chart_menu(
+                                            ui,
+                                            "Torque–speed",
+                                            ("speed", &u_rpm.shown),
+                                            || {
+                                                let pts = st
+                                                    .iter()
+                                                    .map(|s| [u_rpm.v((s.w * rpm_f) as f64), u_trq.v(s.te as f64)])
+                                                    .collect();
+                                                vec![viewkit::ChartSeries {
+                                                    name: "torque".to_string(),
+                                                    unit: u_trq.shown.clone(),
+                                                    pts: std::sync::Arc::new(pts),
+                                                }]
+                                            },
+                                        );
+                                        if viewkit::fit_button(ui).on_hover_text("Fit the torque–speed plot").clicked() {
                                             this.reset_ts = true;
                                         }
-                                        ui.checkbox(&mut this.eff_bands, "η bands");
-                                        ui.checkbox(&mut this.trail, "Trail");
+                                        viewkit::toggle_chip(ui, &mut this.eff_bands, "η bands", "Efficiency bands of the torque–speed plane");
+                                        viewkit::toggle_chip(ui, &mut this.trail, "Trail", "Path of the operating point up to the shown time");
                                     },
                                     |ui, this| {
                                         let inner_w = ui.available_width().max(160.0);
@@ -581,7 +601,7 @@ impl MotorView {
                                     "Waveforms"
                                 };
                                 let sub = if items.is_empty() {
-                                    Some("Select quantities in the sidebar")
+                                    Some("Nothing checked")
                                 } else if r.kind == omp::model::StudyKind::Static {
                                     Some("Initial vs equilibrium")
                                 } else {
@@ -594,7 +614,14 @@ impl MotorView {
                                     &mut qsel,
                                     |ui, qs| qs.plot_controls(ui, sel_name.as_deref()),
                                     |ui, qs| {
-                                        if r.kind == omp::model::StudyKind::Static {
+                                        if items.is_empty() {
+                                            super::mech_view::no_quantities_state(ui, qs, || {
+                                                std::iter::once(mi)
+                                                    .chain(0..circ.machines.len())
+                                                    .map(|c| (c, qtys(circ, c, &circ.machines[c])))
+                                                    .collect()
+                                            });
+                                        } else if r.kind == omp::model::StudyKind::Static {
                                             let rows: Vec<StatRow> = items
                                                 .iter()
                                                 .filter_map(|(ci, key)| {
@@ -615,7 +642,7 @@ impl MotorView {
                                             viewkit::static_panel(
                                                 ui,
                                                 "motor_static",
-                                                &["initial", "equilibrium"],
+                                                &["Initial", "Equilibrium"],
                                                 &rows,
                                                 body_h,
                                             );
@@ -898,7 +925,7 @@ impl MotorView {
         }
         // Top title and speed readout
         if self.labels {
-            p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, "cross-section", f_min.clone(), weak);
+            p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, "Cross-section", f_min.clone(), weak);
         }
         p.text(
             Pos2::new(rect.right() - 6.0, rect.top() + 5.0),
@@ -969,7 +996,7 @@ impl MotorView {
         let grn_l = green_line(dark);
         let grn_t = green_text(dark);
         if m.kind == "dcm" {
-            p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, "armature balance", f_min.clone(), weak);
+            p.text(rect.left_top() + Vec2::new(6.0, 5.0), Align2::LEFT_TOP, "Armature balance", f_min.clone(), weak);
             let vmax = rg.v_amp.max(1e-9);
             let (v, emf) = (s.vdq[0], s.vdq[1]);
             let ri = m.rs as f32 * s.idq[0];
@@ -1463,7 +1490,7 @@ impl MotorView {
         // Right column: power balance (clipped, bottom reserved for winding temperature)
         let right_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(split_x + 2.0, rect.top()), rect.max));
         let px = split_x + 6.0;
-        right_clip.text(Pos2::new(px, rect.top() + 4.0), Align2::LEFT_TOP, "power balance", f_min.clone(), weak);
+        right_clip.text(Pos2::new(px, rect.top() + 4.0), Align2::LEFT_TOP, "Power balance", f_min.clone(), weak);
         let pm = rg.p_max.max(1e-9);
         let rows = [
             ("elec", s.p_el, volt_line(dark)),
@@ -1507,6 +1534,13 @@ impl MotorView {
 
 /// Quantities of machine `mi`: speed and torque (the defaults), currents, voltages, flux, duty ratios,
 /// DC link, powers, temperature and the controller references.
+/// [`qtys`] with the recorded ones linked to their result channels.
+fn linked_qtys(r: &CaseResult, circ: &omp::circuit::viz::CircuitViz, mi: usize, m: &MotorGeo) -> Vec<Qty> {
+    let mut q = qtys(circ, mi, m);
+    viewkit::link_channels(r, &m.comp, &mut q, &[("w", "speed (rpm)"), ("te", "electromagnetic torque")]);
+    q
+}
+
 fn qtys(circ: &omp::circuit::viz::CircuitViz, mi: usize, m: &MotorGeo) -> Vec<Qty> {
     let dc = m.kind == "dcm";
     let ctrl = !m.ctrl.is_empty();

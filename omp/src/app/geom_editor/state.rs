@@ -2,6 +2,7 @@
 
 use crate::app::cad_workspace::{CadUiState, ConvertMode};
 use crate::app::geom_nav::NavState;
+use crate::app::viewkit::Severity;
 use crate::app::render_export::RenderExport;
 use crate::app::view3d::{Field, View3D};
 use eframe::egui::{self, Color32};
@@ -14,8 +15,8 @@ use omp::geom::mesh::{
 };
 use omp::geom::watch::{GeomWatchState, WatchReloadEvent};
 use omp::geom::{
-    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeomSelector, GeometryAsset, ImportSource, MeshPreset,
-    MeshQuality, MeshSpec, ParamEnv, ParamNum, sha256_hex, v2_num, v3_num,
+    BoolOpOrMod, ExtrudeTarget, GeomDim, GeomFeature, GeomOp, GeomSelector, GeometryAsset, ImportSource,
+    MeshBackendOverride, MeshPreset, MeshQuality, MeshSpec, ParamEnv, ParamNum, sha256_hex, v2_num, v3_num,
 };
 use omp::geom2d::Seg;
 use omp::model::{GeometryUsage, Project};
@@ -63,7 +64,6 @@ pub(crate) struct AsmMeshCache {
 pub struct CadWorkspaceState {
     pub selected_asm: usize,
     pub selected_inst: Option<usize>,
-    pub asm_status: String,
     pub asm_eval_cache: BTreeMap<String, omp_cad::EvaluatedSolid>,
     pub interference: Vec<omp_cad::InterferencePair>,
     pub mate_report: Option<omp_cad::MateMigrationReport>,
@@ -80,7 +80,6 @@ impl Default for CadWorkspaceState {
         Self {
             selected_asm: 0,
             selected_inst: None,
-            asm_status: String::new(),
             asm_eval_cache: BTreeMap::new(),
             interference: Vec::new(),
             mate_report: None,
@@ -98,6 +97,30 @@ impl CadWorkspaceState {
     pub(crate) fn clear_asm_cache(&mut self) {
         self.asm_eval_cache.clear();
         self.asm_mesh_cache = None;
+    }
+}
+
+/// Section plane through the mesh view: what lies beyond it along the axis is hidden.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct SectionCut {
+    pub on: bool,
+    /// 0 = X, 1 = Y, 2 = Z
+    pub axis: usize,
+    /// position of the plane within the bounds, 0 to 1
+    pub pos: f32,
+}
+
+impl Default for SectionCut {
+    fn default() -> Self {
+        Self { on: false, axis: 0, pos: 0.5 }
+    }
+}
+
+impl SectionCut {
+    /// Whether a point of a part with bounds `lo`..`hi` stays visible.
+    pub fn keeps(&self, p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> bool {
+        let k = self.axis.min(2);
+        !self.on || p[k] <= lo[k] + (hi[k] - lo[k]) * self.pos as f64
     }
 }
 
@@ -150,6 +173,7 @@ pub(super) struct MeshRenderCache {
     pub(super) asset_name: String,
     pub(super) node_edit: bool,
     pub(super) show_edges: bool,
+    pub(super) section: SectionCut,
     pub(super) color: [u8; 3],
     pub(super) snap: Snapshot,
     pub(super) visuals: Vec<Visual>,
@@ -162,6 +186,7 @@ pub(super) struct MeshWithModelCache {
     pub(super) mesh_key: String,
     pub(super) asset_name: String,
     pub(super) show_edges: bool,
+    pub(super) section: SectionCut,
     pub(super) color: [u8; 3],
     pub(super) preview_rev: u64,
     pub(super) snap: Snapshot,
@@ -223,7 +248,8 @@ pub struct GeomEditorState {
     pub(super) brush_radius_custom: bool,
     pub last_brush_pt: Option<[f64; 3]>,
     pub(super) brush_dirty: bool,
-    pub status: String,
+    /// Message waiting to be shown over the viewport, with its severity.
+    pub status: Option<(Severity, String)>,
     pub embed_imports: bool,
     pub watch: GeomWatchState,
     pub(super) watch_rev: u64,
@@ -255,6 +281,15 @@ pub struct GeomEditorState {
     pub(crate) mesh_asked: bool,
     /// Open the advanced meshing options in the next frame.
     pub(crate) open_advanced: bool,
+    /// Give the element size field the keyboard in the next frame.
+    pub(crate) focus_size: bool,
+    /// Open and show the quality histograms in the next frame.
+    pub(crate) open_quality: bool,
+    /// Interface deleted in this frame, to tell what went with it once its wires are removed.
+    pub(crate) removed_iface: Option<String>,
+    /// Section plane of the mesh view.
+    pub(crate) section: SectionCut,
+    pub(super) section_cache: Option<(String, SectionCut, Arc<Mesh>)>,
     /// Geometry that a panel asked to turn into a CAD design.
     pub(crate) edit_in_cad: Option<u32>,
     pub(crate) mesh_failed: Option<(String, String)>,
@@ -290,7 +325,7 @@ impl Default for GeomEditorState {
             stage: GeomEditorStage::SketchCad,
             view_target: GeomViewTarget::Asset,
             cad_feature_inspector_open: false,
-            show_bad_elements: false,
+            show_bad_elements: true,
             cad: Box::new(CadWorkspaceState::default()),
             embedded_cad: None,
             embedded_doc_id: None,
@@ -316,7 +351,7 @@ impl Default for GeomEditorState {
             brush_radius_custom: false,
             last_brush_pt: None,
             brush_dirty: false,
-            status: String::new(),
+            status: None,
             embed_imports: true,
             watch: GeomWatchState::default(),
             watch_rev: 0,
@@ -338,6 +373,11 @@ impl Default for GeomEditorState {
             import_job: None,
             mesh_job: None,
             open_advanced: false,
+            focus_size: false,
+            open_quality: false,
+            removed_iface: None,
+            section: SectionCut::default(),
+            section_cache: None,
             edit_in_cad: None,
             mesh_want: None,
             mesh_now: false,
@@ -397,11 +437,15 @@ impl GeomEditorState {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
-        self.status = msg.into();
+        self.set_status_as(Severity::Info, msg);
+    }
+
+    pub fn set_status_as(&mut self, severity: Severity, msg: impl Into<String>) {
+        self.status = Some((severity, msg.into()));
     }
 
     pub fn clear_status(&mut self) {
-        self.status.clear();
+        self.status = None;
     }
 
     /// Invalidates cached evaluation, mesh, interface resolution, and viewport data after an
@@ -679,6 +723,7 @@ pub(crate) fn default_mesh_spec(dim: GeomDim) -> MeshSpec {
         growth: 1.35,
         auto_refine: true,
         crease_angle: DEFAULT_CREASE_ANGLE,
+        backend: MeshBackendOverride::Default,
         ext: Default::default(),
     }
 }
@@ -712,13 +757,13 @@ pub(super) fn apply_deck_file(project: &mut Project, part: u32, path: &str) -> R
     let model = omp::fe::deck::read(path)?;
     let r = omp::fe::deck::apply_deck(project, part, &model)?;
     let mut msg = format!(
-        "Applied deck '{path}': {} support(s), {} load(s){}",
-        r.supports,
-        r.loads,
+        "Applied deck '{path}': {}, {}{}",
+        crate::app::viewkit::plural(r.supports, "support"),
+        crate::app::viewkit::plural(r.loads, "load"),
         if r.material { ", material" } else { "" }
     );
     if let Some(w) = r.warnings.first() {
-        msg.push_str(&format!(" ({} note(s), first: {w})", r.warnings.len()));
+        msg.push_str(&format!(" ({}, first: {w})", crate::app::viewkit::plural(r.warnings.len(), "note")));
     }
     Ok(msg)
 }
@@ -734,7 +779,7 @@ pub(super) fn note_deck_import(project: &mut Project, st: &mut GeomEditorState, 
     match bound_part(project, id) {
         Some(part) => match apply_deck_file(project, part, &ps) {
             Ok(msg) => st.set_status(msg),
-            Err(e) => st.set_status(format!("Deck not applied: {e}")),
+            Err(e) => st.set_status_as(Severity::Error, format!("Deck not applied: {e}")),
         },
         None => st.set_status(format!(
             "Imported '{ps}'. Bind an FE part to the geometry, then press 'Apply deck to bound part'."
@@ -1388,6 +1433,8 @@ pub(super) fn mesh_job_key(
     }
     spec.auto_refine.hash(&mut h);
     spec.crease_angle.to_bits().hash(&mut h);
+    spec.backend.hash(&mut h);
+    omp::fe::external::settings_fingerprint(spec.backend).hash(&mut h);
     serde_json::to_string(&spec.ext).unwrap_or_default().hash(&mut h);
     hash_env(env, &mut h);
     hash_sub_assets(asset, all_assets, &mut h);
@@ -1492,10 +1539,13 @@ pub(super) fn poll_or_start_mesh(
         && let Some(result) = &mesh
     {
         st.mesh_asked = false;
-        st.set_status(match result {
-            Ok(m) => format!("Mesh ready: {} nodes, {} elements", m.nodes.len(), m.elems.len()),
-            Err(e) => format!("Meshing failed: {e}"),
-        });
+        match result {
+            Ok(m) => {
+                let (nodes, elems) = (m.nodes.len(), m.elems.len());
+                st.set_status_as(Severity::Success, format!("Mesh ready: {nodes} nodes, {elems} elements"));
+            }
+            Err(e) => st.set_status_as(Severity::Error, format!("Meshing failed: {e}")),
+        }
     }
     mesh
 }
@@ -1946,4 +1996,19 @@ pub(super) fn asm_mesh_cache_key(
         m.color.hash(&mut h);
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::SectionCut;
+
+    #[test]
+    fn section_cut_hides_what_lies_beyond_the_plane() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [2.0, 4.0, 1.0]);
+        let mut cut = SectionCut { on: true, axis: 1, pos: 0.25 };
+        assert!(cut.keeps([1.9, 1.0, 0.9], lo, hi));
+        assert!(!cut.keeps([0.1, 1.1, 0.1], lo, hi));
+        cut.on = false;
+        assert!(cut.keeps([0.1, 1.1, 0.1], lo, hi));
+    }
 }

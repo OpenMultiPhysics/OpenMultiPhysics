@@ -124,6 +124,8 @@ pub struct RenderExport {
     first: usize,
     last: usize,
     step: usize,
+    /// the frame range is entered in seconds (transient results)
+    range_in_time: bool,
     cam: Cam,
     turns: f64,
     elevation: Option<f64>,
@@ -170,6 +172,7 @@ impl Default for RenderExport {
             first: 0,
             last: 0,
             step: 1,
+            range_in_time: false,
             cam: Cam::Current,
             turns: 1.0,
             elevation: None,
@@ -190,6 +193,12 @@ impl Default for RenderExport {
             report: None,
         }
     }
+}
+
+/// Index of the frame whose time is closest to `t`; `times` ascend and are not empty.
+fn nearest_frame(times: &[f64], t: f64) -> usize {
+    let i = times.partition_point(|&x| x < t).min(times.len() - 1);
+    if i > 0 && t - times[i - 1] <= times[i] - t { i - 1 } else { i }
 }
 
 fn preset_label(p: Preset) -> &'static str {
@@ -464,7 +473,7 @@ impl RenderExport {
         cfd_slices: Option<&super::cfd3d::SliceExportCfg>,
     ) {
         let last = n - 1;
-        ui.label(RichText::new(format!("Case {case_name} - {n} frame(s)")).small().weak());
+        ui.label(RichText::new(format!("Case {case_name} - {}", super::viewkit::plural(n, "frame"))).small().weak());
         egui::Grid::new("render_export_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Preset");
             egui::ComboBox::from_id_salt("rexp_preset").selected_text(preset_label(self.preset)).show_ui(ui, |ui| {
@@ -502,8 +511,8 @@ impl RenderExport {
             if self.preset != Preset::Raster {
                 ui.label("Quality");
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut self.samples, Samples::Spp, "samples");
-                    ui.radio_value(&mut self.samples, Samples::Budget, "time per frame");
+                    ui.radio_value(&mut self.samples, Samples::Spp, "Samples");
+                    ui.radio_value(&mut self.samples, Samples::Budget, "Time per frame");
                     match self.samples {
                         Samples::Spp => {
                             if self.spp == 0 {
@@ -571,16 +580,16 @@ impl RenderExport {
                 });
             })
             .response
-            .on_disabled_hover_text("Enable 'keep image frames' under Video to also save individual PNG / EXR frames");
+            .on_disabled_hover_text("Enable 'Keep image frames' under Video to also save individual PNG / EXR frames");
             ui.end_row();
 
             ui.label("");
             ui.add_enabled_ui(!video_only_now && self.format == Fmt::Exr, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.aovs.albedo, "albedo");
-                    ui.checkbox(&mut self.aovs.normal, "normal");
-                    ui.checkbox(&mut self.aovs.depth, "depth");
-                    ui.checkbox(&mut self.aovs.value, "field value");
+                    ui.checkbox(&mut self.aovs.albedo, "Albedo");
+                    ui.checkbox(&mut self.aovs.normal, "Normal");
+                    ui.checkbox(&mut self.aovs.depth, "Depth");
+                    ui.checkbox(&mut self.aovs.value, "Field value");
                 })
                 .response
                 .on_disabled_hover_text("AOV layers are stored in OpenEXR files only");
@@ -589,11 +598,13 @@ impl RenderExport {
 
             ui.label("Frames");
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.frames, Frames::Current, format!("current ({frame})"));
+                ui.radio_value(&mut self.frames, Frames::Current, format!("Current ({frame})"));
                 ui.add_enabled_ui(n > 1, |ui| {
-                    ui.radio_value(&mut self.frames, Frames::All, "all");
-                    ui.radio_value(&mut self.frames, Frames::Range, "range");
-                });
+                    ui.radio_value(&mut self.frames, Frames::All, "All");
+                    ui.radio_value(&mut self.frames, Frames::Range, "Range");
+                })
+                .response
+                .on_disabled_hover_text("The result has a single frame");
             });
             ui.end_row();
             if self.frames == Frames::Range && n > 1 {
@@ -601,33 +612,84 @@ impl RenderExport {
                 ui.horizontal_wrapped(|ui| {
                     self.last = self.last.min(last);
                     self.first = self.first.min(self.last);
-                    if super::numfield::bounded_drag(ui, &mut self.first, 0.0, last as f64, |d| {
-                        d.speed(0.5).prefix("from ")
-                    })
-                    .changed()
-                        && self.first > self.last
-                    {
-                        self.last = self.first;
+                    // frame times of a transient result, to enter the range in seconds
+                    let times = case
+                        .filter(|c| c.kind == omp::model::StudyKind::Transient)
+                        .map(|c| c.frame_times())
+                        .filter(|t| t.len() == n && t[last] > t[0]);
+                    if times.is_some() {
+                        super::viewkit::segmented(ui, &mut self.range_in_time, &[(false, "Frames"), (true, "Time")]);
                     }
-                    if super::numfield::bounded_drag(ui, &mut self.last, 0.0, last as f64, |d| {
-                        d.speed(0.5).prefix("to ")
-                    })
-                    .changed()
-                        && self.last < self.first
-                    {
-                        self.first = self.last;
+                    if let Some(t) = times.as_ref().filter(|_| self.range_in_time) {
+                        let (start, end) = (t[0], t[last]);
+                        let speed = (end - start) / 200.0;
+                        let (mut from, mut to) = (t[self.first], t[self.last]);
+                        if super::numfield::bounded_drag(ui, &mut from, start, end, |d| {
+                            d.speed(speed).prefix("from ").suffix(" s").max_decimals(6)
+                        })
+                        .changed()
+                        {
+                            self.first = nearest_frame(t, from);
+                            self.last = self.last.max(self.first);
+                        }
+                        if super::numfield::bounded_drag(ui, &mut to, start, end, |d| {
+                            d.speed(speed).prefix("to ").suffix(" s").max_decimals(6)
+                        })
+                        .changed()
+                        {
+                            self.last = nearest_frame(t, to);
+                            self.first = self.first.min(self.last);
+                        }
+                    } else {
+                        if super::numfield::bounded_drag(ui, &mut self.first, 0.0, last as f64, |d| {
+                            d.speed(0.5).prefix("from ")
+                        })
+                        .changed()
+                            && self.first > self.last
+                        {
+                            self.last = self.first;
+                        }
+                        if super::numfield::bounded_drag(ui, &mut self.last, 0.0, last as f64, |d| {
+                            d.speed(0.5).prefix("to ")
+                        })
+                        .changed()
+                            && self.last < self.first
+                        {
+                            self.first = self.last;
+                        }
                     }
                     super::numfield::bounded_drag(ui, &mut self.step, 1.0, n as f64, |d| d.speed(0.2).prefix("every "));
                 });
                 ui.end_row();
             }
 
+            if self.frames != Frames::Current && n > 1 && self.video != Vid::None {
+                let span = match self.frames {
+                    Frames::Range => self.last.saturating_sub(self.first),
+                    _ => last,
+                };
+                let step = if self.frames == Frames::Range { self.step.max(1) } else { 1 };
+                let count = span / step + 1;
+                ui.label("");
+                ui.label(
+                    RichText::new(format!(
+                        "Video: {}, {:.2} s at {:.0} frames/s",
+                        super::viewkit::plural(count, "frame"),
+                        count as f64 / self.fps.max(1.0),
+                        self.fps
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.end_row();
+            }
+
             ui.label("Camera");
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.cam, Cam::Current, "current view");
-                ui.radio_value(&mut self.cam, Cam::Orbit, "orbit");
-                ui.radio_value(&mut self.cam, Cam::Keys, "keyframes");
-                ui.radio_value(&mut self.cam, Cam::Follow, "follow body");
+                ui.radio_value(&mut self.cam, Cam::Current, "Current view");
+                ui.radio_value(&mut self.cam, Cam::Orbit, "Orbit");
+                ui.radio_value(&mut self.cam, Cam::Keys, "Keyframes");
+                ui.radio_value(&mut self.cam, Cam::Follow, "Follow body");
             });
             ui.end_row();
         });
@@ -636,10 +698,10 @@ impl RenderExport {
             Cam::Current => {}
             Cam::Orbit => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("turns");
+                    ui.label("Turns");
                     super::numfield::bounded_drag(ui, &mut self.turns, -20.0, 20.0, |d| d.speed(0.05));
                     let mut fixed = self.elevation.is_some();
-                    if ui.checkbox(&mut fixed, "elevation").changed() {
+                    if ui.checkbox(&mut fixed, "Elevation").changed() {
                         self.elevation = fixed.then_some(view.pitch.to_degrees());
                     }
                     if let Some(e) = &mut self.elevation {
@@ -656,7 +718,7 @@ impl RenderExport {
             }
             Cam::Keys => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("time");
+                    ui.label("Time");
                     super::numfield::bounded_drag(ui, &mut self.key_t, 0.0, 1.0e9, |d| d.speed(0.01).suffix(" s"));
                     if ui.button("Add current view as key").clicked() {
                         self.keys.retain(|(t, _)| (*t - self.key_t).abs() > 1e-12);
@@ -674,7 +736,7 @@ impl RenderExport {
                             c.pitch.unwrap_or(0.0),
                             c.dist.unwrap_or(0.0)
                         ));
-                        if ui.small_button("✕").clicked() {
+                        if super::viewkit::row_action(ui, super::icons::ui::TRASH, "Delete this key").clicked() {
                             del = Some(i);
                         }
                     });
@@ -697,7 +759,7 @@ impl RenderExport {
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("rexp_follow")
                         .selected_text(if self.follow_body.is_empty() {
-                            "no body".to_string()
+                            "No body".to_string()
                         } else {
                             self.follow_body.clone()
                         })
@@ -754,21 +816,22 @@ impl RenderExport {
                 };
                 ui.add_enabled_ui(active_slices > 0, |ui| {
                     ui.checkbox(&mut self.export_slices, lbl)
-                        .on_hover_text("Include the active CFD / 3D magnetics cut slice planes from the Animation sidebar");
+                        .on_hover_text("Include the active CFD / 3D magnetics cut slice planes of the Results view");
                 })
                 .response
-                .on_disabled_hover_text("Enable at least one slice in the Animation sidebar (CFD domains → Slices or Magnetics → cut slice plane)");
+                .on_disabled_hover_text("Turn on a slice in the Results tab, under Filters");
                 ui.end_row();
             }
 
             let multi = self.frames != Frames::Current && n > 1;
             ui.label("Video");
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(multi, |ui| {
-                    ui.radio_value(&mut self.video, Vid::None, "none");
+                let group = ui.add_enabled_ui(multi, |ui| {
+                    ui.radio_value(&mut self.video, Vid::None, "None");
                     ui.add_enabled_ui(self.ffmpeg, |ui| ui.radio_value(&mut self.video, Vid::Mp4, "MP4").on_disabled_hover_text("MP4 needs ffmpeg (macOS: brew install ffmpeg, Linux: your package manager, Windows: winget install ffmpeg; release packages bundle it)"));
                     ui.radio_value(&mut self.video, Vid::Gif, "GIF");
                 });
+                group.response.on_disabled_hover_text("A video needs more than one frame");
             });
             ui.end_row();
             if !self.ffmpeg {
@@ -785,7 +848,7 @@ impl RenderExport {
                     if self.video == Vid::Mp4 {
                         super::numfield::bounded_drag(ui, &mut self.crf, 0.0, 51.0, |d| d.speed(0.2).prefix("CRF "));
                     }
-                    ui.checkbox(&mut self.keep_frames, "keep image frames")
+                    ui.checkbox(&mut self.keep_frames, "Keep image frames")
                         .on_hover_text("Also keep the individual PNG / EXR frame files alongside the encoded video");
                 });
                 ui.end_row();
@@ -888,7 +951,7 @@ impl RenderExport {
             if let Some(f) = &p.last_file {
                 ui.label(RichText::new(f.display().to_string()).small().weak());
             }
-            let mut stop = !job.cancelling && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            let mut stop = !job.cancelling && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             let dark = ui.visuals().dark_mode;
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -902,6 +965,7 @@ impl RenderExport {
                 if ui
                     .add_enabled(!job.cancelling, stop_btn)
                     .on_hover_text("Stop the export mid-render (Esc)")
+                    .on_disabled_hover_text("The export is already stopping")
                     .clicked()
                 {
                     stop = true;
@@ -945,7 +1009,7 @@ impl RenderExport {
                 let done_lbl = if r.files.is_empty() && r.video.is_some() {
                     format!("Done: video saved in {}", fmt_dur(r.seconds))
                 } else {
-                    format!("Done: {} image(s) in {}", r.files.len(), fmt_dur(r.seconds))
+                    format!("Done: {} in {}", super::viewkit::plural(r.files.len(), "image"), fmt_dur(r.seconds))
                 };
                 ui.label(RichText::new(done_lbl).strong());
                 if let Some(v) = &r.video {

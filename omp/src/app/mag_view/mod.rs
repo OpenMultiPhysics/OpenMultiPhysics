@@ -223,7 +223,7 @@ impl MagView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
         if !has_data(r) {
-            viewkit::empty_state(
+            crate::app::mech_view::not_recorded_state(
                 ui,
                 icons::ui::PHYS_MAGNETIC,
                 "No magnetics data",
@@ -303,21 +303,19 @@ impl MagView {
                                 |ui, _this| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     if cur_sch == CanvasMode::Net0d
-                                        && ui
-                                            .small_button("Fit")
-                                            .on_hover_text("Fit canvas view (or double-click canvas)")
+                                        && viewkit::fit_button(ui)
+                                            .on_hover_text("Fit the canvas to the view (or double-click it)")
                                             .clicked()
                                     {
                                         fit_req = true;
                                     }
                                     if has_0d && has_dev {
                                         ui.separator();
-                                        if ui.selectable_label(cur_sch == CanvasMode::Devices, "Devices").clicked() {
-                                            next_sch = CanvasMode::Devices;
-                                        }
-                                        if ui.selectable_label(cur_sch == CanvasMode::Net0d, "0D").clicked() {
-                                            next_sch = CanvasMode::Net0d;
-                                        }
+                                        viewkit::segmented(
+                                            ui,
+                                            &mut next_sch,
+                                            &[(CanvasMode::Devices, "Devices"), (CanvasMode::Net0d, "0D")],
+                                        );
                                     }
                                 },
                                 |ui, this| {
@@ -326,25 +324,21 @@ impl MagView {
                                     if cur_sch == CanvasMode::Net0d {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.selectable_value(&mut this.net_color_by, NetColorBy::BField, "|B|");
-                                            ui.selectable_value(&mut this.net_color_by, NetColorBy::Flux, "|Φ|");
+                                            viewkit::segmented(
+                                                ui,
+                                                &mut this.net_color_by,
+                                                &[(NetColorBy::BField, "|B|"), (NetColorBy::Flux, "|Φ|")],
+                                            );
                                             ui.separator();
-                                            if ui.selectable_label(this.net_dots, "Dots").clicked() {
-                                                this.net_dots = !this.net_dots;
-                                            }
-                                            if ui.selectable_label(this.net_labels, "Labels").clicked() {
-                                                this.net_labels = !this.net_labels;
-                                            }
-                                            if ui.selectable_label(this.net_values, "Values").clicked() {
-                                                this.net_values = !this.net_values;
-                                            }
-                                            if ui
-                                                .selectable_label(this.animate_harmonic, "AC phase")
-                                                .on_hover_text("Animate the phase of the AC flux (islands with a frequency)")
-                                                .clicked()
-                                            {
-                                                this.animate_harmonic = !this.animate_harmonic;
-                                            }
+                                            viewkit::toggle_chip(ui, &mut this.net_dots, "Dots", "Dots moving with the flux");
+                                            viewkit::toggle_chip(ui, &mut this.net_labels, "Labels", "Names of the elements");
+                                            viewkit::toggle_chip(ui, &mut this.net_values, "Values", "Values next to the elements");
+                                            viewkit::toggle_chip(
+                                                ui,
+                                                &mut this.animate_harmonic,
+                                                "AC phase",
+                                                "Animate the phase of the AC flux (islands with a frequency)",
+                                            );
                                         });
                                         ui.add_space(4.0);
                                         strip_h = 30.0;

@@ -118,6 +118,8 @@ pub struct App {
     map_pan: Vec2,
     map_zoom: f32,
     map_fitted: bool,
+    /// why the last model map request failed
+    map_error: Option<String>,
 
     curve_list: Vec<(usize, Vec<CurveInfo>)>,
     /// Loaded curves by (case, index).
@@ -174,6 +176,7 @@ impl App {
             map_pan: Vec2::ZERO,
             map_zoom: 1.0,
             map_fitted: false,
+            map_error: None,
             curve_list: Vec::new(),
             curves: BTreeMap::new(),
             curve_loading: BTreeSet::new(),
@@ -245,7 +248,7 @@ impl App {
         }
         self.error.clear();
         self.opening_example = Some(ex.id.clone());
-        self.status = format!("Opening {} ...", ex.name);
+        self.status = format!("Opening {}…", ex.name);
         let body = serde_json::json!({ "example": ex.id }).to_string();
         let name = ex.name.clone();
         net::post(self.url("/sessions"), body, self.json_sink(move |reply| Msg::Session { name, reply }));
@@ -260,7 +263,7 @@ impl App {
         match serde_json::from_slice::<Value>(&data) {
             Ok(model) => {
                 self.opening_example = Some("__upload__".into());
-                self.status = format!("Uploading {name} ...");
+                self.status = format!("Uploading {name}…");
                 let body = serde_json::json!({ "model": model }).to_string();
                 net::post(self.url("/sessions"), body, self.json_sink(move |reply| Msg::Session { name, reply }));
             }
@@ -282,6 +285,7 @@ impl App {
     }
 
     fn load_map(&mut self) {
+        self.map_error = None;
         if let Some(sid) = &self.session {
             net::get(self.url(&format!("/sessions/{}/map", net::encode(sid))), self.json_sink(Msg::Map));
         }
@@ -303,7 +307,7 @@ impl App {
     fn start_run(&mut self) {
         let Some(sid) = self.session.clone() else { return };
         self.error.clear();
-        self.status = "Starting run ...".into();
+        self.status = "Starting run…".into();
         let study_body = self
             .study
             .as_ref()
@@ -328,7 +332,7 @@ impl App {
         r.label = "cancelling".into();
         let id = r.id.clone();
         self.error.clear();
-        self.status = "Cancelling run ...".into();
+        self.status = "Cancelling run…".into();
         let url = self.url(&format!("/runs/{}", net::encode(&id)));
         net::delete(url, self.json_sink(Msg::Cancelled));
     }
@@ -407,7 +411,7 @@ impl App {
     fn download(&mut self, path: &str, name: &str, mime: &'static str) {
         let Some(r) = &self.run else { return };
         self.error.clear();
-        self.status = format!("Downloading {name} ...");
+        self.status = format!("Downloading {name}…");
         let url = self.url(&format!("/runs/{}/{path}", net::encode(&r.id)));
         let name = name.to_owned();
         net::get(url, self.sink(move |reply| Msg::Download { name, mime, reply }));
@@ -494,6 +498,7 @@ impl App {
                                     self.issues = None;
                                     self.map = None;
                                     self.map_fitted = false;
+                                    self.map_error = None;
                                     self.curve_list.clear();
                                     self.curves.clear();
                                     self.curve_loading.clear();
@@ -567,7 +572,7 @@ impl App {
                     }
                     Err(e) => {
                         self.update_conn_from_err(&e);
-                        self.error = format!("Model map: {e}");
+                        self.map_error = Some(e);
                     }
                 },
                 Msg::StudySet(reply) => match reply {
@@ -717,7 +722,7 @@ impl App {
                         self.error = err;
                     }
                     if load {
-                        self.status = "Finished, loading results ...".into();
+                        self.status = "Finished, loading results…".into();
                         self.load_results();
                     }
                 }
@@ -847,7 +852,7 @@ impl App {
         let dark = ui.visuals().dark_mode;
         let (dot_col, label, tip) = match self.conn {
             ConnState::Connected => (theme::success(dark), "Connected", format!("Connected to {}", self.base)),
-            ConnState::Connecting => (theme::info(dark), "Connecting", format!("Contacting {} ...", self.base)),
+            ConnState::Connecting => (theme::info(dark), "Connecting", format!("Contacting {}…", self.base)),
             ConnState::AuthRequired => (
                 theme::warn(dark),
                 "Auth required",
@@ -862,7 +867,7 @@ impl App {
         let resp = egui::Frame::new()
             .fill(theme::card_fill(dark, false))
             .stroke(Stroke::new(1.0, theme::card_stroke(dark)))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(omp_ui::theme::r_lg()))
             .inner_margin(egui::Margin::symmetric(8, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -887,13 +892,13 @@ impl App {
             ui.add_enabled_ui(self.session.is_some(), |ui| {
                 ui.selectable_value(&mut self.page, Page::Model, "Model");
             });
-            if ui.button("Open file...").on_hover_text("Upload a model JSON / .omp file").clicked() {
+            if ui.button("Open file…").on_hover_text("Upload a model JSON / .omp file").clicked() {
                 self.upload();
             }
 
             if self.page == Page::Model {
                 ui.separator();
-                let left_lbl = if self.show_left_panel { "Hide Params" } else { "Show Params" };
+                let left_lbl = if self.show_left_panel { "Hide parameters" } else { "Show parameters" };
                 if ui
                     .selectable_label(self.show_left_panel, left_lbl)
                     .on_hover_text("Toggle parameters panel")
@@ -902,7 +907,7 @@ impl App {
                     self.show_left_panel = !self.show_left_panel;
                 }
                 if !self.results.is_empty() {
-                    let right_lbl = if self.show_right_panel { "Hide Channels" } else { "Show Channels" };
+                    let right_lbl = if self.show_right_panel { "Hide channels" } else { "Show channels" };
                     if ui
                         .selectable_label(self.show_right_panel, right_lbl)
                         .on_hover_text("Toggle channels panel")
@@ -959,7 +964,7 @@ impl App {
             egui::Frame::new()
                 .fill(theme::card_fill(dark, false))
                 .stroke(Stroke::new(1.0, err_col))
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(omp_ui::theme::r_sm()))
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1014,14 +1019,14 @@ impl App {
             egui::Frame::new()
                 .fill(theme::card_fill(dark, false))
                 .stroke(Stroke::new(1.0, theme::accent(dark)))
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(omp_ui::theme::r_sm()))
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
                             RichText::new(if self.status.is_empty() {
-                                "Opening model ..."
+                                "Opening model…"
                             } else {
                                 self.status.as_str()
                             })
@@ -1047,9 +1052,7 @@ impl App {
             .collect();
 
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.ex_filter).hint_text("Search examples ...").desired_width(240.0),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.ex_filter).hint_text("Search examples…").desired_width(240.0));
             if !self.ex_filter.is_empty() || !self.ex_topic.is_empty() {
                 if ui.button("Clear filters").on_hover_text("Clear search and topic filter (Esc)").clicked() {
                     self.ex_filter.clear();
@@ -1077,7 +1080,7 @@ impl App {
             ui.horizontal(|ui| {
                 if self.error.is_empty() {
                     ui.spinner();
-                    ui.label("Loading examples ...");
+                    ui.label("Loading examples…");
                 } else {
                     ui.label("Could not load examples. Check the server URL (and token) and press Reload.");
                 }
@@ -1102,7 +1105,7 @@ impl App {
                     let stroke_col = if is_opening || hovered { theme::accent(dark) } else { theme::card_stroke(dark) };
                     ui.painter().rect(
                         rect,
-                        CornerRadius::same(6),
+                        CornerRadius::same(omp_ui::theme::r_md()),
                         fill,
                         Stroke::new(if hovered || is_opening { 1.5 } else { 1.0 }, stroke_col),
                         StrokeKind::Inside,
@@ -1127,7 +1130,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("Opening ...").color(theme::accent(dark)).strong().size(11.5),
+                                        RichText::new("Opening…").color(theme::accent(dark)).strong().size(11.5),
                                     )
                                     .selectable(false),
                                 );
@@ -1184,6 +1187,7 @@ impl App {
             if ui
                 .add_enabled(!running && self.session.is_some(), egui::Button::new("Run"))
                 .on_hover_text("Run study (Ctrl/Cmd+Enter)")
+                .on_disabled_hover_text(if running { "A run is already active" } else { "Open a model first" })
                 .clicked()
             {
                 self.start_run();
@@ -1192,6 +1196,7 @@ impl App {
                 if ui
                     .add_enabled(!cancelling, egui::Button::new(RichText::new("Cancel").color(theme::error(dark))))
                     .on_hover_text("Cancel the active simulation run")
+                    .on_disabled_hover_text("Cancelling the run…")
                     .clicked()
                 {
                     self.cancel_run();
@@ -1203,6 +1208,7 @@ impl App {
                     egui::Button::new("Reset"),
                 )
                 .on_hover_text("Revert edited parameters and study settings")
+                .on_disabled_hover_text("Nothing has been edited")
                 .clicked()
             {
                 for p in &mut self.params {
@@ -1213,6 +1219,7 @@ impl App {
             if ui
                 .add_enabled(self.session.is_some(), egui::Button::new("Check"))
                 .on_hover_text("Check the model for errors and warnings")
+                .on_disabled_hover_text("Open a model first")
                 .clicked()
             {
                 self.load_check();
@@ -1432,9 +1439,7 @@ impl App {
         });
         ui.add_space(4.0);
         ui.add(
-            egui::TextEdit::singleline(&mut self.ch_filter)
-                .hint_text("Filter channels ...")
-                .desired_width(f32::INFINITY),
+            egui::TextEdit::singleline(&mut self.ch_filter).hint_text("Filter channels…").desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Clear selection").clicked() {
@@ -1540,7 +1545,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 if matches!(&self.run, Some(r) if r.running) {
                     ui.spinner();
-                    ui.weak("Running simulation ...");
+                    ui.weak("Running simulation…");
                 } else {
                     ui.weak("Set parameters and press Run.");
                 }
@@ -1589,7 +1594,7 @@ impl App {
         let Some(c) = self.curves.get(&(case, k)) else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Loading curve ...");
+                ui.weak("Loading curve…");
             });
             return;
         };
@@ -1656,9 +1661,16 @@ impl App {
     fn map_tab(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
         let Some(m) = self.map.clone() else {
+            if let Some(e) = self.map_error.clone() {
+                ui.colored_label(theme::error(dark), format!("Model map: {e}"));
+                if ui.button("Retry").on_hover_text("Request the model map again").clicked() {
+                    self.load_map();
+                }
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Loading the model map ...");
+                ui.weak("Loading the model map…");
             });
             return;
         };
@@ -1740,7 +1752,7 @@ impl App {
         // Subtle background surface for the map canvas.
         canvas_painter.rect(
             rect,
-            CornerRadius::same(4),
+            CornerRadius::same(omp_ui::theme::r_sm()),
             v.extreme_bg_color,
             Stroke::new(1.0, theme::card_stroke(dark)),
             StrokeKind::Inside,
@@ -1770,7 +1782,7 @@ impl App {
             let border = if hovered { theme::accent(dark) } else { theme::card_stroke(dark) };
             canvas_painter.rect(
                 r,
-                CornerRadius::same(4),
+                CornerRadius::same(omp_ui::theme::r_sm()),
                 fill,
                 Stroke::new(if hovered { 1.5 } else { 1.0 }, border),
                 StrokeKind::Inside,
@@ -1815,7 +1827,7 @@ impl App {
             if !self.series_loading.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.weak("Loading series ...");
+                    ui.weak("Loading series…");
                 });
             } else {
                 ui.weak("Selected channels have no time-series samples.");
@@ -1838,7 +1850,7 @@ impl App {
             }
             if !self.series_loading.is_empty() {
                 ui.spinner();
-                ui.weak("Loading series ...");
+                ui.weak("Loading series…");
             }
             ui.weak(format!(
                 "{unit_count} unit group(s) · linked time axis · drag to pan, Ctrl+scroll or right-drag to zoom"
@@ -1902,7 +1914,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.table_filter)
-                    .hint_text("Filter channels & metrics ...")
+                    .hint_text("Filter channels & metrics…")
                     .desired_width(220.0),
             );
             if !self.table_filter.is_empty() && ui.small_button("Clear").clicked() {
@@ -2086,7 +2098,7 @@ impl App {
             if !self.series_loading.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.weak("Loading series ...");
+                    ui.weak("Loading series…");
                 });
             } else {
                 ui.weak("Selected channels have no time-series samples.");

@@ -8,9 +8,8 @@
 //!
 //! The Plots tab selects quantities in a tree grouped by type (position, velocity, force, voltage,
 //! temperature, ...): a group's check box shows or hides all of it, its arrow lists single quantities;
-//! nothing is plotted until chosen. Every view with a playback bar can export its animation (PNG frames,
-//! GIF, MP4 through ffmpeg) from the bar's "Export…" menu. The log colors errors, warnings, progress and
-//! section lines.
+//! nothing is plotted until chosen. Exports are in the ribbon's Export sheet. The log colors errors,
+//! warnings, progress and section lines.
 //!
 //! The schematic views (Circuit, Motor, Mechanics, Thermal) and the Flow view exist for every study kind
 //! with data: transient (animation + traces), static (initial / equilibrium state, value table and bars),
@@ -43,6 +42,7 @@ mod tree;
 pub use state::{PlotMode, RTab, ResultsView, SpecMode, log_kind, static_caption, tab_available_full};
 
 use crate::app::icons::{self, ui, views};
+use crate::app::view3d::Field;
 use crate::app::viewkit;
 use eframe::egui::{self, RichText};
 use omp::model::StudyKind;
@@ -61,9 +61,14 @@ impl ResultsView {
         mc_results: &[Arc<MonteCarloResult>],
         topopt_result: Option<&omp::topopt::TopOptStudyResult>,
     ) -> Option<crate::app::opt_view::DesignSpaceAction> {
+        self.sync_selection(results_arc);
         let results: &[CaseResult] = results_arc;
         self.running = running;
-        self.export.render_ok = false;
+        if self.export_opt.len() != opt_results.len()
+            || !self.export_opt.iter().zip(opt_results).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            self.export_opt = opt_results.to_vec();
+        }
         self.export.view_3d = false;
         // Consume ribbon-dispatched 3D filter focus and render export requests
         if let Some(focus) = ui.ctx().data_mut(|m| m.remove_temp::<String>(egui::Id::unique("omp_result_filter_focus"))) {
@@ -83,13 +88,15 @@ impl ResultsView {
         }
         if results.is_empty() && !has_opt_mc {
             ui.centered_and_justified(|ui| {
-                viewkit::empty_state_cta(
+                if viewkit::empty_state_cta(
                     ui,
                     views::PLOT,
                     "No results yet",
-                    "Run the active study from the ribbon to inspect plots, 3D views, and tables.",
-                    None,
-                );
+                    "Run the active study to inspect plots, 3D views, and tables.",
+                    Some("Run study"),
+                ) {
+                    viewkit::request_run(ui.ctx());
+                }
             });
             return None;
         }
@@ -165,10 +172,12 @@ impl ResultsView {
         }
         let dark = ui.visuals().dark_mode;
         let is_3d_studio = matches!(self.tab, RTab::Animation | RTab::Modes);
+        let max_side_w = (ui.ctx().content_rect().width() * 0.45).max(320.0);
         if is_3d_studio {
             egui::Panel::left("res_3d_inspector")
                 .default_size(crate::app::theme::W_INSPECTOR)
                 .min_size(260.0)
+                .max_size(max_side_w)
                 .resizable(true)
                 .frame(
                     egui::Frame::new()
@@ -184,6 +193,7 @@ impl ResultsView {
             egui::Panel::left("res_tree")
                 .default_size(crate::app::theme::W_TREE)
                 .min_size(210.0)
+                .max_size(max_side_w)
                 .resizable(true)
                 .frame(
                     egui::Frame::new()
@@ -193,252 +203,83 @@ impl ResultsView {
                 .show(ui, |ui| self.tree(ui, results, opt_results, mc_results, topopt_result));
         }
 
-        // Contextual per-viewer toolbar (viewer switching now lives in the Results ribbon)
+        // Per-viewer toolbar (viewer switching lives in the Results ribbon), built from what the viewer
+        // supports ([`toolbar_tools`])
         if !is_3d_studio {
-            let show_toolbar = matches!(
-                self.tab,
-                RTab::Plots
-                    | RTab::Spectra
-                    | RTab::Curves
-                    | RTab::Chemistry
-                    | RTab::DesignSpace
-                    | RTab::Audio
-                    | RTab::PdeField
-                    | RTab::Flow
-                    | RTab::Engine
-                    | RTab::Cfd
-                    | RTab::Magnetics
-                    | RTab::Circuit
-                    | RTab::Motor
-                    | RTab::Mechanics
-                    | RTab::Thermal
-                    | RTab::Vehicle
-                    | RTab::Table
-                    | RTab::Log
-            );
-            if show_toolbar {
-                ui.scope(|ui| {
+            let tools = toolbar_tools(self.tab);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     let sp = ui.spacing_mut();
                     sp.item_spacing = egui::vec2(5.0, 3.0);
                     sp.button_padding = egui::vec2(6.0, 3.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if self.tab == RTab::DesignSpace {
-                            if ui
-                                .add(icons::selectable(self.ds_tree, ui::SLIDERS, "Sidebar"))
-                                .on_hover_text(if self.ds_tree {
-                                    "Hide the Design Space summary sidebar"
-                                } else {
-                                    "Show the Design Space summary sidebar"
-                                })
-                                .clicked()
-                            {
-                                self.ds_tree = !self.ds_tree;
-                            }
-                            ui.separator();
-                        }
-                        if self.tab == RTab::Plots {
-                            ui.selectable_value(&mut self.plot_mode, PlotMode::TimeSweep, "Time / sweep");
-                            let c_resp = ui
-                                .add_enabled(
-                                    can_contour,
-                                    egui::Button::selectable(self.plot_mode == PlotMode::Contour2d, "2D contour map"),
-                                )
-                                .on_hover_text("2D operating-point contour / carpet map across any two numeric case parameters")
-                                .on_disabled_hover_text("Requires at least 2 simulated cases and 2 numeric case parameters");
-                            if c_resp.clicked() && can_contour {
-                                self.plot_mode = PlotMode::Contour2d;
-                            }
-                            ui.separator();
-                        }
-                        if matches!(
-                            self.tab,
-                            RTab::Plots
-                                | RTab::Spectra
-                                | RTab::Curves
-                                | RTab::Chemistry
-                                | RTab::DesignSpace
-                                | RTab::Audio
-                                | RTab::PdeField
-                                | RTab::Fields
-                                | RTab::Flow
-                                | RTab::Engine
-                                | RTab::Vehicle
-                                | RTab::Cfd
-                                | RTab::Magnetics
-                                | RTab::Circuit
-                                | RTab::Motor
-                                | RTab::Mechanics
-                                | RTab::Thermal
-                        ) && ui
-                            .button("Reset views")
-                            .on_hover_text("Fit every plot / viewport back to its data (undo panning and zooming)")
+                    if self.tab == RTab::DesignSpace {
+                        if ui
+                            .add(icons::selectable(self.ds_tree, ui::SLIDERS, "Sidebar"))
+                            .on_hover_text(if self.ds_tree {
+                                "Hide the design space summary sidebar"
+                            } else {
+                                "Show the design space summary sidebar"
+                            })
                             .clicked()
                         {
-                            viewkit::request_reset_views(ui.ctx());
-                            match self.tab {
-                                RTab::Plots if self.plot_mode == PlotMode::Contour2d => {
-                                    self.contour.pan = [0.0, 0.0];
-                                    self.contour.zoom = 1.0;
-                                }
-                                RTab::Plots | RTab::Spectra => self.reset_plots = true,
-                                RTab::Curves => {
-                                    if let Some(v) = &mut self.curves {
-                                        v.reset_views();
-                                    }
-                                }
-                                RTab::Chemistry => {
-                                    if let Some(v) = &mut self.chem {
-                                        v.reset_views();
-                                    }
-                                }
-                                RTab::DesignSpace => self.opt_view.reset_views(),
-                                RTab::Audio => self.audio.reset_plots = true,
-                                RTab::PdeField => {
-                                    if let Some(v) = &mut self.pde {
-                                        v.reset_views();
-                                    }
-                                }
-                                RTab::Fields => {
-                                    if let Some(v) = &mut self.fields {
-                                        v.reset_views();
-                                    }
-                                }
-                                RTab::Flow => {
-                                    if let Some(v) = &mut self.flow {
-                                        v.reset_views();
-                                    }
-                                }
-                                RTab::Engine => {
-                                    if let Some(v) = &mut self.engine {
-                                        v.reset_views();
-                                    }
-                                }
-                                RTab::Vehicle => {
-                                    if let Some(v) = &mut self.vehicle {
-                                        v.refit_view();
-                                    }
-                                }
-                                RTab::Magnetics => {
-                                    if let Some(v) = &mut self.mag {
-                                        v.refit();
-                                    }
-                                }
-                                RTab::Circuit => {
-                                    if let Some(v) = &mut self.circuit {
-                                        v.refit();
-                                    }
-                                }
-                                RTab::Motor => {
-                                    if let Some(v) = &mut self.motor {
-                                        v.refit();
-                                    }
-                                }
-                                RTab::Mechanics => {
-                                    if let Some(v) = &mut self.mechanics {
-                                        v.refit();
-                                    }
-                                }
-                                RTab::Thermal => {
-                                    if let Some(v) = &mut self.thermal {
-                                        v.refit();
-                                    }
-                                }
-                                RTab::Cfd => {
-                                    if let Some(v) = &mut self.cfd {
-                                        v.reset();
-                                    }
-                                }
-                                _ => {}
-                            }
+                            self.ds_tree = !self.ds_tree;
                         }
-                        if self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && kind == StudyKind::Transient {
-                            ui.checkbox(&mut self.fft, "FFT")
-                                .on_hover_text("Single-sided amplitude spectrum of the selected channels");
-                            let ee_tip = if self.fft {
-                                "Time-domain RMS / THD read-outs are unavailable while FFT is enabled"
-                            } else {
-                                "Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency"
-                            };
-                            ui.add_enabled(!self.fft, egui::Checkbox::new(&mut self.ee_on, "RMS / THD"))
-                                .on_disabled_hover_text(ee_tip)
-                                .on_hover_text(ee_tip);
-                        }
-                        if (self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep)
-                            || matches!(
-                                self.tab,
-                                RTab::Spectra
-                                    | RTab::Curves
-                                    | RTab::Chemistry
-                                    | RTab::Flow
-                                    | RTab::Engine
-                                    | RTab::Cfd
-                                    | RTab::Magnetics
-                                    | RTab::Circuit
-                                    | RTab::Motor
-                                    | RTab::Mechanics
-                                    | RTab::Thermal
-                                    | RTab::Vehicle
-                                    | RTab::Audio
-                                    | RTab::PdeField
-                                    | RTab::DesignSpace
+                        ui.separator();
+                    }
+                    if self.tab == RTab::Plots {
+                        ui.selectable_value(&mut self.plot_mode, PlotMode::TimeSweep, "Time / sweep");
+                        let c_resp = ui
+                            .add_enabled(
+                                can_contour,
+                                egui::Button::selectable(self.plot_mode == PlotMode::Contour2d, "2D contour map"),
                             )
-                        {
-                            viewkit::legend_checkbox(ui);
+                            .on_hover_text("2D operating-point contour / carpet map across any two numeric case parameters")
+                            .on_disabled_hover_text("Requires at least 2 simulated cases and 2 numeric case parameters");
+                        if c_resp.clicked() && can_contour {
+                            self.plot_mode = PlotMode::Contour2d;
                         }
-                        if !results.is_empty() && has_structural_post(results) {
-                            if ui
-                                .add(icons::selectable(self.struct_post.open, ui::SLIDERS, "Structural post"))
-                                .on_hover_text("Open detachable structural post-processing window (ASME Sec. VIII linearization, load combinations, MAC matrix)")
-                                .clicked()
-                            {
-                                self.struct_post.open = !self.struct_post.open;
-                            }
-                        }
-                        if !results.is_empty() && self.tab != RTab::DesignSpace {
-                            let menu = egui::containers::menu::MenuButton::new("Export CSV…").config(
-                                egui::containers::menu::MenuConfig::new()
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-                            );
-                            menu.ui(ui, |ui| {
-                                ui.label(RichText::new("CSV export format").strong());
-                                ui.radio_value(&mut self.csv_single_table, true, "Clean single table (selected channels)")
-                                    .on_hover_text("One rectangular table with header row and numeric columns (no # section comments) for spreadsheets / pandas");
-                                ui.radio_value(&mut self.csv_single_table, false, "Full multi-section export")
-                                    .on_hover_text("Includes channels, metrics, modes, curves and spectra separated by # section comments");
-                                ui.separator();
-                                if ui.button("Save CSV…").clicked() {
-                                    ui.close();
-                                    self.export_csv(ui.ctx(), results);
-                                }
-                                if ui
-                                    .button("Copy plot CSV")
-                                    .on_hover_text("Copy selected channels as a clean single-table CSV to clipboard")
-                                    .clicked()
-                                {
-                                    ui.close();
-                                    match self.build_single_table_csv(ui.ctx(), results) {
-                                        Ok(csv) => {
-                                            ui.ctx().copy_text(csv);
-                                            self.io_status =
-                                                Some((true, "Copied selected plot channels as CSV to clipboard.".into()));
-                                        }
-                                        Err(msg) => {
-                                            self.io_status = Some((false, msg));
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    });
+                        ui.separator();
+                    }
+                    if tools.fit && viewkit::fit_button(ui).clicked() {
+                        self.fit_views(ui.ctx());
+                    }
+                    if self.tab == RTab::Plots && self.plot_mode == PlotMode::TimeSweep && kind == StudyKind::Transient {
+                        viewkit::toggle_chip(
+                            ui,
+                            &mut self.fft,
+                            "FFT",
+                            "Single-sided amplitude spectrum of the selected channels",
+                        );
+                        let ee_tip = if self.fft {
+                            "Time-domain RMS / THD read-outs are unavailable while FFT is enabled"
+                        } else {
+                            "Mean, RMS, peak-to-peak, ripple, fundamental frequency and THD of the selected channels over the last full periods of their dominant frequency"
+                        };
+                        ui.add_enabled_ui(!self.fft, |ui| {
+                            viewkit::toggle_chip(ui, &mut self.ee_on, "RMS / THD", ee_tip).on_disabled_hover_text(ee_tip);
+                        });
+                    }
+                    if tools.legend && !(self.tab == RTab::Plots && self.plot_mode == PlotMode::Contour2d) {
+                        viewkit::legend_checkbox(ui);
+                    }
+                    if !results.is_empty()
+                        && has_structural_post(results)
+                        && ui
+                            .add(icons::selectable(self.struct_post.open, ui::SLIDERS, "Structural post"))
+                            .on_hover_text("Open detachable structural post-processing window (ASME Sec. VIII linearization, load combinations, MAC matrix)")
+                            .clicked()
+                    {
+                        self.struct_post.open = !self.struct_post.open;
+                    }
                 });
-                ui.separator();
-            }
+            });
+            ui.separator();
         }
         if let Some((ok, msg)) = self.io_status.clone() {
             ui.horizontal(|ui| {
                 let sev = if ok { viewkit::Severity::Success } else { viewkit::Severity::Warn };
                 viewkit::status_banner(ui, sev, &msg);
-                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                if viewkit::row_action(ui, crate::app::icons::ui::CLOSE, "Dismiss").clicked() {
                     self.io_status = None;
                 }
             });
@@ -457,6 +298,10 @@ impl ResultsView {
             ui.separator();
         }
         let mut ds_action = None;
+        if self.failed_case_notice(ui, results) {
+            viewkit::clear_reset_views(ui.ctx());
+            return None;
+        }
         match self.tab {
             RTab::Plots => {
                 if self.plot_mode == PlotMode::Contour2d {
@@ -469,7 +314,10 @@ impl ResultsView {
             RTab::Modes => self.modes(ui, results),
             RTab::Spectra => self.spectra(ui, results),
             RTab::Curves => Self::ensure_curves(&mut self.curves, results).show(ui, results, &self.case_on),
-            RTab::Chemistry => Self::ensure_chem(&mut self.chem, results).show(ui, results, &self.case_on),
+            RTab::Chemistry => {
+                let now = (kind == StudyKind::Transient).then(|| self.cursor_time(results)).flatten();
+                Self::ensure_chem(&mut self.chem, results).show(ui, results, &self.case_on, now);
+            }
             RTab::Fields => {
                 let c = self.anim_case.min(results.len() - 1);
                 self.fields.get_or_insert_with(Default::default).show(ui, results, c, &mut self.export);
@@ -578,13 +426,12 @@ impl ResultsView {
                     });
                     ui.separator();
                 }
-                ds_action = self.opt_view.show(ui, opt_results, mc_results, active_topopt);
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                    ds_action = self.opt_view.show(ui, opt_results, mc_results, active_topopt);
+                });
             }
         }
         // the render export dialog stays on screen (and its job is followed) whichever tab is open
-        if std::mem::take(&mut self.export.render_req) {
-            self.render_export.open();
-        }
         if !results.is_empty() {
             let c = self.anim_case.min(results.len() - 1);
             let cfd_slices = if self.render_export.open && crate::app::cfd3d::has_data(&results[c]) {
@@ -607,7 +454,7 @@ impl ResultsView {
                     let n = results[c].frame_count();
                     self.export.start(n, self.frame, self.playing);
                 } else {
-                    self.export.status_note("open the Animation tab and use Export… for the screen-capture export");
+                    self.export.status_note("open the Animation tab to capture the screen instead");
                 }
             }
             if self.struct_post.open && has_structural_post(results) {
@@ -628,4 +475,236 @@ impl ResultsView {
         viewkit::clear_reset_views(ui.ctx());
         ds_action
     }
+
+    /// Fits every plot and viewport of the current viewer again (pan and zoom only: selections,
+    /// checked quantities and settings stay).
+    fn fit_views(&mut self, ctx: &egui::Context) {
+        viewkit::request_reset_views(ctx);
+        match self.tab {
+            RTab::Plots if self.plot_mode == PlotMode::Contour2d => {
+                self.contour.pan = [0.0, 0.0];
+                self.contour.zoom = 1.0;
+            }
+            RTab::Plots | RTab::Spectra => self.reset_plots = true,
+            RTab::DesignSpace => self.opt_view.reset_views(),
+            RTab::Audio => self.audio.reset_plots = true,
+            RTab::Curves => _ = self.curves.as_mut().map(|v| v.reset_views()),
+            RTab::Chemistry => _ = self.chem.as_mut().map(|v| v.reset_views()),
+            RTab::PdeField => _ = self.pde.as_mut().map(|v| v.reset_views()),
+            RTab::Fields => _ = self.fields.as_mut().map(|v| v.reset_views()),
+            RTab::Flow => _ = self.flow.as_mut().map(|v| v.reset_views()),
+            RTab::Engine => _ = self.engine.as_mut().map(|v| v.reset_views()),
+            RTab::Vehicle => _ = self.vehicle.as_mut().map(|v| v.reset_views()),
+            RTab::Magnetics => _ = self.mag.as_mut().map(|v| v.reset_views()),
+            RTab::Circuit => _ = self.circuit.as_mut().map(|v| v.reset_views()),
+            RTab::Motor => _ = self.motor.as_mut().map(|v| v.reset_views()),
+            RTab::Mechanics => _ = self.mechanics.as_mut().map(|v| v.reset_views()),
+            RTab::Thermal => _ = self.thermal.as_mut().map(|v| v.reset_views()),
+            RTab::Cfd => _ = self.cfd.as_mut().map(|v| v.reset_views()),
+            RTab::Timing => _ = self.timing.as_mut().map(|v| v.reset_views()),
+            RTab::Sensors => _ = self.sensor.as_mut().map(|v| v.reset_views()),
+            // the nozzle plots follow the one-frame pulse
+            _ => {}
+        }
+    }
+
+    /// The solver error of a failed shown case in a viewer: a banner above partial data, or in
+    /// place of the viewer (true) when the case has nothing for it. The viewers of
+    /// `tabs.rs` handle the empty case themselves.
+    fn failed_case_notice(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) -> bool {
+        let own_guard = matches!(
+            self.tab,
+            RTab::Flow
+                | RTab::Engine
+                | RTab::Cfd
+                | RTab::Nozzle
+                | RTab::PdeField
+                | RTab::Magnetics
+                | RTab::Timing
+                | RTab::Circuit
+                | RTab::Motor
+                | RTab::Mechanics
+                | RTab::Thermal
+                | RTab::Vehicle
+        );
+        if !own_guard && !matches!(self.tab, RTab::Fields | RTab::Plc | RTab::Sensors | RTab::Audio) {
+            return false;
+        }
+        let Some(r) = results.get(self.anim_case.min(results.len().saturating_sub(1))) else { return false };
+        let Some(error) = &r.error else { return false };
+        if tab_available_full(self.tab, std::slice::from_ref(r), false) {
+            ui.horizontal(|ui| {
+                let first = error.lines().next().unwrap_or_default();
+                viewkit::status_banner(ui, viewkit::Severity::Warn, &format!("This case failed: {first}"));
+                if ui.small_button("Show log").clicked() {
+                    viewkit::request_show_log(ui.ctx());
+                }
+            });
+            return false;
+        }
+        if own_guard {
+            return false;
+        }
+        self.no_viewer_data(ui, results, views::PLOT, "This case failed", "");
+        true
+    }
+
+    /// Why the 3D filter `filter` of the ribbon has nothing to act on for the shown case.
+    pub fn filter_support(&self, results: &[CaseResult], filter: &str) -> Result<(), &'static str> {
+        let Some(r) = results.get(self.anim_case.min(results.len().saturating_sub(1))) else {
+            return Err("No results yet");
+        };
+        let harmonic = self.harmonic_mode(r);
+        let cfd = !harmonic && crate::app::cfd3d::has_data(r);
+        let volume = cfd
+            && r.cfd.as_ref().is_some_and(|c| {
+                c.domains.iter().any(|d| !d.dim3 || d.frames.iter().any(|f| f.vol.is_some()))
+            });
+        let supported = match filter {
+            "slices" | "particles" => cfd,
+            "iso" | "streamlines" => volume,
+            "vectors" => volume || !r.arrows.is_empty() || r.has_contacts(),
+            "section" => !harmonic && omp::mag::viz::has_mag3d_frames(&r.mag_3d),
+            "deform" => {
+                harmonic || self.tab == RTab::Modes || r_fields(r).iter().any(|(f, _)| *f == Field::Displacement)
+            }
+            _ => true,
+        };
+        if supported {
+            return Ok(());
+        }
+        Err(match filter {
+            "slices" => "Slice planes need a CFD flow field",
+            "particles" => "Particles need a CFD flow field",
+            "iso" => "Iso-surfaces need a CFD volume field",
+            "streamlines" => "Streamlines need a CFD volume field",
+            "vectors" => "No force, contact or velocity vectors in this result",
+            "section" => "The section cut needs 3D magnetic field results",
+            _ => "No displacement to amplify in this result",
+        })
+    }
+
+    /// The CSV part of the Export sheet: the channel table and the design candidates.
+    pub fn export_csv_ui(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        if !results.is_empty() {
+            ui.label(RichText::new("Results").strong());
+            ui.radio_value(&mut self.csv_single_table, true, "Single table (quantities checked in Plots)")
+                .on_hover_text("One table with a header row and numeric columns, for spreadsheets and pandas");
+            ui.radio_value(&mut self.csv_single_table, false, "All sections")
+                .on_hover_text("Channels, metrics, modes, curves and spectra, separated by # comment lines");
+            ui.horizontal(|ui| {
+                if ui.button("Save CSV…").clicked() {
+                    self.export_csv(ui.ctx(), results);
+                }
+                if ui
+                    .button("Copy table")
+                    .on_hover_text("Copy the quantities checked in Plots as one CSV table")
+                    .clicked()
+                {
+                    self.io_status = Some(match self.build_single_table_csv(ui.ctx(), results) {
+                        Ok(csv) => {
+                            ui.ctx().copy_text(csv);
+                            (true, "Copied the checked quantities as CSV.".into())
+                        }
+                        Err(msg) => (false, msg),
+                    });
+                }
+            });
+        }
+        for (i, opt) in self.export_opt.iter().enumerate() {
+            ui.add_space(crate::app::theme::SP_SM);
+            let title = if self.export_opt.len() > 1 {
+                format!("Design candidates, case {}", opt.case + 1)
+            } else {
+                "Design candidates".to_string()
+            };
+            ui.label(RichText::new(title).strong());
+            ui.horizontal(|ui| {
+                for (label, pareto, name) in
+                    [("Save all…", false, "all_candidates.csv"), ("Save Pareto set…", true, "pareto_candidates.csv")]
+                {
+                    let has = if pareto { !opt.pareto_indices.is_empty() } else { !opt.candidates.is_empty() };
+                    if ui
+                        .push_id((i, pareto), |ui| {
+                            ui.add_enabled(has, egui::Button::new(label))
+                                .on_disabled_hover_text("No candidates in this set")
+                                .clicked()
+                        })
+                        .inner
+                        && let Some(path) = viewkit::save_dialog("CSV", &["csv"], name)
+                    {
+                        let csv = crate::app::opt_view::build_candidates_csv(opt, pareto);
+                        self.io_status = Some(match std::fs::write(&path, csv) {
+                            Ok(()) => (true, format!("Saved CSV to {}", path.display())),
+                            Err(e) => (false, format!("Failed to write CSV: {e}")),
+                        });
+                    }
+                }
+            });
+        }
+        if let Some((ok, msg)) = &self.io_status {
+            let sev = if *ok { viewkit::Severity::Success } else { viewkit::Severity::Warn };
+            viewkit::status_banner(ui, sev, msg);
+        }
+    }
+
+    /// Renders Structural Post-Processing (ASME Sec. VIII Div. 2 stress linearization, multi-case
+    /// load combinations, and Modal Assurance Criterion) directly inside an embedded workspace tab.
+    pub fn show_structural_post_contents(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        let anim_case = self.anim_case;
+        let sp = &mut self.struct_post;
+        viewkit::page_column(ui, |ui| {
+            viewkit::page_header(ui, "Structural codes", "Stress linearization and code checks of the results.");
+            Self::structural_post_window(sp, anim_case, ui, results);
+        });
+    }
+}
+
+/// The topology part of the Export sheet: geometry and field files of the candidate shown in
+/// Results, returned as the action the app carries out.
+pub fn export_topology_ui(
+    ui: &mut egui::Ui,
+    view: &ResultsView,
+    study: Option<&omp::topopt::TopOptStudyResult>,
+) -> Option<crate::app::opt_view::DesignSpaceAction> {
+    let Some(study) = study else {
+        ui.label("Run a topology optimization study to export its geometry.");
+        return None;
+    };
+    view.opt_view.topopt.export_ui(ui, study).map(crate::app::opt_view::DesignSpaceAction::TopOpt)
+}
+
+/// What the toolbar of a viewer offers besides the export button.
+struct ToolbarTools {
+    fit: bool,
+    legend: bool,
+}
+
+fn toolbar_tools(tab: RTab) -> ToolbarTools {
+    let (fit, legend) = match tab {
+        // tables and text, and the PLC diagrams, which have no pan or zoom
+        RTab::Table | RTab::Log | RTab::Plc => (false, false),
+        RTab::Timing => (true, false),
+        RTab::Animation | RTab::Modes => (false, false),
+        RTab::Plots
+        | RTab::Spectra
+        | RTab::Curves
+        | RTab::Chemistry
+        | RTab::Fields
+        | RTab::Flow
+        | RTab::Engine
+        | RTab::Cfd
+        | RTab::Nozzle
+        | RTab::PdeField
+        | RTab::Magnetics
+        | RTab::Circuit
+        | RTab::Motor
+        | RTab::Mechanics
+        | RTab::Thermal
+        | RTab::Vehicle
+        | RTab::Sensors
+        | RTab::Audio
+        | RTab::DesignSpace => (true, true),
+    };
+    ToolbarTools { fit, legend }
 }

@@ -1,11 +1,10 @@
 //! Remote workers: status of the pool named by `OMP_REMOTE_WORKERS` (or `<config>/cloud/workers.json`),
-//! shown in a window of its own, and the one-line notice for Run Setup ([`active_line`]).
+//! shown on the Remote workers page, and the one-line notice for Run Setup ([`active_line`]).
 //!
 //! The pool is read once per process by [`omp::cloud::remote_pool`], which probes every worker over the
 //! network, so every call that can block (the first pool access, the health queries of `status_json`) runs
 //! on a background thread; the UI only reads the cached answer.
 
-use super::detach;
 use super::icons::{self, ui as ic};
 use super::theme;
 use super::viewkit::{self, Severity};
@@ -14,7 +13,7 @@ use serde_json::Value as Json;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Seconds between automatic refreshes while the window is open.
+/// Seconds between automatic refreshes while the page is shown.
 const REFRESH_S: f32 = 10.0;
 
 #[derive(Default)]
@@ -108,7 +107,7 @@ pub fn active_line(ctx: &egui::Context) -> Option<String> {
             refresh(ctx);
         }
         return Some(
-            "Remote workers are configured (OMP_REMOTE_WORKERS / workers.json): checking their health …".into(),
+            "Remote workers are configured: checking their health …".into(),
         );
     }
     let ws = workers_of(&status?);
@@ -116,43 +115,16 @@ pub fn active_line(ctx: &egui::Context) -> Option<String> {
     let cap: u64 = ws.iter().filter(|w| w.healthy).map(|w| w.capacity).sum();
     Some(if healthy == 0 {
         format!(
-            "Remote workers are configured ({} listed) but none answers: study evaluations run locally. See Tools > Remote workers.",
+            "Remote workers are configured ({} listed) but none answers: study evaluations run locally. See Preferences > Remote workers.",
             ws.len()
         )
     } else {
         format!(
-            "Remote workers active: {healthy} of {} healthy, {cap} parallel evaluation(s). Study evaluations (optimization, DOE, Monte Carlo, reliability) run there. See Tools > Remote workers.",
-            ws.len()
+            "Remote workers active: {healthy} of {} healthy, {}. Study evaluations (optimization, DOE, Monte Carlo, reliability) run there. See Preferences > Remote workers.",
+            ws.len(),
+            viewkit::plural_with(cap as usize, "parallel evaluation", "parallel evaluations")
         )
     })
-}
-
-fn open_id() -> egui::Id {
-    egui::Id::unique("omp_worker_status_open")
-}
-
-pub fn is_open(ctx: &egui::Context) -> bool {
-    viewkit::window_open(ctx, open_id())
-}
-
-pub fn set_open(ctx: &egui::Context, open: bool) {
-    ctx.data_mut(|d| d.insert_temp(open_id(), open));
-    if open {
-        refresh(ctx);
-    }
-    ctx.request_repaint();
-}
-
-/// Draws the window when it is open ([`set_open`]).
-pub fn show(ctx: &egui::Context) {
-    let mut open = is_open(ctx);
-    if !open {
-        return;
-    }
-    detach::native_window(ctx, "worker_status", "Remote workers", [640.0, 480.0], &mut open, |ui| show_contents(ui));
-    if !open {
-        set_open(ctx, false);
-    }
 }
 
 #[derive(Clone, Default)]
@@ -225,7 +197,7 @@ pub fn show_contents(ui: &mut egui::Ui) {
 
     egui::ScrollArea::vertical().id_salt("worker_status_scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Remote Workers").size(16.0).strong());
+            ui.label(RichText::new("Remote workers").size(16.0).strong());
             if ui.add_enabled(!busy, icons::button(ic::RELOAD, "Refresh")).on_hover_text("Probe the workers again").clicked() {
                 refresh(ui.ctx());
             }
@@ -248,7 +220,11 @@ pub fn show_contents(ui: &mut egui::Ui) {
             let healthy = ws.iter().filter(|w| w.healthy).count();
             let cap: u64 = ws.iter().filter(|w| w.healthy).map(|w| w.capacity).sum();
             let sev = if healthy == 0 { Severity::Error } else { Severity::Success };
-            viewkit::status_banner(ui, sev, &format!("{healthy} of {} worker(s) healthy · capacity {cap} parallel evaluation(s)", ws.len()));
+            viewkit::status_banner(ui, sev, &format!(
+                "{healthy} of {} healthy · capacity {}",
+                viewkit::plural(ws.len(), "worker"),
+                viewkit::plural(cap as usize, "parallel evaluation")
+            ));
             ui.add_space(theme::SP_XS);
             egui::Grid::new("worker_grid").num_columns(5).striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
                 for h in ["Status", "Worker", "Capacity", "Running", "Queued"] {
@@ -366,7 +342,10 @@ pub fn show_contents(ui: &mut egui::Ui) {
         }
 
         ui.add_space(theme::SP_XS);
-        ui.label(RichText::new("Environment overrides: OMP_REMOTE_WORKERS (comma/semicolon/space-separated URLs) and OMP_REMOTE_TOKEN. The pool is initialized once at startup.").small().weak());
+        ui.label(RichText::new("Changes apply after a restart.").small().weak());
+        egui::CollapsingHeader::new("More").id_salt("worker_env_overrides").show(ui, |ui| {
+            ui.label(RichText::new("Environment overrides: OMP_REMOTE_WORKERS (comma/semicolon/space-separated URLs) and OMP_REMOTE_TOKEN. The pool is initialized once at startup.").small().weak());
+        });
 
         ui.data_mut(|d| d.insert_temp(draft_id, draft));
     });

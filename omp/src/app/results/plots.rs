@@ -103,7 +103,9 @@ impl ResultsView {
             );
             return;
         };
+        let before = self.selected.clone();
         crate::app::robotics_viz::plot_preset_bar(ui, r0, &mut self.selected);
+        self.record_selection(&before);
         if self.selected.is_empty() && !self.user_cleared_selected {
             self.auto_select_channels(results);
         }
@@ -181,13 +183,21 @@ impl ResultsView {
                         }
                         ui.separator();
                     }
-                    ui.checkbox(&mut self.split_subplots, "Split subplots")
-                        .on_hover_text("Draw each selected channel in its own card instead of grouping by unit");
-                    ui.checkbox(&mut self.log_y, "Log Y")
+                    viewkit::toggle_chip(
+                        ui,
+                        &mut self.split_subplots,
+                        "Split subplots",
+                        "Draw each selected channel in its own card instead of grouping by unit",
+                    );
+                    viewkit::log_chip(ui, &mut self.log_y, "Y")
                         .on_hover_text("Logarithmic vertical axis (plots positive values on a base-10 log scale)");
                     if !self.xy_mode {
-                        ui.checkbox(&mut self.cursors_on, "Cursors A/B")
-                            .on_hover_text("Interactive dual vertical cursors (drag A/B lines on the plot to measure Δx and Δy)");
+                        viewkit::toggle_chip(
+                            ui,
+                            &mut self.cursors_on,
+                            "Cursors A/B",
+                            "Interactive dual vertical cursors (drag A/B lines on the plot to measure Δx and Δy)",
+                        );
                         if self.cursors_on && ui.small_button("Reset A/B").clicked() {
                             self.cursor_a = None;
                             self.cursor_b = None;
@@ -343,6 +353,9 @@ impl ResultsView {
                 // Precompute downsampled traces outside plot closure (cached by StoreKey, channel, units, x_range, width_px)
                 let mut prepared: Vec<(String, Color32, LineStyle, Vec<[f64; 2]>)> = vec![];
                 let mut si = 0usize;
+                // (case, channel, label) of the plotted traces, for the card's export menu
+                let mut menu_chans: Vec<(usize, usize, String)> = vec![];
+                let fft_on = self.fft;
                 for (c, n) in &selected_list {
                     if let PlotGroup::SingleChannel(sc, sn, _) = grp
                         && (sc != c || sn != n)
@@ -467,6 +480,7 @@ impl ResultsView {
                         }
                         let label =
                             if ncases > 1 { format!("{c}: {n} — {}", r.case_name) } else { format!("{c}: {n}") };
+                        menu_chans.push((ci, k, label.clone()));
                         let (col, style) = if ncases > 1 {
                             (
                                 theme::series_line(ci, dark),
@@ -477,7 +491,9 @@ impl ResultsView {
                                 },
                             )
                         } else {
-                            (theme::series_line(si, dark), LineStyle::Solid)
+                            // the color of the quantity's check mark, here and in the viewers
+                            let slot = self.shared.borrow_mut().slot(&(c.clone(), n.clone()));
+                            (theme::series_line(slot, dark), LineStyle::Solid)
                         };
                         if let Some(src) = cursor_src {
                             cursor_traces.push(CursorTrace {
@@ -519,6 +535,43 @@ impl ResultsView {
                     &card_title,
                     unit_badge,
                     |ui| {
+                        // full-resolution data in the shown units, built only when a menu item is used
+                        viewkit::chart_menu(ui, &card_title, (xname_eff, xs.shown.as_str()), || {
+                            menu_chans
+                                .iter()
+                                .map(|(ci, k, label)| {
+                                    let r = &results[*ci];
+                                    let y = r.channel_cow(*k);
+                                    let pairs = |x: &[f64]| {
+                                        ys.xy(
+                                            &xs,
+                                            x.iter()
+                                                .zip(y.iter())
+                                                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                                                .map(|(x, y)| (*x, *y)),
+                                        )
+                                    };
+                                    let pts = if xy_mode {
+                                        let xk = xy_x_chan.as_ref().and_then(|(xc, xn)| {
+                                            r.channels.iter().position(|ch| &ch.comp == xc && &ch.name == xn)
+                                        });
+                                        xk.map_or_else(Vec::new, |xk| pairs(&r.channel_cow(xk)))
+                                    } else if let Some(load) = if arc_x { arc_load_factor(r) } else { None } {
+                                        pairs(&load)
+                                    } else if fft_on {
+                                        let spec = amplitude_spectrum(&r.time_cow(), &y);
+                                        ys.xy(&xs, spec.iter().map(|p| (p[0], p[1])))
+                                    } else {
+                                        pairs(&r.time_cow())
+                                    };
+                                    viewkit::ChartSeries {
+                                        name: label.clone(),
+                                        unit: ys.shown.clone(),
+                                        pts: std::sync::Arc::new(pts),
+                                    }
+                                })
+                                .collect()
+                        });
                         if ui.small_button("Fit").on_hover_text("Fit plot bounds to data").clicked() {
                             card_reset = true;
                         }
@@ -1023,7 +1076,7 @@ impl ResultsView {
                     if ui.small_button("−").on_hover_text("Zoom out").clicked() {
                         self.contour.zoom = (self.contour.zoom / 1.25).clamp(0.5, 16.0);
                     }
-                    if ui.small_button("+").on_hover_text("Zoom in (or pinch / Ctrl+scroll / right-drag box)").clicked() {
+                    if ui.small_button("+").on_hover_text(format!("Zoom in (or pinch / {}scroll / right-drag box)", viewkit::cmd_key())).clicked() {
                         self.contour.zoom = (self.contour.zoom * 1.25).clamp(0.5, 16.0);
                     }
                     if ui.small_button("Fit").on_hover_text("Reset pan and zoom (or double-click map)").clicked() {
@@ -1896,6 +1949,7 @@ impl ResultsView {
                 };
                 let mut seen: Vec<(String, String)> = vec![];
                 let mut traces: Vec<(String, Color32, LineStyle, Vec<[f64; 2]>)> = vec![];
+                let mut menu_specs = vec![];
                 for (ci, r) in results.iter().enumerate() {
                     if !self.case_on[ci] {
                         continue;
@@ -1940,6 +1994,7 @@ impl ResultsView {
                         } else {
                             (theme::series_line(si, dark), LineStyle::Solid)
                         };
+                        menu_specs.push((label.clone(), s));
                         traces.push((label, col, style, pts));
                     }
                 }
@@ -1968,6 +2023,24 @@ impl ResultsView {
                     &card_title,
                     unit_badge,
                     |ui| {
+                        let x = if ord.on_axis() { ("order", "") } else { ("frequency", xs.shown.as_str()) };
+                        viewkit::chart_menu(ui, &card_title, x, || {
+                            menu_specs
+                                .iter()
+                                .map(|(label, s)| viewkit::ChartSeries {
+                                    name: label.clone(),
+                                    unit: ys.shown.clone(),
+                                    pts: std::sync::Arc::new(ys.xy(
+                                        &xs,
+                                        s.freq
+                                            .iter()
+                                            .zip(&s.data)
+                                            .filter(|(_, y)| y.is_finite())
+                                            .map(|(f, y)| (*f, *y)),
+                                    )),
+                                })
+                                .collect()
+                        });
                         if ui.small_button("Fit").on_hover_text("Fit spectrum plot bounds to data").clicked() {
                             card_reset = true;
                         }

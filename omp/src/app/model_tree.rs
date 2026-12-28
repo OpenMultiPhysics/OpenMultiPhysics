@@ -3,12 +3,14 @@
 //! non-matching ones on the map canvas), hierarchical folders for Geometries, Subassemblies,
 //! component categories, Connections, and Notes.
 
-use super::canvas::{Canvas, Selection, comp_color_and_tag, comp_matches_search, comp_rect, components_bounds};
+use super::canvas::{
+    Canvas, Selection, category_name, comp_color_and_tag, comp_matches_search, comp_rect, components_bounds,
+};
 use super::icons::{self, ui as ic};
 use super::theme;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use omp::geom::GeomDim;
-use omp::library::{self, Cat};
+use omp::library;
 use omp::model::Project;
 use omp::validate::Issue;
 use std::collections::HashMap;
@@ -160,7 +162,7 @@ fn tree_row(
         }
     }
     if g_hov {
-        resp.on_hover_text("Open bound geometry in Geometry Editor");
+        resp.on_hover_text("Open bound geometry in the Geometry workspace");
     } else if let Some(tip) = tooltip {
         resp.on_hover_text(tip);
     }
@@ -232,9 +234,9 @@ fn show_navigator_inline(
                 .frame_when_inactive(false),
             )
             .on_hover_text(if canvas.nav_open {
-                "Collapse Model Map Navigator"
+                "Collapse model map navigator"
             } else {
-                "Expand Model Map Navigator"
+                "Expand model map navigator"
             })
             .clicked()
         {
@@ -297,11 +299,7 @@ fn show_navigator_inline(
     let cpainter = painter.with_clip_rect(mini_rect.shrink(1.0));
 
     // Faint connection lines for topology context
-    let conn_col = if dark {
-        Color32::from_rgba_unmultiplied(180, 192, 210, 75)
-    } else {
-        Color32::from_rgba_unmultiplied(80, 95, 118, 85)
-    };
+    let conn_col = theme::ink_muted(dark).gamma_multiply(0.45);
     for conn in &project.connections {
         if let (Some(ca), Some(cb)) = (project.comp(conn.a.comp), project.comp(conn.b.comp)) {
             let pa = to_mini(Pos2::new(ca.pos[0], ca.pos[1]));
@@ -369,34 +367,7 @@ fn show_navigator_inline(
     {
         canvas.center_on_world(to_world(p), project, map_rect);
     }
-    resp.on_hover_text("Click or drag to navigate the Model Map");
-}
-
-/// Maps a component definition's category to our unified visual [`theme::Category`].
-fn map_category(cat: Cat) -> theme::Category {
-    match cat {
-        Cat::Rigid | Cat::Vehicle => theme::Category::Body,
-        Cat::Flexible => theme::Category::Flexible,
-        Cat::Connection | Cat::Valvetrain => theme::Category::Constraint,
-        Cat::Boundary => theme::Category::Boundary,
-        Cat::Analysis => theme::Category::Analysis,
-        Cat::Cfd | Cat::Gas | Cat::Refrigeration | Cat::Hydraulics | Cat::Thermal | Cat::Chemistry => {
-            theme::Category::Drive
-        }
-        Cat::Electric | Cat::Magnetic => theme::Category::Control,
-    }
-}
-
-fn cat_group_name(cat: theme::Category) -> &'static str {
-    match cat {
-        theme::Category::Body => "Bodies & parts",
-        theme::Category::Flexible => "Flexible / FEA",
-        theme::Category::Constraint => "Joints & constraints",
-        theme::Category::Drive => "Thermal, fluids & drives",
-        theme::Category::Boundary => "Loads & boundaries",
-        theme::Category::Analysis => "Probes & analysis",
-        theme::Category::Control => "Electrical & control",
-    }
+    resp.on_hover_text("Click or drag to navigate the model map");
 }
 
 /// Unified persistent Project Tree (`264 px`) shown on the left across all 6 workspaces.
@@ -433,8 +404,20 @@ pub fn show_project_tree(
     }
 
     let floating = is_canvas && theme::prefs().tree_layout == theme::PanelLayout::Floating;
+    // In the split view the floating tree would cover the map: collapse it on entry, restore it on leaving.
+    let split = floating && d.workspace == Workspace::Model && d.model_sub == ModelSubView::Split;
+    let split_id = egui::Id::unique("proj_tree_split_was_open");
+    let was_open = ctx.data(|m| m.get_temp::<bool>(split_id));
+    if split && was_open.is_none() {
+        ctx.data_mut(|m| m.insert_temp(split_id, *open));
+        *open = false;
+    } else if !split && let Some(was_open) = was_open {
+        ctx.data_mut(|m| m.remove_temp::<bool>(split_id));
+        *open |= was_open;
+    }
     let search_id = egui::Id::unique(("proj_tree_search", d.id));
     if !ctx.egui_wants_keyboard_input()
+        && !super::detach::blocks_shortcuts(&ctx)
         && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F)))
     {
         *open = true;
@@ -465,7 +448,7 @@ pub fn show_project_tree(
                                     ))
                                     .frame_when_inactive(false),
                                 )
-                                .on_hover_text("Expand Project Tree (⌘/Ctrl+F)")
+                                .on_hover_text(format!("Expand project tree ({}F)", super::viewkit::cmd_key()))
                                 .clicked()
                             {
                                 *open = true;
@@ -488,7 +471,7 @@ pub fn show_project_tree(
                                     .frame_when_inactive(false)
                                     .min_size(Vec2::splat(28.0)),
                             )
-                            .on_hover_text("Expand Project Tree (⌘/Ctrl+F)")
+                            .on_hover_text(format!("Expand project tree ({}F)", super::viewkit::cmd_key()))
                             .clicked()
                         {
                             *open = true;
@@ -512,7 +495,7 @@ pub fn show_project_tree(
                             .frame_when_inactive(false)
                             .min_size(Vec2::splat(22.0)),
                     )
-                    .on_hover_text("Collapse Project Tree")
+                    .on_hover_text("Collapse project tree")
                     .clicked()
                 {
                     *open = false;
@@ -692,7 +675,7 @@ pub fn show_project_tree(
                     0,
                     Some(m_open),
                     ic::BRUSH,
-                    theme::category_color(theme::Category::Drive, dark),
+                    theme::ink_secondary(dark),
                     "Materials",
                     Some(&mat_cnt),
                     false,
@@ -737,7 +720,7 @@ pub fn show_project_tree(
                     if searching && !comp_matches_search(c, &d.project, &query_lc) {
                         continue;
                     }
-                    let vc = library::def(&c.kind).map(|def| map_category(def.cat)).unwrap_or(theme::Category::Body);
+                    let vc = library::def(&c.kind).map(theme::component_category).unwrap_or(theme::Category::Body);
                     by_cat.entry(vc as u8).or_insert_with(|| (vc, Vec::new())).1.push(c.id);
                 }
                 let comp_total: usize = by_cat.values().map(|(_, v)| v.len()).sum();
@@ -776,7 +759,7 @@ pub fn show_project_tree(
                             Some(cat_open),
                             ic::CUBE,
                             cat_col,
-                            cat_group_name(vcat),
+                            category_name(vcat),
                             Some(&g_cnt),
                             false,
                             false,
@@ -797,7 +780,7 @@ pub fn show_project_tree(
                                     2,
                                     None,
                                     super::icons::kind(&c.kind),
-                                    cat_col,
+                                    if c.sub.is_some() { theme::subassembly(dark) } else { cat_col },
                                     &c.name,
                                     None,
                                     sel,
@@ -942,7 +925,7 @@ pub fn show_project_tree(
                             if done { theme::success(dark) } else { theme::ink_secondary(dark) },
                             &case.name,
                             Some("  "),
-                            d.workspace == Workspace::Study && d.study_sub == StudySubView::Cases,
+                            d.workspace == Workspace::CaseSetup,
                             false,
                             None,
                             false,
@@ -955,7 +938,7 @@ pub fn show_project_tree(
                             dark,
                         );
                         if rr.clicked {
-                            actions.push(RibbonAction::SetStudySub(StudySubView::Cases));
+                            actions.push(RibbonAction::SwitchWorkspace(Workspace::CaseSetup));
                         }
                     }
                 }

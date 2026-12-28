@@ -1,6 +1,7 @@
 //! Geometry Editor viewport: 3D/1D/2D `View3D` preview, persistent face picking, and FE mesh display.
 
 use super::state::*;
+use crate::app::viewkit::Severity;
 use crate::app::icons::{self, ui as ic};
 use crate::app::theme;
 use crate::app::view3d::{CadPreview, DrawOpts, PickEntityKind, PickSubId};
@@ -357,9 +358,9 @@ fn draw_viewport_overlay_pill(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.checkbox(&mut st.show_edges, "Edges");
+                        crate::app::viewkit::toggle_chip(ui, &mut st.show_edges, "Edges", "Show element and face edges");
                         if show_vertices_toggle {
-                            ui.checkbox(&mut st.show_vertices, "Vertices");
+                            crate::app::viewkit::toggle_chip(ui, &mut st.show_vertices, "Vertices", "Show vertices");
                         }
                         if show_done_picking {
                             ui.separator();
@@ -419,15 +420,19 @@ pub(super) fn viewport_3d(
     let outcome_opt = eval_res.as_ref().and_then(|r| r.as_ref().ok()).or(st.last_good_eval.as_ref()).cloned();
 
     let Some(outcome) = outcome_opt else {
-        ui.centered_and_justified(|ui| {
-            ui.label(
-                RichText::new(if eval_err.is_some() {
-                    "Fix geometry errors to preview."
+        // the normal viewport backdrop while there is nothing to draw yet
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(rect, 0.0, theme::vp_bg(dark));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(rect.height() * 0.45);
+                if eval_err.is_some() {
+                    ui.label(RichText::new("Fix geometry errors to preview.").weak());
                 } else {
-                    "Evaluating geometry…"
-                })
-                .weak(),
-            );
+                    ui.spinner();
+                    ui.label(RichText::new("Evaluating geometry…").weak());
+                }
+            });
         });
         return false;
     };
@@ -481,6 +486,19 @@ pub(super) fn viewport_3d(
         append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
     }
 
+    // Zoom to selection: what the gizmos highlight (the picked interface or feature).
+    let picked = !hl_faces.is_empty() || !hl_edges.is_empty() || !hl_verts.is_empty();
+    let picked_bounds = || {
+        let mut pts: Vec<[f64; 3]> = hl_verts.iter().filter_map(|&v| prev.vertices.get(v as usize).copied()).collect();
+        let edges = prev.edge_segs.iter().zip(&prev.edge_ids).filter(|(_, id)| hl_edges.contains(id));
+        pts.extend(edges.flat_map(|(s, _)| s.iter().filter_map(|&i| prev.edge_pts.get(i as usize).copied())));
+        if let Some((lo, hi)) = crate::app::geom_nav::face_bounds(prev, &hl_faces) {
+            pts.extend([lo, hi]);
+        }
+        crate::app::geom_nav::verts_bounds(&pts)
+    };
+    let picked_bounds: &dyn Fn() -> Option<crate::app::geom_nav::Bounds> = &picked_bounds;
+
     let cad = CadPreview {
         mesh: prev,
         base_color: if asset.dim == GeomDim::D1 {
@@ -500,16 +518,14 @@ pub(super) fn viewport_3d(
     };
 
     let hint = match st.pick_mode {
-        GeomPickMode::None => {
-            "drag or middle-drag: orbit · shift+drag: pan · wheel: zoom to cursor · middle double-click: fit"
-        }
-        GeomPickMode::PickFace => "click a face to add persistent face selector · Esc: done · drag: orbit",
-        GeomPickMode::PickEdge => "click an edge to add CadEdge selector · Esc: done · drag: orbit",
-        GeomPickMode::PickPoint => "click a vertex to add CadVertex selector · Esc: done · drag: orbit",
-        GeomPickMode::TangentChain => "click a surface to add Tangent Chain selector · Esc: done · drag: orbit",
-        GeomPickMode::TangentEdge => "click an edge/surface to add Tangent Edge selector · Esc: done · drag: orbit",
+        GeomPickMode::None => crate::app::viewkit::nav_hint(crate::app::viewkit::NavMode::Geometry),
+        GeomPickMode::PickFace => "Click a face to add persistent face selector · Esc: done · Drag: orbit",
+        GeomPickMode::PickEdge => "Click an edge to add CadEdge selector · Esc: done · Drag: orbit",
+        GeomPickMode::PickPoint => "Click a vertex to add CadVertex selector · Esc: done · Drag: orbit",
+        GeomPickMode::TangentChain => "Click a surface to add Tangent Chain selector · Esc: done · Drag: orbit",
+        GeomPickMode::TangentEdge => "Click an edge/surface to add Tangent Edge selector · Esc: done · Drag: orbit",
         GeomPickMode::PickFeatureEdges(_) => {
-            "click an edge to toggle it on this Fillet/Chamfer · Esc: done · drag: orbit"
+            "Click an edge to toggle it on this Fillet/Chamfer · Esc: done · Drag: orbit"
         }
     };
 
@@ -536,10 +552,18 @@ pub(super) fn viewport_3d(
     let over_pill = show_pill
         && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| st.vp_pill_rect.is_some_and(|r| r.contains(p)));
     st.view3d.ext_nav = true;
+    st.nav.left_is_pick = st.pick_mode != GeomPickMode::None;
     let nav_rect = crate::app::geom_nav::viewport_rect(ui);
     crate::app::geom_nav::begin(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, over_pill);
     let mut ev = st.view3d.show(ui, vis_slice, snap_ref, &opts);
-    crate::app::geom_nav::finish(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, bounds);
+    crate::app::geom_nav::finish(
+        ui,
+        &mut st.view3d,
+        &mut st.nav,
+        nav_rect,
+        nav_bounds,
+        picked.then_some(picked_bounds),
+    );
     if show_pill {
         let show_done_picking = st.pick_mode != GeomPickMode::None;
         draw_viewport_overlay_pill(ui, nav_rect, st, has_visuals, true, show_done_picking, false);
@@ -569,6 +593,23 @@ pub(super) fn viewport_3d(
         }
     }
 
+    // the first pick without a selected interface starts a new one
+    let pick_kind = match st.pick_mode {
+        GeomPickMode::PickFace | GeomPickMode::TangentChain => Some(omp::geom::GeomEntityKind::Face),
+        GeomPickMode::PickEdge | GeomPickMode::TangentEdge => Some(omp::geom::GeomEntityKind::Line),
+        GeomPickMode::PickPoint => Some(omp::geom::GeomEntityKind::Point),
+        GeomPickMode::None | GeomPickMode::PickFeatureEdges(_) => None,
+    };
+    if let Some(entity_kind) = pick_kind
+        && ev.clicked.is_some()
+        && ev.clicked_sub.is_some()
+        && !asset.interfaces.iter().any(|i| st.selected_iface.as_deref() == Some(i.name.as_str()))
+    {
+        let name = super::new_interface_name(asset);
+        asset.interfaces.push(super::new_interface(name.clone(), entity_kind));
+        st.selected_iface = Some(name);
+        discrete = true;
+    }
     if let GeomPickMode::PickFeatureEdges(fid) = st.pick_mode
         && ev.clicked.is_some()
     {
@@ -592,7 +633,7 @@ pub(super) fn viewport_3d(
                 discrete = true;
             }
         } else {
-            st.set_status("No edge under cursor");
+            st.set_status_as(Severity::Warn, "No edge under cursor");
         }
     } else if st.pick_mode != GeomPickMode::None
         && ev.clicked.is_some()
@@ -650,7 +691,7 @@ pub(super) fn viewport_3d(
                 discrete = true;
             }
         } else {
-            st.set_status("No matching entity under cursor");
+            st.set_status_as(Severity::Warn, "No matching entity under cursor");
         }
     }
 
@@ -669,6 +710,7 @@ pub(super) fn ensure_mesh_render_cache<'a>(
             && c.asset_name == asset.name
             && c.node_edit == st.node_edit
             && c.show_edges == st.show_edges
+            && c.section == st.section
             && c.color == color
     });
     if !key_matches {
@@ -706,6 +748,7 @@ pub(super) fn ensure_mesh_render_cache<'a>(
             asset_name: asset.name.clone(),
             node_edit: st.node_edit,
             show_edges: st.show_edges,
+            section: st.section,
             color,
             snap,
             visuals,
@@ -792,6 +835,7 @@ pub(super) fn ensure_mesh_with_model_cache<'a>(
         c.mesh_key == st.last_mesh_key
             && c.asset_name == asset.name
             && c.show_edges == st.show_edges
+            && c.section == st.section
             && c.color == color
             && c.preview_rev == preview_rev
     });
@@ -818,6 +862,7 @@ pub(super) fn ensure_mesh_with_model_cache<'a>(
             mesh_key: st.last_mesh_key.clone(),
             asset_name: asset.name.clone(),
             show_edges: st.show_edges,
+            section: st.section,
             color,
             preview_rev,
             snap,
@@ -825,6 +870,43 @@ pub(super) fn ensure_mesh_with_model_cache<'a>(
         });
     }
     st.mesh_with_model_cache.as_ref().unwrap()
+}
+
+/// The mesh as the section plane leaves it: the elements behind the plane with the boundary facets of
+/// that subset, so that the cut shows the elements inside. The nodes are those of the whole mesh.
+fn section_view(st: &mut GeomEditorState, mesh: &Arc<Mesh>) -> Arc<Mesh> {
+    if !st.section.on {
+        st.section_cache = None;
+        return mesh.clone();
+    }
+    if let Some((key, cut, m)) = &st.section_cache
+        && key == &st.last_mesh_key
+        && *cut == st.section
+    {
+        return m.clone();
+    }
+    let out = Arc::new(cut_mesh(mesh, st.section));
+    st.section_cache = Some((st.last_mesh_key.clone(), st.section, out.clone()));
+    out
+}
+
+fn cut_mesh(mesh: &Mesh, cut: SectionCut) -> Mesh {
+    let Some((lo, hi)) = mesh_bounds(mesh) else { return mesh.clone() };
+    let keeps = |e: &[u32]| {
+        let mut c = [0.0; 3];
+        for &n in e {
+            for k in 0..3 {
+                c[k] += mesh.nodes[n as usize][k] / e.len() as f64;
+            }
+        }
+        cut.keeps(c, lo, hi)
+    };
+    let mut out = mesh.clone();
+    let kept: Vec<usize> = (0..mesh.elems.len()).filter(|&i| keeps(&mesh.elems[i])).collect();
+    out.elems = kept.iter().map(|&i| mesh.elems[i].clone()).collect();
+    out.elem_region = kept.iter().filter_map(|&i| mesh.elem_region.get(i).copied()).collect();
+    out.finalize();
+    out
 }
 
 pub(super) fn viewport_3d_mesh(
@@ -855,15 +937,21 @@ pub(super) fn viewport_3d_mesh(
     let paint_mode = st.node_edit && st.node_edit_mode == NodeEditMode::Brush;
     let hint = if st.node_edit {
         match st.node_edit_mode {
-            NodeEditMode::Click => "click a node to add/remove · Esc: exit · drag: orbit · scroll: zoom",
-            NodeEditMode::Brush => "left-drag: brush nodes · Esc: exit · right-drag: orbit · scroll: zoom",
-            NodeEditMode::BoxSelect => "left-drag rectangle: box-select nodes · Esc: exit · right-drag: orbit",
+            NodeEditMode::Click => "Click a node to add or remove it · Esc: exit · Drag: orbit · Wheel: zoom",
+            NodeEditMode::Brush => "Left-drag: brush nodes · Esc: exit · Middle-drag: orbit · Right-drag: pan · Wheel: zoom",
+            NodeEditMode::BoxSelect => "Left-drag: box-select nodes · Esc: exit · Middle-drag: orbit · Right-drag: pan",
         }
     } else {
-        "drag or middle-drag: orbit · shift+drag: pan · wheel: zoom to cursor · middle double-click: fit"
+        crate::app::viewkit::nav_hint(crate::app::viewkit::NavMode::Geometry)
     };
 
-    let cache_bounds = ensure_mesh_render_cache(st, asset, mesh, mat_tint).bounds;
+    let shown = section_view(st, mesh);
+    let cache_bounds = ensure_mesh_render_cache(st, asset, &shown, mat_tint).bounds;
+    if st.section.on
+        && let Some((lo, hi)) = cache_bounds
+    {
+        points.retain(|(p, _, _)| st.section.keeps(*p, lo, hi));
+    }
     let active_preview = st.show_model_preview.then_some(model_preview).flatten();
     let nav_bounds =
         if active_preview.is_some() { union_bounds(cache_bounds, st.preview_bounds) } else { cache_bounds };
@@ -882,7 +970,7 @@ pub(super) fn viewport_3d_mesh(
     let mut surfaces = Vec::new();
     if let Some(p) = active_preview {
         append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
-        let _ = ensure_mesh_with_model_cache(st, asset, mesh, mat_tint, p, preview_rev);
+        let _ = ensure_mesh_with_model_cache(st, asset, &shown, mat_tint, p, preview_rev);
     }
     let cache = st.mesh_render_cache.as_ref().unwrap();
     if st.show_bad_elements {
@@ -913,6 +1001,7 @@ pub(super) fn viewport_3d_mesh(
     let has_visuals = !vis_slice.is_empty();
     let over_pill = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| st.vp_pill_rect.is_some_and(|r| r.contains(p)));
     st.view3d.ext_nav = true;
+    st.nav.left_is_pick = st.node_edit;
     let nav_rect = crate::app::geom_nav::viewport_rect(ui);
     crate::app::geom_nav::begin(
         ui,
@@ -923,7 +1012,15 @@ pub(super) fn viewport_3d_mesh(
         box_sel || paint_mode || over_pill,
     );
     let mut ev = st.view3d.show(ui, vis_slice, snap_ref, &opts);
-    crate::app::geom_nav::finish(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, cache_bounds);
+    // Zoom to selection: the nodes of the selected interface.
+    let iface = st.resolved_ifaces.iter().find(|r| st.selected_iface.as_deref() == Some(r.name.as_str()));
+    let iface_bounds = || {
+        let nodes = iface?.nodes.iter().filter_map(|&n| mesh.nodes.get(n as usize).copied());
+        crate::app::geom_nav::verts_bounds(&nodes.collect::<Vec<_>>())
+    };
+    let iface_bounds: &dyn Fn() -> Option<crate::app::geom_nav::Bounds> = &iface_bounds;
+    let selection = iface.is_some_and(|r| !r.nodes.is_empty()).then_some(iface_bounds);
+    crate::app::geom_nav::finish(ui, &mut st.view3d, &mut st.nav, nav_rect, nav_bounds, selection);
     let show_done_node_edit = st.node_edit;
     draw_viewport_overlay_pill(ui, nav_rect, st, has_visuals, false, false, show_done_node_edit);
     if st.nav.claimed() || over_pill {

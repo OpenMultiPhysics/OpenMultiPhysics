@@ -1,9 +1,9 @@
-//! Reliability and meta-model window: structural reliability (FORM / SORM, importance, directional and
+//! Reliability and meta-model page: structural reliability (FORM / SORM, importance, directional and
 //! subset sampling, crude Monte Carlo) of a constraint of the model's Monte Carlo setup, and the surrogate-model
 //! tournament (cross-validated R²) of its outputs. The uncertain variables, outputs and constraints come from
-//! `project.mc` (define them with the assistant, `define_monte_carlo`); this window only runs and reads.
+//! `project.mc` (define them with the assistant, `define_monte_carlo`); this page only runs and reads.
 
-use super::{detach, icons, numfield, theme, viewkit};
+use super::{icons, numfield, theme, viewkit};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use omp::model::Project;
 use omp::opt::mop::{self, MopSettings, MopStudyResult};
@@ -23,14 +23,13 @@ enum Out {
 
 type Answer = Arc<Mutex<Option<Result<Out, String>>>>;
 
-#[derive(PartialEq, Clone, Copy)]
-enum Tab {
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum RelTab {
     Reliability,
     Mop,
 }
 
 struct St {
-    tab: Tab,
     rel: ReliabilitySettings,
     mop_samples: usize,
     mop_folds: usize,
@@ -48,7 +47,6 @@ thread_local! {
 
 fn new_state() -> St {
     St {
-        tab: Tab::Reliability,
         rel: ReliabilitySettings { n_samples: 1000, ..Default::default() },
         mop_samples: 200,
         mop_folds: 5,
@@ -98,43 +96,25 @@ fn fmt_dist(d: &Distribution) -> String {
     }
 }
 
-fn open_id() -> egui::Id {
-    egui::Id::unique("omp_reliability_window_open")
-}
-
-pub fn is_open(ctx: &egui::Context) -> bool {
-    viewkit::window_open(ctx, open_id())
-}
-
-pub fn set_open(ctx: &egui::Context, open: bool) {
-    viewkit::set_window_open(ctx, open_id(), open);
-}
-
-/// Draws the window when open.
-pub fn show(ctx: &egui::Context, project: &Project) {
-    let mut open = is_open(ctx);
-    if !open {
-        return;
-    }
+/// Renders the reliability (default) or surrogate tournament page inside an embedded workspace.
+pub fn show_contents(ui: &mut egui::Ui, project: &Project, tab: Option<RelTab>) {
     let key = doc_key(project);
+    let tab = tab.unwrap_or(RelTab::Reliability);
+    let (title, subtitle) = match tab {
+        RelTab::Reliability => ("Reliability", "Probability of exceeding a limit state (FORM / SORM and sampling)."),
+        RelTab::Mop => ("Surrogates", "Which fitted model predicts each output best."),
+    };
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.entry(key).or_insert_with(new_state);
-        detach::native_window(
-            ctx,
-            "reliability_window",
-            "Reliability and surrogates",
-            [700.0, 640.0],
-            &mut open,
-            |ui| body(ui, st, project),
-        );
+        viewkit::page_column(ui, |ui| {
+            viewkit::page_header(ui, title, subtitle);
+            body(ui, st, project, tab);
+        });
     });
-    if !open {
-        set_open(ctx, false);
-    }
 }
 
-fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
+fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
     let dark = ui.visuals().dark_mode;
     if let Some((ans, _)) = &st.job {
         let done = ans.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -152,40 +132,29 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
     let running = st.job.is_some();
     egui::ScrollArea::vertical().id_salt("rel_window_scroll").auto_shrink([false, false]).show(ui, |ui| {
         let Some(mc) = project.mc.as_ref() else {
-            viewkit::empty_state(
+            let now = ui.ctx().input(|i| i.time);
+            let copied = st.copied_prompt_at.is_some_and(|t| now - t < 2.0);
+            if viewkit::empty_state_cta(
                 ui,
                 icons::ui::CHART,
                 "No Monte Carlo setup defined",
-                "Reliability (FORM / SORM) and surrogate tournaments read uncertain variables, outputs, and constraints from the model's Monte Carlo setup.\n\nConfigure them in Optimize → Problem (Monte Carlo) or Study → Cases, or ask the Assistant to create one.",
-            );
-            ui.vertical_centered(|ui| {
-                let now = ui.ctx().input(|i| i.time);
-                let copied = st.copied_prompt_at.is_some_and(|t| now - t < 2.0);
-                let btn = if copied {
-                    icons::button(icons::ui::COPY_CHECK, "Assistant prompt copied")
-                } else {
-                    icons::button(icons::ui::COPY, "Copy Assistant prompt")
-                };
-                if ui
-                    .add(btn)
-                    .on_hover_text("Copies a ready-to-paste prompt for the built-in Assistant to define a Monte Carlo setup")
-                    .clicked()
-                {
-                    ui.ctx().copy_text("Define a Monte Carlo setup with uncertain variables, outputs, and constraints for this model.".into());
-                    st.copied_prompt_at = Some(now);
-                }
-                if copied {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                }
-            });
+                "Reliability (FORM / SORM) and surrogate tournaments read uncertain variables, outputs, and constraints from the model's Monte Carlo setup.\n\nSet them up under Optimization → UQ setup or Lifecycle → UQ inputs, or ask the Assistant to create one.",
+                Some(if copied { "Assistant prompt copied" } else { "Copy Assistant prompt" }),
+            ) {
+                ui.ctx().copy_text("Define a Monte Carlo setup with uncertain variables, outputs, and constraints for this model.".into());
+                st.copied_prompt_at = Some(now);
+            }
+            if copied {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
             return;
         };
 
         let setup_sub = format!(
-            "{} uncertain variable(s), {} output(s), {} constraint(s)",
-            mc.vars.len(),
-            mc.outputs.len(),
-            mc.constraints.len()
+            "{}, {}, {}",
+            viewkit::plural(mc.vars.len(), "uncertain variable"),
+            viewkit::plural(mc.outputs.len(), "output"),
+            viewkit::plural(mc.constraints.len(), "constraint")
         );
         viewkit::card(ui, "Monte Carlo setup", Some(&setup_sub), |ui| {
             egui::CollapsingHeader::new(RichText::new("Uncertain variables").small()).default_open(false).show(ui, |ui| {
@@ -199,16 +168,11 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                     );
                 }
             });
-            ui.add_space(theme::SP_XS);
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut st.tab, Tab::Reliability, "Reliability (FORM / SORM)");
-                ui.selectable_value(&mut st.tab, Tab::Mop, "Surrogates (tournament)");
-            });
         });
         ui.add_space(theme::SP_SM);
 
-        match st.tab {
-            Tab::Reliability => {
+        match tab {
+            RelTab::Reliability => {
                 viewkit::card(
                     ui,
                     "Limit-state reliability",
@@ -218,12 +182,11 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                             viewkit::status_banner(
                                 ui,
                                 viewkit::Severity::Warn,
-                                "Define at least one constraint in Optimize → Problem (Monte Carlo): it serves as the limit state.",
+                                "Define at least one constraint in Optimization → UQ setup: it serves as the limit state.",
                             );
                         } else {
                             st.rel.constraint = st.rel.constraint.min(mc.constraints.len() - 1);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Limit state");
+                            viewkit::form_row(ui, "Limit state", "Constraint whose violation is the failure", "", |ui| {
                                 let name = |i: usize| {
                                     let c = &mc.constraints[i];
                                     format!(
@@ -247,8 +210,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                                     });
                             });
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Method");
+                        viewkit::form_row(ui, "Method", "How the failure probability is estimated", "", |ui| {
                             let lab = |m: ReliabilityMethod| match m {
                                 ReliabilityMethod::Form => "FORM",
                                 ReliabilityMethod::Sorm => "FORM + SORM",
@@ -275,20 +237,24 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                                 });
                         });
                         let sampling = !matches!(st.rel.method, ReliabilityMethod::Form | ReliabilityMethod::Sorm);
-                        ui.horizontal_wrapped(|ui| {
+                        viewkit::form_row(ui, "Samples", "Model runs of the sampling methods", "", |ui| {
                             ui.add_enabled_ui(sampling, |ui| {
-                                ui.label("Samples");
                                 numfield::bounded_drag(ui, &mut st.rel.n_samples, 10.0, MAX_SAMPLES as f64, |dv| {
                                     dv.speed(10.0)
                                 });
-                            });
-                            ui.label("Max. wall time [s]");
+                            })
+                            .response
+                            .on_disabled_hover_text("FORM and SORM use no samples");
+                        });
+                        viewkit::form_row(ui, "Max wall time", "The run stops after this time", "s", |ui| {
                             numfield::bounded_drag(ui, &mut st.rel.max_wall_s, 1.0, 3600.0, |dv| dv.speed(1.0));
-                            ui.checkbox(&mut st.rel.nataf, "Nataf transform")
-                                .on_hover_text("Correlations are physical Pearson correlations; off: normal-score correlations");
+                        });
+                        let nataf_tip = "Correlations are physical Pearson correlations; off: normal-score correlations";
+                        viewkit::form_row(ui, "Nataf transform", nataf_tip, "", |ui| {
+                            ui.checkbox(&mut st.rel.nataf, "");
                         });
                         ui.add_space(theme::SP_XS);
-                        run_row(ui, st, running, !mc.constraints.is_empty(), project);
+                        run_row(ui, st, tab, running, !mc.constraints.is_empty(), project);
                     },
                 );
                 if let Some(r) = &st.rel_out {
@@ -296,7 +262,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                     show_reliability(ui, r);
                 }
             }
-            Tab::Mop => {
+            RelTab::Mop => {
                 viewkit::card(
                     ui,
                     "Surrogate model tournament",
@@ -306,19 +272,22 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                             viewkit::status_banner(
                                 ui,
                                 viewkit::Severity::Warn,
-                                "Define at least one output in Optimize → Problem (Monte Carlo).",
+                                "Define at least one output in Optimization → UQ setup.",
                             );
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Samples");
-                            numfield::bounded_drag(ui, &mut st.mop_samples, 10.0, MAX_SAMPLES as f64, |dv| dv.speed(10.0))
-                                .on_hover_text("Model runs (Sobol design)");
-                            ui.label("CV folds");
+                        viewkit::form_row(ui, "Samples", "Model runs (Sobol design)", "", |ui| {
+                            numfield::bounded_drag(ui, &mut st.mop_samples, 10.0, MAX_SAMPLES as f64, |dv| {
+                                dv.speed(10.0)
+                            });
+                        });
+                        viewkit::form_row(ui, "CV folds", "Folds of the cross-validation", "", |ui| {
                             numfield::bounded_drag(ui, &mut st.mop_folds, 2.0, 20.0, |dv| dv.speed(0.5));
-                            ui.checkbox(&mut st.mop_filter, "Filter inputs");
+                        });
+                        viewkit::form_row(ui, "Filter inputs", "Drop inputs that do not help prediction", "", |ui| {
+                            ui.checkbox(&mut st.mop_filter, "");
                         });
                         ui.add_space(theme::SP_XS);
-                        run_row(ui, st, running, !mc.outputs.is_empty(), project);
+                        run_row(ui, st, tab, running, !mc.outputs.is_empty(), project);
                     },
                 );
                 if let Some(r) = &st.mop_out {
@@ -334,7 +303,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project) {
     });
 }
 
-fn run_row(ui: &mut egui::Ui, st: &mut St, running: bool, ok: bool, project: &Project) {
+fn run_row(ui: &mut egui::Ui, st: &mut St, tab: RelTab, running: bool, ok: bool, project: &Project) {
     let dark = ui.visuals().dark_mode;
     ui.horizontal(|ui| {
         let bg = theme::solid_accent_bg(dark);
@@ -343,9 +312,14 @@ fn run_row(ui: &mut egui::Ui, st: &mut St, running: bool, ok: bool, project: &Pr
         if ui
             .add_enabled(ok && !running, run_btn)
             .on_hover_text("Every limit-state / sample evaluation is a model run")
+            .on_disabled_hover_text(if running {
+                "A run is in progress"
+            } else {
+                "The Monte Carlo setup has nothing to evaluate here; see the message above"
+            })
             .clicked()
         {
-            start(ui.ctx(), st, project);
+            start(ui.ctx(), st, tab, project);
         }
         if running {
             if ui.button("Stop").clicked()
@@ -358,14 +332,13 @@ fn run_row(ui: &mut egui::Ui, st: &mut St, running: bool, ok: bool, project: &Pr
     });
 }
 
-fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
+fn start(ctx: &egui::Context, st: &mut St, tab: RelTab, project: &Project) {
     let project = omp::subassembly::rooted(project).into_owned();
     let Some(setup) = project.mc.clone() else { return };
     let ans: Answer = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
     st.job = Some((ans.clone(), cancel.clone()));
     st.error = None;
-    let tab = st.tab;
     let mut rel = st.rel.clone();
     rel.n_samples = rel.n_samples.clamp(10, MAX_SAMPLES);
     let mset = MopSettings { folds: st.mop_folds, filter_inputs: st.mop_filter, ..Default::default() };
@@ -377,15 +350,15 @@ fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
                 omp::subassembly::validate(&project).iter().filter(|i| i.error).map(|i| i.text(&project)).collect();
             if !errs.is_empty() {
                 return Err(format!(
-                    "cannot run: {} model error(s):\n{}",
-                    errs.len(),
+                    "cannot run, {}:\n{}",
+                    viewkit::plural(errs.len(), "model error"),
                     errs.iter().take(10).map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
                 ));
             }
             match tab {
-                Tab::Reliability => reliability::run_reliability_with_setup(&project, &setup, &rel, &cancel)
+                RelTab::Reliability => reliability::run_reliability_with_setup(&project, &setup, &rel, &cancel)
                     .map(|x| Out::Rel(Box::new(x))),
-                Tab::Mop => mop::run_mop_with_setup(&project, &setup, &mset, n, &cancel).map(|x| Out::Mop(Box::new(x))),
+                RelTab::Mop => mop::run_mop_with_setup(&project, &setup, &mset, n, &cancel).map(|x| Out::Mop(Box::new(x))),
             }
         })();
         *ans.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -395,7 +368,7 @@ fn start(ctx: &egui::Context, st: &mut St, project: &Project) {
 
 fn show_reliability(ui: &mut egui::Ui, r: &ReliabilityResult) {
     let dark = ui.visuals().dark_mode;
-    let sub = format!("{} model run(s), {:.1} s", r.n_evals, r.wall_time);
+    let sub = format!("{}, {:.1} s", viewkit::plural(r.n_evals, "model run"), r.wall_time);
     viewkit::card(ui, &format!("{} on '{}'", r.method, r.constraint), Some(&sub), |ui| {
         egui::Grid::new("rel_res").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
             let l = |ui: &mut egui::Ui, k: &str, v: String| {
@@ -449,7 +422,7 @@ fn show_reliability(ui: &mut egui::Ui, r: &ReliabilityResult) {
 
 fn show_mop(ui: &mut egui::Ui, r: &MopStudyResult) {
     let dark = ui.visuals().dark_mode;
-    let sub = format!("{} sample(s), {} failed, {:.1} s", r.n_samples, r.n_failed, r.wall_time);
+    let sub = format!("{}, {} failed, {:.1} s", viewkit::plural(r.n_samples, "sample"), r.n_failed, r.wall_time);
     viewkit::card(ui, "Surrogate tournament results", Some(&sub), |ui| {
         for (name, o) in r.output_names.iter().zip(&r.outputs) {
             egui::CollapsingHeader::new(
@@ -461,9 +434,9 @@ fn show_mop(ui: &mut egui::Ui, r: &MopStudyResult) {
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} training point(s), {} fold(s); inputs kept: {}",
-                        o.n_train,
-                        o.folds,
+                        "{}, {}; inputs kept: {}",
+                        viewkit::plural(o.n_train, "training point"),
+                        viewkit::plural(o.folds, "fold"),
                         o.selected_names.join(", ")
                     ))
                     .small()

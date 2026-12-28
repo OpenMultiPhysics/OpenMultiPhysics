@@ -919,7 +919,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
                 p.line_segment([Pos2::new(a.x, y1), Pos2::new(b.x, y2)], Stroke::new(1.5, col));
                 // IEC 61131-3 horizontal transition bar
                 p.line_segment([Pos2::new(a.x - 10.0, ym), Pos2::new(a.x + 10.0, ym)], Stroke::new(2.5, col));
-                p.text(Pos2::new(a.x + 14.0, ym), Align2::LEFT_CENTER, &tr.guard_st, FontId::monospace(10.5), txt_col);
+                p.text(Pos2::new(a.x + 14.0, ym), Align2::LEFT_CENTER, &tr.guard_st, FontId::monospace(super::theme::FONT_MIN), txt_col);
             } else {
                 // Loopback transition drawn along the left margin
                 let x_loop = rect.left() + 18.0;
@@ -1083,7 +1083,7 @@ fn draw_live_tags_panel(
                     Pos2::new(x_left, rect.center().y),
                     Align2::LEFT_CENTER,
                     dl,
-                    FontId::monospace(10.5),
+                    FontId::monospace(super::theme::FONT_MIN),
                     app_theme::ink_muted(dark),
                 );
                 x_left += 22.0;
@@ -1163,7 +1163,7 @@ fn draw_live_tags_panel(
                         Pos2::new(x_left, rect.center().y),
                         Align2::LEFT_CENTER,
                         dl,
-                        FontId::monospace(10.5),
+                        FontId::monospace(super::theme::FONT_MIN),
                         app_theme::ink_muted(dark),
                     );
                     x_left += 22.0;

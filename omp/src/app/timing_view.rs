@@ -499,6 +499,8 @@ pub struct TimingView {
     tree_search: String,
     /// Visible time window `[t_lo, t_hi]`.
     t_view: (f64, f64),
+    /// Show the whole time window on the next frame.
+    fit_next: bool,
     init: Option<(usize, usize, usize, usize)>,
     bus_cache_key: Option<(usize, usize, u64, u64)>,
     bus_cache: HashMap<usize, Vec<BusSeg>>,
@@ -531,6 +533,7 @@ impl Default for TimingView {
             play_frame: 0,
             tree_search: String::new(),
             t_view: (0.0, 1.0),
+            fit_next: false,
             init: None,
             bus_cache_key: None,
             bus_cache: HashMap::new(),
@@ -545,6 +548,11 @@ impl TimingView {
         self.bus_cache_key = None;
         self.bus_cache.clear();
         self.edge_cache = None;
+    }
+
+    /// Shows the whole time window again (selection and cursors stay).
+    pub fn reset_views(&mut self) {
+        self.fit_next = true;
     }
 
     pub fn reset(&mut self, results: &[CaseResult]) {
@@ -1042,7 +1050,7 @@ impl TimingView {
             t_sel.shown
         );
         let page_h = ui.available_height();
-        let mut fit_req = false;
+        let mut fit_req = std::mem::take(&mut self.fit_next);
         let mut next_lane_mode = self.lane_mode;
         let mut next_snap = self.snap_edges;
         let mut next_analog = self.show_analog;
@@ -1197,7 +1205,10 @@ impl TimingView {
                                 });
                         });
                         ui.label(
-                            RichText::new("Click/drag: playhead A · Right-drag or Shift+drag: Cursor B · Ctrl/Cmd+scroll or pinch: zoom · Alt+drag or horizontal scroll: pan · Double-click: fit")
+                            RichText::new(format!(
+                                "Click/drag: playhead A · Right-drag or Shift+drag: cursor B · {}scroll or pinch: zoom · Alt+drag or horizontal scroll: pan · Double-click: fit",
+                                viewkit::cmd_key()
+                            ))
                                 .size(app_theme::FONT_MIN)
                                 .color(app_theme::ink_muted(dark)),
                         );

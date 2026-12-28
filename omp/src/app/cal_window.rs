@@ -1,9 +1,9 @@
-//! Calibration window: loads a measurement (DAQ file or the `meas_*` tables of the model), fits case
+//! Calibration page: loads a measurement (DAQ file or the `meas_*` tables of the model), fits case
 //! parameters to it with [`omp::opt::calibrate`] and writes the fitted values back on request.
 //! The guided setup maps measured channels to model channels of the same name and fits every case
 //! parameter within a factor `span` around its value (as the MCP tool `calibrate_model` does).
 
-use super::{detach, icons, numfield, theme, viewkit};
+use super::{icons, numfield, theme, viewkit};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use omp::daq::DaqFile;
 use omp::model::Project;
@@ -76,37 +76,18 @@ fn cal_method_label(m: CalMethod) -> &'static str {
     }
 }
 
-fn open_id() -> egui::Id {
-    egui::Id::unique("omp_cal_window_open")
-}
-
-pub fn is_open(ctx: &egui::Context) -> bool {
-    viewkit::window_open(ctx, open_id())
-}
-
-pub fn set_open(ctx: &egui::Context, open: bool) {
-    viewkit::set_window_open(ctx, open_id(), open);
-}
-
-/// Draws the window when open. Returns true when fitted values were written into `project`.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
-    let mut open = is_open(ctx);
-    if !open {
-        return false;
-    }
+/// Renders the calibration body inline inside an embedded workspace.
+/// Returns `true` when fitted values were written into `project`.
+pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let key = doc_key(project);
-    let mut changed = false;
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let st = s.entry(key).or_insert_with(St::new);
-        detach::native_window(ctx, "cal_window", "Calibration", [760.0, 640.0], &mut open, |ui| {
-            changed |= body(ui, st, project)
-        });
-    });
-    if !open {
-        set_open(ctx, false);
-    }
-    changed
+        viewkit::page_column(ui, |ui| {
+            viewkit::page_header(ui, "Calibration", "Fit case parameters of the model to measured data.");
+            body(ui, st, project)
+        })
+    })
 }
 
 fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
@@ -173,7 +154,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                     Some(d) => {
                         ui.add_space(theme::SP_XS);
                         ui.label(
-                            RichText::new(format!("{}: {} channel(s)", st.data_label, d.channels().len()))
+                            RichText::new(format!("{}: {}", st.data_label, viewkit::plural(d.channels().len(), "channel")))
                                 .small()
                                 .color(theme::ink_secondary(dark)),
                         );
@@ -217,8 +198,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                     "Maps measured channels to model channels of the same name and fits every case parameter within a factor around its value (needs one model run)",
                 );
                 if st.guided {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Span (factor around the current value)");
+                    viewkit::form_row(ui, "Span", "Search range as a factor around the current value", "", |ui| {
                         numfield::bounded_drag(ui, &mut st.span, 1.01, 1000.0, |dv| dv.speed(0.1));
                     });
                     if project.cases.params.is_empty() {
@@ -232,8 +212,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                     manual_setup(ui, st, project);
                 }
                 ui.add_space(theme::SP_XS);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Method");
+                viewkit::form_row(ui, "Method", "Fitting algorithm", "", |ui| {
                     egui::ComboBox::from_id_salt("cal_method").selected_text(cal_method_label(st.method)).show_ui(ui, |ui| {
                         for m in [
                             CalMethod::Auto,
@@ -246,15 +225,19 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                             ui.selectable_value(&mut st.method, m, cal_method_label(m));
                         }
                     });
-                    ui.label("Max evaluations");
+                });
+                viewkit::form_row(ui, "Max evaluations", "Model runs the fit may use", "", |ui| {
                     numfield::bounded_drag(ui, &mut st.max_evals, 1.0, MAX_EVALS as f64, |dv| dv.speed(5.0));
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut st.shift_on, "Fit a time shift within ±");
+                viewkit::form_row(ui, "Fit a time shift", "Also fit a delay between measurement and model", "", |ui| {
+                    ui.checkbox(&mut st.shift_on, "");
+                });
+                viewkit::form_row(ui, "Largest time shift", "The delay is searched within ± this value", "s", |ui| {
                     ui.add_enabled_ui(st.shift_on, |ui| {
                         numfield::bounded_sci(ui, &mut st.max_shift, 1e-6, 1e6, 0.01);
-                    });
-                    ui.label("s");
+                    })
+                    .response
+                    .on_disabled_hover_text("Turn on 'Fit a time shift' first");
                 });
             },
         );
@@ -268,7 +251,11 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                 let cal_btn = egui::Button::new(theme::semibold("Calibrate").color(ink))
                     .fill(bg)
                     .corner_radius(theme::r_sm());
-                if ui.add_enabled(can, cal_btn).clicked() {
+                if ui
+                    .add_enabled(can, cal_btn)
+                    .on_disabled_hover_text(if running { "A calibration is running" } else { "Load a measurement first" })
+                    .clicked()
+                {
                     start(ui.ctx(), st, project);
                 }
                 if running {
@@ -280,7 +267,10 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &mut Project) -> bool {
                     ui.spinner();
                 }
                 let can_apply = st.result.is_some() && !running;
-                if ui.add_enabled(can_apply, egui::Button::new("Apply fitted values to case parameters")).clicked()
+                if ui
+                    .add_enabled(can_apply, egui::Button::new("Apply fitted values to case parameters"))
+                    .on_disabled_hover_text("Run a calibration first")
+                    .clicked()
                     && let Some(r) = &st.result
                 {
                     r.apply_to_project(project);
@@ -341,8 +331,8 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                 let min_allowed = if p.log_scale { 1e-30 } else { f64::NEG_INFINITY };
                 let spd = ((p.hi - p.lo).abs() * 0.01).max(0.01);
                 numfield::bounded_range_pair(ui, &mut p.lo, &mut p.hi, min_allowed, f64::INFINITY, spd);
-                ui.checkbox(&mut p.log_scale, "log");
-                if icons::tool_button(ui, icons::ui::CLOSE, 13.0, "Remove parameter").clicked() {
+                ui.checkbox(&mut p.log_scale, "Log scale");
+                if viewkit::row_action(ui, icons::ui::TRASH, "Remove parameter").clicked() {
                     rm = Some(i);
                 }
             });
@@ -351,7 +341,7 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
     if let Some(i) = rm {
         st.setup.params.remove(i);
     }
-    if ui.small_button("+ parameter").clicked() {
+    if ui.small_button("Add parameter").clicked() {
         let n = project.cases.params.first().map(|c| c.name.clone()).unwrap_or_default();
         st.setup.params.push(CalParam::new(&n, 0.1, 10.0));
     }
@@ -414,9 +404,9 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
                         }
                     });
                 ui.add(egui::TextEdit::singleline(&mut c.model).hint_text("Component.channel").desired_width(150.0));
-                ui.label("w");
+                ui.label("Weight");
                 numfield::bounded_drag(ui, &mut c.weight, 0.0, 1e6, |dv| dv.speed(0.05));
-                if icons::tool_button(ui, icons::ui::CLOSE, 13.0, "Remove channel").clicked() {
+                if viewkit::row_action(ui, icons::ui::TRASH, "Remove channel").clicked() {
                     rm = Some(i);
                 }
             });
@@ -425,7 +415,7 @@ fn manual_setup(ui: &mut egui::Ui, st: &mut St, project: &Project) {
     if let Some(i) = rm {
         st.setup.channels.remove(i);
     }
-    if ui.small_button("+ channel").clicked() {
+    if ui.small_button("Add channel").clicked() {
         st.setup.channels.push(CalChannel::new(names.first().map(|s| s.as_str()).unwrap_or(""), ""));
     }
 }

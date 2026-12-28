@@ -475,6 +475,22 @@ fn log_label(v: f64) -> String {
     viewkit::log_tick(v)
 }
 
+/// The export menu of a chart card drawn by [`line_plot`]; `x` and `y_unit` in the data's native units.
+fn series_menu(ui: &mut egui::Ui, title: &str, x: (&str, &str), y_unit: &str, series: &[Series]) {
+    let ctx = ui.ctx().clone();
+    let (xs, ys) = (UnitSel::get(&ctx, native(x.1)), UnitSel::get(&ctx, native(y_unit)));
+    viewkit::chart_menu(ui, title, (x.0, &xs.shown), || {
+        series
+            .iter()
+            .map(|s| viewkit::ChartSeries {
+                name: s.label.clone(),
+                unit: ys.shown.clone(),
+                pts: std::sync::Arc::new(s.pts.iter().map(|p| [xs.v(p[0]), ys.v(p[1])]).collect()),
+            })
+            .collect()
+    });
+}
+
 /// A plot of lines over `xa` / `ya` with shared [`viewkit::Hover`] readouts, vertical markers, marked peaks and unit chips on the axes.
 fn line_plot(
     ui: &mut egui::Ui,
@@ -487,6 +503,7 @@ fn line_plot(
     marks: &[VMark],
     peaks: &[PeakMark],
     link: Option<egui::Id>,
+    now: Option<f64>,
 ) {
     let ctx = ui.ctx().clone();
     let dark = ui.visuals().dark_mode;
@@ -535,6 +552,9 @@ fn line_plot(
         }
         hv
     });
+    if let Some(t) = now.map(|t| xs.v(t)).filter(|t| !lx || *t > 0.0) {
+        viewkit::now_line_themed(ui, &resp.transform, tx(t));
+    }
     let frame = *resp.transform.frame();
     let painter = ui.painter_at(frame);
     for (i, m) in marks.iter().enumerate() {
@@ -1026,13 +1046,14 @@ fn is_species_curve(c: &Curve) -> bool {
 // ----------------------------------------------------------------------------------------------- show
 
 impl ChemView {
-    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool]) {
+    /// `now` is the shown playback time [s], marked on the time histories.
+    pub fn show(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool], now: Option<f64>) {
         let dark = ui.visuals().dark_mode;
         let comps = reactors(results);
         let has_curves = results.iter().any(|r| r.curves.iter().any(|c| is_chem_curve(r, c)));
         let has_paths = results.iter().any(|r| !r.pathways.is_empty());
         if comps.is_empty() && !has_curves && !has_paths {
-            viewkit::empty_state(
+            super::mech_view::not_recorded_state(
                 ui,
                 ui_icons::PHYS_CHEMISTRY,
                 "No chemistry results",
@@ -1065,17 +1086,18 @@ impl ChemView {
                 // Compact top navigation & global chemistry controls strip
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut tabs = vec![];
                     if !comps.is_empty() {
-                        ui.selectable_value(&mut self.sub, Sub::Hist, "Histories");
-                        ui.selectable_value(&mut self.sub, Sub::Comp, "Composition");
+                        tabs.extend([(Sub::Hist, "Histories"), (Sub::Comp, "Composition")]);
                     }
                     if has_paths {
-                        ui.selectable_value(&mut self.sub, Sub::Path, "Pathways");
+                        tabs.push((Sub::Path, "Pathways"));
                     }
                     if has_curves {
-                        ui.selectable_value(&mut self.sub, Sub::Sweep, "Sweeps");
+                        tabs.push((Sub::Sweep, "Sweeps"));
                     }
-                    ui.selectable_value(&mut self.sub, Sub::Over, "Overview");
+                    tabs.push((Sub::Over, "Overview"));
+                    viewkit::segmented(ui, &mut self.sub, &tabs);
 
                     if comps.len() > 1 && matches!(self.sub, Sub::Hist | Sub::Comp) {
                         ui.separator();
@@ -1090,8 +1112,9 @@ impl ChemView {
                     }
                     if matches!(self.sub, Sub::Hist | Sub::Comp) {
                         ui.separator();
-                        ui.radio_value(&mut self.mass, false, "Mole fraction");
-                        ui.add_enabled_ui(mass_ok, |ui| ui.radio_value(&mut self.mass, true, "Mass fraction"))
+                        ui.add_enabled_ui(mass_ok, |ui| {
+                            viewkit::segmented(ui, &mut self.mass, &[(false, "Mole fraction"), (true, "Mass fraction")])
+                        })
                             .response
                             .on_hover_text(if mass_ok {
                                 "Species mass fractions Y"
@@ -1134,7 +1157,7 @@ impl ChemView {
                     .show(ui, |ui| {
                         self.render_kpi_strip(ui, results, on, mass);
                         match self.sub {
-                            Sub::Hist => self.histories(ui, results, on, mass),
+                            Sub::Hist => self.histories(ui, results, on, mass, now),
                             Sub::Comp => self.composition(ui, results, on, mass),
                             Sub::Path => self.pathways(ui, results, on),
                             Sub::Sweep => self.sweeps(ui, results, on),
@@ -1249,7 +1272,7 @@ impl ChemView {
 
     // ------------------------------------------------------------------------------- histories
 
-    fn histories(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool], mass: bool) {
+    fn histories(&mut self, ui: &mut egui::Ui, results: &[CaseResult], on: &[bool], mass: bool, now: Option<f64>) {
         let dark = ui.visuals().dark_mode;
         let cases: Vec<(usize, &CaseResult, Rx)> =
             enabled(results, on).into_iter().filter_map(|(i, r)| rx(r, &self.comp).map(|x| (i, r, x))).collect();
@@ -1521,10 +1544,9 @@ impl ChemView {
                                 &sp_title,
                                 Some(basis),
                                 |ui| {
-                                    ui.checkbox(&mut next_log_t, "Log time")
-                                        .on_hover_text("Logarithmic time axis (fast ignition events)");
-                                    ui.selectable_value(&mut next_log_y, false, "Linear");
-                                    ui.selectable_value(&mut next_log_y, true, "Log");
+                                    series_menu(ui, &sp_title, ("time", "s"), "-", &sp_series);
+                                    viewkit::log_chip(ui, &mut next_log_y, "Y");
+                                    viewkit::log_chip(ui, &mut next_log_t, "X");
                                 },
                                 |ui| {
                                     if sp_series.is_empty() {
@@ -1532,7 +1554,7 @@ impl ChemView {
                                             ui,
                                             ui_icons::SEARCH,
                                             "No matching species",
-                                            "Clear or adjust the species search filter in the sidebar.",
+                                            "Clear or adjust the species search in the selector on the left.",
                                         );
                                     } else {
                                         let (xa, ya) = (
@@ -1550,6 +1572,7 @@ impl ChemView {
                                             &marks,
                                             &[],
                                             link,
+                                            now,
                                         );
                                     }
                                 },
@@ -1564,7 +1587,7 @@ impl ChemView {
                                 ui,
                                 title,
                                 Some(&u_disp.shown),
-                                |_| {},
+                                |ui| series_menu(ui, title, ("time", "s"), yunit, series),
                                 |ui| {
                                     line_plot(
                                         ui,
@@ -1577,6 +1600,7 @@ impl ChemView {
                                         &marks,
                                         &[],
                                         link,
+                                        now,
                                     );
                                 },
                             );
@@ -1664,10 +1688,13 @@ impl ChemView {
             "Sample instant",
             Some(if self.at_ign { "at ignition" } else { "slider or exact time" }),
             |ui| {
-                ui.checkbox(&mut self.delta, "Change since start").on_hover_text(
+                viewkit::toggle_chip(
+                    ui,
+                    &mut self.delta,
+                    "Change since start",
                     "Bars show species formed (right) and consumed (left) between the start of the run and the chosen time",
                 );
-                ui.checkbox(&mut self.bars_log, "Log bars");
+                viewkit::toggle_chip(ui, &mut self.bars_log, "Log bars", "Logarithmic bar lengths");
             },
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1862,8 +1889,20 @@ impl ChemView {
                                         &card_title,
                                         Some(unit_badge),
                                         |ui| {
-                                            ui.checkbox(&mut next_ly, "Log Y");
-                                            ui.checkbox(&mut next_lx, "Log X");
+                                            viewkit::chart_menu(ui, &card_title, (xn.as_str(), &ux.shown), || {
+                                                members
+                                                    .iter()
+                                                    .map(|(_, r, c)| viewkit::ChartSeries {
+                                                        name: format!("{} — {}", c.name, r.case_name),
+                                                        unit: uy.shown.clone(),
+                                                        pts: std::sync::Arc::new(
+                                                            c.x.iter().zip(&c.y).map(|(x, y)| [ux.v(*x), uy.v(*y)]).collect(),
+                                                        ),
+                                                    })
+                                                    .collect()
+                                            });
+                                            viewkit::log_chip(ui, &mut next_ly, "Y");
+                                            viewkit::log_chip(ui, &mut next_lx, "X");
                                         },
                                         |ui| {
                                             let mut series: Vec<Series> = vec![];
@@ -1933,6 +1972,7 @@ impl ChemView {
                                                 &ya,
                                                 &[],
                                                 &peaks_m,
+                                                None,
                                                 None,
                                             );
                                         },
@@ -2015,7 +2055,7 @@ impl ChemView {
                                 })
                                 .collect();
                             bar_block(ui, &head, &rows, self.bars_log, false);
-                            ui.checkbox(&mut self.bars_log, "Log bars");
+                            viewkit::toggle_chip(ui, &mut self.bars_log, "Log bars", "Logarithmic bar lengths");
                         }
                     }
                     // metrics of the component
@@ -2148,7 +2188,7 @@ impl ChemView {
             let plotted = self.select(&peaks);
             let basis = if mass { "mass fraction" } else { "mole fraction" };
             let final_title = format!("{} at end of run, {basis}", self.comp);
-            viewkit::card(ui, &final_title, Some("Species chosen on the left"), |ui| {
+            viewkit::card(ui, &final_title, Some("Species chosen in the selector on the left"), |ui| {
                 egui::ScrollArea::horizontal().id_salt("chem_over_final_scroll").auto_shrink([false, true]).show(
                     ui,
                     |ui| {
@@ -2843,7 +2883,7 @@ impl ChemView {
             &path_title,
             Some(&path_sub),
             |ui| {
-                if ui.small_button("Fit").on_hover_text("Reset zoom and center the reaction-path graph").clicked() {
+                if viewkit::fit_button(ui).on_hover_text("Fit the reaction-path graph to the view").clicked() {
                     do_fit = true;
                 }
                 if let Some(ref locked_nm) = locked_lbl

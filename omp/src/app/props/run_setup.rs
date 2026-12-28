@@ -7,7 +7,7 @@
 
 use super::super::{numfield, theme, viewkit, worker_status};
 use super::expr_editor::{
-    abs_tol_tag, attach_help, display_affine, num_edit, num_edit_aff, num_edit_range, num_with_unit, shown_unit,
+    abs_tol_tag, attach_help, display_affine, num_edit, num_edit_aff, num_edit_range, shown_unit,
     unit_selector, vec3_with_unit,
 };
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
@@ -21,9 +21,7 @@ type UnitMap = BTreeMap<String, String>;
 
 const RAIL_WIDTH: f32 = 280.0;
 const COL_GAP: f32 = 16.0;
-const WIDE_BREAKPOINT: f32 = 960.0;
-const MAIN_MAX_WIDTH: f32 = 720.0;
-const FORM_LABEL_WIDTH: f32 = 176.0;
+const WIDE_BREAKPOINT: f32 = 860.0;
 
 /// Caches `Path::is_file()` checks for restart checkpoint files (1 s TTL) so disk stat
 /// syscalls are not issued on every frame.
@@ -74,7 +72,9 @@ fn unit_put(units: &mut UnitMap, key: &str, disp: String, before: &str) -> bool 
 fn run_num(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, base: &str) -> bool {
     let mut d = unit_get(units, key);
     let before = d.clone();
-    let mut c = num_with_unit(ui, format!("rs_u_{key}"), v, base, &mut d).changed();
+    let (a, b) = display_affine(base, &d);
+    let mut c = num_edit_aff(ui, v, a, b).changed();
+    unit_selector(ui, format!("rs_u_{key}"), base, &mut d);
     c |= unit_put(units, key, d, &before);
     c
 }
@@ -92,10 +92,15 @@ fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allo
     c
 }
 
+/// Width of the label column of [`form_row`].
+fn form_label_w(ui: &egui::Ui) -> f32 {
+    (ui.available_width() * 0.34).clamp(132.0, theme::W_FORM_LABEL)
+}
+
 /// Renders a clean, non-striped aligned form row with hover tooltip on the label (no inline info icon).
 fn form_row(ui: &mut egui::Ui, label: &str, help: &str, add_body: impl FnOnce(&mut egui::Ui)) {
     let dark = ui.visuals().dark_mode;
-    let label_w = (ui.available_width() * 0.34).clamp(132.0, FORM_LABEL_WIDTH);
+    let label_w = form_label_w(ui);
     let row_h = theme::ctl_h();
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
@@ -117,6 +122,9 @@ fn form_row(ui: &mut egui::Ui, label: &str, help: &str, add_body: impl FnOnce(&m
             ui.set_min_width((ui.available_width()).max(120.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                // one width for fields and dropdowns, so that the units after them line up
+                ui.spacing_mut().combo_width = theme::W_FORM_FIELD;
+                ui.spacing_mut().interact_size.x = theme::W_FORM_FIELD;
                 add_body(ui);
             });
         });
@@ -134,7 +142,7 @@ fn subtle_rule(ui: &mut egui::Ui) {
 
 /// Renders an indented muted helper or warning note aligned under the value column of [`form_row`].
 fn form_note(ui: &mut egui::Ui, text: &str, color: Color32) {
-    let label_w = (ui.available_width() * 0.34).clamp(132.0, FORM_LABEL_WIDTH);
+    let label_w = form_label_w(ui);
     ui.horizontal(|ui| {
         ui.add_space(label_w + 12.0);
         ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
@@ -208,8 +216,7 @@ fn sweep_rows(ui: &mut egui::Ui, st: &mut omp::model::Study, label: &str) -> boo
     });
     form_row(ui, "Frequencies", omp::docs::study_help("n_freq"), |ui| {
         changed |= numfield::bounded_drag(ui, &mut st.n_freq, 1.0, 5000.0, |dv| dv).changed();
-        changed |= ui.selectable_value(&mut st.freq_log, false, "Linear").changed();
-        changed |= ui.selectable_value(&mut st.freq_log, true, "Logarithmic").changed();
+        changed |= viewkit::segmented(ui, &mut st.freq_log, &[(false, "Linear"), (true, "Logarithmic")]);
     });
     changed
 }
@@ -297,6 +304,10 @@ fn detect_physics(project: &Project, scope: &omp::scope::RunScope) -> DetectedPh
 
 /// Renders the `Study → Solver and time` setup page.
 pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BTreeSet<usize>) -> bool {
+    viewkit::page_column(ui, |ui| run_setup_page(ui, project, completed_cases))
+}
+
+fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BTreeSet<usize>) -> bool {
     let mut changed = false;
     let dark = ui.visuals().dark_mode;
     let scope = omp::scope::RunScope::of(project);
@@ -343,17 +354,7 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
     let phys = detect_physics(project, &scope);
     let worker_line = worker_status::active_line(&ui.ctx().clone());
 
-    // Page header
-    ui.horizontal_wrapped(|ui| {
-        ui.label(theme::semibold("Solver and time").size(16.0).color(theme::ink_primary(dark)));
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Analysis type, solver, and physics settings shared by all cases.")
-                .size(12.0)
-                .color(theme::ink_muted(dark)),
-        );
-    });
-    ui.add_space(8.0);
+    viewkit::page_header(ui, "Solver and time", "Analysis type, solver, and physics settings shared by all cases.");
 
     if scope.empty {
         viewkit::card(ui, "Model map is empty", None, |ui| {
@@ -369,7 +370,7 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
     let wide = avail_w >= WIDE_BREAKPOINT;
 
     if wide {
-        let main_w = (avail_w - RAIL_WIDTH - COL_GAP).clamp(520.0, MAIN_MAX_WIDTH);
+        let main_w = (avail_w - RAIL_WIDTH - COL_GAP).max(520.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = COL_GAP;
             ui.allocate_ui_with_layout(
@@ -419,7 +420,7 @@ pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed
             );
         });
     } else {
-        let col_w = avail_w.min(MAIN_MAX_WIDTH);
+        let col_w = avail_w;
         egui::ScrollArea::vertical()
             .id_salt("runsetup_scroll_narrow")
             .auto_shrink([false, false])
@@ -589,7 +590,7 @@ fn run_setup_cards(
                         if scope.mech {
                             form_row(ui, "Nonlinear (Newton)", omp::docs::study_help("static_nonlinear"), |ui| {
                                 changed |= ui
-                                    .checkbox(&mut st.static_nonlinear, "DoStaticNonlinear (else DoStaticLinear)")
+                                    .checkbox(&mut st.static_nonlinear, "Iterate on the nonlinear equations (off: linear solve)")
                                     .changed();
                             });
                             form_row(ui, "Continuation", omp::docs::study_help("static_continuation"), |ui| {
@@ -739,12 +740,11 @@ fn run_setup_cards(
                             "Input ASD unit",
                             "Ordinate unit of the base-acceleration PSD breakpoints.",
                             |ui| {
-                                changed |= ui
-                                    .selectable_value(&mut st.psd_unit, PsdInputUnit::G2PerHz, "g²/Hz")
-                                    .changed();
-                                changed |= ui
-                                    .selectable_value(&mut st.psd_unit, PsdInputUnit::AccelSi2PerHz, "(m/s²)²/Hz")
-                                    .changed();
+                                changed |= viewkit::segmented(
+                                    ui,
+                                    &mut st.psd_unit,
+                                    &[(PsdInputUnit::G2PerHz, "g²/Hz"), (PsdInputUnit::AccelSi2PerHz, "(m/s²)²/Hz")],
+                                );
                             },
                         );
                         form_row(
@@ -768,8 +768,8 @@ fn run_setup_cards(
                                         let f_hi = st.psd_points.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
                                         ui.label(
                                             RichText::new(format!(
-                                                "{} point(s), {}–{} Hz ({unit_lbl})",
-                                                st.psd_points.len(),
+                                                "{}, {}–{} Hz ({unit_lbl})",
+                                                viewkit::plural(st.psd_points.len(), "point"),
                                                 omp::model::fmt_num(f_lo),
                                                 omp::model::fmt_num(f_hi),
                                             ))
@@ -786,7 +786,7 @@ fn run_setup_cards(
                                                 ui.label(RichText::new("Hz").small().color(theme::ink_muted(dark)));
                                                 ui.label(RichText::new("ASD").color(theme::ink_muted(dark)));
                                                 changed |= num_edit_range(ui, &mut pt[1], 0.0, f64::INFINITY);
-                                                if ui.small_button("×").on_hover_text("Remove breakpoint").clicked() {
+                                                if viewkit::row_action(ui, super::super::icons::ui::TRASH, "Remove breakpoint").clicked() {
                                                     remove_idx = Some(i);
                                                 }
                                             });
@@ -861,8 +861,7 @@ fn run_setup_cards(
                         });
                         form_row(ui, "Points and spacing", "Number of DC operating points and spacing.", |ui| {
                             changed |= numfield::bounded_drag(ui, &mut ds.steps, 2.0, 2000.0, |dv| dv).changed();
-                            changed |= ui.selectable_value(&mut ds.log, false, "Linear").changed();
-                            changed |= ui.selectable_value(&mut ds.log, true, "Logarithmic").changed();
+                            changed |= viewkit::segmented(ui, &mut ds.log, &[(false, "Linear"), (true, "Logarithmic")]);
                         });
                         form_row(ui, "Secondary sweep", "Enable a nested parametric family sweep.", |ui| {
                             changed |= ui.checkbox(&mut ds.secondary_enabled, "Nested family sweep").changed();
@@ -915,42 +914,15 @@ fn run_setup_cards(
                                 }
                             });
                             form_row(ui, "Secondary values", "Comma-separated list of values for the outer sweep.", |ui| {
-                                let buf_id = egui::Id::unique("dc_sec_vals_buf");
-                                let mut txt = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| {
-                                    ds.secondary_values
-                                        .iter()
-                                        .map(|v| omp::model::fmt_num(*v))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                });
+                                let id = egui::Id::unique("dc_sec_vals_buf");
                                 let w = (ui.available_width() - 8.0).clamp(140.0, 260.0);
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut txt)
-                                        .desired_width(w)
-                                        .hint_text("e.g. 0.6, 0.9, 1.2, 1.5, 1.8"),
-                                );
-                                if resp.changed() {
-                                    let parsed: Vec<f64> = txt
-                                        .split([',', ';', ' '])
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .filter_map(omp::model::parse_sci)
-                                        .filter(|v| v.is_finite())
-                                        .collect();
-                                    if !parsed.is_empty() {
-                                        ds.secondary_values = parsed;
-                                        changed = true;
-                                    }
-                                    ui.data_mut(|d| d.insert_temp(buf_id, txt));
-                                } else if !resp.has_focus() {
-                                    let canonical = ds
-                                        .secondary_values
-                                        .iter()
-                                        .map(|v| omp::model::fmt_num(*v))
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    ui.data_mut(|d| d.insert_temp(buf_id, canonical));
+                                let before = ds.secondary_values.clone();
+                                numfield::f64_list_edit(ui, id, &mut ds.secondary_values, w)
+                                    .on_hover_text("For example 0.6, 0.9, 1.2, 1.5, 1.8");
+                                if ds.secondary_values.is_empty() {
+                                    ds.secondary_values.clone_from(&before);
                                 }
+                                changed |= ds.secondary_values != before;
                             });
                         }
                     }
@@ -1257,7 +1229,7 @@ fn run_setup_cards(
                 form_note(ui, &format!("{}{missing}", cur.detail()), theme::ink_muted(dark));
 
                 if let Some(msg) = pardiso_advice {
-                    let label_w = (ui.available_width() * 0.34).clamp(132.0, FORM_LABEL_WIDTH);
+                    let label_w = form_label_w(ui);
                     ui.horizontal_wrapped(|ui| {
                         ui.add_space(label_w + 12.0);
                         ui.label(RichText::new(format!("Recommended: {msg}")).small().color(theme::warn(dark)));
@@ -1309,6 +1281,8 @@ fn run_setup_cards(
                 form_row(ui, "Gravity", omp::docs::study_help("gravity"), |ui| {
                     let mut d = unit_get(&st.units, "gravity");
                     let before = d.clone();
+                    // narrower, so that the three components and the unit stay on one line
+                    ui.spacing_mut().interact_size.x = 72.0;
                     changed |= vec3_with_unit(ui, "rs_u_gravity", &mut st.gravity, "m/s²", &mut d);
                     changed |= unit_put(&mut st.units, "gravity", d, &before);
                 });
@@ -1331,7 +1305,7 @@ fn run_setup_cards(
                 let smc = st.contact_method == omp::model::ContactMethod::Smc;
                 const SMC_HELP: &str = "Smooth contact model of all contacts. 'Stiff (implicit) contact' includes contact Jacobians in implicit integration: stable for stiff contacts at large steps; requires a direct solver; impacts lose restitution through numerical damping at coarse steps. Normal force model: Hertz, Hooke, Flores, or plain Coulomb. Unused with NSC.";
                 form_row(ui, "Contact (SMC)", SMC_HELP, |ui| {
-                    ui.add_enabled_ui(smc, |ui| {
+                    let group = ui.add_enabled_ui(smc, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             changed |= ui.checkbox(&mut st.stiff_contact, "Stiff (implicit) contact").changed();
                             egui::ComboBox::from_id_salt("cmodel")
@@ -1346,6 +1320,7 @@ fn run_setup_cards(
                                 });
                         });
                     });
+                    group.response.on_disabled_hover_text("Set the contact method to SMC to use these");
                 });
                 const ENV_HELP: &str = "Envelope: distance at which contacts are detected before touching; margin: inner rounding of collision shapes. 0 = automatic (margin 2% of smallest half-dimension, clamped 0.1 mm to 10 mm; NSC envelope half of margin, clamped 1 mm to 30 mm; SMC has no envelope). Positive values apply to all bodies as given.";
                 form_row(ui, "Collision envelope / margin", ENV_HELP, |ui| {
@@ -1383,8 +1358,7 @@ fn run_setup_cards(
                         }
                     });
                     form_row(ui, "Step control", omp::docs::study_help("circuit_adaptive"), |ui| {
-                        changed |= ui.selectable_value(&mut cs.adaptive, false, "Fixed step").changed();
-                        changed |= ui.selectable_value(&mut cs.adaptive, true, "Adaptive").changed();
+                        changed |= viewkit::segmented(ui, &mut cs.adaptive, &[(false, "Fixed step"), (true, "Adaptive")]);
                         changed |= ui
                             .checkbox(&mut cs.locate_events, "Locate switching instants")
                             .on_hover_text(omp::docs::study_help("circuit_events"))
@@ -1417,8 +1391,11 @@ fn run_setup_cards(
                         .changed();
                     });
                     form_row(ui, "Initial state", omp::docs::study_help("circuit_init"), |ui| {
-                        changed |= ui.selectable_value(&mut cs.dc_init, false, "Initial conditions").changed();
-                        changed |= ui.selectable_value(&mut cs.dc_init, true, "DC operating point").changed();
+                        changed |= viewkit::segmented(
+                            ui,
+                            &mut cs.dc_init,
+                            &[(false, "Initial conditions"), (true, "DC operating point")],
+                        );
                     });
                 }
                 form_row(ui, "Max. iterations per step", omp::docs::study_help("circuit_iters"), |ui| {
@@ -1453,8 +1430,9 @@ fn run_setup_cards(
                         .on_hover_text("Rollback state and halve step on Newton non-convergence in transient runs")
                         .changed();
                 });
-                form_row(ui, "Default logic V_DD [V]", "Default supply rail voltage for digital logic gates.", |ui| {
+                form_row(ui, "Default logic V_DD", "Default supply rail voltage for digital logic gates.", |ui| {
                     changed |= num_edit_range(ui, &mut cs.logic_vdd_default, 0.1, 100.0);
+                    ui.label("V");
                 });
                 form_row(ui, "Logic thresholds (V_IL / V_IH)", "Low and high switching threshold fractions of V_DD.", |ui| {
                     changed |= num_edit_range(ui, &mut cs.logic_vil_frac, 0.05, 0.49);
@@ -1554,8 +1532,9 @@ fn run_setup_cards(
                             .changed();
                     });
                     if st.auto_stop_periodic {
-                        form_row(ui, "Cycle period T [s]", omp::docs::study_help("periodic_period"), |ui| {
+                        form_row(ui, "Cycle period T", omp::docs::study_help("periodic_period"), |ui| {
                             changed |= num_edit(ui, &mut st.periodic_period);
+                            ui.label("s");
                         });
                         form_row(ui, "Cycle-to-cycle tolerance", omp::docs::study_help("periodic_tol"), |ui| {
                             changed |= num_edit(ui, &mut st.periodic_tol);
@@ -1845,23 +1824,17 @@ fn run_summary_rail(
 /// Renders the `Study → Outputs` setup page: output sampling, decimation, field and 3D snapshot
 /// storage options, and channel recording summary.
 pub fn outputs_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
+    viewkit::page_column(ui, |ui| outputs_page(ui, project))
+}
+
+fn outputs_page(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let mut changed = false;
     let dark = ui.visuals().dark_mode;
     let scope = omp::scope::RunScope::of(project);
     let min_dt = omp::scope::min_dt_for(project);
     let phys = detect_physics(project, &scope);
 
-    // Page header
-    ui.horizontal_wrapped(|ui| {
-        ui.label(theme::semibold("Outputs").size(16.0).color(theme::ink_primary(dark)));
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Sampling cadence, field and 3D snapshot storage, and recorded component channels.")
-                .size(12.0)
-                .color(theme::ink_muted(dark)),
-        );
-    });
-    ui.add_space(8.0);
+    viewkit::page_header(ui, "Outputs", "Sampling cadence, field and 3D snapshot storage, and recorded component channels.");
 
     if scope.empty {
         viewkit::card(ui, "Model map is empty", None, |ui| {
@@ -1877,7 +1850,7 @@ pub fn outputs_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
     let wide = avail_w >= WIDE_BREAKPOINT;
 
     if wide {
-        let main_w = (avail_w - RAIL_WIDTH - COL_GAP).clamp(520.0, MAIN_MAX_WIDTH);
+        let main_w = (avail_w - RAIL_WIDTH - COL_GAP).max(520.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = COL_GAP;
             ui.allocate_ui_with_layout(
@@ -1908,7 +1881,7 @@ pub fn outputs_setup(ui: &mut egui::Ui, project: &mut Project) -> bool {
             );
         });
     } else {
-        let col_w = avail_w.min(MAIN_MAX_WIDTH);
+        let col_w = avail_w;
         egui::ScrollArea::vertical()
             .id_salt("outputs_scroll_narrow")
             .auto_shrink([false, false])
@@ -1982,7 +1955,7 @@ fn outputs_cards(
                         )
                     } else {
                         format!(
-                            "Every {current_ratio} macro step(s) out of {n_steps:.0} · ≈ {n_frames:.0} frames · f_s ≈ {} Hz",
+                            "Macro steps per frame: {current_ratio}, of {n_steps:.0} · ≈ {n_frames:.0} frames · f_s ≈ {} Hz",
                             omp::model::fmt_sci(fs_hz)
                         )
                     };
@@ -2029,13 +2002,15 @@ fn outputs_cards(
             |ui| {
                 const TENSOR_HELP: &str = "Controls whether full 6-component Cauchy stress tensors (σxx, σyy, σzz, τxy, τyz, τxz) are retained on FEA snapshots. Auto stores tensors when needed by fatigue or post-processing; Scalar only keeps von Mises stress to minimize memory.";
                 form_row(ui, "FE stress tensor", TENSOR_HELP, |ui| {
-                    changed |= ui.selectable_value(&mut st.store_stress_tensor, None, "Auto").changed();
-                    changed |= ui
-                        .selectable_value(&mut st.store_stress_tensor, Some(true), "Full 6-component tensor")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut st.store_stress_tensor, Some(false), "Scalar only (von Mises)")
-                        .changed();
+                    changed |= viewkit::segmented(
+                        ui,
+                        &mut st.store_stress_tensor,
+                        &[
+                            (None, "Auto"),
+                            (Some(true), "Full 6-component tensor"),
+                            (Some(false), "Scalar only (von Mises)"),
+                        ],
+                    );
                 });
 
                 form_row(ui, "Save checkpoint to", omp::docs::study_help("save_checkpoint_file"), |ui| {
@@ -2117,7 +2092,7 @@ fn outputs_cards(
         .collect();
     comp_rows.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
 
-    let sub_txt = format!("{} component(s) recorded automatically", comp_rows.len());
+    let sub_txt = format!("{} recorded automatically", viewkit::plural(comp_rows.len(), "component"));
     viewkit::card(ui, "Channel recording summary", Some(&sub_txt), |ui| {
         ui.label(
             RichText::new(

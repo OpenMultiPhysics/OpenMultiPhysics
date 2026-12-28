@@ -176,7 +176,7 @@ impl MapColorMode {
             }
             Self::Dimensionality => "Color components by spatial dimensionality (0D, 1D, 2D, 3D)",
             Self::PartType => {
-                "Color components by role (Rigid body, Flexible/FE, Connection/joint, Drive/source, Boundary condition, Analysis/probe)"
+                "Color components by role (bodies and parts, joints and links, drives and sources, loads and boundaries, flexible / FE, probes and analysis, control)"
             }
             Self::Solver => {
                 "Color components by underlying solver or library (Chrono, Cantera, omp-lbm, Circuit, Thermal, Gas, Refrig, Valvetrain, WBM)"
@@ -184,6 +184,38 @@ impl MapColorMode {
             Self::Status => "Color components by model check status (Error, Warning, Parameterized, Unwired, OK)",
         }
     }
+}
+
+/// Name of the delete key in context menus.
+const DELETE_KEY: &str = if cfg!(target_os = "macos") { "⌫" } else { "Del" };
+
+/// Display name of a category, used by the map legend and the project tree groups.
+pub fn category_name(cat: super::theme::Category) -> &'static str {
+    use super::theme::Category;
+    match cat {
+        Category::Body => "Bodies & parts",
+        Category::Constraint => "Joints & links",
+        Category::Drive => "Drives & sources",
+        Category::Boundary => "Loads & boundaries",
+        Category::Flexible => "Flexible / FE",
+        Category::Analysis => "Probes & analysis",
+        Category::Control => "Control",
+    }
+}
+
+/// Where a component's name goes: under the box unless a wired interface leaves that edge, then the first
+/// free edge of top, right and left. `wired` is `[bottom, top, right, left]`.
+fn name_label_rect(r: Rect, size: Vec2, wired: [bool; 4]) -> Rect {
+    let c = r.center();
+    let below = Pos2::new(c.x - size.x * 0.5, r.bottom() + 4.0);
+    let spots = [
+        below,
+        Pos2::new(c.x - size.x * 0.5, r.top() - 4.0 - size.y),
+        Pos2::new(r.right() + 6.0, c.y - size.y * 0.5),
+        Pos2::new(r.left() - 6.0 - size.x, c.y - size.y * 0.5),
+    ];
+    let min = spots.iter().zip(wired).find(|(_, used)| !used).map_or(below, |(p, _)| *p);
+    Rect::from_min_size(min, size)
 }
 
 /// Returns `(color, short_band_tag, legend_label)` for a non-subassembly component under `mode`.
@@ -268,101 +300,17 @@ pub fn comp_color_and_tag(
             }
         }
         MapColorMode::PartType => {
-            let k = d.kind;
-            // 1. Control blocks
-            if omp::control::is_control(k) {
-                return (theme::category_color(Category::Control, dark), "CTRL", "Control");
-            }
-            // 2. Probe / Analysis
-            if d.cat == Cat::Analysis
-                || k.contains("probe")
-                || k.ends_with("_mic")
-                || k.starts_with("ac_")
-                || k.starts_with("wbm_")
-            {
-                return (theme::category_color(Category::Analysis, dark), "EVAL", "Analysis / probe");
-            }
-            // 3. Actuators / Motors / Drives / Sources
-            if k.starts_with("motor_")
-                || k.contains("actuator")
-                || matches!(
-                    k,
-                    "force"
-                        | "torque_source"
-                        | "applied_torque"
-                        | "engine"
-                        | "prescribed_motion"
-                        | "vehicle_driver"
-                        | "el_vsource"
-                        | "el_isource"
-                        | "el_clock"
-                        | "el_pattern"
-                        | "el_foc"
-                        | "el_dc_ctrl"
-                        | "el_vhz"
-                        | "mag_mmf"
-                        | "th_heat"
-                        | "gas_source"
-                        | "vt_actuator"
-                )
-            {
-                return (theme::category_color(Category::Drive, dark), "DRIVE", "Drive / source");
-            }
-            // 4. Boundary conditions & grounds / terrains / ambient
-            if d.cat == Cat::Boundary
-                || k.ends_with("_bc")
-                || matches!(
-                    k,
-                    "fix"
-                        | "ground"
-                        | "el_ground"
-                        | "el_gnd"
-                        | "mag_ground"
-                        | "th_amb"
-                        | "gas_ambient"
-                        | "cfd_inlet"
-                        | "cfd_outlet"
-                        | "vehicle_terrain"
-                )
-            {
-                return (theme::category_color(Category::Boundary, dark), "BC", "Boundary condition");
-            }
-            // 5. Flexible / FEA / Peridynamics
-            if d.cat == Cat::Flexible || d.is_family("fe") || k == "peri_solid" {
-                return (theme::category_color(Category::Flexible, dark), "FLEX", "Flexible / FE");
-            }
-            // 6. Constraints / Joints / Connections / Flow links
-            if d.cat == Cat::Connection
-                || k.contains("valve")
-                || k.contains("pipe")
-                || k.contains("duct")
-                || k.contains("spring")
-                || k.contains("damper")
-                || k.contains("gear")
-                || k.contains("clutch")
-                || k.contains("brake")
-                || k.contains("bushing")
-                || matches!(
-                    k,
-                    "th_cond"
-                        | "th_conv"
-                        | "th_rad"
-                        | "el_r"
-                        | "el_l"
-                        | "el_c"
-                        | "el_switch"
-                        | "el_diode"
-                        | "mag_reluctance"
-                        | "mag_core"
-                        | "mag_pm"
-                        | "mag_motion_link"
-                        | "mag_winding"
-                )
-            {
-                return (theme::category_color(Category::Constraint, dark), "CONN", "Constraint / link");
-            }
-            // 7. Rigid / physical bodies, vehicles, domains, reactors
-            (theme::category_color(Category::Body, dark), "BODY", "Body / part")
+            let cat = super::theme::component_category(d);
+            let tag = match cat {
+                Category::Body => "BODY",
+                Category::Constraint => "CONN",
+                Category::Drive => "DRIVE",
+                Category::Boundary => "BC",
+                Category::Flexible => "FLEX",
+                Category::Analysis => "EVAL",
+                Category::Control => "CTRL",
+            };
+            (theme::category_color(cat, dark), tag, category_name(cat))
         }
         MapColorMode::Solver => match d.physics_lib() {
             "Cantera" => (theme::domain_color(Domain::Vehicle, dark), "CANTERA", "Cantera"),
@@ -991,7 +939,7 @@ impl Canvas {
                 self.selected = Some(Selection::Comp(g.instance));
                 self.message = None;
                 self.info = Some(format!(
-                    "Created subassembly '{}' with {} {} from {} components; double-click it to edit the inside{}",
+                    "Created sub-assembly '{}' with {} {} from {} components; double-click it to edit the inside{}",
                     g.def,
                     g.ports.len(),
                     if g.ports.len() == 1 { "interface" } else { "interfaces" },
@@ -1026,7 +974,7 @@ impl Canvas {
             Action::SaveLibrary(id) => {
                 let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
                 match def.map(|d| omp::subassembly::save_to_user_library(project, &d)) {
-                    Some(Ok(path)) => self.info = Some(format!("saved to the subassembly library: {}", path.display())),
+                    Some(Ok(path)) => self.info = Some(format!("saved to the sub-assembly library: {}", path.display())),
                     Some(Err(e)) => self.message = Some(e),
                     None => {}
                 }
@@ -1035,7 +983,7 @@ impl Canvas {
             Action::SaveFile(id) => {
                 let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
                 if let Some(d) = def
-                    && let Some(path) = crate::app::viewkit::save_dialog("Subassembly", &["json"], format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT))
+                    && let Some(path) = crate::app::viewkit::save_dialog("Sub-assembly", &["json"], format!("{}.{}", d.replace(' ', "_"), omp::subassembly::FILE_EXT))
                 {
                     match omp::subassembly::save_def(project, &d, &path) {
                         Ok(()) => self.info = Some(format!("saved {}", path.display())),
@@ -1198,7 +1146,7 @@ fn paint_named_body_link(
     if zoom >= 0.55 && len >= 48.0 {
         let mid = p0 + (p1 - p0) * 0.5;
         let tag = if label.is_empty() { "named link".to_string() } else { format!("named link: {label}") };
-        let font = FontId::proportional((9.5 * zoom.sqrt()).clamp(8.5, 11.0));
+        let font = FontId::proportional((9.5 * zoom.sqrt()).max(super::theme::FONT_MIN));
         let galley = painter.layout_no_wrap(tag, font, col);
         let pad = Vec2::new(4.0, 1.5);
         let pill = Rect::from_center_size(mid, galley.size() + pad * 2.0);
@@ -3017,7 +2965,7 @@ impl Canvas {
             })
         };
         // notes wrap at a fixed width of the map (the example layouts reserve room for the wrapped text)
-        let note_font = FontId::proportional((13.0 * self.zoom).clamp(10.0, 20.0));
+        let note_font = FontId::proportional((13.0 * self.zoom).clamp(super::theme::FONT_MIN, 20.0));
         let note_wrap = omp::demos::layout::NOTE_WRAP * self.zoom;
         let note_rects: Vec<Rect> = project
             .notes
@@ -3739,8 +3687,10 @@ impl Canvas {
                 self.clamp_pan(project, rect);
             }
         }
-        let kb_free =
-            !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) && self.pending.is_none();
+        let kb_free = !ui.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !super::detach::blocks_shortcuts(ui.ctx())
+            && self.pending.is_none();
         let has_sel_or_mode = self.selected.is_some()
             || !self.multi.is_empty()
             || self.placing.is_some()
@@ -3770,11 +3720,13 @@ impl Canvas {
             delete_bend = self.selected_bend_in(project, &paths);
             delete = delete_bend.is_none();
         }
+        let key = |letter: &str| format!("{}{letter}", super::viewkit::cmd_key());
         resp.context_menu(|ui| match self.selected.clone() {
             Some(Selection::Comp(id)) => {
                 if self.multi.len() >= 2 && self.multi.contains(&id) {
+                    let group = format!("Create sub-assembly from the {} selected components", self.multi.len());
                     if ui
-                        .button(format!("Create subassembly from the {} selected components", self.multi.len()))
+                        .add(egui::Button::new(group).shortcut_text(format!("{}G", super::viewkit::cmd_key())))
                         .on_hover_text(
                             "Group them into one block; the connections that leave the group become its interfaces",
                         )
@@ -3785,7 +3737,7 @@ impl Canvas {
                     }
                     ui.separator();
                 }
-                if ui.button("Properties…").clicked() {
+                if ui.button("Properties").clicked() {
                     self.props_open = true;
                     self.props_clicked = true;
                     ui.close();
@@ -3793,7 +3745,7 @@ impl Canvas {
                 ui.separator();
                 if project.comp(id).is_some_and(|c| c.sub.is_some()) {
                     if ui
-                        .button("Enter subassembly")
+                        .button("Enter sub-assembly")
                         .on_hover_text("Edit the inside (double-click the block)")
                         .clicked()
                     {
@@ -3806,7 +3758,7 @@ impl Canvas {
                     }
                     if ui
                         .button("Save to the library")
-                        .on_hover_text("Store this subassembly in your library to insert it into other models")
+                        .on_hover_text("Store this sub-assembly in your library to insert it into other models")
                         .clicked()
                     {
                         action = Some(Action::SaveLibrary(id));
@@ -3821,7 +3773,7 @@ impl Canvas {
                 let multi_sel = self.multi.len() >= 2 && self.multi.contains(&id);
                 let n_sel = if multi_sel { self.multi.len() } else { 1 };
                 let copy_lbl = if n_sel > 1 { format!("Copy ({n_sel})") } else { "Copy".into() };
-                if ui.button(copy_lbl).clicked() {
+                if ui.add(egui::Button::new(copy_lbl).shortcut_text(key("C"))).clicked() {
                     if let Some(clip) = self.copy_selected(project) {
                         let n = clip.components.len();
                         *clipboard = Some(clip);
@@ -3830,12 +3782,12 @@ impl Canvas {
                     }
                     ui.close();
                 }
-                if clipboard.is_some() && ui.button("Paste").clicked() {
+                if clipboard.is_some() && ui.add(egui::Button::new("Paste").shortcut_text(key("V"))).clicked() {
                     action = Some(Action::Paste(None));
                     ui.close();
                 }
                 let dup_lbl = if n_sel > 1 { format!("Duplicate ({n_sel})") } else { "Duplicate".into() };
-                if ui.button(dup_lbl).clicked() {
+                if ui.add(egui::Button::new(dup_lbl).shortcut_text(key("D"))).clicked() {
                     action = Some(Action::Duplicate);
                     ui.close();
                 }
@@ -3886,7 +3838,7 @@ impl Canvas {
                     disconnect = Some(id);
                     ui.close();
                 }
-                if ui.button("Delete").clicked() {
+                if ui.add(egui::Button::new("Delete").shortcut_text(DELETE_KEY)).clicked() {
                     delete = true;
                     ui.close();
                 }
@@ -3961,7 +3913,7 @@ impl Canvas {
                         }
                         ui.close();
                     }
-                    if ui.button("Delete connection").clicked() {
+                    if ui.add(egui::Button::new("Delete connection").shortcut_text(DELETE_KEY)).clicked() {
                         delete = true;
                         ui.close();
                     }
@@ -3976,28 +3928,30 @@ impl Canvas {
                         }
                         ui.close();
                     }
-                    if ui.button("Delete connection").clicked() {
+                    if ui.add(egui::Button::new("Delete connection").shortcut_text(DELETE_KEY)).clicked() {
                         delete = true;
                         ui.close();
                     }
                 }
             }
             Some(Selection::Note(_)) => {
-                if ui.button("Delete").clicked() {
+                if ui.add(egui::Button::new("Delete").shortcut_text(DELETE_KEY)).clicked() {
                     delete = true;
                     ui.close();
                 }
             }
             None => {
                 if self.multi.len() >= 2 {
+                    let group = format!("Create sub-assembly from the {} selected components", self.multi.len());
                     if ui
-                        .button(format!("Create subassembly from the {} selected components", self.multi.len()))
+                        .add(egui::Button::new(group).shortcut_text(format!("{}G", super::viewkit::cmd_key())))
                         .clicked()
                     {
                         action = Some(Action::Group(self.multi.clone()));
                         ui.close();
                     }
-                    if ui.button(format!("Copy ({})", self.multi.len())).clicked() {
+                    let copy_lbl = format!("Copy ({})", self.multi.len());
+                    if ui.add(egui::Button::new(copy_lbl).shortcut_text(key("C"))).clicked() {
                         if let Some(clip) = self.copy_selected(project) {
                             let n = clip.components.len();
                             *clipboard = Some(clip);
@@ -4005,13 +3959,14 @@ impl Canvas {
                         }
                         ui.close();
                     }
-                    if ui.button(format!("Duplicate ({})", self.multi.len())).clicked() {
+                    let dup_lbl = format!("Duplicate ({})", self.multi.len());
+                    if ui.add(egui::Button::new(dup_lbl).shortcut_text(key("D"))).clicked() {
                         action = Some(Action::Duplicate);
                         ui.close();
                     }
                     ui.separator();
                 }
-                if clipboard.is_some() && ui.button("Paste here").clicked() {
+                if clipboard.is_some() && ui.add(egui::Button::new("Paste here").shortcut_text(key("V"))).clicked() {
                     let cp = self.ctx_pos.unwrap_or_else(|| {
                         let p = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
                         self.to_canvas(origin, p)
@@ -4029,7 +3984,7 @@ impl Canvas {
                     changed = true;
                     ui.close();
                 }
-                if ui.button("Fit view").clicked() {
+                if ui.add(egui::Button::new("Fit").shortcut_text("F")).clicked() {
                     self.fit_request = true;
                     ui.close();
                 }
@@ -4366,7 +4321,7 @@ impl Canvas {
                     .line_segment([r.center(), p], Stroke::new(1.5, super::theme::success(dark).gamma_multiply(0.6)));
             }
         }
-        let fs = (12.0 * self.zoom).clamp(10.0, 18.0);
+        let fs = (12.0 * self.zoom).clamp(super::theme::FONT_MIN, 18.0);
         let mut issue_tip: Option<(Rect, Vec<(bool, String)>, bool)> = None;
         let mut legend_items: Vec<(&'static str, Color32)> = Vec::new();
         // component name labels are collected here and painted AFTER all connection lines and interface dots
@@ -4403,6 +4358,24 @@ impl Canvas {
             self.rlt_range
         };
         let node_style = super::theme::prefs().map_node;
+        // box edges that a wire leaves from, so names are placed clear of the wires
+        let mut wired_edges: HashMap<u32, [bool; 4]> = HashMap::new();
+        let connected: std::collections::HashSet<&InterfaceRef> =
+            project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
+        for (pr, _, _, _, dir) in &interfaces {
+            if connected.contains(pr) {
+                let side = if dir.y > 0.5 {
+                    0
+                } else if dir.y < -0.5 {
+                    1
+                } else if dir.x > 0.0 {
+                    2
+                } else {
+                    3
+                };
+                wired_edges.entry(pr.comp).or_default()[side] = true;
+            }
+        }
         let card_r = super::theme::r_md();
         let chip_r = super::theme::r_sm();
         let panel_col = super::theme::panel_fill(dark);
@@ -4414,7 +4387,7 @@ impl Canvas {
             let def = library::def(&c.kind);
             // a subassembly block has its own colour and legend label
             let (base_dc, _tag, legend_lbl) = match (&c.sub, def) {
-                (Some(_), _) => (super::theme::subassembly(dark), "SUBASSEMBLY", "Subassembly"),
+                (Some(_), _) => (super::theme::subassembly(dark), "SUBASSEMBLY", "Sub-assembly"),
                 (None, Some(d)) => comp_color_and_tag(self.color_mode, c, d, project, issues, dark),
                 (None, None) => continue,
             };
@@ -4518,7 +4491,7 @@ impl Canvas {
                         let max_bw = (body.width() - 6.0).max(16.0);
                         let mut title_job = egui::text::LayoutJob::simple_singleline(
                             s.def.clone(),
-                            super::theme::font_semibold((12.0 * self.zoom).clamp(10.5, 18.0)),
+                            super::theme::font_semibold((12.0 * self.zoom).clamp(super::theme::FONT_MIN, 18.0)),
                             dc,
                         );
                         title_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
@@ -4530,12 +4503,12 @@ impl Canvas {
                             if c.params.is_empty() {
                                 String::new()
                             } else {
-                                format!(" · {} param(s)", c.params.len())
+                                format!(" · {}", super::viewkit::plural(c.params.len(), "parameter"))
                             }
                         );
                         let mut sub_job = egui::text::LayoutJob::simple_singleline(
                             sub,
-                            FontId::proportional((10.5 * self.zoom).clamp(10.0, 13.0)),
+                            FontId::proportional((10.5 * self.zoom).clamp(super::theme::FONT_MIN, 13.0)),
                             sub_label_col,
                         );
                         sub_job.wrap = egui::text::TextWrapping::truncate_at_width(max_bw);
@@ -4606,10 +4579,8 @@ impl Canvas {
             }
             // defer name painting until after interface dots so bottom-side dots never cover the label
             let name_galley = painter.layout_no_wrap(c.name.clone(), super::theme::font_medium(fs), label_col);
-            let name_rect = Rect::from_min_size(
-                Pos2::new(r.center().x - name_galley.size().x * 0.5, r.bottom() + 4.0),
-                name_galley.size(),
-            );
+            let wired = wired_edges.get(&c.id).copied().unwrap_or_default();
+            let name_rect = name_label_rect(r, name_galley.size(), wired);
             comp_labels.push((name_rect, name_galley, label_col));
             // validation badge
             let mine: Vec<&Issue> = issues.iter().filter(|i| i.comp == Some(c.id)).collect();
@@ -4659,8 +4630,6 @@ impl Canvas {
             );
         }
         // interfaces (interface name callouts are shown only on hover, active wire creation, or selection)
-        let connected: std::collections::HashSet<&InterfaceRef> =
-            project.connections.iter().flat_map(|c| [&c.a, &c.b]).collect();
         let hovered_comp: Option<u32> = pointer.and_then(|p| {
             hit_comp(p).or_else(|| hit_edge(p)).or_else(|| hit_interface(p).map(|i| interfaces[i].0.comp))
         });
@@ -4736,7 +4705,7 @@ impl Canvas {
         }
         // On-demand interface callout pills (painted over dots and boxes for clarity)
         if !iface_callouts.is_empty() {
-            let cfont = FontId::proportional((10.5 * self.zoom.sqrt()).clamp(10.0, 12.0));
+            let cfont = FontId::proportional((10.5 * self.zoom.sqrt()).clamp(super::theme::FONT_MIN, 12.0));
             let cfill = super::theme::popover_fill(dark);
             for (p, dir, label, dom_col, iface_dim) in iface_callouts {
                 let tcol = if iface_dim { dim_color(text_col, bg, 0.72) } else { text_col };
@@ -4761,7 +4730,7 @@ impl Canvas {
         }
         // Import-only wire midpoint badges ("imports values")
         if !import_badges.is_empty() {
-            let badge_font = FontId::proportional((9.5 * self.zoom.sqrt()).clamp(8.5, 11.5));
+            let badge_font = FontId::proportional((9.5 * self.zoom.sqrt()).clamp(super::theme::FONT_MIN, 11.5));
             let badge_bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 236);
             for (mid, wcol, bdim, ci, tip_txt) in import_badges {
                 let active = self.selected == Some(Selection::Conn(ci)) || hover_conn == Some(ci);
@@ -4786,7 +4755,7 @@ impl Canvas {
         // RLT overlay value pills painted cleanly over boxes/wires
         let mut rlt_hover_tip: Option<(Pos2, String)> = None;
         if !rlt_badges.is_empty() {
-            let bfont = FontId::proportional((11.0 * self.zoom.sqrt()).clamp(10.0, 13.0));
+            let bfont = FontId::proportional((11.0 * self.zoom.sqrt()).clamp(super::theme::FONT_MIN, 13.0));
             for (anchor, text, rcol, bdim, tip_txt) in rlt_badges {
                 let col = if bdim { dim_color(rcol, bg, 0.72) } else { rcol };
                 let tcol = if bdim { dim_color(rlt_contrast_text(rcol), bg, 0.65) } else { rlt_contrast_text(rcol) };
@@ -5506,7 +5475,21 @@ fn unique_copy_name(project: &Project, src_name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOTTOM_WIRE_CLEARANCE, for_each_dashed_polyline_seg, merge_band_selection, ortho_route};
+    use super::{
+        BOTTOM_WIRE_CLEARANCE, Pos2, Rect, Vec2, for_each_dashed_polyline_seg, merge_band_selection, name_label_rect,
+        ortho_route,
+    };
+
+    #[test]
+    fn name_label_moves_off_a_wired_edge() {
+        let r = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(100.0, 60.0));
+        let size = Vec2::new(40.0, 12.0);
+        assert!(name_label_rect(r, size, [false; 4]).top() > r.bottom());
+        assert!(name_label_rect(r, size, [true, false, false, false]).bottom() < r.top());
+        assert!(name_label_rect(r, size, [true, true, false, false]).left() > r.right());
+        assert!(name_label_rect(r, size, [true, true, true, false]).right() < r.left());
+        assert!(name_label_rect(r, size, [true; 4]).top() > r.bottom());
+    }
     use eframe::egui::{Pos2, Rect, Vec2};
     use omp::library::Side;
 

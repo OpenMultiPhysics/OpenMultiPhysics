@@ -27,7 +27,7 @@ pub fn breadcrumb(ui: &mut egui::Ui, d: &mut Doc) -> bool {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 icons::show(ui, ic::FOLDER_OPEN, 14.0, sub_col);
-                ui.label(RichText::new("Editing subassembly").small().color(theme::ink_muted(dark)));
+                ui.label(RichText::new("Editing sub-assembly").small().color(theme::ink_muted(dark)));
                 for (i, name) in crumbs.iter().enumerate() {
                     if i > 0 {
                         icons::show(ui, ic::CHEVRON_RIGHT, 11.0, theme::ink_muted(dark));
@@ -109,7 +109,7 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
         q.is_empty()
             || name.to_lowercase().contains(&q)
             || tip.to_lowercase().contains(&q)
-            || "subassembly subassemblies".contains(&q)
+            || "sub-assembly sub-assemblies subassembly subassemblies".contains(&q)
     };
     let defs: Vec<(String, String)> = omp::subassembly::rooted(&d.project)
         .subs
@@ -123,7 +123,7 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
     }
     let total = defs.len() + lib.len();
     let default_open = !defs.is_empty() || !lib.is_empty() || d.canvas.placing_sub.is_some();
-    egui::CollapsingHeader::new(RichText::new(format!("Subassemblies ({total})")).strong().color(sub_col))
+    egui::CollapsingHeader::new(RichText::new(format!("Sub-assemblies ({total})")).strong().color(sub_col))
         .id_salt("lib_subassemblies")
         .default_open(default_open)
         .open(auto_expand.then_some(true))
@@ -156,11 +156,11 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
             }
             if defs.is_empty() && lib.is_empty() {
                 ui.label(
-                    RichText::new("Group components on the map or insert a saved subassembly file.").small().weak(),
+                    RichText::new("Group components on the map or insert a saved sub-assembly file.").small().weak(),
                 );
             }
             if ui.add(icons::button(ic::IMPORT, "Insert from a file…")).clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("Subassembly", &["json"]).pick_file()
+                && let Some(path) = rfd::FileDialog::new().add_filter("Sub-assembly", &["json"]).pick_file()
             {
                 insert_file(d, &path);
             }
@@ -178,7 +178,7 @@ pub fn multi_panel(ui: &mut egui::Ui, d: &mut Doc) -> bool {
     ui.label(RichText::new(format!("{n} components selected")).strong());
     ui.label(RichText::new("Drag one of them to move them all.").small().weak());
     if ui
-        .button("Create subassembly from the selection")
+        .button("Create sub-assembly from the selection")
         .on_hover_text("The connections that leave the group become interfaces of the new block")
         .clicked()
     {
@@ -211,7 +211,7 @@ pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
             let def = d.project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
             if let Some(def) = def {
                 match omp::subassembly::save_to_user_library(&d.project, &def) {
-                    Ok(p) => d.canvas.info = Some(format!("Saved to the subassembly library: {}", p.display())),
+                    Ok(p) => d.canvas.info = Some(format!("Saved to the sub-assembly library: {}", p.display())),
                     Err(e) => d.canvas.message = Some(e),
                 }
             }
@@ -220,7 +220,7 @@ pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
         props::SubAct::SaveFile => {
             let def = d.project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
             if let Some(def) = def
-                && let Some(path) = crate::app::viewkit::save_dialog("Subassembly", &["json"], format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT))
+                && let Some(path) = crate::app::viewkit::save_dialog("Sub-assembly", &["json"], format!("{}.{}", def.replace(' ', "_"), omp::subassembly::FILE_EXT))
             {
                 match omp::subassembly::save_def(&d.project, &def, &path) {
                     Ok(()) => d.canvas.info = Some(format!("Saved {}", path.display())),

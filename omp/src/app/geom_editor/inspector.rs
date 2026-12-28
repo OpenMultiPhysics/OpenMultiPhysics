@@ -2,18 +2,21 @@
 
 use super::op_editors::{geom_op_editor, geom_sel_editor};
 use super::state::*;
-use crate::app::icons::{self, ui as ic};
+use super::{length_drag, length_unit, length_unit_selector};
+use crate::app::icons::{self, ui as ic, views};
 use crate::app::numfield;
 use crate::app::props::{ExprCtx, num_edit};
 use crate::app::theme;
+use crate::app::viewkit;
 use eframe::egui::{self, RichText, vec2};
 use omp::fe::Mesh;
+use omp::fe::external::ExternalMesherKind;
 use omp::fe::select::{DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE};
 use omp::geom::eval::{EvalOutcome, check_unresolved_interfaces};
 use omp::geom::mesh::{auto_mesh_params, compute_mesh_quality, invalidate_mesh_cache};
 use omp::geom::{
-    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomInterfaceDef, GeomSelector, GeometryAsset, MeshPreset,
-    MeshSpec, ParamEnv, RegionTag, UnresolvedInterface,
+    BoolOpOrMod, GeomDim, GeomEntityKind, GeomFeature, GeomSelector, GeometryAsset,
+    MeshBackendOverride, MeshPreset, MeshSpec, ParamEnv, RegionTag, UnresolvedInterface,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -674,6 +677,7 @@ pub(super) fn step1_interfaces_section(
             }
             if let Some(ii) = rm_iface {
                 let removed = asset.interfaces.remove(ii).name;
+                st.removed_iface = Some(removed.clone());
                 asset.node_overrides.retain(|o| o.interface_name != removed);
                 st.resolved_key = 0;
                 if st.selected_iface.as_deref() == Some(removed.as_str()) {
@@ -684,24 +688,13 @@ pub(super) fn step1_interfaces_section(
                 discrete = true;
             }
             if ui.add(crate::app::viewkit::mini_button("+ Add interface")).clicked() {
-                let mut n = asset.interfaces.len() + 1;
-                while asset.interfaces.iter().any(|i| i.name == format!("iface_{n}")) {
-                    n += 1;
-                }
-                let name = format!("iface_{n}");
+                let name = super::new_interface_name(asset);
                 let entity_kind = match asset_dim {
                     GeomDim::D1 => GeomEntityKind::Point,
                     GeomDim::D2 => GeomEntityKind::Line,
                     GeomDim::D3 => GeomEntityKind::Face,
                 };
-                asset.interfaces.push(GeomInterfaceDef {
-                    name: name.clone(),
-                    entity_kind,
-                    selectors: Vec::new(),
-                    surface_only: true,
-                    frame_axis: None,
-                    default_domain: None,
-                });
+                asset.interfaces.push(super::new_interface(name.clone(), entity_kind));
                 let new_id = ui.make_persistent_id(("geom_iface_item", asset_id, name.as_str(), 0usize));
                 let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
@@ -731,6 +724,18 @@ pub(super) fn drag_u(ui: &mut egui::Ui, v: &mut u32, lo: u32, hi: u32) -> bool {
     numfield::bounded_drag(ui, v, lo as f64, hi as f64, |dv| dv.speed(0.2)).changed()
 }
 
+/// [`v3_row`] of a length, in the Geometry display unit.
+pub(super) fn length_v3_row(ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]) -> bool {
+    let mut ch = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).small());
+        for c in v.iter_mut() {
+            ch |= length_drag(ui, c, -1e9, 1e9, 0.01, "").changed();
+        }
+    });
+    ch
+}
+
 pub(super) fn v3_row(ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]) -> bool {
     let mut ch = false;
     ui.horizontal_wrapped(|ui| {
@@ -750,7 +755,7 @@ pub(super) fn plane_sel_row(ui: &mut egui::Ui, label: &str, sel: &mut Vec<omp::f
             *sel = vec![omp::fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 }];
             ch = true;
         } else {
-            ui.label(RichText::new(format!("{label}: {} selector(s) (edit via MCP)", sel.len())).small().weak());
+            ui.label(RichText::new(format!("{label}: {} (edit through the assistant tools)", viewkit::plural(sel.len(), "selector"))).small().weak());
             if ui.add(crate::app::viewkit::mini_button(format!("Replace {label} by a plane"))).clicked() {
                 *sel = vec![omp::fe::Selector::Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], tol: 1e-6 }];
                 ch = true;
@@ -760,11 +765,11 @@ pub(super) fn plane_sel_row(ui: &mut egui::Ui, label: &str, sel: &mut Vec<omp::f
     }
     if let [omp::fe::Selector::Plane { point, normal, tol }] = sel.as_mut_slice() {
         ui.label(RichText::new(format!("{label} plane")).small().strong());
-        ch |= v3_row(ui, "point [m]", point);
+        ch |= length_v3_row(ui, "Point", point);
         ch |= v3_row(ui, "normal", normal);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("tol [m]").small());
-            ch |= drag_f(ui, tol, 1e-9, 1.0, 1e-5, "Distance of nodes from the plane");
+            ui.label(RichText::new("Tolerance").small());
+            ch |= length_drag(ui, tol, 1e-9, 1.0, 1e-5, "Distance of nodes from the plane").changed();
         });
     }
     ch
@@ -808,11 +813,11 @@ pub(super) fn advanced_meshing(
         }
         if let Some(sz) = sp.ext.sizing.as_mut().filter(|_| on) {
             egui::Grid::new("adv_sizing").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                ui.label("Max size [m]");
-                ch |= drag_f(ui, &mut sz.h_max, 0.0, 100.0, 1e-3, "Largest size; 0 takes the element size above");
+                ui.label("Max size");
+                ch |= length_drag(ui, &mut sz.h_max, 0.0, 100.0, 1e-3, "Largest size; 0 takes the element size above").changed();
                 ui.end_row();
-                ui.label("Min size [m]");
-                ch |= drag_f(ui, &mut sz.h_min, 0.0, 100.0, 1e-4, "Smallest size; 0: max size / 64");
+                ui.label("Min size");
+                ch |= length_drag(ui, &mut sz.h_min, 0.0, 100.0, 1e-4, "Smallest size; 0: max size / 64").changed();
                 ui.end_row();
                 ui.label("Growth rate");
                 ch |= drag_f(ui, &mut sz.growth, 1.0, 3.0, 0.02, "Growth rate away from small-size sources");
@@ -833,8 +838,8 @@ pub(super) fn advanced_meshing(
             ch |= ui.checkbox(&mut sz.singular_corners, "Grade towards re-entrant corners").changed();
             if sz.singular_corners {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("tip size [m]").small());
-                    ch |= drag_f(ui, &mut sz.singular_h_tip, 0.0, 100.0, 1e-4, "Size at the singular corner; 0: max size / 32");
+                    ui.label(RichText::new("Tip size").small());
+                    ch |= length_drag(ui, &mut sz.singular_h_tip, 0.0, 100.0, 1e-4, "Size at the singular corner; 0: max size / 32").changed();
                 });
             }
         }
@@ -859,13 +864,19 @@ pub(super) fn advanced_meshing(
                     if icons::tool_button(ui, ic::CLOSE, 12.0, "Do not refine this face").clicked() {
                         remove = Some(i);
                     }
-                    ui.label(RichText::new("m").small().weak());
+                    let (unit, k) = length_unit(ui.ctx());
                     let speed = if f.size > 0.0 { 0.02 * f.size } else { 1e-5 };
-                    ch |= numfield::bounded_drag(ui, &mut f.size, 0.0, 100.0, |dv| {
-                        dv.speed(speed).custom_formatter(|v, _| if v > 0.0 { format!("{v:.5}") } else { "auto".into() })
+                    let mut shown = f.size * k;
+                    let resp = numfield::bounded_drag(ui, &mut shown, 0.0, 100.0 * k, |dv| {
+                        dv.speed(speed * k).custom_formatter(move |v, _| {
+                            if v > 0.0 { format!("{v:.5} {unit}") } else { "auto".into() }
+                        })
                     })
-                    .on_hover_text("Element size at this face; 0 (auto) takes a quarter of the size elsewhere")
-                    .changed();
+                    .on_hover_text("Element size at this face; 0 (auto) takes a quarter of the size elsewhere");
+                    if resp.changed() {
+                        f.size = shown / k;
+                        ch = true;
+                    }
                 });
             });
         }
@@ -887,11 +898,11 @@ pub(super) fn advanced_meshing(
         }
         if let Some(inf) = sp.ext.inflation.as_mut() {
             egui::Grid::new("adv_infl").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                ui.label("First height [m]");
-                ch |= drag_f(ui, &mut inf.first_height, 0.0, 10.0, 1e-4, "First layer height; 0: derived from the total thickness");
+                ui.label("First height");
+                ch |= length_drag(ui, &mut inf.first_height, 0.0, 10.0, 1e-4, "First layer height; 0: derived from the total thickness").changed();
                 ui.end_row();
-                ui.label("Total thickness [m]");
-                ch |= drag_f(ui, &mut inf.total_thickness, 0.0, 10.0, 1e-3, "Gives the first height when that is 0, otherwise caps the sum");
+                ui.label("Total thickness");
+                ch |= length_drag(ui, &mut inf.total_thickness, 0.0, 10.0, 1e-3, "Gives the first height when that is 0, otherwise caps the sum").changed();
                 ui.end_row();
                 ui.label("Growth rate");
                 ch |= drag_f(ui, &mut inf.growth, 1.0, 3.0, 0.01, "Height ratio of successive layers (at least 1)");
@@ -918,7 +929,7 @@ pub(super) fn advanced_meshing(
                 ch |= drag_f(ui, &mut v.min_size, 0.0, 100.0, 1e-6, "Merge patches smaller than this (area of solid faces, length of shell outline pieces); 0: off");
             });
             if !v.groups.is_empty() {
-                ui.label(RichText::new(format!("{} merge group(s) of selectors (edit via MCP)", v.groups.len())).small().weak());
+                ui.label(RichText::new(format!("{} of selectors (edit through the assistant tools)", viewkit::plural(v.groups.len(), "merge group"))).small().weak());
             }
         }
 
@@ -960,9 +971,9 @@ pub(super) fn advanced_meshing(
                         }
                     });
                     match &mut pr.transform {
-                        PeriodicTransform::Translation { d } => ch |= v3_row(ui, "shift [m]", d),
+                        PeriodicTransform::Translation { d } => ch |= length_v3_row(ui, "Shift", d),
                         PeriodicTransform::Rotation { point, axis, angle_deg } => {
-                            ch |= v3_row(ui, "axis point [m]", point);
+                            ch |= length_v3_row(ui, "Axis point", point);
                             ch |= v3_row(ui, "axis dir", axis);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("angle [°]").small());
@@ -973,8 +984,8 @@ pub(super) fn advanced_meshing(
                     ch |= plane_sel_row(ui, "source", &mut pr.src);
                     ch |= plane_sel_row(ui, "target", &mut pr.dst);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("match tol [m]").small());
-                        ch |= drag_f(ui, &mut pr.tol, 0.0, 1.0, 1e-6, "Matching tolerance; 0: 1e-6 of the mesh diagonal");
+                        ui.label(RichText::new("Match tolerance").small());
+                        ch |= length_drag(ui, &mut pr.tol, 0.0, 1.0, 1e-6, "Matching tolerance; 0: 1e-6 of the mesh diagonal").changed();
                     });
                 });
             });
@@ -1024,9 +1035,9 @@ pub(super) fn advanced_meshing(
                 }
             });
             match &mut sw.path {
-                SweepPath::Line { dir } => ch |= v3_row(ui, "direction [m]", dir),
+                SweepPath::Line { dir } => ch |= length_v3_row(ui, "Direction", dir),
                 SweepPath::Revolve { point, axis, angle_deg } => {
-                    ch |= v3_row(ui, "axis point [m]", point);
+                    ch |= length_v3_row(ui, "Axis point", point);
                     ch |= v3_row(ui, "axis dir", axis);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("angle [°]").small());
@@ -1103,6 +1114,28 @@ pub(super) fn advanced_meshing(
     ch
 }
 
+/// Progress of the meshing job with its elapsed time and a way to stop it.
+fn meshing_row(ui: &mut egui::Ui, st: &mut GeomEditorState) {
+    let started = st.mesh_job.as_ref().map(|job| job.1);
+    if started.is_none() && st.mesh_want.is_none() {
+        return;
+    }
+    let secs = started.map_or(0, |t| t.elapsed().as_secs());
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(RichText::new(format!("Meshing… {secs} s")).small());
+        cancel = ui.button("Cancel").on_hover_text("Stop meshing this geometry").clicked();
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    if cancel {
+        st.cancel_mesh_jobs();
+        st.mesh_asked = false;
+        // remembered like a failure, so that the same settings are not meshed again by themselves
+        st.mesh_failed = Some((st.cached_mesh_key.clone(), omp::fe::CANCELLED.to_string()));
+    }
+}
+
 pub(super) fn step2_meshing(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -1147,6 +1180,7 @@ pub(super) fn step2_meshing(
     }
 
     if enabled {
+        let asset_id = asset.id;
         let asset_dim = asset.dim;
         let eval_ok = eval_res.as_ref().and_then(|r| r.as_ref().ok()).or(st.last_good_eval.as_ref());
 
@@ -1185,7 +1219,27 @@ pub(super) fn step2_meshing(
             });
             ui.add_space(4.0);
 
+            let eff_global = omp::fe::external::effective_mesher_settings();
+            let mut open_ext_cfg = false;
             egui::Grid::new("mesh_spec_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("Mesher")
+                    .on_hover_text(format!("Global default in Preferences: {}", eff_global.backend.label()));
+                egui::ComboBox::from_id_salt(("mesh_backend_override", asset_id))
+                    .selected_text(sp.backend.label())
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for mode in MeshBackendOverride::ALL {
+                            if ui.selectable_value(&mut sp.backend, mode, mode.label()).changed() {
+                                discrete = true;
+                                trigger_remesh = true;
+                                if mode == MeshBackendOverride::External {
+                                    open_ext_cfg = true;
+                                }
+                            }
+                        }
+                    });
+                ui.end_row();
+
                 ui.label("Element shape");
                 egui::ComboBox::from_id_salt("mesh_elem_shape").selected_text(cur_label).width(180.0).show_ui(
                     ui,
@@ -1199,13 +1253,20 @@ pub(super) fn step2_meshing(
                 );
                 ui.end_row();
 
-                ui.label("Element size [m]");
+                ui.label("Element size");
                 let sz_spd = (disp_size * 0.02).max(1e-5);
-                if crate::app::numfield::bounded_drag(ui, &mut disp_size, (1e-6) as f64, (100.0) as f64, |dv| {
-                    dv.speed(sz_spd).max_decimals(5)
-                })
-                .changed()
-                {
+                let resp = ui
+                    .horizontal(|ui| {
+                        let resp = length_drag(ui, &mut disp_size, 1e-6, 100.0, sz_spd, "");
+                        length_unit_selector(ui, "geom_mesh_unit");
+                        resp
+                    })
+                    .inner;
+                if std::mem::take(&mut st.focus_size) {
+                    resp.request_focus();
+                    resp.scroll_to_me(None);
+                }
+                if resp.changed() {
                     sp.preset = None;
                     sp.size = disp_size;
                     sp.min_size = disp_min_size.min(disp_size);
@@ -1213,13 +1274,9 @@ pub(super) fn step2_meshing(
                 }
                 ui.end_row();
 
-                ui.label("Min size [m]");
+                ui.label("Min size");
                 let msz_spd = (disp_min_size * 0.02).max(1e-5);
-                if crate::app::numfield::bounded_drag(ui, &mut disp_min_size, (1e-7) as f64, (100.0) as f64, |dv| {
-                    dv.speed(msz_spd).max_decimals(5)
-                })
-                .changed()
-                {
+                if length_drag(ui, &mut disp_min_size, 1e-7, 100.0, msz_spd, "").changed() {
                     sp.preset = None;
                     sp.size = disp_size;
                     sp.min_size = disp_min_size.min(disp_size);
@@ -1246,7 +1303,145 @@ pub(super) fn step2_meshing(
                 });
                 ui.end_row();
             });
+
+            // Active mesher summary + inline external mesher path/settings editor
+            let uses_external = match sp.backend {
+                MeshBackendOverride::BuiltIn => false,
+                MeshBackendOverride::External => true,
+                MeshBackendOverride::Default => eff_global.backend != ExternalMesherKind::BuiltIn,
+            };
+            let missing_ext_backend =
+                sp.backend == MeshBackendOverride::External && eff_global.backend == ExternalMesherKind::BuiltIn;
+            let active_note = match sp.backend {
+                MeshBackendOverride::BuiltIn => format!("Active: {}", ExternalMesherKind::BuiltIn.label()),
+                MeshBackendOverride::Default => format!("Active: {} (Preferences)", eff_global.backend.label()),
+                MeshBackendOverride::External => {
+                    if missing_ext_backend {
+                        "Global mesher is Built-in — pick an external mesher below.".to_string()
+                    } else {
+                        format!("Active: {}", eff_global.backend.label())
+                    }
+                }
+            };
+            ui.label(
+                RichText::new(active_note)
+                    .small()
+                    .color(if missing_ext_backend { theme::warn(dark) } else { theme::ink_muted(dark) }),
+            );
+
+            egui::CollapsingHeader::new(RichText::new("External mesher path").small().strong())
+                .id_salt(("geom_mesh_ext_cfg", asset_id))
+                .default_open(uses_external)
+                .open(open_ext_cfg.then_some(true))
+                .show(ui, |ui| {
+                    let mut mcfg = omp::fe::external::mesher_settings();
+                    let mbefore = mcfg.clone();
+                    let mut ext_discrete = false;
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Global backend").small());
+                        egui::ComboBox::from_id_salt(("geom_mesh_ext_backend", asset_id))
+                            .selected_text(mcfg.backend.label())
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for kind in ExternalMesherKind::ALL {
+                                    let lbl = kind.label();
+                                    if ui.selectable_value(&mut mcfg.backend, kind, lbl).changed() {
+                                        ext_discrete = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    let active_kind = mcfg.backend;
+                    if active_kind != ExternalMesherKind::BuiltIn {
+                        if let Some(path) = crate::app::hardware_prefs::mesher_path_mut(&mut mcfg, active_kind) {
+                            let (_ch, disc) = crate::app::hardware_prefs::show_mesher_exec_controls(
+                                ui,
+                                "geom_mesh_insp",
+                                active_kind,
+                                path,
+                                true,
+                                dark,
+                            );
+                            ext_discrete |= disc;
+                        }
+                        match active_kind {
+                            ExternalMesherKind::Gmsh | ExternalMesherKind::TetGen => {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Extra args").small());
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut mcfg.extra_args)
+                                            .hint_text(if active_kind == ExternalMesherKind::Gmsh {
+                                                "e.g. -algo frontal"
+                                            } else {
+                                                "e.g. -q1.4"
+                                            })
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        ext_discrete = true;
+                                    }
+                                });
+                            }
+                            ExternalMesherKind::Custom => {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Args").small())
+                                        .on_hover_text(crate::app::hardware_prefs::CUSTOM_ARGS_PLACEHOLDERS_TIP);
+                                    let r = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut mcfg.custom_args)
+                                                .hint_text("{input} -o {output} -size {size}")
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                        .on_hover_text(crate::app::hardware_prefs::CUSTOM_ARGS_PLACEHOLDERS_TIP);
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        ext_discrete = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Output ext").small())
+                                        .on_hover_text(crate::app::hardware_prefs::CUSTOM_EXT_TIP);
+                                    let r = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut mcfg.custom_output_ext)
+                                                .hint_text(".msh")
+                                                .desired_width(90.0),
+                                        )
+                                        .on_hover_text(crate::app::hardware_prefs::CUSTOM_EXT_TIP);
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        ext_discrete = true;
+                                    }
+                                });
+                            }
+                            ExternalMesherKind::BuiltIn => {}
+                        }
+                    }
+
+                    if ui
+                        .checkbox(&mut mcfg.fallback_to_builtin, "Fallback to built-in on failure")
+                        .changed()
+                    {
+                        ext_discrete = true;
+                    }
+
+                    if mcfg != mbefore {
+                        crate::app::hardware_prefs::save_mesher_settings(mcfg);
+                        if ext_discrete {
+                            trigger_remesh = true;
+                        } else {
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+
             ui.checkbox(&mut sp.auto_refine, "Refine curved and small features");
+            let mut on = st.section.on;
+            let mut section = st.section;
+            viewkit::filter_card(ui, "geom_mesh_section", views::SECTION, "Section cut", &mut on, st.section.on, |ui| {
+                crate::app::mag3d::section_plane_ui(ui, &mut section.axis, &mut section.pos);
+            });
+            st.section = SectionCut { on, ..section };
             if advanced_meshing(ui, sp, asset.id, all_assets, st, mesh_res, dark) {
                 discrete = true;
             }
@@ -1255,11 +1450,8 @@ pub(super) fn step2_meshing(
                 if ui.button("Mesh again").on_hover_text("Discard this mesh and make a new one").clicked() {
                     trigger_remesh = true;
                 }
-                if st.mesh_job.is_some() {
-                    ui.spinner();
-                    ui.label(RichText::new("Meshing…").small());
-                }
             });
+            meshing_row(ui, st);
         }
 
         if trigger_remesh {
@@ -1312,13 +1504,17 @@ pub(super) fn step2_meshing(
                 if rep.n_inverted > 0 {
                     ui.colored_label(
                         theme::error(dark),
-                        format!("{} inverted or degenerate element(s)", rep.n_inverted),
+                        viewkit::plural(rep.n_inverted, "inverted or degenerate element"),
                     );
                 }
                 if rep.n_inverted + rep.n_skewed > 0 {
                     ui.checkbox(&mut st.show_bad_elements, "Highlight bad elements in viewport");
                 }
-                egui::CollapsingHeader::new(RichText::new("Quality histograms").small()).default_open(false).show(
+                let open = std::mem::take(&mut st.open_quality);
+                let histograms = egui::CollapsingHeader::new(RichText::new("Quality histograms").small())
+                    .default_open(false)
+                    .open(open.then_some(true));
+                let histograms = histograms.show(
                     ui,
                     |ui| {
                         for s in rep.stats.iter().filter(|s| s.n > 0) {
@@ -1341,12 +1537,18 @@ pub(super) fn step2_meshing(
                                 ui.painter().rect_filled(bar, 0.0, ui.visuals().selection.bg_fill);
                             }
                             resp.on_hover_text(format!(
-                                "{} element(s); range {} .. {}; bins {:?}",
-                                s.n, s.lo, s.hi, s.counts
+                                "{}; range {} .. {}; bins {:?}",
+                                viewkit::plural(s.n, "element"),
+                                s.lo,
+                                s.hi,
+                                s.counts
                             ));
                         }
                     },
                 );
+                if open {
+                    histograms.header_response.scroll_to_me(Some(egui::Align::TOP));
+                }
 
                 ui.separator();
                 ui.label(RichText::new("Nodes of an interface").strong());
@@ -1436,17 +1638,19 @@ pub(super) fn step2_meshing(
                 }
             }
             Some(Err(e)) => {
-                ui.colored_label(theme::error(dark), format!("Meshing failed: {e}"));
-                if ui.button("Retry").clicked() {
+                let cancelled = e == omp::fe::CANCELLED;
+                if cancelled {
+                    ui.label(RichText::new("Meshing was cancelled").weak());
+                } else {
+                    ui.colored_label(theme::error(dark), format!("Meshing failed: {e}"));
+                }
+                if ui.button(if cancelled { "Mesh" } else { "Retry" }).clicked() {
                     st.mesh_failed = None;
                     st.mesh_now = true;
                 }
             }
             None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Preparing mesh…");
-                });
+                ui.label(RichText::new("No mesh yet").small().weak());
             }
         }
     }

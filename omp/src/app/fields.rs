@@ -458,7 +458,17 @@ impl FieldView {
                         ui.label(RichText::new(ax_label).size(theme::FONT_MIN).color(theme::ink_muted(dark)));
                         let mut k = self.freq;
                         ui.spacing_mut().slider_width = 160.0;
-                        viewkit::scrubber(ui, &mut k, f.freqs.len() - 1);
+                        let n = f.freqs.len();
+                        let prev = super::icons::ui::CHEVRON_LEFT;
+                        if viewkit::transport_button(ui, k > 0, prev, "Previous (Left)").clicked() {
+                            k -= 1;
+                        }
+                        viewkit::scrubber(ui, &mut k, n - 1);
+                        let next = super::icons::ui::CHEVRON_RIGHT;
+                        if viewkit::transport_button(ui, k + 1 < n, next, "Next (Right)").clicked() {
+                            k += 1;
+                        }
+                        viewkit::transport_keys(ui, &mut k, n);
                         self.freq = k;
                     });
                 }

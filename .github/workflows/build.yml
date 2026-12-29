@@ -468,14 +468,6 @@ jobs:
           retry sudo apt-get "${APT_OPTS[@]}" update
           retry sudo apt-get "${APT_OPTS[@]}" install -y mesa-vulkan-drivers vulkan-tools
 
-      - name: Restore oneMKL cache (Linux)
-        if: runner.os == 'Linux' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
-        id: linux-mkl-cache
-        uses: WarpBuilds/cache/restore@v2
-        with:
-          path: /opt/intel/oneapi
-          key: onemkl-linux-x86_64-v1
-
       - name: Dependencies (Linux)
         if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
@@ -493,35 +485,80 @@ jobs:
           OCC_CFG="$(dpkg -L libocct-foundation-dev | grep -i 'OpenCASCADEConfig.cmake$' | head -1 || true)"
           [ -n "$OCC_CFG" ] || { echo "::error::OpenCASCADE CMake config not found"; exit 1; }
           echo "OMP_OCC_DIR=$(dirname "$OCC_CFG")" >> "$GITHUB_ENV"
-          # Intel oneMKL (Chrono::PardisoMKL sparse direct solver); required for release builds
-          MKL=/opt/intel/oneapi/mkl/latest
-          if [ -f "$MKL/lib/cmake/mkl/MKLConfig.cmake" ]; then
-            echo "== oneMKL restored from cache: $MKL"
-          elif curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 --max-time 120 \
-               https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
-               | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null \
-             && echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
-               | sudo tee /etc/apt/sources.list.d/oneAPI.list >/dev/null \
-             && retry sudo apt-get "${APT_OPTS[@]}" update \
-               -o Dir::Etc::sourcelist="sources.list.d/oneAPI.list" \
-               -o Dir::Etc::sourceparts="-" \
-               -o APT::Get::List-Cleanup="0" \
-             && retry sudo apt-get "${APT_OPTS[@]}" install -y intel-oneapi-mkl-devel; then
-            echo "== oneMKL installed: $MKL"
-          else
-            echo "::error::oneMKL could not be installed; Chrono::PardisoMKL is required"
-            exit 1
-          fi
-          echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
-          echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"   # for the bridge build (find_package(Chrono) -> MKL)
-          echo "OMP_EXTRA_LIB_DIRS=$MKL/lib:$MKL/lib/intel64:/opt/intel/oneapi/compiler/latest/lib" >> "$GITHUB_ENV"
+
+      # Intel oneMKL (Chrono::PardisoMKL + omp-sparse-accel) from conda-forge via micromamba (same as Windows),
+      # avoiding Intel's apt.repos.intel.com mirror which periodically publishes malformed Packages indices.
+      - name: Restore oneMKL cache (Linux)
+        if: runner.os == 'Linux' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        id: linux-mkl-cache
+        uses: WarpBuilds/cache/restore@v2
+        with:
+          path: ${{ runner.temp }}/micromamba/envs/mkl
+          key: onemkl-linux-x86_64-2026-v2
+
+      - name: Install oneMKL (Linux)
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.linux-mkl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        uses: mamba-org/setup-micromamba@v2.0.5
+        with:
+          micromamba-version: "2.0.5-0"
+          environment-name: mkl
+          create-args: mkl-devel=2026.*
+          micromamba-root-path: ${{ runner.temp }}/micromamba
+          cache-environment: false   # licenses are copied into envs/mkl/conda-licenses below before WarpBuilds/cache saves it
+          init-shell: none
+
+      - name: Save oneMKL license texts (Linux)
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.linux-mkl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: |
+          ENV_DIR="$RUNNER_TEMP/micromamba/envs/mkl"
+          mkdir -p "$ENV_DIR/conda-licenses"
+          LIC_COUNT=0
+          for meta in "$ENV_DIR"/conda-meta/*.json; do
+            [ -f "$meta" ] || continue
+            stem="$(basename "$meta" .json)"
+            pkg_dir="$(sed -n 's/.*"extracted_package_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta" | head -1)"
+            lic_src=""
+            for cand in \
+              "$pkg_dir" \
+              "$RUNNER_TEMP/micromamba/pkgs/$stem"; do
+              if [ -n "$cand" ] && [ -d "$cand/info/licenses" ]; then
+                lic_src="$cand/info/licenses"
+                break
+              fi
+            done
+            if [ -n "$lic_src" ]; then
+              mkdir -p "$ENV_DIR/conda-licenses/$stem"
+              cp -R "$lic_src/." "$ENV_DIR/conda-licenses/$stem/"
+              LIC_COUNT=$((LIC_COUNT + 1))
+            fi
+          done
+          echo "== saved conda-forge license texts for $LIC_COUNT packages in $ENV_DIR/conda-licenses"
 
       - name: Save oneMKL cache (Linux)
         if: runner.os == 'Linux' && !matrix.self_hosted && steps.prebuilt-cache.outputs.cache-hit != 'true' && steps.linux-mkl-cache.outputs.cache-hit != 'true'
         uses: WarpBuilds/cache/save@v2
         with:
-          path: /opt/intel/oneapi
-          key: onemkl-linux-x86_64-v1
+          path: ${{ runner.temp }}/micromamba/envs/mkl
+          key: onemkl-linux-x86_64-2026-v2
+
+      - name: Configure oneMKL (Linux)
+        if: runner.os == 'Linux' && steps.prebuilt-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: |
+          MKL="$RUNNER_TEMP/micromamba/envs/mkl"
+          [ -f "$MKL/lib/cmake/mkl/MKLConfig.cmake" ] || { echo "::error::MKLConfig.cmake not found under $MKL"; ls "$MKL/lib" | head -30; exit 1; }
+          [ -f "$MKL/include/mkl_version.h" ] || { echo "::error::mkl_version.h not found under $MKL/include"; exit 1; }
+          for f in "$MKL"/lib/libmkl_*.so.2; do
+            [ -e "$f" ] || continue
+            base="${f%.2}"
+            [ -e "$base" ] || ln -s "$(basename "$f")" "$base"
+          done
+          [ -e "$MKL/lib/libmkl_rt.so" ] || { echo "::error::libmkl_rt.so not found under $MKL/lib"; ls "$MKL/lib" | grep mkl | head -30; exit 1; }
+          echo "MKLROOT=$MKL" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$MKL" >> "$GITHUB_ENV"   # for the bridge build (find_package(Chrono) -> MKL)
+          echo "OMP_EXTRA_LIB_DIRS=$MKL/lib" >> "$GITHUB_ENV"
 
       - name: Dependencies (macOS)
         if: runner.os == 'macOS' && steps.prebuilt-cache.outputs.cache-hit != 'true'
@@ -841,21 +878,29 @@ jobs:
           mkdir -p "$SC_DIR"
           if [ "$RUNNER_OS" = "Windows" ]; then
             SC_DIR_NATIVE="$(cygpath -w "$SC_DIR")"
+            SC_SIZE="2G"
           else
             SC_DIR_NATIVE="$SC_DIR"
+            SC_SIZE="8G"
           fi
           {
             echo "SCCACHE_DIR=$SC_DIR_NATIVE"
-            echo "SCCACHE_CACHE_SIZE=5G"
+            echo "SCCACHE_CACHE_SIZE=$SC_SIZE"
             echo "SCCACHE_IDLE_TIMEOUT=0"
             echo "CARGO_INCREMENTAL=0"
-            echo "RUSTC_WRAPPER=sccache"
+            # On Windows, sccache expands Cargo @responsefile arguments when invoking rustc --emit dep-info,
+            # which exceeds Windows's 32,767-char CreateProcess command-line limit (os error 206) on crates
+            # with many transitive dependencies (e.g. solidcraft-io, omp-core). Keep sccache for C/C++ bridge
+            # compilation on all platforms and enable RUSTC_WRAPPER=sccache on Linux/macOS only.
+            if [ "$RUNNER_OS" != "Windows" ]; then
+              echo "RUSTC_WRAPPER=sccache"
+            fi
             echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
             echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
-          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE=5G SCCACHE_IDLE_TIMEOUT=0 sccache --version
-          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE=5G SCCACHE_IDLE_TIMEOUT=0 sccache --start-server || true
-          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE=5G SCCACHE_IDLE_TIMEOUT=0 sccache --zero-stats || true
+          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE="$SC_SIZE" SCCACHE_IDLE_TIMEOUT=0 sccache --version
+          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE="$SC_SIZE" SCCACHE_IDLE_TIMEOUT=0 sccache --start-server || true
+          SCCACHE_DIR="$SC_DIR_NATIVE" SCCACHE_CACHE_SIZE="$SC_SIZE" SCCACHE_IDLE_TIMEOUT=0 sccache --zero-stats || true
 
       # ---- Project Chrono: prebuilt release package only (no build from source) --------------------
       - name: Restore prebuilt Chrono cache

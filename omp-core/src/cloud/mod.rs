@@ -22,13 +22,35 @@ pub mod summary;
 pub mod worker;
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
+
+static POOL: RwLock<Option<Option<Arc<client::RemotePool>>>> = RwLock::new(None);
 
 /// The pool of remote workers named by the settings, or `None` (the default: everything runs locally).
-/// Read once per process.
+/// Cached after first read; call [`reload_remote_pool`] after changing `workers.json`.
 pub fn remote_pool() -> Option<Arc<client::RemotePool>> {
-    static POOL: OnceLock<Option<Arc<client::RemotePool>>> = OnceLock::new();
-    POOL.get_or_init(|| client::RemotePool::from_settings().map(Arc::new)).clone()
+    if let Ok(guard) = POOL.read()
+        && let Some(cached) = guard.as_ref()
+    {
+        return cached.clone();
+    }
+    let loaded = client::RemotePool::from_settings().map(Arc::new);
+    if let Ok(mut guard) = POOL.write() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        *guard = Some(loaded.clone());
+    }
+    loaded
+}
+
+/// Re-reads worker settings from the environment and `workers.json`, replacing the cached pool.
+pub fn reload_remote_pool() -> Option<Arc<client::RemotePool>> {
+    let loaded = client::RemotePool::from_settings().map(Arc::new);
+    if let Ok(mut guard) = POOL.write() {
+        *guard = Some(loaded.clone());
+    }
+    loaded
 }
 
 /// Runs the active cases (or `cases`) of the model file `model` on the workers at `urls` (token from

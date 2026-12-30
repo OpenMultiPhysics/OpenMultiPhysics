@@ -11,7 +11,7 @@ use omp_core::geom::solidcraft_bridge::body_to_geometry_asset;
 use omp_core::geom::{CadDocument, CadSourceRef, CadSourceTarget, GeometryAsset, ImportSource};
 use solidcraft_embed::SolidCraftHost;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 macro_rules! step_files {
     ($($name:literal),* $(,)?) => {
@@ -156,13 +156,18 @@ fn read(name: &str) -> Result<Part, String> {
 }
 
 fn part(name: &str) -> Result<Arc<Part>, String> {
-    static PARTS: OnceLock<Mutex<HashMap<String, Arc<Part>>>> = OnceLock::new();
-    let mut parts = PARTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = parts.get(name) {
+    static PARTS: OnceLock<RwLock<HashMap<String, Arc<Part>>>> = OnceLock::new();
+    static IMPORT_LOCK: Mutex<()> = Mutex::new(());
+    let map = PARTS.get_or_init(Default::default);
+    if let Some(p) = map.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+        return Ok(p.clone());
+    }
+    let _import_guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = map.read().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Ok(p.clone());
     }
     let made = Arc::new(read(name).map_err(|e| format!("CAD part '{name}': {e}"))?);
-    parts.insert(name.into(), made.clone());
+    map.write().unwrap_or_else(|e| e.into_inner()).insert(name.into(), made.clone());
     Ok(made)
 }
 

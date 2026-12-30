@@ -1249,9 +1249,14 @@ pub fn analyze_stress_channel(
 
 /// S-N curve of the tool arguments: Basquin `sf`, `b`, strengths `su` (also used as yield) and `se`, and a mean-stress rule by name.
 pub fn curve_from_args(sf: f64, b: f64, su: f64, se: f64, mean: &str) -> SnCurve {
+    curve_from_args_with_sy(sf, b, su, su, se, mean)
+}
+
+/// S-N curve of the tool arguments with an explicit yield strength `sy` (falling back to `su` when `sy <= 0` or non-finite).
+pub fn curve_from_args_with_sy(sf: f64, b: f64, su: f64, sy: f64, se: f64, mean: &str) -> SnCurve {
     let mut c = SnCurve::basquin(sf, b);
     c.su = su;
-    c.sy = su;
+    c.sy = if sy.is_finite() && sy > 0.0 { sy } else { su };
     c.se = se;
     c.mean = match mean {
         "goodman" => MeanStress::Goodman,

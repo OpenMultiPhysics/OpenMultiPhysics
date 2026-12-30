@@ -1378,7 +1378,8 @@ pub fn role_size(c: &Component) -> [f32; 2] {
         "vehicle_wheeled" | "vehicle_tracked" | "vehicle_json" | "vehicle_custom" | "veh_chassis" => [144.0, 100.0],
         "fe_line" | "fe_shell" | "fe_solid" | "peri_solid" | "granular" | "particle_cloud" => [112.0, 72.0],
         "cfd_domain" | "sph_domain" | "wbm_acoustics" | "ac_domain" | "mag_domain_2d" | "mag_domain_axi"
-        | "mag_domain_3d" => [140.0, 96.0],
+        | "mag_domain_3d" | "rf_cavity_3d" | "rf_fdtd_3d" | "rf_em_2d" | "rf_antenna" | "rf_tline"
+        | "rf_microwave_heating" => [140.0, 96.0],
         "cfd_rotor" | "cfd_body" | "cfd_liquid" | "cfd_particles" | "sph_body" | "sph_liquid" | "sph_inlet" => {
             [92.0, 68.0]
         }

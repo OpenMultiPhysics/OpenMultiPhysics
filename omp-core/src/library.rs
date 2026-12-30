@@ -493,7 +493,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "⚙",
             chrono: "ChShaftsElasticGear",
-            description: "Gear pair with compliant teeth (stiffness and damping at the contact point).",
+            description: "Compliant 1D gear pair parameterized by module, tooth counts, tooth form (spur, helical, herringbone, internal), profile shifts, backlash, and full flank microgeometry, with Weber–Banaschek geometry-based or manual mesh stiffness and optional tooth-pass TVMS/STE modulation.",
             interfaces: shaft2("A", "B"),
             params: connector_params::ElasticGearParams::param_defs(),
         },
@@ -505,7 +505,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "⚙",
             chrono: "ChShaftsGear",
-            description: "Ideal gear: ω_out = ratio · ω_in. Use a negative ratio for an external gear pair.",
+            description: "Ideal 1D gear pair sized by physical module, tooth counts, tooth form (spur, helical, herringbone, external/internal), profile shifts, and flank microgeometry (or legacy speed ratio), with optional meshing efficiency loss and NVH post-analysis.",
             interfaces: vec![
                 interface("in", Shaft, false, Left),
                 interface("out", Shaft, false, Right),
@@ -521,7 +521,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[Dim::D3],
             icon: "G",
             chrono: "ChShaftsGearbox / ChShaftsGearboxAngled",
-            description: "Gear pair whose reaction torque acts on a 3D housing body. The shafts are parallel or angled (bevel).",
+            description: "Parallel or angled (bevel) gearbox whose reaction torque acts on a 3D housing body, sized by physical module, tooth counts, tooth form, profile shifts, and flank microgeometry (or legacy speed ratio), with optional mesh efficiency loss.",
             interfaces: vec![
                 interface("in", Shaft, false, Left),
                 interface("out", Shaft, false, Right),
@@ -668,7 +668,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "☉",
             chrono: "ChShaftsPlanetary",
-            description: "Planetary gear set obeying Willis' formula. The ordinary ratio t0 = ω_sun/ω_ring with the carrier held equals −Z_ring/Z_sun.",
+            description: "Epicyclic planetary gear set obeying Willis' formula, sized by module, sun/ring tooth counts, planet count, tooth form, profile shifts, and flank microgeometry (or legacy ordinary ratio t0 = −Z_ring/Z_sun), with coaxiality, assembly, and planet-clearance validation.",
             interfaces: vec![
                 interface("carrier", Shaft, false, Left),
                 interface("ring", Shaft, false, Right),
@@ -769,6 +769,7 @@ fn build_library() -> Vec<CompDef> {
                 num("young", "Contact stiffness (Young's modulus)", "Contact", "Pa", 2e7).when("collide", &["true"]),
                 num("rolling_friction", "Rolling friction coefficient", "Contact", "m", 0.0).when("collide", &["true"]).help(ROLLING_HELP),
                 num("spinning_friction", "Spinning friction coefficient", "Contact", "m", 0.0).when("collide", &["true"]).help(SPINNING_HELP),
+                num("swept_radius", "Mesh collision swept radius", "Contact", "m", 0.0).when("collide", &["true"]).help("Outward sphere-swept thickness for triangle-mesh collision (0 = auto: 2 mm for general meshes, fine precision for parametric Gear assets; negative = exact 0)."),
             ],
         },
         CompDef {
@@ -1007,7 +1008,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "⚙",
             chrono: "ChLinkLockGear",
-            description: "Kinematic gear coupling between two rotating bodies (spur, helical, internal or epicyclic). The shafts go through the body origins or through given points. Combine with revolute joints.",
+            description: "3D gear coupling between two rotating bodies (spur, helical, herringbone, internal ring, or bevel), driven by physical module, tooth counts, profile shifts, backlash, and full flank microgeometry, with rigid, compliant, or TVMS+STE mesh contact and automatic 3D solid gear visualization.",
             interfaces: vec![interface("A", Mech, false, Left), interface("B", Mech, false, Right)],
             params: connector_params::Gear3dParams::param_defs(),
         },
@@ -1047,7 +1048,7 @@ fn build_library() -> Vec<CompDef> {
             also: &[],
             icon: "⫶",
             chrono: "ChLinkMateRackPinion",
-            description: "Pinion on body A (axis = pinion Z) meshing with a rack on body B (rack along X).",
+            description: "3D rack-and-pinion coupling between a rotating pinion body and a translating rack body, driven by physical module, pinion teeth, pressure/helix angle, profile shift, backlash, and flank microgeometry (or legacy pitch radius), with automatic 3D solid gear and rack visualization.",
             interfaces: vec![interface("pinion", Mech, false, Left), interface("rack", Mech, false, Right)],
             params: connector_params::RackPinionParams::param_defs(),
         },
@@ -1673,10 +1674,7 @@ impl CompDef {
             v.sort();
             return v;
         }
-        // control blocks act on thermal and electrical inputs
-        if crate::control::is_control(k) {
-            return vec![Physics::Electric, Physics::Thermal];
-        }
+        // check life blocks before control blocks so mechanical life kinds map to Physics::Mechanics
         if crate::life::is_life(k) {
             return match k {
                 "ctl_life_fatigue" | "ctl_life_bearing" | "ctl_life_crack" | "ctl_life_gear" => {
@@ -1689,6 +1687,10 @@ impl CompDef {
                 }
                 _ => vec![Physics::Electric, Physics::Thermal],
             };
+        }
+        // control blocks act on thermal and electrical inputs
+        if crate::control::is_control(k) {
+            return vec![Physics::Electric, Physics::Thermal];
         }
         if crate::aero::is_aero(k) {
             return vec![Physics::Fluids, Physics::Mechanics];
@@ -1837,6 +1839,7 @@ impl CompDef {
             || crate::pde::fvm::twofluid_model::is_twofluid(k)
             || crate::pde::solid::model::is_solid(k)
             || crate::pde::rf_topopt_comps::is_rf_topopt(k)
+            || crate::rf::is_rf(k)
             || crate::topopt::comps::is_topopt_comp(k)
             || crate::electrochem::comps::is_echem(k)
             || crate::mhd::comps::is_mhd(k)

@@ -44,12 +44,16 @@ struct RawState {
 }
 
 fn raw_state(b: &mut Built) -> RawState {
-    let bodies = (0..b.n_bodies as i32)
+    let mut bodies: Vec<[f64; 7]> = (0..b.n_bodies as i32)
         .map(|i| {
             let s = b.sim.body_get(i);
             [s[0], s[1], s[2], s[3], s[4], s[5], s[6]]
         })
         .collect();
+    for drive in &b.gear_preview_drives {
+        let p = drive.pose(&bodies, &mut b.sim);
+        bodies.push(p);
+    }
     let nn = b.sim.node_count();
     let nodes = b.sim.nodes_pos(0, nn);
     let mp = b.mp_solids.clone().iter().map(|s| b.sim.mp_nodes(*s)).collect();
@@ -712,10 +716,11 @@ pub fn snapshot_masked(b: &mut Built, t: f64, mask: SnapshotMask) -> Snapshot {
         terrains,
         soil,
         domains,
+        gear_preview_drives,
         ..
     } = b;
     let nb = *n_bodies;
-    let bodies: Vec<[f64; 7]> = if nb > 0 {
+    let mut bodies: Vec<[f64; 7]> = if nb > 0 {
         let ids: Vec<i32> = (0..nb as i32).collect();
         let mut raw = vec![[0.0f64; 16]; nb];
         if sim.bodies_get_batch(&ids, &mut raw).is_ok() {
@@ -731,6 +736,13 @@ pub fn snapshot_masked(b: &mut Built, t: f64, mask: SnapshotMask) -> Snapshot {
     } else {
         Vec::new()
     };
+    if !gear_preview_drives.is_empty() {
+        bodies.reserve(gear_preview_drives.len());
+        for drive in gear_preview_drives.iter() {
+            let p = drive.pose(&bodies, sim);
+            bodies.push(p);
+        }
+    }
     let nn = sim.node_count();
     let pos = sim.nodes_pos(0, nn);
     let nodes = pos.chunks(3).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
@@ -2736,6 +2748,14 @@ const STANDALONE_SOLVERS: &[StandaloneSolver] = &[
             crate::pde::rf_topopt_comps::run(project, case, res, cancel, progress, &mut |s| lg.say(s))
         },
     },
+    // RF & microwave electromagnetics standalone studies (rf_cavity_3d, rf_fdtd_3d, rf_em_2d, rf_antenna, rf_tline, rf_microwave_heating)
+    StandaloneSolver {
+        matches: crate::rf::rf_only,
+        banner: "RF & microwave electromagnetics studies …",
+        run: |project, case, res, cancel, progress, _, lg| {
+            crate::rf::run(project, case, res, cancel, progress, &mut |s| lg.say(s))
+        },
+    },
     // soft pneumatic cavity & superelastic Nitinol stent studies (soft_*): no Chrono system needed
     StandaloneSolver {
         matches: crate::soft::cavity_link::soft_only,
@@ -3050,6 +3070,13 @@ fn run_companion_standalones(
             project.components.iter().any(|c| c.kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D),
             |p, c, r, cancel, prog, lg| {
                 crate::pde::rf_topopt_comps::run(p, c, r, cancel, prog, &mut |s| lg.say(s))
+            },
+        ),
+        (
+            "rf_*",
+            crate::rf::has_rf(project),
+            |p, c, r, cancel, prog, lg| {
+                crate::rf::run(p, c, r, cancel, prog, &mut |s| lg.say(s))
             },
         ),
         (
@@ -6322,6 +6349,17 @@ fn run_case_impl(
                             q_3s[3],
                         ];
                     }
+                    for (i, drive) in b.gear_preview_drives.iter().enumerate() {
+                        let idx = b.n_bodies + i;
+                        if idx < rms_snap.bodies.len() {
+                            let p_rms = drive.rest_pose(&rms_snap.bodies[..b.n_bodies]);
+                            rms_snap.bodies[idx] = p_rms;
+                        }
+                        if idx < peak3_snap.bodies.len() {
+                            let p_3s = drive.rest_pose(&peak3_snap.bodies[..b.n_bodies]);
+                            peak3_snap.bodies[idx] = p_3s;
+                        }
+                    }
 
                     for n_idx in 0..rms_snap.nodes.len() {
                         let mut du = [0.0; 3];
@@ -7493,9 +7531,10 @@ fn prepare_eval_project(project: &Project) -> Result<Project, String> {
         return Err(format!("the model is not valid:\n  • {}", errors.join("\n  • ")));
     }
     let mut base = if has_fidelity_variants { project.clone() } else { flat };
-    // Strip optimization/MC definitions so worker clones do not deep-copy them per evaluation.
+    // Strip optimization/MC/inverse definitions so worker clones do not deep-copy them per evaluation.
     base.opt = None;
     base.mc = None;
+    base.inverse = None;
     Ok(base)
 }
 
@@ -8053,17 +8092,35 @@ pub fn preview(project: &Project) -> Preview {
                     }
                 });
             }
-            Preview { visuals, snap, resolved: b.resolved.clone(), error: None, log: b.log.clone(), size: b.size, cfd }
+            let mut size = b.size;
+            assemble::connectors::append_standalone_gear_previews(
+                project,
+                &mut visuals,
+                &mut snap.bodies,
+                &mut size,
+            );
+            Preview { visuals, snap, resolved: b.resolved.clone(), error: None, log: b.log.clone(), size, cfd }
         }
-        Err(e) => Preview {
-            visuals: vec![],
-            snap: Snapshot::default(),
-            resolved: vec![],
-            error: Some(e),
-            log: vec![],
-            size: 1.0,
-            cfd: Default::default(),
-        },
+        Err(e) => {
+            let mut visuals = Vec::new();
+            let mut snap = Snapshot::default();
+            let mut size = 0.0;
+            assemble::connectors::append_standalone_gear_previews(
+                project,
+                &mut visuals,
+                &mut snap.bodies,
+                &mut size,
+            );
+            Preview {
+                visuals,
+                snap,
+                resolved: vec![],
+                error: Some(e),
+                log: vec![],
+                size: if size > 0.0 { size } else { 1.0 },
+                cfd: Default::default(),
+            }
+        }
     }
 }
 

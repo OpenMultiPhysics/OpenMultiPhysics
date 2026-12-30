@@ -53,6 +53,15 @@ enum Owner {
     Vehicle,
 }
 
+fn resolve_endpoint<'a>(p: &'a Project, c: &'a crate::model::Component, interface: &str) -> (&'a crate::model::Component, String) {
+    crate::subassembly::resolve_port(p, c, interface).unwrap_or_else(|| (c, interface.to_string()))
+}
+
+fn owner_of_in(p: &Project, c: &crate::model::Component, interface: &str) -> Option<Owner> {
+    let (rc, rif) = resolve_endpoint(p, c, interface);
+    owner_of(rc, &rif)
+}
+
 fn owner_of(c: &crate::model::Component, interface: &str) -> Option<Owner> {
     let def = library::def(&c.kind)?;
     let pdef = library::interfaces_of(c).into_iter().find(|p| p.name == interface)?;
@@ -2187,6 +2196,347 @@ fn closest_key(def: &library::CompDef, key: &str) -> Option<&'static str> {
         .map(|(_, k)| k)
 }
 
+/// Highest switching or periodic excitation frequency detected across all physics components of a
+/// project, used for Nyquist time-stepping checks in transient validation and Run Setup.
+#[derive(Clone, Debug)]
+pub struct HighestFreqInfo {
+    /// Highest specified frequency [Hz] (> 0).
+    pub freq_hz: f64,
+    /// Component id carrying the highest frequency.
+    pub comp_id: u32,
+    /// Component display name.
+    pub comp_name: String,
+    /// Component kind string (e.g. `"el_pwm"`, `"el_vsource"`, `"force"`).
+    pub comp_kind: String,
+    /// Short description of the frequency source (e.g. `"PWM switching"`, `"clock"`, `"sine source"`).
+    pub label: String,
+}
+
+/// Formats a frequency in Hz using `GHz`, `MHz`, `kHz`, or `Hz`.
+pub fn fmt_freq_hz(f_hz: f64) -> String {
+    if !f_hz.is_finite() || f_hz <= 0.0 {
+        return "0 Hz".into();
+    }
+    if f_hz >= 1e9 {
+        format!("{} GHz", crate::model::fmt_num(f_hz / 1e9))
+    } else if f_hz >= 1e6 {
+        format!("{} MHz", crate::model::fmt_num(f_hz / 1e6))
+    } else if f_hz >= 1e3 {
+        format!("{} kHz", crate::model::fmt_num(f_hz / 1e3))
+    } else {
+        format!("{} Hz", crate::model::fmt_num(f_hz))
+    }
+}
+
+/// Scans all physics components across active cases to find the highest switching or periodic
+/// excitation frequency [Hz] specified in `p`.
+pub fn highest_periodic_frequency(p: &Project) -> Option<HighestFreqInfo> {
+    use crate::model::{Component, FnSpec};
+    let active_cases = active_case_indices(p);
+    let eval_max_pos = |c: &Component, key: &str| -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for &ci in &active_cases {
+            let q = crate::assemble::P { comp: c, project: p, case: ci };
+            if let Ok(v) = q.num(key)
+                && v.is_finite()
+                && v > 0.0
+            {
+                best = Some(best.map_or(v, |b| b.max(v)));
+            }
+        }
+        best.or_else(|| num(c, key).filter(|v| v.is_finite() && *v > 0.0))
+    };
+    let eval_min_pos = |c: &Component, key: &str| -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for &ci in &active_cases {
+            let q = crate::assemble::P { comp: c, project: p, case: ci };
+            if let Ok(v) = q.num(key)
+                && v.is_finite()
+                && v > 0.0
+            {
+                best = Some(best.map_or(v, |b| b.min(v)));
+            }
+        }
+        best.or_else(|| num(c, key).filter(|v| v.is_finite() && *v > 0.0))
+    };
+    let eval_any_nonzero = |c: &Component, key: &str| -> bool {
+        for &ci in &active_cases {
+            let q = crate::assemble::P { comp: c, project: p, case: ci };
+            if let Ok(v) = q.num(key)
+                && v.is_finite()
+                && v.abs() > 0.0
+            {
+                return true;
+            }
+        }
+        num(c, key).is_none_or(|v| v.is_finite() && v.abs() > 0.0)
+    };
+
+    let mut highest: Option<HighestFreqInfo> = None;
+    let mut consider = |c: &Component, freq_hz: f64, label: &str| {
+        if !freq_hz.is_finite() || freq_hz <= 0.0 {
+            return;
+        }
+        if highest.as_ref().is_none_or(|h| freq_hz > h.freq_hz) {
+            highest = Some(HighestFreqInfo {
+                freq_hz,
+                comp_id: c.id,
+                comp_name: c.name.clone(),
+                comp_kind: c.kind.clone(),
+                label: label.to_string(),
+            });
+        }
+    };
+
+    for c in &p.components {
+        match c.kind.as_str() {
+            "el_half_bridge" | "el_hbridge" | "el_inverter3" => {
+                if choice(c, "model").starts_with("Switching")
+                    && let Some(fsw) = eval_max_pos(c, "fsw")
+                {
+                    consider(c, fsw, "switching");
+                }
+                if let Some(fout) = eval_max_pos(c, "f_out") {
+                    consider(c, fout, "inverter output");
+                }
+            }
+            "el_pwm" => {
+                if let Some(fsw) = eval_max_pos(c, "fsw") {
+                    consider(c, fsw, "PWM switching");
+                }
+            }
+            "el_vsource" | "el_isource" => match choice(c, "wave").as_str() {
+                "Sine" => {
+                    if eval_any_nonzero(c, "amp")
+                        && let Some(freq) = eval_max_pos(c, "freq")
+                    {
+                        consider(c, freq, "sine source");
+                    }
+                }
+                "Pulse" => {
+                    if let Some(per) = eval_min_pos(c, "period") {
+                        consider(c, 1.0 / per, "pulse source");
+                    }
+                }
+                _ => {}
+            },
+            "el_clock" => {
+                if let Some(freq) = eval_max_pos(c, "freq") {
+                    consider(c, freq, "clock");
+                }
+            }
+            "el_pattern" => {
+                if let Some(fbit) = eval_max_pos(c, "f_bit") {
+                    consider(c, fbit, "digital bit-rate");
+                }
+            }
+            "el_vhz" => {
+                if let Some(fr) = eval_max_pos(c, "f_rated") {
+                    consider(c, fr, "V/Hz drive");
+                }
+            }
+            "el_afe_ctrl" => {
+                if let Some(fg) = eval_max_pos(c, "f_grid") {
+                    consider(c, fg, "grid frequency");
+                }
+            }
+            k if k.starts_with("ctl_") => {
+                if let Some(f) = eval_max_pos(c, "freq") {
+                    consider(c, f, "periodic control");
+                }
+                if let Some(f) = eval_max_pos(c, "f_nom") {
+                    consider(c, f, "nominal grid frequency");
+                }
+            }
+            k if k.starts_with("am_") => {
+                if let Some(f) = eval_max_pos(c, "freq_hz") {
+                    consider(c, f, "induction frequency");
+                }
+            }
+            _ => {}
+        }
+        // Any periodic sine function `FnSpec::Sine` on any physics component attribute
+        // (mechanical forces/torques, motors, thermal/fluid/control sources, Function-mode sources).
+        for (attr_key, val) in &c.params {
+            if let Value::Func(FnSpec::Sine { freq, amp, .. }) = val
+                && freq.is_finite()
+                && *freq > 0.0
+                && amp.is_finite()
+                && amp.abs() > 0.0
+            {
+                let lbl = format!("sine ({attr_key})");
+                consider(c, *freq, &lbl);
+            }
+        }
+    }
+    highest
+}
+
+/// Checks `Study` transient time-stepping and output sampling against the Nyquist criterion
+/// (`f_s > 2 * f_max`, i.e., `dt < 1 / (2 * f_max)`) based on the highest switching or periodic
+/// frequency specified across all physics components in `p`.
+fn check_transient_nyquist(p: &Project, out: &mut Vec<Issue>) {
+    let st = &p.study;
+    if st.kind != StudyKind::Transient {
+        return;
+    }
+    let Some(hf) = highest_periodic_frequency(p) else {
+        return;
+    };
+    let f_max = hf.freq_hz;
+    let f_nyq = 2.0 * f_max;
+    let dt_nyq = 0.5 / f_max;
+    let dt_rec = 0.1 / f_max;
+    let is_circuit = crate::circuit::is_circuit(&hf.comp_kind);
+    let eff_dt = |sub: f64| if sub > 0.0 && sub.is_finite() { sub } else { st.dt };
+
+    // 1. Effective solver time step for the highest-frequency component's physics domain.
+    if is_circuit {
+        let cs = &st.circuit;
+        if cs.adaptive {
+            if cs.max_step > 0.0 && cs.max_step.is_finite() && 1.0 / (f_max * cs.max_step) < 2.0 - 1e-9 {
+                out.push(Issue {
+                    error: false,
+                    comp: Some(hf.comp_id),
+                    conn: None,
+                    msg: format!(
+                        "Nyquist criterion: adaptive circuit max step {} s ({}) is below the Nyquist rate {} (2× highest {} frequency {} on '{}'); reduce 'Max step' to < {} s (≥ {} for ≥ 10 steps/period) or set to 0 (automatic)",
+                        crate::model::fmt_sci(cs.max_step),
+                        fmt_freq_hz(1.0 / cs.max_step),
+                        fmt_freq_hz(f_nyq),
+                        hf.label,
+                        fmt_freq_hz(f_max),
+                        hf.comp_name,
+                        crate::model::fmt_sci(dt_nyq),
+                        fmt_freq_hz(10.0 * f_max),
+                    ),
+                });
+            }
+        } else if cs.step > 0.0 && cs.step.is_finite() {
+            // Fixed circuit step for PWM/switching/clock/pattern/sine is already checked in detail
+            // by circuit::link::validate and A.3; cover any remaining circuit periodic sources here.
+            let already_covered = matches!(
+                hf.comp_kind.as_str(),
+                "el_half_bridge" | "el_hbridge" | "el_inverter3" | "el_pwm" | "el_vsource" | "el_isource" | "el_clock" | "el_pattern"
+            );
+            if !already_covered {
+                let spp = 1.0 / (f_max * cs.step);
+                if spp < 2.0 - 1e-9 {
+                    out.push(Issue {
+                        error: false,
+                        comp: Some(hf.comp_id),
+                        conn: None,
+                        msg: format!(
+                            "Nyquist criterion: fixed circuit step {} s ({}) violates the Nyquist limit {} (2× highest {} frequency {} on '{}', {:.2} steps/period); reduce step to < {} s (recommended ≤ {} s / ≥ {})",
+                            crate::model::fmt_sci(cs.step),
+                            fmt_freq_hz(1.0 / cs.step),
+                            fmt_freq_hz(f_nyq),
+                            hf.label,
+                            fmt_freq_hz(f_max),
+                            hf.comp_name,
+                            spp,
+                            crate::model::fmt_sci(dt_nyq),
+                            crate::model::fmt_sci(dt_rec),
+                            fmt_freq_hz(10.0 * f_max),
+                        ),
+                    });
+                }
+            }
+        }
+    } else {
+        let (step_label, step_dt) = if crate::control::is_control(&hf.comp_kind) {
+            ("control time step", eff_dt(st.substeps.control_dt))
+        } else if crate::thermal_net::is_thermal(&hf.comp_kind) {
+            ("thermal time step", eff_dt(st.substeps.thermal_dt))
+        } else if crate::cfd::is_cfd(&hf.comp_kind) {
+            ("CFD time step", eff_dt(st.substeps.cfd_dt))
+        } else if crate::gas::is_gas(&hf.comp_kind) {
+            ("gas time step", eff_dt(st.substeps.gas_dt))
+        } else if crate::hyd::is_hyd(&hf.comp_kind) {
+            ("hydraulics time step", eff_dt(st.substeps.hyd_dt))
+        } else if crate::refrig::is_refrig(&hf.comp_kind) {
+            ("refrigerant time step", eff_dt(st.substeps.refrig_dt))
+        } else if library::is_kind_family(&hf.comp_kind, "mag") {
+            ("magnetics time step", eff_dt(st.substeps.mag_dt))
+        } else {
+            ("time step", eff_dt(st.substeps.mech_dt))
+        };
+        if step_dt > 0.0 && step_dt.is_finite() {
+            let spp = 1.0 / (f_max * step_dt);
+            if spp < 2.0 - 1e-9 {
+                out.push(Issue {
+                    error: false,
+                    comp: Some(hf.comp_id),
+                    conn: None,
+                    msg: format!(
+                        "Nyquist criterion: transient {step_label} {} s ({}) violates the Nyquist limit {} (2× highest {} frequency {} on '{}', {:.2} steps/period) and will alias; reduce step to < {} s (recommended ≤ {} s / ≥ {} for ≥ 10 steps/period)",
+                        crate::model::fmt_sci(step_dt),
+                        fmt_freq_hz(1.0 / step_dt),
+                        fmt_freq_hz(f_nyq),
+                        hf.label,
+                        fmt_freq_hz(f_max),
+                        hf.comp_name,
+                        spp,
+                        crate::model::fmt_sci(dt_nyq),
+                        crate::model::fmt_sci(dt_rec),
+                        fmt_freq_hz(10.0 * f_max),
+                    ),
+                });
+            } else if spp < 10.0 - 1e-9 {
+                out.push(Issue {
+                    error: false,
+                    comp: Some(hf.comp_id),
+                    conn: None,
+                    msg: format!(
+                        "Nyquist resolution: transient {step_label} {} s ({}) gives only {:.1} steps per period of highest {} frequency {} on '{}'; for accurate waveform resolution reduce step to ≤ {} s (≥ {} / 10 steps/period)",
+                        crate::model::fmt_sci(step_dt),
+                        fmt_freq_hz(1.0 / step_dt),
+                        spp,
+                        hf.label,
+                        fmt_freq_hz(f_max),
+                        hf.comp_name,
+                        crate::model::fmt_sci(dt_rec),
+                        fmt_freq_hz(10.0 * f_max),
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Output sampling interval `out_dt` (or macro `dt` when `out_dt == 0`) vs Nyquist limit of `f_max`.
+    // Skip circuit switching/pulse/clock/pattern components already reported by A.3 below 2 spp.
+    let a3_covered_out = matches!(
+        hf.comp_kind.as_str(),
+        "el_half_bridge" | "el_hbridge" | "el_inverter3" | "el_pwm" | "el_clock" | "el_pattern"
+    ) || (matches!(hf.comp_kind.as_str(), "el_vsource" | "el_isource")
+        && p.comp(hf.comp_id).is_some_and(|c| choice(c, "wave") == "Pulse"));
+    let t_out = if st.out_dt > 0.0 && st.out_dt.is_finite() { st.out_dt } else { st.dt };
+    if !a3_covered_out && t_out > 0.0 && t_out.is_finite() {
+        let spp_out = 1.0 / (f_max * t_out);
+        if spp_out < 2.0 - 1e-9 {
+            let step_kind = if st.out_dt > 0.0 { "output interval (out_dt)" } else { "time step" };
+            out.push(Issue {
+                error: false,
+                comp: Some(hf.comp_id),
+                conn: None,
+                msg: format!(
+                    "Nyquist criterion: transient {step_kind} {} s ({}) is below the Nyquist rate {} (2× highest {} frequency {} on '{}', {:.2} samples/period) so recorded waveform envelopes will alias; reduce 'Output interval' to < {} s (recommended ≤ {} s / ≥ {} for ≥ 10 samples/period)",
+                    crate::model::fmt_sci(t_out),
+                    fmt_freq_hz(1.0 / t_out),
+                    fmt_freq_hz(f_nyq),
+                    hf.label,
+                    fmt_freq_hz(f_max),
+                    hf.comp_name,
+                    spp_out,
+                    crate::model::fmt_sci(dt_nyq),
+                    crate::model::fmt_sci(dt_rec),
+                    fmt_freq_hz(10.0 * f_max),
+                ),
+            });
+        }
+    }
+}
+
 /// All issues of the project (fast checks; meshing is not attempted).
 pub fn validate(p: &Project) -> Vec<Issue> {
     if crate::subassembly::needs_flatten(p) {
@@ -2390,6 +2740,68 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                     }
                 }
             }
+            if matches!(def.kind, "motor_rot" | "motor_lin") && !n.same_group(c.id, a, b) {
+                let guide = choice(c, "guide");
+                if guide != "Free" {
+                    let end_key = |cid: u32, iface: &str| -> (bool, usize) {
+                        match n.group_of.get(&(cid, iface.to_string())) {
+                            Some(&g) => {
+                                let is_gnd = n.members[g].len() <= 1
+                                    || n.members[g].iter().any(|(mc, mn)| {
+                                        p.comp(*mc).is_some_and(|cc| matches!(owner_of(cc, mn), Some(Owner::Ground)))
+                                    });
+                                if is_gnd { (true, 0) } else { (false, g) }
+                            }
+                            None => (true, 0),
+                        }
+                    };
+                    let pair_key = |k1: (bool, usize), k2: (bool, usize)| if k1 <= k2 { (k1, k2) } else { (k2, k1) };
+                    let m_pair = pair_key(end_key(c.id, a), end_key(c.id, b));
+                    const KINEMATIC_JOINTS: &[&str] = &[
+                        "revolute",
+                        "universal",
+                        "spherical",
+                        "prismatic",
+                        "cylindrical",
+                        "fixed_joint",
+                        "fixed",
+                        "planar",
+                        "parallel",
+                        "distance_z",
+                        "point_line",
+                        "point_plane",
+                        "oldham",
+                        "rev_prismatic",
+                        "align",
+                        "rev_sph",
+                        "rev_trans",
+                    ];
+                    if m_pair.0 != m_pair.1 {
+                        for other in &p.components {
+                            if other.id == c.id || !KINEMATIC_JOINTS.contains(&other.kind.as_str()) {
+                                continue;
+                            }
+                            let o_ifaces = library::interfaces_of(other);
+                            let o_mech: Vec<&library::InterfaceDef> =
+                                o_ifaces.iter().filter(|x| !x.owner && x.domain == Domain::Mech).collect();
+                            if o_mech.len() != 2 {
+                                continue;
+                            }
+                            let o_pair = pair_key(end_key(other.id, &o_mech[0].name), end_key(other.id, &o_mech[1].name));
+                            if o_pair == m_pair {
+                                warn(
+                                    &mut out,
+                                    id,
+                                    format!(
+                                        "guided {} (guide = '{guide}') shares both connected bodies with kinematic joint '{}' ({}); its guide constraints overlap and may contradict the joint — set guide = \"Free\" or remove the redundant joint",
+                                        def.kind, other.name, other.kind
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let body_only = [
                 "tsda",
                 "rsda",
@@ -2436,7 +2848,36 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         for (ka, kb) in [("teeth_a", "teeth_b"), ("teeth_in", "teeth_out"), ("teeth_sun", "teeth_ring")] {
             if def.param(ka).is_some() && def.param(kb).is_some() {
                 let q = crate::assemble::P { comp: c, project: p, case: 0 };
-                if let (Ok(za), Ok(zb)) = (q.num(ka), q.num(kb))
+                let is_legacy_gear = match c.kind.as_str() {
+                    "gear_3d" | "elastic_gear" => crate::mechviz::teeth::gear_uses_legacy_sizing(
+                        c,
+                        "Pitch radii",
+                        &["ra", "rb"],
+                        &["teeth_a", "teeth_b"],
+                    ),
+                    "gear" | "gearbox" => crate::mechviz::teeth::gear_uses_legacy_sizing(
+                        c,
+                        "Ratio",
+                        &["ratio"],
+                        &["teeth_in", "teeth_out"],
+                    ),
+                    "planetary" => crate::mechviz::teeth::gear_uses_legacy_sizing(
+                        c,
+                        "Ordinary ratio t0",
+                        &["t0"],
+                        &["teeth_sun", "teeth_ring"],
+                    ),
+                    _ => false,
+                };
+                if is_legacy_gear
+                    && (c.params.contains_key("sizing")
+                        || (!c.params.contains_key(ka) && !c.params.contains_key(kb)))
+                {
+                    continue;
+                }
+                let za_val = if is_legacy_gear && !c.params.contains_key(ka) { Ok(0.0) } else { q.num(ka) };
+                let zb_val = if is_legacy_gear && !c.params.contains_key(kb) { Ok(0.0) } else { q.num(kb) };
+                if let (Ok(za), Ok(zb)) = (za_val, zb_val)
                     && let Err(e) = crate::mechviz::teeth::pair_radii(1.0, 1.0, za.round() as i64, zb.round() as i64)
                 {
                     err(&mut out, id, e);
@@ -2448,6 +2889,24 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
             && !(eta > 0.0 && eta <= 1.0 && eta.is_finite())
         {
             err(&mut out, id, format!("mesh efficiency η ({eta}) must lie in (0, 1]"));
+        }
+        if c.kind == "elastic_gear"
+            && choice(c, "stiffness_mode") == "Manual"
+            && let Some(k) = num(c, "k")
+            && !(k > 0.0 && k.is_finite())
+        {
+            err(&mut out, id, format!("mesh stiffness k ({k}) must be positive"));
+        }
+        if c.kind == "gear_3d"
+            && choice(c, "mesh_mode") != "Kinematic (rigid)"
+            && choice(c, "stiffness_mode") == "Manual"
+            && let Some(k) = num(c, "k")
+            && !(k > 0.0 && k.is_finite())
+        {
+            err(&mut out, id, format!("normal mesh stiffness k ({k}) must be positive"));
+        }
+        if matches!(c.kind.as_str(), "gear_3d" | "elastic_gear" | "gear" | "gearbox" | "planetary" | "rack_pinion") {
+            validate_gear_feasibility(p, &n, c, &mut out);
         }
         // ------------------------------------------------ boundary conditions
         if def.cat == Cat::Boundary && !mech_conn.is_empty() {
@@ -3886,6 +4345,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
                 );
             }
         }
+        check_transient_nyquist(p, &mut out);
     }
     // Non-timestep Run Setup checks: gravity on gravity-driven physics, solver vs FEA
     let g_norm = (st.gravity[0] * st.gravity[0] + st.gravity[1] * st.gravity[1] + st.gravity[2] * st.gravity[2]).sqrt();
@@ -4030,7 +4490,7 @@ fn validate_inner(p: &Project) -> Vec<Issue> {
         }
     }
     if p.components.is_empty() {
-        err(&mut out, None, "the model is empty: add components (drag one from the library; add_component in the assistant) or open an example".into());
+        err(&mut out, None, "the model is empty: add components from the library, ask the Assistant, or open an example".into());
     }
     let solver = st.effective_solver();
     if !solver.available() {
@@ -5169,7 +5629,9 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
     {
         return Err("a component cannot be connected to itself".into());
     }
-    if pa.domain != pb.domain && !crate::thermal_net::heat_fe_pair(&ca.kind, pa, &cb.kind, pb) {
+    let (rca, ria) = resolve_endpoint(p, ca, &a.interface);
+    let (rcb, rib) = resolve_endpoint(p, cb, &b.interface);
+    if pa.domain != pb.domain && !crate::thermal_net::heat_fe_pair(&rca.kind, pa, &rcb.kind, pb) {
         if pa.domain == Domain::Heat || pb.domain == Domain::Heat {
             return Err("a heat interface connects to other heat interfaces or to a painted surface (connection area) of an FE Solid Part".into());
         }
@@ -5181,7 +5643,7 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
         ));
     }
     if pa.owner && pb.owner {
-        let (oa, ob) = (owner_of(ca, &a.interface), owner_of(cb, &b.interface));
+        let (oa, ob) = (owner_of_in(p, ca, &a.interface), owner_of_in(p, cb, &b.interface));
         let scal = |o: Option<Owner>| {
             matches!(o, Some(Owner::Set { scalar: true, .. }) | Some(Owner::Set { mech: false, .. }))
         };
@@ -5192,8 +5654,8 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
 
     // Signal-block direction and single-driver fan-in rules (ctl_* blocks).
     if pa.domain == Domain::Signal && pb.domain == Domain::Signal {
-        let ba = crate::control_blocks::is_block_kind(&ca.kind);
-        let bb = crate::control_blocks::is_block_kind(&cb.kind);
+        let ba = crate::control_blocks::is_block_kind(&rca.kind);
+        let bb = crate::control_blocks::is_block_kind(&rcb.kind);
         if ba && bb {
             if pa.owner && pb.owner {
                 return Err("cannot connect two signal outputs together".into());
@@ -5215,18 +5677,25 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
     // Local net merge (O(local component) BFS; zero Project clone).
     let merged = local_merged_group(p, a, b);
     let owners: Vec<Owner> =
-        merged.iter().filter_map(|(cid, pn)| p.comp(*cid).and_then(|cc| owner_of(cc, pn))).collect();
+        merged.iter().filter_map(|(cid, pn)| p.comp(*cid).and_then(|cc| owner_of_in(p, cc, pn))).collect();
 
-    for (c, iref, idef, ifaces) in [(ca, a, pa, &ifaces_a), (cb, b, pb, &ifaces_b)] {
-        let Some(def) = library::def(&c.kind) else { continue };
+    let rifaces_a = if rca.id == ca.id && ca.sub.is_none() { None } else { Some(library::interfaces_of(rca)) };
+    let rifaces_b = if rcb.id == cb.id && cb.sub.is_none() { None } else { Some(library::interfaces_of(rcb)) };
+    for (c, rc, iref, riface, idef, ifaces) in [
+        (ca, rca, a, ria.as_str(), pa, rifaces_a.as_deref().unwrap_or(&ifaces_a)),
+        (cb, rcb, b, rib.as_str(), pb, rifaces_b.as_deref().unwrap_or(&ifaces_b)),
+    ] {
+        let Some(def) = library::def(&rc.kind) else { continue };
         let mech_conn: Vec<&library::InterfaceDef> =
             ifaces.iter().filter(|x| !x.owner && x.domain == Domain::Mech).collect();
 
         // 2-port mechanical connections (joints, springs, dampers, couplings)
         if def.cat == Cat::Connection && mech_conn.len() == 2 && idef.domain == Domain::Mech && !idef.owner {
-            let other_iface = if mech_conn[0].name == iref.interface { &mech_conn[1].name } else { &mech_conn[0].name };
-            if merged.iter().any(|(cid, pn)| *cid == c.id && pn == other_iface) {
-                return Err(format!("{}: both sides are connected to the same part", c.name));
+            if c.sub.is_none() {
+                let other_iface = if mech_conn[0].name == riface { &mech_conn[1].name } else { &mech_conn[0].name };
+                if merged.iter().any(|(cid, pn)| *cid == c.id && pn == other_iface) {
+                    return Err(format!("{}: both sides are connected to the same part", c.name));
+                }
             }
             for o in &owners {
                 if let Owner::Set { scalar: true, .. } = o {
@@ -5246,8 +5715,8 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
 
         // Mechanical boundary conditions (skip Chrono-specific owner-type checks when wired to a
         // dedicated analysis or topology optimization component on the model map).
-        let analysis_edge = analysis_map::is_any_analysis_comp(&ca.kind)
-            || analysis_map::is_any_analysis_comp(&cb.kind)
+        let analysis_edge = analysis_map::is_any_analysis_comp(&rca.kind)
+            || analysis_map::is_any_analysis_comp(&rcb.kind)
             || analysis_map::is_wired_to_any_analysis(p, ca.id)
             || analysis_map::is_wired_to_any_analysis(p, cb.id);
         if !analysis_edge
@@ -5257,7 +5726,7 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
             && !owners.is_empty()
         {
             let has = |f: fn(&Owner) -> bool| owners.iter().any(f);
-            match c.kind.as_str() {
+            match rc.kind.as_str() {
                 "pressure" => {
                     if !has(|o| matches!(o, Owner::Set { surface: true, mech: true, .. })) {
                         return Err(format!(
@@ -5274,7 +5743,7 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
                             c.name
                         ));
                     }
-                    if matches!(c.kind.as_str(), "convection_bc" | "radiation_bc")
+                    if matches!(rc.kind.as_str(), "convection_bc" | "radiation_bc")
                         && has(|o| matches!(o, Owner::Set { scalar: true, .. }))
                     {
                         return Err(format!(
@@ -5283,7 +5752,7 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
                         ));
                     }
                 }
-                "voltage_bc" if idef.name == "mech" => {
+                "voltage_bc" if riface == "mech" => {
                     if has(|o| matches!(o, Owner::Set { mech: false, .. })) {
                         return Err(format!(
                             "{}: interface 'mech' requires a mechanical body, node, or structural FE part",
@@ -5314,7 +5783,7 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
 
     // Domain multiplicity rules on the merged local group.
     if pa.domain == Domain::Vehicle {
-        let mut comp_ids: HashSet<u32> = HashSet::new();
+        let mut comp_ids: HashSet<(u32, String)> = HashSet::new();
         let mut veh_count = 0usize;
         let mut has_custom = false;
         let mut has_non_custom = false;
@@ -5322,11 +5791,13 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
         let mut terrain_count = 0usize;
         let mut driver_count = 0usize;
         let mut singletons: HashMap<&str, usize> = HashMap::new();
-        for (cid, _) in &merged {
-            if !comp_ids.insert(*cid) {
+        for (cid, pn) in &merged {
+            let Some(mc_raw) = p.comp(*cid) else { continue };
+            let (mc, _) = resolve_endpoint(p, mc_raw, pn);
+            let key = if mc_raw.sub.is_some() { (*cid, mc.name.clone()) } else { (*cid, String::new()) };
+            if !comp_ids.insert(key) {
                 continue;
             }
-            let Some(mc) = p.comp(*cid) else { continue };
             if crate::vehicle::is_vehicle(&mc.kind) {
                 veh_count += 1;
                 if mc.kind == "vehicle_custom" {
@@ -5366,15 +5837,17 @@ pub fn check_connection(p: &Project, a: &InterfaceRef, b: &InterfaceRef) -> Resu
             }
         }
     } else if pa.domain == Domain::Acoustic {
-        let mut comp_ids: HashSet<u32> = HashSet::new();
+        let mut comp_ids: HashSet<(u32, String)> = HashSet::new();
         let mut domains = 0usize;
         let mut baffles = 0usize;
         let mut plane_waves = 0usize;
-        for (cid, _) in &merged {
-            if !comp_ids.insert(*cid) {
+        for (cid, pn) in &merged {
+            let Some(mc_raw) = p.comp(*cid) else { continue };
+            let (mc, _) = resolve_endpoint(p, mc_raw, pn);
+            let key = if mc_raw.sub.is_some() { (*cid, mc.name.clone()) } else { (*cid, String::new()) };
+            if !comp_ids.insert(key) {
                 continue;
             }
-            let Some(mc) = p.comp(*cid) else { continue };
             match mc.kind.as_str() {
                 "ac_domain" => domains += 1,
                 "ac_baffle" => baffles += 1,
@@ -5405,7 +5878,8 @@ pub fn interface_pairs(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option
 
 /// (score class, interface of a, interface of b), best first.
 fn scored_pairs(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>) -> Vec<(i32, String, String)> {
-    if a == b {
+    // Self-connections are only valid between two distinct electric interfaces (matching check_connection).
+    if a == b && !p.interfaces(a).iter().any(|x| x.domain == Domain::Electric) {
         return vec![];
     }
     let used = |c: u32, interface: &str| {
@@ -5422,6 +5896,14 @@ fn scored_pairs(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>)
         for (ib, y) in interfaces_b.iter().enumerate() {
             if pb.is_some_and(|n| n != y.name) {
                 continue;
+            }
+            if a == b {
+                if x.name == y.name || x.domain != Domain::Electric || y.domain != Domain::Electric {
+                    continue;
+                }
+                if pa.is_none() && pb.is_none() && ia >= ib {
+                    continue;
+                }
             }
             let (ra, rb) = (
                 InterfaceRef { comp: a, interface: x.name.clone() },
@@ -5467,6 +5949,263 @@ pub fn obvious_pair(p: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&s
         return Some((best.1.clone(), best.2.clone()));
     }
     None
+}
+
+/// Physical involute gear mesh & planetary set feasibility checks (undercut, contact ratio,
+/// tip pointing, radial clearance, internal involute/trochoidal interference, planetary
+/// coaxiality/assembly/neighbor-clearance, and `gear_3d` center-distance consistency).
+fn validate_gear_feasibility(p: &Project, n: &Net, c: &crate::model::Component, out: &mut Vec<Issue>) {
+    use crate::gears::involute::{InvoluteGearPair, ToothForm, check_mesh_feasibility, check_planetary_set};
+    use crate::math::{euler_quat, qrot, v3_dot, v3_norm, v3_scale, v3_sub};
+    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+
+    let q = crate::assemble::P { comp: c, project: p, case: 0 };
+    let push_err = |out: &mut Vec<Issue>, msg: String| {
+        out.push(Issue { error: true, comp: Some(c.id), conn: None, msg });
+    };
+    let push_warn = |out: &mut Vec<Issue>, msg: String| {
+        out.push(Issue { error: false, comp: Some(c.id), conn: None, msg });
+    };
+
+    let (legacy, ka, kb_opt): (bool, &str, Option<&str>) = match c.kind.as_str() {
+        "gear_3d" | "elastic_gear" => (
+            gear_uses_legacy_sizing(c, "Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"]),
+            "teeth_a",
+            Some("teeth_b"),
+        ),
+        "gear" | "gearbox" => (
+            gear_uses_legacy_sizing(c, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]),
+            "teeth_in",
+            Some("teeth_out"),
+        ),
+        "planetary" => (
+            gear_uses_legacy_sizing(c, "Ordinary ratio t0", &["t0"], &["teeth_sun", "teeth_ring"]),
+            "teeth_sun",
+            Some("teeth_ring"),
+        ),
+        "rack_pinion" => (
+            gear_uses_legacy_sizing(c, "Pitch radius", &["radius"], &["teeth_a"]),
+            "teeth_a",
+            None,
+        ),
+        _ => return,
+    };
+
+    let mn_mm = q.num("module_mm").unwrap_or(0.0);
+    let za = q.int(ka).unwrap_or(0);
+    let zb = kb_opt.and_then(|k| q.int(k).ok()).unwrap_or(200);
+
+    // Skip feasibility checks on legacy / ratio / pitch-radius sizing modes where module & teeth are inactive
+    if legacy {
+        if c.params.contains_key("sizing") {
+            return;
+        }
+        let explicit_phys = c.params.contains_key("module_mm")
+            && mn_mm > 0.0
+            && c.params.contains_key(ka)
+            && za > 0
+            && kb_opt.is_none_or(|k| c.params.contains_key(k) && zb > 0);
+        if !explicit_phys {
+            return;
+        }
+    }
+
+    if !(mn_mm > 0.0 && mn_mm.is_finite()) {
+        push_err(out, format!("normal module m_n ({mn_mm} mm) must be positive"));
+        return;
+    }
+    let mn = mn_mm * 1e-3;
+    let face_width_mm = q.num("face_width_mm").unwrap_or(25.0);
+    if !(face_width_mm > 0.0 && face_width_mm.is_finite()) {
+        push_err(out, format!("face width b ({face_width_mm} mm) must be positive"));
+        return;
+    }
+    let face_width_m = face_width_mm * 1e-3;
+
+    if c.kind == "planetary" {
+        let n_planets = q.int("n_planets").unwrap_or(3);
+        if za <= 0 || zb <= 0 {
+            push_err(out, "planetary sun and ring tooth counts must be positive".into());
+            return;
+        }
+        if n_planets <= 0 {
+            push_err(out, "number of planets must be at least 1".into());
+            return;
+        }
+        let alpha = q.num("pressure_angle_deg").unwrap_or(20.0).to_radians();
+        let beta_deg = q.num("helix_angle_deg").unwrap_or(0.0);
+        let tf = gear_effective_tooth_form(c, beta_deg);
+        let beta = if tf == ToothForm::Spur { 0.0 } else { beta_deg.to_radians() };
+        let x_sun = q.num("profile_shift_a").unwrap_or(0.0);
+        let x_planet = q.num("profile_shift_b").unwrap_or(0.0);
+        let x_ring = q.num("profile_shift_ring").unwrap_or(0.0);
+        let diag = check_planetary_set(
+            za as u32,
+            zb as u32,
+            n_planets as u32,
+            mn,
+            alpha,
+            beta,
+            x_sun,
+            x_planet,
+            x_ring,
+        );
+        for e in diag.errors {
+            push_err(out, e);
+        }
+        for w in diag.warnings {
+            push_warn(out, w);
+        }
+        return;
+    }
+
+    let is_bevel = c.kind == "gear_3d" && choice(c, "tooth_form") == "Bevel";
+    if is_bevel {
+        if za < 6 || zb < 6 {
+            push_err(out, "bevel gear tooth counts teeth_a and teeth_b must be >= 6".into());
+        }
+        return;
+    }
+
+    let is_internal = match c.kind.as_str() {
+        "gear_3d" => flag(c, "epicyclic"),
+        "elastic_gear" | "gear" | "gearbox" => flag(c, "internal"),
+        _ => false,
+    };
+    let alpha_deg = if matches!(c.kind.as_str(), "gear_3d" | "rack_pinion") {
+        q.num("alpha").unwrap_or(20.0)
+    } else {
+        q.num("pressure_angle_deg").unwrap_or(20.0)
+    };
+    let beta_raw = if c.kind == "gear_3d" {
+        q.num("beta").unwrap_or(0.0)
+    } else {
+        q.num("helix_angle_deg").unwrap_or(0.0)
+    };
+    let tf = if c.kind == "rack_pinion" {
+        if beta_raw.abs() > 1e-9 { ToothForm::Helical } else { ToothForm::Spur }
+    } else {
+        gear_effective_tooth_form(c, beta_raw)
+    };
+    let beta_deg = if tf == ToothForm::Spur { 0.0 } else { beta_raw };
+
+    if za < 6 || (kb_opt.is_some() && zb < 6) {
+        push_err(out, "gear tooth counts must be >= 6".into());
+        return;
+    }
+
+    let x1_in = q.num("profile_shift_a").unwrap_or(0.0);
+    let x2_in = if c.kind == "rack_pinion" { 0.0 } else { q.num("profile_shift_b").unwrap_or(0.0) };
+    let (z1, z2, x1, x2) = if is_internal && za > zb {
+        (zb as u32, za as u32, x2_in, x1_in)
+    } else {
+        (za as u32, zb as u32, x1_in, x2_in)
+    };
+
+    let mut pair = if is_internal {
+        let mut g = InvoluteGearPair::internal(z1, z2, mn, beta_deg, face_width_m);
+        g.tooth_form = tf;
+        if tf != ToothForm::Spur {
+            g.helix_angle_rad = beta_deg.to_radians();
+        }
+        g
+    } else {
+        match tf {
+            ToothForm::Spur => InvoluteGearPair::spur(z1, z2, mn, face_width_m),
+            ToothForm::Helical => InvoluteGearPair::helical(z1, z2, mn, beta_deg, face_width_m),
+            ToothForm::Herringbone => InvoluteGearPair::herringbone(z1, z2, mn, beta_deg, face_width_m),
+        }
+    };
+    pair.pressure_angle_n_rad = alpha_deg.to_radians();
+    pair.x1 = x1;
+    pair.x2 = x2;
+    if let Ok(ha) = q.num("ha_star")
+        && ha > 0.0
+    {
+        pair.ha_star = ha;
+    }
+    if let Ok(hf) = q.num("hf_star")
+        && hf > 0.0
+    {
+        pair.hf_star = hf;
+    }
+    if let Ok(rho) = q.num("rho_fp_star")
+        && rho > 0.0
+    {
+        pair.rho_fp_star = rho;
+    }
+    pair.micro.backlash_m = q.num("backlash_mm").unwrap_or(0.0).max(0.0) * 1e-3;
+
+    match check_mesh_feasibility(&pair) {
+        Ok(diag) => {
+            for e in diag.errors {
+                push_err(out, e);
+            }
+            for w in diag.warnings {
+                push_warn(out, w);
+            }
+        }
+        Err(e) => {
+            push_err(out, e);
+            return;
+        }
+    }
+
+    // Center-distance check for 3D cylindrical gear pairs when shaft positions are explicitly given
+    if c.kind == "gear_3d"
+        && !legacy
+        && let Ok(geom) = pair.geometry()
+    {
+        let connected_body = |iface: &str| -> Option<&crate::model::Component> {
+            let g = *n.group_of.get(&(c.id, iface.to_string()))?;
+            n.members[g]
+                .iter()
+                .filter(|(cid, _)| *cid != c.id)
+                .filter_map(|(cid, _)| p.comp(*cid))
+                .find(|o| o.kind == "body")
+        };
+        let ba = connected_body("A");
+        let bb = connected_body("B");
+        let shaft_pts = if choice(c, "shafts") == "Absolute points" {
+            match (q.vec3("pos_a"), q.vec3("pos_b")) {
+                (Ok(pa), Ok(pb)) => Some((pa, pb)),
+                _ => None,
+            }
+        } else if let (Some(ca), Some(cb)) = (ba, bb)
+            && ca.params.contains_key("pos")
+            && cb.params.contains_key("pos")
+        {
+            let qa = crate::assemble::P { comp: ca, project: p, case: 0 };
+            let qb = crate::assemble::P { comp: cb, project: p, case: 0 };
+            match (qa.vec3("pos"), qb.vec3("pos")) {
+                (Ok(pa), Ok(pb)) => Some((pa, pb)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((pa, pb)) = shaft_pts {
+            let axis_loc = q.vec3("axis").unwrap_or([0.0, 0.0, 1.0]);
+            let rot_a = ba
+                .and_then(|ca| crate::assemble::P { comp: ca, project: p, case: 0 }.vec3("rot").ok())
+                .unwrap_or([0.0; 3]);
+            let w_raw = qrot(euler_quat(rot_a), axis_loc);
+            let wn = v3_norm(w_raw);
+            let w = if wn > 1e-12 { v3_scale(w_raw, 1.0 / wn) } else { [0.0, 0.0, 1.0] };
+            let d = v3_sub(pb, pa);
+            let d_perp = v3_norm(v3_sub(d, v3_scale(w, v3_dot(d, w))));
+            if (d_perp - geom.aw_m).abs() > 0.5 * mn {
+                push_warn(
+                    out,
+                    format!(
+                        "shaft center distance ({d_perp:.4} m) differs from working center distance a_w = {:.4} m by {:.2} mm (> 0.5·m_n); adjust body positions or profile shifts",
+                        geom.aw_m,
+                        (d_perp - geom.aw_m).abs() * 1e3
+                    ),
+                );
+            }
+        }
+    }
 }
 
 /// Housing (stator) interfaces of shaft drives: the body that takes the reaction torque. Wired to a fixed body or the
@@ -6131,6 +6870,7 @@ pub mod analysis_map {
             || is_am_analysis_comp(kind)
             || crate::electrochem::comps::is_echem(kind)
             || kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
+            || crate::rf::is_rf(kind)
             || crate::pde::field2d::is_pde(kind)
             || crate::pde::fvm::model::is_fvm(kind)
             || crate::pde::fvm::twofluid_model::is_twofluid(kind)
@@ -6378,6 +7118,7 @@ pub mod analysis_map {
             || crate::electrochem::comps::echem_only(p)
             || crate::mhd::comps::mhd_only(p)
             || crate::pde::rf_topopt_comps::rf_topopt_only(p)
+            || crate::rf::rf_only(p)
             || crate::soft::cavity_link::soft_only(p)
             || crate::am::am_only(p)
     }
@@ -6737,6 +7478,8 @@ fn import_only_family(kind: &str) -> Option<&'static str> {
         Some("twofluid")
     } else if kind == crate::pde::rf_topopt_comps::RF_WAVEGUIDE_2D {
         Some("rf_waveguide")
+    } else if crate::rf::is_rf(kind) {
+        Some("rf")
     } else if crate::topopt::map_extract::is_any_topopt_comp(kind) {
         Some("topopt")
     } else {
@@ -6774,7 +7517,9 @@ pub fn is_import_only_connection(p: &Project, con: &Connection) -> bool {
     let (Some(ca), Some(cb)) = (p.comp(con.a.comp), p.comp(con.b.comp)) else {
         return false;
     };
-    match (import_only_family_in_project(p, ca), import_only_family_in_project(p, cb)) {
+    let (rca, _) = resolve_endpoint(p, ca, &con.a.interface);
+    let (rcb, _) = resolve_endpoint(p, cb, &con.b.interface);
+    match (import_only_family_in_project(p, rca), import_only_family_in_project(p, rcb)) {
         (Some(fa), Some(fb)) => fa != fb,
         (Some(_), None) | (None, Some(_)) => true,
         (None, None) => false,

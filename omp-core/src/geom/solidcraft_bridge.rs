@@ -1675,6 +1675,10 @@ fn validate_convertible_op(op: &GeomOp) -> Result<(), String> {
         GeomOp::Ellipsoid { .. } => {
             Err("Ellipsoid cannot be converted to a native SolidCraft feature; it remains an OMP primitive/import".into())
         }
+        GeomOp::Gear { .. } | GeomOp::GearRack { .. } => Err(
+            "Gear / GearRack cannot be converted to a native SolidCraft feature; it remains an OMP parametric gear primitive"
+                .into(),
+        ),
         GeomOp::PointsCsv { .. } => Err(
             "PointCloudHull / PointsCsv cannot be converted to a native SolidCraft feature; it remains an import/OMP feature"
                 .into(),
@@ -1815,6 +1819,98 @@ fn collect_op_param_units(op: &GeomOp, out: &mut BTreeMap<String, &'static str>)
             v3(axis, "", out);
             collect_param_unit(major, "m", out);
             collect_param_unit(minor, "m", out);
+        }
+        GeomOp::Gear {
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+            ..
+        } => {
+            collect_param_unit(module_m, "m", out);
+            collect_param_unit(pressure_angle_deg, "deg", out);
+            collect_param_unit(helix_angle_deg, "deg", out);
+            collect_param_unit(shaft_angle_deg, "deg", out);
+            collect_param_unit(face_width_m, "m", out);
+            collect_param_unit(profile_shift, "", out);
+            collect_param_unit(ha_star, "", out);
+            collect_param_unit(hf_star, "", out);
+            collect_param_unit(rho_fp_star, "", out);
+            collect_param_unit(backlash_m, "m", out);
+            collect_param_unit(tip_relief_m, "m", out);
+            collect_param_unit(tip_relief_len_frac, "", out);
+            collect_param_unit(tip_relief_exp, "", out);
+            collect_param_unit(root_relief_m, "m", out);
+            collect_param_unit(profile_crowning_m, "m", out);
+            collect_param_unit(lead_crowning_m, "m", out);
+            collect_param_unit(end_relief_m, "m", out);
+            collect_param_unit(helix_slope_mod_m, "m", out);
+            collect_param_unit(tip_chamfer_m, "m", out);
+            collect_param_unit(edge_chamfer_m, "m", out);
+            collect_param_unit(bore_radius_m, "m", out);
+            collect_param_unit(rim_thickness_m, "m", out);
+            collect_param_unit(hub_radius_m, "m", out);
+            collect_param_unit(hub_length_m, "m", out);
+            collect_param_unit(web_thickness_m, "m", out);
+            collect_param_unit(lightening_hole_radius_m, "m", out);
+            v3(center, "m", out);
+            v3(rot_deg, "deg", out);
+            collect_param_unit(phase_deg, "deg", out);
+        }
+        GeomOp::GearRack {
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+            ..
+        } => {
+            collect_param_unit(module_m, "m", out);
+            collect_param_unit(pressure_angle_deg, "deg", out);
+            collect_param_unit(helix_angle_deg, "deg", out);
+            collect_param_unit(face_width_m, "m", out);
+            collect_param_unit(backing_height_m, "m", out);
+            collect_param_unit(ha_star, "", out);
+            collect_param_unit(hf_star, "", out);
+            collect_param_unit(backlash_m, "m", out);
+            collect_param_unit(tip_relief_m, "m", out);
+            collect_param_unit(lead_crowning_m, "m", out);
+            collect_param_unit(edge_chamfer_m, "m", out);
+            v3(center, "m", out);
+            v3(rot_deg, "deg", out);
         }
         GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
             v3(origin, "m", out);

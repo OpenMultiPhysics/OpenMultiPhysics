@@ -3414,18 +3414,19 @@ fn write_vtkhdf_field_data_at<W: Write + Seek>(
     res: &CaseResult,
     include_curves_spectra: bool,
     shared: Option<&SharedFieldLinks>,
-) -> Result<usize, String> {
+) -> Result<Vec<(String, usize, bool)>, String> {
     let fd_root = format!("{root}/FieldData");
     w.ensure_group(&fd_root)?;
     let mut used = HashSet::new();
-    let mut count = 0usize;
+    let mut field_data: Vec<(String, usize, bool)> = Vec::new();
 
     let n_samples = res.sample_count();
     if n_samples > 0 {
         let tname = unique_child_name("time", &mut used);
         let dst = format!("{fd_root}/{tname}");
-        if let Some(addr) = shared.and_then(|s| s.time_addr) {
+        let len = if let Some(addr) = shared.and_then(|s| s.time_addr) {
             w.link_dataset(&dst, addr)?;
+            n_samples
         } else {
             let unit = if res.kind == crate::model::StudyKind::Static { "-" } else { "s" };
             let time = res.time_cow();
@@ -3436,18 +3437,21 @@ fn write_vtkhdf_field_data_at<W: Write + Seek>(
                 &f64_le_bytes(&time),
                 &[("unit", AttrValue::Str(unit.into()))],
             )?;
-        }
-        count += 1;
+            time.len()
+        };
+        field_data.push((tname, len, true));
     }
 
     for (k, ch) in res.channels.iter().enumerate() {
-        if res.channel_len(k) == 0 {
+        let ch_len = res.channel_len(k);
+        if ch_len == 0 {
             continue;
         }
         let dname = unique_child_name(&format!("{}_{}", ch.comp, ch.name), &mut used);
         let dst = format!("{fd_root}/{dname}");
-        if let Some(&addr) = shared.and_then(|s| s.channel_addrs.get(&k)) {
+        let len = if let Some(&addr) = shared.and_then(|s| s.channel_addrs.get(&k)) {
             w.link_dataset(&dst, addr)?;
+            ch_len
         } else {
             let vals = res.channel_cow(k);
             w.write_dataset_auto(
@@ -3461,8 +3465,9 @@ fn write_vtkhdf_field_data_at<W: Write + Seek>(
                     ("unit", AttrValue::Str(ch.unit.clone())),
                 ],
             )?;
-        }
-        count += 1;
+            vals.len()
+        };
+        field_data.push((dname, len, true));
     }
 
     for (comp, name, val, unit) in &res.metrics {
@@ -3478,10 +3483,10 @@ fn write_vtkhdf_field_data_at<W: Write + Seek>(
                 ("unit", AttrValue::Str(unit.clone())),
             ],
         )?;
-        count += 1;
+        field_data.push((dname, 1, false));
     }
 
-    if include_curves_spectra || count == 0 {
+    if include_curves_spectra || field_data.is_empty() {
         for cv in &res.curves {
             if cv.x.is_empty() || cv.y.is_empty() {
                 continue;
@@ -3502,7 +3507,8 @@ fn write_vtkhdf_field_data_at<W: Write + Seek>(
                 &f64_le_bytes(&cv.y),
                 &[("comp", AttrValue::Str(cv.comp.clone())), ("unit", AttrValue::Str(cv.unit.clone()))],
             )?;
-            count += 2;
+            field_data.push((xname, cv.x.len(), false));
+            field_data.push((yname, cv.y.len(), false));
         }
         for sp in &res.spectra {
             if sp.freq.is_empty() || sp.data.is_empty() {
@@ -3524,10 +3530,80 @@ fn write_vtkhdf_field_data_at<W: Write + Seek>(
                 &f64_le_bytes(&sp.data),
                 &[("comp", AttrValue::Str(sp.comp.clone())), ("unit", AttrValue::Str(sp.unit.clone()))],
             )?;
-            count += 2;
+            field_data.push((fname, sp.freq.len(), false));
+            field_data.push((yname, sp.data.len(), false));
         }
     }
-    Ok(count)
+    Ok(field_data)
+}
+
+/// Writes `<steps_root>/FieldDataOffsets/<name>` (`[n_steps]` I64) and
+/// `<steps_root>/FieldDataSizes/<name>` (`[n_steps, 2]` I64 storing `[n_components, n_tuples]`)
+/// for every 1D dataset written under `<root>/FieldData/`.
+///
+/// Per the VTKHDF 2.1 specification, `FieldDataSizes/<name>` has shape `(NSteps, 2)` where
+/// column 0 is component count and column 1 is tuple count. Only time-series arrays (`time` and
+/// `res.channels`) with `len == n_steps` are sliced per step (offset `k`, size `[1, 1]`);
+/// non-time-series arrays (metrics, curves, spectra) and non-aligned lengths reference the full
+/// array at offset `0` with size `[1, len]` for every step.
+fn write_field_data_steps_at<W: Write + Seek>(
+    w: &mut Hdf5Writer<W>,
+    steps_root: &str,
+    n_steps: usize,
+    field_data: &[(String, usize, bool)],
+) -> Result<(), String> {
+    if field_data.is_empty() || n_steps == 0 {
+        return Ok(());
+    }
+    w.ensure_group(&format!("{steps_root}/FieldDataOffsets"))?;
+    w.ensure_group(&format!("{steps_root}/FieldDataSizes"))?;
+    let step_offs: Vec<i64> = (0..n_steps).map(|k| k as i64).collect();
+    let step_offs_raw = i64_le_bytes(&step_offs);
+    let step_sizes_one: Vec<i64> = [1i64, 1i64].repeat(n_steps);
+    let step_sizes_one_raw = i64_le_bytes(&step_sizes_one);
+    let zero_offs: Vec<i64> = vec![0i64; n_steps];
+    let zero_offs_raw = i64_le_bytes(&zero_offs);
+
+    for (name, len, is_time_series) in field_data {
+        if *is_time_series && *len == n_steps {
+            w.write_dataset_auto(
+                &format!("{steps_root}/FieldDataOffsets/{name}"),
+                DType::I64,
+                &[n_steps as u64],
+                &step_offs_raw,
+                &[],
+            )?;
+            w.write_dataset_auto(
+                &format!("{steps_root}/FieldDataSizes/{name}"),
+                DType::I64,
+                &[n_steps as u64, 2],
+                &step_sizes_one_raw,
+                &[],
+            )?;
+        } else {
+            let mut sizes = Vec::with_capacity(n_steps * 2);
+            for _ in 0..n_steps {
+                sizes.push(1i64);
+                sizes.push(*len as i64);
+            }
+            let sizes_raw = i64_le_bytes(&sizes);
+            w.write_dataset_auto(
+                &format!("{steps_root}/FieldDataOffsets/{name}"),
+                DType::I64,
+                &[n_steps as u64],
+                &zero_offs_raw,
+                &[],
+            )?;
+            w.write_dataset_auto(
+                &format!("{steps_root}/FieldDataSizes/{name}"),
+                DType::I64,
+                &[n_steps as u64, 2],
+                &sizes_raw,
+                &[],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn write_empty_vtkhdf_grid_at<W: Write + Seek>(w: &mut Hdf5Writer<W>, root: &str) -> Result<(), String> {
@@ -3549,9 +3625,10 @@ fn write_variable_steps_vtkhdf_at<W: Write + Seek>(
     w: &mut Hdf5Writer<W>,
     root: &str,
     grids: &[(VtkGrid, f64)],
-    n_field_arrays: usize,
+    field_data: &[(String, usize, bool)],
     warnings: Vec<String>,
 ) -> Result<VtkhdfStats, String> {
+    let n_field_arrays = field_data.len();
     let n_steps = grids.len();
     let mut n_pts_per_step: Vec<i64> = Vec::with_capacity(n_steps);
     let mut n_cells_per_step: Vec<i64> = Vec::with_capacity(n_steps);
@@ -3694,6 +3771,7 @@ fn write_variable_steps_vtkhdf_at<W: Write + Seek>(
             w.write_dataset_auto(&format!("{steps_root}/PointDataOffsets/{name}"), DType::I64, &[n_steps as u64], &raw, &[])?;
         }
     }
+    write_field_data_steps_at(w, &steps_root, n_steps, field_data)?;
 
     Ok(VtkhdfStats {
         n_points: total_pts,
@@ -3705,13 +3783,14 @@ fn write_variable_steps_vtkhdf_at<W: Write + Seek>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_vtkhdf_grids_at<W, F>(
     w: &mut Hdf5Writer<W>,
     root: &str,
     frame_indices: &[usize],
     deforming_pts: bool,
     allow_variable_topology: bool,
-    n_field_arrays: usize,
+    field_data: &[(String, usize, bool)],
     warnings: Vec<String>,
     build_frame: F,
 ) -> Result<VtkhdfStats, String>
@@ -3719,6 +3798,7 @@ where
     W: Write + Seek,
     F: Fn(usize) -> Result<(VtkGrid, f64, String), String>,
 {
+    let n_field_arrays = field_data.len();
     let (g0, t0, note0) = build_frame(frame_indices[0])?;
     let n_pts = g0.points.len();
     let n_cells = g0.types.len();
@@ -3787,7 +3867,7 @@ where
             }
         }
         if varies {
-            return write_variable_steps_vtkhdf_at(w, root, &all_grids, n_field_arrays, warnings);
+            return write_variable_steps_vtkhdf_at(w, root, &all_grids, field_data, warnings);
         }
         // All frames had identical counts; fall through using cached grids
         let g0_ref = &all_grids[0].0;
@@ -3815,7 +3895,7 @@ where
         w.write_dataset_auto(&format!("{root}/Types"), DType::U8, &[n_cells as u64], &g0_ref.types, &[])?;
         w.ensure_group(&format!("{root}/PointData"))?;
         w.ensure_group(&format!("{root}/CellData"))?;
-        return write_fixed_topology_steps_at(w, root, &all_grids, deforming_pts, n_field_arrays, warnings);
+        return write_fixed_topology_steps_at(w, root, &all_grids, deforming_pts, field_data, warnings);
     }
 
     let conn_i64: Vec<i64> = g0.connectivity.iter().map(|&v| v as i64).collect();
@@ -3973,7 +4053,7 @@ where
         st.finish(w)?;
     }
 
-    write_steps_metadata_at(w, root, &step_values, n_pts, n_cells, deforming_pts, &pt_names, &cell_names)?;
+    write_steps_metadata_at(w, root, &step_values, n_pts, n_cells, deforming_pts, &pt_names, &cell_names, field_data)?;
     Ok(VtkhdfStats {
         n_points: n_pts,
         n_cells,
@@ -3989,9 +4069,10 @@ fn write_fixed_topology_steps_at<W: Write + Seek>(
     root: &str,
     grids: &[(VtkGrid, f64)],
     deforming_pts: bool,
-    n_field_arrays: usize,
+    field_data: &[(String, usize, bool)],
     warnings: Vec<String>,
 ) -> Result<VtkhdfStats, String> {
+    let n_field_arrays = field_data.len();
     let g0 = &grids[0].0;
     let n_steps = grids.len();
     let n_pts = g0.points.len();
@@ -4065,7 +4146,7 @@ fn write_fixed_topology_steps_at<W: Write + Seek>(
     for (_, st) in pt_i32_streams {
         st.finish(w)?;
     }
-    write_steps_metadata_at(w, root, &step_values, n_pts, n_cells, deforming_pts, &pt_names, &[])?;
+    write_steps_metadata_at(w, root, &step_values, n_pts, n_cells, deforming_pts, &pt_names, &[], field_data)?;
     Ok(VtkhdfStats {
         n_points: n_pts,
         n_cells,
@@ -4086,6 +4167,7 @@ fn write_steps_metadata_at<W: Write + Seek>(
     deforming_pts: bool,
     pt_names: &[String],
     cell_names: &[String],
+    field_data: &[(String, usize, bool)],
 ) -> Result<(), String> {
     let n_steps = step_values.len();
     let steps_root = format!("{root}/Steps");
@@ -4141,6 +4223,7 @@ fn write_steps_metadata_at<W: Write + Seek>(
             )?;
         }
     }
+    write_field_data_steps_at(w, &steps_root, n_steps, field_data)?;
     Ok(())
 }
 
@@ -4170,7 +4253,8 @@ fn write_vtkhdf_group_at<W: Write + Seek>(
         });
     };
 
-    let n_field_arrays = write_vtkhdf_field_data_at(w, root, res, include_curves_spectra, shared)?;
+    let field_data = write_vtkhdf_field_data_at(w, root, res, include_curves_spectra, shared)?;
+    let n_field_arrays = field_data.len();
 
     let Ok(src) = resolve_vtk_source_ext(res, opts) else {
         write_empty_vtkhdf_grid_at(w, root)?;
@@ -4209,7 +4293,7 @@ fn write_vtkhdf_group_at<W: Write + Seek>(
 
     let deforming_pts = vtk_source_has_deforming_points(res, src, &opts.vtk.domain);
     let allow_var = src == VtkExtendedSource::Particles;
-    write_vtkhdf_grids_at(w, root, &frame_indices, deforming_pts, allow_var, n_field_arrays, warnings, |fi| {
+    write_vtkhdf_grids_at(w, root, &frame_indices, deforming_pts, allow_var, &field_data, warnings, |fi| {
         build_vtk_grid_ext(res, src, Some(fi), &opts.vtk.domain, opts.mode_index)
     })
 }
@@ -4225,11 +4309,11 @@ fn write_vtkhdf_entry_at<W: Write + Seek>(
     w.ensure_group(root)?;
     w.set_group_attr(root, "Version", AttrValue::I64Array(vec![2, 1]))?;
     w.set_group_attr(root, "Type", AttrValue::Str("UnstructuredGrid".into()))?;
-    let n_field_arrays = if include_field_data {
+    let field_data = if include_field_data {
         write_vtkhdf_field_data_at(w, root, res, true, None)?
     } else {
         w.ensure_group(&format!("{root}/FieldData"))?;
-        0
+        vec![]
     };
     let total_frames = entry.n_frames;
     let frame_indices: Vec<usize> = if let Some(f) = opts.frame {
@@ -4241,7 +4325,7 @@ fn write_vtkhdf_entry_at<W: Write + Seek>(
     };
     let deforming_pts = vtk_entry_has_deforming_points(res, entry);
     let allow_var = entry.source == VtkExtendedSource::Particles;
-    write_vtkhdf_grids_at(w, root, &frame_indices, deforming_pts, allow_var, n_field_arrays, vec![], |fi| {
+    write_vtkhdf_grids_at(w, root, &frame_indices, deforming_pts, allow_var, &field_data, vec![], |fi| {
         build_vtk_grid_for_entry(res, entry, Some(fi), &opts.domain, None)
     })
 }
@@ -5473,6 +5557,11 @@ mod tests {
         assert_eq!(r1.read_f32_vec("/VTKHDF/PointData/displacement").unwrap().len(), 4 * 3 * 3);
         assert_eq!(r1.read_f32_vec("/VTKHDF/CellData/von_mises_stress_Pa").unwrap().len(), 4);
         assert_eq!(r1.read_f64_vec("/VTKHDF/FieldData/time").unwrap().len(), 200);
+        assert_eq!(r1.read_i64_vec("/VTKHDF/Steps/FieldDataOffsets/time").unwrap(), vec![0, 0, 0, 0]);
+        assert_eq!(
+            r1.read_i64_vec("/VTKHDF/Steps/FieldDataSizes/time").unwrap(),
+            vec![1, 200, 1, 200, 1, 200, 1, 200]
+        );
 
         // 2. Pure 0D model (no spatial mesh) still writes valid VTKHDF with FieldData.
         let mut res0d = sample_spatial_case_result(0, 50);

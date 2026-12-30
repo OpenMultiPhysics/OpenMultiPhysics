@@ -1397,7 +1397,48 @@ pub fn write_stereo_wav(path: &std::path::Path, left: &[f64], right: &[f64], rat
 
 /// File name made of a source label.
 pub fn file_stem(src: &Source) -> String {
-    let s: String = src.label().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let raw = src.label();
+    // Compact long fractional float substrings (e.g. `0.8660254037844386` -> `0.866`) before
+    // sanitizing punctuation so generated WAV stems stay short and readable.
+    let mut compacted = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let int_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let frac_start = i + 1;
+                i = frac_start;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let frac_len = i - frac_start;
+                let is_sci = i < bytes.len() && matches!(bytes[i], b'e' | b'E');
+                if frac_len > 3 && !is_sci {
+                    if let Ok(v) = raw[int_start..i].parse::<f64>() {
+                        let rounded = format!("{v:.3}");
+                        let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+                        compacted.push_str(trimmed);
+                    } else {
+                        compacted.push_str(&raw[int_start..frac_start + 3]);
+                    }
+                } else {
+                    compacted.push_str(&raw[int_start..i]);
+                }
+            } else {
+                compacted.push_str(&raw[int_start..i]);
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            compacted.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let s: String =
+        compacted.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let mut out = String::new();
     for c in s.chars() {
         if !(c == '_' && out.ends_with('_')) {

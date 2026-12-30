@@ -581,6 +581,7 @@ pub fn needs_chrono(project: &Project) -> bool {
             || crate::pde::fvm::twofluid_model::is_twofluid(k)
             || crate::pde::solid::model::is_solid(k)
             || crate::pde::rf_topopt_comps::is_rf_topopt(k)
+            || crate::rf::is_rf(k)
             || crate::topopt::comps::is_topopt_comp(k)
             || crate::electrochem::comps::is_echem(k)
             || crate::mhd::comps::is_mhd(k)

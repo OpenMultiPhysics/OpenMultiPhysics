@@ -663,8 +663,9 @@ fn eval_asme_sec_viii() -> Result<(f64, f64), String> {
 
 /// 14. ISO 532-1:2017 Zwicker and ISO 532-2:2017 Moore–Glasberg free-field loudness on a 1 kHz pure tone @ 60 dB
 ///     SPL. The reference is the definition of the sone scale: 1 kHz at 60 dB SPL is 60 phon, and
-///     N = 2^((60 - 40) / 10) = 4 sone. The Zwicker procedure overshoots that by about 2.5 % for this tone, which is the
-///     method's own deviation and sets the tolerance.
+///     N = 2^((60 - 40) / 10) = 4 sone. Combining the DIN 45631 Zwicker procedure with the 6th-order
+///     Butterworth IEC 61260 1/3-octave filter bank yields ≈ 4.10 sone (~2.5–3 % above 4.0 sone),
+///     which sets the tolerance band here.
 fn eval_iso532_1_loudness() -> Result<(f64, f64), String> {
     let fs = 48_000.0_f64;
     let n = 48_000usize;

@@ -640,7 +640,9 @@ impl QualityReport {
         if let Some(a) = get("scaled_jacobian") {
             parts.push(format!("min scaled Jacobian {:.3}", a.min));
         }
-        if let Some(a) = get("min_dihedral_deg") {
+        if let Some(a) = get("min_dihedral_deg")
+            && a.min.is_finite()
+        {
             parts.push(format!("min dihedral {:.1} deg", a.min));
         }
         if let Some(a) = get("min_angle_deg") {

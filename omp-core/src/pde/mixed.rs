@@ -147,7 +147,16 @@ pub fn solve_mixed_poisson(
         }
     }
     let solver = DirectSolver::factor(nr, &tr, false)?;
-    let x = solver.solve(&br);
+    let mut x = solver.solve(&br);
+    // One step of iterative refinement removes threshold-pivoting drift on indefinite saddle-point solves.
+    let mut res = br.clone();
+    for &(i, j, v) in &tr {
+        res[i as usize] -= v * x[j as usize];
+    }
+    let dx = solver.solve(&res);
+    for (xi, dxi) in x.iter_mut().zip(&dx) {
+        *xi += *dxi;
+    }
     let mut flux = vec![0.0; ne];
     let mut u = vec![0.0; nc];
     for i in 0..n {

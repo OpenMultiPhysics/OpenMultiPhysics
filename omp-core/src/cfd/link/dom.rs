@@ -509,12 +509,9 @@ impl Dom {
                 q = qmul(q, qaxis([0.0, 0.0, 1.0], r.sense * r.angle));
                 // a Chrono shaft turns in the inertial frame (its speed already holds the mount's rotation about the
                 // axis); a prescribed speed is relative to the mount
-                if r.shaft.is_some() {
-                    w = sub(w, scale(axis, dot(w, axis)));
-                    w_actual_t0 = sub(w_actual_t0, scale(axis, dot(w_actual_t0, axis)));
-                }
-                w = add(w, scale(axis, r.sense * r.omega));
-                w_actual_t0 = add(w_actual_t0, scale(axis, r.sense * r.omega));
+                let has_shaft = r.shaft.is_some();
+                w = rotor_world_omega(w, axis, r.sense, r.omega, has_shaft);
+                w_actual_t0 = rotor_world_omega(w_actual_t0, axis, r.sense, r.omega, has_shaft);
             }
             if !c.iter().chain(&q).chain(&v).chain(&w).all(|x| x.is_finite()) {
                 return Err(format!(
@@ -2718,6 +2715,8 @@ impl Dom {
             }
             // loads on Chrono
             if let Some(r) = o.rotor.as_mut() {
+                let mut refreshed_body = false;
+                let mut refreshed_shaft = false;
                 if is_async && let Src::Body(b) = o.src {
                     let s = sim.body_get(b);
                     o.body_pos = [s[0], s[1], s[2]];
@@ -2727,13 +2726,18 @@ impl Dom {
                     o.c = add(o.body_pos, qrot(o.body_q, o.off));
                     o.v = add(vb, cross(wb, sub(o.c, o.body_pos)));
                     o.w = wb;
+                    refreshed_body = true;
                 }
                 if is_async && let Some((sid, _)) = r.shaft {
                     let s = sim.shaft_get(sid);
                     r.angle = s[0];
                     r.omega = s[1];
+                    refreshed_shaft = true;
                 }
                 let axis = qrot(qmul(o.body_q, o.q_off), [0.0, 0.0, 1.0]);
+                if refreshed_body || refreshed_shaft {
+                    o.w = rotor_world_omega(o.w, axis, r.sense, r.omega, r.shaft.is_some());
+                }
                 let split = rotor_load_split(o.f, o.tq, o.c, o.body_pos, o.body_q, o.q_off, r.sense, r.shaft.is_some());
                 r.thrust = split.thrust;
                 r.torque = split.drive_torque;
@@ -2873,7 +2877,7 @@ impl Dom {
                     o.apply_loads(sim, self.rho).map_err(ctx)?;
                 }
             }
-            if nsteps > 0 && (is_async || had_prev_steps) {
+            if nsteps > 0 && (is_async || had_prev_steps) && o.loads.is_some() {
                 o.bond_valid = true;
             }
             // heat
@@ -3781,5 +3785,57 @@ impl Dom {
         }
         self.helper.recycle_reply(r);
         Ok(())
+    }
+}
+
+/// Combines a mount's world angular velocity `wb` with a rotor's spin speed `omega` about `axis`.
+///
+/// A Chrono shaft turns in the inertial frame (its speed already includes the mount's rotation
+/// about the shaft axis), so the mount component along `axis` is subtracted before adding
+/// `sense * omega`. A prescribed speed is relative to the mount frame.
+#[inline]
+fn rotor_world_omega(wb: V3, axis: V3, sense: f64, omega: f64, has_shaft: bool) -> V3 {
+    let w = if has_shaft { sub(wb, scale(axis, dot(wb, axis))) } else { wb };
+    add(w, scale(axis, sense * omega))
+}
+
+impl super::CfdRt {
+    /// Returns signed `(e_struct, e_fluid, e_scale, e_lag)` [J] across all fluid-structure
+    /// force/velocity coupling ports over the last exchange step `dt` [s] (Sadjina et al. 2017,
+    /// *Engineering with Computers* 33:607):
+    ///
+    /// - `P_struct = F_ext · v_mid + T_ext · w_mid` (mechanical power delivered to Chrono)
+    /// - `P_fluid  = F_now · v_lbm + T_now · w_lbm` (mechanical power extracted from LBM)
+    /// - `e_struct = Σ P_struct · dt`, `e_fluid = Σ P_fluid · dt`
+    /// - `e_scale  = Σ 0.5 · (|P_struct| + |P_fluid|) · dt`
+    /// - `e_lag    = Σ |P_struct − P_fluid| · dt`
+    pub fn power_bond_energies(&self, dt: f64) -> (f64, f64, f64, f64) {
+        if !(dt > 0.0 && dt.is_finite()) {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let mut e_struct = 0.0_f64;
+        let mut e_fluid = 0.0_f64;
+        let mut e_scale = 0.0_f64;
+        let mut e_lag = 0.0_f64;
+        for d in &self.domains {
+            for o in &d.objs {
+                if !o.apply || !o.bond_valid {
+                    continue;
+                }
+                let v_mid = scale(add(o.bond_v_prev, o.v), 0.5);
+                let w_mid = scale(add(o.bond_w_prev, o.w), 0.5);
+                let p_struct = dot(o.bond_f_ext, v_mid) + dot(o.bond_tq_ext, w_mid);
+                let p_fluid = dot(o.f, o.bond_v_lbm) + dot(o.tq, o.bond_w_lbm);
+                if p_struct.is_finite() && p_fluid.is_finite() {
+                    let de_s = p_struct * dt;
+                    let de_f = p_fluid * dt;
+                    e_struct += de_s;
+                    e_fluid += de_f;
+                    e_scale += 0.5 * (de_s.abs() + de_f.abs());
+                    e_lag += (de_s - de_f).abs();
+                }
+            }
+        }
+        (e_struct, e_fluid, e_scale, e_lag)
     }
 }

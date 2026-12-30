@@ -14,7 +14,7 @@
 //!   temperatures and heat loads come from boundary-condition components.
 
 mod bcs;
-mod connectors;
+pub mod connectors;
 mod detect;
 mod fe;
 mod live;
@@ -367,6 +367,113 @@ pub enum Visual {
         name: String,
         viz: Arc<crate::valvetrain::viz::Viz>,
     },
+    /// Shaded 3D solid gear mesh rigidly attached to body `body` (vertices already in body local frame).
+    GearMesh {
+        body: i32,
+        comp: u32,
+        surf: Arc<TriSurf>,
+        color: [u8; 3],
+        name: String,
+    },
+}
+
+/// Orbital motion and carrier-relative spin for a planetary planet gear 3D preview mesh.
+///
+/// Governing kinematics (Willis carrier frame, SI units [m], [rad]):
+/// - Planet center orbits at $\alpha = \theta_0 + \theta_c$:
+///   $\mathbf{p}_{\text{local}} = \mathbf{c} + R_{\text{orbit}}(\cos\alpha\,\hat{\mathbf{u}} + \sin\alpha\,\hat{\mathbf{v}})$
+/// - Total planet spin about $\hat{\mathbf{w}}$:
+///   $\theta_{\text{planet}} = \theta_c + k_{\text{rel}}(\theta_s - \theta_c)$
+///   with $k_{\text{rel}} = -z_{\text{sun}} / z_{\text{planet}}$ (exact external sun–planet rolling
+///   and rigid-body rotation when $\theta_s = \theta_c$).
+#[derive(Clone, Debug)]
+pub struct GearOrbitDrive {
+    pub carrier_shaft: i32,
+    pub sun_shaft: i32,
+    pub orbit_center: [f64; 3],
+    pub orbit_u: [f64; 3],
+    pub orbit_v: [f64; 3],
+    pub orbit_w: [f64; 3],
+    pub orbit_radius: f64,
+    pub theta0: f64,
+    pub spin_ratio_rel_carrier: f64,
+}
+
+/// Pose driver for an animated 3D solid gear preview (`Visual::GearMesh`) driven by Chrono
+/// shafts and optionally mounted in a rigid housing body frame.
+#[derive(Clone, Debug)]
+pub struct GearPreviewDrive {
+    /// Parent Chrono housing body (`-1` = world frame).
+    pub housing_body: i32,
+    /// Base center position in parent/world frame [m].
+    pub base_pos: [f64; 3],
+    /// Base orientation quaternion `[w, x, y, z]` mapping local gear Z onto shaft axis.
+    pub base_rot: [f64; 4],
+    /// Shaft id driving local-Z spin (`-1` = static).
+    pub spin_shaft: i32,
+    /// Spin scale (`+1.0` or `-1.0`).
+    pub spin_scale: f64,
+    /// Optional planetary carrier orbit + relative self-spin.
+    pub orbit: Option<GearOrbitDrive>,
+}
+
+impl GearPreviewDrive {
+    /// Evaluates the world pose `[x, y, z, qw, qx, qy, qz]` from the current simulation state.
+    pub fn pose(&self, bodies: &[[f64; 7]], sim: &mut Sim) -> [f64; 7] {
+        let (pos_loc, th) = if let Some(ref orb) = self.orbit {
+            let th_c = if orb.carrier_shaft >= 0 { sim.shaft_get(orb.carrier_shaft)[0] } else { 0.0 };
+            let th_s = if orb.sun_shaft >= 0 { sim.shaft_get(orb.sun_shaft)[0] } else { 0.0 };
+            let ang = orb.theta0 + th_c;
+            let (sa, ca) = ang.sin_cos();
+            let pos = [
+                orb.orbit_center[0] + orb.orbit_radius * (ca * orb.orbit_u[0] + sa * orb.orbit_v[0]),
+                orb.orbit_center[1] + orb.orbit_radius * (ca * orb.orbit_u[1] + sa * orb.orbit_v[1]),
+                orb.orbit_center[2] + orb.orbit_radius * (ca * orb.orbit_u[2] + sa * orb.orbit_v[2]),
+            ];
+            let th_total = th_c + orb.spin_ratio_rel_carrier * (th_s - th_c);
+            (pos, th_total)
+        } else {
+            let th = if self.spin_shaft >= 0 {
+                sim.shaft_get(self.spin_shaft)[0] * self.spin_scale
+            } else {
+                0.0
+            };
+            (self.base_pos, th)
+        };
+        self.compose_with_housing(bodies, pos_loc, th)
+    }
+
+    /// Evaluates the rest pose `[x, y, z, qw, qx, qy, qz]` at zero shaft angles (`t = 0` / modal).
+    pub fn rest_pose(&self, bodies: &[[f64; 7]]) -> [f64; 7] {
+        let pos_loc = if let Some(ref orb) = self.orbit {
+            let (sa, ca) = orb.theta0.sin_cos();
+            [
+                orb.orbit_center[0] + orb.orbit_radius * (ca * orb.orbit_u[0] + sa * orb.orbit_v[0]),
+                orb.orbit_center[1] + orb.orbit_radius * (ca * orb.orbit_u[1] + sa * orb.orbit_v[1]),
+                orb.orbit_center[2] + orb.orbit_radius * (ca * orb.orbit_u[2] + sa * orb.orbit_v[2]),
+            ]
+        } else {
+            self.base_pos
+        };
+        self.compose_with_housing(bodies, pos_loc, 0.0)
+    }
+
+    fn compose_with_housing(&self, bodies: &[[f64; 7]], pos_loc: [f64; 3], spin_rad: f64) -> [f64; 7] {
+        let (hs, hc) = (0.5 * spin_rad).sin_cos();
+        let q_spin = [hc, 0.0, 0.0, hs];
+        let q_loc = qmul(self.base_rot, q_spin);
+        if self.housing_body >= 0
+            && let Some(hb) = bodies.get(self.housing_body as usize)
+        {
+            let hp = [hb[0], hb[1], hb[2]];
+            let hq = [hb[3], hb[4], hb[5], hb[6]];
+            let wp = add(hp, qrot(hq, pos_loc));
+            let wq = qmul(hq, q_loc);
+            [wp[0], wp[1], wp[2], wq[0], wq[1], wq[2], wq[3]]
+        } else {
+            [pos_loc[0], pos_loc[1], pos_loc[2], q_loc[0], q_loc[1], q_loc[2], q_loc[3]]
+        }
+    }
 }
 
 /// Captured `t = 0` state of pure-Rust domains that support fast in-place restore alongside
@@ -417,6 +524,8 @@ pub struct Built {
     /// live wear/aging backlash deltas [m] registered by gear/gearbox/planetary/elastic_gear
     /// (`(chrono_item_id, delta_m_atomic)`)
     pub gear_backlash_handles: HashMap<String, (i32, Arc<std::sync::atomic::AtomicU64>)>,
+    /// virtual pose drivers for animated 3D solid gear previews (`Visual::GearMesh`)
+    pub gear_preview_drives: Vec<GearPreviewDrive>,
     /// mechanical loss / thermal-fade coupling entries wired to lumped thermal nodes
     pub(crate) mech_heat: Vec<MechHeatEntry>,
     /// live moving Goldak / Gaussian welding heat sources coupled to Chrono multiphysics FE parts
@@ -828,6 +937,10 @@ pub struct Ctx {
     pub(crate) bearing_clearance_handles: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
     /// live wear/aging backlash deltas [m] registered by gears during assembly
     pub(crate) gear_backlash_handles: HashMap<String, (i32, Arc<std::sync::atomic::AtomicU64>)>,
+    /// virtual pose drivers for animated 3D solid gear previews emitted during connector assembly
+    pub(crate) gear_preview_drives: Vec<GearPreviewDrive>,
+    /// running axial offset [m] separating standalone 0D shaft gear previews along world +Z
+    pub(crate) gear_preview_cursor_z: f64,
     /// mechanical loss / thermal-fade entries collected during connector assembly
     pub(crate) mech_heat: Vec<MechHeatEntry>,
     reaction_shafts: HashMap<(i32, [i64; 3]), i32>,

@@ -49,6 +49,7 @@ pub enum CompFamily {
     Topopt,
     Electrochem,
     Mhd,
+    Rf,
     Soft,
     Am,
 }
@@ -87,6 +88,7 @@ impl CompFamily {
             CompFamily::Topopt => "topopt",
             CompFamily::Electrochem => "electrochem",
             CompFamily::Mhd => "mhd",
+            CompFamily::Rf => "rf",
             CompFamily::Soft => "soft",
             CompFamily::Am => "am",
         }
@@ -111,6 +113,17 @@ impl CompFamily {
         }
         if kind == "th_point_kinetics" || kind.starts_with("mhd_") {
             return CompFamily::Mhd;
+        }
+        if matches!(
+            kind,
+            "rf_cavity_3d"
+                | "rf_fdtd_3d"
+                | "rf_em_2d"
+                | "rf_antenna"
+                | "rf_tline"
+                | "rf_microwave_heating"
+        ) {
+            return CompFamily::Rf;
         }
         if kind.starts_with("th_")
             || matches!(kind, "temperature_bc" | "heat_flux_bc" | "convection_bc" | "radiation_bc" | "heat_source")

@@ -30,7 +30,7 @@ pub const FAMILIES: &[(&str, &[Unit])] = &[
     ("area", &[u("m²", 1.0), u("mm²", 1e-6), u("cm²", 1e-4), u("in²", 6.4516e-4)]),
     ("volume", &[u("m³", 1.0), u("L", 1e-3), u("cm³", 1e-6), u("mm³", 1e-9), u("in³", 1.6387064e-5)]),
     ("mass", &[u("kg", 1.0), u("g", 1e-3), u("t", 1e3), u("lb", 0.45359237)]),
-    ("time", &[u("s", 1.0), u("ms", 1e-3), u("µs", 1e-6), u("min", 60.0), u("h", 3600.0)]),
+    ("time", &[u("s", 1.0), u("ms", 1e-3), u("µs", 1e-6), u("ns", 1e-9), u("ps", 1e-12), u("min", 60.0), u("h", 3600.0)]),
     ("angle", &[u("rad", 1.0), u("deg", PI / 180.0), u("rev", 2.0 * PI)]),
     ("angular velocity", &[u("rad/s", 1.0), u("rpm", 2.0 * PI / 60.0), u("deg/s", PI / 180.0), u("rev/s", 2.0 * PI)]),
     ("angular acceleration", &[u("rad/s²", 1.0), u("deg/s²", PI / 180.0)]),
@@ -98,6 +98,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("degC", "°C"),
     ("ohm", "Ω"),
     ("kg*m^2", "kg·m²"),
+    ("KHz", "kHz"),
+    ("khz", "kHz"),
+    ("mhz", "MHz"),
+    ("ghz", "GHz"),
+    ("hz", "Hz"),
     ("N s/m", "N·s/m"),
 ];
 

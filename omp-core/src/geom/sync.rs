@@ -104,26 +104,27 @@ pub fn interface_domain_for_component(
     }
 }
 
+fn comp_str_param<'a>(comp: &'a Component, k: &str) -> &'a str {
+    if let Some(v) = comp.params.get(k) {
+        match v {
+            Value::Choice(s) | Value::Text(s) => return s.as_str(),
+            _ => {}
+        }
+    }
+    if let Some(def) = crate::library::def(&comp.kind)
+        && let Some(p) = def.params.iter().find(|p| p.key == k)
+    {
+        match &p.default {
+            Value::Choice(s) | Value::Text(s) => return s.as_str(),
+            _ => {}
+        }
+    }
+    ""
+}
+
 /// Allowed [`GeomDim`]s for a component's bound geometry (mirroring property-editor binding rules),
 /// or `None` when `comp.kind` does not accept a geometry asset.
 pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
-    let str_param = |k: &str| -> &str {
-        if let Some(v) = comp.params.get(k) {
-            match v {
-                Value::Choice(s) | Value::Text(s) => return s.as_str(),
-                _ => {}
-            }
-        }
-        if let Some(def) = crate::library::def(&comp.kind)
-            && let Some(p) = def.params.iter().find(|p| p.key == k)
-        {
-            match &p.default {
-                Value::Choice(s) | Value::Text(s) => return s.as_str(),
-                _ => {}
-            }
-        }
-        ""
-    };
     match comp.kind.as_str() {
         "fe_line" => Some(&[GeomDim::D1]),
         "fe_shell" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" | "mag_domain_2d" | "mag_domain_axi" => {
@@ -132,15 +133,17 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
         "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" | "body" | "floor"
         | "vehicle_terrain" | "cfd_rotor" | "mag_domain_3d" => Some(&[GeomDim::D3]),
         "ac_domain" => {
-            if str_param("adim") == "3D" {
+            if comp_str_param(comp, "adim") == "3D" {
                 Some(&[GeomDim::D3])
             } else {
                 Some(&[GeomDim::D2])
             }
         }
-        "ac_obstacle" | "ac_block" | "cfd_body" | "cfd_liquid" | "cfd_particles" => Some(&[GeomDim::D3, GeomDim::D2]),
-        "cfd_domain" => {
-            if str_param("dim").starts_with("2D") {
+        "ac_obstacle" | "ac_block" | "cfd_body" | "cfd_liquid" | "cfd_particles" | "sph_liquid" | "sph_body" => {
+            Some(&[GeomDim::D3, GeomDim::D2])
+        }
+        "cfd_domain" | "sph_domain" => {
+            if comp_str_param(comp, "dim").starts_with("2D") {
                 Some(&[GeomDim::D2])
             } else {
                 Some(&[GeomDim::D3])
@@ -148,6 +151,30 @@ pub fn allowed_geom_dims(comp: &Component) -> Option<&'static [GeomDim]> {
         }
         "cfd_inlet" => Some(&[GeomDim::D2, GeomDim::D1]),
         _ => None,
+    }
+}
+
+/// Returns `true` when `comp` accepts a geometry asset of dimension `dim` under its current mode
+/// parameters (`dim`, `adim`, `region`, `source`, `wall_mode`, `shape`, `geom_src`, `mass_mode`,
+/// `type`). Non-geometry kinds (such as `cfd_wall`, `cfd_outlet`, `ac_baffle`, `ac_level`) always
+/// return `false`.
+pub fn comp_accepts_geom_dim(comp: &Component, dim: GeomDim) -> bool {
+    let Some(allowed) = allowed_geom_dims(comp) else {
+        return false;
+    };
+    if !allowed.contains(&dim) {
+        return false;
+    }
+    match comp.kind.as_str() {
+        "gas_rocket_nozzle" => comp_str_param(comp, "geom_src") == "2D geometry (profile 'wall')",
+        "pde_field_2d" | "fvm_flow_2d" => comp_str_param(comp, "shape") == "Geometry",
+        "body" => comp_str_param(comp, "mass_mode") != "Point mass",
+        "vehicle_terrain" => comp_str_param(comp, "type") == "Rigid mesh (OBJ)",
+        "ac_domain" => comp_str_param(comp, "region") == "Bounded (cavity)",
+        "cfd_body" | "cfd_liquid" | "sph_liquid" | "sph_body" => comp_str_param(comp, "source") == "Geometry asset",
+        "cfd_particles" => comp_str_param(comp, "region") == "Geometry asset",
+        "sph_domain" => comp_str_param(comp, "wall_mode") == "Geometry asset",
+        _ => true,
     }
 }
 

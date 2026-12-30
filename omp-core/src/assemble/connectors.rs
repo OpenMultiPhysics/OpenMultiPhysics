@@ -3,8 +3,8 @@
 
 use super::bcs::boundary_condition;
 use super::{
-    AnalysisReq, Anchor, ArrowMeta, ArrowSrc, Ctx, Extent, LinkStyle, NodeSet, P, Probe, Ref, Target, Visual,
-    dot3, parse_points, qrot,
+    AnalysisReq, Anchor, ArrowMeta, ArrowSrc, Ctx, Extent, GearOrbitDrive, GearPreviewDrive, LinkStyle, NodeSet, P,
+    Probe, Ref, Target, Visual, dot3, parse_points, qrot,
 };
 use crate::chrono::{FrameRef, Sim};
 use crate::library;
@@ -20,12 +20,33 @@ pub(crate) mod params {
     use crate::model::FnSpec;
 
     const PTS_HELP: &str = "Points the curve passes through, absolute coordinates 'x y z; x y z; …' (a cubic B-spline). The curve is attached to part B.";
-    const TOOTH_HELP: &str = "number of teeth; give the tooth counts of both gears (0 = not given: the radii / ratio are used as entered); the common module m = 2·r/z then fixes the geometry";
+    const TOOTH_HELP: &str = "Number of teeth; together with normal module m_n and helix angle β fixes reference pitch radius r = z·m_n/(2·cos β) and exact transmission ratio.";
     const SHAFT_AXIS_HELP: &str = "direction of both parallel shafts, in the frame of body A at the start; body B takes the same direction in space";
-    const MODULE_HELP: &str = "Normal module [mm] (0 = infer from pitch radius or default 3 mm).";
-    const HELIX_HELP: &str = "Helix angle [deg] (0 = spur gear; non-zero = helical gear).";
-    const FACE_WIDTH_HELP: &str = "Common working face width [mm] (0 = infer 10·m_n or default 25 mm).";
+    const MODULE_HELP: &str = "Normal module m_n [mm] (pitch diameter d = z·m_n / cos β).";
+    const HELIX_HELP: &str = "Helix / spiral angle β [deg] (0 = spur / straight; non-zero = helical / herringbone / spiral).";
+    const FACE_WIDTH_HELP: &str = "Common working face width b [mm].";
+    const MICROGEOM_HELP: &str = "Enable flank microgeometry modifications (tip/root relief, profile/lead crowning, end relief, helix slope, misalignment, and tooth chamfers).";
     const TVM_POST_HELP: &str = "Include time-varying mesh stiffness modulation in NVH post-analysis.";
+    const GEAR_SIZING_RADII: &[&str] = &["Module & teeth", "Pitch radii"];
+    const GEAR_SIZING_RATIO: &[&str] = &["Module & teeth", "Ratio"];
+    const GEAR_SIZING_PLANETARY: &[&str] = &["Module & teeth", "Ordinary ratio t0"];
+    const GEAR_SIZING_RACK: &[&str] = &["Module & teeth", "Pitch radius"];
+    const GEAR_TOOTH_FORMS_3D: &[&str] = &["Spur", "Helical", "Herringbone", "Bevel"];
+    const GEAR_TOOTH_FORMS_CYL: &[&str] = &["Spur", "Helical", "Herringbone"];
+    const GEAR_ANGLED_FORMS_3D: &[&str] = &["Helical", "Herringbone", "Bevel"];
+    const GEAR_ANGLED_FORMS_CYL: &[&str] = &["Helical", "Herringbone"];
+    const GEAR_MESH_MODES: &[&str] = &[
+        "Kinematic (rigid)",
+        "Compliant (elastic teeth)",
+        "Time-varying mesh (TVMS + microgeometry)",
+    ];
+    const GEAR_COMPLIANT_MODES: &[&str] = &[
+        "Compliant (elastic teeth)",
+        "Time-varying mesh (TVMS + microgeometry)",
+    ];
+    const GEAR_STIFF_MODES: &[&str] = &["From geometry & material", "Manual"];
+    const GEAR_PREVIEW_MODES: &[&str] = &["Auto (when no 3D parts)", "Always", "Off"];
+    const GEAR_PREVIEW_HELP: &str = "3D solid gear preview for 0D drivetrain gears: Auto shows the preview only when the model has no explicit 3D parts/housings (preventing 0D gears from protruding out of 3D assemblies); Always forces the preview on; Off hides it.";
 
     crate::define_params! {
         #[allow(dead_code)]
@@ -290,15 +311,86 @@ pub(crate) mod params {
     }
 
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct Gear3dParams {
-            ra: num("Primitive radius A", "Main", "m", 0.1),
-            rb: num("Primitive radius B", "Main", "m", 0.2),
-            teeth_a: int("Teeth A", "Main", 0).help(TOOTH_HELP),
-            teeth_b: int("Teeth B", "Main", 0).help(TOOTH_HELP),
-            epicyclic: boolean("Internal (epicyclic) gear", "Main", false),
+            sizing: choice("Sizing", "Main", GEAR_SIZING_RADII, "Module & teeth"),
+            tooth_form: choice("Tooth form", "Main", GEAR_TOOTH_FORMS_3D, "Spur"),
+            epicyclic: boolean("Internal (ring) gear", "Main", false)
+                .when("tooth_form", GEAR_TOOTH_FORMS_CYL),
+            module_mm: num("Normal module m_n", "Main", "mm", 5.0)
+                .when("sizing", &["Module & teeth"])
+                .help(MODULE_HELP),
+            teeth_a: int("Teeth A (pinion)", "Main", 20)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            teeth_b: int("Teeth B (wheel)", "Main", 40)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            ra: num("Pitch radius A", "Main", "m", 0.1)
+                .when("sizing", &["Pitch radii"]),
+            rb: num("Pitch radius B", "Main", "m", 0.2)
+                .when("sizing", &["Pitch radii"]),
+            alpha: num("Normal pressure angle α_n", "Main", "deg", 20.0),
+            beta: num("Helix / spiral angle β", "Main", "deg", 0.0)
+                .when("tooth_form", GEAR_ANGLED_FORMS_3D)
+                .help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Main", "mm", 25.0).help(FACE_WIDTH_HELP),
+            profile_shift_a: num("Profile shift A (x1)", "Main", "-", 0.0),
+            profile_shift_b: num("Profile shift B (x2)", "Main", "-", 0.0),
+            ha_star: num("Addendum factor h_a*", "Main", "-", 1.0),
+            hf_star: num("Dedendum factor h_f*", "Main", "-", 1.25),
+            rho_fp_star: num("Root fillet factor ρ_fp*", "Main", "-", 0.38),
+            backlash_mm: num("Backlash j_t", "Main", "mm", 0.0),
             axis: vec3("Shaft axis (body A frame)", "Main", "-", [0.0, 0.0, 1.0]).help(SHAFT_AXIS_HELP),
-            alpha: num("Pressure angle", "Main", "deg", 20.0),
-            beta: num("Helix angle", "Main", "deg", 0.0),
+            axis_b: vec3("Shaft axis B (body B frame)", "Main", "-", [1.0, 0.0, 0.0])
+                .when("tooth_form", &["Bevel"])
+                .help("Direction of shaft B in body B's local frame for intersecting bevel gears."),
+            microgeometry: boolean("Specify flank microgeometry", "Microgeometry", false).help(MICROGEOM_HELP),
+            tip_relief_um: num("Pinion tip relief C_a1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_b_um: num("Wheel tip relief C_a2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_len_frac: num("Tip relief length fraction", "Microgeometry", "-", 0.25)
+                .when("microgeometry", &["true"]),
+            tip_relief_exp: num("Tip relief exponent", "Microgeometry", "-", 1.5)
+                .when("microgeometry", &["true"]),
+            root_relief_um: num("Pinion root relief C_f1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            root_relief_b_um: num("Wheel root relief C_f2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            profile_crowning_um: num("Profile crowning C_α", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            lead_crowning_um: num("Lead crowning C_β", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            end_relief_um: num("End relief C_end", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            helix_slope_um: num("Helix slope mod C_Hβ", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            misalignment_mrad: num("Mesh misalignment γ", "Microgeometry", "mrad", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_chamfer_mm: num("Tip chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            edge_chamfer_mm: num("Face edge chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            mesh_mode: choice("Mesh compliance", "Mesh Contact", GEAR_MESH_MODES, "Kinematic (rigid)"),
+            stiffness_mode: choice("Stiffness source", "Mesh Contact", GEAR_STIFF_MODES, "From geometry & material")
+                .when("mesh_mode", GEAR_COMPLIANT_MODES),
+            k: num("Normal mesh stiffness k", "Mesh Contact", "N/m", 1e8)
+                .when("mesh_mode", GEAR_COMPLIANT_MODES)
+                .when("stiffness_mode", &["Manual"]),
+            c: num("Normal mesh damping c", "Mesh Contact", "N·s/m", 1e3)
+                .when("mesh_mode", GEAR_COMPLIANT_MODES),
+            young_gpa: num("Gear Young's modulus E", "Mesh Contact", "GPa", 206.0)
+                .when("mesh_mode", GEAR_COMPLIANT_MODES)
+                .when("stiffness_mode", &["From geometry & material"]),
+            poisson: num("Gear Poisson ratio ν", "Mesh Contact", "-", 0.30)
+                .when("mesh_mode", GEAR_COMPLIANT_MODES)
+                .when("stiffness_mode", &["From geometry & material"]),
+            ref_torque_nm: num("Reference pinion torque", "Mesh Contact", "N·m", 100.0)
+                .when("mesh_mode", &["Time-varying mesh (TVMS + microgeometry)"]),
+            show_3d_gears: boolean("Show 3D solid gears", "Visualization", true),
+            bore_ratio: num("Bore radius ratio", "Visualization", "-", 0.25)
+                .when("show_3d_gears", &["true"]),
             shafts: choice("Shafts through", "Placement", &["Body origins", "Absolute points"], "Body origins"),
             pos_a: vec3("Point on shaft A (absolute)", "Placement", "m", [0.0; 3])
                 .when("shafts", &["Absolute points"]),
@@ -318,15 +410,60 @@ pub(crate) mod params {
     }
 
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct RackPinionParams {
-            radius: num("Pinion radius", "Main", "m", 0.05),
-            alpha: num("Pressure angle", "Main", "deg", 20.0),
-            pinion_pos: vec3("Pinion center (absolute)", "Main", "m", [0.0; 3])
+            sizing: choice("Sizing", "Main", GEAR_SIZING_RACK, "Module & teeth"),
+            module_mm: num("Normal module m_n", "Main", "mm", 5.0)
+                .when("sizing", &["Module & teeth"])
+                .help(MODULE_HELP),
+            teeth_a: int("Pinion teeth", "Main", 20)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            radius: num("Pinion pitch radius", "Main", "m", 0.05)
+                .when("sizing", &["Pitch radius"]),
+            alpha: num("Normal pressure angle α_n", "Main", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Main", "deg", 0.0).help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Main", "mm", 25.0).help(FACE_WIDTH_HELP),
+            rack_length: num("Rack length", "Main", "m", 0.4),
+            profile_shift_a: num("Pinion profile shift x1", "Main", "-", 0.0),
+            ha_star: num("Addendum factor h_a*", "Main", "-", 1.0),
+            hf_star: num("Dedendum factor h_f*", "Main", "-", 1.25),
+            rho_fp_star: num("Root fillet factor ρ_fp*", "Main", "-", 0.38),
+            backlash_mm: num("Backlash j_t", "Main", "mm", 0.0),
+            show_3d_gears: boolean("Show 3D solid gears", "Visualization", true),
+            pinion_pos: vec3("Pinion center (absolute)", "Placement", "m", [0.0; 3])
                 .help("Center of the pinion pitch circle in absolute world coordinates [m]."),
-            pinion_axis: vec3("Pinion axis (absolute)", "Main", "-", [0.0, 0.0, 1.0])
+            pinion_axis: vec3("Pinion axis (absolute)", "Placement", "-", [0.0, 0.0, 1.0])
                 .help("Pinion rotation axis direction [-] in absolute world coordinates (normalized automatically)."),
-            rack_dir: vec3("Rack direction (absolute)", "Main", "-", [1.0, 0.0, 0.0])
+            rack_dir: vec3("Rack direction (absolute)", "Placement", "-", [1.0, 0.0, 0.0])
                 .help("Rack translation direction [-] in absolute world coordinates (normalized automatically; perpendicular to the pinion axis)."),
+            microgeometry: boolean("Specify flank microgeometry", "Microgeometry", false).help(MICROGEOM_HELP),
+            tip_relief_um: num("Pinion tip relief C_a1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_b_um: num("Rack tip relief C_a2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_len_frac: num("Tip relief length fraction", "Microgeometry", "-", 0.25)
+                .when("microgeometry", &["true"]),
+            tip_relief_exp: num("Tip relief exponent", "Microgeometry", "-", 1.5)
+                .when("microgeometry", &["true"]),
+            root_relief_um: num("Pinion root relief C_f1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            root_relief_b_um: num("Rack root relief C_f2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            profile_crowning_um: num("Profile crowning C_α", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            lead_crowning_um: num("Lead crowning C_β", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            end_relief_um: num("End relief C_end", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            helix_slope_um: num("Helix slope mod C_Hβ", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            misalignment_mrad: num("Mesh misalignment γ", "Microgeometry", "mrad", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_chamfer_mm: num("Tip chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            edge_chamfer_mm: num("Face edge chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
         }
     }
 
@@ -375,12 +512,33 @@ pub(crate) mod params {
         #[allow(dead_code)]
         pub struct GearboxParams {
             gearbox_type("type"): choice("Type", "Main", &["Parallel shafts", "Angled (bevel)"], "Parallel shafts"),
+            sizing: choice("Sizing", "Main", GEAR_SIZING_RATIO, "Module & teeth"),
+            tooth_form: choice("Tooth form", "Main", GEAR_TOOTH_FORMS_CYL, "Spur"),
+            internal: boolean("Internal (ring) gear", "Main", false)
+                .when("sizing", &["Module & teeth"]),
+            teeth_in: int("Teeth input", "Main", 20)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            teeth_out: int("Teeth output", "Main", 40)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            module_mm: num("Normal module m_n", "Main", "mm", 3.0)
+                .when("sizing", &["Module & teeth"])
+                .help(MODULE_HELP),
             ratio: num("Transmission ratio", "Main", "-", 0.5)
+                .when("sizing", &["Ratio"])
                 .help("speed ratio ω_out / ω_in; negative when the output turns against the input (external gear pair)"),
-            teeth_in: int("Teeth input", "Main", 0)
-                .help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
-            teeth_out: int("Teeth output", "Main", 0)
-                .help("number of teeth of the output gear (see Teeth input)"),
+            pressure_angle_deg: num("Normal pressure angle α_n", "Main", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Main", "deg", 0.0)
+                .when("tooth_form", GEAR_ANGLED_FORMS_CYL)
+                .help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Main", "mm", 25.0).help(FACE_WIDTH_HELP),
+            profile_shift_a: num("Profile shift input (x1)", "Main", "-", 0.0),
+            profile_shift_b: num("Profile shift output (x2)", "Main", "-", 0.0),
+            ha_star: num("Addendum factor h_a*", "Main", "-", 1.0),
+            hf_star: num("Dedendum factor h_f*", "Main", "-", 1.25),
+            rho_fp_star: num("Root fillet factor ρ_fp*", "Main", "-", 0.38),
+            backlash_mm: num("Backlash j_t", "Main", "mm", 0.0),
             dir: vec3("Shaft direction (housing frame)", "Main", "-", [0.0, 0.0, 1.0])
                 .when("type", &["Parallel shafts"]),
             dir1: vec3("Input direction (housing frame)", "Main", "-", [1.0, 0.0, 0.0])
@@ -391,12 +549,36 @@ pub(crate) mod params {
                 .help("Direction vector [-] of the output shaft in the housing body frame (normalized automatically; used by angled / bevel gearboxes)."),
             eta: num("Mesh efficiency η", "Losses", "-", 1.0)
                 .help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gearbox. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
-            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
-            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            show_3d_preview: choice("3D gear preview", "Visualization", GEAR_PREVIEW_MODES, "Auto (when no 3D parts)")
+                .help(GEAR_PREVIEW_HELP),
             time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false).help(TVM_POST_HELP),
+            microgeometry: boolean("Specify flank microgeometry", "Microgeometry", false).help(MICROGEOM_HELP),
+            tip_relief_um: num("Pinion tip relief C_a1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_b_um: num("Wheel tip relief C_a2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_len_frac: num("Tip relief length fraction", "Microgeometry", "-", 0.25)
+                .when("microgeometry", &["true"]),
+            tip_relief_exp: num("Tip relief exponent", "Microgeometry", "-", 1.5)
+                .when("microgeometry", &["true"]),
+            root_relief_um: num("Pinion root relief C_f1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            root_relief_b_um: num("Wheel root relief C_f2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            profile_crowning_um: num("Profile crowning C_α", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            lead_crowning_um: num("Lead crowning C_β", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            end_relief_um: num("End relief C_end", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            helix_slope_um: num("Helix slope mod C_Hβ", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            misalignment_mrad: num("Mesh misalignment γ", "Microgeometry", "mrad", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_chamfer_mm: num("Tip chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            edge_chamfer_mm: num("Face edge chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
         }
     }
 
@@ -409,21 +591,75 @@ pub(crate) mod params {
     }
 
     crate::define_params! {
+        #[allow(dead_code)]
         pub struct ElasticGearParams {
-            ra: num("Primitive radius A", "Main", "m", 0.05),
-            rb: num("Primitive radius B", "Main", "m", 0.1),
-            teeth_a: int("Teeth A", "Main", 0).help(TOOTH_HELP),
-            teeth_b: int("Teeth B", "Main", 0).help(TOOTH_HELP),
-            internal: boolean("Internal gear", "Main", false),
-            k: num("Teeth stiffness", "Main", "N/m", 1e8),
-            c: num("Teeth damping", "Main", "N·s/m", 1e3),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
-            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
-            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
-            time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false)
+            sizing: choice("Sizing", "Main", GEAR_SIZING_RADII, "Module & teeth"),
+            tooth_form: choice("Tooth form", "Main", GEAR_TOOTH_FORMS_CYL, "Spur"),
+            internal: boolean("Internal (ring) gear", "Main", false),
+            module_mm: num("Normal module m_n", "Main", "mm", 5.0)
+                .when("sizing", &["Module & teeth"])
+                .help(MODULE_HELP),
+            teeth_a: int("Teeth A (pinion)", "Main", 20)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            teeth_b: int("Teeth B (wheel)", "Main", 40)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            ra: num("Pitch radius A", "Main", "m", 0.05)
+                .when("sizing", &["Pitch radii"]),
+            rb: num("Pitch radius B", "Main", "m", 0.1)
+                .when("sizing", &["Pitch radii"]),
+            pressure_angle_deg: num("Normal pressure angle α_n", "Main", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Main", "deg", 0.0)
+                .when("tooth_form", GEAR_ANGLED_FORMS_CYL)
+                .help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Main", "mm", 25.0).help(FACE_WIDTH_HELP),
+            profile_shift_a: num("Profile shift A (x1)", "Main", "-", 0.0),
+            profile_shift_b: num("Profile shift B (x2)", "Main", "-", 0.0),
+            ha_star: num("Addendum factor h_a*", "Main", "-", 1.0),
+            hf_star: num("Dedendum factor h_f*", "Main", "-", 1.25),
+            rho_fp_star: num("Root fillet factor ρ_fp*", "Main", "-", 0.38),
+            backlash_mm: num("Backlash j_t", "Main", "mm", 0.0),
+            stiffness_mode: choice("Stiffness source", "Compliance", GEAR_STIFF_MODES, "Manual"),
+            k: num("Teeth stiffness k", "Compliance", "N/m", 1e8)
+                .when("stiffness_mode", &["Manual"]),
+            c: num("Teeth damping c", "Compliance", "N·s/m", 1e3),
+            young_gpa: num("Gear Young's modulus E", "Compliance", "GPa", 206.0)
+                .when("stiffness_mode", &["From geometry & material"]),
+            poisson: num("Gear Poisson ratio ν", "Compliance", "-", 0.30)
+                .when("stiffness_mode", &["From geometry & material"]),
+            ref_torque_nm: num("Reference pinion torque", "Compliance", "N·m", 100.0),
+            time_varying_mesh: boolean("Time-varying mesh stiffness", "Compliance", false)
                 .help("Modulate elastic_gear mesh stiffness k_m(θ) and static transmission error e(θ) at tooth-pass harmonics."),
+            show_3d_preview: choice("3D gear preview", "Visualization", GEAR_PREVIEW_MODES, "Auto (when no 3D parts)")
+                .help(GEAR_PREVIEW_HELP),
+            microgeometry: boolean("Specify flank microgeometry", "Microgeometry", false).help(MICROGEOM_HELP),
+            tip_relief_um: num("Pinion tip relief C_a1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_b_um: num("Wheel tip relief C_a2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_len_frac: num("Tip relief length fraction", "Microgeometry", "-", 0.25)
+                .when("microgeometry", &["true"]),
+            tip_relief_exp: num("Tip relief exponent", "Microgeometry", "-", 1.5)
+                .when("microgeometry", &["true"]),
+            root_relief_um: num("Pinion root relief C_f1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            root_relief_b_um: num("Wheel root relief C_f2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            profile_crowning_um: num("Profile crowning C_α", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            lead_crowning_um: num("Lead crowning C_β", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            end_relief_um: num("End relief C_end", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            helix_slope_um: num("Helix slope mod C_Hβ", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            misalignment_mrad: num("Mesh misalignment γ", "Microgeometry", "mrad", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_chamfer_mm: num("Tip chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            edge_chamfer_mm: num("Face edge chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
         }
     }
 
@@ -447,20 +683,65 @@ pub(crate) mod params {
     crate::define_params! {
         #[allow(dead_code)]
         pub struct GearParams {
+            sizing: choice("Sizing", "Main", GEAR_SIZING_RATIO, "Module & teeth"),
+            tooth_form: choice("Tooth form", "Main", GEAR_TOOTH_FORMS_CYL, "Spur"),
+            internal: boolean("Internal (ring) gear", "Main", false)
+                .when("sizing", &["Module & teeth"]),
+            teeth_in: int("Teeth input", "Main", 20)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            teeth_out: int("Teeth output", "Main", 40)
+                .when("sizing", &["Module & teeth"])
+                .help(TOOTH_HELP),
+            module_mm: num("Normal module m_n", "Main", "mm", 3.0)
+                .when("sizing", &["Module & teeth"])
+                .help(MODULE_HELP),
             ratio: num("Transmission ratio", "Main", "-", -0.5)
+                .when("sizing", &["Ratio"])
                 .help("speed ratio ω_out / ω_in (the inverse of a reduction ratio i = ω_in / ω_out); negative for an external gear pair, so a 3.5:1 reduction of an external pair is −1/3.5"),
-            teeth_in: int("Teeth input", "Main", 0)
-                .help("number of teeth of the input gear; give both counts (0 = not given: the ratio is used as entered); then |ratio| = z_in / z_out and the sign of the ratio is kept"),
-            teeth_out: int("Teeth output", "Main", 0)
-                .help("number of teeth of the output gear (see Teeth input)"),
+            pressure_angle_deg: num("Normal pressure angle α_n", "Main", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Main", "deg", 0.0)
+                .when("tooth_form", GEAR_ANGLED_FORMS_CYL)
+                .help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Main", "mm", 25.0).help(FACE_WIDTH_HELP),
+            profile_shift_a: num("Profile shift input (x1)", "Main", "-", 0.0),
+            profile_shift_b: num("Profile shift output (x2)", "Main", "-", 0.0),
+            ha_star: num("Addendum factor h_a*", "Main", "-", 1.0),
+            hf_star: num("Dedendum factor h_f*", "Main", "-", 1.25),
+            rho_fp_star: num("Root fillet factor ρ_fp*", "Main", "-", 0.38),
+            backlash_mm: num("Backlash j_t", "Main", "mm", 0.0),
             eta: num("Mesh efficiency η", "Losses", "-", 1.0)
                 .help("Meshing efficiency η in (0, 1]; 1.0 = ideal lossless gear. When η < 1, mesh loss P_loss = (1 − η)·|T_in·ω_in| adds input drag torque and feeds heat into the optional 'heat' interface."),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
-            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
-            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            show_3d_preview: choice("3D gear preview", "Visualization", GEAR_PREVIEW_MODES, "Auto (when no 3D parts)")
+                .help(GEAR_PREVIEW_HELP),
             time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false).help(TVM_POST_HELP),
+            microgeometry: boolean("Specify flank microgeometry", "Microgeometry", false).help(MICROGEOM_HELP),
+            tip_relief_um: num("Pinion tip relief C_a1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_b_um: num("Wheel tip relief C_a2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_len_frac: num("Tip relief length fraction", "Microgeometry", "-", 0.25)
+                .when("microgeometry", &["true"]),
+            tip_relief_exp: num("Tip relief exponent", "Microgeometry", "-", 1.5)
+                .when("microgeometry", &["true"]),
+            root_relief_um: num("Pinion root relief C_f1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            root_relief_b_um: num("Wheel root relief C_f2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            profile_crowning_um: num("Profile crowning C_α", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            lead_crowning_um: num("Lead crowning C_β", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            end_relief_um: num("End relief C_end", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            helix_slope_um: num("Helix slope mod C_Hβ", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            misalignment_mrad: num("Mesh misalignment γ", "Microgeometry", "mrad", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_chamfer_mm: num("Tip chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            edge_chamfer_mm: num("Face edge chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
         }
     }
 
@@ -509,20 +790,67 @@ pub(crate) mod params {
     crate::define_params! {
         #[allow(dead_code)]
         pub struct PlanetaryParams {
+            sizing: choice("Sizing", "Main", GEAR_SIZING_PLANETARY, "Module & teeth"),
+            tooth_form: choice("Tooth form", "Main", GEAR_TOOTH_FORMS_CYL, "Spur"),
+            teeth_sun: int("Teeth sun", "Main", 24)
+                .when("sizing", &["Module & teeth"])
+                .help("Number of teeth of the sun gear (with z_ring fixes z_planet = (z_ring − z_sun)/2 and Willis ratio t0 = −z_ring / z_sun)."),
+            teeth_ring: int("Teeth ring", "Main", 60)
+                .when("sizing", &["Module & teeth"])
+                .help("Number of teeth of the internal ring gear."),
+            n_planets: int("Number of planets", "Main", 3)
+                .when("sizing", &["Module & teeth"])
+                .help("Number of equally spaced planet gears (assembly condition: (z_sun + z_ring) divisible by n_planets)."),
+            module_mm: num("Normal module m_n", "Main", "mm", 2.5)
+                .when("sizing", &["Module & teeth"])
+                .help(MODULE_HELP),
             t0: num("Ordinary ratio", "Main", "-", -2.5)
-                .help("Willis ordinary speed ratio t0 = ω_sun / ω_ring with the carrier held (ω_sun = (1 − t0)·ω_carrier + t0·ω_ring; −Z_ring / Z_sun for a standard internal-ring epicyclic set, must not equal 1; overridden when both tooth counts are nonzero)"),
-            teeth_sun: int("Teeth sun", "Main", 0)
-                .help("number of teeth of the sun gear; give both counts (0 = not given: t0 is used as entered); then t0 = −z_ring / z_sun"),
-            teeth_ring: int("Teeth ring", "Main", 0)
-                .help("number of teeth of the ring gear (see Teeth sun)"),
+                .when("sizing", &["Ordinary ratio t0"])
+                .help("Willis ordinary speed ratio t0 = ω_sun / ω_ring with the carrier held (ω_sun = (1 − t0)·ω_carrier + t0·ω_ring; −Z_ring / Z_sun for a standard internal-ring epicyclic set, must not equal 1)"),
+            pressure_angle_deg: num("Normal pressure angle α_n", "Main", "deg", 20.0),
+            helix_angle_deg: num("Helix angle β", "Main", "deg", 0.0)
+                .when("tooth_form", GEAR_ANGLED_FORMS_CYL)
+                .help(HELIX_HELP),
+            face_width_mm: num("Face width b", "Main", "mm", 22.0).help(FACE_WIDTH_HELP),
+            profile_shift_a: num("Sun profile shift (x_s)", "Main", "-", 0.0),
+            profile_shift_b: num("Planet profile shift (x_p)", "Main", "-", 0.0),
+            profile_shift_ring: num("Ring profile shift (x_r)", "Main", "-", 0.0),
+            ha_star: num("Addendum factor h_a*", "Main", "-", 1.0),
+            hf_star: num("Dedendum factor h_f*", "Main", "-", 1.25),
+            rho_fp_star: num("Root fillet factor ρ_fp*", "Main", "-", 0.38),
+            backlash_mm: num("Backlash j_t", "Main", "mm", 0.0),
             eta: num("Mesh efficiency η", "Losses", "-", 1.0)
                 .help("Carrier-frame rolling mesh efficiency η in (0, 1]; 1.0 = ideal lossless planetary set. When η < 1, internal mesh drag acts between sun and carrier and feeds loss power into the optional 'heat' interface."),
-            module_mm: num("Normal module m_n", "Geometry / NVH", "mm", 0.0).help(MODULE_HELP),
-            pressure_angle_deg: num("Pressure angle α_n", "Geometry / NVH", "deg", 20.0),
-            helix_angle_deg: num("Helix angle β", "Geometry / NVH", "deg", 0.0).help(HELIX_HELP),
-            face_width_mm: num("Face width b", "Geometry / NVH", "mm", 0.0).help(FACE_WIDTH_HELP),
-            tip_relief_um: num("Tip relief C_a", "Geometry / NVH", "µm", 0.0),
+            show_3d_preview: choice("3D gear preview", "Visualization", GEAR_PREVIEW_MODES, "Auto (when no 3D parts)")
+                .help(GEAR_PREVIEW_HELP),
             time_varying_mesh: boolean("Time-varying mesh stiffness", "Geometry / NVH", false).help(TVM_POST_HELP),
+            microgeometry: boolean("Specify flank microgeometry", "Microgeometry", false).help(MICROGEOM_HELP),
+            tip_relief_um: num("Sun tip relief C_a1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_b_um: num("Planet tip relief C_a2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_relief_len_frac: num("Tip relief length fraction", "Microgeometry", "-", 0.25)
+                .when("microgeometry", &["true"]),
+            tip_relief_exp: num("Tip relief exponent", "Microgeometry", "-", 1.5)
+                .when("microgeometry", &["true"]),
+            root_relief_um: num("Sun root relief C_f1", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            root_relief_b_um: num("Planet root relief C_f2", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            profile_crowning_um: num("Profile crowning C_α", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            lead_crowning_um: num("Lead crowning C_β", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            end_relief_um: num("End relief C_end", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            helix_slope_um: num("Helix slope mod C_Hβ", "Microgeometry", "µm", 0.0)
+                .when("microgeometry", &["true"]),
+            misalignment_mrad: num("Mesh misalignment γ", "Microgeometry", "mrad", 0.0)
+                .when("microgeometry", &["true"]),
+            tip_chamfer_mm: num("Tip chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
+            edge_chamfer_mm: num("Face edge chamfer", "Microgeometry", "mm", 0.0)
+                .when("microgeometry", &["true"]),
         }
     }
 
@@ -1621,29 +1949,431 @@ pub(super) fn connector(
             let pair_radii =
                 |ra, rb, za, zb| crate::mechviz::teeth::pair_radii(ra, rb, za, zb).map_err(|e| format!("{name}: {e}"));
             let mut shafts: Option<[[f64; 3]; 2]> = None;
-            let (id, glyph_data) = match def.kind {
+            match def.kind {
                 "gear_3d" => {
+                    use crate::gears::involute::{
+                        GearMaterial, ToothForm, solve_mesh_cycle,
+                    };
+                    use crate::gears::mesh3d::{
+                        BevelGearSolidSpec, GearSolidSpec, build_bevel_gear_mesh, build_gear_mesh, meshing_phase_b,
+                    };
+                    use crate::mechviz::glyph::Glyph;
+                    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+
                     let gp = params::Gear3dParams::try_read(p)?;
-                    let [ra, rb] = pair_radii(gp.ra, gp.rb, gp.teeth_a, gp.teeth_b)?;
-                    let teeth = [gp.teeth_a.max(0) as u32, gp.teeth_b.max(0) as u32];
-                    let mut data = vec![ra, rb, gp.epicyclic as i32 as f64, gp.alpha, gp.beta];
+                    let legacy = gear_uses_legacy_sizing(comp, "Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"]);
+                    let is_bevel = !legacy && gp.tooth_form == "Bevel";
+                    let epicyclic = if is_bevel { false } else { gp.epicyclic };
+                    let tf_cyl = gear_effective_tooth_form(comp, gp.beta);
+                    let beta_eff_deg = if is_bevel {
+                        gp.beta.clamp(-45.0, 45.0)
+                    } else if tf_cyl == ToothForm::Spur {
+                        0.0
+                    } else {
+                        gp.beta.clamp(-45.0, 45.0)
+                    };
+                    let alpha_n_deg = gp.alpha.clamp(10.0, 35.0);
+                    let tip_relief_b_um = if comp.params.contains_key("tip_relief_b_um") {
+                        gp.tip_relief_b_um
+                    } else {
+                        gp.tip_relief_um
+                    };
+                    let micro = build_micro_geometry(
+                        crate::gears::nvh::gear_microgeometry_enabled(comp),
+                        gp.tip_relief_um,
+                        tip_relief_b_um,
+                        gp.tip_relief_len_frac,
+                        gp.tip_relief_exp,
+                        gp.root_relief_um,
+                        gp.root_relief_b_um,
+                        gp.profile_crowning_um,
+                        gp.lead_crowning_um,
+                        gp.end_relief_um,
+                        gp.helix_slope_um,
+                        gp.misalignment_mrad,
+                        gp.backlash_mm,
+                        gp.tip_chamfer_mm,
+                        gp.edge_chamfer_mm,
+                    );
+                    let mat = GearMaterial {
+                        e_pa: (gp.young_gpa.max(1.0)) * 1e9,
+                        nu: gp.poisson.clamp(0.05, 0.49),
+                        ..GearMaterial::case_hardened_steel()
+                    };
+
+                    // Resolve pitch radii, tooth counts, normal module, face width, and working pressure angle
+                    let (ra, rb, z1, z2, mn, face_width_m, alpha_link_deg, pair_opt, swapped_internal) = if legacy {
+                        let za_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", gp.teeth_a);
+                        let zb_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_b", gp.teeth_b);
+                        let [ra, rb] = pair_radii(gp.ra, gp.rb, za_in, zb_in)?;
+                        let [z1, z2] = crate::mechviz::teeth::draw_counts(ra, rb, za_in, zb_in);
+                        let mn = (2.0 * ra * beta_eff_deg.to_radians().cos() / (z1 as f64)).clamp(0.0003, 0.1);
+                        let fw = if comp.params.contains_key("face_width_mm") && gp.face_width_mm > 0.0 {
+                            (gp.face_width_mm * 1e-3).max(0.002)
+                        } else {
+                            (10.0 * mn).clamp(0.008, 0.25)
+                        };
+                        let (pair, swapped) = build_cylindrical_pair(
+                            z1,
+                            z2,
+                            mn,
+                            alpha_n_deg,
+                            beta_eff_deg,
+                            fw,
+                            gp.profile_shift_a,
+                            gp.profile_shift_b,
+                            gp.ha_star,
+                            gp.hf_star,
+                            gp.rho_fp_star,
+                            epicyclic,
+                            tf_cyl,
+                            mat,
+                            micro,
+                        );
+                        (ra, rb, z1, z2, mn, fw, alpha_n_deg, pair, swapped)
+                    } else {
+                        let z1 = gp.teeth_a.max(6) as u32;
+                        let z2 = gp.teeth_b.max(6) as u32;
+                        let mn = (gp.module_mm * 1e-3).max(1e-4);
+                        let fw = (gp.face_width_mm * 1e-3).max(0.001);
+                        if is_bevel {
+                            let r1 = 0.5 * (z1 as f64) * mn;
+                            let r2 = 0.5 * (z2 as f64) * mn;
+                            (r1, r2, z1, z2, mn, fw, alpha_n_deg, None, false)
+                        } else {
+                            let (pair, swapped) = build_cylindrical_pair(
+                                z1,
+                                z2,
+                                mn,
+                                alpha_n_deg,
+                                beta_eff_deg,
+                                fw,
+                                gp.profile_shift_a,
+                                gp.profile_shift_b,
+                                gp.ha_star,
+                                gp.hf_star,
+                                gp.rho_fp_star,
+                                epicyclic,
+                                tf_cyl,
+                                mat,
+                                micro,
+                            );
+                            let mt = mn / beta_eff_deg.to_radians().cos().max(1e-3);
+                            let (r1, r2, aw_alpha_deg) = if let Some(ref pr) = pair
+                                && let Ok(g) = pr.geometry()
+                            {
+                                if swapped {
+                                    (g.rw2_m, g.rw1_m, g.alpha_wt_rad.to_degrees())
+                                } else {
+                                    (g.rw1_m, g.rw2_m, g.alpha_wt_rad.to_degrees())
+                                }
+                            } else {
+                                (0.5 * (z1 as f64) * mt, 0.5 * (z2 as f64) * mt, alpha_n_deg)
+                            };
+                            (r1, r2, z1, z2, mn, fw, aw_alpha_deg, pair, swapped)
+                        }
+                    };
+
+                    // Herringbone opposing helices cancel axial thrust on ChLinkLockGear
+                    let beta_link_deg = if !is_bevel && tf_cyl == ToothForm::Herringbone {
+                        0.0
+                    } else {
+                        beta_eff_deg
+                    };
+
+                    let compliant = gp.mesh_mode != "Kinematic (rigid)";
+                    let want_tvms = gp.mesh_mode == "Time-varying mesh (TVMS + microgeometry)";
+                    let mut data = vec![ra, rb, epicyclic as i32 as f64, alpha_link_deg, beta_link_deg];
                     if gp.shafts == "Absolute points" {
                         data.extend(gp.pos_a);
                         data.extend(gp.pos_b);
                         shafts = Some([gp.pos_a, gp.pos_b]);
+                    } else if compliant {
+                        // NaN in p[5] signals body-origin shafts while carrying p[11..] compliance payload
+                        data.extend([f64::NAN; 6]);
                     }
+
+                    if compliant {
+                        let mesh_opt = pair_opt.as_ref().and_then(|pr| {
+                            let need_mesh = want_tvms || gp.stiffness_mode == "From geometry & material";
+                            if !need_mesh {
+                                return None;
+                            }
+                            let trq = gp.ref_torque_nm.abs().max(1.0);
+                            solve_mesh_cycle(pr, trq, 64, 21).ok()
+                        });
+                        let k_mean = if gp.stiffness_mode == "From geometry & material" {
+                            mesh_opt
+                                .as_ref()
+                                .map(|m| m.mean_stiffness_n_per_m)
+                                .filter(|&v| v > 0.0 && v.is_finite())
+                                .unwrap_or(gp.k.max(1.0))
+                        } else {
+                            gp.k.max(1.0)
+                        };
+                        let c_damp = gp.c.max(0.0);
+                        let backlash_m = gp.backlash_mm.max(0.0) * 1e-3;
+                        data.push(1.0); // p[11]: compliant
+                        data.push(k_mean); // p[12]: k_mean
+                        data.push(c_damp); // p[13]: c_damp
+                        data.push(backlash_m); // p[14]: backlash_m
+
+                        if want_tvms
+                            && let Some(ref mesh) = mesh_opt
+                            && let Some((ak, bk, ae, be)) = compute_tvms_harmonics(mesh, ra.max(1e-6), k_mean)
+                        {
+                            data.push(1.0); // p[15]: has_tvms
+                            data.push(z1 as f64); // p[16]: z1
+                            for h in 0..3 {
+                                data.push(ak[h]);
+                                data.push(bk[h]);
+                            }
+                            for h in 0..3 {
+                                data.push(ae[h]);
+                                data.push(be[h]);
+                            }
+                            cx.log.push(format!(
+                                "{name}: 3D compliant TVMS mesh enabled (z1={z1}, z2={z2}, β={beta_eff_deg:.1}°, b={:.1} mm, k_mean={k_mean:.2e} N/m, PPTE={:.2} µm)",
+                                face_width_m * 1e3,
+                                mesh.ppte_m * 1e6
+                            ));
+                        }
+                    }
+
+                    if is_bevel {
+                        // Pad to p[29] and pass shaft B axis in body B local frame at p[29..32)
+                        while data.len() < 11 {
+                            data.push(f64::NAN);
+                        }
+                        while data.len() < 29 {
+                            data.push(0.0);
+                        }
+                        data.extend(gp.axis_b);
+                    }
+
                     let id = cx.sim.coupling3d_add(0, ia, ib, [0.0; 3], gp.axis, &data)?;
-                    (id, Some((gp.axis, [ra, rb], teeth, gp.epicyclic)))
+                    if compliant {
+                        cx.gear_backlash_handles
+                            .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
+                    }
+                    cx.reaction_channels(name, id, false);
+                    cx.ch(name, "contact force", "N", Probe::Item(id, 14));
+                    if compliant {
+                        cx.ch(name, "mesh stiffness", "N/m", Probe::Item(id, 15));
+                    }
+
+                    // Emit shaded 3D solid gear meshes rigidly attached to body A and body B
+                    if gp.show_3d_gears {
+                        let (pa0, qa0) = body_pose(cx, ia);
+                        let (pb0, qb0) = body_pose(cx, ib);
+                        let (ca, cb) = match shafts {
+                            Some([sa, sb]) => (sa, sb),
+                            None => (pa0, pb0),
+                        };
+                        let w_world = unit3(qrot(qa0, gp.axis));
+                        let (u_ab, _v_ab) = ortho_plane_from_centers(w_world, ca, cb);
+                        let bore_ratio = gp.bore_ratio.clamp(0.0, 0.85);
+                        let color_a = [168, 178, 192];
+                        let color_b = [138, 152, 170];
+                        let a_has_gear = body_has_gear_asset(cx, p, ia);
+                        let b_has_gear = body_has_gear_asset(cx, p, ib);
+
+                        if is_bevel {
+                            let wb_raw = unit3(qrot(qb0, gp.axis_b));
+                            let w_b = if dot3(wb_raw, wb_raw) > 1e-9 { wb_raw } else { u_ab };
+                            let shaft_angle = dot3(w_world, w_b).clamp(-0.999, 0.999).acos().clamp(0.15, std::f64::consts::PI - 0.15);
+                            let (ua_bev, va_bev) = ortho_plane_from_centers(w_world, ca, add(ca, w_b));
+                            let (ub_bev, vb_bev) = ortho_plane_from_centers(w_b, cb, add(cb, w_world));
+                            if !a_has_gear {
+                                let spec_a = BevelGearSolidSpec {
+                                    z: z1,
+                                    z_mate: z2,
+                                    module_m: mn,
+                                    shaft_angle_rad: shaft_angle,
+                                    pressure_angle_rad: alpha_n_deg.to_radians(),
+                                    spiral_angle_rad: beta_eff_deg.to_radians(),
+                                    face_width_m,
+                                    profile_shift: gp.profile_shift_a,
+                                    ha_star: gp.ha_star,
+                                    hf_star: gp.hf_star,
+                                    backlash_m: 0.5 * micro.backlash_m,
+                                    tip_relief_m: micro.tip_relief_pinion_m,
+                                    lead_crowning_m: micro.lead_crowning_m,
+                                    bore_radius_m: bore_ratio * ra,
+                                    phase_rad: 0.0,
+                                };
+                                if let Ok(mesh_a) = build_bevel_gear_mesh(&spec_a) {
+                                    emit_body_gear_mesh(
+                                        cx,
+                                        comp.id,
+                                        ia,
+                                        format!("{name} (A)"),
+                                        mesh_a,
+                                        ca,
+                                        ua_bev,
+                                        va_bev,
+                                        w_world,
+                                        color_a,
+                                    );
+                                }
+                            }
+                            if !b_has_gear {
+                                let spec_b = BevelGearSolidSpec {
+                                    z: z2,
+                                    z_mate: z1,
+                                    module_m: mn,
+                                    shaft_angle_rad: shaft_angle,
+                                    pressure_angle_rad: alpha_n_deg.to_radians(),
+                                    spiral_angle_rad: -beta_eff_deg.to_radians(),
+                                    face_width_m,
+                                    profile_shift: gp.profile_shift_b,
+                                    ha_star: gp.ha_star,
+                                    hf_star: gp.hf_star,
+                                    backlash_m: 0.5 * micro.backlash_m,
+                                    tip_relief_m: micro.tip_relief_wheel_m,
+                                    lead_crowning_m: micro.lead_crowning_m,
+                                    bore_radius_m: bore_ratio * rb,
+                                    phase_rad: meshing_phase_b(z1, z2, 0.0, false),
+                                };
+                                if let Ok(mesh_b) = build_bevel_gear_mesh(&spec_b) {
+                                    emit_body_gear_mesh(
+                                        cx,
+                                        comp.id,
+                                        ib,
+                                        format!("{name} (B)"),
+                                        mesh_b,
+                                        cb,
+                                        ub_bev,
+                                        vb_bev,
+                                        w_b,
+                                        color_b,
+                                    );
+                                }
+                            }
+                        } else if let Some(ref pr) = pair_opt {
+                            // Align local +X of mesh frame along mesh direction so tooth #0 of pinion
+                            // enters the exact mating tooth space of wheel/ring at t = 0
+                            let u_mesh = if epicyclic && !swapped_internal { scale(u_ab, -1.0) } else { u_ab };
+                            let v_mesh = cross(w_world, u_mesh);
+
+                            let (spec_a_res, spec_b_res) = if swapped_internal {
+                                (GearSolidSpec::from_pair(pr, false), GearSolidSpec::from_pair(pr, true))
+                            } else {
+                                (GearSolidSpec::from_pair(pr, true), GearSolidSpec::from_pair(pr, false))
+                            };
+                            if !a_has_gear && let Ok(mut sa) = spec_a_res {
+                                if !sa.is_internal {
+                                    let r_root = (ra - (sa.hf_star - sa.profile_shift) * mn).max(0.0);
+                                    sa.bore_radius_m = bore_ratio * r_root.min(ra);
+                                }
+                                if let Ok(mesh_a) = build_gear_mesh(&sa) {
+                                    emit_body_gear_mesh(
+                                        cx,
+                                        comp.id,
+                                        ia,
+                                        format!("{name} (A)"),
+                                        mesh_a,
+                                        ca,
+                                        u_mesh,
+                                        v_mesh,
+                                        w_world,
+                                        color_a,
+                                    );
+                                }
+                            }
+                            if !b_has_gear && let Ok(mut sb) = spec_b_res {
+                                if !sb.is_internal {
+                                    let r_root = (rb - (sb.hf_star - sb.profile_shift) * mn).max(0.0);
+                                    sb.bore_radius_m = bore_ratio * r_root.min(rb);
+                                }
+                                if let Ok(mesh_b) = build_gear_mesh(&sb) {
+                                    emit_body_gear_mesh(
+                                        cx,
+                                        comp.id,
+                                        ib,
+                                        format!("{name} (B)"),
+                                        mesh_b,
+                                        cb,
+                                        u_mesh,
+                                        v_mesh,
+                                        w_world,
+                                        color_b,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Keep enriched pitch-circle / line-of-action / axis glyph overlay
+                    let [first, at] = match shafts {
+                        Some([pa, pb]) => [anchor_local(cx, ia, pa), anchor_local(cx, ib, pb)],
+                        None => [[0.0; 3]; 2],
+                    };
+                    cx.visuals.push(Visual::Glyph {
+                        at: Anchor { body: ib, local: at },
+                        first: Anchor { body: ia, local: first },
+                        glyph: Glyph::gear_detailed(
+                            gp.axis,
+                            [ra, rb],
+                            [z1, z2],
+                            epicyclic,
+                            alpha_n_deg,
+                            beta_eff_deg,
+                            face_width_m,
+                            [gp.profile_shift_a, gp.profile_shift_b],
+                            micro.backlash_m,
+                            !is_bevel && tf_cyl == ToothForm::Herringbone,
+                        ),
+                        comp: comp.id,
+                        name: name.into(),
+                    });
                 }
                 "pulley" => {
+                    use crate::mechviz::glyph::{Glyph, GlyphKind};
                     let pp = params::PulleyParams::try_read(p)?;
                     let [ra, rb] = pair_radii(pp.ra, pp.rb, pp.teeth_a, pp.teeth_b)?;
                     let teeth = [pp.teeth_a.max(0) as u32, pp.teeth_b.max(0) as u32];
                     let id = cx.sim.coupling3d_add(1, ia, ib, [0.0; 3], pp.axis, &[ra, rb])?;
-                    (id, Some((pp.axis, [ra, rb], teeth, false)))
+                    cx.reaction_channels(name, id, false);
+                    cx.visuals.push(Visual::Glyph {
+                        at: Anchor { body: ib, local: [0.0; 3] },
+                        first: Anchor { body: ia, local: [0.0; 3] },
+                        glyph: Glyph::coupling(GlyphKind::Pulley, pp.axis, [ra, rb], teeth, false),
+                        comp: comp.id,
+                        name: name.into(),
+                    });
                 }
                 _ => {
+                    use crate::gears::mesh3d::{GearSolidSpec, RackSolidSpec, build_gear_mesh, build_rack_mesh};
+                    use crate::mechviz::glyph::Glyph;
+                    use crate::mechviz::teeth::gear_uses_legacy_sizing;
+
                     let rp = params::RackPinionParams::try_read(p)?;
+                    let legacy = gear_uses_legacy_sizing(comp, "Pitch radius", &["radius"], &["teeth_a"]);
+                    let alpha_deg = rp.alpha.clamp(10.0, 35.0);
+                    let beta_deg = rp.helix_angle_deg.clamp(-45.0, 45.0);
+                    let beta_rad = beta_deg.to_radians();
+                    let cos_b = beta_rad.cos().max(1e-3);
+                    let (r_pinion, z_pin, mn) = if legacy {
+                        let r = rp.radius.max(1e-4);
+                        let z_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", rp.teeth_a);
+                        let z = if z_in >= 6 { z_in as u32 } else { 20 };
+                        let mn = (2.0 * r * cos_b / (z as f64)).max(1e-4);
+                        (r, z, mn)
+                    } else {
+                        let mn = (rp.module_mm * 1e-3).max(1e-4);
+                        let z = rp.teeth_a.max(6) as u32;
+                        let r = 0.5 * (z as f64) * (mn / cos_b);
+                        (r, z, mn)
+                    };
+                    let face_width_m = if comp.params.contains_key("face_width_mm") && rp.face_width_mm > 0.0 {
+                        (rp.face_width_mm * 1e-3).max(0.002)
+                    } else if !legacy {
+                        (rp.face_width_mm * 1e-3).max(0.002)
+                    } else {
+                        (10.0 * mn).clamp(0.010, 0.12)
+                    };
+                    let rack_len = rp.rack_length.max(2.0 * std::f64::consts::PI * mn / cos_b);
                     let d = rp.rack_dir;
                     let id = cx.sim.coupling3d_add(
                         3,
@@ -1651,27 +2381,157 @@ pub(super) fn connector(
                         ib,
                         rp.pinion_pos,
                         rp.pinion_axis,
-                        &[rp.radius, rp.alpha, d[0], d[1], d[2]],
+                        &[r_pinion, alpha_deg, d[0], d[1], d[2]],
                     )?;
-                    (id, None)
+                    cx.reaction_channels(name, id, false);
+
+                    // Construct orthonormal rack-pinion mesh frame matching ChLinkMateRackPinion
+                    let zp = unit3(rp.pinion_axis);
+                    let xr_raw = sub(d, scale(zp, dot3(d, zp)));
+                    let xr = if norm(xr_raw) > 1e-9 {
+                        scale(xr_raw, 1.0 / norm(xr_raw))
+                    } else {
+                        ortho_plane_from_centers(zp, [0.0; 3], [1.0, 0.0, 0.0]).0
+                    };
+                    let yr = cross(zp, xr);
+                    let (pb0, _qb0) = body_pose(cx, ib);
+                    let off = sub(pb0, rp.pinion_pos);
+                    let sgn = if dot3(off, yr) >= 0.0 { 1.0 } else { -1.0 };
+                    let n_rack = scale(yr, sgn);
+                    let contact_world = add(rp.pinion_pos, scale(n_rack, r_pinion));
+                    let v_rack = scale(n_rack, -1.0); // rack teeth point toward pinion (-n_rack)
+                    let u_rack = cross(v_rack, zp); // right-handed (u_rack, v_rack, zp); matches cross(zp, n_rack)
+                    let s_along = dot3(sub(pb0, contact_world), u_rack);
+                    let rack_origin_world = add(contact_world, scale(u_rack, s_along));
+
+                    let mt = mn / cos_b;
+                    let pt = std::f64::consts::PI * mt;
+                    let n_rack_teeth = ((rack_len / pt).round() as u32).clamp(4, 240);
+                    let rack_len_exact = (n_rack_teeth as f64) * pt;
+                    let u_contact = dot3(sub(contact_world, rack_origin_world), u_rack);
+                    let delta_u = (u_contact + 0.5 * rack_len_exact).rem_euclid(pt);
+                    let pinion_phase = -delta_u / r_pinion.max(1e-9);
+                    let micro = build_micro_geometry(
+                        crate::gears::nvh::gear_microgeometry_enabled(comp),
+                        rp.tip_relief_um,
+                        rp.tip_relief_b_um,
+                        rp.tip_relief_len_frac,
+                        rp.tip_relief_exp,
+                        rp.root_relief_um,
+                        rp.root_relief_b_um,
+                        rp.profile_crowning_um,
+                        rp.lead_crowning_um,
+                        rp.end_relief_um,
+                        rp.helix_slope_um,
+                        rp.misalignment_mrad,
+                        rp.backlash_mm,
+                        rp.tip_chamfer_mm,
+                        rp.edge_chamfer_mm,
+                    );
+
+                    if rp.show_3d_gears {
+                        let a_has_gear = body_has_gear_asset(cx, p, ia);
+                        let b_has_gear = body_has_gear_asset(cx, p, ib);
+                        if !a_has_gear {
+                            let r_root = (r_pinion - (rp.hf_star - rp.profile_shift_a) * mn).max(0.0);
+                            let pin_spec = GearSolidSpec {
+                                z: z_pin,
+                                module_n_m: mn,
+                                pressure_angle_n_rad: alpha_deg.to_radians(),
+                                helix_angle_rad: beta_rad,
+                                herringbone: false,
+                                is_internal: false,
+                                face_width_m,
+                                profile_shift: rp.profile_shift_a,
+                                ha_star: rp.ha_star,
+                                hf_star: rp.hf_star,
+                                rho_fp_star: rp.rho_fp_star,
+                                backlash_m: 0.5 * micro.backlash_m,
+                                tip_relief_m: micro.tip_relief_pinion_m,
+                                tip_relief_length_frac: micro.tip_relief_length_frac,
+                                tip_relief_exponent: micro.tip_relief_exponent,
+                                root_relief_m: micro.root_relief_pinion_m,
+                                profile_crowning_m: micro.profile_crowning_m,
+                                lead_crowning_m: micro.lead_crowning_m,
+                                end_relief_m: micro.end_relief_m,
+                                helix_slope_mod_m: micro.helix_slope_mod_m,
+                                tip_chamfer_m: micro.tip_chamfer_m,
+                                edge_chamfer_m: micro.edge_chamfer_m,
+                                bore_radius_m: 0.25 * r_root.min(r_pinion),
+                                phase_rad: pinion_phase,
+                                ..Default::default()
+                            };
+                            if let Ok(mesh_pin) = build_gear_mesh(&pin_spec) {
+                                emit_body_gear_mesh(
+                                    cx,
+                                    comp.id,
+                                    ia,
+                                    format!("{name} (pinion)"),
+                                    mesh_pin,
+                                    rp.pinion_pos,
+                                    n_rack,
+                                    u_rack,
+                                    zp,
+                                    [168, 178, 192],
+                                );
+                            }
+                        }
+                        if !b_has_gear {
+                            let rack_spec = RackSolidSpec {
+                                module_n_m: mn,
+                                pressure_angle_n_rad: alpha_deg.to_radians(),
+                                helix_angle_rad: beta_rad,
+                                n_teeth: n_rack_teeth,
+                                face_width_m,
+                                backing_height_m: (2.2 * mn).max(0.005),
+                                ha_star: rp.ha_star,
+                                hf_star: rp.hf_star,
+                                backlash_m: 0.5 * micro.backlash_m,
+                                tip_relief_m: micro.tip_relief_wheel_m,
+                                lead_crowning_m: micro.lead_crowning_m,
+                                edge_chamfer_m: micro.edge_chamfer_m,
+                            };
+                            if let Ok(mesh_rack) = build_rack_mesh(&rack_spec) {
+                                emit_body_gear_mesh(
+                                    cx,
+                                    comp.id,
+                                    ib,
+                                    format!("{name} (rack)"),
+                                    mesh_rack,
+                                    rack_origin_world,
+                                    u_rack,
+                                    v_rack,
+                                    zp,
+                                    [138, 152, 170],
+                                );
+                            }
+                        }
+                    }
+
+                    // Emit pitch-circle / pitch-line / line-of-action glyph overlay
+                    let (_, qa0) = body_pose(cx, ia);
+                    let axis_local_a = qrot([qa0[0], -qa0[1], -qa0[2], -qa0[3]], zp);
+                    let loc_b = anchor_local(cx, ib, contact_world);
+                    let loc_a = anchor_local(cx, ia, rp.pinion_pos);
+                    cx.visuals.push(Visual::Glyph {
+                        at: Anchor { body: ib, local: loc_b },
+                        first: Anchor { body: ia, local: loc_a },
+                        glyph: Glyph::rack_pinion(
+                            axis_local_a,
+                            r_pinion,
+                            rack_len_exact,
+                            z_pin,
+                            alpha_deg,
+                            beta_deg,
+                            face_width_m,
+                            rp.profile_shift_a,
+                            micro.backlash_m,
+                        )
+                        .with_rack_dir(u_rack),
+                        comp: comp.id,
+                        name: name.into(),
+                    });
                 }
-            };
-            cx.reaction_channels(name, id, false);
-            if let Some((axis, radii, teeth, internal)) = glyph_data {
-                use crate::mechviz::glyph::{Glyph, GlyphKind};
-                let kind = if def.kind == "pulley" { GlyphKind::Pulley } else { GlyphKind::Gear };
-                // drawn on the shafts; the shaft axis is given in the frame of body A
-                let [first, at] = match shafts {
-                    Some([pa, pb]) => [anchor_local(cx, ia, pa), anchor_local(cx, ib, pb)],
-                    None => [[0.0; 3]; 2],
-                };
-                cx.visuals.push(Visual::Glyph {
-                    at: Anchor { body: ib, local: at },
-                    first: Anchor { body: ia, local: first },
-                    glyph: Glyph::coupling(kind, axis, radii, teeth, internal),
-                    comp: comp.id,
-                    name: name.into(),
-                });
             }
         }
         "motor_rot" | "motor_lin" => {
@@ -1805,8 +2665,21 @@ pub(super) fn connector(
             let gp = params::GearboxParams::try_read(p)?;
             let ty = if gp.gearbox_type.starts_with("Angled") { 1 } else { 0 };
             let (d1, d2) = if ty == 0 { (gp.dir, [0.0, 1.0, 0.0]) } else { (gp.dir1, gp.dir2) };
-            let ratio = crate::mechviz::teeth::speed_ratio(gp.ratio, gp.teeth_in, gp.teeth_out)
-                .map_err(|e| format!("{name}: {e}"))?;
+            let ratio = if crate::mechviz::teeth::gear_uses_legacy_sizing(
+                comp,
+                "Ratio",
+                &["ratio"],
+                &["teeth_in", "teeth_out"],
+            ) {
+                let z_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", gp.teeth_in);
+                let z_out = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", gp.teeth_out);
+                crate::mechviz::teeth::speed_ratio(gp.ratio, z_in, z_out).map_err(|e| format!("{name}: {e}"))?
+            } else {
+                if gp.teeth_in <= 0 || gp.teeth_out <= 0 {
+                    return Err(format!("{name}: teeth_in and teeth_out must be positive"));
+                }
+                (if gp.internal { 1.0 } else { -1.0 }) * (gp.teeth_in as f64) / (gp.teeth_out as f64)
+            };
             let id = cx.sim.shaft_gearbox_add(ty, a, b, h, ratio, d1, d2)?;
             cx.gear_backlash_handles
                 .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
@@ -1828,6 +2701,86 @@ pub(super) fn connector(
             for (k, l) in ["x", "y", "z"].iter().enumerate() {
                 cx.ch(name, &format!("reaction torque on housing {l}"), "N·m", Probe::Item(id, 2 + k));
             }
+            let has_3d_parts = !cx.vehicles.is_empty() || has_explicit_3d_parts(&cx.visuals);
+            if should_emit_0d_gear_preview(&gp.show_3d_preview, has_3d_parts)
+                && (gp.show_3d_preview == "Always" || !body_has_gear_asset(cx, p, h))
+            {
+                let (z1, z2, mn, fw, is_internal, tf_cyl, alpha_deg, helix_deg, micro) =
+                    resolve_gearbox_preview_spec(comp, &gp, ratio, ty == 1);
+                if ty == 0 {
+                    let w = unit3(d1);
+                    let (u, v) = ortho_plane_from_centers(w, [0.0; 3], [1.0, 0.0, 0.0]);
+                    let origin_loc = if h >= 0 { [0.0; 3] } else { [0.0, 0.0, cx.gear_preview_cursor_z] };
+                    let spin_scale_b = if is_internal {
+                        if ratio >= 0.0 { 1.0 } else { -1.0 }
+                    } else if ratio <= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    emit_cylindrical_driven_pair(
+                        cx,
+                        comp.id,
+                        name,
+                        h,
+                        origin_loc,
+                        u,
+                        v,
+                        w,
+                        a,
+                        b,
+                        1.0,
+                        spin_scale_b,
+                        z1,
+                        z2,
+                        mn,
+                        alpha_deg,
+                        helix_deg,
+                        fw,
+                        gp.profile_shift_a,
+                        gp.profile_shift_b,
+                        gp.ha_star,
+                        gp.hf_star,
+                        gp.rho_fp_star,
+                        is_internal,
+                        tf_cyl,
+                        micro,
+                    );
+                    if h < 0 {
+                        cx.gear_preview_cursor_z += fw * 1.8 + 0.02;
+                    }
+                } else {
+                    let apex_loc = if h >= 0 { [0.0; 3] } else { [0.0, 0.0, cx.gear_preview_cursor_z] };
+                    let spin_scale_b = if ratio <= 0.0 { 1.0 } else { -1.0 };
+                    emit_bevel_driven_pair(
+                        cx,
+                        comp.id,
+                        name,
+                        h,
+                        apex_loc,
+                        d1,
+                        d2,
+                        a,
+                        b,
+                        1.0,
+                        spin_scale_b,
+                        z1,
+                        z2,
+                        mn,
+                        alpha_deg,
+                        helix_deg,
+                        fw,
+                        gp.profile_shift_a,
+                        gp.profile_shift_b,
+                        gp.ha_star,
+                        gp.hf_star,
+                        micro,
+                    );
+                    if h < 0 {
+                        cx.gear_preview_cursor_z += (z1.max(z2) as f64) * mn + 0.03;
+                    }
+                }
+            }
         }
         k @ ("torsion_spring" | "gear" | "clutch" | "brake" | "motor_speed" | "motor_angle" | "torque_source"
         | "engine" | "planetary" | "torque_converter" | "elastic_gear" | "freewheel" | "applied_torque") => {
@@ -1843,94 +2796,203 @@ pub(super) fn connector(
                     cx.ch(name, "elastic energy", "J", Probe::Item(id, 3));
                 }
                 "elastic_gear" => {
+                    use crate::gears::involute::{GearMaterial, ToothForm, solve_mesh_cycle};
+                    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+
                     let eg = params::ElasticGearParams::try_read(p)?;
-                    let [ra, rb] = crate::mechviz::teeth::pair_radii(eg.ra, eg.rb, eg.teeth_a, eg.teeth_b)
-                        .map_err(|e| format!("{name}: {e}"))?;
-                    let mut pvec = vec![ra, rb, eg.internal as i32 as f64, eg.k, eg.c];
-                    if eg.time_varying_mesh && ra > 0.0 && eg.k > 0.0 {
-                        let (z1, z2) = if eg.teeth_a >= 6 && eg.teeth_b >= 6 {
-                            (eg.teeth_a as u32, eg.teeth_b as u32)
+                    let legacy = gear_uses_legacy_sizing(comp, "Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"]);
+                    let tf_cyl = gear_effective_tooth_form(comp, eg.helix_angle_deg);
+                    let helix_deg = if tf_cyl == ToothForm::Spur {
+                        0.0
+                    } else {
+                        eg.helix_angle_deg.clamp(-45.0, 45.0)
+                    };
+                    let alpha_deg = eg.pressure_angle_deg.clamp(10.0, 35.0);
+                    let eg_tip_relief_b_um = if comp.params.contains_key("tip_relief_b_um") {
+                        eg.tip_relief_b_um
+                    } else {
+                        eg.tip_relief_um
+                    };
+                    let micro = build_micro_geometry(
+                        crate::gears::nvh::gear_microgeometry_enabled(comp),
+                        eg.tip_relief_um,
+                        eg_tip_relief_b_um,
+                        eg.tip_relief_len_frac,
+                        eg.tip_relief_exp,
+                        eg.root_relief_um,
+                        eg.root_relief_b_um,
+                        eg.profile_crowning_um,
+                        eg.lead_crowning_um,
+                        eg.end_relief_um,
+                        eg.helix_slope_um,
+                        eg.misalignment_mrad,
+                        eg.backlash_mm,
+                        eg.tip_chamfer_mm,
+                        eg.edge_chamfer_mm,
+                    );
+                    let mat = GearMaterial {
+                        e_pa: (eg.young_gpa.max(1.0)) * 1e9,
+                        nu: eg.poisson.clamp(0.05, 0.49),
+                        ..GearMaterial::case_hardened_steel()
+                    };
+
+                    let (ra, rb, z1, z2, mn, width, pair_opt) = if legacy {
+                        let za_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", eg.teeth_a);
+                        let zb_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_b", eg.teeth_b);
+                        let [ra, rb] = crate::mechviz::teeth::pair_radii(eg.ra, eg.rb, za_in, zb_in)
+                            .map_err(|e| format!("{name}: {e}"))?;
+                        let [z1, z2] = crate::mechviz::teeth::draw_counts(ra, rb, za_in, zb_in);
+                        let mn = if comp.params.contains_key("module_mm") && eg.module_mm > 0.0 {
+                            (eg.module_mm * 1e-3).clamp(0.0003, 0.1)
                         } else {
-                            let z1 = 20u32;
-                            let z2 = ((z1 as f64) * rb / ra).round().clamp(12.0, 200.0) as u32;
-                            (z1, z2)
+                            (2.0 * ra * helix_deg.to_radians().cos() / (z1 as f64)).clamp(0.0003, 0.1)
                         };
-                        let helix_deg = eg.helix_angle_deg.clamp(-45.0, 45.0);
-                        let alpha_deg = eg.pressure_angle_deg.clamp(10.0, 35.0);
-                        let mn = if eg.module_mm > 0.0 {
-                            (eg.module_mm * 1e-3).clamp(0.0005, 0.05)
-                        } else {
-                            (2.0 * ra * helix_deg.to_radians().cos() / (z1 as f64)).clamp(0.0005, 0.05)
-                        };
-                        let width = if eg.face_width_mm > 0.0 {
+                        let w = if comp.params.contains_key("face_width_mm") && eg.face_width_mm > 0.0 {
                             (eg.face_width_mm * 1e-3).max(0.002)
                         } else {
                             (10.0 * mn).clamp(0.010, 0.12)
                         };
-                        let mut pair = crate::gears::involute::InvoluteGearPair::helical(z1, z2, mn, helix_deg, width);
-                        pair.pressure_angle_n_rad = alpha_deg.to_radians();
-                        if eg.tip_relief_um > 0.0 {
-                            let c_a = eg.tip_relief_um * 1e-6;
-                            pair.micro.tip_relief_pinion_m = c_a;
-                            pair.micro.tip_relief_wheel_m = c_a;
-                        }
-                        if let Ok(mesh) = crate::gears::involute::solve_mesh_cycle(&pair, 100.0, 64, 21)
-                            && mesh.mean_stiffness_n_per_m > 0.0
-                            && !mesh.stiffness_n_per_m.is_empty()
+                        let (pair, _) = build_cylindrical_pair(
+                            z1,
+                            z2,
+                            mn,
+                            alpha_deg,
+                            helix_deg,
+                            w,
+                            eg.profile_shift_a,
+                            eg.profile_shift_b,
+                            eg.ha_star,
+                            eg.hf_star,
+                            eg.rho_fp_star,
+                            eg.internal,
+                            tf_cyl,
+                            mat,
+                            micro,
+                        );
+                        (ra, rb, z1, z2, mn, w, pair)
+                    } else {
+                        let z1 = eg.teeth_a.max(6) as u32;
+                        let z2 = eg.teeth_b.max(6) as u32;
+                        let mn = (eg.module_mm * 1e-3).max(1e-4);
+                        let w = (eg.face_width_mm * 1e-3).max(0.001);
+                        let (pair, swapped) = build_cylindrical_pair(
+                            z1,
+                            z2,
+                            mn,
+                            alpha_deg,
+                            helix_deg,
+                            w,
+                            eg.profile_shift_a,
+                            eg.profile_shift_b,
+                            eg.ha_star,
+                            eg.hf_star,
+                            eg.rho_fp_star,
+                            eg.internal,
+                            tf_cyl,
+                            mat,
+                            micro,
+                        );
+                        let mt = mn / helix_deg.to_radians().cos().max(1e-3);
+                        let (ra, rb) = if let Some(ref pr) = pair
+                            && let Ok(g) = pr.geometry()
                         {
-                            let n_samp = mesh.stiffness_n_per_m.len();
-                            let k_scale = eg.k / mesh.mean_stiffness_n_per_m;
-                            let mut ak = [0.0_f64; 3];
-                            let mut bk = [0.0_f64; 3];
-                            let mut ae = [0.0_f64; 3];
-                            let mut be = [0.0_f64; 3];
-                            let ste_mean = mesh.ste_m.iter().copied().sum::<f64>() / (n_samp as f64);
-                            for h in 0..3 {
-                                let mut csk = 0.0;
-                                let mut snk = 0.0;
-                                let mut cse = 0.0;
-                                let mut sne = 0.0;
-                                for (&phi, (&kv, &ev)) in mesh
-                                    .phase_frac
-                                    .iter()
-                                    .zip(mesh.stiffness_n_per_m.iter().zip(mesh.ste_m.iter()))
-                                {
-                                    let ang = 2.0 * std::f64::consts::PI * ((h + 1) as f64) * phi;
-                                    let (sa, ca) = ang.sin_cos();
-                                    let dk = (kv - mesh.mean_stiffness_n_per_m) * k_scale;
-                                    let de = (ev - ste_mean) / ra;
-                                    csk += dk * ca;
-                                    snk += dk * sa;
-                                    cse += de * ca;
-                                    sne += de * sa;
-                                }
-                                let norm = 2.0 / (n_samp as f64);
-                                ak[h] = csk * norm;
-                                bk[h] = snk * norm;
-                                ae[h] = cse * norm;
-                                be[h] = sne * norm;
-                            }
-                            pvec.push(z1 as f64);
-                            pvec.push(eg.k);
-                            for h in 0..3 {
-                                pvec.push(ak[h]);
-                                pvec.push(bk[h]);
-                            }
-                            for h in 0..3 {
-                                pvec.push(ae[h]);
-                                pvec.push(be[h]);
-                            }
-                            cx.log.push(format!(
-                                "{name}: time-varying mesh enabled (z1={z1}, β={helix_deg:.1}°, b={:.1} mm, k_mean={:.2e} N/m)",
-                                width * 1e3,
-                                eg.k
-                            ));
+                            if swapped { (g.rw2_m, g.rw1_m) } else { (g.rw1_m, g.rw2_m) }
+                        } else {
+                            (0.5 * (z1 as f64) * mt, 0.5 * (z2 as f64) * mt)
+                        };
+                        (ra, rb, z1, z2, mn, w, pair)
+                    };
+
+                    let need_mesh = eg.stiffness_mode == "From geometry & material" || eg.time_varying_mesh;
+                    let mesh_opt = if need_mesh {
+                        pair_opt
+                            .as_ref()
+                            .and_then(|pr| solve_mesh_cycle(pr, eg.ref_torque_nm.abs().max(1.0), 64, 21).ok())
+                    } else {
+                        None
+                    };
+                    let k_eff = if eg.stiffness_mode == "From geometry & material" {
+                        mesh_opt
+                            .as_ref()
+                            .map(|m| m.mean_stiffness_n_per_m)
+                            .filter(|&v| v > 0.0 && v.is_finite())
+                            .unwrap_or(eg.k)
+                    } else {
+                        eg.k
+                    };
+                    let backlash_m = eg.backlash_mm.max(0.0) * 1e-3;
+                    let mut pvec = vec![ra, rb, eg.internal as i32 as f64, k_eff, eg.c];
+                    let mut tvms_active = false;
+                    if eg.time_varying_mesh
+                        && ra > 0.0
+                        && k_eff > 0.0
+                        && let Some(ref mesh) = mesh_opt
+                        && let Some((ak, bk, ae, be)) = compute_tvms_harmonics(mesh, ra, k_eff)
+                    {
+                        pvec.push(z1 as f64);
+                        pvec.push(k_eff);
+                        for h in 0..3 {
+                            pvec.push(ak[h]);
+                            pvec.push(bk[h]);
                         }
+                        for h in 0..3 {
+                            pvec.push(ae[h]);
+                            pvec.push(be[h]);
+                        }
+                        pvec.push(backlash_m); // np == 20
+                        tvms_active = true;
+                        cx.log.push(format!(
+                            "{name}: time-varying mesh enabled (z1={z1}, β={helix_deg:.1}°, b={:.1} mm, k_mean={k_eff:.2e} N/m, PPTE={:.2} µm)",
+                            width * 1e3,
+                            mesh.ppte_m * 1e6
+                        ));
+                    } else if backlash_m > 0.0 {
+                        pvec.push(backlash_m); // np == 6
                     }
-                    let id = cx.sim.shaft_couple_add(9, sh("A"), sh("B"), -1, &pvec, -1, -1)?;
+
+                    let (s_a, s_b) = (sh("A"), sh("B"));
+                    let id = cx.sim.shaft_couple_add(9, s_a, s_b, -1, &pvec, -1, -1)?;
                     cx.gear_backlash_handles
                         .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
                     cx.ch(name, "contact force", "N", Probe::Item(id, 0));
+                    cx.ch(name, "torque on A", "N·m", Probe::Item(id, 1));
+                    cx.ch(name, "torque on B", "N·m", Probe::Item(id, 2));
+                    if tvms_active {
+                        cx.ch(name, "mesh stiffness", "N/m", Probe::Item(id, 3));
+                    }
+                    let has_3d_parts = !cx.vehicles.is_empty() || has_explicit_3d_parts(&cx.visuals);
+                    if should_emit_0d_gear_preview(&eg.show_3d_preview, has_3d_parts) {
+                        let z_pos = cx.gear_preview_cursor_z;
+                        emit_cylindrical_driven_pair(
+                            cx,
+                            comp.id,
+                            name,
+                            -1,
+                            [0.0, 0.0, z_pos],
+                            [1.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0],
+                            [0.0, 0.0, 1.0],
+                            s_a,
+                            s_b,
+                            1.0,
+                            1.0,
+                            z1,
+                            z2,
+                            mn,
+                            alpha_deg,
+                            helix_deg,
+                            width,
+                            eg.profile_shift_a,
+                            eg.profile_shift_b,
+                            eg.ha_star,
+                            eg.hf_star,
+                            eg.rho_fp_star,
+                            eg.internal,
+                            tf_cyl,
+                            micro,
+                        );
+                        cx.gear_preview_cursor_z += width * 1.8 + 0.02;
+                    }
                 }
                 "freewheel" => {
                     let fw = params::FreewheelParams::try_read(p)?;
@@ -1973,10 +3035,25 @@ pub(super) fn connector(
                 }
                 "gear" => {
                     let gp = params::GearParams::try_read(p)?;
-                    let ratio = crate::mechviz::teeth::speed_ratio(gp.ratio, gp.teeth_in, gp.teeth_out)
-                        .map_err(|e| format!("{name}: {e}"))?;
+                    let ratio = if crate::mechviz::teeth::gear_uses_legacy_sizing(
+                        comp,
+                        "Ratio",
+                        &["ratio"],
+                        &["teeth_in", "teeth_out"],
+                    ) {
+                        let z_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", gp.teeth_in);
+                        let z_out = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", gp.teeth_out);
+                        crate::mechviz::teeth::speed_ratio(gp.ratio, z_in, z_out)
+                            .map_err(|e| format!("{name}: {e}"))?
+                    } else {
+                        if gp.teeth_in <= 0 || gp.teeth_out <= 0 {
+                            return Err(format!("{name}: teeth_in and teeth_out must be positive"));
+                        }
+                        (if gp.internal { 1.0 } else { -1.0 }) * (gp.teeth_in as f64) / (gp.teeth_out as f64)
+                    };
                     let s_in = sh("in");
-                    let id = cx.sim.shaft_couple_add(1, s_in, sh("out"), -1, &[ratio], -1, -1)?;
+                    let s_out = sh("out");
+                    let id = cx.sim.shaft_couple_add(1, s_in, s_out, -1, &[ratio], -1, -1)?;
                     cx.gear_backlash_handles
                         .insert(name.to_string(), (id, Arc::new(AtomicU64::new(0.0_f64.to_bits()))));
                     let eta = gp.eta.clamp(0.01, 1.0);
@@ -1994,6 +3071,48 @@ pub(super) fn connector(
                     }
                     cx.ch(name, "torque on input", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "torque on output", "N·m", Probe::Item(id, 1));
+                    let has_3d_parts = !cx.vehicles.is_empty() || has_explicit_3d_parts(&cx.visuals);
+                    if should_emit_0d_gear_preview(&gp.show_3d_preview, has_3d_parts) {
+                        let (z1, z2, mn, fw, is_internal, tf_cyl, alpha_deg, helix_deg, micro) =
+                            resolve_gear_preview_spec(comp, &gp, ratio);
+                        let z_pos = cx.gear_preview_cursor_z;
+                        let spin_scale_out = if is_internal {
+                            if ratio >= 0.0 { 1.0 } else { -1.0 }
+                        } else if ratio <= 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        emit_cylindrical_driven_pair(
+                            cx,
+                            comp.id,
+                            name,
+                            -1,
+                            [0.0, 0.0, z_pos],
+                            [1.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0],
+                            [0.0, 0.0, 1.0],
+                            s_in,
+                            s_out,
+                            1.0,
+                            spin_scale_out,
+                            z1,
+                            z2,
+                            mn,
+                            alpha_deg,
+                            helix_deg,
+                            fw,
+                            gp.profile_shift_a,
+                            gp.profile_shift_b,
+                            gp.ha_star,
+                            gp.hf_star,
+                            gp.rho_fp_star,
+                            is_internal,
+                            tf_cyl,
+                            micro,
+                        );
+                        cx.gear_preview_cursor_z += fw * 1.8 + 0.02;
+                    }
                 }
                 "clutch" | "brake" => {
                     let cb = params::ClutchBrakeParams::try_read(p)?;
@@ -2106,8 +3225,21 @@ pub(super) fn connector(
                 }
                 "planetary" => {
                     let pp = params::PlanetaryParams::try_read(p)?;
-                    let t0 = crate::mechviz::teeth::willis_t0(pp.t0, pp.teeth_sun, pp.teeth_ring)
-                        .map_err(|e| format!("{name}: {e}"))?;
+                    let t0 = if crate::mechviz::teeth::gear_uses_legacy_sizing(
+                        comp,
+                        "Ordinary ratio t0",
+                        &["t0"],
+                        &["teeth_sun", "teeth_ring"],
+                    ) {
+                        let z_s = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_sun", pp.teeth_sun);
+                        let z_r = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_ring", pp.teeth_ring);
+                        crate::mechviz::teeth::willis_t0(pp.t0, z_s, z_r).map_err(|e| format!("{name}: {e}"))?
+                    } else {
+                        if pp.teeth_sun <= 0 || pp.teeth_ring <= 0 {
+                            return Err(format!("{name}: teeth_sun and teeth_ring must be positive"));
+                        }
+                        -(pp.teeth_ring as f64) / (pp.teeth_sun as f64)
+                    };
                     let (s_c, s_r, s_s) = (sh("carrier"), sh("ring"), sh("sun"));
                     let id = cx.sim.shaft_couple_add(7, s_c, s_r, s_s, &[t0], -1, -1)?;
                     cx.gear_backlash_handles
@@ -2128,6 +3260,38 @@ pub(super) fn connector(
                     cx.ch(name, "torque on carrier", "N·m", Probe::Item(id, 0));
                     cx.ch(name, "torque on ring", "N·m", Probe::Item(id, 1));
                     cx.ch(name, "torque on sun", "N·m", Probe::Item(id, 2));
+                    let has_3d_parts = !cx.vehicles.is_empty() || has_explicit_3d_parts(&cx.visuals);
+                    if should_emit_0d_gear_preview(&pp.show_3d_preview, has_3d_parts) {
+                        let (z_s, z_p, z_r, n_planets, mn, fw, tf_cyl, alpha_deg, helix_deg, micro) =
+                            resolve_planetary_preview_spec(comp, &pp, t0);
+                        let z_pos = cx.gear_preview_cursor_z;
+                        emit_planetary_driven_set(
+                            cx,
+                            comp.id,
+                            name,
+                            [0.0, 0.0, z_pos],
+                            s_c,
+                            s_r,
+                            s_s,
+                            z_s,
+                            z_p,
+                            z_r,
+                            n_planets,
+                            mn,
+                            alpha_deg,
+                            helix_deg,
+                            fw,
+                            pp.profile_shift_a,
+                            pp.profile_shift_b,
+                            pp.profile_shift_ring,
+                            pp.ha_star,
+                            pp.hf_star,
+                            pp.rho_fp_star,
+                            tf_cyl,
+                            micro,
+                        );
+                        cx.gear_preview_cursor_z += fw * 1.8 + 0.02;
+                    }
                 }
                 _ => {
                     let tc = params::TorqueConverterParams::try_read(p)?;
@@ -2372,6 +3536,1790 @@ fn anchor_local(cx: &mut Ctx, body: i32, world: [f64; 3]) -> [f64; 3] {
     }
     let s = cx.sim.body_get(body);
     qrot([s[3], -s[4], -s[5], -s[6]], sub(world, [s[0], s[1], s[2]]))
+}
+
+fn unit3(v: [f64; 3]) -> [f64; 3] {
+    let n = norm(v);
+    if n > 1e-12 { scale(v, 1.0 / n) } else { [0.0, 0.0, 1.0] }
+}
+
+fn body_pose(cx: &mut Ctx, body: i32) -> ([f64; 3], [f64; 4]) {
+    if body < 0 {
+        return ([0.0; 3], [1.0, 0.0, 0.0, 0.0]);
+    }
+    let s = cx.sim.body_get(body);
+    ([s[0], s[1], s[2]], [s[3], s[4], s[5], s[6]])
+}
+
+fn ortho_plane_from_centers(w: [f64; 3], ca: [f64; 3], cb: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let d = sub(cb, ca);
+    let e = sub(d, scale(w, dot3(d, w)));
+    let u = if norm(e) > 1e-9 {
+        scale(e, 1.0 / norm(e))
+    } else {
+        let h = if w[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        unit3(cross(h, w))
+    };
+    (u, cross(w, u))
+}
+
+fn body_has_gear_asset(cx: &Ctx, p: &P, body: i32) -> bool {
+    if body < 0 {
+        return false;
+    }
+    let Some(comp_id) = cx.visuals.iter().find_map(|v| match v {
+        Visual::Body { id, comp, .. } if *id == body => Some(*comp),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(body_comp) = p.project.comp(comp_id) else {
+        return false;
+    };
+    let Some(gr) = &body_comp.geom else {
+        return false;
+    };
+    let Some(asset) = p.project.geometry(gr.asset_id) else {
+        return false;
+    };
+    let env = crate::geom::eval::case_env(&p.project.cases, p.case);
+    asset.gear_min_module_m(&env).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_body_gear_mesh(
+    cx: &mut Ctx,
+    comp_id: u32,
+    body: i32,
+    name: String,
+    mut mesh: crate::gears::mesh3d::GearMesh3D,
+    origin_w: [f64; 3],
+    u_w: [f64; 3],
+    v_w: [f64; 3],
+    w_w: [f64; 3],
+    color: [u8; 3],
+) {
+    let (origin_loc, u_loc, v_loc, w_loc) = if body >= 0 {
+        let (bp, bq) = body_pose(cx, body);
+        let q_inv = [bq[0], -bq[1], -bq[2], -bq[3]];
+        (
+            qrot(q_inv, sub(origin_w, bp)),
+            qrot(q_inv, u_w),
+            qrot(q_inv, v_w),
+            qrot(q_inv, w_w),
+        )
+    } else {
+        (origin_w, u_w, v_w, w_w)
+    };
+    crate::gears::mesh3d::transform_mesh(&mut mesh, origin_loc, u_loc, v_loc, w_loc);
+    let surf = Arc::new(mesh.to_trisurf());
+    let visual_body = if body >= 0 {
+        body
+    } else {
+        let idx = cx.gear_preview_drives.len();
+        cx.gear_preview_drives.push(GearPreviewDrive {
+            housing_body: -1,
+            base_pos: [0.0; 3],
+            base_rot: [1.0, 0.0, 0.0, 0.0],
+            spin_shaft: -1,
+            spin_scale: 0.0,
+            orbit: None,
+        });
+        -(idx as i32) - 2
+    };
+    cx.visuals.push(Visual::GearMesh { body: visual_body, comp: comp_id, surf, color, name });
+}
+
+/// Converts a right-handed orthonormal frame `(u, v, w)` (local X, Y, Z axes in parent/world
+/// coordinates) to a unit quaternion `[w, x, y, z]` using Shepperd's numerically stable branch
+/// selection.
+fn basis_to_quat(u: [f64; 3], v: [f64; 3], w: [f64; 3]) -> [f64; 4] {
+    let (m00, m01, m02) = (u[0], v[0], w[0]);
+    let (m10, m11, m12) = (u[1], v[1], w[1]);
+    let (m20, m21, m22) = (u[2], v[2], w[2]);
+    let tr = m00 + m11 + m22;
+    let q = if tr > 0.0 {
+        let s = 2.0 * (tr + 1.0).max(0.0).sqrt();
+        if s > 1e-12 {
+            [0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s]
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        }
+    } else if m00 >= m11 && m00 >= m22 {
+        let s = 2.0 * (1.0 + m00 - m11 - m22).max(0.0).sqrt();
+        if s > 1e-12 {
+            [(m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s]
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        }
+    } else if m11 >= m22 {
+        let s = 2.0 * (1.0 + m11 - m00 - m22).max(0.0).sqrt();
+        if s > 1e-12 {
+            [(m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s]
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        }
+    } else {
+        let s = 2.0 * (1.0 + m22 - m00 - m11).max(0.0).sqrt();
+        if s > 1e-12 {
+            [(m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s]
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        }
+    };
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if n > 1e-12 {
+        [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Caps preview display tooth counts when `max(z1, z2) > 120` (for extreme 0D reductions such as
+/// `20:400` or `20:2400`) while scaling `mn` proportionally to preserve pitch radii / center
+/// distance. For normal gears (`max(z1, z2) <= 120`), returns exact `(z1, z2, mn)`.
+fn cap_preview_teeth(z1: u32, z2: u32, mn: f64, is_internal: bool) -> (u32, u32, f64) {
+    let z1 = z1.max(6);
+    let z2 = z2.max(6);
+    if z1.max(z2) <= 120 {
+        if is_internal && z1 == z2 {
+            return (z1, z2 + 6, mn);
+        }
+        return (z1, z2, mn);
+    }
+    let scale = 120.0 / (z1.max(z2) as f64);
+    let mut z1_v = ((z1 as f64) * scale).round().clamp(12.0, 120.0) as u32;
+    let mut z2_v = ((z2 as f64) * scale).round().clamp(12.0, 120.0) as u32;
+    if is_internal && z1_v == z2_v {
+        if z2 >= z1 {
+            z1_v = z1_v.saturating_sub(6).max(6);
+        } else {
+            z2_v = z2_v.saturating_sub(6).max(6);
+        }
+    }
+    let mn_v = if is_internal {
+        mn * (z1.max(z2) as f64) / (z1_v.max(z2_v) as f64)
+    } else {
+        mn * ((z1 + z2) as f64) / ((z1_v + z2_v) as f64)
+    };
+    (z1_v, z2_v, mn_v)
+}
+
+/// Caps preview tooth counts for a planetary set (`z_sun`, `z_planet`, `z_ring`) when `z_ring > 120`,
+/// maintaining the coaxial pitch relation `z_r_vis = z_s_vis + 2 * z_p_vis` and scaling `mn` to
+/// preserve overall ring pitch radius.
+fn cap_preview_planetary_teeth(z_s: u32, z_p: u32, z_r: u32, mn: f64) -> (u32, u32, u32, f64) {
+    let z_s = z_s.max(6);
+    let z_p = z_p.max(6);
+    let z_r = z_r.max(z_s + 12);
+    if z_r <= 120 {
+        return (z_s, z_p, z_r, mn);
+    }
+    let scale = 120.0 / (z_r as f64);
+    let z_s_v = ((z_s as f64) * scale).round().clamp(12.0, 96.0) as u32;
+    let max_p = ((120 - z_s_v) / 2).max(12);
+    let z_p_v = ((z_p as f64) * scale).round().clamp(12.0, max_p as f64) as u32;
+    let z_r_v = z_s_v + 2 * z_p_v;
+    let mn_v = mn * (z_r as f64) / (z_r_v as f64);
+    (z_s_v, z_p_v, z_r_v, mn_v)
+}
+
+fn emit_driven_gear_mesh(
+    cx: &mut Ctx,
+    comp_id: u32,
+    name: String,
+    mesh: crate::gears::mesh3d::GearMesh3D,
+    drive: GearPreviewDrive,
+    color: [u8; 3],
+) {
+    let r_ext = mesh.tip_radius_m.max(mesh.pitch_radius_m).max(0.01);
+    let p_loc = if let Some(ref orb) = drive.orbit {
+        let (sa, ca) = orb.theta0.sin_cos();
+        [
+            orb.orbit_center[0] + orb.orbit_radius * (ca * orb.orbit_u[0] + sa * orb.orbit_v[0]),
+            orb.orbit_center[1] + orb.orbit_radius * (ca * orb.orbit_u[1] + sa * orb.orbit_v[1]),
+            orb.orbit_center[2] + orb.orbit_radius * (ca * orb.orbit_u[2] + sa * orb.orbit_v[2]),
+        ]
+    } else {
+        drive.base_pos
+    };
+    let rest_pos = if drive.housing_body >= 0 {
+        let (bp, bq) = body_pose(cx, drive.housing_body);
+        add(bp, qrot(bq, p_loc))
+    } else {
+        p_loc
+    };
+    cx.pts.push([rest_pos[0] - r_ext, rest_pos[1] - r_ext, rest_pos[2] - r_ext]);
+    cx.pts.push([rest_pos[0] + r_ext, rest_pos[1] + r_ext, rest_pos[2] + r_ext]);
+    let idx = cx.gear_preview_drives.len();
+    cx.gear_preview_drives.push(drive);
+    let placeholder_body = -(idx as i32) - 2;
+    let surf = Arc::new(mesh.to_trisurf());
+    cx.visuals.push(Visual::GearMesh {
+        body: placeholder_body,
+        comp: comp_id,
+        surf,
+        color,
+        name,
+    });
+}
+
+/// Builds a cylindrical gear preview mesh pair `(mesh_a, off_a_along_u)` and `(mesh_b, off_b_along_u)`
+/// in the standard local gear frame (axis +Z, line of centers along +X).
+#[allow(clippy::too_many_arguments)]
+fn build_cylindrical_preview_meshes(
+    z1: u32,
+    z2: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    beta_deg: f64,
+    face_width_m: f64,
+    x1: f64,
+    x2: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rho_fp_star: f64,
+    is_internal: bool,
+    tooth_form: crate::gears::involute::ToothForm,
+    micro: crate::gears::involute::MicroGeometry,
+    bore_ratio: f64,
+) -> Option<((crate::gears::mesh3d::GearMesh3D, f64), (crate::gears::mesh3d::GearMesh3D, f64))> {
+    use crate::gears::involute::GearMaterial;
+    use crate::gears::mesh3d::{GearSolidSpec, build_gear_mesh};
+
+    let (z1_v, z2_v, mn_v) = cap_preview_teeth(z1, z2, mn, is_internal);
+    let fw = face_width_m.max(0.001);
+    let (pair_opt, swapped) = build_cylindrical_pair(
+        z1_v,
+        z2_v,
+        mn_v,
+        alpha_n_deg,
+        beta_deg,
+        fw,
+        x1,
+        x2,
+        ha_star,
+        hf_star,
+        rho_fp_star,
+        is_internal,
+        tooth_form,
+        GearMaterial::case_hardened_steel(),
+        micro,
+    );
+    let pair = pair_opt?;
+    let geom = pair.geometry().ok()?;
+    let (r1, r2) = if swapped { (geom.rw2_m, geom.rw1_m) } else { (geom.rw1_m, geom.rw2_m) };
+    let (mut spec_a, mut spec_b) = if swapped {
+        (GearSolidSpec::from_pair(&pair, false).ok()?, GearSolidSpec::from_pair(&pair, true).ok()?)
+    } else {
+        (GearSolidSpec::from_pair(&pair, true).ok()?, GearSolidSpec::from_pair(&pair, false).ok()?)
+    };
+    let br = bore_ratio.clamp(0.0, 0.85);
+    if !spec_a.is_internal {
+        let r_root = (r1 - (spec_a.hf_star - spec_a.profile_shift) * mn_v).max(0.0);
+        spec_a.bore_radius_m = br * r_root.min(r1);
+    }
+    if !spec_b.is_internal {
+        let r_root = (r2 - (spec_b.hf_star - spec_b.profile_shift) * mn_v).max(0.0);
+        spec_b.bore_radius_m = br * r_root.min(r2);
+    }
+    let mesh_a = build_gear_mesh(&spec_a).ok()?;
+    let mesh_b = build_gear_mesh(&spec_b).ok()?;
+    let (off_a, off_b) = if !is_internal {
+        (0.0, r1 + r2)
+    } else if !swapped {
+        (0.0, -(r2 - r1))
+    } else {
+        (-(r1 - r2), 0.0)
+    };
+    Some(((mesh_a, off_a), (mesh_b, off_b)))
+}
+
+/// Builds an intersecting bevel gear preview pair positioned about their shared pitch-cone apex
+/// at `[0, 0, 0]`, returning `((mesh_a, pos_a_rel_apex, rot_a), (mesh_b, pos_b_rel_apex, rot_b))`.
+#[allow(clippy::too_many_arguments)]
+fn build_bevel_preview_meshes(
+    z1: u32,
+    z2: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    spiral_deg: f64,
+    face_width_m: f64,
+    x1: f64,
+    x2: f64,
+    ha_star: f64,
+    hf_star: f64,
+    micro: crate::gears::involute::MicroGeometry,
+    bore_ratio: f64,
+    w1_in: [f64; 3],
+    w2_in: [f64; 3],
+) -> Option<(
+    (crate::gears::mesh3d::GearMesh3D, [f64; 3], [f64; 4]),
+    (crate::gears::mesh3d::GearMesh3D, [f64; 3], [f64; 4]),
+)> {
+    use crate::gears::mesh3d::{BevelGearSolidSpec, build_bevel_gear_mesh};
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let (z1_v, z2_v, mn_v) = cap_preview_teeth(z1, z2, mn, false);
+    let w1 = unit3(w1_in);
+    let mut w2 = unit3(w2_in);
+    let mut sigma = dot3(w1, w2).clamp(-0.999, 0.999).acos();
+    if !(sigma > 0.15 && sigma < PI - 0.15) {
+        w2 = ortho_plane_from_centers(w1, [0.0; 3], [0.0, 1.0, 0.0]).0;
+        sigma = FRAC_PI_2;
+    }
+    let ratio = (z2_v as f64) / (z1_v as f64);
+    let mut delta_1 = (sigma.sin() / (ratio + sigma.cos())).atan();
+    let mut delta_2 = sigma - delta_1;
+    if !(delta_1 > 0.06 && delta_1 < FRAC_PI_2 - 0.03 && delta_2 > 0.06 && delta_2 < FRAC_PI_2 - 0.03) {
+        w2 = ortho_plane_from_centers(w1, [0.0; 3], w2).0;
+        sigma = FRAC_PI_2;
+        delta_1 = (1.0 / ratio).atan();
+        delta_2 = sigma - delta_1;
+    }
+
+    let r_e1 = 0.5 * (z1_v as f64) * mn_v;
+    let r_e2 = 0.5 * (z2_v as f64) * mn_v;
+    let r_cone_e = r_e1 / delta_1.sin().max(1e-6);
+    let z_apex_1 = r_cone_e * delta_1.cos();
+    let z_apex_2 = r_cone_e * delta_2.cos();
+    let fw = face_width_m.max(0.001).min(0.45 * r_cone_e);
+    let br = bore_ratio.clamp(0.0, 0.85);
+
+    let spec_a = BevelGearSolidSpec {
+        z: z1_v,
+        z_mate: z2_v,
+        module_m: mn_v,
+        shaft_angle_rad: sigma,
+        pressure_angle_rad: alpha_n_deg.clamp(10.0, 35.0).to_radians(),
+        spiral_angle_rad: spiral_deg.clamp(-45.0, 45.0).to_radians(),
+        face_width_m: fw,
+        profile_shift: x1,
+        ha_star,
+        hf_star,
+        backlash_m: 0.5 * micro.backlash_m,
+        tip_relief_m: micro.tip_relief_pinion_m,
+        lead_crowning_m: micro.lead_crowning_m,
+        bore_radius_m: br * r_e1,
+        phase_rad: 0.0,
+    };
+    let spec_b = BevelGearSolidSpec {
+        z: z2_v,
+        z_mate: z1_v,
+        module_m: mn_v,
+        shaft_angle_rad: sigma,
+        pressure_angle_rad: alpha_n_deg.clamp(10.0, 35.0).to_radians(),
+        spiral_angle_rad: -spiral_deg.clamp(-45.0, 45.0).to_radians(),
+        face_width_m: fw,
+        profile_shift: x2,
+        ha_star,
+        hf_star,
+        backlash_m: 0.5 * micro.backlash_m,
+        tip_relief_m: micro.tip_relief_wheel_m,
+        lead_crowning_m: micro.lead_crowning_m,
+        bore_radius_m: br * r_e2,
+        phase_rad: PI / (z2_v as f64),
+    };
+    let mesh_a = build_bevel_gear_mesh(&spec_a).ok()?;
+    let mesh_b = build_bevel_gear_mesh(&spec_b).ok()?;
+
+    let d12 = dot3(w1, w2);
+    let u1 = unit3(sub(scale(w1, d12), w2));
+    let v1 = cross(w1, u1);
+    let u2 = unit3(sub(scale(w2, d12), w1));
+    let v2 = cross(w2, u2);
+    let pos1 = scale(w1, -z_apex_1);
+    let pos2 = scale(w2, -z_apex_2);
+    let rot1 = basis_to_quat(u1, v1, w1);
+    let rot2 = basis_to_quat(u2, v2, w2);
+    Some(((mesh_a, pos1, rot1), (mesh_b, pos2, rot2)))
+}
+
+struct PlanetaryPreviewSet {
+    sun: crate::gears::mesh3d::GearMesh3D,
+    planets: Vec<(crate::gears::mesh3d::GearMesh3D, f64)>,
+    ring: crate::gears::mesh3d::GearMesh3D,
+    orbit_radius: f64,
+    spin_ratio_rel_carrier: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_planetary_preview_meshes(
+    z_s: u32,
+    z_p: u32,
+    z_r: u32,
+    n_planets: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    beta_deg: f64,
+    face_width_m: f64,
+    x_s: f64,
+    x_p: f64,
+    x_r: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rho_fp_star: f64,
+    tooth_form: crate::gears::involute::ToothForm,
+    micro: crate::gears::involute::MicroGeometry,
+) -> Option<PlanetaryPreviewSet> {
+    use crate::gears::involute::ToothForm;
+    use crate::gears::mesh3d::{GearSolidSpec, build_gear_mesh};
+    use std::f64::consts::{PI, TAU};
+
+    let (z_s_v, z_p_v, z_r_v, mn_v) = cap_preview_planetary_teeth(z_s, z_p, z_r, mn);
+    let fw = face_width_m.max(0.001);
+    let alpha_rad = alpha_n_deg.clamp(10.0, 35.0).to_radians();
+    let beta_rad = if tooth_form == ToothForm::Spur {
+        0.0
+    } else {
+        beta_deg.clamp(-45.0, 45.0).to_radians()
+    };
+    let herringbone = tooth_form == ToothForm::Herringbone;
+    let mt_v = mn_v / beta_rad.cos().max(1e-3);
+    let r_s = 0.5 * (z_s_v as f64) * mt_v;
+    let r_p = 0.5 * (z_p_v as f64) * mt_v;
+    let r_root_s = (r_s - (hf_star - x_s) * mn_v).max(0.0);
+    let r_root_p = (r_p - (hf_star - x_p) * mn_v).max(0.0);
+
+    let sun_spec = GearSolidSpec {
+        z: z_s_v,
+        module_n_m: mn_v,
+        pressure_angle_n_rad: alpha_rad,
+        helix_angle_rad: beta_rad,
+        herringbone,
+        is_internal: false,
+        face_width_m: fw,
+        profile_shift: x_s,
+        ha_star,
+        hf_star,
+        rho_fp_star,
+        backlash_m: 0.5 * micro.backlash_m,
+        tip_relief_m: micro.tip_relief_pinion_m,
+        tip_relief_length_frac: micro.tip_relief_length_frac,
+        tip_relief_exponent: micro.tip_relief_exponent,
+        root_relief_m: micro.root_relief_pinion_m,
+        profile_crowning_m: micro.profile_crowning_m,
+        lead_crowning_m: micro.lead_crowning_m,
+        end_relief_m: micro.end_relief_m,
+        helix_slope_mod_m: micro.helix_slope_mod_m,
+        tip_chamfer_m: micro.tip_chamfer_m,
+        edge_chamfer_m: micro.edge_chamfer_m,
+        bore_radius_m: 0.25 * r_root_s.min(r_s),
+        phase_rad: 0.0,
+        ..Default::default()
+    };
+    let sun = build_gear_mesh(&sun_spec).ok()?;
+
+    let np = n_planets.clamp(1, 8);
+    let mut planets = Vec::with_capacity(np as usize);
+    for p in 0..np {
+        let theta0 = TAU * (p as f64) / (np as f64);
+        // External mesh between sun (tooth #0 at world angle 0 -> -theta0 in planet frame) and planet:
+        let phase_p = PI - PI / (z_p_v as f64) + theta0 * (z_s_v as f64) / (z_p_v as f64);
+        let planet_spec = GearSolidSpec {
+            z: z_p_v,
+            module_n_m: mn_v,
+            pressure_angle_n_rad: alpha_rad,
+            helix_angle_rad: -beta_rad,
+            herringbone,
+            is_internal: false,
+            face_width_m: fw,
+            profile_shift: x_p,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m: 0.5 * micro.backlash_m,
+            tip_relief_m: micro.tip_relief_wheel_m,
+            tip_relief_length_frac: micro.tip_relief_length_frac,
+            tip_relief_exponent: micro.tip_relief_exponent,
+            root_relief_m: micro.root_relief_wheel_m,
+            profile_crowning_m: micro.profile_crowning_m,
+            lead_crowning_m: micro.lead_crowning_m,
+            end_relief_m: micro.end_relief_m,
+            helix_slope_mod_m: 0.0,
+            tip_chamfer_m: micro.tip_chamfer_m,
+            edge_chamfer_m: micro.edge_chamfer_m,
+            bore_radius_m: 0.25 * r_root_p.min(r_p),
+            phase_rad: phase_p,
+            ..Default::default()
+        };
+        if let Ok(mesh_p) = build_gear_mesh(&planet_spec) {
+            planets.push((mesh_p, theta0));
+        }
+    }
+
+    // Internal ring meshes with planet #0 at angle 0 (same helix hand as planet)
+    let phase_p0 = PI - PI / (z_p_v as f64);
+    let phase_ring = -PI / (z_r_v as f64) + phase_p0 * (z_p_v as f64) / (z_r_v as f64);
+    let ring_spec = GearSolidSpec {
+        z: z_r_v,
+        module_n_m: mn_v,
+        pressure_angle_n_rad: alpha_rad,
+        helix_angle_rad: -beta_rad,
+        herringbone,
+        is_internal: true,
+        face_width_m: fw,
+        profile_shift: x_r,
+        ha_star,
+        hf_star,
+        rho_fp_star,
+        backlash_m: 0.5 * micro.backlash_m,
+        tip_relief_m: micro.tip_relief_wheel_m,
+        tip_relief_length_frac: micro.tip_relief_length_frac,
+        tip_relief_exponent: micro.tip_relief_exponent,
+        root_relief_m: micro.root_relief_wheel_m,
+        profile_crowning_m: micro.profile_crowning_m,
+        lead_crowning_m: micro.lead_crowning_m,
+        end_relief_m: micro.end_relief_m,
+        helix_slope_mod_m: 0.0,
+        tip_chamfer_m: micro.tip_chamfer_m,
+        edge_chamfer_m: micro.edge_chamfer_m,
+        rim_thickness_m: 2.5 * mn_v,
+        phase_rad: phase_ring,
+        ..Default::default()
+    };
+    let ring = build_gear_mesh(&ring_spec).ok()?;
+
+    Some(PlanetaryPreviewSet {
+        sun,
+        planets,
+        ring,
+        orbit_radius: r_s + r_p,
+        spin_ratio_rel_carrier: -(z_s_v as f64) / (z_p_v as f64),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cylindrical_driven_pair(
+    cx: &mut Ctx,
+    comp_id: u32,
+    name: &str,
+    housing_body: i32,
+    origin_loc: [f64; 3],
+    u_loc: [f64; 3],
+    v_loc: [f64; 3],
+    w_loc: [f64; 3],
+    s_a: i32,
+    s_b: i32,
+    spin_scale_a: f64,
+    spin_scale_b: f64,
+    z1: u32,
+    z2: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    beta_deg: f64,
+    face_width_m: f64,
+    x1: f64,
+    x2: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rho_fp_star: f64,
+    is_internal: bool,
+    tooth_form: crate::gears::involute::ToothForm,
+    micro: crate::gears::involute::MicroGeometry,
+) {
+    let Some(((mesh_a, off_a), (mesh_b, off_b))) = build_cylindrical_preview_meshes(
+        z1,
+        z2,
+        mn,
+        alpha_n_deg,
+        beta_deg,
+        face_width_m,
+        x1,
+        x2,
+        ha_star,
+        hf_star,
+        rho_fp_star,
+        is_internal,
+        tooth_form,
+        micro,
+        0.25,
+    ) else {
+        return;
+    };
+    let base_rot = basis_to_quat(u_loc, v_loc, w_loc);
+    emit_driven_gear_mesh(
+        cx,
+        comp_id,
+        format!("{name} (pinion)"),
+        mesh_a,
+        GearPreviewDrive {
+            housing_body,
+            base_pos: add(origin_loc, scale(u_loc, off_a)),
+            base_rot,
+            spin_shaft: s_a,
+            spin_scale: spin_scale_a,
+            orbit: None,
+        },
+        [168, 178, 192],
+    );
+    emit_driven_gear_mesh(
+        cx,
+        comp_id,
+        format!("{name} ({})", if is_internal { "ring" } else { "wheel" }),
+        mesh_b,
+        GearPreviewDrive {
+            housing_body,
+            base_pos: add(origin_loc, scale(u_loc, off_b)),
+            base_rot,
+            spin_shaft: s_b,
+            spin_scale: spin_scale_b,
+            orbit: None,
+        },
+        [138, 152, 170],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bevel_driven_pair(
+    cx: &mut Ctx,
+    comp_id: u32,
+    name: &str,
+    housing_body: i32,
+    apex_loc: [f64; 3],
+    w1: [f64; 3],
+    w2: [f64; 3],
+    s_a: i32,
+    s_b: i32,
+    spin_scale_a: f64,
+    spin_scale_b: f64,
+    z1: u32,
+    z2: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    spiral_deg: f64,
+    face_width_m: f64,
+    x1: f64,
+    x2: f64,
+    ha_star: f64,
+    hf_star: f64,
+    micro: crate::gears::involute::MicroGeometry,
+) {
+    let Some(((mesh_a, pos_a, rot_a), (mesh_b, pos_b, rot_b))) = build_bevel_preview_meshes(
+        z1,
+        z2,
+        mn,
+        alpha_n_deg,
+        spiral_deg,
+        face_width_m,
+        x1,
+        x2,
+        ha_star,
+        hf_star,
+        micro,
+        0.25,
+        w1,
+        w2,
+    ) else {
+        return;
+    };
+    emit_driven_gear_mesh(
+        cx,
+        comp_id,
+        format!("{name} (pinion)"),
+        mesh_a,
+        GearPreviewDrive {
+            housing_body,
+            base_pos: add(apex_loc, pos_a),
+            base_rot: rot_a,
+            spin_shaft: s_a,
+            spin_scale: spin_scale_a,
+            orbit: None,
+        },
+        [168, 178, 192],
+    );
+    emit_driven_gear_mesh(
+        cx,
+        comp_id,
+        format!("{name} (wheel)"),
+        mesh_b,
+        GearPreviewDrive {
+            housing_body,
+            base_pos: add(apex_loc, pos_b),
+            base_rot: rot_b,
+            spin_shaft: s_b,
+            spin_scale: spin_scale_b,
+            orbit: None,
+        },
+        [138, 152, 170],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_planetary_driven_set(
+    cx: &mut Ctx,
+    comp_id: u32,
+    name: &str,
+    origin_loc: [f64; 3],
+    s_c: i32,
+    s_r: i32,
+    s_s: i32,
+    z_s: u32,
+    z_p: u32,
+    z_r: u32,
+    n_planets: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    beta_deg: f64,
+    face_width_m: f64,
+    x_s: f64,
+    x_p: f64,
+    x_r: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rho_fp_star: f64,
+    tooth_form: crate::gears::involute::ToothForm,
+    micro: crate::gears::involute::MicroGeometry,
+) {
+    let Some(set) = build_planetary_preview_meshes(
+        z_s,
+        z_p,
+        z_r,
+        n_planets,
+        mn,
+        alpha_n_deg,
+        beta_deg,
+        face_width_m,
+        x_s,
+        x_p,
+        x_r,
+        ha_star,
+        hf_star,
+        rho_fp_star,
+        tooth_form,
+        micro,
+    ) else {
+        return;
+    };
+    let u = [1.0, 0.0, 0.0];
+    let v = [0.0, 1.0, 0.0];
+    let w = [0.0, 0.0, 1.0];
+    emit_driven_gear_mesh(
+        cx,
+        comp_id,
+        format!("{name} (sun)"),
+        set.sun,
+        GearPreviewDrive {
+            housing_body: -1,
+            base_pos: origin_loc,
+            base_rot: [1.0, 0.0, 0.0, 0.0],
+            spin_shaft: s_s,
+            spin_scale: 1.0,
+            orbit: None,
+        },
+        [182, 174, 152],
+    );
+    for (idx, (mesh_p, theta0)) in set.planets.into_iter().enumerate() {
+        let (hs, hc) = (0.5 * theta0).sin_cos();
+        let base_rot_p = [hc, 0.0, 0.0, hs];
+        emit_driven_gear_mesh(
+            cx,
+            comp_id,
+            format!("{name} (planet {})", idx + 1),
+            mesh_p,
+            GearPreviewDrive {
+                housing_body: -1,
+                base_pos: origin_loc,
+                base_rot: base_rot_p,
+                spin_shaft: -1,
+                spin_scale: 0.0,
+                orbit: Some(GearOrbitDrive {
+                    carrier_shaft: s_c,
+                    sun_shaft: s_s,
+                    orbit_center: origin_loc,
+                    orbit_u: u,
+                    orbit_v: v,
+                    orbit_w: w,
+                    orbit_radius: set.orbit_radius,
+                    theta0,
+                    spin_ratio_rel_carrier: set.spin_ratio_rel_carrier,
+                }),
+            },
+            [156, 170, 188],
+        );
+    }
+    emit_driven_gear_mesh(
+        cx,
+        comp_id,
+        format!("{name} (ring)"),
+        set.ring,
+        GearPreviewDrive {
+            housing_body: -1,
+            base_pos: origin_loc,
+            base_rot: [1.0, 0.0, 0.0, 0.0],
+            spin_shaft: s_r,
+            spin_scale: 1.0,
+            orbit: None,
+        },
+        [124, 138, 156],
+    );
+}
+
+fn resolve_gear_preview_spec(
+    comp: &crate::model::Component,
+    gp: &params::GearParams,
+    ratio: f64,
+) -> (u32, u32, f64, f64, bool, crate::gears::involute::ToothForm, f64, f64, crate::gears::involute::MicroGeometry) {
+    use crate::gears::involute::ToothForm;
+    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+
+    let legacy = gear_uses_legacy_sizing(comp, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]);
+    let tf_cyl = gear_effective_tooth_form(comp, gp.helix_angle_deg);
+    let helix_deg = if tf_cyl == ToothForm::Spur { 0.0 } else { gp.helix_angle_deg.clamp(-45.0, 45.0) };
+    let alpha_deg = gp.pressure_angle_deg.clamp(10.0, 35.0);
+    let tip_b = if comp.params.contains_key("tip_relief_b_um") { gp.tip_relief_b_um } else { gp.tip_relief_um };
+    let micro = build_micro_geometry(
+        crate::gears::nvh::gear_microgeometry_enabled(comp),
+        gp.tip_relief_um,
+        tip_b,
+        gp.tip_relief_len_frac,
+        gp.tip_relief_exp,
+        gp.root_relief_um,
+        gp.root_relief_b_um,
+        gp.profile_crowning_um,
+        gp.lead_crowning_um,
+        gp.end_relief_um,
+        gp.helix_slope_um,
+        gp.misalignment_mrad,
+        gp.backlash_mm,
+        gp.tip_chamfer_mm,
+        gp.edge_chamfer_mm,
+    );
+    let (z1, z2, mn, fw, is_internal) = if legacy {
+        let zi_raw = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", gp.teeth_in);
+        let zo_raw = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", gp.teeth_out);
+        let zi = if zi_raw >= 6 { Some(zi_raw as u32) } else { None };
+        let zo = if zo_raw >= 6 { Some(zo_raw as u32) } else { None };
+        let (z1, z2) = match (zi, zo) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                let r = ratio.abs().max(1e-4);
+                let z1 = 20u32;
+                let z2 = ((z1 as f64) / r).round().max(12.0) as u32;
+                (z1, z2)
+            }
+        };
+        let is_int = if !comp.params.contains_key("sizing") && comp.params.contains_key("internal") {
+            gp.internal
+        } else {
+            ratio > 0.0
+        };
+        let mn = if comp.params.contains_key("module_mm") && gp.module_mm > 0.0 {
+            (gp.module_mm * 1e-3).max(1e-4)
+        } else {
+            0.003
+        };
+        let fw = if comp.params.contains_key("face_width_mm") && gp.face_width_mm > 0.0 {
+            (gp.face_width_mm * 1e-3).max(0.002)
+        } else {
+            (10.0 * mn).clamp(0.010, 0.12)
+        };
+        (z1, z2, mn, fw, is_int)
+    } else {
+        let z1 = gp.teeth_in.max(6) as u32;
+        let z2 = gp.teeth_out.max(6) as u32;
+        let mn = (gp.module_mm * 1e-3).max(1e-4);
+        let fw = (gp.face_width_mm * 1e-3).max(0.002);
+        (z1, z2, mn, fw, gp.internal)
+    };
+    (z1, z2, mn, fw, is_internal, tf_cyl, alpha_deg, helix_deg, micro)
+}
+
+fn resolve_gearbox_preview_spec(
+    comp: &crate::model::Component,
+    gp: &params::GearboxParams,
+    ratio: f64,
+    is_angled: bool,
+) -> (u32, u32, f64, f64, bool, crate::gears::involute::ToothForm, f64, f64, crate::gears::involute::MicroGeometry) {
+    use crate::gears::involute::ToothForm;
+    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+
+    let legacy = gear_uses_legacy_sizing(comp, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]);
+    let tf_cyl = gear_effective_tooth_form(comp, gp.helix_angle_deg);
+    let helix_deg = if !is_angled && tf_cyl == ToothForm::Spur {
+        0.0
+    } else {
+        gp.helix_angle_deg.clamp(-45.0, 45.0)
+    };
+    let alpha_deg = gp.pressure_angle_deg.clamp(10.0, 35.0);
+    let tip_b = if comp.params.contains_key("tip_relief_b_um") { gp.tip_relief_b_um } else { gp.tip_relief_um };
+    let micro = build_micro_geometry(
+        crate::gears::nvh::gear_microgeometry_enabled(comp),
+        gp.tip_relief_um,
+        tip_b,
+        gp.tip_relief_len_frac,
+        gp.tip_relief_exp,
+        gp.root_relief_um,
+        gp.root_relief_b_um,
+        gp.profile_crowning_um,
+        gp.lead_crowning_um,
+        gp.end_relief_um,
+        gp.helix_slope_um,
+        gp.misalignment_mrad,
+        gp.backlash_mm,
+        gp.tip_chamfer_mm,
+        gp.edge_chamfer_mm,
+    );
+    let (z1, z2, mn, fw, is_internal) = if legacy {
+        let zi_raw = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", gp.teeth_in);
+        let zo_raw = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", gp.teeth_out);
+        let zi = if zi_raw >= 6 { Some(zi_raw as u32) } else { None };
+        let zo = if zo_raw >= 6 { Some(zo_raw as u32) } else { None };
+        let (z1, z2) = match (zi, zo) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                let r = ratio.abs().max(1e-4);
+                let z1 = 20u32;
+                let z2 = ((z1 as f64) / r).round().max(12.0) as u32;
+                (z1, z2)
+            }
+        };
+        let is_int = if is_angled {
+            false
+        } else if !comp.params.contains_key("sizing") && comp.params.contains_key("internal") {
+            gp.internal
+        } else {
+            ratio > 0.0
+        };
+        let mn = if comp.params.contains_key("module_mm") && gp.module_mm > 0.0 {
+            (gp.module_mm * 1e-3).max(1e-4)
+        } else {
+            0.003
+        };
+        let fw = if comp.params.contains_key("face_width_mm") && gp.face_width_mm > 0.0 {
+            (gp.face_width_mm * 1e-3).max(0.002)
+        } else {
+            (10.0 * mn).clamp(0.010, 0.12)
+        };
+        (z1, z2, mn, fw, is_int)
+    } else {
+        let z1 = gp.teeth_in.max(6) as u32;
+        let z2 = gp.teeth_out.max(6) as u32;
+        let mn = (gp.module_mm * 1e-3).max(1e-4);
+        let fw = (gp.face_width_mm * 1e-3).max(0.002);
+        (z1, z2, mn, fw, !is_angled && gp.internal)
+    };
+    (z1, z2, mn, fw, is_internal, tf_cyl, alpha_deg, helix_deg, micro)
+}
+
+fn resolve_planetary_preview_spec(
+    comp: &crate::model::Component,
+    pp: &params::PlanetaryParams,
+    t0: f64,
+) -> (u32, u32, u32, u32, f64, f64, crate::gears::involute::ToothForm, f64, f64, crate::gears::involute::MicroGeometry) {
+    use crate::gears::involute::ToothForm;
+    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+
+    let legacy = gear_uses_legacy_sizing(comp, "Ordinary ratio t0", &["t0"], &["teeth_sun", "teeth_ring"]);
+    let tf_cyl = gear_effective_tooth_form(comp, pp.helix_angle_deg);
+    let helix_deg = if tf_cyl == ToothForm::Spur { 0.0 } else { pp.helix_angle_deg.clamp(-45.0, 45.0) };
+    let alpha_deg = pp.pressure_angle_deg.clamp(10.0, 35.0);
+    let tip_b = if comp.params.contains_key("tip_relief_b_um") { pp.tip_relief_b_um } else { pp.tip_relief_um };
+    let micro = build_micro_geometry(
+        crate::gears::nvh::gear_microgeometry_enabled(comp),
+        pp.tip_relief_um,
+        tip_b,
+        pp.tip_relief_len_frac,
+        pp.tip_relief_exp,
+        pp.root_relief_um,
+        pp.root_relief_b_um,
+        pp.profile_crowning_um,
+        pp.lead_crowning_um,
+        pp.end_relief_um,
+        pp.helix_slope_um,
+        pp.misalignment_mrad,
+        pp.backlash_mm,
+        pp.tip_chamfer_mm,
+        pp.edge_chamfer_mm,
+    );
+    let (z_s, z_r, n_planets, mn, fw) = if legacy {
+        let zs_raw = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_sun", pp.teeth_sun);
+        let zr_raw = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_ring", pp.teeth_ring);
+        let zs_in = if zs_raw >= 6 { Some(zs_raw as u32) } else { None };
+        let zr_in = if zr_raw >= 18 { Some(zr_raw as u32) } else { None };
+        let (zs, zr) = match (zs_in, zr_in) {
+            (Some(s), Some(r)) if r > s + 6 => (s, r),
+            _ => {
+                let zs = 24u32;
+                let zr = ((zs as f64) * t0.abs().clamp(1.5, 12.0)).round().max(40.0) as u32;
+                (zs, zr)
+            }
+        };
+        let np = if comp.params.contains_key("n_planets") { pp.n_planets.clamp(1, 8) as u32 } else { 3 };
+        let mn = if comp.params.contains_key("module_mm") && pp.module_mm > 0.0 {
+            (pp.module_mm * 1e-3).max(1e-4)
+        } else {
+            0.0025
+        };
+        let fw = if comp.params.contains_key("face_width_mm") && pp.face_width_mm > 0.0 {
+            (pp.face_width_mm * 1e-3).max(0.002)
+        } else {
+            0.022
+        };
+        (zs, zr, np, mn, fw)
+    } else {
+        let zs = pp.teeth_sun.max(6) as u32;
+        let zr = pp.teeth_ring.max(zs as i64 + 12) as u32;
+        let np = pp.n_planets.clamp(1, 8) as u32;
+        let mn = (pp.module_mm * 1e-3).max(1e-4);
+        let fw = (pp.face_width_mm * 1e-3).max(0.002);
+        (zs, zr, np, mn, fw)
+    };
+    let z_p = ((z_r.saturating_sub(z_s)) / 2).max(6);
+    (z_s, z_p, z_r, n_planets, mn, fw, tf_cyl, alpha_deg, helix_deg, micro)
+}
+
+/// Returns `true` when `visuals` already contains explicit 3D physical geometry (non-point rigid
+/// bodies, FE meshes, particles, valvetrains, or terrain). Used by 0D shaft-domain gears
+/// (`gear`, `elastic_gear`, `gearbox`, `planetary`) in `"Auto (when no 3D parts)"` mode so
+/// synthetic 0D gear previews are only emitted for pure 0D drivelines and never protrude out of
+/// 3D robot arms, housings, or casings.
+fn has_explicit_3d_parts(visuals: &[Visual]) -> bool {
+    visuals.iter().any(|v| {
+        matches!(v, Visual::Body { shape, .. } if *shape != 5)
+            || matches!(
+                v,
+                Visual::Mesh { .. }
+                    | Visual::Particles { .. }
+                    | Visual::Valvetrain { .. }
+                    | Visual::Terrain { .. }
+            )
+    })
+}
+
+fn project_has_explicit_3d_parts(project: &Project) -> bool {
+    project.components.iter().any(|c| {
+        if c.geom.is_some() {
+            return true;
+        }
+        match c.kind.as_str() {
+            "body" => !matches!(
+                c.params.get("mass_mode"),
+                Some(crate::model::Value::Choice(s)) if s == "Point mass"
+            ),
+            "fe_solid" | "fe_shell" | "fe_beam" | "fe_cable" | "fe_truss" | "fe_hex"
+            | "peri_solid" | "sph_fluid" | "mpm_solid" | "gran_cloud" | "vt_valve"
+            | "cfd_domain" => true,
+            k if k.starts_with("veh_") => true,
+            _ => false,
+        }
+    })
+}
+
+fn should_emit_0d_gear_preview(mode: &str, has_3d_parts: bool) -> bool {
+    match mode {
+        "Always" => true,
+        "Off" => false,
+        _ => !has_3d_parts,
+    }
+}
+
+/// Appends static `t = 0` 3D solid gear previews (`Visual::GearMesh` + static poses pushed onto
+/// `bodies`) for any gear component (`gear`, `elastic_gear`, `gearbox`, `planetary`, `gear_3d`,
+/// `rack_pinion`) in `project` that is not already represented in `visuals`.
+///
+/// Called by [`crate::run::preview`] on both successful assemblies (for unwired gear components on
+/// the canvas) and failed assemblies (incomplete models without shafts/bodies wired yet).
+pub fn append_standalone_gear_previews(
+    project: &Project,
+    visuals: &mut Vec<Visual>,
+    bodies: &mut Vec<[f64; 7]>,
+    size: &mut f64,
+) {
+    use crate::gears::involute::ToothForm;
+    use crate::gears::mesh3d::{GearMesh3D, GearSolidSpec, RackSolidSpec, build_gear_mesh, build_rack_mesh};
+    use crate::mechviz::teeth::{gear_effective_tooth_form, gear_uses_legacy_sizing};
+    use std::collections::HashSet;
+
+    let has_3d_parts = has_explicit_3d_parts(visuals) || project_has_explicit_3d_parts(project);
+
+    let mut represented: HashSet<u32> = HashSet::new();
+    for v in visuals.iter() {
+        match v {
+            Visual::GearMesh { comp, .. } | Visual::Glyph { comp, .. } => {
+                represented.insert(*comp);
+            }
+            _ => {}
+        }
+    }
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut max_r = 0.0_f64;
+    let mut push_static = |comp_id: u32,
+                           name: String,
+                           mesh: GearMesh3D,
+                           pos: [f64; 3],
+                           rot: [f64; 4],
+                           color: [u8; 3],
+                           min_r: f64,
+                           visuals: &mut Vec<Visual>,
+                           bodies: &mut Vec<[f64; 7]>| {
+        let r_ext = mesh.tip_radius_m.max(mesh.pitch_radius_m).max(min_r).max(0.01);
+        max_r = max_r.max(r_ext);
+        for k in 0..3 {
+            lo[k] = lo[k].min(pos[k] - r_ext);
+            hi[k] = hi[k].max(pos[k] + r_ext);
+        }
+        let body_id = bodies.len() as i32;
+        bodies.push([pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]]);
+        let surf = Arc::new(mesh.to_trisurf());
+        visuals.push(Visual::GearMesh { body: body_id, comp: comp_id, surf, color, name });
+    };
+
+    let mut cursor_z = 0.0_f64;
+    for comp in &project.components {
+        if represented.contains(&comp.id) {
+            continue;
+        }
+        let p = P { comp, project, case: 0 };
+        let name = comp.name.as_str();
+        match comp.kind.as_str() {
+            "gear" => {
+                let Ok(gp) = params::GearParams::try_read(&p) else { continue };
+                if !should_emit_0d_gear_preview(&gp.show_3d_preview, has_3d_parts) {
+                    continue;
+                }
+                let ratio = if gear_uses_legacy_sizing(comp, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]) {
+                    let zi = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", gp.teeth_in);
+                    let zo = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", gp.teeth_out);
+                    crate::mechviz::teeth::speed_ratio(gp.ratio, zi, zo).unwrap_or(-0.5)
+                } else if gp.teeth_in > 0 && gp.teeth_out > 0 {
+                    (if gp.internal { 1.0 } else { -1.0 }) * (gp.teeth_in as f64) / (gp.teeth_out as f64)
+                } else {
+                    -0.5
+                };
+                let (z1, z2, mn, fw, is_internal, tf_cyl, alpha_deg, helix_deg, micro) =
+                    resolve_gear_preview_spec(comp, &gp, ratio);
+                if let Some(((mesh_a, off_a), (mesh_b, off_b))) = build_cylindrical_preview_meshes(
+                    z1,
+                    z2,
+                    mn,
+                    alpha_deg,
+                    helix_deg,
+                    fw,
+                    gp.profile_shift_a,
+                    gp.profile_shift_b,
+                    gp.ha_star,
+                    gp.hf_star,
+                    gp.rho_fp_star,
+                    is_internal,
+                    tf_cyl,
+                    micro,
+                    0.25,
+                ) {
+                    let id_q = [1.0, 0.0, 0.0, 0.0];
+                    push_static(comp.id, format!("{name} (pinion)"), mesh_a, [off_a, 0.0, cursor_z], id_q, [168, 178, 192], 0.0, visuals, bodies);
+                    push_static(
+                        comp.id,
+                        format!("{name} ({})", if is_internal { "ring" } else { "wheel" }),
+                        mesh_b,
+                        [off_b, 0.0, cursor_z],
+                        id_q,
+                        [138, 152, 170],
+                        0.0,
+                        visuals,
+                        bodies,
+                    );
+                    cursor_z += fw * 1.8 + 0.02;
+                }
+            }
+            "elastic_gear" => {
+                let Ok(eg) = params::ElasticGearParams::try_read(&p) else { continue };
+                if !should_emit_0d_gear_preview(&eg.show_3d_preview, has_3d_parts) {
+                    continue;
+                }
+                let legacy = gear_uses_legacy_sizing(comp, "Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"]);
+                let tf_cyl = gear_effective_tooth_form(comp, eg.helix_angle_deg);
+                let helix_deg = if tf_cyl == ToothForm::Spur { 0.0 } else { eg.helix_angle_deg.clamp(-45.0, 45.0) };
+                let alpha_deg = eg.pressure_angle_deg.clamp(10.0, 35.0);
+                let tip_b = if comp.params.contains_key("tip_relief_b_um") { eg.tip_relief_b_um } else { eg.tip_relief_um };
+                let micro = build_micro_geometry(
+                    crate::gears::nvh::gear_microgeometry_enabled(comp),
+                    eg.tip_relief_um,
+                    tip_b,
+                    eg.tip_relief_len_frac,
+                    eg.tip_relief_exp,
+                    eg.root_relief_um,
+                    eg.root_relief_b_um,
+                    eg.profile_crowning_um,
+                    eg.lead_crowning_um,
+                    eg.end_relief_um,
+                    eg.helix_slope_um,
+                    eg.misalignment_mrad,
+                    eg.backlash_mm,
+                    eg.tip_chamfer_mm,
+                    eg.edge_chamfer_mm,
+                );
+                let (z1, z2, mn, fw) = if legacy {
+                    let za_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", eg.teeth_a);
+                    let zb_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_b", eg.teeth_b);
+                    let [ra, rb] = crate::mechviz::teeth::pair_radii(eg.ra, eg.rb, za_in, zb_in).unwrap_or([0.05, 0.10]);
+                    let [z1, z2] = crate::mechviz::teeth::draw_counts(ra, rb, za_in, zb_in);
+                    let mn = if comp.params.contains_key("module_mm") && eg.module_mm > 0.0 {
+                        (eg.module_mm * 1e-3).clamp(0.0003, 0.1)
+                    } else {
+                        (2.0 * ra * helix_deg.to_radians().cos() / (z1 as f64)).clamp(0.0003, 0.1)
+                    };
+                    let fw = if comp.params.contains_key("face_width_mm") && eg.face_width_mm > 0.0 {
+                        (eg.face_width_mm * 1e-3).max(0.002)
+                    } else {
+                        (10.0 * mn).clamp(0.010, 0.12)
+                    };
+                    (z1, z2, mn, fw)
+                } else {
+                    (
+                        eg.teeth_a.max(6) as u32,
+                        eg.teeth_b.max(6) as u32,
+                        (eg.module_mm * 1e-3).max(1e-4),
+                        (eg.face_width_mm * 1e-3).max(0.002),
+                    )
+                };
+                if let Some(((mesh_a, off_a), (mesh_b, off_b))) = build_cylindrical_preview_meshes(
+                    z1,
+                    z2,
+                    mn,
+                    alpha_deg,
+                    helix_deg,
+                    fw,
+                    eg.profile_shift_a,
+                    eg.profile_shift_b,
+                    eg.ha_star,
+                    eg.hf_star,
+                    eg.rho_fp_star,
+                    eg.internal,
+                    tf_cyl,
+                    micro,
+                    0.25,
+                ) {
+                    let id_q = [1.0, 0.0, 0.0, 0.0];
+                    push_static(comp.id, format!("{name} (pinion)"), mesh_a, [off_a, 0.0, cursor_z], id_q, [168, 178, 192], 0.0, visuals, bodies);
+                    push_static(
+                        comp.id,
+                        format!("{name} ({})", if eg.internal { "ring" } else { "wheel" }),
+                        mesh_b,
+                        [off_b, 0.0, cursor_z],
+                        id_q,
+                        [138, 152, 170],
+                        0.0,
+                        visuals,
+                        bodies,
+                    );
+                    cursor_z += fw * 1.8 + 0.02;
+                }
+            }
+            "gearbox" => {
+                let Ok(gp) = params::GearboxParams::try_read(&p) else { continue };
+                if !should_emit_0d_gear_preview(&gp.show_3d_preview, has_3d_parts) {
+                    continue;
+                }
+                let is_angled = gp.gearbox_type.starts_with("Angled");
+                let ratio = if gear_uses_legacy_sizing(comp, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]) {
+                    let zi = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", gp.teeth_in);
+                    let zo = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", gp.teeth_out);
+                    crate::mechviz::teeth::speed_ratio(gp.ratio, zi, zo).unwrap_or(0.5)
+                } else if gp.teeth_in > 0 && gp.teeth_out > 0 {
+                    (if gp.internal { 1.0 } else { -1.0 }) * (gp.teeth_in as f64) / (gp.teeth_out as f64)
+                } else {
+                    -0.5
+                };
+                let (z1, z2, mn, fw, is_internal, tf_cyl, alpha_deg, helix_deg, micro) =
+                    resolve_gearbox_preview_spec(comp, &gp, ratio, is_angled);
+                if is_angled {
+                    let apex = [0.0, 0.0, cursor_z];
+                    if let Some(((mesh_a, pos_a, rot_a), (mesh_b, pos_b, rot_b))) = build_bevel_preview_meshes(
+                        z1,
+                        z2,
+                        mn,
+                        alpha_deg,
+                        helix_deg,
+                        fw,
+                        gp.profile_shift_a,
+                        gp.profile_shift_b,
+                        gp.ha_star,
+                        gp.hf_star,
+                        micro,
+                        0.25,
+                        gp.dir1,
+                        gp.dir2,
+                    ) {
+                        push_static(comp.id, format!("{name} (pinion)"), mesh_a, add(apex, pos_a), rot_a, [168, 178, 192], 0.0, visuals, bodies);
+                        push_static(comp.id, format!("{name} (wheel)"), mesh_b, add(apex, pos_b), rot_b, [138, 152, 170], 0.0, visuals, bodies);
+                        cursor_z += (z1.max(z2) as f64) * mn + 0.03;
+                    }
+                } else {
+                    let w = unit3(gp.dir);
+                    let (u, v) = ortho_plane_from_centers(w, [0.0; 3], [1.0, 0.0, 0.0]);
+                    let rot = basis_to_quat(u, v, w);
+                    let origin = [0.0, 0.0, cursor_z];
+                    if let Some(((mesh_a, off_a), (mesh_b, off_b))) = build_cylindrical_preview_meshes(
+                        z1,
+                        z2,
+                        mn,
+                        alpha_deg,
+                        helix_deg,
+                        fw,
+                        gp.profile_shift_a,
+                        gp.profile_shift_b,
+                        gp.ha_star,
+                        gp.hf_star,
+                        gp.rho_fp_star,
+                        is_internal,
+                        tf_cyl,
+                        micro,
+                        0.25,
+                    ) {
+                        push_static(comp.id, format!("{name} (pinion)"), mesh_a, add(origin, scale(u, off_a)), rot, [168, 178, 192], 0.0, visuals, bodies);
+                        push_static(
+                            comp.id,
+                            format!("{name} ({})", if is_internal { "ring" } else { "wheel" }),
+                            mesh_b,
+                            add(origin, scale(u, off_b)),
+                            rot,
+                            [138, 152, 170],
+                            0.0,
+                            visuals,
+                            bodies,
+                        );
+                        cursor_z += fw * 1.8 + 0.02;
+                    }
+                }
+            }
+            "planetary" => {
+                let Ok(pp) = params::PlanetaryParams::try_read(&p) else { continue };
+                if !should_emit_0d_gear_preview(&pp.show_3d_preview, has_3d_parts) {
+                    continue;
+                }
+                let t0 = if gear_uses_legacy_sizing(comp, "Ordinary ratio t0", &["t0"], &["teeth_sun", "teeth_ring"]) {
+                    let zs = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_sun", pp.teeth_sun);
+                    let zr = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_ring", pp.teeth_ring);
+                    crate::mechviz::teeth::willis_t0(pp.t0, zs, zr).unwrap_or(-2.5)
+                } else if pp.teeth_sun > 0 && pp.teeth_ring > 0 {
+                    -(pp.teeth_ring as f64) / (pp.teeth_sun as f64)
+                } else {
+                    -2.5
+                };
+                let (z_s, z_p, z_r, n_planets, mn, fw, tf_cyl, alpha_deg, helix_deg, micro) =
+                    resolve_planetary_preview_spec(comp, &pp, t0);
+                if let Some(set) = build_planetary_preview_meshes(
+                    z_s,
+                    z_p,
+                    z_r,
+                    n_planets,
+                    mn,
+                    alpha_deg,
+                    helix_deg,
+                    fw,
+                    pp.profile_shift_a,
+                    pp.profile_shift_b,
+                    pp.profile_shift_ring,
+                    pp.ha_star,
+                    pp.hf_star,
+                    pp.rho_fp_star,
+                    tf_cyl,
+                    micro,
+                ) {
+                    let origin = [0.0, 0.0, cursor_z];
+                    let id_q = [1.0, 0.0, 0.0, 0.0];
+                    push_static(comp.id, format!("{name} (sun)"), set.sun, origin, id_q, [182, 174, 152], 0.0, visuals, bodies);
+                    for (idx, (mesh_p, theta0)) in set.planets.into_iter().enumerate() {
+                        let (sa, ca) = theta0.sin_cos();
+                        let pos_p = [set.orbit_radius * ca, set.orbit_radius * sa, cursor_z];
+                        let (hs, hc) = (0.5 * theta0).sin_cos();
+                        let rot_p = [hc, 0.0, 0.0, hs];
+                        push_static(comp.id, format!("{name} (planet {})", idx + 1), mesh_p, pos_p, rot_p, [156, 170, 188], 0.0, visuals, bodies);
+                    }
+                    push_static(comp.id, format!("{name} (ring)"), set.ring, origin, id_q, [124, 138, 156], 0.0, visuals, bodies);
+                    cursor_z += fw * 1.8 + 0.02;
+                }
+            }
+            "gear_3d" => {
+                let Ok(gp) = params::Gear3dParams::try_read(&p) else { continue };
+                if !gp.show_3d_gears {
+                    continue;
+                }
+                let legacy = gear_uses_legacy_sizing(comp, "Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"]);
+                let is_bevel = !legacy && gp.tooth_form == "Bevel";
+                let epicyclic = !is_bevel && gp.epicyclic;
+                let tf_cyl = gear_effective_tooth_form(comp, gp.beta);
+                let beta_eff = if is_bevel {
+                    gp.beta.clamp(-45.0, 45.0)
+                } else if tf_cyl == ToothForm::Spur {
+                    0.0
+                } else {
+                    gp.beta.clamp(-45.0, 45.0)
+                };
+                let alpha_deg = gp.alpha.clamp(10.0, 35.0);
+                let tip_b = if comp.params.contains_key("tip_relief_b_um") { gp.tip_relief_b_um } else { gp.tip_relief_um };
+                let micro = build_micro_geometry(
+                    crate::gears::nvh::gear_microgeometry_enabled(comp),
+                    gp.tip_relief_um,
+                    tip_b,
+                    gp.tip_relief_len_frac,
+                    gp.tip_relief_exp,
+                    gp.root_relief_um,
+                    gp.root_relief_b_um,
+                    gp.profile_crowning_um,
+                    gp.lead_crowning_um,
+                    gp.end_relief_um,
+                    gp.helix_slope_um,
+                    gp.misalignment_mrad,
+                    gp.backlash_mm,
+                    gp.tip_chamfer_mm,
+                    gp.edge_chamfer_mm,
+                );
+                let (z1, z2, mn, fw) = if legacy {
+                    let za_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", gp.teeth_a);
+                    let zb_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_b", gp.teeth_b);
+                    let [ra, rb] = crate::mechviz::teeth::pair_radii(gp.ra, gp.rb, za_in, zb_in).unwrap_or([0.1, 0.2]);
+                    let [z1, z2] = crate::mechviz::teeth::draw_counts(ra, rb, za_in, zb_in);
+                    let mn = (2.0 * ra * beta_eff.to_radians().cos() / (z1 as f64)).clamp(0.0003, 0.1);
+                    let fw = if comp.params.contains_key("face_width_mm") && gp.face_width_mm > 0.0 {
+                        (gp.face_width_mm * 1e-3).max(0.002)
+                    } else {
+                        (10.0 * mn).clamp(0.008, 0.25)
+                    };
+                    (z1, z2, mn, fw)
+                } else {
+                    (
+                        gp.teeth_a.max(6) as u32,
+                        gp.teeth_b.max(6) as u32,
+                        (gp.module_mm * 1e-3).max(1e-4),
+                        (gp.face_width_mm * 1e-3).max(0.002),
+                    )
+                };
+                if is_bevel {
+                    let apex = [0.0, 0.0, cursor_z];
+                    if let Some(((mesh_a, pos_a, rot_a), (mesh_b, pos_b, rot_b))) = build_bevel_preview_meshes(
+                        z1,
+                        z2,
+                        mn,
+                        alpha_deg,
+                        beta_eff,
+                        fw,
+                        gp.profile_shift_a,
+                        gp.profile_shift_b,
+                        gp.ha_star,
+                        gp.hf_star,
+                        micro,
+                        gp.bore_ratio,
+                        gp.axis,
+                        gp.axis_b,
+                    ) {
+                        push_static(comp.id, format!("{name} (A)"), mesh_a, add(apex, pos_a), rot_a, [168, 178, 192], 0.0, visuals, bodies);
+                        push_static(comp.id, format!("{name} (B)"), mesh_b, add(apex, pos_b), rot_b, [138, 152, 170], 0.0, visuals, bodies);
+                        cursor_z += (z1.max(z2) as f64) * mn + 0.03;
+                    }
+                } else {
+                    let w = unit3(gp.axis);
+                    let (u, v) = ortho_plane_from_centers(w, [0.0; 3], [1.0, 0.0, 0.0]);
+                    let rot = basis_to_quat(u, v, w);
+                    let origin = if gp.shafts == "Absolute points" { gp.pos_a } else { [0.0, 0.0, cursor_z] };
+                    if let Some(((mesh_a, off_a), (mesh_b, off_b))) = build_cylindrical_preview_meshes(
+                        z1,
+                        z2,
+                        mn,
+                        alpha_deg,
+                        beta_eff,
+                        fw,
+                        gp.profile_shift_a,
+                        gp.profile_shift_b,
+                        gp.ha_star,
+                        gp.hf_star,
+                        gp.rho_fp_star,
+                        epicyclic,
+                        tf_cyl,
+                        micro,
+                        gp.bore_ratio,
+                    ) {
+                        push_static(comp.id, format!("{name} (A)"), mesh_a, add(origin, scale(u, off_a)), rot, [168, 178, 192], 0.0, visuals, bodies);
+                        push_static(comp.id, format!("{name} (B)"), mesh_b, add(origin, scale(u, off_b)), rot, [138, 152, 170], 0.0, visuals, bodies);
+                        cursor_z += fw * 1.8 + 0.02;
+                    }
+                }
+            }
+            "rack_pinion" => {
+                let Ok(rp) = params::RackPinionParams::try_read(&p) else { continue };
+                if !rp.show_3d_gears {
+                    continue;
+                }
+                let legacy = gear_uses_legacy_sizing(comp, "Pitch radius", &["radius"], &["teeth_a"]);
+                let alpha_deg = rp.alpha.clamp(10.0, 35.0);
+                let beta_deg = rp.helix_angle_deg.clamp(-45.0, 45.0);
+                let beta_rad = beta_deg.to_radians();
+                let cos_b = beta_rad.cos().max(1e-3);
+                let (r_pinion, z_pin, mn) = if legacy {
+                    let r = rp.radius.max(1e-4);
+                    let z_in = crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", rp.teeth_a);
+                    let z = if z_in >= 6 { z_in as u32 } else { 20 };
+                    let mn = (2.0 * r * cos_b / (z as f64)).max(1e-4);
+                    (r, z, mn)
+                } else {
+                    let mn = (rp.module_mm * 1e-3).max(1e-4);
+                    let z = rp.teeth_a.max(6) as u32;
+                    let r = 0.5 * (z as f64) * (mn / cos_b);
+                    (r, z, mn)
+                };
+                let fw = if comp.params.contains_key("face_width_mm") && rp.face_width_mm > 0.0 {
+                    (rp.face_width_mm * 1e-3).max(0.002)
+                } else if !legacy {
+                    (rp.face_width_mm * 1e-3).max(0.002)
+                } else {
+                    (10.0 * mn).clamp(0.010, 0.12)
+                };
+                let mt = mn / cos_b;
+                let pt = std::f64::consts::PI * mt;
+                let rack_len = rp.rack_length.max(2.0 * pt);
+                let n_rack_teeth = ((rack_len / pt).round() as u32).clamp(4, 240);
+                let rack_len_exact = (n_rack_teeth as f64) * pt;
+                let delta_u = (0.5 * rack_len_exact).rem_euclid(pt);
+                let pinion_phase = -delta_u / r_pinion.max(1e-9);
+                let micro = build_micro_geometry(
+                    crate::gears::nvh::gear_microgeometry_enabled(comp),
+                    rp.tip_relief_um,
+                    rp.tip_relief_b_um,
+                    rp.tip_relief_len_frac,
+                    rp.tip_relief_exp,
+                    rp.root_relief_um,
+                    rp.root_relief_b_um,
+                    rp.profile_crowning_um,
+                    rp.lead_crowning_um,
+                    rp.end_relief_um,
+                    rp.helix_slope_um,
+                    rp.misalignment_mrad,
+                    rp.backlash_mm,
+                    rp.tip_chamfer_mm,
+                    rp.edge_chamfer_mm,
+                );
+                let zp = unit3(rp.pinion_axis);
+                let xr_raw = sub(rp.rack_dir, scale(zp, dot3(rp.rack_dir, zp)));
+                let xr = if norm(xr_raw) > 1e-9 {
+                    scale(xr_raw, 1.0 / norm(xr_raw))
+                } else {
+                    ortho_plane_from_centers(zp, [0.0; 3], [1.0, 0.0, 0.0]).0
+                };
+                let n_rack = cross(zp, xr);
+                let v_rack = scale(n_rack, -1.0);
+                let u_rack = cross(v_rack, zp);
+                let pin_pos = if norm(rp.pinion_pos) > 1e-12 { rp.pinion_pos } else { [0.0, 0.0, cursor_z] };
+                let contact_pos = add(pin_pos, scale(n_rack, r_pinion));
+                let r_root = (r_pinion - (rp.hf_star - rp.profile_shift_a) * mn).max(0.0);
+                let pin_spec = GearSolidSpec {
+                    z: z_pin,
+                    module_n_m: mn,
+                    pressure_angle_n_rad: alpha_deg.to_radians(),
+                    helix_angle_rad: beta_rad,
+                    herringbone: false,
+                    is_internal: false,
+                    face_width_m: fw,
+                    profile_shift: rp.profile_shift_a,
+                    ha_star: rp.ha_star,
+                    hf_star: rp.hf_star,
+                    rho_fp_star: rp.rho_fp_star,
+                    backlash_m: 0.5 * micro.backlash_m,
+                    tip_relief_m: micro.tip_relief_pinion_m,
+                    tip_relief_length_frac: micro.tip_relief_length_frac,
+                    tip_relief_exponent: micro.tip_relief_exponent,
+                    root_relief_m: micro.root_relief_pinion_m,
+                    profile_crowning_m: micro.profile_crowning_m,
+                    lead_crowning_m: micro.lead_crowning_m,
+                    end_relief_m: micro.end_relief_m,
+                    helix_slope_mod_m: micro.helix_slope_mod_m,
+                    tip_chamfer_m: micro.tip_chamfer_m,
+                    edge_chamfer_m: micro.edge_chamfer_m,
+                    bore_radius_m: 0.25 * r_root.min(r_pinion),
+                    phase_rad: pinion_phase,
+                    ..Default::default()
+                };
+                let rack_spec = RackSolidSpec {
+                    module_n_m: mn,
+                    pressure_angle_n_rad: alpha_deg.to_radians(),
+                    helix_angle_rad: beta_rad,
+                    n_teeth: n_rack_teeth,
+                    face_width_m: fw,
+                    backing_height_m: (2.2 * mn).max(0.005),
+                    ha_star: rp.ha_star,
+                    hf_star: rp.hf_star,
+                    backlash_m: 0.5 * micro.backlash_m,
+                    tip_relief_m: micro.tip_relief_wheel_m,
+                    lead_crowning_m: micro.lead_crowning_m,
+                    edge_chamfer_m: micro.edge_chamfer_m,
+                };
+                if let Ok(mesh_pin) = build_gear_mesh(&pin_spec) {
+                    let rot_pin = basis_to_quat(n_rack, u_rack, zp);
+                    push_static(comp.id, format!("{name} (pinion)"), mesh_pin, pin_pos, rot_pin, [168, 178, 192], 0.0, visuals, bodies);
+                }
+                if let Ok(mesh_rack) = build_rack_mesh(&rack_spec) {
+                    let rot_rack = basis_to_quat(u_rack, v_rack, zp);
+                    let half_len = 0.5 * rack_len_exact;
+                    push_static(comp.id, format!("{name} (rack)"), mesh_rack, contact_pos, rot_rack, [138, 152, 170], half_len, visuals, bodies);
+                }
+                cursor_z += fw * 1.8 + 0.02;
+            }
+            _ => {}
+        }
+    }
+
+    if lo[0].is_finite() {
+        *size = (*size).max(norm(sub(hi, lo))).max(2.0 * max_r);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_micro_geometry(
+    enabled: bool,
+    tip_relief_um: f64,
+    tip_relief_b_um: f64,
+    tip_relief_len_frac: f64,
+    tip_relief_exp: f64,
+    root_relief_um: f64,
+    root_relief_b_um: f64,
+    profile_crowning_um: f64,
+    lead_crowning_um: f64,
+    end_relief_um: f64,
+    helix_slope_um: f64,
+    misalignment_mrad: f64,
+    backlash_mm: f64,
+    tip_chamfer_mm: f64,
+    edge_chamfer_mm: f64,
+) -> crate::gears::involute::MicroGeometry {
+    if !enabled {
+        return crate::gears::involute::MicroGeometry {
+            backlash_m: backlash_mm.max(0.0) * 1e-3,
+            ..crate::gears::involute::MicroGeometry::ideal()
+        };
+    }
+    crate::gears::involute::MicroGeometry {
+        tip_relief_pinion_m: tip_relief_um.max(0.0) * 1e-6,
+        tip_relief_wheel_m: tip_relief_b_um.max(0.0) * 1e-6,
+        tip_relief_length_frac: tip_relief_len_frac,
+        tip_relief_exponent: tip_relief_exp,
+        root_relief_pinion_m: root_relief_um.max(0.0) * 1e-6,
+        root_relief_wheel_m: root_relief_b_um.max(0.0) * 1e-6,
+        profile_crowning_m: profile_crowning_um.max(0.0) * 1e-6,
+        lead_crowning_m: lead_crowning_um.max(0.0) * 1e-6,
+        end_relief_m: end_relief_um.max(0.0) * 1e-6,
+        helix_slope_mod_m: helix_slope_um * 1e-6,
+        misalignment_rad: misalignment_mrad * 1e-3,
+        backlash_m: backlash_mm.max(0.0) * 1e-3,
+        tip_chamfer_m: tip_chamfer_mm.max(0.0) * 1e-3,
+        edge_chamfer_m: edge_chamfer_mm.max(0.0) * 1e-3,
+    }
+}
+
+/// Builds an [`InvoluteGearPair`] from cylindrical gear parameters. For internal pairs where
+/// `z1 > z2` (ring wired to A, pinion wired to B), swaps pinion/ring roles and returns
+/// `(Some(pair), true)`.
+#[allow(clippy::too_many_arguments)]
+fn build_cylindrical_pair(
+    z1: u32,
+    z2: u32,
+    mn: f64,
+    alpha_n_deg: f64,
+    beta_deg: f64,
+    face_width_m: f64,
+    x1: f64,
+    x2: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rho_fp_star: f64,
+    is_internal: bool,
+    tooth_form: crate::gears::involute::ToothForm,
+    mat: crate::gears::involute::GearMaterial,
+    mut micro: crate::gears::involute::MicroGeometry,
+) -> (Option<crate::gears::involute::InvoluteGearPair>, bool) {
+    use crate::gears::involute::{InvoluteGearPair, ToothForm};
+
+    if !(mn > 0.0 && face_width_m > 0.0) {
+        return (None, false);
+    }
+    let swapped = is_internal && z1 > z2;
+    let (za, zb, xa, xb) = if swapped {
+        std::mem::swap(&mut micro.tip_relief_pinion_m, &mut micro.tip_relief_wheel_m);
+        std::mem::swap(&mut micro.root_relief_pinion_m, &mut micro.root_relief_wheel_m);
+        (z2, z1, x2, x1)
+    } else {
+        (z1, z2, x1, x2)
+    };
+    if is_internal && (za < 6 || zb < 12 || zb <= za) {
+        return (None, swapped);
+    }
+    if !is_internal && (za < 6 || zb < 6) {
+        return (None, false);
+    }
+    let mut pair = if is_internal {
+        let mut g = InvoluteGearPair::internal(za, zb, mn, beta_deg, face_width_m);
+        g.tooth_form = tooth_form;
+        if tooth_form != ToothForm::Spur {
+            g.helix_angle_rad = beta_deg.to_radians();
+        }
+        g
+    } else {
+        match tooth_form {
+            ToothForm::Spur => InvoluteGearPair::spur(za, zb, mn, face_width_m),
+            ToothForm::Helical => InvoluteGearPair::helical(za, zb, mn, beta_deg, face_width_m),
+            ToothForm::Herringbone => InvoluteGearPair::herringbone(za, zb, mn, beta_deg, face_width_m),
+        }
+    };
+    pair.pressure_angle_n_rad = alpha_n_deg.clamp(10.0, 35.0).to_radians();
+    pair.x1 = xa;
+    pair.x2 = xb;
+    if ha_star > 0.2 {
+        pair.ha_star = ha_star;
+    }
+    if hf_star > 0.2 {
+        pair.hf_star = hf_star;
+    }
+    if rho_fp_star > 0.0 {
+        pair.rho_fp_star = rho_fp_star;
+    }
+    pair.mat1 = mat;
+    pair.mat2 = mat;
+    pair.micro = micro;
+    (Some(pair), swapped)
+}
+
+fn compute_tvms_harmonics(
+    mesh: &crate::gears::involute::MeshCycleResult,
+    r_pinion: f64,
+    k_target: f64,
+) -> Option<([f64; 3], [f64; 3], [f64; 3], [f64; 3])> {
+    if !(mesh.mean_stiffness_n_per_m > 0.0 && r_pinion > 0.0 && !mesh.stiffness_n_per_m.is_empty()) {
+        return None;
+    }
+    let n_samp = mesh.stiffness_n_per_m.len();
+    let k_scale = k_target / mesh.mean_stiffness_n_per_m;
+    let ste_mean = mesh.ste_m.iter().copied().sum::<f64>() / (n_samp as f64);
+    let mut ak = [0.0_f64; 3];
+    let mut bk = [0.0_f64; 3];
+    let mut ae = [0.0_f64; 3];
+    let mut be = [0.0_f64; 3];
+    for h in 0..3 {
+        let mut csk = 0.0;
+        let mut snk = 0.0;
+        let mut cse = 0.0;
+        let mut sne = 0.0;
+        for (&phi, (&kv, &ev)) in mesh
+            .phase_frac
+            .iter()
+            .zip(mesh.stiffness_n_per_m.iter().zip(mesh.ste_m.iter()))
+        {
+            let ang = 2.0 * std::f64::consts::PI * ((h + 1) as f64) * phi;
+            let (sa, ca) = ang.sin_cos();
+            let dk = (kv - mesh.mean_stiffness_n_per_m) * k_scale;
+            let de = (ev - ste_mean) / r_pinion;
+            csk += dk * ca;
+            snk += dk * sa;
+            cse += de * ca;
+            sne += de * sa;
+        }
+        let scale_f = 2.0 / (n_samp as f64);
+        ak[h] = csk * scale_f;
+        bk[h] = snk * scale_f;
+        ae[h] = cse * scale_f;
+        be[h] = sne * scale_f;
+    }
+    Some((ak, bk, ae, be))
 }
 
 /// Distance from point `x` to triangle `t`.

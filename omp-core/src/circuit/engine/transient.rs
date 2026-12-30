@@ -92,11 +92,17 @@ impl Circuit {
         let can_halve = can_retry && self.opts.step_halving && !force && h > 2.0 * MIN_CIRCUIT_STEP;
         let mut be_step = std::mem::take(&mut self.be_retry);
         let mut impulsive = false;
+        let mut refresh_unconv = false;
         if restart_step {
+            let unconv_before = self.stats.unconverged;
             match self.refresh_derivs(t0, h) {
                 Ok(imp) => {
                     impulsive = imp;
                     if imp {
+                        be_step = true;
+                    }
+                    if self.stats.unconverged > unconv_before {
+                        refresh_unconv = true;
                         be_step = true;
                     }
                 }
@@ -115,10 +121,14 @@ impl Circuit {
             self.margins(&self.x, &mut m_a);
             // a state that is already wrong at the start of the step is a crossing at t0 that cannot be located
             // by shortening the step: iterate the states to consistency (stage solutions with the wrong state
-            // would otherwise be committed, and `cross_time` ignores margins that start violated)
+            // would otherwise be committed, and `cross_time` ignores margins that start violated).
+            // Likewise, if `refresh_derivs` did not converge, do not trust `m_a >= 0` on the unconverged iterate.
             if let Some(k) = m_a.iter().position(|m| *m < 0.0) {
                 frozen = false;
                 self.fall_back(k);
+            } else if refresh_unconv {
+                frozen = false;
+                self.fall_back(usize::MAX);
             }
         }
         let s0 = if adaptive { self.sl_cur.clone() } else { vec![] };
@@ -977,6 +987,14 @@ impl Circuit {
         let mut v = vec![];
         let name = |e: &Elem| if e.tag.is_empty() { e.comp.clone() } else { format!("{} {}", e.comp, e.tag) };
         let steps = self.stats.steps.max(1);
+        if self.stats.unconverged > 0 {
+            v.push(format!(
+                "warning: circuit solver did not fully converge switch/nonlinear states on {} of {} steps ({:.3} %); results may be inaccurate (check switching loop damping, snubbers, or reduce circuit step)",
+                self.stats.unconverged,
+                steps,
+                100.0 * self.stats.unconverged as f64 / steps as f64
+            ));
+        }
         if self.stats.fallbacks > 0 {
             let by: Vec<String> = self
                 .elems

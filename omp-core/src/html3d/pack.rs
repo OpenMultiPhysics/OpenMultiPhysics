@@ -443,42 +443,59 @@ fn box_char_size(dx: f64, dy: f64, dz: f64) -> f64 {
 fn compute_body_sizes(visuals: &[Visual], fallback_model_size: f64) -> (HashMap<i32, f64>, f64) {
     let mut sizes: HashMap<i32, f64> = HashMap::new();
     for v in visuals {
-        let Visual::Body { id, shape, dims, surf, .. } = v else {
-            continue;
-        };
-        if *id < 0 {
-            continue;
-        }
-        let s = match *shape {
-            0 => box_char_size(dims[0], dims[1], dims[2]),
-            1 | 5 => 2.0 * dims[0].abs(),
-            2 => {
-                let d = 2.0 * dims[0].abs();
-                let l = dims[1].abs();
-                if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
-            }
-            3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
-            4 => {
-                if let Some(ts) = surf
-                    && !ts.verts.is_empty()
-                {
-                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                    for p in &ts.verts {
-                        for k in 0..3 {
-                            let val = p[k] as f64;
-                            lo[k] = lo[k].min(val);
-                            hi[k] = hi[k].max(val);
+        let (id, s) = match v {
+            Visual::Body { id, shape, dims, surf, .. } => {
+                if *id < 0 {
+                    continue;
+                }
+                let s = match *shape {
+                    0 => box_char_size(dims[0], dims[1], dims[2]),
+                    1 | 5 => 2.0 * dims[0].abs(),
+                    2 => {
+                        let d = 2.0 * dims[0].abs();
+                        let l = dims[1].abs();
+                        if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
+                    }
+                    3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
+                    4 => {
+                        if let Some(ts) = surf
+                            && !ts.verts.is_empty()
+                        {
+                            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                            for p in &ts.verts {
+                                for k in 0..3 {
+                                    let val = p[k] as f64;
+                                    lo[k] = lo[k].min(val);
+                                    hi[k] = hi[k].max(val);
+                                }
+                            }
+                            box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+                        } else {
+                            box_char_size(dims[0], dims[1], dims[2])
                         }
                     }
-                    box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
-                } else {
-                    box_char_size(dims[0], dims[1], dims[2])
-                }
+                    _ => 0.0,
+                };
+                (*id, s)
             }
-            _ => 0.0,
+            Visual::GearMesh { body, surf, .. } => {
+                if *body < 0 || surf.verts.is_empty() {
+                    continue;
+                }
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for p in &surf.verts {
+                    for k in 0..3 {
+                        let val = p[k] as f64;
+                        lo[k] = lo[k].min(val);
+                        hi[k] = hi[k].max(val);
+                    }
+                }
+                (*body, box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]))
+            }
+            _ => continue,
         };
         if s > 1e-9 && s.is_finite() {
-            sizes.entry(*id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
+            sizes.entry(id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
         }
     }
     let fallback = if !sizes.is_empty() {
@@ -1155,6 +1172,68 @@ pub(crate) fn build_manifest(
         });
         bodies.push(entry);
         body_ids_in_order.push(*id);
+    }
+
+    // ---- 1b. Body-attached 3D Gear Meshes (`Visual::GearMesh`) ----
+    for vis in &res.visuals {
+        let Visual::GearMesh { body, comp, surf, color, name } = vis else {
+            continue;
+        };
+        if surf.verts.is_empty() || surf.tris.is_empty() {
+            continue;
+        }
+        let Ok(bid) = usize::try_from(*body) else {
+            continue;
+        };
+        if frame_ids.is_empty() || primary_snaps.first().is_none_or(|s| bid >= s.bodies.len()) {
+            continue;
+        }
+        let mat_idx = if opts.appearances.contains_key(comp) {
+            mats.for_component(*comp, *color, name, false)
+        } else {
+            mats.custom_solid(name, *color, 0.65, 0.32)
+        };
+
+        let mut poses = Vec::with_capacity(frame_ids.len() * 7);
+        for &fi in &frame_ids {
+            let b = primary_snaps[fi].bodies.get(bid).copied().unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+            for &v in &b {
+                poses.push(sanitize_f32(v as f32));
+            }
+            let pos = [b[0], b[1], b[2]];
+            let q = [b[3], b[4], b[5], b[6]];
+            for v in &surf.verts {
+                bounds.expand(add3(pos, qrot(q, [v[0] as f64, v[1] as f64, v[2] as f64])));
+            }
+        }
+        let b0 = ref_snap.bodies.get(bid).copied().unwrap_or([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        record_comp(*comp, name, "gear", [b0[0], b0[1], b0[2]]);
+
+        let flat_v: Vec<f32> = surf.verts.iter().flat_map(|p| p.map(sanitize_f32)).collect();
+        let norms = compute_smooth_normals(&surf.verts, &surf.tris);
+        let flat_n: Vec<f32> = norms.iter().flat_map(|n| *n).collect();
+        let flat_t: Vec<u32> = surf.tris.iter().flat_map(|t| *t).collect();
+        let entry = json!({
+            "id": *body,
+            "bodyId": *body,
+            "compId": *comp,
+            "name": name,
+            "shape": 4,
+            "dims": [0.0, 0.0, 0.0],
+            "offset": [0.0, 0.0, 0.0],
+            "mat": mat_idx,
+            "geom": {
+                "type": "trisurf",
+                "pos": bin.push_f32(&flat_v),
+                "norm": bin.push_f32(&flat_n),
+                "idx": bin.push_u32(&flat_t),
+            },
+            "poses": bin.push_f32(&poses),
+        });
+        bodies.push(entry);
+        if !body_ids_in_order.contains(body) {
+            body_ids_in_order.push(*body);
+        }
     }
 
     // Also emit CFD immersed bodies / rotors / disks as rigid `bodies` entries linked to `cfdDomain`.

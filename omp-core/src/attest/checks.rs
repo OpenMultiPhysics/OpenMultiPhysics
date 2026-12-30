@@ -1022,7 +1022,16 @@ fn basic(inp: &CheckInput) -> Result<CheckReport, String> {
             if !same_shape {
                 break;
             }
-            for (da, db) in a.data.iter().zip(&b.data) {
+            for (k, (da, db)) in a.data.iter().zip(&b.data).enumerate() {
+                if let Some(ch) = a.channels.get(k) {
+                    let name_lc = ch.name.to_ascii_lowercase();
+                    if name_lc == "performance"
+                        || name_lc.contains("wall time")
+                        || name_lc.contains("real-time factor")
+                    {
+                        continue;
+                    }
+                }
                 let scale =
                     da.iter().chain(db).filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs())).max(1e-300);
                 for (x, y) in da.iter().zip(db) {
@@ -1041,7 +1050,7 @@ fn basic(inp: &CheckInput) -> Result<CheckReport, String> {
             Some(worst),
             "relative",
             format!("<= {tol:e}"),
-            "largest channel difference between two runs, relative to the channel's peak magnitude",
+            "largest physical channel difference between two runs, relative to the channel's peak magnitude (wall-clock timing telemetry excluded)",
         ));
     } else {
         rep.items.push(item(

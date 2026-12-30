@@ -306,7 +306,7 @@ impl Physics {
 }
 
 /// Studies in which time histories apply (all but the frequency-domain study).
-pub const TIME_STUDIES: &[&str] = &["Transient", "Static", "Modal"];
+pub const TIME_STUDIES: &[&str] = &["Transient", "Static", "Modal", "Buckling"];
 /// The frequency-domain study.
 pub const FREQ_STUDY: &[&str] = &["Frequency"];
 

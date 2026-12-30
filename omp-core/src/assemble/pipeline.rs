@@ -108,6 +108,8 @@ pub(super) fn assemble_impl(
         pressure_links: vec![],
         bearing_clearance_handles: HashMap::new(),
         gear_backlash_handles: HashMap::new(),
+        gear_preview_drives: Vec::new(),
+        gear_preview_cursor_z: 0.0,
         mech_heat: vec![],
         reaction_shafts: HashMap::new(),
         reaction_shafts_trans: HashMap::new(),
@@ -983,7 +985,17 @@ pub(super) fn assemble_impl(
                                 };
                                 spec.shape = 5;
                                 spec.path = obj_path;
-                                spec.dims = [1.0, 0.0, 0.0];
+                                let swept_radius = p.num("swept_radius").unwrap_or(0.0);
+                                let eff_swept = if swept_radius == 0.0 {
+                                    if let Some(mn) = asset.gear_min_module_m(&env) {
+                                        (0.005 * mn).clamp(1e-5, 5e-5)
+                                    } else {
+                                        0.0
+                                    }
+                                } else {
+                                    swept_radius
+                                };
+                                spec.dims = [1.0, eff_swept, 0.0];
                                 let mut h = [0.0f64; 3];
                                 for q in &prev.verts {
                                     for k in 0..3 {
@@ -1681,8 +1693,18 @@ pub(super) fn assemble_impl(
     domains.insert_opt(tendon);
     domains.insert_opt(hydroelastic);
     domains.insert_opt(vbd);
+    let base_body_id = (cx.max_body + 1).max(0);
+    if !cx.gear_preview_drives.is_empty() {
+        for v in &mut cx.visuals {
+            if let Visual::GearMesh { body, .. } = v
+                && *body <= -2
+            {
+                *body = base_body_id + (-*body - 2);
+            }
+        }
+    }
     Ok(Built {
-        n_bodies: (cx.max_body + 1).max(0) as usize,
+        n_bodies: base_body_id as usize,
         sim: cx.sim,
         channels: cx.channels,
         visuals: cx.visuals,
@@ -1705,6 +1727,7 @@ pub(super) fn assemble_impl(
         pressure_links: cx.pressure_links,
         bearing_clearance_handles: cx.bearing_clearance_handles,
         gear_backlash_handles: cx.gear_backlash_handles,
+        gear_preview_drives: cx.gear_preview_drives,
         mech_heat: cx.mech_heat,
         weld_fe,
         live_vehicles: cx.live_vehicles,

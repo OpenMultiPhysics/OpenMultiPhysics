@@ -73,6 +73,60 @@ impl B {
         if kind == "body" && has("mass") && !has("mass_mode") {
             self.p.set(id, "mass_mode", ch("Given mass (scaled inertia)"));
         }
+        if matches!(kind, "gear" | "gearbox") && has("ratio") && !has("sizing") && !has("module_mm") {
+            self.p.set(id, "sizing", ch("Ratio"));
+        }
+        if kind == "planetary" && has("t0") && !has("sizing") && !has("module_mm") {
+            self.p.set(id, "sizing", ch("Ordinary ratio t0"));
+        }
+        if matches!(kind, "gear_3d" | "elastic_gear")
+            && (has("ra") || has("rb"))
+            && !has("sizing")
+            && !has("module_mm")
+        {
+            self.p.set(id, "sizing", ch("Pitch radii"));
+        }
+        if kind == "rack_pinion" && has("radius") && !has("sizing") && !has("module_mm") {
+            self.p.set(id, "sizing", ch("Pitch radius"));
+        }
+        if matches!(kind, "gear" | "gearbox" | "planetary" | "gear_3d" | "elastic_gear" | "rack_pinion") {
+            let has_nonzero = |k: &str| {
+                params.iter().any(|(x, v)| {
+                    *x == k
+                        && match v {
+                            Value::Num(a) => a.abs() > 0.0,
+                            Value::Int(i) => *i != 0,
+                            Value::Param(_) => true,
+                            _ => false,
+                        }
+                })
+            };
+            if kind != "rack_pinion"
+                && !has("tooth_form")
+                && (has_nonzero("beta") || has_nonzero("helix_angle_deg"))
+            {
+                self.p.set(id, "tooth_form", ch("Helical"));
+            }
+            if !has("microgeometry")
+                && [
+                    "tip_relief_um",
+                    "tip_relief_b_um",
+                    "root_relief_um",
+                    "root_relief_b_um",
+                    "profile_crowning_um",
+                    "lead_crowning_um",
+                    "end_relief_um",
+                    "helix_slope_um",
+                    "misalignment_mrad",
+                    "tip_chamfer_mm",
+                    "edge_chamfer_mm",
+                ]
+                .iter()
+                .any(|k| has_nonzero(k))
+            {
+                self.p.set(id, "microgeometry", Value::Bool(true));
+            }
+        }
         if kind == "body"
             && params.iter().any(|(k, v)| *k == "mass_mode" && matches!(v, Value::Choice(s) if s == "Point mass"))
         {

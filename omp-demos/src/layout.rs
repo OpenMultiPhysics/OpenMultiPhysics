@@ -71,6 +71,8 @@ fn asset_center(asset: &GeometryAsset, env: &BTreeMap<String, (f64, String)>) ->
             | GeomOp::Sphere { center, .. }
             | GeomOp::Torus { center, .. }
             | GeomOp::Ellipsoid { center, .. }
+            | GeomOp::Gear { center, .. }
+            | GeomOp::GearRack { center, .. }
             | GeomOp::Helix { center, .. }
             | GeomOp::Arc { center, .. } => eval_v3(center, env, "m").ok(),
             GeomOp::Cylinder { a, b, .. } | GeomOp::Cone { a, b, .. } | GeomOp::Line { a, b } => {

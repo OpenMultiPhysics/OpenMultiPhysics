@@ -515,6 +515,7 @@ pub fn topic_default_physics(topic: &str) -> &'static [omp_core::library::Physic
 /// Lazily computed metadata for a single demo (skips model-map layout).
 struct SingleDemoMeta {
     physics: Vec<omp_core::library::Physics>,
+    workflow: omp_core::model::WorkflowKind,
     raw_description: String,
     description: String,
     n_components: usize,
@@ -596,7 +597,9 @@ fn demo_meta_at(idx: usize) -> &'static SingleDemoMeta {
         .get_or_init(|| (0..entries.len()).map(|_| std::sync::OnceLock::new()).collect::<Vec<_>>().into_boxed_slice());
     slots[idx].get_or_init(|| {
         let e = entries[idx];
-        let p = (e.build_raw)();
+        let mut p = (e.build_raw)();
+        assign_demo_workflow(e.id, &mut p);
+        let workflow = p.infer_workflow();
         let mut v = physics_of(&p);
         for (extra_id, ph) in PHYSICS_EXTRA {
             if *extra_id == e.id && !v.contains(ph) {
@@ -609,7 +612,7 @@ fn demo_meta_at(idx: usize) -> &'static SingleDemoMeta {
         let n_connections = p.connections.len();
         let raw_description = p.description;
         let description = raw_description.to_lowercase();
-        SingleDemoMeta { physics: v, raw_description, description, n_components, n_connections, component_kinds }
+        SingleDemoMeta { physics: v, workflow, raw_description, description, n_components, n_connections, component_kinds }
     })
 }
 
@@ -633,9 +636,11 @@ pub fn demo_description_for(id: &str) -> Option<&'static str> {
     Some(demo_meta_at(i).description.as_str())
 }
 
-/// Per-demo data derived from the built models: physics groups, descriptions, counts, and component kinds.
+/// Per-demo data derived from the built models: physics groups, default workflow, descriptions, counts, and component kinds.
 struct DemoInfo {
     physics: Vec<Vec<omp_core::library::Physics>>,
+    /// default engineering workflow assigned to each demo when opened
+    workflows: Vec<omp_core::model::WorkflowKind>,
     /// original-case model descriptions (for the example details panel)
     raw_descriptions: Vec<String>,
     /// model descriptions, lower case (for the text search of the example library)
@@ -679,13 +684,14 @@ mod meta_cache {
     use std::path::{Path, PathBuf};
     use std::time::UNIX_EPOCH;
 
-    const CACHE_SCHEMA: u32 = 2;
+    const CACHE_SCHEMA: u32 = 3;
     const MAX_CACHE_FILES: usize = 4;
 
     #[derive(Serialize, Deserialize)]
     struct CachedDemoRow {
         id: String,
         phys_bits: u16,
+        workflow: omp_core::model::WorkflowKind,
         raw_description: String,
         n_components: usize,
         n_connections: usize,
@@ -775,7 +781,7 @@ mod meta_cache {
         let (exe_sec, exe_nsec) = mtime_pair(&exe_meta);
 
         let mut h = Fnv128::new();
-        h.write_str("omp-demo-meta-v2");
+        h.write_str("omp-demo-meta-v3");
         h.write_str(env!("CARGO_PKG_VERSION"));
         h.write_u64(exe_meta.len());
         h.write_u64(exe_sec);
@@ -860,18 +866,20 @@ mod meta_cache {
 
         let n = cached.rows.len();
         let mut physics = Vec::with_capacity(n);
+        let mut workflows = Vec::with_capacity(n);
         let mut raw_descriptions = Vec::with_capacity(n);
         let mut descriptions = Vec::with_capacity(n);
         let mut counts = Vec::with_capacity(n);
         let mut component_kinds = Vec::with_capacity(n);
         for row in cached.rows {
             physics.push(physics_from_bits(row.phys_bits));
+            workflows.push(row.workflow);
             descriptions.push(row.raw_description.to_lowercase());
             raw_descriptions.push(row.raw_description);
             counts.push((row.n_components, row.n_connections));
             component_kinds.push(row.component_kinds.into_iter().collect::<HashSet<String>>());
         }
-        Some(DemoInfo { physics, raw_descriptions, descriptions, counts, component_kinds })
+        Some(DemoInfo { physics, workflows, raw_descriptions, descriptions, counts, component_kinds })
     }
 
     pub(super) fn save(key: (u64, u64), info: &DemoInfo) {
@@ -890,6 +898,7 @@ mod meta_cache {
             rows.push(CachedDemoRow {
                 id: e.id.to_string(),
                 phys_bits: physics_to_bits(&info.physics[i]),
+                workflow: info.workflows[i],
                 raw_description: info.raw_descriptions[i].clone(),
                 n_components: info.counts[i].0,
                 n_connections: info.counts[i].1,
@@ -1025,6 +1034,7 @@ fn build_demo_info_all() -> DemoInfo {
     }
 
     let mut physics = Vec::with_capacity(n);
+    let mut workflows = Vec::with_capacity(n);
     let mut raw_descriptions = Vec::with_capacity(n);
     let mut descriptions = Vec::with_capacity(n);
     let mut counts = Vec::with_capacity(n);
@@ -1032,13 +1042,14 @@ fn build_demo_info_all() -> DemoInfo {
     for idx in 0..n {
         let m = demo_meta_at(idx);
         physics.push(m.physics.clone());
+        workflows.push(m.workflow);
         raw_descriptions.push(m.raw_description.clone());
         descriptions.push(m.description.clone());
         counts.push((m.n_components, m.n_connections));
         component_kinds.push(m.component_kinds.clone());
     }
     DEMO_META_DONE.store(n, Ordering::Relaxed);
-    DemoInfo { physics, raw_descriptions, descriptions, counts, component_kinds }
+    DemoInfo { physics, workflows, raw_descriptions, descriptions, counts, component_kinds }
 }
 
 fn demo_info() -> &'static DemoInfo {
@@ -1086,6 +1097,12 @@ pub fn demo_physics_ready() -> Option<&'static [Vec<omp_core::library::Physics>]
     DEMO_INFO.get().map(|i| i.physics.as_slice())
 }
 
+/// Default engineering workflow of every demo (same order as [`demos`]) if metadata has been
+/// computed already.
+pub fn demo_workflows_ready() -> Option<&'static [omp_core::model::WorkflowKind]> {
+    DEMO_INFO.get().map(|i| i.workflows.as_slice())
+}
+
 /// Lower-case model descriptions of every demo (same order as [`demos`]) if they have been
 /// computed already (together with the physics groups).
 pub fn demo_descriptions_ready() -> Option<&'static [String]> {
@@ -1095,10 +1112,13 @@ pub fn demo_descriptions_ready() -> Option<&'static [String]> {
 /// Original-case description and `(n_components, n_connections)` of demo `idx` if metadata is
 /// already ready (O(1), avoids rebuilding the demo on the UI thread).
 pub fn demo_summary_ready(idx: usize) -> Option<(&'static str, usize, usize)> {
-    let info = DEMO_INFO.get()?;
-    let desc = info.raw_descriptions.get(idx)?.as_str();
-    let &(nc, ncon) = info.counts.get(idx)?;
-    Some((desc, nc, ncon))
+    if let Some(info) = DEMO_INFO.get() {
+        let desc = info.raw_descriptions.get(idx)?.as_str();
+        let &(nc, ncon) = info.counts.get(idx)?;
+        return Some((desc, nc, ncon));
+    }
+    let m = PER_DEMO_META.get().and_then(|s| s.get(idx)).and_then(|cell| cell.get())?;
+    Some((m.raw_description.as_str(), m.n_components, m.n_connections))
 }
 
 /// Progress `(done, total)` of the background metadata pass.

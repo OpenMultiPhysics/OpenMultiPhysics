@@ -93,6 +93,7 @@ pub mod refrig;
 pub mod report;
 pub mod result;
 pub mod result_store;
+pub mod rf;
 pub mod robotics;
 pub mod rom;
 pub mod rotordyn;

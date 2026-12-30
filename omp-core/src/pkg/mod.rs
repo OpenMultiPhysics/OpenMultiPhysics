@@ -623,7 +623,7 @@ pub fn usage() -> &'static str {
      \x20      omp-cli pkg install <name[@req]>... [--registry spec]... [--force]\n\
      \x20      omp-cli pkg search [query] [--registry spec]...\n\
      \x20      omp-cli pkg info <name[@req]> [--registry spec]...  versions, dependencies and files\n\
-     \x20      omp-cli pkg list | omp-cli pkg remove <name> [--version v] | omp-cli pkg verify\n\
+     \x20      omp-cli pkg list | omp-cli pkg remove <name> [--version v] | omp-cli pkg verify [dir]\n\
      \x20      omp-cli pkg import <model.json> <name[@req]> [--out file]   add an installed package to a model\n\
      \x20      omp-cli pkg registries                             the configured registries\n\
      \n\
@@ -784,6 +784,27 @@ pub fn cli(args: &[String]) -> Result<String, String> {
             remove(pos.first().ok_or("usage: omp-cli pkg remove <name> [--version v]")?, opt("version").as_deref())
         }
         Some("verify") => {
+            if pos.len() > 1 {
+                return Err("usage: omp-cli pkg verify [dir]".into());
+            }
+            if let Some(dir_arg) = pos.first() {
+                let d = Path::new(dir_arg);
+                if !d.exists() {
+                    return Err(format!("package directory '{}' does not exist", d.display()));
+                }
+                if !d.is_dir() {
+                    return Err(format!("'{}' is not a directory", d.display()));
+                }
+                let mf = d.join(manifest_file());
+                if !mf.is_file() {
+                    return Err(format!("missing {} in '{}'", manifest_file(), d.display()));
+                }
+                let m: PkgManifest = std::fs::read_to_string(&mf)
+                    .map_err(|e| format!("{}: {e}", mf.display()))
+                    .and_then(|t| serde_json::from_str::<PkgManifest>(&t).map_err(|e| format!("{}: {e}", mf.display())))?;
+                verify_dir(d, &m)?;
+                return Ok(format!("ok      {} {}\n", m.name, m.version));
+            }
             let mut out = String::new();
             let mut bad = 0;
             for i in installed() {

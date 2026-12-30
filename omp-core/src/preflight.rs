@@ -676,6 +676,138 @@ fn fast_features_stats(
                     }
                 }
             }
+            GeomOp::Gear {
+                gear_kind,
+                tooth_form,
+                teeth,
+                mate_teeth,
+                module_m,
+                helix_angle_deg,
+                shaft_angle_deg,
+                face_width_m,
+                profile_shift,
+                ha_star,
+                hf_star,
+                bore_radius_m,
+                rim_thickness_m,
+                hub_radius_m,
+                hub_length_m,
+                center,
+                rot_deg,
+                ..
+            } => {
+                if let (Ok(c), Ok(m), Ok(b)) =
+                    (eval_v3(center, env, "m"), module_m.eval_unit(env, "m"), face_width_m.eval_unit(env, "m"))
+                {
+                    let m = m.abs();
+                    let b = b.abs();
+                    let beta = if tooth_form == "Spur" {
+                        0.0
+                    } else {
+                        helix_angle_deg.eval_unit(env, "deg").unwrap_or(0.0).to_radians()
+                    };
+                    let cos_b = beta.cos().abs().max(0.2);
+                    let mt = if gear_kind == "Bevel" { m } else { m / cos_b };
+                    let r_pitch = 0.5 * (*teeth as f64) * mt;
+                    let x = profile_shift.eval(env).unwrap_or(0.0);
+                    let ha = ha_star.eval(env).unwrap_or(1.0);
+                    let hf = hf_star.eval(env).unwrap_or(1.25);
+                    let r_bore = bore_radius_m.eval_unit(env, "m").unwrap_or(0.0).max(0.0);
+                    let rim = {
+                        let r = rim_thickness_m.eval_unit(env, "m").unwrap_or(0.0);
+                        if r > 0.0 { r } else { 3.0 * m }
+                    };
+                    let r_hub = hub_radius_m.eval_unit(env, "m").unwrap_or(0.0).max(0.0);
+                    let l_hub = hub_length_m.eval_unit(env, "m").unwrap_or(0.0).max(0.0);
+                    let r_out = if gear_kind == "Internal" {
+                        r_pitch + (hf + x) * m + rim
+                    } else if gear_kind == "Bevel" {
+                        r_pitch + (ha + x) * m
+                    } else {
+                        (r_pitch + (ha + x) * m).max(r_hub)
+                    };
+                    let (z_lo, z_hi) = if gear_kind == "Bevel" {
+                        let sigma = shaft_angle_deg.eval_unit(env, "deg").unwrap_or(90.0).to_radians();
+                        let ratio = (*mate_teeth as f64) / (*teeth).max(1) as f64;
+                        let delta = (sigma.sin() / (ratio + sigma.cos())).atan().clamp(0.05, 1.5);
+                        (-hf * m * delta.sin(), b * delta.cos() + ha * m * delta.sin())
+                    } else {
+                        let hz = 0.5 * b.max(l_hub);
+                        (-hz, hz)
+                    };
+                    let vol = if gear_kind == "Internal" {
+                        std::f64::consts::PI * (r_out * r_out - r_pitch * r_pitch).max(0.0) * b
+                    } else if gear_kind == "Bevel" {
+                        let rb_eff = r_bore.min(r_pitch);
+                        0.65 * std::f64::consts::PI * (r_pitch * r_pitch - rb_eff * rb_eff).max(0.0) * b
+                    } else {
+                        let rb_eff = r_bore.min(r_pitch);
+                        std::f64::consts::PI * (r_pitch * r_pitch - rb_eff * rb_eff).max(0.0) * b
+                    };
+                    acc.accum_vol(feat.op, vol);
+                    if !is_sub {
+                        let rot = eval_v3(rot_deg, env, "deg").unwrap_or([0.0; 3]);
+                        if rot.iter().any(|a| a.abs() > 1e-6) {
+                            let r_sph = r_out.hypot(z_lo.abs().max(z_hi.abs()));
+                            acc.add_box(
+                                [c[0] - r_sph, c[1] - r_sph, c[2] - r_sph],
+                                [c[0] + r_sph, c[1] + r_sph, c[2] + r_sph],
+                            );
+                        } else {
+                            acc.add_box(
+                                [c[0] - r_out, c[1] - r_out, c[2] + z_lo],
+                                [c[0] + r_out, c[1] + r_out, c[2] + z_hi],
+                            );
+                        }
+                    }
+                }
+            }
+            GeomOp::GearRack {
+                n_teeth,
+                module_m,
+                helix_angle_deg,
+                face_width_m,
+                backing_height_m,
+                ha_star,
+                hf_star,
+                center,
+                rot_deg,
+                ..
+            } => {
+                if let (Ok(c), Ok(m), Ok(b), Ok(hb)) = (
+                    eval_v3(center, env, "m"),
+                    module_m.eval_unit(env, "m"),
+                    face_width_m.eval_unit(env, "m"),
+                    backing_height_m.eval_unit(env, "m"),
+                ) {
+                    let m = m.abs();
+                    let b = b.abs();
+                    let hb = hb.abs();
+                    let beta = helix_angle_deg.eval_unit(env, "deg").unwrap_or(0.0).to_radians();
+                    let cos_b = beta.cos().abs().max(0.2);
+                    let mt = m / cos_b;
+                    let pitch_len = (*n_teeth as f64) * std::f64::consts::PI * mt;
+                    let total_len = pitch_len + b * beta.tan().abs();
+                    let ha = ha_star.eval(env).unwrap_or(1.0) * m;
+                    let hf = hf_star.eval(env).unwrap_or(1.25) * m;
+                    acc.accum_vol(feat.op, pitch_len * (hb + 0.5 * (ha + hf)) * b);
+                    if !is_sub {
+                        let rot = eval_v3(rot_deg, env, "deg").unwrap_or([0.0; 3]);
+                        if rot.iter().any(|a| a.abs() > 1e-6) {
+                            let r_sph = (0.5 * total_len).hypot((hf + hb).max(ha)).hypot(0.5 * b);
+                            acc.add_box(
+                                [c[0] - r_sph, c[1] - r_sph, c[2] - r_sph],
+                                [c[0] + r_sph, c[1] + r_sph, c[2] + r_sph],
+                            );
+                        } else {
+                            acc.add_box(
+                                [c[0] - 0.5 * total_len, c[1] - (hf + hb), c[2] - 0.5 * b],
+                                [c[0] + 0.5 * total_len, c[1] + ha, c[2] + 0.5 * b],
+                            );
+                        }
+                    }
+                }
+            }
             GeomOp::Rect { center, size, .. } => {
                 if let (Ok(c), Ok(s)) = (eval_v2(center, env, "m"), eval_v2(size, env, "m")) {
                     let sx = s[0].abs();

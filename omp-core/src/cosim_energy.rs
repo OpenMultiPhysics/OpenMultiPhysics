@@ -25,10 +25,13 @@
 //! Single-domain models never record any coupling entry (`ledger.is_empty() == true`), incurring
 //! zero reporting noise and negligible runtime overhead.
 
+use std::collections::VecDeque;
+
 use crate::assemble::Built;
 use crate::cfd::link::CfdRt;
 use crate::circuit::engine::{Kind as CircuitKind, heat_of as circuit_heat_of};
 use crate::circuit::link::{MotorLink, Runtime as CircuitRt};
+use crate::circuit::waveform::Waveform;
 use crate::domain_runtime::DomainId;
 use crate::gas::link::GasRt;
 use crate::gas::net::Kin as GasKin;
@@ -167,10 +170,15 @@ impl InterfaceEnergyAcc {
         self.steps > 0
     }
 
-    /// Net cumulative relative energy imbalance `|energy_a - energy_b| / max(|energy_a|, |energy_b|, 1e-12)`.
+    /// Net cumulative relative energy imbalance
+    /// `|energy_a - energy_b| / max(energy_scale, |energy_a|, |energy_b|, 1e-12)`.
+    ///
+    /// Normalizing against total absolute energy throughput (`energy_scale`) avoids artificial
+    /// blow-up on reversible or cyclic power bonds (such as a motor alternating between motoring
+    /// and braking) where signed `energy_a` and `energy_b` largely cancel.
     #[inline]
     pub fn net_rel_err(&self) -> f64 {
-        let denom = self.energy_a.abs().max(self.energy_b.abs());
+        let denom = self.energy_scale.max(self.energy_a.abs()).max(self.energy_b.abs());
         if denom <= 1e-12 && (self.energy_a - self.energy_b).abs() <= 1e-12 {
             return 0.0;
         }
@@ -206,6 +214,18 @@ struct GasWallSnap {
 pub struct InterfaceEnergyLedger {
     entries: [InterfaceEnergyAcc; CouplingInterface::COUNT],
     gas_wall_prev: Vec<GasWallSnap>,
+    /// Running peak motor mechanical power [W] used to compute a `dt`-scaled floor `p_peak * dt`
+    /// for motor-only Sadjina `eps_E` checks near zero speed.
+    peak_motor_power: f64,
+    /// Previous cumulative switching impulse energy (`e_on + e_off + e_rr`) [J] on externally cooled switches.
+    prev_circ_e_sw: Option<f64>,
+    /// Sliding window of `(e_cont [J], dt_th [s])` over one switching period for PWM conduction ZOH lag.
+    circ_cont_win: VecDeque<(f64, f64)>,
+    circ_cont_win_e: f64,
+    circ_cont_win_dt: f64,
+    /// Previous step's signed open unrepaid FE surface energy debt `Σ (debt[0] + debt[1])` [J]
+    /// so incremental updates telescope to the current unrepaid balance.
+    prev_thermal_fe_open_debt: f64,
 }
 
 impl InterfaceEnergyLedger {
@@ -218,6 +238,73 @@ impl InterfaceEnergyLedger {
     pub fn reset(&mut self) {
         self.entries = [InterfaceEnergyAcc::default(); CouplingInterface::COUNT];
         self.gas_wall_prev.clear();
+        self.peak_motor_power = 0.0;
+        self.prev_circ_e_sw = None;
+        self.circ_cont_win.clear();
+        self.circ_cont_win_e = 0.0;
+        self.circ_cont_win_dt = 0.0;
+        self.prev_thermal_fe_open_debt = 0.0;
+    }
+
+    /// Updates the running peak motor mechanical power [W] from `e_motor_transfer / dt` and
+    /// returns the `dt`-scaled energy floor `peak_motor_power * dt` [J] for motor-only power-bond
+    /// checks so `eps_E` neither blows up near zero speed nor desensitizes under step-size changes.
+    #[inline]
+    pub(crate) fn update_motor_power_floor(&mut self, e_motor_transfer: f64, dt: f64) -> f64 {
+        if dt > 0.0 && dt.is_finite() && e_motor_transfer.is_finite() && e_motor_transfer > 0.0 {
+            self.peak_motor_power = self.peak_motor_power.max(e_motor_transfer / dt);
+        }
+        if dt > 0.0 && dt.is_finite() { self.peak_motor_power * dt } else { 0.0 }
+    }
+
+    /// Records one `circuit <-> thermal` step for circuits containing externally cooled switches.
+    ///
+    /// Exact conservation totals (`energy_a`, `energy_b`, `energy_scale`) accumulate the full
+    /// transferred energy `e_circ` [J]. For the ZOH hold-lag estimate, discrete switching impulse
+    /// energy (`Δ(e_on + e_off + e_rr)`) is separated from continuous conduction loss so Dirac
+    /// switching events do not inject `O(1)` step-size-independent spikes, and when a switching
+    /// period `t_sw > 1.5 * dt_th` is known the continuous power is averaged over one switching
+    /// period so PWM device alternation does not mask the true `O(dt)` thermal envelope lag.
+    pub fn record_circuit_thermal(&mut self, e_circ: f64, e_sw_cum: f64, t_sw: Option<f64>, dt_th: f64) {
+        if !(e_circ.is_finite() && e_sw_cum.is_finite() && dt_th.is_finite() && dt_th > 0.0) {
+            return;
+        }
+        const MAX_WIN_STEPS: usize = 256;
+        let de_sw = match self.prev_circ_e_sw {
+            Some(prev) => (e_sw_cum - prev).max(0.0).min(e_circ.max(0.0)),
+            None => e_sw_cum.max(0.0).min(e_circ.max(0.0)),
+        };
+        self.prev_circ_e_sw = Some(e_sw_cum);
+        let e_cont = e_circ - de_sw;
+        let p_cont = match t_sw {
+            Some(tsw) if tsw.is_finite() && tsw > 1.5 * dt_th => {
+                self.circ_cont_win.push_back((e_cont, dt_th));
+                self.circ_cont_win_e += e_cont;
+                self.circ_cont_win_dt += dt_th;
+                while self.circ_cont_win.len() > 1 {
+                    let front_dt = self.circ_cont_win.front().map_or(0.0, |x| x.1);
+                    if self.circ_cont_win.len() > MAX_WIN_STEPS
+                        || self.circ_cont_win_dt - front_dt >= tsw - 1e-12 * tsw
+                    {
+                        if let Some((fe, fdt)) = self.circ_cont_win.pop_front() {
+                            self.circ_cont_win_e -= fe;
+                            self.circ_cont_win_dt -= fdt;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.circ_cont_win_e / self.circ_cont_win_dt.max(1e-30)
+            }
+            _ => e_cont / dt_th,
+        };
+        let acc = &mut self.entries[CouplingInterface::CircuitThermal.index()];
+        let zoh_lag = match acc.prev_power_a {
+            Some(p_prev) => 0.5 * (p_cont - p_prev).abs() * dt_th,
+            None => 0.0,
+        };
+        acc.prev_power_a = Some(p_cont);
+        acc.record(e_circ, e_circ, e_circ.abs(), zoh_lag);
     }
 
     /// Returns `true` when no cross-domain coupling interface has recorded any exchange
@@ -272,11 +359,15 @@ impl InterfaceEnergyLedger {
         for (iface, acc) in self.active_interfaces() {
             let rel = acc.rel_err();
             let pct = 100.0 * rel;
+            let net_pct = 100.0 * acc.net_rel_err();
+            let lag_pct = 100.0 * acc.lag_rel_err();
             let scale = acc.energy_scale.max(acc.energy_a.abs()).max(acc.energy_b.abs());
             parts.push(format!(
-                "{} {:.3}% (ΔE_lag = {:.3e} J / {:.3e} J)",
+                "{} {:.3}% (net {:.3}%, lag {:.3}%, ΔE_lag = {:.3e} J / {:.3e} J)",
                 iface.label(),
                 pct,
+                net_pct,
+                lag_pct,
                 acc.step_lag_err,
                 scale
             ));
@@ -315,6 +406,12 @@ impl InterfaceEnergyLedger {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CircuitThermalPre {
     pub e_circ: f64,
+    /// Cumulative switching impulse energy (`e_on + e_off + e_rr`) [J] on externally cooled switches.
+    pub e_sw_cum: f64,
+    /// Whether any externally cooled switch (`Kind::Sw { ext_case: true }`) is present.
+    pub has_ext_sw: bool,
+    /// Fundamental switching period [s] when a PWM/leg/pulse switching frequency is present.
+    pub t_sw: Option<f64>,
     pub dt_th: f64,
 }
 
@@ -347,10 +444,14 @@ impl Built {
         }
         let circ = self.domains.get_typed::<CircuitRt>()?;
         let mut e_circ = 0.0_f64;
+        let mut e_sw_cum = 0.0_f64;
+        let mut has_ext_sw = false;
         for elem in &circ.circuit.elems {
             match &elem.kind {
                 CircuitKind::Sw(s) if s.ext_case => {
+                    has_ext_sw = true;
                     e_circ += s.e_step;
+                    e_sw_cum += s.e_on + s.e_off + s.e_rr;
                 }
                 CircuitKind::Tec(m) => {
                     e_circ += m.e_h - m.e_c;
@@ -364,7 +465,35 @@ impl Built {
                 }
             }
         }
-        Some(CircuitThermalPre { e_circ, dt_th })
+        let t_sw = if has_ext_sw {
+            let mut f_pwm = 0.0_f64;
+            let mut f_pulse = 0.0_f64;
+            for leg in &circ.circuit.legs {
+                if leg.fsw > 0.0 && leg.fsw.is_finite() {
+                    f_pwm = if f_pwm == 0.0 { leg.fsw } else { f_pwm.min(leg.fsw) };
+                }
+            }
+            for elem in &circ.circuit.elems {
+                match &elem.kind {
+                    CircuitKind::V(s) | CircuitKind::I(s) => match s.wave {
+                        Waveform::Pwm { fsw, .. } if fsw > 0.0 && fsw.is_finite() => {
+                            f_pwm = if f_pwm == 0.0 { fsw } else { f_pwm.min(fsw) };
+                        }
+                        Waveform::Pulse { period, .. } if period > 0.0 && period.is_finite() => {
+                            let f = 1.0 / period;
+                            f_pulse = if f_pulse == 0.0 { f } else { f_pulse.min(f) };
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            let f_sw = if f_pwm > 0.0 { f_pwm } else { f_pulse };
+            (f_sw > 0.0 && f_sw.is_finite()).then_some(1.0 / f_sw)
+        } else {
+            None
+        };
+        Some(CircuitThermalPre { e_circ, e_sw_cum, has_ext_sw, t_sw, dt_th })
     }
 
     /// Captures gas dynamics crank-shaft and 3D piston work predictions right before Chrono
@@ -436,13 +565,17 @@ impl Built {
 
         // 2. circuit <-> thermal (electrical dissipation vs lumped thermal heat absorption).
         if let Some(pre) = circ_th_pre {
-            self.cosim_energy.record_interface_zoh(
-                CouplingInterface::CircuitThermal,
-                pre.e_circ,
-                pre.e_circ,
-                pre.dt_th,
-                0.0,
-            );
+            if pre.has_ext_sw {
+                self.cosim_energy.record_circuit_thermal(pre.e_circ, pre.e_sw_cum, pre.t_sw, pre.dt_th);
+            } else {
+                self.cosim_energy.record_interface_zoh(
+                    CouplingInterface::CircuitThermal,
+                    pre.e_circ,
+                    pre.e_circ,
+                    pre.dt_th,
+                    0.0,
+                );
+            }
         }
 
         // 3. mech_heat <-> thermal (Chrono mechanical friction/mesh loss vs thermal node heat).
@@ -511,14 +644,19 @@ impl Built {
             && !self.cfd_strong()
             && let Some(cfd) = self.domains.get_typed::<CfdRt>()
         {
-            let (e_abs, e_res) = cfd.power_bond_work(dt);
-            if e_abs.is_finite() && e_res.is_finite() && (e_abs > 0.0 || e_res != 0.0) {
+            let (e_struct, e_fluid, e_scale, e_lag) = cfd.power_bond_energies(dt);
+            if e_struct.is_finite()
+                && e_fluid.is_finite()
+                && e_scale.is_finite()
+                && e_lag.is_finite()
+                && (e_scale > 0.0 || e_lag > 0.0)
+            {
                 self.cosim_energy.record_interface(
                     CouplingInterface::CfdMech,
-                    e_abs,
-                    e_abs + e_res,
-                    e_abs,
-                    e_res.abs(),
+                    e_struct,
+                    e_fluid,
+                    e_scale,
+                    e_lag,
                 );
             }
         }
@@ -612,20 +750,28 @@ impl Built {
         }
 
         // 9. thermal <-> fe (lumped thermal network Robin surface-flux bond to painted FE surfaces).
+        // `bond_open` is the signed open unrepaid debt Σ (debt[0] + debt[1]) [J]; recording its
+        // step-to-step change telescopes `energy_b - energy_a` to the exact open unrepaid debt
+        // while `step_lag_err` accumulates Σ |debt|.
         if thermal_dt_run.is_some()
             && self.domains.has(DomainId::Thermal)
             && let Some(th) = self.domains.get_typed::<ThermalRt>()
             && !th.surfs.is_empty()
         {
             let (bond_err, bond_scale) = th.coupling_power_bond();
-            if bond_err.is_finite() && bond_scale.is_finite() && (bond_scale > 0.0 || bond_err > 0.0) {
-                self.cosim_energy.record_interface(
-                    CouplingInterface::ThermalFe,
-                    bond_scale,
-                    bond_scale + bond_err,
-                    bond_scale,
-                    bond_err.abs(),
-                );
+            let bond_open = th.open_fe_debt();
+            if bond_err.is_finite() && bond_scale.is_finite() && bond_open.is_finite() {
+                let d_net = bond_open - self.cosim_energy.prev_thermal_fe_open_debt;
+                self.cosim_energy.prev_thermal_fe_open_debt = bond_open;
+                if bond_scale > 0.0 || bond_err > 0.0 || d_net != 0.0 {
+                    self.cosim_energy.record_interface(
+                        CouplingInterface::ThermalFe,
+                        bond_scale,
+                        bond_scale + d_net,
+                        bond_scale,
+                        bond_err.abs(),
+                    );
+                }
             }
         }
     }
@@ -675,5 +821,40 @@ mod tests {
         assert_eq!(metrics[0].3, "%");
         // denom = max(energy_scale=9.75, |energy_a|=10.0, |energy_b|=9.5) = 10.0 => 0.5/10.0 = 5.0%
         assert!((metrics[0].2 - 5.0).abs() < 0.05, "got metric {:.4}%", metrics[0].2);
+    }
+
+    #[test]
+    fn reversible_bond_normalizes_net_error_against_throughput() {
+        let mut ledger = InterfaceEnergyLedger::new();
+        // Signed energy cancels (0.05 vs 0.002 J) while total throughput is 77.18 J.
+        ledger.record_interface(CouplingInterface::CircuitShaft, 0.05, 0.002, 77.18, 0.048);
+        let acc = ledger.get(CouplingInterface::CircuitShaft).unwrap();
+        assert!((acc.net_rel_err() - 0.048 / 77.18).abs() < 1e-9);
+        assert!(acc.rel_err() < 0.001, "expected < 0.1%, got {}", acc.rel_err());
+        let line = ledger.summary_lines().into_iter().next().unwrap();
+        assert!(line.contains("net ") && line.contains("lag "), "unexpected summary: {line}");
+    }
+
+    #[test]
+    fn circuit_thermal_separates_switching_impulses_and_pwm_ripple() {
+        let mut ledger = InterfaceEnergyLedger::new();
+        let dt = 1.0e-6;
+        let t_sw = 5.0e-6;
+        let mut e_sw_cum = 0.0;
+        for step in 0..200 {
+            let phase = step % 5;
+            let (e_cont, de_sw) = if phase == 0 {
+                (0.42e-6, 2.4e-6)
+            } else if phase == 1 {
+                (2.05e-6, 1.8e-6)
+            } else {
+                (2.05e-6, 0.0)
+            };
+            e_sw_cum += de_sw;
+            ledger.record_circuit_thermal(e_cont + de_sw, e_sw_cum, Some(t_sw), dt);
+        }
+        let acc = ledger.get(CouplingInterface::CircuitThermal).unwrap();
+        assert_eq!(acc.net_rel_err(), 0.0);
+        assert!(acc.lag_rel_err() < 0.02, "expected < 2% lag error, got {:.3}%", 100.0 * acc.lag_rel_err());
     }
 }

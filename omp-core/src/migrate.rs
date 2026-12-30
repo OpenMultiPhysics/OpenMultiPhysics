@@ -3279,8 +3279,54 @@ fn drop_mission_window_attrs(comps: &mut [Component]) -> usize {
     n
 }
 
-/// Upgrades that need no format bump: [`renamed_choice_labels`], [`cfd_domain_lattice`] and
-/// [`drop_mission_window_attrs`], for the components and the subassembly definitions.
+/// Gear components (`gear_3d`, `elastic_gear`, `gear`, `gearbox`, `planetary`, `rack_pinion`):
+/// saved models that predate physical `"Module & teeth"` sizing carry legacy `ra`/`rb`, `ratio`,
+/// `t0`, or `radius` without `"sizing"`. Stamps the matching legacy `"sizing"` choice (and
+/// `"tooth_form" = "Helical"` if a non-zero helix angle was stored without `"tooth_form"`) so
+/// older files open cleanly in the UI without changing physics. Idempotent; no format bump.
+fn gear_legacy_sizing(comps: &mut [Component]) -> usize {
+    use crate::mechviz::teeth::gear_uses_legacy_sizing;
+    let mut n = 0;
+    for c in comps.iter_mut() {
+        let spec: Option<(&str, &[&str], &[&str], Option<&str>)> = match c.kind.as_str() {
+            "gear_3d" => Some(("Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"], Some("beta"))),
+            "elastic_gear" => Some(("Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"], Some("helix_angle_deg"))),
+            "gear" | "gearbox" => Some(("Ratio", &["ratio"], &["teeth_in", "teeth_out"], Some("helix_angle_deg"))),
+            "planetary" => Some(("Ordinary ratio t0", &["t0"], &["teeth_sun", "teeth_ring"], Some("helix_angle_deg"))),
+            "rack_pinion" => Some(("Pitch radius", &["radius"], &["teeth_a"], None)),
+            _ => None,
+        };
+        let Some((legacy_choice, legacy_keys, tooth_keys, helix_key)) = spec else {
+            continue;
+        };
+        let mut changed = false;
+        if !c.params.contains_key("sizing")
+            && gear_uses_legacy_sizing(c, legacy_choice, legacy_keys, tooth_keys)
+        {
+            c.params.insert("sizing".into(), Value::Choice(legacy_choice.into()));
+            changed = true;
+        }
+        if let Some(hk) = helix_key
+            && !c.params.contains_key("tooth_form")
+            && matches!(c.params.get(hk), Some(Value::Num(b)) if b.abs() > 1e-9)
+        {
+            c.params.insert("tooth_form".into(), Value::Choice("Helical".into()));
+            changed = true;
+        }
+        if !c.params.contains_key("microgeometry") && crate::gears::nvh::gear_microgeometry_enabled(c) {
+            c.params.insert("microgeometry".into(), Value::Bool(true));
+            changed = true;
+        }
+        if changed {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Upgrades that need no format bump: [`renamed_choice_labels`], [`cfd_domain_lattice`],
+/// [`drop_mission_window_attrs`], and [`gear_legacy_sizing`], for the components and the
+/// subassembly definitions.
 fn format_independent_upgrades(p: &mut Project, log: &mut Vec<String>) {
     let mut n = cfd_domain_lattice(&mut p.components);
     for d in p.subs.iter_mut() {
@@ -3297,6 +3343,13 @@ fn format_independent_upgrades(p: &mut Project, log: &mut Vec<String>) {
         log.push(format!(
             "{n} mission combiner(s): 'window_mode' and 'cycle_period' were removed (the window of the target monitor applies)"
         ));
+    }
+    let mut n = gear_legacy_sizing(&mut p.components);
+    for d in p.subs.iter_mut() {
+        n += gear_legacy_sizing(&mut d.components);
+    }
+    if n > 0 {
+        log.push(format!("{n} gear component(s): legacy sizing preserved explicitly"));
     }
     removed_vehicle_options(p, log);
     renamed_choice_labels(p, log);

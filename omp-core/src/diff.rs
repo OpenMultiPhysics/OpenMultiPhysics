@@ -1704,9 +1704,9 @@ pub fn format_markdown(diff: &ModelDiff) -> String {
     );
     if let Some(res) = &diff.results {
         let status = if res.regression_count == 0 {
-            "PASS (0 regressions)".to_string()
+            "Meets criterion (0 regressions)".to_string()
         } else {
-            format!("FAIL ({} regression(s))", res.regression_count)
+            format!("Outside criterion ({} regression(s))", res.regression_count)
         };
         let _ = writeln!(out, "- **KPI Status:** **{status}**");
     }
@@ -2203,7 +2203,7 @@ mod tests {
         let txt = format_text(&d_bad);
         assert!(txt.contains("REGRESS"));
         let md = format_markdown(&d_bad);
-        assert!(md.contains("FAIL (4 regression(s))"));
+        assert!(md.contains("Outside criterion (4 regression(s))"));
         let json = serde_json::to_string_pretty(&d_bad).expect("json serialize");
         assert!(json.contains("\"regression_count\": 4"));
     }
@@ -2249,7 +2249,7 @@ mod tests {
         assert!(txt.contains("[INFO   ] Solver | real-time factor"), "{txt}");
         assert!(txt.contains("[REGRESS] C1 | voltage"), "{txt}");
         let md = format_markdown(&d_phys_reg);
-        assert!(md.contains("FAIL (1 regression(s))"), "{md}");
+        assert!(md.contains("Outside criterion (1 regression(s))"), "{md}");
         assert!(md.contains("| `Solver \\| wall time per step` |"), "{md}");
     }
 }

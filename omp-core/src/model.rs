@@ -1911,8 +1911,11 @@ impl CaseSetup {
         crate::expr::check_parts(text, &lk, unit)
     }
     pub fn add_case(&mut self) {
-        let n = self.cases.len();
-        self.cases.push(Case { name: format!("Case {}", n + 1), active: true });
+        let mut k = self.cases.len() + 1;
+        while self.cases.iter().any(|c| c.name == format!("Case {k}")) {
+            k += 1;
+        }
+        self.cases.push(Case { name: format!("Case {k}"), active: true });
         for p in &mut self.params {
             let last = p.values.last().copied().unwrap_or(0.0);
             p.values.push(last);
@@ -2042,6 +2045,7 @@ pub enum WorkflowKind {
     Optimization,
     Lifecycle,
     Rom,
+    Inverse,
     Integration,
 }
 
@@ -2080,6 +2084,8 @@ pub struct Project {
     pub opt: Option<crate::opt::schema::OptSetup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mc: Option<crate::opt::schema::McSetup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverse: Option<crate::opt::inverse::InverseSetup>,
     /// Versioned physics-behavior baseline and explicit opt-in/opt-out flags.
     #[serde(default, skip_serializing_if = "PhysicsFlags::is_empty")]
     pub physics_flags: PhysicsFlags,
@@ -2132,6 +2138,7 @@ impl Default for Project {
             next_geom_id: 1,
             opt: None,
             mc: None,
+            inverse: None,
             physics_flags: PhysicsFlags { baseline_version: crate::VERSION.to_string(), flags: BTreeMap::new() },
             materials: vec![],
             tables: vec![],
@@ -2149,6 +2156,9 @@ impl Project {
     pub fn infer_workflow(&self) -> WorkflowKind {
         if let Some(wf) = self.workflow {
             return wf;
+        }
+        if self.inverse.is_some() {
+            return WorkflowKind::Inverse;
         }
         let has_pinn = self
             .opt

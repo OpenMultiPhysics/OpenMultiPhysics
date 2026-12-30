@@ -544,6 +544,8 @@ impl Circuit {
         let mut prev_ratio = f64::INFINITY;
         let mut prev_switched = false;
         let mut chord_steps: usize = 0;
+        let mut sw_sig_m1: Option<u64> = (!frozen && self.has_nat).then(|| self.switch_state_sig());
+        let mut sw_sig_m2: Option<u64> = None;
 
         let loop_res: Result<(), String> = (|| {
             for it in 0..max {
@@ -737,6 +739,22 @@ impl Circuit {
                 let changed = !frozen && self.update_states(&xn);
                 flipped |= changed;
                 prev_switched = changed;
+                if changed && self.has_nat {
+                    let sig = self.switch_state_sig();
+                    // Terminate 2-cycle switch-state cycling (A -> B -> A -> B) early and flag
+                    // the stage unconverged instead of burning all `max_iter` iterations. Require
+                    // more iterations when nonlinear devices are present (even when un-limited,
+                    // e.g. op-amps, saturating inductors, PV cells, solenoids, logic gates,
+                    // comparators, Schmitt triggers) so smooth Newton settling is not cut short.
+                    let min_osc_it = if self.nonlinear { 12 } else { 2 };
+                    if it >= min_osc_it && !any_limited && sw_sig_m2 == Some(sig) {
+                        std::mem::swap(&mut xk, &mut xn);
+                        converged = false;
+                        break;
+                    }
+                    sw_sig_m2 = sw_sig_m1;
+                    sw_sig_m1 = Some(sig);
+                }
                 let mut dev = 0.0f64;
                 let mut dx_scaled = 0.0f64;
                 if self.nonlinear {
@@ -842,6 +860,28 @@ impl Circuit {
             self.stats.unconverged += 1;
         }
         Ok(flipped)
+    }
+
+    /// Lightweight 64-bit FNV-1a signature of all discrete switch, comparator, and Schmitt states
+    /// for detecting 2-cycle state oscillation in [`Self::solve_step_core`].
+    fn switch_state_sig(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, b: u8| {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        for e in &self.elems {
+            match &e.kind {
+                Kind::Sw(s) => {
+                    let bits = (s.gate_on as u8) | ((s.tr_on as u8) << 1) | ((s.d_on as u8) << 2);
+                    mix(&mut h, bits);
+                }
+                Kind::Comparator(c) => mix(&mut h, c.high as u8),
+                Kind::Schmitt(s) => mix(&mut h, s.input_high as u8),
+                _ => {}
+            }
+        }
+        h
     }
 
     /// Re-evaluates the on / off states of switches, diodes, comparators, and Schmitt triggers for the trial solution; true if any changed.

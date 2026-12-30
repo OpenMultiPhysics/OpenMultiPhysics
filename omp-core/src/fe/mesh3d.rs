@@ -107,7 +107,7 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
     }
     let mut last = m.elems.len();
     let first_min = p.min_size.min(p.size);
-    let min_src_h = (first_min * 0.25).max(pp.size * 0.05);
+    let min_src_h = (first_min * 0.125).max(pp.size * 0.04);
     let mut tries = 0;
     let mut trial = pp;
     let mut used_min = first_min;
@@ -115,9 +115,9 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
     let mut used_local_h = first_min;
     let mut prev_local_ok = true;
     let refine = |q: &Jaggedness, m: &Mesh| {
-        q.frac > JAGGED_FRACTION || q.missed > 0 || (q.spanning > 0 && m.elems.len() < 20_000)
+        q.frac > JAGGED_FRACTION || q.missed > 0 || (q.spanning > 0 && m.elems.len() < 40_000)
     };
-    while !hex && refine(&q, &m) && tries < 3 && m.elems.len() < 150_000 {
+    while !hex && refine(&q, &m) && tries < 6 && m.elems.len() < 150_000 {
         if super::cancelled() {
             return Err(super::CANCELLED.into());
         }
@@ -181,10 +181,10 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
                 m2.elems.len()
             );
         }
-        tries += 1;
         // worth its extra elements only if it clearly improves the boundary
         let (lost, lost2) = (q.missed + q.spanning, q2.missed + q2.spanning);
         if lost2 < lost || (lost2 == lost && q2.frac < 0.7 * q.frac) {
+            tries += 1;
             m = m2;
             q = q2;
             spots = spots2;
@@ -199,6 +199,7 @@ fn mesh_solid(solid: &Solid, p: &MeshParams, hex: bool) -> Result<Mesh, String> 
         } else if localized {
             prev_local_ok = false;
         } else {
+            tries += 1;
             trial = trial_p;
             sources = trial_sources;
         }
@@ -4073,6 +4074,7 @@ impl Csr {
 }
 
 /// The background grid of the hexahedral mesher.
+#[derive(Clone, Copy)]
 struct Grid {
     n: [usize; 3],
     o: V3,
@@ -5301,41 +5303,45 @@ fn hex_pillow(solid: &Solid, p: &MeshParams) -> Result<Mesh, String> {
     };
     let (g0, phi0, csdf0) = build_grid([0.0, 0.0, 0.0])?;
     let (deep0, cnt0, thin0, at0) = core_at_margin(&g0, &phi0, &csdf0, 0.4);
-    let mut best = CoreCand { g: g0, csdf: csdf0, deep: deep0, cnt: cnt0, thin: thin0, at: at0 };
+    let mut best = CoreCand { g: g0, csdf: csdf0.clone(), deep: deep0, cnt: cnt0, thin: thin0, at: at0 };
     if best.thin > 0 || best.cnt == 0 {
-        for m in [0.20, 0.15] {
-            let (deep, cnt, thin, at) = core_at_margin(&best.g, &phi0, &best.csdf, m);
-            if is_better_core(cnt, thin, &best) {
-                best.deep = deep;
-                best.cnt = cnt;
-                best.thin = thin;
-                best.at = at;
-            }
-            if thin == 0 && cnt > 0 {
-                break;
-            }
-        }
-        if best.thin > 0 || best.cnt == 0 {
-            const SHIFTS: [[f64; 3]; 7] = [
-                [0.0, 0.0, 0.5],
-                [0.0, 0.5, 0.0],
-                [0.5, 0.0, 0.0],
-                [0.0, 0.5, 0.5],
-                [0.5, 0.0, 0.5],
-                [0.5, 0.5, 0.0],
-                [0.5, 0.5, 0.5],
-            ];
-            for ds in SHIFTS {
-                if super::cancelled() {
-                    return Err(super::CANCELLED.into());
-                }
-                let (gs, phis, csdfs) = build_grid(ds)?;
-                let (deep, cnt, thin, at) = core_at_margin(&gs, &phis, &csdfs, 0.15);
+        const SHIFTS: [[f64; 3]; 7] = [
+            [0.0, 0.0, 0.5],
+            [0.0, 0.5, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.5, 0.5],
+        ];
+        // Build shifted grids once and search margins in descending quality order so thin webs
+        // first attempt a centered core with generous pillow clearance before relaxing the margin.
+        let mut shifted_grids: Vec<(Grid, Vec<f64>, Vec<f64>)> = Vec::with_capacity(SHIFTS.len());
+        'search: for m in [0.4, 0.3, 0.20, 0.15] {
+            if m < 0.4 {
+                let (deep, cnt, thin, at) = core_at_margin(&g0, &phi0, &csdf0, m);
                 if is_better_core(cnt, thin, &best) {
-                    best = CoreCand { g: gs, csdf: csdfs, deep, cnt, thin, at };
+                    best = CoreCand { g: g0, csdf: csdf0.clone(), deep, cnt, thin, at };
                 }
                 if best.thin == 0 && best.cnt > 0 {
-                    break;
+                    break 'search;
+                }
+            }
+            if shifted_grids.is_empty() {
+                for ds in SHIFTS {
+                    if super::cancelled() {
+                        return Err(super::CANCELLED.into());
+                    }
+                    shifted_grids.push(build_grid(ds)?);
+                }
+            }
+            for (gs, phis, csdfs) in &shifted_grids {
+                let (deep, cnt, thin, at) = core_at_margin(gs, phis, csdfs, m);
+                if is_better_core(cnt, thin, &best) {
+                    best = CoreCand { g: gs.clone(), csdf: csdfs.clone(), deep, cnt, thin, at };
+                }
+                if best.thin == 0 && best.cnt > 0 {
+                    break 'search;
                 }
             }
         }
@@ -5802,7 +5808,7 @@ fn relax_layer(b: &mut HexBuild, solid: &Solid, pm: &PatchMap, h: f64, ncore: us
             .map(|e| hex_quality(&rx.elems[*e as usize].map(|k| nodes[k as usize])))
             .fold(f64::INFINITY, f64::min)
     };
-    for _round in 0..10 {
+    for _round in 0..12 {
         if super::cancelled() {
             return;
         }
@@ -5847,6 +5853,49 @@ fn relax_layer(b: &mut HexBuild, solid: &Solid, pm: &PatchMap, h: f64, ncore: us
                 }
                 if best.0 > q0 {
                     break;
+                }
+            }
+            // If axial directions stall on a pinched element, also probe basis diagonals and
+            // relaxation toward the surrounding element centroid.
+            if best.0 <= q0 && q0 <= 0.05 {
+                let mut diags: Vec<V3> = Vec::new();
+                for i in 0..m {
+                    for j in (i + 1)..m {
+                        diags.push(unit(add(basis[i], basis[j])));
+                        diags.push(unit(sub(basis[i], basis[j])));
+                    }
+                }
+                let mut avg = [0.0; 3];
+                let mut cnt = 0usize;
+                for &ei in rx.ne.row(v as usize) {
+                    for &w in &rx.elems[ei as usize] {
+                        if w != v {
+                            avg = add(avg, nodes[w as usize]);
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    let pull = sub(scale(avg, 1.0 / cnt as f64), x0);
+                    if norm(pull) > 1e-12 * h {
+                        diags.push(unit(pull));
+                    }
+                }
+                for &frac in &[0.35, 0.18, 0.08, 0.03] {
+                    let st = frac * h;
+                    for &d in &diags {
+                        for sg in [-1.0, 1.0] {
+                            let Some(y) = place(solid, pm, h, e, add(x0, scale(d, sg * st))) else { continue };
+                            nodes[v as usize] = y;
+                            let qv = star_q(nodes, v);
+                            if qv > best.0 {
+                                best = (qv, y);
+                            }
+                        }
+                    }
+                    if best.0 > q0 {
+                        break;
+                    }
                 }
             }
             nodes[v as usize] = best.1;

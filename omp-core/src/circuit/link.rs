@@ -3675,14 +3675,12 @@ pub fn validate(p: &Project, out: &mut Vec<Issue>) {
                         | ("el_half_bridge" | "el_hbridge" | "el_inverter3", "dcp" | "dcn")
                 );
                 if must {
-                    err(
-                        out,
-                        id,
-                        format!(
-                            "pin '{}' is not connected: wire it to the circuit (a gate to its driver, the DC pins to the DC link)",
-                            pt.name
-                        ),
-                    );
+                    let hint = match c.kind.as_str() {
+                        "el_ground" => "wire it to the reference node (0 V) of the circuit",
+                        "el_mosfet" | "el_igbt" | "el_switch" => "wire it to its gate driver or voltage source",
+                        _ => "wire it to the DC link",
+                    };
+                    err(out, id, format!("pin '{}' is not connected: {hint}", pt.name));
                 } else if !is_optional_pin(c, &pt.name) {
                     warn(
                         out,

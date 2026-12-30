@@ -63,6 +63,23 @@ use std::collections::BTreeMap;
 /// Parameter environment mapping parameter names to `(value, unit_text)`.
 pub type ParamEnv = BTreeMap<String, (f64, String)>;
 
+/// Read-only conversion from either [`ParamEnv`] (`BTreeMap`) or `HashMap<String, (f64, String)>`.
+pub trait ParamEnvLike {
+    fn to_param_env(&self) -> std::borrow::Cow<'_, ParamEnv>;
+}
+
+impl ParamEnvLike for ParamEnv {
+    fn to_param_env(&self) -> std::borrow::Cow<'_, ParamEnv> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+
+impl ParamEnvLike for std::collections::HashMap<String, (f64, String)> {
+    fn to_param_env(&self) -> std::borrow::Cow<'_, ParamEnv> {
+        std::borrow::Cow::Owned(self.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+}
+
 /// Spatial dimension of a [`GeometryAsset`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum GeomDim {
@@ -380,6 +397,62 @@ fn default_spline_samples() -> usize {
     48
 }
 
+fn default_gear_kind() -> String {
+    "External".to_string()
+}
+
+fn default_tooth_form() -> String {
+    "Spur".to_string()
+}
+
+fn default_gear_teeth() -> u32 {
+    20
+}
+
+fn default_gear_mate_teeth() -> u32 {
+    40
+}
+
+fn default_gear_module() -> ParamNum {
+    ParamNum::Num(0.005)
+}
+
+fn default_gear_pressure_deg() -> ParamNum {
+    ParamNum::Num(20.0)
+}
+
+fn default_gear_shaft_angle_deg() -> ParamNum {
+    ParamNum::Num(90.0)
+}
+
+fn default_gear_face_width() -> ParamNum {
+    ParamNum::Num(0.020)
+}
+
+fn default_gear_hf_star() -> ParamNum {
+    ParamNum::Num(1.25)
+}
+
+fn default_gear_rho_fp_star() -> ParamNum {
+    ParamNum::Num(0.38)
+}
+
+fn default_gear_tip_relief_frac() -> ParamNum {
+    ParamNum::Num(0.25)
+}
+
+fn default_gear_tip_relief_exp() -> ParamNum {
+    ParamNum::Num(1.5)
+}
+
+fn default_rack_teeth() -> u32 {
+    16
+}
+
+fn default_rack_backing() -> ParamNum {
+    ParamNum::Num(0.015)
+}
+
 /// External or embedded geometry file source (STEP/IGES/BREP/STL/OBJ/CSV/volume mesh).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportSource {
@@ -511,6 +584,7 @@ pub enum ExtrudeTarget {
 /// Primitive, profile, import, or topological modification step in a [`GeometryAsset`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
+#[allow(clippy::large_enum_variant)]
 pub enum GeomOp {
     // ---- 1D curves ----
     Line {
@@ -624,6 +698,110 @@ pub enum GeomOp {
         center: ParamV3,
         semi: ParamV3,
     },
+    /// Parametric 3D involute cylindrical (external/internal, spur/helical/herringbone) or
+    /// Tredgold bevel gear solid with optional micro-geometry, bore, hub, web, and lightening holes.
+    /// For internal gears, a reduced addendum factor such as `ha_star = 0.8` is typical to avoid tip interference.
+    Gear {
+        #[serde(default = "default_gear_kind")]
+        gear_kind: String, // "External" | "Internal" | "Bevel"
+        #[serde(default = "default_tooth_form")]
+        tooth_form: String, // "Spur" | "Helical" | "Herringbone"
+        #[serde(default = "default_gear_teeth")]
+        teeth: u32, // default 20
+        #[serde(default = "default_gear_mate_teeth")]
+        mate_teeth: u32, // default 40
+        #[serde(default = "default_gear_module")]
+        module_m: ParamNum, // default 0.005
+        #[serde(default = "default_gear_pressure_deg")]
+        pressure_angle_deg: ParamNum, // default 20.0
+        #[serde(default = "default_zero_param")]
+        helix_angle_deg: ParamNum, // default 0.0
+        #[serde(default = "default_gear_shaft_angle_deg")]
+        shaft_angle_deg: ParamNum, // default 90.0
+        #[serde(default = "default_gear_face_width")]
+        face_width_m: ParamNum, // default 0.020
+        #[serde(default = "default_zero_param")]
+        profile_shift: ParamNum, // default 0.0
+        #[serde(default = "default_one_param")]
+        ha_star: ParamNum, // default 1.0
+        #[serde(default = "default_gear_hf_star")]
+        hf_star: ParamNum, // default 1.25
+        #[serde(default = "default_gear_rho_fp_star")]
+        rho_fp_star: ParamNum, // default 0.38
+        #[serde(default = "default_zero_param")]
+        backlash_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        tip_relief_m: ParamNum,
+        #[serde(default = "default_gear_tip_relief_frac")]
+        tip_relief_len_frac: ParamNum, // default 0.25
+        #[serde(default = "default_gear_tip_relief_exp")]
+        tip_relief_exp: ParamNum, // default 1.5
+        #[serde(default = "default_zero_param")]
+        root_relief_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        profile_crowning_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        lead_crowning_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        end_relief_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        helix_slope_mod_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        tip_chamfer_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        edge_chamfer_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        bore_radius_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        rim_thickness_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        hub_radius_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        hub_length_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        web_thickness_m: ParamNum,
+        #[serde(default)]
+        lightening_holes: u32,
+        #[serde(default = "default_zero_param")]
+        lightening_hole_radius_m: ParamNum,
+        #[serde(default)]
+        center: ParamV3,
+        #[serde(default)]
+        rot_deg: ParamV3,
+        #[serde(default = "default_zero_param")]
+        phase_deg: ParamNum,
+    },
+    /// Parametric 3D involute rack solid centered along local X with teeth along +Y and face width along Z.
+    GearRack {
+        #[serde(default = "default_rack_teeth")]
+        n_teeth: u32, // default 16
+        #[serde(default = "default_gear_module")]
+        module_m: ParamNum, // default 0.005
+        #[serde(default = "default_gear_pressure_deg")]
+        pressure_angle_deg: ParamNum, // default 20.0
+        #[serde(default = "default_zero_param")]
+        helix_angle_deg: ParamNum, // default 0.0
+        #[serde(default = "default_gear_face_width")]
+        face_width_m: ParamNum, // default 0.020
+        #[serde(default = "default_rack_backing")]
+        backing_height_m: ParamNum, // default 0.015
+        #[serde(default = "default_one_param")]
+        ha_star: ParamNum,
+        #[serde(default = "default_gear_hf_star")]
+        hf_star: ParamNum,
+        #[serde(default = "default_zero_param")]
+        backlash_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        tip_relief_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        lead_crowning_m: ParamNum,
+        #[serde(default = "default_zero_param")]
+        edge_chamfer_m: ParamNum,
+        #[serde(default)]
+        center: ParamV3,
+        #[serde(default)]
+        rot_deg: ParamV3,
+    },
     Extrude2D {
         profile: Box<ExtrudeTarget>,
         #[serde(default)]
@@ -697,6 +875,8 @@ impl GeomOp {
             | GeomOp::Cone { .. }
             | GeomOp::Torus { .. }
             | GeomOp::Ellipsoid { .. }
+            | GeomOp::Gear { .. }
+            | GeomOp::GearRack { .. }
             | GeomOp::Extrude2D { .. }
             | GeomOp::Revolve2D { .. }
             | GeomOp::SurfaceImport { .. }
@@ -1224,6 +1404,26 @@ impl GeometryAsset {
         }
         names.into_iter().enumerate().map(|(i, n)| (i as u32, n)).collect()
     }
+
+    /// Returns the smallest positive normal module [m] across all enabled [`GeomOp::Gear`] and
+    /// [`GeomOp::GearRack`] features in this asset, or `None` if no gear features are enabled.
+    pub fn gear_min_module_m<E: ParamEnvLike>(&self, env: &E) -> Option<f64> {
+        let env_ref = env.to_param_env();
+        let mut best = f64::INFINITY;
+        for f in self.features.iter().filter(|f| f.enabled) {
+            let m_param = match &f.shape {
+                GeomOp::Gear { module_m, .. } | GeomOp::GearRack { module_m, .. } => module_m,
+                _ => continue,
+            };
+            if let Ok(m) = m_param.eval_unit(&env_ref, "m")
+                && m.is_finite()
+                && m > 0.0
+            {
+                best = best.min(m);
+            }
+        }
+        best.is_finite().then_some(best)
+    }
 }
 
 /// Reference from a physics `Component` to a project-level [`GeometryAsset`].
@@ -1568,5 +1768,39 @@ mod tests {
         let s = serde_json::to_string(&gr).unwrap();
         let back: GeomRef = serde_json::from_str(&s).unwrap();
         assert_eq!(gr, back);
+    }
+
+    #[test]
+    fn geom_op_gear_and_rack_defaults_and_min_module() {
+        let gear: GeomOp = serde_json::from_str(r#"{"type":"Gear"}"#).unwrap();
+        assert!(gear.allowed_in(GeomDim::D3));
+        assert!(!gear.allowed_in(GeomDim::D2));
+        let rack: GeomOp = serde_json::from_str(r#"{"type":"GearRack","module_m":"mn"}"#).unwrap();
+        assert!(rack.allowed_in(GeomDim::D3));
+
+        let mut asset = GeometryAsset::default();
+        asset.features.push(GeomFeature {
+            id: 1,
+            name: "g".into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape: gear,
+        });
+        asset.features.push(GeomFeature {
+            id: 2,
+            name: "r".into(),
+            enabled: true,
+            op: BoolOpOrMod::Union,
+            region: None,
+            shape: rack,
+        });
+        let mut penv = ParamEnv::new();
+        penv.insert("mn".to_string(), (3.0, "mm".to_string()));
+        assert!((asset.gear_min_module_m(&penv).unwrap() - 0.003).abs() < 1e-12);
+
+        let mut hmap = std::collections::HashMap::new();
+        hmap.insert("mn".to_string(), (2.5, "mm".to_string()));
+        assert!((asset.gear_min_module_m(&hmap).unwrap() - 0.0025).abs() < 1e-12);
     }
 }

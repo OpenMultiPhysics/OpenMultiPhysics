@@ -1163,10 +1163,28 @@
       "prefix": "omp/tests/cross_solver/",
       "doc_group": "core",
       "doc": false,
-      "tests": ["cross_solver"],
+      "tests": ["cross_solver", "meta"],
       "scorecard": [],
       "demos": [],
       "crates": ["omp"]
+    },
+    {
+      "prefix": "omp/tests/meta/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["meta"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp"]
+    },
+    {
+      "prefix": "omp-demos/src/expected/",
+      "doc_group": "core",
+      "doc": false,
+      "tests": ["meta", "demos"],
+      "scorecard": [],
+      "demos": [],
+      "crates": ["omp-demos", "omp"]
     }
   ]
 }

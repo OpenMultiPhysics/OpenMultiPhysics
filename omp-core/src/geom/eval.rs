@@ -485,6 +485,98 @@ fn visit_op_params<'a>(op: &'a GeomOp, f: &mut impl FnMut(&'a ParamNum, &'static
             visit_v3(center, "m", f);
             visit_v3(semi, "m", f);
         }
+        GeomOp::Gear {
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+            ..
+        } => {
+            f(module_m, "m");
+            f(pressure_angle_deg, "deg");
+            f(helix_angle_deg, "deg");
+            f(shaft_angle_deg, "deg");
+            f(face_width_m, "m");
+            f(profile_shift, "");
+            f(ha_star, "");
+            f(hf_star, "");
+            f(rho_fp_star, "");
+            f(backlash_m, "m");
+            f(tip_relief_m, "m");
+            f(tip_relief_len_frac, "");
+            f(tip_relief_exp, "");
+            f(root_relief_m, "m");
+            f(profile_crowning_m, "m");
+            f(lead_crowning_m, "m");
+            f(end_relief_m, "m");
+            f(helix_slope_mod_m, "m");
+            f(tip_chamfer_m, "m");
+            f(edge_chamfer_m, "m");
+            f(bore_radius_m, "m");
+            f(rim_thickness_m, "m");
+            f(hub_radius_m, "m");
+            f(hub_length_m, "m");
+            f(web_thickness_m, "m");
+            f(lightening_hole_radius_m, "m");
+            visit_v3(center, "m", f);
+            visit_v3(rot_deg, "deg", f);
+            f(phase_deg, "deg");
+        }
+        GeomOp::GearRack {
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+            ..
+        } => {
+            f(module_m, "m");
+            f(pressure_angle_deg, "deg");
+            f(helix_angle_deg, "deg");
+            f(face_width_m, "m");
+            f(backing_height_m, "m");
+            f(ha_star, "");
+            f(hf_star, "");
+            f(backlash_m, "m");
+            f(tip_relief_m, "m");
+            f(lead_crowning_m, "m");
+            f(edge_chamfer_m, "m");
+            visit_v3(center, "m", f);
+            visit_v3(rot_deg, "deg", f);
+        }
         GeomOp::Extrude2D { origin, rot_deg, dir, .. } => {
             visit_v3(origin, "m", f);
             visit_v3(rot_deg, "deg", f);
@@ -517,6 +609,7 @@ fn visit_op_params<'a>(op: &'a GeomOp, f: &mut impl FnMut(&'a ParamNum, &'static
 
 /// Evaluated, unit-converted, range-validated [`GeomOp`] ready for 1D, 2D, 3D, OCCT, and FePart backends.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum EvaluatedOp {
     Line { a: V3, b: V3 },
     Arc { center: V3, start: V3, axis: V3, angle_deg: f64 },
@@ -540,6 +633,58 @@ pub(crate) enum EvaluatedOp {
     Cone { a: V3, b: V3, ra: f64, rb: f64 },
     Torus { center: V3, axis: V3, major: f64, minor: f64 },
     Ellipsoid { center: V3, semi: V3 },
+    Gear {
+        gear_kind: String,
+        tooth_form: String,
+        teeth: u32,
+        mate_teeth: u32,
+        module_m: f64,
+        pressure_angle_deg: f64,
+        helix_angle_deg: f64,
+        shaft_angle_deg: f64,
+        face_width_m: f64,
+        profile_shift: f64,
+        ha_star: f64,
+        hf_star: f64,
+        rho_fp_star: f64,
+        backlash_m: f64,
+        tip_relief_m: f64,
+        tip_relief_len_frac: f64,
+        tip_relief_exp: f64,
+        root_relief_m: f64,
+        profile_crowning_m: f64,
+        lead_crowning_m: f64,
+        end_relief_m: f64,
+        helix_slope_mod_m: f64,
+        tip_chamfer_m: f64,
+        edge_chamfer_m: f64,
+        bore_radius_m: f64,
+        rim_thickness_m: f64,
+        hub_radius_m: f64,
+        hub_length_m: f64,
+        web_thickness_m: f64,
+        lightening_holes: u32,
+        lightening_hole_radius_m: f64,
+        center: V3,
+        rot_deg: V3,
+        phase_deg: f64,
+    },
+    GearRack {
+        n_teeth: u32,
+        module_m: f64,
+        pressure_angle_deg: f64,
+        helix_angle_deg: f64,
+        face_width_m: f64,
+        backing_height_m: f64,
+        ha_star: f64,
+        hf_star: f64,
+        backlash_m: f64,
+        tip_relief_m: f64,
+        lead_crowning_m: f64,
+        edge_chamfer_m: f64,
+        center: V3,
+        rot_deg: V3,
+    },
     Extrude2D { profile: ExtrudeTarget, origin: V3, rot_deg: V3, dir: V3 },
     Revolve2D { profile: ExtrudeTarget, origin: V3, rot_deg: V3, axis_origin: V3, axis_dir: V3, angle_deg: f64 },
     SurfaceImport { src: ImportSource },
@@ -767,6 +912,211 @@ pub(crate) fn lower_geom_op(
             check_pos(ctx, "Ellipsoid semi-axis y", s[1])?;
             check_pos(ctx, "Ellipsoid semi-axis z", s[2])?;
             Ok(EvaluatedOp::Ellipsoid { center: c, semi: s })
+        }
+        GeomOp::Gear {
+            gear_kind,
+            tooth_form,
+            teeth,
+            mate_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_holes,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+        } => {
+            let gear_kind_canon = match gear_kind.trim().to_ascii_lowercase().as_str() {
+                "external" => "External",
+                "internal" => "Internal",
+                "bevel" => "Bevel",
+                _ => {
+                    return Err(format!(
+                        "{ctx}: Gear gear_kind must be 'External', 'Internal', or 'Bevel' (got '{gear_kind}')"
+                    ));
+                }
+            };
+            let tooth_form_canon = match tooth_form.trim().to_ascii_lowercase().as_str() {
+                "spur" | "straight" => "Spur",
+                "helical" | "spiral" => "Helical",
+                "herringbone" | "double_helical" | "double-helical" => "Herringbone",
+                _ => {
+                    return Err(format!(
+                        "{ctx}: Gear tooth_form must be 'Spur', 'Helical', or 'Herringbone' (got '{tooth_form}')"
+                    ));
+                }
+            };
+            let m = module_m.eval_unit(env, "m")?;
+            let pa = eval_deg(ctx, pressure_angle_deg, env, warnings)?;
+            let ha_ang = eval_deg(ctx, helix_angle_deg, env, warnings)?;
+            let sa = eval_deg(ctx, shaft_angle_deg, env, warnings)?;
+            let fw = face_width_m.eval_unit(env, "m")?;
+            let ps = profile_shift.eval(env)?;
+            let has = ha_star.eval(env)?;
+            let hfs = hf_star.eval(env)?;
+            let rfp = rho_fp_star.eval(env)?;
+            let bl = backlash_m.eval_unit(env, "m")?;
+            let tr = tip_relief_m.eval_unit(env, "m")?;
+            let tr_frac = tip_relief_len_frac.eval(env)?;
+            let tr_exp = tip_relief_exp.eval(env)?;
+            let rr = root_relief_m.eval_unit(env, "m")?;
+            let pc = profile_crowning_m.eval_unit(env, "m")?;
+            let lc = lead_crowning_m.eval_unit(env, "m")?;
+            let er = end_relief_m.eval_unit(env, "m")?;
+            let hsm = helix_slope_mod_m.eval_unit(env, "m")?;
+            let tc = tip_chamfer_m.eval_unit(env, "m")?;
+            let ec = edge_chamfer_m.eval_unit(env, "m")?;
+            let br = bore_radius_m.eval_unit(env, "m")?;
+            let rt = rim_thickness_m.eval_unit(env, "m")?;
+            let hr = hub_radius_m.eval_unit(env, "m")?;
+            let hl = hub_length_m.eval_unit(env, "m")?;
+            let wt = web_thickness_m.eval_unit(env, "m")?;
+            let lhr = lightening_hole_radius_m.eval_unit(env, "m")?;
+            let c = eval_v3(center, env, "m")?;
+            let r = eval_deg_v3(ctx, rot_deg, env, warnings)?;
+            let ph = eval_deg(ctx, phase_deg, env, warnings)?;
+
+            check_pos(ctx, "Gear module_m", m)?;
+            check_pos(ctx, "Gear face_width_m", fw)?;
+            check_pos(ctx, "Gear ha_star", has)?;
+            check_pos(ctx, "Gear hf_star", hfs)?;
+            check_non_neg(ctx, "Gear rho_fp_star", rfp)?;
+            check_non_neg(ctx, "Gear backlash_m", bl)?;
+            check_non_neg(ctx, "Gear tip_relief_m", tr)?;
+            check_non_neg(ctx, "Gear tip_relief_len_frac", tr_frac)?;
+            check_non_neg(ctx, "Gear tip_relief_exp", tr_exp)?;
+            check_non_neg(ctx, "Gear root_relief_m", rr)?;
+            check_non_neg(ctx, "Gear profile_crowning_m", pc)?;
+            check_non_neg(ctx, "Gear lead_crowning_m", lc)?;
+            check_non_neg(ctx, "Gear end_relief_m", er)?;
+            check_non_neg(ctx, "Gear tip_chamfer_m", tc)?;
+            check_non_neg(ctx, "Gear edge_chamfer_m", ec)?;
+            check_non_neg(ctx, "Gear bore_radius_m", br)?;
+            check_non_neg(ctx, "Gear rim_thickness_m", rt)?;
+            check_non_neg(ctx, "Gear hub_radius_m", hr)?;
+            check_non_neg(ctx, "Gear hub_length_m", hl)?;
+            check_non_neg(ctx, "Gear web_thickness_m", wt)?;
+            check_non_neg(ctx, "Gear lightening_hole_radius_m", lhr)?;
+
+            Ok(EvaluatedOp::Gear {
+                gear_kind: gear_kind_canon.to_string(),
+                tooth_form: tooth_form_canon.to_string(),
+                teeth: *teeth,
+                mate_teeth: *mate_teeth,
+                module_m: m,
+                pressure_angle_deg: pa,
+                helix_angle_deg: ha_ang,
+                shaft_angle_deg: sa,
+                face_width_m: fw,
+                profile_shift: ps,
+                ha_star: has,
+                hf_star: hfs,
+                rho_fp_star: rfp,
+                backlash_m: bl,
+                tip_relief_m: tr,
+                tip_relief_len_frac: tr_frac,
+                tip_relief_exp: tr_exp,
+                root_relief_m: rr,
+                profile_crowning_m: pc,
+                lead_crowning_m: lc,
+                end_relief_m: er,
+                helix_slope_mod_m: hsm,
+                tip_chamfer_m: tc,
+                edge_chamfer_m: ec,
+                bore_radius_m: br,
+                rim_thickness_m: rt,
+                hub_radius_m: hr,
+                hub_length_m: hl,
+                web_thickness_m: wt,
+                lightening_holes: *lightening_holes,
+                lightening_hole_radius_m: lhr,
+                center: c,
+                rot_deg: r,
+                phase_deg: ph,
+            })
+        }
+        GeomOp::GearRack {
+            n_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+        } => {
+            if *n_teeth == 0 {
+                return Err(format!("{ctx}: GearRack n_teeth must be >= 1"));
+            }
+            let m = module_m.eval_unit(env, "m")?;
+            let pa = eval_deg(ctx, pressure_angle_deg, env, warnings)?;
+            let ha_ang = eval_deg(ctx, helix_angle_deg, env, warnings)?;
+            let fw = face_width_m.eval_unit(env, "m")?;
+            let bh = backing_height_m.eval_unit(env, "m")?;
+            let has = ha_star.eval(env)?;
+            let hfs = hf_star.eval(env)?;
+            let bl = backlash_m.eval_unit(env, "m")?;
+            let tr = tip_relief_m.eval_unit(env, "m")?;
+            let lc = lead_crowning_m.eval_unit(env, "m")?;
+            let ec = edge_chamfer_m.eval_unit(env, "m")?;
+            let c = eval_v3(center, env, "m")?;
+            let r = eval_deg_v3(ctx, rot_deg, env, warnings)?;
+
+            check_pos(ctx, "GearRack module_m", m)?;
+            check_pos(ctx, "GearRack face_width_m", fw)?;
+            check_pos(ctx, "GearRack backing_height_m", bh)?;
+            check_pos(ctx, "GearRack ha_star", has)?;
+            check_pos(ctx, "GearRack hf_star", hfs)?;
+            check_non_neg(ctx, "GearRack backlash_m", bl)?;
+            check_non_neg(ctx, "GearRack tip_relief_m", tr)?;
+            check_non_neg(ctx, "GearRack lead_crowning_m", lc)?;
+            check_non_neg(ctx, "GearRack edge_chamfer_m", ec)?;
+
+            Ok(EvaluatedOp::GearRack {
+                n_teeth: *n_teeth,
+                module_m: m,
+                pressure_angle_deg: pa,
+                helix_angle_deg: ha_ang,
+                face_width_m: fw,
+                backing_height_m: bh,
+                ha_star: has,
+                hf_star: hfs,
+                backlash_m: bl,
+                tip_relief_m: tr,
+                lead_crowning_m: lc,
+                edge_chamfer_m: ec,
+                center: c,
+                rot_deg: r,
+            })
         }
         GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
             let o = eval_v3(origin, env, "m")?;
@@ -2316,6 +2666,148 @@ fn eval_3d_shape_occt(
     }
 }
 
+fn build_evaluated_gear_mesh(op: &EvaluatedOp) -> Result<crate::gears::mesh3d::GearMesh3D, String> {
+    use crate::gears::mesh3d::{
+        BevelGearSolidSpec, GearSolidSpec, RackSolidSpec, build_bevel_gear_mesh, build_gear_mesh, build_rack_mesh,
+    };
+    match op {
+        EvaluatedOp::Gear {
+            gear_kind,
+            tooth_form,
+            teeth,
+            mate_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_holes,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+        } => {
+            let mut mesh = if gear_kind == "Bevel" {
+                let spec = BevelGearSolidSpec {
+                    z: *teeth,
+                    z_mate: *mate_teeth,
+                    module_m: *module_m,
+                    shaft_angle_rad: shaft_angle_deg.to_radians(),
+                    pressure_angle_rad: pressure_angle_deg.to_radians(),
+                    spiral_angle_rad: if tooth_form == "Spur" { 0.0 } else { helix_angle_deg.to_radians() },
+                    face_width_m: *face_width_m,
+                    profile_shift: *profile_shift,
+                    ha_star: *ha_star,
+                    hf_star: *hf_star,
+                    backlash_m: *backlash_m,
+                    tip_relief_m: *tip_relief_m,
+                    lead_crowning_m: *lead_crowning_m,
+                    bore_radius_m: *bore_radius_m,
+                    phase_rad: phase_deg.to_radians(),
+                };
+                build_bevel_gear_mesh(&spec)?
+            } else {
+                let spec = GearSolidSpec {
+                    z: *teeth,
+                    module_n_m: *module_m,
+                    pressure_angle_n_rad: pressure_angle_deg.to_radians(),
+                    helix_angle_rad: if tooth_form == "Spur" { 0.0 } else { helix_angle_deg.to_radians() },
+                    herringbone: tooth_form == "Herringbone",
+                    is_internal: gear_kind == "Internal",
+                    face_width_m: *face_width_m,
+                    profile_shift: *profile_shift,
+                    ha_star: *ha_star,
+                    hf_star: *hf_star,
+                    rho_fp_star: *rho_fp_star,
+                    backlash_m: *backlash_m,
+                    tip_relief_m: *tip_relief_m,
+                    tip_relief_length_frac: *tip_relief_len_frac,
+                    tip_relief_exponent: *tip_relief_exp,
+                    root_relief_m: *root_relief_m,
+                    profile_crowning_m: *profile_crowning_m,
+                    lead_crowning_m: *lead_crowning_m,
+                    end_relief_m: *end_relief_m,
+                    helix_slope_mod_m: *helix_slope_mod_m,
+                    tip_chamfer_m: *tip_chamfer_m,
+                    edge_chamfer_m: *edge_chamfer_m,
+                    bore_radius_m: *bore_radius_m,
+                    rim_thickness_m: if *rim_thickness_m > 0.0 { *rim_thickness_m } else { 3.0 * *module_m },
+                    hub_radius_m: *hub_radius_m,
+                    hub_length_m: *hub_length_m,
+                    web_thickness_m: *web_thickness_m,
+                    lightening_holes: *lightening_holes,
+                    lightening_hole_radius_m: *lightening_hole_radius_m,
+                    phase_rad: phase_deg.to_radians(),
+                    profile_samples: 6,
+                    axial_slices: 0,
+                };
+                build_gear_mesh(&spec)?
+            };
+            if rot_deg.iter().any(|a| a.abs() > 1e-12) || center.iter().any(|c| c.abs() > 1e-12) {
+                transform_points(&mut mesh.verts, *center, *rot_deg, 1.0);
+            }
+            Ok(mesh)
+        }
+        EvaluatedOp::GearRack {
+            n_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+        } => {
+            let spec = RackSolidSpec {
+                module_n_m: *module_m,
+                pressure_angle_n_rad: pressure_angle_deg.to_radians(),
+                helix_angle_rad: helix_angle_deg.to_radians(),
+                n_teeth: *n_teeth,
+                face_width_m: *face_width_m,
+                backing_height_m: *backing_height_m,
+                ha_star: *ha_star,
+                hf_star: *hf_star,
+                backlash_m: *backlash_m,
+                tip_relief_m: *tip_relief_m,
+                lead_crowning_m: *lead_crowning_m,
+                edge_chamfer_m: *edge_chamfer_m,
+            };
+            let mut mesh = build_rack_mesh(&spec)?;
+            if rot_deg.iter().any(|a| a.abs() > 1e-12) || center.iter().any(|c| c.abs() > 1e-12) {
+                transform_points(&mut mesh.verts, *center, *rot_deg, 1.0);
+            }
+            Ok(mesh)
+        }
+        _ => Err("not a gear or rack operation".into()),
+    }
+}
+
 fn eval_3d_fe_shape(op: &EvaluatedOp, env: &ParamEnv, all_assets: Option<&[GeometryAsset]>) -> Result<FeShape, String> {
     match op {
         EvaluatedOp::Box { center, size, rot_deg } => Ok(FeShape::Box { center: *center, size: *size, rot: *rot_deg }),
@@ -2326,6 +2818,11 @@ fn eval_3d_fe_shape(op: &EvaluatedOp, env: &ParamEnv, all_assets: Option<&[Geome
             Ok(FeShape::Torus { center: *center, axis: *axis, major: *major, minor: *minor })
         }
         EvaluatedOp::Ellipsoid { center, semi } => Ok(FeShape::Ellipsoid { center: *center, semi: *semi }),
+        EvaluatedOp::Gear { .. } | EvaluatedOp::GearRack { .. } => {
+            let mesh = build_evaluated_gear_mesh(op)?;
+            let obj = write_cached_obj(&mesh.verts, &mesh.tris, &mesh.face_ids)?;
+            Ok(FeShape::SurfaceMesh { path: obj, scale: 1.0, offset: [0.0; 3], crease: DEFAULT_CREASE_ANGLE })
+        }
         EvaluatedOp::Extrude2D { profile, origin, rot_deg, dir } => {
             let (_, pts2, tris2) = resolve_extrude_mesh(profile, env, all_assets)?;
             let (v, t, fids) = fallback_extrude_mesh(&pts2, &tris2, *origin, *rot_deg, *dir)?;
@@ -2865,9 +3362,60 @@ fn eval_3d(
         .iter()
         .any(|(_, _, _, _, op)| matches!(op, EvaluatedOp::Fillet { .. } | EvaluatedOp::Chamfer { .. }));
     let only_stl_obj = lowered_feats.iter().all(|(_, _, _, _, op)| is_stl_obj_import(op));
+    let has_gear_op = lowered_feats
+        .iter()
+        .any(|(_, _, _, _, op)| matches!(op, EvaluatedOp::Gear { .. } | EvaluatedOp::GearRack { .. }));
 
-    // Attempt OCCT B-rep evaluation for 3D features when available (skip for pure STL/OBJ import)
-    if cad_available() && !only_stl_obj {
+    // Fast exact direct path for standalone procedural Gear / GearRack (+ optional Transforms):
+    // preserves exact involute flank vertices and semantic face_ids without OBJ round-trip or OCCT fallback.
+    let single_gear_only = !lowered_feats.is_empty()
+        && matches!(lowered_feats[0].4, EvaluatedOp::Gear { .. } | EvaluatedOp::GearRack { .. })
+        && lowered_feats.iter().skip(1).all(|(_, _, _, _, op)| matches!(op, EvaluatedOp::Transform { .. }));
+    if single_gear_only {
+        let mut gmesh = build_evaluated_gear_mesh(&lowered_feats[0].4).map_err(|e| format!("{}: {e}", lowered_feats[0].1))?;
+        for (_, _, _, _, op) in lowered_feats.iter().skip(1) {
+            if let EvaluatedOp::Transform { translate, rot_deg, scale: s } = op {
+                transform_points(&mut gmesh.verts, *translate, *rot_deg, *s);
+            }
+        }
+        let crease = asset.mesh_spec.as_ref().map_or(DEFAULT_CREASE_ANGLE, |m| m.crease_angle);
+        let (edge_pts, edge_segs, edge_ids, vertices) = extract_crease_edges(&gmesh.verts, &gmesh.tris, crease);
+        let props = mass_props_from_tris(&gmesh.verts, &gmesh.tris);
+        let (regions_3d, brep_obj_path) = if need_solids {
+            let obj_path = write_cached_obj(&gmesh.verts, &gmesh.tris, &gmesh.face_ids)?;
+            let solid = Solid::new(&[FeFeature {
+                op: FeBoolOp::Union,
+                shape: FeShape::SurfaceMesh { path: obj_path.clone(), scale: 1.0, offset: [0.0; 3], crease },
+            }])?;
+            (vec![(lowered_feats[0].2, solid)], Some(obj_path))
+        } else {
+            (Vec::new(), None)
+        };
+        let preview = PreviewMesh {
+            verts: gmesh.verts,
+            tris: gmesh.tris,
+            face_ids: gmesh.face_ids,
+            face_names: asset.persistent_face_names.clone(),
+            edge_pts,
+            edge_segs,
+            edge_ids,
+            vertices,
+            open_profiles: BTreeMap::new(),
+            props,
+            used_occt: false,
+        };
+        return Ok(EvalOutcome {
+            preview,
+            warnings,
+            used_occt: false,
+            brep_obj_path,
+            regions_3d,
+            ..Default::default()
+        });
+    }
+
+    // Attempt OCCT B-rep evaluation for 3D features when available (skip for pure STL/OBJ import or Gear ops)
+    if cad_available() && !only_stl_obj && !has_gear_op {
         let occt_res: Result<(CadShape, CadMassProps, crate::chrono::cad::CadTessellation), String> = (|| {
             let mut acc: Option<CadShape> = None;
             let mut occt_by_reg: BTreeMap<u32, CadShape> = BTreeMap::new();
@@ -3085,7 +3633,11 @@ fn eval_3d(
             }
         }
     } else if !only_stl_obj && has_topo_mod {
-        warnings.push("Fillet/Chamfer modifiers skipped because OCCT CAD kernel is unavailable".into());
+        if has_gear_op {
+            warnings.push("Fillet/Chamfer modifiers are not supported on procedural Gear/GearRack meshes".into());
+        } else {
+            warnings.push("Fillet/Chamfer modifiers skipped because OCCT CAD kernel is unavailable".into());
+        }
     }
 
     // Pure-Rust fallback preview & mass properties
@@ -3677,6 +4229,43 @@ mod tests {
             let e = euler_from_matrix(r);
             let r2 = rot_matrix(e);
             assert!(max_mat_diff(r, r2) < 1e-12, "random round-trip failed for {deg:?} -> {e:?}");
+        }
+    }
+
+    #[test]
+    fn eval_gear_and_rack_watertight_and_transformed() {
+        let env = empty_env();
+        let cases = [
+            r#"{"type":"Gear","gear_kind":"External","tooth_form":"Helical","teeth":20,"module_m":0.004,"helix_angle_deg":15.0,"face_width_m":0.02,"bore_radius_m":0.01,"center":[0.1,-0.2,0.05],"rot_deg":[0.0,0.0,30.0]}"#,
+            r#"{"type":"Gear","gear_kind":"Internal","tooth_form":"Spur","teeth":48,"module_m":0.003,"face_width_m":0.018,"ha_star":0.8,"rim_thickness_m":0.0}"#,
+            r#"{"type":"Gear","gear_kind":"Bevel","tooth_form":"Spur","teeth":18,"mate_teeth":36,"module_m":0.004,"shaft_angle_deg":90.0,"face_width_m":0.015}"#,
+            r#"{"type":"GearRack","n_teeth":10,"module_m":0.004,"face_width_m":0.02,"backing_height_m":0.012,"center":[0.0,0.05,0.0]}"#,
+        ];
+        for (idx, json) in cases.iter().enumerate() {
+            let op: GeomOp = serde_json::from_str(json).unwrap();
+            let asset = GeometryAsset {
+                id: idx as u32 + 1,
+                name: format!("gear_case_{idx}"),
+                dim: GeomDim::D3,
+                features: vec![GeomFeature {
+                    id: 1,
+                    name: "primary".into(),
+                    enabled: true,
+                    op: BoolOpOrMod::Union,
+                    region: None,
+                    shape: op,
+                }],
+                ..Default::default()
+            };
+            let out = eval_asset(&asset, &env, None).unwrap();
+            assert!(!out.preview.verts.is_empty());
+            assert!(!out.preview.tris.is_empty());
+            assert_eq!(out.preview.face_ids.len(), out.preview.tris.len());
+            assert_eq!(mesh_open_edge_count(&out.preview.tris), 0);
+            assert!(out.preview.props.volume > 0.0);
+            assert!(out.preview.props.inertia[2] > 0.0);
+            assert_eq!(out.regions_3d.len(), 1);
+            assert!(out.brep_obj_path.is_some());
         }
     }
 }

@@ -2805,28 +2805,64 @@ impl Built {
         if track_power_bond {
             let mut de_bond = 0.0_f64;
             let mut e_transfer = 0.0_f64;
+            let mut e_motor_transfer = 0.0_f64;
+            let mut e_other_bond = 0.0_f64;
+            let mut e_motor_scale = 0.0_f64;
+            let has_motor_bonds = !motor_bonds.is_empty();
             for &dom_id in DEFAULT_COSIM_SCHEDULE.power_bond_order {
                 if dom_id == DomainId::Circuit {
                     for (l, w0, wb, t_avg) in std::mem::take(&mut motor_bonds) {
                         let w1 = self.link_state(&l)[1];
                         let w_mid = 0.5 * (w0 + w1);
+                        let e_m = (t_avg * w_mid * dt).abs();
                         de_bond += (t_avg * (w_mid - wb) * dt).abs();
-                        e_transfer += (t_avg * w_mid * dt).abs();
+                        e_transfer += e_m;
+                        e_motor_transfer += e_m;
+                        // Characteristic zero-speed torque-energy floor |t_avg| * w_ref * dt (w_ref = 1 rad/s)
+                        // so eps_E does not collapse to |w_mid - wb| / |w_mid| before peak speed is reached.
+                        e_motor_scale += t_avg.abs() * dt;
                     }
+                } else if dom_id == DomainId::Cfd && self.cfd_strong() {
+                    // Strongly coupled CFD iterates FSI loads/kinematics to convergence; no ZOH lag.
                 } else if let Some((de_d, es_d)) = self.domains.get(dom_id).and_then(|d| d.power_bond_terms(dt))
                     && de_d.is_finite()
                     && es_d.is_finite()
                 {
                     de_bond += de_d.abs();
+                    e_other_bond += de_d.abs();
                     e_transfer += es_d.abs();
                 }
             }
-            let eps_e = if de_bond > 1e-12 || e_transfer > 1e-12 { de_bond / e_transfer.max(1e-6) } else { 0.0 };
+            // Scope the dt-scaled peak motor power floor (p_peak * dt) strictly to motor-only
+            // low-speed regimes so non-motor (CFD/thermal) power bonds are never desensitized and
+            // step-size changes remain properly scaled.
+            let e_motor_peak = if has_motor_bonds {
+                self.cosim_energy.update_motor_power_floor(e_motor_transfer, dt)
+            } else {
+                0.0
+            };
+            let motor_only = has_motor_bonds && e_other_bond <= 1e-12;
+            let e_motor_floor = e_motor_peak.max(e_motor_scale);
+            let e_denom = if motor_only {
+                e_transfer.max(e_motor_floor).max(1e-6)
+            } else {
+                e_transfer.max(1e-6)
+            };
+            let eps_e = if de_bond > 1e-12 || e_transfer > 1e-12 { de_bond / e_denom } else { 0.0 };
             if eps_e.is_finite() {
                 self.mr.power_bond_last_eps = eps_e;
                 self.mr.power_bond_max_eps = self.mr.power_bond_max_eps.max(eps_e);
                 let (_dt_tol, _v_imp, tol_e) = self.substeps.accuracy_tols();
-                if eps_e > tol_e {
+                let motor_has_kink = motor_only
+                    && self.circuit().is_some_and(|rt| rt.motor_omega_hist.iter().any(|h| h.is_kink()));
+                // Suppress ZOH order-drop solely from low-speed denominator collapse when the motor
+                // speed history shows no kinematic kink and de_bond is negligible vs the dt-scaled
+                // motor power/torque floor.
+                let low_speed_motor_ok = motor_only
+                    && !motor_has_kink
+                    && e_transfer < 0.05 * e_motor_floor
+                    && de_bond <= 5.0 * tol_e * e_motor_floor;
+                if eps_e > tol_e && !low_speed_motor_ok {
                     step_event = true;
                     if eps_e > 5.0 * tol_e {
                         self.mr.power_bond_warn_count += 1;

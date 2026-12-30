@@ -1084,6 +1084,65 @@ fn rows() -> Vec<Row> {
                 b.add("gear", "G", 0.0, 0.0, &[("eta", n(1.2))]);
             })
         }),
+        r("elastic_gear mesh stiffness non-positive", true, "mesh stiffness k (", || {
+            with(|b| {
+                b.add("elastic_gear", "EG", 0.0, 0.0, &[("stiffness_mode", ch("Manual")), ("k", n(0.0))]);
+            })
+        }),
+        r("gear_3d normal mesh stiffness non-positive", true, "normal mesh stiffness k (", || {
+            with(|b| {
+                b.add(
+                    "gear_3d",
+                    "G3",
+                    0.0,
+                    0.0,
+                    &[
+                        ("mesh_mode", ch("Compliant (elastic teeth)")),
+                        ("stiffness_mode", ch("Manual")),
+                        ("k", n(0.0)),
+                    ],
+                );
+            })
+        }),
+        r("gear normal module non-positive", true, "normal module m_n (", || {
+            with(|b| {
+                b.add("gear", "G", 0.0, 0.0, &[("module_mm", n(0.0))]);
+            })
+        }),
+        r("gear face width non-positive", true, "face width b (", || {
+            with(|b| {
+                b.add("gear", "G", 0.0, 0.0, &[("face_width_mm", n(0.0))]);
+            })
+        }),
+        r("planetary tooth counts non-positive", true, "planetary sun and ring tooth counts must be positive", || {
+            with(|b| {
+                b.add("planetary", "P", 0.0, 0.0, &[("teeth_sun", i(0))]);
+            })
+        }),
+        r("planetary n_planets non-positive", true, "number of planets must be at least 1", || {
+            with(|b| {
+                b.add("planetary", "P", 0.0, 0.0, &[("n_planets", i(0))]);
+            })
+        }),
+        r("bevel gear tooth counts too small", true, "bevel gear tooth counts teeth_a and teeth_b must be >= 6", || {
+            with(|b| {
+                b.add("gear_3d", "B", 0.0, 0.0, &[("tooth_form", ch("Bevel")), ("teeth_a", i(4))]);
+            })
+        }),
+        r("gear tooth counts too small", true, "gear tooth counts must be >= 6", || {
+            with(|b| {
+                b.add("gear", "G", 0.0, 0.0, &[("teeth_in", i(4))]);
+            })
+        }),
+        r("gear_3d center distance mismatch warning", false, "adjust body positions or profile shifts", || {
+            with(|b| {
+                let a = b.add("body", "A", 0.0, 0.0, &[("pos", v3(0.0, 0.0, 0.0))]);
+                let bb = b.add("body", "B", 100.0, 0.0, &[("pos", v3(0.5, 0.0, 0.0))]);
+                let g = b.add("gear_3d", "G", 50.0, 0.0, &[("module_mm", n(5.0)), ("teeth_a", i(20)), ("teeth_b", i(40))]);
+                b.con(g, "A", a, "frame");
+                b.con(g, "B", bb, "frame");
+            })
+        }),
         r("psd study without mechanical model", true, "Random Vibration (PSD): requires a mechanical or structural model", || {
             let mut b = B::new("psd no mech", "");
             b.add("el_resistor", "R", 0.0, 0.0, &[]);
@@ -2795,6 +2854,83 @@ fn rows() -> Vec<Row> {
                     let bar = b.add("fe_solid", "Bar", 200.0, 0.0, &[("element", ch("Tetra 4 (corotational)"))]);
                     let elastic = b.add("solid_elastic_2d", "Elastic2D", 400.0, 0.0, &[]);
                     b.con(elastic, "part", bar, "face x0");
+                })
+            },
+        ),
+        r(
+            "Nyquist adaptive circuit max step",
+            false,
+            "Nyquist criterion: adaptive circuit max step ",
+            || {
+                with(|b| {
+                    b.p.study.circuit.adaptive = true;
+                    b.p.study.circuit.max_step = 0.01;
+                    b.add("el_vsource", "V", 0.0, 0.0, &[("wave", Value::Choice("Sine".into())), ("amp", Value::Num(10.0)), ("freq", Value::Num(1000.0))]);
+                })
+            },
+        ),
+        r(
+            "Nyquist fixed circuit step",
+            false,
+            "Nyquist criterion: fixed circuit step ",
+            || {
+                with(|b| {
+                    b.p.study.circuit.adaptive = false;
+                    b.p.study.circuit.step = 0.01;
+                    b.add("el_vhz", "D", 0.0, 0.0, &[("f_rated", Value::Num(1000.0))]);
+                })
+            },
+        ),
+        r(
+            "Nyquist transient step aliasing",
+            false,
+            "violates the Nyquist limit",
+            || {
+                with(|b| {
+                    b.p.study.dt = 0.02;
+                    b.p.study.out_dt = 0.001;
+                    b.add("force", "F", 0.0, 0.0, &[("magnitude", Value::Func(omp::model::FnSpec::Sine { amp: 10.0, freq: 50.0, phase: 0.0, offset: 0.0 }))]);
+                })
+            },
+        ),
+        r(
+            "Nyquist transient step resolution",
+            false,
+            "Nyquist resolution: transient ",
+            || {
+                with(|b| {
+                    b.p.study.dt = 0.005;
+                    b.p.study.out_dt = 0.001;
+                    b.add("force", "F", 0.0, 0.0, &[("magnitude", Value::Func(omp::model::FnSpec::Sine { amp: 10.0, freq: 50.0, phase: 0.0, offset: 0.0 }))]);
+                })
+            },
+        ),
+        r(
+            "Nyquist output interval aliasing",
+            false,
+            "so recorded waveform envelopes will alias",
+            || {
+                with(|b| {
+                    b.p.study.dt = 0.001;
+                    b.p.study.out_dt = 0.02;
+                    b.add("force", "F", 0.0, 0.0, &[("magnitude", Value::Func(omp::model::FnSpec::Sine { amp: 10.0, freq: 50.0, phase: 0.0, offset: 0.0 }))]);
+                })
+            },
+        ),
+        r(
+            "guided linear motor overlapping joint",
+            false,
+            "its guide constraints overlap and may contradict the joint",
+            || {
+                with(|b| {
+                    let a = b.add("body", "A", 0.0, 0.0, &[]);
+                    let bb = b.add("body", "B", 100.0, 0.0, &[]);
+                    let j = b.add("prismatic", "J", 50.0, -40.0, &[]);
+                    let s = b.add("motor_lin", "S", 50.0, 40.0, &[("guide", Value::Choice("Prismatic".into()))]);
+                    b.p.connect_auto((a, "frame"), (j, "A"));
+                    b.p.connect_auto((bb, "frame"), (j, "B"));
+                    b.p.connect_auto((a, "frame"), (s, "slider"));
+                    b.p.connect_auto((bb, "frame"), (s, "guide"));
                 })
             },
         ),

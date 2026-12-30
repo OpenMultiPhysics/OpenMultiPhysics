@@ -46,6 +46,7 @@ pub const VARS: &[Var] = &[
     v("OMP_DELAYLOAD_DLLS", Scope::Internal, Kind::Str, "internal", "Windows delay-load list recorded at build (rustc-env)"),
     v("OMP_DEMO", Scope::Run, Kind::Str, "gui-dev", "GUI: open this example on start (automation)"),
     v("OMP_DEMO_META_THREADS", Scope::Run, Kind::Int, "threads", "threads for example metadata scans (at least 1; ignored when not a whole number)").default("available cores minus 1, at least 1").manual(),
+    v("OMP_DEMO_TRACE", Scope::Test, Kind::Flag, "test", "demos test: print per-example trace lines"),
     v("OMP_DOCTOR_DEEP", Scope::Script, Kind::Flag, "dev", "dev.py doctor: also check the omp-mcp tool set against the binary; on only for exactly 1"),
     v("OMP_DXC_DIR", Scope::Script, Kind::Path, "package", "package: DirectX shader compiler folder (Windows)").default("build/dxc"),
     v("OMP_EMBED_WINDOWS", Scope::Run, Kind::Flag, "gui", "GUI: force embedded instead of detached windows; on for any value except empty and 0 (so \"false\" is on)").manual(),
@@ -218,6 +219,7 @@ pub const VARS: &[Var] = &[
     v("OMP_THREADS", Scope::Run, Kind::Int, "threads", "general thread count override (a whole number, at least 1 after clamping; ignored when not a whole number); OMP_NUM_THREADS, the OpenMP name, is a separate variable that only sets the Chrono thread count").manual().public_value(),
     v("OMP_TRACES_DIR", Scope::Run, Kind::Path, "server", "assistant trace folder").manual(),
     v("OMP_UI_3D_THREADS", Scope::Run, Kind::Int, "threads", "threads of the 3D view (at least 1; ignored when not a whole number)").default("2").manual(),
+    v("OMP_UPDATE_REFERENCE_MANIFEST", Scope::Test, Kind::Flag, "test", "meta manifest test: overwrite reference_manifest.json when set to 1"),
     v("OMP_USERCODE_DIR", Scope::Run, Kind::Path, "data", "folder where a relative user-code module is looked up after the working folder").manual(),
     v("OMP_USE_EFFICIENCY_CORES", Scope::Run, Kind::Flag, "threads", "count efficiency cores as compute cores; 1, true, yes (trimmed, any letter case) is on and any other value is off (\"on\" is not accepted); unset uses the saved hardware setting").default("off").manual().public_value(),
     v("OMP_VBD_DIR", Scope::Run, Kind::Path, "gpu", "folder of the omp-vbd helper").manual(),
@@ -233,6 +235,7 @@ pub const VARS: &[Var] = &[
     v("OMP_WINDOW_SIZE", Scope::Run, Kind::Str, "gui", "GUI: window size as WxH in pixels (at least 640x480; any other value is ignored)").default("1600x980").manual(),
     v("OMP_WORKER_MAX_JOB_SECS", Scope::Run, Kind::Float, "server", "omp-worker: longest job in seconds (0 or not a positive number: no limit)").default("0").manual(),
     v("OMP_WORKER_TOKEN", Scope::Run, Kind::Secret, "server", "omp-worker token (secret)").manual(),
+    v("OMP_WORKFLOW", Scope::Run, Kind::Choice("analysis|realtime|optimize|lifecycle|rom|integrate"), "gui-dev", "GUI: start on the named workflow tab (automation)"),
     v("WBM_SPARSE", Scope::Run, Kind::Choice("faer|accelerate|pardiso|mkl"), "linalg", "complex-symmetric frequency solver backend (any letter case); mkl means pardiso; an unlisted value, or a backend that is not available, gives the fastest available one").manual().public_value(),
 ];
 

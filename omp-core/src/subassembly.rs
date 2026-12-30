@@ -155,6 +155,27 @@ pub fn interfaces(c: &Component) -> Vec<InterfaceDef> {
     c.sub.as_ref().map(|s| s.ports.clone()).unwrap_or_default()
 }
 
+/// Resolves an exposed port on a subassembly instance recursively down to the leaf component and
+/// its interface name. Returns `None` if `c` is not a subassembly instance or the port cannot be
+/// resolved.
+pub fn resolve_port<'a>(p: &'a Project, c: &'a Component, port: &str) -> Option<(&'a Component, String)> {
+    fn walk<'a>(subs: &'a [SubDef], def_name: &str, port: &str, depth: usize) -> Option<(&'a Component, String)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let d = subs.iter().find(|d| d.name == def_name)?;
+        let pt = d.ports.iter().find(|x| x.name == port)?;
+        let inner = d.components.iter().find(|c| c.id == pt.comp)?;
+        if let Some(sub) = &inner.sub {
+            walk(subs, &sub.def, &pt.interface, depth + 1)
+        } else {
+            Some((inner, pt.interface.clone()))
+        }
+    }
+    let sub = c.sub.as_ref()?;
+    walk(&p.subs, &sub.def, port, 0)
+}
+
 /// The model contains instances (at any level that is open or stored).
 pub fn has_instances(p: &Project) -> bool {
     p.components.iter().any(is_instance) || p.nav.iter().any(|f| f.components.iter().any(is_instance))
@@ -679,6 +700,98 @@ fn subst_features_params(feats: &mut [crate::geom::GeomFeature], subs: &BTreeMap
                 changed |= subst_v3(center, subs);
                 changed |= subst_v3(semi, subs);
             }
+            GeomOp::Gear {
+                module_m,
+                pressure_angle_deg,
+                helix_angle_deg,
+                shaft_angle_deg,
+                face_width_m,
+                profile_shift,
+                ha_star,
+                hf_star,
+                rho_fp_star,
+                backlash_m,
+                tip_relief_m,
+                tip_relief_len_frac,
+                tip_relief_exp,
+                root_relief_m,
+                profile_crowning_m,
+                lead_crowning_m,
+                end_relief_m,
+                helix_slope_mod_m,
+                tip_chamfer_m,
+                edge_chamfer_m,
+                bore_radius_m,
+                rim_thickness_m,
+                hub_radius_m,
+                hub_length_m,
+                web_thickness_m,
+                lightening_hole_radius_m,
+                center,
+                rot_deg,
+                phase_deg,
+                ..
+            } => {
+                changed |= subst_param_num(module_m, subs);
+                changed |= subst_param_num(pressure_angle_deg, subs);
+                changed |= subst_param_num(helix_angle_deg, subs);
+                changed |= subst_param_num(shaft_angle_deg, subs);
+                changed |= subst_param_num(face_width_m, subs);
+                changed |= subst_param_num(profile_shift, subs);
+                changed |= subst_param_num(ha_star, subs);
+                changed |= subst_param_num(hf_star, subs);
+                changed |= subst_param_num(rho_fp_star, subs);
+                changed |= subst_param_num(backlash_m, subs);
+                changed |= subst_param_num(tip_relief_m, subs);
+                changed |= subst_param_num(tip_relief_len_frac, subs);
+                changed |= subst_param_num(tip_relief_exp, subs);
+                changed |= subst_param_num(root_relief_m, subs);
+                changed |= subst_param_num(profile_crowning_m, subs);
+                changed |= subst_param_num(lead_crowning_m, subs);
+                changed |= subst_param_num(end_relief_m, subs);
+                changed |= subst_param_num(helix_slope_mod_m, subs);
+                changed |= subst_param_num(tip_chamfer_m, subs);
+                changed |= subst_param_num(edge_chamfer_m, subs);
+                changed |= subst_param_num(bore_radius_m, subs);
+                changed |= subst_param_num(rim_thickness_m, subs);
+                changed |= subst_param_num(hub_radius_m, subs);
+                changed |= subst_param_num(hub_length_m, subs);
+                changed |= subst_param_num(web_thickness_m, subs);
+                changed |= subst_param_num(lightening_hole_radius_m, subs);
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(rot_deg, subs);
+                changed |= subst_param_num(phase_deg, subs);
+            }
+            GeomOp::GearRack {
+                module_m,
+                pressure_angle_deg,
+                helix_angle_deg,
+                face_width_m,
+                backing_height_m,
+                ha_star,
+                hf_star,
+                backlash_m,
+                tip_relief_m,
+                lead_crowning_m,
+                edge_chamfer_m,
+                center,
+                rot_deg,
+                ..
+            } => {
+                changed |= subst_param_num(module_m, subs);
+                changed |= subst_param_num(pressure_angle_deg, subs);
+                changed |= subst_param_num(helix_angle_deg, subs);
+                changed |= subst_param_num(face_width_m, subs);
+                changed |= subst_param_num(backing_height_m, subs);
+                changed |= subst_param_num(ha_star, subs);
+                changed |= subst_param_num(hf_star, subs);
+                changed |= subst_param_num(backlash_m, subs);
+                changed |= subst_param_num(tip_relief_m, subs);
+                changed |= subst_param_num(lead_crowning_m, subs);
+                changed |= subst_param_num(edge_chamfer_m, subs);
+                changed |= subst_v3(center, subs);
+                changed |= subst_v3(rot_deg, subs);
+            }
             GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
                 changed |= subst_v3(origin, subs);
                 changed |= subst_v3(rot_deg, subs);
@@ -917,6 +1030,7 @@ pub fn flatten_for_case(p: &Project, case: usize) -> Result<Flat, String> {
         next_geom_id: root.next_geom_id,
         opt: root.opt.clone(),
         mc: root.mc.clone(),
+        inverse: root.inverse.clone(),
         physics_flags: root.physics_flags.clone(),
         materials: root.materials.clone(),
         tables: root.tables.clone(),
@@ -1513,7 +1627,8 @@ pub fn group(p: &mut Project, ids: &[u32], name: Option<&str>) -> Result<Grouped
                 let port = ensure_port(&mut ports, &members, end.comp, &end.interface);
                 *end = InterfaceRef { comp: inst_id, interface: port };
                 cn.ends = None;
-                cn.auto_sides = false;
+                cn.pts.clear();
+                cn.free_segs.clear();
                 keep.push(cn);
             }
         }
@@ -1671,7 +1786,8 @@ pub fn explode(p: &mut Project, inst: u32) -> Result<Vec<u32>, String> {
                     None => dead = true,
                 }
                 cn.ends = None;
-                cn.auto_sides = false;
+                cn.pts.clear();
+                cn.free_segs.clear();
             }
         }
         if !dead {

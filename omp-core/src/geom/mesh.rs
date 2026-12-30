@@ -223,6 +223,10 @@ fn asset_min_feature_thickness(asset: &GeometryAsset, env: &ParamEnv, diag: f64)
                 let Ok(d) = eval_v3(dir, env, "m") else { continue };
                 norm(d)
             }
+            GeomOp::Gear { module_m, .. } | GeomOp::GearRack { module_m, .. } => {
+                let Ok(m) = module_m.eval_unit(env, "m") else { continue };
+                1.5 * m.abs()
+            }
             _ => continue,
         };
         if t.is_finite() && t > min_valid {

@@ -67,6 +67,7 @@ impl RunScope {
             } else if crate::electrochem::comps::is_echem(k)
                 || crate::mhd::comps::is_mhd(k)
                 || crate::pde::rf_topopt_comps::is_rf_topopt(k)
+                || crate::rf::is_rf(k)
                 || crate::topopt::comps::is_topopt_comp(k)
                 || crate::soft::cavity_link::is_soft(k)
                 || crate::am::is_am(k)

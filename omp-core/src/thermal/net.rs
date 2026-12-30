@@ -666,6 +666,10 @@ pub struct Runtime {
     /// Sadjina (2017) power-bond mismatch [J] and transferred energy scale [J] of the last step.
     last_bond_err: f64,
     last_bond_scale: f64,
+    /// Previous macro-step lumped node temperatures [K] and step length [s] for the clamped linear
+    /// midpoint predictor applied to Robin FE surface loads in [`Runtime::before`].
+    node_t_prev: Vec<f64>,
+    node_dt_prev: f64,
     /// Reusable Newton / Armijo / sparse-LU scratch buffers.
     scratch: SolveScratch,
     /// `true` when thermal state advanced since the last [`Runtime::outputs`] refresh.
@@ -1016,6 +1020,8 @@ pub(crate) fn build(
         err_prev: 0.0,
         last_bond_err: 0.0,
         last_bond_scale: 0.0,
+        node_t_prev: vec![],
+        node_dt_prev: 0.0,
         scratch: SolveScratch::default(),
         outputs_dirty: false,
         surfs_sim_time: f64::NAN,
@@ -2257,7 +2263,37 @@ impl Runtime {
                     continue;
                 }
                 let l = &self.links[li];
-                let v = if l.rad { self.end_t4(l, other, t).max(0.0).powf(0.25) } else { self.end_temp(l, other, t) };
+                // When a lumped node feeds a Chrono FE surface, use a clamped linear midpoint
+                // predictor T_node(t0) + 0.5 * (T_node(t0) - T_node_prev) * (dt / dt_prev) to
+                // cut O(dt) staggered lag; fall back to T_node(t0) on startup or missing history.
+                // `l.env[k]` records the exact value sent to Chrono so `step_debt = (gain - into) * dt`
+                // stays strictly energy-conservative.
+                let v = match other {
+                    End::Node(j) => {
+                        if let Some(ref f) = self.nodes[j].fixed {
+                            let tv = f.eval(t + 0.5 * dt);
+                            if l.rad { tv.max(0.0) } else { tv }
+                        } else {
+                            let t0 = self.nodes[j].t;
+                            let t_prev = self.node_t_prev.get(j).copied().unwrap_or(f64::NAN);
+                            let g_eff = match l.path {
+                                Path::Lin(g) | Path::Adv(g) => g.abs(),
+                                Path::Rad(k) => (4.0 * k * t0.max(1.0).powi(3)).abs(),
+                            };
+                            let stable = dt > 0.0 && self.nodes[j].c > 4.0 * g_eff * dt;
+                            if stable && self.node_dt_prev > 0.0 && t_prev.is_finite() && t0.is_finite() {
+                                let ratio = (dt / self.node_dt_prev).clamp(0.0, 2.0);
+                                let raw_delta = 0.5 * (t0 - t_prev) * ratio;
+                                let max_step = (0.1 * t0.abs()).max(1.0);
+                                (t0 + raw_delta.clamp(-max_step, max_step)).max(1.0)
+                            } else {
+                                t0
+                            }
+                        }
+                    }
+                    _ if l.rad => self.end_t4(l, other, t).max(0.0).powf(0.25),
+                    _ => self.end_temp(l, other, t),
+                };
                 sim.function_set_const(fid, v);
                 self.links[li].env[k] = v;
             }
@@ -2279,6 +2315,13 @@ impl Runtime {
                 }
             }
         }
+        if self.node_t_prev.len() != self.nodes.len() {
+            self.node_t_prev.resize(self.nodes.len(), f64::NAN);
+        }
+        for (prev, nd) in self.node_t_prev.iter_mut().zip(&self.nodes) {
+            *prev = nd.t;
+        }
+        self.node_dt_prev = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
     }
 
     /// Reads area-weighted mean temperatures `T` and `T⁴` of all painted FE surfaces from Chrono
@@ -2684,6 +2727,13 @@ impl Runtime {
     /// across painted FE surfaces relative to total thermal coupling energy exchanged.
     pub fn coupling_power_bond(&self) -> (f64, f64) {
         (self.last_bond_err, self.last_bond_scale)
+    }
+
+    /// Signed open unrepaid FE surface energy debt `Σ (debt[0] + debt[1])` [J] at the end of the
+    /// most recent thermal step (positive when FE surfaces absorbed more energy than the lumped
+    /// network gave up; repaid on the following step).
+    pub fn open_fe_debt(&self) -> f64 {
+        self.links.iter().map(|l| l.debt[0] + l.debt[1]).sum()
     }
 
     /// Advances the lumped thermal network over `dt_total` [s] with error-controlled adaptive
@@ -4918,6 +4968,8 @@ mod tests {
             err_prev: 0.0,
             last_bond_err: 0.0,
             last_bond_scale: 0.0,
+            node_t_prev: vec![],
+            node_dt_prev: 0.0,
             scratch: SolveScratch::default(),
             outputs_dirty: false,
             surfs_sim_time: f64::NAN,

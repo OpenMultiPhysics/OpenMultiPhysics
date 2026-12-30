@@ -42,9 +42,14 @@ fn domain_neutral(key: &str) -> Option<&'static str> {
 fn specific(kind: &str, key: &str) -> Option<&'static str> {
     Some(match (kind, key) {
         ("gear_3d" | "rack_pinion", "alpha") => {
-            "Pressure angle of the teeth. Tilts the contact force; 20° is the standard involute value."
+            "Normal pressure angle α_n [deg] of the involute tooth profile (20° is standard). Tilts the contact line of action."
         }
-        ("gear_3d", "beta") => "Helix angle; 0 for spur gears. Produces an axial thrust component.",
+        ("gear_3d", "beta") => {
+            "Helix or spiral angle β [deg] at the reference cylinder (0 = spur / straight). Helical gears generate axial thrust; herringbone (double-helical) gears cancel net axial thrust while keeping helical contact overlap."
+        }
+        ("body", "swept_radius") => {
+            "Outward sphere-swept collision thickness [m] for triangle-mesh rigid bodies (0 = automatic: 2 mm for general meshes, fine module-scaled precision for parametric Gear assets; negative = exact zero offset)."
+        }
         ("torsion_spring", "k") => "Torsional stiffness: torque = −k·(φ1 − φ2 − phase) − c·(ω1 − ω2).",
         ("torsion_spring", "c") => "Torsional damping (N·m·s/rad).",
         ("elastic_gear", "k") => {
@@ -263,7 +268,118 @@ fn generic(key: &str) -> Option<&'static str> {
         "dir_x" => "Direction of the translational degree of freedom.",
         "pitch" => "Screw lead: translation per full turn.",
         "epicyclic" => "Internal (ring) gear: both gears turn in the same direction.",
-        "internal" => "Internal gear: the gears turn in the same direction.",
+        "internal" => "Internal (ring) gear: pinion meshes inside an internal ring, so both shafts rotate in the same direction.",
+        "sizing" => {
+            "Choose physical 'Module & teeth' sizing (ISO 21771 involute macro-geometry) or legacy direct pitch radii / speed ratio / Willis t0 input."
+        }
+        "tooth_form" => {
+            "Tooth geometry: Spur (β = 0), Helical (angled teeth with axial thrust and axial overlap ε_β), Herringbone (opposing double-helical halves with balanced axial thrust), or Bevel (conical intersecting-shaft gear on gear_3d)."
+        }
+        "module_mm" => {
+            "Normal module m_n [mm]. Sets tooth size and reference pitch radius r = z·m_n / (2·cos β)."
+        }
+        "pressure_angle_deg" => {
+            "Normal pressure angle α_n [deg] (typically 20°). Determines transverse pressure angle α_t and base circle r_b = r·cos α_t."
+        }
+        "helix_angle_deg" => {
+            "Reference helix angle β [deg] (0 = spur; typical helical/herringbone range 10°–35°). Increases axial contact ratio ε_β = b·sin|β|/(π·m_n)."
+        }
+        "face_width_mm" => {
+            "Common working face width b [mm]. Scales mesh stiffness linearly and sets axial overlap ratio ε_β for helical/herringbone gears."
+        }
+        "profile_shift_a" => {
+            "Profile shift (addendum modification) coefficient x1 [-] of the pinion/input/sun gear. Positive x1 avoids undercut on low tooth counts and shifts working center distance a_w."
+        }
+        "profile_shift_b" => {
+            "Profile shift (addendum modification) coefficient x2 [-] of the wheel/output/planet gear."
+        }
+        "profile_shift_ring" => {
+            "Profile shift coefficient x_r [-] of the internal ring gear (positive shifts the internal tooth space outward per ISO 21771)."
+        }
+        "ha_star" => {
+            "Addendum coefficient h_a* [-] (standard ISO value 1.0; addendum h_a = (h_a* + x)·m_n)."
+        }
+        "hf_star" => {
+            "Dedendum coefficient h_f* [-] (standard ISO value 1.25; gives 0.25·m_n nominal tip clearance)."
+        }
+        "rho_fp_star" => {
+            "Basic-rack tool tip fillet radius coefficient ρ_fp* [-] (standard 0.38). Shapes the root trochoid fillet and tooth bending compliance."
+        }
+        "backlash_mm" => {
+            "Circumferential pitch-circle backlash clearance j_t [mm]. Creates a deadband in compliant meshes and thins solid 3D gear teeth symmetrically."
+        }
+        "microgeometry" => {
+            "Enable flank microgeometry modifications (tip/root relief, profile/lead crowning, end relief, helix slope, mesh misalignment, and tooth chamfers). When off, ideal involute flanks with the specified macro backlash are used."
+        }
+        "tip_relief_um" => {
+            "Pinion / input / sun tip relief amplitude C_a1 [µm] (ease-off near pinion tip to smooth mesh exit and reduce gear whine)."
+        }
+        "tip_relief_b_um" => {
+            "Wheel / output / planet / rack tip relief amplitude C_a2 [µm] (ease-off near wheel tip / mesh entry)."
+        }
+        "tip_relief_len_frac" => {
+            "Normalized active-profile length fraction over which tip and root relief ramp in (e.g. 0.25 = outer 25% of roll)."
+        }
+        "tip_relief_exp" => {
+            "Power-law relief ramp exponent (1.0 = linear tip relief, 1.5–2.0 = smooth parabolic ease-off)."
+        }
+        "root_relief_um" => {
+            "Pinion / input / sun root relief amplitude C_f1 [µm] applied near the start of active profile (SAP)."
+        }
+        "root_relief_b_um" => {
+            "Wheel / output / planet / rack root relief amplitude C_f2 [µm] applied near the wheel root."
+        }
+        "profile_crowning_um" => {
+            "Symmetric parabolic profile crowning C_α [µm] along the active line of action (4·C_α·(ξ − 0.5)²)."
+        }
+        "lead_crowning_um" => {
+            "Symmetric parabolic lead crowning (barreling) C_β [µm] across the face width (4·C_β·(ζ − 0.5)²) to prevent edge loading under misalignment."
+        }
+        "end_relief_um" => {
+            "Face-end relief C_end [µm] applied parabolically over the outer 15% of each end of the face width."
+        }
+        "helix_slope_um" => {
+            "Linear helix slope modification C_Hβ [µm] across the full face width (signed; compensates shaft misalignment to lower K_Hβ)."
+        }
+        "misalignment_mrad" => {
+            "Effective mesh misalignment angle γ [mrad] in the plane of action. Shifts load toward one tooth end and raises face load factor K_Hβ."
+        }
+        "tip_chamfer_mm" => {
+            "Tooth tip edge chamfer [mm] applied to generated 3D solid gear teeth."
+        }
+        "edge_chamfer_mm" => {
+            "45° front and back face-end tooth edge chamfer [mm] applied to generated 3D solid gear and rack meshes."
+        }
+        "mesh_mode" => {
+            "3D gear contact formulation: Kinematic (rigid constraint), Compliant (constant normal tooth stiffness & damping with backlash deadband), or Time-varying mesh (TVMS + microgeometry STE harmonics from Weber–Banaschek slice equilibrium)."
+        }
+        "stiffness_mode" => {
+            "Source of mean mesh stiffness: 'From geometry & material' evaluates Weber–Banaschek tooth/foundation + Hertz compliance from module, face width, teeth, E, and ν; 'Manual' uses the entered stiffness k directly."
+        }
+        "young_gpa" => {
+            "Gear body Young's modulus E [GPa] used for Weber–Banaschek tooth compliance and Hertzian line contact (steel ≈ 206 GPa)."
+        }
+        "poisson" => {
+            "Gear body Poisson's ratio ν [-] used for tooth/foundation plane-strain and Hertzian contact compliance (steel ≈ 0.30)."
+        }
+        "ref_torque_nm" => {
+            "Reference pinion torque [N·m] used to evaluate loaded static transmission error (STE) and time-varying mesh stiffness (TVMS) harmonics."
+        }
+        "show_3d_gears" => {
+            "Emit shaded, watertight 3D involute solid gear/rack meshes attached to the connected rigid bodies (skipped automatically on bodies that already carry a parametric Gear geometry asset)."
+        }
+        "show_3d_preview" => {
+            "3D solid gear preview for 0D drivetrain gears: 'Auto (when no 3D parts)' shows a preview only on pure 0D models so synthetic 0D gears do not protrude out of 3D housings or robot arms; 'Always' forces the preview on; 'Off' hides it."
+        }
+        "bore_ratio" => {
+            "Inner bore radius as a fraction of the gear root radius for auto-generated 3D solid gear visuals (0 = solid web)."
+        }
+        "rack_length" => {
+            "Nominal length [m] of the auto-generated 3D solid rack mesh along the rack translation direction."
+        }
+        "n_planets" => {
+            "Number of equally spaced planet gears in the planetary stage. Equal-spacing assembly requires (z_sun + z_ring) divisible by n_planets."
+        }
         "guide" => {
             "Constraint the motor adds besides the driven degree of freedom: a full revolute/prismatic guide, a cylindrical/free guide, or none."
         }
@@ -584,6 +700,24 @@ fn import_only_interface_note(kind: &str) -> Option<&'static str> {
         }
         "rf_waveguide_2d" => {
             "Standalone parameter import (no live co-simulation): 'part' reads waveguide/dielectric geometry and electromagnetic material properties (eps_r, mu_r, sigma), 'port' reads excitation settings, and 'domain' supplies waveguide settings to 'topopt_wave' once before running standalone."
+        }
+        "rf_cavity_3d" => {
+            "Standalone parameter import: 'part' reads cavity/waveguide dimensions, permittivity, conductivity, and CTE; 'heat' reads thermal mass, conductance, and ambient temperature for thermal-structural detuning; 'signal' reads PID tuner gains once before running the 3D H(curl) RF solver."
+        }
+        "rf_fdtd_3d" => {
+            "Standalone parameter import: 'part' reads waveguide/dielectric dimensions and permittivity, and 'port' reads reference impedance and excitation voltage from wired electrical components once before running the 3D explicit Yee FDTD solver."
+        }
+        "rf_em_2d" => {
+            "Standalone parameter import: 'part' reads 2D unit-cell / cross-section dimensions and permittivity once before running the 2D Floquet, scattered-field, 2.5D boundary-mode, or DG-TD solver."
+        }
+        "rf_antenna" => {
+            "Standalone parameter import: 'part' reads antenna/scatterer dimensions, 'port' reads reference impedance and L/C matching network elements for harmonic RF-circuit coupling, and 'signal' reads phased-array steering settings once before running the MoM / BEM / Physical Optics solver."
+        }
+        "rf_tline" => {
+            "Standalone parameter import: 'port1' and 'port2' read source voltage, source resistance, and R/L/C/diode load parameters from wired electrical circuit components once before running the transmission-line / multi-port network / transient rectifier solver."
+        }
+        "rf_microwave_heating" => {
+            "Standalone parameter import: 'part' reads heated-load thickness, area, and thermal/dielectric properties; 'heat' reads convection, radiation, and ambient temperature BCs; and 'signal' reads PID temperature controller gains/setpoint once before running the coupled RF-thermal solver."
         }
         "pde_field_2d" => {
             "Standalone parameter import (no live co-simulation): 'part', 'thermal', 'elec', and 'acoustic' read 2D domain geometry, material coefficients, and boundary values once before running the standalone 2D finite-element PDE solver."

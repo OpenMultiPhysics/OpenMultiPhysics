@@ -149,6 +149,65 @@ fn func_modal_id() -> egui::Id {
 // Attribute editor (`value_edit`) — compact single-menu design + responsive narrow layout
 // ---------------------------------------------------------------------------------------------
 
+/// Returns a valid identifier derived from `base` that does not collide with any existing case parameter.
+fn unique_param_name(cases: &omp::model::CaseSetup, base: &str) -> String {
+    let mut sanitized: String =
+        base.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    while sanitized.contains("__") {
+        sanitized = sanitized.replace("__", "_");
+    }
+    let sanitized = sanitized.trim_matches('_');
+    let seed = if sanitized.is_empty() {
+        "param".to_string()
+    } else if sanitized.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("p_{sanitized}")
+    } else {
+        sanitized.to_string()
+    };
+    if !cases.has_param(&seed) {
+        return seed;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{seed}_{n}");
+        if !cases.has_param(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Returns a stem whose `_x`, `_y`, `_z` variants do not collide with any existing case parameter.
+fn unique_vec3_stem(cases: &omp::model::CaseSetup, base: &str) -> String {
+    let mut sanitized: String =
+        base.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    while sanitized.contains("__") {
+        sanitized = sanitized.replace("__", "_");
+    }
+    let sanitized = sanitized.trim_matches('_');
+    let seed = if sanitized.is_empty() {
+        "vec".to_string()
+    } else if sanitized.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("p_{sanitized}")
+    } else {
+        sanitized.to_string()
+    };
+    let free = |stem: &str| {
+        ["x", "y", "z"].iter().all(|ax| !cases.has_param(&format!("{stem}_{ax}")))
+    };
+    if free(&seed) {
+        return seed;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{seed}_{n}");
+        if free(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 /// Width of a trailing unit dropdown or unit label in a single-column value row.
 fn unit_reserve_w(ui: &egui::Ui, unit: &str) -> f32 {
     let font = egui::TextStyle::Button.resolve(ui.style());
@@ -317,7 +376,8 @@ fn value_edit(
                             changed |= attach_help(r, help).changed();
                             unit_selector(ui, format!("{id}_unit"), unit, disp);
                         }
-                        let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                        let raw_base = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                        let base_name = unique_param_name(ex.cases, &raw_base);
                         let cur_val = *v;
                         let mut promote_pick: Option<OptPromote> = None;
                         let mut set_fx = false;
@@ -387,7 +447,7 @@ fn value_edit(
                 let r = ui
                     .scope(|ui| {
                         ui.spacing_mut().interact_size.x = dv_w;
-                        numfield::bounded_drag(ui, &mut i, min_i as f64, 100000.0, |dv| dv)
+                        numfield::bounded_drag(ui, &mut i, min_i as f64, 1.0e9, |dv| dv)
                     })
                     .inner;
                 if attach_help(r, help).changed() {
@@ -437,7 +497,18 @@ fn value_edit(
                     *val = default_val.clone();
                     changed = true;
                 } else if to_fixed {
-                    *val = Value::Vec3([0.0; 3]);
+                    let parts: Vec<&str> = t.split(';').map(|s| s.trim()).collect();
+                    let fixed = if parts.len() == 1 && !parts[0].is_empty() {
+                        let x = ex.cases.eval_attr(parts[0], ex.case, unit).unwrap_or(0.0);
+                        [x; 3]
+                    } else {
+                        [
+                            parts.first().and_then(|p| ex.cases.eval_attr(p, ex.case, unit).ok()).unwrap_or(0.0),
+                            parts.get(1).and_then(|p| ex.cases.eval_attr(p, ex.case, unit).ok()).unwrap_or(0.0),
+                            parts.get(2).and_then(|p| ex.cases.eval_attr(p, ex.case, unit).ok()).unwrap_or(0.0),
+                        ]
+                    };
+                    *val = Value::Vec3(fixed);
                     changed = true;
                 } else if changed {
                     *val = Value::Param(t);
@@ -456,7 +527,8 @@ fn value_edit(
                     let u_w = unit_reserve_w(ui, unit);
                     let comp_w = ((ui.available_width() - u_w - menu_reserve_w(ui) - 12.0) / 3.0).max(46.0);
                     changed |= vec3_with_unit_help_w(ui, format!("{id}_unit"), &mut v, unit, disp, help, comp_w);
-                    let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                    let raw_base = id.split('_').skip(1).collect::<Vec<_>>().join("_");
+                    let base_name = unique_vec3_stem(ex.cases, &raw_base);
                     ui.menu_button(icons::atom_sized(ic::SLIDERS, 12.5), |ui| {
                         if ui.button("Write expression (x; y; z)…").clicked() {
                             switched_to_param = Some(format!("{}; {}; {}", v[0], v[1], v[2]));
@@ -491,7 +563,7 @@ fn value_edit(
                         ui.separator();
                         for (k, ax) in ["x", "y", "z"].iter().enumerate() {
                             if ui.button(format!("Promote {ax} only to a design variable")).clicked() {
-                                let pn = format!("{base_name}_{ax}");
+                                let pn = unique_param_name(ex.cases, &format!("{raw_base}_{ax}"));
                                 project_params.push(NewParam::Num(
                                     pn.clone(),
                                     v[k],
@@ -667,11 +739,7 @@ fn value_edit(
                     let base_name = id.split('_').skip(1).collect::<Vec<_>>().join("_");
                     ui.menu_button(icons::atom_sized(ic::SLIDERS, 12.5), |ui| {
                         if ui.button("Make case parameter").clicked() {
-                            let mut cand = base_name.clone();
-                            if ex.cases.params.iter().any(|p| p.name == cand) {
-                                cand = format!("{base_name}_choice");
-                            }
-                            make_param_name = Some(cand);
+                            make_param_name = Some(unique_param_name(ex.cases, &base_name));
                             ui.close();
                         }
                         if !ex.cases.choice_params.is_empty() {
@@ -1036,14 +1104,18 @@ fn fn_edit_x(
                         .on_hover_text(format!("Dependent output ({ylab}) column of the lookup table"));
                     ui.end_row();
                     let mut remove = None;
+                    let can_delete = pts.len() > 1;
                     for (i, p) in pts.iter_mut().enumerate() {
                         let kx = base.as_ref().map(|b| format!("{b}{i}.x"));
                         let ky = base.as_ref().map(|b| format!("{b}{i}.y"));
                         changed |= fn_field(ui, kx, fx, &mut p[0], false, (1.0, 0.0), &xu, &x_cell_help);
                         changed |= fn_field(ui, ky, fx, &mut p[1], true, ya_yb, yl, &y_cell_help);
-                        if viewkit::row_action(ui, ic::TRASH, "Delete this table row (at least one row must remain)")
-                            .clicked()
-                        {
+                        let del_resp = ui
+                            .add_enabled_ui(can_delete, |ui| {
+                                viewkit::row_action(ui, ic::TRASH, "Delete this table row (at least one row must remain)")
+                            })
+                            .inner;
+                        if can_delete && del_resp.clicked() {
                             remove = Some(i);
                         }
                         ui.end_row();
@@ -1073,8 +1145,20 @@ fn fn_edit_x(
                     (Some(b), Some(x)) => x.map.keys().any(|k| k.starts_with(b)),
                     _ => false,
                 };
+                let pending_sort_id = egui::Id::unique(("fn_table_pending_sort", id));
+                let mut pending_sort = ui.ctx().data(|d| d.get_temp::<bool>(pending_sort_id)).unwrap_or(false);
                 if changed && !has_exprs {
+                    pending_sort = true;
+                }
+                let dragging = ui.ctx().dragged_id().is_some() || ui.input(|i| i.pointer.primary_down());
+                if pending_sort && !has_exprs && !dragging {
                     pts.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+                    pending_sort = false;
+                }
+                if pending_sort {
+                    ui.ctx().data_mut(|d| d.insert_temp(pending_sort_id, true));
+                } else {
+                    ui.ctx().data_mut(|d| d.remove_temp::<bool>(pending_sort_id));
                 }
             }
             FnSpec::File { path, x_col, y_col, scale, pts } => {
@@ -2553,7 +2637,7 @@ fn is_material_accepting_kind(kind: &str) -> bool {
     materials_editor::accepts_material(kind)
 }
 
-fn material_preset_section(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut Component) -> bool {
+fn material_preset_section(ui: &mut egui::Ui, id: u32, project: &mut Project, comp: &mut Component) -> bool {
     if !is_material_accepting_kind(&comp.kind) {
         return false;
     }
@@ -2606,127 +2690,42 @@ struct GeomBindingSpec {
 }
 
 fn geom_binding_spec(comp: &Component) -> Option<GeomBindingSpec> {
-    let spec = match comp.kind.as_str() {
-        "fe_line" => GeomBindingSpec { dims: &[GeomDim::D1], optional: false, show_profile: false, hint: None },
-        "fe_shell" | "mag_domain_2d" | "mag_domain_axi" => {
-            GeomBindingSpec { dims: &[GeomDim::D2], optional: comp.kind != "fe_shell", show_profile: false, hint: None }
+    if let Some(dims) = omp::geom::sync::allowed_geom_dims(comp) {
+        if !dims.iter().any(|&d| omp::geom::sync::comp_accepts_geom_dim(comp, d)) {
+            return None;
         }
-        "gas_rocket_nozzle" => {
-            if str_param(comp, "geom_src") == "2D geometry (profile 'wall')" {
-                GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: true, hint: None }
-            } else {
-                return None;
+        let (optional, show_profile, hint) = match comp.kind.as_str() {
+            "fe_line" | "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" | "ac_obstacle"
+            | "ac_block" | "cfd_domain" | "cfd_body" | "cfd_liquid" | "cfd_particles" | "sph_domain" | "sph_liquid"
+            | "sph_body" | "fe_shell" | "pde_field_2d" | "fvm_flow_2d" => (false, false, None),
+            "gas_rocket_nozzle" => (false, true, None),
+            "mag_domain_2d" | "mag_domain_axi" | "mag_domain_3d" | "body" | "floor" | "vehicle_terrain"
+            | "ac_domain" | "cfd_inlet" => (true, false, None),
+            "cfd_rotor" => {
+                let is_disk = str_param(comp, "model").starts_with("Actuator disk");
+                (
+                    true,
+                    false,
+                    is_disk
+                        .then_some("Visual preview only in Actuator disk mode; physics uses blade parameters above."),
+                )
             }
-        }
-        "pde_field_2d" | "fvm_flow_2d" => {
-            if str_param(comp, "shape") == "Geometry" {
-                GeomBindingSpec { dims: &[GeomDim::D2], optional: false, show_profile: false, hint: None }
-            } else {
-                return None;
-            }
-        }
-        "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" => {
-            GeomBindingSpec { dims: &[GeomDim::D3], optional: false, show_profile: false, hint: None }
-        }
-        "mag_domain_3d" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None },
-        "body" => {
-            if str_param(comp, "mass_mode") == "Point mass" {
-                return None;
-            }
-            GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None }
-        }
-        "floor" => GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None },
-        "vehicle_terrain" => {
-            if str_param(comp, "type") == "Rigid mesh (OBJ)" {
-                GeomBindingSpec { dims: &[GeomDim::D3], optional: true, show_profile: false, hint: None }
-            } else {
-                return None;
-            }
-        }
-        "cfd_rotor" => {
-            let is_disk = str_param(comp, "model").starts_with("Actuator disk");
-            GeomBindingSpec {
-                dims: &[GeomDim::D3],
-                optional: true,
-                show_profile: false,
-                hint: is_disk
-                    .then_some("Visual preview only in Actuator disk mode; physics uses blade parameters above."),
-            }
-        }
-        "ac_domain" => {
-            if str_param(comp, "region") == "Bounded (cavity)" {
-                GeomBindingSpec {
-                    dims: if str_param(comp, "adim") == "3D" { &[GeomDim::D3] } else { &[GeomDim::D2] },
-                    optional: true,
-                    show_profile: false,
-                    hint: None,
-                }
-            } else {
-                return None;
-            }
-        }
-        "ac_obstacle" | "ac_block" => {
-            GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
-        }
-        "ac_baffle" | "ac_level" => return None,
-        "cfd_domain" => GeomBindingSpec {
-            dims: if str_param(comp, "dim").starts_with("2D") { &[GeomDim::D2] } else { &[GeomDim::D3] },
-            optional: false,
-            show_profile: false,
-            hint: None,
-        },
-        "cfd_body" => {
-            if str_param(comp, "source") == "Geometry asset" {
-                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
-            } else {
-                return None;
-            }
-        }
-        "cfd_liquid" => {
-            if str_param(comp, "source") == "Geometry asset" {
-                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
-            } else {
-                return None;
-            }
-        }
-        "cfd_particles" => {
-            if str_param(comp, "region") == "Geometry asset" {
-                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
-            } else {
-                return None;
-            }
-        }
-        "cfd_inlet" => {
-            GeomBindingSpec { dims: &[GeomDim::D2, GeomDim::D1], optional: true, show_profile: false, hint: None }
-        }
-        "sph_domain" => {
-            if str_param(comp, "wall_mode") == "Geometry asset" {
-                GeomBindingSpec {
-                    dims: if str_param(comp, "dim").starts_with("2D") { &[GeomDim::D2] } else { &[GeomDim::D3] },
-                    optional: false,
-                    show_profile: false,
-                    hint: None,
-                }
-            } else {
-                return None;
-            }
-        }
-        "sph_liquid" | "sph_body" => {
-            if str_param(comp, "source") == "Geometry asset" {
-                GeomBindingSpec { dims: &[GeomDim::D3, GeomDim::D2], optional: false, show_profile: false, hint: None }
-            } else {
-                return None;
-            }
-        }
-        _ if comp.geom.is_some() => GeomBindingSpec {
+            _ => (true, false, None),
+        };
+        return Some(GeomBindingSpec { dims, optional, show_profile, hint });
+    }
+    if matches!(comp.kind.as_str(), "ac_baffle" | "ac_level") {
+        return None;
+    }
+    if comp.geom.is_some() {
+        return Some(GeomBindingSpec {
             dims: &[GeomDim::D3, GeomDim::D2, GeomDim::D1],
             optional: true,
             show_profile: false,
             hint: None,
-        },
-        _ => return None,
-    };
-    Some(spec)
+        });
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -3503,10 +3502,22 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
     let n_params = params.iter().flat_map(|sp| sp.targets.iter()).filter(|t| t.comp == id).count();
 
     let open_id = egui::Id::unique(("sub_exposure_modal_open", id));
+    let last_comp_id = egui::Id::unique("sub_exposure_last_comp");
+    let sub_err_id = egui::Id::unique("sub_error");
+    let prev_comp = ui.ctx().data(|d| d.get_temp::<u32>(last_comp_id));
+    if prev_comp != Some(id) {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(last_comp_id, id);
+            d.remove_temp::<String>(sub_err_id);
+        });
+    }
     let mut modal_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("omp_open_sub_exposure"))).unwrap_or(false) {
         modal_open = true;
-        ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(open_id, true);
+            d.remove_temp::<String>(sub_err_id);
+        });
     }
 
     ui.add_space(4.0);
@@ -3533,7 +3544,10 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
                     .clicked()
                 {
                     modal_open = true;
-                    ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(open_id, true);
+                        d.remove_temp::<String>(sub_err_id);
+                    });
                 }
             });
         });
@@ -3672,7 +3686,10 @@ fn exposure_section(ui: &mut egui::Ui, project: &mut Project, id: u32) -> bool {
 
         ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
         if !open || close_clicked {
-            ui.ctx().data_mut(|d| d.insert_temp(open_id, false));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(open_id, false);
+                d.remove_temp::<String>(sub_err_id);
+            });
         }
     }
     changed

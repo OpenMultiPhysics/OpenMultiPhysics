@@ -56,6 +56,9 @@ pub fn part_key(v: &Visual) -> PartKey {
         Visual::Body { comp, name, .. } => {
             PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Body #{comp}") } else { name.clone() } }
         }
+        Visual::GearMesh { comp, name, .. } => {
+            PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Gear #{comp}") } else { name.clone() } }
+        }
         Visual::Mesh { comp, name, .. } => {
             PartKey::Named { comp: *comp, name: if name.is_empty() { format!("Mesh #{comp}") } else { name.clone() } }
         }
@@ -92,6 +95,8 @@ pub struct View3D {
     pub follow: bool,
     /// component the camera follows (None: the whole model); used while `follow` is on
     pub track: Option<u32>,
+    /// reference bounds for "follow whole model" stabilization (prevents limb/AABB breathing bounce)
+    pub(super) follow_anchor: Option<(u64, [f64; 3], [f64; 3])>,
     /// color map of field coloring (`wbm` subset for render scene compatibility)
     pub cmap: Option<wbm::render::Colormap>,
     /// full 7-colormap selection (Default, Diverging, Viridis, Turbo, Phase, Coolwarm, Plasma)
@@ -228,6 +233,7 @@ impl Default for View3D {
             fitted: false,
             follow: false,
             track: None,
+            follow_anchor: None,
             cmap: Some(wbm::render::Colormap::Viridis),
             colormap: omp::colormap::Colormap::Viridis,
             colormap_manual: false,
@@ -695,10 +701,47 @@ impl KeyHasher {
                 self.pod(&glyph.axis);
                 self.pod(&glyph.r);
                 self.pod(&glyph.teeth);
-                self.u64(glyph.kind as u64 | (glyph.internal as u64) << 8 | (glyph.body_frame as u64) << 9);
+                self.u64(
+                    glyph.kind as u64
+                        | (glyph.internal as u64) << 8
+                        | (glyph.body_frame as u64) << 9
+                        | (glyph.herringbone as u64) << 10,
+                );
                 self.f64(glyph.pitch);
+                self.f64(glyph.pressure_angle_deg);
+                self.f64(glyph.helix_angle_deg);
+                self.f64(glyph.face_width);
+                self.pod(&glyph.profile_shift);
+                self.f64(glyph.backlash);
                 self.u64(*comp as u64);
                 self.str(name);
+            }
+            Visual::GearMesh { body, comp, surf, color, name } => {
+                self.u64(11);
+                self.u64(*body as u64);
+                self.u64(*comp as u64);
+                self.pod(color);
+                self.str(name);
+                let p = Arc::as_ptr(surf) as usize;
+                self.u64(p as u64);
+                if self.seen.insert(p) {
+                    let h = if let Some((w, h)) = surf_hashes.get(&p)
+                        && w.strong_count() > 0
+                    {
+                        *h
+                    } else {
+                        let mut kh = KeyHasher { h: 0x517C_C1B7_2722_0A95, seen: HashSet::new() };
+                        kh.pod(&surf.verts);
+                        kh.pod(&surf.tris);
+                        let h = kh.h;
+                        if surf_hashes.len() > 256 {
+                            surf_hashes.retain(|_, (w, _)| w.strong_count() > 0);
+                        }
+                        surf_hashes.insert(p, (Arc::downgrade(surf), h));
+                        h
+                    };
+                    self.u64(h);
+                }
             }
             Visual::Valvetrain { comp, name, viz } => {
                 self.u64(10);
@@ -989,6 +1032,7 @@ impl View3D {
         for v in visuals {
             let (comp, name) = match v {
                 Visual::Body { comp, name, .. }
+                | Visual::GearMesh { comp, name, .. }
                 | Visual::Mesh { comp, name, .. }
                 | Visual::Particles { comp, name, .. } => (*comp, name),
                 _ => continue,
@@ -1036,6 +1080,7 @@ impl View3D {
         self.dist = dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-4) * 1.6;
         self.fitted = true;
         self.user_panned = false;
+        self.follow_anchor = None;
     }
 
     pub fn fit(&mut self, visuals: &[Visual], snap: &Snapshot) {
@@ -1691,6 +1736,34 @@ impl View3D {
                         }
                     }
                 }
+                Visual::GearMesh { body, surf, .. } => {
+                    if !surf.verts.is_empty() {
+                        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                        for p in &surf.verts {
+                            for k in 0..3 {
+                                let val = p[k] as f64;
+                                lo[k] = lo[k].min(val);
+                                hi[k] = hi[k].max(val);
+                            }
+                        }
+                        if lo[0].is_finite() {
+                            self.retained.body_local_aabbs.insert(idx, (lo, hi));
+                            if *body >= 0 {
+                                let s = body_box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+                                if s > 1e-9 && s.is_finite() {
+                                    body_sizes.entry(*body).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
+                                }
+                            }
+                        }
+                    }
+                    let ptr = Arc::as_ptr(surf) as usize;
+                    if seen_surfs.insert(ptr) {
+                        self.retained.surf_guards.push((ptr, Arc::downgrade(surf)));
+                    }
+                    if upload_gpu && !surf.verts.is_empty() && !surf.tris.is_empty() {
+                        self.retained.cache.get_or_insert_surf(sgen, idx, surf, || build_trisurf_mesh(surf));
+                    }
+                }
                 Visual::Floor { size, .. } => {
                     if upload_gpu {
                         let (verts, rad) = build_floor_mesh(*size);
@@ -1754,11 +1827,16 @@ impl View3D {
             addp(b);
         }
         for (idx, v) in visuals.iter().enumerate() {
-            if let Visual::Body { id, surf: Some(s), .. } = v
+            let body_surf = match v {
+                Visual::Body { id, surf: Some(s), .. } => Some((*id, s)),
+                Visual::GearMesh { body, surf, .. } => Some((*body, surf)),
+                _ => None,
+            };
+            if let Some((id, s)) = body_surf
                 && !s.verts.is_empty()
                 && let Some(&(alo, ahi)) = self.retained.body_local_aabbs.get(&idx)
             {
-                if let Some(b) = snap.bodies.get(*id as usize) {
+                if let Some(b) = usize::try_from(id).ok().and_then(|i| snap.bodies.get(i)) {
                     let pos = [b[0], b[1], b[2]];
                     let q = [b[3], b[4], b[5], b[6]];
                     for &cx in &[alo[0], ahi[0]] {
@@ -1774,6 +1852,113 @@ impl View3D {
             if let Some((a, b)) = omp::render::scene::bbox_iter_opt(std::iter::once(v), snap) {
                 addp(a);
                 addp(b);
+            }
+        }
+        let b = lo[0].is_finite().then_some((lo, hi));
+        expand_bbox_for_1d_meshes(visuals, snap, b)
+    }
+
+    /// Rotation-invariant bounding box of visible primary physical geometry for `"Follow whole
+    /// model"` camera tracking. Every `Visual::Body` contributes a local bounding sphere centered at
+    /// `pos + qrot(q, c_local)` with constant radius `r_local`, so spinning wheels/rotors/gears
+    /// never cause AABB corner breathing along horizontal or vertical axes.
+    fn bbox_follow_stable(&self, visuals: &[Visual], snap: &Snapshot) -> Option<([f64; 3], [f64; 3])> {
+        let synced = !self.retained.body_local_aabbs.is_empty() && self.retained.is_synced(visuals_geom_key(visuals));
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut add_box = |a: [f64; 3], b: [f64; 3]| {
+            if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+                return;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(a[k]).min(b[k]);
+                hi[k] = hi[k].max(a[k]).max(b[k]);
+            }
+        };
+        for (idx, v) in visuals.iter().enumerate() {
+            if self.is_part_hidden(v) {
+                continue;
+            }
+            match v {
+                Visual::Body { id, shape, dims, offset, surf, .. } => {
+                    let Some(b) = snap.bodies.get(*id as usize) else { continue };
+                    let pos = [b[0], b[1], b[2]];
+                    let q = [b[3], b[4], b[5], b[6]];
+                    let (c_local, r_local) = if let Some(s) = surf
+                        && !s.verts.is_empty()
+                    {
+                        let (alo, ahi) = if synced
+                            && let Some(&ab) = self.retained.body_local_aabbs.get(&idx)
+                        {
+                            ab
+                        } else {
+                            let mut slo = [f64::INFINITY; 3];
+                            let mut shi = [f64::NEG_INFINITY; 3];
+                            for p in &s.verts {
+                                for k in 0..3 {
+                                    let val = p[k] as f64;
+                                    slo[k] = slo[k].min(val);
+                                    shi[k] = shi[k].max(val);
+                                }
+                            }
+                            (slo, shi)
+                        };
+                        let cl = [0.5 * (alo[0] + ahi[0]), 0.5 * (alo[1] + ahi[1]), 0.5 * (alo[2] + ahi[2])];
+                        let dx = 0.5 * (ahi[0] - alo[0]);
+                        let dy = 0.5 * (ahi[1] - alo[1]);
+                        let dz = 0.5 * (ahi[2] - alo[2]);
+                        (cl, (dx * dx + dy * dy + dz * dz).sqrt())
+                    } else {
+                        let r = match *shape {
+                            0 => 0.5 * (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt(),
+                            1 => dims[0].abs(),
+                            2 => (dims[0] * dims[0] + 0.25 * dims[1] * dims[1]).sqrt(),
+                            3 => dims[0].abs().max(dims[1].abs()).max(dims[2].abs()),
+                            _ => 0.0,
+                        };
+                        (*offset, r)
+                    };
+                    let wc = add(pos, qrot(q, c_local));
+                    let r = r_local.abs();
+                    add_box([wc[0] - r, wc[1] - r, wc[2] - r], [wc[0] + r, wc[1] + r, wc[2] + r]);
+                }
+                Visual::GearMesh { body, surf, .. } => {
+                    let Some(b) = usize::try_from(*body).ok().and_then(|i| snap.bodies.get(i)) else { continue };
+                    if surf.verts.is_empty() {
+                        continue;
+                    }
+                    let pos = [b[0], b[1], b[2]];
+                    let q = [b[3], b[4], b[5], b[6]];
+                    let (alo, ahi) = if synced
+                        && let Some(&ab) = self.retained.body_local_aabbs.get(&idx)
+                    {
+                        ab
+                    } else {
+                        let mut slo = [f64::INFINITY; 3];
+                        let mut shi = [f64::NEG_INFINITY; 3];
+                        for p in &surf.verts {
+                            for k in 0..3 {
+                                let val = p[k] as f64;
+                                slo[k] = slo[k].min(val);
+                                shi[k] = shi[k].max(val);
+                            }
+                        }
+                        (slo, shi)
+                    };
+                    let cl = [0.5 * (alo[0] + ahi[0]), 0.5 * (alo[1] + ahi[1]), 0.5 * (alo[2] + ahi[2])];
+                    let dx = 0.5 * (ahi[0] - alo[0]);
+                    let dy = 0.5 * (ahi[1] - alo[1]);
+                    let dz = 0.5 * (ahi[2] - alo[2]);
+                    let wc = add(pos, qrot(q, cl));
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                    add_box([wc[0] - r, wc[1] - r, wc[2] - r], [wc[0] + r, wc[1] + r, wc[2] + r]);
+                }
+                Visual::Mesh { .. } | Visual::Particles { .. } | Visual::Valvetrain { .. } => {
+                    if let Some((a, b)) = omp::render::scene::bbox_iter_opt(std::iter::once(v), snap) {
+                        add_box(a, b);
+                    }
+                }
+                _ => {}
             }
         }
         let b = lo[0].is_finite().then_some((lo, hi));
@@ -1802,6 +1987,7 @@ impl View3D {
                 || !matches!(
                     v,
                     Visual::Body { .. }
+                        | Visual::GearMesh { .. }
                         | Visual::Mesh { .. }
                         | Visual::Particles { .. }
                         | Visual::Valvetrain { .. }
@@ -1809,12 +1995,17 @@ impl View3D {
             {
                 continue;
             }
+            let body_surf = match v {
+                Visual::Body { id, surf: Some(s), .. } => Some((*id, s)),
+                Visual::GearMesh { body, surf, .. } => Some((*body, surf)),
+                _ => None,
+            };
             if synced
-                && let Visual::Body { id, surf: Some(s), .. } = v
+                && let Some((id, s)) = body_surf
                 && !s.verts.is_empty()
                 && let Some(&(alo, ahi)) = self.retained.body_local_aabbs.get(&idx)
             {
-                if let Some(b) = snap.bodies.get(*id as usize) {
+                if let Some(b) = usize::try_from(id).ok().and_then(|i| snap.bodies.get(i)) {
                     let pos = [b[0], b[1], b[2]];
                     let q = [b[3], b[4], b[5], b[6]];
                     for &cx in &[alo[0], ahi[0]] {
@@ -1958,6 +2149,45 @@ impl View3D {
                             mesh,
                             body_idx,
                             depth: cam.depth(center) as f32,
+                            translucent: col.a() < 255,
+                        });
+                    }
+                }
+                Visual::GearMesh { body, comp, color, name, .. } => {
+                    let Some(b) = usize::try_from(*body).ok().and_then(|i| snap.bodies.get(i)) else { continue };
+                    let hl = highlight.contains(comp);
+                    let q = [b[3], b[4], b[5], b[6]];
+                    let x = [b[0], b[1], b[2]];
+                    let app = if fixed.contains_key(comp) || hl { None } else { self.comp_appearances.get(comp) };
+                    let mut col = if let Some(a) = app {
+                        let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                        Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+                    } else {
+                        fixed.get(comp).copied().unwrap_or(Color32::from_rgb(color[0], color[1], color[2]))
+                    };
+                    if hl {
+                        col = BODY_HL_COL;
+                    }
+                    let mat = Some(app.map(|a| (a.metallic, a.roughness)).unwrap_or((0.65, 0.32)));
+
+                    if cam.p(x).is_some() {
+                        extra_anchors.push((*comp, x));
+                    }
+                    if self.show_names && !name.is_empty() && named.insert((*comp, name.as_str())) && cam.p(x).is_some()
+                    {
+                        extra_labels.push((x, name.clone(), tc));
+                    }
+
+                    if let Some(mesh) = self.retained.cache.get(sgen, idx).cloned() {
+                        if !cam.visible(x, mesh.local_radius) {
+                            continue;
+                        }
+                        let body_idx = rf.transforms.len() as u32;
+                        rf.transforms.push(make_body_transform(sub(x, cam.eye), q, col, mat, *comp));
+                        rf.draws.push(RetainedDraw {
+                            mesh,
+                            body_idx,
+                            depth: cam.depth(x) as f32,
                             translucent: col.a() < 255,
                         });
                     }
@@ -2494,9 +2724,10 @@ impl View3D {
         let follow_bounds = if self.follow {
             let tracked = |v: &&Visual| {
                 !self.is_part_hidden(v)
-                    && matches!(v, Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if Some(*comp) == self.track)
+                    && matches!(v, Visual::Body { comp, .. } | Visual::GearMesh { comp, .. } | Visual::Mesh { comp, .. } | Visual::Particles { comp, .. } if Some(*comp) == self.track)
             };
-            let bounds = if self.track.is_some() && visuals.iter().any(|v| tracked(&v)) {
+            let track_single = self.track.is_some() && visuals.iter().any(|v| tracked(&v));
+            let bounds = if track_single {
                 omp::render::scene::bbox_iter_opt(visuals.iter().filter(tracked), snap)
             } else {
                 self.bbox_primary_fast(visuals, snap).or_else(|| {
@@ -2509,10 +2740,53 @@ impl View3D {
                 })
             };
             if let Some((lo, hi)) = bounds {
-                self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+                if track_single {
+                    self.follow_anchor = None;
+                    self.target = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+                } else {
+                    // Stabilize "follow whole model": use rotation-invariant per-body bounding
+                    // spheres so spinning wheels/rotors never breathe horizontally, and only
+                    // translate the camera target when both ends of the envelope move together
+                    // (ignoring one-sided arm/link breathing). Apply a 5% vertical deadband for
+                    // suspension/contact chatter, and lock target directly to the snapshot without
+                    // wall-clock lag so discrete playback frames never drift backward then snap.
+                    let stable = self.bbox_follow_stable(visuals, snap).unwrap_or((lo, hi));
+                    let (slo, shi) = stable;
+                    let skey = visuals_geom_key(visuals);
+                    if let Some((_, ref_lo, ref_hi)) = self.follow_anchor.filter(|a| a.0 == skey) {
+                        for k in 0..3 {
+                            let ref_c = 0.5 * (ref_lo[k] + ref_hi[k]);
+                            let ref_span = (ref_hi[k] - ref_lo[k]).abs();
+                            let d_lo = slo[k] - ref_lo[k];
+                            let d_hi = shi[k] - ref_hi[k];
+                            let raw_shift = if d_lo > 0.0 && d_hi > 0.0 {
+                                d_lo.min(d_hi)
+                            } else if d_lo < 0.0 && d_hi < 0.0 {
+                                d_lo.max(d_hi)
+                            } else {
+                                0.0
+                            };
+                            let eff_shift = if k == 2 {
+                                let dead = 0.05 * ref_span.max(1e-3);
+                                if raw_shift.abs() <= dead {
+                                    0.0
+                                } else {
+                                    raw_shift - raw_shift.signum() * dead
+                                }
+                            } else {
+                                raw_shift
+                            };
+                            self.target[k] = ref_c + eff_shift;
+                        }
+                    } else {
+                        self.follow_anchor = Some((skey, slo, shi));
+                        self.target = [0.5 * (slo[0] + shi[0]), 0.5 * (slo[1] + shi[1]), 0.5 * (slo[2] + shi[2])];
+                    }
+                }
             }
             bounds
         } else {
+            self.follow_anchor = None;
             None
         };
         let mut ev = ViewEvents::default();
@@ -2605,7 +2879,14 @@ impl View3D {
         if moved {
             self.last_motion = now;
         }
-        let focal = rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan();
+        let focal = if self.live_active()
+            && (self.live.preset == omp::render::live::LivePreset::Pbr
+                || self.live.color_mode == omp::render::pt::ColorMode::PhysicalSensor)
+        {
+            self.live.phys_cam.focal_px(rect.width()) as f64
+        } else {
+            rect.width().min(rect.height()) as f64 * 0.5 / (0.5f64 * 0.8).tan()
+        };
         let (ortho_scale, ortho_inv_far) = if self.ortho {
             let (lo, hi) = self.bbox_opts_valid_fast(visuals, reference, o).unwrap_or(([-1.0; 3], [1.0; 3]));
             let rad = 0.5 * dot(sub(hi, lo), sub(hi, lo)).sqrt().max(1e-4);
@@ -2847,7 +3128,59 @@ impl View3D {
                     }
                 }
             }
-            if let Some((wp, raw_id, _)) = pt_hit {
+            // In CAD edge-picking mode, snap to the nearest visible edge segment within 8.5 px
+            // so thin 1px solid edges are easy to pick and carry an exact on-edge 3D seed point.
+            let mut edge_hit: Option<([f64; 3], u32, f32)> = None;
+            if pt_hit.is_none()
+                && let Some(cad) = o.cad_preview
+                && cad.pick_mode == Some(PickEntityKind::Edge)
+                && !cad.mesh.edge_segs.is_empty()
+            {
+                let max_z = surf_hit.map(|h| h.1 as f64 * 1.04).unwrap_or(f64::INFINITY);
+                for (si, &[ia, ib]) in cad.mesh.edge_segs.iter().enumerate() {
+                    let (Some(&pa), Some(&pb)) =
+                        (cad.mesh.edge_pts.get(ia as usize), cad.mesh.edge_pts.get(ib as usize))
+                    else {
+                        continue;
+                    };
+                    let (Some((sa, za)), Some((sb, zb))) = (fr.cam.p(pa), fr.cam.p(pb)) else {
+                        continue;
+                    };
+                    let ab = sb - sa;
+                    let len2 = ab.length_sq();
+                    let t = if len2 > 1e-6 { ((pp - sa).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    let proj_pt = sa + ab * t;
+                    let d = proj_pt.distance(pp);
+                    if d > 8.5 {
+                        continue;
+                    }
+                    // Perspective-correct interpolation factor along the 3D segment
+                    let t_world = if !fr.cam.ortho && za > 1e-9 && zb > 1e-9 {
+                        let inv_a = 1.0 / za;
+                        let inv_b = 1.0 / zb;
+                        let tf = t as f64;
+                        let num = tf * inv_b;
+                        let den = (1.0 - tf) * inv_a + num;
+                        if den > 1e-12 { (num / den).clamp(0.0, 1.0) } else { tf }
+                    } else {
+                        t as f64
+                    };
+                    let z = za + (zb - za) * t_world;
+                    if z > max_z {
+                        continue;
+                    }
+                    if edge_hit.is_none_or(|(_, _, bd)| d < bd) {
+                        let wp = [
+                            pa[0] + (pb[0] - pa[0]) * t_world,
+                            pa[1] + (pb[1] - pa[1]) * t_world,
+                            pa[2] + (pb[2] - pa[2]) * t_world,
+                        ];
+                        let eid = cad.mesh.edge_ids.get(si).copied().unwrap_or(0);
+                        edge_hit = Some((wp, PickSubId::new(PickEntityKind::Edge, eid).pack(), d));
+                    }
+                }
+            }
+            if let Some((wp, raw_id, _)) = pt_hit.or(edge_hit) {
                 ev.hover_point = Some(wp);
                 ev.hovered_sub = PickSubId::unpack(raw_id);
                 if resp.clicked() {
@@ -3086,6 +3419,7 @@ impl View3D {
                 );
                 self.legend_rects.push(resp.inner.response.rect);
                 if (self.follow, self.track) != prev_follow {
+                    self.follow_anchor = None;
                     self.last_motion = now;
                     ui.ctx().request_repaint();
                 }
@@ -4272,6 +4606,14 @@ fn visuals_geom_key(visuals: &[Visual]) -> u64 {
             Visual::Valvetrain { comp, .. } => {
                 k.u64(10);
                 k.u64(*comp as u64);
+            }
+            Visual::GearMesh { body, comp, surf, .. } => {
+                k.u64(11);
+                k.u64(*body as u64);
+                k.u64(*comp as u64);
+                k.u64(Arc::as_ptr(surf) as usize as u64);
+                k.u64(surf.verts.len() as u64);
+                k.u64(surf.tris.len() as u64);
             }
         }
     }

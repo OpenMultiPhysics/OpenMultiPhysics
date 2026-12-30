@@ -586,6 +586,56 @@ impl Cam {
             self.fitted = false;
         }
     }
+
+    /// Fits `lo`..`hi` centered inside the inset viewport `[margin_l .. width - margin_r] ×
+    /// [margin_t .. height - margin_b]` (leaving room for edge labels, legends, and colorbars).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_padded(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        lo: [f32; 2],
+        hi: [f32; 2],
+        margin_l: f32,
+        margin_r: f32,
+        margin_t: f32,
+        margin_b: f32,
+    ) {
+        let rect = resp.rect;
+        if !self.fitted || self.fit_size.is_some_and(|s| (s - rect.size()).abs().max_elem() > 0.5) {
+            let (a, b) = (Pos2::new(lo[0], lo[1]), Pos2::new(hi[0], hi[1]));
+            let sz = (b - a).max(Vec2::splat(10.0));
+            let free = Vec2::new(
+                (rect.width() - margin_l - margin_r).max(100.0),
+                (rect.height() - margin_t - margin_b).max(80.0),
+            );
+            self.zoom = (free.x / sz.x).min(free.y / sz.y).clamp(0.15, 6.0) * 0.96;
+            let cx = margin_l + free.x * 0.5;
+            let cy = margin_t + free.y * 0.5;
+            self.pan = Vec2::new(cx, cy) - (a.to_vec2() + b.to_vec2()) * 0.5 * self.zoom;
+            self.fitted = true;
+            self.fit_size = Some(rect.size());
+        }
+        if resp.dragged() {
+            self.pan += resp.drag_delta();
+            self.fit_size = None;
+        }
+        if resp.hovered() {
+            let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            let z = if zd != 1.0 { zd } else { (scroll.y * 0.003).exp() };
+            if z != 1.0
+                && let Some(p) = resp.hover_pos()
+            {
+                let before = (p - rect.min - self.pan) / self.zoom;
+                self.zoom = (self.zoom * z).clamp(0.05, 40.0);
+                self.pan = p - rect.min - before * self.zoom;
+                self.fit_size = None;
+            }
+        }
+        if resp.double_clicked() {
+            self.fitted = false;
+        }
+    }
 }
 
 /// Orthonormal right-handed Z-up spherical-orbit camera basis `(right, up, eye_dir)`,
@@ -1772,17 +1822,64 @@ struct LegendData {
     rows: usize,
 }
 
+/// Line-dash swatch category displayed in plot legends and custom curve key strips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DashKind {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+/// Maps an `egui_plot::LineStyle` to its compact legend swatch representation.
+pub fn dash_kind_from_line_style(style: LineStyle) -> DashKind {
+    match style {
+        LineStyle::Solid => DashKind::Solid,
+        LineStyle::Dotted { .. } => DashKind::Dotted,
+        LineStyle::Dashed { .. } => DashKind::Dashed,
+    }
+}
+
+/// Paints a small horizontal line-style swatch matching `kind` (solid / dashed / dotted).
+pub fn paint_style_swatch(painter: &egui::Painter, rect: Rect, color: Color32, kind: DashKind) {
+    let y = rect.center().y;
+    let x0 = rect.left();
+    let x1 = rect.right();
+    let stroke = Stroke::new(2.0, color);
+    match kind {
+        DashKind::Solid => {
+            painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+        }
+        DashKind::Dotted => {
+            let n = 4;
+            for i in 0..n {
+                let x = x0 + (x1 - x0) * (i as f32 + 0.5) / n as f32;
+                painter.circle_filled(Pos2::new(x, y), 1.4, color);
+            }
+        }
+        DashKind::Dashed => {
+            let mid = 0.5 * (x0 + x1);
+            painter.line_segment([Pos2::new(x0, y), Pos2::new(mid - 1.5, y)], stroke);
+            painter.line_segment([Pos2::new(mid + 1.5, y), Pos2::new(x1, y)], stroke);
+        }
+    }
+}
+
 /// One entry of the key strip.
 #[derive(Clone, Debug, PartialEq)]
 struct LegendKey {
     name: String,
     color: Color32,
+    /// Line-style pattern (solid / dashed / dotted) shown in the swatch.
+    style: DashKind,
     /// added by [`Hover::line`], so a click can hide it
     toggles: bool,
 }
 
 /// Row height of the keys below a plot.
 const KEY_ROW: f32 = 16.0;
+/// Width of the swatch + padding reserved before each key label.
+const KEY_PAD: f32 = 28.0;
 /// Longest key name shown before it is cut off (the full name is in the hover text).
 const KEY_MAX_TEXT: f32 = 170.0;
 
@@ -1794,7 +1891,7 @@ fn needs_key_strip(n: usize, text_w: f32, size: [f32; 2], below: bool) -> bool {
         return false;
     }
     let area = (text_w + 34.0) * (n as f32 * 18.0 + 10.0);
-    let limit = if below { 0.22 } else { 0.25 };
+    let limit = if below { 0.20 } else { 0.23 };
     area > limit * w * h || (n > 4 && (h < 280.0 || w < 480.0))
 }
 
@@ -1804,7 +1901,7 @@ fn wrap_keys(text_w: &[f32], width: f32) -> Vec<(usize, f32)> {
     text_w
         .iter()
         .map(|w| {
-            let w = w.min(KEY_MAX_TEXT) + 22.0;
+            let w = w.min(KEY_MAX_TEXT) + KEY_PAD;
             if x > 0.0 && x + w > width {
                 row += 1;
                 x = 0.0;
@@ -1827,7 +1924,8 @@ fn key_widths(ui: &egui::Ui, keys: &[LegendKey]) -> Vec<f32> {
 fn key_rows(ui: &egui::Ui, data: &LegendData) -> usize {
     let widths = key_widths(ui, &data.keys);
     let widest = widths.iter().copied().fold(0.0, f32::max);
-    if !needs_key_strip(data.keys.len(), widest, data.size, data.rows > 0) {
+    let has_styled = data.keys.iter().any(|k| k.style != DashKind::Solid);
+    if !has_styled && !needs_key_strip(data.keys.len(), widest, data.size, data.rows > 0) {
         return 0;
     }
     let rows = wrap_keys(&widths, data.size[0]).last().map_or(1, |k| k.0 + 1);
@@ -1854,7 +1952,7 @@ fn paint_keys(ui: &egui::Ui, frame: Rect, key: egui::Id, rows: usize, keys: &[Le
     let shown = at.iter().take_while(|k| k.0 < rows).count();
     let mut end = frame.left();
     for (i, (entry, (row, x))) in keys.iter().zip(&at).take(shown).enumerate() {
-        let w = widths[i].min(KEY_MAX_TEXT) + 22.0;
+        let w = widths[i].min(KEY_MAX_TEXT) + KEY_PAD;
         let rect = Rect::from_min_size(
             Pos2::new(frame.left() + x, top + *row as f32 * KEY_ROW),
             Vec2::new(w, KEY_ROW),
@@ -1879,14 +1977,20 @@ fn paint_keys(ui: &egui::Ui, frame: Rect, key: egui::Id, rows: usize, keys: &[Le
         );
         job.wrap = egui::text::TextWrapping::truncate_at_width(KEY_MAX_TEXT);
         let text = ui.painter().layout_job(job);
-        let dot = Pos2::new(rect.left() + 6.0, rect.center().y);
         let color = super::theme::adapt_for_theme(entry.color, dark);
-        if off {
-            ui.painter().circle_stroke(dot, 3.5, Stroke::new(1.0, color));
+        let swatch = Rect::from_center_size(Pos2::new(rect.left() + 9.0, rect.center().y), Vec2::new(14.0, 8.0));
+        if entry.toggles {
+            let sw_col = if off { color.gamma_multiply(0.4) } else { color };
+            paint_style_swatch(ui.painter(), swatch, sw_col, entry.style);
         } else {
-            ui.painter().circle_filled(dot, 3.5, color);
+            let dot = Pos2::new(rect.left() + 9.0, rect.center().y);
+            if off {
+                ui.painter().circle_stroke(dot, 3.5, Stroke::new(1.0, color));
+            } else {
+                ui.painter().circle_filled(dot, 3.5, color);
+            }
         }
-        ui.painter().galley(Pos2::new(rect.left() + 13.0, rect.center().y - text.size().y * 0.5), text, ink);
+        ui.painter().galley(Pos2::new(rect.left() + 20.0, rect.center().y - text.size().y * 0.5), text, ink);
     }
     if shown < keys.len() {
         let rect = Rect::from_min_size(
@@ -2443,9 +2547,21 @@ impl Hover {
 
     /// Marks the curve `pts` (x ascending) at the pointer and lists its value.
     pub fn track(&mut self, pu: &mut PlotUi<'_>, name: &str, color: Color32, unit: &str, pts: &[[f64; 2]]) {
+        self.track_styled(pu, name, color, DashKind::Solid, unit, pts);
+    }
+
+    fn track_styled(
+        &mut self,
+        pu: &mut PlotUi<'_>,
+        name: &str,
+        color: Color32,
+        style: DashKind,
+        unit: &str,
+        pts: &[[f64; 2]],
+    ) {
         if self.legend.is_some() && !name.is_empty() {
             self.data.curves += 1;
-            self.data.keys.push(LegendKey { name: name.to_string(), color, toggles: false });
+            self.data.keys.push(LegendKey { name: name.to_string(), color, style, toggles: false });
             if !self.is_hidden(name) {
                 let bounds = pu.plot_bounds();
                 count_near(&mut self.data.near, pts, bounds.min(), bounds.max());
@@ -2476,7 +2592,7 @@ impl Hover {
     ) {
         let name = name.into();
         let keys = self.data.keys.len();
-        self.track(pu, &name, color, unit, &pts);
+        self.track_styled(pu, &name, color, dash_kind_from_line_style(style), unit, &pts);
         if self.data.keys.len() > keys
             && let Some(key) = self.data.keys.last_mut()
         {
@@ -4541,18 +4657,21 @@ pub fn card<R>(
         .corner_radius(theme::r_lg())
         .inner_margin(egui::Margin::same(pad))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if !title.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(theme::semibold(title).size(14.0).color(theme::ink_primary(dark)));
-                    if let Some(sub) = subtitle {
-                        ui.label(egui::RichText::new(sub).size(11.5).color(theme::ink_muted(dark)));
-                    }
-                });
-                ui.add_space(theme::gap());
-            }
-            add_contents(ui)
+            ui.vertical(|ui| {
+                ui.set_min_width(ui.available_width());
+                if !title.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(theme::semibold(title).size(14.0).color(theme::ink_primary(dark)));
+                        if let Some(sub) = subtitle {
+                            ui.label(egui::RichText::new(sub).size(11.5).color(theme::ink_muted(dark)));
+                        }
+                    });
+                    ui.add_space(theme::gap());
+                }
+                add_contents(ui)
+            })
+            .inner
         })
 }
 
@@ -4736,7 +4855,14 @@ pub fn chart_card_with<S: ?Sized, R>(
                     |ui| {
                         ui.label(theme::semibold(title).size(12.5).color(theme::ink_primary(dark)));
                         if let Some(u) = unit.filter(|u| !u.is_empty()) {
-                            ui.label(egui::RichText::new(u).monospace().size(11.0).color(theme::ink_muted(dark)));
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(u).monospace().size(11.0).color(theme::ink_muted(dark)),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(u);
                         }
                     },
                     state,
@@ -4766,11 +4892,18 @@ fn card_header<S: ?Sized>(
     let avail = ui.available_width();
     let mut right = Some(add_right);
     ui.horizontal(|ui| {
-        add_title(ui);
-        let title_w = ui.min_rect().width();
-        if title_w + 16.0 + prev_w <= avail
-            && let Some(f) = right.take()
-        {
+        let reserve = if prev_w > 0.0 { prev_w + 16.0 } else { 0.0 };
+        let max_title_w = (avail - reserve).max(80.0);
+        let title_resp = ui.allocate_ui_with_layout(
+            Vec2::new(max_title_w, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_max_width(max_title_w);
+                add_title(ui);
+            },
+        );
+        let title_w = title_resp.response.rect.width();
+        if title_w + 16.0 + prev_w <= avail + 0.5 && let Some(f) = right.take() {
             let w = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| f(ui, state)).response.rect;
             let w = w.width();
             if (w - prev_w).abs() > 0.5 {
@@ -4971,11 +5104,12 @@ pub fn viz_card_with<S: ?Sized, R>(
                             |ui| {
                                 ui.label(theme::semibold(title).size(12.5).color(theme::ink_primary(dark)));
                                 if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+                                    ui.add_space(6.0);
                                     let mut rt = egui::RichText::new(sub).size(11.0).color(theme::ink_muted(dark));
                                     if sub.bytes().any(|b| b.is_ascii_digit()) {
                                         rt = rt.monospace();
                                     }
-                                    ui.label(rt);
+                                    ui.add(egui::Label::new(rt).truncate()).on_hover_text(sub);
                                 }
                             },
                             state,
@@ -5442,7 +5576,7 @@ mod tests {
         assert!(needs_key_strip(4, 260.0, [500.0, 200.0], false));
         assert!(needs_key_strip(6, 60.0, [400.0, 250.0], false));
         assert!(!needs_key_strip(1, 900.0, [100.0, 100.0], false));
-        assert_eq!(wrap_keys(&[50.0, 50.0, 500.0], 150.0), vec![(0, 0.0), (0, 72.0), (1, 0.0)]);
+        assert_eq!(wrap_keys(&[50.0, 50.0, 500.0], 160.0), vec![(0, 0.0), (0, 78.0), (1, 0.0)]);
     }
 
     #[test]
@@ -5558,15 +5692,3 @@ pub fn hash_with(f: impl FnOnce(&mut std::collections::hash_map::DefaultHasher))
     h.finish()
 }
 
-/// Cache key of the identity of a model: its name, component count and the first four components.
-pub fn project_shape_hash(project: &omp::model::Project) -> u64 {
-    use std::hash::Hash;
-    hash_with(|h| {
-        project.name.hash(h);
-        project.components.len().hash(h);
-        for c in project.components.iter().take(4) {
-            c.id.hash(h);
-            c.kind.hash(h);
-        }
-    })
-}

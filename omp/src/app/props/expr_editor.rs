@@ -197,7 +197,8 @@ pub(super) fn vec3_with_unit_help_w(
 /// [`num_edit`] restricted to `lo..=hi`: dragged values are clamped, a typed value is checked when the field
 /// loses focus and an out-of-range one is shown with a red frame and not stored (see `numfield`).
 pub(super) fn num_edit_range(ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64) -> bool {
-    let speed = (v.abs() * 0.01).max(1e-4).max(lo.max(0.0));
+    let span_step = if lo.is_finite() && hi.is_finite() && hi > lo { (hi - lo) * 0.005 } else { f64::INFINITY };
+    let speed = (v.abs() * 0.01).max(1e-6).min(span_step).max(1e-9);
     numfield::bounded_sci(ui, v, lo, hi, speed).changed()
 }
 
@@ -797,7 +798,7 @@ pub(super) fn show_attr_expr_modal_help(
 }
 
 /// Renders the dedicated Expression Editor modal window for an optimization / Monte Carlo
-/// KPI measurement expression (e.g. `peak(Body1.y)`, `rms(R1.I)`) when `modal_key` is active.
+/// KPI measurement expression (e.g. `max("Body1 | position y")`, `rms("R1 | current")`) when `modal_key` is active.
 pub(super) fn show_meas_expr_modal(
     ctx: &egui::Context,
     modal_key: &str,
@@ -817,7 +818,7 @@ pub(super) fn show_meas_expr_modal(
     let win_title = format!("Measurement expression editor — {title}");
     detach::styled_window(ctx, ("omp_meas_expr_win", modal_key), &win_title, [540.0, 460.0], &mut open, |ui| {
             ui.label(
-                RichText::new("Combine channel reductions (peak, rms, mean, min, max, last, integral, t_peak) with arithmetic and case parameters.")
+                RichText::new("Combine channel reductions (max, min, rms, mean, final, initial, integral, peak_freq, peak_amp, settling_time, overshoot, metric, mode_freq) with quoted channel names, arithmetic, and case parameters.")
                     .small()
                     .weak(),
             );
@@ -830,7 +831,7 @@ pub(super) fn show_meas_expr_modal(
                 egui::TextEdit::multiline(text)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("e.g. peak(Body1.y) + 0.1 * rms(Motor.T)")
+                    .hint_text("e.g. max(\"Body1 | position y\") + 0.1 * rms(\"Motor | temperature\")")
                     .layouter(&mut layouter),
             );
             changed |= te_resp.changed();
@@ -854,14 +855,17 @@ pub(super) fn show_meas_expr_modal(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 for (lbl, snippet) in [
-                    ("max(ch)", "max(\"comp.ch\")"),
-                    ("min(ch)", "min(\"comp.ch\")"),
-                    ("rms(ch)", "rms(\"comp.ch\")"),
-                    ("final(ch)", "final(\"comp.ch\")"),
-                    ("mean(ch)", "mean(\"comp.ch\")"),
-                    ("peak_freq", "peak_freq(\"comp.ch\")"),
-                    ("settling_time", "settling_time(\"comp.ch\", 1.0, 0.02)"),
-                    ("overshoot", "overshoot(\"comp.ch\", 1.0)"),
+                    ("max(ch)", "max(\"comp | ch\")"),
+                    ("min(ch)", "min(\"comp | ch\")"),
+                    ("rms(ch)", "rms(\"comp | ch\")"),
+                    ("mean(ch)", "mean(\"comp | ch\")"),
+                    ("final(ch)", "final(\"comp | ch\")"),
+                    ("initial(ch)", "initial(\"comp | ch\")"),
+                    ("integral(ch)", "integral(\"comp | ch\")"),
+                    ("peak_freq", "peak_freq(\"comp | ch\")"),
+                    ("peak_amp", "peak_amp(\"comp | ch\")"),
+                    ("settling_time", "settling_time(\"comp | ch\", 1.0, 0.02)"),
+                    ("overshoot", "overshoot(\"comp | ch\", 1.0)"),
                     ("metric()", "metric(\"comp\", \"name\")"),
                     ("mode_freq(1)", "mode_freq(1)"),
                 ] {
@@ -892,7 +896,12 @@ pub(super) fn show_meas_expr_modal(
                             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                             for ch in channels.iter().filter(|c| q.is_empty() || c.to_ascii_lowercase().contains(&q)).take(120) {
                                 if ui.small_button(ch).clicked() {
-                                    insert_token(text, ch);
+                                    let tok = if text.trim().is_empty() {
+                                        format!("max(\"{ch}\")")
+                                    } else {
+                                        format!("\"{ch}\"")
+                                    };
+                                    insert_token(text, &tok);
                                     changed = true;
                                 }
                             }

@@ -527,6 +527,73 @@ fn rlt_auto_priority(name: &str, unit: &str) -> u8 {
     base + penalty
 }
 
+/// One-shot navigation/quick-start actions emitted by the empty-canvas welcome overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasOut {
+    pub open_library: bool,
+    pub add_geometry: bool,
+    pub open_examples: bool,
+    pub import_robot: bool,
+    pub open_pcb_review: bool,
+}
+
+/// Compact short label for a connection [`Domain`].
+pub(super) fn short_domain_name(d: Domain) -> &'static str {
+    match d {
+        Domain::Mech => "Mech",
+        Domain::Shaft => "Shaft",
+        Domain::Vehicle => "Vehicle",
+        Domain::Acoustic => "Acoustic",
+        Domain::Electric => "Electric",
+        Domain::Magnetic => "Magnetic",
+        Domain::Signal => "Signal",
+        Domain::Heat => "Heat",
+        Domain::Gas => "Gas",
+        Domain::Fluid => "Fluid",
+        Domain::Refrigerant => "Refrigerant",
+        Domain::Valvetrain => "Valvetrain",
+        Domain::Liquid => "Liquid",
+        Domain::Duct => "Duct",
+    }
+}
+
+/// Distinct short domain names for a component (or a specific interface on it), in library order.
+fn comp_domain_summary(project: &Project, id: u32, iface: Option<&str>) -> String {
+    let Some(c) = project.comp(id) else { return "?".into() };
+    let ifaces = library::interfaces_of(c);
+    let mut doms: Vec<&'static str> = Vec::new();
+    for it in &ifaces {
+        if iface.is_some_and(|n| n != it.name) {
+            continue;
+        }
+        let s = short_domain_name(it.domain);
+        if !doms.contains(&s) {
+            doms.push(s);
+        }
+    }
+    if doms.is_empty() {
+        "none".into()
+    } else {
+        doms.join("/")
+    }
+}
+
+/// Builds a concise domain-mismatch description between `(a, pa)` and `(b, pb)`.
+fn mismatch_description(project: &Project, a: u32, pa: Option<&str>, b: u32, pb: Option<&str>) -> String {
+    let name = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
+    let da = comp_domain_summary(project, a, pa);
+    let db = comp_domain_summary(project, b, pb);
+    let la = match pa {
+        Some(p) => format!("{}.{p} ({da})", name(a)),
+        None => format!("{} ({da})", name(a)),
+    };
+    let lb = match pb {
+        Some(p) => format!("{}.{p} ({db})", name(b)),
+        None => format!("{} ({db})", name(b)),
+    };
+    format!("{la} <-> {lb}")
+}
+
 pub struct Canvas {
     pub pan: Vec2,
     pub zoom: f32,
@@ -607,6 +674,8 @@ pub struct Canvas {
     rlt_case_name: String,
     /// whether multiple cases exist in the active results
     rlt_multi_case: bool,
+    /// one-shot quick-start actions emitted by the empty-canvas welcome overlay (cleared at the start of `show`)
+    pub out: CanvasOut,
 }
 
 impl Default for Canvas {
@@ -654,6 +723,7 @@ impl Default for Canvas {
             rlt_has_results: false,
             rlt_case_name: String::new(),
             rlt_multi_case: false,
+            out: CanvasOut::default(),
         }
     }
 }
@@ -935,6 +1005,14 @@ impl Canvas {
     pub fn group(&mut self, project: &mut Project, ids: &[u32]) -> bool {
         match omp::subassembly::group(project, ids, None) {
             Ok(g) => {
+                if self.tidy_lines {
+                    for c in &mut project.connections {
+                        if c.a.comp == g.instance || c.b.comp == g.instance {
+                            c.auto_sides = true;
+                            c.ends = None;
+                        }
+                    }
+                }
                 self.multi.clear();
                 self.selected = Some(Selection::Comp(g.instance));
                 self.message = None;
@@ -955,22 +1033,36 @@ impl Canvas {
         }
     }
 
+    /// Explodes a sub-assembly instance into its constituent components, resetting connection
+    /// attachment sides for the ungrouped components when `tidy_lines` is active.
+    pub fn explode_subassembly(&mut self, project: &mut Project, id: u32) -> bool {
+        match omp::subassembly::explode(project, id) {
+            Ok(ids) => {
+                if self.tidy_lines {
+                    for c in &mut project.connections {
+                        if ids.contains(&c.a.comp) || ids.contains(&c.b.comp) {
+                            c.auto_sides = true;
+                            c.ends = None;
+                        }
+                    }
+                }
+                self.multi = if ids.len() >= 2 { ids.clone() } else { vec![] };
+                self.selected = if ids.len() == 1 { Some(Selection::Comp(ids[0])) } else { None };
+                self.info = Some(format!("ungrouped into {} components", ids.len()));
+                true
+            }
+            Err(e) => {
+                self.message = Some(e);
+                false
+            }
+        }
+    }
+
     fn apply_action(&mut self, project: &mut Project, a: Action, clipboard: &mut Option<ComponentClipboard>) -> bool {
         match a {
             Action::Group(ids) => self.group(project, &ids),
             Action::Enter(id) => self.enter_instance(project, id),
-            Action::Explode(id) => match omp::subassembly::explode(project, id) {
-                Ok(ids) => {
-                    self.multi = if ids.len() >= 2 { ids.clone() } else { vec![] };
-                    self.selected = if ids.len() == 1 { Some(Selection::Comp(ids[0])) } else { None };
-                    self.info = Some(format!("ungrouped into {} components", ids.len()));
-                    true
-                }
-                Err(e) => {
-                    self.message = Some(e);
-                    false
-                }
-            },
+            Action::Explode(id) => self.explode_subassembly(project, id),
             Action::SaveLibrary(id) => {
                 let def = project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
                 match def.map(|d| omp::subassembly::save_to_user_library(project, &d)) {
@@ -2454,10 +2546,9 @@ impl Canvas {
         auto_sides: bool,
     ) -> bool {
         let (ends, auto_sides) = if self.tidy_lines { (None, true) } else { (ends, auto_sides) };
-        let names = |id: u32| project.comp(id).map(|c| c.name.clone()).unwrap_or_default();
         let mut pairs = omp::validate::interface_pairs(project, a, pa, b, pb);
         if pairs.is_empty() {
-            // explain with the reason of the most likely pair
+            // explain with the reason of the most likely pair and the interface domains of each side
             let why = match (pa, pb) {
                 (Some(x), Some(y)) => omp::validate::check_connection(
                     project,
@@ -2467,12 +2558,11 @@ impl Canvas {
                 .err(),
                 _ => None,
             };
+            let doms = mismatch_description(project, a, pa, b, pb);
             self.message = Some(match why {
-                Some(e) => format!("connection refused: {e}"),
+                Some(e) => format!("connection refused: {e} ({doms})"),
                 None => format!(
-                    "connection refused: no compatible interfaces between {} and {} (or they are already connected)",
-                    names(a),
-                    names(b)
+                    "connection refused: no compatible interfaces for {doms} (or already connected)"
                 ),
             });
             return false;
@@ -2691,7 +2781,7 @@ impl Canvas {
     }
 
     fn fit(&mut self, project: &Project, rect: Rect, free: Rect) {
-        if project.components.is_empty() {
+        if project.components.is_empty() && project.notes.is_empty() {
             self.pan = (free.min - rect.min) + Vec2::new(40.0, 40.0);
             self.zoom = 1.0;
             return;
@@ -2733,6 +2823,7 @@ impl Canvas {
         issues: &[Issue],
         clipboard: &mut Option<ComponentClipboard>,
     ) -> bool {
+        self.out = CanvasOut::default();
         let mut changed = false;
         let avail = ui.available_size();
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
@@ -3232,8 +3323,24 @@ impl Canvas {
                         _ => unreachable!(),
                     };
                     let own = comp_rects.iter().find(|(id, _)| *id == from_comp).map(|x| x.1);
-                    // releasing on another interface of the same box also moves the interface (reordering)
-                    let on_interface = hit_interface(p).filter(|i| interfaces[*i].0.comp != from_comp);
+                    // releasing on another interface of the same box moves the interface, except when
+                    // wiring two distinct Electrical interfaces on the same component
+                    let on_interface = hit_interface(p).filter(|i| {
+                        let tgt = &interfaces[*i];
+                        if tgt.0.comp != from_comp {
+                            return true;
+                        }
+                        if let Some(ref fi) = from_interface
+                            && fi != &tgt.0.interface
+                            && tgt.2 == Domain::Electric
+                            && interfaces.iter().any(|x| {
+                                x.0.comp == from_comp && x.0.interface == *fi && x.2 == Domain::Electric
+                            })
+                        {
+                            return true;
+                        }
+                        false
+                    });
                     let target = hit_comp(p).filter(|id| *id != from_comp);
                     if let (Some(interface), None, None, Some(r)) =
                         (&from_interface, on_interface, target, own.filter(|r| r.expand(18.0 * self.zoom).contains(p)))
@@ -3522,12 +3629,51 @@ impl Canvas {
                 ([cp.x, cp.y], Vec::new())
             }
         };
+        // Spiral/step right-down nudge so dropped components never overlap existing boxes or labels.
+        let nudge_free_pos = |pos: [f32; 2], project: &Project| -> [f32; 2] {
+            let size = Vec2::new(BOX_W, BOX_H);
+            let margin = 12.0;
+            let targets: Vec<Rect> = project.components.iter().map(comp_rect).collect();
+            let overlaps = |x: f32, y: f32| {
+                let cand = Rect::from_center_size(Pos2::new(x, y), size).expand(margin);
+                targets.iter().any(|r| r.intersects(cand))
+            };
+            if !overlaps(pos[0], pos[1]) {
+                return pos;
+            }
+            let step_x = ((size.x + 24.0) / 10.0).ceil() * 10.0;
+            let step_y = ((size.y + 24.0) / 10.0).ceil() * 10.0;
+            for ring in 1..=16i32 {
+                for dy in 0..=ring {
+                    for dx in 0..=ring {
+                        if dx != ring && dy != ring {
+                            continue;
+                        }
+                        let candidates = [
+                            (pos[0] + dx as f32 * step_x, pos[1] + dy as f32 * step_y),
+                            (pos[0] + dx as f32 * step_x, pos[1] - dy as f32 * step_y),
+                            (pos[0] - dx as f32 * step_x, pos[1] + dy as f32 * step_y),
+                            (pos[0] - dx as f32 * step_x, pos[1] - dy as f32 * step_y),
+                        ];
+                        for (cx, cy) in candidates {
+                            let gx = (cx / 10.0).round() * 10.0;
+                            let gy = (cy / 10.0).round() * 10.0;
+                            if !overlaps(gx, gy) {
+                                return [gx, gy];
+                            }
+                        }
+                    }
+                }
+            }
+            [pos[0] + step_x, pos[1] + step_y]
+        };
         // components dragged from the library
         if let Some(kind) = dnd_released
             && let Some(p) = pointer.filter(|p| rect.contains(*p))
         {
             let cp = self.to_canvas(origin, p);
             let (pos, _) = place_pos(cp, project);
+            let pos = nudge_free_pos(pos, project);
             let id = project.add(kind, pos);
             self.selected = Some(Selection::Comp(id));
             self.props_decided = true;
@@ -3540,6 +3686,7 @@ impl Canvas {
         {
             let cp = self.to_canvas(origin, p);
             let (pos, _) = place_pos(cp, project);
+            let pos = nudge_free_pos(pos, project);
             match omp::circuit::stdcells::ensure_stdcell(project, name) {
                 Ok(def_name) => match omp::subassembly::add_instance(project, &def_name, pos, None) {
                     Ok(id) => {
@@ -3575,6 +3722,7 @@ impl Canvas {
                 // an instance of a subassembly
                 let cp = self.to_canvas(origin, p);
                 let (pos, _) = place_pos(cp, project);
+                let pos = nudge_free_pos(pos, project);
                 match omp::subassembly::add_instance(project, &def, pos, None) {
                     Ok(id) => {
                         self.selected = Some(Selection::Comp(id));
@@ -3587,9 +3735,11 @@ impl Canvas {
             } else if let Some(kind) = self.placing.take().filter(|_| resp.clicked()) {
                 let cp = self.to_canvas(origin, p);
                 let (pos, _) = place_pos(cp, project);
+                let pos = nudge_free_pos(pos, project);
                 let id = project.add(kind, pos);
                 self.selected = Some(Selection::Comp(id));
                 self.props_decided = true;
+                self.message = None;
                 changed = true;
             } else if let Some(id) = hit_comp(p).filter(|_| self.edit_conn && resp.clicked()) {
                 // edit-connections mode: first click picks, second click connects
@@ -3658,6 +3808,7 @@ impl Canvas {
             } else if resp.clicked() {
                 self.selected = None;
                 self.multi.clear();
+                self.message = None;
                 if !self.props_pinned {
                     self.props_open = false;
                     self.show_info = false;
@@ -3698,6 +3849,7 @@ impl Canvas {
             || self.edit_conn
             || self.pick.is_some();
         if kb_free && (resp.hovered() || has_sel_or_mode) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.message = None;
             if self.pick.is_some() {
                 self.pick = None;
             } else if self.edit_conn {
@@ -4275,9 +4427,19 @@ impl Canvas {
         };
         let mut compat_comps: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut compat_ports: std::collections::HashSet<InterfaceRef> = std::collections::HashSet::new();
+        let mut wire_mismatch_tip: Option<(Pos2, String)> = None;
         if let Some(src_id) = wiring_from {
             for c in &project.components {
                 if c.id == src_id {
+                    // Sibling distinct Electrical interfaces on the same component are valid targets.
+                    if let Some(fi) = wiring_iface {
+                        let pairs = omp::validate::interface_pairs(project, src_id, Some(fi), c.id, None);
+                        for (_, tgt_if) in pairs {
+                            if tgt_if != fi {
+                                compat_ports.insert(InterfaceRef { comp: c.id, interface: tgt_if });
+                            }
+                        }
+                    }
                     continue;
                 }
                 let pairs = omp::validate::interface_pairs(project, src_id, wiring_iface, c.id, None);
@@ -4294,19 +4456,32 @@ impl Canvas {
         {
             painter.line_segment([*start, p], Stroke::new(2.0, super::theme::accent(dark)));
         }
-        // target box of a connection being drawn
-        if let (Some(from), Some(p)) = (wiring_from, pointer)
-            && let Some((tid, r)) =
+        // target box / port feedback of a connection being drawn
+        if let (Some(from), Some(p)) = (wiring_from, pointer) {
+            if let Some(i) = hit_interface(p) {
+                let tgt = &interfaces[i].0;
+                let same_port = tgt.comp == from && wiring_iface == Some(tgt.interface.as_str());
+                if !same_port && !compat_ports.contains(tgt) {
+                    let doms = mismatch_description(project, from, wiring_iface, tgt.comp, Some(&tgt.interface));
+                    wire_mismatch_tip = Some((p, format!("Incompatible: {doms}")));
+                }
+            }
+            if let Some((tid, r)) =
                 hit_comp(p).filter(|c| *c != from).and_then(|c| comp_rects.iter().find(|x| x.0 == c)).copied()
-        {
-            let ok = compat_comps.contains(&tid);
-            let col = if ok { super::theme::success(dark) } else { super::theme::error(dark).gamma_multiply(0.75) };
-            painter.rect_stroke(
-                r.expand(3.0),
-                CornerRadius::same(super::theme::r_md().saturating_add(2)),
-                Stroke::new(2.0, col),
-                StrokeKind::Outside,
-            );
+            {
+                let ok = compat_comps.contains(&tid);
+                let col = if ok { super::theme::success(dark) } else { super::theme::error(dark).gamma_multiply(0.75) };
+                painter.rect_stroke(
+                    r.expand(3.0),
+                    CornerRadius::same(super::theme::r_md().saturating_add(2)),
+                    Stroke::new(2.0, col),
+                    StrokeKind::Outside,
+                );
+                if !ok && wire_mismatch_tip.is_none() {
+                    let doms = mismatch_description(project, from, wiring_iface, tid, None);
+                    wire_mismatch_tip = Some((p, format!("Incompatible: {doms}")));
+                }
+            }
         }
         // component picked in edit-connections mode
         if let Some(r) = self.pick.and_then(|c| comp_rects.iter().find(|x| x.0 == c)).map(|x| x.1) {
@@ -4936,7 +5111,10 @@ impl Canvas {
         }
         changed |= self.pending_window(ui.ctx(), project);
         // Transient active-mode or feedback toast only (permanent keyboard shortcuts live in the bottom status bar)
-        let active_banner: Option<(String, bool)> = if self.edit_conn {
+        // Render errors (self.message) above active modes so refused-connection errors are never masked.
+        let active_banner: Option<(String, bool)> = if let Some(m) = &self.message {
+            Some((m.clone(), true))
+        } else if self.edit_conn {
             let msg = if let Some(a) = self.pick.and_then(|c| project.comp(c)) {
                 format!("Edit connections: click a component to connect {} to (Esc to cancel)", a.name)
             } else {
@@ -4951,8 +5129,6 @@ impl Canvas {
             ))
         } else if let Some(k) = &self.placing_sub {
             Some((format!("Click on the map to place an instance of '{k}' (Esc to cancel)"), false))
-        } else if let Some(m) = &self.message {
-            Some((m.clone(), true))
         } else if let Some(m) = &self.info {
             Some((m.clone(), false))
         } else {
@@ -5116,8 +5292,112 @@ impl Canvas {
                 painter.galley(cr.min + Vec2::new(9.0, 6.0), mg, lweak);
             }
         }
-        if let Some((pp, tip_txt)) = rlt_hover_tip {
+        if let Some((pp, tip_txt)) = wire_mismatch_tip {
             super::viewkit::tip(&painter, rect, pp, &tip_txt, dark);
+        } else if let Some((pp, tip_txt)) = rlt_hover_tip {
+            super::viewkit::tip(&painter, rect, pp, &tip_txt, dark);
+        }
+        // Empty-canvas welcome overlay with quick-start actions
+        if project.components.is_empty()
+            && project.nav.is_empty()
+            && self.placing.is_none()
+            && self.placing_sub.is_none()
+            && free_rect.width() >= 220.0
+            && free_rect.height() >= 180.0
+        {
+            let card_w = 460.0_f32.min((free_rect.width() - 32.0).max(220.0));
+            egui::Area::new(egui::Id::unique("omp_empty_canvas_welcome"))
+                .order(egui::Order::Middle)
+                .pivot(Align2::CENTER_CENTER)
+                .fixed_pos(free_rect.center())
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(super::theme::panel_fill(dark))
+                        .stroke(Stroke::new(1.0, super::theme::border_default(dark)))
+                        .corner_radius(super::theme::r_lg())
+                        .shadow(super::theme::shadow_card(dark))
+                        .inner_margin(egui::Margin::symmetric(24, 20))
+                        .show(ui, |ui| {
+                            ui.set_max_width((card_w - 48.0).max(160.0));
+                            ui.vertical_centered(|ui| {
+                                let icon_rect = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover()).0;
+                                super::icons::paint_duotone(
+                                    ui.painter(),
+                                    icon_rect,
+                                    super::icons::ui::MAP,
+                                    super::theme::accent(dark),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    super::theme::semibold("Start building your model")
+                                        .size(15.0)
+                                        .color(super::theme::ink_primary(dark)),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Drag components from the library onto the map, or choose a starting point below.",
+                                        )
+                                        .small()
+                                        .color(super::theme::ink_muted(dark)),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                    let acc = super::theme::accent(dark);
+                                    if ui
+                                        .add(
+                                            egui::Button::new((
+                                                super::icons::atom_colored(
+                                                    super::icons::ui::LIBRARY,
+                                                    14.0,
+                                                    super::theme::on_solid(acc),
+                                                ),
+                                                egui::RichText::new("Open component library")
+                                                    .strong()
+                                                    .color(super::theme::on_solid(acc)),
+                                            ))
+                                            .fill(acc),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.out.open_library = true;
+                                    }
+                                    if ui
+                                        .add(super::icons::button(super::icons::GEOM, "Add geometry"))
+                                        .on_hover_text("Open the Geometry workspace to sketch, build, or import CAD")
+                                        .clicked()
+                                    {
+                                        self.out.add_geometry = true;
+                                    }
+                                    if ui
+                                        .add(super::icons::button(super::icons::ui::BOOK, "Browse examples"))
+                                        .on_hover_text("Open the example model library")
+                                        .clicked()
+                                    {
+                                        self.out.open_examples = true;
+                                    }
+                                    if ui
+                                        .add(super::icons::button(super::icons::ui::IMPORT, "Import robot"))
+                                        .on_hover_text("Import a URDF or MJCF robot description")
+                                        .clicked()
+                                    {
+                                        self.out.import_robot = true;
+                                    }
+                                    if ui
+                                        .add(super::icons::button(super::icons::ui::CHECK, "PCB review"))
+                                        .on_hover_text("Open KiCad / IPC-2581 PCB review")
+                                        .clicked()
+                                    {
+                                        self.out.open_pcb_review = true;
+                                    }
+                                });
+                            });
+                        });
+                });
         }
         if let Some(a) = action {
             // the geometry above refers to the components and connections of this level
@@ -5490,7 +5770,6 @@ mod tests {
         assert!(name_label_rect(r, size, [true, true, true, false]).right() < r.left());
         assert!(name_label_rect(r, size, [true; 4]).top() > r.bottom());
     }
-    use eframe::egui::{Pos2, Rect, Vec2};
     use omp::library::Side;
 
     #[test]

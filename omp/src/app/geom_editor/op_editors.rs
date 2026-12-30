@@ -63,6 +63,47 @@ pub(super) fn param_num_edit(ui: &mut egui::Ui, p: &mut ParamNum, unit: &str, ex
     discrete
 }
 
+pub(super) fn param_num_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    p: &mut ParamNum,
+    unit: &str,
+    ex: &ExprCtx,
+) -> bool {
+    let mut discrete = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).small());
+        discrete |= param_num_edit(ui, p, unit, ex);
+    });
+    discrete
+}
+
+fn param_num_is_nonzero(p: &ParamNum) -> bool {
+    match p {
+        ParamNum::Num(v) => v.abs() > 0.0,
+        ParamNum::Expr(_) => true,
+    }
+}
+
+/// Renders an opt-in checkbox backed by per-feature temp state that stays checked whenever
+/// `has_values` is true (including external edits or undo). Returns `(show, unchecked_now)`.
+fn opt_in_section_checkbox(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + std::fmt::Debug,
+    label: &str,
+    hover: &str,
+    has_values: bool,
+) -> (bool, bool) {
+    let id = ui.make_persistent_id(id_salt);
+    let stored = ui.data_mut(|d| d.get_temp::<bool>(id));
+    let mut show = stored.unwrap_or(false) || has_values;
+    let resp = ui.checkbox(&mut show, label).on_hover_text(hover);
+    if resp.changed() || (has_values && !stored.unwrap_or(false)) {
+        ui.data_mut(|d| d.insert_temp(id, show));
+    }
+    (show, resp.changed() && !show)
+}
+
 pub(super) fn param_v2_edit(ui: &mut egui::Ui, label: &str, v: &mut ParamV2, unit: &str, ex: &ExprCtx) -> bool {
     let mut discrete = false;
     ui.horizontal_wrapped(|ui| {
@@ -199,6 +240,8 @@ pub(super) fn geom_op_editor(
         | GeomOp::Cone { .. }
         | GeomOp::Torus { .. }
         | GeomOp::Ellipsoid { .. }
+        | GeomOp::Gear { .. }
+        | GeomOp::GearRack { .. }
         | GeomOp::Extrude2D { .. }
         | GeomOp::Revolve2D { .. }
         | GeomOp::SurfaceImport { .. }
@@ -575,6 +618,246 @@ pub(super) fn geom_op_3d_editor(
         GeomOp::Ellipsoid { center, semi } => {
             discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
             discrete |= param_v3_edit(ui, "semi [m]", semi, "m", ex);
+        }
+        GeomOp::Gear {
+            gear_kind,
+            tooth_form,
+            teeth,
+            mate_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_holes,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+        } => {
+            let is_bevel = gear_kind.eq_ignore_ascii_case("bevel");
+            let is_internal = gear_kind.eq_ignore_ascii_case("internal");
+            egui::CollapsingHeader::new(RichText::new("Macro-Geometry").small().strong())
+                .id_salt(("gear_macro", feat_id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("gear type").small());
+                        egui::ComboBox::from_id_salt(("gear_kind", feat_id))
+                            .selected_text(gear_kind.as_str())
+                            .show_ui(ui, |ui| {
+                                for opt in ["External", "Internal", "Bevel"] {
+                                    if ui
+                                        .selectable_label(gear_kind.eq_ignore_ascii_case(opt), opt)
+                                        .clicked()
+                                        && !gear_kind.eq_ignore_ascii_case(opt)
+                                    {
+                                        *gear_kind = opt.to_string();
+                                        discrete = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("tooth form").small());
+                        egui::ComboBox::from_id_salt(("gear_tooth_form", feat_id))
+                            .selected_text(tooth_form.as_str())
+                            .show_ui(ui, |ui| {
+                                for opt in ["Spur", "Helical", "Herringbone"] {
+                                    if ui
+                                        .selectable_label(tooth_form.eq_ignore_ascii_case(opt), opt)
+                                        .clicked()
+                                        && !tooth_form.eq_ignore_ascii_case(opt)
+                                    {
+                                        *tooth_form = opt.to_string();
+                                        discrete = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("teeth z").small());
+                        numfield::bounded_drag(ui, teeth, 6.0, 400.0, |dv| dv);
+                        if is_bevel {
+                            ui.label(RichText::new("mate teeth").small());
+                            numfield::bounded_drag(ui, mate_teeth, 6.0, 400.0, |dv| dv);
+                        }
+                    });
+                    discrete |= param_num_row(ui, "module m_n [m]", module_m, "m", ex);
+                    discrete |= param_num_row(ui, "pressure angle [deg]", pressure_angle_deg, "deg", ex);
+                    discrete |= param_num_row(
+                        ui,
+                        if is_bevel { "spiral angle [deg]" } else { "helix angle [deg]" },
+                        helix_angle_deg,
+                        "deg",
+                        ex,
+                    );
+                    if is_bevel {
+                        discrete |= param_num_row(ui, "shaft angle [deg]", shaft_angle_deg, "deg", ex);
+                    }
+                    discrete |= param_num_row(ui, "face width [m]", face_width_m, "m", ex);
+                    discrete |= param_num_row(ui, "profile shift x", profile_shift, "", ex);
+                    discrete |= param_num_row(ui, "addendum h_a*", ha_star, "", ex);
+                    discrete |= param_num_row(ui, "dedendum h_f*", hf_star, "", ex);
+                    discrete |= param_num_row(ui, "root fillet ρ_fp*", rho_fp_star, "", ex);
+                    discrete |= param_num_row(ui, "backlash [m]", backlash_m, "m", ex);
+                });
+            let has_micro = [
+                &*tip_relief_m,
+                &*root_relief_m,
+                &*profile_crowning_m,
+                &*lead_crowning_m,
+                &*end_relief_m,
+                &*helix_slope_mod_m,
+                &*tip_chamfer_m,
+                &*edge_chamfer_m,
+            ]
+            .into_iter()
+            .any(param_num_is_nonzero);
+            let (show_micro, unchecked_micro) = opt_in_section_checkbox(
+                ui,
+                ("gear_micro_enabled", self_id, feat_id),
+                "Specify flank microgeometry",
+                "Optional flank modifications (tip/root relief, crowning, chamfers). Unchecking resets to ideal involute flanks.",
+                has_micro,
+            );
+            if unchecked_micro {
+                *tip_relief_m = ParamNum::Num(0.0);
+                *tip_relief_len_frac = ParamNum::Num(0.25);
+                *tip_relief_exp = ParamNum::Num(1.5);
+                *root_relief_m = ParamNum::Num(0.0);
+                *profile_crowning_m = ParamNum::Num(0.0);
+                *lead_crowning_m = ParamNum::Num(0.0);
+                *end_relief_m = ParamNum::Num(0.0);
+                *helix_slope_mod_m = ParamNum::Num(0.0);
+                *tip_chamfer_m = ParamNum::Num(0.0);
+                *edge_chamfer_m = ParamNum::Num(0.0);
+                discrete = true;
+                st.eval_immediate = true;
+                ui.ctx().request_repaint();
+            }
+            if show_micro {
+                ui.indent(("gear_micro_fields", self_id, feat_id), |ui| {
+                    discrete |= param_num_row(ui, "tip relief C_a [m]", tip_relief_m, "m", ex);
+                    discrete |= param_num_row(ui, "relief len frac", tip_relief_len_frac, "", ex);
+                    discrete |= param_num_row(ui, "relief exponent", tip_relief_exp, "", ex);
+                    discrete |= param_num_row(ui, "root relief C_f [m]", root_relief_m, "m", ex);
+                    discrete |= param_num_row(ui, "profile crowning C_α [m]", profile_crowning_m, "m", ex);
+                    discrete |= param_num_row(ui, "lead crowning C_β [m]", lead_crowning_m, "m", ex);
+                    discrete |= param_num_row(ui, "end relief C_end [m]", end_relief_m, "m", ex);
+                    discrete |= param_num_row(ui, "helix slope mod C_Hβ [m]", helix_slope_mod_m, "m", ex);
+                    discrete |= param_num_row(ui, "tip chamfer [m]", tip_chamfer_m, "m", ex);
+                    discrete |= param_num_row(ui, "edge chamfer [m]", edge_chamfer_m, "m", ex);
+                });
+            }
+            egui::CollapsingHeader::new(RichText::new("Blank & Placement").small().strong())
+                .id_salt(("gear_blank", feat_id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    discrete |= param_num_row(ui, "bore radius [m]", bore_radius_m, "m", ex);
+                    if is_internal {
+                        discrete |= param_num_row(ui, "rim thickness [m]", rim_thickness_m, "m", ex);
+                    }
+                    discrete |= param_num_row(ui, "hub radius [m]", hub_radius_m, "m", ex);
+                    discrete |= param_num_row(ui, "hub length [m]", hub_length_m, "m", ex);
+                    discrete |= param_num_row(ui, "web thickness [m]", web_thickness_m, "m", ex);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("lightening holes").small());
+                        numfield::bounded_drag(ui, lightening_holes, 0.0, 24.0, |dv| dv);
+                    });
+                    if *lightening_holes > 0 {
+                        discrete |= param_num_row(ui, "hole radius [m]", lightening_hole_radius_m, "m", ex);
+                    }
+                    discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+                    discrete |= param_v3_edit(ui, "rot [deg]", rot_deg, "deg", ex);
+                    discrete |= param_num_row(ui, "phase angle [deg]", phase_deg, "deg", ex);
+                });
+        }
+        GeomOp::GearRack {
+            n_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+        } => {
+            egui::CollapsingHeader::new(RichText::new("Macro-Geometry").small().strong())
+                .id_salt(("rack_macro", feat_id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("teeth").small());
+                        numfield::bounded_drag(ui, n_teeth, 1.0, 400.0, |dv| dv);
+                    });
+                    discrete |= param_num_row(ui, "module m_n [m]", module_m, "m", ex);
+                    discrete |= param_num_row(ui, "pressure angle [deg]", pressure_angle_deg, "deg", ex);
+                    discrete |= param_num_row(ui, "helix angle [deg]", helix_angle_deg, "deg", ex);
+                    discrete |= param_num_row(ui, "face width [m]", face_width_m, "m", ex);
+                    discrete |= param_num_row(ui, "backing height [m]", backing_height_m, "m", ex);
+                    discrete |= param_num_row(ui, "addendum h_a*", ha_star, "", ex);
+                    discrete |= param_num_row(ui, "dedendum h_f*", hf_star, "", ex);
+                    discrete |= param_num_row(ui, "backlash [m]", backlash_m, "m", ex);
+                });
+            let has_micro = [&*tip_relief_m, &*lead_crowning_m, &*edge_chamfer_m]
+                .into_iter()
+                .any(param_num_is_nonzero);
+            let (show_micro, unchecked_micro) = opt_in_section_checkbox(
+                ui,
+                ("rack_micro_enabled", self_id, feat_id),
+                "Specify flank microgeometry",
+                "Optional flank modifications (tip relief, lead crowning, edge chamfer). Unchecking resets to ideal involute flanks.",
+                has_micro,
+            );
+            if unchecked_micro {
+                *tip_relief_m = ParamNum::Num(0.0);
+                *lead_crowning_m = ParamNum::Num(0.0);
+                *edge_chamfer_m = ParamNum::Num(0.0);
+                discrete = true;
+                st.eval_immediate = true;
+                ui.ctx().request_repaint();
+            }
+            if show_micro {
+                ui.indent(("rack_micro_fields", self_id, feat_id), |ui| {
+                    discrete |= param_num_row(ui, "tip relief C_a [m]", tip_relief_m, "m", ex);
+                    discrete |= param_num_row(ui, "lead crowning C_β [m]", lead_crowning_m, "m", ex);
+                    discrete |= param_num_row(ui, "edge chamfer [m]", edge_chamfer_m, "m", ex);
+                });
+            }
+            egui::CollapsingHeader::new(RichText::new("Placement").small().strong())
+                .id_salt(("rack_place", feat_id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    discrete |= param_v3_edit(ui, "center [m]", center, "m", ex);
+                    discrete |= param_v3_edit(ui, "rot [deg]", rot_deg, "deg", ex);
+                });
         }
         GeomOp::Extrude2D { profile, origin, rot_deg, dir } => {
             discrete |= extrude_target_editor(ui, profile, feat_id, all_assets, self_id, st, ex, actions);

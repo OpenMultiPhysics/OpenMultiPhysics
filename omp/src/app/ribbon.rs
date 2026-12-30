@@ -11,6 +11,7 @@
 //! - Bottom: 26 px status bar with Model check / Log / Jobs drawer triggers, live progress bar,
 //!   contextual one-line hint, unit system, and hardware summary.
 
+use super::availability::{Availability, Gate};
 use super::canvas::{MapColorMode, Selection};
 use super::doc::{Doc, RunMode};
 use super::export_menu::ExportKind;
@@ -46,16 +47,18 @@ pub enum Workflow {
     Optimization,
     Lifecycle,
     Rom,
+    Inverse,
     Integration,
 }
 
 impl Workflow {
-    pub const ALL: [Workflow; 6] = [
+    pub const ALL: [Workflow; 7] = [
         Workflow::Analysis,
         Workflow::Realtime,
         Workflow::Optimization,
         Workflow::Lifecycle,
         Workflow::Rom,
+        Workflow::Inverse,
         Workflow::Integration,
     ];
 
@@ -66,6 +69,7 @@ impl Workflow {
             Workflow::Optimization => WorkflowKind::Optimization,
             Workflow::Lifecycle => WorkflowKind::Lifecycle,
             Workflow::Rom => WorkflowKind::Rom,
+            Workflow::Inverse => WorkflowKind::Inverse,
             Workflow::Integration => WorkflowKind::Integration,
         }
     }
@@ -77,6 +81,7 @@ impl Workflow {
             WorkflowKind::Optimization => Workflow::Optimization,
             WorkflowKind::Lifecycle => Workflow::Lifecycle,
             WorkflowKind::Rom => Workflow::Rom,
+            WorkflowKind::Inverse => Workflow::Inverse,
             WorkflowKind::Integration => Workflow::Integration,
         }
     }
@@ -89,6 +94,7 @@ impl Workflow {
             Workflow::Optimization => "Optimize",
             Workflow::Lifecycle => "Lifecycle",
             Workflow::Rom => "ROM / PINN",
+            Workflow::Inverse => "Inverse",
             Workflow::Integration => "Integrate",
         }
     }
@@ -100,7 +106,8 @@ impl Workflow {
             Workflow::Realtime => "Interactive live simulation, controls, gamepad, sensors & HIL",
             Workflow::Optimization => "Parametric & topology optimization, DOE & Monte Carlo UQ",
             Workflow::Lifecycle => "Fatigue & bearing life, ASME structural codes & reliability",
-            Workflow::Rom => "PINNs, 3D field ROMs (POD/DMD), surrogates & DOE training",
+            Workflow::Rom => "PINO / PINNs, 3D field ROMs (POD/DMD/OpInf), surrogates & DOE training",
+            Workflow::Inverse => "Estimate boundary & initial conditions from sensor measurements via PINN, PINO, adjoint or MAP",
             Workflow::Integration => "FMU co-sim, SPICE/Touchstone, DAQ calibration, code & workers",
         }
     }
@@ -112,6 +119,7 @@ impl Workflow {
             Workflow::Optimization => vi::OPTIMIZE,
             Workflow::Lifecycle => vi::LOOP,
             Workflow::Rom => vi::SURFACE,
+            Workflow::Inverse => vi::TARGET,
             Workflow::Integration => ic::LINK,
         }
     }
@@ -123,6 +131,7 @@ impl Workflow {
             Workflow::Optimization => theme::domain_color(omp::library::Domain::Acoustic, dark),
             Workflow::Lifecycle => theme::domain_color(omp::library::Domain::Heat, dark),
             Workflow::Rom => theme::domain_color(omp::library::Domain::Gas, dark),
+            Workflow::Inverse => theme::domain_color(omp::library::Domain::Duct, dark),
             Workflow::Integration => theme::domain_color(omp::library::Domain::Shaft, dark),
         }
     }
@@ -147,6 +156,7 @@ impl Workflow {
             Workflow::Optimization => &[
                 Workspace::Geometry,
                 Workspace::Model,
+                Workspace::Study,
                 Workspace::CaseSetup,
                 Workspace::Optimize,
                 Workspace::Results,
@@ -155,18 +165,31 @@ impl Workflow {
                 Workspace::Geometry,
                 Workspace::Model,
                 Workspace::Study,
+                Workspace::CaseSetup,
                 Workspace::Lifecycle,
                 Workspace::Results,
             ],
             Workflow::Rom => &[
+                Workspace::Geometry,
                 Workspace::Model,
+                Workspace::Study,
                 Workspace::CaseSetup,
                 Workspace::Rom,
                 Workspace::Results,
             ],
-            Workflow::Integration => &[
+            Workflow::Inverse => &[
+                Workspace::Geometry,
                 Workspace::Model,
                 Workspace::Study,
+                Workspace::CaseSetup,
+                Workspace::Inverse,
+                Workspace::Results,
+            ],
+            Workflow::Integration => &[
+                Workspace::Geometry,
+                Workspace::Model,
+                Workspace::Study,
+                Workspace::CaseSetup,
                 Workspace::Integrate,
                 Workspace::Results,
             ],
@@ -180,7 +203,8 @@ impl Workflow {
             Workflow::Realtime => &[RunMode::Live, RunMode::Study],
             Workflow::Optimization => &[RunMode::Optimization, RunMode::Doe, RunMode::MonteCarlo, RunMode::Study],
             Workflow::Lifecycle => &[RunMode::Study, RunMode::MonteCarlo],
-            Workflow::Rom => &[RunMode::Doe, RunMode::Study],
+            Workflow::Rom => &[RunMode::Study, RunMode::Doe, RunMode::MonteCarlo, RunMode::Optimization],
+            Workflow::Inverse => &[RunMode::Inverse, RunMode::Study],
             Workflow::Integration => &[RunMode::Study],
         }
     }
@@ -197,6 +221,7 @@ impl Workflow {
             Workflow::Optimization => Workspace::Optimize,
             Workflow::Lifecycle => Workspace::Lifecycle,
             Workflow::Rom => Workspace::Rom,
+            Workflow::Inverse => Workspace::Inverse,
             Workflow::Integration => Workspace::Integrate,
         }
     }
@@ -208,6 +233,7 @@ impl Workflow {
             Workspace::Optimize => Workflow::Optimization,
             Workspace::Lifecycle => Workflow::Lifecycle,
             Workspace::Rom => Workflow::Rom,
+            Workspace::Inverse => Workflow::Inverse,
             Workspace::Integrate => Workflow::Integration,
             Workspace::Geometry
             | Workspace::Model
@@ -229,6 +255,7 @@ pub enum Workspace {
     Optimize,
     Lifecycle,
     Rom,
+    Inverse,
     Integrate,
     Results,
     Live,
@@ -244,6 +271,7 @@ impl Workspace {
             Workspace::Optimize => "Optimize",
             Workspace::Lifecycle => "Lifecycle",
             Workspace::Rom => "ROM / PINN",
+            Workspace::Inverse => "Inverse",
             Workspace::Integrate => "Integrate",
             Workspace::Results => "Results",
             Workspace::Live => "Live",
@@ -260,8 +288,8 @@ pub fn visible_workspaces(d: &Doc) -> Vec<Workspace> {
         .copied()
         .filter(|&ws| match ws {
             Workspace::Geometry => show_geom,
-            // Live needs a transient study
-            Workspace::Live => d.project.study.kind == StudyKind::Transient || d.rt_running(),
+            // Live stays visible inside the Realtime workflow (shows "Switch to Transient" guidance when Static)
+            Workspace::Live => true,
             _ => true,
         })
         .collect()
@@ -337,8 +365,18 @@ pub enum LifeSubView {
 pub enum RomSubView {
     #[default]
     Explorer,
+    Pino,
     Surrogates,
     Training,
+}
+
+/// Sub-view inside the `Inverse` workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InverseSubView {
+    #[default]
+    Setup,
+    Results,
+    Field,
 }
 
 /// Sub-view inside the `Integrate` workspace.
@@ -374,6 +412,7 @@ pub enum ActiveSheet {
     Materials,
     Tables,
     Code,
+    PcbReview,
     Export,
     Preferences,
     Manual,
@@ -391,8 +430,18 @@ pub enum RibbonAction {
     SetOptSub(OptSubView),
     SetLifeSub(LifeSubView),
     SetRomSub(RomSubView),
+    SetInverseSub(InverseSubView),
     SetIntegrateSub(IntegrateSubView),
+    ExploreInverseInRom,
+    ExploreInverseInPino,
+    ApplyInverseToModel,
+    OpenPinoBcLab,
     SetResultsTab(RTab),
+    SetDesignSpaceTab(super::opt_view::DsTab),
+    OpenDesignExplorer,
+    ApplySelectedCandidate,
+    AddSelectedCandidateAsCase,
+    InspectSelectedCandidateFull,
     SetStudyKind(StudyKind),
     OpenSheet(ActiveSheet),
     ToggleInspector(InspectorPage),
@@ -405,6 +454,7 @@ pub enum RibbonAction {
     RunOptimization,
     RunDoe,
     RunMonteCarlo,
+    RunInverse,
     StopRun,
     // Model map actions
     ToggleConnectMode,
@@ -536,6 +586,14 @@ impl RItem {
         self.sel(d.rt.option_on(key)).enabled_or(d.rt.has_session(), "Start a live session first")
     }
 
+    /// Disabled with the reason when the command does not apply to the model or lacks a setup or result.
+    fn gated(self, avail: &Availability) -> Self {
+        match self.action.as_ref().map(|a| avail.gate(a)) {
+            Some(Gate::Blocked(reason) | Gate::Irrelevant(reason)) => self.enabled_or(false, reason),
+            Some(Gate::Ready) | None => self,
+        }
+    }
+
     /// Disabled with the reason when the results have nothing for this 3D filter.
     fn filter_of(self, d: &Doc, filter: &str) -> Self {
         match d.rview.filter_support(&d.results, filter) {
@@ -617,6 +675,7 @@ pub fn rtab_meta(tab: RTab) -> (&'static str, Icon) {
         RTab::Modes => ("Modes", vi::MODES),
         RTab::Spectra => ("Spectra", vi::SPECTRUM),
         RTab::Curves => ("Curves", vi::CURVES),
+        RTab::Rf => ("RF", vi::SPECTRUM),
         RTab::Flow => ("Flow", vi::FLOW),
         RTab::Engine => ("Engine", vi::ENGINE),
         RTab::PdeField => ("PDE", vi::FIELD),
@@ -685,6 +744,7 @@ const ALL_RESULT_TABS: &[RTab] = &[
     RTab::Modes,
     RTab::Spectra,
     RTab::Curves,
+    RTab::Rf,
     RTab::Flow,
     RTab::Engine,
     RTab::PdeField,
@@ -741,8 +801,23 @@ fn pages(d: &Doc) -> Vec<Page> {
     pages
 }
 
-/// Builds the ribbon command groups of `page`.
+/// The ribbon command groups of `page` for this model: commands that do not fit its physics are left out
+/// (except the page that is open), those that lack a setup or result are disabled with the reason.
 fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
+    let avail = Availability::of(d);
+    let mut groups = page_groups(d, page, inspector, dark);
+    groups.retain_mut(|g| {
+        g.items.retain(|it| {
+            it.selected || !it.action.as_ref().is_some_and(|a| matches!(avail.gate(a), Gate::Irrelevant(_)))
+        });
+        g.items = std::mem::take(&mut g.items).into_iter().map(|it| it.gated(&avail)).collect();
+        !g.items.is_empty()
+    });
+    groups
+}
+
+/// All command groups of `page`, before the commands are matched to the model.
+fn page_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Vec<RGroup> {
     match page.ws {
         Workspace::Geometry => {
             // the stages (Design, Physics setup, Mesh) are in the strip under the ribbon
@@ -795,15 +870,21 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 GeomSubView::Interfaces => vec![
                     RGroup::new(
                         "Interfaces",
-                        vec![
-                            RItem::large(ic::LINK, "Add\ninterface", "Create named face/edge/node interface for model map", RibbonAction::AddGeomInterface),
-                            RItem::small(ic::CUBE, "Pick faces", "Select boundary faces", RibbonAction::CadCommand("mesh.pick.faces"))
-                                .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickFace),
-                            RItem::small(ic::EDIT, "Pick edges", "Select boundary edges", RibbonAction::CadCommand("mesh.pick.edges"))
-                                .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickEdge),
-                            RItem::small(ic::DOT, "Pick points", "Select vertices or node points", RibbonAction::CadCommand("mesh.pick.points"))
-                                .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickPoint),
-                        ],
+                        {
+                            let is_3d = d.geom_editor.selected_asset
+                                .and_then(|id| d.project.geometry(id))
+                                .is_some_and(|g| g.dim == omp::geom::GeomDim::D3);
+                            vec![
+                                RItem::large(ic::LINK, "Add\ninterface", "Create named face/edge/node interface for model map", RibbonAction::AddGeomInterface),
+                                RItem::small(ic::CUBE, "Pick faces", "Select boundary faces", RibbonAction::CadCommand("mesh.pick.faces"))
+                                    .enabled_or(is_3d, "Face picking applies to 3D geometries")
+                                    .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickFace),
+                                RItem::small(ic::EDIT, "Pick edges", "Select boundary edges", RibbonAction::CadCommand("mesh.pick.edges"))
+                                    .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickEdge),
+                                RItem::small(ic::DOT, "Pick points", "Select vertices or node points", RibbonAction::CadCommand("mesh.pick.points"))
+                                    .sel(d.geom_editor.pick_mode == super::geom_editor::GeomPickMode::PickPoint),
+                            ]
+                        },
                     ),
                     RGroup::new(
                         "Regions",
@@ -886,15 +967,19 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 let mut data_items = vec![
                     RItem::large(ic::BRUSH, "Materials", "Open Materials sheet", RibbonAction::OpenSheet(ActiveSheet::Materials)),
                     RItem::large(vi::TABLE, "Tables", "Open Lookup Tables sheet", RibbonAction::OpenSheet(ActiveSheet::Tables)),
+                    RItem::small(
+                        ic::PHYS_ELECTRIC,
+                        "PCB Review",
+                        "Review KiCad / IPC-2581 PCB layout, PDN, thermal, and yield",
+                        RibbonAction::OpenSheet(ActiveSheet::PcbReview),
+                    ),
                 ];
-                if matches!(d.workflow, Workflow::Analysis | Workflow::Integration) {
-                    data_items.push(RItem::large(
-                        ic::SLIDERS,
-                        "PLC and code",
-                        "Open PLC programs & scripts sheet",
-                        RibbonAction::OpenSheet(ActiveSheet::Code),
-                    ));
-                }
+                data_items.push(RItem::large(
+                    ic::SLIDERS,
+                    "PLC and code",
+                    "Open PLC programs & scripts sheet",
+                    RibbonAction::OpenSheet(ActiveSheet::Code),
+                ));
                 if d.workflow.includes(Workspace::CaseSetup) {
                     data_items.push(RItem::large(
                         ic::PARAM,
@@ -946,7 +1031,7 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                                 .sel(!d.canvas.edit_conn),
                             RItem::small(ic::EDIT, "Edit routes", "Drag wire segments to reshape routes", RibbonAction::ToggleEditRoutes)
                                 .sel(d.canvas.edit_conn),
-                            RItem::small(ic::LINK, "Auto-connect", "Route wires cleanly to facing sides", RibbonAction::AutoConnect)
+                            RItem::small(ic::LINK, "Auto route", "Route wires cleanly to facing sides", RibbonAction::AutoConnect)
                                 .sel(d.canvas.tidy_lines),
                             RItem::small(ic::CLOSE, "Disconnect", "Remove selected connection", RibbonAction::DisconnectSelected)
                                 .enabled_or(matches!(d.canvas.selected, Some(Selection::Conn(_))), "Select a connection first"),
@@ -1007,9 +1092,18 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                     Workflow::Rom => groups.push(RGroup::new(
                         "ROM / PINN",
                         vec![
-                            RItem::small(vi::SURFACE, "PINN & ROM", "Explore PINNs, 3D field ROMs, and GP response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                            RItem::small(vi::SURFACE, "PINN & ROM", "Explore PINO/PINNs, 3D field ROMs, and GP response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                            RItem::small(vi::WAVE, "PINO operator", "Train and inspect Physics-Informed Neural Operators with super-resolution & TTO", RibbonAction::SetRomSub(RomSubView::Pino)),
                             RItem::small(ic::PATTERN, "Train PINN", "Configure PINN & DOE surrogate training", RibbonAction::SetRomSub(RomSubView::Training)),
-                            RItem::small(vi::COMPARE, "Surrogates", "Run MOP cross-validated surrogate tournament", RibbonAction::SetRomSub(RomSubView::Surrogates)),
+                        ],
+                    )),
+                    Workflow::Inverse => groups.push(RGroup::new(
+                        "Inverse",
+                        vec![
+                            RItem::small(vi::TARGET, "Sensors & unknowns", "Define sensor measurements and unknown BCs/ICs", RibbonAction::SetInverseSub(InverseSubView::Setup)),
+                            RItem::small(vi::PLOT, "Estimates & fits", "Inspect recovered BCs/ICs, uncertainties & sensor fits", RibbonAction::SetInverseSub(InverseSubView::Results)),
+                            RItem::small(vi::FIELD, "Reconstructed field", "View reconstructed 1D/2D field with sensor overlays", RibbonAction::SetInverseSub(InverseSubView::Field)),
+                            RItem::small(vi::SURFACE, "Explore ROM & BCs", "Explore the reconstructed field and drag boundary/initial condition sliders live in the 3D ROM Explorer", RibbonAction::ExploreInverseInRom),
                         ],
                     )),
                     Workflow::Integration => groups.push(RGroup::new(
@@ -1116,8 +1210,18 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 Workflow::Rom => groups.push(RGroup::new(
                     "Next step",
                     vec![
+                        RItem::large(vi::WAVE, "PINO\noperator", "Train Physics-Informed Neural Operator on snapshots or PDE presets", RibbonAction::SetRomSub(RomSubView::Pino)),
                         RItem::large(ic::PATTERN, "Train\nPINN / DOE", "Configure PINN and DOE surrogate training", RibbonAction::SetRomSub(RomSubView::Training)),
-                        RItem::large(vi::SURFACE, "PINN &\nROM view", "Inspect PINNs, 3D field ROMs, and GP response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                        RItem::large(vi::SURFACE, "PINN &\nROM view", "Inspect PINO/PINNs, 3D field ROMs, and GP response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                    ],
+                )),
+                Workflow::Inverse => groups.push(RGroup::new(
+                    "Next step",
+                    vec![
+                        RItem::large(vi::TARGET, "Sensors &\nunknowns", "Configure sensor observations and unknown boundary/initial conditions", RibbonAction::SetInverseSub(InverseSubView::Setup)),
+                        RItem::large(vi::PLOT, "Estimates &\nfits", "Inspect recovered BCs/ICs, identifiability & sensor fits", RibbonAction::SetInverseSub(InverseSubView::Results)),
+                        RItem::small(vi::FIELD, "Reconstructed field", "View reconstructed 1D/2D field with sensor overlays", RibbonAction::SetInverseSub(InverseSubView::Field)),
+                        RItem::small(vi::SURFACE, "Explore ROM & BCs", "Explore the reconstructed field and drag boundary/initial condition sliders live in the 3D ROM Explorer", RibbonAction::ExploreInverseInRom),
                     ],
                 )),
                 _ => groups.push(RGroup::new(
@@ -1130,7 +1234,8 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
             }
             groups
         }
-        Workspace::Optimize => vec![
+        Workspace::Optimize => {
+            let mut groups = vec![
             RGroup::new(
                 "Define",
                 vec![
@@ -1156,20 +1261,38 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                         .sel(d.opt_sub == OptSubView::Surface),
                 ],
             ),
-            RGroup::new(
-                "Analyze",
-                vec![
-                    RItem::large(vi::CURVES, "Convergence", "Objective and constraint convergence history", RibbonAction::SetOptSub(OptSubView::Convergence))
-                        .sel(d.opt_sub == OptSubView::Convergence),
-                    RItem::large(vi::PARALLEL, "Sensitivity", "Global sensitivity indices and parameter ranking", RibbonAction::SetOptSub(OptSubView::Sensitivity))
-                        .sel(d.opt_sub == OptSubView::Sensitivity),
-                    RItem::large(ic::PATTERN, "Pair matrix", "Correlation and scatter matrix", RibbonAction::SetOptSub(OptSubView::Matrix))
-                        .sel(d.opt_sub == OptSubView::Matrix),
-                    RItem::large(vi::HIST, "UQ results", "Monte Carlo UQ distributions and quantiles", RibbonAction::SetOptSub(OptSubView::Uncertainty))
-                        .sel(d.opt_sub == OptSubView::Uncertainty),
-                ],
-            ),
-        ],
+                RGroup::new(
+                    "Analyze",
+                    vec![
+                        RItem::large(vi::CURVES, "Convergence", "Objective and constraint convergence history", RibbonAction::SetOptSub(OptSubView::Convergence))
+                            .sel(d.opt_sub == OptSubView::Convergence),
+                        RItem::large(vi::PARALLEL, "Sensitivity", "Global sensitivity indices and parameter ranking", RibbonAction::SetOptSub(OptSubView::Sensitivity))
+                            .sel(d.opt_sub == OptSubView::Sensitivity),
+                        RItem::large(ic::PATTERN, "Pair matrix", "Correlation and scatter matrix", RibbonAction::SetOptSub(OptSubView::Matrix))
+                            .sel(d.opt_sub == OptSubView::Matrix),
+                        RItem::large(vi::HIST, "UQ results", "Monte Carlo UQ distributions and quantiles", RibbonAction::SetOptSub(OptSubView::Uncertainty))
+                            .sel(d.opt_sub == OptSubView::Uncertainty),
+                    ],
+                ),
+            ];
+            if !d.opt_results.is_empty() {
+                let has_cand = d.rview.opt_view.active_candidate(&d.opt_results).is_some();
+                let need_cand = "Select a candidate in a plot or enter its ID first";
+                groups.push(RGroup::new(
+                    "Candidate",
+                    vec![
+                        RItem::large(ic::CUBE, "3D\nexplorer", "Open the live 3D GP response surface explorer with interactive parameter sliders", RibbonAction::OpenDesignExplorer),
+                        RItem::large(ic::CHECK, "Apply\ndesign", "Write the selected candidate's design variables into case parameters (undoable)", RibbonAction::ApplySelectedCandidate)
+                            .enabled_or(has_cand, need_cand),
+                        RItem::small(ic::PLUS, "Add as case", "Append a new case with the selected candidate's design parameters", RibbonAction::AddSelectedCandidateAsCase)
+                            .enabled_or(has_cand, need_cand),
+                        RItem::small(ic::PLAY, "Inspect 3D / CFD", "Re-run the selected design with full 3D animation, fields, and CFD outputs", RibbonAction::InspectSelectedCandidateFull)
+                            .enabled_or(has_cand, need_cand),
+                    ],
+                ));
+            }
+            groups
+        }
         Workspace::Lifecycle => vec![
             RGroup::new(
                 "Durability",
@@ -1208,10 +1331,35 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
             RGroup::new(
                 "Explore",
                 vec![
-                    RItem::large(vi::SURFACE, "PINN &\nROM view", "Interactive PINN, 3D field ROM (POD/DMD/OpInf), and GP response surface viewer", RibbonAction::SetRomSub(RomSubView::Explorer))
+                    RItem::large(vi::SURFACE, "PINN &\nROM view", "Interactive PINO/PINN, 3D field ROM (POD/DMD/OpInf), and GP response surface viewer", RibbonAction::SetRomSub(RomSubView::Explorer))
                         .sel(d.rom_sub == RomSubView::Explorer),
-                    RItem::large(vi::COMPARE, "Surrogate\ntournament", "Cross-validated MOP tournament comparing PINN, GP, PCE, and RBF surrogates", RibbonAction::SetRomSub(RomSubView::Surrogates))
+                    RItem::large(vi::WAVE, "PINO\noperator", "Train, super-resolve, and test-time-optimize Physics-Informed Neural Operators", RibbonAction::SetRomSub(RomSubView::Pino))
+                        .sel(d.rom_sub == RomSubView::Pino),
+                    RItem::large(vi::COMPARE, "Surrogate\ntournament", "Cross-validated surrogate tournament comparing PINN, GP, PCE, and RBF surrogates", RibbonAction::SetRomSub(RomSubView::Surrogates))
                         .sel(d.rom_sub == RomSubView::Surrogates),
+                ],
+            ),
+            RGroup::new(
+                "BCs & Inverse",
+                vec![
+                    RItem::large(
+                        vi::FIELD,
+                        "BC & field\nlab",
+                        "Interactively vary boundary/initial conditions, compare against the reconstructed field, and train a PINO over BC ranges",
+                        RibbonAction::OpenPinoBcLab,
+                    ),
+                    RItem::small(
+                        vi::FIELD,
+                        "Reconstructed field",
+                        "Jump to the Inverse Reconstructed Field view",
+                        RibbonAction::SetInverseSub(InverseSubView::Field),
+                    ),
+                    RItem::small(
+                        vi::TARGET,
+                        "Inverse setup",
+                        "Estimate unknown BCs/ICs from sensor measurements in the Inverse workflow",
+                        RibbonAction::SetInverseSub(InverseSubView::Setup),
+                    ),
                 ],
             ),
             RGroup::new(
@@ -1227,10 +1375,76 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 "Deploy",
                 vec![
                     RItem::large(ic::EXPORT, "Export\nROM…", "Export a reduced-order model, ONNX / PINN network, or dataset", RibbonAction::OpenExport(ExportKind::Rom)),
-                    RItem::small(ic::COMPUTE, "Hardware", "Configure local CPU/GPU settings for PINN training", RibbonAction::OpenHardware),
+                    RItem::small(ic::COMPUTE, "Hardware", "Configure local CPU/GPU settings for PINN / PINO training", RibbonAction::OpenHardware),
                 ],
             ),
         ],
+        Workspace::Inverse => {
+            let has_res = d.inverse_result.is_some();
+            let has_field = d.inverse_result.as_ref().is_some_and(|r| !r.field_values.is_empty());
+            let mut est_item = RItem::large(
+                vi::PLOT,
+                "Estimates &\nfits",
+                if has_res {
+                    "Inverse estimates & sensor fits are ready — inspect recovered BCs/ICs, credible intervals, and residuals"
+                } else {
+                    "Inspect recovered boundary/initial conditions, credible intervals, identifiability, and sensor fits"
+                },
+                RibbonAction::SetInverseSub(InverseSubView::Results),
+            )
+            .sel(d.inverse_sub == InverseSubView::Results);
+            if has_res && d.inverse_sub != InverseSubView::Results {
+                est_item = est_item.tint(theme::success(dark));
+            }
+            let mut field_item = RItem::large(
+                vi::FIELD,
+                "Reconstructed\nfield",
+                if has_field {
+                    "Reconstructed 1D/2D spatial field is ready — view field, cross-sections, and sensor overlays"
+                } else {
+                    "View reconstructed 1D curve or 2D heatmap with sensor locations overlaid"
+                },
+                RibbonAction::SetInverseSub(InverseSubView::Field),
+            )
+            .sel(d.inverse_sub == InverseSubView::Field);
+            if has_field && d.inverse_sub != InverseSubView::Field {
+                field_item = field_item.tint(theme::success(dark));
+            }
+            vec![
+                RGroup::new(
+                    "Define",
+                    vec![
+                        RItem::large(vi::TARGET, "Sensors &\nunknowns", "Configure sensor measurements, unknown BCs/ICs, PDE model, and solver method", RibbonAction::SetInverseSub(InverseSubView::Setup))
+                            .sel(d.inverse_sub == InverseSubView::Setup),
+                        RItem::large(ic::CASES, "Cases", "Edit base parametric cases, parameters, and expressions", RibbonAction::SetCaseSub(CaseSubView::Cases)),
+                    ],
+                ),
+                RGroup::new("Analyze", vec![est_item, field_item]),
+                RGroup::new(
+                    "Explore & ROM",
+                    vec![
+                        RItem::large(
+                            vi::SURFACE,
+                            "Explore\nROM & BCs",
+                            "Explore the reconstructed field and drag boundary/initial condition sliders live in the 3D ROM Explorer",
+                            RibbonAction::ExploreInverseInRom,
+                        ),
+                        RItem::large(
+                            vi::WAVE,
+                            "PINO &\nBC lab",
+                            "Play with different BCs/ICs on the reconstructed field, compare against baseline, and train a PINO neural operator",
+                            RibbonAction::ExploreInverseInPino,
+                        ),
+                        RItem::small(
+                            ic::CHECK,
+                            "Apply BCs\nto model",
+                            "Write recovered inverse BCs/ICs and parameters directly to the model",
+                            RibbonAction::ApplyInverseToModel,
+                        ),
+                    ],
+                ),
+            ]
+        }
         Workspace::Integrate => vec![
             RGroup::new(
                 "Co-sim",
@@ -1247,6 +1461,12 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                         .sel(d.int_sub == IntegrateSubView::Code),
                     RItem::small(ic::IMPORT, "Import robot", "Import MJCF, URDF, or UsdPhysics robot model", RibbonAction::OpenRobotImport),
                     RItem::small(vi::TABLE, "Tables", "Manage lookup & measured data tables", RibbonAction::OpenSheet(ActiveSheet::Tables)),
+                    RItem::small(
+                        ic::PHYS_ELECTRIC,
+                        "PCB Review",
+                        "Open PCB Review sheet (KiCad / IPC-2581 physics checks & thermal bridge)",
+                        RibbonAction::OpenSheet(ActiveSheet::PcbReview),
+                    ),
                 ],
             ),
             RGroup::new(
@@ -1304,6 +1524,97 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
 
             let is_3d = page.result_3d;
             let mut groups = vec![viewers_grp];
+            if d.rview.tab == RTab::DesignSpace {
+                use super::opt_view::DsTab;
+                let has_opt = !d.opt_results.is_empty();
+                let has_mc = !d.mc_results.is_empty();
+                let has_topopt = d.results.iter().any(|r| r.topopt.is_some());
+                let cur_tab = d.rview.opt_view.tab;
+                let mut ds_items = Vec::new();
+                if has_opt {
+                    ds_items.push(
+                        RItem::small(vi::CURVES, "Convergence", "Objective and constraint convergence history", RibbonAction::SetDesignSpaceTab(DsTab::Convergence))
+                            .sel(cur_tab == DsTab::Convergence),
+                    );
+                    ds_items.push(
+                        RItem::small(vi::PARETO, "Pareto front", "Trade-off Pareto scatter and feasibility plot", RibbonAction::SetDesignSpaceTab(DsTab::Pareto))
+                            .sel(cur_tab == DsTab::Pareto),
+                    );
+                    ds_items.push(
+                        RItem::small(vi::PARALLEL, "Parallel coords", "Parallel coordinates design-space brushing", RibbonAction::SetDesignSpaceTab(DsTab::Parallel))
+                            .sel(cur_tab == DsTab::Parallel),
+                    );
+                    ds_items.push(
+                        RItem::small(ic::PATTERN, "Pair matrix", "Variable and objective scatter / correlation matrix", RibbonAction::SetDesignSpaceTab(DsTab::PairMatrix))
+                            .sel(cur_tab == DsTab::PairMatrix),
+                    );
+                }
+                if has_opt || has_mc {
+                    ds_items.push(
+                        RItem::small(vi::HIST, "Sensitivity", "Global sensitivity indices and parameter ranking", RibbonAction::SetDesignSpaceTab(DsTab::Sensitivity))
+                            .sel(cur_tab == DsTab::Sensitivity),
+                    );
+                }
+                if has_opt {
+                    ds_items.push(
+                        RItem::small(vi::SURFACE, "Response surface", "Surrogate / GP response surface plot", RibbonAction::SetDesignSpaceTab(DsTab::ResponseSurface))
+                            .sel(cur_tab == DsTab::ResponseSurface),
+                    );
+                }
+                if has_mc {
+                    ds_items.push(
+                        RItem::small(vi::HIST, "Monte Carlo", "Monte Carlo UQ distributions and quantiles", RibbonAction::SetDesignSpaceTab(DsTab::MonteCarlo))
+                            .sel(cur_tab == DsTab::MonteCarlo),
+                    );
+                }
+                if has_topopt {
+                    ds_items.push(
+                        RItem::small(vi::TOPOLOGY, "Topology morph", "Topology optimization density and iteration morphing", RibbonAction::SetDesignSpaceTab(DsTab::TopologyMorph))
+                            .sel(cur_tab == DsTab::TopologyMorph),
+                    );
+                }
+                if has_opt {
+                    ds_items.push(RItem::large(
+                        ic::CUBE,
+                        "3D\nexplorer",
+                        "Open the live Design-Space Explorer window with a 3D GP response surface, interactive parameter sliders, and uncertainty overlay",
+                        RibbonAction::OpenDesignExplorer,
+                    ));
+                }
+                if !ds_items.is_empty() {
+                    groups.push(RGroup::new("Design views", ds_items));
+                }
+                if has_opt {
+                    let has_cand = d.rview.opt_view.active_candidate(&d.opt_results).is_some();
+                    let need_cand = "Select a candidate in a plot or enter its ID first";
+                    groups.push(RGroup::new(
+                        "Candidate",
+                        vec![
+                            RItem::large(
+                                ic::CHECK,
+                                "Apply\ndesign",
+                                "Write the selected candidate's design variables into case parameters (undoable)",
+                                RibbonAction::ApplySelectedCandidate,
+                            )
+                            .enabled_or(has_cand, need_cand),
+                            RItem::small(
+                                ic::PLUS,
+                                "Add as case",
+                                "Append a new case with the selected candidate's design parameters",
+                                RibbonAction::AddSelectedCandidateAsCase,
+                            )
+                            .enabled_or(has_cand, need_cand),
+                            RItem::small(
+                                ic::PLAY,
+                                "Inspect 3D / CFD",
+                                "Re-run the selected design with full 3D animation, fields, and CFD outputs",
+                                RibbonAction::InspectSelectedCandidateFull,
+                            )
+                            .enabled_or(has_cand, need_cand),
+                        ],
+                    ));
+                }
+            }
             if is_3d {
                 let cfd = d.rview.cfd3.as_deref().map(|c| &c.cfg);
                 let has_slices = cfd.is_some_and(|c| !c.slices.is_empty());
@@ -1361,8 +1672,18 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 Workflow::Rom => groups.push(RGroup::new(
                     "ROM / PINN",
                     vec![
-                        RItem::small(vi::SURFACE, "PINN & ROM view", "Explore PINNs, 3D field ROMs, and response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
-                        RItem::small(vi::COMPARE, "Surrogates", "Run MOP PINN & surrogate tournament", RibbonAction::SetRomSub(RomSubView::Surrogates)),
+                        RItem::small(vi::SURFACE, "PINN & ROM view", "Explore PINO/PINNs, 3D field ROMs, and response surfaces", RibbonAction::SetRomSub(RomSubView::Explorer)),
+                        RItem::small(vi::WAVE, "PINO operator", "Train and evaluate Physics-Informed Neural Operators", RibbonAction::SetRomSub(RomSubView::Pino)),
+                        RItem::small(vi::COMPARE, "Surrogates", "Run cross-validated surrogate tournament", RibbonAction::SetRomSub(RomSubView::Surrogates)),
+                    ],
+                )),
+                Workflow::Inverse => groups.push(RGroup::new(
+                    "Inverse",
+                    vec![
+                        RItem::small(vi::TARGET, "Sensors & unknowns", "Edit inverse sensors, unknown BCs/ICs, and solver settings", RibbonAction::SetInverseSub(InverseSubView::Setup)),
+                        RItem::small(vi::PLOT, "Estimates & fits", "Inspect recovered BCs/ICs and sensor fits", RibbonAction::SetInverseSub(InverseSubView::Results)),
+                        RItem::small(vi::FIELD, "Reconstructed field", "Inspect reconstructed 1D/2D field", RibbonAction::SetInverseSub(InverseSubView::Field)),
+                        RItem::small(vi::SURFACE, "Explore ROM & BCs", "Explore the reconstructed field and drag boundary/initial condition sliders live in the 3D ROM Explorer", RibbonAction::ExploreInverseInRom),
                     ],
                 )),
                 Workflow::Integration => groups.push(RGroup::new(
@@ -1419,7 +1740,8 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 "Input",
                 vec![
                     RItem::large(vi::MOTOR, "Controls", "On-screen live actuators and sliders", RibbonAction::LiveToggleOption("controls")).live_option(d, "controls"),
-                    RItem::small(ic::GAMEPAD, "Gamepad", "Use connected controller for steering/throttle", RibbonAction::LiveToggleOption("gamepad")).live_option(d, "gamepad"),
+                    RItem::small(ic::GAMEPAD, "Gamepad", "Controller input (not available in this build)", RibbonAction::LiveToggleOption("gamepad"))
+                        .enabled_or(false, "Gamepad polling is not available in this build"),
                     RItem::small(ic::VEHICLE, "Driver model", "Autonomous path-following driver", RibbonAction::LiveToggleOption("driver")).live_option(d, "driver"),
                 ],
             ),
@@ -1428,7 +1750,9 @@ fn build_groups(d: &Doc, page: Page, inspector: InspectorPage, dark: bool) -> Ve
                 vec![
                     RItem::large(ic::CHART, "Live plots", "Toggle live telemetry plot strip", RibbonAction::LiveToggleOption("plots")).live_option(d, "plots"),
                     RItem::small(ic::CAMERA, "Chase camera", "Follow active vehicle or body", RibbonAction::LiveToggleOption("chase")).live_option(d, "chase"),
-                    RItem::small(vi::TARGET, "Sensors", "Overlay LiDAR / camera sensors", RibbonAction::LiveToggleOption("sensors")).live_option(d, "sensors"),
+                    RItem::small(vi::TARGET, "Magnetic field", "Overlay magnetic field vectors", RibbonAction::LiveToggleOption("sensors"))
+                        .live_option(d, "sensors")
+                        .enabled_or(d.rt.has_magnetic_overlay(), "No magnetic field data in this model"),
                     RItem::small(vi::VECTOR, "Forces", "Overlay contact and joint force vectors", RibbonAction::LiveToggleOption("forces")).live_option(d, "forces"),
                 ],
             ),
@@ -1486,24 +1810,30 @@ pub fn show_ribbon(
             // Bottom hairline separating ribbon from workspace.
             ui.painter().hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, border));
 
-            let wf_w = W_WORKFLOW_BLOCK;
-            let study_w = theme::W_STUDY_BLOCK;
             let run_w = 136.0;
-            let wf_rect = Rect::from_min_max(full.min, pos2((full.left() + wf_w).min(full.right()), full.bottom() - 1.0));
-            let study_rect = Rect::from_min_max(pos2(wf_rect.right(), full.top()), pos2((wf_rect.right() + study_w).min(full.right()), full.bottom() - 1.0));
-            let run_rect = Rect::from_min_max(pos2((full.right() - run_w).max(study_rect.right()), full.top()), pos2(full.right(), full.bottom() - 1.0));
-            let center_rect = Rect::from_min_max(pos2(study_rect.right(), full.top()), pos2(run_rect.left(), full.bottom() - 1.0));
+            let left_end = if geometry {
+                full.left()
+            } else {
+                let wf_w = W_WORKFLOW_BLOCK;
+                let study_w = theme::W_STUDY_BLOCK;
+                let wf_rect = Rect::from_min_max(full.min, pos2((full.left() + wf_w).min(full.right()), full.bottom() - 1.0));
+                let study_rect = Rect::from_min_max(pos2(wf_rect.right(), full.top()), pos2((wf_rect.right() + study_w).min(full.right()), full.bottom() - 1.0));
+                ui.painter().vline(wf_rect.right(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
+                ui.painter().vline(study_rect.right(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
 
-            // Vertical separators framing left Workflow & Study blocks and right Run block.
-            ui.painter().vline(wf_rect.right(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
-            ui.painter().vline(study_rect.right(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
+                // 1) Far-left: Workflow switcher block
+                draw_workflow_block(ui, wf_rect, d, dark, actions);
+
+                // 2) Left: Study type block
+                draw_study_block(ui, study_rect, d, dark, actions);
+
+                study_rect.right()
+            };
+            let run_rect = Rect::from_min_max(pos2((full.right() - run_w).max(left_end), full.top()), pos2(full.right(), full.bottom() - 1.0));
+            let center_rect = Rect::from_min_max(pos2(left_end, full.top()), pos2(run_rect.left(), full.bottom() - 1.0));
+
+            // Vertical separator framing the right Run block.
             ui.painter().vline(run_rect.left(), full.y_range(), Stroke::new(1.0, theme::border_subtle(dark)));
-
-            // 1) Far-left: Workflow switcher block
-            draw_workflow_block(ui, wf_rect, d, dark, actions);
-
-            // 2) Left: Study type block
-            draw_study_block(ui, study_rect, d, dark, actions);
 
             // 3) Right: Run / Stop split button + cases/time metadata (never collapses)
             draw_run_block(ui, run_rect, d, dark, actions);
@@ -1706,7 +2036,10 @@ fn short_study_name(k: StudyKind) -> &'static str {
 
 fn topopt_only(d: &Doc) -> bool {
     !omp::scope::RunScope::of(&d.project).has_study()
-        && d.project.components.iter().any(|c| omp::topopt::comps::is_topopt_comp(&c.kind))
+        && d.project.components.iter().any(|c| {
+            omp::topopt::comps::is_topopt_comp(&c.kind)
+                || c.kind == omp::pde::rf_topopt_comps::TOPOPT_SIMP_2D
+        })
 }
 
 fn run_study_label(d: &Doc) -> &'static str {
@@ -1726,6 +2059,7 @@ fn run_study_label(d: &Doc) -> &'static str {
 
 /// The run modes of the workflow.
 fn run_mode_items(d: &Doc) -> Vec<(RunMode, RItem)> {
+    let avail = Availability::of(d);
     d.workflow
         .allowed_run_modes()
         .iter()
@@ -1750,8 +2084,14 @@ fn run_mode_items(d: &Doc) -> Vec<(RunMode, RItem)> {
                     "Run Monte Carlo uncertainty quantification",
                     RibbonAction::RunMonteCarlo,
                 ),
+                RunMode::Inverse => RItem::large(
+                    vi::TARGET,
+                    "Solve inverse problem",
+                    "Estimate unknown boundary & initial conditions from sensor measurements",
+                    RibbonAction::RunInverse,
+                ),
             };
-            (m, item)
+            (m, item.gated(&avail))
         })
         .collect()
 }
@@ -1848,6 +2188,19 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
     icons::paint(ui.painter(), Rect::from_center_size(drop_rect.center(), Vec2::splat(11.0)), ic::CHEVRON_DOWN, ink);
 
     let mode = d.effective_run_mode();
+    let avail = Availability::of(d);
+    let mode_action = match mode {
+        super::doc::RunMode::Study => RibbonAction::RunStudy,
+        super::doc::RunMode::Live => RibbonAction::RunLive,
+        super::doc::RunMode::Optimization => RibbonAction::RunOptimization,
+        super::doc::RunMode::Doe => RibbonAction::RunDoe,
+        super::doc::RunMode::MonteCarlo => RibbonAction::RunMonteCarlo,
+        super::doc::RunMode::Inverse => RibbonAction::RunInverse,
+    };
+    let blocked_reason = match avail.gate(&mode_action) {
+        Gate::Blocked(r) => Some(r),
+        _ => None,
+    };
     let study_name = short_study_name(d.project.study.kind);
     let has_topopt_only = topopt_only(d);
     let study_mode_label = if has_topopt_only { "Topology" } else { study_name };
@@ -1857,10 +2210,13 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
         super::doc::RunMode::Optimization => "Optimization",
         super::doc::RunMode::Doe => "DOE",
         super::doc::RunMode::MonteCarlo => "Monte Carlo",
+        super::doc::RunMode::Inverse => "Inverse",
     };
 
     let main_tip = if running {
         "Stop active run".to_string()
+    } else if let Some(reason) = blocked_reason {
+        format!("{reason} (click to open setup)")
     } else {
         match mode {
             super::doc::RunMode::Study => format!("Run {study_mode_label} study (F5)"),
@@ -1868,13 +2224,34 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
             super::doc::RunMode::Optimization => "Run parametric optimization (F5)".into(),
             super::doc::RunMode::Doe => "Run design of experiments (F5)".into(),
             super::doc::RunMode::MonteCarlo => "Run Monte Carlo UQ (F5)".into(),
+            super::doc::RunMode::Inverse => "Solve inverse problem (F5)".into(),
         }
     };
     let main_resp = main_resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(main_tip);
     if main_resp.clicked() {
-        actions.push(if running { RibbonAction::StopRun } else { RibbonAction::RunSelected });
+        if running {
+            actions.push(RibbonAction::StopRun);
+        } else if blocked_reason.is_some() {
+            match mode {
+                super::doc::RunMode::Optimization | super::doc::RunMode::Doe => {
+                    actions.push(RibbonAction::SetOptSub(OptSubView::Problem));
+                }
+                super::doc::RunMode::MonteCarlo => {
+                    actions.push(RibbonAction::SetOptSub(OptSubView::McSetup));
+                }
+                super::doc::RunMode::Inverse => {
+                    actions.push(RibbonAction::SetInverseSub(InverseSubView::Setup));
+                }
+                super::doc::RunMode::Live => {
+                    actions.push(RibbonAction::SwitchWorkspace(Workspace::Live));
+                }
+                super::doc::RunMode::Study => actions.push(RibbonAction::RunSelected),
+            }
+        } else {
+            actions.push(RibbonAction::RunSelected);
+        }
     }
     let drop_resp = drop_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Select run mode for this workflow");
     egui::Popup::menu(&drop_resp).show(|ui| {
@@ -1927,6 +2304,12 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
                 _ => "Monte Carlo…".to_string(),
             };
             (theme::info(dark), txt)
+        } else if d.inverse_rx.is_some() {
+            let txt = match &d.inverse_progress {
+                Some((a, b, _, _)) if *b > 0 => format!("Inverse · {a}/{b}"),
+                _ => "Inverse…".to_string(),
+            };
+            (theme::info(dark), txt)
         } else if running {
             let txt = match run_frac.filter(|&f| f > 0.001) {
                 Some(frac) => format!("{study_mode_label} · {:.0}%", frac * 100.0),
@@ -1939,6 +2322,7 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
                 RunMode::Live => theme::success(dark),
                 RunMode::Optimization | RunMode::Doe => theme::domain_color(omp::library::Domain::Acoustic, dark),
                 RunMode::MonteCarlo => theme::domain_color(omp::library::Domain::Gas, dark),
+                RunMode::Inverse => Workflow::Inverse.accent(dark),
             };
             (col, mode_title.to_string())
         };
@@ -1971,12 +2355,18 @@ fn draw_run_block(ui: &mut egui::Ui, rect: Rect, d: &Doc, dark: bool, actions: &
                 _ => "Setup required".to_string(),
             },
             RunMode::Doe => match d.project.opt.as_ref() {
-                Some(opt) => format!("{} samples", opt.settings.doe_samples),
-                None => "Design sweep".to_string(),
+                Some(opt) if !opt.vars.is_empty() => format!("{} samples", opt.settings.doe_samples),
+                _ => "Setup required".to_string(),
             },
             RunMode::MonteCarlo => match d.project.mc.as_ref() {
-                Some(mc) => format!("{} samples", mc.settings.n_samples),
-                None => "Uncertainty".to_string(),
+                Some(mc) if !mc.vars.is_empty() => format!("{} samples", mc.settings.n_samples),
+                _ => "Setup required".to_string(),
+            },
+            RunMode::Inverse => match d.project.inverse.as_ref() {
+                Some(inv) if !inv.sensors.is_empty() && !inv.unknowns.is_empty() => {
+                    format!("{} sens · {} unk", inv.sensors.len(), inv.unknowns.len())
+                }
+                _ => "Setup required".to_string(),
             },
         };
 
@@ -2574,7 +2964,34 @@ fn status_hint(d: &Doc) -> String {
         Workspace::CaseSetup => "Values accept expressions and units, such as 2.5[mm] or [param] * 2".into(),
         Workspace::Optimize => "Define design variables or inspect Pareto candidates, sensitivity, and uncertainty".into(),
         Workspace::Lifecycle => "Evaluate fatigue damage, bearing and thermal life, ASME codes, and FORM/SORM reliability".into(),
-        Workspace::Rom => "Drag parameter sliders to evaluate PINNs, 3D field ROMs, and Gaussian process surrogates live".into(),
+        Workspace::Rom => match d.rom_sub {
+            RomSubView::Explorer => {
+                "Drag BC / IC or design sliders to morph the 3D field live · Open PINO & BC Lab to compare against baseline or train a neural operator".into()
+            }
+            RomSubView::Pino => {
+                "Vary boundary/initial conditions in BC & Field Lab, compare Live vs. Baseline, or train a PINO operator for 2x/4x super-resolution & TTO".into()
+            }
+            RomSubView::Surrogates => {
+                "Compare cross-validated PINN, GP, PCE, and RBF surrogates · Jump to BC & Field Lab or 3D ROM Explorer anytime".into()
+            }
+            RomSubView::Training => {
+                "Configure DOE snapshots & PINN kernels · Switch to BC & Field Lab or PINO operator for PDE-informed operator training".into()
+            }
+        },
+        Workspace::Inverse => match d.inverse_sub {
+            InverseSubView::Setup if d.inverse_result.is_some() => {
+                "Inverse estimates ready · Inspect Estimates & fits, view Reconstructed field, or explore BCs in 3D ROM / PINO Lab".into()
+            }
+            InverseSubView::Setup => {
+                "Define sensor measurements & unknown BCs/ICs, press F5 to solve, then explore the Reconstructed field & BCs in 3D ROM or PINO Lab".into()
+            }
+            InverseSubView::Results => {
+                "Review recovered BCs/ICs & sensor fits · Jump to Reconstructed field, play with BCs in PINO & BC Lab, or drag sliders in 3D ROM Explorer".into()
+            }
+            InverseSubView::Field => {
+                "Inspect the reconstructed field & 1D cross-sections · Click PINO & BC Lab to vary BCs or Explore ROM & BCs for live 3D morphing".into()
+            }
+        },
         Workspace::Integrate => "Export FMU, SPICE or Touchstone, calibrate against DAQ data, edit PLC code, or manage workers".into(),
         Workspace::Results => "Space plays · Double-click a plot or view to fit".into(),
         Workspace::Live => "Drive with arrow keys or W A S D · Space pauses or brakes".into(),
@@ -2608,7 +3025,10 @@ pub fn show_status_bar(
                 if !home {
                     let nerr = d.issues.iter().filter(|i| i.error).count();
                     let nwarn = d.issues.len() - nerr;
-                    let (check_ic, check_col, check_lbl) = if nerr > 0 {
+                    let empty_model = d.project.components.is_empty() && !d.has_geometry();
+                    let (check_ic, check_col, check_lbl) = if empty_model {
+                        (ic::INFO, theme::ink_muted(dark), "Empty model".to_string())
+                    } else if nerr > 0 {
                         (ic::ERROR, theme::error(dark), viewkit::plural(nerr, "error"))
                     } else if nwarn > 0 {
                         (ic::WARNING, theme::warn(dark), viewkit::plural(nwarn, "warning"))
@@ -2745,6 +3165,7 @@ fn app_commands(d: &Doc) -> Vec<(&'static str, RItem)> {
                 .enabled_or(!d.saving() && d.has_saveable_results(), "Run the model first"),
         ),
         ("File", item(ic::IMPORT, "Import robot", "", A::OpenRobotImport)),
+        ("File", item(ic::PHYS_ELECTRIC, "PCB Review (KiCad / IPC-2581)…", "", A::OpenSheet(ActiveSheet::PcbReview))),
         ("File", item(ic::EXPORT, "Export…", "", A::OpenSheet(ActiveSheet::Export))),
         ("File", item(ic::REPORT, "Export report…", "", A::OpenExport(ExportKind::Report))),
         ("File", item(ic::VIDEO, "Render image or video…", "", A::OpenRenderExport)),
@@ -2810,11 +3231,14 @@ fn needs_page(action: &RibbonAction) -> bool {
 }
 
 /// Every command of the palette: the app commands, workflows, tabs, study types, and the commands of
-/// every ribbon page of the visible workspaces, one row per action.
+/// every ribbon page of the visible workspaces, one row per action. Commands that the ribbon leaves out
+/// for this model are listed disabled with the reason.
 pub fn palette_commands(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<PaletteCommand> {
+    let avail = Availability::of(d);
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut add = |group: &'static str, detail: &'static str, it: RItem, before: Vec<RibbonAction>| {
+        let it = it.gated(&avail);
         let Some(action) = it.action else { return };
         if !seen.insert(format!("{action:?}")) {
             return;
@@ -2834,6 +3258,40 @@ pub fn palette_commands(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<Pa
     for (group, it) in app_commands(d) {
         add(group, "", it, Vec::new());
     }
+    // Cross-workflow Inverse & ROM/PINO shortcuts always reachable via Command Palette
+    add(
+        "Inverse",
+        "Inverse",
+        RItem::large(
+            vi::FIELD,
+            "Inverse: Reconstructed field",
+            "View reconstructed 1D/2D field with sensor overlays",
+            RibbonAction::SetInverseSub(InverseSubView::Field),
+        ),
+        Vec::new(),
+    );
+    add(
+        "Inverse",
+        "ROM / PINN",
+        RItem::large(
+            vi::SURFACE,
+            "Inverse: Explore reconstructed field & BCs in 3D ROM",
+            "Explore the reconstructed field and drag boundary/initial condition sliders live in the 3D ROM Explorer",
+            RibbonAction::ExploreInverseInRom,
+        ),
+        Vec::new(),
+    );
+    add(
+        "ROM / PINN",
+        "ROM / PINN",
+        RItem::large(
+            vi::FIELD,
+            "ROM / PINN: Interactive BC & field lab",
+            "Interactively vary boundary/initial conditions, compare against the reconstructed field, and train a PINO over BC ranges",
+            RibbonAction::OpenPinoBcLab,
+        ),
+        Vec::new(),
+    );
     for wf in Workflow::ALL {
         let it = RItem::large(wf.icon(), wf.title(), "", RibbonAction::SetWorkflow(wf));
         add("Workflow", "", it, Vec::new());
@@ -2848,6 +3306,7 @@ pub fn palette_commands(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<Pa
             Workspace::Optimize => vi::OPTIMIZE,
             Workspace::Lifecycle => vi::LOOP,
             Workspace::Rom => vi::SURFACE,
+            Workspace::Inverse => vi::TARGET,
             Workspace::Integrate => ic::LINK,
             Workspace::Results => ic::CHART,
             Workspace::Live => ic::GAMEPAD,
@@ -2864,7 +3323,7 @@ pub fn palette_commands(d: &Doc, inspector: InspectorPage, dark: bool) -> Vec<Pa
     }
     let shown = Page::current(d);
     for page in pages(d) {
-        for group in build_groups(d, page, inspector, dark) {
+        for group in page_groups(d, page, inspector, dark) {
             for it in group.items {
                 let mut before = Vec::new();
                 if it.action.as_ref().is_some_and(needs_page) && page != shown {
@@ -2959,5 +3418,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn doc_with(kinds: &[&str]) -> Doc {
+        let mut p = omp::model::Project::default();
+        for k in kinds {
+            p.add(k, [0.0, 0.0]);
+        }
+        Doc::new(p, None)
+    }
+
+    /// `None` when the ribbon of the workflow's own tab leaves the command out, otherwise whether it is enabled.
+    fn shown(d: &mut Doc, wf: Workflow, action: RibbonAction) -> Option<bool> {
+        d.set_workflow(wf);
+        let key = format!("{action:?}");
+        build_groups(d, Page::current(d), InspectorPage::None, false)
+            .iter()
+            .flat_map(|g| &g.items)
+            .find(|i| i.action.as_ref().is_some_and(|a| format!("{a:?}") == key))
+            .map(|i| i.enabled)
+    }
+
+    #[test]
+    fn optimize_commands_follow_the_results() {
+        use omp::opt::schema::{Candidate, MonteCarloResult, OptimizationResult};
+        let mut d = doc_with(&["body"]);
+        let opt = |d: &mut Doc, sub| shown(d, Workflow::Optimization, RibbonAction::SetOptSub(sub));
+        assert_eq!(opt(&mut d, OptSubView::Problem), Some(true));
+        assert_eq!(opt(&mut d, OptSubView::Designs), Some(false));
+        assert_eq!(opt(&mut d, OptSubView::Uncertainty), Some(false));
+        assert_eq!(opt(&mut d, OptSubView::Topology), Some(true), "manual topology setup always reachable");
+
+        let one = OptimizationResult { candidates: vec![Candidate::default()], ..Default::default() };
+        d.opt_results = vec![std::sync::Arc::new(one)];
+        assert_eq!(opt(&mut d, OptSubView::Designs), Some(true));
+        assert_eq!(opt(&mut d, OptSubView::Compare), Some(false), "one candidate has nothing to compare with");
+        assert_eq!(opt(&mut d, OptSubView::Uncertainty), Some(false));
+
+        d.mc_results = vec![std::sync::Arc::new(MonteCarloResult::default())];
+        assert_eq!(opt(&mut d, OptSubView::Uncertainty), Some(true));
+    }
+
+    #[test]
+    fn topology_is_offered_for_models_with_a_topology_component() {
+        let mut d = doc_with(&[omp::pde::rf_topopt_comps::TOPOPT_SIMP_2D]);
+        let topology = RibbonAction::SetOptSub(OptSubView::Topology);
+        assert_eq!(shown(&mut d, Workflow::Optimization, topology), Some(true));
+        assert_eq!(d.run_mode, RunMode::Study);
+    }
+
+    #[test]
+    fn lifecycle_commands_follow_the_physics() {
+        let codes = || RibbonAction::SetLifeSub(LifeSubView::Codes);
+        let fatigue = RibbonAction::SetLifeSub(LifeSubView::Fatigue);
+        let mut circuit = doc_with(&["el_resistor"]);
+        assert_eq!(shown(&mut circuit, Workflow::Lifecycle, codes()), None);
+        assert_eq!(shown(&mut circuit, Workflow::Lifecycle, fatigue), Some(false), "no time history yet");
+        let mut body = doc_with(&["body"]);
+        assert_eq!(shown(&mut body, Workflow::Lifecycle, codes()), Some(true));
+    }
+
+    #[test]
+    fn inverse_and_rom_commands_need_a_field_and_a_solution() {
+        use omp::opt::inverse::{InversePdeSpec, InverseSetup};
+        let mut d = doc_with(&["body"]);
+        let field = || RibbonAction::SetInverseSub(InverseSubView::Field);
+        assert_eq!(shown(&mut d, Workflow::Inverse, field()), Some(false));
+        assert_eq!(shown(&mut d, Workflow::Inverse, RibbonAction::ApplyInverseToModel), Some(false));
+        assert_eq!(shown(&mut d, Workflow::Rom, RibbonAction::OpenPinoBcLab), Some(true));
+        assert_eq!(shown(&mut d, Workflow::Rom, RibbonAction::OpenExport(ExportKind::Rom)), Some(false));
+        let pde = InversePdeSpec::SteadyHeat1d { length: 1.0, k: 20.0, q: 0.0 };
+        d.project.inverse = Some(InverseSetup { pde: Some(pde), ..Default::default() });
+        assert_eq!(shown(&mut d, Workflow::Rom, RibbonAction::OpenPinoBcLab), Some(true));
+    }
+
+    #[test]
+    fn the_palette_explains_commands_that_the_ribbon_leaves_out() {
+        let mut d = doc_with(&["body"]);
+        d.set_workflow(Workflow::Optimization);
+        let key = format!("{:?}", RibbonAction::SetOptSub(OptSubView::Designs));
+        let rows = palette_commands(&d, InspectorPage::None, false);
+        let row = rows.iter().find(|c| c.actions.last().is_some_and(|a| format!("{a:?}") == key));
+        assert!(row.is_some_and(|c| c.disabled.is_some()));
     }
 }

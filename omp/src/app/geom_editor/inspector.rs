@@ -9,6 +9,7 @@ use crate::app::props::{ExprCtx, num_edit};
 use crate::app::theme;
 use crate::app::viewkit;
 use eframe::egui::{self, RichText, vec2};
+use omp::fe::ElemShape;
 use omp::fe::Mesh;
 use omp::fe::external::ExternalMesherKind;
 use omp::fe::select::{DEFAULT_CREASE_ANGLE, DEFAULT_TANGENT_ANGLE};
@@ -115,9 +116,62 @@ pub(crate) fn cad_feature_inspector_contents(
         })
         .collect();
     let n_feats = asset.features.len();
+    if n_feats == 0 {
+        st.selected_feature = None;
+    } else if st.selected_feature.is_none_or(|i| i >= n_feats) {
+        st.selected_feature = Some(0);
+    }
     let mut mv: Option<(usize, isize)> = None;
     let mut del: Option<usize> = None;
     let mut dup: Option<usize> = None;
+
+    if n_feats > 0 {
+        ui.label(RichText::new(format!("Features ({n_feats})")).strong().small());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            for (fi, f) in asset.features.iter_mut().enumerate() {
+                let is_sel = st.selected_feature == Some(fi);
+                let fname = if f.name.trim().is_empty() { geom_op_name(&f.shape) } else { f.name.as_str() };
+                let op_badge = if !is_modifier(&f.shape) && asset_dim != GeomDim::D1 {
+                    Some(f.op.name())
+                } else {
+                    None
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if ui
+                        .checkbox(&mut f.enabled, "")
+                        .on_hover_text("Enable or suppress feature")
+                        .changed()
+                    {
+                        discrete = true;
+                    }
+                    let label = if let Some(op) = op_badge {
+                        format!("{}. {} [{}]", fi + 1, fname, op)
+                    } else {
+                        format!("{}. {}", fi + 1, fname)
+                    };
+                    if ui.selectable_label(is_sel, RichText::new(label).small()).clicked() {
+                        st.selected_feature = Some(fi);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::tool_button(ui, ic::TRASH, 12.0, "Delete feature").clicked() {
+                            del = Some(fi);
+                        }
+                        if icons::tool_button(ui, ic::COPY, 12.0, "Duplicate feature").clicked() {
+                            dup = Some(fi);
+                        }
+                        if fi + 1 < n_feats && icons::tool_button(ui, ic::CHEVRON_DOWN, 12.0, "Move feature down").clicked() {
+                            mv = Some((fi, 1));
+                        }
+                        if fi > 0 && icons::tool_button(ui, ic::ARROW_UP, 12.0, "Move feature up").clicked() {
+                            mv = Some((fi, -1));
+                        }
+                    });
+                });
+            }
+        });
+        ui.add_space(4.0);
+    }
 
     if let Some(i) = st.selected_feature.filter(|&i| i < n_feats) {
         let feat = &mut asset.features[i];
@@ -126,18 +180,6 @@ pub(crate) fn cad_feature_inspector_contents(
                 discrete = true;
             }
             ui.label(RichText::new(geom_op_name(&feat.shape)).small().weak());
-            if i > 0 && icons::tool_button(ui, ic::ARROW_UP, 13.0, "Move feature up").clicked() {
-                mv = Some((i, -1));
-            }
-            if i + 1 < n_feats && icons::tool_button(ui, ic::CHEVRON_DOWN, 13.0, "Move feature down").clicked() {
-                mv = Some((i, 1));
-            }
-            if icons::tool_button(ui, ic::COPY, 13.0, "Duplicate feature").clicked() {
-                dup = Some(i);
-            }
-            if icons::tool_button(ui, ic::TRASH, 13.0, "Delete feature").clicked() {
-                del = Some(i);
-            }
         });
         ui.horizontal(|ui| {
             ui.label("Name");
@@ -303,6 +345,7 @@ pub(crate) fn mesh_inspector_contents(
     st: &mut GeomEditorState,
     env: &ParamEnv,
     needs_mesh: bool,
+    expected_shapes: &[(String, ElemShape)],
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
     mesh_res: &Option<Result<Arc<Mesh>, String>>,
 ) -> bool {
@@ -323,7 +366,7 @@ pub(crate) fn mesh_inspector_contents(
         }
     }
 
-    discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, eval_res, mesh_res);
+    discrete |= step2_meshing(ui, asset, all_assets, st, env, needs_mesh, expected_shapes, eval_res, mesh_res);
     discrete
 }
 
@@ -384,10 +427,13 @@ pub(super) fn step1_regions_section(ui: &mut egui::Ui, asset: &mut GeometryAsset
                 RichText::new("Parts of this geometry with a material of their own.").small().weak(),
             );
             let mut rm_reg = None;
+            let dark = ui.visuals().dark_mode;
+            let existing_reg_names: Vec<String> = asset.regions.iter().map(|r| r.name.clone()).collect();
             let mut seen_names: HashMap<String, usize> = HashMap::new();
             for (ri, reg) in asset.regions.iter_mut().enumerate() {
                 let occ = *seen_names.entry(reg.name.clone()).and_modify(|c| *c += 1).or_insert(0);
                 let item_id = ui.make_persistent_id(("geom_reg_item", asset_id, reg.name.as_str(), occ));
+                let err_id = ui.make_persistent_id(("reg_rename_err", asset_id, ri));
                 let cstate = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), item_id, false);
                 let display_name = if reg.name.trim().is_empty() { "(unnamed region)" } else { reg.name.as_str() };
                 let mut name_clicked = false;
@@ -411,16 +457,31 @@ pub(super) fn step1_regions_section(ui: &mut egui::Ui, asset: &mut GeometryAsset
                                     &reg.name,
                                     120.0,
                                 ) {
-                                    let new_id =
-                                        ui.make_persistent_id(("geom_reg_item", asset_id, new.as_str(), 0usize));
-                                    migrate_collapse_id(ui.ctx(), item_id, new_id);
-                                    renames.push(PendingRename::Region { old: reg.name.clone(), new });
-                                    discrete = true;
+                                    let dup = existing_reg_names
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(j, n)| j != ri && n == &new);
+                                    if dup {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(err_id, format!("Region '{new}' already exists."));
+                                        });
+                                    } else {
+                                        ui.ctx().data_mut(|d| d.remove::<String>(err_id));
+                                        let new_id =
+                                            ui.make_persistent_id(("geom_reg_item", asset_id, new.as_str(), 0usize));
+                                        migrate_collapse_id(ui.ctx(), item_id, new_id);
+                                        renames.push(PendingRename::Region { old: reg.name.clone(), new });
+                                        discrete = true;
+                                    }
                                 }
                                 if icons::tool_button(ui, ic::TRASH, 13.0, "Delete region").clicked() {
+                                    ui.ctx().data_mut(|d| d.remove::<String>(err_id));
                                     rm_reg = Some(ri);
                                 }
                             });
+                            if let Some(err) = ui.ctx().data(|d| d.get_temp::<String>(err_id)) {
+                                ui.label(RichText::new(err).small().color(theme::warn(dark)));
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("Note");
                                 ui.add(
@@ -501,12 +562,15 @@ pub(super) fn step1_interfaces_section(
             };
             ui.label(RichText::new(usage_note).small().weak());
             let mut rm_iface = None;
+            let dark = ui.visuals().dark_mode;
             let regions_snap = asset.regions.clone();
+            let existing_iface_names: Vec<String> = asset.interfaces.iter().map(|i| i.name.clone()).collect();
             let mut seen_names: HashMap<String, usize> = HashMap::new();
             for (ii, iface) in asset.interfaces.iter_mut().enumerate() {
                 let occ = *seen_names.entry(iface.name.clone()).and_modify(|c| *c += 1).or_insert(0);
                 let sel = st.selected_iface.as_deref() == Some(iface.name.as_str());
                 let item_id = ui.make_persistent_id(("geom_iface_item", asset_id, iface.name.as_str(), occ));
+                let err_id = ui.make_persistent_id(("iface_rename_err", asset_id, ii));
                 let cstate = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     item_id,
@@ -539,16 +603,27 @@ pub(super) fn step1_interfaces_section(
                                     &iface.name,
                                     110.0,
                                 ) {
-                                    let new_id = ui.make_persistent_id(("geom_iface_item", asset_id, new.as_str(), 0usize));
-                                    migrate_collapse_id(ui.ctx(), item_id, new_id);
-                                    if st.selected_iface.as_deref() == Some(iface.name.as_str()) {
-                                        st.selected_iface = Some(new.clone());
+                                    let dup = existing_iface_names
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(j, n)| j != ii && n == &new);
+                                    if dup {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(err_id, format!("Interface '{new}' already exists."));
+                                        });
+                                    } else {
+                                        ui.ctx().data_mut(|d| d.remove::<String>(err_id));
+                                        let new_id = ui.make_persistent_id(("geom_iface_item", asset_id, new.as_str(), 0usize));
+                                        migrate_collapse_id(ui.ctx(), item_id, new_id);
+                                        if st.selected_iface.as_deref() == Some(iface.name.as_str()) {
+                                            st.selected_iface = Some(new.clone());
+                                        }
+                                        renames.push(PendingRename::Interface {
+                                            old: iface.name.clone(),
+                                            new,
+                                        });
+                                        discrete = true;
                                     }
-                                    renames.push(PendingRename::Interface {
-                                        old: iface.name.clone(),
-                                        new,
-                                    });
-                                    discrete = true;
                                 }
                                 egui::ComboBox::from_id_salt(("iface_ekind", asset_id, iface.name.as_str(), occ))
                                     .selected_text(format!("{:?}", iface.entity_kind))
@@ -566,9 +641,13 @@ pub(super) fn step1_interfaces_section(
                                         }
                                     });
                                 if icons::tool_button(ui, ic::TRASH, 13.0, "Delete interface").clicked() {
+                                    ui.ctx().data_mut(|d| d.remove::<String>(err_id));
                                     rm_iface = Some(ii);
                                 }
                             });
+                            if let Some(err) = ui.ctx().data(|d| d.get_temp::<String>(err_id)) {
+                                ui.label(RichText::new(err).small().color(theme::warn(dark)));
+                            }
                             if ui.checkbox(&mut iface.surface_only, "Surface / boundary only").changed() {
                                 st.resolved_key = 0;
                                 discrete = true;
@@ -787,8 +866,7 @@ pub(super) fn advanced_meshing(
     self_id: u32,
     all_assets: &[GeometryAsset],
     st: &mut GeomEditorState,
-    mesh_res: &Option<Result<Arc<Mesh>, String>>,
-    dark: bool,
+    _dark: bool,
 ) -> bool {
     use omp::fe::inflation::InflationSpec;
     use omp::fe::periodic::{PeriodicSpec, PeriodicTransform};
@@ -1008,6 +1086,7 @@ pub(super) fn advanced_meshing(
             let mut profiles: Vec<(u32, &str)> = all_assets.iter().filter(|a| a.dim == GeomDim::D2 && a.id != self_id).map(|a| (a.id, a.name.as_str())).collect();
             profiles.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
             if profiles.is_empty() {
+                let dark = ui.visuals().dark_mode;
                 ui.label(RichText::new("No 2D geometry asset to sweep: create one first.").small().color(theme::warn(dark)));
             }
             let cur = profiles.iter().find(|p| p.0 == sw.profile_asset).map(|p| p.1.to_string()).unwrap_or_else(|| format!("#{}", sw.profile_asset));
@@ -1058,55 +1137,6 @@ pub(super) fn advanced_meshing(
             sp.ext = Default::default();
             ch = true;
         }
-
-        // --- readout
-        ui.separator();
-        match mesh_res {
-            Some(Ok(mesh)) => {
-                let rep = st.last_report.get_or_insert_with(|| omp::fe::quality::mesh_report(mesh));
-                ui.label(RichText::new(format!("{} nodes · {} elements", rep.n_nodes, rep.n_elems)).small());
-                let mut line = String::new();
-                for key in ["aspect_ratio", "skew_equiangle", "orthogonal_quality", "scaled_jacobian"] {
-                    if let Some(s) = rep.stat(key).filter(|s| s.n > 0) {
-                        if !line.is_empty() {
-                            line.push_str(" · ");
-                        }
-                        line.push_str(&format!("{} {:.3} / {:.3}", s.label, s.min, s.max));
-                    }
-                }
-                if !line.is_empty() {
-                    ui.label(RichText::new(format!("min / max: {line}")).small());
-                }
-                if rep.n_inverted + rep.n_skewed + rep.n_poor_orthogonal > 0 {
-                    ui.colored_label(theme::warn(dark), RichText::new(format!("{} inverted · {} skewed (>0.9) · {} poorly orthogonal", rep.n_inverted, rep.n_skewed, rep.n_poor_orthogonal)).small());
-                }
-                if !sp.ext.periodic.is_empty() {
-                    let key = (Arc::as_ptr(mesh) as usize, sp.ext.periodic.len());
-                    if st.last_periodic.as_ref().is_none_or(|c| (c.0, c.1) != key) {
-                        let rows = sp.ext.periodic.iter().map(|pr| (pr.name.clone(), omp::fe::periodic::match_periodic(mesh, pr).map(|p| (p.nodes.len(), p.max_error)))).collect();
-                        st.last_periodic = Some((key.0, key.1, rows));
-                    }
-                    if let Some((_, _, rows)) = &st.last_periodic {
-                        for (name, r) in rows {
-                            match r {
-                                Ok((n, e)) => {
-                                    ui.label(RichText::new(format!("periodic '{name}': {n} node pairs, max error {e:.3e} m")).small().color(theme::success(dark)));
-                                }
-                                Err(e) => {
-                                    ui.label(RichText::new(format!("periodic '{name}': {e}")).small().color(theme::error(dark)));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Some(Err(e)) => {
-                ui.label(RichText::new(format!("Mesh failed: {e}")).small().color(theme::error(dark)));
-            }
-            None => {
-                ui.label(RichText::new("No mesh yet").small().weak());
-            }
-        }
     });
     if ch {
         st.last_periodic = None;
@@ -1136,6 +1166,7 @@ fn meshing_row(ui: &mut egui::Ui, st: &mut GeomEditorState) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn step2_meshing(
     ui: &mut egui::Ui,
     asset: &mut GeometryAsset,
@@ -1143,6 +1174,7 @@ pub(super) fn step2_meshing(
     st: &mut GeomEditorState,
     env: &ParamEnv,
     needs_mesh: bool,
+    expected_shapes: &[(String, ElemShape)],
     eval_res: &Option<Result<Arc<EvalOutcome>, String>>,
     mesh_res: &Option<Result<Arc<Mesh>, String>>,
 ) -> bool {
@@ -1220,6 +1252,7 @@ pub(super) fn step2_meshing(
             ui.add_space(4.0);
 
             let eff_global = omp::fe::external::effective_mesher_settings();
+            let can_edit_sizes = !(sp.preset.is_some() && eval_ok.is_none());
             let mut open_ext_cfg = false;
             egui::Grid::new("mesh_spec_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                 ui.label("Mesher")
@@ -1256,27 +1289,41 @@ pub(super) fn step2_meshing(
                 ui.label("Element size");
                 let sz_spd = (disp_size * 0.02).max(1e-5);
                 let resp = ui
-                    .horizontal(|ui| {
-                        let resp = length_drag(ui, &mut disp_size, 1e-6, 100.0, sz_spd, "");
-                        length_unit_selector(ui, "geom_mesh_unit");
-                        resp
+                    .add_enabled_ui(can_edit_sizes, |ui| {
+                        ui.horizontal(|ui| {
+                            let resp = length_drag(ui, &mut disp_size, 1e-6, 100.0, sz_spd, "");
+                            length_unit_selector(ui, "geom_mesh_unit");
+                            resp
+                        })
+                        .inner
                     })
                     .inner;
-                if std::mem::take(&mut st.focus_size) {
-                    resp.request_focus();
-                    resp.scroll_to_me(None);
-                }
-                if resp.changed() {
-                    sp.preset = None;
-                    sp.size = disp_size;
-                    sp.min_size = disp_min_size.min(disp_size);
-                    sp.growth = disp_growth;
+                if !can_edit_sizes {
+                    resp.on_disabled_hover_text("Waiting for geometry evaluation before adjusting preset sizes");
+                } else {
+                    if std::mem::take(&mut st.focus_size) {
+                        resp.request_focus();
+                        resp.scroll_to_me(None);
+                    }
+                    if resp.changed() {
+                        sp.preset = None;
+                        sp.size = disp_size;
+                        sp.min_size = disp_min_size.min(disp_size);
+                        sp.growth = disp_growth;
+                    }
                 }
                 ui.end_row();
 
                 ui.label("Min size");
                 let msz_spd = (disp_min_size * 0.02).max(1e-5);
-                if length_drag(ui, &mut disp_min_size, 1e-7, 100.0, msz_spd, "").changed() {
+                let mresp = ui
+                    .add_enabled_ui(can_edit_sizes, |ui| {
+                        length_drag(ui, &mut disp_min_size, 1e-7, 100.0, msz_spd, "")
+                    })
+                    .inner;
+                if !can_edit_sizes {
+                    mresp.on_disabled_hover_text("Waiting for geometry evaluation before adjusting preset sizes");
+                } else if mresp.changed() {
                     sp.preset = None;
                     sp.size = disp_size;
                     sp.min_size = disp_min_size.min(disp_size);
@@ -1285,11 +1332,16 @@ pub(super) fn step2_meshing(
                 ui.end_row();
 
                 ui.label("Growth rate");
-                if crate::app::numfield::bounded_drag(ui, &mut disp_growth, (1.0) as f64, (3.0) as f64, |dv| {
-                    dv.speed(0.02).max_decimals(3)
-                })
-                .changed()
-                {
+                let gresp = ui
+                    .add_enabled_ui(can_edit_sizes, |ui| {
+                        crate::app::numfield::bounded_drag(ui, &mut disp_growth, (1.0) as f64, (3.0) as f64, |dv| {
+                            dv.speed(0.02).max_decimals(3)
+                        })
+                    })
+                    .inner;
+                if !can_edit_sizes {
+                    gresp.on_disabled_hover_text("Waiting for geometry evaluation before adjusting preset sizes");
+                } else if gresp.changed() {
                     sp.preset = None;
                     sp.size = disp_size;
                     sp.min_size = disp_min_size.min(disp_size);
@@ -1303,6 +1355,29 @@ pub(super) fn step2_meshing(
                 });
                 ui.end_row();
             });
+
+            if !expected_shapes.is_empty() && !expected_shapes.iter().any(|(_, s)| *s == sp.shape) {
+                let (comp_name, target_shape) = &expected_shapes[0];
+                let warn_col = theme::warn(dark);
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, ic::WARNING, 13.0, warn_col);
+                    ui.label(
+                        RichText::new(format!(
+                            "Mesh shape {:?} does not match '{comp_name}' (expects {:?}).",
+                            sp.shape, target_shape
+                        ))
+                        .small()
+                        .color(warn_col),
+                    );
+                    if shapes.iter().any(|(s, _)| s == target_shape)
+                        && ui.add(viewkit::mini_button("Match component")).clicked()
+                    {
+                        sp.shape = *target_shape;
+                        discrete = true;
+                        trigger_remesh = true;
+                    }
+                });
+            }
 
             // Active mesher summary + inline external mesher path/settings editor
             let uses_external = match sp.backend {
@@ -1442,7 +1517,7 @@ pub(super) fn step2_meshing(
                 crate::app::mag3d::section_plane_ui(ui, &mut section.axis, &mut section.pos);
             });
             st.section = SectionCut { on, ..section };
-            if advanced_meshing(ui, sp, asset.id, all_assets, st, mesh_res, dark) {
+            if advanced_meshing(ui, sp, asset.id, all_assets, st, dark) {
                 discrete = true;
             }
 
@@ -1501,11 +1576,73 @@ pub(super) fn step2_meshing(
                 }
 
                 let rep = st.last_report.get_or_insert_with(|| omp::fe::quality::mesh_report(mesh));
+                let mut stat_line = String::new();
+                for key in ["aspect_ratio", "skew_equiangle", "orthogonal_quality", "scaled_jacobian"] {
+                    if let Some(s) = rep.stat(key).filter(|s| s.n > 0) {
+                        if !stat_line.is_empty() {
+                            stat_line.push_str(" · ");
+                        }
+                        stat_line.push_str(&format!("{} {:.3} / {:.3}", s.label, s.min, s.max));
+                    }
+                }
+                if !stat_line.is_empty() {
+                    ui.label(RichText::new(format!("min / max: {stat_line}")).small());
+                }
                 if rep.n_inverted > 0 {
                     ui.colored_label(
                         theme::error(dark),
                         viewkit::plural(rep.n_inverted, "inverted or degenerate element"),
                     );
+                }
+                if rep.n_poor_orthogonal > 0 || rep.n_skewed > 0 {
+                    ui.colored_label(
+                        theme::warn(dark),
+                        RichText::new(format!(
+                            "{} skewed (>0.9) · {} poorly orthogonal",
+                            rep.n_skewed, rep.n_poor_orthogonal
+                        ))
+                        .small(),
+                    );
+                }
+                if let Some(sp) = asset.mesh_spec.as_ref()
+                    && !sp.ext.periodic.is_empty()
+                {
+                    let key = (Arc::as_ptr(mesh) as usize, sp.ext.periodic.len());
+                    if st.last_periodic.as_ref().is_none_or(|c| (c.0, c.1) != key) {
+                        let rows = sp
+                            .ext
+                            .periodic
+                            .iter()
+                            .map(|pr| {
+                                (
+                                    pr.name.clone(),
+                                    omp::fe::periodic::match_periodic(mesh, pr)
+                                        .map(|p| (p.nodes.len(), p.max_error)),
+                                )
+                            })
+                            .collect();
+                        st.last_periodic = Some((key.0, key.1, rows));
+                    }
+                    if let Some((_, _, rows)) = &st.last_periodic {
+                        for (name, r) in rows {
+                            match r {
+                                Ok((n, e)) => {
+                                    ui.label(
+                                        RichText::new(format!("periodic '{name}': {n} node pairs, max error {e:.3e} m"))
+                                            .small()
+                                            .color(theme::success(dark)),
+                                    );
+                                }
+                                Err(e) => {
+                                    ui.label(
+                                        RichText::new(format!("periodic '{name}': {e}"))
+                                            .small()
+                                            .color(theme::error(dark)),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 if rep.n_inverted + rep.n_skewed > 0 {
                     ui.checkbox(&mut st.show_bad_elements, "Highlight bad elements in viewport");

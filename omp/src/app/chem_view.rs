@@ -30,6 +30,7 @@
 //! below 0.01).
 
 use super::icons::{self, ui as ui_icons};
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, Hover, KpiItem, UnitSel, fmt2};
 use eframe::egui::{
@@ -1156,11 +1157,16 @@ impl ChemView {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.render_kpi_strip(ui, results, on, mass);
+                        let vis_charts = viewer_layout::is_visible(ui.ctx(), "chemistry", "charts", true);
                         match self.sub {
-                            Sub::Hist => self.histories(ui, results, on, mass, now),
+                            Sub::Hist if vis_charts => self.histories(ui, results, on, mass, now),
+                            Sub::Sweep if vis_charts => self.sweeps(ui, results, on),
+                            Sub::Hist | Sub::Sweep => {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Chemistry charts are hidden — use Layout ▾ to restore.").small().weak());
+                            }
                             Sub::Comp => self.composition(ui, results, on, mass),
                             Sub::Path => self.pathways(ui, results, on),
-                            Sub::Sweep => self.sweeps(ui, results, on),
                             Sub::Over => self.overview(ui, results, on),
                         }
                     });
@@ -1520,12 +1526,13 @@ impl ChemView {
             }
         }
 
+        let ctx = ui.ctx().clone();
         let avail = ui.available_width().max(220.0);
         let gap = 10.0;
-        let two_col = avail >= 740.0;
-        let cols: usize = if two_col { 2 } else { 1 };
+        let cols: usize = viewer_layout::grid_columns(&ctx, "chemistry", cards.len(), avail, 740.0);
+        let two_col = cols > 1;
         let col_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(200.0);
-        let plot_h = 235.0;
+        let plot_h = viewer_layout::scaled_height(&ctx, "chemistry", "hist_charts", 235.0, 140.0, 620.0);
         let mut jump_sub: Option<Sub> = None;
 
         for row in cards.chunks(cols) {
@@ -1640,6 +1647,7 @@ impl ChemView {
             });
             ui.add_space(gap);
         }
+        viewer_layout::resize_height_handle(ui, "chemistry", "hist_charts", plot_h, 235.0, 140.0, 620.0);
 
         if let Some(next) = jump_sub {
             self.sub = next;
@@ -1836,12 +1844,13 @@ impl ChemView {
                     }
                     // species plots last
                     groups.sort_by_key(|g| g.3);
+                    let ctx = ui.ctx().clone();
                     let avail_w = ui.available_width().max(220.0);
                     let gap = 10.0;
-                    let two_col = avail_w >= 740.0;
-                    let cols: usize = if two_col { 2 } else { 1 };
+                    let cols: usize = viewer_layout::grid_columns(&ctx, "chemistry", groups.len(), avail_w, 740.0);
+                    let two_col = cols > 1;
                     let col_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(200.0);
-                    let sw_h = 240.0;
+                    let sw_h = viewer_layout::scaled_height(&ctx, "chemistry", "sweep_charts", 240.0, 140.0, 620.0);
                     let mut gi_base = 0usize;
                     for row in groups.chunks(cols) {
                         let row_w = if row.len() == 1 && two_col { avail_w } else { col_w };
@@ -1984,6 +1993,7 @@ impl ChemView {
                         gi_base += row.len();
                         ui.add_space(gap);
                     }
+                    viewer_layout::resize_height_handle(ui, "chemistry", "sweep_charts", sw_h, 240.0, 140.0, 620.0);
                     // equilibrium composition at one point of the sweep
                     let spc: Vec<&(usize, &CaseResult, &Curve)> =
                         curves.iter().filter(|(_, _, c)| is_species_curve(c)).collect();

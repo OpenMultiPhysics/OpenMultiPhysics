@@ -4,10 +4,13 @@ use super::state::*;
 use crate::app::icons::views;
 use crate::app::theme;
 use crate::app::viewkit::{self, Hover, Orders, UnitSel};
+use crate::app::viewer_layout;
+use crate::app::waterfall::{self, WaterfallData, WaterfallStyle};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use egui_plot::LineStyle;
 use omp::model::{CaseParam, StudyKind};
 use omp::run::CaseResult;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum SpecAmpScale {
@@ -57,20 +60,99 @@ fn segmented_toggle<T: Copy + PartialEq>(ui: &mut egui::Ui, value: &mut T, optio
     changed
 }
 
-/// Cached RGBA waterfall texture for multi-case Spectra visualization.
+/// Cached STFT or slice-series waterfall stored in egui temp memory.
 #[derive(Clone)]
-struct WaterfallCache {
+struct CachedWaterfall {
     key: u64,
-    tex: egui::TextureHandle,
-    f_lo: f64,
-    f_hi: f64,
-    z_lo: f64,
-    z_hi: f64,
-    z_unit: String,
-    case_names: Vec<String>,
-    grid: Vec<f64>,
-    nx: usize,
-    ny: usize,
+    data: Arc<WaterfallData>,
+}
+
+/// Finds a rotational speed channel in RPM (preferring the same component as `preferred_comp`).
+fn find_rpm_channel(r: &CaseResult, preferred_comp: &str) -> Option<usize> {
+    let is_rpm = |ch: &omp::run::ChannelMeta| {
+        let u = ch.unit.trim().to_ascii_lowercase();
+        let n = ch.name.to_ascii_lowercase();
+        u == "rpm" || u == "rev/min" || (n.contains("rpm") && !u.contains("hz"))
+    };
+    r.channels
+        .iter()
+        .enumerate()
+        .find(|(_, ch)| ch.comp == preferred_comp && is_rpm(ch))
+        .or_else(|| r.channels.iter().enumerate().find(|(_, ch)| is_rpm(ch)))
+        .map(|(i, _)| i)
+}
+
+/// Returns a cached STFT waterfall for channel `ch_idx` of `r`, attaching RPM order rays when a
+/// rotational speed channel is present.
+fn cached_signal_waterfall(
+    ctx: &egui::Context,
+    r: &CaseResult,
+    cache_slot: &str,
+    case_idx: usize,
+    ch_idx: usize,
+    rpm_idx: Option<usize>,
+) -> Option<Arc<WaterfallData>> {
+    let ch = r.channels.get(ch_idx)?;
+    let n = r.sample_count();
+    if n < 64 {
+        return None;
+    }
+    let sk = r.store_key();
+    let key = viewkit::hash_with(|h| {
+        use std::hash::Hash;
+        cache_slot.hash(h);
+        case_idx.hash(h);
+        sk.store_id().hash(h);
+        sk.generation().hash(h);
+        ch_idx.hash(h);
+        rpm_idx.hash(h);
+        n.hash(h);
+        ch.comp.hash(h);
+        ch.name.hash(h);
+        ch.unit.hash(h);
+    });
+    let id = egui::Id::unique("omp_signal_wf_cache").with(cache_slot);
+    if let Some(hit) = ctx.data(|d| d.get_temp::<CachedWaterfall>(id))
+        && hit.key == key
+    {
+        return Some(hit.data);
+    }
+    let t = r.time_cow();
+    let y = r.channel_cow(ch_idx);
+    let rpm_cow = rpm_idx.map(|ri| r.channel_cow(ri));
+    let rpm_ref = rpm_cow.as_deref();
+    let z_label = format!("{} · {}", ch.comp, ch.name);
+    let wf = Arc::new(waterfall::from_signal_stft(&t, &y, &z_label, &ch.unit, rpm_ref, None)?);
+    ctx.data_mut(|d| d.insert_temp(id, CachedWaterfall { key, data: Arc::clone(&wf) }));
+    Some(wf)
+}
+
+/// Picks the most informative channel index for a single-case transient STFT waterfall.
+fn pick_waterfall_channel(r: &CaseResult, selected: &[(String, String)]) -> Option<usize> {
+    for (c, n) in selected {
+        if let Some(idx) = r.channels.iter().position(|ch| &ch.comp == c && &ch.name == n)
+            && r.channel_len(idx) >= 64
+        {
+            return Some(idx);
+        }
+    }
+    let mut best_non_zero: Option<usize> = None;
+    for (k, ch) in r.channels.iter().enumerate() {
+        if is_solver_diagnostic(&ch.comp) || ch.name.starts_with("quaternion") || r.channel_len(k) < 64 {
+            continue;
+        }
+        if let Some(cs) = r.channel_summary(k) {
+            if cs.finite_count > 1 && (cs.max - cs.min).abs() > 1e-12 * cs.max.abs().max(cs.min.abs()).max(1.0) {
+                return Some(k);
+            }
+            if cs.finite_count > 0 && !is_near_zero_range(cs.min, cs.max) && best_non_zero.is_none() {
+                best_non_zero = Some(k);
+            }
+        } else if best_non_zero.is_none() {
+            best_non_zero = Some(k);
+        }
+    }
+    best_non_zero
 }
 
 impl ResultsView {
@@ -106,11 +188,47 @@ impl ResultsView {
         let before = self.selected.clone();
         crate::app::robotics_viz::plot_preset_bar(ui, r0, &mut self.selected);
         self.record_selection(&before);
-        if self.selected.is_empty() && !self.user_cleared_selected {
+        let non_time_redirect = (r0.sample_count() < 2 || (r0.kind == StudyKind::Static && r0.sample_count() <= 2))
+            && (!r0.spectra.is_empty() || !r0.curves.is_empty() || crate::app::rf_view::has_data(r0));
+        if self.selected.is_empty() && !self.user_cleared_selected && !non_time_redirect {
             self.auto_select_channels(results);
         }
         if self.selected.is_empty() {
-            if viewkit::empty_state_cta(
+            if non_time_redirect {
+                let has_rf = crate::app::rf_view::has_data(r0);
+                let has_spec = !r0.spectra.is_empty();
+                let has_curves = !r0.curves.is_empty();
+                ui.centered_and_justified(|ui| {
+                    viewkit::viz_card(
+                        ui,
+                        "No multi-sample time channels selected",
+                        Some("This case stores frequency-domain or curve results instead of time waveforms"),
+                        |_| {},
+                        |ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Open one of the dedicated views below, or choose a channel explicitly from the tree on the left.",
+                                )
+                                .color(theme::ink_secondary(dark)),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if has_rf && ui.button("Open RF view").clicked() {
+                                    self.tab = RTab::Rf;
+                                }
+                                if has_spec && ui.button("Open Spectra").clicked() {
+                                    self.tab = RTab::Spectra;
+                                }
+                                if has_curves && ui.button("Open Curves").clicked() {
+                                    self.tab = RTab::Curves;
+                                }
+                            });
+                        },
+                    );
+                });
+            } else if viewkit::empty_state_cta(
                 ui,
                 views::PLOT,
                 "No quantities selected",
@@ -123,6 +241,7 @@ impl ResultsView {
             return;
         }
         let static_x = r0.kind == StudyKind::Static;
+        let has_trans_wf = r0.kind == StudyKind::Transient && r0.sample_count() >= 64;
         let allow_xy = !self.fft && !static_x;
         if !allow_xy {
             self.xy_mode = false;
@@ -174,7 +293,12 @@ impl ResultsView {
                                 .show_ui(ui, |ui| {
                                     for (c, n, u) in &all_x_ch {
                                         let sel = self.xy_x_chan.as_ref().is_some_and(|(sc, sn)| sc == c && sn == n);
-                                        let lbl = if u.is_empty() { format!("{c}: {n}") } else { format!("{c}: {n} [{u}]") };
+                                        let clean_n = crate::app::rf_view::strip_trailing_unit(n, u);
+                                        let lbl = if u.is_empty() || u == "-" {
+                                            format!("{c}: {clean_n}")
+                                        } else {
+                                            format!("{c}: {clean_n} [{u}]")
+                                        };
                                         if ui.selectable_label(sel, lbl).clicked() {
                                             self.xy_x_chan = Some((c.clone(), n.clone()));
                                         }
@@ -207,6 +331,20 @@ impl ResultsView {
                         ui.separator();
                         ui.checkbox(&mut self.arc_lambda_x, "X axis: load factor λ")
                             .on_hover_text("Arc-length (Riks) study: plot against load factor λ or path point");
+                    }
+                    if has_trans_wf {
+                        ui.separator();
+                        let mut wf_on = viewer_layout::is_visible(&ctx, "plots", "waterfall", false);
+                        if viewkit::toggle_chip(
+                            ui,
+                            &mut wf_on,
+                            "Waterfall",
+                            "Show an STFT time–frequency (or RPM–order) waterfall for the primary selected channel",
+                        )
+                        .changed()
+                        {
+                            viewer_layout::set_visible(&ctx, "plots", "waterfall", wf_on);
+                        }
                     }
                 });
             });
@@ -249,17 +387,37 @@ impl ResultsView {
             return;
         }
 
+        let show_charts = viewer_layout::is_visible(&ctx, "plots", "charts", true);
+        let show_wf = has_trans_wf && viewer_layout::is_visible(&ctx, "plots", "waterfall", false);
+        let show_ee = self.ee_on && !static_x && !self.fft && viewer_layout::is_visible(&ctx, "plots", "ee_table", true);
         let gap = 10.0_f32;
         let avail_w = ui.available_width();
-        let cols: usize = if groups.len() > 1 && avail_w >= 760.0 { 2 } else { 1 };
+        let cols: usize = viewer_layout::grid_columns(&ctx, "plots", groups.len(), avail_w, 760.0);
         let rows = groups.len().div_ceil(cols);
-        let h = ((ui.available_height() - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32) / rows.max(1) as f32)
+        let base_h = ((ui.available_height() - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32) / rows.max(1) as f32)
             .clamp(190.0, if cols == 2 { 380.0 } else { 480.0 });
+        let h = viewer_layout::scaled_height(&ctx, "plots", "charts", base_h, 150.0, 760.0);
         let reset = std::mem::take(&mut self.reset_plots);
         let ncases = results.iter().enumerate().filter(|(i, _)| self.case_on[*i]).count();
         let cursor = self.cursor_time(results);
         let arc_x = static_x && self.arc_lambda_x && arc_load_factor(r0).is_some();
 
+        let static_is_time_series = static_x && {
+            let t = r0.time_cow();
+            let non_unit_time = t.len() > 2 && {
+                let first = t.first().copied().unwrap_or(0.0);
+                let last = t.last().copied().unwrap_or(0.0);
+                first.is_finite()
+                    && last.is_finite()
+                    && (last - first) > 1.0
+                    && !((first - 0.0).abs() < 1e-9 && (last - 1.0).abs() < 1e-9)
+            };
+            let has_time_curve = r0.curves.iter().any(|cv| {
+                cv.x_unit.trim().eq_ignore_ascii_case("s")
+                    || cv.x_name.trim().eq_ignore_ascii_case("time")
+            });
+            non_unit_time || has_time_curve
+        };
         let (xn, xnative, xname): (String, String, String) = if self.xy_mode {
             if let Some((xc, xn_ch)) = &self.xy_x_chan {
                 let xu = all_x_ch.iter().find(|x| &x.0 == xc && &x.1 == xn_ch).map(|x| x.2.clone()).unwrap_or_default();
@@ -271,6 +429,8 @@ impl ResultsView {
             ("λ".into(), String::new(), "load factor λ".into())
         } else if static_x && arc_load_factor(r0).is_some() {
             ("point".into(), String::new(), "path point (converged point of the arc-length path)".into())
+        } else if static_is_time_series {
+            ("t".into(), "s".into(), "time".into())
         } else if static_x {
             ("step".into(), String::new(), "load step (0 = initial, 1 = equilibrium)".into())
         } else if self.fft {
@@ -520,7 +680,7 @@ impl ResultsView {
                         } else {
                             let names: Vec<&str> = prepared.iter().take(2).map(|p| p.0.as_str()).collect();
                             if prepared.len() > 2 {
-                                format!("{} +{}", names.join(", "), prepared.len() - 2)
+                                format!("{} (+{} more)", names.join(", "), prepared.len() - 2)
                             } else {
                                 names.join(", ")
                             }
@@ -739,34 +899,79 @@ impl ResultsView {
                 }
             };
 
-            for row_start in (0..groups.len()).step_by(cols) {
-                if cols == 2 {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for col in 0..cols {
-                            let gi = row_start + col;
-                            if gi >= groups.len() {
-                                break;
+            if !show_charts && !show_wf && !show_ee {
+                ui.add_space(6.0);
+                ui.label(RichText::new("All panels are hidden — use Layout ▾ to restore.").small().weak());
+                return;
+            }
+
+            if show_charts {
+                for row_start in (0..groups.len()).step_by(cols) {
+                    if cols == 2 {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for col in 0..cols {
+                                let gi = row_start + col;
+                                if gi >= groups.len() {
+                                    break;
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(col_w);
+                                        ui.set_max_width(col_w);
+                                        draw_card(ui, gi, &groups[gi]);
+                                    },
+                                );
                             }
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_min_width(col_w);
-                                    ui.set_max_width(col_w);
-                                    draw_card(ui, gi, &groups[gi]);
-                                },
-                            );
-                        }
-                    });
-                } else {
-                    draw_card(ui, row_start, &groups[row_start]);
+                        });
+                    } else {
+                        draw_card(ui, row_start, &groups[row_start]);
+                    }
+                    ui.add_space(gap);
                 }
+                viewer_layout::resize_height_handle(ui, "plots", "charts", h, base_h, 150.0, 760.0);
                 ui.add_space(gap);
             }
 
+            if show_wf {
+                let wf_case = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| self.case_on[*ci])
+                    .find(|(_, r)| r.kind == StudyKind::Transient && r.sample_count() >= 64);
+                if let Some((ci, r_wf)) = wf_case
+                    && let Some(ch_idx) = pick_waterfall_channel(r_wf, &selected_list)
+                {
+                    let ch = &r_wf.channels[ch_idx];
+                    let rpm_idx = find_rpm_channel(r_wf, &ch.comp);
+                    let wf_h = viewer_layout::scaled_height(&ctx, "plots", "waterfall", 260.0, 160.0, 620.0);
+                    let sub = format!("{} · {}{}", ch.comp, ch.name, if rpm_idx.is_some() { " (RPM orders)" } else { "" });
+                    viewkit::viz_card(
+                        ui,
+                        "STFT waterfall",
+                        Some(&sub),
+                        |ui| {
+                            if !ch.unit.is_empty() {
+                                ui.label(RichText::new(&ch.unit).monospace().size(11.0).color(theme::ink_muted(dark)));
+                            }
+                        },
+                        |ui| {
+                            if let Some(wf_data) = cached_signal_waterfall(&ctx, r_wf, "plots", ci, ch_idx, rpm_idx) {
+                                waterfall::show_waterfall(ui, ("plots_wf", ci, ch_idx), &wf_data, wf_h, WaterfallStyle::Ridge3d);
+                            } else {
+                                ui.label(RichText::new("Not enough uniform samples for STFT waterfall.").small().weak());
+                            }
+                        },
+                    );
+                    viewer_layout::resize_height_handle(ui, "plots", "waterfall", wf_h, 260.0, 160.0, 620.0);
+                    ui.add_space(gap);
+                }
+            }
+
             // Dual A/B cursor readout card
-            if cursors_on && let (Some(xa), Some(xb)) = (self.cursor_a, self.cursor_b) {
+            if show_charts && cursors_on && let (Some(xa), Some(xb)) = (self.cursor_a, self.cursor_b) {
                 let dx = xb - xa;
                 let x_unit_str = if ord.on_axis() { "" } else { xs.shown.as_str() };
                 let delta_sub = if dx.abs() > 1e-15 && x_unit_str == "s" {
@@ -892,7 +1097,7 @@ impl ResultsView {
                 ui.add_space(gap);
             }
 
-            if self.ee_on && !static_x && !self.fft {
+            if show_ee {
                 let mut rows = vec![];
                 for (n, (c, name)) in selected_list.iter().enumerate() {
                     for (ci, r) in results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]) {
@@ -921,15 +1126,17 @@ impl ResultsView {
                         });
                     }
                 }
+                let ee_h = viewer_layout::scaled_height(&ctx, "plots", "ee_table", 300.0, 140.0, 620.0);
                 viewkit::viz_card(
                     ui,
                     "Periodic readouts",
                     Some("Mean, RMS, ripple, fundamental, and THD"),
                     |_| {},
                     |ui| {
-                        viewkit::ee_table(ui, "plots_ee", &rows, 300.0);
+                        viewkit::ee_table(ui, "plots_ee", &rows, ee_h);
                     },
                 );
+                viewer_layout::resize_height_handle(ui, "plots", "ee_table", ee_h, 300.0, 140.0, 620.0);
             }
         });
     }
@@ -1837,6 +2044,10 @@ impl ResultsView {
             viewkit::in_3d_row(ui, &[("Harmonic response", "displacement")]);
             ui.add_space(6.0);
         }
+        let ctx = ui.ctx().clone();
+        let show_campbell = viewer_layout::is_visible(&ctx, "spectra", "campbell", true);
+        let show_spectra = viewer_layout::is_visible(&ctx, "spectra", "spectra", true);
+        let show_waterfall = viewer_layout::is_visible(&ctx, "spectra", "waterfall", true);
         // Campbell RPM–Order / Gear Whine section when gear_nvh or order curves are present
         let campbell_curves: Vec<(&str, &omp::run::Curve)> = results
             .iter()
@@ -1855,14 +2066,15 @@ impl ResultsView {
                     || (x.contains("rpm") && (name.contains("hz") || name.contains("db") || name.contains("gmf")))
             })
             .collect();
-        if !campbell_curves.is_empty() {
+        if !campbell_curves.is_empty() && show_campbell {
+            let camp_h = viewer_layout::scaled_height(&ctx, "spectra", "campbell", 240.0, 140.0, 560.0);
             viewkit::chart_card(
                 ui,
                 "Campbell RPM–Order / Gear Whine",
                 Some("order & whine response curves"),
                 |_| {},
                 |ui| {
-                    let resp = viewkit::with_legend(ui, viewkit::plot("campbell_rpm_order").height(240.0)).show(
+                    let resp = viewkit::with_legend(ui, viewkit::plot("campbell_rpm_order").height(camp_h)).show(
                         ui,
                         |pu| {
                             let mut hv = Hover::begin(pu, None);
@@ -1885,6 +2097,7 @@ impl ResultsView {
                     resp.inner.paint(ui, &resp.transform, "RPM", "rpm");
                 },
             );
+            viewer_layout::resize_height_handle(ui, "spectra", "campbell", camp_h, 240.0, 140.0, 560.0);
             ui.add_space(10.0);
         }
         if has_pairs && self.spec_mode != SpecMode::Amplitude {
@@ -1901,9 +2114,23 @@ impl ResultsView {
             );
             return;
         }
+        let active_ci = self.anim_case.min(results.len().saturating_sub(1));
+        let has_trans_wf = results
+            .get(active_ci)
+            .is_some_and(|r| r.kind == StudyKind::Transient && r.sample_count() >= 64);
         let on = |s: &omp::wbm_link::Spectrum| self.spec_sel.contains(&(s.comp.clone(), s.name.clone()));
-        if !results.iter().enumerate().filter(|(ci, _)| self.case_on[*ci]).flat_map(|(_, r)| r.spectra.iter()).any(on) {
-            viewkit::empty_state(ui, views::SPECTRUM, "No spectra selected", "Select spectra in the tree on the left.");
+        let any_spec_selected = results
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| self.case_on[*ci])
+            .flat_map(|(_, r)| r.spectra.iter())
+            .any(on);
+        if !any_spec_selected && !(has_trans_wf && show_waterfall) {
+            if !show_spectra && !show_waterfall {
+                ui.label(RichText::new("All panels are hidden — use Layout ▾ to restore.").small().weak());
+            } else {
+                viewkit::empty_state(ui, views::SPECTRUM, "No spectra selected", "Select spectra in the tree on the left.");
+            }
             return;
         }
         let mut units: Vec<String> = vec![];
@@ -1918,15 +2145,15 @@ impl ResultsView {
             }
         }
         let gap = 10.0_f32;
-        let has_waterfall = ncases >= 2 && !units.is_empty();
+        let has_waterfall = (ncases >= 2 && !units.is_empty()) || has_trans_wf;
         let avail_w = ui.available_width();
-        let cols: usize = if units.len() > 1 && avail_w >= 760.0 { 2 } else { 1 };
+        let cols: usize = viewer_layout::grid_columns(&ctx, "spectra", units.len(), avail_w, 760.0);
         let rows = units.len().div_ceil(cols);
-        let wf_reserve = if has_waterfall { 240.0 } else { 0.0 };
-        let h = ((ui.available_height() - wf_reserve - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32)
+        let wf_reserve = if has_waterfall && show_waterfall { 240.0 } else { 0.0 };
+        let base_h = ((ui.available_height() - wf_reserve - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32)
             / rows.max(1) as f32)
             .clamp(190.0, 380.0);
-        let ctx = ui.ctx().clone();
+        let h = viewer_layout::scaled_height(&ctx, "spectra", "spectra", base_h, 150.0, 640.0);
         let ord = Orders::get(&ctx);
         let xs = ord.x_sel(&UnitSel::get(&ctx, "Hz"));
 
@@ -2003,7 +2230,7 @@ impl ResultsView {
                 } else {
                     let names: Vec<String> = seen.iter().take(2).map(|(c, n)| format!("{c} · {n}")).collect();
                     if seen.len() > 2 {
-                        format!("{} +{}", names.join(", "), seen.len() - 2)
+                        format!("{} (+{} more)", names.join(", "), seen.len() - 2)
                     } else if !names.is_empty() {
                         names.join(", ")
                     } else {
@@ -2106,35 +2333,42 @@ impl ResultsView {
                 }
             };
 
-            for row_start in (0..units.len()).step_by(cols) {
-                if cols == 2 {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for col in 0..cols {
-                            let idx = row_start + col;
-                            if idx >= units.len() {
-                                break;
+            if show_spectra && !units.is_empty() {
+                for row_start in (0..units.len()).step_by(cols) {
+                    if cols == 2 {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for col in 0..cols {
+                                let idx = row_start + col;
+                                if idx >= units.len() {
+                                    break;
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(col_w);
+                                        ui.set_max_width(col_w);
+                                        draw_spec_card(ui, idx, &units[idx]);
+                                    },
+                                );
                             }
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(col_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_min_width(col_w);
-                                    ui.set_max_width(col_w);
-                                    draw_spec_card(ui, idx, &units[idx]);
-                                },
-                            );
-                        }
-                    });
-                } else {
-                    draw_spec_card(ui, row_start, &units[row_start]);
+                        });
+                    } else {
+                        draw_spec_card(ui, row_start, &units[row_start]);
+                    }
+                    ui.add_space(gap);
                 }
+                viewer_layout::resize_height_handle(ui, "spectra", "spectra", h, base_h, 150.0, 640.0);
                 ui.add_space(gap);
             }
 
-            // Multi-case order / waterfall map card for the primary selected spectrum
-            if has_waterfall {
-                self.spectra_waterfall_card(ui, results, &units[0], amp_scale, &xs, &ord);
+            // Multi-case spectra waterfall or single-case transient STFT / order waterfall
+            if has_waterfall && show_waterfall {
+                self.spectra_waterfall_card(ui, results, units.first().map(String::as_str), amp_scale, &xs, &ord);
+            } else if !show_spectra && !( !campbell_curves.is_empty() && show_campbell ) {
+                ui.add_space(6.0);
+                ui.label(RichText::new("All panels are hidden — use Layout ▾ to restore.").small().weak());
             }
         });
         if any_spec_reset {
@@ -2142,294 +2376,186 @@ impl ResultsView {
         }
     }
 
-    /// Multi-case frequency waterfall / order map card for the primary selected spectrum across enabled cases.
+    /// Multi-case spectra waterfall or single-case transient STFT / order waterfall card.
     fn spectra_waterfall_card(
         &self,
         ui: &mut egui::Ui,
         results: &[CaseResult],
-        unit: &str,
+        unit_opt: Option<&str>,
         amp_scale: SpecAmpScale,
         xs: &UnitSel,
         ord: &Orders,
     ) {
         let dark = ui.visuals().dark_mode;
         let ctx = ui.ctx().clone();
-        let ys = UnitSel::get(&ctx, unit);
-        let is_already_db = unit.eq_ignore_ascii_case("db") || unit.eq_ignore_ascii_case("dba");
-        let use_db = amp_scale == SpecAmpScale::Db && !is_already_db;
-        let z_unit = if amp_scale == SpecAmpScale::Db { "dB".to_string() } else { ys.shown.clone() };
+        let wf_h = viewer_layout::scaled_height(&ctx, "spectra", "waterfall", 280.0, 160.0, 640.0);
 
-        // Pick the first selected spectrum matching `unit` that appears across >= 2 enabled cases
-        let Some(target) = self.spec_sel.iter().find(|(c, n)| {
-            results
-                .iter()
-                .enumerate()
-                .filter(|(ci, _)| self.case_on[*ci])
-                .filter(|(_, r)| r.spectra.iter().any(|s| &s.comp == c && &s.name == n && s.unit == unit && s.freq.len() >= 2))
-                .count()
-                >= 2
-        }) else {
-            return;
-        };
+        // Try multi-case spectra waterfall first when a selected spectrum spans >= 2 enabled cases
+        if let Some(unit) = unit_opt {
+            let ys = UnitSel::get(&ctx, unit);
+            let is_already_db = unit.eq_ignore_ascii_case("db") || unit.eq_ignore_ascii_case("dba");
+            let use_db = amp_scale == SpecAmpScale::Db && !is_already_db;
+            let z_unit = if amp_scale == SpecAmpScale::Db { "dB".to_string() } else { ys.shown.clone() };
 
-        let mut rows_src: Vec<(&str, &omp::wbm_link::Spectrum)> = vec![];
-        for (ci, r) in results.iter().enumerate() {
-            if !self.case_on[ci] {
-                continue;
-            }
-            if let Some(sp) = r.spectra.iter().find(|s| s.comp == target.0 && s.name == target.1 && s.unit == unit && s.freq.len() >= 2) {
-                rows_src.push((r.case_name.as_str(), sp));
-            }
-        }
-        if rows_src.len() < 2 {
-            return;
-        }
+            let target_opt = self.spec_sel.iter().find(|(c, n)| {
+                results
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| self.case_on[*ci])
+                    .filter(|(_, r)| {
+                        r.spectra.iter().any(|s| &s.comp == c && &s.name == n && s.unit == unit && s.freq.len() >= 2)
+                    })
+                    .count()
+                    >= 2
+            });
 
-        let cache_key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            target.hash(&mut h);
-            unit.hash(&mut h);
-            use_db.hash(&mut h);
-            xs.shown.hash(&mut h);
-            ys.shown.hash(&mut h);
-            ord.on_axis().hash(&mut h);
-            if ord.on_axis() {
-                ord.f0.to_bits().hash(&mut h);
-            }
-            for (cname, sp) in &rows_src {
-                cname.hash(&mut h);
-                sp.freq.len().hash(&mut h);
-                sp.data.len().hash(&mut h);
-                if let Some(&v) = sp.data.first() {
-                    v.to_bits().hash(&mut h);
-                }
-                if let Some(&v) = sp.data.last() {
-                    v.to_bits().hash(&mut h);
-                }
-            }
-            h.finish()
-        };
-
-        let wf_id = egui::Id::unique("res_spec_waterfall_cache");
-        let cached = ui.ctx().data_mut(|d| d.get_temp::<WaterfallCache>(wf_id));
-        let wf = if let Some(hit) = cached.filter(|c| c.key == cache_key) {
-            hit
-        } else {
-            let mut f_lo = f64::INFINITY;
-            let mut f_hi = f64::NEG_INFINITY;
-            for (_, sp) in &rows_src {
-                for &f in &sp.freq {
-                    if f.is_finite() {
-                        let xv = xs.v(f);
-                        if xv.is_finite() {
-                            f_lo = f_lo.min(xv);
-                            f_hi = f_hi.max(xv);
-                        }
+            if let Some(target) = target_opt {
+                let mut rows_src: Vec<(&str, &omp::wbm_link::Spectrum)> = vec![];
+                for (ci, r) in results.iter().enumerate() {
+                    if !self.case_on[ci] {
+                        continue;
+                    }
+                    if let Some(sp) = r
+                        .spectra
+                        .iter()
+                        .find(|s| s.comp == target.0 && s.name == target.1 && s.unit == unit && s.freq.len() >= 2)
+                    {
+                        rows_src.push((r.case_name.as_str(), sp));
                     }
                 }
-            }
-            if !f_lo.is_finite() || !f_hi.is_finite() || f_hi <= f_lo {
-                return;
-            }
-            let nx = 160usize;
-            let ny = rows_src.len();
-            let mut grid = vec![f64::NAN; nx * ny];
-            let mut z_lo = f64::INFINITY;
-            let mut z_hi = f64::NEG_INFINITY;
-            for (iy, (_, sp)) in rows_src.iter().enumerate() {
-                let n = sp.freq.len().min(sp.data.len());
-                if n < 2 {
-                    continue;
-                }
-                for ix in 0..nx {
-                    let fq = f_lo + (f_hi - f_lo) * (ix as f64 / (nx - 1).max(1) as f64);
-                    // Linear interpolate in displayed X
-                    let raw_f = if xs.a.abs() > 1e-30 { (fq - xs.b) / xs.a } else { fq };
-                    let k = sp.freq[..n].partition_point(|&f| f < raw_f);
-                    let raw_y = if k == 0 {
-                        sp.data[0]
-                    } else if k >= n {
-                        sp.data[n - 1]
+                if rows_src.len() >= 2 {
+                    let cache_key = viewkit::hash_with(|h| {
+                        use std::hash::Hash;
+                        target.hash(h);
+                        unit.hash(h);
+                        use_db.hash(h);
+                        xs.shown.hash(h);
+                        ys.shown.hash(h);
+                        ord.on_axis().hash(h);
+                        if ord.on_axis() {
+                            ord.f0.to_bits().hash(h);
+                        }
+                        for (cname, sp) in &rows_src {
+                            cname.hash(h);
+                            sp.freq.len().hash(h);
+                            sp.data.len().hash(h);
+                            if let Some(&v) = sp.data.first() {
+                                v.to_bits().hash(h);
+                            }
+                            if let Some(&v) = sp.data.last() {
+                                v.to_bits().hash(h);
+                            }
+                        }
+                    });
+                    let wf_id = egui::Id::unique("res_spec_waterfall_cache_v2");
+                    let wf_data = if let Some(hit) =
+                        ctx.data(|d| d.get_temp::<CachedWaterfall>(wf_id)).filter(|c| c.key == cache_key)
+                    {
+                        Some(hit.data)
                     } else {
-                        let span = sp.freq[k] - sp.freq[k - 1];
-                        let t = if span.abs() > 1e-30 { ((raw_f - sp.freq[k - 1]) / span).clamp(0.0, 1.0) } else { 0.0 };
-                        sp.data[k - 1] + t * (sp.data[k] - sp.data[k - 1])
-                    };
-                    if raw_y.is_finite() {
-                        let yv = ys.v(raw_y);
-                        let zv = if use_db { 20.0 * yv.abs().max(1e-20).log10() } else { yv };
-                        if zv.is_finite() {
-                            grid[iy * nx + ix] = zv;
-                            z_lo = z_lo.min(zv);
-                            z_hi = z_hi.max(zv);
+                        let x_lbl = if ord.on_axis() { "Order" } else { "Frequency" };
+                        let x_u = if ord.on_axis() { "" } else { xs.shown.as_str() };
+                        let title = format!("{} · {}", target.0, target.1);
+                        let slices: Vec<(String, f64, Vec<[f64; 2]>)> = rows_src
+                            .iter()
+                            .enumerate()
+                            .map(|(iy, (cname, sp))| {
+                                let pts: Vec<[f64; 2]> = sp
+                                    .freq
+                                    .iter()
+                                    .zip(&sp.data)
+                                    .filter_map(|(&f, &y)| {
+                                        if !f.is_finite() || !y.is_finite() {
+                                            return None;
+                                        }
+                                        let xv = xs.v(f);
+                                        let yv = ys.v(y);
+                                        let zv = if use_db { 20.0 * yv.abs().max(1e-20).log10() } else { yv };
+                                        (xv.is_finite() && zv.is_finite()).then_some([xv, zv])
+                                    })
+                                    .collect();
+                                ((*cname).to_string(), iy as f64, pts)
+                            })
+                            .collect();
+                        let built = waterfall::from_slice_series(
+                            &title,
+                            x_lbl,
+                            x_u,
+                            "Case",
+                            "",
+                            &target.1,
+                            &z_unit,
+                            &slices,
+                            use_db || is_already_db,
+                        )
+                        .map(Arc::new);
+                        if let Some(ref wf) = built {
+                            ctx.data_mut(|d| d.insert_temp(wf_id, CachedWaterfall { key: cache_key, data: Arc::clone(wf) }));
                         }
+                        built
+                    };
+                    if let Some(wf) = wf_data {
+                        let sub = format!("{} · {} across {} cases", target.0, target.1, rows_src.len());
+                        viewkit::viz_card(
+                            ui,
+                            "Spectra waterfall",
+                            Some(&sub),
+                            |ui| {
+                                if !z_unit.is_empty() {
+                                    ui.label(RichText::new(&z_unit).monospace().size(11.0).color(theme::ink_muted(dark)));
+                                }
+                            },
+                            |ui| {
+                                waterfall::show_waterfall(
+                                    ui,
+                                    ("spec_wf_multi", target.0.as_str(), target.1.as_str()),
+                                    &wf,
+                                    wf_h,
+                                    WaterfallStyle::Ridge3d,
+                                );
+                            },
+                        );
+                        viewer_layout::resize_height_handle(ui, "spectra", "waterfall", wf_h, 280.0, 160.0, 640.0);
+                        return;
                     }
                 }
             }
-            if !z_lo.is_finite() || !z_hi.is_finite() {
-                return;
-            }
-            let span = (z_hi - z_lo).max(1e-18);
-            let mut rgba = vec![0u8; nx * ny * 4];
-            for row in 0..ny {
-                let iy = (ny - 1) - row;
-                for ix in 0..nx {
-                    let v = grid[iy * nx + ix];
-                    let t = if v.is_finite() { ((v - z_lo) / span).clamp(0.0, 1.0) } else { 0.0 };
-                    let rgb = omp::colormap::eval_rgb(omp::colormap::Colormap::Viridis, t);
-                    let off = (row * nx + ix) * 4;
-                    rgba[off] = rgb[0];
-                    rgba[off + 1] = rgb[1];
-                    rgba[off + 2] = rgb[2];
-                    rgba[off + 3] = 255;
-                }
-            }
-            let img = egui::ColorImage::from_rgba_unmultiplied([nx, ny], &rgba);
-            let tex = ctx.load_texture("omp_spec_waterfall", img, egui::TextureOptions::LINEAR);
-            let built = WaterfallCache {
-                key: cache_key,
-                tex,
-                f_lo,
-                f_hi,
-                z_lo,
-                z_hi,
-                z_unit: z_unit.clone(),
-                case_names: rows_src.iter().map(|(n, _)| (*n).to_string()).collect(),
-                grid,
-                nx,
-                ny,
-            };
-            ui.ctx().data_mut(|d| d.insert_temp(wf_id, built.clone()));
-            built
-        };
+        }
 
-        let sub = format!("{} · {} across {} cases", target.0, target.1, wf.ny);
+        // Fallback: single-case transient STFT / RPM-order waterfall
+        let active_ci = self.anim_case.min(results.len().saturating_sub(1));
+        let Some(r) = results.get(active_ci) else { return };
+        if r.kind != StudyKind::Transient || r.sample_count() < 64 {
+            return;
+        }
+        let sel_vec: Vec<(String, String)> = self.selected.iter().cloned().collect();
+        let Some(ch_idx) = pick_waterfall_channel(r, &sel_vec) else { return };
+        let ch = &r.channels[ch_idx];
+        let rpm_idx = find_rpm_channel(r, &ch.comp);
+        let sub = format!(
+            "{} · {}{}",
+            ch.comp,
+            ch.name,
+            if rpm_idx.is_some() { " (RPM orders)" } else { "" }
+        );
         viewkit::viz_card(
             ui,
-            "Order / waterfall map",
+            "Transient STFT / order waterfall",
             Some(&sub),
             |ui| {
-                if !wf.z_unit.is_empty() {
-                    ui.label(RichText::new(&wf.z_unit).monospace().size(11.0).color(theme::ink_muted(dark)));
+                if !ch.unit.is_empty() {
+                    ui.label(RichText::new(&ch.unit).monospace().size(11.0).color(theme::ink_muted(dark)));
                 }
             },
             |ui| {
-                let (bg, tc, wall) = viewkit::theme(dark);
-                let w = ui.available_width().max(240.0);
-                let h = 210.0_f32;
-                let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
-                let painter = ui.painter_at(outer);
-                painter.rect_filled(outer, CornerRadius::same(theme::r_sm()), bg);
-
-                let left_m = 92.0_f32;
-                let right_m = 74.0_f32;
-                let top_m = 10.0_f32;
-                let bot_m = 32.0_f32;
-                let plot_rect = Rect::from_min_max(
-                    Pos2::new(outer.left() + left_m, outer.top() + top_m),
-                    Pos2::new((outer.right() - right_m).max(outer.left() + left_m + 40.0), (outer.bottom() - bot_m).max(outer.top() + top_m + 30.0)),
-                );
-                painter.image(
-                    wf.tex.id(),
-                    plot_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                painter.rect_stroke(plot_rect, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
-
-                let tick_font = FontId::proportional(theme::FONT_MIN);
-                // X axis ticks (frequency / order)
-                for i in 0..=4 {
-                    let frac = i as f32 / 4.0;
-                    let sx = plot_rect.left() + frac * plot_rect.width();
-                    let fv = wf.f_lo + frac as f64 * (wf.f_hi - wf.f_lo);
-                    painter.line_segment(
-                        [Pos2::new(sx, plot_rect.bottom()), Pos2::new(sx, plot_rect.bottom() + 4.0)],
-                        Stroke::new(1.0, wall),
-                    );
-                    painter.text(
-                        Pos2::new(sx, plot_rect.bottom() + 6.0),
-                        Align2::CENTER_TOP,
-                        viewkit::fmt2(fv),
-                        tick_font.clone(),
-                        tc,
-                    );
-                }
-                let x_title = if ord.on_axis() {
-                    "Order".to_string()
-                } else if xs.shown.is_empty() {
-                    "Frequency".to_string()
+                if let Some(wf) = cached_signal_waterfall(&ctx, r, "spectra", active_ci, ch_idx, rpm_idx) {
+                    waterfall::show_waterfall(ui, ("spec_wf_trans", active_ci, ch_idx), &wf, wf_h, WaterfallStyle::Ridge3d);
                 } else {
-                    format!("Frequency [{}]", xs.shown)
-                };
-                painter.text(
-                    Pos2::new(plot_rect.center().x, outer.bottom() - 2.0),
-                    Align2::CENTER_BOTTOM,
-                    x_title,
-                    tick_font.clone(),
-                    theme::ink_muted(dark),
-                );
-
-                // Y axis case labels
-                let row_h = plot_rect.height() / wf.ny.max(1) as f32;
-                let step = (wf.ny / 8).max(1);
-                for (iy, cname) in wf.case_names.iter().enumerate() {
-                    if iy % step != 0 && iy + 1 != wf.ny {
-                        continue;
-                    }
-                    let sy = plot_rect.bottom() - (iy as f32 + 0.5) * row_h;
-                    let mut job = egui::text::LayoutJob::simple_singleline(cname.clone(), tick_font.clone(), tc);
-                    job.wrap = egui::text::TextWrapping::truncate_at_width((left_m - 12.0).max(24.0));
-                    let g = painter.layout_job(job);
-                    painter.galley(Pos2::new(plot_rect.left() - 8.0 - g.size().x, sy - g.size().y * 0.5), g, tc);
-                }
-
-                // Vertical colorbar on right
-                let bar = Rect::from_min_max(
-                    Pos2::new(plot_rect.right() + 12.0, plot_rect.top()),
-                    Pos2::new(plot_rect.right() + 24.0, plot_rect.bottom()),
-                );
-                let segs = 32usize;
-                for i in 0..segs {
-                    let t0 = i as f32 / segs as f32;
-                    let t1 = (i + 1) as f32 / segs as f32;
-                    let y1 = bar.bottom() - t0 * bar.height();
-                    let y0 = bar.bottom() - t1 * bar.height();
-                    let rgb = omp::colormap::eval_rgb(omp::colormap::Colormap::Viridis, (0.5 * (t0 + t1)) as f64);
-                    painter.rect_filled(
-                        Rect::from_min_max(Pos2::new(bar.left(), y0), Pos2::new(bar.right(), y1)),
-                        0.0,
-                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                    );
-                }
-                painter.rect_stroke(bar, 0.0, Stroke::new(1.0, wall), StrokeKind::Outside);
-                painter.text(Pos2::new(bar.right() + 5.0, bar.top()), Align2::LEFT_TOP, viewkit::fmt2(wf.z_hi), tick_font.clone(), tc);
-                painter.text(Pos2::new(bar.right() + 5.0, bar.bottom()), Align2::LEFT_BOTTOM, viewkit::fmt2(wf.z_lo), tick_font, tc);
-
-                // Hover tooltip
-                if let Some(hp) = resp.hover_pos().filter(|p| plot_rect.contains(*p)) {
-                    let u = ((hp.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0);
-                    let v = ((plot_rect.bottom() - hp.y) / plot_rect.height()).clamp(0.0, 0.9999);
-                    let ix = ((u * (wf.nx - 1) as f32).round() as usize).min(wf.nx - 1);
-                    let iy = ((v * wf.ny as f32).floor() as usize).min(wf.ny - 1);
-                    let fv = wf.f_lo + u as f64 * (wf.f_hi - wf.f_lo);
-                    let zv = wf.grid[iy * wf.nx + ix];
-                    let f_str = if ord.on_axis() {
-                        format!("Order {}", viewkit::fmt2(fv))
-                    } else {
-                        viewkit::fmt_unit(fv, &xs.shown)
-                    };
-                    let tip_txt = format!(
-                        "{}\n{}\n{}",
-                        wf.case_names[iy],
-                        f_str,
-                        viewkit::fmt_unit(zv, &wf.z_unit),
-                    );
-                    viewkit::tip(&painter, outer, hp, &tip_txt, dark);
+                    ui.label(RichText::new("Not enough uniform samples for STFT waterfall.").small().weak());
                 }
             },
         );
+        viewer_layout::resize_height_handle(ui, "spectra", "waterfall", wf_h, 280.0, 160.0, 640.0);
     }
 
     /// Bode / Nyquist plots of the selected spectra that come as amplitude + phase pairs.

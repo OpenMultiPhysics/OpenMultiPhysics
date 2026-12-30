@@ -25,8 +25,8 @@ fn open_id() -> egui::Id {
     egui::Id::unique("omp_materials_editor_open")
 }
 
-fn state_id(project: &Project) -> egui::Id {
-    egui::Id::unique(("omp_materials_editor_state", viewkit::project_shape_hash(project)))
+fn state_id(doc_id: u64) -> egui::Id {
+    egui::Id::unique(("omp_materials_editor_state", doc_id))
 }
 
 fn req_id() -> egui::Id {
@@ -76,6 +76,15 @@ pub fn request_open(ctx: &egui::Context, select: Option<&str>) {
         }
     });
     set_open(ctx, true);
+}
+
+/// Queues selecting a material by id or name the next time the Materials editor renders,
+/// without opening a detached native window (safe when opening the modal sheet).
+pub fn request_open_material(ctx: &egui::Context, id_or_name: &str) {
+    ctx.data_mut(|d| {
+        let r = d.get_temp_mut_or_default::<Req>(req_id());
+        r.select = Some(id_or_name.to_string());
+    });
 }
 
 /// Creates a new user material in the model, selects it and opens the editor.
@@ -271,8 +280,8 @@ fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut MatUi) ->
 
 /// Renders the Materials editor body inline (for modal sheets or embedded containers) and handles
 /// queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` changed.
-pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
-    let sid = state_id(project);
+pub fn show_contents(ui: &mut egui::Ui, doc_id: u64, project: &mut Project) -> bool {
+    let sid = state_id(doc_id);
     let mut st = ui.ctx().data_mut(|d| d.remove_temp::<MatUi>(sid)).unwrap_or_default();
     let mut changed = apply_requests(ui.ctx(), project, &mut st);
     changed |= window_body(ui, &mut st, project);
@@ -282,14 +291,14 @@ pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
 
 /// Draws the Materials editor window and handles requests made through [`request_open`] / [`request_new`].
 /// True when the project changed.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+pub fn show(ctx: &egui::Context, doc_id: u64, project: &mut Project) -> bool {
     let mut open = is_open(ctx);
     if !open {
         return false;
     }
     let mut changed = false;
     detach::native_window(ctx, "materials_editor", "Materials editor", [1000.0, 700.0], &mut open, |ui| {
-        changed |= show_contents(ui, project);
+        changed |= show_contents(ui, doc_id, project);
     });
     if open != is_open(ctx) {
         ctx.data_mut(|d| d.insert_temp(open_id(), open));
@@ -1115,9 +1124,16 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
                     "Remove this material from the model (components keep the values they were given)",
                 );
             });
+            let other_names: Vec<String> = project
+                .materials
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != i)
+                .map(|(_, om)| om.name.trim().to_lowercase())
+                .collect();
             let tables = &project.tables;
             let m = &mut project.materials[i];
-            changed |= material_form(ui, st, m, tables, true);
+            changed |= material_form(ui, st, m, tables, true, &other_names);
             if exp
                 && let Some(path) = save_json(format!("{}.json", project.materials[i].id))
             {
@@ -1160,7 +1176,7 @@ fn detail(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> bool {
                 let mut tmp = base.clone();
                 {
                     let tabs = tables_for(base, &project.tables);
-                    material_form(ui, st, &mut tmp, &tabs, false);
+                    material_form(ui, st, &mut tmp, &tabs, false, &[]);
                 }
                 if exp && let Some(path) = save_json(format!("{}.json", base.id)) {
                     let text = materials::export_library_json(std::slice::from_ref(base), &entry.tables, false);
@@ -1226,15 +1242,40 @@ fn material_form(
     m: &mut MaterialDef,
     tables: &[materials::TableAsset],
     editable: bool,
+    other_names_lc: &[String],
 ) -> bool {
     let mut changed = false;
     let state = MaterialState::at_temp_k(st.temp_k);
     ui.add_enabled_ui(editable, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("Name");
-            changed |= ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(220.0)).changed();
+            let prev_name = m.name.clone();
+            let resp = ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(220.0));
+            if resp.changed() {
+                let trimmed_lc = m.name.trim().to_lowercase();
+                if trimmed_lc.is_empty() {
+                    st.status = Some((viewkit::Severity::Warn, "Material name cannot be empty".into()));
+                } else if other_names_lc.iter().any(|n| n == &trimmed_lc) {
+                    st.status = Some((
+                        viewkit::Severity::Warn,
+                        format!("Another material is already named '{}'", m.name.trim()),
+                    ));
+                } else if prev_name != m.name {
+                    st.status = None;
+                }
+                changed = true;
+            }
             ui.label(RichText::new(format!("id: {}", m.id)).small().monospace().weak());
         });
+        if editable {
+            let trimmed_lc = m.name.trim().to_lowercase();
+            let dark = ui.visuals().dark_mode;
+            if trimmed_lc.is_empty() {
+                ui.label(RichText::new("Name cannot be empty.").small().color(theme::warn(dark)));
+            } else if other_names_lc.iter().any(|n| n == &trimmed_lc) {
+                ui.label(RichText::new("Duplicate user material name.").small().color(theme::warn(dark)));
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Type");
             egui::ComboBox::from_id_salt("mat_ed_form_cat").selected_text(m.category.label()).show_ui(ui, |ui| {
@@ -1638,11 +1679,19 @@ fn law_edit(
             egui::CollapsingHeader::new(RichText::new(format!("{} points (T [K], value)", pts.len())).small())
                 .id_salt(format!("{id}_pts"))
                 .show(ui, |ui| {
+                    let can_del = pts.len() > 1;
                     for (k, p) in pts.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             changed |= sci(ui, &mut p[0]);
                             changed |= sci(ui, &mut p[1]);
-                            if viewkit::row_action(ui, icons::ui::TRASH, "Delete the point").clicked() {
+                            if ui
+                                .add_enabled_ui(can_del, |ui| {
+                                    viewkit::row_action(ui, icons::ui::TRASH, "Delete the point")
+                                })
+                                .inner
+                                .on_disabled_hover_text("A curve needs at least one point")
+                                .clicked()
+                            {
                                 del = Some(k);
                             }
                         });
@@ -1911,7 +1960,7 @@ fn current_material_name(
 /// Material dropdown of the attribute editor for components with material fields: lists the model's materials and
 /// the presets, "New material…" and "Edit…" (opens the Materials editor). Choosing a material copies its
 /// properties (at 293.15 K) into the component's attributes. True when the component changed.
-pub fn material_field(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut Component) -> bool {
+pub fn material_field(ui: &mut egui::Ui, id: u32, project: &mut Project, comp: &mut Component) -> bool {
     if !accepts_material(&comp.kind) {
         return false;
     }
@@ -1950,6 +1999,7 @@ pub fn material_field(ui: &mut egui::Ui, id: u32, project: &Project, comp: &mut 
             request_open(ui.ctx(), cur.as_deref());
         }
         if let Some(m) = chosen {
+            materials::adopt_package_material(&mut project.materials, &mut project.tables, &m.id);
             let tables = tables_for(&m, &project.tables);
             materials::apply_material_to_component_params(
                 &m,
@@ -2014,33 +2064,6 @@ fn material_param_keys(kind: &str) -> &'static [&'static str] {
         "mag_winding" => &["sigma"],
         _ => &[],
     }
-}
-
-/// Evaluates whether `p`'s visibility conditions (`show`, `show2`, `show_extra`) hold on `comp`.
-fn param_cond_matches(cond: (&str, &[&str]), comp: &Component, def: &omp::library::CompDef) -> bool {
-    let val = comp.params.get(cond.0).or_else(|| def.param(cond.0).map(|d| &d.default));
-    match val {
-        Some(Value::Choice(s) | Value::Text(s)) => cond.1.iter().any(|&v| v == s),
-        Some(Value::Bool(b)) => {
-            let s = if *b { "true" } else { "false" };
-            cond.1.iter().any(|&v| v == s)
-        }
-        _ => false,
-    }
-}
-
-fn param_visible(p: &omp::library::ParamDef, comp: &Component, def: &omp::library::CompDef) -> bool {
-    if let Some(c) = p.show
-        && !param_cond_matches(c, comp, def)
-    {
-        return false;
-    }
-    if let Some(c) = p.show2
-        && !param_cond_matches(c, comp, def)
-    {
-        return false;
-    }
-    p.show_extra.iter().all(|&c| param_cond_matches(c, comp, def))
 }
 
 /// Creates a new user [`MaterialDef`] seeded from `comp`'s current custom material attributes.
@@ -2425,7 +2448,21 @@ fn assignment_detail(
             (Some(name), _) => {
                 ui.label(RichText::new(format!("Assigned: {name}")).small());
                 if ui.small_button("Open in library").clicked() {
-                    request_open(ui.ctx(), Some(name.as_str()));
+                    let q = base_mat.as_ref().map(|b| b.id.as_str()).unwrap_or(name.as_str());
+                    let ql = q.to_lowercase();
+                    st.tab = Tab::Library;
+                    if let Some(i) = project
+                        .materials
+                        .iter()
+                        .position(|m| m.id.to_lowercase() == ql || m.name.to_lowercase() == ql)
+                    {
+                        st.sel = Sel::User(i);
+                    } else if let Some(m) = library()
+                        .iter()
+                        .find(|m| m.id.to_lowercase() == ql || m.name.to_lowercase() == ql)
+                    {
+                        st.sel = Sel::Preset(m.id.clone());
+                    }
                 }
             }
             (None, Some(base)) => {
@@ -2438,7 +2475,17 @@ fn assignment_detail(
                     *row_apply = Some((comp_id, base.clone()));
                 }
                 if ui.small_button("Open in library").clicked() {
-                    request_open(ui.ctx(), Some(base.name.as_str()));
+                    let ql = base.id.to_lowercase();
+                    st.tab = Tab::Library;
+                    if let Some(i) = project
+                        .materials
+                        .iter()
+                        .position(|m| m.id.to_lowercase() == ql || m.name.to_lowercase() == base.name.to_lowercase())
+                    {
+                        st.sel = Sel::User(i);
+                    } else {
+                        st.sel = Sel::Preset(base.id.clone());
+                    }
                 }
             }
             (None, None) => {
@@ -2518,6 +2565,8 @@ fn assignment_detail(
         return changed;
     };
     let keys = material_param_keys(&comp_kind);
+    let study_kind = project.study.kind;
+    let cases = &project.cases;
     let comp = &mut project.components[idx];
     let mut shown_any = false;
     egui::Grid::new(("mat_ed_asg_props", comp_id)).num_columns(3).striped(true).spacing([10.0, 5.0]).show(ui, |ui| {
@@ -2530,7 +2579,7 @@ fn assignment_detail(
             if !is_mat {
                 continue;
             }
-            let vis = param_visible(p, comp, def);
+            let vis = p.visible_in_cases(comp, Some(study_kind), Some(cases));
             let inactive_note = if vis {
                 None
             } else if comp_kind == "body" && p.key == "density" {
@@ -2610,10 +2659,15 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Assign");
-            let label = st.asg_pick.clone().unwrap_or_else(|| "choose material…".into());
+            let label = st
+                .asg_pick
+                .as_deref()
+                .and_then(|id| materials::find_material(&project.materials, id))
+                .map(|m| m.name)
+                .unwrap_or_else(|| "choose material…".into());
             egui::ComboBox::from_id_salt("mat_ed_asg_pick").selected_text(label).width(190.0).show_ui(ui, |ui| {
                 if let Some(m) = material_menu(ui, &project.materials) {
-                    st.asg_pick = Some(m.name.clone());
+                    st.asg_pick = Some(m.id.clone());
                 }
             });
             let n_sel = st.asg_sel.len();
@@ -2622,9 +2676,9 @@ fn assignments_tab(ui: &mut egui::Ui, st: &mut MatUi, project: &mut Project) -> 
                 .add_enabled(can, egui::Button::new(format!("to {n_sel} selected")))
                 .on_disabled_hover_text("Select components in the list and choose a material first")
                 .clicked()
-                && let Some(name) = &st.asg_pick
+                && let Some(mat_id) = &st.asg_pick
             {
-                apply = materials::find_material(&project.materials, name);
+                apply = materials::find_material(&project.materials, mat_id);
             }
         });
         ui.separator();

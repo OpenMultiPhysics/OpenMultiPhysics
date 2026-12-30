@@ -2,6 +2,7 @@
 //! and Monte Carlo uncertainty quantification (`RTab::DesignSpace`).
 
 use super::icons;
+use super::numfield;
 use super::ribbon::OptSubView;
 use super::theme;
 use super::topopt_view::{TopOptInspectorView, TopOptViewAction};
@@ -10,6 +11,8 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, Vec2,
 };
 use egui_plot::{Bar, BarChart, GridMark, Line, LineStyle, MarkerShape, PlotPoint, PlotPoints, Points, Polygon};
+use omp::library::{self, ParamKind};
+use omp::model::{Project, Value};
 use omp::opt::gp::{GaussianProcess, MeanKind};
 use omp::opt::mc::pearson_r;
 use omp::opt::schema::{
@@ -17,6 +20,26 @@ use omp::opt::schema::{
 };
 use omp::topopt::TopOptStudyResult;
 use std::sync::Arc;
+
+/// Explicit run/navigation intent emitted from empty states or the inline Topology Setup view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyRunAction {
+    RunOpt,
+    RunDoe,
+    RunMc,
+    RunStudy,
+    OpenSetup,
+}
+
+const TOPOPT_BUILTINS: &[(&str, &str, &str)] = &[
+    ("topopt_simp_2d", "2D Structural SIMP (Q4)", "Fast compliance minimization with optional cutout/load wiring"),
+    ("topopt_solid_adv", "2D Solid Multi-Physics (Tri3)", "MMA with stress, AM overhang, compliant mechanism, modal & thermal modes"),
+    ("topopt_solid_3d", "3D Structural SIMP (Hex8)", "3D elasticity with AM overhang, draw direction & buckling checks"),
+    ("topopt_implicit_housing", "3D Implicit Housing / TPMS", "Parametric implicit housing or spatially graded TPMS lattice"),
+    ("topopt_fluid_cht", "Fluid & Conjugate Heat Transfer", "Staggered MAC Darcy–Brinkman flow and CHT topology optimization"),
+    ("topopt_ipm_motor", "IPM Motor Rotor", "Multi-objective magnet mass vs efficiency with stress & demag limits"),
+    ("topopt_wave", "RF / Acoustic Wave Inverse", "2D complex-Helmholtz inverse design for waveguides & acoustics"),
+];
 
 /// User actions emitted from the Design Space candidate action bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +63,7 @@ pub enum DsTab {
     TopologyMorph,
 }
 
+#[allow(dead_code)]
 impl DsTab {
     const ALL: [DsTab; 8] = [
         DsTab::Convergence,
@@ -119,6 +143,12 @@ pub struct DesignSpaceView {
     compare_cands: Vec<usize>,
     /// Selected objective index for optimization-only sensitivity correlation ranking.
     opt_sens_obj: usize,
+    /// Pending explicit run/setup action emitted by empty states or Topology Setup.
+    pending_empty_action: Option<EmptyRunAction>,
+    /// True when the inline Topology Setup view mutated `Project` during the last frame.
+    project_changed: bool,
+    /// Selected component ID inside the inline Topology Setup view when multiple `topopt_*` exist.
+    topopt_setup_comp: Option<u32>,
     pub topopt: TopOptInspectorView,
 }
 
@@ -152,12 +182,56 @@ impl Default for DesignSpaceView {
             preferred_subview: None,
             compare_cands: Vec::new(),
             opt_sens_obj: 0,
+            pending_empty_action: None,
+            project_changed: false,
+            topopt_setup_comp: None,
             topopt: TopOptInspectorView::default(),
         }
     }
 }
 
 impl DesignSpaceView {
+    /// Consumes a pending explicit empty-state or Topology Setup action.
+    pub fn take_empty_action(&mut self) -> Option<EmptyRunAction> {
+        self.pending_empty_action.take()
+    }
+
+    /// Consumes whether the inline Topology Setup view mutated `Project` on the last frame.
+    pub fn take_project_changed(&mut self) -> bool {
+        std::mem::take(&mut self.project_changed)
+    }
+
+    /// Renders Design Space views with mutable access to `Project` so `OptSubView::Topology`
+    /// shows an interactive Topology Setup editor before any `topopt` results exist.
+    pub fn show_with_project(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
+        topopt: Option<&TopOptStudyResult>,
+    ) -> Option<DesignSpaceAction> {
+        self.show_inner(ui, Some(project), opt_results, mc_results, topopt)
+    }
+    /// Returns the currently active `OptimizationResult` matching `opt_case_sel` (or the first one).
+    pub fn active_opt<'a>(&self, opt_results: &'a [Arc<OptimizationResult>]) -> Option<&'a OptimizationResult> {
+        if opt_results.len() <= 1 {
+            opt_results.first().map(|r| r.as_ref())
+        } else {
+            match self.opt_case_sel {
+                Some(ci) => opt_results.iter().find(|r| r.case == ci).map(|r| r.as_ref()),
+                None => opt_results.first().map(|r| r.as_ref()),
+            }
+        }
+    }
+
+    /// Returns `(case_idx, candidate_idx)` for the currently selected optimization candidate.
+    pub fn active_candidate(&self, opt_results: &[Arc<OptimizationResult>]) -> Option<(usize, usize)> {
+        let opt = self.active_opt(opt_results)?;
+        let idx = self.selected_cand?;
+        (idx < opt.candidates.len()).then_some((opt.case, idx))
+    }
+
     /// Drives the active optimization sub-view directly from the Optimize workspace ribbon
     /// (`OptSubView`) for the upcoming frame, suppressing the duplicate inner tab bar.
     pub fn set_preferred_subview(&mut self, sub: OptSubView) {
@@ -500,6 +574,17 @@ impl DesignSpaceView {
         mc_results: &[Arc<MonteCarloResult>],
         topopt: Option<&TopOptStudyResult>,
     ) -> Option<DesignSpaceAction> {
+        self.show_inner(ui, None, opt_results, mc_results, topopt)
+    }
+
+    fn show_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        mut project: Option<&mut Project>,
+        opt_results: &[Arc<OptimizationResult>],
+        mc_results: &[Arc<MonteCarloResult>],
+        topopt: Option<&TopOptStudyResult>,
+    ) -> Option<DesignSpaceAction> {
         let ribbon_sub = self.preferred_subview.take();
         if ribbon_sub == Some(OptSubView::Surface) {
             super::rom_explorer::show_embedded_contents(ui);
@@ -507,31 +592,45 @@ impl DesignSpaceView {
             return None;
         }
 
+        if ribbon_sub == Some(OptSubView::Topology) && topopt.is_none() {
+            self.show_topology_setup(ui, project.as_deref_mut());
+            self.reset = false;
+            return None;
+        }
+
         let mut action = None;
         if opt_results.is_empty() && mc_results.is_empty() && topopt.is_none() {
-            let (icon, title, hint) = match ribbon_sub {
-                Some(OptSubView::Topology) => (
-                    icons::views::TOPOLOGY,
-                    "No topology optimization results",
-                    "Set up a topology problem under Topology in the Optimize ribbon and run it to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
-                ),
+            let (icon, title, hint, cta_lbl, empty_act) = match ribbon_sub {
                 Some(OptSubView::Uncertainty) => (
                     icons::views::HIST,
                     "No Monte Carlo uncertainty results",
                     "Add uncertain variables under UQ setup in the Optimize ribbon and run a study to inspect distributions and quantiles.",
+                    "Run Monte Carlo",
+                    EmptyRunAction::RunMc,
                 ),
                 Some(OptSubView::Compare) => (
                     icons::views::COMPARE,
                     "No candidates to compare",
                     "Define design variables under Opt setup in the Optimize ribbon, then run a study to compare design candidates side by side.",
+                    "Run Optimization",
+                    EmptyRunAction::RunOpt,
+                ),
+                Some(OptSubView::Designs | OptSubView::Convergence | OptSubView::Matrix) => (
+                    icons::ui::CHART,
+                    "No optimization or DOE results",
+                    "Define design variables under Opt setup in the Optimize ribbon, then run an optimization or DOE study to explore trade-offs here.",
+                    "Run Optimization",
+                    EmptyRunAction::RunOpt,
                 ),
                 _ => (
                     icons::ui::CHART,
                     "No design space results",
                     "Set up the study under Opt setup, UQ setup or Topology in the Optimize ribbon, then run it to explore trade-offs here.",
+                    "Run study",
+                    EmptyRunAction::RunStudy,
                 ),
             };
-            run_empty_state(ui, icon, title, hint);
+            run_empty_state(ui, icon, title, hint, cta_lbl, empty_act, &mut self.pending_empty_action);
             self.reset = false;
             return None;
         }
@@ -683,59 +782,12 @@ impl DesignSpaceView {
         };
         let show_single_opt_controls = (!compare_opt || single_case_opt_tab) && is_opt_view;
 
-        // Top toolbar: suppress duplicate inner DsTab bar when driven by the Optimize workspace ribbon
-        let show_toolbar = ribbon_sub.is_none() || (show_single_opt_controls && active_opt.is_some());
-        if show_toolbar {
-            ui.horizontal_wrapped(|ui| {
-                if ribbon_sub.is_none() {
-                    for t in DsTab::ALL {
-                        if !tab_ok(t) {
-                            continue;
-                        }
-                        if ui.selectable_label(self.tab == t, t.label()).clicked() {
-                            self.tab = t;
-                        }
-                    }
-                }
-                if show_single_opt_controls && let Some(opt) = active_opt {
-                    if ribbon_sub.is_none() {
-                        ui.separator();
-                    }
-                    if ui
-                        .add(icons::button(icons::ui::CUBE, "3D explorer"))
-                        .on_hover_text("Open the live Design-Space Explorer window with a 3D GP response surface, interactive parameter sliders, and uncertainty overlay")
-                        .clicked()
-                    {
-                        super::rom_explorer::load_from_opt(opt);
-                        super::rom_explorer::set_open(ui.ctx(), true);
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("Jump #").small().color(theme::ink_muted(dark)));
-                    let jump_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.cand_search)
-                            .id(ui.make_persistent_id("ds_cand_jump"))
-                            .hint_text("ID…")
-                            .desired_width(64.0),
-                    );
-                    if (jump_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || (!self.cand_search.trim().is_empty() && ui.small_button("Go").clicked())
-                    {
-                        let q = self.cand_search.trim().trim_start_matches('#');
-                        if let Ok(id) = q.parse::<usize>() {
-                            if let Some(pos) = opt.candidates.iter().position(|c| c.id == id) {
-                                self.selected_cand = Some(pos);
-                                self.export_status = None;
-                            } else {
-                                self.export_status = Some((false, format!("Candidate #{id} not found.")));
-                            }
-                        }
-                    }
-                }
-            });
-            if let Some((ok, msg)) = &self.export_status {
-                viewkit::status_banner(ui, if *ok { viewkit::Severity::Success } else { viewkit::Severity::Error }, msg);
-            }
-            ui.separator();
+        // Navigation tabs (Convergence, Pareto, Parallel, Pair matrix, Sensitivity, Response
+        // surface, 3D explorer) and candidate actions (Apply design, Add as case, Inspect 3D/CFD)
+        // live in the top ribbon; only surface inline status notices here when present.
+        if let Some((ok, msg)) = &self.export_status {
+            viewkit::status_banner(ui, if *ok { viewkit::Severity::Success } else { viewkit::Severity::Error }, msg);
+            ui.add_space(4.0);
         }
 
         // Helper banner on single-case optimization tabs when "All cases" is active
@@ -752,16 +804,59 @@ impl DesignSpaceView {
             ui.add_space(2.0);
         }
 
-        // Direct action bar when a candidate is selected (omitted on Designs/Compare which have inline candidate cards)
+        // Top summary warning banner when any evaluations failed in the active optimization result.
+        if is_opt_view
+            && let Some(opt) = active_opt
+        {
+            let failed: Vec<&Candidate> =
+                opt.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Failed(_))).collect();
+            if !failed.is_empty() {
+                let first_err = match &failed[0].status {
+                    EvalStatus::Failed(err) => err.as_str(),
+                    _ => "evaluation error",
+                };
+                let summary = if failed.len() == 1 {
+                    format!("1 candidate evaluation failed (#{}): {first_err}", failed[0].id)
+                } else {
+                    format!(
+                        "{} of {} candidate evaluations failed (first #{}: {first_err})",
+                        failed.len(),
+                        opt.candidates.len(),
+                        failed[0].id
+                    )
+                };
+                viewkit::status_banner(ui, viewkit::Severity::Warn, &summary);
+                egui::CollapsingHeader::new(RichText::new(format!("Show failed candidates ({})", failed.len())).small())
+                    .id_salt(("ds_failed_cands", opt.case))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            for fc in &failed {
+                                let msg = match &fc.status {
+                                    EvalStatus::Failed(e) => e.as_str(),
+                                    _ => "evaluation error",
+                                };
+                                ui.label(
+                                    RichText::new(format!("#{}: {msg}", fc.id))
+                                        .small()
+                                        .color(theme::error(dark)),
+                                );
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        }
+
+        // Compact selected-candidate summary & Jump-# bar (action buttons live in the ribbon)
         let show_action_bar = show_single_opt_controls
             && !matches!(ribbon_sub, Some(OptSubView::Designs | OptSubView::Compare | OptSubView::Topology | OptSubView::Uncertainty | OptSubView::Sensitivity))
             && !matches!(self.tab, DsTab::TopologyMorph | DsTab::MonteCarlo | DsTab::Sensitivity);
         if show_action_bar
             && let Some(opt) = active_opt
-            && let Some(idx) = self.selected_cand
-            && let Some(cand) = opt.candidates.get(idx)
         {
-            action = self.candidate_action_bar(ui, opt, idx, cand);
+            let selected = self.selected_cand.and_then(|idx| opt.candidates.get(idx).map(|c| (idx, c)));
+            self.candidate_summary_bar(ui, opt, selected);
             ui.separator();
         }
 
@@ -777,6 +872,9 @@ impl DesignSpaceView {
                         icons::views::PARETO,
                         "No optimization or DOE results",
                         "Define design variables under Opt setup in the Optimize ribbon, then run a study to explore the Pareto scatter, candidate preview, and parallel coordinates.",
+                        "Run Optimization",
+                        EmptyRunAction::RunOpt,
+                        &mut self.pending_empty_action,
                     );
                 }
             }
@@ -789,12 +887,7 @@ impl DesignSpaceView {
                 if let Some(study) = topopt {
                     action = self.topopt.show(ui, study).map(DesignSpaceAction::TopOpt);
                 } else {
-                    run_empty_state(
-                        ui,
-                        icons::views::TOPOLOGY,
-                        "No topology optimization results",
-                        "Set up a topology problem under Topology in the Optimize ribbon and run it to scrub iterations, inspect constraint margins, and export CAD or mesh geometry.",
-                    );
+                    self.show_topology_setup(ui, project.as_deref_mut());
                 }
             }
             Some(OptSubView::Convergence) => {
@@ -813,6 +906,9 @@ impl DesignSpaceView {
                         icons::views::CURVES,
                         "No convergence history",
                         "Define design variables under Opt setup in the Optimize ribbon, then run a study to inspect objective convergence.",
+                        "Run Optimization",
+                        EmptyRunAction::RunOpt,
+                        &mut self.pending_empty_action,
                     );
                 }
             }
@@ -847,6 +943,9 @@ impl DesignSpaceView {
                         icons::ui::PATTERN,
                         "No pair matrix data",
                         "Define design variables under Opt setup in the Optimize ribbon, then run a study to inspect correlations across design variables and objectives.",
+                        "Run DOE",
+                        EmptyRunAction::RunDoe,
+                        &mut self.pending_empty_action,
                     );
                 }
             }
@@ -859,6 +958,9 @@ impl DesignSpaceView {
                         icons::views::HIST,
                         "No Monte Carlo uncertainty results",
                         "Add uncertain variables under UQ setup in the Optimize ribbon and run a study to inspect distributions and quantiles.",
+                        "Run Monte Carlo",
+                        EmptyRunAction::RunMc,
+                        &mut self.pending_empty_action,
                     );
                 }
             }
@@ -930,16 +1032,13 @@ impl DesignSpaceView {
         action
     }
 
-    fn candidate_action_bar(
+    fn candidate_summary_bar(
         &mut self,
         ui: &mut egui::Ui,
         opt: &OptimizationResult,
-        idx: usize,
-        cand: &Candidate,
-    ) -> Option<DesignSpaceAction> {
-        let mut action = None;
+        selected: Option<(usize, &Candidate)>,
+    ) {
         let dark = ui.visuals().dark_mode;
-        let ok = matches!(cand.status, EvalStatus::Ok);
         egui::Frame::NONE
             .fill(theme::panel_fill(dark))
             .stroke(Stroke::new(1.0, theme::border_default(dark)))
@@ -948,73 +1047,81 @@ impl DesignSpaceView {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::semibold(format!("Selected candidate #{}", cand.id)).color(theme::ink_primary(dark)));
-                    if !ok {
-                        ui.colored_label(theme::error(dark), "Eval error");
-                    } else if cand.feasible {
-                        ui.colored_label(theme::success(dark), "Meets criteria");
-                    } else {
-                        ui.colored_label(
-                            theme::warn(dark),
-                            format!("Review (viol = {})", fmt2(cand.max_violation)),
-                        );
-                    }
-                    if opt.pareto_indices.contains(&idx) {
-                        ui.colored_label(theme::accent(dark), theme::semibold("Pareto"));
-                    }
-                    ui.separator();
-                    let params_summary: Vec<String> = opt
-                        .var_names
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, n)| {
-                            cand.params.get(j).map(|&v| {
-                                let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
-                                format!("{n}={}", fmt_unit(v, u))
-                            })
-                        })
-                        .collect();
-                    ui.label(RichText::new(params_summary.join(", ")).small().color(theme::ink_secondary(dark)));
-                    if !cand.objectives.is_empty() {
+                    if let Some((idx, cand)) = selected {
+                        let ok = matches!(cand.status, EvalStatus::Ok);
+                        ui.label(theme::semibold(format!("Selected candidate #{}", cand.id)).color(theme::ink_primary(dark)));
+                        if let EvalStatus::Failed(err) = &cand.status {
+                            ui.colored_label(theme::error(dark), "Eval error")
+                                .on_hover_text(err);
+                        } else if !ok {
+                            ui.colored_label(theme::error(dark), "Eval error");
+                        } else if cand.feasible {
+                            ui.colored_label(theme::success(dark), "Meets criteria");
+                        } else {
+                            ui.colored_label(
+                                theme::warn(dark),
+                                format!("Review (viol = {})", fmt2(cand.max_violation)),
+                            );
+                        }
+                        if opt.pareto_indices.contains(&idx) {
+                            ui.colored_label(theme::accent(dark), theme::semibold("Pareto"));
+                        }
                         ui.separator();
-                        let objs_summary: Vec<String> = opt
-                            .obj_names
+                        let params_summary: Vec<String> = opt
+                            .var_names
                             .iter()
                             .enumerate()
-                            .filter_map(|(k, n)| {
-                                cand.objectives.get(k).map(|&v| {
-                                    let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                            .filter_map(|(j, n)| {
+                                cand.params.get(j).map(|&v| {
+                                    let u = opt.var_units.get(j).map(|s| s.as_str()).unwrap_or("");
                                     format!("{n}={}", fmt_unit(v, u))
                                 })
                             })
                             .collect();
-                        ui.label(RichText::new(objs_summary.join(", ")).small().strong());
+                        ui.label(RichText::new(params_summary.join(", ")).small().color(theme::ink_secondary(dark)));
+                        if !cand.objectives.is_empty() {
+                            ui.separator();
+                            let objs_summary: Vec<String> = opt
+                                .obj_names
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(k, n)| {
+                                    cand.objectives.get(k).map(|&v| {
+                                        let u = opt.obj_units.get(k).map(|s| s.as_str()).unwrap_or("");
+                                        format!("{n}={}", fmt_unit(v, u))
+                                    })
+                                })
+                                .collect();
+                            ui.label(RichText::new(objs_summary.join(", ")).small().strong());
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Select a candidate in a plot or enter its ID to inspect and apply.")
+                                .small()
+                                .color(theme::ink_muted(dark)),
+                        );
                     }
                     ui.separator();
-                    if ui
-                        .button("Apply design to model")
-                        .on_hover_text("Write this candidate's design variables into case parameters (undoable)")
-                        .clicked()
-                    {
-                        action = Some(DesignSpaceAction::ApplyToModel { case: opt.case, cand: idx });
-                    }
-                    if ui
-                        .button("Add as case")
-                        .on_hover_text("Append a new case with these design parameters")
-                        .clicked()
-                    {
-                        action = Some(DesignSpaceAction::AddAsCase { case: opt.case, cand: idx });
-                    }
-                    if ui
-                        .button("Inspect full 3D/CFD results")
-                        .on_hover_text("Re-run this single design with full 3D animation, fields, and CFD outputs")
-                        .clicked()
-                    {
-                        action = Some(DesignSpaceAction::InspectFull { case: opt.case, cand: idx });
+                    ui.label(RichText::new("Jump #").small().color(theme::ink_muted(dark)));
+                    let jump_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.cand_search)
+                            .id(ui.make_persistent_id("ds_cand_jump"))
+                            .hint_text("ID…")
+                            .desired_width(60.0),
+                    );
+                    if jump_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let q = self.cand_search.trim().trim_start_matches('#');
+                        if let Ok(id) = q.parse::<usize>() {
+                            if let Some(pos) = opt.candidates.iter().position(|c| c.id == id) {
+                                self.selected_cand = Some(pos);
+                                self.export_status = None;
+                            } else {
+                                self.export_status = Some((false, format!("Candidate #{id} not found.")));
+                            }
+                        }
                     }
                 });
             });
-        action
     }
 
     // ----------------------------------------------------------------------- Multi-Case Comparison
@@ -1678,7 +1785,10 @@ impl DesignSpaceView {
                                 } else {
                                     theme::warn(dark)
                                 };
-                                ui.colored_label(st_col, status_str);
+                                let st_resp = ui.colored_label(st_col, status_str);
+                                if let EvalStatus::Failed(err) = &c.status {
+                                    st_resp.on_hover_text(err);
+                                }
                                 for j in 0..opt.var_names.len() {
                                     let txt = c.params.get(j).map(|&v| fmt2(v)).unwrap_or_else(|| "–".into());
                                     ui.label(RichText::new(txt).monospace());
@@ -2337,7 +2447,10 @@ impl DesignSpaceView {
                 } else {
                     (format!("Review (viol {})", fmt2(cand.max_violation)), theme::warn(dark))
                 };
-                ui.colored_label(st_col, theme::semibold(st_txt).size(11.5));
+                let st_resp = ui.colored_label(st_col, theme::semibold(st_txt).size(11.5));
+                if let EvalStatus::Failed(err) = &cand.status {
+                    st_resp.on_hover_text(err);
+                }
                 if is_pareto {
                     ui.colored_label(theme::accent(dark), theme::semibold("Pareto").size(11.5));
                 }
@@ -2345,6 +2458,10 @@ impl DesignSpaceView {
                     ui.colored_label(theme::success(dark), theme::semibold("Best").size(11.5));
                 }
             });
+            if let EvalStatus::Failed(err) = &cand.status {
+                ui.add_space(theme::SP_XS);
+                viewkit::status_banner(ui, viewkit::Severity::Error, err);
+            }
             ui.add_space(theme::SP_XS);
 
             // Objectives with relative bars
@@ -2432,6 +2549,9 @@ impl DesignSpaceView {
                 icons::views::COMPARE,
                 "No candidates to compare",
                 "Define design variables under Opt setup in the Optimize ribbon, then run a study to compare candidates side by side.",
+                "Run Optimization",
+                EmptyRunAction::RunOpt,
+                &mut self.pending_empty_action,
             );
             return None;
         };
@@ -2583,7 +2703,10 @@ impl DesignSpaceView {
                     ui.add_space(theme::SP_XS);
 
                     ui.horizontal_wrapped(|ui| {
-                        if !ok {
+                        if let EvalStatus::Failed(err) = &c.status {
+                            ui.colored_label(theme::error(dark), RichText::new("Eval error").small().strong())
+                                .on_hover_text(err);
+                        } else if !ok {
                             ui.colored_label(theme::error(dark), RichText::new("Eval error").small().strong());
                         } else if c.feasible {
                             ui.colored_label(theme::success(dark), RichText::new("Meets criteria").small().strong());
@@ -2597,6 +2720,10 @@ impl DesignSpaceView {
                             ui.colored_label(theme::accent(dark), RichText::new("Pareto").small().strong());
                         }
                     });
+                    if let EvalStatus::Failed(err) = &c.status {
+                        ui.add_space(2.0);
+                        viewkit::status_banner(ui, viewkit::Severity::Error, err);
+                    }
                     ui.add_space(theme::SP_XS);
 
                     if !opt.obj_names.is_empty() {
@@ -4408,10 +4535,273 @@ fn conv_points(trace: &[(usize, f64)], unit: &viewkit::UnitSel) -> Vec<[f64; 2]>
     pts
 }
 
-/// Empty state of a study without results, with the button that runs it.
-fn run_empty_state(ui: &mut egui::Ui, icon: icons::Icon, title: &str, hint: &str) {
-    if viewkit::empty_state_cta(ui, icon, title, hint, Some("Run study")) {
-        viewkit::request_run(ui.ctx());
+impl DesignSpaceView {
+    /// Renders an interactive Topology Setup view when no `topopt` study results exist yet.
+    fn show_topology_setup(&mut self, ui: &mut egui::Ui, project: Option<&mut Project>) {
+        let dark = ui.visuals().dark_mode;
+        viewkit::page_column(ui, |ui| {
+            viewkit::page_header(
+                ui,
+                "Topology Optimization Setup",
+                "Inspect an existing topology optimization component or add one of the 7 built-in study components, tune key parameters, and run.",
+            );
+            egui::ScrollArea::vertical().id_salt("topopt_setup_scroll").show(ui, |ui| {
+                let Some(project) = project else {
+                    viewkit::status_banner(
+                        ui,
+                        viewkit::Severity::Info,
+                        "No topology optimization results yet. Add a topopt_* component in the Model map or click Run Topology Study after wiring one.",
+                    );
+                    ui.add_space(theme::SP_SM);
+                    viewkit::card(ui, "Built-in topology components", None, |ui| {
+                        for (kind, title, desc) in TOPOPT_BUILTINS {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(theme::semibold(*title).color(theme::ink_primary(dark)));
+                                ui.label(RichText::new(format!("({kind})")).small().monospace().weak());
+                            });
+                            ui.label(RichText::new(*desc).small().color(theme::ink_secondary(dark)));
+                            ui.add_space(4.0);
+                        }
+                    });
+                    ui.add_space(theme::SP_SM);
+                    ui.horizontal_wrapped(|ui| {
+                        let bg = theme::solid_accent_bg(dark);
+                        let ink = theme::on_solid(bg);
+                        if ui
+                            .add(egui::Button::new(theme::semibold("Run Topology Study").color(ink)).fill(bg))
+                            .clicked()
+                        {
+                            self.pending_empty_action = Some(EmptyRunAction::RunStudy);
+                        }
+                        if ui.button("Open setup").clicked() {
+                            self.pending_empty_action = Some(EmptyRunAction::OpenSetup);
+                        }
+                    });
+                    return;
+                };
+
+                let topopt_comps: Vec<(u32, String, String)> = project
+                    .components
+                    .iter()
+                    .filter(|c| c.kind.starts_with("topopt_"))
+                    .map(|c| (c.id, c.name.clone(), c.kind.clone()))
+                    .collect();
+
+                // Action bar: Run Topology Study + 1-click add component menu
+                let mut add_kind: Option<&'static str> = None;
+                ui.horizontal_wrapped(|ui| {
+                    let bg = theme::solid_accent_bg(dark);
+                    let ink = theme::on_solid(bg);
+                    let can_run = !topopt_comps.is_empty();
+                    if ui
+                        .add_enabled(
+                            can_run,
+                            egui::Button::new(theme::semibold("Run Topology Study").color(ink))
+                                .fill(bg)
+                                .corner_radius(theme::r_sm()),
+                        )
+                        .on_disabled_hover_text("Add a topology optimization component first")
+                        .clicked()
+                    {
+                        self.pending_empty_action = Some(EmptyRunAction::RunStudy);
+                    }
+                    if !topopt_comps.is_empty() {
+                        ui.menu_button("+ Add topology component…", |ui| {
+                            for (kind, title, desc) in TOPOPT_BUILTINS {
+                                if ui.button(format!("{title} ({kind})")).on_hover_text(*desc).clicked() {
+                                    add_kind = Some(*kind);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(theme::SP_SM);
+
+                if topopt_comps.is_empty() {
+                    viewkit::card(
+                        ui,
+                        "Add a topology optimization component",
+                        Some("Click any built-in component below to add it to the active model with default settings."),
+                        |ui| {
+                            for (kind, title, desc) in TOPOPT_BUILTINS {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(format!("+ {title}"))
+                                        .on_hover_text(format!("Add `{kind}` component to model"))
+                                        .clicked()
+                                    {
+                                        add_kind = Some(*kind);
+                                    }
+                                    ui.label(RichText::new(*kind).small().monospace().weak());
+                                    ui.label(RichText::new(*desc).small().color(theme::ink_secondary(dark)));
+                                });
+                                ui.add_space(3.0);
+                            }
+                        },
+                    );
+                } else {
+                    // Select active topopt component if multiple exist
+                    let active_id = match self.topopt_setup_comp {
+                        Some(id) if topopt_comps.iter().any(|(cid, _, _)| *cid == id) => id,
+                        _ => topopt_comps[0].0,
+                    };
+                    self.topopt_setup_comp = Some(active_id);
+                    if topopt_comps.len() > 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Component:").small().color(theme::ink_muted(dark)));
+                            for (cid, name, kind) in &topopt_comps {
+                                if ui.selectable_label(*cid == active_id, format!("{name} ({kind})")).clicked() {
+                                    self.topopt_setup_comp = Some(*cid);
+                                }
+                            }
+                        });
+                        ui.add_space(theme::SP_XS);
+                    }
+
+                    if let Some(comp) = project.components.iter_mut().find(|c| c.id == active_id) {
+                        let def_opt = library::def(&comp.kind);
+                        let subtitle = def_opt.map(|d| d.name).unwrap_or(comp.kind.as_str());
+                        viewkit::card(ui, &format!("{} ({})", comp.name, comp.kind), Some(subtitle), |ui| {
+                            let Some(def) = def_opt else {
+                                ui.label(RichText::new("No parameter schema found for this component.").small().weak());
+                                return;
+                            };
+                            let is_key_param = |key: &str| {
+                                let k = key.to_ascii_lowercase();
+                                k.contains("vol")
+                                    || k.contains("overhang")
+                                    || k.contains("build_dir")
+                                    || k.contains("draw_dir")
+                                    || k.contains("stress")
+                                    || k.contains("target")
+                                    || k.contains("domain")
+                                    || k.contains("physics")
+                                    || k.contains("mode")
+                                    || k.contains("preset")
+                                    || k == "lx"
+                                    || k == "ly"
+                                    || k == "lz"
+                            };
+                            let mut changed = false;
+                            let mut draw_param = |ui: &mut egui::Ui, p: &omp::library::ParamDef| {
+                                let label = if p.label.is_empty() { p.key } else { p.label };
+                                let unit = match p.kind {
+                                    ParamKind::Num(u) | ParamKind::Vec3(u) => u,
+                                    _ => "",
+                                };
+                                let entry = comp.params.entry(p.key.to_string()).or_insert_with(|| p.default.clone());
+                                viewkit::form_row(ui, label, p.help, unit, |ui| match (&p.kind, entry) {
+                                    (ParamKind::Num(_), Value::Num(v)) => {
+                                        let spd = (v.abs() * 0.01).max(1e-3);
+                                        changed |= numfield::bounded_sci(
+                                            ui,
+                                            v,
+                                            f64::NEG_INFINITY,
+                                            f64::INFINITY,
+                                            spd,
+                                        )
+                                        .changed();
+                                    }
+                                    (ParamKind::Int, Value::Int(i)) => {
+                                        changed |= numfield::bounded_drag(ui, i, -1e9, 1e9, |dv| dv).changed();
+                                    }
+                                    (ParamKind::Bool, Value::Bool(b)) => {
+                                        changed |= ui.checkbox(b, "").changed();
+                                    }
+                                    (ParamKind::Choice(opts), Value::Choice(s)) => {
+                                        egui::ComboBox::from_id_salt(("topopt_setup_ch", active_id, p.key))
+                                            .selected_text(s.as_str())
+                                            .show_ui(ui, |ui| {
+                                                for &opt in *opts {
+                                                    changed |= ui.selectable_value(s, opt.to_string(), opt).changed();
+                                                }
+                                            });
+                                    }
+                                    (ParamKind::DynChoice(opts_fn), Value::Choice(s)) => {
+                                        let opts = opts_fn();
+                                        egui::ComboBox::from_id_salt(("topopt_setup_dch", active_id, p.key))
+                                            .selected_text(s.as_str())
+                                            .show_ui(ui, |ui| {
+                                                for opt in opts {
+                                                    changed |= ui.selectable_value(s, opt.to_string(), opt).changed();
+                                                }
+                                            });
+                                    }
+                                    (ParamKind::Vec3(_), Value::Vec3(vec)) => {
+                                        ui.horizontal(|ui| {
+                                            for axis in vec.iter_mut() {
+                                                changed |= numfield::bounded_sci(
+                                                    ui,
+                                                    axis,
+                                                    f64::NEG_INFINITY,
+                                                    f64::INFINITY,
+                                                    0.01,
+                                                )
+                                                .changed();
+                                            }
+                                        });
+                                    }
+                                    (ParamKind::Text, Value::Text(t)) => {
+                                        changed |= ui.text_edit_singleline(t).changed();
+                                    }
+                                    (_, v) => {
+                                        ui.label(RichText::new(v.display()).small().monospace().weak());
+                                    }
+                                });
+                            };
+
+                            let key_params: Vec<_> = def.params.iter().filter(|p| is_key_param(p.key)).collect();
+                            let other_params: Vec<_> = def.params.iter().filter(|p| !is_key_param(p.key)).collect();
+                            if !key_params.is_empty() {
+                                for p in key_params {
+                                    draw_param(ui, p);
+                                }
+                            }
+                            if !other_params.is_empty() {
+                                ui.add_space(theme::SP_XS);
+                                egui::CollapsingHeader::new(
+                                    RichText::new(format!("All other parameters ({})", other_params.len())).small(),
+                                )
+                                .id_salt(("topopt_setup_more", active_id))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for p in other_params {
+                                        draw_param(ui, p);
+                                    }
+                                });
+                            }
+                            if changed {
+                                self.project_changed = true;
+                            }
+                        });
+                    }
+                }
+
+                if let Some(kind) = add_kind {
+                    let x = 220.0 + (project.components.len() as f32 % 4.0) * 60.0;
+                    let y = 180.0 + (project.components.len() as f32 / 4.0).floor() * 60.0;
+                    let id = project.add(kind, [x, y]);
+                    self.topopt_setup_comp = Some(id);
+                    self.project_changed = true;
+                }
+            });
+        });
+    }
+}
+
+/// Empty state of a study without results, with an explicit run/setup action button.
+fn run_empty_state(
+    ui: &mut egui::Ui,
+    icon: icons::Icon,
+    title: &str,
+    hint: &str,
+    cta_label: &str,
+    action: EmptyRunAction,
+    out: &mut Option<EmptyRunAction>,
+) {
+    if viewkit::empty_state_cta(ui, icon, title, hint, Some(cta_label)) {
+        *out = Some(action);
     }
 }
 

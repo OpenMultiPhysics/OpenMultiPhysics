@@ -275,6 +275,38 @@ impl ResultsView {
         self.pde_mut().show(ui, case, r, k);
     }
 
+    pub(super) fn rf_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        self.anim_case = self.anim_case.min(results.len() - 1);
+        let r = &results[self.anim_case];
+        if !crate::app::rf_view::has_data(r) {
+            self.no_viewer_data(
+                ui,
+                results,
+                views::SPECTRUM,
+                "No RF data in this case",
+                "Run an RF / microwave / antenna study with S-parameters, polar radiation/RCS curves, or RF metrics to inspect it here.",
+            );
+            return;
+        }
+        let case = self.anim_case;
+        let case_on = self.case_on.clone();
+        let nav = {
+            let rv = self.rf_mut();
+            rv.show(ui, case, results, &case_on);
+            rv.take_nav()
+        };
+        if let Some(action) = nav {
+            match action {
+                crate::app::rf_view::RfNav::Curves => self.tab = RTab::Curves,
+                crate::app::rf_view::RfNav::PdeField => self.tab = RTab::PdeField,
+                crate::app::rf_view::RfNav::ExportTouchstone => {
+                    crate::app::export_menu::open(ui.ctx(), crate::app::export_menu::ExportKind::Touchstone);
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn mag_tab(&mut self, ui: &mut egui::Ui, results: &[CaseResult]) {
         self.anim_case = self.anim_case.min(results.len() - 1);
         let r = &results[self.anim_case];

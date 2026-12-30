@@ -43,7 +43,7 @@ use eframe::egui_wgpu::RenderState;
 use inspector::{
     cad_feature_inspector_contents, interfaces_regions_inspector_contents, mesh_inspector_contents,
 };
-use left_rail::{show_delete_modal, trigger_import_dialog};
+use left_rail::{show_delete_modal, show_unit_import_modal, trigger_unified_import_dialog};
 use omp::geom::eval::case_env;
 use omp::geom::mesh::resolve_interfaces;
 use omp::geom::sync::{
@@ -137,6 +137,16 @@ pub fn show_embedded(
     });
 
     let mut cmd_out = EditorOut { changed: false, discrete_commit: false, select_comp: None, renames: Vec::new() };
+    // Ensure a CadDocument's synced GeometryAsset exists BEFORE dispatching frame-1 commands
+    // (e.g. `mesh.generate`, `mesh.size`, `mesh.add_interface`, `mesh.region`).
+    if cad_cmd.as_deref().is_some_and(|c| c.starts_with("mesh."))
+        || matches!(
+            d.geom_editor.stage,
+            GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces
+        )
+    {
+        ensure_cad_bodies_synced(d, &mut cmd_out);
+    }
     if let Some(cmd) = cad_cmd {
         dispatch_embedded_cmd(ui.ctx(), &cmd, d, render_state, &mut cmd_out);
     }
@@ -187,6 +197,48 @@ pub fn show_embedded(
     retain_cad_views(d, render_state);
 }
 
+fn ensure_cad_bodies_synced(d: &mut Doc, out: &mut EditorOut) {
+    if d.geom_editor.selected_asset.is_none()
+        && let Some(doc_id) = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project)
+    {
+        let Doc { project, geom_editor, .. } = d;
+        cad_workspace::refresh_cached_bodies(geom_editor, project, false);
+        if !geom_editor.cad_ui.cached_bodies.is_empty() {
+            let ids = omp::geom::solidcraft_bridge::sync_cad_document_bodies(
+                project,
+                &doc_id,
+                &geom_editor.cad_ui.cached_bodies,
+            );
+            geom_editor.selected_asset = ids.first().copied();
+            if !ids.is_empty() {
+                out.changed = true;
+            }
+        }
+    }
+}
+
+fn bound_fe_expected_shapes(
+    project: &Project,
+    consumers: &[(u32, String, String, bool)],
+) -> Vec<(String, omp::fe::ElemShape)> {
+    let mut out = Vec::new();
+    for &(cid, ref kind, ref display_name, in_active) in consumers {
+        if !in_active || !omp::library::is_kind_family(kind, "fe") {
+            continue;
+        }
+        let Some(comp) = project.components.iter().find(|c| c.id == cid) else {
+            continue;
+        };
+        let Some(omp::model::Value::Choice(label)) = comp.params.get("element") else {
+            continue;
+        };
+        if let Some(info) = omp::fe::elem_info(label) {
+            out.push((display_name.clone(), info.shape));
+        }
+    }
+    out
+}
+
 fn dispatch_embedded_cmd(
     ctx: &egui::Context,
     cmd: &str,
@@ -203,25 +255,10 @@ fn dispatch_embedded_cmd(
             out.discrete_commit = true;
             return;
         }
-        "file.import" | "asm.insert" => {
-            match d.geom_editor.stage {
-                GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces => {
-                    let (ch, dc) = trigger_import_dialog(ctx, &mut d.project, &mut d.geom_editor);
-                    out.changed |= ch;
-                    out.discrete_commit |= dc;
-                }
-                GeomEditorStage::SketchCad | GeomEditorStage::AssemblyMaterials => {
-                    let Doc { project, geom_editor, .. } = d;
-                    match cad_workspace::import_into_cad(geom_editor, project, render_state) {
-                        Ok(true) => {
-                            out.changed = true;
-                            out.discrete_commit = true;
-                        }
-                        Ok(false) => {}
-                        Err(e) => geom_editor.cad_ui.set_status(format!("Import failed: {e}"), Severity::Error),
-                    }
-                }
-            }
+        "file.import" | "asm.insert" | "geom.import_file" => {
+            let (ch, dc) = trigger_unified_import_dialog(ctx, &mut d.project, &mut d.geom_editor, render_state);
+            out.changed |= ch;
+            out.discrete_commit |= dc;
             return;
         }
         _ => {}
@@ -260,11 +297,14 @@ fn dispatch_mesh_cmd(ctx: &egui::Context, cmd: &str, d: &mut Doc, out: &mut Edit
             d.geom_editor.pick_mode = GeomPickMode::None;
             if let Some(aid) = d.geom_editor.selected_asset
                 && let Some(asset) = d.project.geometry_mut(aid)
-                && asset.mesh_spec.is_none()
             {
-                asset.mesh_spec = Some(default_mesh_spec(asset.dim));
-                out.changed = true;
-                out.discrete_commit = true;
+                let dim = asset.dim;
+                let sp = asset.mesh_spec.get_or_insert_with(|| default_mesh_spec(dim));
+                if !sp.enabled {
+                    sp.enabled = true;
+                    out.changed = true;
+                    out.discrete_commit = true;
+                }
             }
             d.geom_editor.last_mesh_key.clear();
             d.geom_editor.mesh_failed = None;
@@ -276,11 +316,14 @@ fn dispatch_mesh_cmd(ctx: &egui::Context, cmd: &str, d: &mut Doc, out: &mut Edit
             d.geom_editor.pick_mode = GeomPickMode::None;
             if let Some(aid) = d.geom_editor.selected_asset
                 && let Some(asset) = d.project.geometry_mut(aid)
-                && asset.mesh_spec.is_none()
             {
-                asset.mesh_spec = Some(default_mesh_spec(asset.dim));
-                out.changed = true;
-                out.discrete_commit = true;
+                let dim = asset.dim;
+                let sp = asset.mesh_spec.get_or_insert_with(|| default_mesh_spec(dim));
+                if !sp.enabled {
+                    sp.enabled = true;
+                    out.changed = true;
+                    out.discrete_commit = true;
+                }
             }
             d.geom_editor.focus_size = true;
         }
@@ -410,7 +453,7 @@ fn dispatch_mesh_cmd(ctx: &egui::Context, cmd: &str, d: &mut Doc, out: &mut Edit
             });
         }
         "file.import" => {
-            let (ch, dc) = trigger_import_dialog(ctx, &mut d.project, &mut d.geom_editor);
+            let (ch, dc) = trigger_unified_import_dialog(ctx, &mut d.project, &mut d.geom_editor, None);
             out.changed |= ch;
             out.discrete_commit |= dc;
         }
@@ -508,8 +551,8 @@ pub fn geom_editor_window(
     let mut changed = false;
 
     detach::native_window_custom_titlebar(ctx, "geom_editor", &title, [1240.0, 760.0], open, |ui| {
-        // In Design stage with embedded CAD active, SolidCraft handles Cmd/Ctrl+Z and Cmd/Ctrl+Y natively.
-        if d.geom_editor.stage != GeomEditorStage::SketchCad && !ui.ctx().egui_wants_keyboard_input() {
+        // When SolidCraft owns undo/redo, it handles Cmd/Ctrl+Z and Cmd/Ctrl+Y natively.
+        if !d.cad_owns_undo() && !ui.ctx().egui_wants_keyboard_input() {
             use egui::{Key, KeyboardShortcut as K, Modifiers as M};
             let (r1, r2, u, esc) = ui.input_mut(|i| {
                 (
@@ -699,8 +742,12 @@ struct StageStripActions {
     switch_doc: Option<String>,
     select_asset: Option<u32>,
     convert_asset: Option<u32>,
+    delete_cad_doc: Option<String>,
+    delete_asset: Option<u32>,
     select_asm: Option<usize>,
     new_doc: bool,
+    new_1d: bool,
+    new_2d: bool,
     import_step: bool,
     import_file: bool,
     refine_face: Option<(String, String)>,
@@ -1249,17 +1296,45 @@ fn apply_stage_strip_actions(
     }
     if let Some(aid) = actions.select_asset {
         let cad_doc = d.project.geometry(aid).and_then(|g| g.cad_source.as_ref()).map(|s| s.doc_id.clone());
-        d.geom_editor.selected_asset = Some(aid);
-        d.geom_editor.view_target = GeomViewTarget::Asset;
-        d.geom_editor.reset_for_asset_switch();
+        d.geom_editor.select_asset(&d.project, aid);
         d.geom_editor.fit_requested = true;
         if let Some(doc_id) = cad_doc {
             let Doc { project, geom_editor, .. } = d;
             cad_workspace::switch_cad_document(geom_editor, project, &doc_id, render_state);
-        } else {
-            // Explicitly viewing a legacy GeometryAsset without converting yet.
-            d.geom_editor.embedded_doc_id = None;
         }
+    }
+    if let Some(doc_id) = actions.delete_cad_doc
+        && let Some(doc) = d.project.cad_document(&doc_id)
+    {
+        let name = doc.name.clone();
+        let linked_geoms: Vec<u32> = d
+            .project
+            .geometries
+            .iter()
+            .filter(|g| g.cad_source.as_ref().is_some_and(|s| s.doc_id == doc_id))
+            .map(|g| g.id)
+            .collect();
+        let mut bound_comps = 0usize;
+        let mut conn_count = 0usize;
+        for &aid in &linked_geoms {
+            let usage = d.project.geometry_usage(aid);
+            bound_comps += usage.components.len();
+            conn_count += usage.connection_count;
+        }
+        d.geom_editor.pending_cad_delete = Some(PendingCadDeleteModal {
+            doc_id,
+            name,
+            linked_geoms,
+            bound_comps,
+            conn_count,
+        });
+    }
+    if let Some(aid) = actions.delete_asset
+        && let Some(asset) = d.project.geometry(aid)
+    {
+        let name = asset.name.clone();
+        let usage = d.project.geometry_usage(aid);
+        d.geom_editor.pending_delete = Some(PendingDeleteModal { asset_id: aid, name, usage });
     }
     if let Some(aid) = actions.convert_asset {
         let Doc { project, geom_editor, .. } = d;
@@ -1286,19 +1361,40 @@ fn apply_stage_strip_actions(
         out.changed = true;
         strip_dc = true;
     }
-    if actions.import_step {
-        let Doc { project, geom_editor, .. } = d;
-        match cad_workspace::import_into_cad(geom_editor, project, render_state) {
-            Ok(true) => {
-                out.changed = true;
-                strip_dc = true;
-            }
-            Ok(false) => {}
-            Err(e) => geom_editor.cad_ui.set_status(format!("Import failed: {e}"), Severity::Error),
-        }
+    if actions.new_1d {
+        let name = d.project.unique_geometry_name("Curve 1D");
+        let asset = GeometryAsset {
+            id: 1,
+            name,
+            dim: GeomDim::D1,
+            mesh_spec: Some(default_mesh_spec(GeomDim::D1)),
+            ..GeometryAsset::default()
+        };
+        add_and_select_asset(&mut d.project, &mut d.geom_editor, asset);
+        d.geom_editor.cad_feature_inspector_open = true;
+        d.geom_editor.stage = GeomEditorStage::SketchCad;
+        d.geom_sub = GeomSubView::Cad;
+        out.changed = true;
+        strip_dc = true;
     }
-    if actions.import_file {
-        let (ch, dc) = trigger_import_dialog(ctx, &mut d.project, &mut d.geom_editor);
+    if actions.new_2d {
+        let name = d.project.unique_geometry_name("Profile 2D");
+        let asset = GeometryAsset {
+            id: 1,
+            name,
+            dim: GeomDim::D2,
+            mesh_spec: Some(default_mesh_spec(GeomDim::D2)),
+            ..GeometryAsset::default()
+        };
+        add_and_select_asset(&mut d.project, &mut d.geom_editor, asset);
+        d.geom_editor.cad_feature_inspector_open = true;
+        d.geom_editor.stage = GeomEditorStage::SketchCad;
+        d.geom_sub = GeomSubView::Cad;
+        out.changed = true;
+        strip_dc = true;
+    }
+    if actions.import_step || actions.import_file {
+        let (ch, dc) = trigger_unified_import_dialog(ctx, &mut d.project, &mut d.geom_editor, render_state);
         out.changed |= ch;
         strip_dc |= dc;
     }
@@ -1331,7 +1427,9 @@ fn apply_stage_strip_actions(
 
     if strip_dc {
         out.discrete_commit = true;
-        if d.geom_editor.stage == GeomEditorStage::SketchCad {
+        if d.geom_editor.stage == GeomEditorStage::SketchCad
+            && d.geom_editor.embedded_cad.as_ref().is_some_and(|e| e.has_wgpu())
+        {
             d.geom_editor.cad_ui.model_edits += 1;
             d.geom_editor.cad_ui.model_undone = 0;
         }
@@ -1362,10 +1460,18 @@ fn draw_doc_switcher_menu_contents(
         for (id, name) in &cad_docs {
             let sel = active_cad_id.as_deref() == Some(id.as_str())
                 && d.geom_editor.view_target == GeomViewTarget::Asset;
-            if ui.selectable_label(sel, name).clicked() {
-                actions.switch_doc = Some(id.clone());
-                close = true;
-            }
+            ui.horizontal(|ui| {
+                if ui.selectable_label(sel, name).clicked() {
+                    actions.switch_doc = Some(id.clone());
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::tool_button(ui, ic::TRASH, 12.0, "Delete CAD document").clicked() {
+                        actions.delete_cad_doc = Some(id.clone());
+                        close = true;
+                    }
+                });
+            });
         }
     }
 
@@ -1394,6 +1500,12 @@ fn draw_doc_switcher_menu_contents(
                     actions.select_asset = Some(*aid);
                     close = true;
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::tool_button(ui, ic::TRASH, 12.0, "Delete geometry asset").clicked() {
+                        actions.delete_asset = Some(*aid);
+                        close = true;
+                    }
+                });
             });
         }
     }
@@ -1422,6 +1534,10 @@ fn draw_doc_switcher_menu_contents(
                     close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::tool_button(ui, ic::TRASH, 12.0, "Delete geometry asset").clicked() {
+                        actions.delete_asset = Some(*aid);
+                        close = true;
+                    }
                     if ui
                         .add_enabled(*dim != GeomDim::D1, egui::Button::new("Edit in CAD").small())
                         .on_hover_text("Turn the features of this geometry into a CAD design. The model keeps using the same geometry.")
@@ -1453,13 +1569,21 @@ fn draw_doc_switcher_menu_contents(
         actions.new_doc = true;
         close = true;
     }
+    if ui.add(icons::button(ic::PLUS, "New 1D geometry")).clicked() {
+        actions.new_1d = true;
+        close = true;
+    }
+    if ui.add(icons::button(ic::PLUS, "New 2D geometry")).clicked() {
+        actions.new_2d = true;
+        close = true;
+    }
     if ui.add(icons::button(ic::IMPORT, "Import CAD file…")).clicked() {
         actions.import_step = true;
         close = true;
     }
     if ui
         .add(icons::button(ic::IMPORT, "Import as geometry…"))
-        .on_hover_text("A geometry without a CAD design: BREP, STL, OBJ, Gmsh .msh, Abaqus .inp, Nastran .bdf or CSV points")
+        .on_hover_text("A geometry without a CAD design: BREP, STL, OBJ, PLY, DXF, Gmsh .msh, Abaqus .inp, Nastran .bdf or CSV points")
         .clicked()
     {
         actions.import_file = true;
@@ -1585,11 +1709,16 @@ fn editor_contents_impl(
         out.discrete_commit = true;
     }
 
-    // Confirm delete modal
+    // Confirm delete modal (GeometryAsset or CadDocument)
     if show_delete_modal(ui.ctx(), &mut d.project, &mut d.geom_editor) {
         out.changed = true;
         out.discrete_commit = true;
     }
+
+    // Unit-scale modal for unitless imported files (STL, OBJ, PLY, DXF, CSV)
+    let (u_ch, u_dc) = show_unit_import_modal(ui.ctx(), &mut d.project, &mut d.geom_editor, render_state);
+    out.changed |= u_ch;
+    out.discrete_commit |= u_dc;
 
     // Detached titlebar (only when popped out)
     if !embedded {
@@ -1597,7 +1726,10 @@ fn editor_contents_impl(
     }
 
     // Track discrete project edits from file-watch / import / delete above before Design runs.
-    if out.discrete_commit && d.geom_editor.stage == GeomEditorStage::SketchCad {
+    if out.discrete_commit
+        && d.geom_editor.stage == GeomEditorStage::SketchCad
+        && d.geom_editor.embedded_cad.as_ref().is_some_and(|e| e.has_wgpu())
+    {
         d.geom_editor.cad_ui.model_edits += 1;
         d.geom_editor.cad_ui.model_undone = 0;
     }
@@ -1725,22 +1857,8 @@ fn editor_contents_impl(
     if matches!(
         d.geom_editor.stage,
         GeomEditorStage::InterfacesRegions | GeomEditorStage::MeshingInterfaces
-    ) && d.geom_editor.selected_asset.is_none()
-        && let Some(doc_id) = cad_workspace::resolve_active_cad_doc_id(&d.geom_editor, &d.project)
-    {
-        let Doc { project, geom_editor, .. } = d;
-        cad_workspace::refresh_cached_bodies(geom_editor, project, false);
-        if !geom_editor.cad_ui.cached_bodies.is_empty() {
-            let ids = omp::geom::solidcraft_bridge::sync_cad_document_bodies(
-                project,
-                &doc_id,
-                &geom_editor.cad_ui.cached_bodies,
-            );
-            geom_editor.selected_asset = ids.first().copied();
-            if !ids.is_empty() {
-                out.changed = true;
-            }
-        }
+    ) {
+        ensure_cad_bodies_synced(d, &mut out);
     }
 
     if d.geom_editor.show_model_preview {
@@ -1996,6 +2114,7 @@ fn editor_contents_impl(
                                     });
                                     ui.separator();
                                 }
+                                let expected_shapes = bound_fe_expected_shapes(&d.project, &consumers);
                                 let dc = mesh_inspector_contents(
                                     ui,
                                     asset,
@@ -2003,6 +2122,7 @@ fn editor_contents_impl(
                                     &mut d.geom_editor,
                                     &env,
                                     needs_mesh,
+                                    &expected_shapes,
                                     &eval_res,
                                     &mesh_res,
                                 );
@@ -2295,10 +2415,22 @@ fn poll_import_job(ctx: &egui::Context, d: &mut Doc) -> bool {
     };
     match rx.try_recv() {
         Ok(Ok(bytes)) => match target {
-            ImportTarget::NewAsset { path, embed } => {
-                let asset = build_imported_asset(&path, &d.project, embed.then_some(bytes.as_slice()));
+            ImportTarget::NewAsset { path, embed, scale } => {
+                let bytes_opt = embed.then_some(bytes.as_slice());
+                let is_2d_mesh = detect_mesh_file_dim(&path, bytes_opt) == Some(GeomDim::D2);
+                let asset = build_imported_asset_scaled(&path, &d.project, bytes_opt, scale);
                 add_and_select_asset(&mut d.project, &mut d.geom_editor, asset);
-                d.geom_editor.set_status(format!("Imported '{}'", path.display()));
+                if is_2d_mesh {
+                    d.geom_editor.set_status_as(
+                        Severity::Warn,
+                        format!(
+                            "Imported '{}' (2D elements detected; loaded under D3 VolumeImport with meshing enabled)",
+                            path.display()
+                        ),
+                    );
+                } else {
+                    d.geom_editor.set_status(format!("Imported '{}'", path.display()));
+                }
                 note_deck_import(&mut d.project, &mut d.geom_editor, &path);
                 true
             }

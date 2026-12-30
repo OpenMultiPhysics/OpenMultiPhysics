@@ -134,6 +134,9 @@ pub struct CadUiState {
     pub model_edits: u32,
     /// Model edits of `model_edits` that were undone and can be redone.
     pub model_undone: u32,
+    /// Set by `Doc::undo_last` / `Doc::redo_last` when stepping SolidCraft's own undo/redo stack,
+    /// so the next sync reconciles `Doc::base` without pushing a forward snapshot onto `Doc::undo`.
+    pub cad_undo_redo_sync: bool,
     /// The material of a body was changed; its geometry still has to take it over.
     pub material_changed: bool,
     /// `(doc_id, revision)` for which `cached_bodies` / `cached_joints` were built.
@@ -159,8 +162,8 @@ pub struct CadUiState {
     pub status_at: Option<std::time::Instant>,
     /// The message reports a change that it offers to take back.
     pub status_undo: bool,
-    /// Editor revision and the text of [`cad_problem`] at it.
-    feature_problem: Option<(u64, Option<String>)>,
+    /// `(doc_id, revision)` and the text of [`cad_problem_for_project`] at it.
+    feature_problem: Option<(Option<String>, u64, Option<String>)>,
 }
 
 impl Default for CadUiState {
@@ -178,6 +181,7 @@ impl Default for CadUiState {
             synced_rev: None,
             model_edits: 0,
             model_undone: 0,
+            cad_undo_redo_sync: false,
             material_changed: false,
             cached_bodies_key: None,
             cached_sw_preview: None,
@@ -216,6 +220,7 @@ impl CadUiState {
         self.cached_sw_preview = None;
         self.cached_sw_body_faces.clear();
         self.cached_sw_bounds = None;
+        self.feature_problem = None;
     }
 }
 
@@ -223,8 +228,10 @@ impl CadUiState {
 /// be built, else how many have a warning. None when all are fine.
 pub fn cad_problem(st: &mut GeomEditorState) -> Option<String> {
     let ed = st.embedded_cad.as_ref()?;
+    let doc_id = st.embedded_doc_id.clone();
     let revision = ed.revision();
-    if let Some((r, text)) = &st.cad_ui.feature_problem
+    if let Some((cached_doc, r, text)) = &st.cad_ui.feature_problem
+        && *cached_doc == doc_id
         && *r == revision
     {
         return text.clone();
@@ -241,8 +248,26 @@ pub fn cad_problem(st: &mut GeomEditorState) -> Option<String> {
     } else {
         None
     };
-    st.cad_ui.feature_problem = Some((revision, text.clone()));
+    st.cad_ui.feature_problem = Some((doc_id, revision, text.clone()));
     text
+}
+
+/// Active-document-scoped variant of [`cad_problem`]. Returns `None` (and clears any stale cached
+/// warning) when the embedded CAD editor does not belong to a CAD document on `project` (and is not
+/// an active scratch CAD design).
+pub fn cad_problem_for_project(st: &mut GeomEditorState, project: &Project) -> Option<String> {
+    let scoped = if st.cad_ui.scratch {
+        true
+    } else if let Some(id) = st.embedded_doc_id.as_deref() {
+        project.cad_document(id).is_some()
+    } else {
+        false
+    };
+    if !scoped {
+        st.cad_ui.feature_problem = None;
+        return None;
+    }
+    cad_problem(st)
 }
 
 /// Builds a combined [`PreviewMesh`] (with persistent `face_names`) and per-body face ranges from
@@ -500,7 +525,11 @@ pub fn switch_cad_document(
         && let Some(linked) =
             project.geometries.iter().find(|g| g.cad_source.as_ref().is_some_and(|s| s.doc_id == doc_id))
     {
+        let prev_asset = st.selected_asset;
         st.selected_asset = Some(linked.id);
+        if prev_asset != Some(linked.id) {
+            st.reset_for_asset_switch();
+        }
     }
     changed
 }
@@ -592,6 +621,15 @@ pub fn persist_embedded_to_project(st: &mut GeomEditorState, project: &mut Proje
 pub fn persist_cad_doc(d: &mut Doc) -> bool {
     let Doc { project, geom_editor, .. } = d;
     persist_embedded_to_project(geom_editor, project)
+}
+
+/// Persists any pending CAD document changes, releases GPU viewport textures, and clears scratch
+/// mode when leaving `Workspace::Geometry`. Returns `true` if `project` was updated.
+pub fn leave_geometry(d: &mut Doc, render_state: Option<&RenderState>) -> bool {
+    let changed = persist_cad_doc(d);
+    super::geom_editor::retain_cad_views(d, render_state);
+    d.geom_editor.cad_ui.scratch = false;
+    changed
 }
 
 /// Refreshes `st.cad_ui.cached_bodies`, `cached_joints`, and (when `need_sw_mesh` is true)
@@ -725,25 +763,18 @@ pub fn use_sketch_as_geometry(st: &mut GeomEditorState, project: &mut Project, f
     Some(id)
 }
 
-/// File types with parts, sub-assemblies and exact surfaces, and those with triangles only.
-const CAD_FILES: &[&str] = &["step", "stp", "iges", "igs", "fcstd", "3dm"];
+/// File types with triangles only.
 const MESH_FILES: &[&str] = &["3mf", "stl", "obj", "ply", "glb", "gltf"];
 
-/// Opens a file picker and imports the chosen CAD or mesh file into the active (or newly created)
-/// SolidCraft `CadDocument`.
-pub fn import_into_cad(
+/// Imports a specific CAD or mesh file into the active (or newly created) SolidCraft `CadDocument`.
+/// `units` is passed for unitless mesh formats (`stl`, `obj`, `ply`).
+pub fn import_path_into_cad(
     st: &mut GeomEditorState,
     project: &mut Project,
+    path: &std::path::Path,
     render_state: Option<&RenderState>,
+    units: Option<&str>,
 ) -> Result<bool, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("CAD and meshes", &[CAD_FILES, MESH_FILES].concat())
-        .add_filter("CAD", CAD_FILES)
-        .add_filter("Meshes", MESH_FILES)
-        .pick_file()
-    else {
-        return Ok(false);
-    };
     let doc_id = if let Some(id) = ensure_embedded_editor(st, project, render_state) {
         id
     } else {
@@ -754,9 +785,17 @@ pub fn import_into_cad(
         return Err("Embedded CAD editor could not be initialized".into());
     };
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let command = if MESH_FILES.contains(&ext.as_str()) { "file.insert_mesh" } else { "file.insert_step" };
+    let is_mesh = MESH_FILES.contains(&ext.as_str());
+    let command = if is_mesh { "file.insert_mesh" } else { "file.insert_step" };
+    let mut params = json!({ "path": pstr });
+    if is_mesh
+        && let Some(u) = units
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("units".to_string(), json!(u));
+    }
     let before = ed.bodies_si().len();
-    let added = ed.execute(command, json!({ "path": pstr }))?;
+    let added = ed.execute(command, params)?;
     let n = ed.bodies_si().len().saturating_sub(before);
     st.embedded_doc_id = Some(doc_id);
     sync_embedded_to_project(st, project);
@@ -770,6 +809,34 @@ pub fn import_into_cad(
         ));
     }
     st.cad_ui.set_status(text, Severity::Success);
+    Ok(true)
+}
+
+/// Imports a DXF drawing into the active (or newly created) SolidCraft `CadDocument` as a sketch
+/// using `scale_to_mm` to convert file coordinates to millimetres.
+pub fn import_dxf_into_cad(
+    st: &mut GeomEditorState,
+    project: &mut Project,
+    path: &std::path::Path,
+    render_state: Option<&RenderState>,
+    scale_to_mm: f64,
+) -> Result<bool, String> {
+    let doc_id = if let Some(id) = ensure_embedded_editor(st, project, render_state) {
+        id
+    } else {
+        create_new_cad_document(st, project, render_state)
+    };
+    let pstr = path.to_string_lossy().to_string();
+    let Some(ed) = st.embedded_cad.as_mut() else {
+        return Err("Embedded CAD editor could not be initialized".into());
+    };
+    let scale = if scale_to_mm.is_finite() && scale_to_mm > 0.0 { scale_to_mm } else { 1.0 };
+    ed.execute("sketch.insert_dxf", json!({ "path": pstr, "scale": scale }))?;
+    st.embedded_doc_id = Some(doc_id);
+    sync_embedded_to_project(st, project);
+    st.view_target = GeomViewTarget::Asset;
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    st.cad_ui.set_status(format!("Imported DXF '{file}' as a CAD sketch (scale ×{scale} to mm)"), Severity::Success);
     Ok(true)
 }
 
@@ -1091,14 +1158,26 @@ pub fn show_design_viewport(
         // A drag changes the design with every frame; the model follows when it ends.
         let rev = d.geom_editor.embedded_cad.as_ref().map(|ed| ed.revision());
         if d.geom_editor.cad_ui.synced_rev != rev && !ui.input(|i| i.pointer.any_down()) {
-            let Doc { project, geom_editor, .. } = d;
-            if geom_editor.cad_ui.scratch {
-                add_editor_document(geom_editor, project);
-            }
-            if sync_embedded_to_project(geom_editor, project) {
-                (geom_editor.cad_ui.model_edits, geom_editor.cad_ui.model_undone) = (0, 0);
-                out.changed = true;
-                out.discrete_commit = true;
+            let undo_redo_sync = std::mem::take(&mut d.geom_editor.cad_ui.cad_undo_redo_sync);
+            let synced = {
+                let Doc { project, geom_editor, .. } = d;
+                if geom_editor.cad_ui.scratch && !undo_redo_sync {
+                    add_editor_document(geom_editor, project);
+                }
+                sync_embedded_to_project(geom_editor, project)
+            };
+            if synced {
+                if undo_redo_sync {
+                    // Reconcile `d.base` without pushing a forward snapshot onto `d.undo` / clearing `d.redo`.
+                    omp::geom::sync::sync_geometries(&mut d.project);
+                    omp::geom::sync::prune_dangling_geom_connections(&mut d.project);
+                    d.touch();
+                    d.base = d.project.clone();
+                } else {
+                    (d.geom_editor.cad_ui.model_edits, d.geom_editor.cad_ui.model_undone) = (0, 0);
+                    out.changed = true;
+                    out.discrete_commit = true;
+                }
             }
         }
         return (true, requested_stage, part_click);
@@ -1145,7 +1224,35 @@ pub fn show_cad_software_preview(ui: &mut egui::Ui, d: &mut Doc, doc_id: &str, d
     let Doc { project, geom_editor, geom_sub, .. } = d;
     refresh_cached_bodies(geom_editor, project, true);
     if geom_editor.cad_ui.cached_bodies.is_empty() || geom_editor.cad_ui.cached_sw_preview.is_none() {
-        if super::viewkit::empty_state_cta(
+        if geom_editor.stage == GeomEditorStage::SketchCad {
+            let avail = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(avail, 0.0, theme::vp_bg(dark));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(avail), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((avail.height() * 0.34).max(16.0));
+                    icons::show(ui, ic::CUBE, 32.0, theme::ink_muted(dark));
+                    ui.add_space(6.0);
+                    ui.label(theme::semibold("Empty CAD document"));
+                    ui.label(RichText::new("Import a CAD file or a mesh/geometry file to begin.").small().weak());
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let gap = 8.0;
+                        let total_w = 276.0_f32.min(ui.available_width());
+                        let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        if ui.add(icons::button(ic::IMPORT, "Import CAD file…")).clicked() {
+                            let id = egui::Id::unique("omp_cad_cmd");
+                            ui.ctx().data_mut(|m| m.insert_temp(id, "file.import".to_string()));
+                        }
+                        ui.add_space(gap);
+                        if ui.add(icons::button(ic::IMPORT, "Import as geometry…")).clicked() {
+                            let id = egui::Id::unique("omp_cad_cmd");
+                            ui.ctx().data_mut(|m| m.insert_temp(id, "geom.import_file".to_string()));
+                        }
+                    });
+                });
+            });
+        } else if super::viewkit::empty_state_cta(
             ui,
             ic::CUBE,
             "Empty CAD document",

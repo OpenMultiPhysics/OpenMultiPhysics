@@ -64,7 +64,7 @@ impl ExportKind {
             ExportKind::Fmu => "FMU (Co-Simulation)",
             ExportKind::Rom => "ROM",
             ExportKind::Spice => "SPICE netlist (.cir)",
-            ExportKind::Touchstone => "Touchstone (.s1p / .s2p)",
+            ExportKind::Touchstone => "Touchstone (.s1p–.s4p / .sNp)",
             ExportKind::Pyomp => "pyomp script",
             ExportKind::Topology => "Topology design",
         }
@@ -355,6 +355,15 @@ fn model_case_combo(ui: &mut egui::Ui, id: &str, project: &Project, case_ix: &mu
         })
         .response
         .on_hover_text("Model case that supplies parametric values");
+}
+
+fn has_native_sparam_spectra(res: Option<&CaseResult>) -> bool {
+    let Some(r) = res else { return false };
+    r.spectra.iter().any(|sp| {
+        !sp.freq.is_empty()
+            && sp.freq.len() == sp.data.len()
+            && matches!(crate::app::rf_view::parse_sparam_name(&sp.name), Some((_, _, false)))
+    })
 }
 
 fn touchstone_candidates(project: &Project, res: Option<&CaseResult>) -> (Vec<String>, Vec<String>) {
@@ -654,8 +663,9 @@ fn body(
                 });
             }
             ExportKind::Touchstone => {
-                ui.label(RichText::new("S, Z or Y parameters of impedance probes (el_zprobe) or AC transfer functions, for RF / signal-integrity tools.").small().weak());
+                ui.label(RichText::new("S, Z or Y parameters from multi-port S-parameter spectra (|S{r}{c}| + arg(S{r}{c})), impedance probes (el_zprobe), or AC transfer functions.").small().weak());
                 ui.add_space(theme::SP_XS);
+                let native_sparam = has_native_sparam_spectra(results.get(st.result_ix));
                 let (probes, ac_channels) = touchstone_candidates(project, results.get(st.result_ix));
                 let mut all_s21: Vec<String> = ac_channels.clone();
                 for p in &probes {
@@ -693,12 +703,16 @@ fn body(
                     });
                     ui.end_row();
                     ui.label("Ports");
-                    viewkit::segmented(ui, &mut st.ts_ports, &[(0, "Auto"), (1, "1 (.s1p)"), (2, "2 (.s2p)")]);
+                    viewkit::segmented(
+                        ui,
+                        &mut st.ts_ports,
+                        &[(0, "Auto"), (1, "1"), (2, "2"), (3, "3"), (4, "4")],
+                    );
                     ui.end_row();
                     ui.label("Port 1 probe");
                     optional_combo(ui, "ts_probe1", &mut st.ts_probe, &probes, "Auto (first el_zprobe)");
                     ui.end_row();
-                    if st.ts_ports == 2 {
+                    if st.ts_ports >= 2 {
                         ui.label("Port 2 probe");
                         optional_combo(ui, "ts_probe2", &mut st.ts_probe2, &probes, "Auto (second el_zprobe)");
                         ui.end_row();
@@ -710,9 +724,16 @@ fn body(
                         ui.end_row();
                     }
                 });
-                if st.ts_ports == 2 {
+                if native_sparam {
                     ui.add_space(theme::SP_XS);
-                    ui.checkbox(&mut st.ts.reciprocal, "Assume reciprocity (S12 = S21)");
+                    ui.label(
+                        RichText::new("Native N-port S-matrix spectra detected — exported directly without legacy probe/reciprocity overrides.")
+                            .small()
+                            .weak(),
+                    );
+                } else if st.ts_ports >= 2 {
+                    ui.add_space(theme::SP_XS);
+                    ui.checkbox(&mut st.ts.reciprocal, "Assume reciprocity (Sji = Sij)");
                 }
             }
             ExportKind::Spice => {
@@ -976,11 +997,13 @@ fn start(
     };
     let (filter_name, exts, suffix): (&str, &[&str], &str) = match st.kind {
         ExportKind::Vtu => ("VTK unstructured grid", &["vtu"], ".vtu"),
-        ExportKind::Touchstone => (
-            "Touchstone",
-            if st.ts_ports == 2 { &["s2p"] } else { &["s1p", "s2p"] },
-            if st.ts_ports == 2 { ".s2p" } else { ".s1p" },
-        ),
+        ExportKind::Touchstone => match st.ts_ports {
+            1 => ("Touchstone", &["s1p"], ".s1p"),
+            2 => ("Touchstone", &["s2p"], ".s2p"),
+            3 => ("Touchstone", &["s3p"], ".s3p"),
+            4 => ("Touchstone", &["s4p"], ".s4p"),
+            _ => ("Touchstone", &["s1p", "s2p", "s3p", "s4p", "s5p", "s6p", "s7p", "s8p", "s9p"], ".s2p"),
+        },
         ExportKind::Spice => ("SPICE netlist", &["cir"], ".cir"),
         ExportKind::Fmu => ("FMU", &["fmu"], ".fmu"),
         ExportKind::Gltf => ("glTF 2.0 Binary", &["glb"], ".glb"),

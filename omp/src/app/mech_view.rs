@@ -17,10 +17,12 @@
 
 use super::icons;
 use super::theme;
+use super::viewer_layout;
 use super::viewkit::{
     self, Cam, FreqCurve, QSel, Qty, StatRow, Trace, UnitSel, along, arrow, fmt_unit, fmt2, legend, mix, poly_dist,
     poly_len, rot, tip,
 };
+use super::waterfall::{self, WaterfallData, WaterfallStyle};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
@@ -116,6 +118,9 @@ pub struct MechView {
     pub sel: Option<usize>,
     cam: Cam,
     cache: Option<Cache>,
+    wf_ch: Option<usize>,
+    wf_cands_cache: Option<((usize, omp::run::StoreKey, usize), Vec<(usize, String)>, Option<(usize, f64)>)>,
+    wf_cache: Option<(u64, WaterfallData)>,
 }
 
 impl Default for MechView {
@@ -134,6 +139,9 @@ impl Default for MechView {
             sel: None,
             cam: Cam::default(),
             cache: None,
+            wf_ch: None,
+            wf_cands_cache: None,
+            wf_cache: None,
         }
     }
 }
@@ -143,6 +151,107 @@ pub fn has_data(r: &CaseResult) -> bool {
     r.mech.as_ref().is_some_and(|m| {
         m.layout.comps.iter().any(|g| !omp::library::is_kind_family(&g.kind, "cfd")) && !m.energy.is_empty()
     })
+}
+
+fn mech_wf_candidates(r: &CaseResult) -> Vec<(usize, String)> {
+    let n = r.sample_count();
+    if n < 64 {
+        return Vec::new();
+    }
+    let is_dyn_unit = |u: &str| {
+        matches!(
+            u.trim(),
+            "N" | "kN" | "N·m" | "Nm" | "m/s" | "m/s²" | "m/s^2" | "rad/s" | "rad/s²" | "rad/s^2" | "rpm" | "deg/s" | "m" | "mm" | "Pa" | "W"
+        )
+    };
+    let is_dyn_name = |name: &str| {
+        let s = name.to_lowercase();
+        ["force", "torque", "accel", "vel", "speed", "disp", "vib", "reaction", "load", "power"]
+            .iter()
+            .any(|k| s.contains(k))
+    };
+    let is_preferred = |name: &str, unit: &str| {
+        let s = name.to_lowercase();
+        matches!(unit.trim(), "N" | "kN" | "N·m" | "Nm" | "m/s" | "m/s²" | "m/s^2" | "rad/s²" | "rad/s^2")
+            || ["force", "torque", "accel", "vel", "vib", "reaction"].iter().any(|k| s.contains(k))
+    };
+    let mut preferred = Vec::new();
+    let mut other = Vec::new();
+    for (ci, meta) in r.channels.iter().enumerate() {
+        let u = meta.unit.trim();
+        if !is_dyn_unit(u) && !is_dyn_name(&meta.name) {
+            continue;
+        }
+        let ys = r.channel_cow(ci);
+        if ys.len() < 64 {
+            continue;
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let step = (ys.len() / 256).max(1);
+        for &v in ys.iter().step_by(step) {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() || (hi - lo) <= 1e-12 {
+            continue;
+        }
+        let base = if meta.comp.is_empty() {
+            meta.name.clone()
+        } else {
+            format!("{}: {}", meta.comp, meta.name)
+        };
+        let label = if u.is_empty() { base } else { format!("{base} [{u}]") };
+        if is_preferred(&meta.name, u) {
+            preferred.push((ci, label));
+        } else {
+            other.push((ci, label));
+        }
+    }
+    preferred.sort_by(|a, b| a.1.cmp(&b.1));
+    other.sort_by(|a, b| a.1.cmp(&b.1));
+    preferred.extend(other);
+    preferred
+}
+
+fn find_mech_rpm_channel(r: &CaseResult) -> Option<(usize, f64)> {
+    let n = r.sample_count();
+    if n < 64 {
+        return None;
+    }
+    let mut fallback: Option<(usize, f64)> = None;
+    for (ci, meta) in r.channels.iter().enumerate() {
+        let u = meta.unit.trim();
+        let scale = if u == "rpm" {
+            1.0
+        } else if u == "rad/s" && meta.name.to_lowercase().contains("speed") {
+            30.0 / std::f64::consts::PI
+        } else if u == "deg/s" && meta.name.to_lowercase().contains("speed") {
+            1.0 / 6.0
+        } else {
+            continue;
+        };
+        let ys = r.channel_cow(ci);
+        if ys.len() < n {
+            continue;
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let step = (ys.len() / 256).max(1);
+        for &v in ys.iter().step_by(step) {
+            if v.is_finite() {
+                lo = lo.min(v.abs());
+                hi = hi.max(v.abs());
+            }
+        }
+        if hi > 10.0 && (hi - lo) > 0.15 * hi {
+            return Some((ci, scale));
+        }
+        if fallback.is_none() && hi > 10.0 {
+            fallback = Some((ci, scale));
+        }
+    }
+    fallback
 }
 
 /// Frame times of the schematic states; of a frequency response the swept frequencies.
@@ -455,14 +564,22 @@ impl MechView {
         };
 
         let is_freq = self.ftab_active(r);
+        let egui_ctx = ui.ctx().clone();
+        let show_schematic = viewer_layout::is_visible(&egui_ctx, "mechanics", "schematic", true);
+        let show_plots = viewer_layout::is_visible(&egui_ctx, "mechanics", "plots", true);
+        let show_energy = viewer_layout::is_visible(&egui_ctx, "mechanics", "energy", true);
+        let show_wf = viewer_layout::is_visible(&egui_ctx, "mechanics", "waterfall", true);
+        self.panel = show_plots;
         let well_r = CornerRadius::same(theme::r_sm());
         let well_border = theme::border_subtle(dark);
 
         let draw_schematic = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, canvas_h: f32| {
-            ui.vertical(|ui| {
-                ui.set_width(card_w);
-                ui.set_max_width(card_w);
-                viewkit::viz_card_with(
+            ui.allocate_ui_with_layout(
+                Vec2::new(card_w, canvas_h + 44.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width((card_w - 2.0).max(160.0));
+                    viewkit::viz_card_with(
                     ui,
                     "Mechanical schematic",
                     Some(&sub_title),
@@ -480,11 +597,13 @@ impl MechView {
                         ui.add_enabled_ui(this.flows, |ui| {
                             viewkit::toggle_chip(ui, &mut this.dots, "Dots", "Dots moving with the power flow (speed ∝ √|P|)");
                         });
-                        viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Show the plots of the checked quantities next to the schematic");
+                        if viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Show the plots of the checked quantities next to the schematic").changed() {
+                            viewer_layout::set_visible(&egui_ctx, "mechanics", "plots", this.panel);
+                        }
                     },
                     |ui, this| {
                         let lay = &mv.layout;
-                        let inner_w = ui.available_width().max(200.0);
+                        let inner_w = (ui.available_width() - 2.0).max(160.0);
                         let (resp, painter) =
                             ui.allocate_painter(Vec2::new(inner_w, canvas_h.max(220.0)), Sense::click_and_drag());
                         let rect = resp.rect;
@@ -760,13 +879,18 @@ impl MechView {
                         }
                     },
                 );
-            });
+                },
+            );
         };
 
-        let draw_right_cards = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, total_h: f32, split_energy: bool| {
-            ui.vertical(|ui| {
-                ui.set_width(card_w);
-                ui.set_max_width(card_w);
+        let draw_right_cards = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, total_h: f32, split_energy: bool, vis_plots: bool, vis_energy: bool| {
+            let safe_w = (card_w - 2.0).max(200.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(card_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(safe_w);
+                    ui.set_max_width(safe_w);
                 if kf.is_some() {
                     let sel_name = this.sel.and_then(|c| mv.layout.comps.get(c)).map(|g| g.name.clone());
                     viewkit::viz_card_with(
@@ -777,6 +901,23 @@ impl MechView {
                         |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
                         |ui, this| {
                             this.bottom_panel(ui, r, mv, k, kf, fr.as_deref(), (total_h - 40.0).max(200.0));
+                        },
+                    );
+                } else if !vis_plots && vis_energy {
+                    viewkit::viz_card(ui, "System energy", Some("Cumulative balance"), |_| {}, |ui| {
+                        this.energy_panel(ui, r, mv, k, (total_h - 40.0).max(160.0));
+                    });
+                } else if vis_plots && !vis_energy {
+                    let sel_name = this.sel.and_then(|c| mv.layout.comps.get(c)).map(|g| g.name.clone());
+                    viewkit::viz_card_with(
+                        ui,
+                        "Checked quantities",
+                        Some("Select parts in the selector on the left"),
+                        this,
+                        |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
+                        |ui, this| {
+                            this.ptab = PTab::Quantities;
+                            this.bottom_panel_body(ui, r, mv, k, kf, fr.as_deref(), (total_h - 40.0).max(160.0));
                         },
                     );
                 } else if split_energy && this.ptab == PTab::Quantities {
@@ -823,7 +964,8 @@ impl MechView {
                         },
                     );
                 }
-            });
+                },
+            );
         };
 
         egui::Frame::new()
@@ -835,7 +977,8 @@ impl MechView {
                     .id_salt("mech_dash_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let avail_w = (ui.available_width() - 2.0).max(240.0);
+                        // Reserve room for vertical scrollbar and card borders so right plots never clip.
+                        let avail_w = (ui.available_width() - 14.0).max(240.0);
                         let avail_h = ui.available_height().max(480.0);
 
                         // Top KPI strip
@@ -847,26 +990,148 @@ impl MechView {
                         ui.add_space(4.0);
 
                         let gap = 10.0;
-                        let wide = avail_w >= 820.0;
-                        let body_h = (avail_h - 90.0).clamp(380.0, 620.0);
+                        let show_right = show_plots || (show_energy && kf.is_none());
+                        let base_body_h = (avail_h - 90.0).clamp(320.0, 620.0);
+                        let body_h = viewer_layout::scaled_height(&egui_ctx, "mechanics", "main", base_body_h, 220.0, 760.0);
+                        let split_energy = r.kind == omp::model::StudyKind::Transient && body_h >= 380.0 && show_plots && show_energy;
+                        let default_frac = if is_freq { 0.46 } else { 0.50 };
+                        let prev_sel = self.sel;
+                        let mut right_tmp = MechView {
+                            qs: std::mem::take(&mut self.qs),
+                            ftab: self.ftab,
+                            ptab: self.ptab,
+                            ref_sel: std::mem::take(&mut self.ref_sel),
+                            sel: self.sel,
+                            ..Default::default()
+                        };
 
-                        if !self.panel {
-                            draw_schematic(self, ui, avail_w, body_h);
-                        } else if wide {
-                            let w_left = ((avail_w - gap) * if is_freq { 0.48 } else { 0.52 }).floor();
-                            let w_right = (avail_w - gap - w_left).max(260.0);
-                            let split_energy = r.kind == omp::model::StudyKind::Transient && body_h >= 420.0;
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                draw_schematic(self, ui, w_left, body_h);
-                                draw_right_cards(self, ui, w_right, body_h + 44.0, split_energy);
-                            });
-                        } else {
-                            let schem_h = (avail_h * 0.46).clamp(240.0, 380.0);
-                            draw_schematic(self, ui, avail_w, schem_h);
-                            ui.add_space(gap);
-                            let panel_h = if is_freq { 360.0 } else { 280.0 };
-                            draw_right_cards(self, ui, avail_w, panel_h, false);
+                        viewer_layout::split_horizontal(
+                            ui,
+                            "mechanics",
+                            "main",
+                            avail_w,
+                            820.0,
+                            default_frac,
+                            260.0,
+                            240.0,
+                            show_schematic,
+                            show_right,
+                            |ui, wl| draw_schematic(self, ui, wl, body_h),
+                            |ui, wr| {
+                                draw_right_cards(
+                                    &mut right_tmp,
+                                    ui,
+                                    wr,
+                                    body_h + 44.0,
+                                    split_energy,
+                                    show_plots,
+                                    show_energy,
+                                );
+                            },
+                        );
+
+                        self.qs = right_tmp.qs;
+                        self.ftab = right_tmp.ftab;
+                        self.ptab = right_tmp.ptab;
+                        self.ref_sel = right_tmp.ref_sel;
+                        if self.sel != prev_sel {
+                            egui_ctx.request_repaint();
+                        }
+                        if show_schematic || show_right {
+                            viewer_layout::resize_height_handle(ui, "mechanics", "main", body_h, base_body_h, 220.0, 760.0);
+                        }
+
+                        // Cached transient vibration / NVH waterfall
+                        if show_wf && r.kind == omp::model::StudyKind::Transient && r.sample_count() >= 64 {
+                            let ckey = (case, r.store_key(), r.sample_count());
+                            if self.wf_cands_cache.as_ref().is_none_or(|(k0, _, _)| *k0 != ckey) {
+                                self.wf_cands_cache = Some((ckey, mech_wf_candidates(r), find_mech_rpm_channel(r)));
+                            }
+                            let (cands, rpm_ch) = self
+                                .wf_cands_cache
+                                .as_ref()
+                                .map(|(_, c, rm)| (c.clone(), *rm))
+                                .unwrap_or_default();
+                            if !cands.is_empty() {
+                                ui.add_space(gap);
+                                let wf_h = viewer_layout::scaled_height(&egui_ctx, "mechanics", "waterfall", 280.0, 180.0, 640.0);
+                                let mut sel_ch = self.wf_ch.filter(|c| cands.iter().any(|(idx, _)| idx == c)).unwrap_or_else(|| {
+                                    // Prefer a checked channel that matches a candidate.
+                                    self.qs
+                                        .items()
+                                        .iter()
+                                        .find_map(|(ci, key)| {
+                                            let g = mv.layout.comps.get(*ci)?;
+                                            let ch_i = g.ch.iter().find(|(n, _)| n == key).map(|(_, idx)| *idx)?;
+                                            cands.iter().any(|(idx, _)| *idx == ch_i).then_some(ch_i)
+                                        })
+                                        .unwrap_or(cands[0].0)
+                                });
+                                let wf_key = viewkit::hash_with(|h| {
+                                    use std::hash::Hash;
+                                    case.hash(h);
+                                    r.store_key().hash(h);
+                                    r.sample_count().hash(h);
+                                    sel_ch.hash(h);
+                                    rpm_ch.map(|(idx, s)| (idx, s.to_bits())).hash(h);
+                                });
+                                if self.wf_cache.as_ref().is_none_or(|(k0, _)| *k0 != wf_key) {
+                                    let t_cow = r.time_cow();
+                                    let y_cow = r.channel_cow(sel_ch);
+                                    let rpm_vec: Option<Vec<f64>> = rpm_ch.map(|(rc, scale)| {
+                                        r.channel_cow(rc).iter().map(|&v| v * scale).collect()
+                                    });
+                                    let meta = &r.channels[sel_ch];
+                                    let z_lbl = if meta.comp.is_empty() {
+                                        meta.name.clone()
+                                    } else {
+                                        format!("{}: {}", meta.comp, meta.name)
+                                    };
+                                    self.wf_cache = waterfall::from_signal_stft(
+                                        &t_cow,
+                                        &y_cow,
+                                        &z_lbl,
+                                        &meta.unit,
+                                        rpm_vec.as_deref(),
+                                        None,
+                                    )
+                                    .map(|wf| (wf_key, wf));
+                                }
+                                let sel_ch_snap = sel_ch;
+                                let sel_lbl = cands
+                                    .iter()
+                                    .find(|(idx, _)| *idx == sel_ch)
+                                    .map(|(_, l)| l.as_str())
+                                    .unwrap_or("Channel");
+                                let wf_opt = self.wf_cache.as_ref().map(|(_, wf)| wf);
+                                viewkit::chart_card(
+                                    ui,
+                                    "Vibration waterfall",
+                                    Some(if rpm_ch.is_some() { "STFT · speed order rays" } else { "STFT spectrogram" }),
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("mech_wf_ch")
+                                            .selected_text(sel_lbl)
+                                            .width(190.0)
+                                            .show_ui(ui, |ui| {
+                                                for (idx, lbl) in &cands {
+                                                    ui.selectable_value(&mut sel_ch, *idx, lbl);
+                                                }
+                                            });
+                                    },
+                                    |ui| {
+                                        if let Some(wf) = wf_opt {
+                                            waterfall::show_waterfall(ui, ("mech_wf", case, sel_ch_snap), wf, wf_h, WaterfallStyle::Ridge3d);
+                                        } else {
+                                            ui.label(RichText::new("Insufficient samples for STFT spectrogram.").small().weak());
+                                        }
+                                    },
+                                );
+                                if Some(sel_ch) != self.wf_ch {
+                                    self.wf_ch = Some(sel_ch);
+                                    egui_ctx.request_repaint();
+                                }
+                                viewer_layout::resize_height_handle(ui, "mechanics", "waterfall", wf_h, 280.0, 180.0, 640.0);
+                            }
                         }
                     });
             });
@@ -1795,16 +2060,22 @@ fn pin_peer(mv: &MechViz, ci: usize, pi: usize) -> Option<usize> {
     })
 }
 
-/// Drawing data of a gear pair, belt drive or gearbox.
+/// Drawing data of a gear pair, belt drive, rack-and-pinion or gearbox.
 struct GearSpec {
     /// pitch radius of the first (input) gear over that of the second
     rho: f32,
     /// tooth counts, when given by the attributes
     teeth: Option<(u32, u32)>,
     internal: bool,
+    rack_pinion: bool,
     /// angle of the second gear over that of the first (kinematics of the contact)
     ratio: f32,
     pins: (&'static str, &'static str),
+    pressure_angle_deg: f64,
+    helix_angle_deg: f64,
+    profile_shift: [f64; 2],
+    backlash: f64,
+    herringbone: bool,
 }
 
 fn gear_spec(g: &MechGeo) -> GearSpec {
@@ -1820,26 +2091,109 @@ fn gear_spec(g: &MechGeo) -> GearSpec {
             _ => 1.0,
         },
     };
+    let pressure_angle_deg =
+        gpar(g, "pressure_angle_deg").or_else(|| gpar(g, "alpha")).map(|v| v as f64).unwrap_or(20.0);
+    let helix_angle_deg =
+        gpar(g, "helix_angle_deg").or_else(|| gpar(g, "beta")).map(|v| v as f64).unwrap_or(0.0);
+    let profile_shift = [
+        gpar(g, "profile_shift_a")
+            .or_else(|| gpar(g, "profile_shift_in"))
+            .or_else(|| gpar(g, "profile_shift"))
+            .unwrap_or(0.0) as f64,
+        gpar(g, "profile_shift_b").or_else(|| gpar(g, "profile_shift_out")).unwrap_or(0.0) as f64,
+    ];
+    let backlash = gpar(g, "backlash_mm")
+        .map(|v| v as f64 * 1e-3)
+        .or_else(|| gpar(g, "backlash").map(|v| v as f64))
+        .unwrap_or(0.0);
+    let herringbone = gpar(g, "tooth_form").is_some_and(|v| (v - 2.0).abs() < 0.25)
+        || gpar(g, "herringbone").unwrap_or(0.0) > 0.5;
     match g.kind.as_str() {
         "gear" | "gearbox" => {
             let t = teeth_of("teeth_in", "teeth_out");
-            let mut ratio = gpar(g, "ratio").unwrap_or(-1.0);
+            let internal = gpar(g, "internal").unwrap_or(0.0) > 0.5 || gpar(g, "epicyclic").unwrap_or(0.0) > 0.5;
+            let mut ratio = gpar(g, "ratio").unwrap_or(if internal { 0.5 } else { -0.5 });
             if let Some((a, b)) = t {
-                ratio = teeth::speed_ratio(ratio as f64, a as i64, b as i64).map(|x| x as f32).unwrap_or(ratio);
+                let sign_hint = if gpar(g, "module_mm").is_some_and(|m| m > 0.0) {
+                    if internal { 1.0 } else { -1.0 }
+                } else {
+                    ratio as f64
+                };
+                ratio = teeth::speed_ratio(sign_hint, a as i64, b as i64).map(|x| x as f32).unwrap_or(ratio);
             }
             // no slip at the contact: ω_out / ω_in = r_in / r_out
-            GearSpec { rho: ratio.abs().max(1e-3), teeth: t, internal: false, ratio, pins: ("in", "out") }
+            GearSpec {
+                rho: ratio.abs().max(1e-3),
+                teeth: t,
+                internal,
+                rack_pinion: false,
+                ratio,
+                pins: ("in", "out"),
+                pressure_angle_deg,
+                helix_angle_deg,
+                profile_shift,
+                backlash,
+                herringbone,
+            }
         }
         "pulley" => {
             let t = teeth_of("teeth_a", "teeth_b");
             let rho = radii(t);
-            GearSpec { rho, teeth: t, internal: false, ratio: rho, pins: ("A", "B") }
+            GearSpec {
+                rho,
+                teeth: t,
+                internal: false,
+                rack_pinion: false,
+                ratio: rho,
+                pins: ("A", "B"),
+                pressure_angle_deg,
+                helix_angle_deg,
+                profile_shift,
+                backlash,
+                herringbone,
+            }
+        }
+        "rack_pinion" => {
+            let zp = gpar(g, "teeth_pinion")
+                .or_else(|| gpar(g, "teeth_a"))
+                .or_else(|| gpar(g, "teeth"))
+                .filter(|&x| x >= 1.0)
+                .map(|x| x.round() as u32);
+            let zr = gpar(g, "teeth_rack")
+                .or_else(|| gpar(g, "teeth_b"))
+                .filter(|&x| x >= 1.0)
+                .map(|x| x.round() as u32);
+            GearSpec {
+                rho: 1.0,
+                teeth: zp.map(|a| (a, zr.unwrap_or(0))),
+                internal: false,
+                rack_pinion: true,
+                ratio: 1.0,
+                pins: ("pinion", "rack"),
+                pressure_angle_deg,
+                helix_angle_deg,
+                profile_shift,
+                backlash,
+                herringbone,
+            }
         }
         _ => {
             let t = teeth_of("teeth_a", "teeth_b");
             let rho = radii(t);
             let internal = gpar(g, "epicyclic").unwrap_or(0.0) > 0.5 || gpar(g, "internal").unwrap_or(0.0) > 0.5;
-            GearSpec { rho, teeth: t, internal, ratio: if internal { rho } else { -rho }, pins: ("A", "B") }
+            GearSpec {
+                rho,
+                teeth: t,
+                internal,
+                rack_pinion: false,
+                ratio: if internal { rho } else { -rho },
+                pins: ("A", "B"),
+                pressure_angle_deg,
+                helix_angle_deg,
+                profile_shift,
+                backlash,
+                herringbone,
+            }
         }
     }
 }
@@ -1863,7 +2217,11 @@ fn derive_angles(r: &CaseResult, mv: &MechViz, k: usize) -> Vec<Option<f32>> {
     }
     for _ in 0..comps.len().min(8) {
         let mut changed = false;
-        for (gi, g) in comps.iter().enumerate().filter(|(_, g)| g.role == "gear" && g.kind != "planetary") {
+        for (gi, g) in comps
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.role == "gear" && g.kind != "planetary" && g.kind != "rack_pinion")
+        {
             let sp = gear_spec(g);
             let peer = |n: &str| pin_idx(g, n).and_then(|i| pin_peer(mv, gi, i));
             let (Some(pa), Some(pb)) = (peer(sp.pins.0), peer(sp.pins.1)) else { continue };
@@ -1905,15 +2263,86 @@ fn draw_gear_pair(
 ) {
     let (p, z) = (ctx.p, ctx.zoom);
     let sp = gear_spec(g);
+    let th = |n: &str| {
+        pin_idx(g, n).and_then(|i| pin_peer(mv, ci, i)).and_then(|j| ang.get(j).copied().flatten()).unwrap_or(0.0)
+    };
+    let dot = Stroke::new(1.2, ctx.tc.gamma_multiply(0.8));
+    let cap = |r: f32| ((TAU * r / (4.5 * z)).floor() as u32).max(6);
+    let accent = theme::warn(ctx.dark);
+
+    if sp.rack_pinion {
+        let rp = 14.0 * z;
+        let y_pinion = 0.55 * rp;
+        let y_rack = -0.45 * rp;
+        let th1 = th(sp.pins.0);
+        let cp = c + Vec2::new(0.0, -y_pinion);
+        if !detail {
+            p.circle_stroke(cp, rp, stroke);
+            p.line_segment([cp, cp + Vec2::new(th1.cos(), -th1.sin()) * rp], dot);
+            p.circle_filled(cp, 2.0 * z.sqrt(), ctx.tc);
+            let half_w = 1.6 * rp;
+            let ry = c.y - y_rack;
+            p.line_segment([Pos2::new(c.x - half_w, ry), Pos2::new(c.x + half_w, ry)], stroke);
+            p.line_segment(
+                [Pos2::new(c.x - half_w, ry + 0.35 * rp), Pos2::new(c.x + half_w, ry + 0.35 * rp)],
+                Stroke::new(stroke.width * 0.7, ctx.wall),
+            );
+            let pitch = 0.65 * rp;
+            let shift = (-(rp * th1)).rem_euclid(pitch);
+            let mut tx = -half_w + shift;
+            while tx <= half_w {
+                p.line_segment([Pos2::new(c.x + tx, ry), Pos2::new(c.x + tx, ry + 0.35 * rp)], dot);
+                tx += pitch;
+            }
+            return;
+        }
+        let n1 = match sp.teeth {
+            Some((a, _)) => a.min(cap(rp)).max(6),
+            None => teeth::DRAW_DEFAULT.min(cap(rp)),
+        };
+        let mut gl = Glyph::coupling(GlyphKind::RackPinion, [0.0, 0.0, 1.0], [rp as f64, 0.0], [n1, 0], false);
+        gl.pressure_angle_deg = sp.pressure_angle_deg;
+        gl.helix_angle_deg = sp.helix_angle_deg;
+        gl.profile_shift = sp.profile_shift;
+        gl.backlash = sp.backlash;
+        gl.herringbone = sp.herringbone;
+        let sides = (
+            Side { pos: [0.0, y_pinion as f64, 0.0], phase: th1 as f64 },
+            Side { pos: [0.0, y_rack as f64, 0.0], phase: 0.0 },
+        );
+        for poly in glyph::polys(&gl, [0.0, 0.0, 1.0], (12.0 * z) as f64, sides.0, sides.1) {
+            let pts: Vec<Pos2> = poly.pts.iter().map(|q| c + Vec2::new(q[0] as f32, -(q[1] as f32))).collect();
+            if pts.len() < 2 {
+                continue;
+            }
+            let st = match poly.tone {
+                Tone::Housing => Stroke::new(1.0, ctx.wall),
+                Tone::Moving => Stroke::new(stroke.width * 0.8, ctx.tc),
+                Tone::Pin => continue,
+                Tone::Belt => Stroke::new(2.4 * z.sqrt(), mix(ctx.tc, accent, 0.6)),
+                Tone::Tick => Stroke::new(1.0, ctx.tc.gamma_multiply(0.5)),
+            };
+            p.add(Shape::line(pts, st));
+        }
+        p.circle_filled(cp, 2.0 * z.sqrt(), ctx.tc);
+        if let Some((a, _)) = sp.teeth {
+            p.text(
+                c + Vec2::new(0.0, rp + 10.0 * z),
+                Align2::CENTER_CENTER,
+                format!("z {a}"),
+                ctx.small.clone(),
+                ctx.tc.gamma_multiply(0.8),
+            );
+        }
+        return;
+    }
+
     let rho = sp.rho.clamp(0.36, 2.8);
     let pulley = g.kind == "pulley";
     let (r1, r2) = if sp.internal {
         (23.0 * z * rho.clamp(0.3, 0.75), 23.0 * z)
     } else {
         (15.0 * z * rho.sqrt(), 15.0 * z / rho.sqrt())
-    };
-    let th = |n: &str| {
-        pin_idx(g, n).and_then(|i| pin_peer(mv, ci, i)).and_then(|j| ang.get(j).copied().flatten()).unwrap_or(0.0)
     };
     let (th1, th2) = (th(sp.pins.0), th(sp.pins.1));
     // centers relative to c: pitch circles touch (gears) or are spread for the belt
@@ -1925,7 +2354,6 @@ fn draw_gear_pair(
     } else {
         (-r2, r1)
     };
-    let dot = Stroke::new(1.2, ctx.tc.gamma_multiply(0.8));
     if !detail {
         for (x, rr, t) in [(x1, r1, th1), (x2, r2, th2)] {
             let cc = c + Vec2::new(x, 0.0);
@@ -1936,7 +2364,6 @@ fn draw_gear_pair(
         return;
     }
     // drawn tooth counts: those given, scaled down together when too fine for the glyph
-    let cap = |r: f32| ((TAU * r / (4.5 * z)).floor() as u32).max(6);
     let (n1, n2) = match sp.teeth {
         Some((a, b)) => {
             let s = (cap(r1) as f32 / a as f32).min(cap(r2) as f32 / b as f32).min(1.0);
@@ -1947,18 +2374,22 @@ fn draw_gear_pair(
             (n1, (((n1 as f32) * r2 / r1).round() as u32).clamp(6, cap(r2)))
         }
     };
-    let gl = Glyph::coupling(
+    let mut gl = Glyph::coupling(
         if pulley { GlyphKind::Pulley } else { GlyphKind::Gear },
         [0.0, 0.0, 1.0],
         [r1 as f64, r2 as f64],
         [n1, n2],
         sp.internal,
     );
+    gl.pressure_angle_deg = sp.pressure_angle_deg;
+    gl.helix_angle_deg = sp.helix_angle_deg;
+    gl.profile_shift = sp.profile_shift;
+    gl.backlash = sp.backlash;
+    gl.herringbone = sp.herringbone;
     let sides = (
         Side { pos: [x1 as f64, 0.0, 0.0], phase: th1 as f64 },
         Side { pos: [x2 as f64, 0.0, 0.0], phase: th2 as f64 },
     );
-    let accent = theme::warn(ctx.dark);
     for poly in glyph::polys(&gl, [0.0, 0.0, 1.0], (12.0 * z) as f64, sides.0, sides.1) {
         let pts: Vec<Pos2> = poly.pts.iter().map(|q| c + Vec2::new(q[0] as f32, -(q[1] as f32))).collect();
         if pts.len() < 2 {

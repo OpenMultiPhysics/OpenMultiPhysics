@@ -386,7 +386,10 @@ pub fn show_project_tree(
     is_canvas: bool,
     actions: &mut Vec<super::ribbon::RibbonAction>,
 ) -> TreeOut {
-    use super::ribbon::{ActiveSheet, GeomSubView, InspectorPage, ModelSubView, OptSubView, RibbonAction, StudySubView, Workspace};
+    use super::ribbon::{
+        ActiveSheet, GeomSubView, InspectorPage, InverseSubView, ModelSubView, OptSubView, RibbonAction, RomSubView,
+        StudySubView, Workflow, Workspace,
+    };
     let mut out = TreeOut::default();
     let ctx = ui.ctx().clone();
     let dark = ui.visuals().dark_mode;
@@ -425,13 +428,35 @@ pub fn show_project_tree(
         ctx.memory_mut(|m| m.request_focus(search_id));
     }
 
+    let stage_rect = ui.available_rect_before_wrap();
+    // In full-canvas 3D model preview, place the floating Project pill/panel underneath the
+    // top-left render selection controls (Raster / settings / Persp) so it never covers them or
+    // the preview checkbox bar above.
+    let float_pos = if floating && d.workspace == Workspace::Model && d.model_sub == ModelSubView::View3d {
+        match d.preview_view.live_ui_rect {
+            Some(r)
+                if r.left() <= stage_rect.left() + 48.0
+                    && r.bottom() > stage_rect.top()
+                    && r.bottom() < stage_rect.bottom() - 80.0 =>
+            {
+                Pos2::new(r.left(), r.bottom() + 8.0)
+            }
+            _ => {
+                ctx.request_repaint();
+                Pos2::new(stage_rect.left() + 8.0, stage_rect.top() + 76.0)
+            }
+        }
+    } else {
+        Pos2::new(stage_rect.left() + 10.0, stage_rect.top() + 10.0)
+    };
+
     if !*open {
         if floating {
-            // Compact floating "Project" toggle pill at top-left of workspace stage.
-            let stage_top = ui.available_rect_before_wrap().top();
+            // Compact floating "Project" toggle pill at top-left of workspace stage (or below
+            // render controls in 3D model preview).
             egui::Area::new(egui::Id::unique(("proj_tree_pill", d.id)))
                 .order(egui::Order::Middle)
-                .fixed_pos(Pos2::new(10.0, stage_top + 10.0))
+                .fixed_pos(float_pos)
                 .show(&ctx, |ui| {
                     egui::Frame::new()
                         .fill(theme::panel_fill(dark))
@@ -642,10 +667,11 @@ pub fn show_project_tree(
                             actions.push(RibbonAction::SetGeomSub(GeomSubView::Cad));
                         }
                     }
-                    for asm in &d.project.assemblies {
+                    for (ai, asm) in d.project.assemblies.iter().enumerate() {
                         if searching && !asm.name.to_lowercase().contains(&query_lc) {
                             continue;
                         }
+                        let sel = d.workspace == Workspace::Geometry && d.geom_editor.cad.selected_asm == ai;
                         let rr = tree_row(
                             ui,
                             1,
@@ -654,13 +680,14 @@ pub fn show_project_tree(
                             theme::category_color(theme::Category::Body, dark),
                             &asm.name,
                             Some("Asm"),
-                            false,
+                            sel,
                             false,
                             None,
                             false,
                             Some("Open CAD assembly"),
                         );
                         if rr.clicked || rr.double_clicked {
+                            d.geom_editor.cad.selected_asm = ai;
                             actions.push(RibbonAction::SetGeomSub(GeomSubView::Assembly));
                         }
                     }
@@ -709,6 +736,7 @@ pub fn show_project_tree(
                             Some("Edit material in Materials sheet"),
                         );
                         if rr.clicked || rr.double_clicked {
+                            super::materials_editor::request_open_material(&ctx, &mat.id);
                             actions.push(RibbonAction::OpenSheet(ActiveSheet::Materials));
                         }
                     }
@@ -866,6 +894,247 @@ pub fn show_project_tree(
                     }
                 }
 
+                // 4b) Tables (collapsed by default unless searching)
+                let tbl_cnt = format!("{}", d.project.tables.len());
+                let fid_tb = egui::Id::unique(("pt_tables", d.id));
+                let tb_open = folder_open_state(&ctx, fid_tb, false, searching);
+                let tbr = tree_row(
+                    ui,
+                    0,
+                    Some(tb_open),
+                    super::icons::views::TABLE,
+                    theme::ink_secondary(dark),
+                    "Tables",
+                    Some(&tbl_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Lookup tables and tabular inputs"),
+                );
+                if tbr.toggled {
+                    toggle_folder(&ctx, fid_tb, tb_open);
+                } else if tbr.clicked {
+                    actions.push(RibbonAction::OpenSheet(ActiveSheet::Tables));
+                }
+                if tb_open {
+                    for tbl in &d.project.tables {
+                        if searching && !tbl.name.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let dim_s = format!("{}D", tbl.ndim());
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            super::icons::views::TABLE,
+                            theme::ink_secondary(dark),
+                            &tbl.name,
+                            Some(&dim_s),
+                            false,
+                            false,
+                            None,
+                            false,
+                            Some("Edit table in Tables sheet"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            super::tables_window::request_select(&ctx, &tbl.name);
+                            actions.push(RibbonAction::OpenSheet(ActiveSheet::Tables));
+                        }
+                    }
+                    let add_t = tree_row(
+                        ui,
+                        1,
+                        None,
+                        ic::PLUS,
+                        theme::ink_muted(dark),
+                        "Open Tables…",
+                        None,
+                        false,
+                        false,
+                        None,
+                        false,
+                        Some("Manage or add lookup tables"),
+                    );
+                    if add_t.clicked {
+                        actions.push(RibbonAction::OpenSheet(ActiveSheet::Tables));
+                    }
+                }
+
+                // 4c) PLC & Scripts (collapsed by default unless searching)
+                let scr_cnt = format!("{}", d.project.scripts.len());
+                let fid_sc = egui::Id::unique(("pt_scripts", d.id));
+                let sc_open = folder_open_state(&ctx, fid_sc, false, searching);
+                let scr = tree_row(
+                    ui,
+                    0,
+                    Some(sc_open),
+                    ic::EDIT,
+                    theme::ink_secondary(dark),
+                    "PLC & Scripts",
+                    Some(&scr_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Scripts, PLC programs, and code assets"),
+                );
+                if scr.toggled {
+                    toggle_folder(&ctx, fid_sc, sc_open);
+                } else if scr.clicked {
+                    actions.push(RibbonAction::OpenSheet(ActiveSheet::Code));
+                }
+                if sc_open {
+                    for s in &d.project.scripts {
+                        if searching && !s.name.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::EDIT,
+                            theme::ink_secondary(dark),
+                            &s.name,
+                            Some(s.lang.short()),
+                            false,
+                            false,
+                            None,
+                            false,
+                            Some("Edit in PLC & Code sheet"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            super::code_editor::request_select(&ctx, &s.name);
+                            actions.push(RibbonAction::OpenSheet(ActiveSheet::Code));
+                        }
+                    }
+                    let add_s = tree_row(
+                        ui,
+                        1,
+                        None,
+                        ic::PLUS,
+                        theme::ink_muted(dark),
+                        "Open PLC & Code…",
+                        None,
+                        false,
+                        false,
+                        None,
+                        false,
+                        Some("Manage or add scripts and PLC programs"),
+                    );
+                    if add_s.clicked {
+                        actions.push(RibbonAction::OpenSheet(ActiveSheet::Code));
+                    }
+                }
+
+                // 4d) Sub-assemblies (collapsed by default unless searching)
+                let sub_defs = &omp::subassembly::rooted(&d.project).subs;
+                let sub_names: Vec<String> = sub_defs.iter().map(|s| s.name.clone()).collect();
+                let sub_cnt = format!("{}", sub_names.len());
+                let fid_sb = egui::Id::unique(("pt_subs", d.id));
+                let sb_open = folder_open_state(&ctx, fid_sb, false, searching);
+                let sbr = tree_row(
+                    ui,
+                    0,
+                    Some(sb_open),
+                    ic::FOLDER_OPEN,
+                    theme::subassembly(dark),
+                    "Sub-assemblies",
+                    Some(&sub_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Sub-assembly definitions in this model (click to arm placement)"),
+                );
+                if sbr.toggled || sbr.clicked {
+                    toggle_folder(&ctx, fid_sb, sb_open);
+                }
+                if sb_open {
+                    for sname in &sub_names {
+                        if searching && !sname.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let sel = d.canvas.placing_sub.as_deref() == Some(sname.as_str());
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::FOLDER_OPEN,
+                            theme::subassembly(dark),
+                            sname,
+                            sel.then_some("Place"),
+                            sel,
+                            false,
+                            None,
+                            false,
+                            Some("Click to arm placing an instance on the map"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            d.canvas.placing_sub = if sel { None } else { Some(sname.clone()) };
+                            d.canvas.placing = None;
+                            if d.workspace != Workspace::Model {
+                                actions.push(RibbonAction::SetModelSub(ModelSubView::Map));
+                            }
+                        }
+                    }
+                }
+
+                // 4e) Notes (collapsed by default unless searching)
+                let note_cnt = format!("{}", d.project.notes.len());
+                let fid_nt = egui::Id::unique(("pt_notes", d.id));
+                let nt_open = folder_open_state(&ctx, fid_nt, false, searching);
+                let ntr = tree_row(
+                    ui,
+                    0,
+                    Some(nt_open),
+                    ic::INFO,
+                    theme::ink_muted(dark),
+                    "Notes",
+                    Some(&note_cnt),
+                    false,
+                    false,
+                    None,
+                    false,
+                    Some("Annotations placed on the model map"),
+                );
+                if ntr.toggled || ntr.clicked {
+                    toggle_folder(&ctx, fid_nt, nt_open);
+                }
+                if nt_open {
+                    for (ni, note) in d.project.notes.iter().enumerate() {
+                        let first_line = note.text.lines().next().unwrap_or("(empty note)").trim();
+                        let label = if first_line.is_empty() { "(empty note)" } else { first_line };
+                        if searching && !note.text.to_lowercase().contains(&query_lc) {
+                            continue;
+                        }
+                        let sel = d.canvas.selected == Some(Selection::Note(ni));
+                        let rr = tree_row(
+                            ui,
+                            1,
+                            None,
+                            ic::INFO,
+                            theme::ink_secondary(dark),
+                            label,
+                            None,
+                            sel,
+                            false,
+                            None,
+                            false,
+                            Some("Select note on the model map"),
+                        );
+                        if rr.clicked || rr.double_clicked {
+                            d.canvas.selected = Some(Selection::Note(ni));
+                            d.canvas.multi.clear();
+                            d.canvas.props_open = true;
+                            d.canvas.props_clicked = true;
+                            if d.workspace != Workspace::Model {
+                                actions.push(RibbonAction::SetModelSub(ModelSubView::Map));
+                            }
+                        }
+                    }
+                }
+
                 // 5) Study & Cases
                 let cases_n = d.project.cases.cases.len().max(1);
                 let st_cnt = format!("{cases_n}");
@@ -968,6 +1237,219 @@ pub fn show_project_tree(
                     }));
                 }
 
+                // 6b) Inverse analysis (expandable when configured, solved, or in Inverse workflow)
+                let has_inv = d.project.inverse.as_ref().is_some_and(|inv| !inv.sensors.is_empty() || !inv.unknowns.is_empty());
+                if has_inv || d.inverse_result.is_some() || d.workflow == Workflow::Inverse {
+                    let fid_inv = egui::Id::unique(("pt_inv", d.id));
+                    let inv_default = d.workflow == Workflow::Inverse || d.inverse_result.is_some();
+                    let inv_open = folder_open_state(&ctx, fid_inv, inv_default, searching);
+                    let inv_accent = Workflow::Inverse.accent(dark);
+                    let inv_badge = if d.inverse_result.is_some() {
+                        Some("Done")
+                    } else if has_inv {
+                        Some("Ready")
+                    } else {
+                        None
+                    };
+                    let inv_r = tree_row(
+                        ui,
+                        0,
+                        Some(inv_open),
+                        super::icons::views::TARGET,
+                        inv_accent,
+                        "Inverse",
+                        inv_badge,
+                        d.workspace == Workspace::Inverse && !inv_open,
+                        false,
+                        None,
+                        false,
+                        Some("Inverse estimation of boundary & initial conditions from sensor data"),
+                    );
+                    if inv_r.toggled {
+                        toggle_folder(&ctx, fid_inv, inv_open);
+                    } else if inv_r.clicked {
+                        actions.push(RibbonAction::SetInverseSub(if d.inverse_result.is_some() {
+                            InverseSubView::Results
+                        } else {
+                            InverseSubView::Setup
+                        }));
+                    }
+                    if inv_open {
+                        let show_item = |lbl: &str| !searching || lbl.to_lowercase().contains(&query_lc);
+                        if show_item("Sensors & unknowns") {
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                super::icons::views::TARGET,
+                                inv_accent,
+                                "Sensors & unknowns",
+                                None,
+                                d.workspace == Workspace::Inverse && d.inverse_sub == InverseSubView::Setup,
+                                false,
+                                None,
+                                false,
+                                Some("Define sensor measurements, unknown BCs/ICs, PDE, and solver"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::SetInverseSub(InverseSubView::Setup));
+                            }
+                        }
+                        if show_item("Estimates & fits") {
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                super::icons::views::PLOT,
+                                if d.inverse_result.is_some() { theme::success(dark) } else { theme::ink_secondary(dark) },
+                                "Estimates & fits",
+                                d.inverse_result.is_some().then_some("✓"),
+                                d.workspace == Workspace::Inverse && d.inverse_sub == InverseSubView::Results,
+                                false,
+                                None,
+                                false,
+                                Some("Inspect recovered BCs/ICs, credible intervals, and sensor fits"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::SetInverseSub(InverseSubView::Results));
+                            }
+                        }
+                        if show_item("Reconstructed field") {
+                            let field_badge = d.inverse_result.as_ref().and_then(|r| {
+                                if r.field_values.is_empty() {
+                                    None
+                                } else if !r.field_grid_y.is_empty() {
+                                    Some("2D")
+                                } else {
+                                    Some("1D")
+                                }
+                            });
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                super::icons::views::FIELD,
+                                if field_badge.is_some() { theme::success(dark) } else { theme::ink_secondary(dark) },
+                                "Reconstructed field",
+                                field_badge,
+                                d.workspace == Workspace::Inverse && d.inverse_sub == InverseSubView::Field,
+                                false,
+                                None,
+                                false,
+                                Some("View reconstructed 1D/2D field with sensor overlays and cross-sections"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::SetInverseSub(InverseSubView::Field));
+                            }
+                        }
+                        if show_item("Explore ROM & BCs") {
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                super::icons::views::SURFACE,
+                                Workflow::Rom.accent(dark),
+                                "Explore ROM & BCs",
+                                None,
+                                false,
+                                false,
+                                None,
+                                false,
+                                Some("Explore the reconstructed field and vary BCs live in the 3D ROM Explorer"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::ExploreInverseInRom);
+                            }
+                        }
+                    }
+                }
+
+                // 6c) ROM / PINN (shown in ROM/Inverse workflows or when an inverse result exists)
+                if d.workflow == Workflow::Rom || d.workflow == Workflow::Inverse || d.inverse_result.is_some() {
+                    let fid_rom = egui::Id::unique(("pt_rom", d.id));
+                    let rom_open = folder_open_state(&ctx, fid_rom, d.workflow == Workflow::Rom, searching);
+                    let rom_accent = Workflow::Rom.accent(dark);
+                    let rom_r = tree_row(
+                        ui,
+                        0,
+                        Some(rom_open),
+                        super::icons::views::SURFACE,
+                        rom_accent,
+                        "ROM / PINN",
+                        None,
+                        d.workspace == Workspace::Rom && !rom_open,
+                        false,
+                        None,
+                        false,
+                        Some("3D ROM Explorer, PINO & Interactive BC Lab, and PINN training"),
+                    );
+                    if rom_r.toggled {
+                        toggle_folder(&ctx, fid_rom, rom_open);
+                    } else if rom_r.clicked {
+                        actions.push(RibbonAction::SetRomSub(d.rom_sub));
+                    }
+                    if rom_open {
+                        let show_item = |lbl: &str| !searching || lbl.to_lowercase().contains(&query_lc);
+                        if show_item("3D ROM Explorer") {
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                super::icons::views::SURFACE,
+                                rom_accent,
+                                "3D ROM Explorer",
+                                None,
+                                d.workspace == Workspace::Rom && d.rom_sub == RomSubView::Explorer,
+                                false,
+                                None,
+                                false,
+                                Some("Interactive 3D field surrogate, BC sliders, and GP response surface"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::SetRomSub(RomSubView::Explorer));
+                            }
+                        }
+                        if show_item("PINO & BC Lab") {
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                super::icons::views::WAVE,
+                                rom_accent,
+                                "PINO & BC Lab",
+                                None,
+                                d.workspace == Workspace::Rom && d.rom_sub == RomSubView::Pino,
+                                false,
+                                None,
+                                false,
+                                Some("Vary boundary/initial conditions live, compare vs. baseline, and train a PINO operator"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::OpenPinoBcLab);
+                            }
+                        }
+                        if show_item("PINN training") {
+                            let r = tree_row(
+                                ui,
+                                1,
+                                None,
+                                ic::PATTERN,
+                                theme::ink_secondary(dark),
+                                "PINN training",
+                                None,
+                                d.workspace == Workspace::Rom && d.rom_sub == RomSubView::Training,
+                                false,
+                                None,
+                                false,
+                                Some("Configure DOE snapshots and Physics-Informed Neural Network training"),
+                            );
+                            if r.clicked {
+                                actions.push(RibbonAction::SetRomSub(RomSubView::Training));
+                            }
+                        }
+                    }
+                }
+
                 // 7) Runs / Results
                 let run_cnt = format!("{}", d.results.len());
                 let fid_r = egui::Id::unique(("pt_runs", d.id));
@@ -1039,11 +1521,10 @@ pub fn show_project_tree(
     };
 
     if floating {
-        let stage_rect = ui.available_rect_before_wrap();
-        let max_h = (stage_rect.height() - 24.0).max(180.0);
+        let max_h = (stage_rect.bottom() - float_pos.y - 12.0).max(160.0);
         egui::Area::new(egui::Id::unique(("proj_tree_float", d.id)))
             .order(egui::Order::Middle)
-            .fixed_pos(Pos2::new(stage_rect.left() + 10.0, stage_rect.top() + 10.0))
+            .fixed_pos(float_pos)
             .show(&ctx, |ui| {
                 floating_panel_frame(dark).show(ui, |ui| {
                     ui.set_width(theme::W_TREE - 16.0);

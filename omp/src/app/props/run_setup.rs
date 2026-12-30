@@ -79,15 +79,154 @@ fn run_num(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, base:
     c
 }
 
-/// Run-setup time-step input (at least `min`, or 0 = automatic when `allow_zero`; checked on lost focus)
-/// with a time-unit dropdown.
-fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool, min: f64) -> bool {
+/// Frequency units supported when specifying a time step as a sampling / stepping rate `f = 1 / dt`.
+const STEP_FREQ_UNITS: &[(&str, f64)] = &[("GHz", 1e9), ("MHz", 1e6), ("kHz", 1e3), ("Hz", 1.0)];
+
+fn freq_unit_factor(unit: &str) -> Option<f64> {
+    STEP_FREQ_UNITS.iter().find(|(u, _)| u.eq_ignore_ascii_case(unit)).map(|(_, f)| *f)
+}
+
+fn best_freq_unit(dt_s: f64) -> &'static str {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return "kHz";
+    }
+    let f_hz = 1.0 / dt_s;
+    if f_hz >= 1e9 {
+        "GHz"
+    } else if f_hz >= 1e6 {
+        "MHz"
+    } else if f_hz >= 1e3 {
+        "kHz"
+    } else {
+        "Hz"
+    }
+}
+
+fn best_time_unit(dt_s: f64) -> &'static str {
+    if !dt_s.is_finite() || dt_s <= 0.0 || dt_s >= 1.0 {
+        ""
+    } else if dt_s >= 1e-3 {
+        "ms"
+    } else if dt_s >= 1e-6 {
+        "µs"
+    } else if dt_s >= 1e-9 {
+        "ns"
+    } else {
+        "ps"
+    }
+}
+
+/// Run-setup time-duration input (e.g. End time) with a time-unit dropdown.
+fn run_time(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool, min: f64) -> bool {
     let mut d = unit_get(units, key);
     let before = d.clone();
     let (a, b) = display_affine("s", &d);
     let u = shown_unit("s", &d);
     let mut c = numfield::checked_aff_unit(ui, v, a, b, min, min, f64::INFINITY, allow_zero, &u).changed();
     unit_selector(ui, format!("rs_u_{key}"), "s", &mut d);
+    c |= unit_put(units, key, d, &before);
+    c
+}
+
+/// Run-setup time-stepping input (`dt`, `out_dt`, circuit steps, per-physics substeps) that can be
+/// specified either as a time step `Δt` (`s`, `ms`, `µs`, `ns`, `ps`, …) or as a sampling/stepping
+/// frequency `f = 1 / Δt` (`GHz`, `MHz`, `kHz`, `Hz`), toggled via a button right next to the unit
+/// selector. The stored value `*v` always remains in seconds (`0.0` = automatic when `allow_zero`).
+fn run_step(ui: &mut egui::Ui, units: &mut UnitMap, key: &str, v: &mut f64, allow_zero: bool, min: f64) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let mut d = unit_get(units, key);
+    let before = d.clone();
+    let is_freq = freq_unit_factor(&d).is_some();
+    let mut c = false;
+
+    if let Some(scale) = freq_unit_factor(&d) {
+        let mut f_hz = if *v > 0.0 && v.is_finite() { 1.0 / *v } else { 0.0 };
+        let max_f_hz = (1.0 / min.max(1e-18)).min(1e18);
+        let min_f_hz = 1e-12;
+        let min_speed_hz = if *v == 0.0 { 1.0 } else { min_f_hz };
+        let a = 1.0 / scale;
+        let cur_u = STEP_FREQ_UNITS
+            .iter()
+            .find(|(u, _)| u.eq_ignore_ascii_case(&d))
+            .map(|(u, _)| *u)
+            .unwrap_or("Hz");
+        let resp = numfield::checked_aff_unit(ui, &mut f_hz, a, 0.0, min_speed_hz, min_f_hz, max_f_hz, allow_zero, cur_u);
+        if resp.changed() {
+            if f_hz <= 0.0 && allow_zero {
+                *v = 0.0;
+                c = true;
+            } else if f_hz > 0.0 && f_hz.is_finite() {
+                let next_dt = (1.0 / f_hz).max(min);
+                if next_dt.is_finite() {
+                    *v = next_dt;
+                    c = true;
+                }
+            }
+        }
+        let eq_tip = if *v > 0.0 {
+            format!("Stepping frequency f = 1/Δt (equivalent Δt = {} s)", omp::model::fmt_sci(*v))
+        } else {
+            "0 = automatic time step".into()
+        };
+        resp.on_hover_text(eq_tip);
+
+        // Frequency unit selector: GHz, MHz, kHz, Hz
+        egui::ComboBox::from_id_salt(format!("rs_u_{key}_freq"))
+            .selected_text(RichText::new(cur_u).weak())
+            .width(46.0)
+            .show_ui(ui, |ui| {
+                for &(u_lbl, _) in STEP_FREQ_UNITS {
+                    if ui.selectable_label(cur_u == u_lbl, u_lbl).clicked() && cur_u != u_lbl {
+                        d = u_lbl.to_string();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Frequency unit (GHz, MHz, kHz, Hz); stored internally as Δt = 1/f [s]");
+    } else {
+        let (a, b) = display_affine("s", &d);
+        let u = shown_unit("s", &d);
+        let resp = numfield::checked_aff_unit(ui, v, a, b, min, min, f64::INFINITY, allow_zero, &u);
+        if resp.changed() {
+            c = true;
+        }
+        let eq_tip = if *v > 0.0 {
+            format!("Time step Δt (equivalent rate f = {})", omp::validate::fmt_freq_hz(1.0 / *v))
+        } else {
+            "0 = automatic time step".into()
+        };
+        resp.on_hover_text(eq_tip);
+        unit_selector(ui, format!("rs_u_{key}"), "s", &mut d);
+    }
+
+    // Toggle button right next to the unit selector: switches between Time (Δt) and Frequency (f = 1/Δt)
+    let toggle_lbl = if is_freq { "f" } else { "Δt" };
+    let toggle_btn = egui::Button::new(
+        RichText::new(toggle_lbl)
+            .small()
+            .strong()
+            .color(if is_freq { theme::accent(dark) } else { theme::ink_secondary(dark) }),
+    )
+    .fill(if is_freq { theme::sel_bg(dark) } else { theme::well_fill(dark) })
+    .stroke(Stroke::new(
+        1.0,
+        if is_freq { theme::sel_line(dark) } else { theme::border_subtle(dark) },
+    ))
+    .corner_radius(theme::r_sm())
+    .min_size(egui::vec2(26.0, theme::ctl_h() - 2.0));
+    let toggle_tip = if is_freq {
+        "Editing as frequency (f = 1/Δt). Click to switch back to time step (Δt)."
+    } else {
+        "Editing as time step (Δt). Click to specify as frequency (f = 1/Δt in GHz, MHz, kHz, Hz)."
+    };
+    if ui.add(toggle_btn).on_hover_text(toggle_tip).clicked() {
+        if is_freq {
+            d = best_time_unit(*v).to_string();
+        } else {
+            d = best_freq_unit(*v).to_string();
+        }
+    }
+
     c |= unit_put(units, key, d, &before);
     c
 }
@@ -259,42 +398,53 @@ fn detect_physics(project: &Project, scope: &omp::scope::RunScope) -> DetectedPh
     let has_refrig = project.components.iter().any(|c| omp::refrig::is_refrig(&c.kind));
     let has_mag = scope.magnetic;
     let has_control = project.components.iter().any(|c| omp::control::is_control(&c.kind));
+    let has_rf = project
+        .components
+        .iter()
+        .any(|c| omp::rf::comps::is_rf(&c.kind) || omp::pde::rf_topopt_comps::is_rf_topopt(&c.kind));
+    let has_am = project.components.iter().any(|c| omp::am::is_am(&c.kind));
+    let has_real_chem = project.components.iter().any(|c| omp::chem::is_chem(&c.kind));
     let has_fe = project
         .components
         .iter()
         .any(|c| matches!(c.kind.as_str(), "fe_line" | "fe_shell" | "fe_solid" | "peri_solid"));
-    let has_mech = project.components.iter().any(|c| {
-        let k = c.kind.as_str();
-        !omp::circuit::is_circuit(k)
-            && !library::is_kind_family(k, "mag")
-            && !omp::thermal_net::is_thermal(k)
-            && !omp::gas::is_gas(k)
-            && !omp::cfd::is_cfd(k)
-            && !omp::sph::is_sph(k)
-            && !omp::hyd::is_hyd(k)
-            && !omp::refrig::is_refrig(k)
-            && !omp::control::is_control(k)
-            && !omp::chem::is_chem(k)
-            && !omp::wbm_link::is_wbm(k)
-            && !omp::wbm_link::is_acoustic(k)
-            && !omp::electrochem::comps::is_echem(k)
-            && !omp::mhd::comps::is_mhd(k)
-            && !omp::pde::rf_topopt_comps::is_rf_topopt(k)
-            && !omp::topopt::comps::is_topopt_comp(k)
-            && !omp::soft::cavity_link::is_soft(k)
-    });
+    let has_mech = scope.mech
+        && project.components.iter().any(|c| {
+            let k = c.kind.as_str();
+            !omp::circuit::is_circuit(k)
+                && !library::is_kind_family(k, "mag")
+                && !omp::thermal_net::is_thermal(k)
+                && !omp::gas::is_gas(k)
+                && !omp::cfd::is_cfd(k)
+                && !omp::sph::is_sph(k)
+                && !omp::hyd::is_hyd(k)
+                && !omp::refrig::is_refrig(k)
+                && !omp::control::is_control(k)
+                && !omp::chem::is_chem(k)
+                && !omp::wbm_link::is_wbm(k)
+                && !omp::wbm_link::is_acoustic(k)
+                && !omp::electrochem::comps::is_echem(k)
+                && !omp::mhd::comps::is_mhd(k)
+                && !omp::rf::comps::is_rf(k)
+                && !omp::pde::rf_topopt_comps::is_rf_topopt(k)
+                && !omp::topopt::comps::is_topopt_comp(k)
+                && !omp::soft::cavity_link::is_soft(k)
+                && !omp::am::is_am(k)
+        });
     let labels = [
-        (scope.mech, "Mechanics", Domain::Mech),
+        (has_mech, "Mechanics", Domain::Mech),
         (scope.circuit, "Electrical circuit", Domain::Electric),
         (scope.magnetic, "Magnetics", Domain::Magnetic),
+        (has_rf, "RF / EM", Domain::Magnetic),
         (scope.thermal, "Heat network", Domain::Heat),
+        (has_am, "Additive / Weld", Domain::Heat),
         (scope.gas, "Gas dynamics", Domain::Gas),
         (has_cfd, "CFD / SPH", Domain::Fluid),
         (has_hyd, "Hydraulics", Domain::Liquid),
         (has_refrig, "Refrigerant", Domain::Refrigerant),
         (has_control, "Control", Domain::Signal),
         (scope.wbm, "Acoustics", Domain::Acoustic),
-        (scope.chem, "Chemistry", Domain::Vehicle),
+        (has_real_chem, "Chemistry", Domain::Vehicle),
     ]
     .into_iter()
     .filter_map(|(on, n, d)| on.then_some((n, d)))
@@ -302,21 +452,215 @@ fn detect_physics(project: &Project, scope: &omp::scope::RunScope) -> DetectedPh
     DetectedPhysics { has_cfd, has_thermal, has_gas, has_hyd, has_refrig, has_mag, has_control, has_mech, has_fe, labels }
 }
 
-/// Renders the `Study → Solver and time` setup page.
-pub fn run_setup_with_status(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BTreeSet<usize>) -> bool {
-    viewkit::page_column(ui, |ui| run_setup_page(ui, project, completed_cases))
-}
-
-fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BTreeSet<usize>) -> bool {
-    let mut changed = false;
-    let dark = ui.visuals().dark_mode;
-    let scope = omp::scope::RunScope::of(project);
-    if scope.has_study() && !scope.allows(project.study.kind) {
-        if let Some(k) = scope.study_kinds().first() {
-            project.study.kind = *k;
-            changed = true;
+/// Validates study settings across all study kinds and returns `(color, message)` diagnostics.
+/// Used both inline in the main form and in the summary rail so an invalid study never reports green.
+fn collect_run_validation_notes(
+    project: &Project,
+    scope: &omp::scope::RunScope,
+    phys: &DetectedPhysics,
+    min_dt: f64,
+    pardiso_advice: &Option<String>,
+    active_cases: usize,
+    dark: bool,
+) -> Vec<(Color32, String)> {
+    let st = &project.study;
+    let mut notes: Vec<(Color32, String)> = Vec::new();
+    if active_cases == 0 {
+        notes.push((theme::warn(dark), "No active cases are enabled; enable at least one case before running.".into()));
+    }
+    if scope.has_study() && !scope.allows(st.kind) {
+        notes.push((
+            theme::warn(dark),
+            format!("Study type '{}' is not supported by the current components on the map.", st.kind.name()),
+        ));
+    }
+    if scope.has_study() {
+        match st.kind {
+            StudyKind::Transient => {
+                let dt_macro = st.dt.max(min_dt);
+                let (n_steps, n_frames, sub_mech, _) = estimate_transient_counts(st, min_dt);
+                if st.out_dt < dt_macro * (1.0 - 1e-9) && !sub_mech {
+                    notes.push((
+                        theme::warn(dark),
+                        "Output interval is smaller than macro dt; frames are emitted at macro steps unless mechanics substepping is active.".into(),
+                    ));
+                }
+                if st.t_end > 0.0 && n_frames < 3.0 {
+                    notes.push((
+                        theme::warn(dark),
+                        "Very few output frames (< 3). Decrease output interval or extend end time.".into(),
+                    ));
+                }
+                if n_steps > 50_000.0 {
+                    notes.push((
+                        theme::info(dark),
+                        format!("High step count ({n_steps:.0} steps). Consider multi-rate stepping or a larger macro dt if runtime is long."),
+                    ));
+                }
+                if scope.mech
+                    && matches!(
+                        st.integrator,
+                        Integrator::Leapfrog | Integrator::EulerExplicitII | Integrator::EulerSemiImplicit
+                    )
+                {
+                    if phys.has_fe && !st.explicit_lumping {
+                        notes.push((
+                            theme::warn(dark),
+                            "Explicit integrator with FE parts requires diagonal mass lumping for stability.".into(),
+                        ));
+                    } else {
+                        notes.push((
+                            theme::info(dark),
+                            "Explicit integration is conditionally stable; verify dt is below the smallest natural period / CFL limit.".into(),
+                        ));
+                    }
+                }
+                if scope.contact
+                    && st.contact_method == omp::model::ContactMethod::Smc
+                    && !st.stiff_contact
+                    && st.dt > 1e-3
+                {
+                    notes.push((
+                        theme::info(dark),
+                        "Smooth penalty contact (SMC) at dt > 1 ms may need a smaller step or implicit stiff contact.".into(),
+                    ));
+                }
+            }
+            StudyKind::DcSweep => {
+                let ds = &st.dc_sweep;
+                let pri = ds.primary_comp.trim();
+                if pri.is_empty() {
+                    notes.push((theme::error(dark), "DC sweep: primary component is required.".into()));
+                } else if !project.components.iter().any(|c| c.name == pri) {
+                    notes.push((
+                        theme::error(dark),
+                        format!("DC sweep: primary component '{pri}' was not found on the model map."),
+                    ));
+                }
+                if ds.log && (ds.start <= 0.0 || ds.stop <= 0.0) {
+                    notes.push((
+                        theme::error(dark),
+                        "DC sweep: logarithmic spacing requires start > 0 and stop > 0.".into(),
+                    ));
+                }
+                if ds.secondary_enabled {
+                    let sec = ds.secondary_comp.trim();
+                    if sec.is_empty() {
+                        notes.push((
+                            theme::error(dark),
+                            "DC sweep: secondary component is required when nested family sweep is enabled.".into(),
+                        ));
+                    } else if !project.components.iter().any(|c| c.name == sec) {
+                        notes.push((
+                            theme::error(dark),
+                            format!("DC sweep: secondary component '{sec}' was not found on the model map."),
+                        ));
+                    }
+                    if ds.secondary_values.is_empty() {
+                        notes.push((
+                            theme::error(dark),
+                            "DC sweep: enter at least one valid secondary sweep value.".into(),
+                        ));
+                    }
+                }
+            }
+            StudyKind::RandomVibration => {
+                if st.psd_points.is_empty() {
+                    notes.push((theme::error(dark), "Random vibration: add at least one PSD breakpoint.".into()));
+                } else {
+                    if st.psd_points.iter().any(|p| p[0] <= 0.0) {
+                        notes.push((
+                            theme::error(dark),
+                            "Random vibration: every PSD breakpoint frequency must be > 0 Hz.".into(),
+                        ));
+                    }
+                    if st.psd_points.windows(2).any(|w| w[1][0] <= w[0][0]) {
+                        notes.push((
+                            theme::error(dark),
+                            "Random vibration: PSD breakpoint frequencies must be strictly increasing.".into(),
+                        ));
+                    }
+                }
+                if st.psd_f_min < 0.0 || st.psd_f_max <= st.psd_f_min {
+                    notes.push((
+                        theme::error(dark),
+                        "Random vibration: PSD band must satisfy 0 ≤ f_min < f_max.".into(),
+                    ));
+                }
+                let ax_norm2 = st.psd_axis[0] * st.psd_axis[0]
+                    + st.psd_axis[1] * st.psd_axis[1]
+                    + st.psd_axis[2] * st.psd_axis[2];
+                if ax_norm2 <= 0.0 || !ax_norm2.is_finite() {
+                    notes.push((
+                        theme::error(dark),
+                        "Random vibration: excitation axis vector must be non-zero.".into(),
+                    ));
+                }
+            }
+            StudyKind::Frequency => {
+                if st.f_min <= 0.0 || st.f_max < st.f_min {
+                    notes.push((
+                        theme::error(dark),
+                        "Frequency sweep: frequency range must satisfy 0 < f_min ≤ f_max.".into(),
+                    ));
+                }
+                if st.loss_factor < 0.0 {
+                    notes.push((
+                        theme::error(dark),
+                        "Frequency sweep: structural loss factor η must be ≥ 0.".into(),
+                    ));
+                }
+            }
+            StudyKind::Buckling => {
+                let has_load_comp = project.components.iter().any(|c| {
+                    matches!(
+                        c.kind.as_str(),
+                        "force" | "pressure" | "fe_body_load" | "applied_torque" | "torque_source"
+                    )
+                });
+                let g_norm2 = st.gravity[0] * st.gravity[0]
+                    + st.gravity[1] * st.gravity[1]
+                    + st.gravity[2] * st.gravity[2];
+                if !has_load_comp && g_norm2 <= 0.0 {
+                    notes.push((
+                        theme::warn(dark),
+                        "Buckling: no load components and zero gravity found — add an applied load or gravity before running.".into(),
+                    ));
+                }
+            }
+            StudyKind::Static => {}
+            StudyKind::Modal => {}
         }
     }
+    if let Some(msg) = pardiso_advice {
+        notes.push((theme::warn(dark), format!("Solver tip: {msg}")));
+    }
+    if !st.restart_file.trim().is_empty() && !restart_file_exists_cached(&st.restart_file, false) {
+        notes.push((theme::error(dark), "Restart checkpoint file is missing on disk.".into()));
+    }
+    notes
+}
+
+/// Renders the `Study → Solver and time` setup page.
+pub fn run_setup_with_status(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    completed_cases: &BTreeSet<usize>,
+    doc_id: u64,
+) -> bool {
+    viewkit::page_column(ui, |ui| run_setup_page(ui, project, completed_cases, doc_id))
+}
+
+fn run_setup_page(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    completed_cases: &BTreeSet<usize>,
+    doc_id: u64,
+) -> bool {
+    let mut changed = false;
+    let _dark = ui.visuals().dark_mode;
+    let scope = omp::scope::RunScope::of(project);
+    let _ = _dark;
 
     let mc_status = if !scope.mech {
         String::new()
@@ -357,13 +701,26 @@ fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BT
     viewkit::page_header(ui, "Solver and time", "Analysis type, solver, and physics settings shared by all cases.");
 
     if scope.empty {
-        viewkit::card(ui, "Model map is empty", None, |ui| {
-            ui.label(
-                RichText::new("Place components on the model map to configure the study and physics solvers that apply to them.")
-                    .color(theme::ink_muted(dark)),
+        viewkit::status_banner(
+            ui,
+            viewkit::Severity::Info,
+            "Model map is empty — settings will apply once components are added.",
+        );
+        ui.add_space(8.0);
+    } else if scope.has_study() && !scope.allows(project.study.kind) {
+        if let Some(&first_allowed) = scope.study_kinds().first() {
+            let msg = format!(
+                "Study type '{}' is not supported by the current components on the map.",
+                project.study.kind.name()
             );
-        });
-        return changed;
+            viewkit::status_banner(ui, viewkit::Severity::Warn, &msg);
+            ui.add_space(4.0);
+            if ui.button(format!("Switch to {}", first_allowed.name())).clicked() {
+                project.study.kind = first_allowed;
+                changed = true;
+            }
+            ui.add_space(8.0);
+        }
     }
 
     let avail_w = ui.available_width();
@@ -378,7 +735,7 @@ fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BT
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("runsetup_main_scroll")
+                        .id_salt(("runsetup_main_scroll", doc_id))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width((main_w - 10.0).max(400.0));
@@ -392,6 +749,7 @@ fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BT
                                 &mc_status,
                                 &pardiso_advice,
                                 &sweep_comps,
+                                doc_id,
                             );
                         });
                 },
@@ -401,7 +759,7 @@ fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BT
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("runsetup_rail_scroll")
+                        .id_salt(("runsetup_rail_scroll", doc_id))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_width((RAIL_WIDTH - 4.0).max(200.0));
@@ -422,7 +780,7 @@ fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BT
     } else {
         let col_w = avail_w;
         egui::ScrollArea::vertical()
-            .id_salt("runsetup_scroll_narrow")
+            .id_salt(("runsetup_scroll_narrow", doc_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width((col_w - 10.0).max(280.0));
@@ -436,6 +794,7 @@ fn run_setup_page(ui: &mut egui::Ui, project: &mut Project, completed_cases: &BT
                     &mc_status,
                     &pardiso_advice,
                     &sweep_comps,
+                    doc_id,
                 );
                 ui.add_space(4.0);
                 run_summary_rail(
@@ -465,9 +824,13 @@ fn run_setup_cards(
     mc_status: &str,
     pardiso_advice: &Option<String>,
     sweep_comps: &[(String, String, Vec<String>)],
+    doc_id: u64,
 ) -> bool {
     let mut changed = false;
     let dark = ui.visuals().dark_mode;
+    let highest_freq = omp::validate::highest_periodic_frequency(project);
+    let active_cases = project.cases.cases.iter().filter(|c| c.active).count();
+    let inline_notes = collect_run_validation_notes(project, scope, phys, min_dt, pardiso_advice, active_cases, dark);
     let (cases_setup, st) = (&mut project.cases, &mut project.study);
 
     // ------------------------------------------------------------------ Active cases card
@@ -540,7 +903,7 @@ fn run_setup_cards(
     }
 
     // ------------------------------------------------------------------ Study type & span card
-    if scope.has_study() {
+    if scope.has_study() || scope.empty {
         viewkit::card(
             ui,
             "Study type and span",
@@ -548,10 +911,12 @@ fn run_setup_cards(
             |ui| {
                 form_row(ui, "Study type", omp::docs::study_help("kind"), |ui| {
                     let combo_w = (ui.available_width() - 8.0).clamp(160.0, 260.0);
+                    let allowed_kinds: Vec<StudyKind> =
+                        if scope.empty { StudyKind::ALL.to_vec() } else { scope.study_kinds() };
                     egui::ComboBox::from_id_salt("study").selected_text(st.kind.name()).width(combo_w).show_ui(
                         ui,
                         |ui| {
-                            for k in scope.study_kinds() {
+                            for k in allowed_kinds {
                                 changed |= ui.selectable_value(&mut st.kind, k, k.name()).changed();
                             }
                         },
@@ -560,8 +925,10 @@ fn run_setup_cards(
 
                 match st.kind {
                     StudyKind::Transient => {
+                        form_row(ui, "End time", omp::docs::study_help("t_end"), |ui| {
+                            changed |= run_time(ui, &mut st.units, "t_end", &mut st.t_end, false, min_dt);
+                        });
                         for (l, k, v) in [
-                            ("End time", "t_end", &mut st.t_end),
                             ("Time step", "dt", &mut st.dt),
                             ("Output interval", "out_dt", &mut st.out_dt),
                         ] {
@@ -572,7 +939,7 @@ fn run_setup_cards(
                         form_note(
                             ui,
                             &format!(
-                                "Scientific notation is accepted (e.g. 1e-6). Smallest allowed time step: {} s.",
+                                "Scientific notation is accepted (e.g. 1e-6). Toggle Δt / f next to the unit selector to enter as frequency (GHz, MHz, kHz, Hz). Smallest allowed time step: {} s.",
                                 omp::model::fmt_sci(min_dt)
                             ),
                             theme::ink_muted(dark),
@@ -585,6 +952,64 @@ fn run_setup_cards(
                             format!("{n:.0} steps · ≈ {n_frames:.0} output frames")
                         };
                         form_note(ui, &summary, theme::ink_secondary(dark));
+                        if let Some(hf) = &highest_freq {
+                            let f_max = hf.freq_hz;
+                            let f_nyq = 2.0 * f_max;
+                            let f_rec = 10.0 * f_max;
+                            let t_out = if st.out_dt > 0.0 { st.out_dt } else { st.dt };
+                            let dt_spp = if st.dt > 0.0 { 1.0 / (f_max * st.dt) } else { f64::INFINITY };
+                            let out_spp = if t_out > 0.0 { 1.0 / (f_max * t_out) } else { f64::INFINITY };
+                            let is_circuit = omp::circuit::is_circuit(&hf.comp_kind);
+                            let solver_viol = !is_circuit && dt_spp < 2.0 - 1e-9;
+                            let solver_coarse = !is_circuit && !solver_viol && dt_spp < 10.0 - 1e-9;
+                            let out_viol = out_spp < 2.0 - 1e-9;
+                            if solver_viol || out_viol {
+                                form_note(
+                                    ui,
+                                    &format!(
+                                        "⚠ Nyquist warning: highest {} frequency is {} ('{}', Nyquist > {}). Current stepping ({}) aliases — use Δt ≤ {} s (≥ {} for 10 steps/period).",
+                                        hf.label,
+                                        omp::validate::fmt_freq_hz(f_max),
+                                        hf.comp_name,
+                                        omp::validate::fmt_freq_hz(f_nyq),
+                                        if solver_viol {
+                                            format!("dt = {}", omp::validate::fmt_freq_hz(1.0 / st.dt))
+                                        } else {
+                                            format!("output = {}", omp::validate::fmt_freq_hz(1.0 / t_out))
+                                        },
+                                        omp::model::fmt_sci(0.1 / f_max),
+                                        omp::validate::fmt_freq_hz(f_rec),
+                                    ),
+                                    theme::warn(dark),
+                                );
+                            } else if solver_coarse {
+                                form_note(
+                                    ui,
+                                    &format!(
+                                        "Nyquist check: highest {} frequency is {} ('{}'). Current dt gives {:.1} steps/period; ≥ 10 steps/period (≤ {} s / ≥ {}) is recommended.",
+                                        hf.label,
+                                        omp::validate::fmt_freq_hz(f_max),
+                                        hf.comp_name,
+                                        dt_spp,
+                                        omp::model::fmt_sci(0.1 / f_max),
+                                        omp::validate::fmt_freq_hz(f_rec),
+                                    ),
+                                    theme::warn(dark),
+                                );
+                            } else {
+                                form_note(
+                                    ui,
+                                    &format!(
+                                        "Nyquist OK: highest {} frequency {} ('{}', Nyquist {}).",
+                                        hf.label,
+                                        omp::validate::fmt_freq_hz(f_max),
+                                        hf.comp_name,
+                                        omp::validate::fmt_freq_hz(f_nyq),
+                                    ),
+                                    theme::ink_muted(dark),
+                                );
+                            }
+                        }
                     }
                     StudyKind::Static => {
                         if scope.mech {
@@ -609,7 +1034,7 @@ fn run_setup_cards(
                                     changed |= num_edit(ui, &mut st.arc_lambda_end);
                                 });
                                 form_row(ui, "First load increment", omp::docs::study_help("arc_dlambda"), |ui| {
-                                    changed |= num_edit(ui, &mut st.arc_dlambda);
+                                    changed |= num_edit_range(ui, &mut st.arc_dlambda, 0.0, f64::INFINITY);
                                 });
                                 form_row(ui, "Maximum steps", omp::docs::study_help("arc_steps"), |ui| {
                                     changed |= numfield::bounded_drag(ui, &mut st.arc_steps, 1.0, 10000.0, |dv| dv)
@@ -653,12 +1078,17 @@ fn run_setup_cards(
                         form_row(ui, "Number of load factors", omp::docs::study_help("n_modes"), |ui| {
                             changed |= numfield::bounded_drag(ui, &mut st.n_modes, 1.0, 200.0, |dv| dv).changed();
                         });
+                        form_note(
+                            ui,
+                            "All applied loads (forces, pressures, body loads, torques) and gravity are scaled together by the buckling load factor λ.",
+                            theme::ink_muted(dark),
+                        );
                     }
                     StudyKind::Frequency => {
                         changed |= sweep_rows(ui, st, "Frequency range");
                         if scope.mech {
                             form_row(ui, "Structural loss factor η", omp::docs::study_help("loss_factor"), |ui| {
-                                changed |= num_edit(ui, &mut st.loss_factor);
+                                changed |= num_edit_range(ui, &mut st.loss_factor, 0.0, f64::INFINITY);
                                 ui.label(
                                     RichText::new(format!(
                                         "(≈ damping ratio {} at resonance)",
@@ -700,9 +1130,32 @@ fn run_setup_cards(
                                 let mut d = unit_get(&st.units, "psd_f_range");
                                 let before = d.clone();
                                 let (a, b) = display_affine("Hz", &d);
-                                changed |= num_edit_aff(ui, &mut st.psd_f_min, a, b).changed();
+                                let u = shown_unit("Hz", &d);
+                                changed |= numfield::checked_aff_unit(
+                                    ui,
+                                    &mut st.psd_f_min,
+                                    a,
+                                    b,
+                                    1e-3,
+                                    0.0,
+                                    f64::INFINITY,
+                                    true,
+                                    &u,
+                                )
+                                .changed();
                                 ui.label("…");
-                                changed |= num_edit_aff(ui, &mut st.psd_f_max, a, b).changed();
+                                changed |= numfield::checked_aff_unit(
+                                    ui,
+                                    &mut st.psd_f_max,
+                                    a,
+                                    b,
+                                    1e-3,
+                                    1e-6,
+                                    f64::INFINITY,
+                                    false,
+                                    &u,
+                                )
+                                .changed();
                                 unit_selector(ui, "rs_u_psd_f_range", "Hz", &mut d);
                                 changed |= unit_put(&mut st.units, "psd_f_range", d, &before);
                             },
@@ -782,7 +1235,7 @@ fn run_setup_cards(
                                         ui.push_id(("psd_pt", i), |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new("f").color(theme::ink_muted(dark)));
-                                                changed |= num_edit_range(ui, &mut pt[0], 0.0, f64::INFINITY);
+                                                changed |= num_edit_range(ui, &mut pt[0], 1e-6, f64::INFINITY);
                                                 ui.label(RichText::new("Hz").small().color(theme::ink_muted(dark)));
                                                 ui.label(RichText::new("ASD").color(theme::ink_muted(dark)));
                                                 changed |= num_edit_range(ui, &mut pt[1], 0.0, f64::INFINITY);
@@ -805,6 +1258,15 @@ fn run_setup_cards(
                                             st.psd_points.push(next_pt);
                                             changed = true;
                                         }
+                                        if st.psd_points.is_empty()
+                                            && ui.small_button("+ Flat PSD preset (0.01 g²/Hz, 20–2000 Hz)").clicked()
+                                        {
+                                            st.psd_unit = PsdInputUnit::G2PerHz;
+                                            st.psd_f_min = 20.0;
+                                            st.psd_f_max = 2000.0;
+                                            st.psd_points = vec![[20.0, 0.01], [2000.0, 0.01]];
+                                            changed = true;
+                                        }
                                         if st.psd_points.len() >= 2 && ui.small_button("Sort by f").clicked() {
                                             st.psd_points.sort_by(|a, b| a[0].total_cmp(&b[0]));
                                             changed = true;
@@ -816,7 +1278,10 @@ fn run_setup_cards(
                     }
                     StudyKind::DcSweep => {
                         let ds = &mut st.dc_sweep;
-                        form_row(ui, "Primary component", "Circuit component whose attribute is swept.", |ui| {
+                        let is_sweep_comp = |kind: &str| {
+                            library::is_kind_family(kind, "circuit") || matches!(kind, "mag_mmf" | "mag_winding")
+                        };
+                        form_row(ui, "Primary component", "Circuit or magnetic excitation component whose attribute is swept.", |ui| {
                             changed |= ui
                                 .add(egui::TextEdit::singleline(&mut ds.primary_comp).desired_width(140.0).hint_text("e.g. Vgs"))
                                 .changed();
@@ -824,11 +1289,14 @@ fn run_setup_cards(
                                 .selected_text("Pick…")
                                 .width(86.0)
                                 .show_ui(ui, |ui| {
-                                    for (name, kind, _) in sweep_comps {
-                                        if library::is_kind_family(kind, "circuit")
+                                    for (name, kind, attrs) in sweep_comps {
+                                        if is_sweep_comp(kind)
                                             && ui.selectable_label(ds.primary_comp == *name, name).clicked()
                                         {
                                             ds.primary_comp = name.clone();
+                                            if let Some(first_attr) = attrs.first() {
+                                                ds.primary_attr = first_attr.clone();
+                                            }
                                             changed = true;
                                         }
                                     }
@@ -867,7 +1335,7 @@ fn run_setup_cards(
                             changed |= ui.checkbox(&mut ds.secondary_enabled, "Nested family sweep").changed();
                         });
                         if ds.secondary_enabled {
-                            form_row(ui, "Secondary component", "Circuit component stepped for the outer family.", |ui| {
+                            form_row(ui, "Secondary component", "Circuit or magnetic excitation component stepped for the outer family.", |ui| {
                                 changed |= ui
                                     .add(
                                         egui::TextEdit::singleline(&mut ds.secondary_comp)
@@ -879,11 +1347,14 @@ fn run_setup_cards(
                                     .selected_text("Pick…")
                                     .width(86.0)
                                     .show_ui(ui, |ui| {
-                                        for (name, kind, _) in sweep_comps {
-                                            if library::is_kind_family(kind, "circuit")
+                                        for (name, kind, attrs) in sweep_comps {
+                                            if is_sweep_comp(kind)
                                                 && ui.selectable_label(ds.secondary_comp == *name, name).clicked()
                                             {
                                                 ds.secondary_comp = name.clone();
+                                                if let Some(first_attr) = attrs.first() {
+                                                    ds.secondary_attr = first_attr.clone();
+                                                }
                                                 changed = true;
                                             }
                                         }
@@ -914,15 +1385,47 @@ fn run_setup_cards(
                                 }
                             });
                             form_row(ui, "Secondary values", "Comma-separated list of values for the outer sweep.", |ui| {
-                                let id = egui::Id::unique("dc_sec_vals_buf");
+                                let buf_id = egui::Id::unique(("dc_sec_vals_buf", doc_id));
                                 let w = (ui.available_width() - 8.0).clamp(140.0, 260.0);
-                                let before = ds.secondary_values.clone();
-                                numfield::f64_list_edit(ui, id, &mut ds.secondary_values, w)
-                                    .on_hover_text("For example 0.6, 0.9, 1.2, 1.5, 1.8");
-                                if ds.secondary_values.is_empty() {
-                                    ds.secondary_values.clone_from(&before);
+                                let fmt_list = |vals: &[f64]| {
+                                    vals.iter()
+                                        .map(|v| omp::model::fmt_num(*v))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                let (mut text, last_vals): (String, Vec<f64>) = ui
+                                    .data(|d| d.get_temp(buf_id))
+                                    .unwrap_or_else(|| (fmt_list(&ds.secondary_values), ds.secondary_values.clone()));
+                                if last_vals != ds.secondary_values {
+                                    text = fmt_list(&ds.secondary_values);
                                 }
-                                changed |= ds.secondary_values != before;
+                                let resp = ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut text)
+                                            .desired_width(w)
+                                            .hint_text("e.g. 0.6, 0.9, 1.2"),
+                                    )
+                                    .on_hover_text("Comma-separated numbers, e.g. 0.6, 0.9, 1.2, 1.5, 1.8");
+                                let parsed = numfield::parse_f64_list(&text);
+                                let err_msg = match &parsed {
+                                    Ok(vals) if !vals.is_empty() => None,
+                                    Ok(_) => Some("Enter at least one number.".to_string()),
+                                    Err(bad) => Some(format!("\"{bad}\" is not a valid number.")),
+                                };
+                                if let Ok(vals) = parsed
+                                    && !vals.is_empty()
+                                    && (resp.changed() || resp.lost_focus())
+                                    && vals != ds.secondary_values
+                                {
+                                    ds.secondary_values = vals;
+                                    changed = true;
+                                }
+                                if let Some(msg) = err_msg {
+                                    let stroke = egui::Stroke::new(1.5, theme::error(dark));
+                                    ui.painter().rect_stroke(resp.rect, 2.0, stroke, egui::StrokeKind::Outside);
+                                    resp.on_hover_text(msg);
+                                }
+                                ui.data_mut(|d| d.insert_temp(buf_id, (text, ds.secondary_values.clone())));
                             });
                         }
                     }
@@ -1044,29 +1547,22 @@ fn run_setup_cards(
                                 });
                             }
                             let dt_macro = st.dt.max(min_dt);
-                            let rows: [(bool, bool, &str, &mut f64); 8] = [
-                                (phys.has_mech || st.substeps.mech_dt > 0.0, false, "Mechanics / Contact / DEM", &mut st.substeps.mech_dt),
-                                (phys.has_cfd || st.substeps.cfd_dt > 0.0, true, "CFD exchange", &mut st.substeps.cfd_dt),
-                                (phys.has_thermal || st.substeps.thermal_dt > 0.0, true, "Thermal network", &mut st.substeps.thermal_dt),
-                                (phys.has_gas || st.substeps.gas_dt > 0.0, true, "Gas dynamics", &mut st.substeps.gas_dt),
-                                (phys.has_hyd || st.substeps.hyd_dt > 0.0, true, "Hydraulics", &mut st.substeps.hyd_dt),
-                                (phys.has_refrig || st.substeps.refrig_dt > 0.0, true, "Refrigerant", &mut st.substeps.refrig_dt),
-                                (phys.has_mag || st.substeps.mag_dt > 0.0, true, "Magnetics", &mut st.substeps.mag_dt),
-                                (phys.has_control || st.substeps.control_dt > 0.0, true, "Control blocks", &mut st.substeps.control_dt),
+                            let rows: [(bool, bool, &str, &str, &mut f64); 8] = [
+                                (phys.has_mech || st.substeps.mech_dt > 0.0, false, "sub_mech_dt", "Mechanics / Contact / DEM", &mut st.substeps.mech_dt),
+                                (phys.has_cfd || st.substeps.cfd_dt > 0.0, true, "sub_cfd_dt", "CFD exchange", &mut st.substeps.cfd_dt),
+                                (phys.has_thermal || st.substeps.thermal_dt > 0.0, true, "sub_thermal_dt", "Thermal network", &mut st.substeps.thermal_dt),
+                                (phys.has_gas || st.substeps.gas_dt > 0.0, true, "sub_gas_dt", "Gas dynamics", &mut st.substeps.gas_dt),
+                                (phys.has_hyd || st.substeps.hyd_dt > 0.0, true, "sub_hyd_dt", "Hydraulics", &mut st.substeps.hyd_dt),
+                                (phys.has_refrig || st.substeps.refrig_dt > 0.0, true, "sub_refrig_dt", "Refrigerant", &mut st.substeps.refrig_dt),
+                                (phys.has_mag || st.substeps.mag_dt > 0.0, true, "sub_mag_dt", "Magnetics", &mut st.substeps.mag_dt),
+                                (phys.has_control || st.substeps.control_dt > 0.0, true, "sub_control_dt", "Control blocks", &mut st.substeps.control_dt),
                             ];
-                            for (show_row, allow_coarse, label, val) in rows {
+                            for (show_row, allow_coarse, ukey, label, val) in rows {
                                 if !show_row {
                                     continue;
                                 }
-                                form_row(ui, label, "Explicit time step for this physics domain (0 = follow Study dt).", |ui| {
-                                    let speed = (val.abs() * 0.01).max(1e-4);
-                                    changed |= numfield::bounded_drag(ui, val, 0.0, f64::MAX, |dv| {
-                                        dv.speed(speed)
-                                            .suffix(" s")
-                                            .custom_formatter(|n, _| omp::model::fmt_sci(n))
-                                            .custom_parser(omp::model::parse_sci)
-                                    })
-                                    .changed();
+                                form_row(ui, label, "Explicit time step for this physics domain (0 = follow Study dt). Toggle Δt / f to enter as frequency.", |ui| {
+                                    changed |= run_step(ui, &mut st.units, ukey, val, true, min_dt);
                                     let badge = if *val <= 0.0 {
                                         "auto (Study dt)".to_string()
                                     } else if *val < dt_macro * (1.0 - 1e-9) {
@@ -1184,7 +1680,7 @@ fn run_setup_cards(
                         changed |= numfield::bounded_drag(ui, &mut st.max_iters, 1.0, 200.0, |dv| dv).changed();
                     });
                     form_row(ui, "Abs. tolerance (0 = default)", omp::docs::study_help("tol"), |ui| {
-                        changed |= num_edit(ui, &mut st.tol);
+                        changed |= num_edit_range(ui, &mut st.tol, 0.0, f64::INFINITY);
                         if matches!(st.integrator, Integrator::Hht | Integrator::Newmark) {
                             changed |= abs_tol_tag(
                                 ui,
@@ -1212,12 +1708,17 @@ fn run_setup_cards(
                     let cw = (ui.available_width() - 8.0).clamp(160.0, 260.0);
                     egui::ComboBox::from_id_salt("lin").selected_text(cur.label()).width(cw).show_ui(ui, |ui| {
                         for k in omp::model::LinearSolver::ALL {
-                            let label = if k.available() {
+                            let avail = k.available();
+                            let label = if avail {
                                 k.label().to_string()
                             } else {
                                 format!("{} (not in this build)", k.label())
                             };
-                            if ui.selectable_label(cur == k, label).on_hover_text(k.detail()).clicked() {
+                            let resp = ui
+                                .add_enabled(avail, egui::Button::selectable(cur == k, label))
+                                .on_hover_text(k.detail())
+                                .on_disabled_hover_text("This linear solver is not compiled into the current build.");
+                            if avail && resp.clicked() {
                                 st.solver = Some(k);
                                 st.solver_qr = k == omp::model::LinearSolver::SparseQR;
                                 changed = true;
@@ -1275,9 +1776,9 @@ fn run_setup_cards(
     }
 
     // ------------------------------------------------------------------ Global physics card
-    if scope.bodies || scope.contact {
+    if scope.bodies || scope.contact || scope.empty {
         viewkit::card(ui, "Global physics", Some("Gravity and contact settings applied to the model"), |ui| {
-            if scope.bodies {
+            if scope.bodies || scope.empty {
                 form_row(ui, "Gravity", omp::docs::study_help("gravity"), |ui| {
                     let mut d = unit_get(&st.units, "gravity");
                     let before = d.clone();
@@ -1533,11 +2034,11 @@ fn run_setup_cards(
                     });
                     if st.auto_stop_periodic {
                         form_row(ui, "Cycle period T", omp::docs::study_help("periodic_period"), |ui| {
-                            changed |= num_edit(ui, &mut st.periodic_period);
+                            changed |= num_edit_range(ui, &mut st.periodic_period, 0.0, f64::INFINITY);
                             ui.label("s");
                         });
                         form_row(ui, "Cycle-to-cycle tolerance", omp::docs::study_help("periodic_tol"), |ui| {
-                            changed |= num_edit(ui, &mut st.periodic_tol);
+                            changed |= num_edit_range(ui, &mut st.periodic_tol, 0.0, f64::INFINITY);
                         });
                         form_row(ui, "Minimum cycles", omp::docs::study_help("periodic_min_cycles"), |ui| {
                             changed |= numfield::bounded_drag(ui, &mut st.periodic_min_cycles, 1.0, 1000.0, |dv| dv)
@@ -1622,6 +2123,22 @@ fn run_setup_cards(
     }
     if !foot.is_empty() {
         ui.label(RichText::new(foot).small().color(theme::ink_muted(dark)));
+    }
+    let issues: Vec<&(Color32, String)> = inline_notes
+        .iter()
+        .filter(|(c, _)| *c == theme::error(dark) || *c == theme::warn(dark))
+        .collect();
+    if !issues.is_empty() {
+        ui.add_space(6.0);
+        for (col, msg) in issues {
+            let sev = if *col == theme::error(dark) {
+                viewkit::Severity::Error
+            } else {
+                viewkit::Severity::Warn
+            };
+            viewkit::status_banner(ui, sev, msg);
+            ui.add_space(3.0);
+        }
     }
     changed
 }
@@ -1750,66 +2267,7 @@ fn run_summary_rail(
         // Time-step and stability guidance
         ui.add_space(8.0);
         viewkit::section_header(ui, "Time-step and stability", None);
-        let mut notes: Vec<(Color32, String)> = Vec::new();
-        if active_cases == 0 {
-            notes.push((theme::warn(dark), "No active cases are enabled; enable at least one case before running.".into()));
-        }
-        if scope.has_study() && st.kind == StudyKind::Transient {
-            let dt_macro = st.dt.max(min_dt);
-            let (n_steps, n_frames, sub_mech, _) = estimate_transient_counts(st, min_dt);
-            if st.out_dt < dt_macro * (1.0 - 1e-9) && !sub_mech {
-                notes.push((
-                    theme::warn(dark),
-                    "Output interval is smaller than macro dt; frames are emitted at macro steps unless mechanics substepping is active.".into(),
-                ));
-            }
-            if st.t_end > 0.0 && n_frames < 3.0 {
-                notes.push((
-                    theme::warn(dark),
-                    "Very few output frames (< 3). Decrease output interval or extend end time.".into(),
-                ));
-            }
-            if n_steps > 50_000.0 {
-                notes.push((
-                    theme::info(dark),
-                    format!("High step count ({n_steps:.0} steps). Consider multi-rate stepping or a larger macro dt if runtime is long."),
-                ));
-            }
-            if scope.mech
-                && matches!(
-                    st.integrator,
-                    Integrator::Leapfrog | Integrator::EulerExplicitII | Integrator::EulerSemiImplicit
-                )
-            {
-                if phys.has_fe && !st.explicit_lumping {
-                    notes.push((
-                        theme::warn(dark),
-                        "Explicit integrator with FE parts requires diagonal mass lumping for stability.".into(),
-                    ));
-                } else {
-                    notes.push((
-                        theme::info(dark),
-                        "Explicit integration is conditionally stable; verify dt is below the smallest natural period / CFL limit.".into(),
-                    ));
-                }
-            }
-            if scope.contact
-                && st.contact_method == omp::model::ContactMethod::Smc
-                && !st.stiff_contact
-                && st.dt > 1e-3
-            {
-                notes.push((
-                    theme::info(dark),
-                    "Smooth penalty contact (SMC) at dt > 1 ms may need a smaller step or implicit stiff contact.".into(),
-                ));
-            }
-        }
-        if let Some(msg) = pardiso_advice {
-            notes.push((theme::warn(dark), format!("Solver tip: {msg}")));
-        }
-        if !st.restart_file.trim().is_empty() && !restart_file_exists_cached(&st.restart_file, false) {
-            notes.push((theme::error(dark), "Restart checkpoint file is missing on disk.".into()));
-        }
+        let notes = collect_run_validation_notes(project, scope, phys, min_dt, pardiso_advice, active_cases, dark);
         if notes.is_empty() {
             ui.label(RichText::new("Configuration looks consistent and ready to run.").small().color(theme::success(dark)));
         } else {
@@ -2215,8 +2673,13 @@ fn outputs_summary_rail(
                     st.psd_n_freqs as f64
                 }
                 StudyKind::Static => {
-                    rail_kv(ui, "States / case", "1", None);
-                    1.0
+                    if st.static_continuation == omp::model::StaticContinuation::ArcLength {
+                        rail_kv(ui, "States / case", "per continuation step", None);
+                        st.arc_steps.max(1) as f64
+                    } else {
+                        rail_kv(ui, "States / case", "1", None);
+                        1.0
+                    }
                 }
             }
         } else {

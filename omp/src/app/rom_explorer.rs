@@ -18,6 +18,7 @@ use super::view3d::{self, DrawOpts, Field, View3D};
 use super::viewkit::{self, fmt_unit, fmt2};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use omp::opt::gp::{GaussianProcess, MeanKind};
+use omp::opt::inverse::{InteractivePdePlayground, eval_interactive_playground};
 use omp::opt::schema::{Candidate, EvalStatus, OptimizationResult};
 use omp::run::Snapshot;
 use std::cell::RefCell;
@@ -98,13 +99,331 @@ impl FieldSurrogate for omp::rom::FieldRom {
     }
 }
 
-/// 3D field surrogate handed over from any thread, taken by the window on its next frame.
-static PENDING: Mutex<Option<Box<dyn FieldSurrogate + Send>>> = Mutex::new(None);
+/// Physics-Informed Neural Operator (PINO) field models shown in the explorer.
+impl FieldSurrogate for omp::rom::PinoModel {
+    fn param_names(&self) -> &[String] {
+        omp::rom::PinoModel::param_names(self)
+    }
+    fn bounds(&self) -> Vec<(f64, f64)> {
+        omp::rom::PinoModel::bounds(self).to_vec()
+    }
+    fn predict(&self, p: &[f64]) -> (Vec<f64>, Option<Vec<f64>>) {
+        let (raw, std) = omp::rom::PinoModel::predict_from_params(self, p);
+        let oc = self.config().out_channels.max(1);
+        let (vals, s0) = if oc > 1 {
+            (raw.iter().step_by(oc).copied().collect(), std.map(|v| v.iter().step_by(oc).copied().collect()))
+        } else {
+            (raw, std)
+        };
+        if self.meta().mesh.is_none()
+            && let omp::rom::PinoGrid::Grid1d { n, .. } = *self.grid()
+            && n >= 2
+            && vals.len() == n
+        {
+            let mut strip = Vec::with_capacity(n * 4);
+            for &v in &vals {
+                strip.extend([v, v, v, v]);
+            }
+            let s_strip = s0.map(|sv| {
+                let mut out = Vec::with_capacity(sv.len() * 4);
+                for &v in &sv {
+                    out.extend([v, v, v, v]);
+                }
+                out
+            });
+            return (strip, s_strip);
+        }
+        (vals, s0)
+    }
+    fn mesh(&self) -> SurfaceMesh {
+        if let Some(m) = &self.meta().mesh {
+            return SurfaceMesh { nodes: m.nodes.clone(), tris: m.tris.clone() };
+        }
+        // Synthesize a flat 2D grid or 1D ribbon surface when the PINO model lives on a grid without an explicit 3D mesh.
+        match *self.grid() {
+            omp::rom::PinoGrid::Grid2d { nx, ny, .. } if nx >= 2 && ny >= 2 => {
+                let xs = self.grid().coords_x();
+                let ys = self.grid().coords_y();
+                let mut nodes = Vec::with_capacity(nx * ny);
+                for &x in &xs {
+                    for &y in &ys {
+                        nodes.push([x, y, 0.0]);
+                    }
+                }
+                let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+                for ix in 0..(nx - 1) {
+                    for iy in 0..(ny - 1) {
+                        let p00 = (ix * ny + iy) as u32;
+                        let p10 = ((ix + 1) * ny + iy) as u32;
+                        let p01 = (ix * ny + iy + 1) as u32;
+                        let p11 = ((ix + 1) * ny + iy + 1) as u32;
+                        tris.push([p00, p10, p11]);
+                        tris.push([p00, p11, p01]);
+                    }
+                }
+                return SurfaceMesh { nodes, tris };
+            }
+            omp::rom::PinoGrid::Grid1d { n, .. } if n >= 2 => {
+                let xs = self.grid().coords_x();
+                let x0 = xs[0];
+                let dx = (xs[n - 1] - x0).abs().max(1e-12);
+                let mut nodes = Vec::with_capacity(n * 4);
+                for &x in &xs {
+                    let u = (x - x0) / dx;
+                    for iy in 0..4 {
+                        nodes.push([u, (iy as f64 / 3.0) * 0.25, 0.0]);
+                    }
+                }
+                let mut tris = Vec::with_capacity(2 * (n - 1) * 3);
+                for ix in 0..(n - 1) {
+                    for iy in 0..3 {
+                        let p00 = (ix * 4 + iy) as u32;
+                        let p10 = ((ix + 1) * 4 + iy) as u32;
+                        let p01 = (ix * 4 + iy + 1) as u32;
+                        let p11 = ((ix + 1) * 4 + iy + 1) as u32;
+                        tris.push([p00, p10, p11]);
+                        tris.push([p00, p11, p01]);
+                    }
+                }
+                return SurfaceMesh { nodes, tris };
+            }
+            _ => {}
+        }
+        SurfaceMesh::default()
+    }
+    fn field_label(&self) -> String {
+        if self.meta().name.is_empty() { "PINO field".into() } else { self.meta().name.clone() }
+    }
+    fn field_unit(&self) -> String {
+        self.meta().unit.clone()
+    }
+    fn on_elements(&self) -> bool {
+        self.meta().location == omp::rom::FieldLocation::Elements
+    }
+    fn defaults(&self) -> Option<Vec<f64>> {
+        let b = omp::rom::PinoModel::bounds(self);
+        if b.is_empty() { None } else { Some(b.iter().map(|&(a, c)| 0.5 * (a + c)).collect()) }
+    }
+    fn save_rom(&self, path: &std::path::Path) -> Option<Result<(), String>> {
+        Some(omp::rom::PinoModel::save(self, path))
+    }
+}
+
+/// Loads either a parametric [`omp::rom::FieldRom`] or a parametric [`omp::rom::PinoModel`] from a `.omprom` file.
+fn load_rom_file(path: &std::path::Path) -> Result<Box<dyn FieldSurrogate + Send>, String> {
+    let check_pino = |m: omp::rom::PinoModel| -> Result<Box<dyn FieldSurrogate + Send>, String> {
+        if m.param_names().is_empty() {
+            return Err(
+                "This .omprom file is a non-parametric grid-to-grid PINO operator (no scalar design parameters). Open it in ROM / PINN -> PINO operator instead of the scalar-slider ROM Explorer."
+                    .into(),
+            );
+        }
+        Ok(Box::new(m))
+    };
+    match omp::rom::io::read_gz_json(path) {
+        Ok(omp::rom::io::RomFile::Field(ff)) => Ok(Box::new(omp::rom::FieldRom::from_file(ff)?)),
+        Ok(omp::rom::io::RomFile::Pino(pf)) => check_pino(omp::rom::PinoModel::from_file(pf)?),
+        Ok(omp::rom::io::RomFile::System(_)) => Err(format!(
+            "{} holds a reduced dynamical system (not a spatial field ROM). Use it inside a model via the `ctl_rom` (or `rom_thermal`) component, or inspect/export it with `omp-cli rom export`.",
+            path.display()
+        )),
+        Err(first_err) => match omp::rom::PinoModel::load(path) {
+            Ok(m) => check_pino(m),
+            Err(_) => Err(first_err),
+        },
+    }
+}
+
+/// Live boundary/initial condition interactive surrogate backed by [`InteractivePdePlayground`].
+struct InteractiveBcSurrogate {
+    pg: InteractivePdePlayground,
+    names: Vec<String>,
+    bounds: Vec<(f64, f64)>,
+    defaults: Vec<f64>,
+    is_1d: bool,
+    mesh: SurfaceMesh,
+}
+
+impl InteractiveBcSurrogate {
+    fn new(pg: InteractivePdePlayground) -> Self {
+        let sp = pg.slider_params();
+        let names: Vec<String> = sp
+            .iter()
+            .map(|(lbl, _, _, _, _, unit)| {
+                if unit.is_empty() { lbl.clone() } else { format!("{lbl} [{unit}]") }
+            })
+            .collect();
+        let bounds: Vec<(f64, f64)> = sp
+            .iter()
+            .map(|(_, _, lo, hi, _, _)| if (hi - lo).abs() > 1e-12 { (*lo, *hi) } else { (*lo - 0.5, *lo + 0.5) })
+            .collect();
+        let defaults: Vec<f64> = sp
+            .iter()
+            .zip(&bounds)
+            .map(|((_, _, _, _, base, _), &(lo, hi))| base.clamp(lo, hi))
+            .collect();
+
+        let (xs, ys) = if let Ok(ev) = eval_interactive_playground(&pg)
+            && ev.grid_x.len() >= 2
+        {
+            (ev.grid_x, ev.grid_y)
+        } else if pg.baseline_grid_x.len() >= 2 {
+            (pg.baseline_grid_x.clone(), pg.baseline_grid_y.clone())
+        } else {
+            let nx = pg.nx.max(2);
+            let gx = (0..nx).map(|i| i as f64 / (nx - 1) as f64).collect();
+            let gy = if pg.ny >= 2 {
+                (0..pg.ny).map(|j| j as f64 / (pg.ny - 1) as f64).collect()
+            } else {
+                Vec::new()
+            };
+            (gx, gy)
+        };
+
+        let is_1d = ys.len() < 2;
+        let nx = xs.len().max(2);
+        let x0 = xs.first().copied().unwrap_or(0.0);
+        let x1 = xs.last().copied().unwrap_or(1.0);
+        let dx = (x1 - x0).abs().max(1e-12);
+
+        let mesh = if !is_1d {
+            let ny = ys.len();
+            let y0 = ys[0];
+            let y1 = ys[ny - 1];
+            let dy = (y1 - y0).abs().max(1e-12);
+            let aspect = (dy / dx).clamp(0.35, 2.5);
+            let mut nodes = Vec::with_capacity(nx * ny);
+            for &x in &xs {
+                let u = (x - x0) / dx;
+                for &y in &ys {
+                    let v = ((y - y0) / dy) * aspect;
+                    nodes.push([u, v, 0.0]);
+                }
+            }
+            let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+            for ix in 0..(nx - 1) {
+                for iy in 0..(ny - 1) {
+                    let p00 = (ix * ny + iy) as u32;
+                    let p10 = ((ix + 1) * ny + iy) as u32;
+                    let p01 = (ix * ny + iy + 1) as u32;
+                    let p11 = ((ix + 1) * ny + iy + 1) as u32;
+                    tris.push([p00, p10, p11]);
+                    tris.push([p00, p11, p01]);
+                }
+            }
+            SurfaceMesh { nodes, tris }
+        } else {
+            let ny_strip = 4usize;
+            let mut nodes = Vec::with_capacity(nx * ny_strip);
+            for &x in &xs {
+                let u = (x - x0) / dx;
+                for iy in 0..ny_strip {
+                    let v = (iy as f64 / (ny_strip - 1) as f64) * 0.25;
+                    nodes.push([u, v, 0.0]);
+                }
+            }
+            let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny_strip - 1));
+            for ix in 0..(nx - 1) {
+                for iy in 0..(ny_strip - 1) {
+                    let p00 = (ix * ny_strip + iy) as u32;
+                    let p10 = ((ix + 1) * ny_strip + iy) as u32;
+                    let p01 = (ix * ny_strip + iy + 1) as u32;
+                    let p11 = ((ix + 1) * ny_strip + iy + 1) as u32;
+                    tris.push([p00, p10, p11]);
+                    tris.push([p00, p11, p01]);
+                }
+            }
+            SurfaceMesh { nodes, tris }
+        };
+
+        Self { pg, names, bounds, defaults, is_1d, mesh }
+    }
+}
+
+impl FieldSurrogate for InteractiveBcSurrogate {
+    fn param_names(&self) -> &[String] {
+        &self.names
+    }
+    fn bounds(&self) -> Vec<(f64, f64)> {
+        self.bounds.clone()
+    }
+    fn predict(&self, params: &[f64]) -> (Vec<f64>, Option<Vec<f64>>) {
+        let updated = self.pg.with_slider_values(params);
+        match eval_interactive_playground(&updated) {
+            Ok(ev) => {
+                if self.is_1d {
+                    let mut vals = Vec::with_capacity(ev.values.len() * 4);
+                    for &v in &ev.values {
+                        vals.extend([v, v, v, v]);
+                    }
+                    let dev = ev.delta.map(|d| {
+                        let mut out = Vec::with_capacity(d.len() * 4);
+                        for v in d {
+                            let a = v.abs();
+                            out.extend([a, a, a, a]);
+                        }
+                        out
+                    });
+                    (vals, dev)
+                } else {
+                    let dev = ev.delta.map(|d| d.into_iter().map(f64::abs).collect());
+                    (ev.values, dev)
+                }
+            }
+            Err(_) => (vec![f64::NAN; self.mesh.nodes.len()], None),
+        }
+    }
+    fn mesh(&self) -> SurfaceMesh {
+        self.mesh.clone()
+    }
+    fn field_label(&self) -> String {
+        if self.pg.field_label.is_empty() {
+            if self.pg.title.is_empty() { "Reconstructed field".into() } else { self.pg.title.clone() }
+        } else {
+            self.pg.field_label.clone()
+        }
+    }
+    fn field_unit(&self) -> String {
+        self.pg.field_unit.clone()
+    }
+    fn defaults(&self) -> Option<Vec<f64>> {
+        Some(self.defaults.clone())
+    }
+}
+
+/// 3D field surrogate handed over from any thread, taken by the window on its next frame:
+/// `(surrogate, is_inverse_bc, is_from_inverse)`.
+static PENDING: Mutex<Option<(Box<dyn FieldSurrogate + Send>, bool, bool)>> = Mutex::new(None);
 /// Optimization result explicitly sent to the explorer (e.g. from Results -> Design Space).
 static PENDING_OPT: Mutex<Option<Arc<OptimizationResult>>> = Mutex::new(None);
 /// Active model (id and name; `None` on the home page) and its latest completed optimization
 /// result, synced by the main app loop. Each model has an explorer state of its own.
 static ACTIVE: Mutex<(Option<(u64, String)>, Option<Arc<OptimizationResult>>)> = Mutex::new((None, None));
+/// Active model's inverse status and cached interactive BC/field playground (synced cheaply from `mod.rs`).
+static ACTIVE_INVERSE: Mutex<(bool, Option<InteractivePdePlayground>)> = Mutex::new((false, None));
+
+/// Navigation action requested from inside the ROM Explorer to the main app shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RomNavAction {
+    #[allow(dead_code)]
+    None,
+    OpenPinoBcLab,
+    GoToInverseField,
+    GoToInverseSetup,
+}
+
+static PENDING_NAV: Mutex<Option<RomNavAction>> = Mutex::new(None);
+
+/// Takes a queued navigation action triggered from the ROM Explorer controls.
+pub fn take_nav_action() -> Option<RomNavAction> {
+    PENDING_NAV.lock().ok().and_then(|mut p| p.take())
+}
+
+fn push_nav(act: RomNavAction) {
+    if let Ok(mut p) = PENDING_NAV.lock() {
+        *p = Some(act);
+    }
+}
 
 /// Action requested from the Design-Space Explorer for the active model.
 #[derive(Clone, Debug)]
@@ -117,7 +436,6 @@ pub enum ExplorerAction {
 static PENDING_ACTION: Mutex<Option<ExplorerAction>> = Mutex::new(None);
 
 /// Takes a queued action triggered from the explorer window (apply cursor design or add as case).
-#[allow(dead_code)]
 pub fn take_action() -> Option<ExplorerAction> {
     PENDING_ACTION.lock().ok().and_then(|mut p| p.take())
 }
@@ -125,8 +443,28 @@ pub fn take_action() -> Option<ExplorerAction> {
 /// Hands a 3D field surrogate to the explorer (call [`set_open`] too when the window should appear).
 pub fn submit(s: Box<dyn FieldSurrogate + Send>) {
     if let Ok(mut p) = PENDING.lock() {
-        *p = Some(s);
+        *p = Some((s, false, false));
     }
+}
+
+/// Hands an interactive reconstructed-field / BC playground to the 3D ROM Explorer.
+pub fn submit_inverse_playground(pg: InteractivePdePlayground) {
+    let from_inv = pg.from_inverse;
+    let surr = InteractiveBcSurrogate::new(pg);
+    if let Ok(mut p) = PENDING.lock() {
+        *p = Some((Box::new(surr), true, from_inv));
+    }
+}
+
+/// Syncs whether the active model has an inverse setup/result and its cached interactive playground.
+pub fn set_active_inverse(has_inverse: bool, pg: Option<InteractivePdePlayground>) {
+    if let Ok(mut slot) = ACTIVE_INVERSE.lock() {
+        *slot = (has_inverse, pg);
+    }
+}
+
+fn active_inverse_snapshot() -> (bool, Option<InteractivePdePlayground>) {
+    ACTIVE_INVERSE.lock().map(|a| a.clone()).unwrap_or((false, None))
 }
 
 /// Loads a completed optimization / DOE result into the explorer on the next frame.
@@ -160,7 +498,7 @@ fn opt_sig(o: &OptimizationResult) -> (usize, u64, usize) {
 }
 
 /// Enough evaluated points for the GP response surface.
-fn opt_usable(o: &OptimizationResult) -> bool {
+pub(super) fn opt_usable(o: &OptimizationResult) -> bool {
     o.candidates.iter().filter(|c| matches!(c.status, EvalStatus::Ok)).count() >= 3
         && !o.var_names.is_empty()
         && !o.obj_names.is_empty()
@@ -356,6 +694,8 @@ enum Source {
 struct Explorer {
     source: Source,
     is_demo: bool,
+    is_inverse_bc: bool,
+    is_from_inverse: bool,
     /// [`opt_sig`] of the model's optimization result when last looked at: a new run (a change) is
     /// loaded automatically unless a field surrogate is shown
     seen_active: Option<(usize, u64, usize)>,
@@ -403,6 +743,8 @@ impl Explorer {
         Explorer {
             source: Source::None,
             is_demo: false,
+            is_inverse_bc: false,
+            is_from_inverse: false,
             seen_active: None,
             verts: vec![],
             tris: vec![],
@@ -437,7 +779,7 @@ impl Explorer {
         }
     }
 
-    fn load_field(&mut self, m: Box<dyn FieldSurrogate + Send>, is_demo: bool) {
+    fn load_field(&mut self, m: Box<dyn FieldSurrogate + Send>, is_demo: bool, is_inverse_bc: bool, is_from_inverse: bool) {
         let mesh = m.mesh();
         self.elem = m.on_elements();
         if self.elem {
@@ -477,6 +819,11 @@ impl Explorer {
         self.unit = m.field_unit();
         self.source = Source::Field(m);
         self.is_demo = is_demo;
+        self.is_inverse_bc = is_inverse_bc;
+        self.is_from_inverse = is_from_inverse;
+        if is_inverse_bc {
+            self.shown = Shown::Field;
+        }
         self.view.fitted = false;
         self.reset_range();
         self.dirty = true;
@@ -504,6 +851,8 @@ impl Explorer {
                 self.std = None;
                 self.source = Source::Opt(os);
                 self.is_demo = false;
+                self.is_inverse_bc = false;
+                self.is_from_inverse = false;
                 self.view.fitted = false;
                 self.reset_range();
                 self.dirty = true;
@@ -851,11 +1200,88 @@ impl Explorer {
 
     fn controls(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>, embedded: bool) {
         let dark = ui.visuals().dark_mode;
+        let (has_inverse, active_pg) = active_inverse_snapshot();
         let mut moved = false;
         let mut changed = false;
         let mut load_opt_req: Option<Arc<OptimizationResult>> = None;
+        let mut load_pg_req: Option<InteractivePdePlayground> = None;
         let mut load_demo_req = false;
         let mut reset_range_req = false;
+
+        // Compact ROM / PINN Navigation & Inverse Hint strip
+        egui::Frame::NONE
+            .fill(theme::well_fill(dark))
+            .stroke(Stroke::new(1.0, theme::border_subtle(dark)))
+            .corner_radius(CornerRadius::same(theme::r_md()))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if has_inverse
+                    && !self.is_inverse_bc
+                    && let Some(pg) = active_pg.as_ref()
+                {
+                    let bg = theme::solid_accent_bg(dark);
+                    let ink = theme::on_solid(bg);
+                    let load_btn = egui::Button::new((
+                        icons::atom_colored(icons::views::FIELD, 13.0, ink),
+                        theme::semibold("Load reconstructed field & BCs").size(12.0).color(ink),
+                    ))
+                    .fill(bg)
+                    .corner_radius(theme::r_sm());
+                    if ui
+                        .add(load_btn)
+                        .on_hover_text("Load the active model's reconstructed field with live boundary/initial condition sliders")
+                        .clicked()
+                    {
+                        load_pg_req = Some(pg.clone());
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    if ui
+                        .add(icons::button(icons::views::WAVE, "PINO & BC Lab →"))
+                        .on_hover_text("Compare Live vs. Baseline fields, change BC types (Dirichlet/Neumann/Robin), and train a PINO operator")
+                        .clicked()
+                    {
+                        push_nav(RomNavAction::OpenPinoBcLab);
+                    }
+                    if has_inverse {
+                        if ui
+                            .add(icons::button(icons::views::FIELD, "← Inverse field"))
+                            .on_hover_text("Return to the Inverse Reconstructed Field view")
+                            .clicked()
+                        {
+                            push_nav(RomNavAction::GoToInverseField);
+                        }
+                    } else if ui
+                        .add(icons::button(icons::views::TARGET, "Inverse setup"))
+                        .on_hover_text("Estimate unknown BCs/ICs from sensor measurements")
+                        .clicked()
+                    {
+                        push_nav(RomNavAction::GoToInverseSetup);
+                    }
+                });
+                if self.is_inverse_bc {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(if self.is_from_inverse {
+                            "Drag BC / IC sliders to morph the field live in 3D · Reset returns to the recovered inverse estimate."
+                        } else {
+                            "Drag BC / IC sliders to morph the field live in 3D · Reset returns to the baseline BCs."
+                        })
+                        .small()
+                        .color(theme::ink_muted(dark)),
+                    );
+                }
+            });
+        ui.add_space(4.0);
+
+        if let Some(pg) = load_pg_req {
+            let from_inv = pg.from_inverse;
+            self.load_field(Box::new(InteractiveBcSurrogate::new(pg)), false, true, from_inv);
+            return;
+        }
 
         // Source header & switcher
         let (src_title, src_sub, is_opt_stale) = match &self.source {
@@ -867,6 +1293,12 @@ impl Explorer {
             Source::Field(_) => {
                 let title = if self.is_demo {
                     "Demo: heated block (3D field)".to_string()
+                } else if self.is_inverse_bc {
+                    if self.is_from_inverse {
+                        "Reconstructed field & BCs (Inverse)".to_string()
+                    } else {
+                        "Interactive PDE & BC surrogate".to_string()
+                    }
                 } else {
                     "3D field surrogate (ROM)".to_string()
                 };
@@ -900,15 +1332,15 @@ impl Explorer {
                     }
                     if ui
                         .small_button("Open ROM file…")
-                        .on_hover_text("Load a parametric field ROM (.omprom) trained with omp::rom")
+                        .on_hover_text("Load a parametric field ROM or PINO model (.omprom) trained with omp::rom")
                         .clicked()
                         && let Some(path) =
                             rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
                     {
-                        match omp::rom::FieldRom::load(&path) {
+                        match load_rom_file(&path) {
                             Ok(rom) => {
                                 self.error = None;
-                                submit(Box::new(rom));
+                                submit(rom);
                             }
                             Err(e) => {
                                 self.error = Some(format!("Failed to open {}: {e}", path.display()));
@@ -939,7 +1371,7 @@ impl Explorer {
             return;
         }
         if load_demo_req {
-            self.load_field(Box::new(DemoBlock::new()), true);
+            self.load_field(Box::new(DemoBlock::new()), true, false, false);
             return;
         }
 
@@ -1024,8 +1456,12 @@ impl Explorer {
             self.reset_range();
         }
 
-        // Design parameter sliders with search filter
-        ui.label(theme::semibold("Design parameters").size(12.5).color(theme::ink_primary(dark)));
+        // Design / BC parameter sliders with search filter
+        ui.label(
+            theme::semibold(if self.is_inverse_bc { "Boundary / initial conditions" } else { "Design parameters" })
+                .size(12.5)
+                .color(theme::ink_primary(dark)),
+        );
         if self.params.len() > 3 {
             let q = self.param_search.trim().to_ascii_lowercase();
             let matched = if q.is_empty() {
@@ -1076,7 +1512,13 @@ impl Explorer {
             ui.label(RichText::new("No matching parameters.").small().weak());
         }
         ui.horizontal_wrapped(|ui| {
-            let reset_lbl = if matches!(self.source, Source::Opt(_)) { "Reset to best" } else { "Reset all" };
+            let reset_lbl = if matches!(self.source, Source::Opt(_)) {
+                "Reset to best"
+            } else if self.is_inverse_bc {
+                if self.is_from_inverse { "Reset to recovered BCs" } else { "Reset to baseline" }
+            } else {
+                "Reset all"
+            };
             if ui.button(reset_lbl).clicked() {
                 self.params = self.defaults.clone();
                 moved = true;
@@ -1206,19 +1648,22 @@ impl Explorer {
         ui.separator();
         ui.label(theme::semibold("Display").size(12.5).color(theme::ink_primary(dark)));
         let has_std = self.std.is_some();
+        let (lbl_faded, lbl_std) = if self.is_inverse_bc {
+            ("Field, faded by |Δ vs. baseline|", "Deviation |Live - Baseline|")
+        } else {
+            ("Field, faded by uncertainty", "Uncertainty (std. dev.)")
+        };
         egui::ComboBox::from_id_salt("rom_shown")
             .selected_text(match self.shown {
-                Shown::FieldFaded => "Field, faded by uncertainty",
+                Shown::FieldFaded => lbl_faded,
                 Shown::Field => "Field",
-                Shown::StdDev => "Uncertainty (std. dev.)",
+                Shown::StdDev => lbl_std,
             })
             .show_ui(ui, |ui| {
                 changed |= ui.selectable_value(&mut self.shown, Shown::Field, "Field").changed();
                 ui.add_enabled_ui(has_std, |ui| {
-                    changed |= ui
-                        .selectable_value(&mut self.shown, Shown::FieldFaded, "Field, faded by uncertainty")
-                        .changed();
-                    changed |= ui.selectable_value(&mut self.shown, Shown::StdDev, "Uncertainty (std. dev.)").changed();
+                    changed |= ui.selectable_value(&mut self.shown, Shown::FieldFaded, lbl_faded).changed();
+                    changed |= ui.selectable_value(&mut self.shown, Shown::StdDev, lbl_std).changed();
                 });
             });
         if !has_std && !matches!(self.source, Source::None) {
@@ -1290,7 +1735,8 @@ impl Explorer {
             );
             if let Some(s) = &self.std {
                 let m = s.iter().copied().filter(|v| v.is_finite()).fold(0.0f64, f64::max);
-                ui.label(RichText::new(format!("Max std. dev. {}{u}", fmt2(m))).small());
+                let std_lbl = if self.is_inverse_bc { "Max |Δ vs. baseline|" } else { "Max std. dev." };
+                ui.label(RichText::new(format!("{std_lbl} {}{u}", fmt2(m))).small());
             }
             let txt = format!(
                 "Prediction {} ms ({} Hz possible)",
@@ -1318,19 +1764,21 @@ impl Explorer {
 
     fn show_empty(&mut self, ui: &mut egui::Ui, active_opt: Option<&Arc<OptimizationResult>>) {
         let dark = ui.visuals().dark_mode;
+        let (has_inverse, active_pg) = active_inverse_snapshot();
         egui::ScrollArea::vertical().id_salt("rom_explorer_empty_scroll").show(ui, |ui| {
             viewkit::page_header(
                 ui,
                 "Response surface and ROM",
-                "Move parameter sliders to see the predicted response and its uncertainty.",
+                "Move parameter or boundary-condition sliders to see the predicted 3D field and deviation / uncertainty live.",
             );
             ui.add_space(theme::SP_MD);
             let usable = active_opt.filter(|o| opt_usable(o));
-            let hint = if usable.is_some() {
-                "Load the optimization run of this model, or open a field ROM file."
+            let hint = if has_inverse && active_pg.is_some() {
+                "Load the active model's reconstructed inverse field & interactive BC sliders, open the PINO & BC Lab, or load a .omprom file."
+            } else if usable.is_some() {
+                "Load the optimization run of this model, open the PINO & BC Lab, or open a field ROM file."
             } else {
-                "Open a field ROM file, or run an optimization (Opt setup in the Optimize ribbon) with at least \
-                 3 evaluated points."
+                "Open a field ROM file, launch PINO & BC Lab to vary PDE boundary conditions, or run an inverse/optimization study."
             };
             ui.label(RichText::new(hint).color(theme::ink_secondary(dark)));
             ui.add_space(theme::SP_SM);
@@ -1340,31 +1788,49 @@ impl Explorer {
                 let primary = |text: &str| {
                     egui::Button::new(theme::semibold(text).color(ink)).fill(bg).corner_radius(theme::r_sm())
                 };
+                if has_inverse
+                    && let Some(pg) = active_pg.as_ref()
+                    && ui.add(primary("Load reconstructed field & BCs")).clicked()
+                {
+                    let from_inv = pg.from_inverse;
+                    self.load_field(Box::new(InteractiveBcSurrogate::new(pg.clone())), false, true, from_inv);
+                    return;
+                }
                 if let Some(opt) = usable
                     && ui.add(primary("Load optimization run")).clicked()
                 {
                     self.load_opt(opt.clone());
                 }
-                let open = if usable.is_some() {
+                let open = if usable.is_some() || (has_inverse && active_pg.is_some()) {
                     ui.button("Open ROM file…")
                 } else {
                     ui.add(primary("Open ROM file…"))
                 };
-                if open.on_hover_text("Load a parametric field ROM (.omprom)").clicked()
+                if open.on_hover_text("Load a parametric field ROM or PINO model (.omprom)").clicked()
                     && let Some(path) =
                         rfd::FileDialog::new().add_filter("Reduced-order model", &["omprom"]).pick_file()
                 {
-                    match omp::rom::FieldRom::load(&path) {
-                        Ok(rom) => submit(Box::new(rom)),
+                    match load_rom_file(&path) {
+                        Ok(rom) => submit(rom),
                         Err(e) => self.error = Some(format!("{}: {e}", path.display())),
                     }
+                }
+                if ui
+                    .add(icons::button(icons::views::WAVE, "PINO & BC Lab →"))
+                    .on_hover_text("Play with boundary/initial conditions and train a PINO neural operator")
+                    .clicked()
+                {
+                    push_nav(RomNavAction::OpenPinoBcLab);
+                }
+                if has_inverse && ui.add(icons::button(icons::views::FIELD, "← Inverse field")).clicked() {
+                    push_nav(RomNavAction::GoToInverseField);
                 }
                 if ui
                     .button("Load demo")
                     .on_hover_text("A synthetic heated block: 3D temperature field over three design parameters")
                     .clicked()
                 {
-                    self.load_field(Box::new(DemoBlock::new()), true);
+                    self.load_field(Box::new(DemoBlock::new()), true, false, false);
                 }
             });
             if let Some(e) = &self.error {
@@ -1375,8 +1841,8 @@ impl Explorer {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, active_opt: Option<Arc<OptimizationResult>>, embedded: bool) {
-        if let Some(m) = PENDING.lock().ok().and_then(|mut p| p.take()) {
-            self.load_field(m, false);
+        if let Some((m, is_inv_bc, from_inv)) = PENDING.lock().ok().and_then(|mut p| p.take()) {
+            self.load_field(m, false, is_inv_bc, from_inv);
         }
         if let Some(opt) = PENDING_OPT.lock().ok().and_then(|mut p| p.take()) {
             self.seen_active = active_opt.as_deref().map(opt_sig);
@@ -1446,7 +1912,11 @@ impl Explorer {
             o.bounds = Some(self.scene_box);
             let unit = if self.unit.is_empty() { String::new() } else { format!(" [{}]", self.unit) };
             let lab = if self.shown == Shown::StdDev && self.std.is_some() {
-                format!("std. dev. of {}{unit}", self.label)
+                if self.is_inverse_bc {
+                    format!("|Δ {}|{unit}", self.label)
+                } else {
+                    format!("std. dev. of {}{unit}", self.label)
+                }
             } else {
                 format!("{}{unit}", self.label)
             };
@@ -1553,13 +2023,22 @@ impl Explorer {
                             viewkit::fmt2(hit[1]),
                             viewkit::fmt2(hit[2])
                         ));
-                        let [i0, i1, i2] = self.tris[ti];
-                        let interp = |arr: &[f64]| -> Option<f64> {
-                            let (&a, &b, &c) = (arr.get(i0 as usize)?, arr.get(i1 as usize)?, arr.get(i2 as usize)?);
-                            Some(bary[0] * a + bary[1] * b + bary[2] * c)
+                        let (val_opt, sd_opt) = if self.elem {
+                            (
+                                self.field.get(ti).copied(),
+                                self.std.as_deref().and_then(|arr| arr.get(ti).copied()),
+                            )
+                        } else {
+                            let [i0, i1, i2] = self.tris[ti];
+                            let interp = |arr: &[f64]| -> Option<f64> {
+                                let (&a, &b, &c) =
+                                    (arr.get(i0 as usize)?, arr.get(i1 as usize)?, arr.get(i2 as usize)?);
+                                Some(bary[0] * a + bary[1] * b + bary[2] * c)
+                            };
+                            (interp(&self.field), self.std.as_deref().and_then(interp))
                         };
-                        if let Some(val) = interp(&self.field) {
-                            if let Some(sd) = self.std.as_deref().and_then(interp) {
+                        if let Some(val) = val_opt {
+                            if let Some(sd) = sd_opt {
                                 tip_lines.push(format!(
                                     "{}: {} ± {}",
                                     self.label,
@@ -1596,6 +2075,15 @@ pub fn show_embedded_contents(ui: &mut egui::Ui) {
         let ex = s.entry(key).or_insert_with(Explorer::new);
         ex.ui(ui, active_opt, true);
     });
+}
+
+/// Whether the explorer of the model `doc_id` holds a field ROM that [`export_rom_ui`] can save.
+pub fn has_exportable_rom(doc_id: u64) -> bool {
+    STATE.with(|s| {
+        s.try_borrow().is_ok_and(|s| {
+            s.get(&doc_id).is_some_and(|ex| matches!(ex.source, Source::Field(_)) && !ex.is_demo && !ex.is_inverse_bc)
+        })
+    })
 }
 
 /// The ROM part of the Export sheet: writes the field ROM loaded in the active model's explorer.

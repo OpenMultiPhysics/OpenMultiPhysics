@@ -221,7 +221,9 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
                             st.color_mode = ColorMode::PhysicalSensor;
                             st.spectral = true;
                             if !is_solar_env(&st.env.preset) && st.phys_cam.is_solar_daylight() {
+                                let keep_fl = st.phys_cam.focal_length_mm;
                                 st.phys_cam = omp::render::pt::PhysicalCameraSettings::studio_indoor();
+                                st.phys_cam.focal_length_mm = keep_fl;
                             }
                         } else if st.color_mode == ColorMode::PhysicalSensor {
                             st.color_mode = ColorMode::DataFaithful;
@@ -231,11 +233,37 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
                 }
             },
         );
-        let menu = egui::containers::menu::MenuButton::new(icons::atom(icons::ui::SETTINGS)).config(
-            egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-        );
-        let (btn, _) = menu.ui(ui, |ui| settings(ui, st, salt));
-        btn.on_hover_text("Render settings");
+        let popup_id = ui.make_persistent_id((salt, "render_settings_popup"));
+        let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let btn = ui
+            .add(egui::Button::new(icons::atom(icons::ui::SETTINGS)).selected(is_open))
+            .on_hover_text("Render settings");
+        // IgnoreClicks prevents nested ComboBox popups (f-stop, shutter, ISO, focal length,
+        // lighting, ground, color mode) from dismissing the parent settings popover on click.
+        let mut close_now = false;
+        let pop_resp = egui::Popup::from_toggle_button_response(&btn)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+            .show(|ui| {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close_now = true;
+                }
+                if settings(ui, st, salt) {
+                    close_now = true;
+                }
+            });
+        // Dismiss when the user clicks outside all foreground popups/ComboBoxes.
+        if is_open
+            && !btn.clicked()
+            && ui.input(|i| i.pointer.primary_clicked())
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && ui.ctx().layer_id_at(pos).is_none_or(|l| l.order < egui::Order::Foreground)
+        {
+            close_now = true;
+        }
+        if close_now && pop_resp.is_some() {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+        }
     });
     let changed = *st != before;
     if changed {
@@ -245,21 +273,34 @@ pub fn selector(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
     changed
 }
 
-fn settings(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
-    ui.set_min_width(268.0);
+fn settings(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) -> bool {
+    let mut close = false;
+    ui.set_min_width(276.0);
     let traced = st.preset != LivePreset::Raster;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Render settings").strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(egui::Button::new(icons::atom_sized(icons::ui::CLOSE, 11.0)).frame_when_inactive(false))
+                .on_hover_text("Close render settings")
+                .clicked()
+            {
+                close = true;
+            }
+        });
+    });
     egui::ScrollArea::vertical()
         .id_salt((salt, "live_render_settings_scroll"))
         .max_height(460.0)
         .show(ui, |ui| {
-            ui.label(RichText::new("Render settings").strong());
             if !traced {
-                ui.label(RichText::new("Raster uses standard shaded rendering; choose Enhanced or Path traced to enable raytracing controls.").small().weak());
+                ui.label(RichText::new("Raster uses standard shaded rendering; choose Enhanced, Path traced, or Physically Based to enable raytracing controls.").small().weak());
             }
             ui.add_enabled_ui(traced, |ui| settings_body(ui, st, salt));
             ui.separator();
             ui.label(RichText::new("Volumes and liquid optical clarity are set in the CFD and magnetics panels. Labels, legends, value tags and axes are never traced.").small().weak());
         });
+    close
 }
 
 fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
@@ -276,24 +317,34 @@ fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
     ui.add(egui::Slider::new(&mut st.max_spp, 1..=4096).logarithmic(true).text("Max samples / px"))
         .on_hover_text("The image stops refining here");
     ui.checkbox(&mut st.denoise, "Denoise");
-    ui.horizontal(|ui| {
-        ui.label("Colors");
-        egui::ComboBox::from_id_salt((salt, "color_mode")).selected_text(color_mode_label(st.color_mode)).width(165.0).show_ui(ui, |ui| {
-            for m in [
-                ColorMode::DataFaithful,
-                ColorMode::DataFlat,
-                ColorMode::Cinematic,
-                ColorMode::PhysicalSensor,
-            ] {
-                ui.selectable_value(&mut st.color_mode, m, color_mode_label(m));
-            }
+    let is_pbr = st.preset == LivePreset::Pbr;
+    if is_pbr {
+        st.color_mode = ColorMode::PhysicalSensor;
+        st.spectral = true;
+    }
+    ui.add_enabled_ui(!is_pbr, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Colors");
+            egui::ComboBox::from_id_salt((salt, "color_mode"))
+                .selected_text(color_mode_label(st.color_mode))
+                .width(165.0)
+                .show_ui(ui, |ui| {
+                    for m in [
+                        ColorMode::DataFaithful,
+                        ColorMode::DataFlat,
+                        ColorMode::Cinematic,
+                        ColorMode::PhysicalSensor,
+                    ] {
+                        ui.selectable_value(&mut st.color_mode, m, color_mode_label(m));
+                    }
+                });
         });
+        ui.checkbox(&mut st.spectral, "Spectral 380–780 nm")
+            .on_hover_text("Enable 4-wavelength stratified hero spectral transport across 380–780 nm");
     });
-    ui.checkbox(&mut st.spectral, "Spectral 380–780 nm")
-        .on_hover_text("Enable 4-wavelength stratified hero spectral transport across 380–780 nm");
-    if st.color_mode == ColorMode::Cinematic && st.preset != LivePreset::Pbr {
+    if st.color_mode == ColorMode::Cinematic && !is_pbr {
         ui.add(egui::Slider::new(&mut st.exposure_ev, -4.0..=4.0).text("Exposure (EV)").max_decimals(1));
-    } else if st.color_mode == ColorMode::PhysicalSensor || st.preset == LivePreset::Pbr {
+    } else if st.color_mode == ColorMode::PhysicalSensor || is_pbr {
         phys_cam_controls(ui, &mut st.phys_cam, salt);
     } else {
         ui.label(RichText::new("Data modes keep the colors of the legend; cinematic colors are not calibrated to it.").small().weak());
@@ -315,9 +366,13 @@ fn settings_body(ui: &mut egui::Ui, st: &mut LiveSettings, salt: &str) {
         let was_solar = is_solar_env(&env_before);
         let now_solar = is_solar_env(&st.env.preset);
         if !was_solar && now_solar && st.phys_cam.is_studio_indoor() {
+            let keep_fl = st.phys_cam.focal_length_mm;
             st.phys_cam = omp::render::pt::PhysicalCameraSettings::solar_daylight();
+            st.phys_cam.focal_length_mm = keep_fl;
         } else if was_solar && !now_solar && st.phys_cam.is_solar_daylight() {
+            let keep_fl = st.phys_cam.focal_length_mm;
             st.phys_cam = omp::render::pt::PhysicalCameraSettings::studio_indoor();
+            st.phys_cam.focal_length_mm = keep_fl;
         }
     }
 }
@@ -342,6 +397,7 @@ pub fn phys_cam_controls(
         ("1/15 s", 1.0 / 15.0),
     ];
     const ISOS: [f32; 7] = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
+    const FOCALS: [f32; 8] = [18.0, 24.0, 28.0, 35.0, 50.0, 85.0, 135.0, 200.0];
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt((salt, "fstop"))
             .selected_text(format!("f/{:.1}", cam.aperture_f_stop).trim_end_matches(".0").to_string())
@@ -374,6 +430,24 @@ pub fn phys_cam_controls(
             });
     });
     ui.horizontal(|ui| {
+        ui.label("Focal length");
+        egui::ComboBox::from_id_salt((salt, "focal_mm"))
+            .selected_text(format!("{:.0} mm", cam.focal_length_mm))
+            .width(68.0)
+            .show_ui(ui, |ui| {
+                for fl in FOCALS {
+                    ui.selectable_value(&mut cam.focal_length_mm, fl, format!("{fl:.0} mm"));
+                }
+            });
+        ui.add(
+            egui::Slider::new(&mut cam.focal_length_mm, 12.0..=200.0)
+                .suffix(" mm")
+                .max_decimals(0)
+                .show_value(false),
+        )
+        .on_hover_text("Lens focal length in mm (36 mm full-frame sensor)");
+    });
+    ui.horizontal(|ui| {
         ui.checkbox(&mut cam.sensor_noise, "Sensor noise");
         ui.checkbox(&mut cam.show_hud, "Exposure HUD");
         ui.separator();
@@ -384,9 +458,11 @@ pub fn phys_cam_controls(
         {
             let keep_noise = cam.sensor_noise;
             let keep_hud = cam.show_hud;
+            let keep_fl = cam.focal_length_mm;
             *cam = omp::render::pt::PhysicalCameraSettings::studio_indoor();
             cam.sensor_noise = keep_noise;
             cam.show_hud = keep_hud;
+            cam.focal_length_mm = keep_fl;
         }
         if ui
             .small_button("Solar")
@@ -395,9 +471,11 @@ pub fn phys_cam_controls(
         {
             let keep_noise = cam.sensor_noise;
             let keep_hud = cam.show_hud;
+            let keep_fl = cam.focal_length_mm;
             *cam = omp::render::pt::PhysicalCameraSettings::solar_daylight();
             cam.sensor_noise = keep_noise;
             cam.show_hud = keep_hud;
+            cam.focal_length_mm = keep_fl;
         }
     });
     *cam != before

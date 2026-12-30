@@ -7,6 +7,7 @@
 //! frequency, period, duty cycle).
 
 use super::icons;
+use super::viewer_layout;
 use super::theme as app_theme;
 use super::viewkit::{self, fmt_time, fmt2, theme};
 use eframe::egui::{
@@ -1055,14 +1056,22 @@ impl TimingView {
         let mut next_snap = self.snap_edges;
         let mut next_analog = self.show_analog;
 
+        let ctx = ui.ctx().clone();
+        let vis_signals = viewer_layout::is_visible(&ctx, "timing", "signals", true);
+        let vis_kpi = viewer_layout::is_visible(&ctx, "timing", "kpi", true);
+        let h_scale = viewer_layout::load(&ctx, "timing").height_scale.clamp(0.6, 2.0);
+        let default_gutter_frac = 185.0 / 600.0;
+        let gutter_w = (viewer_layout::split_ratio(&ctx, "timing", "gutter", default_gutter_frac) * 600.0).clamp(120.0, 360.0);
+
         egui::Frame::new()
             .fill(app_theme::page_fill(dark))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 // 1. Main full-width Digital signals viz_card
-                let kpi_reserve = 94.0;
+                let kpi_reserve = if vis_kpi { 94.0 } else { 0.0 };
                 let card_body_max_h = (page_h - kpi_reserve - 64.0).max(200.0);
 
+                if vis_signals {
                 viewkit::viz_card(
                     ui,
                     "Digital signals",
@@ -1224,11 +1233,10 @@ impl TimingView {
                             return;
                         }
 
-                        // Stacked lane layout constants
-                        let lane_h_bus = 36.0f32;
-                        let lane_h_sig = 52.0f32;
+                        // Stacked lane layout constants (height scaled by viewer_layout height_scale)
+                        let lane_h_bus = 36.0f32 * h_scale;
+                        let lane_h_sig = 52.0f32 * h_scale;
                         let ruler_h = 26.0f32;
-                        let gutter_w = 185.0f32;
                         let total_w = ui.available_width().max(gutter_w + 80.0);
                         let scroll_bar_pad = 12.0f32;
                         let grid_col = app_theme::border_subtle(dark);
@@ -1364,6 +1372,40 @@ impl TimingView {
                                     Pos2::new(rect.left() + gutter_w, rect.top()),
                                     Pos2::new(rect.right() - scroll_bar_pad, rect.bottom()),
                                 );
+
+                                // Draggable vertical splitter between signal name gutter and waveform pane
+                                let sep_x = rect.left() + gutter_w;
+                                let sep_rect = Rect::from_min_max(
+                                    Pos2::new(sep_x - 4.0, rect.top()),
+                                    Pos2::new(sep_x + 4.0, rect.bottom()),
+                                );
+                                let sep_resp = ui.interact(
+                                    sep_rect,
+                                    ui.scope_id().with("timing_gutter_split"),
+                                    Sense::click_and_drag(),
+                                );
+                                if sep_resp.hovered() || sep_resp.dragged() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    let col = if sep_resp.dragged() {
+                                        app_theme::accent(dark)
+                                    } else {
+                                        app_theme::border_strong(dark)
+                                    };
+                                    painter.line_segment(
+                                        [Pos2::new(sep_x, rect.top()), Pos2::new(sep_x, rect.bottom())],
+                                        Stroke::new(2.0, col),
+                                    );
+                                }
+                                if sep_resp.dragged() {
+                                    let next_gw = (gutter_w + sep_resp.drag_delta().x).clamp(120.0, 360.0);
+                                    viewer_layout::set_split_ratio(&ctx, "timing", "gutter", next_gw / 600.0);
+                                    ctx.request_repaint();
+                                }
+                                if sep_resp.double_clicked() {
+                                    viewer_layout::clear_split_ratio(&ctx, "timing", "gutter");
+                                    ctx.request_repaint();
+                                }
+                                sep_resp.on_hover_text("Drag to resize signal label gutter · Double-click to reset");
 
                                 // Pan / Zoom on time axis
                                 if resp.double_clicked() {
@@ -1951,8 +1993,12 @@ impl TimingView {
                 self.lane_mode = next_lane_mode;
                 self.snap_edges = next_snap;
                 self.show_analog = next_analog;
+                }
 
-                ui.add_space(10.0);
+                if vis_kpi {
+                if vis_signals {
+                    ui.add_space(10.0);
+                }
 
                 // 2. Bottom timing KPI strip
                 let avg_dt = t_span / (r_time.len().saturating_sub(1).max(1) as f64);
@@ -2033,6 +2079,9 @@ impl TimingView {
                         .with_note(&sigs_note, None),
                 ];
                 viewkit::kpi_strip(ui, &kpis);
+                } else if !vis_signals {
+                    ui.label(RichText::new("All timing panels are hidden — use Layout ▾ to restore.").small().weak());
+                }
             });
     }
 }

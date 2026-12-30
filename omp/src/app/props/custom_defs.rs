@@ -1959,13 +1959,104 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
             if let Some(e) = &load_error {
                 viewkit::status_banner(ui, viewkit::Severity::Error, e);
             }
-            let valid = buf.trim().is_empty() || serde_json::from_str::<serde_json::Value>(&buf).is_ok();
-            if !valid {
-                if let Err(e) = serde_json::from_str::<serde_json::Value>(&buf) {
-                    viewkit::status_banner(ui, viewkit::Severity::Error, &format!("JSON syntax error: {e}"));
+            let parse_finite_vec = |v: &serde_json::Value, name: &str| -> Result<Vec<f64>, String> {
+                let arr = v.as_array().ok_or_else(|| format!("'{name}' must be a JSON array of numbers."))?;
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let x = item
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| format!("'{name}[{idx}]' must be a finite number."))?;
+                    out.push(x);
                 }
+                Ok(out)
+            };
+            let check_strict_inc = |grid: &[f64], name: &str| -> Result<(), String> {
+                if grid.len() < 2 {
+                    return Err(format!("'{name}' must have at least 2 points (got {}).", grid.len()));
+                }
+                for w in grid.windows(2) {
+                    if !(w[1] > w[0]) {
+                        return Err(format!(
+                            "'{name}' must be strictly increasing (found {} followed by {}).",
+                            w[0], w[1]
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            let validation: Result<(), String> = if buf.trim().is_empty() {
+                Ok(())
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&buf) {
+                    Err(e) => Err(format!("JSON syntax error: {e}")),
+                    Ok(v) => match slot.key {
+                        "psi_lut" | "force_lut" => (|| {
+                            let obj = v.as_object().ok_or_else(|| "2D LUT must be a JSON object.".to_string())?;
+                            let ig = parse_finite_vec(
+                                obj.get("i_grid").ok_or_else(|| "Missing 'i_grid' array.".to_string())?,
+                                "i_grid",
+                            )?;
+                            let xg = parse_finite_vec(
+                                obj.get("x_grid").ok_or_else(|| "Missing 'x_grid' array.".to_string())?,
+                                "x_grid",
+                            )?;
+                            let vals = parse_finite_vec(
+                                obj.get("vals").ok_or_else(|| "Missing 'vals' array.".to_string())?,
+                                "vals",
+                            )?;
+                            check_strict_inc(&ig, "i_grid")?;
+                            check_strict_inc(&xg, "x_grid")?;
+                            let expected = ig.len() * xg.len();
+                            if vals.len() != expected {
+                                return Err(format!(
+                                    "'vals' length ({}) must equal i_grid.len() * x_grid.len() ({} * {} = {expected}).",
+                                    vals.len(),
+                                    ig.len(),
+                                    xg.len()
+                                ));
+                            }
+                            Ok(())
+                        })(),
+                        "inline_json" => (|| {
+                            let obj = v.as_object().ok_or_else(|| "3D LUT must be a JSON object.".to_string())?;
+                            let axes = obj
+                                .get("axes")
+                                .and_then(|a| a.as_array())
+                                .ok_or_else(|| "Missing 'axes' array of 3 axis arrays.".to_string())?;
+                            if axes.len() != 3 {
+                                return Err(format!("'axes' must contain exactly 3 arrays (got {}).", axes.len()));
+                            }
+                            let mut expected = 1usize;
+                            for (ai, ax_v) in axes.iter().enumerate() {
+                                let name = format!("axes[{ai}]");
+                                let ax = parse_finite_vec(ax_v, &name)?;
+                                check_strict_inc(&ax, &name)?;
+                                expected = expected
+                                    .checked_mul(ax.len())
+                                    .ok_or_else(|| "3D LUT grid size overflows.".to_string())?;
+                            }
+                            let vals = parse_finite_vec(
+                                obj.get("values").ok_or_else(|| "Missing 'values' array.".to_string())?,
+                                "values",
+                            )?;
+                            if vals.len() != expected {
+                                return Err(format!(
+                                    "'values' length ({}) must equal product of axis lengths ({expected}).",
+                                    vals.len()
+                                ));
+                            }
+                            Ok(())
+                        })(),
+                        _ => Ok(()),
+                    },
+                }
+            };
+            let valid = validation.is_ok();
+            if let Err(msg) = &validation {
+                viewkit::status_banner(ui, viewkit::Severity::Error, msg);
             } else if !buf.trim().is_empty() {
-                viewkit::status_banner(ui, viewkit::Severity::Success, "Valid JSON payload.");
+                viewkit::status_banner(ui, viewkit::Severity::Success, "Valid LUT JSON payload.");
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1973,7 +2064,7 @@ pub(super) fn inline_json_lut_section(ui: &mut egui::Ui, id: u32, comp: &mut Com
                 let ink = theme::on_solid(bg);
                 if ui
                     .add_enabled(valid, egui::Button::new(theme::semibold("Apply").color(ink)).fill(bg))
-                    .on_disabled_hover_text("Fix the JSON syntax error first")
+                    .on_disabled_hover_text("Fix the JSON syntax or LUT shape error first")
                     .clicked()
                 {
                     let compact = if buf.trim().is_empty() {

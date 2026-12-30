@@ -58,6 +58,9 @@ pub fn breadcrumb(ui: &mut egui::Ui, d: &mut Doc) -> bool {
         Some(depth) => {
             let depth_changed = d.canvas.leave_to(&mut d.project, depth);
             if depth_changed {
+                if d.project.nav.is_empty() {
+                    d.model_sub = super::ribbon::ModelSubView::Map;
+                }
                 d.level_changed();
             }
             depth_changed
@@ -150,7 +153,9 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
                         ))
                         .clicked()
                     {
-                        insert_file(d, path);
+                        if insert_file(d, path) {
+                            d.touch();
+                        }
                     }
                 }
             }
@@ -162,7 +167,9 @@ pub fn library_section(ui: &mut egui::Ui, d: &mut Doc, filter: &str, auto_expand
             if ui.add(icons::button(ic::IMPORT, "Insert from a file…")).clicked()
                 && let Some(path) = rfd::FileDialog::new().add_filter("Sub-assembly", &["json"]).pick_file()
             {
-                insert_file(d, &path);
+                if insert_file(d, &path) {
+                    d.touch();
+                }
             }
         });
 }
@@ -196,17 +203,7 @@ pub fn multi_panel(ui: &mut egui::Ui, d: &mut Doc) -> bool {
 pub fn apply_panel_action(d: &mut Doc, id: u32, act: props::SubAct) -> bool {
     match act {
         props::SubAct::Enter => d.canvas.enter_instance(&mut d.project, id),
-        props::SubAct::Explode => match omp::subassembly::explode(&mut d.project, id) {
-            Ok(ids) => {
-                d.canvas.selected = None;
-                d.canvas.multi = if ids.len() >= 2 { ids } else { vec![] };
-                true
-            }
-            Err(e) => {
-                d.canvas.message = Some(e);
-                false
-            }
-        },
+        props::SubAct::Explode => d.canvas.explode_subassembly(&mut d.project, id),
         props::SubAct::SaveLibrary => {
             let def = d.project.comp(id).and_then(|c| c.sub.as_ref()).map(|s| s.def.clone());
             if let Some(def) = def {

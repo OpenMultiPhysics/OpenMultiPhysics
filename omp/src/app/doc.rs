@@ -6,8 +6,8 @@ use super::geom_editor::GeomEditorState;
 use super::realtime_view::RealtimeView;
 use super::results::{self, ResultsView};
 use super::ribbon::{
-    CaseSubView, GeomSubView, IntegrateSubView, LifeSubView, ModelSubView, OptSubView, RomSubView, StudySubView,
-    Workflow, Workspace,
+    CaseSubView, GeomSubView, IntegrateSubView, InverseSubView, LifeSubView, ModelSubView, OptSubView, RomSubView,
+    StudySubView, Workflow, Workspace,
 };
 use super::view3d::{self, View3D};
 use super::viewkit;
@@ -15,6 +15,7 @@ use super::{BottomTab, View};
 use eframe::egui;
 use omp::mcp::bridge::UiJob;
 use omp::model::Project;
+use omp::opt::inverse::{InverseMsg, InverseResult};
 use omp::opt::schema::{Candidate, DesignLogEntry, EvalStatus, MonteCarloResult, OptSetup, OptimizationResult};
 use omp::opt::surrogate::SurrogateModel;
 use omp::opt::{McMsg, OptMsg};
@@ -195,6 +196,8 @@ pub enum RunMode {
     Optimization,
     Doe,
     MonteCarlo,
+    #[allow(dead_code)]
+    Inverse,
 }
 
 /// Execution category for per-case fingerprinting, result preservation, and overwrite warnings.
@@ -204,6 +207,8 @@ pub enum RunKind {
     Optimization,
     Doe,
     MonteCarlo,
+    #[allow(dead_code)]
+    Inverse,
 }
 
 impl RunKind {
@@ -213,8 +218,15 @@ impl RunKind {
             RunKind::Optimization => "optimization",
             RunKind::Doe => "DOE",
             RunKind::MonteCarlo => "Monte Carlo",
+            RunKind::Inverse => "inverse",
         }
     }
+}
+
+/// Message streamed from the background inverse solver worker thread.
+pub enum InverseThreadMsg {
+    Progress(InverseMsg),
+    Done(Result<InverseResult, String>),
 }
 
 /// Partition of active cases into those that already have unmodified results vs those needing execution.
@@ -251,6 +263,7 @@ pub fn case_run_fingerprint(project: &Project, case_idx: usize, kind: RunKind) -
         RunKind::Optimization => 1,
         RunKind::Doe => 2,
         RunKind::MonteCarlo => 3,
+        RunKind::Inverse => 4,
     };
     w.0.write_u8(kind_tag);
     let _ = serde_json::to_writer(&mut w, &p.study);
@@ -283,6 +296,9 @@ pub fn case_run_fingerprint(project: &Project, case_idx: usize, kind: RunKind) -
         }
         RunKind::MonteCarlo => {
             let _ = serde_json::to_writer(&mut w, &p.mc);
+        }
+        RunKind::Inverse => {
+            let _ = serde_json::to_writer(&mut w, &p.inverse);
         }
     }
     w.0.finish()
@@ -355,6 +371,7 @@ pub struct Doc {
     pub opt_sub: OptSubView,
     pub life_sub: LifeSubView,
     pub rom_sub: RomSubView,
+    pub inverse_sub: InverseSubView,
     pub int_sub: IntegrateSubView,
     /// Selected execution mode for the primary Run button and `F5`.
     pub run_mode: RunMode,
@@ -415,6 +432,11 @@ pub struct Doc {
     pub mc_cancel: Arc<AtomicBool>,
     pub mc_progress: Option<(usize, usize, String)>,
     mc_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    pub inverse_rx: Option<Receiver<InverseThreadMsg>>,
+    pub inverse_cancel: Arc<AtomicBool>,
+    pub inverse_result: Option<Arc<InverseResult>>,
+    pub inverse_progress: Option<(usize, usize, Option<f64>, String)>,
+    pub inverse_error: Option<String>,
     pub save_job: Option<SaveJob>,
     /// populated for one frame when a background save finishes so `OmpApp` can update recents / pending close
     pub just_saved: Option<PathBuf>,
@@ -440,20 +462,36 @@ pub struct Doc {
 }
 
 impl Doc {
+    /// Default run mode for the ROM / PINN workflow: use DOE when design variables are configured,
+    /// Monte Carlo when an uncertain-variable PINN/UQ setup is configured, otherwise run the base
+    /// simulation study (e.g. models with embedded pre-trained `rom_*` blocks or case sweeps).
+    fn default_rom_run_mode(project: &Project) -> RunMode {
+        if project.opt.as_ref().is_some_and(|o| !o.vars.is_empty()) {
+            RunMode::Doe
+        } else if project.mc.as_ref().is_some_and(|m| !m.vars.is_empty()) {
+            RunMode::MonteCarlo
+        } else {
+            RunMode::Study
+        }
+    }
+
     pub fn new(project: Project, path: Option<PathBuf>) -> Doc {
         let init_wf = Workflow::from_model(project.infer_workflow());
         let init_run_mode = match init_wf {
             Workflow::Realtime => RunMode::Live,
             Workflow::Optimization => {
-                if project.opt.is_some() {
+                if project.opt.as_ref().is_some_and(|o| !o.vars.is_empty()) {
                     RunMode::Optimization
-                } else if project.mc.is_some() {
+                } else if project.mc.as_ref().is_some_and(|m| !m.vars.is_empty()) {
                     RunMode::MonteCarlo
-                } else {
+                } else if super::availability::has_topology(&project) {
                     RunMode::Study
+                } else {
+                    RunMode::Doe
                 }
             }
-            Workflow::Rom => RunMode::Doe,
+            Workflow::Rom => Self::default_rom_run_mode(&project),
+            Workflow::Inverse => RunMode::Inverse,
             Workflow::Analysis | Workflow::Lifecycle | Workflow::Integration => RunMode::Study,
         };
         Doc {
@@ -486,6 +524,7 @@ impl Doc {
             opt_sub: OptSubView::Problem,
             life_sub: LifeSubView::Fatigue,
             rom_sub: RomSubView::Explorer,
+            inverse_sub: InverseSubView::Setup,
             int_sub: IntegrateSubView::Calibrate,
             run_mode: init_run_mode,
             canvas: Canvas::default(),
@@ -522,6 +561,11 @@ impl Doc {
             mc_cancel: Arc::new(AtomicBool::new(false)),
             mc_progress: None,
             mc_err: None,
+            inverse_rx: None,
+            inverse_cancel: Arc::new(AtomicBool::new(false)),
+            inverse_result: None,
+            inverse_progress: None,
+            inverse_error: None,
             save_job: None,
             just_saved: None,
             messages: vec![],
@@ -570,14 +614,15 @@ impl Doc {
     }
 
     pub fn running(&self) -> bool {
-        self.rx.is_some() || self.opt_rx.is_some() || self.mc_rx.is_some()
+        self.rx.is_some() || self.opt_rx.is_some() || self.mc_rx.is_some() || self.inverse_rx.is_some()
     }
 
-    /// Requests cooperative cancellation of any active simulation, optimization, Monte Carlo, or live run.
+    /// Requests cooperative cancellation of any active simulation, optimization, Monte Carlo, inverse, or live run.
     pub fn stop_run(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.mc_cancel.store(true, Ordering::Relaxed);
+        self.inverse_cancel.store(true, Ordering::Relaxed);
         if self.rt_running() {
             self.rt.stop(false);
         }
@@ -604,28 +649,45 @@ impl Doc {
             } else {
                 Workspace::Model
             }
-        } else if wf.default_workspace() == Workspace::Live && self.project.study.kind != omp::model::StudyKind::Transient
-        {
-            Workspace::Model
         } else {
             wf.default_workspace()
         };
+        if wf == Workflow::Lifecycle {
+            let has_fatigue = self.results.iter().any(|r| {
+                r.error.is_none()
+                    && r.kind == omp::model::StudyKind::Transient
+                    && r.time.len() > 1
+                    && !r.channels.is_empty()
+            });
+            if !has_fatigue && self.life_sub == LifeSubView::Fatigue {
+                self.life_sub = LifeSubView::ComponentLife;
+            }
+        } else if wf == Workflow::Rom {
+            if !super::rom_explorer::has_exportable_rom(self.id) && self.rom_sub == RomSubView::Explorer {
+                self.rom_sub = RomSubView::Pino;
+            }
+        }
         self.set_workspace(target);
         match wf {
             Workflow::Realtime => {
                 self.run_mode = if self.live_supported() { RunMode::Live } else { RunMode::Study };
             }
             Workflow::Optimization => {
-                self.run_mode = if self.project.opt.is_some() {
+                self.run_mode = if self.project.opt.as_ref().is_some_and(|o| !o.vars.is_empty()) {
                     RunMode::Optimization
-                } else if self.project.mc.is_some() {
+                } else if self.project.mc.as_ref().is_some_and(|m| !m.vars.is_empty()) {
                     RunMode::MonteCarlo
+                } else if super::availability::has_topology(&self.project) {
+                    RunMode::Study
                 } else {
                     RunMode::Doe
                 };
             }
             Workflow::Rom => {
-                self.run_mode = RunMode::Doe;
+                self.run_mode = Self::default_rom_run_mode(&self.project);
+            }
+            Workflow::Inverse => {
+                self.run_mode = RunMode::Inverse;
             }
             Workflow::Analysis | Workflow::Lifecycle | Workflow::Integration => {
                 self.run_mode = RunMode::Study;
@@ -643,9 +705,12 @@ impl Doc {
             Workspace::Geometry | Workspace::Model => View::Map,
             Workspace::Study => View::RunSetup,
             Workspace::CaseSetup => View::Cases,
-            Workspace::Optimize | Workspace::Lifecycle | Workspace::Rom | Workspace::Integrate | Workspace::Results => {
-                View::Results
-            }
+            Workspace::Optimize
+            | Workspace::Lifecycle
+            | Workspace::Rom
+            | Workspace::Inverse
+            | Workspace::Integrate
+            | Workspace::Results => View::Results,
             Workspace::Live => View::Realtime,
         };
         match ws {
@@ -654,7 +719,7 @@ impl Doc {
                 self.run_mode = match self.opt_sub {
                     OptSubView::McSetup | OptSubView::Uncertainty => RunMode::MonteCarlo,
                     OptSubView::Topology => RunMode::Study,
-                    _ if self.project.opt.is_some() => RunMode::Optimization,
+                    _ if self.project.opt.as_ref().is_some_and(|o| !o.vars.is_empty()) => RunMode::Optimization,
                     _ => self.run_mode,
                 };
             }
@@ -665,7 +730,10 @@ impl Doc {
                 };
             }
             Workspace::Rom => {
-                self.run_mode = RunMode::Doe;
+                self.run_mode = Self::default_rom_run_mode(&self.project);
+            }
+            Workspace::Inverse => {
+                self.run_mode = RunMode::Inverse;
             }
             Workspace::Study | Workspace::CaseSetup | Workspace::Integrate => {
                 self.run_mode = RunMode::Study;
@@ -701,6 +769,7 @@ impl Doc {
                         | Workspace::Optimize
                         | Workspace::Lifecycle
                         | Workspace::Rom
+                        | Workspace::Inverse
                         | Workspace::Integrate
                 ) {
                     self.workspace = Workspace::Results;
@@ -724,6 +793,7 @@ impl Doc {
             | Workspace::CaseSetup
             | Workspace::Lifecycle
             | Workspace::Rom
+            | Workspace::Inverse
             | Workspace::Integrate => false,
             Workspace::Optimize => matches!(self.opt_sub, OptSubView::Topology),
             Workspace::Results => matches!(
@@ -733,7 +803,7 @@ impl Doc {
         }
     }
 
-    /// Mean progress fraction `[0, 1]` of the active simulation, optimization, or Monte Carlo job.
+    /// Mean progress fraction `[0, 1]` of the active simulation, optimization, Monte Carlo, or inverse job.
     pub fn run_progress_fraction(&self) -> Option<f32> {
         if !self.progress.is_empty() {
             let sum: f32 = self.progress.iter().map(|(_, f)| *f).sum();
@@ -745,6 +815,11 @@ impl Doc {
             return Some((*done as f32 / *total as f32).clamp(0.0, 1.0));
         }
         if let Some((done, total, _)) = &self.mc_progress
+            && *total > 0
+        {
+            return Some((*done as f32 / *total as f32).clamp(0.0, 1.0));
+        }
+        if let Some((done, total, _, _)) = &self.inverse_progress
             && *total > 0
         {
             return Some((*done as f32 / *total as f32).clamp(0.0, 1.0));
@@ -816,6 +891,7 @@ impl Doc {
                 RunKind::MonteCarlo => {
                     self.mc_results.iter().any(|r| r.case == ci) && self.mc_case_fingerprints.get(&ci) == Some(&fp)
                 }
+                RunKind::Inverse => false,
             };
             if has_current {
                 up_to_date.push((ci, cname));
@@ -889,7 +965,7 @@ impl Doc {
         self.fresh = false;
         let case = self.active_case();
         self.rt.start(self.project.clone(), case, assessment, ctx);
-        self.view = View::Realtime;
+        self.set_workspace(Workspace::Live);
         self.messages.push((false, format!("started real-time simulation of '{}' …", self.project.name)));
     }
 
@@ -979,6 +1055,7 @@ impl Doc {
         self.cancel.store(true, Ordering::Relaxed);
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.mc_cancel.store(true, Ordering::Relaxed);
+        self.inverse_cancel.store(true, Ordering::Relaxed);
         self.rt.stop(false);
         self.rview.audio.stop();
     }
@@ -1110,7 +1187,8 @@ impl Doc {
         if !may_have_edited && self.base_clean_rev == Some(self.geom_rev) {
             return;
         }
-        if self.project == self.base {
+        if omp::subassembly::same_model(&self.project, &self.base) {
+            self.base.nav = self.project.nav.clone();
             self.base_clean_rev = Some(self.geom_rev);
             return;
         }
@@ -1122,7 +1200,8 @@ impl Doc {
     }
 
     pub fn commit(&mut self) {
-        if self.project == self.base {
+        if omp::subassembly::same_model(&self.project, &self.base) {
+            self.base.nav = self.project.nav.clone();
             self.base_clean_rev = Some(self.geom_rev);
             return;
         }
@@ -1134,6 +1213,10 @@ impl Doc {
             self.undo.remove(0);
         }
         self.redo.clear();
+        if self.shown_cad_editor().is_none() && self.geom_editor.embedded_doc_id.is_some() {
+            self.geom_editor.cad_ui.model_edits = self.geom_editor.cad_ui.model_edits.saturating_add(1);
+            self.geom_editor.cad_ui.model_undone = 0;
+        }
         // edits that bypassed touch() (context menus) still refresh checks and preview
         self.touch();
         self.base_clean_rev = Some(self.geom_rev);
@@ -1181,13 +1264,15 @@ impl Doc {
     /// in another workspace, has no steps of its own yet: there the history of the model goes on.
     fn cad_history(&mut self) -> (bool, bool) {
         let (edits, undone) = (self.geom_editor.cad_ui.model_edits, self.geom_editor.cad_ui.model_undone);
-        let shown = self.shown_cad_editor().is_some_and(|ed| ed.can_undo() || ed.can_redo() || ed.is_editing());
-        (shown && edits == 0, shown && undone == 0)
+        let Some(ed) = self.shown_cad_editor() else { return (false, false) };
+        ((ed.can_undo() || ed.is_editing()) && edits == 0, ed.can_redo() && undone == 0)
     }
 
     /// Does the embedded CAD editor handle the undo and redo keys by itself now?
     pub fn cad_owns_undo(&mut self) -> bool {
-        self.cad_history() == (true, true)
+        let (edits, undone) = (self.geom_editor.cad_ui.model_edits, self.geom_editor.cad_ui.model_undone);
+        let shown = self.shown_cad_editor().is_some_and(|ed| ed.can_undo() || ed.can_redo() || ed.is_editing());
+        shown && edits == 0 && undone == 0
     }
 
     /// Whether Undo and Redo do something, for their buttons.
@@ -1201,31 +1286,43 @@ impl Doc {
     /// Undo as the user means it: the last step of the CAD editor while that is being used, else of the model.
     pub fn undo_last(&mut self) {
         if self.cad_history().0 {
-            if let Some(ed) = self.shown_cad_editor() {
+            if let Some(ed) = self.shown_cad_editor()
+                && (ed.can_undo() || ed.is_editing())
+            {
                 ed.undo();
+                self.geom_editor.cad_ui.cad_undo_redo_sync = true;
             }
             return;
         }
+        let had = !self.undo.is_empty() || self.project != self.base;
         self.undo();
-        let ui = &mut self.geom_editor.cad_ui;
-        if ui.model_edits > 0 {
-            ui.model_edits -= 1;
-            ui.model_undone += 1;
+        if had {
+            let ui = &mut self.geom_editor.cad_ui;
+            if ui.model_edits > 0 {
+                ui.model_edits -= 1;
+                ui.model_undone += 1;
+            }
         }
     }
 
     pub fn redo_last(&mut self) {
         if self.cad_history().1 {
-            if let Some(ed) = self.shown_cad_editor() {
+            if let Some(ed) = self.shown_cad_editor()
+                && ed.can_redo()
+            {
                 ed.redo();
+                self.geom_editor.cad_ui.cad_undo_redo_sync = true;
             }
             return;
         }
+        let had = !self.redo.is_empty();
         self.redo();
-        let ui = &mut self.geom_editor.cad_ui;
-        if ui.model_undone > 0 {
-            ui.model_undone -= 1;
-            ui.model_edits += 1;
+        if had {
+            let ui = &mut self.geom_editor.cad_ui;
+            if ui.model_undone > 0 {
+                ui.model_undone -= 1;
+                ui.model_edits += 1;
+            }
         }
     }
 
@@ -1344,6 +1441,8 @@ impl Doc {
             self.run_case_fps.clear();
             self.opt_run_fps.clear();
             self.mc_run_fps.clear();
+            self.inverse_result = None;
+            self.inverse_error = None;
             self.results_rev = self.results_rev.wrapping_add(1);
             self.fresh = false;
             self.rview.audio.stop();
@@ -1452,9 +1551,11 @@ impl Doc {
         self.cancel.store(true, Ordering::Relaxed);
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.mc_cancel.store(true, Ordering::Relaxed);
+        self.inverse_cancel.store(true, Ordering::Relaxed);
         self.rx = None;
         self.opt_rx = None;
         self.mc_rx = None;
+        self.inverse_rx = None;
         self.run_project = None;
         self.results_project = None;
         self.run_case_fps.clear();
@@ -1464,6 +1565,7 @@ impl Doc {
         self.opt_progress = None;
         self.opt_live = OptLive::default();
         self.mc_progress = None;
+        self.inverse_progress = None;
         self.opt_err = None;
         self.mc_err = None;
         self.rview.live.clear();
@@ -1643,19 +1745,22 @@ impl Doc {
             return Some(b);
         }
         let Some(opt) = self.project.opt.clone() else {
-            self.messages.push((true, "cannot run DOE: no optimization setup configured".into()));
-            return None;
+            let msg = "cannot run DOE: no design variables configured — add at least one DesignVar in PINN & surrogates / Optimization setup, or switch Run mode to Study".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         };
         if opt.vars.is_empty() {
-            self.messages.push((true, "cannot run DOE: add at least one DesignVar".into()));
-            return None;
+            let msg = "cannot run DOE: add at least one DesignVar in PINN & surrogates / Optimization setup first".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         }
         if cases.is_empty() {
-            self.messages.push((
-                true,
-                "cannot run DOE: no active cases selected — enable at least one case in Case setup or Run setup".into(),
-            ));
-            return None;
+            let msg = "cannot run DOE: no active cases selected — enable at least one case in Case setup or Run setup".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         }
         self.retain_unmodified_opt_results(&cases);
         self.opt_run_fps.clear();
@@ -1697,8 +1802,12 @@ impl Doc {
             self.messages.push((false, format!("running DOE ({total} samples) on '{}' …", self.project.name)));
         }
         // the Design Space view fills in with the candidates as they finish
-        self.view = View::Results;
-        self.rview.tab = results::RTab::DesignSpace;
+        if self.workspace == Workspace::Optimize {
+            self.opt_sub = OptSubView::Designs;
+        } else {
+            self.view = View::Results;
+            self.rview.tab = results::RTab::DesignSpace;
+        }
         None
     }
 
@@ -1712,16 +1821,22 @@ impl Doc {
             return Some(b);
         }
         let Some(opt) = self.project.opt.clone() else {
-            self.messages.push((true, "cannot run optimization: no optimization setup configured".into()));
-            return None;
+            let msg = "cannot run optimization: no optimization setup configured".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         };
         if opt.vars.is_empty() || opt.objectives.is_empty() {
-            self.messages.push((true, "cannot run optimization: add at least one DesignVar and one Objective".into()));
-            return None;
+            let msg = "cannot run optimization: add at least one DesignVar and one Objective".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         }
         if cases.is_empty() {
-            self.messages.push((true, "cannot run optimization: no active cases selected — enable at least one case in Case setup or Run setup".into()));
-            return None;
+            let msg = "cannot run optimization: no active cases selected — enable at least one case in Case setup or Run setup".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         }
         self.retain_unmodified_opt_results(&cases);
         self.opt_run_fps.clear();
@@ -1768,8 +1883,12 @@ impl Doc {
                 .push((false, format!("running optimization (budget {total} evals) on '{}' …", self.project.name)));
         }
         // the Design Space view fills in with the candidates as they finish
-        self.view = View::Results;
-        self.rview.tab = results::RTab::DesignSpace;
+        if self.workspace == Workspace::Optimize {
+            self.opt_sub = OptSubView::Designs;
+        } else {
+            self.view = View::Results;
+            self.rview.tab = results::RTab::DesignSpace;
+        }
         None
     }
 
@@ -1783,16 +1902,22 @@ impl Doc {
             return Some(b);
         }
         let Some(mc) = self.project.mc.clone() else {
-            self.messages.push((true, "cannot run Monte Carlo: no MC setup configured".into()));
-            return None;
+            let msg = "cannot run Monte Carlo: no MC setup configured".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         };
         if mc.vars.is_empty() {
-            self.messages.push((true, "cannot run Monte Carlo: add at least one UncertainVar".into()));
-            return None;
+            let msg = "cannot run Monte Carlo: add at least one UncertainVar".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         }
         if cases.is_empty() {
-            self.messages.push((true, "cannot run Monte Carlo: no active cases selected — enable at least one case in Case setup or Run setup".into()));
-            return None;
+            let msg = "cannot run Monte Carlo: no active cases selected — enable at least one case in Case setup or Run setup".to_string();
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
         }
 
         // Retain unmodified existing Monte Carlo results outside `cases`.
@@ -1853,6 +1978,77 @@ impl Doc {
         } else {
             self.messages.push((false, format!("running Monte Carlo ({total} samples) on '{}' …", self.project.name)));
         }
+        None
+    }
+
+    /// Launches the inverse analysis problem in `self.project.inverse` on a background thread.
+    pub fn start_inverse(&mut self) -> Option<BottomTab> {
+        if self.running() || self.rt_running() {
+            return None;
+        }
+        let Some(setup) = self.project.inverse.clone() else {
+            let msg = "cannot run inverse analysis: configure sensors and unknowns in the Inverse workspace first"
+                .to_string();
+            self.inverse_error = Some(msg.clone());
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
+        };
+        if let Err(e) = omp::opt::inverse::validate_inverse_setup(Some(&self.project), &setup) {
+            self.inverse_error = Some(e.clone());
+            let msg = format!("cannot run inverse analysis: {e}");
+            self.alert = Some(msg.clone());
+            self.messages.push((true, msg));
+            return Some(BottomTab::Messages);
+        }
+        // Only require a clean OpenMultiPhysics model when the inverse setup couples to the project
+        // rather than solving a standalone PDE specification.
+        if setup.pde.is_none()
+            && let Some(b) = self.validate_for_run("inverse analysis")
+        {
+            return Some(b);
+        }
+
+        self.fresh = false;
+        self.inverse_error = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.inverse_cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel::<InverseThreadMsg>();
+        let (ptx, prx) = channel::<InverseMsg>();
+        let tx_prog = tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(msg) = prx.recv() {
+                if tx_prog.send(InverseThreadMsg::Progress(msg)).is_err() {
+                    break;
+                }
+            }
+        });
+        let proj = self.project.clone();
+        let cancel = self.inverse_cancel.clone();
+        let method_lbl = setup.settings.method.label().to_string();
+        let total = setup.settings.max_evals.max(1);
+        let n_sens = setup.sensors.len();
+        let n_unk = setup.unknowns.len();
+        self.inverse_progress = Some((0, total, None, format!("Starting {method_lbl}")));
+        self.progress = vec![(0, 0.0)];
+        self.inverse_rx = Some(rx);
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let res = omp::opt::inverse::solve_inverse(Some(&proj), &setup, &cancel, Some(&ptx));
+                drop(ptx);
+                let _ = tx.send(InverseThreadMsg::Done(res));
+            })
+            .ok();
+        self.messages.push((
+            false,
+            format!(
+                "solving inverse problem ({method_lbl}: {}, {}) on '{}' …",
+                viewkit::plural(n_sens, "sensor"),
+                viewkit::plural(n_unk, "unknown"),
+                self.project.name
+            ),
+        ));
         None
     }
 
@@ -2099,6 +2295,7 @@ impl Doc {
         if self.cancel.load(Ordering::Relaxed) {
             self.opt_cancel.store(true, Ordering::Relaxed);
             self.mc_cancel.store(true, Ordering::Relaxed);
+            self.inverse_cancel.store(true, Ordering::Relaxed);
         }
         if let Some(rx) = &self.opt_rx {
             let mut finished_done = false;
@@ -2187,8 +2384,12 @@ impl Doc {
                 self.opt_run_fps.clear();
                 self.progress.clear();
                 self.results_rev = self.results_rev.wrapping_add(1);
-                self.view = View::Results;
-                self.rview.tab = results::RTab::DesignSpace;
+                if self.workspace == Workspace::Optimize {
+                    self.opt_sub = OptSubView::Designs;
+                } else {
+                    self.view = View::Results;
+                    self.rview.tab = results::RTab::DesignSpace;
+                }
             } else if disconnected {
                 self.opt_rx = None;
                 self.opt_progress = None;
@@ -2199,7 +2400,9 @@ impl Doc {
                 if let Some(slot) = self.opt_err.take()
                     && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
-                    self.messages.push((true, format!("optimization / DOE failed: {err}")));
+                    let msg = format!("optimization / DOE failed: {err}");
+                    self.alert = Some(msg.clone());
+                    self.messages.push((true, msg));
                 }
             }
         }
@@ -2274,8 +2477,12 @@ impl Doc {
                 self.mc_run_fps.clear();
                 self.progress.clear();
                 self.results_rev = self.results_rev.wrapping_add(1);
-                self.view = View::Results;
-                self.rview.tab = results::RTab::DesignSpace;
+                if self.workspace == Workspace::Optimize {
+                    self.opt_sub = OptSubView::Uncertainty;
+                } else {
+                    self.view = View::Results;
+                    self.rview.tab = results::RTab::DesignSpace;
+                }
             } else if disconnected {
                 self.mc_rx = None;
                 self.mc_progress = None;
@@ -2285,8 +2492,70 @@ impl Doc {
                 if let Some(slot) = self.mc_err.take()
                     && let Some(err) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
-                    self.messages.push((true, format!("Monte Carlo failed: {err}")));
+                    let msg = format!("Monte Carlo failed: {err}");
+                    self.alert = Some(msg.clone());
+                    self.messages.push((true, msg));
                 }
+            }
+        }
+        if let Some(rx) = &self.inverse_rx {
+            let mut finished: Option<Result<InverseResult, String>> = None;
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(InverseThreadMsg::Progress(InverseMsg::Progress { done, total, loss, stage })) => {
+                        self.inverse_progress = Some((done, total, loss, stage));
+                        self.progress = vec![(0, done as f32 / total.max(1) as f32)];
+                    }
+                    Ok(InverseThreadMsg::Done(res)) => {
+                        finished = Some(res);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(res) = finished {
+                self.inverse_rx = None;
+                self.inverse_progress = None;
+                self.progress.clear();
+                match res {
+                    Ok(inv_res) => {
+                        let summary = format!(
+                            "inverse analysis finished ({}): {} evals, misfit = {:.3e}, chi2/M = {:.3}, {:.2} s",
+                            inv_res.method_used,
+                            inv_res.evals,
+                            inv_res.total_misfit,
+                            inv_res.chi2_reduced,
+                            inv_res.wall_time
+                        );
+                        self.messages.push((false, summary));
+                        for est in &inv_res.estimates {
+                            let unit_s = if est.unit.is_empty() { String::new() } else { format!(" {}", est.unit) };
+                            self.messages.push((
+                                false,
+                                format!("  {} = {:.5e} +/- {:.2e}{unit_s}", est.name, est.value, est.std_err),
+                            ));
+                        }
+                        self.inverse_result = Some(Arc::new(inv_res));
+                        self.inverse_error = None;
+                        self.results_rev = self.results_rev.wrapping_add(1);
+                        self.set_workspace(Workspace::Inverse);
+                        self.inverse_sub = InverseSubView::Results;
+                    }
+                    Err(e) => {
+                        self.inverse_error = Some(e.clone());
+                        self.messages.push((true, format!("inverse analysis failed: {e}")));
+                    }
+                }
+            } else if disconnected {
+                self.inverse_rx = None;
+                self.inverse_progress = None;
+                self.progress.clear();
+                self.messages.push((true, "inverse analysis worker stopped unexpectedly".into()));
             }
         }
         if let Some(job) = self.save_job.take() {
@@ -2592,6 +2861,7 @@ impl Doc {
         self.cancel.store(true, Ordering::Relaxed);
         self.opt_cancel.store(true, Ordering::Relaxed);
         self.mc_cancel.store(true, Ordering::Relaxed);
+        self.inverse_cancel.store(true, Ordering::Relaxed);
         let mut idle = true;
         idle &= self.rt.shutdown();
         if let Some(job) = self.save_job.take() {
@@ -2605,6 +2875,9 @@ impl Doc {
         }
         if let Some(rx) = self.mc_rx.take() {
             idle &= super::wait_worker(&rx, |m| matches!(m, McMsg::Done(_)), Duration::from_secs(3));
+        }
+        if let Some(rx) = self.inverse_rx.take() {
+            idle &= super::wait_worker(&rx, |m| matches!(m, InverseThreadMsg::Done(_)), Duration::from_secs(3));
         }
         if let Some(rx) = self.preview_rx.take() {
             idle &= super::wait_worker(&rx, |_| true, Duration::from_secs(3));

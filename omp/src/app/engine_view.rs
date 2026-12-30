@@ -18,8 +18,10 @@
 
 use super::icons::{self, ui as ui_icons};
 use super::theme;
+use super::viewer_layout;
 use super::viewkit::fmt2;
 use super::viewkit::{self, Hover, QSel, Qty, Severity, Trace, UnitSel};
+use super::waterfall::{self, WaterfallData, WaterfallStyle};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -195,6 +197,8 @@ pub struct EngineView {
     /// markers at the playback frame
     pub marks: bool,
     cache: Option<Cache>,
+    wf_sig: usize,
+    wf_cache: Option<(u64, WaterfallData)>,
     /// state of the rotary (Wankel) mode
     rot: RotState,
 }
@@ -215,6 +219,8 @@ impl Default for EngineView {
             others: false,
             marks: true,
             cache: None,
+            wf_sig: 0,
+            wf_cache: None,
             rot: RotState::default(),
         }
     }
@@ -1161,7 +1167,11 @@ impl EngineView {
                         }
 
                         let gap = 10.0;
-                        let wide = avail_w >= 780.0;
+                        let show_schematic = viewer_layout::is_visible(&ctx, "engine", "schematic", true);
+                        let show_plots = viewer_layout::is_visible(&ctx, "engine", "plots", true);
+                        let show_checked = viewer_layout::is_visible(&ctx, "engine", "checked", true);
+                        let show_wf = viewer_layout::is_visible(&ctx, "engine", "waterfall", true);
+                        let show_table = viewer_layout::is_visible(&ctx, "engine", "table", true);
 
                         // Partition enabled plots: prioritize Pressure + p-V in the right hero column
                         let on: Vec<Pl> = PLOTS.iter().zip(self.plots).filter(|(_, on)| *on).map(|(p, _)| *p).collect();
@@ -1254,79 +1264,204 @@ impl EngineView {
                         };
 
                         // Top 2-column dashboard: Left cylinder schematic | Right stacked Pressure & p-V
-                        if wide && !sel.is_empty() && !hero_plots.is_empty() {
-                            let w_left = ((avail_w - gap) * 0.44).floor();
-                            let w_right = (avail_w - gap - w_left).max(260.0);
-                            let hero_plot_h = 205.0_f32;
-                            let schem_h = if hero_plots.len() == 2 {
-                                hero_plot_h * 2.0 + 54.0 + gap
-                            } else {
-                                280.0
-                            };
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                draw_schematic_card(self, ui, w_left, schem_h);
+                        let hero_plot_h = viewer_layout::scaled_height(&ctx, "engine", "hero", 205.0, 150.0, 520.0);
+                        let schem_h = if hero_plots.len() == 2 {
+                            hero_plot_h * 2.0 + 54.0 + gap
+                        } else {
+                            (hero_plot_h + 75.0).max(240.0)
+                        };
+                        let show_hero_right = show_plots && !sel.is_empty() && !hero_plots.is_empty();
+                        let mut right_tmp = EngineView {
+                            loglog: self.loglog,
+                            others: self.others,
+                            marks: self.marks,
+                            ..Default::default()
+                        };
+                        viewer_layout::split_horizontal(
+                            ui,
+                            "engine",
+                            "hero",
+                            avail_w,
+                            780.0,
+                            0.44,
+                            240.0,
+                            260.0,
+                            show_schematic,
+                            show_hero_right,
+                            |ui, wl| draw_schematic_card(self, ui, wl, schem_h),
+                            |ui, wr| {
                                 ui.vertical(|ui| {
-                                    ui.set_width(w_right);
-                                    ui.set_max_width(w_right);
+                                    ui.set_width(wr);
+                                    ui.set_max_width(wr);
                                     for (idx, &pl) in hero_plots.iter().enumerate() {
                                         if idx > 0 {
                                             ui.add_space(gap);
                                         }
-                                        draw_plot_card(self, ui, pl, w_right, hero_plot_h);
+                                        draw_plot_card(&mut right_tmp, ui, pl, wr, hero_plot_h);
                                     }
                                 });
-                            });
-                        } else {
-                            draw_schematic_card(self, ui, avail_w, 280.0);
-                            if !sel.is_empty() && !hero_plots.is_empty() {
-                                for &pl in &hero_plots {
-                                    ui.add_space(gap);
-                                    draw_plot_card(self, ui, pl, avail_w, 220.0);
-                                }
-                            }
+                            },
+                        );
+                        self.loglog = right_tmp.loglog;
+                        if show_schematic || show_hero_right {
+                            viewer_layout::resize_height_handle(ui, "engine", "hero", hero_plot_h, 205.0, 150.0, 520.0);
                         }
 
-                        if on.is_empty() {
-                            ui.add_space(gap);
-                            if viewkit::empty_state_cta(
-                                ui,
-                                ui_icons::CHART,
-                                "No diagrams selected",
-                                "Check diagrams in the selector on the left.",
-                                Some("Check the main diagrams"),
-                            ) {
-                                for (i, p) in PLOTS.iter().enumerate() {
-                                    self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
-                                }
-                            }
-                        } else if sel.is_empty() {
-                            ui.add_space(gap);
-                            viewkit::empty_state(
-                                ui,
-                                ui_icons::CHART,
-                                "No cylinders selected",
-                                "Click a cylinder in the selector on the left or in the table below.",
-                            );
-                        } else if !extra_plots.is_empty() {
-                            ui.add_space(gap);
-                            let cols = if avail_w >= 740.0 { 2usize.min(extra_plots.len()) } else { 1 };
-                            let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
-                            for row in extra_plots.chunks(cols) {
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for &pl in row {
-                                        draw_plot_card(self, ui, pl, col_w, 225.0);
-                                    }
-                                });
+                        if show_plots {
+                            if on.is_empty() {
                                 ui.add_space(gap);
+                                if viewkit::empty_state_cta(
+                                    ui,
+                                    ui_icons::CHART,
+                                    "No diagrams selected",
+                                    "Check diagrams in the selector on the left.",
+                                    Some("Check the main diagrams"),
+                                ) {
+                                    for (i, p) in PLOTS.iter().enumerate() {
+                                        self.plots[i] = matches!(p, Pl::Pv | Pl::Pressure | Pl::Heat | Pl::Torque);
+                                    }
+                                }
+                            } else if sel.is_empty() {
+                                ui.add_space(gap);
+                                viewkit::empty_state(
+                                    ui,
+                                    ui_icons::CHART,
+                                    "No cylinders selected",
+                                    "Click a cylinder in the selector on the left or in the table below.",
+                                );
+                            } else if !extra_plots.is_empty() {
+                                ui.add_space(gap);
+                                let cols = viewer_layout::grid_columns(&ctx, "engine", extra_plots.len(), avail_w, 740.0);
+                                let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
+                                let extra_h = viewer_layout::scaled_height(&ctx, "engine", "extra", 225.0, 160.0, 620.0);
+                                for row in extra_plots.chunks(cols) {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &pl in row {
+                                            draw_plot_card(self, ui, pl, col_w, extra_h);
+                                        }
+                                    });
+                                    ui.add_space(gap);
+                                }
+                                viewer_layout::resize_height_handle(ui, "engine", "extra", extra_h, 225.0, 160.0, 620.0);
                             }
                         }
 
-                        ui.add_space(gap);
-                        checked_card(ui, &mut self.qs, r, &Self::names(r), c.t.get(k).copied());
-                        ui.add_space(gap);
-                        self.table(ui, c, &cycles);
+                        // Cached order / spectral waterfall (net torque or cylinder pressure vs RPM)
+                        if show_wf && r.kind == StudyKind::Transient {
+                            let torque_pts: &[[f64; 2]] = if !c.torque_sum.is_empty() {
+                                &c.torque_sum
+                            } else if let Some(first_c) = c.cyls.first() {
+                                &first_c.torque
+                            } else {
+                                &[]
+                            };
+                            let mut wf_opts: Vec<(usize, String)> = Vec::new();
+                            if torque_pts.len() >= 64 {
+                                wf_opts.push((0, "Net torque".to_string()));
+                            }
+                            if c.t.len() >= 64 {
+                                for (i, cd) in c.cyls.iter().enumerate() {
+                                    if cd.p.len() >= 64 {
+                                        wf_opts.push((i + 1, format!("{} pressure", cd.name)));
+                                    }
+                                }
+                            }
+                            if !wf_opts.is_empty() {
+                                ui.add_space(gap);
+                                let wf_h = viewer_layout::scaled_height(&ctx, "engine", "waterfall", 280.0, 180.0, 640.0);
+                                let mut wf_sig = self.wf_sig;
+                                if !wf_opts.iter().any(|(id, _)| *id == wf_sig) {
+                                    wf_sig = wf_opts[0].0;
+                                }
+                                let wf_key = viewkit::hash_with(|h| {
+                                    use std::hash::Hash;
+                                    c.key.hash(h);
+                                    wf_sig.hash(h);
+                                });
+                                if self.wf_cache.as_ref().is_none_or(|(k0, _)| *k0 != wf_key) {
+                                    let sample_rpm = |ts: &[f64]| -> Option<Vec<f64>> {
+                                        if c.rpm.len() < 2 {
+                                            return None;
+                                        }
+                                        let mut cur = 0usize;
+                                        let mut out = Vec::with_capacity(ts.len());
+                                        for &ti in ts {
+                                            while cur + 2 < c.rpm.len() && c.rpm[cur + 1][0] < ti {
+                                                cur += 1;
+                                            }
+                                            let a = c.rpm[cur];
+                                            let b = c.rpm[(cur + 1).min(c.rpm.len() - 1)];
+                                            let d = b[0] - a[0];
+                                            let f = if d.abs() > 1e-30 { ((ti - a[0]) / d).clamp(0.0, 1.0) } else { 0.0 };
+                                            out.push(a[1] + (b[1] - a[1]) * f);
+                                        }
+                                        Some(out)
+                                    };
+                                    let built = if wf_sig == 0 {
+                                        let ts: Vec<f64> = torque_pts.iter().map(|p| p[0]).collect();
+                                        let vs: Vec<f64> = torque_pts.iter().map(|p| p[1]).collect();
+                                        let rpms = sample_rpm(&ts);
+                                        waterfall::from_signal_stft(&ts, &vs, "Indicated torque", "N·m", rpms.as_deref(), None)
+                                    } else {
+                                        let ci = wf_sig - 1;
+                                        if let Some(cd) = c.cyls.get(ci) {
+                                            let n = c.t.len().min(cd.p.len());
+                                            let ts = &c.t[..n];
+                                            let vs: Vec<f64> = cd.p[..n].iter().map(|&v| v as f64).collect();
+                                            let rpms = sample_rpm(ts);
+                                            waterfall::from_signal_stft(ts, &vs, &format!("{} pressure", cd.name), "bar", rpms.as_deref(), None)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    self.wf_cache = built.map(|wf| (wf_key, wf));
+                                }
+                                let wf_sig_snap = wf_sig;
+                                let sel_lbl = wf_opts
+                                    .iter()
+                                    .find(|(id, _)| *id == wf_sig)
+                                    .map(|(_, l)| l.as_str())
+                                    .unwrap_or("Signal");
+                                let wf_opt = self.wf_cache.as_ref().map(|(_, wf)| wf);
+                                viewkit::chart_card(
+                                    ui,
+                                    "Order / spectral waterfall",
+                                    Some(if c.rpm.len() >= 2 { "STFT · engine order rays" } else { "STFT spectrogram" }),
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("engine_wf_sig")
+                                            .selected_text(sel_lbl)
+                                            .width(150.0)
+                                            .show_ui(ui, |ui| {
+                                                for (id, lbl) in &wf_opts {
+                                                    ui.selectable_value(&mut wf_sig, *id, lbl);
+                                                }
+                                            });
+                                    },
+                                    |ui| {
+                                        if let Some(wf) = wf_opt {
+                                            waterfall::show_waterfall(ui, ("engine_wf", c.key, wf_sig_snap), wf, wf_h, WaterfallStyle::Ridge3d);
+                                        } else {
+                                            ui.label(RichText::new("Insufficient samples or flat time axis for STFT.").small().weak());
+                                        }
+                                    },
+                                );
+                                if wf_sig != self.wf_sig {
+                                    self.wf_sig = wf_sig;
+                                    ctx.request_repaint();
+                                }
+                                viewer_layout::resize_height_handle(ui, "engine", "waterfall", wf_h, 280.0, 180.0, 640.0);
+                            }
+                        }
+
+                        if show_checked {
+                            ui.add_space(gap);
+                            checked_card(ui, &mut self.qs, r, &Self::names(r), c.t.get(k).copied());
+                        }
+                        if show_table {
+                            ui.add_space(gap);
+                            self.table(ui, c, &cycles);
+                        }
                     });
             });
     }

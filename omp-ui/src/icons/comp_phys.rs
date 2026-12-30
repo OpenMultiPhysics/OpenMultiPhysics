@@ -132,6 +132,12 @@ kinds! {
     "echem_p2d_cell", "echem_fuel_cell", "echem_catalyst_brick", "echem_dac_sorbent",
     "mhd_blanket_duct", "th_point_kinetics",
     "rf_waveguide_2d",
+    "rf_cavity_3d",
+    "rf_fdtd_3d",
+    "rf_em_2d",
+    "rf_antenna",
+    "rf_tline",
+    "rf_microwave_heating",
     "topopt_simp_2d",
     "topopt_ipm_motor",
     "topopt_implicit_housing",
@@ -1873,6 +1879,63 @@ fn draw_ext(name: &str, p: &mut Pen) -> bool {
             p.rect(2.5, 6.0, 21.5, 18.0, 0.8);
             p.thin(|p| p.rect(10.0, 6.0, 14.0, 18.0, 0.0));
             p.wave(3.5, 20.5, 12.0, 3.2, 2.0);
+        }
+        "rf_cavity_3d" => {
+            // 3D resonant cavity box with standing E-field loop inside
+            p.rect(3.0, 7.0, 16.5, 20.5, 0.8);
+            p.line([3.0, 7.0], [7.5, 3.5]);
+            p.line([16.5, 7.0], [21.0, 3.5]);
+            p.line([16.5, 20.5], [21.0, 17.0]);
+            p.line([7.5, 3.5], [21.0, 3.5]);
+            p.line([21.0, 3.5], [21.0, 17.0]);
+            p.thin(|p| p.circle([9.75, 13.75], 3.4));
+        }
+        "rf_fdtd_3d" => {
+            // Yee staggered grid cell with propagating pulse wave
+            p.rect(3.0, 3.0, 21.0, 21.0, 0.8);
+            p.thin(|p| {
+                p.line([9.0, 3.0], [9.0, 21.0]);
+                p.line([15.0, 3.0], [15.0, 21.0]);
+                p.line([3.0, 9.0], [21.0, 9.0]);
+                p.line([3.0, 15.0], [21.0, 15.0]);
+            });
+            p.wave(4.0, 20.0, 12.0, 3.0, 1.5);
+        }
+        "rf_em_2d" => {
+            // periodic Floquet unit cell with oblique incident & transmitted wave arrows
+            p.rect(8.5, 3.0, 15.5, 21.0, 0.6);
+            p.arrow([2.5, 16.5], [7.8, 12.5], 1.6);
+            p.arrow([16.2, 12.5], [21.5, 8.5], 1.6);
+            p.thin(|p| p.line([8.5, 12.0], [15.5, 12.0]));
+        }
+        "rf_antenna" => {
+            // dipole feed with concentric far-field radiation arcs
+            p.line([12.0, 19.5], [12.0, 11.5]);
+            p.line([8.0, 11.5], [16.0, 11.5]);
+            p.dot([12.0, 11.5], 1.2);
+            p.thin(|p| {
+                p.arc([12.0, 11.5], 4.5, -143.0, -37.0);
+                p.arc([12.0, 11.5], 7.8, -138.0, -42.0);
+            });
+        }
+        "rf_tline" => {
+            // coaxial / two-conductor transmission line with port terminals
+            p.line([3.0, 8.0], [21.0, 8.0]);
+            p.line([3.0, 16.0], [21.0, 16.0]);
+            p.dot([3.0, 8.0], 1.1);
+            p.dot([21.0, 8.0], 1.1);
+            p.dot([3.0, 16.0], 1.1);
+            p.dot([21.0, 16.0], 1.1);
+            p.thin(|p| p.wave(5.5, 18.5, 12.0, 2.0, 2.0));
+        }
+        "rf_microwave_heating" => {
+            // dielectric load illuminated by RF wave with rising heat arrows
+            p.rect(11.0, 4.5, 20.5, 19.5, 1.0);
+            p.wave(2.5, 10.5, 12.0, 2.8, 1.5);
+            p.thin(|p| {
+                p.arrow([14.0, 16.5], [14.0, 7.5], 1.5);
+                p.arrow([17.5, 16.5], [17.5, 7.5], 1.5);
+            });
         }
         "topopt_simp_2d" => {
             // truss-like optimized MBB beam silhouette inside design box

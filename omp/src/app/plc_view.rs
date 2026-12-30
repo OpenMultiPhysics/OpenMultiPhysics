@@ -16,6 +16,7 @@
 
 #![cfg(feature = "gui")]
 
+use super::viewer_layout;
 use super::theme as app_theme;
 use super::viewkit::{self, fmt2, theme};
 use eframe::egui::{
@@ -390,6 +391,9 @@ impl PlcView {
         let ladder_prog = comp_opt.and_then(try_parse_comp_ladder);
         let sfc_prog = comp_opt.and_then(try_parse_comp_sfc);
         let dark = ui.visuals().dark_mode;
+        let ctx = ui.ctx().clone();
+        let vis_diagram = viewer_layout::is_visible(&ctx, "plc", "diagram", true);
+        let vis_tags = viewer_layout::is_visible(&ctx, "plc", "tags", true);
         let page_h = ui.available_height();
 
         egui::Frame::new()
@@ -398,8 +402,6 @@ impl PlcView {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("plc_view_body").show(ui, |ui| {
                     let avail_w = ui.available_width().max(260.0);
-                    let gap = 10.0;
-                    let wide = avail_w >= 720.0;
 
                     // 1. Top KPI strip
                     let (safe_val, safe_note, safe_col) = if safe_ok {
@@ -432,10 +434,9 @@ impl PlcView {
                     viewkit::kpi_strip(ui, &kpis);
                     ui.add_space(4.0);
 
-                    // 2. 2-column split dashboard: Left Ladder & SFC power flow, Right fixed ~280 px Tags
-                    let right_w = if wide { 280.0 } else { avail_w };
-                    let left_w = if wide { (avail_w - right_w - gap).max(320.0) } else { avail_w };
-                    let card_min_h = (page_h - 140.0).clamp(280.0, 560.0);
+                    // 2. 2-column split dashboard: Left Ladder & SFC power flow, Right Tags
+                    let base_card_h = (page_h - 140.0).clamp(280.0, 560.0);
+                    let card_min_h = viewer_layout::scaled_height(&ctx, "plc", "main", base_card_h, 180.0, 960.0);
 
                     let mut next_tab = self.sub_tab;
                     let cur_tab = self.sub_tab;
@@ -585,16 +586,26 @@ impl PlcView {
                         });
                     };
 
-                    if wide {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            paint_left(ui, left_w, &mut next_tab);
-                            paint_tags(ui, right_w, &mut next_dir);
-                        });
-                    } else {
-                        paint_left(ui, avail_w, &mut next_tab);
-                        ui.add_space(gap);
-                        paint_tags(ui, avail_w, &mut next_dir);
+                    viewer_layout::split_horizontal(
+                        ui,
+                        "plc",
+                        "main",
+                        avail_w,
+                        720.0,
+                        0.72,
+                        320.0,
+                        220.0,
+                        vis_diagram,
+                        vis_tags,
+                        |ui, w| {
+                            paint_left(ui, w, &mut next_tab);
+                        },
+                        |ui, w| {
+                            paint_tags(ui, w, &mut next_dir);
+                        },
+                    );
+                    if vis_diagram || vis_tags {
+                        viewer_layout::resize_height_handle(ui, "plc", "main", card_min_h, base_card_h, 180.0, 960.0);
                     }
 
                     self.sub_tab = next_tab;
@@ -825,25 +836,81 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
     let (bg, txt_col, outline) = theme(dark);
     let active_col = app_theme::solid_success_bg(dark);
 
-    let step_h = 74.0f32;
-    let total_h = (prog.steps.len() as f32 * step_h + 24.0).max(110.0);
-    let avail_w = ui.available_width().max(260.0);
+    let box_w = 152.0_f32;
+    let box_h = 36.0_f32;
+    let step_gap = 64.0_f32;
+    let step_h = box_h + step_gap;
+    let total_h = (prog.steps.len() as f32 * step_h + 24.0).max(120.0);
+    let avail_w = ui.available_width().max(280.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
     let p = ui.painter().with_clip_rect(rect);
 
     p.rect_filled(rect, CornerRadius::same(app_theme::R_MD), bg);
     p.rect_stroke(rect, CornerRadius::same(app_theme::R_MD), Stroke::new(1.0, outline), StrokeKind::Inside);
 
+    // Precompute step positions and index order so connectors draw BEHIND step boxes.
     let mut step_centers: BTreeMap<i64, Pos2> = BTreeMap::new();
-    let step_x = rect.left() + 110.0;
-
+    let mut step_order: BTreeMap<i64, usize> = BTreeMap::new();
+    let step_x = rect.left() + 112.0;
     for (idx, step) in prog.steps.iter().enumerate() {
-        let cy = rect.top() + 16.0 + idx as f32 * step_h + 24.0;
-        let center = Pos2::new(step_x, cy);
-        step_centers.insert(step.id, center);
+        let cy = rect.top() + 20.0 + idx as f32 * step_h + box_h * 0.5;
+        step_centers.insert(step.id, Pos2::new(step_x, cy));
+        step_order.insert(step.id, idx);
+    }
 
+    // 1. Draw transition connector lines & loopbacks FIRST (behind step boxes).
+    let mut guard_labels: Vec<(Pos2, String, Color32)> = Vec::new();
+    let mut loopback_lane = 0usize;
+    for tr in &prog.transitions {
+        if let (Some(&a), Some(&b)) = (step_centers.get(&tr.from_step), step_centers.get(&tr.to_step)) {
+            let col = if tr.from_step == active_step_id { active_col } else { outline };
+            let ord_a = step_order.get(&tr.from_step).copied().unwrap_or(0);
+            let ord_b = step_order.get(&tr.to_step).copied().unwrap_or(0);
+            if ord_b == ord_a + 1 {
+                // Adjacent downward transition along the main vertical spine.
+                let y1 = a.y + box_h * 0.5;
+                let y2 = b.y - box_h * 0.5;
+                let ym = 0.5 * (y1 + y2);
+                p.line_segment([Pos2::new(a.x, y1), Pos2::new(b.x, y2)], Stroke::new(1.5, col));
+                p.line_segment([Pos2::new(a.x - 10.0, ym), Pos2::new(a.x + 10.0, ym)], Stroke::new(2.5, col));
+                if !tr.guard_st.trim().is_empty() {
+                    guard_labels.push((Pos2::new(a.x + 16.0, ym), tr.guard_st.clone(), col));
+                }
+            } else if ord_b > ord_a + 1 {
+                // Non-adjacent jump drawn along a right-hand bypass lane (never cutting through intermediate boxes).
+                let x_jump = step_x + box_w * 0.5 + 14.0 + (loopback_lane as f32) * 10.0;
+                loopback_lane += 1;
+                let y1 = a.y + box_h * 0.5;
+                let y2 = b.y - box_h * 0.5;
+                let y_exit = y1 + 10.0;
+                let y_enter = y2 - 10.0;
+                p.line_segment([Pos2::new(a.x, y1), Pos2::new(a.x, y_exit)], Stroke::new(1.3, col));
+                p.line_segment([Pos2::new(a.x, y_exit), Pos2::new(x_jump, y_exit)], Stroke::new(1.3, col));
+                p.line_segment([Pos2::new(x_jump, y_exit), Pos2::new(x_jump, y_enter)], Stroke::new(1.3, col));
+                p.line_segment([Pos2::new(x_jump, y_enter), Pos2::new(b.x, y_enter)], Stroke::new(1.3, col));
+                p.line_segment([Pos2::new(b.x, y_enter), Pos2::new(b.x, y2)], Stroke::new(1.3, col));
+                let ym = 0.5 * (y_exit + y_enter);
+                p.line_segment([Pos2::new(x_jump - 7.0, ym), Pos2::new(x_jump + 7.0, ym)], Stroke::new(2.2, col));
+                if !tr.guard_st.trim().is_empty() {
+                    guard_labels.push((Pos2::new(x_jump + 12.0, ym), tr.guard_st.clone(), col));
+                }
+            } else {
+                // Loopback transition drawn along the left margin outside step boxes.
+                let x_loop = rect.left() + 14.0 + (loopback_lane as f32 % 3.0) * 6.0;
+                loopback_lane += 1;
+                p.line_segment([Pos2::new(a.x - box_w * 0.5, a.y), Pos2::new(x_loop, a.y)], Stroke::new(1.2, col));
+                p.line_segment([Pos2::new(x_loop, a.y), Pos2::new(x_loop, b.y)], Stroke::new(1.2, col));
+                p.line_segment([Pos2::new(x_loop, b.y), Pos2::new(b.x - box_w * 0.5, b.y)], Stroke::new(1.2, col));
+            }
+        }
+    }
+
+    // 2. Draw step boxes and action blocks ON TOP of connectors.
+    for step in &prog.steps {
+        let Some(&center) = step_centers.get(&step.id) else { continue };
+        let cy = center.y;
         let is_active = step.id == active_step_id;
-        let box_rect = Rect::from_center_size(center, Vec2::new(148.0, 36.0));
+        let box_rect = Rect::from_center_size(center, Vec2::new(box_w, box_h));
         let fill = if is_active { active_col } else { app_theme::card_fill(dark, false) };
         let ink = if is_active { app_theme::on_solid(fill) } else { txt_col };
         p.rect_filled(box_rect, CornerRadius::same(4), fill);
@@ -857,7 +924,8 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
         if step.initial {
             p.rect_stroke(box_rect.shrink(3.5), CornerRadius::same(2), Stroke::new(1.0, ink), StrokeKind::Inside);
         }
-        p.text(
+        let step_clip = p.with_clip_rect(box_rect.shrink(6.0));
+        step_clip.text(
             box_rect.center(),
             Align2::CENTER_CENTER,
             format!("S{}: {}", step.id, step.name),
@@ -867,7 +935,7 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
 
         // Action qualifier block to the right of the step
         if !step.actions.is_empty() {
-            let act_x0 = box_rect.right() + 18.0;
+            let act_x0 = box_rect.right() + 28.0;
             p.line_segment([Pos2::new(box_rect.right(), cy), Pos2::new(act_x0, cy)], Stroke::new(1.2, outline));
             let act_summary: Vec<String> = step
                 .actions
@@ -892,13 +960,12 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
                     }
                 })
                 .collect();
-            let act_rect = Rect::from_min_size(
-                Pos2::new(act_x0, cy - 15.0),
-                Vec2::new((rect.right() - act_x0 - 16.0).max(120.0), 30.0),
-            );
+            let act_w = (rect.right() - act_x0 - 16.0).max(110.0);
+            let act_rect = Rect::from_min_size(Pos2::new(act_x0, cy - 15.0), Vec2::new(act_w, 30.0));
             p.rect_filled(act_rect, CornerRadius::same(3), app_theme::card_fill(dark, false));
             p.rect_stroke(act_rect, CornerRadius::same(3), Stroke::new(1.0, outline), StrokeKind::Inside);
-            p.text(
+            let act_clip = p.with_clip_rect(act_rect.shrink(6.0));
+            act_clip.text(
                 Pos2::new(act_rect.left() + 8.0, act_rect.center().y),
                 Align2::LEFT_CENTER,
                 act_summary.join("   "),
@@ -908,26 +975,22 @@ fn draw_sfc_canvas(ui: &mut egui::Ui, prog: &SfcProgram, active_step_id: i64) {
         }
     }
 
-    // Draw vertical transitions between adjacent/non-adjacent steps with guard cross-bars
-    for tr in &prog.transitions {
-        if let (Some(&a), Some(&b)) = (step_centers.get(&tr.from_step), step_centers.get(&tr.to_step)) {
-            let col = if tr.from_step == active_step_id { active_col } else { outline };
-            let y1 = a.y + 18.0;
-            let y2 = b.y - 18.0;
-            if y2 > y1 {
-                let ym = 0.5 * (y1 + y2);
-                p.line_segment([Pos2::new(a.x, y1), Pos2::new(b.x, y2)], Stroke::new(1.5, col));
-                // IEC 61131-3 horizontal transition bar
-                p.line_segment([Pos2::new(a.x - 10.0, ym), Pos2::new(a.x + 10.0, ym)], Stroke::new(2.5, col));
-                p.text(Pos2::new(a.x + 14.0, ym), Align2::LEFT_CENTER, &tr.guard_st, FontId::monospace(super::theme::FONT_MIN), txt_col);
-            } else {
-                // Loopback transition drawn along the left margin
-                let x_loop = rect.left() + 18.0;
-                p.line_segment([Pos2::new(a.x - 74.0, a.y), Pos2::new(x_loop, a.y)], Stroke::new(1.2, col));
-                p.line_segment([Pos2::new(x_loop, a.y), Pos2::new(x_loop, b.y)], Stroke::new(1.2, col));
-                p.line_segment([Pos2::new(x_loop, b.y), Pos2::new(b.x - 74.0, b.y)], Stroke::new(1.2, col));
-            }
-        }
+    // 3. Draw transition guard expressions cleanly offset to the right of the vertical spine with scrim backing.
+    for (anchor, text, _col) in guard_labels {
+        let max_w = (rect.right() - anchor.x - 14.0).max(60.0);
+        let mut job = egui::text::LayoutJob::single_section(
+            text,
+            egui::TextFormat {
+                font_id: FontId::monospace(super::theme::FONT_MIN),
+                color: txt_col,
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+        let gl = p.layout_job(job);
+        let gr = Align2::LEFT_CENTER.anchor_size(anchor, gl.size()).expand2(Vec2::new(4.0, 2.0));
+        p.rect_filled(gr, CornerRadius::same(3), bg);
+        p.galley(Pos2::new(anchor.x, anchor.y - gl.size().y * 0.5), gl, txt_col);
     }
 }
 

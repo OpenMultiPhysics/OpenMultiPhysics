@@ -256,6 +256,9 @@ pub fn sync_solidcraft(dark: bool) {
     t.form_error_fill = error_bg(dark);
     t.form_success = success(dark);
     t.form_success_fill = success_bg(dark);
+    t.axis_x = vp_axis(0, dark);
+    t.axis_y = vp_axis(1, dark);
+    t.axis_z = vp_axis(2, dark);
     solidcraft_embed_ui::theme::set_custom(Some(solidcraft_embed_ui::theme::Custom { dark, tokens: t }));
 }
 

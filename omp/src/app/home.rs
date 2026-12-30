@@ -51,6 +51,8 @@ enum Go {
     Back,
     Tab(HomeTab),
     New,
+    NewCad,
+    PcbReview,
     Open,
     Save,
     SaveAs,
@@ -128,9 +130,28 @@ impl OmpApp {
             });
         self.sync_thumbs(&ctx, dark);
         match go {
-            Some(Go::Back) => self.home = false,
+            Some(Go::Back) => {
+                self.home = false;
+                let d = &self.docs[self.active];
+                if d.project.components.is_empty() && !d.has_geometry() {
+                    self.inspector = super::ribbon::InspectorPage::Library;
+                    self.lib_open = true;
+                }
+            }
             Some(Go::Tab(t)) => self.home_tab = t,
             Some(Go::New) => self.new_tab(),
+            Some(Go::NewCad) => {
+                self.new_tab();
+                self.home = false;
+                let d = &mut self.docs[self.active];
+                d.set_workspace(super::ribbon::Workspace::Geometry);
+                d.geom_sub = super::ribbon::GeomSubView::Cad;
+                d.geom_editor.stage = super::geom_editor::GeomEditorStage::SketchCad;
+            }
+            Some(Go::PcbReview) => {
+                self.home = false;
+                self.sheet = super::ribbon::ActiveSheet::PcbReview;
+            }
             Some(Go::Open) => self.open_dialog(),
             Some(Go::Save) => self.save_active(false, false),
             Some(Go::SaveAs) => self.save_active(true, false),
@@ -305,8 +326,10 @@ impl OmpApp {
         );
         // new / open
         section(ui, "New", None);
-        let cards: [(Icon, &str, String, Go); 4] = [
+        let cards: [(Icon, &str, String, Go); 5] = [
             (ic::PLUS, "New model", "Empty model on the model map".into(), Go::New),
+            (ic::CUBE, "New 3D CAD / FEA", "Start in the Geometry workspace".into(), Go::NewCad),
+            (ic::PHYS_ELECTRIC, "PCB Review", "Inspect KiCad / IPC-2581 layout".into(), Go::PcbReview),
             (ic::FOLDER_OPEN, "Open…", ".json model or .ompr with results".into(), Go::Open),
             (
                 ic::LIBRARY,
@@ -314,17 +337,16 @@ impl OmpApp {
                 format!("{} examples by physics & domain", demos.len()),
                 Go::Tab(HomeTab::Examples),
             ),
-            (ic::ASSISTANT, "Assistant", "Build and run a model by chatting".into(), Go::Assistant),
         ];
         let gap = 14.0;
-        let ncol = (((w + gap) / (230.0 + gap)).floor() as usize).clamp(1, 4);
+        let ncol = (((w + gap) / (200.0 + gap)).floor() as usize).clamp(1, 5);
         let cw = (w - gap * (ncol - 1) as f32) / ncol as f32;
         for (r, row) in cards.chunks(ncol).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (k, (icon, t, sub, g)) in row.iter().enumerate() {
                     // the first card (new model) is the primary action
-                    if action_card(ui, vec2(cw, 74.0), *icon, t, sub, r == 0 && k == 0).clicked() {
+                    if action_card(ui, vec2(cw, 86.0), *icon, t, sub, r == 0 && k == 0).clicked() {
                         *go = Some(g.clone());
                     }
                 }
@@ -466,67 +488,54 @@ impl OmpApp {
         omp::demos::demo_physics_prefetch();
         demo_component_index_prefetch();
         let phys: Option<&'static [Vec<Physics>]> = omp::demos::demo_physics_ready();
+        let workflows = omp::demos::demo_workflows_ready();
         let comp_idx = demo_component_index_ready();
-        if phys.is_none() || (comp_idx.is_none() && !self.examples.components.is_empty()) {
+        if phys.is_none() || workflows.is_none() || (comp_idx.is_none() && !self.examples.components.is_empty()) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         let mut load = None;
         let dark = ui.visuals().dark_mode;
         let accent = theme::accent(dark);
-        library_header(
+        let total_badge = format!("(total {})", demos.len());
+        library_header_with_badge(
             ui,
             "Examples",
-            "Working models to run as they are or adapt: filter by physics, dimension, complexity, category and components.",
+            Some(&total_badge),
+            "Working models to run as they are or adapt: filter by workflow, dimension, complexity, physics, category and components.",
             egui::Id::unique("examples_search"),
             "Search examples…",
             &mut self.examples.filter,
         );
         ui.add_space(14.0);
-        let searching = !self.examples.filter.trim().is_empty();
-        // tier 1: physics groups (an example belongs to every physics it simulates)
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Physics").weak()));
-            if chip(ui, self.examples.physics.is_none(), None, &format!("All ({})", demos.len())).clicked() {
-                self.examples.physics = None;
-                self.examples.topic = None;
-            }
-            match phys {
-                Some(ph) => {
-                    for p in Physics::ALL {
-                        let n = ph.iter().filter(|v| v.contains(&p)).count();
-                        if n == 0 {
-                            continue;
-                        }
-                        let r = chip(
-                            ui,
-                            self.examples.physics == Some(p),
-                            Some(icons::physics(p)),
-                            &format!("{} ({n})", p.short()),
-                        )
-                        .on_hover_text(format!(
-                            "{n} examples simulate {}; an example can belong to several physics",
-                            p.name().to_lowercase()
-                        ));
-                        if r.clicked() {
-                            self.examples.physics = Some(p);
-                            self.examples.topic = None;
-                        }
-                    }
+        let f = self.examples.filter.trim().to_lowercase();
+        let searching = !f.is_empty();
+        // model descriptions are read in the background together with the physics groups and workflows
+        let descs = omp::demos::demo_descriptions_ready();
+        let phys_names = |i: usize| -> String {
+            phys.and_then(|v| v.get(i))
+                .map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+        };
+        let text_ok: Vec<bool> = (0..demos.len())
+            .map(|i| {
+                if f.is_empty() {
+                    return true;
                 }
-                None => {
-                    let (done, total) = omp::demos::demo_physics_progress();
-                    ui.spinner();
-                    let msg = if done > 0 && total > 0 {
-                        format!("Sorting examples by physics… ({done}/{total})")
-                    } else {
-                        "Sorting examples by physics…".to_string()
-                    };
-                    ui.label(RichText::new(msg).weak());
-                }
-            }
-        });
-        ui.add_space(4.0);
+                let d = &demos[i];
+                d.name.to_lowercase().contains(&f)
+                    || d.id.to_lowercase().contains(&f)
+                    || d.chrono.to_lowercase().contains(&f)
+                    || d.topic.to_lowercase().contains(&f)
+                    || d.dim.to_lowercase().contains(&f)
+                    || d.complexity.name().to_lowercase().contains(&f)
+                    || phys_names(i).contains(&f)
+                    || workflows.and_then(|w| w.get(i)).is_some_and(|wk| {
+                        super::ribbon::Workflow::from_model(*wk).title().to_lowercase().contains(&f)
+                    })
+                    || descs.and_then(|v| v.get(i)).is_some_and(|t| t.contains(&f))
+            })
+            .collect();
+
         // dimension and complexity filters (kept in the egui memory, not saved)
         let fid = egui::Id::unique("examples_filters");
         let mut xf: ExFilters = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
@@ -542,10 +551,76 @@ impl OmpApp {
                     self.examples.comp_match_all,
                 )
         };
+
+        // tier 1: analysis workflow (default workflow each example opens in)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Workflow").weak()));
+            let wf_all_n = (0..demos.len())
+                .filter(|&i| text_ok[i] && phys_ok(i) && comp_ok(i) && passes_chips(&demos[i], &xf))
+                .count();
+            if chip(ui, self.examples.workflow.is_none(), None, &format!("All ({wf_all_n})")).clicked() {
+                self.examples.workflow = None;
+                self.examples.topic = None;
+            }
+            match workflows {
+                Some(wfs) => {
+                    for wf in super::ribbon::Workflow::ALL {
+                        let n = (0..demos.len())
+                            .filter(|&i| {
+                                text_ok[i]
+                                    && phys_ok(i)
+                                    && comp_ok(i)
+                                    && passes_chips(&demos[i], &xf)
+                                    && wfs.get(i).is_some_and(|w| super::ribbon::Workflow::from_model(*w) == wf)
+                            })
+                            .count();
+                        if n == 0 && self.examples.workflow != Some(wf) {
+                            continue;
+                        }
+                        let r = chip(
+                            ui,
+                            self.examples.workflow == Some(wf),
+                            Some(wf.icon()),
+                            &format!("{} ({n})", wf.title()),
+                        )
+                        .on_hover_text(format!("{n} examples open in {} — {}", wf.title(), wf.description()));
+                        if r.clicked() {
+                            self.examples.workflow = Some(wf);
+                            self.examples.topic = None;
+                        }
+                    }
+                }
+                None => {
+                    let (done, total) = omp::demos::demo_physics_progress();
+                    ui.spinner();
+                    let msg = if done > 0 && total > 0 {
+                        format!("Sorting examples by workflow… ({done}/{total})")
+                    } else {
+                        "Sorting examples by workflow…".to_string()
+                    };
+                    ui.label(RichText::new(msg).weak());
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let sel_wf = if workflows.is_some() { self.examples.workflow } else { None };
+        let wf_ok = |i: usize| {
+            sel_wf.is_none_or(|wf| {
+                workflows.is_some_and(|w| w.get(i).is_some_and(|wk| super::ribbon::Workflow::from_model(*wk) == wf))
+            })
+        };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Dimension").weak()));
-            if chip(ui, xf.dim.is_none(), None, "All").clicked() {
+            let dim_all_n = demos
+                .iter()
+                .enumerate()
+                .filter(|(i, d)| {
+                    text_ok[*i] && wf_ok(*i) && phys_ok(*i) && comp_ok(*i) && xf.cx.is_none_or(|c| c == d.complexity)
+                })
+                .count();
+            if chip(ui, xf.dim.is_none(), None, &format!("All ({dim_all_n})")).clicked() {
                 xf.dim = None;
             }
             for dim in ["0D", "1D", "2D", "3D"] {
@@ -553,7 +628,12 @@ impl OmpApp {
                     .iter()
                     .enumerate()
                     .filter(|(i, d)| {
-                        phys_ok(*i) && comp_ok(*i) && d.has_dim(dim) && xf.cx.is_none_or(|c| c == d.complexity)
+                        text_ok[*i]
+                            && wf_ok(*i)
+                            && phys_ok(*i)
+                            && comp_ok(*i)
+                            && d.has_dim(dim)
+                            && xf.cx.is_none_or(|c| c == d.complexity)
                     })
                     .count();
                 if n == 0 && xf.dim != Some(dim) {
@@ -572,7 +652,14 @@ impl OmpApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Complexity").weak()));
-            if chip(ui, xf.cx.is_none(), None, "All").clicked() {
+            let cx_all_n = demos
+                .iter()
+                .enumerate()
+                .filter(|(i, d)| {
+                    text_ok[*i] && wf_ok(*i) && phys_ok(*i) && comp_ok(*i) && xf.dim.is_none_or(|x| d.has_dim(x))
+                })
+                .count();
+            if chip(ui, xf.cx.is_none(), None, &format!("All ({cx_all_n})")).clicked() {
                 xf.cx = None;
             }
             for cx in omp::demos::Complexity::ALL {
@@ -580,7 +667,12 @@ impl OmpApp {
                     .iter()
                     .enumerate()
                     .filter(|(i, d)| {
-                        phys_ok(*i) && comp_ok(*i) && d.complexity == cx && xf.dim.is_none_or(|x| d.has_dim(x))
+                        text_ok[*i]
+                            && wf_ok(*i)
+                            && phys_ok(*i)
+                            && comp_ok(*i)
+                            && d.complexity == cx
+                            && xf.dim.is_none_or(|x| d.has_dim(x))
                     })
                     .count();
                 if n == 0 && xf.cx != Some(cx) {
@@ -603,9 +695,30 @@ impl OmpApp {
         });
         ui.data_mut(|d| d.insert_temp(fid, xf));
         ui.add_space(4.0);
-        // tier 2: categories (problem types) of the examples that pass the other filters, alphabetically in a menu
-        // ("Applications", the real-world systems, first), paired with the nested Components filter menu
-        let pass_other = |i: usize, d: &omp::demos::Demo| phys_ok(i) && comp_ok(i) && passes_chips(d, &xf);
+        // tier 2: Physics dropdown (left of Category), Category dropdown, and nested Components dropdown
+        let phys_base_ok = |i: usize, d: &omp::demos::Demo| text_ok[i] && wf_ok(i) && comp_ok(i) && passes_chips(d, &xf);
+        let phys_total = demos.iter().enumerate().filter(|(i, d)| phys_base_ok(*i, d)).count();
+        let phys_counts: Vec<(Physics, usize)> = match phys {
+            Some(ph) => Physics::ALL
+                .into_iter()
+                .filter_map(|p| {
+                    let n = demos
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, d)| phys_base_ok(*i, d) && ph.get(*i).is_some_and(|v| v.contains(&p)))
+                        .count();
+                    (n > 0 || self.examples.physics == Some(p)).then_some((p, n))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut phys_changed = false;
+        let sel_phys_now = if phys.is_some() { self.examples.physics } else { None };
+        let phys_ok_now =
+            |i: usize| sel_phys_now.is_none_or(|p| phys.is_some_and(|v| v.get(i).is_some_and(|x| x.contains(&p))));
+        let pass_other = |i: usize, d: &omp::demos::Demo| {
+            text_ok[i] && wf_ok(i) && phys_ok_now(i) && comp_ok(i) && passes_chips(d, &xf)
+        };
         let mut topics: Vec<(&'static str, usize)> = vec![];
         for (i, d) in demos.iter().enumerate() {
             if !pass_other(i, d) {
@@ -622,7 +735,67 @@ impl OmpApp {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Category").weak()));
+            ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new("Filters").weak()));
+            // Physics dropdown (to the left of Category)
+            let cur_phys = match self.examples.physics {
+                Some(p) => {
+                    let n = phys_counts.iter().find(|x| x.0 == p).map_or(0, |x| x.1);
+                    format!("{} ({n})", p.short())
+                }
+                None => format!("All physics ({phys_total})"),
+            };
+            let phys_ic = self.examples.physics.map(icons::physics).unwrap_or(ic::FILTER);
+            let mut patoms = egui::Atoms::new(icons::atom_sized(phys_ic, 15.0));
+            patoms.push_right(RichText::new(cur_phys));
+            patoms.push_right(icons::atom_sized(ic::CHEVRON_DOWN, 12.0));
+            let pr = ui.menu_button(patoms, |ui| {
+                ui.set_min_width(220.0);
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    if ui.selectable_label(self.examples.physics.is_none(), format!("All ({phys_total})")).clicked() {
+                        self.examples.physics = None;
+                        self.examples.topic = None;
+                        phys_changed = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if phys.is_some() {
+                        for &(p, n) in &phys_counts {
+                            let label = (icons::atom_sized(icons::physics(p), 14.0), format!("{} ({n})", p.short()));
+                            if ui
+                                .selectable_label(self.examples.physics == Some(p), label)
+                                .on_hover_text(format!(
+                                    "{n} examples simulate {}; an example can belong to several physics",
+                                    p.name().to_lowercase()
+                                ))
+                                .clicked()
+                            {
+                                self.examples.physics = Some(p);
+                                self.examples.topic = None;
+                                phys_changed = true;
+                                ui.close();
+                            }
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Sorting examples by physics…").small().weak());
+                        });
+                    }
+                });
+            });
+            pr.response.on_hover_text("Filter the examples by simulated physics domain");
+            if self.examples.physics.is_some()
+                && ui
+                    .add(egui::Button::new(icons::atom_sized(ic::CLOSE, 13.0)).small())
+                    .on_hover_text("Show all physics")
+                    .clicked()
+            {
+                self.examples.physics = None;
+                self.examples.topic = None;
+                phys_changed = true;
+            }
+            ui.add_space(6.0);
+            // Category dropdown
             let total: usize = topics.iter().map(|t| t.1).sum();
             let current = match self.examples.topic {
                 Some(t) => format!("{t} ({})", topics.iter().find(|x| x.0 == t).map_or(0, |x| x.1)),
@@ -656,9 +829,22 @@ impl OmpApp {
             {
                 self.examples.topic = None;
             }
-            ui.add_space(10.0);
-            self.components_filter_menu(ui, comp_idx);
+            ui.add_space(6.0);
+            let comp_scope: Vec<bool> = (0..demos.len())
+                .map(|i| {
+                    let d = &demos[i];
+                    text_ok[i]
+                        && wf_ok(i)
+                        && phys_ok_now(i)
+                        && passes_chips(d, &xf)
+                        && self.examples.topic.is_none_or(|t| t == d.topic)
+                })
+                .collect();
+            self.components_filter_menu(ui, comp_idx, &comp_scope);
         });
+        if phys_changed {
+            ui.ctx().request_repaint();
+        }
         if comp_idx.is_none() && !self.examples.components.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -666,18 +852,10 @@ impl OmpApp {
             });
         }
         if searching {
-            ui.label(RichText::new("The search narrows the selected filters; it looks into name, category, id, description and physics.").small().weak());
+            ui.label(RichText::new("The search narrows the selected filters; it looks into name, category, id, description, workflow and physics.").small().weak());
         }
         ui.add_space(10.0);
         // the examples that pass the filters, grouped by topic in alphabetical order (as in the menu)
-        let f = self.examples.filter.trim().to_lowercase();
-        // model descriptions are read in the background together with the physics groups
-        let descs = omp::demos::demo_descriptions_ready();
-        let phys_names = |i: usize| -> String {
-            phys.and_then(|v| v.get(i))
-                .map(|v| v.iter().map(|p| p.name().to_lowercase()).collect::<Vec<_>>().join(" "))
-                .unwrap_or_default()
-        };
         let mut order: Vec<&'static str> = vec![];
         for d in &demos {
             if !order.contains(&d.topic) {
@@ -685,7 +863,10 @@ impl OmpApp {
             }
         }
         order.sort_by_key(|t| (*t != "Applications", t.to_lowercase()));
-        // recompute component match predicate in case the dropdown changed selection this frame
+        // recompute component & physics match predicates in case a dropdown changed selection this frame
+        let sel_phys_final = if phys.is_some() { self.examples.physics } else { None };
+        let phys_ok_final =
+            |i: usize| sel_phys_final.is_none_or(|p| phys.is_some_and(|v| v.get(i).is_some_and(|x| x.contains(&p))));
         let comp_active = comp_idx.is_some() && !self.examples.components.is_empty();
         let mut list: Vec<usize> = (0..demos.len())
             .filter(|i| {
@@ -696,16 +877,12 @@ impl OmpApp {
                         &self.examples.components,
                         self.examples.comp_match_all,
                     );
-                example_matches_with_components(
-                    d,
-                    &xf,
-                    phys_ok(*i),
-                    self.examples.topic,
-                    c_ok,
-                    &f,
-                    || phys_names(*i),
-                    descs.and_then(|v| v.get(*i)).map(|t| t.as_str()),
-                )
+                text_ok[*i]
+                    && wf_ok(*i)
+                    && phys_ok_final(*i)
+                    && c_ok
+                    && passes_chips(d, &xf)
+                    && self.examples.topic.is_none_or(|t| t == d.topic)
             })
             .collect();
         // by category, then from simple to advanced, then by name
@@ -720,20 +897,14 @@ impl OmpApp {
         detail_panel("ex_detail", ui.available_width()).show(ui, |ui| {
             let Some(d) = demos.get(self.examples.selected) else { return };
             let sel = self.examples.selected;
-            let (desc, nc, ncon): (std::borrow::Cow<'_, str>, usize, usize) =
+            let summary: Option<(std::borrow::Cow<'_, str>, usize, usize)> =
                 if let Some((raw_desc, nc, ncon)) = omp::demos::demo_summary_ready(sel) {
-                    (std::borrow::Cow::Borrowed(raw_desc), nc, ncon)
+                    Some((std::borrow::Cow::Borrowed(raw_desc), nc, ncon))
+                } else if let Some((desc, nc, ncon)) = self.examples.descriptions.get(&sel) {
+                    Some((std::borrow::Cow::Owned(desc.clone()), *nc, *ncon))
                 } else {
-                    let (desc, nc, ncon) = self
-                        .examples
-                        .descriptions
-                        .entry(sel)
-                        .or_insert_with(|| {
-                            let p = omp::demos::build_raw(sel).unwrap_or_else(d.build);
-                            (p.description, p.components.len(), p.connections.len())
-                        })
-                        .clone();
-                    (std::borrow::Cow::Owned(desc), nc, ncon)
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    None
                 };
             egui::ScrollArea::vertical().id_salt("ex_detail").auto_shrink([false, false]).show(ui, |ui| {
                 let wpx = ui.available_width();
@@ -771,12 +942,19 @@ impl OmpApp {
                     );
                     ui.add_space(4.0);
                 }
-                // description: markdown, links go to the documentation (picked up by the app each frame)
-                if let Some(link) = super::markdown::show(ui, ("ex_desc", sel), &desc) {
-                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), link));
+                if let Some((desc, nc, ncon)) = &summary {
+                    // description: markdown, links go to the documentation (picked up by the app each frame)
+                    if let Some(link) = super::markdown::show(ui, ("ex_desc", sel), desc) {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("omp_doc_nav"), link));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading example details…").small().weak());
+                    });
                 }
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("{nc} components · {ncon} connections")).small().weak());
                 ui.add_space(16.0);
             });
         });
@@ -824,7 +1002,12 @@ impl OmpApp {
 
     /// "Components" dropdown menu button in the Example Library filter bar, exposing the exact
     /// togglable hierarchy of the model builder's component library with tri-state checkboxes.
-    fn components_filter_menu(&mut self, ui: &mut egui::Ui, comp_idx: Option<&DemoComponentIndex>) {
+    fn components_filter_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        comp_idx: Option<&DemoComponentIndex>,
+        demo_mask: &[bool],
+    ) {
         let dark = ui.visuals().dark_mode;
         let accent = theme::accent(dark);
         let nsel = self.examples.components.len();
@@ -994,7 +1177,7 @@ impl OmpApp {
                             |ui, selected| {
                                 for (name, label, summary) in &std_entries {
                                     let key = stdcell_filter_key(name);
-                                    let count = comp_idx.map(|ci| ci.count_using(&key));
+                                    let count = comp_idx.map(|ci| ci.count_using_in(&key, demo_mask));
                                     let tip = format!("{label} ({name})\n{summary}");
                                     comp_tree_leaf(ui, selected, &key, icons::physics(Physics::Electric), label, count, &tip);
                                 }
@@ -1024,7 +1207,7 @@ impl OmpApp {
                             None,
                             RichText::new(dim.name()).color(col).strong(),
                             |ui, selected| {
-                                comp_tree_types(ui, dim.short(), &of_dim, force_open, selected, comp_idx);
+                                comp_tree_types(ui, dim.short(), &of_dim, force_open, selected, comp_idx, demo_mask);
                             },
                         );
                     }
@@ -1048,7 +1231,7 @@ impl OmpApp {
                             Some((icons::physics(ph), ic_col)),
                             RichText::new(ph.name()).strong(),
                             |ui, selected| {
-                                comp_tree_types(ui, &ph_name, &of_ph, force_open, selected, comp_idx);
+                                comp_tree_types(ui, &ph_name, &of_ph, force_open, selected, comp_idx, demo_mask);
                             },
                         );
                     }
@@ -1087,7 +1270,7 @@ impl OmpApp {
                                     RichText::new(g).strong(),
                                     |ui, selected| {
                                         for e in &sub {
-                                            let count = comp_idx.map(|ci| ci.count_using(e.def.kind));
+                                            let count = comp_idx.map(|ci| ci.count_using_in(e.def.kind, demo_mask));
                                             let tip = format!("{}\n{}", e.def.description, e.def.physics_ref());
                                             comp_tree_leaf(ui, selected, e.def.kind, icons::kind(e.def.kind), e.def.name, count, &tip);
                                         }
@@ -1143,9 +1326,31 @@ pub(super) fn library_header(
     hint: &str,
     filter: &mut String,
 ) {
+    library_header_with_badge(ui, title, None, sub, search_id, hint, filter);
+}
+
+/// Like [`library_header`], with an optional muted suffix displayed immediately to the right of
+/// the header title (e.g. `"(total 312)"`).
+pub(super) fn library_header_with_badge(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge: Option<&str>,
+    sub: &str,
+    search_id: egui::Id,
+    hint: &str,
+    filter: &mut String,
+) {
     let dark = ui.visuals().dark_mode;
     let text = |ui: &mut egui::Ui| {
-        ui.label(theme::semibold(title).size(26.0).color(theme::ink_primary(dark)));
+        if let Some(b) = badge {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(theme::semibold(title).size(26.0).color(theme::ink_primary(dark)));
+                ui.label(RichText::new(b).size(15.0).color(theme::ink_muted(dark)));
+            });
+        } else {
+            ui.label(theme::semibold(title).size(26.0).color(theme::ink_primary(dark)));
+        }
         ui.add(egui::Label::new(RichText::new(sub).color(theme::ink_muted(dark)).size(13.5)).wrap());
     };
     if ui.available_width() < 780.0 {
@@ -1358,7 +1563,7 @@ fn action_card(
     let tw = rect.right() - x0 - 12.0;
     let tcol = if primary { theme::tree_sel_fg(dark) } else { theme::ink_primary(dark) };
     let g1 = one_line(ui, title, theme::font_semibold(14.5), tcol, tw);
-    let g2 = one_line(ui, sub, FontId::proportional(12.0), theme::ink_muted(dark), tw);
+    let g2 = two_lines(ui, sub, FontId::proportional(12.0), theme::ink_muted(dark), tw);
     let h = g1.size().y + 3.0 + g2.size().y;
     let y0 = rect.center().y - h * 0.5;
     let h1 = g1.size().y;
@@ -1405,6 +1610,7 @@ fn example_matches(
 
 /// Full example filter predicate combining physics, dimension, complexity, category, component
 /// filter (`comp_ok`) and text search.
+#[cfg(test)]
 fn example_matches_with_components(
     d: &omp::demos::Demo,
     xf: &ExFilters,
@@ -1470,8 +1676,14 @@ impl DemoComponentIndex {
     }
 
     /// Number of demos using `kind`.
+    #[cfg(test)]
     pub(super) fn count_using(&self, kind: &str) -> usize {
         self.demos_using(kind).len()
+    }
+
+    /// Number of demos matching `mask` that use `kind`.
+    pub(super) fn count_using_in(&self, kind: &str, mask: &[bool]) -> usize {
+        self.demos_using(kind).iter().filter(|&&i| mask.get(i).copied().unwrap_or(false)).count()
     }
 
     /// Component kinds used by demo `demo_idx`.
@@ -1629,6 +1841,7 @@ fn comp_tree_types(
     force_open: bool,
     selected: &mut BTreeSet<String>,
     comp_idx: Option<&DemoComponentIndex>,
+    demo_mask: &[bool],
 ) {
     for ty in CompType::ALL {
         let sub: Vec<&CompEntry> = items.iter().filter(|e| e.ty == ty).copied().collect();
@@ -1647,7 +1860,7 @@ fn comp_tree_types(
             RichText::new(ty.name()).strong(),
             |ui, selected| {
                 for e in &sub {
-                    let count = comp_idx.map(|ci| ci.count_using(e.def.kind));
+                    let count = comp_idx.map(|ci| ci.count_using_in(e.def.kind, demo_mask));
                     let tip = format!("{}\n{}", e.def.description, e.def.physics_ref());
                     comp_tree_leaf(ui, selected, e.def.kind, icons::kind(e.def.kind), e.def.name, count, &tip);
                 }

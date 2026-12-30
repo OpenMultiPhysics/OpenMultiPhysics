@@ -27,6 +27,8 @@ pub enum RtUiAction {
     LaunchRequested,
     StopRequested { save: bool },
     SaveResults,
+    SwitchToTransient,
+    BackToModel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,7 +164,7 @@ impl Default for RealtimeView {
             paused: false,
             pending_pause: None,
             speed: 1.0,
-            recording: false,
+            recording: true,
             fast_profile: true,
             last_sent_mask: None,
             last_sent_watched: None,
@@ -218,11 +220,15 @@ impl RealtimeView {
         self.handle.is_some() || self.init.is_some()
     }
 
+    pub fn has_magnetic_overlay(&self) -> bool {
+        self.live_mag.is_some() || self.live_mag_3d.is_some()
+    }
+
     /// Whether a ribbon Live toggle is on, by the key passed to `apply_live_toggle`.
     pub fn option_on(&self, key: &str) -> bool {
         match key {
             "controls" => self.show_controls,
-            "gamepad" => self.gamepad_enabled,
+            "gamepad" => false,
             "driver" => self.veh_inputs.get(self.active_vehicle).is_some_and(|st| !st.manual),
             "plots" => self.show_plots,
             "chase" => self.view3d.follow,
@@ -251,7 +257,7 @@ impl RealtimeView {
         self.paused = false;
         self.pending_pause = None;
         self.speed = 1.0;
-        self.recording = false;
+        self.recording = true;
         self.fast_profile = true;
         self.last_sent_mask = None;
         self.last_sent_watched = None;
@@ -302,17 +308,23 @@ impl RealtimeView {
         self.send_cmd(RtCmd::SetPaused(self.paused));
     }
 
-    /// Resets the live simulation to `t = 0`, clears rolling plot history, and zeroes vehicle inputs.
+    /// Resets the live simulation to `t = 0`, clears rolling plot history, and resets vehicle and control inputs.
     pub fn trigger_reset(&mut self) {
         self.send_cmd(RtCmd::Reset);
         self.clear_history();
         for st in &mut self.veh_inputs {
+            st.drive_mode = 0;
             st.throttle = 0.0;
             st.steering = 0.0;
             st.braking = 0.0;
             st.kb_throttle = false;
             st.kb_brake = false;
             st.kb_steer = false;
+        }
+        let controls = self.init.as_ref().map(|i| i.controls.as_slice()).unwrap_or(&[]);
+        for (cst, c) in self.ctrl_inputs.iter_mut().zip(controls.iter()) {
+            cst.manual = false;
+            cst.value = c.initial;
         }
     }
 
@@ -812,6 +824,8 @@ impl RealtimeView {
                 send_vehicle_cmd(cmd_tx, v.index, st);
             }
         }
+        // Sync initial recording preference with the worker immediately.
+        self.send_cmd(RtCmd::SetRecording(self.recording));
         self.ctrl_inputs = init
             .controls
             .iter()
@@ -875,7 +889,8 @@ impl RealtimeView {
                 self.show_controls = !self.show_controls;
             }
             "gamepad" => {
-                self.gamepad_enabled = !self.gamepad_enabled;
+                // Gamepad input is not yet wired to a hardware backend; keep disabled.
+                self.gamepad_enabled = false;
             }
             "driver" => {
                 if let Some(init) = &self.init
@@ -918,7 +933,7 @@ impl RealtimeView {
     }
 
     /// Renders the real-time interactive workspace.
-    pub fn show(&mut self, ui: &mut egui::Ui, modal_open: bool) -> RtUiAction {
+    pub fn show(&mut self, ui: &mut egui::Ui, modal_open: bool, is_static: bool, model_empty: bool) -> RtUiAction {
         let mut action = RtUiAction::None;
 
         if let Some(opt) = ui.ctx().data_mut(|m| m.remove_temp::<String>(egui::Id::unique("omp_live_toggle"))) {
@@ -927,12 +942,14 @@ impl RealtimeView {
 
         if !self.is_running() && self.init.is_none() {
             let dark = ui.visuals().dark_mode;
+            let ctx = ui.ctx().clone();
+            self.stream_window(&ctx);
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(16)))
                 .show(ui, |ui| {
                     let avail = ui.available_size();
-                    let card_w = 460.0_f32.min(avail.x.max(260.0));
-                    let top_sp = ((avail.y - 260.0) * 0.42).max(24.0);
+                    let card_w = 480.0_f32.min(avail.x.max(260.0));
+                    let top_sp = ((avail.y - 300.0) * 0.40).max(24.0);
                     ui.add_space(top_sp);
                     ui.horizontal(|ui| {
                         let side_sp = ((ui.available_width() - card_w) * 0.5).max(0.0);
@@ -942,7 +959,27 @@ impl RealtimeView {
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 viewkit::card(ui, "", None, |ui| {
-                                    if viewkit::empty_state_cta(
+                                    if model_empty {
+                                        if viewkit::empty_state_cta(
+                                            ui,
+                                            ic::PLAY,
+                                            "Add components before launching Live",
+                                            "This model has no components yet. Return to the Model map to add physics components, then launch a live simulation.",
+                                            Some("Back to Model"),
+                                        ) {
+                                            action = RtUiAction::BackToModel;
+                                        }
+                                    } else if is_static {
+                                        if viewkit::empty_state_cta(
+                                            ui,
+                                            ic::PLAY,
+                                            "Live requires a Transient study",
+                                            "The active study is Static. Live interactive simulation steps forward in time; switch the study kind to Transient to launch.",
+                                            Some("Switch to Transient"),
+                                        ) {
+                                            action = RtUiAction::SwitchToTransient;
+                                        }
+                                    } else if viewkit::empty_state_cta(
                                         ui,
                                         ic::PLAY,
                                         "Live interactive simulation",
@@ -951,6 +988,24 @@ impl RealtimeView {
                                     ) {
                                         action = RtUiAction::LaunchRequested;
                                     }
+                                    ui.add_space(theme::SP_SM);
+                                    ui.horizontal(|ui| {
+                                        let stream_btn = egui::Button::selectable(
+                                            self.stream_open || self.tap.is_some(),
+                                            (
+                                                icons::atom_sized(ic::LINK, 14.0),
+                                                RichText::new("Stream… (HIL)").size(theme::body_size() - 0.5),
+                                            ),
+                                        )
+                                        .corner_radius(theme::r_sm());
+                                        if ui
+                                            .add(stream_btn)
+                                            .on_hover_text("Configure WebSocket, MQTT, or UDP telemetry and external HIL inputs before launching")
+                                            .clicked()
+                                        {
+                                            self.stream_open = !self.stream_open;
+                                        }
+                                    });
                                     if let Some(err) = &self.error {
                                         ui.add_space(theme::SP_MD);
                                         viewkit::status_banner(
@@ -1250,6 +1305,7 @@ impl RealtimeView {
         };
 
         let mut toggle_pause_clicked = false;
+        let mut toggle_rec_clicked = false;
         let mut set_speed_cmd: Option<f64> = None;
         let mut set_fast_cmd: Option<bool> = None;
 
@@ -1257,6 +1313,8 @@ impl RealtimeView {
         ui.spacing_mut().item_spacing.x = 6.0;
 
         let wide = ui.available_width() >= 860.0;
+        let rec_on = self.recording;
+        let last_frame_count = self.last_result.as_ref().map(|r| r.sample_count()).unwrap_or(0);
         let draw_left = |ui: &mut egui::Ui,
                          speed: &mut f64,
                          fast_profile: &mut bool,
@@ -1265,7 +1323,8 @@ impl RealtimeView {
                          has_last_result: bool,
                          action: &mut RtUiAction,
                          set_speed_cmd: &mut Option<f64>,
-                         set_fast_cmd: &mut Option<bool>| {
+                         set_fast_cmd: &mut Option<bool>,
+                         toggle_rec_clicked: &mut bool| {
             if running {
                 ui.label(RichText::new("Pace").size(theme::FONT_MIN).color(theme::ink_muted(dark)));
                 for sp in speed_presets {
@@ -1314,8 +1373,33 @@ impl RealtimeView {
 
                 ui.separator();
 
+                let rec_col = if rec_on { theme::error(dark) } else { theme::ink_muted(dark) };
+                let rec_lbl = if rec_on { "● REC" } else { "○ Rec off" };
+                let rec_btn = egui::Button::selectable(
+                    rec_on,
+                    RichText::new(rec_lbl).monospace().size(theme::FONT_MIN).color(rec_col),
+                )
+                .corner_radius(theme::r_sm())
+                .min_size(Vec2::new(0.0, ctl_h));
+                if ui
+                    .add(rec_btn)
+                    .on_hover_text(if rec_on {
+                        "Recording live channels and frames for Results (click to stop recording)"
+                    } else {
+                        "Recording is off — Stop will not buffer results unless you choose 'Stop & save results' (click to record)"
+                    })
+                    .clicked()
+                {
+                    *toggle_rec_clicked = true;
+                }
+
                 let err_bg = theme::solid_error_bg(dark);
                 let err_ink = theme::on_solid(err_bg);
+                let stop_tip = if rec_on {
+                    "Stop real-time simulation (recorded results stay available to save afterward)"
+                } else {
+                    "Stop real-time simulation (recording is off; use 'Stop & save results' to keep the final snapshot)"
+                };
                 if ui
                     .add(
                         egui::Button::new((
@@ -1326,13 +1410,15 @@ impl RealtimeView {
                         .corner_radius(theme::r_sm())
                         .min_size(Vec2::new(0.0, ctl_h)),
                     )
-                    .on_hover_text("Stop real-time simulation (results can still be saved afterward)")
+                    .on_hover_text(stop_tip)
                     .clicked()
                 {
                     *action = RtUiAction::StopRequested { save: false };
                 }
 
-                let save_tip = if has_3d {
+                let save_tip = if !rec_on {
+                    "Stop and save a single-frame final snapshot (enable REC to capture full time history)"
+                } else if has_3d {
                     "Stop and transfer recorded time series and 3D animation frames into Results"
                 } else {
                     "Stop and transfer recorded time-series channels into Results"
@@ -1371,19 +1457,26 @@ impl RealtimeView {
                 {
                     *action = RtUiAction::LaunchRequested;
                 }
-                let save_tip = if has_3d {
+                let save_tip = if last_frame_count <= 1 {
+                    "Warning: only 1 snapshot was captured (recording was off or stopped immediately). Time-history plots will show a single point."
+                } else if has_3d {
                     "Transfer the stopped live recording (time series and 3D frames) into Results"
                 } else {
                     "Transfer the stopped live recording (time-series channels) into Results"
                 };
-                let ok_bg = theme::solid_success_bg(dark);
+                let save_lbl = if last_frame_count <= 1 { "Save snapshot (1 frame)" } else { "Save results" };
+                let ok_bg = if last_frame_count <= 1 {
+                    theme::warn(dark)
+                } else {
+                    theme::solid_success_bg(dark)
+                };
                 let ok_ink = theme::on_solid(ok_bg);
                 if has_last_result
                     && ui
                         .add(
                             egui::Button::new((
                                 icons::atom_colored(ic::SAVE, 14.0, ok_ink),
-                                theme::semibold("Save results").size(theme::body_size() - 0.5).color(ok_ink),
+                                theme::semibold(save_lbl).size(theme::body_size() - 0.5).color(ok_ink),
                             ))
                             .fill(ok_bg)
                             .corner_radius(theme::r_sm())
@@ -1518,6 +1611,7 @@ impl RealtimeView {
                     &mut action,
                     &mut set_speed_cmd,
                     &mut set_fast_cmd,
+                    &mut toggle_rec_clicked,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     draw_telemetry(
@@ -1544,6 +1638,7 @@ impl RealtimeView {
                     &mut action,
                     &mut set_speed_cmd,
                     &mut set_fast_cmd,
+                    &mut toggle_rec_clicked,
                 );
                 ui.separator();
                 draw_telemetry(
@@ -1559,6 +1654,9 @@ impl RealtimeView {
             });
         }
 
+        if toggle_rec_clicked {
+            self.toggle_recording();
+        }
         if let Some(sp) = set_speed_cmd {
             self.send_cmd(RtCmd::SetSpeed(sp));
         }
@@ -2002,7 +2100,15 @@ impl RealtimeView {
                                                 f64::INFINITY,
                                                 step,
                                             ) {
-                                                cst.value = cst.value.clamp(cst.min, cst.max);
+                                                let clamped = cst.value.clamp(cst.min, cst.max);
+                                                if (clamped - cst.value).abs() > 0.0 {
+                                                    cst.value = clamped;
+                                                    send_rt(RtCmd::SetControl {
+                                                        id: c.id,
+                                                        manual: cst.manual,
+                                                        value: cst.value,
+                                                    });
+                                                }
                                             }
                                         }
                                     }
@@ -2019,9 +2125,11 @@ impl RealtimeView {
                         viewkit::card(ui, "", None, |ui| {
                             if has_3d {
                                 egui::Grid::new("rt_display_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                                    if ui.checkbox(show_sensors, "Sensors").changed()
-                                        && (live_mag.is_some() || live_mag_3d.is_some())
-                                    {
+                                    let has_mag = live_mag.is_some() || live_mag_3d.is_some();
+                                    let mag_resp = ui
+                                        .add_enabled(has_mag, egui::Checkbox::new(show_sensors, "Magnetic field"))
+                                        .on_disabled_hover_text("Available when the live model includes magnetic field data");
+                                    if has_mag && mag_resp.changed() {
                                         mag3d_overlay.enabled = *show_sensors;
                                     }
                                     ui.checkbox(show_forces, "Contact forces");
@@ -2652,11 +2760,8 @@ impl RealtimeView {
             }
         }
 
-        // Floating HUD pills for active Live ribbon toggles (gamepad, driver model, chase, sensors, forces)
+        // Floating HUD pills for active Live ribbon toggles (driver model, chase, magnetic field, forces)
         let mut mode_pills: Vec<(String, Color32)> = Vec::new();
-        if self.gamepad_enabled {
-            mode_pills.push(("Gamepad".into(), theme::accent(dark)));
-        }
         if !frame.vehicles.is_empty() {
             let vi = self.active_vehicle.min(frame.vehicles.len() - 1);
             if self.veh_inputs.get(vi).is_some_and(|s| !s.manual) {
@@ -2666,8 +2771,8 @@ impl RealtimeView {
         if self.view3d.follow {
             mode_pills.push(("Chase camera".into(), theme::accent(dark)));
         }
-        if self.show_sensors {
-            mode_pills.push(("Sensors".into(), theme::accent(dark)));
+        if self.show_sensors && (self.live_mag.is_some() || self.live_mag_3d.is_some()) {
+            mode_pills.push(("Magnetic field".into(), theme::accent(dark)));
         }
         if self.show_forces {
             let n_c = frame.snap.contacts.len();

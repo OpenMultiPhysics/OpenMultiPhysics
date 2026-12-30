@@ -11,6 +11,7 @@
 //! (one plot per unit, the shown frame marked); static studies list them in a value table instead.
 
 use super::icons;
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, Cam, Hover, QSel, Qty, StatRow, Trace, UnitSel, arrow, fmt_unit, fmt2, mix, tip};
 use eframe::egui::{
@@ -524,10 +525,20 @@ impl VehicleView {
         let v = r.vehicles[self.veh].clone();
         let Some(c) = self.cache.take() else { return };
         let single = r.kind != StudyKind::Transient || n_samples <= 2;
-        let show_fc = self.friction_circle && c.has_friction_circle;
-        let show_bottom = self.panel || show_fc;
         let dark = ui.visuals().dark_mode;
         let ctx_ui = ui.ctx().clone();
+        let st_veh = viewer_layout::load(&ctx_ui, "vehicle");
+        let vis_plan = st_veh.is_panel_visible("plan", true);
+        let vis_tel = st_veh.is_panel_visible("telemetry", true);
+        let vis_fc = if st_veh.solo.is_some() || st_veh.visibility.contains_key("friction") {
+            st_veh.is_panel_visible("friction", true)
+        } else {
+            self.friction_circle
+        };
+        self.panel = vis_tel;
+        self.friction_circle = vis_fc;
+        let show_fc = vis_fc && c.has_friction_circle;
+        let show_bottom = vis_tel || show_fc;
         let val = |n: &str| c.val(r, n, k);
 
         // Precompute KPI tile strings and units so borrows outlive kpi_strip
@@ -622,9 +633,17 @@ impl VehicleView {
                             viewkit::toggle_chip(ui, &mut this.loads, "Loads", "Vertical tire loads");
                             viewkit::toggle_chip(ui, &mut this.forces, "Forces", "Tire forces at the contact patches");
                         }
+                        let prev_panel = this.panel;
                         viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Plots of the checked quantities next to the plan view");
+                        if this.panel != prev_panel {
+                            viewer_layout::set_visible(&ctx_ui, "vehicle", "telemetry", this.panel);
+                        }
                         if c.has_friction_circle {
+                            let prev_fc = this.friction_circle;
                             viewkit::toggle_chip(ui, &mut this.friction_circle, "Friction circle", "Lateral vs longitudinal tire force envelope (Fx vs Fy) next to the plan view");
+                            if this.friction_circle != prev_fc {
+                                viewer_layout::set_visible(&ctx_ui, "vehicle", "friction", this.friction_circle);
+                            }
                         }
                         if r.vehicles.len() > 1 {
                             egui::ComboBox::from_id_salt("veh_hdr_sel")
@@ -925,147 +944,6 @@ impl VehicleView {
             });
         };
 
-        let draw_right_charts = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, total_h: f32| {
-            ui.vertical(|ui| {
-                ui.set_width(card_w);
-                ui.set_max_width(card_w);
-                let many = r.vehicles.len() > 1;
-                let sel_wheel_prefix = match this.sel {
-                    Some(Node::Wheel(wi)) => v.wheels.get(wi).map(|w| format!("{} ", w.label)),
-                    _ => None,
-                };
-                let sel_ci = this.sel.map(|n| node_ci(this.veh, n));
-                let sel_name: Option<String> = this.sel.map(|n| match n {
-                    Node::Sub(s) => SUBSYSTEMS[s].to_string(),
-                    Node::Wheel(wi) => v.wheels.get(wi).map(|w| w.label.clone()).unwrap_or_default(),
-                    Node::Terrain => "Terrain".to_string(),
-                    Node::Perf => "Performance".to_string(),
-                });
-                let each = this.qs.each;
-                let mut items: Vec<(usize, String)> = vec![];
-                let mut colors: Vec<Color32> = vec![];
-                for (ci, ch) in this.qs.plotted(sel_ci) {
-                    let vi = ci / 1000;
-                    if vi < r.vehicles.len() && !items.iter().any(|(ev, ec)| *ev == vi && *ec == ch) {
-                        colors.push(this.qs.color(ci, &ch, dark));
-                        items.push((vi, ch));
-                    }
-                }
-                let data = |vi: usize, n: &str| {
-                    if vi == this.veh {
-                        c.idx.get(n).copied()
-                    } else {
-                        r.channels.iter().position(|ch| ch.comp == r.vehicles[vi].name && ch.name == n)
-                    }
-                };
-                let label = |vi: usize, n: &str| {
-                    let is_sel_w = vi == this.veh && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p));
-                    let base = if many { format!("{}: {n}", r.vehicles[vi].name) } else { n.to_string() };
-                    if is_sel_w { format!("{base} (selected)") } else { base }
-                };
-
-                let (tr_h, fc_h) = if this.panel && show_fc {
-                    let h1 = ((total_h - 10.0) * 0.52 - 38.0).max(165.0);
-                    let h2 = ((total_h - 10.0) * 0.48 - 38.0).max(165.0);
-                    (h1, h2)
-                } else {
-                    ((total_h - 38.0).max(220.0), (total_h - 38.0).max(220.0))
-                };
-
-                if this.panel {
-                    let title = if single { "Vehicle state values" } else { "Wheel loads and telemetry" };
-                    let (sel, veh) = (this.sel, this.veh);
-                    viewkit::chart_card_with(ui, title, None, &mut this.qs, |ui, qs| qs.plot_controls(ui, sel_name.as_deref()), |ui, qs| {
-                        if items.is_empty() {
-                            super::mech_view::no_quantities_state(ui, qs, || {
-                                let chassis = SUBSYSTEMS.iter().position(|s| *s == "Chassis").map(Node::Sub);
-                                sel.into_iter()
-                                    .chain(chassis)
-                                    .chain((0..v.wheels.len()).map(Node::Wheel))
-                                    .map(|n| (node_ci(veh, n), node_qsel_qtys(r, &v, &c, n)))
-                                    .collect()
-                            });
-                        } else if single {
-                            let rows: Vec<StatRow> = items
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(j, (vi, n))| {
-                                    data(*vi, n).map(|i| StatRow {
-                                        label: label(*vi, n),
-                                        unit: r.channels[i].unit.clone(),
-                                        vals: r.channel_cow(i).into_owned(),
-                                        color: colors[j],
-                                    })
-                                })
-                                .collect();
-                            let cols: &[&str] =
-                                if r.kind == StudyKind::Static { &["Initial", "Equilibrium"] } else { &["value"] };
-                            viewkit::static_panel(ui, "veh_static", cols, &rows, tr_h);
-                        } else {
-                            let time = r.time_cow();
-                            let traces: Vec<Trace> = items
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(j, (vi, n))| {
-                                    data(*vi, n).map(|i| {
-                                        let base_col = colors[j];
-                                        let col = if sel_wheel_prefix.is_some()
-                                            && !(*vi == this.veh
-                                                && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p)))
-                                        {
-                                            base_col.gamma_multiply(0.55)
-                                        } else {
-                                            base_col
-                                        };
-                                        let vals = r.channel_cow(i);
-                                        Trace {
-                                            label: label(*vi, n),
-                                            unit: r.channels[i].unit.clone(),
-                                            pts: time.iter().zip(vals.iter()).map(|(t, y)| [*t, *y]).collect(),
-                                            color: col,
-                                        }
-                                    })
-                                })
-                                .collect();
-                            viewkit::trace_plots_by(ui, "veh_trace", &traces, ("time", "s"), time.get(k).copied(), tr_h, each);
-                        }
-                    });
-                }
-
-                if show_fc {
-                    if this.panel {
-                        ui.add_space(10.0);
-                    }
-                    let title = "Tire friction circle";
-                    let menu = |ui: &mut egui::Ui| {
-                        viewkit::chart_menu(ui, title, ("lateral Fy", &u_f_fc.shown), || {
-                            v.wheels
-                                .iter()
-                                .filter_map(|wh| {
-                                    let (ix, iy) = (
-                                        c.idx.get(&format!("{} tire force Fx", wh.label))?,
-                                        c.idx.get(&format!("{} tire force Fy", wh.label))?,
-                                    );
-                                    let (fx, fy) = (r.channel_cow(*ix), r.channel_cow(*iy));
-                                    Some(viewkit::ChartSeries {
-                                        name: format!("{} longitudinal Fx", wh.label),
-                                        unit: u_f_fc.shown.clone(),
-                                        pts: std::sync::Arc::new(
-                                            fx.iter().zip(fy.iter()).map(|(x, y)| [u_f_fc.v(*y), u_f_fc.v(*x)]).collect(),
-                                        ),
-                                    })
-                                })
-                                .collect()
-                        });
-                    };
-                    viewkit::chart_card(ui, title, Some(&u_f_fc.shown), menu, |ui| {
-                        let inner_w = ui.available_width().max(180.0);
-                        draw_friction_circle(ui, case, this.veh, inner_w, fc_h, r, &c, &v, this.sel, k, dark);
-                    });
-                }
-            });
-        };
-
         egui::Frame::new()
             .fill(theme::page_fill(dark))
             .inner_margin(egui::Margin::same(12))
@@ -1082,26 +960,172 @@ impl VehicleView {
                         viewkit::kpi_strip(ui, &kpis);
                         ui.add_space(4.0);
 
-                        let gap = 10.0;
-                        let wide = avail_w >= 780.0;
-                        let body_h = (avail_h - 90.0).clamp(400.0, 640.0);
+                        let base_body_h = (avail_h - 90.0).clamp(400.0, 640.0);
+                        let body_h = viewer_layout::scaled_height(&ctx_ui, "vehicle", "main", base_body_h, 220.0, 960.0);
+                        let mut qsel_loc = std::mem::take(&mut self.qs);
+                        let veh_sel = self.sel;
+                        let veh_idx = self.veh;
+                        let veh_panel = self.panel;
 
-                        if !show_bottom {
-                            draw_plan_card(self, ui, avail_w, body_h);
-                        } else if wide {
-                            let w_left = ((avail_w - gap) * 0.54).floor();
-                            let w_right = (avail_w - gap - w_left).max(260.0);
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                draw_plan_card(self, ui, w_left, body_h);
-                                draw_right_charts(self, ui, w_right, body_h + 44.0);
+                        let draw_right_split = |ui: &mut egui::Ui, card_w: f32, total_h: f32, qsel: &mut QSel| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.set_max_width(card_w);
+                                let many = r.vehicles.len() > 1;
+                                let sel_wheel_prefix = match veh_sel {
+                                    Some(Node::Wheel(wi)) => v.wheels.get(wi).map(|w| format!("{} ", w.label)),
+                                    _ => None,
+                                };
+                                let sel_ci = veh_sel.map(|n| node_ci(veh_idx, n));
+                                let sel_name: Option<String> = veh_sel.map(|n| match n {
+                                    Node::Sub(s) => SUBSYSTEMS[s].to_string(),
+                                    Node::Wheel(wi) => v.wheels.get(wi).map(|w| w.label.clone()).unwrap_or_default(),
+                                    Node::Terrain => "Terrain".to_string(),
+                                    Node::Perf => "Performance".to_string(),
+                                });
+                                let each = qsel.each;
+                                let mut items: Vec<(usize, String)> = vec![];
+                                let mut colors: Vec<Color32> = vec![];
+                                for (ci, ch) in qsel.plotted(sel_ci) {
+                                    let vi = ci / 1000;
+                                    if vi < r.vehicles.len() && !items.iter().any(|(ev, ec)| *ev == vi && *ec == ch) {
+                                        colors.push(qsel.color(ci, &ch, dark));
+                                        items.push((vi, ch));
+                                    }
+                                }
+                                let data = |vi: usize, n: &str| {
+                                    if vi == veh_idx {
+                                        c.idx.get(n).copied()
+                                    } else {
+                                        r.channels.iter().position(|ch| ch.comp == r.vehicles[vi].name && ch.name == n)
+                                    }
+                                };
+                                let label = |vi: usize, n: &str| {
+                                    let is_sel_w = vi == veh_idx && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p));
+                                    let base = if many { format!("{}: {n}", r.vehicles[vi].name) } else { n.to_string() };
+                                    if is_sel_w { format!("{base} (selected)") } else { base }
+                                };
+                                let (tr_h, fc_h) = if veh_panel && show_fc {
+                                    let h1 = ((total_h - 10.0) * 0.52 - 38.0).max(165.0);
+                                    let h2 = ((total_h - 10.0) * 0.48 - 38.0).max(165.0);
+                                    (h1, h2)
+                                } else {
+                                    ((total_h - 38.0).max(220.0), (total_h - 38.0).max(220.0))
+                                };
+                                if veh_panel {
+                                    let title = if single { "Vehicle state values" } else { "Wheel loads and telemetry" };
+                                    viewkit::chart_card_with(ui, title, None, qsel, |ui, qs| qs.plot_controls(ui, sel_name.as_deref()), |ui, qs| {
+                                        if items.is_empty() {
+                                            super::mech_view::no_quantities_state(ui, qs, || {
+                                                let chassis = SUBSYSTEMS.iter().position(|s| *s == "Chassis").map(Node::Sub);
+                                                veh_sel.into_iter()
+                                                    .chain(chassis)
+                                                    .chain((0..v.wheels.len()).map(Node::Wheel))
+                                                    .map(|n| (node_ci(veh_idx, n), node_qsel_qtys(r, &v, &c, n)))
+                                                    .collect()
+                                            });
+                                        } else if single {
+                                            let rows: Vec<StatRow> = items
+                                                .iter()
+                                                .enumerate()
+                                                .filter_map(|(j, (vi, n))| {
+                                                    data(*vi, n).map(|i| StatRow {
+                                                        label: label(*vi, n),
+                                                        unit: r.channels[i].unit.clone(),
+                                                        vals: r.channel_cow(i).into_owned(),
+                                                        color: colors[j],
+                                                    })
+                                                })
+                                                .collect();
+                                            let cols: &[&str] =
+                                                if r.kind == StudyKind::Static { &["Initial", "Equilibrium"] } else { &["value"] };
+                                            viewkit::static_panel(ui, "veh_static", cols, &rows, tr_h);
+                                        } else {
+                                            let time = r.time_cow();
+                                            let traces: Vec<Trace> = items
+                                                .iter()
+                                                .enumerate()
+                                                .filter_map(|(j, (vi, n))| {
+                                                    data(*vi, n).map(|i| {
+                                                        let base_col = colors[j];
+                                                        let col = if sel_wheel_prefix.is_some()
+                                                            && !(*vi == veh_idx
+                                                                && sel_wheel_prefix.as_ref().is_some_and(|p| n.starts_with(p)))
+                                                        {
+                                                            base_col.gamma_multiply(0.55)
+                                                        } else {
+                                                            base_col
+                                                        };
+                                                        let vals = r.channel_cow(i);
+                                                        Trace {
+                                                            label: label(*vi, n),
+                                                            unit: r.channels[i].unit.clone(),
+                                                            pts: time.iter().zip(vals.iter()).map(|(t, y)| [*t, *y]).collect(),
+                                                            color: col,
+                                                        }
+                                                    })
+                                                })
+                                                .collect();
+                                            viewkit::trace_plots_by(ui, "veh_trace", &traces, ("time", "s"), time.get(k).copied(), tr_h, each);
+                                        }
+                                    });
+                                }
+                                if show_fc {
+                                    if veh_panel {
+                                        ui.add_space(10.0);
+                                    }
+                                    let title = "Tire friction circle";
+                                    let menu = |ui: &mut egui::Ui| {
+                                        viewkit::chart_menu(ui, title, ("lateral Fy", &u_f_fc.shown), || {
+                                            v.wheels
+                                                .iter()
+                                                .filter_map(|wh| {
+                                                    let (ix, iy) = (
+                                                        c.idx.get(&format!("{} tire force Fx", wh.label))?,
+                                                        c.idx.get(&format!("{} tire force Fy", wh.label))?,
+                                                    );
+                                                    let (fx, fy) = (r.channel_cow(*ix), r.channel_cow(*iy));
+                                                    Some(viewkit::ChartSeries {
+                                                        name: format!("{} longitudinal Fx", wh.label),
+                                                        unit: u_f_fc.shown.clone(),
+                                                        pts: std::sync::Arc::new(
+                                                            fx.iter().zip(fy.iter()).map(|(x, y)| [u_f_fc.v(*y), u_f_fc.v(*x)]).collect(),
+                                                        ),
+                                                    })
+                                                })
+                                                .collect()
+                                        });
+                                    };
+                                    viewkit::chart_card(ui, title, Some(&u_f_fc.shown), menu, |ui| {
+                                        let inner_w = ui.available_width().max(180.0);
+                                        draw_friction_circle(ui, case, veh_idx, inner_w, fc_h, r, &c, &v, veh_sel, k, dark);
+                                    });
+                                }
                             });
-                        } else {
-                            draw_plan_card(self, ui, avail_w, 340.0);
-                            ui.add_space(gap);
-                            let stack_h = if self.panel && show_fc { 460.0 } else { 260.0 };
-                            draw_right_charts(self, ui, avail_w, stack_h);
+                        };
+
+                        viewer_layout::split_horizontal(
+                            ui,
+                            "vehicle",
+                            "main",
+                            avail_w,
+                            780.0,
+                            0.54,
+                            280.0,
+                            260.0,
+                            vis_plan,
+                            show_bottom,
+                            |ui, w| {
+                                draw_plan_card(self, ui, w, body_h);
+                            },
+                            |ui, w| {
+                                draw_right_split(ui, w, body_h + 44.0, &mut qsel_loc);
+                            },
+                        );
+                        if vis_plan || show_bottom {
+                            viewer_layout::resize_height_handle(ui, "vehicle", "main", body_h, base_body_h, 220.0, 960.0);
                         }
+                        self.qs = qsel_loc;
                     });
             });
 

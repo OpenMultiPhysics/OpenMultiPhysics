@@ -12,6 +12,7 @@
 //! those at azimuth `az_deg + π` (the same cell of an axisymmetric result).
 
 use super::icons;
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, Hover, KpiItem, UnitSel, fmt2};
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -705,9 +706,13 @@ impl NozzleView {
                 viewkit::in_3d_row(ui, &[("Nozzle flow", "nozzle")]);
                 ui.add_space(6.0);
                 self.render_kpi_strip(ui, r, Some((&f, fi, &lay)), &comp_name, fr_t);
-                if self.show_profiles {
+                let vis_prof = viewer_layout::is_visible(ui.ctx(), "nozzle", "profiles", true);
+                if self.show_profiles && vis_prof {
                     ui.add_space(10.0);
                     self.profiles_grid(ui, r, Some((&f, fi, &lay)), &comp_name);
+                } else if !vis_prof {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Nozzle profiles are hidden — use Layout ▾ to restore.").small().weak());
                 }
             });
         });
@@ -727,7 +732,12 @@ impl NozzleView {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.render_kpi_strip(ui, r, None, &comp, t);
-                        self.profiles_grid(ui, r, None, &comp);
+                        if viewer_layout::is_visible(ui.ctx(), "nozzle", "profiles", true) {
+                            self.profiles_grid(ui, r, None, &comp);
+                        } else {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Nozzle profiles are hidden — use Layout ▾ to restore.").small().weak());
+                        }
                     });
             });
     }
@@ -922,11 +932,13 @@ impl NozzleView {
         }
         let shown_t = fv.filter(|_| using_live).map(|(f, fi, _)| f.frames[fi].t);
         let shock = self.shock_x(r, fv.map(|(f, _, _)| f), comp, shown_t);
+        let ctx = ui.ctx().clone();
         let avail = ui.available_width().max(220.0);
         let gap = 10.0;
-        let cols = if avail >= 740.0 { groups.len().min(2) } else { 1 };
+        let cols = viewer_layout::grid_columns(&ctx, "nozzle", groups.len(), avail, 740.0);
         let col_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(200.0);
-        let ph = if fv.is_some() { 195.0 } else { 240.0 };
+        let base_ph = if fv.is_some() { 195.0 } else { 240.0 };
+        let ph = viewer_layout::scaled_height(&ctx, "nozzle", "profiles", base_ph, 120.0, 600.0);
         let link = egui::Id::unique(("noz_axial_link", comp));
         let mut card_idx = 0usize;
         for row in groups.chunks(cols) {
@@ -1070,6 +1082,7 @@ impl NozzleView {
             });
             ui.add_space(gap);
         }
+        viewer_layout::resize_height_handle(ui, "nozzle", "profiles", ph, base_ph, 120.0, 600.0);
     }
 
     /// The nozzle for the 3D Animation at the time of `snap`: translucent wall (colored by the wall pressure), the

@@ -3,9 +3,10 @@
 //! the geometry (cut planes, boundary surfaces, slices, harmonic animation) are drawn in the
 //! Results 3D scene, see `fields3d.rs`.
 
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, Hover, KpiItem, UnitSel, fmt2};
-use eframe::egui::{self, RichText, Vec2};
+use eframe::egui::{self, RichText};
 use egui_plot::{Bar, BarChart, LineStyle};
 use omp::colormap::Colormap;
 use omp::model::StudyKind;
@@ -474,24 +475,30 @@ impl FieldView {
                 }
                 ui.add_space(4.0);
 
-                let gap = 10.0_f32;
+                let ctx = ui.ctx().clone();
+                let vis_prof = viewer_layout::is_visible(&ctx, "fields", "profile", true);
+                let vis_sum = viewer_layout::is_visible(&ctx, "fields", "summary", true);
                 let avail_w = ui.available_width();
-                let bot_cols = if avail_w >= 760.0 { 2 } else { 1 };
-                let bot_col_w = if bot_cols == 2 { ((avail_w - gap) * 0.5).floor().max(320.0) } else { avail_w };
-                let chart_h = 260.0_f32;
+                let chart_h = viewer_layout::scaled_height(&ctx, "fields", "main", 260.0, 140.0, 680.0);
                 // the charts borrow the values while the cards borrow the view mutably
                 let d = self.data.take().unwrap();
                 let (verts, sv, used, stat_n, dkey) = (&d.verts, &d.sv, &d.used, d.n, d.key);
+                let slices_for_snap = self.slices_for.clone();
+                let mut profile_axis_loc = self.profile_axis;
+                let mut profile_cache_loc = self.profile_cache.take();
+                let freq_sweep_ref = &self.freq_sweep_cache;
+                let cur_freq_idx = self.freq;
+                let mut hist_cache_loc = self.hist_cache.take();
 
-                let render_profile_card = |this: &mut Self, ui: &mut egui::Ui| {
-                    let cur_prof_ax = if is_3d { this.profile_axis.min(2) } else { this.profile_axis.min(1) };
+                let render_profile_card = |profile_axis: &mut usize, profile_cache: &mut Option<(u64, Vec<[f64; 2]>)>, ui: &mut egui::Ui| {
+                    let cur_prof_ax = if is_3d { (*profile_axis).min(2) } else { (*profile_axis).min(1) };
                     let mut next_prof_ax = cur_prof_ax;
-                    let slices_for = this.slices_for.as_str();
+                    let slices_for = slices_for_snap.as_str();
                     let pkey = dkey ^ (cur_prof_ax as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                    if this.profile_cache.as_ref().is_none_or(|c| c.0 != pkey) {
-                        this.profile_cache = Some((pkey, build_axis_profile(verts, sv, used, cur_prof_ax, 96)));
+                    if profile_cache.as_ref().is_none_or(|c| c.0 != pkey) {
+                        *profile_cache = Some((pkey, build_axis_profile(verts, sv, used, cur_prof_ax, 96)));
                     }
-                    let prof_pts = this.profile_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                    let prof_pts = profile_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
                     let ax_name = AXES[cur_prof_ax];
                     let title = format!("Cross-section profile along {ax_name}");
                     let unit_badge = (!unit_short.is_empty()).then_some(unit_short);
@@ -535,16 +542,16 @@ impl FieldView {
                             );
                         },
                     );
-                    this.profile_axis = next_prof_ax;
+                    *profile_axis = next_prof_ax;
                 };
 
-                let render_sweep_card = |this: &mut Self, ui: &mut egui::Ui| {
+                let render_sweep_card = |hist_cache: &mut Option<(u64, Vec<egui_plot::Bar>)>, ui: &mut egui::Ui| {
                     let unit_badge = (!unit_short.is_empty()).then_some(unit_short);
                     if f.freqs.len() > 1
-                        && let Some(sw) = &this.freq_sweep_cache
+                        && let Some(sw) = freq_sweep_ref
                     {
-                        let cur_x = if !ax_unit.is_empty() { ax_sel.v(f.freqs[this.freq]) } else { f.freqs[this.freq] };
-                        let cur_txt = fmt_axis_val(f.freqs[this.freq], this.freq, ax_label, ax_unit, &ax_sel);
+                        let cur_x = if !ax_unit.is_empty() { ax_sel.v(f.freqs[cur_freq_idx]) } else { f.freqs[cur_freq_idx] };
+                        let cur_txt = fmt_axis_val(f.freqs[cur_freq_idx], cur_freq_idx, ax_label, ax_unit, &ax_sel);
                         let card_title = format!("Field extrema vs {ax_lower}");
                         viewkit::chart_card(
                             ui,
@@ -561,7 +568,7 @@ impl FieldView {
                             |ui| {
                                 let plot = viewkit::with_legend(
                                     ui,
-                                    viewkit::plot(("field_freq_sweep", &this.slices_for, q as u8, ax_label, ax_unit_shown))
+                                    viewkit::plot(("field_freq_sweep", &slices_for_snap, q as u8, ax_label, ax_unit_shown))
                                         .height(chart_h),
                                 );
                                 let resp = plot.show(ui, |pu| {
@@ -599,10 +606,10 @@ impl FieldView {
                         );
                     } else {
                         // Single-frequency field value histogram
-                        if this.hist_cache.as_ref().is_none_or(|c| c.0 != dkey) {
-                            this.hist_cache = Some((dkey, build_value_histogram(sv, used, 24)));
+                        if hist_cache.as_ref().is_none_or(|c| c.0 != dkey) {
+                            *hist_cache = Some((dkey, build_value_histogram(sv, used, 24)));
                         }
-                        let bars = this.hist_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                        let bars = hist_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
                         viewkit::chart_card(
                             ui,
                             "Field value distribution",
@@ -615,7 +622,7 @@ impl FieldView {
                                 );
                             },
                             |ui| {
-                                let plot = viewkit::plot(("field_hist", &this.slices_for, q as u8)).height(chart_h);
+                                let plot = viewkit::plot(("field_hist", &slices_for_snap, q as u8)).height(chart_h);
                                 let resp = plot.show(ui, |pu| {
                                     if !bars.is_empty() {
                                         let chart =
@@ -635,33 +642,34 @@ impl FieldView {
                     }
                 };
 
-                if bot_cols == 2 {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(bot_col_w, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_width(bot_col_w);
-                                ui.set_max_width(bot_col_w);
-                                render_profile_card(self, ui);
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(bot_col_w, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_width(bot_col_w);
-                                ui.set_max_width(bot_col_w);
-                                render_sweep_card(self, ui);
-                            },
-                        );
-                    });
-                } else {
-                    render_profile_card(self, ui);
-                    ui.add_space(gap);
-                    render_sweep_card(self, ui);
+                viewer_layout::split_horizontal(
+                    ui,
+                    "fields",
+                    "main",
+                    avail_w,
+                    760.0,
+                    0.50,
+                    260.0,
+                    260.0,
+                    vis_prof,
+                    vis_sum,
+                    |ui, w| {
+                        ui.set_min_width(w);
+                        ui.set_max_width(w);
+                        render_profile_card(&mut profile_axis_loc, &mut profile_cache_loc, ui);
+                    },
+                    |ui, w| {
+                        ui.set_min_width(w);
+                        ui.set_max_width(w);
+                        render_sweep_card(&mut hist_cache_loc, ui);
+                    },
+                );
+                if vis_prof || vis_sum {
+                    viewer_layout::resize_height_handle(ui, "fields", "main", chart_h, 260.0, 140.0, 680.0);
                 }
+                self.profile_axis = profile_axis_loc;
+                self.profile_cache = profile_cache_loc;
+                self.hist_cache = hist_cache_loc;
                 self.data = Some(d);
             });
         });

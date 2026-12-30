@@ -42,7 +42,7 @@ struct St {
 }
 
 thread_local! {
-    static STATE: RefCell<HashMap<String, St>> = RefCell::new(HashMap::new());
+    static STATE: RefCell<HashMap<u64, St>> = RefCell::new(HashMap::new());
 }
 
 fn new_state() -> St {
@@ -57,10 +57,6 @@ fn new_state() -> St {
         error: None,
         copied_prompt_at: None,
     }
-}
-
-fn doc_key(project: &Project) -> String {
-    format!("{}:{:016x}", project.name, viewkit::project_shape_hash(project))
 }
 
 fn fmt_dist(d: &Distribution) -> String {
@@ -97,8 +93,8 @@ fn fmt_dist(d: &Distribution) -> String {
 }
 
 /// Renders the reliability (default) or surrogate tournament page inside an embedded workspace.
-pub fn show_contents(ui: &mut egui::Ui, project: &Project, tab: Option<RelTab>) {
-    let key = doc_key(project);
+/// Returns `open_uq_inputs` (`true` when the user clicks "Open UQ inputs →" from the empty state).
+pub fn show_contents(ui: &mut egui::Ui, doc_id: u64, project: &Project, tab: Option<RelTab>) -> bool {
     let tab = tab.unwrap_or(RelTab::Reliability);
     let (title, subtitle) = match tab {
         RelTab::Reliability => ("Reliability", "Probability of exceeding a limit state (FORM / SORM and sampling)."),
@@ -106,16 +102,19 @@ pub fn show_contents(ui: &mut egui::Ui, project: &Project, tab: Option<RelTab>) 
     };
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let st = s.entry(key).or_insert_with(new_state);
+        let st = s.entry(doc_id).or_insert_with(new_state);
+        let mut open_uq_inputs = false;
         viewkit::page_column(ui, |ui| {
             viewkit::page_header(ui, title, subtitle);
-            body(ui, st, project, tab);
+            open_uq_inputs = body(ui, st, project, tab);
         });
-    });
+        open_uq_inputs
+    })
 }
 
-fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
+fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) -> bool {
     let dark = ui.visuals().dark_mode;
+    let mut open_uq_inputs = false;
     if let Some((ans, _)) = &st.job {
         let done = ans.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(r) = done {
@@ -139,11 +138,21 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
                 icons::ui::CHART,
                 "No Monte Carlo setup defined",
                 "Reliability (FORM / SORM) and surrogate tournaments read uncertain variables, outputs, and constraints from the model's Monte Carlo setup.\n\nSet them up under Optimization → UQ setup or Lifecycle → UQ inputs, or ask the Assistant to create one.",
-                Some(if copied { "Assistant prompt copied" } else { "Copy Assistant prompt" }),
+                Some("Open UQ inputs →"),
             ) {
-                ui.ctx().copy_text("Define a Monte Carlo setup with uncertain variables, outputs, and constraints for this model.".into());
-                st.copied_prompt_at = Some(now);
+                open_uq_inputs = true;
             }
+            ui.add_space(theme::SP_XS);
+            ui.vertical_centered(|ui| {
+                let lbl = if copied { "Assistant prompt copied" } else { "Copy Assistant prompt" };
+                if ui.small_button(lbl).clicked() {
+                    ui.ctx().copy_text(
+                        "Define a Monte Carlo setup with uncertain variables, outputs, and constraints for this model."
+                            .into(),
+                    );
+                    st.copied_prompt_at = Some(now);
+                }
+            });
             if copied {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
@@ -178,6 +187,13 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
                     "Limit-state reliability",
                     Some("First/second-order reliability and importance sampling"),
                     |ui| {
+                        if mc.vars.is_empty() {
+                            viewkit::status_banner(
+                                ui,
+                                viewkit::Severity::Warn,
+                                "Define at least one uncertain variable in Lifecycle → UQ inputs (or Optimization → UQ setup).",
+                            );
+                        }
                         if mc.constraints.is_empty() {
                             viewkit::status_banner(
                                 ui,
@@ -254,7 +270,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
                             ui.checkbox(&mut st.rel.nataf, "");
                         });
                         ui.add_space(theme::SP_XS);
-                        run_row(ui, st, tab, running, !mc.constraints.is_empty(), project);
+                        run_row(ui, st, tab, running, !mc.vars.is_empty() && !mc.constraints.is_empty(), project);
                     },
                 );
                 if let Some(r) = &st.rel_out {
@@ -268,6 +284,13 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
                     "Surrogate model tournament",
                     Some("Cross-validated R² comparison across candidate metamodels"),
                     |ui| {
+                        if mc.vars.is_empty() {
+                            viewkit::status_banner(
+                                ui,
+                                viewkit::Severity::Warn,
+                                "Define at least one uncertain variable in Optimization → UQ setup.",
+                            );
+                        }
                         if mc.outputs.is_empty() {
                             viewkit::status_banner(
                                 ui,
@@ -287,7 +310,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
                             ui.checkbox(&mut st.mop_filter, "");
                         });
                         ui.add_space(theme::SP_XS);
-                        run_row(ui, st, tab, running, !mc.outputs.is_empty(), project);
+                        run_row(ui, st, tab, running, !mc.vars.is_empty() && !mc.outputs.is_empty(), project);
                     },
                 );
                 if let Some(r) = &st.mop_out {
@@ -301,6 +324,7 @@ fn body(ui: &mut egui::Ui, st: &mut St, project: &Project, tab: RelTab) {
             viewkit::status_banner(ui, viewkit::Severity::Error, e);
         }
     });
+    open_uq_inputs
 }
 
 fn run_row(ui: &mut egui::Ui, st: &mut St, tab: RelTab, running: bool, ok: bool, project: &Project) {

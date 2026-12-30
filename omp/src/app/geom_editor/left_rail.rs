@@ -2,42 +2,251 @@
 
 use super::start_import_read;
 use super::state::*;
+use crate::app::cad_workspace;
 use crate::app::icons;
 use crate::app::theme;
 use eframe::egui::{self, RichText, vec2};
-use omp::geom::sync::sync_geometries;
-use omp::geom::GeomDim;
-use omp::model::Project;
+use eframe::egui_wgpu::RenderState;
+use omp::geom::sync::{sync_geom_ref, sync_geometries};
+use omp::geom::{GeomDim, GeomRef};
+use omp::library;
+use omp::model::{Component, Project};
 
-/// Opens the geometry file picker and starts an async (or direct) import into `project`.
-/// Returns `(changed, discrete_commit)` for immediate (non-embedded) imports.
-pub(crate) fn trigger_import_dialog(
+/// Extensions that carry no unit header and prompt for `mm` / `cm` / `m` / `in` before import.
+const UNITLESS_EXTS: &[&str] = &["stl", "obj", "ply", "dxf", "csv"];
+/// CAD / mesh extensions with explicit units or handled directly by SolidCraft.
+const SC_CAD_EXTS: &[&str] = &["step", "stp", "iges", "igs", "fcstd", "3dm"];
+const SC_UNIT_MESH_EXTS: &[&str] = &["3mf", "glb", "gltf"];
+const SC_UNITLESS_MESH_EXTS: &[&str] = &["stl", "obj", "ply"];
+
+/// Unified file-picker import routed by file extension (rather than active Geometry stage).
+/// Unitless formats (`STL`, `OBJ`, `PLY`, `DXF`, `CSV`) open the unit-scale confirmation modal so
+/// Design and Interfaces/Mesh never silently differ by 1000x.
+pub(crate) fn trigger_unified_import_dialog(
     ctx: &egui::Context,
     project: &mut Project,
     st: &mut GeomEditorState,
+    render_state: Option<&RenderState>,
 ) -> (bool, bool) {
     let Some(path) = rfd::FileDialog::new()
         .add_filter(
-            "CAD / Mesh / Points",
+            "All supported geometry",
             &[
-                "step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "ele", "bdf", "nas",
-                "dat", "csv",
+                "step", "stp", "iges", "igs", "fcstd", "3dm", "brep", "brp", "3mf", "glb", "gltf", "stl", "obj",
+                "ply", "dxf", "msh", "inp", "node", "ele", "bdf", "nas", "dat", "csv",
             ],
         )
+        .add_filter("CAD", &["step", "stp", "iges", "igs", "fcstd", "3dm", "brep", "brp"])
+        .add_filter("Meshes / Drawings / Points", &["3mf", "glb", "gltf", "stl", "obj", "ply", "dxf", "csv"])
+        .add_filter("Solver decks & FE meshes", &["msh", "inp", "node", "ele", "bdf", "nas", "dat"])
         .pick_file()
     else {
         return (false, false);
     };
-    if st.embed_imports {
-        start_import_read(ctx, st, ImportTarget::NewAsset { path, embed: true });
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let has_wgpu = render_state.is_some();
+
+    if UNITLESS_EXTS.contains(&ext.as_str()) {
+        let dest = if ext == "dxf" && has_wgpu {
+            ImportDest::CadDxf
+        } else if SC_UNITLESS_MESH_EXTS.contains(&ext.as_str())
+            && has_wgpu
+            && matches!(st.stage, GeomEditorStage::SketchCad | GeomEditorStage::AssemblyMaterials)
+        {
+            ImportDest::CadMesh
+        } else {
+            ImportDest::GeomAsset
+        };
+        st.pending_unit_import = Some(PendingUnitImport {
+            path,
+            unit: ImportUnit::Mm,
+            dest,
+            embed: st.embed_imports,
+        });
+        return (false, false);
+    }
+
+    if (SC_CAD_EXTS.contains(&ext.as_str()) || SC_UNIT_MESH_EXTS.contains(&ext.as_str())) && has_wgpu {
+        match cad_workspace::import_path_into_cad(st, project, &path, render_state, None) {
+            Ok(true) => return (true, true),
+            Ok(false) => return (false, false),
+            Err(e) => {
+                st.cad_ui.set_status(format!("Import failed: {e}"), crate::app::viewkit::Severity::Error);
+                return (false, false);
+            }
+        }
+    }
+
+    // BREP, solver decks, FE meshes, or non-wgpu fallback -> GeometryAsset
+    import_geom_asset_with_scale(ctx, project, st, path, st.embed_imports, 1.0)
+}
+
+pub(crate) fn import_geom_asset_with_scale(
+    ctx: &egui::Context,
+    project: &mut Project,
+    st: &mut GeomEditorState,
+    path: std::path::PathBuf,
+    embed: bool,
+    scale: f64,
+) -> (bool, bool) {
+    if embed {
+        start_import_read(ctx, st, ImportTarget::NewAsset { path, embed: true, scale });
         (false, false)
     } else {
-        let asset = build_imported_asset(&path, project, None);
+        let is_2d_mesh = detect_mesh_file_dim(&path, None) == Some(GeomDim::D2);
+        let asset = build_imported_asset_scaled(&path, project, None, scale);
         add_and_select_asset(project, st, asset);
-        st.set_status(format!("Imported '{}'", path.display()));
+        if is_2d_mesh {
+            st.set_status_as(
+                crate::app::viewkit::Severity::Warn,
+                format!(
+                    "Imported '{}' (2D elements detected; loaded under D3 VolumeImport with meshing enabled)",
+                    path.display()
+                ),
+            );
+        } else {
+            st.set_status(format!("Imported '{}'", path.display()));
+        }
         note_deck_import(project, st, &path);
         (true, true)
     }
+}
+
+/// Modal asking for the unit (`mm` / `cm` / `m` / `in`) of a unitless geometry file
+/// (`STL`, `OBJ`, `PLY`, `DXF`, `CSV`) before importing it.
+pub(crate) fn show_unit_import_modal(
+    ctx: &egui::Context,
+    project: &mut Project,
+    st: &mut GeomEditorState,
+    render_state: Option<&RenderState>,
+) -> (bool, bool) {
+    let Some(mut pending) = st.pending_unit_import.take() else {
+        return (false, false);
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+    let fname = pending
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let title = format!("Import unit for '{fname}'");
+    let closed = crate::app::detach::styled_modal(ctx, "geom_unit_import_modal", &title, 380.0, |ui| {
+        ui.label("This file format does not declare its length unit. Choose the unit used in the file:");
+        ui.add_space(6.0);
+        egui::ComboBox::from_id_salt("geom_unit_import_combo")
+            .selected_text(pending.unit.label())
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                for u in ImportUnit::ALL {
+                    ui.selectable_value(&mut pending.unit, u, u.label());
+                }
+            });
+        let scale_note = match pending.dest {
+            ImportDest::CadDxf => format!("Scale to CAD millimetres: ×{}", pending.unit.scale_to_mm()),
+            ImportDest::CadMesh => format!("Sent to CAD as '{}'", pending.unit.short_name()),
+            ImportDest::GeomAsset => format!("Scale to SI metres: ×{}", pending.unit.scale_to_m()),
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(scale_note).small().weak());
+        if matches!(pending.dest, ImportDest::GeomAsset) {
+            ui.checkbox(&mut pending.embed, "Embed file in project");
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let dark = ui.visuals().dark_mode;
+            let bg = theme::solid_accent_bg(dark);
+            let fg = theme::on_solid(bg);
+            if ui.add(egui::Button::new(theme::semibold("Import").color(fg)).fill(bg)).clicked() {
+                confirmed = true;
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancelled = true;
+            }
+        });
+    });
+    if closed {
+        cancelled = true;
+    }
+    if confirmed {
+        match pending.dest {
+            ImportDest::CadMesh => {
+                match cad_workspace::import_path_into_cad(
+                    st,
+                    project,
+                    &pending.path,
+                    render_state,
+                    Some(pending.unit.short_name()),
+                ) {
+                    Ok(true) => return (true, true),
+                    Ok(false) => return (false, false),
+                    Err(e) => {
+                        st.cad_ui.set_status(format!("Import failed: {e}"), crate::app::viewkit::Severity::Error);
+                        return (false, false);
+                    }
+                }
+            }
+            ImportDest::CadDxf => {
+                match cad_workspace::import_dxf_into_cad(
+                    st,
+                    project,
+                    &pending.path,
+                    render_state,
+                    pending.unit.scale_to_mm(),
+                ) {
+                    Ok(true) => return (true, true),
+                    Ok(false) => return (false, false),
+                    Err(e) => {
+                        st.cad_ui.set_status(format!("DXF import failed: {e}"), crate::app::viewkit::Severity::Error);
+                        return (false, false);
+                    }
+                }
+            }
+            ImportDest::GeomAsset => {
+                return import_geom_asset_with_scale(
+                    ctx,
+                    project,
+                    st,
+                    pending.path,
+                    pending.embed,
+                    pending.unit.scale_to_m(),
+                );
+            }
+        }
+    }
+    if !cancelled {
+        st.pending_unit_import = Some(pending);
+    }
+    (false, false)
+}
+
+#[derive(Clone, Default)]
+struct PendingBindOverwrite {
+    comp_id: u32,
+    comp_name: String,
+    asset_id: u32,
+    dropped: usize,
+}
+
+fn dropped_geom_connections_for_bind(project: &Project, comp: &Component, next_asset: u32) -> usize {
+    let mut sim = comp.clone();
+    sim.geom = Some(GeomRef { asset_id: next_asset, region: None, profile: None, interfaces: Vec::new() });
+    if let Some(ref mut gr) = sim.geom
+        && let Some(asset) = project.geometry(gr.asset_id)
+    {
+        sync_geom_ref(asset, &sim.kind, &sim.params, gr);
+    }
+    let next_ifaces: std::collections::HashSet<String> =
+        library::interfaces_of(&sim).into_iter().map(|i| i.name).collect();
+    project
+        .connections
+        .iter()
+        .filter(|cn| {
+            (cn.a.comp == comp.id && !next_ifaces.contains(&cn.a.interface))
+                || (cn.b.comp == comp.id && !next_ifaces.contains(&cn.b.interface))
+        })
+        .count()
 }
 
 /// Compact "Used by" pills + one-click "+ Bind to component…" menu for a geometry asset,
@@ -79,9 +288,7 @@ pub(crate) fn used_by_and_bind_ui(
                     RichText::new(aname).small(),
                 ));
                 if ui.add(btn).on_hover_text("3D asset referencing this 2D profile — click to open").clicked() {
-                    st.selected_asset = Some(*aid);
-                    st.view_target = GeomViewTarget::Asset;
-                    st.reset_for_asset_switch();
+                    st.select_asset(project, *aid);
                 }
             }
         });
@@ -118,21 +325,146 @@ pub(crate) fn used_by_and_bind_ui(
                 }
             }
         });
+        let confirm_id = egui::Id::unique(("geom_left_rail_bind_confirm", sel_id));
         if let Some(cid) = bind_cid
-            && let Some(c) = project.comp_mut(cid)
+            && let Some(c) = project.components.iter().find(|c| c.id == cid)
         {
-            let cname = c.name.clone();
-            c.geom = Some(omp::geom::GeomRef { asset_id: sel_id, region: None, profile: None, interfaces: Vec::new() });
-            sync_geometries(project);
-            st.set_status(format!("Bound geometry to '{cname}'"));
-            changed = true;
-            discrete = true;
+            let dropped = if c.geom.is_some() {
+                dropped_geom_connections_for_bind(project, c, sel_id)
+            } else {
+                0
+            };
+            if dropped > 0 {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        confirm_id,
+                        PendingBindOverwrite {
+                            comp_id: cid,
+                            comp_name: c.name.clone(),
+                            asset_id: sel_id,
+                            dropped,
+                        },
+                    );
+                });
+            } else if let Some(c) = project.comp_mut(cid) {
+                let cname = c.name.clone();
+                c.geom = Some(GeomRef { asset_id: sel_id, region: None, profile: None, interfaces: Vec::new() });
+                sync_geometries(project);
+                st.set_status(format!("Bound geometry to '{cname}'"));
+                changed = true;
+                discrete = true;
+            }
+        }
+        if let Some(pending) = ui.ctx().data(|d| d.get_temp::<PendingBindOverwrite>(confirm_id)) {
+            let mut close_modal = false;
+            let closed = crate::app::detach::styled_modal(
+                ui.ctx(),
+                ("geom_left_rail_bind_modal", sel_id, pending.comp_id),
+                "Confirm geometry rebind",
+                420.0,
+                |ui| {
+                    ui.label(format!(
+                        "Rebinding '{}' to this geometry will drop {}. Continue?",
+                        pending.comp_name,
+                        crate::app::viewkit::plural(pending.dropped, "wired connection")
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let warn_bg = theme::solid_error_bg(dark);
+                        let warn_fg = theme::on_solid(warn_bg);
+                        if ui.add(egui::Button::new(theme::semibold("Rebind").color(warn_fg)).fill(warn_bg)).clicked() {
+                            if let Some(c) = project.comp_mut(pending.comp_id) {
+                                c.geom = Some(GeomRef {
+                                    asset_id: pending.asset_id,
+                                    region: None,
+                                    profile: None,
+                                    interfaces: Vec::new(),
+                                });
+                                sync_geometries(project);
+                                st.set_status(format!("Rebound geometry on '{}'", pending.comp_name));
+                                changed = true;
+                                discrete = true;
+                            }
+                            close_modal = true;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close_modal = true;
+                        }
+                    });
+                },
+            );
+            if closed || close_modal {
+                ui.ctx().data_mut(|d| d.remove_temp::<PendingBindOverwrite>(confirm_id));
+            }
         }
     }
     (changed, discrete, select_comp)
 }
 
 pub(crate) fn show_delete_modal(ctx: &egui::Context, project: &mut Project, st: &mut GeomEditorState) -> bool {
+    if let Some(pending) = st.pending_cad_delete.take() {
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal_title = format!("Delete CAD document '{}'?", pending.name);
+        let closed = crate::app::detach::styled_modal(
+            ctx,
+            ("confirm_delete_cad_doc", pending.doc_id.as_str()),
+            &modal_title,
+            420.0,
+            |ui| {
+                let dark = ui.visuals().dark_mode;
+                if pending.linked_geoms.is_empty() {
+                    ui.label("This CAD document has no linked geometries and will be removed.");
+                } else {
+                    ui.label(format!(
+                        "Deleting this CAD document will remove {}, unbind {}, and remove {}.",
+                        crate::app::viewkit::plural(pending.linked_geoms.len(), "linked geometry asset"),
+                        crate::app::viewkit::plural(pending.bound_comps, "component"),
+                        crate::app::viewkit::plural(pending.conn_count, "connection")
+                    ));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let err_bg = theme::solid_error_bg(dark);
+                    let err_fg = theme::on_solid(err_bg);
+                    if ui.add(egui::Button::new(theme::semibold("Delete").color(err_fg)).fill(err_bg)).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancelled = true;
+                    }
+                });
+            },
+        );
+        if closed {
+            cancelled = true;
+        }
+        if confirmed {
+            for aid in &pending.linked_geoms {
+                let _ = project.remove_geometry(*aid);
+            }
+            project.cad_documents.retain(|c| c.id != pending.doc_id);
+            if st.embedded_doc_id.as_deref() == Some(pending.doc_id.as_str()) {
+                st.embedded_doc_id = None;
+                st.embedded_cad = None;
+                st.cad_ui.synced_rev = None;
+                st.cad_ui.invalidate_cache();
+            }
+            st.selected_asset = project.geometries.first().map(|g| g.id);
+            if let Some(aid) = st.selected_asset {
+                st.select_asset(project, aid);
+            } else {
+                st.reset_for_asset_switch();
+            }
+            st.set_status(format!("Deleted CAD document '{}'", pending.name));
+            return true;
+        }
+        if !cancelled {
+            st.pending_cad_delete = Some(pending);
+        }
+        return false;
+    }
+
     let Some(pending) = st.pending_delete.take() else {
         return false;
     };

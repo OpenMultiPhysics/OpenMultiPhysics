@@ -1499,20 +1499,33 @@ impl MagView {
         !mech_traces.is_empty() || tot_e > 0.0 || (p_core + p_eddy + p_cu) > 0.0
     }
 
-    pub(super) fn show_dashboard_right(
-        &mut self,
+    pub(super) fn snapshot_dashboard_right(&self, mag: &MagViz, k: usize) -> ((f64, f64, f64, f64), Vec<(String, f64)>) {
+        let energy_loss = self.overview_energy_losses(mag, k);
+        let summary_energies: Vec<(String, f64)> = self
+            .summary_cache
+            .as_ref()
+            .and_then(|c| c.summary.as_ref())
+            .map(|s| s.domains.iter().filter(|d| d.stored_energy_j > 0.0).map(|d| (d.comp.clone(), d.stored_energy_j)).collect())
+            .unwrap_or_default();
+        (energy_loss, summary_energies)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_dashboard_right(
         ui: &mut egui::Ui,
         r: &CaseResult,
         mag: &MagViz,
         k: usize,
         cur_t: f64,
         total_h: f32,
+        energy_loss: (f64, f64, f64, f64),
+        summary_energies: &[(String, f64)],
     ) {
         let dark = ui.visuals().dark_mode;
         let ctx = ui.ctx().clone();
         let gap = 10.0;
         let (mech_traces, mech_unit) = Self::overview_mech_traces(r, dark);
-        let (tot_e, p_core, p_eddy, p_cu) = self.overview_energy_losses(mag, k);
+        let (tot_e, p_core, p_eddy, p_cu) = energy_loss;
         let tot_loss = p_core + p_eddy + p_cu;
         let has_mech = !mech_traces.is_empty() && mech_unit.is_some();
         let has_eb = tot_loss > 0.0 || tot_e > 0.0;
@@ -1576,7 +1589,6 @@ impl MagView {
         }
 
         if has_eb {
-            let summary = self.summary_cache.as_ref().and_then(|c| c.summary.as_ref());
             viewkit::viz_card(ui, "Energy & loss breakdown", None, |_| {}, |ui| {
                 if tot_loss > 0.0 {
                     ui.label(
@@ -1607,17 +1619,13 @@ impl MagView {
                             .color(app_theme::ink_secondary(dark)),
                     );
                     let mut segs: Vec<(String, f64, Color32, Color32)> = Vec::new();
-                    if let Some(s) = summary {
-                        for (di, dom) in s.domains.iter().enumerate() {
-                            if dom.stored_energy_j > 0.0 {
-                                segs.push((
-                                    dom.comp.clone(),
-                                    dom.stored_energy_j,
-                                    viewkit::pal_for(di, dark),
-                                    viewkit::pal_text(di, dark),
-                                ));
-                            }
-                        }
+                    for (di, (cname, e)) in summary_energies.iter().enumerate() {
+                        segs.push((
+                            cname.clone(),
+                            *e,
+                            viewkit::pal_for(di, dark),
+                            viewkit::pal_text(di, dark),
+                        ));
                     }
                     if segs.is_empty() {
                         for (di, d) in mag.devices.iter().enumerate() {

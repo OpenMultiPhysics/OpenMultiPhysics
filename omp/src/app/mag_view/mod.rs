@@ -26,6 +26,7 @@ mod state;
 pub use state::{MagView, has_data, times};
 
 use crate::app::icons;
+use crate::app::viewer_layout;
 use crate::app::theme as app_theme;
 use crate::app::viewkit::{self, UnitSel, fmt2};
 use eframe::egui::{self, Margin, RichText, Vec2};
@@ -261,6 +262,13 @@ impl MagView {
         let has_bh_tab = has_bh_or_psi(r, mag);
         let sch = self.sch_mode(r);
         let has_scene_field = crate::app::mag3d::MagOverlay3d::has_data(r.mag.as_ref(), r.mag_3d.as_ref());
+        let ctx = ui.ctx().clone();
+        let vis_net = viewer_layout::is_visible(&ctx, "magnetics", "network", true);
+        let vis_ov = viewer_layout::is_visible(&ctx, "magnetics", "overview", true);
+        let vis_traces = viewer_layout::is_visible(&ctx, "magnetics", "traces", true);
+        let vis_bh = viewer_layout::is_visible(&ctx, "magnetics", "bh", true);
+        let vis_prof = viewer_layout::is_visible(&ctx, "magnetics", "profile", true);
+        let vis_table = viewer_layout::is_visible(&ctx, "magnetics", "table", true);
         let page_h = ui.available_height();
 
         egui::Frame::new()
@@ -270,7 +278,6 @@ impl MagView {
                 egui::ScrollArea::vertical().id_salt("mag_dash_scroll").show(ui, |ui| {
                     let avail_w = ui.available_width().max(260.0);
                     let gap = 10.0;
-                    let wide = avail_w >= 780.0 && sch.is_some();
 
                     // 1. Top KPI strip, then the link to the field in the 3D scene
                     paint_kpi_strip(ui, &kpi, dark);
@@ -280,9 +287,8 @@ impl MagView {
                     }
                     ui.add_space(4.0);
 
-                    let left_w = if wide { ((avail_w - gap) * 0.54).max(360.0) } else { avail_w };
-                    let right_w = if wide { (avail_w - left_w - gap).max(300.0) } else { avail_w };
-                    let tall_h = (page_h - 140.0).clamp(420.0, 660.0);
+                    let base_tall_h = (page_h - 140.0).clamp(420.0, 660.0);
+                    let tall_h = viewer_layout::scaled_height(&ctx, "magnetics", "row1", base_tall_h, 240.0, 960.0);
 
                     // 2. Row 1: schematic card (0D reluctance network or devices) + Overview cards
                     let paint_left = |this: &mut Self, ui: &mut egui::Ui, w: f32| {
@@ -361,65 +367,92 @@ impl MagView {
                     };
 
                     let has_overview = self.has_overview_content(r, mag, k);
-                    if wide && has_overview {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            paint_left(self, ui, left_w);
-                            ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
+                    let show_left = vis_net && sch.is_some();
+                    let show_right = vis_ov && has_overview;
+                    if show_left || show_right {
+                        let (energy_loss, summary_energies) = self.snapshot_dashboard_right(mag, k);
+                        viewer_layout::split_horizontal(
+                            ui,
+                            "magnetics",
+                            "row1",
+                            avail_w,
+                            780.0,
+                            0.54,
+                            280.0,
+                            260.0,
+                            show_left,
+                            show_right,
+                            |ui, w| {
+                                paint_left(self, ui, w);
+                            },
+                            |ui, w| {
                                 ui.vertical(|ui| {
-                                    ui.set_min_width(right_w);
-                                    self.show_dashboard_right(ui, r, mag, k, cur_t, tall_h);
+                                    ui.set_min_width(w);
+                                    Self::render_dashboard_right(
+                                        ui,
+                                        r,
+                                        mag,
+                                        k,
+                                        cur_t,
+                                        tall_h,
+                                        energy_loss,
+                                        &summary_energies,
+                                    );
                                 });
-                            });
-                        });
+                            },
+                        );
+                        viewer_layout::resize_height_handle(ui, "magnetics", "row1", tall_h, base_tall_h, 240.0, 960.0);
                         ui.add_space(gap);
-                    } else {
-                        if sch.is_some() {
-                            paint_left(self, ui, avail_w);
-                            ui.add_space(gap);
-                        }
-                        if has_overview {
-                            self.show_dashboard_right(ui, r, mag, k, cur_t, tall_h);
-                            ui.add_space(gap);
-                        }
                     }
 
                     // 3. Traces area
-                    let sel_name = self.selected_comp.clone();
-                    viewkit::viz_card_with(
-                        ui,
-                        "Traces",
-                        None,
-                        self,
-                        |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
-                        |ui, this| {
-                            this.show_traces(ui, r, mag, cur_t, cur_freq, 260.0);
-                        },
-                    );
-                    ui.add_space(gap);
+                    if vis_traces {
+                        let traces_h = viewer_layout::scaled_height(&ctx, "magnetics", "traces", 260.0, 140.0, 720.0);
+                        let sel_name = self.selected_comp.clone();
+                        viewkit::viz_card_with(
+                            ui,
+                            "Traces",
+                            None,
+                            self,
+                            |ui, this| this.qs.plot_controls(ui, sel_name.as_deref()),
+                            |ui, this| {
+                                this.show_traces(ui, r, mag, cur_t, cur_freq, traces_h);
+                            },
+                        );
+                        viewer_layout::resize_height_handle(ui, "magnetics", "traces", traces_h, 260.0, 140.0, 720.0);
+                        ui.add_space(gap);
+                    }
 
                     // 4. Core B–H & winding ψ–i area
-                    if has_bh_tab {
+                    if vis_bh && has_bh_tab {
+                        let bh_h = viewer_layout::scaled_height(&ctx, "magnetics", "bh", 280.0, 140.0, 720.0);
                         viewkit::viz_card(ui, "Core B–H & winding ψ–i", None, |_| {}, |ui| {
-                            self.show_bh_psi(ui, r, mag, k, cur_t, 280.0);
+                            self.show_bh_psi(ui, r, mag, k, cur_t, bh_h);
                         });
+                        viewer_layout::resize_height_handle(ui, "magnetics", "bh", bh_h, 280.0, 140.0, 720.0);
                         ui.add_space(gap);
                     }
 
                     // 5. Air-gap & line profile area
-                    if has_2d || has_3d {
+                    if vis_prof && (has_2d || has_3d) {
+                        let prof_h = viewer_layout::scaled_height(&ctx, "magnetics", "profile", 300.0, 140.0, 720.0);
                         viewkit::viz_card(ui, "Air-gap & line profile", None, |_| {}, |ui| {
-                            self.show_profile_airgap(ui, r, mag, k, 300.0);
+                            self.show_profile_airgap(ui, r, mag, k, prof_h);
                         });
+                        viewer_layout::resize_height_handle(ui, "magnetics", "profile", prof_h, 300.0, 140.0, 720.0);
                         ui.add_space(gap);
                     }
 
                     // 6. Quantities breakdown area (horizontal scroll only; vertical scroll flows with page)
-                    viewkit::viz_card(ui, "Quantities breakdown", None, |_| {}, |ui| {
-                        egui::ScrollArea::horizontal().id_salt("mag_quantities_hscroll").show(ui, |ui| {
-                            self.show_quantities_contents(ui, r, mag, k, "inline");
+                    if vis_table {
+                        viewkit::viz_card(ui, "Quantities breakdown", None, |_| {}, |ui| {
+                            egui::ScrollArea::horizontal().id_salt("mag_quantities_hscroll").show(ui, |ui| {
+                                self.show_quantities_contents(ui, r, mag, k, "inline");
+                            });
                         });
-                    });
+                    } else if !show_left && !show_right && !vis_traces && !(vis_bh && has_bh_tab) && !(vis_prof && (has_2d || has_3d)) {
+                        ui.label(egui::RichText::new("All magnetics panels are hidden — use Layout ▾ to restore.").small().weak());
+                    }
                 });
             });
     }

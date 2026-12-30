@@ -137,17 +137,28 @@ pub fn fit(v: &mut View3D, b: Bounds) {
     v.fit_box(b.0, b.1);
 }
 
-/// Eye distance limits for a model with `bounds`: always close enough to inspect small bodies
-/// inside a large-travel scene, and far enough to frame the whole domain.
-pub fn limits(bounds: Option<Bounds>) -> (f64, f64) {
+/// Eye distance limits for a model with `bounds`: scaled with the part diagonal (down to `1e-4 m`,
+/// tighter when `ortho` is enabled) so millimetre-scale parts zoom cleanly without hitting the 30 mm
+/// perspective floor, and far enough to frame the whole domain.
+pub fn limits_for(bounds: Option<Bounds>, ortho: bool) -> (f64, f64) {
     match bounds {
         Some((lo, hi)) => {
             let d = sub(hi, lo);
             let diag = dot(d, d).sqrt();
-            (MIN_DIST, (diag * 60.0).max(1.0e3))
+            let min = if ortho {
+                (diag * 0.01).clamp(1.0e-4, MIN_DIST)
+            } else {
+                (diag * 0.05).clamp(1.0e-4, MIN_DIST)
+            };
+            (min, (diag * 60.0).max(1.0e3))
         }
-        None => (MIN_DIST, 1.0e3),
+        None => (if ortho { 1.0e-4 } else { MIN_DIST }, 1.0e3),
     }
+}
+
+/// Eye distance limits for a perspective view of a model with `bounds`.
+pub fn limits(bounds: Option<Bounds>) -> (f64, f64) {
+    limits_for(bounds, false)
 }
 
 /// Applies a multiplicative zoom factor `k` without ever forcing `dist` outward when zooming in
@@ -347,7 +358,7 @@ pub fn begin(
 ) -> bool {
     v.ext_nav = true;
     let mut moved = false;
-    let (min_dist, max_dist) = limits(bounds);
+    let (min_dist, max_dist) = limits_for(bounds, v.ortho);
     let live_ui = v.live_ui_rect(rect);
     let lay = overlay_layout(rect, live_ui, st.bar_left_inset, st.last_bar_rect);
 
@@ -935,8 +946,11 @@ mod tests {
     #[test]
     fn limits_scale_with_the_part() {
         let small = limits(Some(([0.0; 3], [0.025, 0.0, 0.0])));
-        assert_eq!(small.0, MIN_DIST, "a 25 mm part can still be framed (fit distance is 1.6 diagonals)");
-        assert!(small.0 < 1.6 * 0.025 + 0.03);
+        assert!(small.0 < MIN_DIST && small.0 >= 1.0e-4, "a 25 mm part zooms below the 30 mm floor");
+        let small_ortho = limits_for(Some(([0.0; 3], [0.025, 0.0, 0.0])), true);
+        assert!(small_ortho.0 <= small.0 && small_ortho.0 >= 1.0e-4);
+        let tiny = limits(Some(([0.0; 3], [0.001, 0.0, 0.0])));
+        assert_eq!(tiny.0, 1.0e-4);
         let big = limits(Some(([0.0; 3], [10.0, 0.0, 0.0])));
         assert_eq!(big.0, MIN_DIST, "small bodies inside larger domains must stay inspectable up close");
         assert!(big.1 >= 600.0);
@@ -944,6 +958,7 @@ mod tests {
         assert_eq!(huge.0, MIN_DIST);
         assert!(huge.1 >= 150_000.0);
         assert_eq!(limits(None).0, MIN_DIST);
+        assert_eq!(limits_for(None, true).0, 1.0e-4);
     }
 
     #[test]

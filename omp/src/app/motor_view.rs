@@ -11,7 +11,9 @@
 
 use super::icons::{self, Icon, views};
 use super::theme;
+use super::viewer_layout;
 use super::viewkit::{self, Hover, QSel, Qty, StatRow, Trace, UnitSel, arrow, fmt_unit, fmt2, max_abs, mix, rot};
+use super::waterfall::{self, WaterfallData, WaterfallStyle};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
@@ -65,6 +67,8 @@ pub struct MotorView {
     pub fe_flux: bool,
     pub eff_bands: bool,
     reset_ts: bool,
+    wf_sig: usize,
+    wf_cache: Option<(u64, WaterfallData)>,
     /// Cached estimated stator fundamental frequency [Hz] per `(case, machine_idx)` for grid-fed IM.
     im_fs_cache: std::collections::HashMap<(usize, usize), f64>,
 }
@@ -80,6 +84,8 @@ impl Default for MotorView {
             fe_flux: false,
             eff_bands: true,
             reset_ts: false,
+            wf_sig: 0,
+            wf_cache: None,
             im_fs_cache: std::collections::HashMap::new(),
         }
     }
@@ -346,14 +352,13 @@ impl MotorView {
 
                         // Row 1: Cross-section & space vectors | Torque-speed & efficiency map
                         let gap = 10.0;
-                        let wide = avail_w >= 760.0;
-                        let top_body_h = if wide { (avail_h * 0.44).clamp(240.0, 380.0) } else { 270.0 };
-                        let (w_left, w_right) = if wide {
-                            let wl = ((avail_w - gap) * 0.52).floor();
-                            (wl, (avail_w - gap - wl).max(200.0))
-                        } else {
-                            (avail_w, avail_w)
-                        };
+                        let show_cs = viewer_layout::is_visible(&ctx, "motor", "cross_section", true);
+                        let show_ts = viewer_layout::is_visible(&ctx, "motor", "torque_speed", true);
+                        let show_traces = viewer_layout::is_visible(&ctx, "motor", "waveforms", true);
+                        let show_power = viewer_layout::is_visible(&ctx, "motor", "power", true);
+                        let show_wf = viewer_layout::is_visible(&ctx, "motor", "waterfall", true);
+                        let base_top_h = if avail_w >= 760.0 { (avail_h * 0.44).clamp(240.0, 380.0) } else { 270.0 };
+                        let top_body_h = viewer_layout::scaled_height(&ctx, "motor", "row1", base_top_h, 180.0, 720.0);
 
                         let draw_schematic_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, body_h: f32| {
                             ui.vertical(|ui| {
@@ -530,64 +535,80 @@ impl MotorView {
                             });
                         };
 
-                        let draw_ts_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, body_h: f32| {
-                            ui.vertical(|ui| {
-                                ui.set_width(card_w);
-                                ui.set_max_width(card_w);
-                                viewkit::viz_card_with(
-                                    ui,
-                                    "Torque–speed and efficiency",
-                                    Some(&u_trq.shown),
-                                    this,
-                                    |ui, this| {
-                                        viewkit::chart_menu(
-                                            ui,
-                                            "Torque–speed",
-                                            ("speed", &u_rpm.shown),
-                                            || {
-                                                let pts = st
-                                                    .iter()
-                                                    .map(|s| [u_rpm.v((s.w * rpm_f) as f64), u_trq.v(s.te as f64)])
-                                                    .collect();
-                                                vec![viewkit::ChartSeries {
-                                                    name: "torque".to_string(),
-                                                    unit: u_trq.shown.clone(),
-                                                    pts: std::sync::Arc::new(pts),
-                                                }]
-                                            },
-                                        );
-                                        if viewkit::fit_button(ui).on_hover_text("Fit the torque–speed plot").clicked() {
-                                            this.reset_ts = true;
-                                        }
-                                        viewkit::toggle_chip(ui, &mut this.eff_bands, "η bands", "Efficiency bands of the torque–speed plane");
-                                        viewkit::toggle_chip(ui, &mut this.trail, "Trail", "Path of the operating point up to the shown time");
-                                    },
-                                    |ui, this| {
-                                        let inner_w = ui.available_width().max(160.0);
-                                        this.torque_speed_plot(
-                                            ui, case, mi, inner_w, body_h, m, &st, k, cur, im_fs_est, &u_rpm, &u_trq,
-                                            &u_vol, tc, dark,
-                                        );
-                                    },
-                                );
-                            });
-                        };
-
-                        if wide {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                draw_schematic_card(self, ui, w_left, top_body_h);
-                                draw_ts_card(self, ui, w_right, top_body_h);
-                            });
-                        } else {
-                            draw_schematic_card(self, ui, w_left, top_body_h);
-                            ui.add_space(gap);
-                            draw_ts_card(self, ui, w_right, top_body_h);
+                        let mut do_reset_ts = std::mem::take(&mut self.reset_ts);
+                        let mut eff_bands_val = self.eff_bands;
+                        let mut trail_val = self.trail;
+                        viewer_layout::split_horizontal(
+                            ui,
+                            "motor",
+                            "row1",
+                            avail_w,
+                            760.0,
+                            0.52,
+                            240.0,
+                            240.0,
+                            show_cs,
+                            show_ts,
+                            |ui, wl| draw_schematic_card(self, ui, wl, top_body_h),
+                            |ui, wr| {
+                                let eff_snap = eff_bands_val;
+                                let trail_snap = trail_val;
+                                let reset_in = do_reset_ts;
+                                ui.vertical(|ui| {
+                                    ui.set_width(wr);
+                                    ui.set_max_width(wr);
+                                    viewkit::viz_card(
+                                        ui,
+                                        "Torque–speed and efficiency",
+                                        Some(&u_trq.shown),
+                                        |ui| {
+                                            viewkit::chart_menu(
+                                                ui,
+                                                "Torque–speed",
+                                                ("speed", &u_rpm.shown),
+                                                || {
+                                                    let pts = st
+                                                        .iter()
+                                                        .map(|s| [u_rpm.v((s.w * rpm_f) as f64), u_trq.v(s.te as f64)])
+                                                        .collect();
+                                                    vec![viewkit::ChartSeries {
+                                                        name: "torque".to_string(),
+                                                        unit: u_trq.shown.clone(),
+                                                        pts: std::sync::Arc::new(pts),
+                                                    }]
+                                                },
+                                            );
+                                            if viewkit::fit_button(ui).on_hover_text("Fit the torque–speed plot").clicked() {
+                                                do_reset_ts = true;
+                                            }
+                                            viewkit::toggle_chip(ui, &mut eff_bands_val, "η bands", "Efficiency bands of the torque–speed plane");
+                                            viewkit::toggle_chip(ui, &mut trail_val, "Trail", "Path of the operating point up to the shown time");
+                                        },
+                                        |ui| {
+                                            let inner_w = ui.available_width().max(160.0);
+                                            let mut rflag = reset_in;
+                                            Self::torque_speed_plot(
+                                                ui, case, mi, inner_w, top_body_h, m, &st, k, cur, im_fs_est, &u_rpm, &u_trq,
+                                                &u_vol, tc, dark, &mut rflag, eff_snap, trail_snap,
+                                            );
+                                        },
+                                    );
+                                });
+                            },
+                        );
+                        self.reset_ts = do_reset_ts;
+                        self.eff_bands = eff_bands_val;
+                        self.trail = trail_val;
+                        if show_cs || show_ts {
+                            viewer_layout::resize_height_handle(ui, "motor", "row1", top_body_h, base_top_h, 180.0, 720.0);
                         }
 
                         // Row 2: Checked waveforms / static values | Power balance & inverter duty
-                        ui.add_space(gap);
-                        let bot_body_h = (avail_h * 0.34).clamp(180.0, 260.0);
+                        if show_traces || show_power {
+                            ui.add_space(gap);
+                        }
+                        let base_bot_h = (avail_h * 0.34).clamp(180.0, 260.0);
+                        let bot_body_h = viewer_layout::scaled_height(&ctx, "motor", "row2", base_bot_h, 150.0, 640.0);
                         let mut qsel = std::mem::take(&mut self.qs);
                         let sel_name = circ.machines.get(mi).map(|mc| mc.comp.clone());
 
@@ -731,20 +752,73 @@ impl MotorView {
                             });
                         };
 
-                        if wide {
-                            let w_duty = (avail_w * 0.32).clamp(240.0, 380.0);
-                            let w_traces = (avail_w - gap - w_duty).max(240.0);
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                draw_traces_card(ui, w_traces, bot_body_h);
-                                draw_duty_card(ui, w_duty, bot_body_h);
-                            });
-                        } else {
-                            draw_traces_card(ui, avail_w, bot_body_h);
-                            ui.add_space(gap);
-                            draw_duty_card(ui, avail_w, 180.0);
+                        if show_traces || show_power {
+                            viewer_layout::split_horizontal(
+                                ui,
+                                "motor",
+                                "row2",
+                                avail_w,
+                                760.0,
+                                0.68,
+                                240.0,
+                                220.0,
+                                show_traces,
+                                show_power,
+                                |ui, wl| draw_traces_card(ui, wl, bot_body_h),
+                                |ui, wr| draw_duty_card(ui, wr, bot_body_h),
+                            );
+                            viewer_layout::resize_height_handle(ui, "motor", "row2", bot_body_h, base_bot_h, 150.0, 640.0);
                         }
                         self.qs = qsel;
+
+                        // Row 3: Cached NVH spectral waterfall (transient >= 64 samples)
+                        if show_wf && r.kind == omp::model::StudyKind::Transient && st.len() >= 64 && times.len() >= st.len() {
+                            ui.add_space(gap);
+                            let wf_h = viewer_layout::scaled_height(&ctx, "motor", "waterfall", 280.0, 180.0, 640.0);
+                            let mut wf_sig = self.wf_sig.min(2);
+                            let wf_key = viewkit::hash_with(|h| {
+                                use std::hash::Hash;
+                                case.hash(h);
+                                r.store_key().hash(h);
+                                mi.hash(h);
+                                st.len().hash(h);
+                                wf_sig.hash(h);
+                            });
+                            if self.wf_cache.as_ref().is_none_or(|(k0, _)| *k0 != wf_key) {
+                                let t_slice = &times[..st.len()];
+                                let rpm_vec: Vec<f64> = st.iter().map(|s| (s.w * rpm_f) as f64).collect();
+                                let (vals, label, unit): (Vec<f64>, &str, &str) = match wf_sig {
+                                    0 => (st.iter().map(|s| s.te as f64).collect(), "Electromagnetic torque", "N·m"),
+                                    1 => (rpm_vec.clone(), "Rotor speed", "rpm"),
+                                    _ => (st.iter().map(|s| s.iabc[0] as f64).collect(), "Phase A current", "A"),
+                                };
+                                self.wf_cache = waterfall::from_signal_stft(t_slice, &vals, label, unit, Some(&rpm_vec), None)
+                                    .map(|wf| (wf_key, wf));
+                            }
+                            let wf_opt = self.wf_cache.as_ref().map(|(_, wf)| wf);
+                            let wf_sig_snap = wf_sig;
+                            let sig_opts = [(0usize, "Torque"), (1, "Speed"), (2, "Phase I_a")];
+                            viewkit::chart_card(
+                                ui,
+                                "Spectral waterfall",
+                                Some("NVH / harmonic spectrogram"),
+                                |ui| {
+                                    viewkit::segmented(ui, &mut wf_sig, &sig_opts);
+                                },
+                                |ui| {
+                                    if let Some(wf) = wf_opt {
+                                        waterfall::show_waterfall(ui, ("motor_wf", case, mi, wf_sig_snap), wf, wf_h, WaterfallStyle::Ridge3d);
+                                    } else {
+                                        ui.label(RichText::new("Insufficient samples or flat time axis for STFT.").small().weak());
+                                    }
+                                },
+                            );
+                            if wf_sig != self.wf_sig {
+                                self.wf_sig = wf_sig;
+                                ctx.request_repaint();
+                            }
+                            viewer_layout::resize_height_handle(ui, "motor", "waterfall", wf_h, 280.0, 180.0, 640.0);
+                        }
                     });
             });
     }
@@ -1162,8 +1236,8 @@ impl MotorView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn torque_speed_plot(
-        &mut self,
         ui: &mut egui::Ui,
         case: usize,
         mi: usize,
@@ -1179,6 +1253,9 @@ impl MotorView {
         u_vol: &UnitSel,
         tc: Color32,
         dark: bool,
+        reset_ts: &mut bool,
+        eff_bands: bool,
+        trail: bool,
     ) {
         let rpm = 30.0 / std::f64::consts::PI;
         let wx = |w_rad: f32| u_rpm.v(w_rad as f64 * rpm);
@@ -1202,7 +1279,7 @@ impl MotorView {
         let load_col = load_line(dark);
         let amb_col = amber_line(dark);
 
-        let do_reset = std::mem::take(&mut self.reset_ts);
+        let do_reset = std::mem::take(reset_ts);
         let mut base = viewkit::plot(("motor_ts", case, mi, &u_rpm.shown, &u_trq.shown)).width(w).height(h);
         if do_reset {
             base = base.reset();
@@ -1267,7 +1344,7 @@ impl MotorView {
             }
 
             // 3) Efficiency bands along visited operating points (when power data exist)
-            if self.eff_bands {
+            if eff_bands {
                 let mut bands: [Vec<[f64; 2]>; 4] = Default::default();
                 for s in st {
                     let pe = s.p_el as f64;
@@ -1312,7 +1389,7 @@ impl MotorView {
             }
 
             // 4) Load torque & electromagnetic torque trajectories
-            if self.trail {
+            if trail {
                 let load_pts: Vec<[f64; 2]> = st.iter().map(|s| [wx(s.w), ty(s.tl)]).collect();
                 hv.line(pu, "load torque", load_col, 1.4, LineStyle::dashed_dense(), &u_trq.shown, load_pts);
 

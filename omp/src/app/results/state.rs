@@ -167,6 +167,7 @@ pub enum RTab {
     Cfd,
     Nozzle,
     PdeField,
+    Rf,
     Magnetics,
     Circuit,
     Timing,
@@ -288,6 +289,8 @@ pub struct ResultsView {
     pub(super) nozzle: Option<Box<crate::app::nozzle_view::NozzleView>>,
     /// 2D finite-element PDE node fields (`pde_field_2d`): the PDE tab (lazy-boxed)
     pub(super) pde: Option<Box<crate::app::pde_view::PdeView>>,
+    /// RF / microwave / antenna viewer (Smith chart, polar radiation/RCS, S-parameters; lazy-boxed)
+    pub(super) rf: Option<Box<crate::app::rf_view::RfView>>,
     /// arc-length static: Plots use the load factor λ as x axis (else the path point)
     pub arc_lambda_x: bool,
     /// 2D/axi magnetic fields and hysteresis loops (lazy-boxed on first open)
@@ -595,6 +598,7 @@ impl Default for ResultsView {
             cfd3: None,
             nozzle: None,
             pde: None,
+            rf: None,
             arc_lambda_x: true,
             mag: None,
             mag3: None,
@@ -672,7 +676,7 @@ impl Default for ResultsView {
 }
 
 /// Channels about the solver itself, never shown by default.
-fn is_solver_diagnostic(comp: &str) -> bool {
+pub(super) fn is_solver_diagnostic(comp: &str) -> bool {
     comp.starts_with("Solver")
 }
 
@@ -755,6 +759,10 @@ impl ResultsView {
 
     pub(super) fn pde_mut(&mut self) -> &mut crate::app::pde_view::PdeView {
         self.pde.get_or_insert_with(Default::default)
+    }
+
+    pub(super) fn rf_mut(&mut self) -> &mut crate::app::rf_view::RfView {
+        self.rf.get_or_insert_with(Default::default)
     }
 
     pub(super) fn mag_mut(&mut self) -> &mut crate::app::mag_view::MagView {
@@ -951,7 +959,7 @@ impl ResultsView {
         let mut fallback: Vec<(usize, &str, &str, &str)> = Vec::new();
         let mut zeros: Vec<(usize, &str, &str, &str)> = Vec::new();
         for (k, ch) in r.channels.iter().enumerate() {
-            if is_solver_diagnostic(&ch.comp) {
+            if is_solver_diagnostic(&ch.comp) || ch.name.starts_with("quaternion") {
                 continue;
             }
             let zero = match r.channel_summary(k) {
@@ -960,7 +968,7 @@ impl ResultsView {
             };
             let is_varying = match r.channel_summary(k) {
                 Some(cs) if cs.finite_count > 1 => (cs.max - cs.min).abs() > 1e-12 * cs.max.abs().max(cs.min.abs()).max(1.0),
-                Some(cs) if cs.finite_count == 1 => cs.final_val.abs() > 1e-12,
+                Some(cs) if cs.finite_count <= 1 => false,
                 _ => {
                     let n = r.channel_len(k);
                     if n >= 2 {
@@ -990,8 +998,15 @@ impl ResultsView {
         let rank = |e: &(usize, &str, &str, &str)| (unit_rank(e.3), crate::app::mech_view::kind_rank(e.2));
         varying.sort_by_key(rank);
         fallback.sort_by_key(rank);
-        // only when every channel is zero is there nothing better to show
+        // only when every channel is zero is there nothing better to show — unless the case holds
+        // frequency-domain, curve, or RF results, where Plots should show a redirect CTA instead of zeros
         if varying.is_empty() && fallback.is_empty() {
+            let has_alt_results = !r.spectra.is_empty()
+                || !r.curves.is_empty()
+                || crate::app::rf_view::has_data(r);
+            if has_alt_results {
+                return;
+            }
             fallback = zeros;
         }
 
@@ -1061,6 +1076,9 @@ impl ResultsView {
             v.reset();
         }
         if let Some(v) = &mut self.pde {
+            v.reset();
+        }
+        if let Some(v) = &mut self.rf {
             v.reset();
         }
         self.audio.reset();
@@ -1468,6 +1486,21 @@ impl ResultsView {
         {
             self.tab = RTab::Chemistry;
         }
+        // RF / microwave / antenna results: prefer dedicated RF viewer over 3D/Plots unless primary mechanical motion exists
+        let has_mech_motion = has_vis
+            && has_animation(r)
+            && r.kind == StudyKind::Transient
+            && r.frame_count() > 2
+            && r.channels.iter().any(|ch| {
+                let n = ch.name.to_lowercase();
+                n.contains("velocity") || n.contains("position") || n.contains("displacement") || n.contains("angle")
+            });
+        if crate::app::rf_view::has_data(r)
+            && !matches!(r.kind, StudyKind::Modal | StudyKind::Buckling)
+            && !has_mech_motion
+        {
+            self.tab = RTab::Rf;
+        }
         // topology optimization studies: open straight to the Topology Morph inspector
         if let Some((ti, study)) = results.iter().enumerate().find_map(|(i, c)| c.topopt.as_ref().map(|t| (i, t))) {
             self.opt_view.sync_topopt(Some(study));
@@ -1522,12 +1555,13 @@ impl ResultsView {
     /// Collapsible Parts tree in the Animation sidebar allowing users to toggle visibility of
 
     /// Ordered tab list used for compact ribbon-tabs-only pill strip and `Alt+[` / `Alt+]` cycling.
-    pub(super) const ALL_TABS: [RTab; 24] = [
+    pub(super) const ALL_TABS: [RTab; 25] = [
         RTab::Animation,
         RTab::Modes,
         RTab::Plots,
         RTab::Spectra,
         RTab::Curves,
+        RTab::Rf,
         RTab::Chemistry,
         RTab::Fields,
         RTab::Flow,
@@ -1563,6 +1597,7 @@ impl ResultsView {
             RTab::Cfd => "CFD",
             RTab::Nozzle => "Nozzle",
             RTab::PdeField => "PDE field",
+            RTab::Rf => "RF",
             RTab::Magnetics => "Magnetics",
             RTab::Timing => "Timing",
             RTab::Plc => "PLC",
@@ -1751,6 +1786,7 @@ impl ResultsView {
             "audio" => RTab::Audio,
             "nozzle" => RTab::Nozzle,
             "pde" | "pde_field" | "pde_fields" => RTab::PdeField,
+            "rf" | "smith" | "sparams" => RTab::Rf,
             "magnetics" | "mag" => RTab::Magnetics,
             "timing" => RTab::Timing,
             "plc" | "logic" => RTab::Plc,
@@ -2047,6 +2083,7 @@ pub const QUANTITY_GROUPS: &[&str] = &[
     "Frequency",
     "Resistance / impedance",
     "Flux",
+    "RF / S-parameters",
     "Acoustic",
     "Ratio / efficiency",
     "Solver convergence",
@@ -2104,9 +2141,15 @@ pub fn quantity_group(name: &str, unit: &str) -> &'static str {
             return "Resistance / impedance";
         }
         "Wb" | "mWb" | "Wb/m" | "Wb/(2π)" | "T" | "mT" | "Vs" | "A/m" | "A·turns" => return "Flux",
-        "dB" | "dB(A)" | "dBΩ" => return "Acoustic",
+        "dBi" | "dBsm" | "dB/m" | "dBΩ" | "dBm" => return "RF / S-parameters",
+        "dB" | "dB(A)" => {
+            return if crate::app::rf_view::is_rf_label(name, unit) { "RF / S-parameters" } else { "Acoustic" };
+        }
         "%" | "-" | "" | "1" => {}
         _ => {}
+    }
+    if crate::app::rf_view::is_rf_label(name, unit) {
+        return "RF / S-parameters";
     }
     if has(&["temperature"]) {
         "Temperature"
@@ -2202,6 +2245,7 @@ pub fn tab_available_full(t: RTab, results: &[CaseResult], has_opt_mc: bool) -> 
         RTab::Modes => any(&|r| !r.modes.is_empty()),
         RTab::Spectra => any(&|r| !r.spectra.is_empty()),
         RTab::Curves => crate::app::curves::has_curves(results),
+        RTab::Rf => any(&crate::app::rf_view::has_data),
         RTab::Chemistry => crate::app::chem_view::has_data(results),
         RTab::Fields => any(&|r| !r.fields.is_empty()),
         RTab::Flow => any(&crate::app::flow::has_data),
@@ -2248,6 +2292,7 @@ pub(super) fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTa
         RTab::Motor,
         RTab::Mechanics,
         RTab::Thermal,
+        RTab::Rf,
         RTab::Spectra,
         RTab::Curves,
         RTab::Magnetics,
@@ -2266,7 +2311,7 @@ pub(super) fn fallback_tab_full(results: &[CaseResult], has_opt_mc: bool) -> RTa
 }
 
 /// Whether a channel with this range is zero throughout (numerical noise included).
-fn is_near_zero_range(min: f64, max: f64) -> bool {
+pub(super) fn is_near_zero_range(min: f64, max: f64) -> bool {
     min.abs().max(max.abs()) <= crate::app::viewkit::NEAR_ZERO_TOL
 }
 

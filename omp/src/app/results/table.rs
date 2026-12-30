@@ -3,7 +3,7 @@
 use super::state::*;
 use crate::app::icons::{self, ui as ic, views};
 use crate::app::theme;
-use crate::app::viewkit::{self, KpiItem, UnitSel};
+use crate::app::viewkit::{self, UnitSel};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use omp::model::StudyKind;
 use omp::run::CaseResult;
@@ -369,11 +369,28 @@ impl ResultsView {
         ui.add_space(10.0);
 
         // KPI strip: top run metrics or primary channels + study duration / samples / cases
-        let mut kpi_storage: Vec<(String, String, String, Option<String>)> = Vec::with_capacity(5);
+        let compact_kpi_label = |comp: &str, name: &str| -> (String, String) {
+            let full = if comp.is_empty() { name.to_string() } else { format!("{comp} · {name}") };
+            let trimmed_name = name
+                .trim_start_matches("final ")
+                .trim_start_matches("Final ")
+                .trim();
+            let short = if comp.is_empty() {
+                trimmed_name.to_string()
+            } else if comp.eq_ignore_ascii_case("energy") {
+                let n = trimmed_name.trim_start_matches("connector ").trim();
+                format!("Energy · {n}")
+            } else {
+                format!("{comp} · {trimmed_name}")
+            };
+            (short, full)
+        };
+        // (short_label, full_label, value, unit, note)
+        let mut kpi_storage: Vec<(String, String, String, String, Option<String>)> = Vec::with_capacity(6);
         for (c, n, v, u) in active_case.metrics.iter().filter(|m| m.2.is_finite()).take(3) {
             let us = UnitSel::get(&ctx, u);
-            let lbl = if c.is_empty() { n.clone() } else { format!("{c} · {n}") };
-            kpi_storage.push((lbl, viewkit::fmt2(us.v(*v)), us.shown.clone(), None));
+            let (lbl, full) = compact_kpi_label(c, n);
+            kpi_storage.push((lbl, full, viewkit::fmt2(us.v(*v)), us.shown.clone(), None));
         }
         if kpi_storage.len() < 3 {
             let need = 3 - kpi_storage.len();
@@ -391,9 +408,9 @@ impl ResultsView {
                     continue;
                 }
                 let us = UnitSel::get(&ctx, &ch.unit);
-                let lbl = format!("{} · {}", ch.comp, ch.name);
+                let (lbl, full) = compact_kpi_label(&ch.comp, &ch.name);
                 let note = Some(format!("{} .. {}", viewkit::fmt2(us.v(cs.min)), viewkit::fmt2(us.v(cs.max))));
-                kpi_storage.push((lbl, viewkit::fmt2(us.v(cs.final_val)), us.shown.clone(), note));
+                kpi_storage.push((lbl, full, viewkit::fmt2(us.v(cs.final_val)), us.shown.clone(), note));
                 picked_ch += 1;
             }
         }
@@ -408,6 +425,7 @@ impl ResultsView {
                 });
             kpi_storage.push((
                 "Simulated span".into(),
+                "Simulated span".into(),
                 viewkit::fmt_time(t_span),
                 String::new(),
                 Some(format!("{n_samples} samples")),
@@ -415,12 +433,14 @@ impl ResultsView {
         } else {
             kpi_storage.push((
                 "Study".into(),
+                "Study".into(),
                 study_kind_label(active_case.kind).into(),
                 String::new(),
                 (n_samples > 0).then(|| format!("{n_samples} samples")),
             ));
         }
         kpi_storage.push((
+            if results.len() > 1 { "Cases".into() } else { "Wall time".into() },
             if results.len() > 1 { "Cases".into() } else { "Wall time".into() },
             if results.len() > 1 {
                 format!("{} / {}", enabled.len(), results.len())
@@ -434,23 +454,89 @@ impl ResultsView {
                 Some(format!("{} channels", active_case.channels.len()))
             },
         ));
-        if let Some(speed) = active_case.realtime_speedup() {
+        if active_case.kind != StudyKind::Static
+            && let Some(speed) = active_case.realtime_speedup()
+        {
             let fmt_spd = omp::run::format_realtime_speed(speed);
             let note = if speed >= 1.0 { "faster than real time" } else { "slower than real time" };
-            kpi_storage.push(("Real-time speed".into(), fmt_spd, String::new(), Some(note.into())));
+            kpi_storage.push((
+                "Real-time speed".into(),
+                "Real-time speed".into(),
+                fmt_spd,
+                String::new(),
+                Some(note.into()),
+            ));
         }
 
-        let kpi_items: Vec<KpiItem<'_>> = kpi_storage
-            .iter()
-            .map(|(lbl, val, unit, note)| {
-                let mut item = KpiItem::new(lbl.as_str(), val.as_str(), unit.as_str());
-                if let Some(nt) = note.as_deref() {
-                    item = item.with_note(nt, None);
-                }
-                item
-            })
-            .collect();
-        viewkit::kpi_strip(ui, &kpi_items);
+        // Render KPI cards with 2-line wrapped headers and full-label tooltips (prevents ellipsis truncation).
+        {
+            let gap = 8.0;
+            let avail = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left()).max(0.0);
+            let cols = kpi_storage.len().min((((avail + gap) / (150.0 + gap)).floor() as usize).max(1));
+            let tile_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32 - 2.0).max(116.0);
+            for row in kpi_storage.chunks(cols) {
+                let any_note = row.iter().any(|it| it.4.is_some());
+                let min_inner_h = if any_note { 62.0 } else { 48.0 };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (lbl, full, val, unit, note) in row {
+                        egui::Frame::new()
+                            .fill(theme::panel_fill(dark))
+                            .stroke(Stroke::new(1.0, theme::border_default(dark)))
+                            .corner_radius(theme::r_md())
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width((tile_w - 20.0).max(96.0));
+                                ui.set_max_width((tile_w - 20.0).max(96.0));
+                                ui.set_min_height(min_inner_h);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(lbl.as_str()).size(11.0).color(theme::ink_muted(dark)),
+                                        )
+                                        .wrap(),
+                                    )
+                                    .on_hover_text(full.as_str());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(val.as_str())
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(16.0)
+                                                    .color(theme::ink_primary(dark)),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !unit.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(unit.as_str())
+                                                        .size(11.5)
+                                                        .color(theme::ink_muted(dark)),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                    if let Some(nt) = note.as_deref() {
+                                        let mut rt = RichText::new(nt)
+                                            .size(theme::FONT_MIN)
+                                            .color(theme::ink_muted(dark));
+                                        if nt.bytes().any(|b| b.is_ascii_digit()) {
+                                            rt = rt.monospace();
+                                        }
+                                        ui.add(egui::Label::new(rt).truncate());
+                                    }
+                                });
+                            });
+                    }
+                });
+                ui.add_space(gap);
+            }
+        }
         ui.add_space(4.0);
 
         let sort_hdr = |ui: &mut egui::Ui, cur_col: &mut usize, cur_asc: &mut bool, col: usize, title: &str| {

@@ -5,8 +5,8 @@
 use super::super::icons::{self, ui as ic};
 use super::super::{theme, viewkit};
 use super::expr_editor::{
-    ExprCtx, expr_edit, num_edit_unit_w, open_expr_modal, show_attr_expr_modal, unit_edit, unit_edit_w, verdict_color,
-    worst_verdict,
+    ExprCtx, expr_edit, is_plain_ident, num_edit_unit_w, open_expr_modal, show_attr_expr_modal, unit_edit, unit_edit_w,
+    verdict_color, worst_verdict,
 };
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use omp::expr::{Severity, Verdict};
@@ -86,24 +86,196 @@ fn row_divider(ui: &mut egui::Ui, width: f32, col: Color32) {
     ui.painter().line_segment([sep_r.left_center(), sep_r.right_center()], Stroke::new(1.0, col));
 }
 
-/// Renders only the parametric Cases sweep table and model expression overview (used by the
-/// dedicated `Case Setup` workspace tab).
-pub fn case_setup_cases_only(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
-    case_setup_cases_tab(ui, project, new_param)
+/// Replaces whole-word identifier occurrences of `old` with `new` in `expr`, skipping quoted strings,
+/// bracketed units (`[m]`), and member names immediately after `.` (`R1.I`).
+fn replace_ident_in_expr(expr: &str, old: &str, new: &str, replace_in_brackets: bool) -> String {
+    if old.is_empty() || old == new {
+        return expr.to_string();
+    }
+    let bytes = expr.as_bytes();
+    let old_b = old.as_bytes();
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    let mut in_quote = false;
+    let mut bracket_depth: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quote = !in_quote;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_quote {
+            if b == b'[' {
+                bracket_depth += 1;
+                out.push('[');
+                i += 1;
+                continue;
+            }
+            if b == b']' {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                out.push(']');
+                i += 1;
+                continue;
+            }
+        }
+        let allow = !in_quote && (replace_in_brackets || bracket_depth == 0);
+        let prev_is_dot = i > 0 && bytes[i - 1] == b'.';
+        if allow
+            && !prev_is_dot
+            && i + old_b.len() <= bytes.len()
+            && &bytes[i..i + old_b.len()] == old_b
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && (i + old_b.len() == bytes.len() || !is_ident_byte(bytes[i + old_b.len()]))
+        {
+            out.push_str(new);
+            i += old_b.len();
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
-fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String) -> bool {
+/// Propagates a validated case-parameter rename across components, optimization, Monte Carlo, and inverse setups.
+fn propagate_param_rename(project: &mut Project, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    let rename_comps = |comps: &mut [omp::model::Component]| {
+        for comp in comps {
+            for val in comp.params.values_mut() {
+                if let Value::Param(text) = val {
+                    if text.trim() == old {
+                        *text = new.to_string();
+                    } else {
+                        let next = replace_ident_in_expr(text, old, new, true);
+                        if next != *text {
+                            *text = next;
+                        }
+                    }
+                }
+            }
+            for text in comp.fn_exprs.values_mut() {
+                let next = replace_ident_in_expr(text, old, new, true);
+                if next != *text {
+                    *text = next;
+                }
+            }
+        }
+    };
+    rename_comps(&mut project.components);
+    for f in &mut project.nav {
+        rename_comps(&mut f.components);
+    }
+    for sub in &mut project.subs {
+        rename_comps(&mut sub.components);
+    }
+    if let Some(opt) = &mut project.opt {
+        for dv in &mut opt.vars {
+            if dv.param == old {
+                dv.param = new.to_string();
+            }
+        }
+        for obj in &mut opt.objectives {
+            obj.expr = replace_ident_in_expr(&obj.expr, old, new, false);
+        }
+        for con in &mut opt.constraints {
+            con.expr = replace_ident_in_expr(&con.expr, old, new, false);
+        }
+    }
+    if let Some(mc) = &mut project.mc {
+        for uv in &mut mc.vars {
+            if uv.param == old {
+                uv.param = new.to_string();
+            }
+        }
+        for (a, b, _) in &mut mc.correlations.pairs {
+            if a == old {
+                *a = new.to_string();
+            }
+            if b == old {
+                *b = new.to_string();
+            }
+        }
+        for out in &mut mc.outputs {
+            out.expr = replace_ident_in_expr(&out.expr, old, new, false);
+        }
+        for con in &mut mc.constraints {
+            con.expr = replace_ident_in_expr(&con.expr, old, new, false);
+        }
+    }
+    if let Some(inv) = &mut project.inverse {
+        for u in &mut inv.unknowns {
+            if let omp::opt::inverse::UnknownTarget::CaseParam(ref mut p) = u.target
+                && p == old
+            {
+                *p = new.to_string();
+            }
+        }
+    }
+}
+
+/// Validates a proposed parameter rename against identifier syntax and uniqueness.
+fn validate_param_rename(
+    cs: &omp::model::CaseSetup,
+    new_name: &str,
+    self_is_choice: bool,
+    self_idx: usize,
+) -> Result<String, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("Parameter name cannot be empty.".into());
+    }
+    if !is_plain_ident(trimmed) {
+        return Err(format!("'{trimmed}' is not a valid identifier (use letters, digits, and '_'; start with a letter or '_')."));
+    }
+    let dup_num = cs
+        .params
+        .iter()
+        .enumerate()
+        .any(|(i, p)| !( !self_is_choice && i == self_idx ) && p.name == trimmed);
+    let dup_choice = cs
+        .choice_params
+        .iter()
+        .enumerate()
+        .any(|(i, p)| !( self_is_choice && i == self_idx ) && p.name == trimmed);
+    if dup_num || dup_choice {
+        return Err(format!("A parameter named '{trimmed}' already exists."));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Renders only the parametric Cases sweep table and model expression overview (used by the
+/// dedicated `Case Setup` workspace tab).
+pub fn case_setup_cases_only(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String, doc_id: u64) -> bool {
+    case_setup_cases_tab(ui, project, new_param, doc_id)
+}
+
+fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mut String, doc_id: u64) -> bool {
     let mut changed = false;
     let dark = ui.visuals().dark_mode;
 
     egui::ScrollArea::vertical()
-        .id_salt("cases_page_vscroll")
+        .id_salt(("cases_page_vscroll", doc_id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             viewkit::page_header(ui, "Cases", "Each column is a case. Active cases run in parallel and overlay in results.");
 
             let ncase = project.cases.cases.len();
             let active_n = project.cases.cases.iter().filter(|c| c.active).count();
+            if active_n == 0 {
+                viewkit::status_banner(
+                    ui,
+                    viewkit::Severity::Warn,
+                    "No cases are active — enable at least one case checkbox before running.",
+                );
+                ui.add_space(6.0);
+            }
             let total_params = project.cases.params.len() + project.cases.choice_params.len();
             let choice_site_opts: BTreeMap<String, Vec<String>> = project
                 .choice_param_sites()
@@ -113,6 +285,9 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
             let mut remove_case = None;
             let mut remove_param = None;
             let mut remove_choice_param = None;
+            let mut pending_renames: Vec<(bool, usize, String, String)> = Vec::new();
+            let case_err_id = egui::Id::unique(("case_setup_inline_warn", doc_id));
+            let mut inline_warn: Option<String> = ui.data(|d| d.get_temp(case_err_id));
 
             let card_sub = format!(
                 "{} · {active_n}/{ncase} {}",
@@ -137,7 +312,7 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                         defaults.push(124.0);
                         mins.push(86.0);
                     }
-                    let widths_id = egui::Id::unique("cases_table_col_widths");
+                    let widths_id = egui::Id::unique(("cases_table_col_widths", doc_id));
                     let mut widths = load_col_widths(ui, widths_id, &defaults, &mins);
                     let row_h = table_row_h(ui, 26.0);
                     let header_bg = theme::panel_alt_fill(dark);
@@ -151,7 +326,7 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                         .corner_radius(theme::r_md())
                         .inner_margin(egui::Margin::same(0))
                         .show(ui, |ui| {
-                            egui::ScrollArea::horizontal().id_salt("cases_table_scroll").show(ui, |ui| {
+                            egui::ScrollArea::horizontal().id_salt(("cases_table_scroll", doc_id)).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let inner_w: f32 = widths.iter().sum::<f32>() + (widths.len() as f32) * 8.0 + 12.0;
                                 let total_w = inner_w.max(ui.available_width());
@@ -260,12 +435,22 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                                                     if viewkit::row_action(ui, ic::TRASH, "Remove parameter").clicked() {
                                                         remove_param = Some(pi);
                                                     }
-                                                    changed |= ui
-                                                        .add(
-                                                            egui::TextEdit::singleline(&mut p.name)
-                                                                .desired_width((w0 - 26.0).max(36.0)),
-                                                        )
-                                                        .changed();
+                                                    let buf_id = egui::Id::unique(("case_param_rename_buf", doc_id, false, pi));
+                                                    let (mut draft, last_actual): (String, String) = ui
+                                                        .data(|d| d.get_temp(buf_id))
+                                                        .unwrap_or_else(|| (p.name.clone(), p.name.clone()));
+                                                    if last_actual != p.name {
+                                                        draft = p.name.clone();
+                                                    }
+                                                    let te = ui.add(
+                                                        egui::TextEdit::singleline(&mut draft)
+                                                            .desired_width((w0 - 26.0).max(36.0)),
+                                                    );
+                                                    let committed = te.lost_focus();
+                                                    if committed && draft.trim() != p.name {
+                                                        pending_renames.push((false, pi, p.name.clone(), draft.clone()));
+                                                    }
+                                                    ui.data_mut(|d| d.insert_temp(buf_id, (draft, p.name.clone())));
                                                 });
                                                 col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
 
@@ -327,12 +512,21 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                                                     {
                                                         remove_choice_param = Some(cpi);
                                                     }
-                                                    changed |= ui
-                                                        .add(
-                                                            egui::TextEdit::singleline(&mut cp.name)
-                                                                .desired_width((w0 - 26.0).max(36.0)),
-                                                        )
-                                                        .changed();
+                                                    let buf_id = egui::Id::unique(("case_param_rename_buf", doc_id, true, cpi));
+                                                    let (mut draft, last_actual): (String, String) = ui
+                                                        .data(|d| d.get_temp(buf_id))
+                                                        .unwrap_or_else(|| (cp.name.clone(), cp.name.clone()));
+                                                    if last_actual != cp.name {
+                                                        draft = cp.name.clone();
+                                                    }
+                                                    let te = ui.add(
+                                                        egui::TextEdit::singleline(&mut draft)
+                                                            .desired_width((w0 - 26.0).max(36.0)),
+                                                    );
+                                                    if te.lost_focus() && draft.trim() != cp.name {
+                                                        pending_renames.push((true, cpi, cp.name.clone(), draft.clone()));
+                                                    }
+                                                    ui.data_mut(|d| d.insert_temp(buf_id, (draft, cp.name.clone())));
                                                 });
                                                 col_resize_handle(ui, &mut widths[0], mins[0], defaults[0], row_h, false);
 
@@ -458,6 +652,29 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                     project.cases.choice_params.remove(i);
                     changed = true;
                 }
+                for (is_choice, idx, old_name, cand) in pending_renames {
+                    match validate_param_rename(&project.cases, &cand, is_choice, idx) {
+                        Ok(new_name) => {
+                            if is_choice {
+                                if let Some(cp) = project.cases.choice_params.get_mut(idx) {
+                                    cp.name = new_name.clone();
+                                }
+                            } else if let Some(p) = project.cases.params.get_mut(idx) {
+                                p.name = new_name.clone();
+                            }
+                            propagate_param_rename(project, &old_name, &new_name);
+                            inline_warn = None;
+                            changed = true;
+                        }
+                        Err(e) => {
+                            inline_warn = Some(e);
+                        }
+                    }
+                }
+                if let Some(warn) = &inline_warn {
+                    ui.add_space(6.0);
+                    viewkit::status_banner(ui, viewkit::Severity::Warn, warn);
+                }
 
                 // Footer action bars inside card
                 ui.add_space(10.0);
@@ -465,29 +682,254 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                 ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::border_subtle(dark)));
                 ui.add_space(8.0);
 
-                let unit_id = egui::Id::unique("case_new_param_unit");
+                let unit_id = egui::Id::unique(("case_new_param_unit", doc_id));
                 let mut new_unit: String = ui.data_mut(|d| d.get_temp::<String>(unit_id)).unwrap_or_default();
+                let mut bind_comp_num: Option<(u32, String, String, f64, String)> = None;
+                let sweep_param_id = egui::Id::unique(("case_sweep_param", doc_id));
+                let sweep_start_id = egui::Id::unique(("case_sweep_start", doc_id));
+                let sweep_stop_id = egui::Id::unique(("case_sweep_stop", doc_id));
+                let sweep_count_id = egui::Id::unique(("case_sweep_count", doc_id));
+                let sweep_log_id = egui::Id::unique(("case_sweep_log", doc_id));
+                let sweep_replace_id = egui::Id::unique(("case_sweep_replace", doc_id));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("+ Add case").clicked() {
                         project.cases.add_case();
                         changed = true;
                     }
+                    ui.menu_button("Generate sweep…", |ui| {
+                        let pnames: Vec<String> = project.cases.params.iter().map(|p| p.name.clone()).collect();
+                        if pnames.is_empty() {
+                            ui.label(
+                                RichText::new("Add a numeric parameter first to generate a sweep.")
+                                    .small()
+                                    .color(theme::ink_muted(dark)),
+                            );
+                            return;
+                        }
+                        let mut sel_param: String = ui
+                            .data(|d| d.get_temp(sweep_param_id))
+                            .filter(|s: &String| pnames.contains(s))
+                            .unwrap_or_else(|| pnames[0].clone());
+                        let mut sw_start: f64 = ui.data(|d| d.get_temp(sweep_start_id)).unwrap_or(1.0);
+                        let mut sw_stop: f64 = ui.data(|d| d.get_temp(sweep_stop_id)).unwrap_or(5.0);
+                        let mut sw_count: usize = ui.data(|d| d.get_temp(sweep_count_id)).unwrap_or(5);
+                        let mut sw_log: bool = ui.data(|d| d.get_temp(sweep_log_id)).unwrap_or(false);
+                        let mut sw_replace: bool = ui.data(|d| d.get_temp(sweep_replace_id)).unwrap_or(true);
+
+                        egui::Grid::new(("case_sweep_grid", doc_id)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("Parameter");
+                            egui::ComboBox::from_id_salt(("case_sweep_combo", doc_id))
+                                .selected_text(&sel_param)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for pn in &pnames {
+                                        ui.selectable_value(&mut sel_param, pn.clone(), pn);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Spacing");
+                            viewkit::segmented(ui, &mut sw_log, &[(false, "Linear"), (true, "Log")]);
+                            ui.end_row();
+                            ui.label("Start");
+                            let start_spd = (sw_start.abs() * 0.02).max(1e-3);
+                    ui.add(egui::DragValue::new(&mut sw_start).speed(start_spd));
+                            ui.end_row();
+                            ui.label("Stop");
+                            let stop_spd = (sw_stop.abs() * 0.02).max(1e-3);
+                    ui.add(egui::DragValue::new(&mut sw_stop).speed(stop_spd));
+                            ui.end_row();
+                            ui.label("Count (N ≥ 2)");
+                            ui.add(egui::DragValue::new(&mut sw_count).range(2..=200));
+                            ui.end_row();
+                        });
+                        ui.checkbox(&mut sw_replace, "Replace existing case columns");
+                        let valid_sweep = sw_count >= 2
+                            && sw_start.is_finite()
+                            && sw_stop.is_finite()
+                            && (!sw_log || (sw_start > 0.0 && sw_stop > 0.0));
+                        if !valid_sweep && sw_log {
+                            ui.label(
+                                RichText::new("Log spacing requires start > 0 and stop > 0.")
+                                    .small()
+                                    .color(theme::error(dark)),
+                            );
+                        }
+                        if ui.add_enabled(valid_sweep, egui::Button::new("Generate cases")).clicked() {
+                            let n = sw_count.max(2);
+                            while project.cases.cases.len() < n {
+                                project.cases.add_case();
+                            }
+                            if sw_replace {
+                                while project.cases.cases.len() > n {
+                                    let last = project.cases.cases.len() - 1;
+                                    project.cases.remove_case(last);
+                                }
+                            }
+                            if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == sel_param) {
+                                p.values.resize(project.cases.cases.len(), p.values.last().copied().unwrap_or(0.0));
+                                for i in 0..n {
+                                    let t = i as f64 / (n - 1) as f64;
+                                    let val = if sw_log {
+                                        sw_start * (sw_stop / sw_start).powf(t)
+                                    } else {
+                                        sw_start + t * (sw_stop - sw_start)
+                                    };
+                                    p.values[i] = val;
+                                    project.cases.cases[i].active = true;
+                                    project.cases.cases[i].name =
+                                        format!("{sel_param}={}", omp::model::fmt_num(val));
+                                }
+                            }
+                            inline_warn = None;
+                            changed = true;
+                            ui.close();
+                        }
+                        ui.data_mut(|d| {
+                            d.insert_temp(sweep_param_id, sel_param);
+                            d.insert_temp(sweep_start_id, sw_start);
+                            d.insert_temp(sweep_stop_id, sw_stop);
+                            d.insert_temp(sweep_count_id, sw_count);
+                            d.insert_temp(sweep_log_id, sw_log);
+                            d.insert_temp(sweep_replace_id, sw_replace);
+                        });
+                    })
+                    .response
+                    .on_hover_text("Generate N active linearly or logarithmically spaced cases for a numeric parameter");
+                    ui.separator();
+                    ui.menu_button("+ Add parameter from component", |ui| {
+                        let mut any = false;
+                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                            for comp in &project.components {
+                                let Some(def) = library::def(&comp.kind) else { continue };
+                                let nums: Vec<&library::ParamDef> = def
+                                    .params
+                                    .iter()
+                                    .filter(|p| {
+                                        matches!(p.kind, library::ParamKind::Num(_))
+                                            && p.visible_in_cases(comp, Some(project.study.kind), Some(&project.cases))
+                                    })
+                                    .collect();
+                                if nums.is_empty() {
+                                    continue;
+                                }
+                                any = true;
+                                ui.label(RichText::new(&comp.name).small().strong());
+                                for pd in nums {
+                                    let unit_raw = match pd.kind {
+                                        library::ParamKind::Num(u) => u,
+                                        _ => "",
+                                    };
+                                    let unit = if !unit_raw.is_empty() && omp::units::parse_unit(unit_raw).is_ok() {
+                                        unit_raw.to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let cur_val = match comp.params.get(pd.key) {
+                                        Some(Value::Num(v)) => *v,
+                                        Some(Value::Param(s)) => {
+                                            project.cases.eval_attr(s, 0, unit_raw).unwrap_or(0.0)
+                                        }
+                                        _ => match pd.default {
+                                            Value::Num(v) => v,
+                                            _ => 0.0,
+                                        },
+                                    };
+                                    let already = matches!(comp.params.get(pd.key), Some(Value::Param(_)));
+                                    let lbl = if already {
+                                        format!("  {} = {} (parameterized)", pd.label, omp::model::fmt_num(cur_val))
+                                    } else if unit.is_empty() {
+                                        format!("  {} ({})", pd.label, omp::model::fmt_num(cur_val))
+                                    } else {
+                                        format!("  {} ({} {unit})", pd.label, omp::model::fmt_num(cur_val))
+                                    };
+                                    if ui.button(lbl).clicked() {
+                                        let base = format!(
+                                            "{}_{}",
+                                            comp.name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "_"),
+                                            pd.key
+                                        );
+                                        let mut pname = base.trim_matches('_').to_string();
+                                        while pname.contains("__") {
+                                            pname = pname.replace("__", "_");
+                                        }
+                                        if pname.is_empty() {
+                                            pname = "param".to_string();
+                                        } else if pname.starts_with(|c: char| c.is_ascii_digit()) {
+                                            pname = format!("p_{pname}");
+                                        }
+                                        let stem = pname.clone();
+                                        let mut suffix = 2usize;
+                                        while project.cases.has_param(&pname) {
+                                            pname = format!("{stem}_{suffix}");
+                                            suffix += 1;
+                                        }
+                                        bind_comp_num = Some((comp.id, pd.key.to_string(), pname, cur_val, unit));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            if !any {
+                                ui.label(
+                                    RichText::new("No components with numeric attributes on the map")
+                                        .small()
+                                        .color(theme::ink_muted(dark)),
+                                );
+                            }
+                        });
+                    })
+                    .response
+                    .on_hover_text("Create a numeric parameter seeded from a component attribute and bind it");
                     ui.separator();
                     ui.add(egui::TextEdit::singleline(new_param).hint_text("parameter name").desired_width(120.0));
-                    unit_edit(ui, "case_new_unit", &mut new_unit);
-                    if ui.button("+ Add parameter").clicked() && !new_param.trim().is_empty() {
-                        project.cases.add_param(new_param.trim(), 0.0);
-                        if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == new_param.trim()) {
-                            p.unit = new_unit.trim().to_string();
+                    unit_edit(ui, ("case_new_unit", doc_id), &mut new_unit);
+                    if ui.button("+ Add parameter").clicked() {
+                        let name = new_param.trim();
+                        if !name.is_empty() {
+                            if project.cases.has_param(name) {
+                                inline_warn = Some(format!(
+                                    "Parameter '{name}' already exists — existing unit and values were kept."
+                                ));
+                            } else if !is_plain_ident(name) {
+                                inline_warn = Some(format!(
+                                    "'{name}' is not a valid identifier (use letters, digits, and '_'; start with a letter or '_')."
+                                ));
+                            } else {
+                                project.cases.add_param(name, 0.0);
+                                if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == name) {
+                                    p.unit = new_unit.trim().to_string();
+                                }
+                                new_param.clear();
+                                inline_warn = None;
+                                changed = true;
+                            }
                         }
-                        new_param.clear();
-                        changed = true;
                     }
                 });
-                ui.data_mut(|d| d.insert_temp(unit_id, new_unit));
+                if let Some((cid, key, pname, init_val, unit)) = bind_comp_num {
+                    project.cases.add_param(&pname, init_val);
+                    if let Some(p) = project.cases.params.iter_mut().find(|p| p.name == pname) {
+                        p.unit = unit;
+                    }
+                    if let Some(c) = project.comp_mut(cid) {
+                        c.params.insert(key, Value::Param(pname));
+                    }
+                    inline_warn = None;
+                    changed = true;
+                }
+                ui.data_mut(|d| {
+                    d.insert_temp(unit_id, new_unit);
+                    match inline_warn {
+                        Some(msg) => {
+                            d.insert_temp(case_err_id, msg);
+                        }
+                        None => {
+                            d.remove_temp::<String>(case_err_id);
+                        }
+                    }
+                });
 
-                let choice_name_id = egui::Id::unique("case_new_choice_name");
-                let choice_opts_id = egui::Id::unique("case_new_choice_opts");
+                let choice_name_id = egui::Id::unique(("case_new_choice_name", doc_id));
+                let choice_opts_id = egui::Id::unique(("case_new_choice_opts", doc_id));
                 let mut new_choice_name: String =
                     ui.data_mut(|d| d.get_temp::<String>(choice_name_id)).unwrap_or_default();
                 let mut new_choice_opts: String =
@@ -649,7 +1091,8 @@ fn case_setup_cases_tab(ui: &mut egui::Ui, project: &mut Project, new_param: &mu
                     });
             }
 
-            changed |= expression_overview(ui, project, "cases", true);
+            let expr_salt = format!("cases_{doc_id}");
+            changed |= expression_overview(ui, project, &expr_salt, true);
         });
     changed
 }

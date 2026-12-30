@@ -69,15 +69,17 @@ pub(super) enum AnalysisModule {
     AdditiveWelding,
     FatigueLife,
     Rom,
+    RfMicrowave,
     ContinuumPde,
 }
 
 impl AnalysisModule {
-    pub(super) const ALL: [AnalysisModule; 5] = [
+    pub(super) const ALL: [AnalysisModule; 6] = [
         AnalysisModule::TopologyOpt,
         AnalysisModule::AdditiveWelding,
         AnalysisModule::FatigueLife,
         AnalysisModule::Rom,
+        AnalysisModule::RfMicrowave,
         AnalysisModule::ContinuumPde,
     ];
 
@@ -87,7 +89,8 @@ impl AnalysisModule {
             AnalysisModule::AdditiveWelding => "Additive manufacturing & welding",
             AnalysisModule::FatigueLife => "Fatigue & durability",
             AnalysisModule::Rom => "Reduced-order models (ROM)",
-            AnalysisModule::ContinuumPde => "Continuum PDE, fracture & RF",
+            AnalysisModule::RfMicrowave => "RF & microwave",
+            AnalysisModule::ContinuumPde => "Continuum PDE & fracture",
         }
     }
 }
@@ -169,8 +172,9 @@ pub(super) fn analysis_module(d: &CompDef) -> Option<AnalysisModule> {
         Some(AnalysisModule::FatigueLife)
     } else if omp::rom::couple::is_rom_coupled(k) || k == "ctl_rom" {
         Some(AnalysisModule::Rom)
+    } else if omp::rf::comps::is_rf(k) || k == omp::pde::rf_topopt_comps::RF_WAVEGUIDE_2D {
+        Some(AnalysisModule::RfMicrowave)
     } else if omp::pde::field2d::is_pde(k)
-        || k == omp::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
         || omp::pde::solid::model::is_solid(k)
         || omp::pde::vibroacoustic_cavity::is_cavity(k)
     {
@@ -228,6 +232,7 @@ pub(super) fn analysis_workflow(d: &CompDef) -> AnalysisWorkflow {
         return AnalysisWorkflow::Thermal;
     }
     if omp::mag::is_magnetic(k)
+        || omp::rf::comps::is_rf(k)
         || k == omp::pde::rf_topopt_comps::RF_WAVEGUIDE_2D
         || d.is_family("circuit")
         || matches!(k, "voltage_bc" | "space_charge" | "surface_charge" | "dielectric_region")
@@ -249,6 +254,9 @@ pub(super) fn analysis_workflow(d: &CompDef) -> AnalysisWorkflow {
                 | "fe_solid"
                 | "fe_rbe2"
                 | "fe_rbe3"
+                | "fe_cyclic_tie"
+                | "fe_body_load"
+                | "fe_elastic_support"
                 | "node_face_tie"
                 | "slope_clamp"
                 | "bolt_pretension"
@@ -313,8 +321,32 @@ pub(super) struct Entry {
     pub(super) ty: CompType,
     pub(super) workflow: AnalysisWorkflow,
     pub(super) module: Option<AnalysisModule>,
+    /// lower-case display name and kind for relevance-ranked search
+    pub(super) name_lo: String,
+    pub(super) kind_lo: String,
     /// lower-case text the search looks into: name, kind, physics library, description, workflow and module
     pub(super) hay: String,
+}
+
+/// Relevance score for a component library search query (`0` = no match).
+/// Ranks exact/prefix name matches and kind matches strictly ahead of description-only matches.
+pub(super) fn search_score(e: &Entry, query_lo: &str, words: &[&str]) -> u32 {
+    if query_lo.is_empty() {
+        return 1;
+    }
+    if e.name_lo == query_lo {
+        100
+    } else if e.name_lo.starts_with(query_lo) {
+        80
+    } else if !words.is_empty() && words.iter().all(|w| e.name_lo.contains(w)) {
+        60
+    } else if e.kind_lo.contains(query_lo) || (!words.is_empty() && words.iter().all(|w| e.kind_lo.contains(w))) {
+        50
+    } else if e.hay.contains(query_lo) || (!words.is_empty() && words.iter().all(|w| e.hay.contains(w))) {
+        10
+    } else {
+        0
+    }
 }
 
 /// All library components, sorted by name.
@@ -327,6 +359,8 @@ pub(super) fn index() -> &'static [Entry] {
                 let wf = analysis_workflow(d);
                 let module = analysis_module(d);
                 let mod_name = module.map(AnalysisModule::name).unwrap_or("");
+                let name_lo = d.name.to_lowercase();
+                let kind_lo = d.kind.to_lowercase();
                 Entry {
                     def: d,
                     phys: d.physics(),
@@ -335,18 +369,20 @@ pub(super) fn index() -> &'static [Entry] {
                     module,
                     hay: format!(
                         "{} {} {} {} {} {}",
-                        d.name,
-                        d.kind,
+                        name_lo,
+                        kind_lo,
                         d.physics_ref(),
                         d.description,
                         wf.name(),
                         mod_name
                     )
                     .to_lowercase(),
+                    name_lo,
+                    kind_lo,
                 }
             })
             .collect();
-        v.sort_by_key(|e| e.def.name.to_lowercase());
+        v.sort_by_key(|e| e.name_lo.clone());
         v
     })
 }
@@ -437,9 +473,13 @@ impl OmpApp {
         ui: &mut egui::Ui,
         doc: &mut Doc,
         filter: &str,
+        dims: u8,
         phys: &BTreeSet<Physics>,
         auto_expand: bool,
     ) {
+        if dims != 0 && dims & (1u8 << 0) == 0 {
+            return;
+        }
         if !phys.is_empty() && !phys.contains(&Physics::Electric) {
             return;
         }
@@ -570,13 +610,26 @@ impl OmpApp {
             resp
         });
         let clicked = dnd.inner.clicked();
+        let mut doms: Vec<&'static str> = Vec::new();
+        for it in &d.interfaces {
+            let s = super::canvas::short_domain_name(it.domain);
+            if !doms.contains(&s) {
+                doms.push(s);
+            }
+        }
+        let iface_summary = if doms.is_empty() {
+            String::new()
+        } else {
+            format!("\nInterfaces: {}", doms.join(", "))
+        };
         dnd.response.on_hover_text(format!(
-            "{}\n\n{}\n\nDrag onto the map, or click and then click on the map to place.",
+            "{}\n\n{}{iface_summary}\n\nDrag onto the map, or click and then click on the map to place.",
             d.description,
             d.physics_ref()
         ));
         if clicked {
             doc.canvas.placing = if sel { None } else { Some(d.kind) };
+            doc.canvas.placing_sub = None;
             doc.view = View::Map;
             if doc.model_sub == super::ribbon::ModelSubView::View3d {
                 doc.model_sub = if doc.has_geometry() {
@@ -710,17 +763,67 @@ impl OmpApp {
         });
         let idx = index();
         let f_pre = lib_filter.trim().to_lowercase();
-        let match_label = (!f_pre.is_empty()).then(|| {
-            let n = idx.iter().filter(|e| e.hay.contains(&f_pre)).count();
+        let pre_words: Vec<&str> = f_pre.split_whitespace().collect();
+        let active_phys: BTreeSet<Physics> = match st.mode {
+            TreeMode::Dimension | TreeMode::Workflow => lib_physics.clone(),
+            TreeMode::Physics => BTreeSet::new(),
+        };
+        let active_dims = match st.mode {
+            TreeMode::Physics | TreeMode::Workflow => st.dims,
+            TreeMode::Dimension => 0,
+        };
+        let pre_matches = |e: &Entry| {
+            (active_dims == 0
+                || Dim::ALL.iter().enumerate().any(|(i, d)| active_dims & (1u8 << i) != 0 && e.def.in_dim(*d)))
+                && (active_phys.is_empty() || e.phys.iter().any(|p| active_phys.contains(p)))
+                && (f_pre.is_empty() || search_score(e, &f_pre, &pre_words) > 0)
+        };
+        let filtering_pre = !f_pre.is_empty() || active_dims != 0 || !active_phys.is_empty();
+        let match_label = filtering_pre.then(|| {
+            let n = idx.iter().filter(|e| pre_matches(e)).count();
             format!("{n}")
         });
+        let search_id = egui::Id::unique("comp_lib_search");
+        let search_focused = ui.memory(|m| m.has_focus(search_id));
         viewkit::search_box(
             ui,
-            egui::Id::unique("comp_lib_search"),
+            search_id,
             lib_filter,
             "Search components…",
             match_label.as_deref(),
         );
+        if search_focused
+            && !lib_filter.trim().is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            let f_now = lib_filter.trim().to_lowercase();
+            let words_now: Vec<&str> = f_now.split_whitespace().collect();
+            let mut ranked: Vec<(u32, &Entry)> = idx
+                .iter()
+                .filter(|e| {
+                    (active_dims == 0
+                        || Dim::ALL.iter().enumerate().any(|(i, d)| active_dims & (1u8 << i) != 0 && e.def.in_dim(*d)))
+                        && (active_phys.is_empty() || e.phys.iter().any(|p| active_phys.contains(p)))
+                })
+                .filter_map(|e| {
+                    let s = search_score(e, &f_now, &words_now);
+                    (s > 0).then_some((s, e))
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name_lo.cmp(&b.1.name_lo)));
+            if let Some((_, top)) = ranked.first() {
+                doc.canvas.placing = Some(top.def.kind);
+                doc.canvas.placing_sub = None;
+                doc.view = View::Map;
+                if doc.model_sub == super::ribbon::ModelSubView::View3d {
+                    doc.model_sub = if doc.has_geometry() {
+                        super::ribbon::ModelSubView::Split
+                    } else {
+                        super::ribbon::ModelSubView::Map
+                    };
+                }
+            }
+        }
         // 3-way segmented tree organization selector: Physics | Dimension | Workflow
         egui::Frame::new()
             .fill(theme::well_fill(dark))
@@ -772,6 +875,7 @@ impl OmpApp {
         ui.painter().hline(sep_r.x_range(), sep_r.top() + 2.0, egui::Stroke::new(1.0, theme::border_subtle(dark)));
         ui.add_space(5.0);
         let f = lib_filter.trim().to_lowercase();
+        let words: Vec<&str> = f.split_whitespace().collect();
         let phys: BTreeSet<Physics> = match mode {
             TreeMode::Dimension | TreeMode::Workflow => lib_physics.clone(),
             TreeMode::Physics => BTreeSet::new(),
@@ -783,7 +887,7 @@ impl OmpApp {
         let matches = |e: &Entry| {
             (dims == 0 || Dim::ALL.iter().enumerate().any(|(i, d)| dims & (1u8 << i) != 0 && e.def.in_dim(*d)))
                 && (phys.is_empty() || e.phys.iter().any(|p| phys.contains(p)))
-                && (f.is_empty() || e.hay.contains(&f))
+                && (f.is_empty() || search_score(e, &f, &words) > 0)
         };
         let filtering = !f.is_empty() || dims != 0 || !phys.is_empty();
         // Auto-expand matching levels once when a search/filter changes, then allow manual collapsing.
@@ -796,8 +900,39 @@ impl OmpApp {
         }
         let auto_expand = filtering && filter_changed;
         egui::ScrollArea::vertical().id_salt("lib").show(ui, |ui| {
+            let total_matches = idx.iter().filter(|e| matches(e)).count();
+            if !f.is_empty() {
+                let mut ranked: Vec<(u32, &Entry)> = idx
+                    .iter()
+                    .filter(|e| matches(e))
+                    .map(|e| (search_score(e, &f, &words), e))
+                    .collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name_lo.cmp(&b.1.name_lo)));
+                if !ranked.is_empty() {
+                    let accent = theme::accent(dark);
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Search results ({})", ranked.len())).strong().color(accent),
+                    )
+                    .id_salt("lib_search_ranked")
+                    .default_open(true)
+                    .open(auto_expand.then_some(true))
+                    .show(ui, |ui| {
+                        for (_, e) in &ranked {
+                            Self::library_item(ui, doc, "search_ranked", e.def);
+                        }
+                    });
+                }
+            }
             subasm::library_section(ui, doc, &f, auto_expand);
-            Self::stdcells_library_section(ui, doc, &f, &phys, auto_expand);
+            Self::stdcells_library_section(ui, doc, &f, dims, &phys, auto_expand);
+            if total_matches == 0 && filtering {
+                viewkit::empty_state(
+                    ui,
+                    ic::SEARCH,
+                    "No matching components",
+                    "Try a different search term or clear the active dimension and physics filters.",
+                );
+            }
             match mode {
                 TreeMode::Workflow => {
                     let all_items: Vec<&Entry> = idx.iter().filter(|e| matches(e)).collect();
@@ -1060,7 +1195,18 @@ mod tests {
         assert_eq!(wf("th_conduction"), AnalysisWorkflow::Thermal);
         assert_eq!(wf("wbm_acoustics"), AnalysisWorkflow::Acoustics);
         assert_eq!(wf("el_resistor"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(module("rf_waveguide_2d"), Some(AnalysisModule::RfMicrowave));
+        assert_eq!(module("rf_cavity_3d"), Some(AnalysisModule::RfMicrowave));
+        assert_eq!(wf("rf_cavity_3d"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("rf_fdtd_3d"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("rf_em_2d"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("rf_antenna"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("rf_tline"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("rf_microwave_heating"), AnalysisWorkflow::Electromagnetics);
         assert_eq!(wf("rf_waveguide_2d"), AnalysisWorkflow::Electromagnetics);
+        assert_eq!(wf("fe_cyclic_tie"), AnalysisWorkflow::StructuralFea);
+        assert_eq!(wf("fe_body_load"), AnalysisWorkflow::StructuralFea);
+        assert_eq!(wf("fe_elastic_support"), AnalysisWorkflow::StructuralFea);
         assert_eq!(wf("ctl_pid"), AnalysisWorkflow::Controls);
         assert_eq!(wf("vehicle_wheeled"), AnalysisWorkflow::Vehicle);
     }
@@ -1071,5 +1217,23 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn search_ranks_exact_and_prefix_names_before_description_matches() {
+        let idx = index();
+        for (q, want_kind) in [("resistor", "el_resistor"), ("thermal mass", "th_mass")] {
+            let words: Vec<&str> = q.split_whitespace().collect();
+            let mut ranked: Vec<(u32, &Entry)> = idx
+                .iter()
+                .filter_map(|e| {
+                    let s = search_score(e, q, &words);
+                    (s > 0).then_some((s, e))
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name_lo.cmp(&b.1.name_lo)));
+            assert_eq!(ranked.first().map(|(_, e)| e.def.kind), Some(want_kind), "query `{q}`");
+            assert!(ranked[0].0 >= 80, "exact/prefix score for `{q}`");
+        }
     }
 }

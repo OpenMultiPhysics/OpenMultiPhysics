@@ -15,6 +15,8 @@
 //!   current animation timestamp `t_now`.
 
 use super::icons;
+use super::viewer_layout;
+use super::waterfall::{self, WaterfallStyle};
 use super::theme;
 use super::viewkit::{self, ColorScaleCfg, Hover, LiveNumFormat, PlaybackState, Severity, Trace, UnitSel, fmt_unit, fmt2};
 use eframe::egui::{
@@ -290,6 +292,8 @@ pub struct SensorView {
     dirty_time: Option<f64>,
     /// Telemetry chart mode (`Time`, `FFT Spectrum`, `Spectrogram`).
     pub telemetry_mode: TelemetryMode,
+    /// Render Telemetry Spectrogram as a 3D stacked-ridge waterfall instead of a 2D heatmap.
+    pub spectrogram_3d: bool,
     /// Show toggleable live 3D sensor readout callout badges in Animation.
     pub show_3d_tags: bool,
     /// Draw camera viewing frustums, radar beams, IMU triads & GPS trajectories in 3D Animation.
@@ -360,6 +364,7 @@ impl Default for SensorView {
             play_time: 0.0,
             dirty_time: None,
             telemetry_mode: TelemetryMode::Time,
+            spectrogram_3d: false,
             show_3d_tags: true,
             show_3d_gizmos: true,
             lidar_mode: LidarViewMode::Orbit3D,
@@ -611,24 +616,37 @@ impl SensorView {
         let groups = collect_sensor_trace_groups(r, dark);
         let has_telemetry = !groups.is_empty();
 
+        let ctx_vl = ui.ctx().clone();
+        let vis_inst = viewer_layout::is_visible(&ctx_vl, "sensors", "instruments", true);
+        let vis_cam = viewer_layout::is_visible(&ctx_vl, "sensors", "cameras", true);
+        let vis_lidar = viewer_layout::is_visible(&ctx_vl, "sensors", "lidar", true);
+        let vis_tel = viewer_layout::is_visible(&ctx_vl, "sensors", "telemetry", true);
         let page_h = ui.available_height();
+        let base_card_h = (page_h * 0.56).clamp(240.0, 440.0);
+        let card_h = viewer_layout::scaled_height(&ctx_vl, "sensors", "media", base_card_h, 160.0, 820.0);
         egui::Frame::new()
             .fill(theme::page_fill(dark))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("sensor_dash_scroll").show(ui, |ui| {
-                    self.draw_status_banner(ui);
+                let outer_w = ui.available_width().max(260.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("sensor_dash_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let avail_w = ui.available_width().min(outer_w).max(260.0);
+                        ui.set_max_width(avail_w);
+                        self.draw_status_banner(ui);
 
-                    let avail_w = ui.available_width().max(260.0);
-                    let gap = 10.0;
-                    let card_h = (page_h * 0.56).clamp(240.0, 440.0);
+                        let gap = 10.0;
 
                     // 1. Live instrument readout cards (IMU, GPS 2D ENU map, Contact wrench, V/I RMS, Thermal/Mic)
-                    draw_instrument_cards(ui, r, t_now, avail_w, dark);
+                    if vis_inst {
+                        draw_instrument_cards(ui, r, t_now, avail_w, dark);
+                    }
 
                     // 2. Multi-card raw camera grid (all active cameras side-by-side)
-                    if !cam_indices.is_empty() {
-                        let cols = if avail_w >= 860.0 && cam_indices.len() >= 2 { 2 } else { 1 };
+                    if vis_cam && !cam_indices.is_empty() {
+                        let cols = viewer_layout::grid_columns(&ctx_vl, "sensors", cam_indices.len(), avail_w, 860.0);
                         let cw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(260.0);
                         for row in cam_indices.chunks(cols) {
                             ui.horizontal_top(|ui| {
@@ -729,11 +747,12 @@ impl SensorView {
                             });
                             ui.add_space(gap);
                         }
+                        viewer_layout::resize_height_handle(ui, "sensors", "media", card_h, base_card_h, 160.0, 820.0);
                     }
 
                     // 3. Multi-card LiDAR & Radar grid
-                    if !lidar_indices.is_empty() {
-                        let cols = if avail_w >= 860.0 && lidar_indices.len() >= 2 { 2 } else { 1 };
+                    if vis_lidar && !lidar_indices.is_empty() {
+                        let cols = viewer_layout::grid_columns(&ctx_vl, "sensors", lidar_indices.len(), avail_w, 860.0);
                         let lw = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(260.0);
                         for row in lidar_indices.chunks(cols) {
                             ui.horizontal_top(|ui| {
@@ -788,8 +807,10 @@ impl SensorView {
                             });
                             ui.add_space(gap);
                         }
+                        viewer_layout::resize_height_handle(ui, "sensors", "media", card_h, base_card_h, 160.0, 820.0);
                     }
 
+                    if vis_lidar {
                     for &ridx in &radar_indices {
                         let rcap = &r.sensor_raw[ridx];
                         let SensorRawData::Radar(scans) = &rcap.data else { continue };
@@ -803,9 +824,10 @@ impl SensorView {
                         draw_radar_card(ui, &rcap.comp, scan, &tf_radar, avail_w, dark);
                         ui.add_space(gap);
                     }
+                    }
 
-                    // 4. Stacked unit-grouped Sensor Telemetry strip with inline Time | FFT Spectrum | Spectrogram toggle
-                    if has_telemetry {
+                    // 4. Stacked/grid unit-grouped Sensor Telemetry strip with inline Time | FFT Spectrum | Spectrogram toggle
+                    if vis_tel && has_telemetry {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(theme::semibold("Sensor telemetry").size(12.5).color(theme::ink_primary(dark)));
                             if !has_raw {
@@ -819,87 +841,134 @@ impl SensorView {
                             ui.selectable_value(&mut self.telemetry_mode, TelemetryMode::Time, "Time");
                             ui.selectable_value(&mut self.telemetry_mode, TelemetryMode::Fft, "FFT Spectrum");
                             ui.selectable_value(&mut self.telemetry_mode, TelemetryMode::Spectrogram, "Spectrogram");
+                            if self.telemetry_mode == TelemetryMode::Spectrogram {
+                                ui.separator();
+                                viewkit::segmented(
+                                    ui,
+                                    &mut self.spectrogram_3d,
+                                    &[(false, "2D Map"), (true, "3D Waterfall")],
+                                );
+                            }
                         });
                         ui.add_space(4.0);
                         let ctx = ui.ctx().clone();
                         let xs = UnitSel::get(&ctx, "s");
-                        let plot_h = 185.0_f32;
+                        let base_tel_h = if self.telemetry_mode == TelemetryMode::Spectrogram && self.spectrogram_3d {
+                            280.0_f32
+                        } else {
+                            185.0_f32
+                        };
+                        let plot_h = viewer_layout::scaled_height(&ctx, "sensors", "telemetry", base_tel_h, 120.0, 680.0);
                         let axis_link = egui::Id::unique(("sensor_tel_axis", &xs.shown, self.telemetry_mode));
-                        for grp in &groups {
-                            let ys = UnitSel::get(&ctx, &grp.unit);
-                            let sub = if ys.shown.is_empty() { None } else { Some(ys.shown.as_str()) };
-                            viewkit::chart_card(ui, &grp.title, sub, |_| {}, |ui| {
-                                let pw = ui.available_width().max(180.0);
-                                match self.telemetry_mode {
-                                    TelemetryMode::Time => {
-                                        let resp = viewkit::with_legend(
-                                            ui,
-                                            viewkit::plot(("sensor_tel_t", &grp.title, &grp.unit, &xs.shown, &ys.shown))
-                                                .width(pw)
-                                                .height(plot_h)
-                                                .link_axis(axis_link, [true, false]),
-                                        )
-                                        .show(ui, |pu| {
-                                            let mut hv = Hover::begin(pu, Some(axis_link));
-                                            for tr in &grp.traces {
-                                                let col = theme::adapt_for_theme(tr.color, dark);
-                                                hv.line(
-                                                    pu,
-                                                    tr.label.clone(),
-                                                    col,
-                                                    1.7,
-                                                    LineStyle::Solid,
-                                                    &ys.shown,
-                                                    ys.xy(
-                                                        &xs,
-                                                        tr.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1])),
-                                                    ),
-                                                );
-                                            }
-                                            hv
-                                        });
-                                        viewkit::now_line(ui, &resp.transform, xs.v(t_now), theme::cursor_now(dark));
-                                        resp.inner.paint(ui, &resp.transform, "time", &xs.shown);
-                                        viewkit::axis_chips(
-                                            ui,
-                                            &resp.response,
-                                            &resp.transform,
-                                            Some(("time", "s")),
-                                            Some(("", grp.unit.as_str())),
-                                        );
-                                    }
-                                    TelemetryMode::Fft => {
-                                        let fs = UnitSel::get(&ctx, "Hz");
-                                        let resp = viewkit::with_legend(
-                                            ui,
-                                            viewkit::plot(("sensor_tel_fft", &grp.title, &grp.unit, &fs.shown))
-                                                .width(pw)
-                                                .height(plot_h),
-                                        )
-                                        .show(ui, |pu| {
-                                            let mut hv = Hover::begin(pu, None);
-                                            for tr in &grp.traces {
-                                                let spec = compute_simple_fft(&tr.pts);
-                                                if !spec.is_empty() {
-                                                    let col = theme::adapt_for_theme(tr.color, dark);
-                                                    let pts: Vec<[f64; 2]> =
-                                                        spec.into_iter().map(|p| [fs.v(p[0]), ys.v(p[1])]).collect();
-                                                    hv.line(pu, tr.label.clone(), col, 1.6, LineStyle::Solid, &ys.shown, pts);
+                        let tel_cols = viewer_layout::grid_columns(&ctx, "sensors", groups.len(), avail_w, 860.0);
+                        let tel_w = ((avail_w - gap * (tel_cols.saturating_sub(1) as f32)) / tel_cols as f32).max(240.0);
+                        for row in groups.chunks(tel_cols) {
+                            let rw = if row.len() == 1 && tel_cols > 1 { avail_w } else { tel_w };
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for grp in row {
+                                    let ys = UnitSel::get(&ctx, &grp.unit);
+                                    let sub = if ys.shown.is_empty() { None } else { Some(ys.shown.as_str()) };
+                                    ui.allocate_ui(Vec2::new(rw, 0.0), |ui| {
+                                        viewkit::chart_card(ui, &grp.title, sub, |_| {}, |ui| {
+                                            let pw = ui.available_width().min(rw).max(180.0);
+                                            match self.telemetry_mode {
+                                                TelemetryMode::Time => {
+                                                    let resp = viewkit::with_legend(
+                                                        ui,
+                                                        viewkit::plot(("sensor_tel_t", &grp.title, &grp.unit, &xs.shown, &ys.shown))
+                                                            .height(plot_h)
+                                                            .link_axis(axis_link, [true, false]),
+                                                    )
+                                                    .show(ui, |pu| {
+                                                        let mut hv = Hover::begin(pu, Some(axis_link));
+                                                        for tr in &grp.traces {
+                                                            let col = theme::adapt_for_theme(tr.color, dark);
+                                                            hv.line(
+                                                                pu,
+                                                                tr.label.clone(),
+                                                                col,
+                                                                1.7,
+                                                                LineStyle::Solid,
+                                                                &ys.shown,
+                                                                ys.xy(
+                                                                    &xs,
+                                                                    tr.pts.iter().filter(|p| p[1].is_finite()).map(|p| (p[0], p[1])),
+                                                                ),
+                                                            );
+                                                        }
+                                                        hv
+                                                    });
+                                                    viewkit::now_line(ui, &resp.transform, xs.v(t_now), theme::cursor_now(dark));
+                                                    resp.inner.paint(ui, &resp.transform, "time", &xs.shown);
+                                                    viewkit::axis_chips(
+                                                        ui,
+                                                        &resp.response,
+                                                        &resp.transform,
+                                                        Some(("time", "s")),
+                                                        Some(("", grp.unit.as_str())),
+                                                    );
+                                                }
+                                                TelemetryMode::Fft => {
+                                                    let fs = UnitSel::get(&ctx, "Hz");
+                                                    let resp = viewkit::with_legend(
+                                                        ui,
+                                                        viewkit::plot(("sensor_tel_fft", &grp.title, &grp.unit, &fs.shown))
+                                                            .height(plot_h),
+                                                    )
+                                                    .show(ui, |pu| {
+                                                        let mut hv = Hover::begin(pu, None);
+                                                        for tr in &grp.traces {
+                                                            let spec = compute_simple_fft(&tr.pts);
+                                                            if !spec.is_empty() {
+                                                                let col = theme::adapt_for_theme(tr.color, dark);
+                                                                let pts: Vec<[f64; 2]> =
+                                                                    spec.into_iter().map(|p| [fs.v(p[0]), ys.v(p[1])]).collect();
+                                                                hv.line(pu, tr.label.clone(), col, 1.6, LineStyle::Solid, &ys.shown, pts);
+                                                            }
+                                                        }
+                                                        hv
+                                                    });
+                                                    resp.inner.paint(ui, &resp.transform, "frequency", &fs.shown);
+                                                }
+                                                TelemetryMode::Spectrogram => {
+                                                    if let Some(tr) = grp.traces.first() {
+                                                        if self.spectrogram_3d {
+                                                            let ts: Vec<f64> = tr.pts.iter().map(|p| p[0]).collect();
+                                                            let vs: Vec<f64> = tr.pts.iter().map(|p| p[1]).collect();
+                                                            if let Some(wf) = waterfall::from_signal_stft(
+                                                                &ts,
+                                                                &vs,
+                                                                &tr.label,
+                                                                &grp.unit,
+                                                                None,
+                                                                None,
+                                                            ) {
+                                                                waterfall::show_waterfall(
+                                                                    ui,
+                                                                    ("sensor_wf", &grp.title, &tr.label),
+                                                                    &wf,
+                                                                    plot_h,
+                                                                    WaterfallStyle::Ridge3d,
+                                                                );
+                                                            } else {
+                                                                draw_inline_spectrogram(ui, tr, pw, plot_h, dark);
+                                                            }
+                                                        } else {
+                                                            draw_inline_spectrogram(ui, tr, pw, plot_h, dark);
+                                                        }
+                                                    }
                                                 }
                                             }
-                                            hv
                                         });
-                                        resp.inner.paint(ui, &resp.transform, "frequency", &fs.shown);
-                                    }
-                                    TelemetryMode::Spectrogram => {
-                                        if let Some(tr) = grp.traces.first() {
-                                            draw_inline_spectrogram(ui, tr, pw, plot_h, dark);
-                                        }
-                                    }
+                                    });
                                 }
                             });
                             ui.add_space(gap);
                         }
+                        viewer_layout::resize_height_handle(ui, "sensors", "telemetry", plot_h, base_tel_h, 120.0, 680.0);
+                    } else if !vis_inst && !(vis_cam && !cam_indices.is_empty()) && !(vis_lidar && (!lidar_indices.is_empty() || !radar_indices.is_empty())) {
+                        ui.label(RichText::new("All sensor panels are hidden — use Layout ▾ to restore.").small().weak());
                     }
                 });
             });
@@ -2875,6 +2944,39 @@ fn channel_peak_abs(r: &CaseResult, ci: usize) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Compact bordered instrument card for side-by-side wrapping inside `horizontal_wrapped`.
+/// Unlike `viewkit::card`, it sizes to its content instead of stretching to full row width and
+/// always uses a vertical inner layout so titles and readouts stack cleanly without inflating height.
+fn instrument_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    dark: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let pad = (theme::pad() + 2.0).round() as i8;
+    egui::Frame::new()
+        .fill(theme::panel_fill(dark))
+        .stroke(Stroke::new(1.0, theme::border_default(dark)))
+        .corner_radius(theme::r_lg())
+        .inner_margin(egui::Margin::same(pad))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                if !title.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(theme::semibold(title).size(14.0).color(theme::ink_primary(dark)));
+                        if let Some(sub) = subtitle {
+                            ui.label(RichText::new(sub).size(11.5).color(theme::ink_muted(dark)));
+                        }
+                    });
+                    ui.add_space(theme::gap());
+                }
+                add_contents(ui);
+            });
+        });
+}
+
 /// Live instrument readout cards (IMU, GPS 2D ENU map, Contact 6-axis wrench bars, Voltmeter/Ammeter RMS, Thermal/Mic).
 fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w: f32, dark: bool) {
     let time = r.time_cow();
@@ -2943,7 +3045,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             let a_fmt = LiveNumFormat::for_scale(a_peak, true);
             let g_fmt = LiveNumFormat::for_scale((a_peak / 9.80665).max(1.0), false);
             let mag_g = (ax * ax + ay * ay + az * az).sqrt() / 9.80665;
-            viewkit::card(ui, "IMU", Some(&g_fmt.fmt_with_unit(mag_g, "g")), |ui| {
+            instrument_card(ui, "IMU", Some(&g_fmt.fmt_with_unit(mag_g, "g")), dark, |ui| {
                 ui.set_min_width(180.0);
                 ui.label(
                     RichText::new(format!(
@@ -2983,7 +3085,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             let n = r.channel_cow(ni);
             let len = e.len().min(n.len());
             if len >= 2 {
-                viewkit::card(ui, "GPS 2D ENU", Some("E vs N [m]"), |ui| {
+                instrument_card(ui, "GPS 2D ENU", Some("E vs N [m]"), dark, |ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(170.0, 100.0), Sense::hover());
                     let p = ui.painter_at(rect);
                     let (bg, _, wall) = viewkit::theme(dark);
@@ -3014,7 +3116,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             }
         }
         if has_contact {
-            viewkit::card(ui, "Contact wrench", Some("6-axis"), |ui| {
+            instrument_card(ui, "Contact wrench", Some("6-axis"), dark, |ui| {
                 ui.set_min_width(210.0);
                 let labels = ["Fx [N]", "Fy [N]", "Fz [N]", "Tx [N·m]", "Ty [N·m]", "Tz [N·m]"];
                 let peak_f = peak_of_group(&contact_f[..3], 1.0);
@@ -3034,7 +3136,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             });
         }
         if has_vm {
-            viewkit::card(ui, "Electrical RMS", None, |ui| {
+            instrument_card(ui, "Electrical RMS", None, dark, |ui| {
                 ui.set_min_width(170.0);
                 for (ci, ch) in r.channels.iter().enumerate() {
                     let lc = ch.comp.to_ascii_lowercase();
@@ -3056,7 +3158,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             });
         }
         if has_tach_torque {
-            viewkit::card(ui, "Tachometer / Torque", None, |ui| {
+            instrument_card(ui, "Tachometer / Torque", None, dark, |ui| {
                 ui.set_min_width(180.0);
                 for (ci, ch) in r.channels.iter().enumerate().take(64) {
                     let lc = ch.comp.to_ascii_lowercase();
@@ -3080,7 +3182,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             });
         }
         if has_vision_meas {
-            viewkit::card(ui, "Vision metrology", Some("ctl_vision_measure"), |ui| {
+            instrument_card(ui, "Vision metrology", Some("ctl_vision_measure"), dark, |ui| {
                 ui.set_min_width(200.0);
                 for (ci, ch) in r.channels.iter().enumerate() {
                     if !matches!(
@@ -3102,7 +3204,7 @@ fn draw_instrument_cards(ui: &mut egui::Ui, r: &CaseResult, t_now: f64, avail_w:
             });
         }
         if has_misc {
-            viewkit::card(ui, "Probes (T / P / Mic)", None, |ui| {
+            instrument_card(ui, "Probes (T / P / Mic)", None, dark, |ui| {
                 ui.set_min_width((avail_w * 0.25).clamp(160.0, 260.0));
                 for (ci, ch) in r.channels.iter().enumerate().take(48) {
                     let lc = ch.comp.to_ascii_lowercase();

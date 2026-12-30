@@ -9,6 +9,7 @@
 //!   unit or one per quantity, with a cursor at the shown frame.
 
 use super::icons::ui as ui_icons;
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, ChartSeries, Hover, KpiItem, QSel, Qty, Trace, UnitSel, fmt2};
 use eframe::egui::{self, Align2, Color32, ColorImage, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
@@ -653,8 +654,17 @@ impl CfdView {
         let sel_name: Option<String> =
             self.sel.filter(|i| *i <= dom_ci).map(|i| if i == dom_ci { d.comp.clone() } else { d.objects[i].clone() });
         let salt = format!("cfd_trace_{case}_{}", self.domain);
+        let ctx = ui.ctx().clone();
+        let vis_slice = viewer_layout::is_visible(&ctx, "cfd", "slice", true);
+        let vis_profile = viewer_layout::is_visible(&ctx, "cfd", "profile", true);
+        let vis_bpf = viewer_layout::is_visible(&ctx, "cfd", "bpf", true);
+        let vis_plots = viewer_layout::is_visible(&ctx, "cfd", "plots", true);
         let vp_h = ui.available_height();
-        let chart_h = (vp_h * 0.5).clamp(200.0, 420.0);
+        let base_slice_h = 300.0_f32;
+        let slice_h = viewer_layout::scaled_height(&ctx, "cfd", "slice", base_slice_h, 140.0, 760.0);
+        let prof_h = viewer_layout::scaled_height(&ctx, "cfd", "profile", 220.0, 120.0, 620.0);
+        let base_chart_h = (vp_h * 0.5).clamp(200.0, 420.0);
+        let chart_h = viewer_layout::scaled_height(&ctx, "cfd", "plots", base_chart_h, 140.0, 760.0);
 
         egui::Frame::new().fill(theme::page_fill(dark)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("cfd_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -692,28 +702,68 @@ impl CfdView {
                 ui.add_space(4.0);
 
                 // ------------------------------------------------ 2D flow-field slice (incl. void fraction / phase extras)
-                if fr.w >= 2 && fr.h >= 2 {
-                    self.draw_slice_card(ui, case, fptr, flen, fi, d, fr, dark);
-                    ui.add_space(6.0);
-                    self.draw_profile_card(ui, d, fr);
+                if fr.w >= 2 && fr.h >= 2 && (vis_slice || vis_profile) {
+                    let avail_w = ui.available_width().max(260.0);
+                    let mut cut_dir_loc = self.cut_dir;
+                    let mut cut_frac_loc = self.cut_frac;
+                    let mut cut_custom_loc = self.cut_custom;
+                    let slice_field_snap = self.slice_field;
+                    viewer_layout::split_horizontal(
+                        ui,
+                        "cfd",
+                        "slice_prof",
+                        avail_w,
+                        960.0,
+                        0.55,
+                        280.0,
+                        260.0,
+                        vis_slice,
+                        vis_profile,
+                        |ui, _w| {
+                            self.draw_slice_card(ui, case, fptr, flen, fi, d, fr, dark, slice_h);
+                            viewer_layout::resize_height_handle(ui, "cfd", "slice", slice_h, base_slice_h, 140.0, 760.0);
+                        },
+                        |ui, _w| {
+                            draw_profile_card_impl(
+                                ui,
+                                d,
+                                fr,
+                                slice_field_snap,
+                                &mut cut_dir_loc,
+                                &mut cut_frac_loc,
+                                &mut cut_custom_loc,
+                                prof_h,
+                            );
+                            viewer_layout::resize_height_handle(ui, "cfd", "profile", prof_h, 220.0, 120.0, 620.0);
+                        },
+                    );
+                    self.cut_dir = cut_dir_loc;
+                    self.cut_frac = cut_frac_loc;
+                    self.cut_custom = cut_custom_loc;
                 }
 
-                if !bpf_rows.is_empty() {
+                if vis_bpf && !bpf_rows.is_empty() {
                     ui.add_space(6.0);
                     draw_bpf_bars(ui, &bpf_rows, dark);
                 }
 
                 // ------------------------------------------------ checked quantities over time
-                ui.add_space(10.0);
-                viewkit::chart_card(
-                    ui,
-                    "Checked quantities",
-                    None,
-                    |ui| self.qs.plot_controls(ui, sel_name.as_deref()),
-                    |ui| {
-                        viewkit::trace_plots_by(ui, &salt, &traces, ("time", "s"), Some(fr.t), chart_h, each);
-                    },
-                );
+                if vis_plots {
+                    ui.add_space(10.0);
+                    viewkit::chart_card(
+                        ui,
+                        "Checked quantities",
+                        None,
+                        |ui| self.qs.plot_controls(ui, sel_name.as_deref()),
+                        |ui| {
+                            viewkit::trace_plots_by(ui, &salt, &traces, ("time", "s"), Some(fr.t), chart_h, each);
+                        },
+                    );
+                    viewer_layout::resize_height_handle(ui, "cfd", "plots", chart_h, base_chart_h, 140.0, 760.0);
+                } else if !vis_slice && !vis_profile && (!vis_bpf || bpf_rows.is_empty()) {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("All CFD panels are hidden — use Layout ▾ to restore.").small().weak());
+                }
             });
         });
     }
@@ -730,6 +780,7 @@ impl CfdView {
         d: &DomainViz,
         fr: &FieldFrame,
         dark: bool,
+        max_h: f32,
     ) {
         let np = fr.w * fr.h;
         let has_speed = fr.ua.len() == np && fr.ub.len() == np;
@@ -869,7 +920,6 @@ impl CfdView {
                 } else {
                     fr.w as f32 / fr.h.max(1) as f32
                 };
-                let max_h = 300.0_f32;
                 let w = avail_w.min(max_h * aspect.clamp(0.4, 4.0)).max(180.0);
                 let h = (w / aspect.clamp(0.4, 4.0)).clamp(120.0, max_h);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
@@ -948,12 +998,36 @@ impl CfdView {
     }
 
     /// The field of the slice along a straight line across the domain.
+    #[allow(dead_code)]
     fn draw_profile_card(&mut self, ui: &mut egui::Ui, d: &DomainViz, fr: &FieldFrame) {
+        draw_profile_card_impl(
+            ui,
+            d,
+            fr,
+            self.slice_field,
+            &mut self.cut_dir,
+            &mut self.cut_frac,
+            &mut self.cut_custom,
+            220.0,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_profile_card_impl(
+    ui: &mut egui::Ui,
+    d: &DomainViz,
+    fr: &FieldFrame,
+    field: SliceField,
+    cut_dir: &mut CutDir,
+    cut_frac: &mut f64,
+    cut_custom: &mut [[f64; 2]; 2],
+    plot_h: f32,
+) {
         if d.extent[0] <= 0.0 || d.extent[1] <= 0.0 {
             return;
         }
         let np = fr.w * fr.h;
-        let field = self.slice_field;
         let (f_name, f_unit) = match field {
             SliceField::Speed => ("Speed |u|", "m/s"),
             SliceField::Pressure => ("Pressure", "Pa"),
@@ -965,8 +1039,8 @@ impl CfdView {
         };
         let axis_name = ["x", "y", "z"];
         let (hn, vn) = (axis_name[d.axes[0].min(2)], axis_name[d.axes[1].min(2)]);
-        let ends = cut_ends(self.cut_dir, self.cut_frac, self.cut_custom, d.extent);
-        let (along, x_name) = match self.cut_dir {
+        let ends = cut_ends(*cut_dir, *cut_frac, *cut_custom, d.extent);
+        let (along, x_name) = match *cut_dir {
             CutDir::Horizontal => (Some(0), hn),
             CutDir::Vertical => (Some(1), vn),
             CutDir::Custom => (None, "distance"),
@@ -1008,19 +1082,19 @@ impl CfdView {
             |ui| viewkit::chart_menu(ui, &title, (x_name, &xs.shown), series),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let was = self.cut_dir;
+                    let was = *cut_dir;
                     viewkit::segmented(
                         ui,
-                        &mut self.cut_dir,
+                        cut_dir,
                         &[(CutDir::Horizontal, "Horizontal"), (CutDir::Vertical, "Vertical"), (CutDir::Custom, "Custom")],
                     );
-                    if self.cut_dir == CutDir::Custom {
+                    if *cut_dir == CutDir::Custom {
                         // a new custom line starts where the last straight one was
                         if was != CutDir::Custom {
-                            self.cut_custom = cut_ends(was, self.cut_frac, self.cut_custom, d.extent);
+                            *cut_custom = cut_ends(was, *cut_frac, *cut_custom, d.extent);
                         }
                         let speed = xs.v(d.extent[0].max(d.extent[1])).abs().max(1e-9) * 0.005;
-                        for (name, end) in ["A", "B"].into_iter().zip(self.cut_custom.iter_mut()) {
+                        for (name, end) in ["A", "B"].into_iter().zip(cut_custom.iter_mut()) {
                             ui.label(format!("{name} [{}]", xs.shown));
                             for (k, c) in end.iter_mut().enumerate() {
                                 let mut v = xs.v(*c);
@@ -1031,7 +1105,7 @@ impl CfdView {
                         }
                     } else {
                         ui.label("Position");
-                        ui.add(egui::Slider::new(&mut self.cut_frac, 0.0..=1.0).show_value(false))
+                        ui.add(egui::Slider::new(cut_frac, 0.0..=1.0).show_value(false))
                             .on_hover_text("Position of the line across the domain");
                     }
                 });
@@ -1039,7 +1113,7 @@ impl CfdView {
                     ui.label(RichText::new("The line crosses no fluid cells.").weak());
                     return;
                 }
-                let resp = viewkit::plot(("cfd_profile", &xs.shown, &ys.shown)).height(220.0).show(ui, |pu| {
+                let resp = viewkit::plot(("cfd_profile", &xs.shown, &ys.shown)).height(plot_h).show(ui, |pu| {
                     let mut hv = Hover::begin(pu, None);
                     for run in shown_ref {
                         let color = viewkit::pal_for(0, dark);
@@ -1052,7 +1126,6 @@ impl CfdView {
             },
         );
         ui.add_space(6.0);
-    }
 }
 
 /// Collects latest/time-t rotor BPF harmonic SPL and OASPL values for the summary bar strip.

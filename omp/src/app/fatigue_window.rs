@@ -5,12 +5,13 @@
 use super::{icons, numfield, theme, viewkit};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use omp::life::bearing::{self, BearingKind};
+use omp::life::monitor::{self, StressAnalysis};
+use omp::life::spectral::Steinberg;
 use omp::life::thermal;
+use omp::model::StudyKind;
 use omp::run::CaseResult;
-use serde_json::json;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 const METHODS: [(&str, &str); 5] = [
@@ -40,6 +41,7 @@ struct St {
     sf_mpa: f64,
     b: f64,
     su_mpa: f64,
+    sy_mpa: f64,
     se_mpa: f64,
     mean: usize,
     z_allow: f64,
@@ -76,6 +78,7 @@ impl St {
             sf_mpa: 900.0,
             b: -0.09,
             su_mpa: 0.0,
+            sy_mpa: 0.0,
             se_mpa: 0.0,
             mean: 0,
             z_allow: 1e-3,
@@ -100,32 +103,15 @@ impl St {
 }
 
 thread_local! {
-    static STATE: RefCell<HashMap<String, St>> = RefCell::new(HashMap::new());
-}
-
-fn results_key(results: &Arc<Vec<CaseResult>>) -> String {
-    if results.is_empty() {
-        return format!("empty:{:x}", Arc::as_ptr(results) as usize);
-    }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    results.len().hash(&mut h);
-    for r in results.iter().take(4) {
-        r.case_name.hash(&mut h);
-        for c in r.channels.iter().take(6) {
-            c.comp.hash(&mut h);
-            c.name.hash(&mut h);
-        }
-    }
-    format!("res:{:016x}", h.finish())
+    static STATE: RefCell<HashMap<u64, St>> = RefCell::new(HashMap::new());
 }
 
 /// Renders the fatigue (default) or component-life page inside an embedded workspace tab.
-pub fn show_contents(ui: &mut egui::Ui, results: &Arc<Vec<CaseResult>>, tab: Option<FatigueTab>) {
-    let key = results_key(results);
+pub fn show_contents(ui: &mut egui::Ui, doc_id: u64, results: &Arc<Vec<CaseResult>>, tab: Option<FatigueTab>) {
     let ptr = Arc::as_ptr(results) as usize;
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let st = s.entry(key).or_insert_with(St::new);
+        let st = s.entry(doc_id).or_insert_with(St::new);
         if st.last_results_ptr != ptr {
             st.last_results_ptr = ptr;
             st.out = None;
@@ -154,35 +140,56 @@ fn row(ui: &mut egui::Ui, label: &str, unit: &str, v: &mut f64, lo: f64, hi: f64
 
 fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     let dark = ui.visuals().dark_mode;
-    let ok: Vec<usize> =
-        (0..results.len()).filter(|&i| results[i].error.is_none() && !results[i].channels.is_empty()).collect();
+    let ok: Vec<usize> = (0..results.len())
+        .filter(|&i| {
+            let r = &results[i];
+            r.error.is_none() && r.kind == StudyKind::Transient && r.time.len() > 1 && !r.channels.is_empty()
+        })
+        .collect();
     if ok.is_empty() {
         if viewkit::empty_state_cta(
             ui,
             icons::ui::CHART,
-            "No result channels yet",
-            "Run the study: a result channel is read as the stress history.",
+            "No transient result histories yet",
+            "Run a Transient study (with time history): a result channel is read as the stress or displacement history.",
             Some("Run study"),
         ) {
             viewkit::request_run(ui.ctx());
         }
         return;
     }
+    let prev_case_ix = st.case_ix;
     if !ok.contains(&st.case_ix) {
         st.case_ix = ok[0];
     }
-    let res = &results[st.case_ix];
-    viewkit::card(ui, "Stress history source", Some("Stress [Pa] = scale · channel + offset"), |ui| {
+    let is_steinberg = st.method == 4;
+    let source_sub = if is_steinberg {
+        "Displacement [m] = scale · channel + offset"
+    } else {
+        "Stress [Pa] = scale · channel + offset"
+    };
+    viewkit::card(ui, "Stress history source", Some(source_sub), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("Case");
             egui::ComboBox::from_id_salt("fat_case")
-                .selected_text(format!("{}: {}", st.case_ix, res.case_name))
+                .selected_text(format!("{}: {}", st.case_ix, results[st.case_ix].case_name))
                 .show_ui(ui, |ui| {
                     for &i in &ok {
                         ui.selectable_value(&mut st.case_ix, i, format!("{}: {}", i, results[i].case_name));
                     }
                 });
         });
+        if st.case_ix != prev_case_ix {
+            let valid = results[st.case_ix]
+                .channels
+                .iter()
+                .any(|c| format!("{} | {}", c.comp, c.name) == st.channel);
+            if !valid {
+                st.channel.clear();
+            }
+            st.out = None;
+        }
+        let res = &results[st.case_ix];
         let f = st.filter.to_lowercase();
         let total_ch = res.channels.len();
         let mut names: Vec<(String, &str)> = res
@@ -192,6 +199,11 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
             .filter(|(n, _)| f.is_empty() || n.to_lowercase().contains(&f))
             .collect();
         names.sort_by(|a, b| a.0.cmp(&b.0));
+        if !st.channel.is_empty()
+            && !res.channels.iter().any(|c| format!("{} | {}", c.comp, c.name) == st.channel)
+        {
+            st.channel.clear();
+        }
         let match_lbl = format!("{}/{total_ch}", names.len());
         viewkit::search_box(
             ui,
@@ -215,7 +227,14 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
     });
     ui.add_space(theme::SP_SM);
 
-    viewkit::card(ui, "Fatigue parameters", Some("S-N curve, rainflow gate, and mean-stress correction"), |ui| {
+    let param_sub = if st.method == 0 {
+        "S-N curve, rainflow gate, and mean-stress correction"
+    } else if is_steinberg {
+        "Steinberg 3-band displacement limit and natural frequency"
+    } else {
+        "S-N curve and mean-stress correction"
+    };
+    viewkit::card(ui, "Fatigue parameters", Some(param_sub), |ui| {
         viewkit::form_row(ui, "Method", "How damage is counted", "", |ui| {
             egui::ComboBox::from_id_salt("fat_method").selected_text(METHODS[st.method].1).show_ui(ui, |ui| {
                 for (i, (_, l)) in METHODS.iter().enumerate() {
@@ -223,34 +242,79 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
                 }
             });
         });
+        let mean_name = MEAN[st.mean];
         viewkit::form_row(ui, "Mean-stress rule", "Correction for a non-zero mean stress", "", |ui| {
-            egui::ComboBox::from_id_salt("fat_mean").selected_text(MEAN[st.mean]).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("fat_mean").selected_text(mean_name).show_ui(ui, |ui| {
                 for (i, m) in MEAN.iter().enumerate() {
                     ui.selectable_value(&mut st.mean, i, *m);
                 }
             });
         });
         let any = (f64::NEG_INFINITY, f64::INFINITY);
-        let scale_tip = "Channel to stress [Pa] (1 when the channel is already a stress in Pa)";
+        let is_steinberg = st.method == 4;
+        let (scale_tip, off_unit, off_tip) = if is_steinberg {
+            (
+                "Channel to displacement [m] (1 when the channel is already a displacement in m)",
+                "m",
+                "Added to the scaled displacement [m]",
+            )
+        } else {
+            (
+                "Channel to stress [Pa] (1 when the channel is already a stress in Pa)",
+                "Pa",
+                "Added to the scaled channel",
+            )
+        };
         row(ui, "Scale", "", &mut st.scale, any.0, any.1, 0.1, scale_tip);
-        row(ui, "Offset", "Pa", &mut st.offset, any.0, any.1, 1e3, "Added to the scaled channel");
+        row(ui, "Offset", off_unit, &mut st.offset, any.0, any.1, if is_steinberg { 1e-4 } else { 1e3 }, off_tip);
         row(ui, "Skip start", "s", &mut st.t_skip, 0.0, any.1, 0.01, "Ignore the start-up transient");
-        row(ui, "Rainflow gate", "Pa", &mut st.gate, 0.0, any.1, 1e3, "Ranges below this are dropped");
+        if st.method == 0 {
+            row(ui, "Rainflow gate", "Pa", &mut st.gate, 0.0, any.1, 1e3, "Ranges below this are dropped");
+        }
         row(ui, "σf'", "MPa", &mut st.sf_mpa, 1e-6, any.1, 10.0, "Basquin fatigue strength coefficient (> 0)");
         row(ui, "Exponent b", "", &mut st.b, -2.0, -1e-6, 0.005, "Basquin exponent (must be negative)");
-        row(ui, "Ultimate su", "MPa", &mut st.su_mpa, 0.0, any.1, 10.0, "For the mean-stress rule (0 = not set)");
+        let needs_su = matches!(mean_name, "goodman" | "gerber");
+        let needs_sy = mean_name == "soderberg";
+        let su_tip = if needs_su {
+            "Ultimate tensile strength (required > 0 for Goodman/Gerber)"
+        } else {
+            "For the mean-stress rule (0 = not set)"
+        };
+        row(ui, "Ultimate su", "MPa", &mut st.su_mpa, 0.0, any.1, 10.0, su_tip);
+        if needs_sy {
+            row(ui, "Yield strength sy", "MPa", &mut st.sy_mpa, 0.0, any.1, 10.0, "Required > 0 for Soderberg mean-stress correction");
+        }
         row(ui, "Endurance limit se", "MPa", &mut st.se_mpa, 0.0, any.1, 5.0, "0: none");
-        if st.method == 4 {
-            row(ui, "z allowed", "m", &mut st.z_allow, 1e-12, any.1, 1e-4, "Steinberg allowed displacement (> 0)");
+        if is_steinberg {
+            row(ui, "z allowed", "m", &mut st.z_allow, 1e-12, any.1, 1e-4, "Steinberg allowed displacement [m] (> 0)");
             row(ui, "Natural frequency", "Hz", &mut st.fn_hz, 0.0, any.1, 1.0, "0: from the PSD");
         }
-        let chan_valid = st.sf_mpa > 0.0 && st.b < 0.0 && (st.method != 4 || st.z_allow > 0.0);
-        if !chan_valid {
+        let base_valid = st.sf_mpa > 0.0 && st.b < 0.0 && (!is_steinberg || st.z_allow > 0.0);
+        let su_ok = !needs_su || st.su_mpa > 0.0;
+        let sy_ok = !needs_sy || st.sy_mpa > 0.0;
+        let chan_valid = base_valid && su_ok && sy_ok;
+        if !base_valid {
             ui.add_space(theme::SP_XS);
             viewkit::status_banner(
                 ui,
                 viewkit::Severity::Warn,
                 "Check inputs: σf' must be > 0, Basquin exponent b must be < 0, and z allowed > 0.",
+            );
+        }
+        if !su_ok {
+            ui.add_space(theme::SP_XS);
+            viewkit::status_banner(
+                ui,
+                viewkit::Severity::Warn,
+                &format!("Mean-stress rule '{mean_name}' requires ultimate tensile strength su > 0 MPa."),
+            );
+        }
+        if !sy_ok {
+            ui.add_space(theme::SP_XS);
+            viewkit::status_banner(
+                ui,
+                viewkit::Severity::Warn,
+                "Mean-stress rule 'soderberg' requires yield strength sy > 0 MPa.",
             );
         }
         ui.add_space(theme::SP_XS);
@@ -262,12 +326,46 @@ fn channel_tab(ui: &mut egui::Ui, st: &mut St, results: &Arc<Vec<CaseResult>>) {
             .on_disabled_hover_text("Choose a channel and correct the inputs first")
             .clicked()
         {
-            let a = json!({
-                "channel": st.channel, "method": METHODS[st.method].0, "scale": st.scale, "offset": st.offset,
-                "t_skip": st.t_skip, "gate": st.gate, "sf": st.sf_mpa * 1e6, "b": st.b, "su": st.su_mpa * 1e6,
-                "se": st.se_mpa * 1e6, "mean_correction": MEAN[st.mean], "z_allow": st.z_allow, "natural_frequency": st.fn_hz,
-            });
-            st.out = Some(omp::life::fatigue_tool(&results[st.case_ix], &a));
+            let curve = monitor::curve_from_args_with_sy(
+                st.sf_mpa * 1e6,
+                st.b,
+                st.su_mpa * 1e6,
+                st.sy_mpa * 1e6,
+                st.se_mpa * 1e6,
+                mean_name,
+            );
+            let sa = StressAnalysis {
+                curve,
+                gate: if st.method == 0 { st.gate } else { 0.0 },
+                nseg: 8,
+                f_min: 0.0,
+                f_max: 0.0,
+                steinberg: Steinberg { z_allow: st.z_allow, n_ref: 2e7, b: 6.4 },
+                fn_hz: st.fn_hz,
+            };
+            let res_case = &results[st.case_ix];
+            let method_lbl = monitor::METHODS[st.method];
+            st.out = Some(
+                monitor::analyze_stress_channel(
+                    res_case,
+                    &st.channel,
+                    st.scale,
+                    st.offset,
+                    method_lbl,
+                    &sa,
+                    st.t_skip,
+                )
+                .map(|r| {
+                    let mut s = format!("fatigue of '{}' by {method_lbl} (case {}):\n", st.channel, res_case.case);
+                    for (n, v, u) in &r.metrics {
+                        s += &format!("  {n}: {v:.4e} {u}\n");
+                    }
+                    if !r.note.is_empty() {
+                        s += &format!("  note: {}\n", r.note);
+                    }
+                    s
+                }),
+            );
         }
     });
 

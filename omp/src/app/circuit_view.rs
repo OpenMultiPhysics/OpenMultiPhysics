@@ -14,6 +14,7 @@
 
 use super::icons;
 use super::theme;
+use super::viewer_layout;
 use super::viewkit::{
     self, Cam, ColorScaleCfg, EeCache, EeRow, FreqCurve, Hover, Phasor, QSel, Qty, StatRow, Trace, UnitSel, along,
     arrow, fmt_unit, fmt2, max_abs, mix, phasor_text, poly_dist, poly_len, rot, tip,
@@ -752,6 +753,11 @@ impl CircuitView {
         };
 
         let page_h = ui.available_height();
+        let egui_ctx = ui.ctx().clone();
+        let show_schematic = viewer_layout::is_visible(&egui_ctx, "circuit", "schematic", true);
+        let show_losses = viewer_layout::is_visible(&egui_ctx, "circuit", "losses", true);
+        let show_plots = viewer_layout::is_visible(&egui_ctx, "circuit", "plots", true);
+        self.panel = show_plots;
         egui::Frame::new()
             .fill(theme::page_fill(dark))
             .inner_margin(egui::Margin::same(12))
@@ -759,7 +765,6 @@ impl CircuitView {
                 egui::ScrollArea::vertical().id_salt("circuit_dash_scroll").show(ui, |ui| {
                     let avail_w = ui.available_width().max(260.0);
                     let gap = 10.0;
-                    let wide = avail_w >= 760.0;
 
                     // ---------------------------------------------------- KPI strip
                     let v_peak_note = format!("run peak {}", fmt_unit(u_vol.v(cache_vmax as f64), &u_vol.shown));
@@ -816,13 +821,12 @@ impl CircuitView {
                     ui.add_space(4.0);
 
                     // ---------------------------------------------------- Row 1: Schematic + Device power/loss
-                    let schem_h = if self.panel {
-                        (page_h * 0.44).clamp(260.0, 420.0)
+                    let base_schem_h = if show_plots {
+                        (page_h * 0.36).clamp(190.0, 360.0)
                     } else {
                         (page_h - 140.0).clamp(320.0, 620.0)
                     };
-                    let left_w = if wide { ((avail_w - gap) * 0.60).max(380.0) } else { avail_w };
-                    let right_w = if wide { (avail_w - left_w - gap).max(240.0) } else { avail_w };
+                    let schem_h = viewer_layout::scaled_height(&egui_ctx, "circuit", "row1", base_schem_h, 160.0, 720.0);
 
                     let paint_schematic_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32| {
                         let mut fit_req = false;
@@ -832,7 +836,9 @@ impl CircuitView {
                         let mut next_values = this.values;
                         let mut next_logic = this.logic_levels;
                         let mut next_panel = this.panel;
-                        ui.allocate_ui(Vec2::new(card_w, schem_h + 46.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
                             viewkit::viz_card(
                                 ui,
                                 "Schematic",
@@ -1198,13 +1204,22 @@ impl CircuitView {
                         this.labels = next_labels;
                         this.values = next_values;
                         this.logic_levels = next_logic;
+                        if next_panel != this.panel {
+                            viewer_layout::set_visible(&egui_ctx, "circuit", "plots", next_panel);
+                        }
                         this.panel = next_panel;
                     };
 
-                    let paint_loss_card = |this: &mut Self, ui: &mut egui::Ui, card_w: f32| {
+                    let sel_snap = self.sel;
+                    let mut loss_all_val = self.loss_all;
+                    let mut loss_clicked_sel: Option<usize> = None;
+                    let paint_loss_card = |ui: &mut egui::Ui, card_w: f32, loss_all: &mut bool, clicked_sel: &mut Option<usize>| {
                         let loss_sub = format!("at playhead [{}]", u_pwr.shown);
-                        let mut next_loss_all = this.loss_all;
-                        ui.allocate_ui(Vec2::new(card_w, schem_h + 46.0), |ui| {
+                        let mut next_loss_all = *loss_all;
+                        let cur_loss_all = *loss_all;
+                        ui.vertical(|ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
                             viewkit::viz_card(
                                 ui,
                                 "Device power & loss",
@@ -1216,9 +1231,9 @@ impl CircuitView {
                                 |ui| {
                                     let mut shown: Vec<&(usize, String, String, f64, bool)> = dev_rows
                                         .iter()
-                                        .filter(|r| this.loss_all || r.4)
+                                        .filter(|r| cur_loss_all || r.4)
                                         .collect();
-                                    if shown.is_empty() && !this.loss_all {
+                                    if shown.is_empty() && !cur_loss_all {
                                         shown = dev_rows.iter().collect();
                                     }
                                     shown.sort_by(|a, b| {
@@ -1246,14 +1261,14 @@ impl CircuitView {
                                                 let bar_w = (row_w - lbl_w - val_w - 16.0).max(40.0);
                                                 for (idx, row) in shown.iter().take(16).enumerate() {
                                                     let (ci, name, kind, p_val, is_lossy) = (row.0, &row.1, &row.2, row.3, row.4);
-                                                    let is_sel = this.sel == Some(ci);
+                                                    let is_sel = sel_snap == Some(ci);
                                                     let frac = (p_val.abs() / max_p).clamp(0.0, 1.0) as f32;
                                                     let (rect, resp) = ui.allocate_exact_size(
                                                         Vec2::new(row_w, 22.0),
                                                         Sense::click(),
                                                     );
                                                     if resp.clicked() {
-                                                        this.sel = Some(ci);
+                                                        *clicked_sel = Some(ci);
                                                     }
                                                     let painter = ui.painter();
                                                     if is_sel {
@@ -1421,32 +1436,44 @@ impl CircuitView {
                                 },
                             );
                         });
-                        this.loss_all = next_loss_all;
+                        *loss_all = next_loss_all;
                     };
 
-                    if wide {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            paint_schematic_card(self, ui, left_w);
-                            paint_loss_card(self, ui, right_w);
-                        });
-                    } else {
-                        paint_schematic_card(self, ui, avail_w);
-                        ui.add_space(gap);
-                        paint_loss_card(self, ui, avail_w);
+                    viewer_layout::split_horizontal(
+                        ui,
+                        "circuit",
+                        "row1",
+                        avail_w,
+                        760.0,
+                        0.60,
+                        320.0,
+                        240.0,
+                        show_schematic,
+                        show_losses,
+                        |ui, wl| paint_schematic_card(self, ui, wl),
+                        |ui, wr| paint_loss_card(ui, wr, &mut loss_all_val, &mut loss_clicked_sel),
+                    );
+                    self.loss_all = loss_all_val;
+                    if let Some(ci) = loss_clicked_sel {
+                        self.sel = Some(ci);
+                    }
+                    if show_schematic || show_losses {
+                        viewer_layout::resize_height_handle(ui, "circuit", "row1", schem_h, base_schem_h, 160.0, 720.0);
                     }
 
                     // ---------------------------------------------------- Row 2: Waveforms / Analysis cards
-                    if self.panel {
+                    if show_plots {
                         ui.add_space(gap);
-                        let panel_h = if ac_mode {
-                            (page_h * 0.44).clamp(280.0, 440.0)
+                        let base_panel_h = if ac_mode {
+                            (page_h * 0.42).clamp(240.0, 420.0)
                         } else if stat {
-                            (page_h * 0.34).clamp(180.0, 300.0)
+                            (page_h * 0.32).clamp(170.0, 290.0)
                         } else {
-                            (page_h * 0.36).clamp(200.0, 320.0)
+                            (page_h * 0.34).clamp(180.0, 300.0)
                         };
+                        let panel_h = viewer_layout::scaled_height(&egui_ctx, "circuit", "row2", base_panel_h, 160.0, 720.0);
                         self.bottom_panel(ui, case, r, circ, k, theta, panel_h);
+                        viewer_layout::resize_height_handle(ui, "circuit", "row2", panel_h, base_panel_h, 160.0, 720.0);
                     }
                 });
             });
@@ -1743,8 +1770,9 @@ impl CircuitView {
         }
 
         // Transient bottom section: compact sub-mode bar + 2-column chart cards or analysis viz_card
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             viewkit::segmented(ui, &mut self.ptab, tabs);
             if let Some(ref sub) = sel_sub {
                 ui.separator();

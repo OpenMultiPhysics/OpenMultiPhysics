@@ -14,6 +14,7 @@
 
 use super::icons::{self, ui as ui_icons, views};
 use super::theme as app_theme;
+use super::viewer_layout;
 use super::viewkit::{
     self, Cam, ColorScaleCfg, QSel, Qty, StatRow, Trace, UnitSel, along, arrow, fmt_unit, fmt2, mix, poly_dist,
     poly_len, rot, theme, tip,
@@ -50,6 +51,8 @@ struct Cache {
     peak: Vec<f32>,
     /// fields of the run that have a place on the geometry (chips of the "in the 3D scene" row)
     scene: Vec<(&'static str, &'static str)>,
+    /// Collision-separated fallback layout when source coordinates overlap or collapse.
+    resolved_layout: Option<ThermLayout>,
 }
 
 pub struct ThermView {
@@ -199,6 +202,302 @@ fn heat_arrow_col(dark: bool) -> Color32 {
     app_theme::domain_color(omp::library::Domain::Heat, dark)
 }
 
+/// Separates overlapping or coincident thermal schematic nodes so labels and boxes remain readable.
+/// Also enforces minimum vertical separation between disconnected/parallel sub-networks.
+/// Returns `None` when the original layout already has no overlapping bounding boxes or sub-networks.
+fn resolve_overlapping_layout(src: &ThermLayout) -> Option<ThermLayout> {
+    let n = src.comps.len();
+    if n < 2 {
+        return None;
+    }
+    let eff_half = |g: &ThermGeo| -> [f32; 2] {
+        let lbl_half_w = (g.name.len() as f32 * 3.4).min(90.0);
+        [
+            (g.size[0].max(44.0) * 0.5).max(lbl_half_w),
+            g.size[1].max(32.0) * 0.5,
+        ]
+    };
+    let pad_x = 24.0_f32;
+    let pad_y = 38.0_f32;
+    let comp_gap_y = 48.0_f32;
+
+    // Connected components over undirected links (used to separate parallel sub-networks cleanly).
+    let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for l in &src.links {
+        if l.a.0 < n && l.b.0 < n && l.a.0 != l.b.0 {
+            nbrs[l.a.0].push(l.b.0);
+            nbrs[l.b.0].push(l.a.0);
+        }
+    }
+    let mut comp_id = vec![usize::MAX; n];
+    let mut subgraphs: Vec<Vec<usize>> = Vec::new();
+    let mut q = std::collections::VecDeque::new();
+    for start in 0..n {
+        if comp_id[start] != usize::MAX {
+            continue;
+        }
+        let cid = subgraphs.len();
+        let mut members = Vec::new();
+        comp_id[start] = cid;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            members.push(u);
+            for &v in &nbrs[u] {
+                if comp_id[v] == usize::MAX {
+                    comp_id[v] = cid;
+                    q.push_back(v);
+                }
+            }
+        }
+        subgraphs.push(members);
+    }
+
+    let mut has_overlap = false;
+    let mut coincident_count = 0usize;
+    for i in 0..n {
+        let hi = eff_half(&src.comps[i]);
+        let pi = src.comps[i].pos;
+        for j in (i + 1)..n {
+            let hj = eff_half(&src.comps[j]);
+            let pj = src.comps[j].pos;
+            let dx = (pj[0] - pi[0]).abs();
+            let dy = (pj[1] - pi[1]).abs();
+            if dx < 4.0 && dy < 4.0 {
+                coincident_count += 1;
+            }
+            if dx < (hi[0] + hj[0] + pad_x) && dy < (hi[1] + hj[1] + pad_y) {
+                has_overlap = true;
+            }
+        }
+    }
+    if !has_overlap && subgraphs.len() >= 2 {
+        let mut boxes: Vec<[f32; 4]> = Vec::with_capacity(subgraphs.len());
+        for sg in &subgraphs {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &i in sg {
+                let h = eff_half(&src.comps[i]);
+                let p = src.comps[i].pos;
+                x0 = x0.min(p[0] - h[0]);
+                y0 = y0.min(p[1] - h[1] - 22.0);
+                x1 = x1.max(p[0] + h[0]);
+                y1 = y1.max(p[1] + h[1]);
+            }
+            boxes.push([x0, y0, x1, y1]);
+        }
+        for a in 0..boxes.len() {
+            for b in (a + 1)..boxes.len() {
+                let x_hit = boxes[a][0] - pad_x < boxes[b][2] && boxes[b][0] - pad_x < boxes[a][2];
+                let y_hit = boxes[a][1] - comp_gap_y < boxes[b][3] && boxes[b][1] - comp_gap_y < boxes[a][3];
+                if x_hit && y_hit {
+                    has_overlap = true;
+                }
+            }
+        }
+    }
+    if !has_overlap {
+        return None;
+    }
+
+    let mut adj = src.clone();
+    let orig_pos: Vec<[f32; 2]> = adj.comps.iter().map(|c| c.pos).collect();
+
+    // If multiple nodes collapsed onto identical coordinates, seed a clean BFS/grid spread first.
+    if coincident_count > 0 {
+        let mut max_w = 80.0_f32;
+        let mut max_h = 56.0_f32;
+        for g in &adj.comps {
+            max_w = max_w.max(g.size[0].max(44.0));
+            max_h = max_h.max(g.size[1].max(32.0));
+        }
+        let mut depth: Vec<Option<usize>> = vec![None; n];
+        let mut queue = std::collections::VecDeque::new();
+        for start in 0..n {
+            if depth[start].is_some() {
+                continue;
+            }
+            // Start each connected component at a source/fixed node when available.
+            let root = (start..n)
+                .filter(|&i| depth[i].is_none())
+                .min_by_key(|&i| {
+                    let is_src = matches!(adj.comps[i].role.as_str(), "source" | "fixed" | "device");
+                    (!is_src, nbrs[i].len(), i)
+                })
+                .unwrap_or(start);
+            depth[root] = Some(0);
+            queue.push_back(root);
+            while let Some(u) = queue.pop_front() {
+                let d = depth[u].unwrap_or(0);
+                for &v in &nbrs[u] {
+                    if depth[v].is_none() {
+                        depth[v] = Some(d + 1);
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        let max_d = depth.iter().filter_map(|&d| d).max().unwrap_or(0);
+        let mut rows: Vec<Vec<usize>> = vec![Vec::new(); max_d + 1];
+        for (i, d) in depth.into_iter().enumerate() {
+            rows[d.unwrap_or(0)].push(i);
+        }
+        // Sort each column deterministically by original Y then name.
+        for col in &mut rows {
+            col.sort_by(|&a, &b| {
+                orig_pos[a][1]
+                    .total_cmp(&orig_pos[b][1])
+                    .then_with(|| adj.comps[a].name.cmp(&adj.comps[b].name))
+            });
+        }
+        let step_x = max_w.min(260.0) + 64.0;
+        let step_y = max_h + 72.0;
+        for (cx_i, col) in rows.iter().enumerate() {
+            let col_h = (col.len().saturating_sub(1) as f32) * step_y;
+            for (ry_i, &ci) in col.iter().enumerate() {
+                let nx = cx_i as f32 * step_x;
+                let ny = (ry_i as f32) * step_y - col_h * 0.5;
+                adj.comps[ci].pos = [nx, ny];
+            }
+        }
+    }
+
+    // Iterative AABB collision separation within each connected component (preserves row/column
+    // layout while clearing wide nodes and labels without pushing across parallel sub-networks).
+    for _iter in 0..64 {
+        let mut moved = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if comp_id[i] != comp_id[j] {
+                    continue;
+                }
+                let hi = eff_half(&adj.comps[i]);
+                let hj = eff_half(&adj.comps[j]);
+                let mut dx = adj.comps[j].pos[0] - adj.comps[i].pos[0];
+                let mut dy = adj.comps[j].pos[1] - adj.comps[i].pos[1];
+                let min_x = hi[0] + hj[0] + pad_x;
+                let min_y = hi[1] + hj[1] + pad_y;
+                let ox = min_x - dx.abs();
+                let oy = min_y - dy.abs();
+                if ox > 0.0 && oy > 0.0 {
+                    moved = true;
+                    // Prefer vertical separation when nodes sit in close columns (or near-same X)
+                    // so horizontal left-edge chains remain ordered and uncluttered.
+                    if oy <= ox * 1.15 || dx.abs() < min_x * 0.45 {
+                        let s = if dy < 0.0 { -1.0 } else { 1.0 };
+                        if dy.abs() < 1e-3 {
+                            dy = s;
+                        }
+                        let push = 0.5 * oy + 1.0;
+                        adj.comps[i].pos[1] -= s * push;
+                        adj.comps[j].pos[1] += s * push;
+                    } else {
+                        let s = if dx < 0.0 { -1.0 } else { 1.0 };
+                        if dx.abs() < 1e-3 {
+                            dx = s;
+                        }
+                        let push = 0.5 * ox + 1.0;
+                        adj.comps[i].pos[0] -= s * push;
+                        adj.comps[j].pos[0] += s * push;
+                    }
+                    let _ = (dx, dy);
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    // Separate disconnected/parallel sub-networks cleanly top-to-bottom with guaranteed gap.
+    if subgraphs.len() >= 2 {
+        let mut order: Vec<(usize, f32)> = subgraphs
+            .iter()
+            .enumerate()
+            .map(|(cid, sg)| {
+                let mean_y = sg.iter().map(|&i| adj.comps[i].pos[1]).sum::<f32>() / sg.len().max(1) as f32;
+                (cid, mean_y)
+            })
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut prev_bottom = f32::NEG_INFINITY;
+        let mut prev_x0 = f32::INFINITY;
+        let mut prev_x1 = f32::NEG_INFINITY;
+        for (cid, _) in order {
+            let sg = &subgraphs[cid];
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &i in sg {
+                let h = eff_half(&adj.comps[i]);
+                let p = adj.comps[i].pos;
+                x0 = x0.min(p[0] - h[0]);
+                y0 = y0.min(p[1] - h[1] - 24.0);
+                x1 = x1.max(p[0] + h[0]);
+                y1 = y1.max(p[1] + h[1]);
+            }
+            let x_overlap = prev_x0 - pad_x < x1 && x0 - pad_x < prev_x1;
+            if prev_bottom.is_finite() && x_overlap && y0 < prev_bottom + comp_gap_y {
+                let shift_y = (prev_bottom + comp_gap_y) - y0;
+                for &i in sg {
+                    adj.comps[i].pos[1] += shift_y;
+                }
+                y1 += shift_y;
+            }
+            prev_bottom = prev_bottom.max(y1);
+            prev_x0 = prev_x0.min(x0);
+            prev_x1 = prev_x1.max(x1);
+        }
+    }
+
+    // Shift component pins by the same displacement and rebuild clean link polylines.
+    for i in 0..n {
+        let dx = adj.comps[i].pos[0] - orig_pos[i][0];
+        let dy = adj.comps[i].pos[1] - orig_pos[i][1];
+        for p in &mut adj.comps[i].pins {
+            p.pos[0] += dx;
+            p.pos[1] += dy;
+        }
+    }
+    for l in &mut adj.links {
+        if let (Some(ca), Some(cb)) = (adj.comps.get(l.a.0), adj.comps.get(l.b.0))
+            && let (Some(pa), Some(pb)) = (ca.pins.get(l.a.1), cb.pins.get(l.b.1))
+        {
+            let a = pa.pos;
+            let b = pb.pos;
+            if (a[0] - b[0]).abs() > 2.0 && (a[1] - b[1]).abs() > 2.0 {
+                let mx = 0.5 * (a[0] + b[0]);
+                l.pts = vec![a, [mx, a[1]], [mx, b[1]], b];
+            } else {
+                l.pts = vec![a, b];
+            }
+        }
+    }
+
+    // Recompute layout bounding box so Fit frames every separated node cleanly.
+    let mut lo = [f32::INFINITY, f32::INFINITY];
+    let mut hi = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for g in &adj.comps {
+        let h = eff_half(g);
+        lo[0] = lo[0].min(g.pos[0] - h[0]);
+        lo[1] = lo[1].min(g.pos[1] - h[1] - 18.0);
+        hi[0] = hi[0].max(g.pos[0] + h[0]);
+        hi[1] = hi[1].max(g.pos[1] + h[1]);
+        for p in &g.pins {
+            lo[0] = lo[0].min(p.pos[0]);
+            lo[1] = lo[1].min(p.pos[1]);
+            hi[0] = hi[0].max(p.pos[0]);
+            hi[1] = hi[1].max(p.pos[1]);
+        }
+    }
+    if lo[0].is_finite() && hi[0].is_finite() {
+        lo[0] -= 52.0;
+        hi[0] += 48.0;
+        lo[1] -= 28.0;
+        hi[1] += 36.0;
+        adj.lo = lo;
+        adj.hi = hi;
+    }
+    Some(adj)
+}
+
 impl ThermView {
     /// Refits the camera and the plots; the selection and the checked quantities stay.
     pub fn reset_views(&mut self) {
@@ -334,7 +633,8 @@ impl ThermView {
             }
         }
         let scene = super::mech_view::scene_fields(r, &["temperature"]);
-        self.cache = Some(Cache { key, lo, hi, q_max, h_max, p_max, peak, scene });
+        let resolved_layout = resolve_overlapping_layout(l);
+        self.cache = Some(Cache { key, lo, hi, q_max, h_max, p_max, peak, scene, resolved_layout });
         if self.phase.len() != l.comps.len() {
             self.phase = vec![0.0; l.comps.len()];
         }
@@ -398,8 +698,11 @@ impl ThermView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, case: usize, r: &CaseResult, k: usize) {
+        let egui_ctx = ui.ctx().clone();
         let has_therm = r.therm.as_ref().is_some_and(|t| !t.layout.comps.is_empty() && !t.temp.is_empty());
         let refrig = has_refrig(r);
+        let init_is_cycle = refrig && (!has_therm || self.tab == ThermTab::Cycle);
+        egui_ctx.data_mut(|d| d.insert_temp(egui::Id::unique("omp_thermal_is_cycle"), init_is_cycle));
         if !has_therm && !refrig {
             super::mech_view::not_recorded_state(
                 ui,
@@ -418,7 +721,10 @@ impl ThermView {
                 if refrig && has_therm {
                     ui.horizontal_wrapped(|ui| {
                         let tabs = [(ThermTab::Schematic, "Schematic"), (ThermTab::Cycle, "Refrigeration cycle")];
-                        viewkit::segmented(ui, &mut self.tab, &tabs);
+                        if viewkit::segmented(ui, &mut self.tab, &tabs) {
+                            let is_cyc = self.tab == ThermTab::Cycle;
+                            egui_ctx.data_mut(|d| d.insert_temp(egui::Id::unique("omp_thermal_is_cycle"), is_cyc));
+                        }
                     });
                     ui.add_space(6.0);
                 }
@@ -438,7 +744,7 @@ impl ThermView {
             self.qs.ensure_defaults(ci, &qtys(r, tv, ci));
         }
         let Some(cache) = self.cache.take() else { return };
-        let lay = &tv.layout;
+        let lay = cache.resolved_layout.as_ref().unwrap_or(&tv.layout);
         let rings = all_rings(lay);
 
         // dots move in real time, at a speed that follows the flow rate of the shown frame
@@ -601,6 +907,12 @@ impl ThermView {
         let sum_str = summary(r, tv, k, &ts, &qs_u, &ws);
         let well_r = CornerRadius::same(app_theme::r_sm());
         let well_border = app_theme::border_subtle(dark);
+        let egui_ctx = ui.ctx().clone();
+        let show_schematic = viewer_layout::is_visible(&egui_ctx, "thermal", "schematic", true);
+        let show_breakdown = viewer_layout::is_visible(&egui_ctx, "thermal", "breakdown", true);
+        let show_coolant = viewer_layout::is_visible(&egui_ctx, "thermal", "coolant", true);
+        let show_plots = viewer_layout::is_visible(&egui_ctx, "thermal", "plots", true);
+        self.panel = show_plots;
 
         let draw_schematic = |this: &mut Self, ui: &mut egui::Ui, card_w: f32, canvas_h: f32| {
             ui.vertical(|ui| {
@@ -621,7 +933,9 @@ impl ThermView {
                         });
                         viewkit::toggle_chip(ui, &mut this.heat, "Heat", "Arrows on heat transfer paths, width ∝ √|Q|");
                         viewkit::toggle_chip(ui, &mut this.flows, "Flows", "Dots moving along the pipes at a speed that follows the flow rate; pump impellers spin");
-                        viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Temperature profile around the coolant ring and the plots of the checked quantities");
+                        if viewkit::toggle_chip(ui, &mut this.panel, "Plots", "Temperature profile around the coolant ring and the plots of the checked quantities").changed() {
+                            viewer_layout::set_visible(&egui_ctx, "thermal", "plots", this.panel);
+                        }
                     },
                     |ui, this| {
                         let inner_w = ui.available_width().max(200.0);
@@ -631,7 +945,32 @@ impl ThermView {
                         let (bg, tc, wall) = theme(dark);
                         painter.rect_filled(rect, well_r, bg);
                         painter.rect_stroke(rect, well_r, Stroke::new(1.0, well_border), StrokeKind::Inside);
-                        this.cam.handle(ui, &resp, lay.lo, lay.hi, 100.0);
+
+                        // Measure bottom-left flow/heat legend pill and right colorbar zone before fitting and label placement.
+                        let g_heat = painter.layout_no_wrap(
+                            "heat flow (width ∝ √|Q|)".into(),
+                            FontId::proportional(app_theme::FONT_MIN),
+                            tc,
+                        );
+                        let g_cool = (!rings.is_empty()).then(|| {
+                            painter.layout_no_wrap(
+                                "coolant flow (speed ∝ flow rate)".into(),
+                                FontId::proportional(app_theme::FONT_MIN),
+                                tc,
+                            )
+                        });
+                        let leg_w = g_heat.size().x.max(g_cool.as_ref().map_or(0.0, |g| g.size().x)) + 34.0;
+                        let leg_h = if g_cool.is_some() { 38.0 } else { 22.0 };
+                        let leg_pill = Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.bottom() - leg_h - 8.0),
+                            Vec2::new(leg_w, leg_h),
+                        );
+                        let cbar_rect = Rect::from_min_max(
+                            Pos2::new(rect.right() - 102.0, rect.top() + 8.0),
+                            Pos2::new(rect.right() - 4.0, rect.bottom() - 8.0),
+                        );
+
+                        this.cam.handle_padded(ui, &resp, lay.lo, lay.hi, 18.0, 108.0, 22.0, leg_h + 22.0);
                         let (zoom, pan, origin) = (this.cam.zoom, this.cam.pan, rect.min);
                         let to = move |p: [f32; 2]| -> Pos2 { origin + pan + Vec2::new(p[0], p[1]) * zoom };
                         let painter = painter.with_clip_rect(rect);
@@ -713,10 +1052,15 @@ impl ThermView {
                             ps: &ps,
                         };
                         let mut hit: Option<(usize, f32)> = None;
+                        let mut pending_labels: Vec<(Rect, String)> = Vec::new();
+                        let mut occupied_boxes: Vec<Rect> = Vec::with_capacity(lay.comps.len() * 2 + 2);
+                        occupied_boxes.push(leg_pill.expand(4.0));
+                        occupied_boxes.push(cbar_rect);
                         for (ci, g) in lay.comps.iter().enumerate() {
                             draw_comp(&ctx, r, tv, &cache, ci, g, k, &to, phase[ci], this.flows, this.heat, &col_of);
                             let c = to(g.pos);
                             let box_ = Rect::from_center_size(c, Vec2::new(g.size[0], g.size[1]) * zoom);
+                            occupied_boxes.push(box_.expand(1.5));
                             if this.sel == Some(ci) {
                                 painter.rect_stroke(
                                     box_.expand(2.0),
@@ -746,12 +1090,78 @@ impl ThermView {
                                     }
                                 }
                                 if !t.is_empty() {
-                                    let gl = painter.layout_no_wrap(t, small.clone(), tc);
-                                    let rr = Align2::CENTER_BOTTOM.anchor_size(Pos2::new(c.x, box_.top() - 2.0), gl.size());
-                                    painter.rect_filled(rr.expand(2.0), CornerRadius::same(3), app_theme::scrim_fill(dark));
-                                    painter.galley(rr.min, gl, tc);
+                                    pending_labels.push((box_, t));
                                 }
                             }
+                        }
+                        // Second pass: place labels with collision avoidance against node boxes, colorbar, legend pill, and earlier labels.
+                        let label_bounds = Rect::from_min_max(
+                            Pos2::new(rect.left() + 4.0, rect.top() + 4.0),
+                            Pos2::new(
+                                (rect.right() - 106.0).max(rect.left() + 60.0),
+                                (rect.bottom() - 4.0).max(rect.top() + 24.0),
+                            ),
+                        );
+                        for (box_, t) in pending_labels {
+                            let gl = painter.layout_no_wrap(t, small.clone(), tc);
+                            let sz = gl.size();
+                            let row_h = sz.y + 5.0;
+                            let cx = box_.center().x;
+                            let candidates = [
+                                Align2::CENTER_BOTTOM.anchor_size(Pos2::new(cx, box_.top() - 3.0), sz),
+                                Align2::CENTER_TOP.anchor_size(Pos2::new(cx, box_.bottom() + 3.0), sz),
+                                Align2::CENTER_BOTTOM.anchor_size(Pos2::new(cx, box_.top() - 3.0 - row_h), sz),
+                                Align2::CENTER_TOP.anchor_size(Pos2::new(cx, box_.bottom() + 3.0 + row_h), sz),
+                                Align2::CENTER_BOTTOM.anchor_size(Pos2::new(cx, box_.top() - 3.0 - 2.0 * row_h), sz),
+                                Align2::CENTER_TOP.anchor_size(Pos2::new(cx, box_.bottom() + 3.0 + 2.0 * row_h), sz),
+                                Align2::RIGHT_CENTER.anchor_size(Pos2::new(box_.left() - 4.0, box_.center().y), sz),
+                                Align2::LEFT_CENTER.anchor_size(Pos2::new(box_.right() + 4.0, box_.center().y), sz),
+                            ];
+                            let overlap_area = |r: Rect| -> f32 {
+                                occupied_boxes
+                                    .iter()
+                                    .map(|o| {
+                                        let i = r.intersect(*o);
+                                        if i.width() > 0.0 && i.height() > 0.0 {
+                                            i.width() * i.height()
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .sum()
+                            };
+                            let oob_penalty = |r: Rect| -> f32 {
+                                let dl = (label_bounds.left() - r.left()).max(0.0);
+                                let dr = (r.right() - label_bounds.right()).max(0.0);
+                                let dt = (label_bounds.top() - r.top()).max(0.0);
+                                let db = (r.bottom() - label_bounds.bottom()).max(0.0);
+                                (dl + dr + dt + db) * 200.0
+                            };
+                            let mut best = candidates[0];
+                            let mut best_ov = f32::INFINITY;
+                            for cand in candidates {
+                                let padded = cand.expand(2.0);
+                                let ov = overlap_area(padded) + oob_penalty(padded);
+                                if ov < best_ov {
+                                    best_ov = ov;
+                                    best = cand;
+                                    if ov == 0.0 {
+                                        break;
+                                    }
+                                }
+                            }
+                            let max_x = (label_bounds.right() - sz.x).max(label_bounds.left());
+                            let max_y = (label_bounds.bottom() - sz.y).max(label_bounds.top());
+                            best = Rect::from_min_size(
+                                Pos2::new(
+                                    best.left().clamp(label_bounds.left(), max_x),
+                                    best.top().clamp(label_bounds.top(), max_y),
+                                ),
+                                sz,
+                            );
+                            occupied_boxes.push(best.expand(2.0));
+                            painter.rect_filled(best.expand(2.0), CornerRadius::same(3), app_theme::scrim_fill(dark));
+                            painter.galley(best.min, gl, tc);
                         }
                         if let Some((ci, _)) = hit {
                             let g = &lay.comps[ci];
@@ -810,25 +1220,7 @@ impl ThermView {
                             &eval_color_u,
                         );
 
-                        // Compact flow/heat legend pill at bottom-left
-                        let g_heat = painter.layout_no_wrap(
-                            "heat flow (width ∝ √|Q|)".into(),
-                            FontId::proportional(app_theme::FONT_MIN),
-                            tc,
-                        );
-                        let g_cool = (!rings.is_empty()).then(|| {
-                            painter.layout_no_wrap(
-                                "coolant flow (speed ∝ flow rate)".into(),
-                                FontId::proportional(app_theme::FONT_MIN),
-                                tc,
-                            )
-                        });
-                        let leg_w = g_heat.size().x.max(g_cool.as_ref().map_or(0.0, |g| g.size().x)) + 34.0;
-                        let leg_h = if g_cool.is_some() { 38.0 } else { 22.0 };
-                        let leg_pill = Rect::from_min_size(
-                            Pos2::new(rect.left() + 8.0, rect.bottom() - leg_h - 8.0),
-                            Vec2::new(leg_w, leg_h),
-                        );
+                        // Paint compact flow/heat legend pill at bottom-left (measured before label placement)
                         painter.rect_filled(leg_pill, CornerRadius::same(app_theme::R_SM), app_theme::scrim_fill(dark));
                         painter.rect_stroke(
                             leg_pill,
@@ -977,28 +1369,34 @@ impl ThermView {
 
                 // Row 1: Thermal network schematic | Heat flow breakdown
                 let gap = 10.0;
-                let wide = avail_w >= 760.0;
-                let row1_h = if wide { (avail_h * 0.46).clamp(260.0, 400.0) } else { 290.0 };
+                let base_r1 = if avail_w >= 760.0 { (avail_h * 0.46).clamp(260.0, 400.0) } else { 290.0 };
+                let row1_h = viewer_layout::scaled_height(&egui_ctx, "thermal", "row1", base_r1, 200.0, 720.0);
 
-                if wide {
-                    let w_left = ((avail_w - gap) * 0.62).floor();
-                    let w_right = (avail_w - gap - w_left).max(220.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        draw_schematic(self, ui, w_left, row1_h);
-                        draw_heat_breakdown(ui, w_right, row1_h);
-                    });
-                } else {
-                    draw_schematic(self, ui, avail_w, row1_h);
-                    ui.add_space(gap);
-                    draw_heat_breakdown(ui, avail_w, 220.0);
+                viewer_layout::split_horizontal(
+                    ui,
+                    "thermal",
+                    "row1",
+                    avail_w,
+                    760.0,
+                    0.62,
+                    260.0,
+                    220.0,
+                    show_schematic,
+                    show_breakdown,
+                    |ui, wl| draw_schematic(self, ui, wl, row1_h),
+                    |ui, wr| draw_heat_breakdown(ui, wr, row1_h),
+                );
+                if show_schematic || show_breakdown {
+                    viewer_layout::resize_height_handle(ui, "thermal", "row1", row1_h, base_r1, 200.0, 720.0);
                 }
 
-                // Row 2: Checked temperatures/quantities & coolant loop profile
-                if self.panel {
+                // Row 2: Coolant loop profile | Checked temperatures/quantities
+                if show_plots || (show_coolant && !rings.is_empty()) {
                     ui.add_space(gap);
-                    let bot_h = (avail_h * 0.34).clamp(210.0, 290.0);
-                    self.graph_panel(ui, r, tv, &cache, k, avail_w, bot_h);
+                    let base_bot = (avail_h * 0.34).clamp(210.0, 290.0);
+                    let bot_h = viewer_layout::scaled_height(&egui_ctx, "thermal", "row2", base_bot, 180.0, 640.0);
+                    self.graph_panel(ui, r, tv, &cache, k, avail_w, bot_h, show_coolant, show_plots);
+                    viewer_layout::resize_height_handle(ui, "thermal", "row2", bot_h, base_bot, 180.0, 640.0);
                 }
             });
 
@@ -1006,6 +1404,7 @@ impl ThermView {
     }
 
     /// Temperature profile around the coolant ring and the plots of the selected component.
+    #[allow(clippy::too_many_arguments)]
     fn graph_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -1015,6 +1414,8 @@ impl ThermView {
         k: usize,
         avail_w: f32,
         h: f32,
+        show_coolant: bool,
+        show_plots: bool,
     ) {
         let lay = &tv.layout;
         let dark = ui.visuals().dark_mode;
@@ -1024,17 +1425,7 @@ impl ThermView {
         }
         let cur_ring = rings.get(self.ring_idx).copied().unwrap_or(&[]);
         let ring_nets = ring_nets_for(tv, cur_ring);
-        let gap = 10.0;
         let has_prof = ring_nets.len() > 1;
-        let wide = has_prof && avail_w >= 760.0;
-        let w_prof = if !has_prof {
-            0.0
-        } else if wide {
-            ((avail_w - gap) * 0.42).clamp(240.0, 520.0)
-        } else {
-            avail_w
-        };
-        let wd = if wide { (avail_w - w_prof - gap).max(220.0) } else { avail_w };
         let t_cow = r.time_cow();
         let t: &[f64] = &t_cow;
 
@@ -1239,19 +1630,20 @@ impl ThermView {
         };
 
         let mut ridx = self.ring_idx;
-        if wide {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                draw_traces(ui, &mut self.qs, wd, h);
-                draw_prof(ui, &mut ridx, w_prof, h);
-            });
-        } else {
-            draw_traces(ui, &mut self.qs, wd, h);
-            if has_prof {
-                ui.add_space(gap);
-                draw_prof(ui, &mut ridx, w_prof, h);
-            }
-        }
+        viewer_layout::split_horizontal(
+            ui,
+            "thermal",
+            "row2",
+            avail_w,
+            760.0,
+            0.42,
+            240.0,
+            240.0,
+            has_prof && show_coolant,
+            show_plots,
+            |ui, wl| draw_prof(ui, &mut ridx, wl, h),
+            |ui, wr| draw_traces(ui, &mut self.qs, wr, h),
+        );
         self.ring_idx = ridx;
     }
 
@@ -1331,15 +1723,12 @@ impl ThermView {
         let has_ph = ph_cyc.is_some() || ph_dome.is_some();
         let has_ts = ts_cyc.is_some() || ts_dome.is_some();
 
-        let gap = 10.0;
+        let egui_ctx = ui.ctx().clone();
+        let show_ph = viewer_layout::is_visible(&egui_ctx, "thermal_cycle", "ph", true);
+        let show_ts = viewer_layout::is_visible(&egui_ctx, "thermal_cycle", "ts", true);
         let avail_w = (ui.available_width() - 2.0).max(240.0);
-        let side_by_side = has_ph && has_ts && avail_w >= 740.0;
-        let plot_w = if side_by_side { ((avail_w - gap) * 0.5).max(220.0) } else { avail_w };
-        let plot_h = if side_by_side {
-            ui.available_height().max(260.0)
-        } else {
-            ((ui.available_height() - gap) * 0.5).max(220.0)
-        };
+        let base_h = (ui.available_height() - 16.0).clamp(260.0, 520.0);
+        let plot_h = viewer_layout::scaled_height(&egui_ctx, "thermal_cycle", "cycle", base_h, 200.0, 720.0);
 
         let draw_ph = |ui: &mut egui::Ui, w: f32, h: f32| {
             ui.vertical(|ui| {
@@ -1529,25 +1918,25 @@ impl ThermView {
             });
         };
 
-        if side_by_side {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                draw_ph(ui, plot_w, plot_h);
-                draw_ts(ui, plot_w, plot_h);
-            });
-        } else {
-            egui::ScrollArea::vertical().id_salt("refrig_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                if has_ph {
-                    draw_ph(ui, plot_w, plot_h.max(240.0));
-                }
-                if has_ph && has_ts {
-                    ui.add_space(gap);
-                }
-                if has_ts {
-                    draw_ts(ui, plot_w, plot_h.max(240.0));
-                }
-            });
-        }
+        egui::ScrollArea::vertical().id_salt("refrig_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            viewer_layout::split_horizontal(
+                ui,
+                "thermal_cycle",
+                "cycle",
+                avail_w,
+                740.0,
+                0.50,
+                260.0,
+                260.0,
+                has_ph && show_ph,
+                has_ts && show_ts,
+                |ui, wl| draw_ph(ui, wl, plot_h),
+                |ui, wr| draw_ts(ui, wr, plot_h),
+            );
+            if (has_ph && show_ph) || (has_ts && show_ts) {
+                viewer_layout::resize_height_handle(ui, "thermal_cycle", "cycle", plot_h, base_h, 200.0, 720.0);
+            }
+        });
     }
 }
 

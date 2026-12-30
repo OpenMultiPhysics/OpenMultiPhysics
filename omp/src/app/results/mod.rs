@@ -262,6 +262,7 @@ impl ResultsView {
                     if tools.legend && !(self.tab == RTab::Plots && self.plot_mode == PlotMode::Contour2d) {
                         viewkit::legend_checkbox(ui);
                     }
+                    self.viewer_layout_ui(ui, results);
                     if !results.is_empty()
                         && has_structural_post(results)
                         && ui
@@ -327,6 +328,7 @@ impl ResultsView {
             RTab::Cfd => self.cfd_tab(ui, results),
             RTab::Nozzle => self.nozzle_tab(ui, results),
             RTab::PdeField => self.pde_tab(ui, results),
+            RTab::Rf => self.rf_tab(ui, results),
             RTab::Magnetics => self.mag_tab(ui, results),
             RTab::Timing => self.timing_tab(ui, results),
             RTab::Plc => {
@@ -476,6 +478,273 @@ impl ResultsView {
         ds_action
     }
 
+    /// Emits the unified `"Layout ▾"` toolbar control matching the active results viewer.
+    fn viewer_layout_ui(&self, ui: &mut egui::Ui, results: &[CaseResult]) {
+        use crate::app::viewer_layout::{self, LayoutOpts, PanelSpec};
+
+        if results.is_empty()
+            || matches!(
+                self.tab,
+                RTab::Table | RTab::Log | RTab::DesignSpace | RTab::Animation | RTab::Modes
+            )
+            || (self.tab == RTab::Plots && self.plot_mode == PlotMode::Contour2d)
+        {
+            return;
+        }
+
+        let active_ci = self.anim_case.min(results.len() - 1);
+        let r = &results[active_ci];
+        let is_transient_wf = r.kind == StudyKind::Transient && r.sample_count() >= 64;
+        let enabled_count = results
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| self.case_on.get(*ci).copied().unwrap_or(true))
+            .count();
+
+        let (viewer_id, panels, opts): (&str, Vec<PanelSpec>, LayoutOpts) = match self.tab {
+            RTab::Rf => {
+                let mut ps = vec![
+                    PanelSpec::new("smith", "Smith chart"),
+                    PanelSpec::new("sparam", "S-parameters"),
+                ];
+                let has_polar = r.curves.iter().any(|c| {
+                    c.x_unit.trim().eq_ignore_ascii_case("deg")
+                        && matches!(c.unit.trim(), "dBi" | "dBsm" | "dB")
+                        && c.x.len() >= 3
+                        && c.x.len() == c.y.len()
+                });
+                if has_polar {
+                    ps.push(PanelSpec::new("polar", "Polar pattern"));
+                }
+                ("rf", ps, LayoutOpts { allow_arrange: true, allow_columns: false, allow_height: true })
+            }
+            RTab::Thermal => {
+                let is_cycle = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(egui::Id::unique("omp_thermal_is_cycle")))
+                    .unwrap_or(false);
+                if is_cycle {
+                    (
+                        "thermal_cycle",
+                        vec![PanelSpec::new("ph", "p–h diagram"), PanelSpec::new("ts", "T–s diagram")],
+                        LayoutOpts::default(),
+                    )
+                } else {
+                    (
+                        "thermal",
+                        vec![
+                            PanelSpec::new("schematic", "Schematic"),
+                            PanelSpec::new("breakdown", "Heat breakdown"),
+                            PanelSpec::new("coolant", "Coolant profile"),
+                            PanelSpec::new("plots", "Checked plots"),
+                        ],
+                        LayoutOpts::default(),
+                    )
+                }
+            }
+            RTab::Circuit => (
+                "circuit",
+                vec![
+                    PanelSpec::new("schematic", "Schematic"),
+                    PanelSpec::new("losses", "Device losses"),
+                    PanelSpec::new("plots", "Waveforms / analysis"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Motor => {
+                let mut ps = vec![
+                    PanelSpec::new("cross_section", "Cross-section"),
+                    PanelSpec::new("torque_speed", "Torque–speed"),
+                    PanelSpec::new("waveforms", "Waveforms"),
+                    PanelSpec::new("power", "Power balance"),
+                ];
+                if is_transient_wf {
+                    ps.push(PanelSpec::new("waterfall", "Spectral waterfall"));
+                }
+                ("motor", ps, LayoutOpts::default())
+            }
+            RTab::Mechanics => {
+                let mut ps = vec![
+                    PanelSpec::new("schematic", "Schematic"),
+                    PanelSpec::new("plots", "Checked plots"),
+                    PanelSpec::new("energy", "System energy"),
+                ];
+                if is_transient_wf {
+                    ps.push(PanelSpec::new("waterfall", "Vibration waterfall"));
+                }
+                ("mechanics", ps, LayoutOpts::default())
+            }
+            RTab::Engine => {
+                let mut ps = vec![
+                    PanelSpec::new("schematic", "Schematic"),
+                    PanelSpec::new("plots", "Engine plots"),
+                    PanelSpec::new("checked", "Checked plots"),
+                    PanelSpec::new("table", "Cycle table"),
+                ];
+                if is_transient_wf {
+                    ps.push(PanelSpec::new("waterfall", "Order waterfall"));
+                }
+                ("engine", ps, LayoutOpts::default())
+            }
+            RTab::Flow => (
+                "flow",
+                vec![
+                    PanelSpec::new("network", "Flow network"),
+                    PanelSpec::new("wave", "Wave / profile"),
+                    PanelSpec::new("plots", "Checked plots"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Cfd => {
+                let mut ps = vec![
+                    PanelSpec::new("slice", "2D flow slice"),
+                    PanelSpec::new("profile", "Line profile"),
+                ];
+                let has_bpf = r
+                    .channels
+                    .iter()
+                    .any(|c| c.name.starts_with("SPL BPF") || c.name.starts_with("tonal OASPL"));
+                if has_bpf {
+                    ps.push(PanelSpec::new("bpf", "BPF harmonics"));
+                }
+                ps.push(PanelSpec::new("plots", "Checked plots"));
+                ("cfd", ps, LayoutOpts { allow_arrange: true, allow_columns: false, allow_height: true })
+            }
+            RTab::Nozzle => (
+                "nozzle",
+                vec![PanelSpec::new("profiles", "Axial profiles")],
+                LayoutOpts { allow_arrange: false, allow_columns: true, allow_height: true },
+            ),
+            RTab::PdeField => (
+                "pde",
+                vec![
+                    PanelSpec::new("field", "2D PDE field"),
+                    PanelSpec::new("slice", "Line slice"),
+                    PanelSpec::new("history", "Probe / history"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Magnetics => (
+                "magnetics",
+                vec![
+                    PanelSpec::new("network", "Network / devices"),
+                    PanelSpec::new("overview", "Overview"),
+                    PanelSpec::new("traces", "Traces"),
+                    PanelSpec::new("bh", "B–H / ψ–i"),
+                    PanelSpec::new("profile", "Air-gap / profile"),
+                    PanelSpec::new("table", "Quantities table"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Chemistry => (
+                "chemistry",
+                vec![PanelSpec::new("charts", "Charts")],
+                LayoutOpts { allow_arrange: false, allow_columns: true, allow_height: true },
+            ),
+            RTab::Plc => (
+                "plc",
+                vec![PanelSpec::new("diagram", "Ladder / SFC"), PanelSpec::new("tags", "Live tags")],
+                LayoutOpts::default(),
+            ),
+            RTab::Timing => (
+                "timing",
+                vec![PanelSpec::new("signals", "Signal lanes"), PanelSpec::new("kpi", "Timing KPIs")],
+                LayoutOpts { allow_arrange: false, allow_columns: false, allow_height: true },
+            ),
+            RTab::Vehicle => (
+                "vehicle",
+                vec![
+                    PanelSpec::new("plan", "Vehicle plan"),
+                    PanelSpec::new("telemetry", "Telemetry"),
+                    PanelSpec::hidden_default("friction", "Friction circle"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Sensors => (
+                "sensors",
+                vec![
+                    PanelSpec::new("instruments", "Instruments"),
+                    PanelSpec::new("cameras", "Cameras"),
+                    PanelSpec::new("lidar", "LiDAR / Radar"),
+                    PanelSpec::new("telemetry", "Telemetry"),
+                ],
+                LayoutOpts { allow_arrange: false, allow_columns: true, allow_height: true },
+            ),
+            RTab::Audio => (
+                "audio",
+                vec![
+                    PanelSpec::new("waveform", "Waveform"),
+                    PanelSpec::new("spectrogram", "Spectrogram / Waterfall"),
+                    PanelSpec::new("third_oct", "1/3-octave"),
+                    PanelSpec::new("narrowband", "Narrowband"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Fields => (
+                "fields",
+                vec![
+                    PanelSpec::new("profile", "Cross-section profile"),
+                    PanelSpec::new("summary", "Extrema / histogram"),
+                ],
+                LayoutOpts::default(),
+            ),
+            RTab::Curves => (
+                "curves",
+                vec![PanelSpec::new("curves", "Curve charts")],
+                LayoutOpts { allow_arrange: false, allow_columns: true, allow_height: true },
+            ),
+            RTab::Plots => {
+                let r0 = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| self.case_on.get(*ci).copied().unwrap_or(true))
+                    .map(|(_, rc)| rc)
+                    .find(|rc| !rc.channels.is_empty())
+                    .unwrap_or(r);
+                let mut ps = vec![PanelSpec::new("charts", "Plots")];
+                if r0.kind == StudyKind::Transient && r0.sample_count() >= 64 {
+                    ps.push(PanelSpec::hidden_default("waterfall", "STFT waterfall"));
+                }
+                if self.ee_on {
+                    ps.push(PanelSpec::new("ee_table", "RMS / THD table"));
+                }
+                ("plots", ps, LayoutOpts { allow_arrange: false, allow_columns: true, allow_height: true })
+            }
+            RTab::Spectra => {
+                let has_campbell = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| self.case_on.get(*ci).copied().unwrap_or(true))
+                    .flat_map(|(_, rc)| rc.curves.iter())
+                    .any(|c| {
+                        let comp = c.comp.to_ascii_lowercase();
+                        let name = c.name.to_ascii_lowercase();
+                        let x = c.x_name.to_ascii_lowercase();
+                        comp.contains("nvh")
+                            || comp.contains("campbell")
+                            || name.contains("campbell")
+                            || name.contains("order")
+                            || name.contains("whine")
+                            || (x.contains("rpm")
+                                && (name.contains("hz") || name.contains("db") || name.contains("gmf")))
+                    });
+                let mut ps = Vec::new();
+                if has_campbell {
+                    ps.push(PanelSpec::new("campbell", "Campbell map"));
+                }
+                ps.push(PanelSpec::new("spectra", "Amplitude spectra"));
+                if enabled_count >= 2 || is_transient_wf {
+                    ps.push(PanelSpec::new("waterfall", "Waterfall"));
+                }
+                ("spectra", ps, LayoutOpts { allow_arrange: false, allow_columns: true, allow_height: true })
+            }
+            RTab::Table | RTab::Log | RTab::DesignSpace | RTab::Animation | RTab::Modes => return,
+        };
+
+        ui.separator();
+        viewer_layout::layout_toolbar_button(ui, viewer_id, &panels, opts);
+    }
+
     /// Fits every plot and viewport of the current viewer again (pan and zoom only: selections,
     /// checked quantities and settings stay).
     fn fit_views(&mut self, ctx: &egui::Context) {
@@ -491,6 +760,7 @@ impl ResultsView {
             RTab::Curves => _ = self.curves.as_mut().map(|v| v.reset_views()),
             RTab::Chemistry => _ = self.chem.as_mut().map(|v| v.reset_views()),
             RTab::PdeField => _ = self.pde.as_mut().map(|v| v.reset_views()),
+            RTab::Rf => _ = self.rf.as_mut().map(|v| v.reset_views()),
             RTab::Fields => _ = self.fields.as_mut().map(|v| v.reset_views()),
             RTab::Flow => _ = self.flow.as_mut().map(|v| v.reset_views()),
             RTab::Engine => _ = self.engine.as_mut().map(|v| v.reset_views()),
@@ -519,6 +789,7 @@ impl ResultsView {
                 | RTab::Cfd
                 | RTab::Nozzle
                 | RTab::PdeField
+                | RTab::Rf
                 | RTab::Magnetics
                 | RTab::Timing
                 | RTab::Circuit
@@ -696,6 +967,7 @@ fn toolbar_tools(tab: RTab) -> ToolbarTools {
         | RTab::Cfd
         | RTab::Nozzle
         | RTab::PdeField
+        | RTab::Rf
         | RTab::Magnetics
         | RTab::Circuit
         | RTab::Motor

@@ -16,6 +16,7 @@
 //! diagram.
 
 use super::icons::{self, ui as ui_icons, views};
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, ChartSeries, ColorScaleCfg, Hover, KpiItem, QSel, Qty, StatRow, Trace, UnitSel, fmt2, mix, rot};
 use eframe::egui::{
@@ -690,13 +691,22 @@ impl FlowView {
         let cmc = move |v_native: f32| -> Color32 { cmc_disp((u_fa * v_native as f64 + u_fb) as f32) };
 
         let shaped_sel = self.pipe.filter(|i| l.pipes.get(*i).is_some_and(|g| g.outline.is_some()));
-        let show_bottom = self.panel
-            && (!l.pipes.is_empty()
-                || self.comp.is_some()
-                || self.extra_comp.is_some()
-                || !self.qs.is_empty());
-        let panel_h = if show_bottom { 230.0 } else { 0.0 };
-        if self.detail {
+        let ctx = ui.ctx().clone();
+        let vis_net = viewer_layout::is_visible(&ctx, "flow", "network", true);
+        let vis_wave = viewer_layout::is_visible(&ctx, "flow", "wave", true);
+        let vis_plots = viewer_layout::is_visible(&ctx, "flow", "plots", true);
+        self.panel = vis_plots;
+        let has_bottom_data = !l.pipes.is_empty()
+            || self.comp.is_some()
+            || self.extra_comp.is_some()
+            || !self.qs.is_empty();
+        let show_bottom = (vis_wave || vis_plots) && has_bottom_data;
+        let panel_h = if show_bottom {
+            viewer_layout::scaled_height(&ctx, "flow", "bottom", 230.0, 140.0, 760.0)
+        } else {
+            0.0
+        };
+        if self.detail && vis_net {
             match shaped_sel {
                 Some(pi) => {
                     self.detail_view(ui, case, r, k, pi, panel_h, (auto_lo, auto_hi));
@@ -744,7 +754,15 @@ impl FlowView {
                         // ------------------------------------------------ KPI strip
                         self.render_kpi_strip(ui, l, fr);
 
+                        let base_canvas_h = if show_bottom {
+                            (vp_h * 0.48).clamp(250.0, 460.0)
+                        } else {
+                            (vp_h - 140.0).max(260.0)
+                        };
+                        let net_h = viewer_layout::scaled_height(&ctx, "flow", "network", base_canvas_h, 180.0, 900.0);
+
                         // ------------------------------------------------ Top wide flow network card
+                        if vis_net {
                         viewkit::viz_card(
                             ui,
                             "Flow network",
@@ -786,11 +804,7 @@ impl FlowView {
                                 ui.label("Colormap");
                             },
                             |ui| {
-                                let canvas_h = if show_bottom {
-                                    (vp_h * 0.48).clamp(250.0, 460.0)
-                                } else {
-                                    (vp_h - 140.0).max(260.0)
-                                };
+                                let canvas_h = net_h;
                                 let (resp, painter) = ui.allocate_painter(
                                     Vec2::new(ui.available_width().max(200.0), canvas_h),
                                     Sense::click_and_drag(),
@@ -2006,16 +2020,19 @@ impl FlowView {
             self.comp = None;
             self.pipe = None;
             self.panel = true;
+            viewer_layout::set_visible(&ctx, "flow", "plots", true);
         } else if let Some(c) = clicked_comp {
             self.comp = Some(c);
             self.extra_comp = None;
             self.pipe = None;
             self.panel = true;
+            viewer_layout::set_visible(&ctx, "flow", "plots", true);
         } else if let Some(pi) = clicked_pipe {
             self.pipe = Some(pi);
             self.comp = None;
             self.extra_comp = None;
             self.panel = true;
+            viewer_layout::set_visible(&ctx, "flow", "plots", true);
             self.xt = None;
             self.detail_cam.fitted = false;
         }
@@ -2024,11 +2041,14 @@ impl FlowView {
             self.comp = None;
             self.extra_comp = None;
             self.panel = true;
+            viewer_layout::set_visible(&ctx, "flow", "plots", true);
             self.detail = true;
             self.detail_cam.fitted = false;
         }
                             },
                         );
+                        viewer_layout::resize_height_handle(ui, "flow", "network", net_h, base_canvas_h, 180.0, 900.0);
+                        }
 
                         if do_fit {
                             self.fitted = false;
@@ -2043,7 +2063,10 @@ impl FlowView {
                         self.labels = hdr_labels;
                         self.values = hdr_values;
                         self.wires = hdr_wires;
-                        self.panel = hdr_panel;
+                        if hdr_panel != self.panel {
+                            self.panel = hdr_panel;
+                            viewer_layout::set_visible(&ctx, "flow", "plots", hdr_panel);
+                        }
                         self.cyl_own = hdr_cyl;
                         self.to_scale = hdr_to_scale;
                         self.width = hdr_width;
@@ -2059,8 +2082,10 @@ impl FlowView {
 
                         // ------------------------------------------------------------ Bottom 2-column grid
                         if show_bottom {
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
                             self.bottom_panel(ui, case, r, k, panel_h, (auto_lo, auto_hi));
+                        } else if !vis_net {
+                            ui.label(RichText::new("All flow panels are hidden — use Layout ▾ to restore.").small().weak());
                         }
                     });
             });
@@ -2222,6 +2247,13 @@ impl FlowView {
                     .show(ui, |ui| {
                         self.render_kpi_strip(ui, l, fr);
 
+                        let ctx = ui.ctx().clone();
+                        let base_det_h = if panel_h > 0.0 {
+                            (vp_h * 0.48).clamp(250.0, 460.0)
+                        } else {
+                            (vp_h - 140.0).max(260.0)
+                        };
+                        let det_h = viewer_layout::scaled_height(&ctx, "flow", "network", base_det_h, 180.0, 900.0);
                         viewkit::viz_card(
                             ui,
                             &card_title,
@@ -2237,11 +2269,7 @@ impl FlowView {
                                 ui.label("Colormap");
                             },
                             |ui| {
-                                let canvas_h = if panel_h > 0.0 {
-                                    (vp_h * 0.48).clamp(250.0, 460.0)
-                                } else {
-                                    (vp_h - 140.0).max(260.0)
-                                };
+                                let canvas_h = det_h;
                                 let (resp, painter) = ui.allocate_painter(
                                     Vec2::new(ui.available_width().max(200.0), canvas_h),
                                     Sense::click_and_drag(),
@@ -2349,6 +2377,7 @@ impl FlowView {
                                 }
                             },
                         );
+                        viewer_layout::resize_height_handle(ui, "flow", "network", det_h, base_det_h, 180.0, 900.0);
 
                         if do_back {
                             self.detail = false;
@@ -2363,7 +2392,7 @@ impl FlowView {
                         }
 
                         if panel_h > 0.0 {
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
                             self.bottom_panel(ui, case, r, k, panel_h, (auto_lo, auto_hi));
                         }
                     });
@@ -2496,11 +2525,11 @@ impl FlowView {
             vec![]
         };
 
-        let chart_h = h.max(200.0);
+        let ctx = ui.ctx().clone();
+        let vis_wave = viewer_layout::is_visible(&ctx, "flow", "wave", true);
+        let vis_plots = viewer_layout::is_visible(&ctx, "flow", "plots", true);
+        let chart_h = h.max(140.0);
         let avail_w = ui.available_width().max(220.0);
-        let gap = 10.0;
-        let two_col = active_pipe.is_some() && avail_w >= 740.0;
-        let col_w = if two_col { ((avail_w - gap) * 0.5).max(240.0) } else { avail_w };
 
         let mut next_fpanel = self.fpanel;
         let mut next_pipe = active_pipe;
@@ -2607,24 +2636,30 @@ impl FlowView {
             );
         };
 
-        if let Some(pi) = active_pipe {
-            if two_col {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui(Vec2::new(col_w, chart_h + 52.0), |ui| {
-                        draw_left(ui, self, pi);
-                    });
-                    ui.allocate_ui(Vec2::new(col_w, chart_h + 52.0), |ui| {
-                        draw_right(ui, &mut qsel);
-                    });
-                });
-            } else {
-                draw_left(ui, self, pi);
-                ui.add_space(gap);
+        let show_left = active_pipe.is_some() && vis_wave;
+        let show_right = vis_plots;
+        viewer_layout::split_horizontal(
+            ui,
+            "flow",
+            "bottom",
+            avail_w,
+            740.0,
+            0.50,
+            260.0,
+            260.0,
+            show_left,
+            show_right,
+            |ui, _w| {
+                if let Some(pi) = active_pipe {
+                    draw_left(ui, self, pi);
+                }
+            },
+            |ui, _w| {
                 draw_right(ui, &mut qsel);
-            }
-        } else {
-            draw_right(ui, &mut qsel);
+            },
+        );
+        if show_left || show_right {
+            viewer_layout::resize_height_handle(ui, "flow", "bottom", chart_h, 230.0, 140.0, 760.0);
         }
         self.qs = qsel;
 

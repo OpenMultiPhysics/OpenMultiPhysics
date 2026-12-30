@@ -4,7 +4,9 @@
 
 use super::icons::views;
 use super::theme;
+use super::viewer_layout;
 use super::viewkit::{self, Hover, UnitSel};
+use super::waterfall::{self, WaterfallStyle};
 use eframe::egui::{self, RichText, Stroke, Vec2};
 use egui_plot::{LineStyle, Points};
 use omp::model::StudyKind;
@@ -21,6 +23,8 @@ pub struct CurveView {
     pub filter: String,
     /// logarithmic axes per plot "x name|x unit|unit": (x, y); initialized from the hints of the curves
     log: HashMap<String, (bool, bool)>,
+    /// plot groups currently rendered as a waterfall instead of overlaid curves (keyed by "x name|x unit|unit")
+    waterfall_groups: BTreeSet<String>,
     /// reset plot bounds on next frame
     reset: bool,
     /// optional Butterfly / SNM overlay for VTC curves
@@ -277,8 +281,12 @@ impl CurveView {
                         let a = members[0];
                         let k = (a.0.to_string(), a.1.to_string());
                         let mut on = sel.contains(&k);
-                        let lbl =
-                            if a.2.is_empty() || a.2 == "-" { a.1.to_string() } else { format!("{} [{}]", a.1, a.2) };
+                        let lbl = if a.2.is_empty() || a.2 == "-" {
+                            a.1.to_string()
+                        } else {
+                            let bare = crate::app::rf_view::strip_trailing_unit(a.1, a.2);
+                            if bare != a.1 { a.1.to_string() } else { format!("{} [{}]", a.1, a.2) }
+                        };
                         if ui.checkbox(&mut on, lbl).changed() {
                             if on {
                                 sel.insert(k);
@@ -304,7 +312,12 @@ impl CurveView {
                             let hdr = if unit.is_empty() || unit == "-" {
                                 format!("{base} ({m_sel}/{})", members.len())
                             } else {
-                                format!("{base} [{unit}] ({m_sel}/{})", members.len())
+                                let bare = crate::app::rf_view::strip_trailing_unit(base, unit);
+                                if bare != base {
+                                    format!("{base} ({m_sel}/{})", members.len())
+                                } else {
+                                    format!("{base} [{unit}] ({m_sel}/{})", members.len())
+                                }
                             };
                             egui::CollapsingHeader::new(hdr)
                                 .id_salt(format!("{id_prefix}fam_{c}_{base}_{unit}"))
@@ -497,13 +510,20 @@ impl CurveView {
         }
         ui.add_space(10.0);
 
+        let show_curves = viewer_layout::is_visible(ui.ctx(), "curves", "curves", true);
+
         if visible_curve_count == 0 && !(has_vtc && self.butterfly) {
-            viewkit::empty_state(
-                ui,
-                views::CURVES,
-                "No curves selected",
-                "Select one or more characteristic curves in the tree on the left.",
-            );
+            if !show_curves {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Curves panel is hidden — use Layout ▾ to restore.").small().weak());
+            } else {
+                viewkit::empty_state(
+                    ui,
+                    views::CURVES,
+                    "No curves selected",
+                    "Select one or more characteristic curves in the tree on the left.",
+                );
+            }
             return;
         }
 
@@ -525,10 +545,11 @@ impl CurveView {
         let ctx = ui.ctx().clone();
         let gap = 10.0_f32;
         let avail_w = ui.available_width();
-        let cols: usize = if groups.len() > 1 && avail_w >= 760.0 { 2 } else { 1 };
+        let cols = viewer_layout::grid_columns(&ctx, "curves", groups.len(), avail_w, 760.0);
         let rows = groups.len().div_ceil(cols);
-        let h = ((ui.available_height() - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32) / rows.max(1) as f32)
-            .clamp(200.0, if cols == 2 { 380.0 } else { 460.0 });
+        let base_h = ((ui.available_height() - 48.0 * rows as f32 - gap * rows.saturating_sub(1) as f32)
+            / rows.max(1) as f32)
+            .clamp(200.0, if cols >= 2 { 380.0 } else { 460.0 });
 
         let mut any_reset = false;
         egui::ScrollArea::vertical().id_salt("curves_dash_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -536,32 +557,50 @@ impl CurveView {
                 self.show_butterfly(ui, results, case_on, reset);
                 ui.add_space(gap);
             }
+            if !show_curves {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Curves panel is hidden — use Layout ▾ to restore.").small().weak());
+                return;
+            }
             if groups.is_empty() {
                 return;
             }
+            let sel = &self.sel;
+            let log = &mut self.log;
+            let wf_groups = &mut self.waterfall_groups;
             let inner_w = ui.available_width();
-            let col_w = if cols == 2 { ((inner_w - gap) * 0.5).floor().max(320.0) } else { inner_w };
+            let col_w = if cols > 1 {
+                ((inner_w - gap * (cols - 1) as f32) / cols as f32).floor().max(240.0)
+            } else {
+                inner_w
+            };
 
             let mut draw_group = |ui: &mut egui::Ui, xn: &str, xu: &str, unit: &str| {
                 let gk = format!("{xn}|{xu}|{unit}");
+                let card_id = format!("curve_{gk}");
+                let h = viewer_layout::scaled_height(&ctx, "curves", &card_id, base_h, 160.0, 680.0);
                 let (xnat, ynat) = (if xu == "-" { "" } else { xu }, if unit == "-" { "" } else { unit });
                 let (xs, ys) = (UnitSel::get(&ctx, xnat), UnitSel::get(&ctx, ynat));
-                let (cur_lx, cur_ly) = self.log.get(&gk).copied().unwrap_or((false, false));
-                let (mut lx, mut ly) = (cur_lx, cur_ly);
+                let (cur_lx, cur_ly) = log.get(&gk).copied().unwrap_or((false, false));
+
+                let group_curves: Vec<(usize, &CaseResult, &Curve)> = results
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| enabled(*ci))
+                    .flat_map(|(ci, r)| {
+                        r.curves
+                            .iter()
+                            .filter(|c| c.x_name == xn && c.x_unit == xu && c.unit == unit && sel.contains(&key(c)))
+                            .map(move |c| (ci, r, c))
+                    })
+                    .collect();
 
                 // Collect unique curve names in this group for a descriptive card title
                 let mut group_names: Vec<(String, String)> = vec![];
-                for (ci, r) in results.iter().enumerate() {
-                    if !enabled(ci) {
-                        continue;
-                    }
-                    for c in r.curves.iter().filter(|c| {
-                        c.x_name == xn && c.x_unit == xu && c.unit == unit && self.sel.contains(&key(c))
-                    }) {
-                        let k = key(c);
-                        if !group_names.contains(&k) {
-                            group_names.push(k);
-                        }
+                for (_, _, c) in &group_curves {
+                    let k = key(c);
+                    if !group_names.contains(&k) {
+                        group_names.push(k);
                     }
                 }
                 let card_title = if group_names.len() == 1 {
@@ -585,43 +624,98 @@ impl CurveView {
                         format!("Curves vs {xn}")
                     }
                 };
+                let valid_slices_count = group_curves
+                    .iter()
+                    .filter(|(_, _, c)| c.x.iter().zip(&c.y).filter(|(x, y)| x.is_finite() && y.is_finite()).count() >= 2)
+                    .count();
+                let can_waterfall = valid_slices_count >= 2;
                 let card_unit = if unit == "-" || ys.shown.is_empty() { None } else { Some(ys.shown.as_str()) };
-                let mut card_reset = false;
-                viewkit::chart_card(
+                let mut card_state = (cur_lx, cur_ly, can_waterfall && wf_groups.contains(&gk), false);
+                viewkit::chart_card_with(
                     ui,
                     &card_title,
                     card_unit,
-                    |ui| {
+                    &mut card_state,
+                    |ui, (lx, ly, wf_mode, card_reset)| {
                         viewkit::chart_menu(ui, &card_title, (xn, xs.shown.as_str()), || {
                             let mut series = vec![];
-                            for (ci, r) in results.iter().enumerate().filter(|(ci, _)| enabled(*ci)) {
-                                for c in r.curves.iter().filter(|c| {
-                                    c.x_name == xn && c.x_unit == xu && c.unit == unit && self.sel.contains(&key(c))
-                                }) {
-                                    let label = if ncases > 1 {
-                                        format!("{}: {} — {}", c.comp, c.name, results[ci].case_name)
-                                    } else {
-                                        format!("{}: {}", c.comp, c.name)
-                                    };
-                                    series.push(viewkit::ChartSeries {
-                                        name: label,
-                                        unit: ys.shown.clone(),
-                                        pts: std::sync::Arc::new(
-                                            c.x.iter().zip(&c.y).map(|(x, y)| [xs.v(*x), ys.v(*y)]).collect(),
-                                        ),
-                                    });
-                                }
+                            for &(ci, _, c) in &group_curves {
+                                let label = if ncases > 1 {
+                                    format!("{}: {} — {}", c.comp, c.name, results[ci].case_name)
+                                } else {
+                                    format!("{}: {}", c.comp, c.name)
+                                };
+                                series.push(viewkit::ChartSeries {
+                                    name: label,
+                                    unit: ys.shown.clone(),
+                                    pts: std::sync::Arc::new(
+                                        c.x.iter().zip(&c.y).map(|(x, y)| [xs.v(*x), ys.v(*y)]).collect(),
+                                    ),
+                                });
                             }
                             series
                         });
-                        if ui.small_button("Fit").on_hover_text("Fit plot bounds to data").clicked() {
-                            card_reset = true;
+                        if !*wf_mode {
+                            if ui.small_button("Fit").on_hover_text("Fit plot bounds to data").clicked() {
+                                *card_reset = true;
+                            }
+                            viewkit::log_chip(ui, ly, "Y");
+                            viewkit::log_chip(ui, lx, "X");
                         }
-                        viewkit::log_chip(ui, &mut ly, "Y");
-                        viewkit::log_chip(ui, &mut lx, "X");
+                        if can_waterfall {
+                            viewkit::segmented(ui, wf_mode, &[(false, "Overlay"), (true, "Waterfall")]);
+                        }
                     },
-                    |ui| {
-                        let (lx, ly) = (cur_lx, cur_ly);
+                    |ui, (lx, ly, wf_mode, _)| {
+                        if *wf_mode {
+                            let slices: Vec<(String, f64, Vec<[f64; 2]>)> = group_curves
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(si, (_, r, c))| {
+                                    let pts: Vec<[f64; 2]> = c
+                                        .x
+                                        .iter()
+                                        .zip(&c.y)
+                                        .filter_map(|(x, y)| {
+                                            let (xv, yv) = (xs.v(*x), ys.v(*y));
+                                            (xv.is_finite() && yv.is_finite()).then_some([xv, yv])
+                                        })
+                                        .collect();
+                                    if pts.len() < 2 {
+                                        return None;
+                                    }
+                                    let label = if ncases > 1 {
+                                        format!("{}: {} — {}", c.comp, c.name, r.case_name)
+                                    } else {
+                                        format!("{}: {}", c.comp, c.name)
+                                    };
+                                    Some((label, (si + 1) as f64, pts))
+                                })
+                                .collect();
+                            let y_label = if ncases > 1 { "Case / Curve" } else { "Curve" };
+                            let is_db = ys.shown.to_lowercase().contains("db");
+                            if let Some(wf) = waterfall::from_slice_series(
+                                &card_title,
+                                xn,
+                                &xs.shown,
+                                y_label,
+                                "",
+                                &card_title,
+                                &ys.shown,
+                                &slices,
+                                is_db,
+                            ) {
+                                waterfall::show_waterfall(ui, ("curve_wf", &card_id), &wf, h, WaterfallStyle::Ridge3d);
+                            } else {
+                                ui.label(
+                                    RichText::new("Waterfall requires at least 2 curves with distinct X span.")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            return;
+                        }
+                        let (lx, ly) = (*lx, *ly);
                         let mut plot = viewkit::with_legend(
                             ui,
                             viewkit::plot(("curve", &gk, xu, &xs.shown, &ys.shown, lx, ly)).height(h),
@@ -645,54 +739,47 @@ impl CurveView {
                         let resp = plot.show(ui, |pu| {
                             let mut hv = Hover::begin_scaled(pu, None, [!lx, !ly]);
                             let mut seen: Vec<(String, String)> = vec![];
-                            for (ci, r) in results.iter().enumerate() {
-                                if !enabled(ci) {
-                                    continue;
+                            for &(ci, r, c) in &group_curves {
+                                let k = key(c);
+                                if !seen.contains(&k) {
+                                    seen.push(k.clone());
                                 }
-                                for c in r.curves.iter().filter(|c| {
-                                    c.x_name == xn && c.x_unit == xu && c.unit == unit && self.sel.contains(&key(c))
-                                }) {
-                                    let k = key(c);
-                                    if !seen.contains(&k) {
-                                        seen.push(k.clone());
-                                    }
-                                    let idx = seen.iter().position(|s| *s == k).unwrap_or(0);
-                                    let tx = |v: f64| if lx { v.log10() } else { v };
-                                    let ty = |v: f64| if ly { v.log10() } else { v };
-                                    let pts: Vec<[f64; 2]> = c
-                                        .x
-                                        .iter()
-                                        .zip(&c.y)
-                                        .filter_map(|(x, y)| {
-                                            let (xv, yv) = (xs.v(*x), ys.v(*y));
-                                            (xv.is_finite() && yv.is_finite() && (!lx || xv > 0.0) && (!ly || yv > 0.0))
-                                                .then(|| [tx(xv), ty(yv)])
-                                        })
-                                        .collect();
-                                    let label = if ncases > 1 {
-                                        format!("{}: {} — {}", c.comp, c.name, r.case_name)
+                                let idx = seen.iter().position(|s| *s == k).unwrap_or(0);
+                                let tx = |v: f64| if lx { v.log10() } else { v };
+                                let ty = |v: f64| if ly { v.log10() } else { v };
+                                let pts: Vec<[f64; 2]> = c
+                                    .x
+                                    .iter()
+                                    .zip(&c.y)
+                                    .filter_map(|(x, y)| {
+                                        let (xv, yv) = (xs.v(*x), ys.v(*y));
+                                        (xv.is_finite() && yv.is_finite() && (!lx || xv > 0.0) && (!ly || yv > 0.0))
+                                            .then(|| [tx(xv), ty(yv)])
+                                    })
+                                    .collect();
+                                let label = if ncases > 1 {
+                                    format!("{}: {} — {}", c.comp, c.name, r.case_name)
+                                } else {
+                                    format!("{}: {}", c.comp, c.name)
+                                };
+                                let col = if ncases > 1 {
+                                    theme::series_line(ci, dark)
+                                } else {
+                                    theme::series_line(idx, dark)
+                                };
+                                if pts.len() == 1 {
+                                    pu.points(Points::new(label, pts).radius(4.0).color(col));
+                                } else {
+                                    let style = if ncases > 1 {
+                                        match idx % 3 {
+                                            0 => LineStyle::Solid,
+                                            1 => LineStyle::dashed_dense(),
+                                            _ => LineStyle::dotted_dense(),
+                                        }
                                     } else {
-                                        format!("{}: {}", c.comp, c.name)
+                                        LineStyle::Solid
                                     };
-                                    let col = if ncases > 1 {
-                                        theme::series_line(ci, dark)
-                                    } else {
-                                        theme::series_line(idx, dark)
-                                    };
-                                    if pts.len() == 1 {
-                                        pu.points(Points::new(label, pts).radius(4.0).color(col));
-                                    } else {
-                                        let style = if ncases > 1 {
-                                            match idx % 3 {
-                                                0 => LineStyle::Solid,
-                                                1 => LineStyle::dashed_dense(),
-                                                _ => LineStyle::dotted_dense(),
-                                            }
-                                        } else {
-                                            LineStyle::Solid
-                                        };
-                                        hv.line(pu, label, col, 1.8, style, &ys.shown, pts);
-                                    }
+                                    hv.line(pu, label, col, 1.8, style, &ys.shown, pts);
                                 }
                             }
                             hv
@@ -719,14 +806,23 @@ impl CurveView {
                         );
                     },
                 );
-                self.log.insert(gk, (lx, ly));
+                let (next_lx, next_ly, next_wf, card_reset) = card_state;
+                if can_waterfall {
+                    if next_wf {
+                        wf_groups.insert(gk.clone());
+                    } else {
+                        wf_groups.remove(&gk);
+                    }
+                }
+                log.insert(gk, (next_lx, next_ly));
                 if card_reset {
                     any_reset = true;
                 }
+                viewer_layout::resize_height_handle(ui, "curves", &card_id, h, base_h, 160.0, 680.0);
             };
 
             for row_start in (0..groups.len()).step_by(cols) {
-                if cols == 2 {
+                if cols > 1 {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for col in 0..cols {

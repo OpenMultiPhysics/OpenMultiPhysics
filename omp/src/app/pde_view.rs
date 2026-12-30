@@ -4,6 +4,7 @@
 //! frame (Static). Reads stored results only; nothing is recomputed.
 
 use super::icons;
+use super::viewer_layout;
 use super::theme;
 use super::viewkit::{self, Cam, ChartSeries, Hover, KpiItem, UnitSel, fmt2};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
@@ -262,7 +263,14 @@ impl PdeView {
             .map(|(i, g)| (i, format!("{} — {}", g.comp, g.field)))
             .collect();
 
+        let ctx = ui.ctx().clone();
+        let vis_field = viewer_layout::is_visible(&ctx, "pde", "field", true);
+        let vis_slice = viewer_layout::is_visible(&ctx, "pde", "slice", true);
+        let vis_hist = viewer_layout::is_visible(&ctx, "pde", "history", true);
         let vp_h = ui.available_height();
+        let base_field_h = (vp_h * 0.48).clamp(240.0, 440.0);
+        let field_h = viewer_layout::scaled_height(&ctx, "pde", "field", base_field_h, 160.0, 900.0);
+        let chart_h = viewer_layout::scaled_height(&ctx, "pde", "bottom", 200.0, 120.0, 620.0);
         egui::Frame::new()
             .fill(theme::page_fill(dark))
             .inner_margin(egui::Margin::same(12))
@@ -298,6 +306,7 @@ impl PdeView {
                         let mut hdr_fixed = self.fixed;
                         let mut hdr_cmap = self.cmap;
                         let cur_comp = self.comp;
+                        if vis_field {
                         viewkit::viz_card(
                             ui,
                             &card_title,
@@ -328,7 +337,7 @@ impl PdeView {
                             },
                             |ui| {
                                 let (_bg, tc, border) = viewkit::theme(dark);
-                                let canvas_h = (vp_h * 0.48).clamp(240.0, 440.0);
+                                let canvas_h = field_h;
                                 let (resp, painter) = ui.allocate_painter(
                                     Vec2::new(ui.available_width(), canvas_h),
                                     Sense::click_and_drag(),
@@ -511,6 +520,8 @@ impl PdeView {
                                 }
                             },
                         );
+                        viewer_layout::resize_height_handle(ui, "pde", "field", field_h, base_field_h, 160.0, 900.0);
+                        }
                         if do_fit {
                             self.cam.fitted = false;
                             ui.ctx().request_repaint();
@@ -524,29 +535,29 @@ impl PdeView {
                             self.probe_node = None;
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
 
                         // ------------------------------------------------ Bottom 2-column chart_card grid
                         let avail_w = ui.available_width();
-                        let gap = 10.0;
-                        let two_col = avail_w >= 740.0;
-                        let col_w = if two_col { ((avail_w - gap) * 0.5).max(260.0) } else { avail_w };
-                        let chart_h = 200.0;
+                        let mut slice_vert_loc = self.slice_vertical;
+                        let mut slice_frac_loc = self.slice_frac;
+                        let mut probe_node_loc = self.probe_node;
+                        let cur_comp_loc = self.comp;
 
-                        let draw_slice_card = |ui: &mut egui::Ui, view: &mut Self, card_w: f32| {
-                            let cur_vert = view.slice_vertical;
-                            let cur_comp = view.comp;
+                        let draw_slice_card = |ui: &mut egui::Ui, slice_vertical: &mut bool, slice_frac: &mut f32, card_w: f32| {
+                            let cur_vert = *slice_vertical;
+                            let cur_comp = cur_comp_loc;
                             let slice_pos = if cur_vert {
-                                b_lo[0] + view.slice_frac.clamp(0.0, 1.0) * (b_hi[0] - b_lo[0])
+                                b_lo[0] + slice_frac.clamp(0.0, 1.0) * (b_hi[0] - b_lo[0])
                             } else {
-                                b_lo[1] + view.slice_frac.clamp(0.0, 1.0) * (b_hi[1] - b_lo[1])
+                                b_lo[1] + slice_frac.clamp(0.0, 1.0) * (b_hi[1] - b_lo[1])
                             };
                             let slice_lbl = if cur_vert {
                                 format!("Slice at x = {} {}", fmt2(u_len.v(slice_pos as f64)), u_len.shown)
                             } else {
                                 format!("Slice at y = {} {}", fmt2(u_len.v(slice_pos as f64)), u_len.shown)
                             };
-                            let mut next_frac = view.slice_frac;
+                            let mut next_frac = *slice_frac;
                             let mut next_vert = cur_vert;
                             viewkit::chart_card(
                                 ui,
@@ -615,11 +626,11 @@ impl PdeView {
                                     );
                                 },
                             );
-                            view.slice_frac = next_frac;
-                            view.slice_vertical = next_vert;
+                            *slice_frac = next_frac;
+                            *slice_vertical = next_vert;
                         };
 
-                        let draw_history_card = |ui: &mut egui::Ui, view: &mut Self, card_w: f32| {
+                        let draw_history_card = |ui: &mut egui::Ui, probe_node: &mut Option<usize>, card_w: f32| {
                             if f.frames.len() > 1 {
                                 let title = format!("Probe & field over {}", axis_name(&f.axis));
                                 let x_unit = match f.axis.as_str() {
@@ -645,13 +656,13 @@ impl PdeView {
                                                 .collect();
                                             vec![series(format!("Node {active_probe}"), &u_field.shown, node)]
                                         });
-                                        if view.probe_node.is_some()
+                                        if probe_node.is_some()
                                             && ui
                                                 .small_button("Peak node")
                                                 .on_hover_text("Track the peak-magnitude node")
                                                 .clicked()
                                         {
-                                            view.probe_node = None;
+                                            *probe_node = None;
                                         }
                                         ui.label(
                                             RichText::new(format!("node {active_probe}"))
@@ -693,7 +704,7 @@ impl PdeView {
                                             viewkit::plot((
                                                 "pde_hist",
                                                 case,
-                                                view.comp,
+                                                cur_comp_loc,
                                                 active_probe,
                                                 &ux.shown,
                                                 &u_field.shown,
@@ -801,7 +812,7 @@ impl PdeView {
                                         let plot_w = (card_w - 22.0).max(160.0);
                                         let resp = viewkit::with_legend(
                                             ui,
-                                            viewkit::plot(("pde_cdf", case, view.comp, &u_field.shown))
+                                            viewkit::plot(("pde_cdf", case, cur_comp_loc, &u_field.shown))
                                                 .width(plot_w)
                                                 .height(chart_h),
                                         )
@@ -841,21 +852,32 @@ impl PdeView {
                             }
                         };
 
-                        if two_col {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                ui.allocate_ui(Vec2::new(col_w, chart_h + 44.0), |ui| {
-                                    draw_slice_card(ui, self, col_w);
-                                });
-                                ui.allocate_ui(Vec2::new(col_w, chart_h + 44.0), |ui| {
-                                    draw_history_card(ui, self, col_w);
-                                });
-                            });
-                        } else {
-                            draw_slice_card(ui, self, col_w);
-                            ui.add_space(gap);
-                            draw_history_card(ui, self, col_w);
+                        if vis_slice || vis_hist {
+                            viewer_layout::split_horizontal(
+                                ui,
+                                "pde",
+                                "bottom",
+                                avail_w,
+                                740.0,
+                                0.50,
+                                260.0,
+                                260.0,
+                                vis_slice,
+                                vis_hist,
+                                |ui, w| {
+                                    draw_slice_card(ui, &mut slice_vert_loc, &mut slice_frac_loc, w);
+                                },
+                                |ui, w| {
+                                    draw_history_card(ui, &mut probe_node_loc, w);
+                                },
+                            );
+                            viewer_layout::resize_height_handle(ui, "pde", "bottom", chart_h, 200.0, 120.0, 620.0);
+                        } else if !vis_field {
+                            ui.label(RichText::new("All PDE panels are hidden — use Layout ▾ to restore.").small().weak());
                         }
+                        self.slice_vertical = slice_vert_loc;
+                        self.slice_frac = slice_frac_loc;
+                        self.probe_node = probe_node_loc;
                     });
             });
     }

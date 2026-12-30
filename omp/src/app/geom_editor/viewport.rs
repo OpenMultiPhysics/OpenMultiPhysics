@@ -476,11 +476,28 @@ pub(super) fn viewport_3d(
         Vec::new()
     };
 
+    let body_name_opt = asset.cad_source.as_ref().and_then(|src| match &src.target {
+        CadSourceTarget::Body { name, .. } => Some(name.clone()),
+        _ => None,
+    });
+    let active_body_name = body_name_opt.as_deref().unwrap_or(asset.name.as_str());
+
     let eval_k = st.eval_key;
-    let (hl_faces, hl_edges, hl_verts, mut lines3d, points) = {
+    let (mut hl_faces, hl_edges, hl_verts, mut lines3d, points) = {
         let g = step1_gizmos_for_3d(st, asset, prev, eval_k, bounds, dark);
         (g.hl_faces.clone(), g.hl_edges.clone(), g.hl_verts.clone(), g.lines3d.clone(), g.points.clone())
     };
+    if st.pick_mode == GeomPickMode::None && !st.last_selection.faces.is_empty() && !prev.face_names.is_empty() {
+        for (bname, fname) in &st.last_selection.faces {
+            if bname == active_body_name {
+                for (fi, pfname) in prev.face_names.iter().enumerate() {
+                    if pfname == fname && !hl_faces.contains(&(fi as u32)) {
+                        hl_faces.push(fi as u32);
+                    }
+                }
+            }
+        }
+    }
     let mut surfaces = Vec::new();
     if let Some(p) = active_preview {
         append_model_preview_cfd(p, dark, &mut lines3d, &mut surfaces);
@@ -513,7 +530,10 @@ pub(super) fn viewport_3d(
         pick_mode,
         show_edges: st.show_edges
             || asset.dim == GeomDim::D1
-            || matches!(st.pick_mode, GeomPickMode::PickFeatureEdges(_)),
+            || matches!(
+                st.pick_mode,
+                GeomPickMode::PickEdge | GeomPickMode::TangentEdge | GeomPickMode::PickFeatureEdges(_)
+            ),
         show_vertices: st.show_vertices || st.pick_mode == GeomPickMode::PickPoint,
     };
 
@@ -576,18 +596,17 @@ pub(super) fn viewport_3d(
         ev.clicked_empty = false;
     }
 
-    let body_name_opt = asset.cad_source.as_ref().and_then(|src| match &src.target {
-        CadSourceTarget::Body { name, .. } => Some(name.clone()),
-        _ => None,
-    });
-
-    if st.pick_mode == GeomPickMode::None && ev.clicked.is_some() {
+    if st.pick_mode == GeomPickMode::None && (ev.clicked.is_some() || ev.clicked_empty) {
         if let Some(sub) = ev.clicked_sub.filter(|s| s.kind == PickEntityKind::Face)
             && let Some(fname) = prev.face_names.get(sub.index as usize).filter(|n| !n.is_empty())
         {
             let bname = body_name_opt.clone().unwrap_or_else(|| asset.name.clone());
-            st.last_selection.bodies = vec![bname.clone()];
-            st.last_selection.faces = vec![(bname, fname.clone())];
+            if let Some(pos) = st.last_selection.faces.iter().position(|(b, f)| b == &bname && f == fname) {
+                st.last_selection.faces.remove(pos);
+            } else {
+                st.last_selection.bodies = vec![bname.clone()];
+                st.last_selection.faces = vec![(bname, fname.clone())];
+            }
         } else if ev.clicked_empty {
             st.last_selection.faces.clear();
         }
@@ -600,9 +619,16 @@ pub(super) fn viewport_3d(
         GeomPickMode::PickPoint => Some(omp::geom::GeomEntityKind::Point),
         GeomPickMode::None | GeomPickMode::PickFeatureEdges(_) => None,
     };
+    let can_auto_create = match st.pick_mode {
+        GeomPickMode::PickPoint | GeomPickMode::TangentChain | GeomPickMode::TangentEdge => {
+            ev.clicked_sub.is_some() || ev.hover_point.is_some()
+        }
+        GeomPickMode::PickFace | GeomPickMode::PickEdge => ev.clicked_sub.is_some(),
+        GeomPickMode::None | GeomPickMode::PickFeatureEdges(_) => false,
+    };
     if let Some(entity_kind) = pick_kind
         && ev.clicked.is_some()
-        && ev.clicked_sub.is_some()
+        && can_auto_create
         && !asset.interfaces.iter().any(|i| st.selected_iface.as_deref() == Some(i.name.as_str()))
     {
         let name = super::new_interface_name(asset);
@@ -640,58 +666,128 @@ pub(super) fn viewport_3d(
         && let Some(ref iname) = st.selected_iface
         && let Some(iface) = asset.interfaces.iter_mut().find(|i| &i.name == iname)
     {
-        let added = match st.pick_mode {
-            GeomPickMode::PickFace => ev.clicked_sub.filter(|s| s.kind == PickEntityKind::Face).map(|s| {
-                if let Some(fname) = prev.face_names.get(s.index as usize).filter(|n| !n.is_empty()) {
-                    GeomSelector::FaceName {
-                        name: fname.clone(),
-                        body: body_name_opt.clone(),
-                        hint_point: ev.hover_point,
-                    }
-                } else {
-                    GeomSelector::CadFace { feature: 0, face: s.index }
-                }
-            }),
-            GeomPickMode::PickEdge => ev
-                .clicked_sub
-                .filter(|s| s.kind == PickEntityKind::Edge)
-                .map(|s| GeomSelector::CadEdge { feature: 0, edge: s.index }),
-            GeomPickMode::PickPoint => ev
-                .clicked_sub
-                .filter(|s| s.kind == PickEntityKind::Vertex)
-                .map(|s| GeomSelector::CadVertex { feature: 0, vertex: s.index })
-                .or_else(|| ev.hover_point.map(|point| GeomSelector::Nearest { point })),
-            GeomPickMode::TangentChain => {
-                ev.hover_point.map(|seed| GeomSelector::Tangent { seed, angle_deg: st.pick_angle })
+        // Clicking an already-selected geometric feature unselects (removes) its matching selector.
+        let remove_idx: Option<usize> = match st.pick_mode {
+            GeomPickMode::PickFace | GeomPickMode::TangentChain => {
+                let clicked_fid = ev
+                    .clicked_sub
+                    .filter(|s| s.kind == PickEntityKind::Face)
+                    .map(|s| s.index)
+                    .or_else(|| ev.hover_point.and_then(|pt| preview_nearest_face(prev, pt)));
+                clicked_fid.and_then(|fid| {
+                    let fname = prev.face_names.get(fid as usize).filter(|n| !n.is_empty());
+                    iface.selectors.iter().position(|existing| match existing {
+                        GeomSelector::CadFace { face, .. } => *face == fid,
+                        GeomSelector::FaceName { name, body, .. } => {
+                            fname.is_some_and(|fnm| fnm == name)
+                                && (body.is_none() || body == &body_name_opt)
+                        }
+                        GeomSelector::Tangent { seed, angle_deg } => {
+                            preview_tangent_faces(prev, *seed, *angle_deg).contains(&fid)
+                        }
+                        _ => false,
+                    })
+                })
             }
-            GeomPickMode::TangentEdge => ev.hover_point.map(|seed| GeomSelector::TangentEdge {
-                seed,
-                angle_deg: st.pick_angle,
-                crease: DEFAULT_CREASE_ANGLE,
-            }),
+            GeomPickMode::PickEdge | GeomPickMode::TangentEdge => {
+                let clicked_eid = ev
+                    .clicked_sub
+                    .filter(|s| s.kind == PickEntityKind::Edge)
+                    .map(|s| s.index)
+                    .or_else(|| ev.hover_point.and_then(|pt| preview_nearest_edge(prev, pt)));
+                clicked_eid.and_then(|eid| {
+                    iface.selectors.iter().position(|existing| match existing {
+                        GeomSelector::CadEdge { edge, .. } => *edge == eid,
+                        GeomSelector::TangentEdge { seed, angle_deg, .. } => {
+                            preview_tangent_edges(prev, *seed, *angle_deg).contains(&eid)
+                        }
+                        _ => false,
+                    })
+                })
+            }
+            GeomPickMode::PickPoint => {
+                let clicked_vid = ev.clicked_sub.filter(|s| s.kind == PickEntityKind::Vertex).map(|s| s.index);
+                iface.selectors.iter().position(|existing| match existing {
+                    GeomSelector::CadVertex { vertex, .. } => clicked_vid == Some(*vertex),
+                    GeomSelector::Nearest { point } => {
+                        if let Some(vid) = clicked_vid {
+                            prev.vertices
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| {
+                                    omp::fe::geom::dist(**a, *point)
+                                        .total_cmp(&omp::fe::geom::dist(**b, *point))
+                                })
+                                .is_some_and(|(vi, _)| vi as u32 == vid)
+                        } else {
+                            ev.hover_point.is_some_and(|hp| omp::fe::geom::dist(*point, hp) < 1e-4)
+                        }
+                    }
+                    _ => false,
+                })
+            }
             GeomPickMode::None | GeomPickMode::PickFeatureEdges(_) => None,
         };
-        if let Some(sel) = added {
-            let unstable = !outcome.used_occt
-                && matches!(
-                    sel,
-                    GeomSelector::CadFace { .. } | GeomSelector::CadEdge { .. } | GeomSelector::CadVertex { .. }
-                );
-            if !iface.selectors.contains(&sel) {
-                iface.selectors.push(sel);
-                st.resolved_key = 0;
-                if unstable {
-                    st.set_status(format!(
-                        "Added selector to '{}' (fallback mesh: IDs may shift on edit; prefer Tangent/Plane/Box)",
-                        iface.name
-                    ));
-                } else {
-                    st.set_status(format!("Added selector to '{}'", iface.name));
-                }
-                discrete = true;
-            }
+
+        if let Some(idx) = remove_idx {
+            iface.selectors.remove(idx);
+            st.resolved_key = 0;
+            st.set_status(format!("Removed selector from '{}'", iface.name));
+            discrete = true;
         } else {
-            st.set_status_as(Severity::Warn, "No matching entity under cursor");
+            let added = match st.pick_mode {
+                GeomPickMode::PickFace => ev.clicked_sub.filter(|s| s.kind == PickEntityKind::Face).map(|s| {
+                    if let Some(fname) = prev.face_names.get(s.index as usize).filter(|n| !n.is_empty()) {
+                        GeomSelector::FaceName {
+                            name: fname.clone(),
+                            body: body_name_opt.clone(),
+                            hint_point: ev.hover_point,
+                        }
+                    } else {
+                        GeomSelector::CadFace { feature: 0, face: s.index }
+                    }
+                }),
+                GeomPickMode::PickEdge => ev
+                    .clicked_sub
+                    .filter(|s| s.kind == PickEntityKind::Edge)
+                    .map(|s| GeomSelector::CadEdge { feature: 0, edge: s.index }),
+                GeomPickMode::PickPoint => ev
+                    .clicked_sub
+                    .filter(|s| s.kind == PickEntityKind::Vertex)
+                    .map(|s| GeomSelector::CadVertex { feature: 0, vertex: s.index })
+                    .or_else(|| ev.hover_point.map(|point| GeomSelector::Nearest { point })),
+                GeomPickMode::TangentChain => {
+                    ev.hover_point.map(|seed| GeomSelector::Tangent { seed, angle_deg: st.pick_angle })
+                }
+                GeomPickMode::TangentEdge => ev.hover_point.map(|seed| GeomSelector::TangentEdge {
+                    seed,
+                    angle_deg: st.pick_angle,
+                    crease: DEFAULT_CREASE_ANGLE,
+                }),
+                GeomPickMode::None | GeomPickMode::PickFeatureEdges(_) => None,
+            };
+            if let Some(sel) = added {
+                let unstable = !outcome.used_occt
+                    && matches!(
+                        sel,
+                        GeomSelector::CadFace { .. } | GeomSelector::CadEdge { .. } | GeomSelector::CadVertex { .. }
+                    );
+                if !iface.selectors.contains(&sel) {
+                    iface.selectors.push(sel);
+                    st.resolved_key = 0;
+                    if unstable {
+                        st.set_status(format!(
+                            "Added selector to '{}' (fallback mesh: IDs may shift on edit; prefer Tangent/Plane/Box)",
+                            iface.name
+                        ));
+                    } else {
+                        st.set_status(format!("Added selector to '{}'", iface.name));
+                    }
+                    discrete = true;
+                }
+            } else {
+                st.set_status_as(Severity::Warn, "No matching entity under cursor");
+            }
         }
     }
 

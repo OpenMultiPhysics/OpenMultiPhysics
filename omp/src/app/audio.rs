@@ -6,7 +6,9 @@
 
 use super::icons::{self, ui};
 use super::theme;
+use super::viewer_layout;
 use super::viewkit::{self, KpiItem};
+use super::waterfall::{self, WaterfallData, WaterfallStyle};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use egui_plot::LineStyle;
 use omp::audio::{self, Clip, Excitation, Settings, Source};
@@ -17,7 +19,7 @@ use omp::psychoacoustics::{
 };
 use omp::run::CaseResult;
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 type ClipKey = (usize, String, (usize, usize), Settings);
 
@@ -252,6 +254,10 @@ pub struct AudioView {
     /// colormap for the STFT spectrogram heatmap card
     spec_cmap: Colormap,
     spec_tex: Option<SpecTexCache>,
+    /// show 3D stacked-ridge waterfall instead of 2D spectrogram heatmap
+    spec_waterfall_3d: bool,
+    /// cached WaterfallData converted from STFT for the 3D waterfall view
+    spec_wf: Option<(ClipKey, Arc<WaterfallData>)>,
     /// show A-weighted dB(A) vs unweighted dB SPL in the third-octave band chart
     oct_a_weighted: bool,
 }
@@ -286,6 +292,8 @@ impl Default for AudioView {
             message: String::new(),
             spec_cmap: Colormap::Viridis,
             spec_tex: None,
+            spec_waterfall_3d: false,
+            spec_wf: None,
             oct_a_weighted: true,
         }
     }
@@ -355,6 +363,7 @@ impl AudioView {
         self.playing_binaural = false;
         self.message.clear();
         self.spec_tex = None;
+        self.spec_wf = None;
     }
 
     pub fn stop(&mut self) {
@@ -496,6 +505,7 @@ impl AudioView {
                 let full_scale = self.set.full_scale;
                 self.clip = Some(CachedClip::build(key, clip.clone(), calibrated_pa, full_scale));
                 self.spec_tex = None;
+                self.spec_wf = None;
                 Some(clip)
             }
             Err(e) => {
@@ -713,16 +723,23 @@ impl AudioView {
             self.render(results, case);
         }
 
-        // Ensure STFT spectrogram GPU texture is cached before painting
+        // Ensure STFT spectrogram GPU texture or 3D waterfall cache is ready before painting
         if let Some(cached) = &self.clip
             && cached.key.0 == c
             && cached.key.1 == src.label()
             && cached.key.2 == fp
             && let Some(stft) = &cached.stft
         {
-            let stale_tex = self.spec_tex.as_ref().is_none_or(|st| st.key != cached.key || st.cmap != self.spec_cmap);
-            if stale_tex {
-                self.spec_tex = build_spectrogram_tex(ui.ctx(), cached.key.clone(), stft, cached.stft_db_range, self.spec_cmap);
+            if self.spec_waterfall_3d {
+                let stale_wf = self.spec_wf.as_ref().is_none_or(|(k, _)| *k != cached.key);
+                if stale_wf {
+                    self.spec_wf = waterfall::from_stft(stft, Some(16_000.0)).map(|w| (cached.key.clone(), Arc::new(w)));
+                }
+            } else {
+                let stale_tex = self.spec_tex.as_ref().is_none_or(|st| st.key != cached.key || st.cmap != self.spec_cmap);
+                if stale_tex {
+                    self.spec_tex = build_spectrogram_tex(ui.ctx(), cached.key.clone(), stft, cached.stft_db_range, self.spec_cmap);
+                }
             }
         }
 
@@ -1220,16 +1237,30 @@ impl AudioView {
                         None
                     };
 
+                    let ctx = ui.ctx().clone();
+                    let show_wave = viewer_layout::is_visible(&ctx, "audio", "waveform", true);
+                    let show_spec = viewer_layout::is_visible(&ctx, "audio", "spectrogram", true);
+                    let show_oct = viewer_layout::is_visible(&ctx, "audio", "third_oct", true);
+                    let show_narrow = viewer_layout::is_visible(&ctx, "audio", "narrowband", true);
+                    let wave_h = viewer_layout::scaled_height(&ctx, "audio", "waveform", 170.0, 110.0, 480.0);
+                    let spec_h = viewer_layout::scaled_height(&ctx, "audio", "spectrogram", 240.0, 140.0, 560.0);
+                    let row3_h = viewer_layout::scaled_height(&ctx, "audio", "row3", 210.0, 130.0, 520.0);
+
+                    if !show_wave && !show_spec && !show_oct && !show_narrow {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("All panels are hidden — use Layout ▾ to restore.").small().weak());
+                    }
+
                     // Card 1: Sound pressure waveform
                     let wave_sub = format!(
                         "{clip_note} · {} at {clip_rate} Hz{}",
                         viewkit::fmt_time(clip_secs),
                         if stale { " · settings changed, press Render" } else { "" }
                     );
-                    let t_sel = viewkit::UnitSel::get(ui.ctx(), "s");
+                    let t_sel = viewkit::UnitSel::get(&ctx, "s");
                     let wave_col = theme::series_line(0, dark);
                     let spec_col = theme::series_line(1, dark);
-                    {
+                    if show_wave {
                         let cached = self.clip.as_ref().unwrap();
                         let wave_id = ("audio_wave", c, src.label(), clip_len, clip_rate, t_sel.shown.as_str());
                         let env_hi: Vec<[f64; 2]> = cached.env_hi.iter().map(|p| [t_sel.v(p[0]), p[1]]).collect();
@@ -1257,7 +1288,7 @@ impl AudioView {
                             |ui| {
                                 let mut w_plot = viewkit::with_legend(
                                     ui,
-                                    viewkit::plot(wave_id).height(170.0).include_y(-1.0).include_y(1.0),
+                                    viewkit::plot(wave_id).height(wave_h).include_y(-1.0).include_y(1.0),
                                 );
                                 if reset_now {
                                     w_plot = w_plot.reset();
@@ -1289,22 +1320,32 @@ impl AudioView {
                                 );
                             },
                         );
+                        viewer_layout::resize_height_handle(ui, "audio", "waveform", wave_h, 170.0, 110.0, 480.0);
+                        ui.add_space(gap);
                     }
-                    ui.add_space(gap);
 
-                    // Card 2: Spectrogram (STFT time-frequency heatmap)
+                    // Card 2: Spectrogram (STFT 2D heatmap or 3D waterfall)
                     let mut next_cmap = self.spec_cmap;
-                    {
+                    let mut next_wf_3d = self.spec_waterfall_3d;
+                    let body_wf_3d = self.spec_waterfall_3d;
+                    if show_spec {
                         let cached = self.clip.as_ref().unwrap();
                         let stft_ref = cached.stft.as_ref();
                         let tex_ref = self.spec_tex.as_ref();
+                        let wf_ref = self.spec_wf.as_ref().filter(|(k, _)| *k == cached.key).map(|(_, w)| w);
+                        let card_title = if body_wf_3d { "Waterfall (STFT)" } else { "Spectrogram" };
                         viewkit::viz_card(
                             ui,
-                            "Spectrogram",
+                            card_title,
                             Some("Time–frequency magnitude [dB SPL]"),
                             |ui| {
+                                viewkit::segmented(
+                                    ui,
+                                    &mut next_wf_3d,
+                                    &[(false, "2D Spectrogram"), (true, "3D Waterfall")],
+                                );
                                 if let Some(stft) = stft_ref {
-                                    viewkit::chart_menu(ui, "Spectrogram", ("clip time", t_sel.shown.as_str()), || {
+                                    viewkit::chart_menu(ui, card_title, ("clip time", t_sel.shown.as_str()), || {
                                         stft.freq_hz
                                             .iter()
                                             .enumerate()
@@ -1322,24 +1363,44 @@ impl AudioView {
                                             .collect()
                                     });
                                 }
-                                egui::ComboBox::from_id_salt("audio_spec_cmap")
-                                    .selected_text(next_cmap.label())
-                                    .width(88.0)
-                                    .show_ui(ui, |ui| {
-                                        for cm in [Colormap::Plasma, Colormap::Viridis, Colormap::Turbo, Colormap::Coolwarm] {
-                                            ui.selectable_value(&mut next_cmap, cm, cm.label());
-                                        }
-                                    });
+                                if !next_wf_3d {
+                                    egui::ComboBox::from_id_salt("audio_spec_cmap")
+                                        .selected_text(next_cmap.label())
+                                        .width(88.0)
+                                        .show_ui(ui, |ui| {
+                                            for cm in [Colormap::Plasma, Colormap::Viridis, Colormap::Turbo, Colormap::Coolwarm] {
+                                                ui.selectable_value(&mut next_cmap, cm, cm.label());
+                                            }
+                                        });
+                                }
                             },
                             |ui| {
-                                if let (Some(stft), Some(stex)) = (stft_ref, tex_ref) {
+                                if body_wf_3d {
+                                    if let Some(wf) = wf_ref {
+                                        waterfall::show_waterfall(
+                                            ui,
+                                            ("audio_stft_wf", c, src.label(), clip_len, clip_rate),
+                                            wf,
+                                            spec_h,
+                                            WaterfallStyle::Ridge3d,
+                                        );
+                                    } else if stft_ref.is_some() {
+                                        ui.spinner();
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Clip is too short for STFT waterfall analysis.")
+                                                .size(theme::FONT_MIN)
+                                                .color(theme::ink_muted(dark)),
+                                        );
+                                    }
+                                } else if let (Some(stft), Some(stex)) = (stft_ref, tex_ref) {
                                     paint_spectrogram_canvas(
                                         ui,
                                         stft,
                                         stex,
                                         stft_db_range,
                                         cur_play_t,
-                                        210.0,
+                                        spec_h,
                                     );
                                 } else {
                                     ui.label(
@@ -1350,16 +1411,21 @@ impl AudioView {
                                 }
                             },
                         );
+                        viewer_layout::resize_height_handle(ui, "audio", "spectrogram", spec_h, 240.0, 140.0, 560.0);
+                        ui.add_space(gap);
                     }
                     self.spec_cmap = next_cmap;
-                    ui.add_space(gap);
+                    if next_wf_3d != self.spec_waterfall_3d {
+                        self.spec_waterfall_3d = next_wf_3d;
+                        ctx.request_repaint();
+                    }
 
-                    // Row 3: Third-octave bands + Narrowband spectrum (2-column on wide viewports, stacked on narrow)
+                    // Row 3: Third-octave bands + Narrowband spectrum (draggable horizontal split, stacked on narrow)
                     let avail_w = ui.available_width();
                     let has_narrow = !self.clip.as_ref().unwrap().spec_hz.is_empty();
                     let has_oct = self.clip.as_ref().unwrap().third_oct.is_some();
-                    let cols = if has_oct && has_narrow && avail_w >= 820.0 { 2 } else { 1 };
-                    let col_w = if cols == 2 { ((avail_w - gap) * 0.5).floor().max(340.0) } else { avail_w };
+                    let show_row_oct = show_oct && has_oct;
+                    let show_row_narrow = show_narrow && has_narrow;
                     let cur_a_wt = self.oct_a_weighted;
                     let mut next_a_wt = cur_a_wt;
 
@@ -1374,14 +1440,14 @@ impl AudioView {
                                 ui.selectable_value(next_wt, true, "dB(A)");
                             },
                             |ui| {
-                                paint_third_octave_canvas(ui, oct, cur_a_wt, 210.0);
+                                paint_third_octave_canvas(ui, oct, cur_a_wt, row3_h);
                             },
                         );
                     };
 
                     let render_narrowband = |ui: &mut egui::Ui, spec_hz: &[[f64; 2]], req_rst: &mut bool| {
-                        let ord = viewkit::Orders::get(ui.ctx());
-                        let hz_sel = viewkit::UnitSel::get(ui.ctx(), "Hz");
+                        let ord = viewkit::Orders::get(&ctx);
+                        let hz_sel = viewkit::UnitSel::get(&ctx, "Hz");
                         let xs = ord.x_sel(&hz_sel);
                         let pts: Vec<[f64; 2]> = spec_hz.iter().map(|p| [xs.v(p[0]), p[1]]).collect();
                         let x_axis = if ord.on_axis() { ("order (f / f₀)", "order") } else { ("frequency", "Hz") };
@@ -1413,7 +1479,7 @@ impl AudioView {
                                 }
                             },
                             |ui| {
-                                let mut s_plot = viewkit::with_legend(ui, viewkit::plot(spec_id).height(210.0));
+                                let mut s_plot = viewkit::with_legend(ui, viewkit::plot(spec_id).height(row3_h));
                                 if reset_now {
                                     s_plot = s_plot.reset();
                                 }
@@ -1435,43 +1501,29 @@ impl AudioView {
                         );
                     };
 
-                    {
+                    if show_row_oct || show_row_narrow {
                         let cached = self.clip.as_ref().unwrap();
-                        if cols == 2 {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
+                        viewer_layout::split_horizontal(
+                            ui,
+                            "audio",
+                            "row3",
+                            avail_w,
+                            820.0,
+                            0.50,
+                            260.0,
+                            260.0,
+                            show_row_oct,
+                            show_row_narrow,
+                            |ui, _w| {
                                 if let Some(oct) = &cached.third_oct {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(col_w, 0.0),
-                                        egui::Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.set_min_width(col_w);
-                                            ui.set_max_width(col_w);
-                                            render_third_oct(ui, oct, &mut next_a_wt);
-                                        },
-                                    );
+                                    render_third_oct(ui, oct, &mut next_a_wt);
                                 }
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(col_w, 0.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.set_min_width(col_w);
-                                        ui.set_max_width(col_w);
-                                        render_narrowband(ui, &cached.spec_hz, &mut req_reset);
-                                    },
-                                );
-                            });
-                        } else {
-                            if let Some(oct) = &cached.third_oct {
-                                render_third_oct(ui, oct, &mut next_a_wt);
-                                if has_narrow {
-                                    ui.add_space(gap);
-                                }
-                            }
-                            if has_narrow {
+                            },
+                            |ui, _w| {
                                 render_narrowband(ui, &cached.spec_hz, &mut req_reset);
-                            }
-                        }
+                            },
+                        );
+                        viewer_layout::resize_height_handle(ui, "audio", "row3", row3_h, 210.0, 130.0, 520.0);
                     }
 
                     self.oct_a_weighted = next_a_wt;

@@ -57,6 +57,7 @@ pub enum TopOptViewAction {
 }
 
 /// Color ramp selection for 2D scalar field heatmaps.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ColorRamp {
     /// Automatically selects Coolwarm for signed / margin fields, Plasma for
@@ -337,6 +338,10 @@ pub struct TopOptInspectorView {
     pareto_mask: Vec<bool>,
     /// Reusable plotted candidate coordinates for allocation-free Pareto hover picking.
     pareto_plotted: Vec<(usize, [f64; 2])>,
+    /// Inline status outcome from the most recent `Send to CAD` or `Verify Hi-Fi` action (`(is_error, message)`).
+    pub action_status: Option<(bool, String)>,
+    /// One-shot flag requesting navigation to the Geometry workspace after promoting a candidate to CAD.
+    jump_to_geometry: bool,
 }
 
 impl Default for TopOptInspectorView {
@@ -380,6 +385,8 @@ impl Default for TopOptInspectorView {
             iso_mesh_cache: None,
             pareto_mask: Vec::new(),
             pareto_plotted: Vec::new(),
+            action_status: None,
+            jump_to_geometry: false,
         }
     }
 }
@@ -402,6 +409,22 @@ impl TopOptInspectorView {
         self.pan_3d = Vec2::ZERO;
     }
 
+    /// Records the inline status outcome of `Send to CAD`, `Verify Hi-Fi`, or export actions.
+    pub fn set_action_status(&mut self, is_err: bool, msg: String) {
+        self.action_status = Some((is_err, msg));
+    }
+
+    /// Consumes a pending one-shot request to jump to the Geometry workspace.
+    pub fn take_jump_to_geometry(&mut self) -> bool {
+        std::mem::take(&mut self.jump_to_geometry)
+    }
+
+    /// Clears any inline action status banner.
+    #[allow(dead_code)]
+    pub fn clear_action_status(&mut self) {
+        self.action_status = None;
+    }
+
     /// Synchronizes selection, 2D/3D view mode, and axis state when a new [`TopOptStudyResult`] is loaded.
     pub fn sync_study(&mut self, study: Option<&TopOptStudyResult>) {
         self.playing = false;
@@ -412,6 +435,8 @@ impl TopOptInspectorView {
         self.iso_mesh_cache = None;
         self.pareto_mask.clear();
         self.pareto_plotted.clear();
+        self.action_status = None;
+        self.jump_to_geometry = false;
         self.overlay_mode = "Primary".to_string();
         self.active_3d_field.clear();
         self.yaw = DEFAULT_YAW;
@@ -2290,6 +2315,32 @@ impl TopOptInspectorView {
                 action = Some(TopOptViewAction::RunHighFidelity(active_idx));
             }
         });
+
+        let mut clear_status = false;
+        if let Some((is_err, msg)) = &self.action_status {
+            ui.add_space(theme::SP_XS);
+            let sev = if *is_err { viewkit::Severity::Error } else { viewkit::Severity::Success };
+            viewkit::status_banner(ui, sev, msg);
+            let is_cad_ok = !*is_err && msg.contains("CAD assembly");
+            ui.horizontal_wrapped(|ui| {
+                if is_cad_ok {
+                    ui.label(
+                        RichText::new("Inspect the promoted solid in Geometry → Assemblies.")
+                            .small()
+                            .color(theme::ink_muted(dark)),
+                    );
+                    if ui.small_button("Open Geometry →").clicked() {
+                        self.jump_to_geometry = true;
+                    }
+                }
+                if ui.small_button("Dismiss").clicked() {
+                    clear_status = true;
+                }
+            });
+        }
+        if clear_status {
+            self.action_status = None;
+        }
 
         action
     }

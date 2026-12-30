@@ -199,7 +199,7 @@ fn issue_tooltip(i: &omp::validate::Issue, switch_model: bool) -> Option<&'stati
 
 fn checks_list(ui: &mut egui::Ui, d: &mut Doc) -> Option<IssueFocus> {
     let dark = ui.visuals().dark_mode;
-    if let Some(text) = super::cad_workspace::cad_problem(&mut d.geom_editor) {
+    if let Some(text) = super::cad_workspace::cad_problem_for_project(&mut d.geom_editor, &d.project) {
         ui.horizontal(|ui| {
             let warn = theme::warn(dark);
             icons::show(ui, ic::WARNING, 15.0, warn);
@@ -415,6 +415,8 @@ fn jobs_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize, goto: &mut Opti
                         "Optimization"
                     } else if d.mc_rx.is_some() {
                         "Monte Carlo"
+                    } else if d.inverse_rx.is_some() {
+                        "Inverse"
                     } else {
                         d.project.study.kind.name()
                     };
@@ -462,6 +464,23 @@ fn jobs_body(ui: &mut egui::Ui, docs: &mut [Doc], active: usize, goto: &mut Opti
                     if ui.small_button(if i == active { "Results" } else { "Switch" }).clicked() {
                         *goto = Some(i);
                         d.set_workspace(super::ribbon::Workspace::Results);
+                    }
+                    ui.end_row();
+                }
+                if let Some(inv_res) = d.inverse_result.clone() {
+                    any = true;
+                    ui.label(theme::medium(format!("Inverse ({})", inv_res.method_used)));
+                    ui.label(&title);
+                    if inv_res.converged {
+                        ui.label(RichText::new("Converged").color(theme::success(dark)));
+                    } else {
+                        ui.label(RichText::new("Stopped").color(theme::warn(dark)));
+                    }
+                    ui.label(RichText::new(format!("{:.2} s", inv_res.wall_time)).monospace().size(11.5));
+                    if ui.small_button("Inverse").clicked() {
+                        *goto = Some(i);
+                        d.set_workspace(super::ribbon::Workspace::Inverse);
+                        d.inverse_sub = super::ribbon::InverseSubView::Results;
                     }
                     ui.end_row();
                 }

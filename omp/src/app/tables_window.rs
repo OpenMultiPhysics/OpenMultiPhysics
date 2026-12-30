@@ -17,8 +17,8 @@ fn open_id() -> egui::Id {
     egui::Id::unique("omp_tables_window_open")
 }
 
-fn state_id(project: &Project) -> egui::Id {
-    egui::Id::unique(("omp_tables_window_state", viewkit::project_shape_hash(project)))
+fn state_id(doc_id: u64) -> egui::Id {
+    egui::Id::unique(("omp_tables_window_state", doc_id))
 }
 
 fn req_id() -> egui::Id {
@@ -45,6 +45,7 @@ pub fn set_open(ctx: &egui::Context, open: bool) {
 }
 
 /// Opens the window, optionally selecting the table `select`.
+/// Opens the Tables window, optionally selecting the named table.
 pub fn request_open(ctx: &egui::Context, select: Option<&str>) {
     ctx.data_mut(|d| {
         let r = d.get_temp_mut_or_default::<Req>(req_id());
@@ -53,6 +54,15 @@ pub fn request_open(ctx: &egui::Context, select: Option<&str>) {
         }
     });
     set_open(ctx, true);
+}
+
+/// Queues selecting a table by name the next time the Tables editor renders, without opening a
+/// detached native window (safe when opening the modal sheet).
+pub fn request_select(ctx: &egui::Context, name: &str) {
+    ctx.data_mut(|d| {
+        let r = d.get_temp_mut_or_default::<Req>(req_id());
+        r.select = Some(name.to_string());
+    });
 }
 
 /// Creates a new `ndim`-dimensional table called `name` (made unique if needed), selects it and opens the window.
@@ -1039,8 +1049,8 @@ fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut TablesUi)
 
 /// Renders the Tables editor inline (for modal sheets or embedded containers) and handles queued
 /// [`request_open`] / [`request_new`] / [`request_new_with_data`] calls. True when the project changed.
-pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
-    let sid = state_id(project);
+pub fn show_contents(ui: &mut egui::Ui, doc_id: u64, project: &mut Project) -> bool {
+    let sid = state_id(doc_id);
     let mut st = ui.ctx().data_mut(|d| d.remove_temp::<TablesUi>(sid)).unwrap_or_default();
     let mut changed = apply_requests(ui.ctx(), project, &mut st);
     changed |= window_body(ui, &mut st, project);
@@ -1050,7 +1060,7 @@ pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
 
 /// Draws the Tables window (a window of its own where the backend allows) and handles requests made through
 /// [`request_open`] / [`request_new`] / [`request_new_with_data`]. True when the project changed.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+pub fn show(ctx: &egui::Context, doc_id: u64, project: &mut Project) -> bool {
     let mut open = is_open(ctx);
     if !open {
         return false;
@@ -1063,7 +1073,7 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
         [940.0, 640.0],
         &mut open,
         |ui| {
-            changed |= show_contents(ui, project);
+            changed |= show_contents(ui, doc_id, project);
         },
     );
     if open != is_open(ctx) {
@@ -2121,7 +2131,7 @@ fn inline_preview_panel(ui: &mut egui::Ui, st: &mut TablesUi, project: &mut Proj
 pub fn table_field(
     ui: &mut egui::Ui,
     id: &str,
-    project: &Project,
+    project: &mut Project,
     comp_kind: &str,
     key: &str,
     kind: &ParamKind,
@@ -2181,7 +2191,7 @@ pub fn table_field(
 fn name_dropdown(
     ui: &mut egui::Ui,
     id: &str,
-    project: &Project,
+    project: &mut Project,
     comp_kind: &str,
     key: &str,
     ndim: usize,
@@ -2211,7 +2221,18 @@ fn name_dropdown(
             None
         }
     };
-    if table_picker_inner(ui, id, &project.tables, ndim, &base, true, &mut name, has_inline, help, build_inline) {
+    if table_picker_inner(
+        ui,
+        id,
+        TablesRef::Mut(&mut project.tables),
+        ndim,
+        &base,
+        true,
+        &mut name,
+        has_inline,
+        help,
+        build_inline,
+    ) {
         if name.is_empty() && has_inline {
             return false;
         }
@@ -2225,6 +2246,20 @@ fn name_dropdown(
 /// created and the Tables window opens) and an "Edit…" / "Tables…" button so the Tables window is always reachable.
 /// `name` is the selected table name; with `allow_none` an empty name ("no table: inline values") can be chosen.
 /// True when `name` changed.
+enum TablesRef<'a> {
+    Ro(&'a [TableAsset]),
+    Mut(&'a mut Vec<TableAsset>),
+}
+
+impl TablesRef<'_> {
+    fn as_slice(&self) -> &[TableAsset] {
+        match self {
+            TablesRef::Ro(s) => s,
+            TablesRef::Mut(v) => v.as_slice(),
+        }
+    }
+}
+
 pub fn table_picker(
     ui: &mut egui::Ui,
     id: &str,
@@ -2234,13 +2269,13 @@ pub fn table_picker(
     allow_none: bool,
     name: &mut String,
 ) -> bool {
-    table_picker_inner(ui, id, tables, ndim, base, allow_none, name, false, "", || None)
+    table_picker_inner(ui, id, TablesRef::Ro(tables), ndim, base, allow_none, name, false, "", || None)
 }
 
 fn table_picker_inner(
     ui: &mut egui::Ui,
     id: &str,
-    tables: &[TableAsset],
+    mut tables_ref: TablesRef<'_>,
     ndim: usize,
     base: &str,
     allow_none: bool,
@@ -2251,7 +2286,7 @@ fn table_picker_inner(
 ) -> bool {
     let mut changed = false;
     let cur = name.trim().to_string();
-    let found = omp::materials::find_table(tables, &cur).is_some();
+    let found = omp::materials::find_table(tables_ref.as_slice(), &cur).is_some();
     let none_label = if allow_none { "(none: inline values)" } else { "(select a table)" };
     let shown = if cur.is_empty() {
         none_label.to_string()
@@ -2279,7 +2314,7 @@ fn table_picker_inner(
                 name.clear();
                 changed = true;
             }
-            let mut list: Vec<&TableAsset> = tables.iter().filter(|t| t.ndim() == ndim).collect();
+            let mut list: Vec<&TableAsset> = tables_ref.as_slice().iter().filter(|t| t.ndim() == ndim).collect();
             list.sort_by_key(|t| t.name.to_lowercase());
             if list.is_empty() {
                 ui.label(RichText::new(format!("No {ndim}D tables in this model")).small().weak());
@@ -2320,14 +2355,30 @@ fn table_picker_inner(
         }
     });
     if let Some(mut asset) = centralize_asset {
-        let n = omp::materials::unique_table_name(tables, base);
+        let n = omp::materials::unique_table_name(tables_ref.as_slice(), base);
         asset.name = n.clone();
-        request_new_with_data(ui.ctx(), asset);
+        match &mut tables_ref {
+            TablesRef::Mut(tmut) => {
+                tmut.push(asset);
+                request_open(ui.ctx(), Some(&n));
+            }
+            TablesRef::Ro(_) => {
+                request_new_with_data(ui.ctx(), asset);
+            }
+        }
         *name = n;
         changed = true;
     } else if new_table {
-        let n = omp::materials::unique_table_name(tables, base);
-        request_new(ui.ctx(), &n, ndim);
+        let n = omp::materials::unique_table_name(tables_ref.as_slice(), base);
+        match &mut tables_ref {
+            TablesRef::Mut(tmut) => {
+                tmut.push(default_table(&n, ndim));
+                request_open(ui.ctx(), Some(&n));
+            }
+            TablesRef::Ro(_) => {
+                request_new(ui.ctx(), &n, ndim);
+            }
+        }
         *name = n;
         changed = true;
     }
@@ -2343,7 +2394,7 @@ fn table_picker_inner(
 fn func_picker(
     ui: &mut egui::Ui,
     id: &str,
-    project: &Project,
+    project: &mut Project,
     key: &str,
     x_label: &str,
     y_unit: &str,
@@ -2455,12 +2506,14 @@ fn func_picker(
     if let Some(mut asset) = centralize_asset {
         let name = omp::materials::unique_table_name(&project.tables, key);
         asset.name = name.clone();
-        request_new_with_data(ui.ctx(), asset);
+        project.tables.push(asset);
+        request_open(ui.ctx(), Some(&name));
         links.insert(key.to_string(), name);
         changed = true;
     } else if new_table {
         let name = omp::materials::unique_table_name(&project.tables, key);
-        request_new(ui.ctx(), &name, 1);
+        project.tables.push(default_table(&name, 1));
+        request_open(ui.ctx(), Some(&name));
         links.insert(key.to_string(), name);
         changed = true;
     }

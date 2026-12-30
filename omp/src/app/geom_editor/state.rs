@@ -155,8 +155,87 @@ pub(super) type EvalJobHandle = (u64, Instant, Receiver<Result<Arc<EvalOutcome>,
 pub(super) type MeshJobHandle = (String, Instant, Receiver<Result<Arc<Mesh>, String>>, Arc<AtomicBool>);
 
 pub(super) enum ImportTarget {
-    NewAsset { path: PathBuf, embed: bool },
+    NewAsset { path: PathBuf, embed: bool, scale: f64 },
     ReloadFeature { asset_id: u32, feat_id: u32, path: PathBuf, embed: bool },
+}
+
+/// Unit selected when importing unitless files (`STL`, `OBJ`, `PLY`, `DXF`, `CSV`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum ImportUnit {
+    #[default]
+    Mm,
+    Cm,
+    M,
+    In,
+}
+
+impl ImportUnit {
+    pub(crate) const ALL: [ImportUnit; 4] = [ImportUnit::Mm, ImportUnit::Cm, ImportUnit::M, ImportUnit::In];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ImportUnit::Mm => "Millimetres (mm)",
+            ImportUnit::Cm => "Centimetres (cm)",
+            ImportUnit::M => "Metres (m)",
+            ImportUnit::In => "Inches (in)",
+        }
+    }
+
+    pub(crate) fn short_name(self) -> &'static str {
+        match self {
+            ImportUnit::Mm => "mm",
+            ImportUnit::Cm => "cm",
+            ImportUnit::M => "m",
+            ImportUnit::In => "in",
+        }
+    }
+
+    /// Factor converting file coordinates in `self` to SI metres.
+    pub(crate) fn scale_to_m(self) -> f64 {
+        match self {
+            ImportUnit::Mm => 0.001,
+            ImportUnit::Cm => 0.01,
+            ImportUnit::M => 1.0,
+            ImportUnit::In => 0.0254,
+        }
+    }
+
+    /// Factor converting file coordinates in `self` to SolidCraft millimetres.
+    pub(crate) fn scale_to_mm(self) -> f64 {
+        match self {
+            ImportUnit::Mm => 1.0,
+            ImportUnit::Cm => 10.0,
+            ImportUnit::M => 1000.0,
+            ImportUnit::In => 25.4,
+        }
+    }
+}
+
+/// Destination for a pending unit-scale import prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportDest {
+    /// Import into the active CAD document via `file.insert_mesh` (with `units`).
+    CadMesh,
+    /// Import DXF into the active CAD document via `sketch.insert_dxf` (with `scale` to mm).
+    CadDxf,
+    /// Import as a standalone `GeometryAsset` (with `src.scale` to m).
+    GeomAsset,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingUnitImport {
+    pub(crate) path: PathBuf,
+    pub(crate) unit: ImportUnit,
+    pub(crate) dest: ImportDest,
+    pub(crate) embed: bool,
+}
+
+pub(crate) struct PendingCadDeleteModal {
+    pub(crate) doc_id: String,
+    pub(crate) name: String,
+    pub(crate) linked_geoms: Vec<u32>,
+    pub(crate) bound_comps: usize,
+    pub(crate) conn_count: usize,
 }
 
 pub(super) type ImportJobHandle = (ImportTarget, Receiver<Result<Vec<u8>, String>>);
@@ -311,6 +390,8 @@ pub struct GeomEditorState {
     /// Last rendered screen rect of the floating viewport overlay pill (Edges/Vertices/Done picking).
     pub(super) vp_pill_rect: Option<egui::Rect>,
     pub(crate) pending_delete: Option<PendingDeleteModal>,
+    pub(crate) pending_cad_delete: Option<PendingCadDeleteModal>,
+    pub(crate) pending_unit_import: Option<PendingUnitImport>,
     /// Offline/high-res still render export dialog for Geometry Editor 3D views.
     pub render_export: RenderExport,
     /// Last dark-mode state synced to `solidcraft_embed_ui::theme`.
@@ -397,6 +478,8 @@ impl Default for GeomEditorState {
             gizmo_cache: None,
             vp_pill_rect: None,
             pending_delete: None,
+            pending_cad_delete: None,
+            pending_unit_import: None,
             render_export: RenderExport::default(),
             last_synced_dark: None,
             last_geom_sub: None,
@@ -488,11 +571,25 @@ impl GeomEditorState {
         self.set_status(msg);
     }
 
+    /// Selects geometry asset `id`, aligning `view_target`, `cad_ui.scratch`, and `embedded_doc_id`
+    /// with the asset's `cad_source` (or `None` for legacy / 1D / 2D assets), then resets editor caches.
+    pub fn select_asset(&mut self, project: &Project, id: u32) {
+        self.selected_asset = Some(id);
+        self.view_target = GeomViewTarget::Asset;
+        self.cad_ui.scratch = false;
+        self.embedded_doc_id = project
+            .geometry(id)
+            .and_then(|g| g.cad_source.as_ref())
+            .map(|s| s.doc_id.clone());
+        self.reset_for_asset_switch();
+    }
+
     pub fn reset_for_asset_switch(&mut self) {
         self.cancel_eval_jobs();
         self.cancel_mesh_jobs();
         self.selected_feature = Some(0);
         self.selected_iface = None;
+        self.last_selection = Default::default();
         self.pick_mode = GeomPickMode::None;
         self.node_edit = false;
         self.last_brush_pt = None;
@@ -564,9 +661,7 @@ pub(crate) struct EditorOut {
 pub(crate) fn add_and_select_asset(project: &mut Project, st: &mut GeomEditorState, mut asset: GeometryAsset) {
     asset.name = project.unique_geometry_name(&asset.name);
     let id = project.add_geometry(asset);
-    st.selected_asset = Some(id);
-    st.view_target = GeomViewTarget::Asset;
-    st.reset_for_asset_switch();
+    st.select_asset(project, id);
 }
 
 /// Imports a geometry file (CAD, mesh or points) as a new geometry asset of the model, like the
@@ -583,8 +678,8 @@ pub fn import_geometry_file(project: &mut Project, st: &mut GeomEditorState, pat
 }
 
 /// File extensions the geometry import reads (CSV points are not dropped: a CSV is more likely a table).
-pub const GEOMETRY_IMPORT_EXTS: [&str; 13] =
-    ["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "msh", "inp", "node", "bdf", "nas"];
+pub const GEOMETRY_IMPORT_EXTS: [&str; 14] =
+    ["step", "stp", "iges", "igs", "brep", "brp", "stl", "obj", "dxf", "msh", "inp", "node", "bdf", "nas"];
 
 pub(crate) fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, String, bool)> {
     let mut out = Vec::new();
@@ -614,22 +709,7 @@ pub(crate) fn asset_consumers(p: &Project, asset_id: u32) -> Vec<(u32, String, S
     out
 }
 
-/// Returns `true` when component `comp` can bind a `GeometryAsset` of dimension `dim`.
-pub(crate) fn comp_accepts_geom_dim(comp: &omp::model::Component, dim: GeomDim) -> bool {
-    match comp.kind.as_str() {
-        "fe_line" => dim == GeomDim::D1,
-        "fe_shell" | "mag_domain_2d" | "mag_domain_axi" | "gas_rocket_nozzle" | "pde_field_2d" | "fvm_flow_2d" => {
-            dim == GeomDim::D2
-        }
-        "fe_solid" | "conveyor" | "peri_solid" | "particle_cloud" | "granular" | "mag_domain_3d" | "body" | "floor"
-        | "vehicle_terrain" | "cfd_rotor" => dim == GeomDim::D3,
-        "ac_domain" | "ac_obstacle" | "ac_block" | "cfd_domain" | "cfd_obstacle" | "cfd_wall" | "cfd_outlet" => {
-            matches!(dim, GeomDim::D2 | GeomDim::D3)
-        }
-        "cfd_inlet" => matches!(dim, GeomDim::D1 | GeomDim::D2),
-        _ => comp.geom.is_some(),
-    }
-}
+pub(crate) use omp::geom::sync::comp_accepts_geom_dim;
 
 pub(super) fn find_import_src_mut(feats: &mut [GeomFeature], feat_id: u32) -> Option<&mut ImportSource> {
     for f in feats {
@@ -660,22 +740,88 @@ pub(super) fn import_src_mut(op: &mut GeomOp) -> Option<&mut ImportSource> {
     }
 }
 
+/// Detects the highest element dimension present in a solver/volume mesh file
+/// (`.bdf`, `.nas`, `.dat`, `.inp`, `.msh`, `.node`, `.ele`), if readable.
+pub(super) fn detect_mesh_file_dim(path: &std::path::Path, embedded_bytes: Option<&[u8]>) -> Option<GeomDim> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let elem_dim_to_geom = |d: usize| match d {
+        1 => GeomDim::D1,
+        2 => GeomDim::D2,
+        _ => GeomDim::D3,
+    };
+    let text_from_bytes = embedded_bytes.and_then(|b| std::str::from_utf8(b).ok());
+    let path_str = path.display().to_string();
+    match ext.as_str() {
+        "bdf" | "nas" | "dat" | "blk" | "bulk" => {
+            let parsed = if let Some(t) = text_from_bytes {
+                omp::fe::nastran::parse(t).and_then(|d| d.to_model()).ok()
+            } else {
+                omp::fe::deck::read(&path_str).ok()
+            };
+            parsed.map(|m| elem_dim_to_geom(m.mesh.shape.dim()))
+        }
+        "inp" => {
+            let parsed = if let Some(t) = text_from_bytes {
+                omp::fe::abaqus::parse(t).and_then(|d| d.to_model()).ok()
+            } else {
+                omp::fe::deck::read(&path_str).ok().or_else(|| {
+                    omp::fe::io::read_volume_mesh(&path_str).ok().map(|mesh| omp::fe::deck::DeckModel {
+                        mesh,
+                        ..Default::default()
+                    })
+                })
+            };
+            parsed.map(|m| elem_dim_to_geom(m.mesh.shape.dim()))
+        }
+        "msh" | "node" | "ele" | "vtk" | "vtu" => {
+            omp::fe::io::read_volume_mesh(&path_str)
+                .ok()
+                .map(|m| elem_dim_to_geom(m.shape.dim()))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn build_imported_asset(
     path: &std::path::Path,
     project: &Project,
     embedded_bytes: Option<&[u8]>,
 ) -> GeometryAsset {
+    build_imported_asset_scaled(path, project, embedded_bytes, 1.0)
+}
+
+pub(super) fn build_imported_asset_scaled(
+    path: &std::path::Path,
+    project: &Project,
+    embedded_bytes: Option<&[u8]>,
+    scale: f64,
+) -> GeometryAsset {
     let path_str = path.display().to_string();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Import");
     let mut src = ImportSource::from_path(&path_str);
+    src.scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     if let Some(bytes) = embedded_bytes {
         src.embed_bytes(bytes);
     }
-    let (dim, shape) = match ext.as_str() {
-        "csv" => (GeomDim::D1, GeomOp::PointsCsv { src }),
-        "msh" | "inp" | "node" | "ele" | "bdf" | "nas" | "dat" => (GeomDim::D3, GeomOp::VolumeImport { src }),
-        _ => (GeomDim::D3, GeomOp::SurfaceImport { src }),
+    let (dim, shape, mesh_spec) = match ext.as_str() {
+        "csv" => (GeomDim::D1, GeomOp::PointsCsv { src }, None),
+        "dxf" => (GeomDim::D2, GeomOp::ShellMeshImport { src }, Some(default_mesh_spec(GeomDim::D2))),
+        "msh" | "inp" | "node" | "ele" | "bdf" | "nas" | "dat" | "blk" | "bulk" => {
+            // `GeomOp::VolumeImport` is currently only allowed in `GeomDim::D3` by core evaluation;
+            // keep `dim = D3` so evaluation succeeds, while auto-enabling `mesh_spec` and letting
+            // callers warn if `detect_mesh_file_dim` found 2D elements.
+            let detected = detect_mesh_file_dim(path, embedded_bytes).unwrap_or(GeomDim::D3);
+            let mut spec = default_mesh_spec(GeomDim::D3);
+            spec.enabled = true;
+            if detected == GeomDim::D2 {
+                // Keep a valid D3 shape in `mesh_spec` so `eval_3d` and `allowed_shapes(D3)` stay consistent;
+                // `read_volume_mesh` preserves the file's actual 2D element shape on mesh load.
+                spec.preset = Some(MeshPreset::Medium);
+            }
+            (GeomDim::D3, GeomOp::VolumeImport { src }, Some(spec))
+        }
+        _ => (GeomDim::D3, GeomOp::SurfaceImport { src }, None),
     };
     GeometryAsset {
         id: 1,
@@ -690,6 +836,7 @@ pub(super) fn build_imported_asset(
             region: None,
             shape,
         }],
+        mesh_spec,
         next_feature_id: 2,
         ..GeometryAsset::default()
     }
@@ -918,25 +1065,121 @@ pub(super) fn preview_plane_faces(prev: &omp::geom::PreviewMesh, pt: [f64; 3], n
     all_ok.into_iter().filter_map(|(fid, ok)| ok.then_some(fid)).collect()
 }
 
+/// Weld 3D points within `eps` into canonical integer IDs (using a 27-neighbor spatial grid so
+/// points near cell boundaries still weld cleanly).
+fn weld_points(pts: &[[f64; 3]], eps: f64) -> (Vec<u32>, Vec<[f64; 3]>) {
+    let cell = (eps * 2.0).max(1e-9);
+    let inv = 1.0 / cell;
+    let eps2 = eps * eps;
+    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::with_capacity(pts.len());
+    let mut canon = Vec::with_capacity(pts.len());
+    let mut reps: Vec<[f64; 3]> = Vec::new();
+    for &p in pts {
+        let gx = (p[0] * inv).floor() as i64;
+        let gy = (p[1] * inv).floor() as i64;
+        let gz = (p[2] * inv).floor() as i64;
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                        for &rid in bucket {
+                            let q = reps[rid as usize];
+                            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                            if d2 <= eps2 {
+                                found = Some(rid);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cid = match found {
+            Some(rid) => rid,
+            None => {
+                let rid = reps.len() as u32;
+                reps.push(p);
+                grid.entry((gx, gy, gz)).or_default().push(rid);
+                rid
+            }
+        };
+        canon.push(cid);
+    }
+    (canon, reps)
+}
+
+fn points_diag(pts: &[[f64; 3]]) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    if lo[0].is_finite() { omp::fe::geom::dist(lo, hi).max(1e-6) } else { 1.0 }
+}
+
+fn seg_dist_3d(x: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = omp::fe::geom::sub(b, a);
+    let len2 = omp::fe::geom::dot(ab, ab);
+    let t = if len2 > 1e-30 { (omp::fe::geom::dot(omp::fe::geom::sub(x, a), ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    omp::fe::geom::dist(x, omp::fe::geom::add(a, omp::fe::geom::scale(ab, t)))
+}
+
+pub(super) fn preview_nearest_face(prev: &omp::geom::PreviewMesh, seed: [f64; 3]) -> Option<u32> {
+    let mut best_fid = None;
+    let mut best_d = f64::INFINITY;
+    for (ti, t) in prev.tris.iter().enumerate() {
+        let (Some(&a), Some(&b), Some(&c)) =
+            (prev.verts.get(t[0] as usize), prev.verts.get(t[1] as usize), prev.verts.get(t[2] as usize))
+        else {
+            continue;
+        };
+        let d = omp::fe::geom::dist(seed, omp::fe::geom::closest_on_tri(seed, a, b, c));
+        if d < best_d {
+            best_d = d;
+            best_fid = prev.face_ids.get(ti).copied();
+        }
+    }
+    best_fid
+}
+
+pub(super) fn preview_nearest_edge(prev: &omp::geom::PreviewMesh, seed: [f64; 3]) -> Option<u32> {
+    let mut best_eid = None;
+    let mut best_d = f64::INFINITY;
+    for (si, &[ia, ib]) in prev.edge_segs.iter().enumerate() {
+        let (Some(&pa), Some(&pb)) = (prev.edge_pts.get(ia as usize), prev.edge_pts.get(ib as usize)) else {
+            continue;
+        };
+        let d = seg_dist_3d(seed, pa, pb);
+        if d < best_d {
+            best_d = d;
+            best_eid = prev.edge_ids.get(si).copied();
+        }
+    }
+    best_eid
+}
+
 pub(super) fn preview_tangent_faces(prev: &omp::geom::PreviewMesh, seed: [f64; 3], angle_deg: f64) -> Vec<u32> {
-    if prev.tris.is_empty() {
+    if prev.tris.is_empty() || prev.verts.is_empty() {
         return Vec::new();
     }
-    let cos_lim = angle_deg.clamp(0.0, 180.0).to_radians().cos();
-    let tri_norm = |t: &[u32; 3]| -> [f64; 3] {
-        let a = prev.verts[t[0] as usize];
-        let b = prev.verts[t[1] as usize];
-        let c = prev.verts[t[2] as usize];
-        omp::fe::geom::unit(omp::fe::geom::cross(omp::fe::geom::sub(b, a), omp::fe::geom::sub(c, a)))
-    };
+    let cos_lim = angle_deg.clamp(0.0, 180.0).to_radians().cos() - 1e-9;
+    let diag = points_diag(&prev.verts);
+    let eps = (diag * 1e-5).max(1e-7);
+
+    // Pick seed triangle by exact 3D point-to-triangle distance (not centroid distance).
     let mut start_tri = None;
     let mut best_d = f64::INFINITY;
     for (ti, t) in prev.tris.iter().enumerate() {
-        let a = prev.verts[t[0] as usize];
-        let b = prev.verts[t[1] as usize];
-        let c = prev.verts[t[2] as usize];
-        let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
-        let d = omp::fe::geom::dist(cen, seed);
+        let (Some(&a), Some(&b), Some(&c)) =
+            (prev.verts.get(t[0] as usize), prev.verts.get(t[1] as usize), prev.verts.get(t[2] as usize))
+        else {
+            continue;
+        };
+        let d = omp::fe::geom::dist(seed, omp::fe::geom::closest_on_tri(seed, a, b, c));
         if d < best_d {
             best_d = d;
             start_tri = Some(ti);
@@ -945,14 +1188,93 @@ pub(super) fn preview_tangent_faces(prev: &omp::geom::PreviewMesh, seed: [f64; 3
     let Some(s0) = start_tri else {
         return Vec::new();
     };
-    let norms: Vec<[f64; 3]> = prev.tris.iter().map(tri_norm).collect();
-    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+
+    // Weld vertices spatially so separate CAD face meshes share canonical edge keys across seams.
+    let (canon, reps) = weld_points(&prev.verts, eps);
+    let norms: Vec<[f64; 3]> = prev
+        .tris
+        .iter()
+        .map(|t| {
+            let a = prev.verts[t[0] as usize];
+            let b = prev.verts[t[1] as usize];
+            let c = prev.verts[t[2] as usize];
+            let n = omp::fe::geom::cross(omp::fe::geom::sub(b, a), omp::fe::geom::sub(c, a));
+            let l = omp::fe::geom::norm(n);
+            if l < 1e-30 { [0.0; 3] } else { omp::fe::geom::scale(n, 1.0 / l) }
+        })
+        .collect();
+
+    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(prev.tris.len() * 2);
     for (ti, t) in prev.tris.iter().enumerate() {
+        let ct = [canon[t[0] as usize], canon[t[1] as usize], canon[t[2] as usize]];
         for k in 0..3 {
-            let (u, v) = (t[k], t[(k + 1) % 3]);
-            edge_tris.entry((u.min(v), u.max(v))).or_default().push(ti);
+            let (u, v) = (ct[k], ct[(k + 1) % 3]);
+            if u != v {
+                edge_tris.entry((u.min(v), u.max(v))).or_default().push(ti);
+            }
         }
     }
+
+    let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); prev.tris.len()];
+    let mut boundary_edges: Vec<(u32, u32, usize)> = Vec::new();
+    for (&(u, v), ts) in &edge_tris {
+        if ts.len() == 1 {
+            boundary_edges.push((u, v, ts[0]));
+        } else {
+            for &i in ts {
+                for &j in ts {
+                    if i != j {
+                        nbrs[i].push(j);
+                    }
+                }
+            }
+        }
+    }
+
+    // Bridge non-conforming T-junction seams where one CAD face has coarser triangle edges along
+    // a shared boundary than an adjacent tangent face (e.g. plane meeting a curved fillet).
+    if boundary_edges.len() >= 2 && boundary_edges.len() <= 4000 {
+        let seam_tol = (eps * 3.0).max(1e-6 * diag);
+        let seam_data: Vec<([f64; 3], [f64; 3], [f64; 3], f64, usize)> = boundary_edges
+            .iter()
+            .map(|&(u, v, ti)| {
+                let pa = reps[u as usize];
+                let pb = reps[v as usize];
+                let mid = omp::fe::geom::scale(omp::fe::geom::add(pa, pb), 0.5);
+                let len = omp::fe::geom::dist(pa, pb);
+                (pa, pb, mid, len, ti)
+            })
+            .collect();
+        for (idx_a, &(pa, pb, mid_a, len_a, ti)) in seam_data.iter().enumerate() {
+            if len_a < 1e-12 {
+                continue;
+            }
+            let dir_a = omp::fe::geom::scale(omp::fe::geom::sub(pb, pa), 1.0 / len_a);
+            for &(qa, qb, mid_b, len_b, tj) in &seam_data[idx_a + 1..] {
+                if ti == tj || len_b < 1e-12 {
+                    continue;
+                }
+                // Quick bounding check before exact distance
+                let max_span = 0.5 * (len_a + len_b) + seam_tol;
+                if (mid_a[0] - mid_b[0]).abs() > max_span
+                    || (mid_a[1] - mid_b[1]).abs() > max_span
+                    || (mid_a[2] - mid_b[2]).abs() > max_span
+                {
+                    continue;
+                }
+                let dir_b = omp::fe::geom::scale(omp::fe::geom::sub(qb, qa), 1.0 / len_b);
+                if omp::fe::geom::dot(dir_a, dir_b).abs() < 0.995 {
+                    continue;
+                }
+                let touch = seg_dist_3d(mid_a, qa, qb) <= seam_tol || seg_dist_3d(mid_b, pa, pb) <= seam_tol;
+                if touch {
+                    nbrs[ti].push(tj);
+                    nbrs[tj].push(ti);
+                }
+            }
+        }
+    }
+
     let mut vis = vec![false; prev.tris.len()];
     let mut q = VecDeque::new();
     vis[s0] = true;
@@ -962,15 +1284,15 @@ pub(super) fn preview_tangent_faces(prev: &omp::geom::PreviewMesh, seed: [f64; 3
         if let Some(&fid) = prev.face_ids.get(ti) {
             fids.insert(fid);
         }
-        let t = prev.tris[ti];
-        for k in 0..3 {
-            let (u, v) = (t[k], t[(k + 1) % 3]);
-            if let Some(nbrs) = edge_tris.get(&(u.min(v), u.max(v))) {
-                for &nj in nbrs {
-                    if !vis[nj] && omp::fe::geom::dot(norms[ti], norms[nj]) >= cos_lim {
-                        vis[nj] = true;
-                        q.push_back(nj);
-                    }
+        let ni = norms[ti];
+        let degen_i = omp::fe::geom::dot(ni, ni) < 0.5;
+        for &nj in &nbrs[ti] {
+            if !vis[nj] {
+                let n2 = norms[nj];
+                let degen_j = omp::fe::geom::dot(n2, n2) < 0.5;
+                if degen_i || degen_j || omp::fe::geom::dot(ni, n2) >= cos_lim {
+                    vis[nj] = true;
+                    q.push_back(nj);
                 }
             }
         }
@@ -979,18 +1301,21 @@ pub(super) fn preview_tangent_faces(prev: &omp::geom::PreviewMesh, seed: [f64; 3
 }
 
 pub(super) fn preview_tangent_edges(prev: &omp::geom::PreviewMesh, seed: [f64; 3], angle_deg: f64) -> Vec<u32> {
-    if prev.edge_segs.is_empty() {
+    if prev.edge_segs.is_empty() || prev.edge_pts.is_empty() {
         return Vec::new();
     }
-    let cos_lim = angle_deg.clamp(0.0, 180.0).to_radians().cos();
+    let cos_lim = angle_deg.clamp(0.0, 180.0).to_radians().cos() - 1e-9;
+    let diag = points_diag(&prev.edge_pts);
+    let eps = (diag * 1e-5).max(1e-7);
+
+    // Pick seed segment by exact 3D point-to-segment distance (not midpoint distance).
     let mut start_seg = None;
     let mut best_d = f64::INFINITY;
     for (si, &[a, b]) in prev.edge_segs.iter().enumerate() {
         let (Some(&pa), Some(&pb)) = (prev.edge_pts.get(a as usize), prev.edge_pts.get(b as usize)) else {
             continue;
         };
-        let mid = omp::fe::geom::scale(omp::fe::geom::add(pa, pb), 0.5);
-        let d = omp::fe::geom::dist(mid, seed);
+        let d = seg_dist_3d(seed, pa, pb);
         if d < best_d {
             best_d = d;
             start_seg = Some(si);
@@ -999,16 +1324,27 @@ pub(super) fn preview_tangent_edges(prev: &omp::geom::PreviewMesh, seed: [f64; 3
     let Some(s0) = start_seg else {
         return Vec::new();
     };
-    let mut vert_segs: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (si, &[a, b]) in prev.edge_segs.iter().enumerate() {
-        vert_segs.entry(a).or_default().push(si);
-        vert_segs.entry(b).or_default().push(si);
+
+    // Weld edge endpoints spatially so per-segment `[b, b+1]` polylines and tangent-adjacent CAD
+    // edges share canonical endpoint nodes.
+    let (canon, reps) = weld_points(&prev.edge_pts, eps);
+    let segs: Vec<[u32; 2]> = prev.edge_segs.iter().map(|&[a, b]| [canon[a as usize], canon[b as usize]]).collect();
+    let mut vert_segs: HashMap<u32, Vec<usize>> = HashMap::with_capacity(reps.len());
+    for (si, &[a, b]) in segs.iter().enumerate() {
+        if a != b {
+            vert_segs.entry(a).or_default().push(si);
+            vert_segs.entry(b).or_default().push(si);
+        }
     }
-    let dir_of = |si: usize| -> [f64; 3] {
-        let [a, b] = prev.edge_segs[si];
-        omp::fe::geom::unit(omp::fe::geom::sub(prev.edge_pts[b as usize], prev.edge_pts[a as usize]))
+
+    let unit_dir = |from: u32, to: u32| -> [f64; 3] {
+        let d = omp::fe::geom::sub(reps[to as usize], reps[from as usize]);
+        let l = omp::fe::geom::norm(d);
+        if l < 1e-30 { [0.0; 3] } else { omp::fe::geom::scale(d, 1.0 / l) }
     };
-    let mut vis = vec![false; prev.edge_segs.len()];
+
+    // Follow the straightest forward continuation at each endpoint (matching `FeSelector::TangentEdge`).
+    let mut vis = vec![false; segs.len()];
     let mut q = VecDeque::new();
     vis[s0] = true;
     q.push_back(s0);
@@ -1017,15 +1353,35 @@ pub(super) fn preview_tangent_edges(prev: &omp::geom::PreviewMesh, seed: [f64; 3
         if let Some(&eid) = prev.edge_ids.get(si) {
             eids.insert(eid);
         }
-        let d0 = dir_of(si);
-        for v in prev.edge_segs[si] {
+        let [sa, sb] = segs[si];
+        if sa == sb {
+            continue;
+        }
+        for (v, o) in [(sa, sb), (sb, sa)] {
+            let d_in = unit_dir(o, v);
+            let mut best: Option<(usize, f64)> = None;
             if let Some(nbrs) = vert_segs.get(&v) {
                 for &sj in nbrs {
-                    if !vis[sj] && omp::fe::geom::dot(d0, dir_of(sj)).abs() >= cos_lim {
-                        vis[sj] = true;
-                        q.push_back(sj);
+                    if sj == si {
+                        continue;
+                    }
+                    let [qa, qb] = segs[sj];
+                    let w = if qa == v { qb } else { qa };
+                    if w == o {
+                        continue;
+                    }
+                    let cs = omp::fe::geom::dot(d_in, unit_dir(v, w));
+                    if best.is_none_or(|b| cs > b.1) {
+                        best = Some((sj, cs));
                     }
                 }
+            }
+            if let Some((sj, cs)) = best
+                && cs >= cos_lim
+                && !vis[sj]
+            {
+                vis[sj] = true;
+                q.push_back(sj);
             }
         }
     }
@@ -1243,6 +1599,118 @@ pub(super) fn hash_geom_op(op: &GeomOp, h: &mut impl Hasher) {
         }
         GeomOp::Ellipsoid { center, semi } => {
             for p in center.iter().chain(semi) {
+                hash_param_num(p, h);
+            }
+        }
+        GeomOp::Gear {
+            gear_kind,
+            tooth_form,
+            teeth,
+            mate_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_holes,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+        } => {
+            gear_kind.hash(h);
+            tooth_form.hash(h);
+            teeth.hash(h);
+            mate_teeth.hash(h);
+            lightening_holes.hash(h);
+            for p in [
+                module_m,
+                pressure_angle_deg,
+                helix_angle_deg,
+                shaft_angle_deg,
+                face_width_m,
+                profile_shift,
+                ha_star,
+                hf_star,
+                rho_fp_star,
+                backlash_m,
+                tip_relief_m,
+                tip_relief_len_frac,
+                tip_relief_exp,
+                root_relief_m,
+                profile_crowning_m,
+                lead_crowning_m,
+                end_relief_m,
+                helix_slope_mod_m,
+                tip_chamfer_m,
+                edge_chamfer_m,
+                bore_radius_m,
+                rim_thickness_m,
+                hub_radius_m,
+                hub_length_m,
+                web_thickness_m,
+                lightening_hole_radius_m,
+                phase_deg,
+            ] {
+                hash_param_num(p, h);
+            }
+            for p in center.iter().chain(rot_deg) {
+                hash_param_num(p, h);
+            }
+        }
+        GeomOp::GearRack {
+            n_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+        } => {
+            n_teeth.hash(h);
+            for p in [
+                module_m,
+                pressure_angle_deg,
+                helix_angle_deg,
+                face_width_m,
+                backing_height_m,
+                ha_star,
+                hf_star,
+                backlash_m,
+                tip_relief_m,
+                lead_crowning_m,
+                edge_chamfer_m,
+            ] {
+                hash_param_num(p, h);
+            }
+            for p in center.iter().chain(rot_deg) {
                 hash_param_num(p, h);
             }
         }
@@ -1693,6 +2161,8 @@ pub(crate) fn geom_op_name(op: &GeomOp) -> &'static str {
         GeomOp::Cone { .. } => "Cone",
         GeomOp::Torus { .. } => "Torus",
         GeomOp::Ellipsoid { .. } => "Ellipsoid",
+        GeomOp::Gear { .. } => "Involute Gear",
+        GeomOp::GearRack { .. } => "Gear Rack",
         GeomOp::Extrude2D { .. } => "Extrude 2D",
         GeomOp::Revolve2D { .. } => "Revolve 2D",
         GeomOp::SurfaceImport { .. } => "Surface Import",
@@ -1857,6 +2327,66 @@ pub(crate) fn feature_templates(dim: GeomDim) -> Vec<(&'static str, GeomOp, Bool
             (
                 "Ellipsoid",
                 GeomOp::Ellipsoid { center: v3_num([0.0; 3]), semi: v3_num([0.1, 0.06, 0.04]) },
+                BoolOpOrMod::Union,
+            ),
+            (
+                "Involute Gear",
+                GeomOp::Gear {
+                    gear_kind: "External".into(),
+                    tooth_form: "Spur".into(),
+                    teeth: 20,
+                    mate_teeth: 40,
+                    module_m: ParamNum::Num(0.005),
+                    pressure_angle_deg: ParamNum::Num(20.0),
+                    helix_angle_deg: ParamNum::Num(0.0),
+                    shaft_angle_deg: ParamNum::Num(90.0),
+                    face_width_m: ParamNum::Num(0.020),
+                    profile_shift: ParamNum::Num(0.0),
+                    ha_star: ParamNum::Num(1.0),
+                    hf_star: ParamNum::Num(1.25),
+                    rho_fp_star: ParamNum::Num(0.38),
+                    backlash_m: ParamNum::Num(0.0),
+                    tip_relief_m: ParamNum::Num(0.0),
+                    tip_relief_len_frac: ParamNum::Num(0.25),
+                    tip_relief_exp: ParamNum::Num(1.5),
+                    root_relief_m: ParamNum::Num(0.0),
+                    profile_crowning_m: ParamNum::Num(0.0),
+                    lead_crowning_m: ParamNum::Num(0.0),
+                    end_relief_m: ParamNum::Num(0.0),
+                    helix_slope_mod_m: ParamNum::Num(0.0),
+                    tip_chamfer_m: ParamNum::Num(0.0),
+                    edge_chamfer_m: ParamNum::Num(0.0),
+                    bore_radius_m: ParamNum::Num(0.006),
+                    rim_thickness_m: ParamNum::Num(0.006),
+                    hub_radius_m: ParamNum::Num(0.0),
+                    hub_length_m: ParamNum::Num(0.0),
+                    web_thickness_m: ParamNum::Num(0.0),
+                    lightening_holes: 0,
+                    lightening_hole_radius_m: ParamNum::Num(0.0),
+                    center: v3_num([0.0; 3]),
+                    rot_deg: v3_num([0.0; 3]),
+                    phase_deg: ParamNum::Num(0.0),
+                },
+                BoolOpOrMod::Union,
+            ),
+            (
+                "Gear Rack",
+                GeomOp::GearRack {
+                    n_teeth: 12,
+                    module_m: ParamNum::Num(0.002),
+                    pressure_angle_deg: ParamNum::Num(20.0),
+                    helix_angle_deg: ParamNum::Num(0.0),
+                    face_width_m: ParamNum::Num(0.015),
+                    backing_height_m: ParamNum::Num(0.008),
+                    ha_star: ParamNum::Num(1.0),
+                    hf_star: ParamNum::Num(1.25),
+                    backlash_m: ParamNum::Num(0.0),
+                    tip_relief_m: ParamNum::Num(0.0),
+                    lead_crowning_m: ParamNum::Num(0.0),
+                    edge_chamfer_m: ParamNum::Num(0.0),
+                    center: v3_num([0.0; 3]),
+                    rot_deg: v3_num([0.0; 3]),
+                },
                 BoolOpOrMod::Union,
             ),
             (

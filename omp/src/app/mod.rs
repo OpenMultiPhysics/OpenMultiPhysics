@@ -6,6 +6,7 @@
 mod assistant;
 mod audio;
 mod auto_hint;
+mod availability;
 mod cad_workspace;
 mod cal_window;
 mod canvas;
@@ -31,6 +32,7 @@ mod harmonic;
 mod home;
 mod icons;
 mod input_script;
+mod inverse_view;
 mod mag3d;
 mod mag_view;
 mod markdown;
@@ -42,7 +44,9 @@ mod motor_view;
 mod nozzle_view;
 mod numfield;
 mod opt_view;
+mod pcb_view;
 mod pde_view;
+mod pino_view;
 #[cfg(feature = "gui")]
 mod plc_view;
 mod props;
@@ -51,6 +55,7 @@ mod reliability_window;
 mod render_export;
 mod render_panel;
 mod results;
+mod rf_view;
 mod ribbon;
 mod robotics_viz;
 mod rom_explorer;
@@ -67,7 +72,9 @@ mod topopt_view;
 mod vehicle_view;
 mod view3d;
 mod view3d_gpu;
+mod viewer_layout;
 mod viewkit;
+mod waterfall;
 mod worker_status;
 
 use canvas::Canvas;
@@ -127,9 +134,11 @@ enum CompDocAction {
 /// Example library state (shown in the Examples tab of the home page).
 struct ExampleBrowser {
     filter: String,
-    /// first tier: physics group (None: all)
+    /// first tier: default analysis workflow (None: all)
+    workflow: Option<ribbon::Workflow>,
+    /// physics group filter dropdown (None: all)
     physics: Option<omp::library::Physics>,
-    /// second tier: problem type within the physics group (None: all)
+    /// second tier: problem type / category dropdown (None: all)
     topic: Option<&'static str>,
     /// component kinds (or `"stdcell:<name>"`) selected in the Components filter dropdown
     components: std::collections::BTreeSet<String>,
@@ -705,6 +714,8 @@ pub struct OmpApp {
     hw_label: String,
     /// Shared `eframe` wgpu render state (when running on wgpu), passed into the embedded SolidCraft editor.
     render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// Cache key `(doc_id, geom_rev, inv_count, inv_wall_bits)` for syncing active inverse playground to `rom_explorer`.
+    inv_pg_cache_key: Option<(u64, u64, usize, u64)>,
 }
 
 /// Summary of the active GUI/3D GPU adapter and graphics backend (`wgpu` or `glow` OpenGL), shown in the info panels.
@@ -788,7 +799,8 @@ impl OmpApp {
                 "realtime" | "real-time" | "live" => doc.set_workflow(ribbon::Workflow::Realtime),
                 "optimize" | "optimization" | "opt" | "uq" => doc.set_workflow(ribbon::Workflow::Optimization),
                 "lifecycle" | "life" | "fatigue" | "reliability" => doc.set_workflow(ribbon::Workflow::Lifecycle),
-                "rom" | "pinn" | "pinns" | "surrogate" | "surrogates" => doc.set_workflow(ribbon::Workflow::Rom),
+                "rom" | "pinn" | "pinns" | "pino" | "surrogate" | "surrogates" => doc.set_workflow(ribbon::Workflow::Rom),
+                "inverse" | "inv" => doc.set_workflow(ribbon::Workflow::Inverse),
                 "integrate" | "integration" | "external" | "fmu" => doc.set_workflow(ribbon::Workflow::Integration),
                 _ => {}
             }
@@ -809,7 +821,8 @@ impl OmpApp {
             }
             Ok("optimize") | Ok("opt") => doc.set_workspace(ribbon::Workspace::Optimize),
             Ok("lifecycle") | Ok("life") => doc.set_workspace(ribbon::Workspace::Lifecycle),
-            Ok("rom") | Ok("pinn") | Ok("pinns") => doc.set_workspace(ribbon::Workspace::Rom),
+            Ok("rom") | Ok("pinn") | Ok("pinns") | Ok("pino") => doc.set_workspace(ribbon::Workspace::Rom),
+            Ok("inverse") | Ok("inv") => doc.set_workspace(ribbon::Workspace::Inverse),
             Ok("integrate") | Ok("integration") => doc.set_workspace(ribbon::Workspace::Integrate),
             Ok("results") => doc.set_workspace(ribbon::Workspace::Results),
             Ok("live") | Ok("realtime") => doc.set_workspace(ribbon::Workspace::Live),
@@ -827,7 +840,10 @@ impl OmpApp {
                 "interfaces" | "regions" | "interfaces_regions" => doc.geom_sub = ribbon::GeomSubView::Interfaces,
                 "mesh" => doc.geom_sub = ribbon::GeomSubView::Mesh,
                 "map" => doc.model_sub = ribbon::ModelSubView::Map,
-                "split" => doc.model_sub = ribbon::ModelSubView::Split,
+                "split" => {
+                    doc.model_sub = ribbon::ModelSubView::Split;
+                    doc.canvas.fit_request = true;
+                }
                 "3d" | "view3d" => doc.model_sub = ribbon::ModelSubView::View3d,
                 "run" => {
                     doc.study_sub = ribbon::StudySubView::Run;
@@ -863,8 +879,12 @@ impl OmpApp {
                 "codes" | "structural" => doc.life_sub = ribbon::LifeSubView::Codes,
                 "reliability" => doc.life_sub = ribbon::LifeSubView::Reliability,
                 "explorer" => doc.rom_sub = ribbon::RomSubView::Explorer,
+                "pino" => doc.rom_sub = ribbon::RomSubView::Pino,
                 "surrogates" | "mop" => doc.rom_sub = ribbon::RomSubView::Surrogates,
                 "training" | "train" => doc.rom_sub = ribbon::RomSubView::Training,
+                "inverse_setup" | "inv_setup" => doc.inverse_sub = ribbon::InverseSubView::Setup,
+                "inverse_results" | "inv_results" => doc.inverse_sub = ribbon::InverseSubView::Results,
+                "inverse_field" | "inv_field" => doc.inverse_sub = ribbon::InverseSubView::Field,
                 "export" | "exchange" => export_menu::open(&cc.egui_ctx, export_menu::ExportKind::Vtu),
                 "fmu" => export_menu::open(&cc.egui_ctx, export_menu::ExportKind::Fmu),
                 "code" | "plc" => doc.int_sub = ribbon::IntegrateSubView::Code,
@@ -873,6 +893,11 @@ impl OmpApp {
                 _ => {}
             }
         }
+        let init_demo_summary = (
+            doc.project.description.clone(),
+            doc.project.components.len(),
+            doc.project.connections.len(),
+        );
         let mut app = OmpApp {
             alert: None,
             docs: vec![doc],
@@ -919,6 +944,7 @@ impl OmpApp {
             tests: Default::default(),
             examples: ExampleBrowser {
                 filter: String::new(),
+                workflow: None,
                 physics: None,
                 topic: None,
                 components: Default::default(),
@@ -928,7 +954,7 @@ impl OmpApp {
                 comp_dims: 0,
                 comp_phys: Default::default(),
                 selected: di,
-                descriptions: Default::default(),
+                descriptions: std::collections::HashMap::from([(di, init_demo_summary)]),
                 thumbs: Default::default(),
                 sketches: Default::default(),
                 thumbs_dark: None,
@@ -950,6 +976,7 @@ impl OmpApp {
             tree_auto_closed: false,
             hw_label,
             render_state: cc.wgpu_render_state.clone(),
+            inv_pg_cache_key: None,
         };
         // OMP_OPEN=<model file>: open a model (with results) at start-up (scripted checks)
         if let Ok(path) = std::env::var("OMP_OPEN")
@@ -1000,7 +1027,7 @@ impl OmpApp {
             }
             d.geom_editor.fit_requested = true;
         }
-        // OMP_OPEN_PANEL=prefs|export|materials|tables|diagnostics|cmd_palette|library|manual (scripted checks)
+        // OMP_OPEN_PANEL=prefs|export|materials|tables|pcb|diagnostics|cmd_palette|library|manual (scripted checks)
         if let Ok(panel) = std::env::var("OMP_OPEN_PANEL") {
             match panel.to_ascii_lowercase().as_str() {
                 "prefs" | "preferences" => app.sheet = ribbon::ActiveSheet::Preferences,
@@ -1011,6 +1038,7 @@ impl OmpApp {
                 "export" => app.sheet = ribbon::ActiveSheet::Export,
                 "materials" => app.sheet = ribbon::ActiveSheet::Materials,
                 "tables" => app.sheet = ribbon::ActiveSheet::Tables,
+                "pcb" | "pcb_review" => app.sheet = ribbon::ActiveSheet::PcbReview,
                 "code" | "plc" => app.sheet = ribbon::ActiveSheet::Code,
                 "diagnostics" | "messages" => app.msgs_open = true,
                 "cmd_palette" | "palette" => app.cmd_palette_open = true,
@@ -1075,6 +1103,7 @@ impl OmpApp {
             ribbon::ActiveSheet::Materials => materials_editor::set_open(ctx, false),
             ribbon::ActiveSheet::Tables => tables_window::set_open(ctx, false),
             ribbon::ActiveSheet::Code => code_editor::set_open(ctx, false),
+            ribbon::ActiveSheet::PcbReview => pcb_view::set_open(ctx, false),
             ribbon::ActiveSheet::Export => export_menu::set_open(ctx, false),
             ribbon::ActiveSheet::Preferences => self.show_prefs = false,
             ribbon::ActiveSheet::Manual => self.manual = None,
@@ -1085,7 +1114,8 @@ impl OmpApp {
     /// Applies actions emitted by the workflow ribbon, status bar, or command palette.
     fn dispatch_ribbon_actions(&mut self, ctx: &egui::Context, actions: Vec<ribbon::RibbonAction>) {
         use ribbon::{
-            ActiveSheet, CaseSubView, GeomSubView, InspectorPage, ModelSubView, RibbonAction, StudySubView, Workspace,
+            ActiveSheet, CaseSubView, GeomSubView, InspectorPage, ModelSubView, RibbonAction, RomSubView, StudySubView,
+            Workspace,
         };
         for act in actions {
             match act {
@@ -1095,30 +1125,24 @@ impl OmpApp {
                     let d = &mut self.docs[self.active];
                     let prev_ws = d.workspace;
                     d.set_workflow(wf);
-                    if prev_ws == Workspace::Geometry && d.workspace != Workspace::Geometry {
-                        if cad_workspace::persist_cad_doc(d) {
-                            d.touch();
-                            d.commit();
-                        }
-                        if !d.has_geometry() {
-                            d.geom_editor.cad_ui.scratch = false;
-                        }
-                        geom_editor::retain_cad_views(d, self.render_state.as_ref());
+                    if prev_ws == Workspace::Geometry
+                        && d.workspace != Workspace::Geometry
+                        && cad_workspace::leave_geometry(d, self.render_state.as_ref())
+                    {
+                        d.touch();
+                        d.commit();
                     }
                 }
                 RibbonAction::SwitchWorkspace(ws) => {
                     self.close_active_sheet(ctx);
                     self.home = false;
                     let d = &mut self.docs[self.active];
-                    if d.workspace == Workspace::Geometry && ws != Workspace::Geometry {
-                        if cad_workspace::persist_cad_doc(d) {
-                            d.touch();
-                            d.commit();
-                        }
-                        if !d.has_geometry() {
-                            d.geom_editor.cad_ui.scratch = false;
-                        }
-                        geom_editor::retain_cad_views(d, self.render_state.as_ref());
+                    if d.workspace == Workspace::Geometry
+                        && ws != Workspace::Geometry
+                        && cad_workspace::leave_geometry(d, self.render_state.as_ref())
+                    {
+                        d.touch();
+                        d.commit();
                     }
                     d.set_workspace(ws);
                 }
@@ -1138,6 +1162,9 @@ impl OmpApp {
                     self.close_active_sheet(ctx);
                     let d = &mut self.docs[self.active];
                     d.set_workspace(Workspace::Model);
+                    if sub == ModelSubView::Split && d.model_sub != ModelSubView::Split {
+                        d.canvas.fit_request = true;
+                    }
                     d.model_sub = sub;
                     d.view = View::Map;
                 }
@@ -1174,11 +1201,89 @@ impl OmpApp {
                     d.rom_sub = sub;
                     d.set_workspace(Workspace::Rom);
                 }
+                RibbonAction::SetInverseSub(sub) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.inverse_sub = sub;
+                    d.set_workspace(Workspace::Inverse);
+                }
                 RibbonAction::SetIntegrateSub(sub) => {
                     self.close_active_sheet(ctx);
                     let d = &mut self.docs[self.active];
                     d.int_sub = sub;
                     d.set_workspace(Workspace::Integrate);
+                }
+                RibbonAction::ExploreInverseInRom => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    let submitted_pino = d
+                        .inverse_result
+                        .as_deref()
+                        .and_then(|r| r.trained_pino.as_ref())
+                        .filter(|m| !m.param_names().is_empty())
+                        .map(|m| m.as_ref().clone());
+                    if let Some(mdl) = submitted_pino {
+                        rom_explorer::submit(Box::new(mdl));
+                    } else if pino_view::project_has_bc_lab_source(
+                        &d.project,
+                        d.project.inverse.as_ref(),
+                        d.inverse_result.as_deref(),
+                    ) {
+                        let pg = omp::opt::inverse::build_interactive_playground(
+                            &d.project,
+                            d.project.inverse.as_ref(),
+                            d.inverse_result.as_deref(),
+                        );
+                        rom_explorer::submit_inverse_playground(pg);
+                    }
+                    d.rom_sub = RomSubView::Explorer;
+                    d.set_workspace(Workspace::Rom);
+                }
+                RibbonAction::ExploreInverseInPino => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    pino_view::seed_from_inverse(
+                        d.id,
+                        &d.project,
+                        d.project.inverse.as_ref(),
+                        d.inverse_result.as_deref(),
+                    );
+                    d.rom_sub = RomSubView::Pino;
+                    d.set_workspace(Workspace::Rom);
+                }
+                RibbonAction::OpenPinoBcLab => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    pino_view::open_bc_lab(
+                        d.id,
+                        &d.project,
+                        d.project.inverse.as_ref(),
+                        d.inverse_result.as_deref(),
+                    );
+                    d.rom_sub = RomSubView::Pino;
+                    d.set_workspace(Workspace::Rom);
+                }
+                RibbonAction::ApplyInverseToModel => {
+                    let d = &mut self.docs[self.active];
+                    if let Some(res) = d.inverse_result.clone() {
+                        match res.apply_to_project_report(&mut d.project) {
+                            Ok((notes, mutated)) => {
+                                let msg = if notes.is_empty() {
+                                    "Applied recovered inverse estimates to model.".to_string()
+                                } else {
+                                    format!("Applied inverse estimates to model: {}", notes.join("; "))
+                                };
+                                d.messages.push((false, msg));
+                                if mutated {
+                                    d.touch();
+                                    d.commit();
+                                }
+                            }
+                            Err(e) => {
+                                d.messages.push((true, format!("Apply inverse estimates failed: {e}")));
+                            }
+                        }
+                    }
                 }
                 RibbonAction::SetResultsTab(tab) => {
                     self.close_active_sheet(ctx);
@@ -1186,19 +1291,56 @@ impl OmpApp {
                     d.set_workspace(Workspace::Results);
                     d.rview.tab = tab;
                 }
+                RibbonAction::SetDesignSpaceTab(t) => {
+                    self.close_active_sheet(ctx);
+                    let d = &mut self.docs[self.active];
+                    d.set_workspace(Workspace::Results);
+                    d.rview.tab = results::RTab::DesignSpace;
+                    d.rview.opt_view.tab = t;
+                }
+                RibbonAction::OpenDesignExplorer => {
+                    self.close_active_sheet(ctx);
+                    let d = &self.docs[self.active];
+                    if let Some(opt) = d.rview.opt_view.active_opt(&d.opt_results) {
+                        rom_explorer::load_from_opt(opt);
+                        rom_explorer::set_open(ctx, true);
+                    }
+                }
+                RibbonAction::ApplySelectedCandidate => {
+                    let d = &mut self.docs[self.active];
+                    if let Some((case, cand)) = d.rview.opt_view.active_candidate(&d.opt_results) {
+                        d.apply_candidate(case, cand);
+                    }
+                }
+                RibbonAction::AddSelectedCandidateAsCase => {
+                    let d = &mut self.docs[self.active];
+                    if let Some((case, cand)) = d.rview.opt_view.active_candidate(&d.opt_results) {
+                        d.add_candidate_as_case(case, cand);
+                    }
+                }
+                RibbonAction::InspectSelectedCandidateFull => {
+                    let d = &mut self.docs[self.active];
+                    if let Some((case, cand)) = d.rview.opt_view.active_candidate(&d.opt_results) {
+                        d.inspect_candidate_full(case, cand);
+                    }
+                }
                 RibbonAction::SetStudyKind(k) => {
                     let d = &mut self.docs[self.active];
-                    d.run_mode = doc::RunMode::Study;
-                    if d.project.study.kind != k {
+                    if matches!(availability::Availability::of(d).gate(&RibbonAction::SetStudyKind(k)), availability::Gate::Ready)
+                        && d.project.study.kind != k
+                    {
                         d.project.study.kind = k;
+                        if matches!(
+                            d.workflow,
+                            ribbon::Workflow::Analysis | ribbon::Workflow::Lifecycle | ribbon::Workflow::Integration
+                        ) {
+                            d.run_mode = doc::RunMode::Study;
+                        } else if d.workflow == ribbon::Workflow::Realtime && !d.live_supported() {
+                            d.run_mode = doc::RunMode::Study;
+                        }
                         d.touch();
-                        if !d.live_supported() {
-                            if d.rt_running() {
-                                d.stop_run();
-                            }
-                            if d.workspace == Workspace::Live {
-                                d.set_workspace(Workspace::Model);
-                            }
+                        if !d.live_supported() && d.rt_running() {
+                            d.stop_run();
                         }
                     }
                 }
@@ -1274,6 +1416,10 @@ impl OmpApp {
                 RibbonAction::RunMonteCarlo => {
                     self.docs[self.active].run_mode = doc::RunMode::MonteCarlo;
                     self.request_run(doc::RunKind::MonteCarlo);
+                }
+                RibbonAction::RunInverse => {
+                    self.docs[self.active].run_mode = doc::RunMode::Inverse;
+                    self.run_inverse_clicked();
                 }
                 RibbonAction::StopRun => self.docs[self.active].stop_run(),
                 RibbonAction::ToggleConnectMode => {
@@ -1376,9 +1522,7 @@ impl OmpApp {
                     let d = &mut self.docs[self.active];
                     d.case_sub = CaseSubView::Cases;
                     d.set_workspace(Workspace::CaseSetup);
-                    let idx = d.project.cases.cases.len() + 1;
-                    let c = omp::model::Case { name: format!("Case {idx}"), active: true };
-                    d.project.cases.cases.push(c);
+                    d.project.cases.add_case();
                     d.touch();
                 }
                 RibbonAction::AddParameter => {
@@ -1654,8 +1798,10 @@ impl OmpApp {
     fn new_tab(&mut self) {
         self.inspector = ribbon::InspectorPage::Library;
         self.lib_open = true;
-        let cur = &self.docs[self.active];
+        let cur = &mut self.docs[self.active];
         if cur.pristine() && cur.project == Project::default() {
+            cur.set_workflow(ribbon::Workflow::Analysis);
+            cur.set_workspace(ribbon::Workspace::Model);
             self.home = false;
             return;
         }
@@ -2064,6 +2210,7 @@ impl OmpApp {
                 doc::RunKind::Optimization => d.start_optimization_cases(cases),
                 doc::RunKind::Doe => d.start_doe_cases(cases),
                 doc::RunKind::MonteCarlo => d.start_monte_carlo_cases(cases),
+                doc::RunKind::Inverse => d.start_inverse(),
             }
         };
         if let Some(b) = err_tab {
@@ -2099,6 +2246,7 @@ impl OmpApp {
                     }
                 })
                 .unwrap_or(1),
+            doc::RunKind::Inverse => project.inverse.as_ref().map(|i| i.settings.max_evals.max(1)).unwrap_or(1),
         }
     }
 
@@ -2154,6 +2302,14 @@ impl OmpApp {
         self.request_run(doc::RunKind::Regular);
     }
 
+    /// Launches the active document's inverse analysis problem.
+    fn run_inverse_clicked(&mut self) {
+        let err_tab = self.docs[self.active].start_inverse();
+        if let Some(b) = err_tab {
+            self.open_msgs(b);
+        }
+    }
+
     /// Launches whichever study mode is currently selected on the active document's Run button.
     fn run_selected(&mut self, ctx: &egui::Context) {
         match self.docs[self.active].effective_run_mode() {
@@ -2162,6 +2318,7 @@ impl OmpApp {
             doc::RunMode::Optimization => self.request_run(doc::RunKind::Optimization),
             doc::RunMode::Doe => self.request_run(doc::RunKind::Doe),
             doc::RunMode::MonteCarlo => self.request_run(doc::RunKind::MonteCarlo),
+            doc::RunMode::Inverse => self.run_inverse_clicked(),
         }
     }
 
@@ -2329,15 +2486,12 @@ impl OmpApp {
         if let Some(ws) = ws_target {
             self.close_active_sheet(ctx);
             let d = &mut self.docs[self.active];
-            if d.workspace == ribbon::Workspace::Geometry && ws != ribbon::Workspace::Geometry {
-                if cad_workspace::persist_cad_doc(d) {
-                    d.touch();
-                    d.commit();
-                }
-                if !d.has_geometry() {
-                    d.geom_editor.cad_ui.scratch = false;
-                }
-                geom_editor::retain_cad_views(d, self.render_state.as_ref());
+            if d.workspace == ribbon::Workspace::Geometry
+                && ws != ribbon::Workspace::Geometry
+                && cad_workspace::leave_geometry(d, self.render_state.as_ref())
+            {
+                d.touch();
+                d.commit();
             }
             d.set_workspace(ws);
         }
@@ -3106,7 +3260,7 @@ impl OmpApp {
             d.touch();
         }
         if let Some(asset_id) = open_geom {
-            d.geom_editor.selected_asset = Some(asset_id);
+            d.geom_editor.select_asset(&d.project, asset_id);
             d.geom_editor.fit_requested = true;
             d.set_workspace(ribbon::Workspace::Geometry);
             d.geom_sub = ribbon::GeomSubView::Cad;
@@ -3381,6 +3535,7 @@ impl OmpApp {
 
     fn open_examples_filtered_by_component(&mut self, ctx: &egui::Context, kind: &str) {
         self.examples.filter.clear();
+        self.examples.workflow = None;
         self.examples.physics = None;
         self.examples.topic = None;
         self.examples.components.clear();
@@ -3579,8 +3734,13 @@ impl OmpApp {
         });
         ui.add_space(4.0);
         egui::ScrollArea::vertical().id_salt("m3_script_scroll").show(ui, |ui| {
-            let mut buf = script;
-            ui.add(egui::TextEdit::multiline(&mut buf).code_editor().desired_rows(20).desired_width(f32::INFINITY));
+            let mut ro = script.as_str();
+            ui.add(
+                egui::TextEdit::multiline(&mut ro)
+                    .code_editor()
+                    .desired_rows(20)
+                    .desired_width(f32::INFINITY),
+            );
         });
     }
 
@@ -4199,6 +4359,7 @@ impl OmpApp {
                     d.set_workspace(ribbon::Workspace::Model);
                     if d.model_sub == ribbon::ModelSubView::View3d {
                         d.model_sub = if d.has_geometry() {
+                            d.canvas.fit_request = true;
                             ribbon::ModelSubView::Split
                         } else {
                             ribbon::ModelSubView::Map
@@ -4218,6 +4379,7 @@ impl OmpApp {
                     d.set_workspace(ribbon::Workspace::Model);
                     if d.model_sub == ribbon::ModelSubView::View3d {
                         d.model_sub = if d.has_geometry() {
+                            d.canvas.fit_request = true;
                             ribbon::ModelSubView::Split
                         } else {
                             ribbon::ModelSubView::Map
@@ -4846,7 +5008,10 @@ impl eframe::App for OmpApp {
         let mut ribbon_actions: Vec<ribbon::RibbonAction> = Vec::new();
         // 2) Bottom 26 px status bar (always visible at the very bottom)
         {
-            let cad_problem = cad_workspace::cad_problem(&mut self.docs[self.active].geom_editor);
+            let cad_problem = {
+                let d = &mut self.docs[self.active];
+                cad_workspace::cad_problem_for_project(&mut d.geom_editor, &d.project)
+            };
             let d = &self.docs[self.active];
             ribbon::show_status_bar(
                 ui,
@@ -4900,13 +5065,13 @@ impl eframe::App for OmpApp {
                 d.canvas.props_decided = false;
                 self.msgs_seen = (d.id, nerr_msgs, d.canvas.selected.clone());
             }
-            // Leave Live workspace if the selected study no longer supports it.
+            // Leave Live workspace only outside the Realtime workflow when unsupported.
             {
                 let d = &mut self.docs[self.active];
                 if d.workspace == ribbon::Workspace::Live
                     && !d.rt_running()
-                    && (d.project.study.kind != omp::model::StudyKind::Transient
-                        || (d.workflow != ribbon::Workflow::Realtime && !d.live_supported()))
+                    && d.workflow != ribbon::Workflow::Realtime
+                    && (d.project.study.kind != omp::model::StudyKind::Transient || !d.live_supported())
                 {
                     d.set_workspace(ribbon::Workspace::Model);
                 }
@@ -4924,6 +5089,7 @@ impl eframe::App for OmpApp {
                 || self.cmd_palette_open
                 || self.robot_import.is_some();
             let mut rt_launch = false;
+            let mut open_examples_home = false;
             let OmpApp {
                 docs,
                 active,
@@ -4990,7 +5156,7 @@ impl eframe::App for OmpApp {
                     &mut ribbon_actions,
                 );
                 if let Some(aid) = tree_out.open_geom {
-                    d.geom_editor.selected_asset = Some(aid);
+                    d.geom_editor.select_asset(&d.project, aid);
                     d.geom_editor.fit_requested = true;
                     d.set_workspace(ribbon::Workspace::Geometry);
                 }
@@ -5135,6 +5301,22 @@ impl eframe::App for OmpApp {
                                             d.touch();
                                         }
                                     });
+                                    let cout = d.canvas.out;
+                                    if cout.open_library {
+                                        ribbon_actions.push(ribbon::RibbonAction::ToggleInspector(ribbon::InspectorPage::Library));
+                                    }
+                                    if cout.add_geometry {
+                                        ribbon_actions.push(ribbon::RibbonAction::AddGeometry);
+                                    }
+                                    if cout.open_examples {
+                                        open_examples_home = true;
+                                    }
+                                    if cout.import_robot {
+                                        ribbon_actions.push(ribbon::RibbonAction::OpenRobotImport);
+                                    }
+                                    if cout.open_pcb_review {
+                                        ribbon_actions.push(ribbon::RibbonAction::OpenSheet(ribbon::ActiveSheet::PcbReview));
+                                    }
                                     ui.scope_builder(egui::UiBuilder::new().max_rect(right_r), |ui| {
                                         Self::preview_panel(ui, d);
                                     });
@@ -5194,6 +5376,22 @@ impl eframe::App for OmpApp {
                                     if d.canvas.show(ui, &mut d.project, &issues, clipboard) {
                                         d.touch();
                                     }
+                                    let cout = d.canvas.out;
+                                    if cout.open_library {
+                                        ribbon_actions.push(ribbon::RibbonAction::ToggleInspector(ribbon::InspectorPage::Library));
+                                    }
+                                    if cout.add_geometry {
+                                        ribbon_actions.push(ribbon::RibbonAction::AddGeometry);
+                                    }
+                                    if cout.open_examples {
+                                        open_examples_home = true;
+                                    }
+                                    if cout.import_robot {
+                                        ribbon_actions.push(ribbon::RibbonAction::OpenRobotImport);
+                                    }
+                                    if cout.open_pcb_review {
+                                        ribbon_actions.push(ribbon::RibbonAction::OpenSheet(ribbon::ActiveSheet::PcbReview));
+                                    }
                                 }
                             }
                             if d.canvas.props_clicked {
@@ -5210,9 +5408,8 @@ impl eframe::App for OmpApp {
                         .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)).inner_margin(egui::Margin::same(14)))
                         .show(ui, |ui| match d.study_sub {
                             ribbon::StudySubView::Run => {
-                                ui.set_max_width(ui.available_width().min(1080.0));
                                 let completed = d.completed_cases();
-                                if props::run_setup_with_status(ui, &mut d.project, &completed) {
+                                if props::run_setup_with_status(ui, &mut d.project, &completed, d.id) {
                                     d.touch();
                                 }
                             }
@@ -5228,7 +5425,7 @@ impl eframe::App for OmpApp {
                         .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)).inner_margin(egui::Margin::same(14)))
                         .show(ui, |ui| match d.case_sub {
                             ribbon::CaseSubView::Cases => {
-                                if props::case_setup_cases_only(ui, &mut d.project, new_param) {
+                                if props::case_setup_cases_only(ui, &mut d.project, new_param, d.id) {
                                     d.touch();
                                 }
                             }
@@ -5245,47 +5442,87 @@ impl eframe::App for OmpApp {
                         .show(ui, |ui| {
                             let opt_running = d.opt_rx.is_some();
                             let mc_running = d.mc_rx.is_some();
-                            if opt_running {
-                                if d.opt_sub == ribbon::OptSubView::Problem {
-                                    viewkit::page_column(ui, |ui| Self::opt_live_banner(ui, d));
-                                } else {
-                                    Self::opt_live_banner(ui, d);
-                                }
+                            if opt_running && d.opt_sub != ribbon::OptSubView::Problem {
+                                Self::opt_live_banner(ui, d);
                             }
                             match d.opt_sub {
                                 ribbon::OptSubView::Problem => {
                                     let opt_prog = d.opt_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
-                                    let changed = props::opt_setup_ui(
+                                    let results_arc = d.results.clone();
+                                    let act = props::opt_setup_ui(
                                         ui,
+                                        d.id,
                                         &mut d.project,
+                                        &results_arc,
                                         opt_running,
                                         mc_running,
                                         opt_prog,
                                     );
-                                    if changed {
+                                    if act.changed {
                                         d.touch();
+                                    }
+                                    if act.open_cases {
+                                        ribbon_actions.push(ribbon::RibbonAction::SwitchWorkspace(
+                                            ribbon::Workspace::CaseSetup,
+                                        ));
+                                    }
+                                    if act.run_opt {
+                                        ribbon_actions.push(ribbon::RibbonAction::RunOptimization);
+                                    }
+                                    if act.run_doe {
+                                        ribbon_actions.push(ribbon::RibbonAction::RunDoe);
                                     }
                                 }
                                 ribbon::OptSubView::McSetup => {
                                     let mc_prog = d.mc_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
-                                    let changed = props::mc_setup_ui(
+                                    let results_arc = d.results.clone();
+                                    let act = props::mc_setup_ui(
                                         ui,
+                                        d.id,
                                         &mut d.project,
+                                        &results_arc,
                                         opt_running,
                                         mc_running,
                                         mc_prog,
                                     );
-                                    if changed {
+                                    if act.changed {
                                         d.touch();
+                                    }
+                                    if act.open_cases {
+                                        ribbon_actions.push(ribbon::RibbonAction::SwitchWorkspace(
+                                            ribbon::Workspace::CaseSetup,
+                                        ));
+                                    }
+                                    if act.run_mc {
+                                        ribbon_actions.push(ribbon::RibbonAction::RunMonteCarlo);
                                     }
                                 }
                                 ribbon::OptSubView::Calibrate => {
-                                    if cal_window::show_contents(ui, &mut d.project) {
+                                    let results_arc = d.results.clone();
+                                    if cal_window::show_contents(ui, d.id, &mut d.project, &results_arc) {
                                         d.touch();
                                     }
                                 }
                                 ribbon::OptSubView::Surface => {
                                     rom_explorer::show_embedded_contents(ui);
+                                    if let Some(nav) = rom_explorer::take_nav_action() {
+                                        match nav {
+                                            rom_explorer::RomNavAction::None => {}
+                                            rom_explorer::RomNavAction::OpenPinoBcLab => {
+                                                ribbon_actions.push(ribbon::RibbonAction::OpenPinoBcLab);
+                                            }
+                                            rom_explorer::RomNavAction::GoToInverseField => {
+                                                ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                                    ribbon::InverseSubView::Field,
+                                                ));
+                                            }
+                                            rom_explorer::RomNavAction::GoToInverseSetup => {
+                                                ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                                    ribbon::InverseSubView::Setup,
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
                                 sub => {
                                     let opt_shown_vec = d.shown_opt_results();
@@ -5295,8 +5532,41 @@ impl eframe::App for OmpApp {
                                         .and_then(|r| r.topopt.as_ref())
                                         .or_else(|| results_arc.iter().find_map(|r| r.topopt.as_ref()));
                                     d.rview.opt_view.set_preferred_subview(sub);
-                                    if let Some(action) = d.rview.opt_view.show(ui, &opt_shown_vec, &d.mc_results, topopt_shown) {
+                                    if let Some(action) = d.rview.opt_view.show_with_project(
+                                        ui,
+                                        &mut d.project,
+                                        &opt_shown_vec,
+                                        &d.mc_results,
+                                        topopt_shown,
+                                    ) {
                                         design_action(d, &results_arc, action);
+                                    }
+                                    if d.rview.opt_view.take_project_changed() {
+                                        d.touch();
+                                    }
+                                    if let Some(empty_act) = d.rview.opt_view.take_empty_action() {
+                                        match empty_act {
+                                            opt_view::EmptyRunAction::RunOpt => {
+                                                ribbon_actions.push(ribbon::RibbonAction::RunOptimization);
+                                            }
+                                            opt_view::EmptyRunAction::RunDoe => {
+                                                ribbon_actions.push(ribbon::RibbonAction::RunDoe);
+                                            }
+                                            opt_view::EmptyRunAction::RunMc => {
+                                                ribbon_actions.push(ribbon::RibbonAction::RunMonteCarlo);
+                                            }
+                                            opt_view::EmptyRunAction::RunStudy => {
+                                                ribbon_actions.push(ribbon::RibbonAction::RunStudy);
+                                            }
+                                            opt_view::EmptyRunAction::OpenSetup => {
+                                                d.opt_sub = ribbon::OptSubView::Problem;
+                                            }
+                                        }
+                                    }
+                                    if d.rview.opt_view.topopt.take_jump_to_geometry() {
+                                        ribbon_actions.push(ribbon::RibbonAction::SwitchWorkspace(
+                                            ribbon::Workspace::Geometry,
+                                        ));
                                     }
                                 }
                             }
@@ -5308,31 +5578,44 @@ impl eframe::App for OmpApp {
                         .show(ui, |ui| {
                             match d.life_sub {
                                 ribbon::LifeSubView::Fatigue => {
-                                    fatigue_window::show_contents(ui, &d.results, Some(fatigue_window::FatigueTab::Channel));
+                                    fatigue_window::show_contents(ui, d.id, &d.results, Some(fatigue_window::FatigueTab::Channel));
                                 }
                                 ribbon::LifeSubView::ComponentLife => {
-                                    fatigue_window::show_contents(ui, &d.results, Some(fatigue_window::FatigueTab::Component));
+                                    fatigue_window::show_contents(ui, d.id, &d.results, Some(fatigue_window::FatigueTab::Component));
                                 }
                                 ribbon::LifeSubView::Codes => {
                                     let results_arc = d.results.clone();
                                     d.rview.show_structural_post_contents(ui, &results_arc);
                                 }
                                 ribbon::LifeSubView::Reliability => {
-                                    reliability_window::show_contents(ui, &d.project, Some(reliability_window::RelTab::Reliability));
+                                    if reliability_window::show_contents(ui, d.id, &d.project, Some(reliability_window::RelTab::Reliability)) {
+                                        ribbon_actions.push(ribbon::RibbonAction::SetLifeSub(ribbon::LifeSubView::UqSetup));
+                                    }
                                 }
                                 ribbon::LifeSubView::UqSetup => {
                                     let opt_running = d.opt_rx.is_some();
                                     let mc_running = d.mc_rx.is_some();
                                     let mc_prog = d.mc_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
-                                    let changed = props::mc_setup_ui(
+                                    let results_arc = d.results.clone();
+                                    let act = props::mc_setup_ui(
                                         ui,
+                                        d.id,
                                         &mut d.project,
+                                        &results_arc,
                                         opt_running,
                                         mc_running,
                                         mc_prog,
                                     );
-                                    if changed {
+                                    if act.changed {
                                         d.touch();
+                                    }
+                                    if act.open_cases {
+                                        ribbon_actions.push(ribbon::RibbonAction::SwitchWorkspace(
+                                            ribbon::Workspace::CaseSetup,
+                                        ));
+                                    }
+                                    if act.run_mc {
+                                        ribbon_actions.push(ribbon::RibbonAction::RunMonteCarlo);
                                     }
                                 }
                             }
@@ -5344,9 +5627,59 @@ impl eframe::App for OmpApp {
                         .show(ui, |ui| match d.rom_sub {
                             ribbon::RomSubView::Explorer => {
                                 rom_explorer::show_embedded_contents(ui);
+                                if let Some(nav) = rom_explorer::take_nav_action() {
+                                    match nav {
+                                        rom_explorer::RomNavAction::None => {}
+                                        rom_explorer::RomNavAction::OpenPinoBcLab => {
+                                            ribbon_actions.push(ribbon::RibbonAction::OpenPinoBcLab);
+                                        }
+                                        rom_explorer::RomNavAction::GoToInverseField => {
+                                            ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                                ribbon::InverseSubView::Field,
+                                            ));
+                                        }
+                                        rom_explorer::RomNavAction::GoToInverseSetup => {
+                                            ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                                ribbon::InverseSubView::Setup,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            ribbon::RomSubView::Pino => {
+                                let results_arc = d.results.clone();
+                                let inv_res = d.inverse_result.clone();
+                                match pino_view::show_contents(
+                                    ui,
+                                    d.id,
+                                    &mut d.project,
+                                    &results_arc,
+                                    inv_res.as_deref(),
+                                ) {
+                                    pino_view::PinoUiAction::None => {}
+                                    pino_view::PinoUiAction::OpenInExplorer => {
+                                        d.rom_sub = ribbon::RomSubView::Explorer;
+                                    }
+                                    pino_view::PinoUiAction::GoToInverseField => {
+                                        ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                            ribbon::InverseSubView::Field,
+                                        ));
+                                    }
+                                    pino_view::PinoUiAction::GoToInverseSetup => {
+                                        ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                            ribbon::InverseSubView::Setup,
+                                        ));
+                                    }
+                                    pino_view::PinoUiAction::ProjectModified => {
+                                        d.touch();
+                                        d.commit();
+                                    }
+                                }
                             }
                             ribbon::RomSubView::Surrogates => {
-                                reliability_window::show_contents(ui, &d.project, Some(reliability_window::RelTab::Mop));
+                                if reliability_window::show_contents(ui, d.id, &d.project, Some(reliability_window::RelTab::Mop)) {
+                                    ribbon_actions.push(ribbon::RibbonAction::SetOptSub(ribbon::OptSubView::McSetup));
+                                }
                             }
                             ribbon::RomSubView::Training => {
                                 let dark = ui.visuals().dark_mode;
@@ -5385,15 +5718,113 @@ impl eframe::App for OmpApp {
                                 let opt_running = d.opt_rx.is_some();
                                 let mc_running = d.mc_rx.is_some();
                                 let opt_prog = d.opt_progress.as_ref().map(|(a, b, s)| (*a, *b, s.as_str()));
-                                let changed = props::opt_setup_ui(
+                                let results_arc = d.results.clone();
+                                let act = props::opt_setup_ui(
                                     ui,
+                                    d.id,
                                     &mut d.project,
+                                    &results_arc,
                                     opt_running,
                                     mc_running,
                                     opt_prog,
                                 );
-                                if changed {
+                                if act.changed {
                                     d.touch();
+                                }
+                                if act.open_cases {
+                                    ribbon_actions.push(ribbon::RibbonAction::SwitchWorkspace(
+                                        ribbon::Workspace::CaseSetup,
+                                    ));
+                                }
+                                if act.run_opt {
+                                    ribbon_actions.push(ribbon::RibbonAction::RunOptimization);
+                                }
+                                if act.run_doe {
+                                    ribbon_actions.push(ribbon::RibbonAction::RunDoe);
+                                }
+                            }
+                        });
+                }
+                ribbon::Workspace::Inverse => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)).inner_margin(egui::Margin::same(14)))
+                        .show(ui, |ui| {
+                            let inv_ui_act = match d.inverse_sub {
+                                ribbon::InverseSubView::Setup => {
+                                    let inv_running = d.inverse_rx.is_some();
+                                    let inv_prog = d
+                                        .inverse_progress
+                                        .as_ref()
+                                        .map(|(a, b, loss, s)| (*a, *b, *loss, s.as_str()));
+                                    let inv_err = d.inverse_error.clone();
+                                    let inv_res = d.inverse_result.clone();
+                                    let results_arc = d.results.clone();
+                                    let mut start_inv = false;
+                                    let (edited, act) = inverse_view::show_setup(
+                                        ui,
+                                        d.id,
+                                        &mut d.project,
+                                        &results_arc,
+                                        inv_res.as_deref(),
+                                        inv_running,
+                                        inv_prog,
+                                        inv_err.as_deref(),
+                                        || start_inv = true,
+                                    );
+                                    if edited {
+                                        d.touch();
+                                    }
+                                    if start_inv {
+                                        ribbon_actions.push(ribbon::RibbonAction::RunInverse);
+                                    }
+                                    act
+                                }
+                                ribbon::InverseSubView::Results => {
+                                    let inv_res = d.inverse_result.clone();
+                                    let (applied, act) =
+                                        inverse_view::show_results(ui, d.id, &mut d.project, inv_res.as_deref());
+                                    if applied {
+                                        d.touch();
+                                        d.commit();
+                                    }
+                                    act
+                                }
+                                ribbon::InverseSubView::Field => {
+                                    let inv_res = d.inverse_result.clone();
+                                    inverse_view::show_field(
+                                        ui,
+                                        d.id,
+                                        &d.project.name,
+                                        inv_res.as_deref(),
+                                        d.project.inverse.as_ref(),
+                                    )
+                                }
+                            };
+                            match inv_ui_act {
+                                inverse_view::InverseUiAction::None => {}
+                                inverse_view::InverseUiAction::GoSetup => {
+                                    ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                        ribbon::InverseSubView::Setup,
+                                    ));
+                                }
+                                inverse_view::InverseUiAction::GoResults => {
+                                    ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                        ribbon::InverseSubView::Results,
+                                    ));
+                                }
+                                inverse_view::InverseUiAction::GoField => {
+                                    ribbon_actions.push(ribbon::RibbonAction::SetInverseSub(
+                                        ribbon::InverseSubView::Field,
+                                    ));
+                                }
+                                inverse_view::InverseUiAction::ExploreInRom => {
+                                    ribbon_actions.push(ribbon::RibbonAction::ExploreInverseInRom);
+                                }
+                                inverse_view::InverseUiAction::ExploreInPino => {
+                                    ribbon_actions.push(ribbon::RibbonAction::ExploreInverseInPino);
+                                }
+                                inverse_view::InverseUiAction::StopSolve => {
+                                    d.inverse_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
                         });
@@ -5403,12 +5834,13 @@ impl eframe::App for OmpApp {
                         .frame(egui::Frame::new().fill(theme::page_fill(ui.visuals().dark_mode)).inner_margin(egui::Margin::same(14)))
                         .show(ui, |ui| match d.int_sub {
                             ribbon::IntegrateSubView::Calibrate => {
-                                if cal_window::show_contents(ui, &mut d.project) {
+                                let results_arc = d.results.clone();
+                                if cal_window::show_contents(ui, d.id, &mut d.project, &results_arc) {
                                     d.touch();
                                 }
                             }
                             ribbon::IntegrateSubView::Code => {
-                                if code_editor::show_contents(ui, &mut d.project) {
+                                if code_editor::show_contents(ui, d.id, &mut d.project) {
                                     d.touch();
                                 }
                             }
@@ -5459,16 +5891,30 @@ impl eframe::App for OmpApp {
                             }
                         });
                 }
-                ribbon::Workspace::Live => match d.rt.show(ui, modal_open) {
-                    realtime_view::RtUiAction::None => {}
-                    realtime_view::RtUiAction::LaunchRequested => rt_launch = true,
-                    realtime_view::RtUiAction::StopRequested { save } => d.stop_realtime(save),
-                    realtime_view::RtUiAction::SaveResults => d.save_realtime_results(),
-                },
+                ribbon::Workspace::Live => {
+                    let is_static = d.project.study.kind == omp::model::StudyKind::Static;
+                    let model_empty = d.project.components.is_empty();
+                    match d.rt.show(ui, modal_open, is_static, model_empty) {
+                        realtime_view::RtUiAction::None => {}
+                        realtime_view::RtUiAction::LaunchRequested => rt_launch = true,
+                        realtime_view::RtUiAction::StopRequested { save } => d.stop_realtime(save),
+                        realtime_view::RtUiAction::SaveResults => d.save_realtime_results(),
+                        realtime_view::RtUiAction::SwitchToTransient => {
+                            d.project.study.kind = omp::model::StudyKind::Transient;
+                            d.touch();
+                        }
+                        realtime_view::RtUiAction::BackToModel => {
+                            d.set_workspace(ribbon::Workspace::Model);
+                        }
+                    }
+                }
             }
-            d.track_history(&ctx);
             if rt_launch {
                 self.realtime_clicked(&ctx);
+            }
+            if open_examples_home {
+                self.home = true;
+                self.home_tab = home::HomeTab::Examples;
             }
         }
         if !ribbon_actions.is_empty() {
@@ -5483,8 +5929,9 @@ impl eframe::App for OmpApp {
                     self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()),
                 );
                 let mut changed = false;
+                let doc_id = self.docs[self.active].id;
                 let act = detach::modal_sheet(&ctx, "sheet_materials", "Materials", [1000.0, 680.0], |ui| {
-                    changed = materials_editor::show_contents(ui, &mut self.docs[self.active].project);
+                    changed = materials_editor::show_contents(ui, doc_id, &mut self.docs[self.active].project);
                 });
                 if changed {
                     self.docs[self.active].touch();
@@ -5498,8 +5945,9 @@ impl eframe::App for OmpApp {
             }
             ribbon::ActiveSheet::Tables => {
                 let mut changed = false;
+                let doc_id = self.docs[self.active].id;
                 let act = detach::modal_sheet(&ctx, "sheet_tables", "Tables", [940.0, 640.0], |ui| {
-                    changed = tables_window::show_contents(ui, &mut self.docs[self.active].project);
+                    changed = tables_window::show_contents(ui, doc_id, &mut self.docs[self.active].project);
                 });
                 if changed {
                     self.docs[self.active].touch();
@@ -5513,8 +5961,9 @@ impl eframe::App for OmpApp {
             }
             ribbon::ActiveSheet::Code => {
                 let mut changed = false;
+                let doc_id = self.docs[self.active].id;
                 let act = detach::modal_sheet(&ctx, "sheet_code", "PLC and code", [980.0, 660.0], |ui| {
-                    changed = code_editor::show_contents(ui, &mut self.docs[self.active].project);
+                    changed = code_editor::show_contents(ui, doc_id, &mut self.docs[self.active].project);
                 });
                 if changed {
                     self.docs[self.active].touch();
@@ -5522,6 +5971,37 @@ impl eframe::App for OmpApp {
                 if act.popped_out {
                     self.sheet = ribbon::ActiveSheet::None;
                     code_editor::set_open(&ctx, true);
+                } else if act.closed {
+                    self.sheet = ribbon::ActiveSheet::None;
+                }
+            }
+            ribbon::ActiveSheet::PcbReview => {
+                let mut changed = false;
+                let mut created_thermal = false;
+                let doc_id = self.docs[self.active].id;
+                let act = detach::modal_sheet(
+                    &ctx,
+                    "sheet_pcb_review",
+                    "PCB Review (KiCad / IPC-2581)",
+                    [1040.0, 720.0],
+                    |ui| {
+                        let (ch, created) = pcb_view::show_contents(ui, doc_id, &mut self.docs[self.active].project);
+                        changed = ch;
+                        created_thermal = created;
+                    },
+                );
+                if created_thermal {
+                    let d = &mut self.docs[self.active];
+                    omp::layout_flow::route(&mut d.project);
+                    omp::layout_flow::simplify(&mut d.project);
+                    d.canvas.fit_request = true;
+                    d.commit();
+                } else if changed {
+                    self.docs[self.active].touch();
+                }
+                if act.popped_out {
+                    self.sheet = ribbon::ActiveSheet::None;
+                    pcb_view::set_open(&ctx, true);
                 } else if act.closed {
                     self.sheet = ribbon::ActiveSheet::None;
                 }
@@ -5587,15 +6067,40 @@ impl eframe::App for OmpApp {
                 &ctx,
                 self.docs[self.active].path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()),
             );
-            let (mat_changed, tbl_changed, code_changed) = {
+            let (mat_changed, tbl_changed, code_changed, pcb_res) = {
+                let doc_id = self.docs[self.active].id;
+                let sheet = self.sheet;
                 let project = &mut self.docs[self.active].project;
                 (
-                    materials_editor::show(&ctx, project),
-                    tables_window::show(&ctx, project),
-                    code_editor::show(&ctx, project),
+                    if sheet == ribbon::ActiveSheet::Materials {
+                        false
+                    } else {
+                        materials_editor::show(&ctx, doc_id, project)
+                    },
+                    if sheet == ribbon::ActiveSheet::Tables {
+                        false
+                    } else {
+                        tables_window::show(&ctx, doc_id, project)
+                    },
+                    if sheet == ribbon::ActiveSheet::Code {
+                        false
+                    } else {
+                        code_editor::show(&ctx, doc_id, project)
+                    },
+                    if sheet == ribbon::ActiveSheet::PcbReview {
+                        (false, false)
+                    } else {
+                        pcb_view::show(&ctx, doc_id, project)
+                    },
                 )
             };
-            if mat_changed || tbl_changed || code_changed {
+            if pcb_res.1 {
+                let d = &mut self.docs[self.active];
+                omp::layout_flow::route(&mut d.project);
+                omp::layout_flow::simplify(&mut d.project);
+                d.canvas.fit_request = true;
+                d.commit();
+            } else if mat_changed || tbl_changed || code_changed || pcb_res.0 {
                 self.docs[self.active].touch();
             }
             {
@@ -5614,14 +6119,119 @@ impl eframe::App for OmpApp {
                 self.finish_export(&ctx, req);
             }
             self.script_recorder_window(&ctx);
+            self.docs[self.active].track_history(&ctx);
+            if let Some(exp_act) = rom_explorer::take_action() {
+                let d = &mut self.docs[self.active];
+                let (var_names, params, add_as_case) = match exp_act {
+                    rom_explorer::ExplorerAction::ApplyCursorToModel { var_names, params } => {
+                        (var_names, params, false)
+                    }
+                    rom_explorer::ExplorerAction::AddCursorAsCase { var_names, params } => {
+                        (var_names, params, true)
+                    }
+                };
+                if !var_names.is_empty() && var_names.len() == params.len() {
+                    d.commit();
+                    if d.project.cases.cases.is_empty() {
+                        d.project.cases.add_case();
+                    }
+                    let ci = if add_as_case {
+                        d.project.cases.add_case();
+                        d.project.cases.cases.len() - 1
+                    } else {
+                        0
+                    };
+                    let ncase = d.project.cases.cases.len();
+                    for (name, val) in var_names.into_iter().zip(params.into_iter()) {
+                        if let Some(p) = d.project.cases.params.iter_mut().find(|p| p.name == name) {
+                            p.values.resize(ncase, p.values.last().copied().unwrap_or(0.0));
+                            p.values[ci] = val;
+                        } else {
+                            d.project.cases.add_param(&name, val);
+                        }
+                    }
+                    d.touch();
+                    d.commit();
+                    d.messages.push((
+                        false,
+                        if add_as_case {
+                            format!("Added ROM cursor design as Case {}", ci + 1)
+                        } else {
+                            "Applied ROM cursor design to Case 1".to_string()
+                        },
+                    ));
+                }
+            }
+            if let Some(nav) = rom_explorer::take_nav_action() {
+                let act = match nav {
+                    rom_explorer::RomNavAction::None => None,
+                    rom_explorer::RomNavAction::OpenPinoBcLab => Some(ribbon::RibbonAction::OpenPinoBcLab),
+                    rom_explorer::RomNavAction::GoToInverseField => {
+                        Some(ribbon::RibbonAction::SetInverseSub(ribbon::InverseSubView::Field))
+                    }
+                    rom_explorer::RomNavAction::GoToInverseSetup => {
+                        Some(ribbon::RibbonAction::SetInverseSub(ribbon::InverseSubView::Setup))
+                    }
+                };
+                if let Some(a) = act {
+                    self.dispatch_ribbon_actions(&ctx, vec![a]);
+                }
+            }
         }
         match self.docs.get(self.active).filter(|_| !self.home) {
-            Some(d) => rom_explorer::set_active(Some((d.id, d.project.name.clone())), d.opt_result.clone()),
-            None => rom_explorer::set_active(None, None),
+            Some(d) => {
+                rom_explorer::set_active(Some((d.id, d.project.name.clone())), d.opt_result.clone());
+                let inv_count = d
+                    .inverse_result
+                    .as_ref()
+                    .map(|r| r.estimates.len().wrapping_add(r.field_values.len()))
+                    .unwrap_or(0);
+                let inv_wall_bits = d.inverse_result.as_ref().map(|r| r.wall_time.to_bits()).unwrap_or(0);
+                let inv_key = (d.id, d.geom_rev, inv_count, inv_wall_bits);
+                if self.inv_pg_cache_key != Some(inv_key) {
+                    self.inv_pg_cache_key = Some(inv_key);
+                    let has_inv = d.inverse_result.is_some()
+                        || d.project.inverse.as_ref().is_some_and(|s| !s.sensors.is_empty() || !s.unknowns.is_empty());
+                    let pg = if has_inv {
+                        Some(omp::opt::inverse::build_interactive_playground(
+                            &d.project,
+                            d.project.inverse.as_ref(),
+                            d.inverse_result.as_deref(),
+                        ))
+                    } else {
+                        None
+                    };
+                    rom_explorer::set_active_inverse(has_inv, pg);
+                }
+            }
+            None => {
+                rom_explorer::set_active(None, None);
+                if self.inv_pg_cache_key.take().is_some() {
+                    rom_explorer::set_active_inverse(false, None);
+                }
+            }
         }
         let open_ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
         rom_explorer::retain_models(&open_ids);
+        pino_view::retain_models(&open_ids);
         rom_explorer::show(&ctx);
+        if !self.home
+            && let Some(nav) = rom_explorer::take_nav_action()
+        {
+            let mapped = match nav {
+                rom_explorer::RomNavAction::None => None,
+                rom_explorer::RomNavAction::OpenPinoBcLab => Some(ribbon::RibbonAction::OpenPinoBcLab),
+                rom_explorer::RomNavAction::GoToInverseField => {
+                    Some(ribbon::RibbonAction::SetInverseSub(ribbon::InverseSubView::Field))
+                }
+                rom_explorer::RomNavAction::GoToInverseSetup => {
+                    Some(ribbon::RibbonAction::SetInverseSub(ribbon::InverseSubView::Setup))
+                }
+            };
+            if let Some(act) = mapped {
+                self.dispatch_ribbon_actions(&ctx, vec![act]);
+            }
+        }
         self.prefs_window(&ctx);
         self.manual_window(&ctx);
         let active_doc = if self.home {
@@ -6356,6 +6966,7 @@ fn design_action(d: &mut Doc, results: &[run::CaseResult], action: opt_view::Des
             if mutated_project {
                 d.touch();
             }
+            d.rview.opt_view.topopt.set_action_status(err, msg.clone());
             d.messages.push((err, msg));
         }
     }

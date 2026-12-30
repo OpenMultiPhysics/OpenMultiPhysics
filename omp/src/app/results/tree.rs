@@ -39,6 +39,7 @@ impl ResultsView {
                 | RTab::Cfd
                 | RTab::Nozzle
                 | RTab::PdeField
+                | RTab::Rf
                 | RTab::Magnetics
                 | RTab::Circuit
                 | RTab::Timing
@@ -119,6 +120,10 @@ impl ResultsView {
             RTab::PdeField => {
                 let c = self.anim_case.min(results.len() - 1);
                 egui::ScrollArea::vertical().id_salt("pde_tree").show(ui, |ui| self.pde_mut().tree(ui, &results[c]));
+            }
+            RTab::Rf => {
+                let c = self.anim_case.min(results.len() - 1);
+                self.rf_mut().tree(ui, c, &results[c]);
             }
             RTab::Magnetics => {
                 let c = self.anim_case.min(results.len() - 1);
@@ -227,13 +232,47 @@ impl ResultsView {
             };
 
         egui::ScrollArea::vertical().id_salt("struct_post_win_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            if results.is_empty() {
+                if viewkit::empty_state_cta(
+                    ui,
+                    ui::CHART,
+                    "No simulation results yet",
+                    "Run a structural or multiphysics study to inspect ASME stress linearization, load combinations, and MAC correlation. Manual stress input remains available below.",
+                    Some("Run study"),
+                ) {
+                    viewkit::request_run(ui.ctx());
+                }
+                ui.add_space(6.0);
+            }
+
+            let scl_case_id = egui::Id::unique("struct_post_scl_case_ix");
+            let mut active_case: usize = ui
+                .data(|d| d.get_temp::<usize>(scl_case_id))
+                .unwrap_or(anim_case)
+                .min(results.len().saturating_sub(1));
+            let sm_id = egui::Id::unique("struct_post_scl_sm_mpa");
+            let mut sm_mpa: f64 = ui.data(|d| d.get_temp::<f64>(sm_id)).unwrap_or(0.0);
+
             // 1. ASME Sec. VIII Div. 2 Stress Linearization
             egui::CollapsingHeader::new(RichText::new("ASME Sec. VIII Div. 2 stress linearization").strong())
                 .id_salt("g1_asme_scl")
                 .default_open(true)
                 .show(ui, |ui| {
+                    if results.len() > 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Case");
+                            egui::ComboBox::from_id_salt("g1_scl_case")
+                                .selected_text(&results[active_case].case_name)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for (ci, r) in results.iter().enumerate() {
+                                        ui.selectable_value(&mut active_case, ci, &r.case_name);
+                                    }
+                                });
+                        });
+                    }
                     let case_peak_mpa = results
-                        .get(anim_case.min(results.len().saturating_sub(1)))
+                        .get(active_case)
                         .and_then(|r| r.frame_count().checked_sub(1).and_then(|i| r.frame_at(i)))
                         .map(|f| {
                             f.stress
@@ -246,7 +285,7 @@ impl ResultsView {
                         })
                         .unwrap_or(0.0);
                     let has_3d_tensors = !results
-                        .get(anim_case.min(results.len().saturating_sub(1)))
+                        .get(active_case)
                         .is_none_or(|cr| cr.stress_tensors.is_empty());
                     if has_3d_tensors {
                         ui.horizontal_wrapped(|ui| {
@@ -255,7 +294,6 @@ impl ResultsView {
                             ui.radio_value(&mut sp.scl_manual_mode, true, "Manual stress input");
                         });
                     } else {
-                        sp.scl_manual_mode = true;
                         ui.label(
                             RichText::new("No 3D FEA stress tensors stored in this case — using manual stress input.")
                                 .small()
@@ -307,6 +345,15 @@ impl ResultsView {
                         ui.label("Samples");
                         crate::app::numfield::bounded_drag(ui, &mut sp.scl_samples, 3.0, 201.0, |dv| dv);
                         ui.end_row();
+                        ui.label(format!("Allowable S_m [{}]", str_u.shown))
+                            .on_hover_text("Optional allowable stress intensity (0 = unset); computes P_m / S_m and (P_m + P_b) / (1.5 S_m)");
+                        {
+                            let mut sm_d = str_u.v(sm_mpa);
+                            if crate::app::numfield::bounded_drag(ui, &mut sm_d, 0.0, 1e9, |dv| dv.speed(1.0)).changed() {
+                                sm_mpa = unit_inv(&str_u, sm_d).max(0.0);
+                            }
+                        }
+                        ui.end_row();
                         if use_manual {
                             ui.label(format!("σ_m / σ_b / σ_F [{}]", str_u.shown))
                                 .on_hover_text("Manual membrane, bending, and quadratic peak stress profile along the Stress Classification Line");
@@ -332,7 +379,7 @@ impl ResultsView {
                             let p0 = sp.scl_start;
                             let p1 = sp.scl_end;
                             if !use_manual
-                                && let Some(cr) = results.get(anim_case.min(results.len().saturating_sub(1)))
+                                && let Some(cr) = results.get(active_case)
                                 && let Some(snap_last) = cr.frame_at(cr.frame_count().saturating_sub(1))
                             {
                                 // Build elemental centroid -> Voigt [f64; 6] samples from r.fe_volumes & r.stress_tensors
@@ -454,6 +501,29 @@ impl ResultsView {
                                     viewkit::kpi_card(ui, "P_m + P_b", &viewkit::fmt2(str_u.v(r.membrane_plus_bending_end.von_mises * 1e-6)), &str_u.shown, None);
                                     viewkit::kpi_card(ui, "Peak F", &viewkit::fmt2(str_u.v(r.peak_end.von_mises * 1e-6)), &str_u.shown, None);
                                 });
+                                if sm_mpa > 0.0 {
+                                    let pm_ratio = (r.membrane.stress_intensity * 1e-6) / sm_mpa;
+                                    let pmpb_ratio = (r.membrane_plus_bending_end.stress_intensity * 1e-6) / (1.5 * sm_mpa);
+                                    let pm_ok = pm_ratio <= 1.0;
+                                    let pmpb_ok = pmpb_ratio <= 1.0;
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        viewkit::kpi_card(
+                                            ui,
+                                            "P_m / S_m",
+                                            &format!("{pm_ratio:.3}"),
+                                            if pm_ok { "meets criterion" } else { "exceeds 1.0" },
+                                            Some(if pm_ok { crate::app::theme::success(dark) } else { crate::app::theme::error(dark) }),
+                                        );
+                                        viewkit::kpi_card(
+                                            ui,
+                                            "(P_m + P_b) / (1.5 S_m)",
+                                            &format!("{pmpb_ratio:.3}"),
+                                            if pmpb_ok { "meets criterion" } else { "exceeds 1.0" },
+                                            Some(if pmpb_ok { crate::app::theme::success(dark) } else { crate::app::theme::error(dark) }),
+                                        );
+                                    });
+                                }
                             }
                             Err(e) => {
                                 viewkit::status_banner(ui, viewkit::Severity::Error, e);
@@ -461,6 +531,10 @@ impl ResultsView {
                         }
                     }
                 });
+            ui.data_mut(|d| {
+                d.insert_temp(scl_case_id, active_case);
+                d.insert_temp(sm_id, sm_mpa);
+            });
 
             ui.separator();
 
@@ -1060,6 +1134,14 @@ impl ResultsView {
                 Visual::Body { comp, color, name, .. } => (
                     Some(*comp),
                     if name.is_empty() { format!("Body #{comp}") } else { name.clone() },
+                    0,
+                    Some(*color),
+                    true,
+                    true,
+                ),
+                Visual::GearMesh { comp, color, name, .. } => (
+                    Some(*comp),
+                    if name.is_empty() { format!("Gear #{comp}") } else { name.clone() },
                     0,
                     Some(*color),
                     true,

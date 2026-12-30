@@ -29,8 +29,8 @@ fn open_id() -> egui::Id {
     egui::Id::unique("omp_code_editor_open")
 }
 
-fn state_id(project: &Project) -> egui::Id {
-    egui::Id::unique(("omp_code_editor_state", viewkit::project_shape_hash(project)))
+fn state_id(doc_id: u64) -> egui::Id {
+    egui::Id::unique(("omp_code_editor_state", doc_id))
 }
 
 fn req_id() -> egui::Id {
@@ -66,15 +66,13 @@ pub fn request_open(ctx: &egui::Context, select: Option<&str>) {
     set_open(ctx, true);
 }
 
-/// Creates a new [`ScriptAsset`] named `name` (if it does not already exist), selects it, and
-/// opens the PLC / Code editor window.
-pub fn request_new(ctx: &egui::Context, name: &str, lang: ScriptLang, source: Option<String>) {
+/// Queues selecting a script by name the next time the PLC / Code editor renders, without opening
+/// a detached native window (safe when opening the modal sheet).
+pub fn request_select(ctx: &egui::Context, name: &str) {
     ctx.data_mut(|d| {
         let r = d.get_temp_mut_or_default::<Req>(req_id());
-        r.create.push((name.to_string(), lang, source));
         r.select = Some(name.to_string());
     });
-    set_open(ctx, true);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -261,9 +259,9 @@ fn apply_requests(ctx: &egui::Context, project: &mut Project, st: &mut CodeEdito
 }
 
 /// Renders the PLC / Code editor inline (for modal sheets or embedded containers) and processes
-/// any queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` was mutated.
-pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
-    let sid = state_id(project);
+/// any queued [`request_open`] calls. Returns `true` when `project` was mutated.
+pub fn show_contents(ui: &mut egui::Ui, doc_id: u64, project: &mut Project) -> bool {
+    let sid = state_id(doc_id);
     let mut st = ui.ctx().data_mut(|d| d.remove_temp::<CodeEditorUi>(sid)).unwrap_or_default();
     let mut changed = apply_requests(ui.ctx(), project, &mut st);
     changed |= window_body(ui, &mut st, project);
@@ -272,8 +270,8 @@ pub fn show_contents(ui: &mut egui::Ui, project: &mut Project) -> bool {
 }
 
 /// Draws the PLC / Code editor window (native detached window where supported) and processes any
-/// queued [`request_open`] / [`request_new`] calls. Returns `true` when `project` was mutated.
-pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
+/// queued [`request_open`] calls. Returns `true` when `project` was mutated.
+pub fn show(ctx: &egui::Context, doc_id: u64, project: &mut Project) -> bool {
     let mut open = is_open(ctx);
     if !open {
         return false;
@@ -286,7 +284,7 @@ pub fn show(ctx: &egui::Context, project: &mut Project) -> bool {
         [980.0, 660.0],
         &mut open,
         |ui| {
-            changed |= show_contents(ui, project);
+            changed |= show_contents(ui, doc_id, project);
         },
     );
     if open != is_open(ctx) {
@@ -885,6 +883,61 @@ fn asset_editor_panel(ui: &mut egui::Ui, st: &mut CodeEditorUi, project: &mut Pr
             .changed();
         if used_by.is_empty() {
             ui.label(RichText::new("Used by: (none)").small().weak());
+            let script_name = project.scripts[si].name.clone();
+            let script_lang = project.scripts[si].lang;
+            let mut link_target: Option<(u32, String, String)> = None;
+            let btn = ui
+                .small_button("Link to component…")
+                .on_hover_text("Link this script to a compatible parameter on a component in the model");
+            egui::Popup::menu(&btn).show(|ui| {
+                let mut matching: Vec<(u32, String, &'static str, ScriptLang)> = Vec::new();
+                let mut others: Vec<(u32, String, &'static str, ScriptLang)> = Vec::new();
+                for c in &project.components {
+                    let Some(def) = omp::library::def(&c.kind) else { continue };
+                    for p in &def.params {
+                        if let Some(fl) = script_field_lang(&c.kind, p.key, Some(c)) {
+                            let entry = (c.id, c.name.clone(), p.key, fl);
+                            if fl == script_lang {
+                                matching.push(entry);
+                            } else {
+                                others.push(entry);
+                            }
+                        }
+                    }
+                }
+                matching.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.2.cmp(b.2)));
+                others.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.2.cmp(b.2)));
+                if matching.is_empty() && others.is_empty() {
+                    ui.label(RichText::new("No components with script parameters in this model").small().weak());
+                } else {
+                    for (cid, cname, pkey, fl) in matching {
+                        let lbl = format!("{cname}.{pkey}  [{}]", fl.short());
+                        if ui.button(lbl).clicked() {
+                            link_target = Some((cid, cname, pkey.to_string()));
+                            ui.close();
+                        }
+                    }
+                    if !others.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("Other languages").small().weak());
+                        for (cid, cname, pkey, fl) in others {
+                            let lbl = format!("{cname}.{pkey}  [{}]", fl.short());
+                            if ui.button(lbl).clicked() {
+                                link_target = Some((cid, cname, pkey.to_string()));
+                                ui.close();
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some((cid, cname, pkey)) = link_target
+                && let Some(c) = project.comp_mut(cid)
+            {
+                c.params.insert(pkey.clone(), Value::Text(make_script_ref(&script_name)));
+                st.usage_cache = None;
+                st.set_ok(format!("Linked '{script_name}' to {cname}.{pkey}"));
+                changed = true;
+            }
         } else {
             let summary = if used_by.len() <= 3 {
                 used_by.join(", ")
@@ -1118,7 +1171,7 @@ fn code_editor_widget<T: egui::TextBuffer>(
 pub fn script_field(
     ui: &mut egui::Ui,
     id: &str,
-    project: &Project,
+    project: &mut Project,
     comp_kind: &str,
     comp: &Component,
     key: &str,
@@ -1135,7 +1188,10 @@ pub fn script_field(
         _ => String::new(),
     };
     let linked: Option<String> = script_ref(&raw_text).map(str::to_string);
-    let linked_asset = linked.as_deref().and_then(|n| find_script(&project.scripts, n));
+    let linked_meta: Option<(String, String, String)> = linked
+        .as_deref()
+        .and_then(|n| find_script(&project.scripts, n))
+        .map(|a| (a.name.clone(), a.lang.short().to_string(), a.source.clone()));
     let inline_non_empty = linked.is_none() && !raw_text.trim().is_empty();
 
     let mut changed = false;
@@ -1144,8 +1200,8 @@ pub fn script_field(
 
     ui.vertical(|ui| {
         ui.horizontal_wrapped(|ui| {
-            let shown = match (&linked, linked_asset) {
-                (_, Some(asset)) => format!("{}  [{}]", asset.name, asset.lang.short()),
+            let shown = match (&linked, &linked_meta) {
+                (_, Some((name, short, _))) => format!("{name}  [{short}]"),
                 (Some(ref_name), None) => format!("{ref_name} (missing)"),
                 (None, None) => "(inline text)".to_string(),
             };
@@ -1157,7 +1213,7 @@ pub fn script_field(
                     .clicked()
                     && linked.is_some()
                 {
-                    let copied = linked_asset.map(|a| a.source.clone()).unwrap_or_default();
+                    let copied = linked_meta.as_ref().map(|(_, _, src)| src.clone()).unwrap_or_default();
                     *val = Value::Text(copied);
                     changed = true;
                 }
@@ -1214,7 +1270,7 @@ pub fn script_field(
                 }
             });
 
-            if linked_asset.is_some() {
+            if linked_meta.is_some() {
                 if ui.small_button("Edit…").on_hover_text("Open this script in the PLC / Code editor").clicked() {
                     open_editor = Some(linked.clone());
                 }
@@ -1226,7 +1282,9 @@ pub fn script_field(
         if let Some(init_src) = create_new {
             let base = format!("{}_{key}", comp.name);
             let name = unique_script_name(&project.scripts, &base);
-            request_new(ui.ctx(), &name, lang, init_src);
+            let body = init_src.unwrap_or_else(|| lang.default_source().to_string());
+            project.scripts.push(ScriptAsset::new(name.clone(), lang, body));
+            request_open(ui.ctx(), Some(&name));
             *val = Value::Text(make_script_ref(&name));
             changed = true;
             return;

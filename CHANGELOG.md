@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-30
+
+### Added
+* **Full-wave RF electromagnetics (`omp-core/src/rf/`, `omp/tests/rf/`, `omp/tests/cross_solver/rf_benchmarks.rs`):** FDTD with CPML, DGTD, 2D/3D FEM, Floquet periodic boundaries, MoM/BEM/PO far-field and RCS, transmission lines, Touchstone/vector-fitting networks, RF-thermal multiphysics, 6 new RF examples, and an interactive RF viewer (`rf_view.rs`).
+* **PINO neural operator & inverse problems (`omp-core/src/rom/pino.rs`, `omp-core/src/opt/inverse.rs`, `omp/src/mcp/inverse.rs`):** Pure-Rust Physics-Informed Neural Operator (`PinoModel`) with zero-shot super-resolution and test-time optimization, inverse boundary/initial-condition estimation from sensor observations with credible intervals and identifiability diagnostics, 5 new MCP/CLI/`pyomp` operations (`168` MCP tools total), dedicated PINO and Inverse GUI viewers, and 3 new examples (`pino_heat_conduction_operator`, `inverse_heat_wall_flux`, `inverse_thermal_initial_cond`), plus `electric_ion_thruster_3d`.
+* **3D involute gears & compliant TVMS coupling (`omp-core/src/gears/mesh3d.rs`, `omp/bridge/omp_links.cpp`):** 3D involute gear geometry, compliant time-varying mesh stiffness (TVMS) / backlash / transmission error in the Chrono bridge, configurable triangle-mesh collision swept-sphere radius, and `internal_gear_contact` demo.
+* **PCB & GUI viewers (`omp-core/src/pcb/`, `omp/src/app/`):** IPC-2581 Rev B/C import and PCB cavity optimization, dedicated PCB and waterfall viewers, shared viewer layout/availability helpers, and color-coded 3D orientation gizmo stems in embedded SolidCraft (`b528abe38f`).
+* **Reference-manifest anti-tampering suite (`omp/tests/meta/`):** Automated ratchet and integrity checks for scorecard formulas, expected values, and cross-solver datasets.
+
+### Fixed
+* **macOS 11+ `pyomp` wheel platform tag (`scripts/repair_pyomp_wheel.py`):** Normalize minor version to `0` (`macosx_<major>_0_<arch>`) for macOS 11+ so `pip` accepts repaired wheels regardless of bundled dylib minor `minos` versions.
+* **CI builds (`.github/workflows/build.yml`):** Switch Linux oneMKL from Intel's broken APT mirror to `conda-forge` `mkl-devel=2026.*` via micromamba, and disable `RUSTC_WRAPPER=sccache` on Windows to avoid the 32 KB `CreateProcess` command-line limit while keeping `sccache` for C/C++ bridge builds and Linux/macOS Rust builds.
+
 ## [0.7.3] - 2026-12-28
 
 ### Added

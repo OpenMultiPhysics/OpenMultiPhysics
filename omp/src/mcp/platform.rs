@@ -1,5 +1,5 @@
 //! Platform tools: spec-to-verified-model synthesis (`validate_spec`, `synthesize_from_spec`), reduced-order models
-//! (`train_rom`, `predict_rom`, `train_field_rom`, `save_rom`, `export_rom`), evidence packs (`attest_model`, formerly `certify_model`), packages (`pkg_search`, `pkg_install`) and
+//! (`train_rom`, `predict_rom`, `train_field_rom`, `train_pino`, `predict_pino`, `save_rom`, `export_rom`), evidence packs (`attest_model`, formerly `certify_model`), packages (`pkg_search`, `pkg_install`) and
 //! remote workers (`run_on_workers`).
 //!
 //! `synthesize_from_spec` runs the deterministic part of the pipeline with the existing tools (set_study,
@@ -30,6 +30,10 @@ pub trait RomHandle: Send + Sync {
     }
     /// the reduced dynamical system behind the handle (OpInf / DMD)
     fn system(&self) -> Option<&crate::rom::ReducedSystem> {
+        None
+    }
+    /// the physics-informed neural operator ROM behind the handle
+    fn pino(&self) -> Option<&crate::rom::PinoModel> {
         None
     }
 }
@@ -104,6 +108,25 @@ mod ext {
             crate::rom::FieldRom::bounds(self)
         }
         fn field(&self) -> Option<&crate::rom::FieldRom> {
+            Some(self)
+        }
+    }
+
+    impl RomHandle for crate::rom::PinoModel {
+        fn predict(&self, x: &[f64]) -> (Vec<f64>, Option<Vec<f64>>) {
+            if self.param_names().is_empty() && x.len() == self.grid().len() * self.config().in_channels {
+                (crate::rom::PinoModel::predict(self, x), None)
+            } else {
+                crate::rom::PinoModel::predict_from_params(self, x)
+            }
+        }
+        fn param_names(&self) -> &[String] {
+            crate::rom::PinoModel::param_names(self)
+        }
+        fn bounds(&self) -> &[(f64, f64)] {
+            crate::rom::PinoModel::bounds(self)
+        }
+        fn pino(&self) -> Option<&crate::rom::PinoModel> {
             Some(self)
         }
     }
@@ -243,11 +266,90 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             train_field_rom,
         ),
         ToolEntry::direct_access(
+            "train_pino",
+            Runs,
+            "Train a Physics-Informed Neural Operator (PINO / FNO, Li et al. 2021) 1D or 2D field ROM and store it under 'name' for predict_pino, predict_rom, save_rom (.omprom), and export_rom (format='c99'). Two modes: (a) from the open model's case-parametric run_study results ('source': pde_field | node_field | part_temperature | stress | channels, plus grid dimensions 'nx', optional 'ny', and optional PDE residual 'pde'), or (b) standalone operator learning from explicit 'inputs' grid arrays (and optional 'targets', coarse 'target_nx'/'target_ny', 'ic_values', 'bc_constraints', and 'pde' for coarse-data + fine-PDE or PDE-only training). Predictions are surrogate approximations, not high-fidelity simulation results.",
+            crate::mcp_tool_args! {
+                req name: string => "name to store the PINO ROM under",
+                source: enum ["pde_field", "node_field", "part_temperature", "stress", "channels"] => "result field source when training from open model run_study snapshots (default pde_field when 'inputs' is omitted)",
+                comp: string => "pde_field_2d component name (source='pde_field'; default: first component with a field)",
+                part: integer => "part index (source='part_temperature' or 'stress'; default 0)",
+                channels: array(string) => "result channels 'Component | channel' forming the field vector (source='channels')",
+                last_only: boolean => "snapshot collection: keep only the last frame per case (default false)",
+                every: integer => "snapshot collection: keep every n-th frame (default 1)",
+                t_min: number => "snapshot collection: keep frames with t >= t_min [s]",
+                t_max: number => "snapshot collection: keep frames with t <= t_max [s]",
+                time_as_param: boolean => "snapshot collection: append frame time [s] as the last scalar parameter 't' (default false)",
+                inputs: array(array(number)) => "explicit training input grid fields (point-major [idx * in_channels + c] per sample); switches to standalone operator training",
+                targets: array => "optional explicit target fields per sample (array of number arrays or null for PDE-only samples)",
+                target_nx: integer => "optional coarse target grid axis-0 size for multi-resolution coarse-data + fine-PDE training (>= 2)",
+                target_ny: integer => "optional coarse target grid axis-1 size for 2D multi-resolution training (>= 2)",
+                ic_values: array => "optional per-sample initial-condition arrays along axis 0 at t=0 (for 2D space-time PDEs)",
+                bc_constraints: array => "optional pointwise BC constraints: [{idx, channel?, value, is_neumann?, axis?, sign?}] shared by all samples, or one list per sample",
+                in_channels: integer => "number of input field channels (standalone mode; default: inferred from inputs[0].len() / grid_pts)",
+                out_channels: integer => "number of output field channels (standalone mode; default: inferred from targets or 1)",
+                field_name: string => "field label for standalone PINO metadata (default 'u')",
+                field_unit: string => "SI unit text for standalone PINO metadata (default '')",
+                nx: integer => "grid points along axis 0 (>= 2; default: inferred from snapshot DOF or inputs[0] length in 1D)",
+                ny: integer => "optional grid points along axis 1 (>= 2; setting ny selects a 2D grid)",
+                domain_x: array(number) => "physical axis-0 interval [x0, x1] [m] (default [0, 1])",
+                domain_y: array(number) => "physical axis-1 interval [y0, y1] [m or s] for 2D grids (default [0, 1])",
+                periodic_x: boolean => "periodic boundary along axis 0 (default false)",
+                periodic_y: boolean => "periodic boundary along axis 1 in 2D (default false)",
+                modes: integer => "Fourier modes retained per axis (sets modes_x and modes_y; default 8)",
+                modes_x: integer => "optional axis-0 Fourier mode count override",
+                modes_y: integer => "optional axis-1 Fourier mode count override (2D)",
+                width: integer => "hidden channel width of Fourier layers (default 16, <= 128)",
+                proj_width: integer => "projection MLP hidden width (default 2*width or 32, <= 256)",
+                layers: integer => "number of Fourier integral layers (default 3, <= 12)",
+                pad: integer => "spatial padding cells on non-periodic axes (default 4, <= 64)",
+                pad_mode: enum ["none", "zero", "reflect"] => "padding mode on non-periodic axes (default reflect)",
+                activation: enum ["gelu", "silu", "tanh"] => "smooth activation function (default gelu)",
+                append_grid: boolean => "append normalized [-1, 1] grid coordinates to lifted input (default true)",
+                pde: string => "optional PDE residual spec, e.g. 'none', 'steady_heat_1d:diffusivity=1,source=2', 'transient_heat_1d:alpha=0.1', 'burgers_1d:nu=0.01', 'wave_1d:c=1,damping=0', 'darcy_2d:forcing=1', 'poisson_2d:diffusivity=1,source=1', 'advection_diffusion_2d:vx=1,vy=0,alpha=0.05', 'navier_stokes_vorticity_2d:nu=0.01,amp=4,k=4'",
+                diff_method: enum ["spectral", "finite_diff", "hybrid"] => "differentiation stencil for PDE/Neumann residuals (default hybrid)",
+                epochs: integer => "AdamW training epochs (default 300, <= 5000)",
+                lr: number => "AdamW initial learning rate (default 5e-3)",
+                weight_decay: number => "AdamW decoupled weight decay (default 1e-5)",
+                lbfgs_iters: integer => "L-BFGS-B polish iterations after AdamW (default 50, <= 500)",
+                lambda_data: number => "data loss weight (default 1.0)",
+                lambda_pde: number => "PDE residual loss weight (default 1.0 when 'pde' is active, else 0.0)",
+                lambda_ic: number => "initial-condition loss weight (default 10.0)",
+                lambda_bc: number => "boundary-condition loss weight (default 10.0)",
+                relative_l2_data: boolean => "use relative L2 data loss instead of MSE (default true)",
+                seed: integer => "deterministic RNG seed (default 42)",
+            },
+            train_pino,
+        ),
+        ToolEntry::direct_access(
+            "predict_pino",
+            ReadOnly,
+            "Evaluate a named PINO ROM (trained with train_pino) on scalar 'params' (for snapshot-trained parametric PINOs) or an explicit point-major 'input' grid field, with optional zero-shot super-resolution ('target_nx', 'target_ny') and optional single-instance test-time optimization ('tto_steps', 'tto_lbfgs_iters', 'lambda_pde', 'ic_values', 'bc_constraints'). Returns compact JSON with field summary statistics, PDE residual RMSE before/after TTO, and the surrogate disclaimer.",
+            crate::mcp_tool_args! {
+                req name: string => "name given to train_pino",
+                params: any => "scalar case parameter values ({name: value} object or list in ROM parameter order) for snapshot-trained PINOs",
+                input: array(number) => "explicit flat point-major input grid field (length eval_grid_pts * in_channels)",
+                target_nx: integer => "optional target axis-0 grid resolution for zero-shot super-resolution (>= 2)",
+                target_ny: integer => "optional target axis-1 grid resolution for 2D zero-shot super-resolution (>= 2)",
+                tto_steps: integer => "AdamW iterations for test-time optimization (0 = disabled, <= 2000)",
+                tto_lbfgs_iters: integer => "L-BFGS-B iterations for test-time optimization (0 = disabled, <= 300)",
+                tto_lr: number => "TTO AdamW learning rate (default 2e-3)",
+                lambda_pde: number => "TTO PDE residual loss weight (default 1.0)",
+                lambda_ic: number => "TTO initial-condition loss weight (default 10.0)",
+                lambda_bc: number => "TTO boundary-condition loss weight (default 10.0)",
+                anchor_weight: number => "TTO anchor penalty keeping prediction close to pretrained operator (default 0.05)",
+                ic_values: array(number) => "optional initial-condition values along axis 0 at t=0 for TTO",
+                bc_constraints: array(object) => "optional pointwise Dirichlet/Neumann BC constraints [{idx, channel?, value, is_neumann?, axis?, sign?}] for TTO",
+                include_values: boolean => "include predicted field values in JSON (capped at 256 entries; default: auto when <= 32 values)",
+            },
+            predict_pino,
+        ),
+        ToolEntry::direct_access(
             "save_rom",
             Files,
-            "Write a ROM trained with train_rom / train_field_rom to a .omprom file (gzip JSON). The file loads in a ctl_rom block (attribute 'file') and in the ROM explorer of the app. Give a path ending in .omprom (a path ending in .json writes plain JSON; without extension .omprom is appended).",
+            "Write a ROM trained with train_rom / train_field_rom / train_pino to a .omprom file (gzip JSON). Field and dynamic ROMs load in a ctl_rom block (attribute 'file') and the ROM explorer; PINO ROMs load in PinoModel::load and run_inverse(pino_rom_path=...). Give a path ending in .omprom (a path ending in .json writes plain JSON; without extension .omprom is appended).",
             crate::mcp_tool_args! {
-                req name: string => "name given to train_rom / train_field_rom",
+                req name: string => "name given to train_rom / train_field_rom / train_pino",
                 req path: string => "destination file",
             },
             save_rom,
@@ -255,10 +357,10 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::direct_access(
             "export_rom",
             Files,
-            "Export the POD decoder of a ROM (field = mean + Φ a, with the POD coefficients a [rank values] as input) as an embeddable model: 'c99' (one self-contained header, static arrays and an allocation-free {prefix}_decode function) or 'onnx' (ONNX graph with one Gemm, input 'a', output 'field'). Only the decoder is exported: the regression from the case parameters to a stays in the .omprom file (save_rom), so a runtime that must map parameters to coefficients keeps the .omprom (ctl_rom) or fits its own map.",
+            "Export a trained ROM as an embeddable model: for POD field ROMs exports the decoder (field = mean + Φ a) as 'c99' or 'onnx'; for dynamic OpInf/DMD ROMs exports the step function as 'c99' or 'onnx'; for PINO ROMs exports a self-contained allocation-free 'c99' header ({prefix}_predict).",
             crate::mcp_tool_args! {
-                req name: string => "name given to train_rom / train_field_rom",
-                req format: enum ["c99", "onnx"] => "export format",
+                req name: string => "name given to train_rom / train_field_rom / train_pino",
+                req format: enum ["c99", "onnx"] => "export format (PINO ROMs support 'c99')",
                 req path: string => "destination file (.h for c99, .onnx for onnx)",
                 prefix: string => "C identifier prefix of the generated header (c99 only; default: the ROM name)",
                 dt: number => "step size [s] for exporting a continuous-time dynamic ROM to ONNX",
@@ -838,6 +940,11 @@ fn predict_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
         })?
     };
     let names = rom.param_names();
+    if rom.pino().is_some() && names.is_empty() {
+        return Err(format!(
+            "PINO ROM '{name}' expects a grid input field rather than scalar case parameters; call predict_pino with 'input'"
+        ));
+    }
     let p = arg(a, "params").ok_or("'params' is required")?;
     let x: Vec<f64> = match p {
         Json::Object(m) => names
@@ -885,7 +992,7 @@ fn predict_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
             (lo, hi, sum / v.len() as f64)
         };
         let (lo, hi, mean) = stats(&y);
-        let meta = rom.field().map(|f| f.meta().clone());
+        let meta = rom.field().map(|f| f.meta().clone()).or_else(|| rom.pino().map(|p| p.meta().clone()));
         let (fname, unit) = meta.map(|m| (m.name, m.unit)).unwrap_or_default();
         out += &format!(
             "ROM '{name}' predicted field '{fname}' [{unit}] with {} values: min {lo:.6e}, max {hi:.6e}, mean {mean:.6e}\n",
@@ -1082,12 +1189,817 @@ fn stored_rom(acc: &dyn Access, name: &str) -> Result<Arc<dyn RomHandle>, String
         format!(
             "no ROM '{name}'; trained ROMs: {}",
             if g.is_empty() {
-                "(none, call train_rom or train_field_rom)".to_string()
+                "(none, call train_rom, train_field_rom or train_pino)".to_string()
             } else {
                 g.keys().cloned().collect::<Vec<_>>().join(", ")
             }
         )
     })
+}
+
+fn num_vec(v: &Json, what: &str) -> Result<Vec<f64>, String> {
+    let arr = v.as_array().ok_or_else(|| format!("'{what}' must be a list of numbers"))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            super::params::num_of(x)
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| format!("{what}[{i}] must be a finite number"))
+        })
+        .collect()
+}
+
+fn parse_domain_pair(a: &Json, key: &str, default: (f64, f64)) -> Result<(f64, f64), String> {
+    let Some(v) = arg(a, key) else {
+        return Ok(default);
+    };
+    let pair = num_vec(v, key)?;
+    if pair.len() != 2 || pair[0] >= pair[1] {
+        return Err(format!("'{key}' must be [lo, hi] with finite lo < hi"));
+    }
+    Ok((pair[0], pair[1]))
+}
+
+fn parse_pino_activation(s: &str) -> Result<crate::rom::PinoActivation, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "gelu" => Ok(crate::rom::PinoActivation::Gelu),
+        "silu" | "swish" => Ok(crate::rom::PinoActivation::Silu),
+        "tanh" => Ok(crate::rom::PinoActivation::Tanh),
+        other => Err(format!("unknown activation '{other}'; expected gelu, silu, or tanh")),
+    }
+}
+
+fn parse_pad_mode(s: &str) -> Result<crate::rom::PadMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(crate::rom::PadMode::None),
+        "zero" => Ok(crate::rom::PadMode::Zero),
+        "reflect" => Ok(crate::rom::PadMode::Reflect),
+        other => Err(format!("unknown pad_mode '{other}'; expected none, zero, or reflect")),
+    }
+}
+
+fn parse_diff_method(s: &str) -> Result<crate::rom::DiffMethod, String> {
+    match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "spectral" => Ok(crate::rom::DiffMethod::Spectral),
+        "finite_diff" | "finitediff" | "fd" => Ok(crate::rom::DiffMethod::FiniteDiff),
+        "hybrid" => Ok(crate::rom::DiffMethod::Hybrid),
+        other => Err(format!("unknown diff_method '{other}'; expected spectral, finite_diff, or hybrid")),
+    }
+}
+
+fn parse_pino_bc_point(v: &Json, ctx: &str) -> Result<crate::rom::PinoBcPoint, String> {
+    let o = v.as_object().ok_or_else(|| format!("{ctx} must be an object"))?;
+    let idx_f = o
+        .get("idx")
+        .and_then(super::params::num_of)
+        .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+        .ok_or_else(|| format!("{ctx}: 'idx' must be a non-negative integer"))?;
+    let channel = match o.get("channel").filter(|x| !x.is_null()) {
+        None => 0usize,
+        Some(c) => c
+            .as_u64()
+            .ok_or_else(|| format!("{ctx}: 'channel' must be a non-negative integer"))? as usize,
+    };
+    let value = o
+        .get("value")
+        .and_then(super::params::num_of)
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("{ctx}: 'value' must be a finite number"))?;
+    let is_neumann = o.get("is_neumann").and_then(super::params::bool_of).unwrap_or(false);
+    let axis = match o.get("axis").filter(|x| !x.is_null()) {
+        None => 0usize,
+        Some(ax) => ax
+            .as_u64()
+            .ok_or_else(|| format!("{ctx}: 'axis' must be a non-negative integer"))? as usize,
+    };
+    let sign = o.get("sign").and_then(super::params::num_of).filter(|x| x.is_finite()).unwrap_or(1.0);
+    Ok(crate::rom::PinoBcPoint { idx: idx_f as usize, channel, value, is_neumann, axis, sign })
+}
+
+fn parse_pino_bc_list(v: &Json, n_samples: usize) -> Result<Vec<Vec<crate::rom::PinoBcPoint>>, String> {
+    let arr = v.as_array().ok_or("'bc_constraints' must be an array")?;
+    if arr.is_empty() {
+        return Ok(vec![Vec::new(); n_samples]);
+    }
+    if arr[0].is_array() {
+        if arr.len() != n_samples {
+            return Err(format!(
+                "'bc_constraints' has {} per-sample list(s), expected {n_samples}",
+                arr.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(n_samples);
+        for (j, item) in arr.iter().enumerate() {
+            let sub = item.as_array().ok_or_else(|| format!("bc_constraints[{j}] must be an array"))?;
+            let pts = sub
+                .iter()
+                .enumerate()
+                .map(|(k, p)| parse_pino_bc_point(p, &format!("bc_constraints[{j}][{k}]")))
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push(pts);
+        }
+        Ok(out)
+    } else {
+        let shared = arr
+            .iter()
+            .enumerate()
+            .map(|(k, p)| parse_pino_bc_point(p, &format!("bc_constraints[{k}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(vec![shared; n_samples])
+    }
+}
+
+fn build_pino_grid(
+    nx: usize,
+    ny: Option<usize>,
+    domain_x: (f64, f64),
+    domain_y: (f64, f64),
+    periodic_x: bool,
+    periodic_y: bool,
+) -> Result<crate::rom::PinoGrid, String> {
+    if nx < 2 {
+        return Err(format!("PINO grid requires nx >= 2 (got {nx})"));
+    }
+    if !domain_x.0.is_finite() || !domain_x.1.is_finite() || domain_x.0 >= domain_x.1 {
+        return Err(format!("domain_x must be finite with x0 < x1 (got {domain_x:?})"));
+    }
+    match ny {
+        Some(ny_val) => {
+            if ny_val < 2 {
+                return Err(format!("2D PINO grid requires ny >= 2 (got {ny_val})"));
+            }
+            if !domain_y.0.is_finite() || !domain_y.1.is_finite() || domain_y.0 >= domain_y.1 {
+                return Err(format!("domain_y must be finite with y0 < y1 (got {domain_y:?})"));
+            }
+            Ok(crate::rom::PinoGrid::Grid2d { nx, ny: ny_val, domain_x, domain_y, periodic_x, periodic_y })
+        }
+        None => Ok(crate::rom::PinoGrid::Grid1d { n: nx, domain: domain_x, periodic: periodic_x }),
+    }
+}
+
+fn parse_pino_config_base(a: &Json, grid: crate::rom::PinoGrid) -> Result<crate::rom::PinoConfig, String> {
+    let mut cfg = crate::rom::PinoConfig { grid, ..Default::default() };
+    if let Some(m) = u_arg(a, "modes")? {
+        if m == 0 {
+            return Err("'modes' must be >= 1".into());
+        }
+        cfg.modes_x = m;
+        cfg.modes_y = m;
+    }
+    if let Some(mx) = u_arg(a, "modes_x")? {
+        if mx == 0 {
+            return Err("'modes_x' must be >= 1".into());
+        }
+        cfg.modes_x = mx;
+    }
+    if let Some(my) = u_arg(a, "modes_y")? {
+        if my == 0 {
+            return Err("'modes_y' must be >= 1".into());
+        }
+        cfg.modes_y = my;
+    }
+    if let Some(w) = u_arg(a, "width")? {
+        if w == 0 || w > 128 {
+            return Err("'width' must be in 1..=128".into());
+        }
+        cfg.width = w;
+        if arg(a, "proj_width").is_none() {
+            cfg.proj_width = (2 * w).max(16);
+        }
+    }
+    if let Some(pw) = u_arg(a, "proj_width")? {
+        if pw == 0 || pw > 256 {
+            return Err("'proj_width' must be in 1..=256".into());
+        }
+        cfg.proj_width = pw;
+    }
+    if let Some(l) = u_arg(a, "layers")? {
+        if l == 0 || l > 12 {
+            return Err("'layers' must be in 1..=12".into());
+        }
+        cfg.n_layers = l;
+    }
+    if let Some(p) = u_arg(a, "pad")? {
+        if p > 64 {
+            return Err("'pad' must be <= 64".into());
+        }
+        cfg.pad = p;
+    }
+    if let Some(s) = s_arg(a, "pad_mode") {
+        cfg.pad_mode = parse_pad_mode(s)?;
+    }
+    if let Some(s) = s_arg(a, "activation") {
+        cfg.activation = parse_pino_activation(s)?;
+    }
+    if let Some(b) = b_arg(a, "append_grid")? {
+        cfg.append_grid = b;
+    }
+    if let Some(s) = s_arg(a, "pde") {
+        cfg.pde = crate::rom::parse_pino_pde(s)?;
+    }
+    if let Some(s) = s_arg(a, "diff_method") {
+        cfg.diff_method = parse_diff_method(s)?;
+    }
+    if let Some(ep) = u_arg(a, "epochs")? {
+        if ep > 5000 {
+            return Err("'epochs' exceeds cap 5000".into());
+        }
+        cfg.epochs = ep;
+    }
+    if let Some(lr) = f_arg(a, "lr")? {
+        if !(lr > 0.0 && lr.is_finite()) {
+            return Err("'lr' must be finite and > 0".into());
+        }
+        cfg.lr = lr;
+    }
+    if let Some(wd) = f_arg(a, "weight_decay")? {
+        if !(wd >= 0.0 && wd.is_finite()) {
+            return Err("'weight_decay' must be finite and >= 0".into());
+        }
+        cfg.weight_decay = wd;
+    }
+    if let Some(it) = u_arg(a, "lbfgs_iters")? {
+        if it > 500 {
+            return Err("'lbfgs_iters' exceeds cap 500".into());
+        }
+        cfg.lbfgs_iters = it;
+    }
+    if let Some(v) = f_arg(a, "lambda_data")? {
+        if !(v >= 0.0 && v.is_finite()) {
+            return Err("'lambda_data' must be finite and >= 0".into());
+        }
+        cfg.lambda_data = v;
+    }
+    if let Some(v) = f_arg(a, "lambda_pde")? {
+        if !(v >= 0.0 && v.is_finite()) {
+            return Err("'lambda_pde' must be finite and >= 0".into());
+        }
+        cfg.lambda_pde = v;
+    } else if !matches!(cfg.pde, crate::rom::PinoPde::None) {
+        cfg.lambda_pde = 1.0;
+    }
+    if let Some(v) = f_arg(a, "lambda_ic")? {
+        if !(v >= 0.0 && v.is_finite()) {
+            return Err("'lambda_ic' must be finite and >= 0".into());
+        }
+        cfg.lambda_ic = v;
+    }
+    if let Some(v) = f_arg(a, "lambda_bc")? {
+        if !(v >= 0.0 && v.is_finite()) {
+            return Err("'lambda_bc' must be finite and >= 0".into());
+        }
+        cfg.lambda_bc = v;
+    }
+    if let Some(b) = b_arg(a, "relative_l2_data")? {
+        cfg.relative_l2_data = b;
+    }
+    if let Some(seed) = u_arg(a, "seed")? {
+        cfg.seed = seed as u64;
+    }
+    Ok(cfg)
+}
+
+fn grid_summary_json(g: &crate::rom::PinoGrid) -> Json {
+    match *g {
+        crate::rom::PinoGrid::Grid1d { n, domain, periodic } => json!({
+            "dim": 1,
+            "nx": n,
+            "ny": 1,
+            "domain_x": [domain.0, domain.1],
+            "periodic_x": periodic,
+        }),
+        crate::rom::PinoGrid::Grid2d { nx, ny, domain_x, domain_y, periodic_x, periodic_y } => json!({
+            "dim": 2,
+            "nx": nx,
+            "ny": ny,
+            "domain_x": [domain_x.0, domain_x.1],
+            "domain_y": [domain_y.0, domain_y.1],
+            "periodic_x": periodic_x,
+            "periodic_y": periodic_y,
+        }),
+    }
+}
+
+fn field_stats_json(values: &[f64]) -> Json {
+    if values.is_empty() {
+        return json!({"min": null, "max": null, "mean": null, "rms": null, "l2_norm": 0.0});
+    }
+    let (mut lo, mut hi, mut sum, mut sum_sq) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0);
+    for &x in values {
+        lo = lo.min(x);
+        hi = hi.max(x);
+        sum += x;
+        sum_sq += x * x;
+    }
+    let n = values.len() as f64;
+    json!({
+        "min": lo,
+        "max": hi,
+        "mean": sum / n,
+        "rms": (sum_sq / n).sqrt(),
+        "l2_norm": sum_sq.sqrt(),
+    })
+}
+
+fn train_pino(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    use crate::rom::{CollectOptions, FieldLocation, FieldMeta, FieldSource, PinoGrid, PinoModel, PinoPde, PinoSample};
+    let name = s_arg(a, "name").ok_or("'name' is required")?.trim().to_string();
+    if name.is_empty() {
+        return Err("'name' must not be empty".into());
+    }
+    let domain_x = parse_domain_pair(a, "domain_x", (0.0, 1.0))?;
+    let domain_y = parse_domain_pair(a, "domain_y", (0.0, 1.0))?;
+    let periodic_x = b_arg(a, "periodic_x")?.unwrap_or(false);
+    let periodic_y = b_arg(a, "periodic_y")?.unwrap_or(false);
+    let ny_arg = u_arg(a, "ny")?;
+
+    let model = if let Some(inputs_val) = arg(a, "inputs") {
+        let inputs_raw = num_matrix(inputs_val, "inputs")?;
+        if inputs_raw.is_empty() {
+            return Err("'inputs' must contain at least one sample".into());
+        }
+        let first_len = inputs_raw[0].len();
+        if first_len == 0 || inputs_raw.iter().any(|r| r.len() != first_len) {
+            return Err("every sample in 'inputs' must have the same non-zero length".into());
+        }
+        let n_samples = inputs_raw.len();
+        let nx = match u_arg(a, "nx")? {
+            Some(n) => n,
+            None => {
+                if ny_arg.is_some() {
+                    return Err("'nx' is required when 'ny' is set for a 2D PINO grid".into());
+                }
+                let ic_hint = u_arg(a, "in_channels")?.unwrap_or(1);
+                if ic_hint == 0 || first_len % ic_hint != 0 {
+                    return Err(format!(
+                        "inputs[0] length ({first_len}) is not divisible by in_channels ({ic_hint}); pass 'nx'"
+                    ));
+                }
+                first_len / ic_hint
+            }
+        };
+        let grid = build_pino_grid(nx, ny_arg, domain_x, domain_y, periodic_x, periodic_y)?;
+        let n_pts = grid.len();
+        let in_channels = match u_arg(a, "in_channels")? {
+            Some(ic) => {
+                if ic == 0 || first_len != n_pts * ic {
+                    return Err(format!(
+                        "inputs[0] has {first_len} values, expected {} (grid points {n_pts} * in_channels {ic})",
+                        n_pts * ic
+                    ));
+                }
+                ic
+            }
+            None => {
+                if first_len % n_pts != 0 {
+                    return Err(format!(
+                        "inputs[0] has {first_len} values, which is not a multiple of grid size {n_pts}; check nx/ny"
+                    ));
+                }
+                first_len / n_pts
+            }
+        };
+
+        let target_grid = match (u_arg(a, "target_nx")?, u_arg(a, "target_ny")?) {
+            (None, None) => None,
+            (tnx, tny) => match grid {
+                PinoGrid::Grid1d { n, domain, periodic } => {
+                    if tny.is_some() {
+                        return Err("'target_ny' is only valid for 2D PINO grids (set 'ny')".into());
+                    }
+                    let tn = tnx.unwrap_or(n);
+                    if tn < 2 {
+                        return Err(format!("'target_nx' must be >= 2 (got {tn})"));
+                    }
+                    Some(PinoGrid::Grid1d { n: tn, domain, periodic })
+                }
+                PinoGrid::Grid2d { nx: gx, ny: gy, domain_x, domain_y, periodic_x, periodic_y } => {
+                    let tn_x = tnx.unwrap_or(gx);
+                    let tn_y = tny.unwrap_or(gy);
+                    if tn_x < 2 || tn_y < 2 {
+                        return Err(format!("2D target grid requires target_nx >= 2 and target_ny >= 2 (got {tn_x}x{tn_y})"));
+                    }
+                    Some(PinoGrid::Grid2d { nx: tn_x, ny: tn_y, domain_x, domain_y, periodic_x, periodic_y })
+                }
+            },
+        };
+        let tgt_pts = target_grid.as_ref().unwrap_or(&grid).len();
+
+        let targets_opt: Vec<Option<Vec<f64>>> = match arg(a, "targets") {
+            None => vec![None; n_samples],
+            Some(tv) => {
+                let arr = tv.as_array().ok_or("'targets' must be an array matching 'inputs'")?;
+                if arr.len() != n_samples {
+                    return Err(format!("'targets' has {} item(s), expected {n_samples} to match 'inputs'", arr.len()));
+                }
+                arr.iter()
+                    .enumerate()
+                    .map(|(j, item)| {
+                        if item.is_null() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(num_vec(item, &format!("targets[{j}]"))?))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+            }
+        };
+
+        let out_channels = match u_arg(a, "out_channels")? {
+            Some(oc) if oc >= 1 => oc,
+            Some(_) => return Err("'out_channels' must be >= 1".into()),
+            None => {
+                if let Some(first_tgt) = targets_opt.iter().flatten().next() {
+                    if first_tgt.is_empty() || first_tgt.len() % tgt_pts != 0 {
+                        return Err(format!(
+                            "target length ({}) is not a multiple of target grid size ({tgt_pts}); check target_nx/target_ny or out_channels",
+                            first_tgt.len()
+                        ));
+                    }
+                    first_tgt.len() / tgt_pts
+                } else {
+                    1
+                }
+            }
+        };
+
+        let ic_opt: Vec<Option<Vec<f64>>> = match arg(a, "ic_values") {
+            None => vec![None; n_samples],
+            Some(iv) => {
+                let arr = iv.as_array().ok_or("'ic_values' must be an array matching 'inputs'")?;
+                if arr.len() != n_samples {
+                    return Err(format!("'ic_values' has {} item(s), expected {n_samples}", arr.len()));
+                }
+                arr.iter()
+                    .enumerate()
+                    .map(|(j, item)| {
+                        if item.is_null() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(num_vec(item, &format!("ic_values[{j}]"))?))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+            }
+        };
+        let bcs = match arg(a, "bc_constraints") {
+            None => vec![Vec::new(); n_samples],
+            Some(bv) => parse_pino_bc_list(bv, n_samples)?,
+        };
+
+        let mut cfg = parse_pino_config_base(a, grid)?;
+        cfg.in_channels = in_channels;
+        cfg.out_channels = out_channels;
+        let has_any_target = targets_opt.iter().any(Option::is_some);
+        if !has_any_target && (matches!(cfg.pde, PinoPde::None) || cfg.lambda_pde <= 0.0) {
+            return Err(
+                "no 'targets' provided and no active PDE residual: supply 'targets' or set 'pde' (e.g. 'burgers_1d:nu=0.01') with lambda_pde > 0"
+                    .into(),
+            );
+        }
+
+        let samples: Vec<PinoSample> = inputs_raw
+            .into_iter()
+            .zip(targets_opt)
+            .zip(ic_opt)
+            .zip(bcs)
+            .map(|(((input, target), ic_values), bc_constraints)| PinoSample {
+                input,
+                target,
+                target_grid: target_grid.clone(),
+                ic_values,
+                bc_constraints,
+            })
+            .collect();
+        let meta = FieldMeta {
+            name: s_arg(a, "field_name").unwrap_or("u").to_string(),
+            unit: s_arg(a, "field_unit").unwrap_or("").to_string(),
+            location: FieldLocation::Nodes,
+            mesh: None,
+            labels: Vec::new(),
+        };
+        PinoModel::train(&samples, cfg, meta)?
+    } else {
+        let part = u_arg(a, "part")?.unwrap_or(0);
+        let src = match s_arg(a, "source").unwrap_or("pde_field") {
+            "pde_field" => FieldSource::PdeField { comp: s_arg(a, "comp").unwrap_or("").to_string() },
+            "node_field" => FieldSource::NodeField,
+            "part_temperature" => FieldSource::PartTemperature { part },
+            "stress" => FieldSource::Stress { part },
+            "channels" => {
+                let names = str_list(arg(a, "channels"), "channels")?;
+                if names.is_empty() {
+                    return Err("source 'channels' needs 'channels': result channel names such as \"Block | temperature\"".into());
+                }
+                FieldSource::Channels { names }
+            }
+            other => {
+                return Err(format!(
+                    "unknown source '{other}'; use pde_field, node_field, part_temperature, stress, or channels"
+                ));
+            }
+        };
+        let mut copts = CollectOptions::default();
+        if let Some(n) = u_arg(a, "every")? {
+            copts.every = n.max(1);
+        }
+        if let Some(t) = f_arg(a, "t_min")? {
+            copts.t_min = t;
+        }
+        if let Some(t) = f_arg(a, "t_max")? {
+            copts.t_max = t;
+        }
+        copts.last_only = b_arg(a, "last_only")?.unwrap_or(false);
+        copts.time_as_param = b_arg(a, "time_as_param")?.unwrap_or(false);
+
+        let snap_slot: Arc<Mutex<Option<crate::rom::SnapshotSet>>> = Arc::new(Mutex::new(None));
+        let snap_out = snap_slot.clone();
+        acc.edit(
+            "train_pino collect",
+            Box::new(move |c| {
+                if c.results.is_empty() {
+                    return Err(
+                        "no results: run_study on a case-parametric model first (add_case / set_case_param), or pass explicit 'inputs' (and optional 'targets'/'pde') to train_pino"
+                            .into(),
+                    );
+                }
+                let set = crate::rom::collect(c.project, c.results, &src, &copts)?;
+                if set.param_names.is_empty() && !copts.time_as_param {
+                    return Err(
+                        "the model has no case parameters to regress on: add case parameters (set_case_param) and run all cases, or set time_as_param=true"
+                            .into(),
+                    );
+                }
+                *snap_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(set);
+                Ok(Json::Null)
+            }),
+        )?;
+        let set = snap_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or("snapshot collection produced no data")?;
+        let nx = match u_arg(a, "nx")? {
+            Some(n) => n,
+            None => {
+                if ny_arg.is_some() {
+                    return Err("'nx' is required when 'ny' is set for a 2D PINO grid".into());
+                }
+                set.n_dof
+            }
+        };
+        let grid = build_pino_grid(nx, ny_arg, domain_x, domain_y, periodic_x, periodic_y)?;
+        let cfg = parse_pino_config_base(a, grid.clone())?;
+        PinoModel::from_snapshots(&set, grid, cfg)?
+    };
+
+    let summary = model.summary();
+    let payload = json!({
+        "name": name,
+        "summary": summary,
+        "grid": grid_summary_json(model.grid()),
+        "in_channels": model.config().in_channels,
+        "out_channels": model.config().out_channels,
+        "param_names": model.param_names(),
+        "bounds": model.bounds(),
+        "pde": format!("{:?}", model.config().pde),
+        "n_params": model.n_params(),
+        "n_train": model.diagnostics().n_train,
+        "train_rel_l2": model.train_rel_l2(),
+        "train_pde_rmse": model.train_pde_rmse(),
+        "loss_initial": model.loss_history().first().copied(),
+        "loss_final": model.loss_history().last().copied(),
+        "next": [
+            "predict_pino (evaluate with optional zero-shot super-resolution target_nx/target_ny or test-time optimization tto_steps)",
+            "save_rom (write .omprom file)",
+            "export_rom (format='c99' allocation-free header)"
+        ],
+        "disclaimer": format!(
+            "Surrogate model only (predictions are not high-fidelity physics simulation results); confirm chosen designs with run_study or promote_and_verify. {}",
+            crate::attest::DISCLAIMER
+        ),
+    });
+    roms(acc).lock().unwrap_or_else(|e| e.into_inner()).insert(name, Arc::new(model));
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
+}
+
+fn predict_pino(acc: &dyn Access, a: &Json) -> Result<String, String> {
+    let name = s_arg(a, "name").ok_or("'name' is required")?;
+    let rom = stored_rom(acc, name)?;
+    let pino = rom.pino().ok_or_else(|| {
+        format!("ROM '{name}' is not a PINO model; use predict_rom for POD/vector/dynamic ROMs or train_pino to train a PINO ROM")
+    })?;
+
+    let eval_grid = match *pino.grid() {
+        crate::rom::PinoGrid::Grid1d { n, domain, periodic } => {
+            if u_arg(a, "target_ny")?.is_some() {
+                return Err(format!("PINO ROM '{name}' is 1D; 'target_ny' is only valid for 2D PINO ROMs"));
+            }
+            let tn = u_arg(a, "target_nx")?.unwrap_or(n);
+            if tn < 2 {
+                return Err(format!("'target_nx' must be >= 2 (got {tn})"));
+            }
+            crate::rom::PinoGrid::Grid1d { n: tn, domain, periodic }
+        }
+        crate::rom::PinoGrid::Grid2d { nx, ny, domain_x, domain_y, periodic_x, periodic_y } => {
+            let tn_x = u_arg(a, "target_nx")?.unwrap_or(nx);
+            let tn_y = u_arg(a, "target_ny")?.unwrap_or(ny);
+            if tn_x < 2 || tn_y < 2 {
+                return Err(format!("2D super-resolution requires target_nx >= 2 and target_ny >= 2 (got {tn_x}x{tn_y})"));
+            }
+            crate::rom::PinoGrid::Grid2d { nx: tn_x, ny: tn_y, domain_x, domain_y, periodic_x, periodic_y }
+        }
+    };
+
+    let n_pts = eval_grid.len();
+    let ic = pino.config().in_channels;
+    let oc = pino.config().out_channels;
+    let expected_in = n_pts * ic;
+    let mut warnings: Vec<String> = Vec::new();
+
+    let input_field = if let Some(iv) = arg(a, "input") {
+        let v = num_vec(iv, "input")?;
+        if v.len() != expected_in {
+            let (nx, ny) = eval_grid.shape();
+            return Err(format!(
+                "'input' has {} values, expected {expected_in} for grid {nx}x{ny} with {ic} input channel(s)",
+                v.len()
+            ));
+        }
+        v
+    } else if let Some(pv) = arg(a, "params") {
+        let names = pino.param_names();
+        if names.is_empty() {
+            return Err(format!(
+                "PINO ROM '{name}' was trained on grid input fields, not scalar case parameters; pass 'input' with {expected_in} values"
+            ));
+        }
+        let x: Vec<f64> = match pv {
+            Json::Object(m) => names
+                .iter()
+                .map(|n| {
+                    m.get(n)
+                        .and_then(super::params::num_of)
+                        .ok_or_else(|| format!("params lacks a finite number for '{n}'; parameters: {}", names.join(", ")))
+                })
+                .collect::<Result<_, _>>()?,
+            Json::Array(arr) => arr
+                .iter()
+                .map(|v| super::params::num_of(v).ok_or_else(|| "params must contain finite numbers".to_string()))
+                .collect::<Result<_, _>>()?,
+            _ => return Err("'params' must be an object {name: value} or a list of numbers".into()),
+        };
+        if x.len() != names.len() {
+            return Err(format!(
+                "{} parameter value(s) given, expected {} ({})",
+                x.len(),
+                names.len(),
+                names.join(", ")
+            ));
+        }
+        for ((pname, &val), &(lo, hi)) in names.iter().zip(&x).zip(pino.bounds()) {
+            if val < lo || val > hi {
+                warnings.push(format!("{pname} = {val} is outside training bounds [{lo}, {hi}]; extrapolating"));
+            }
+        }
+        let mut field = vec![0.0; expected_in];
+        for p in 0..n_pts {
+            for c in 0..ic {
+                field[p * ic + c] = x.get(c).copied().unwrap_or(0.0);
+            }
+        }
+        field
+    } else {
+        return Err("give either 'params' (for snapshot-trained parametric PINOs) or 'input' (grid input field)".into());
+    };
+
+    let tto_steps = u_arg(a, "tto_steps")?.unwrap_or(0);
+    let tto_lbfgs = u_arg(a, "tto_lbfgs_iters")?.unwrap_or(0);
+    if tto_steps > 2000 {
+        return Err("'tto_steps' exceeds cap 2000".into());
+    }
+    if tto_lbfgs > 300 {
+        return Err("'tto_lbfgs_iters' exceeds cap 300".into());
+    }
+    let do_tto = tto_steps > 0 || tto_lbfgs > 0;
+    let super_resolution = eval_grid != *pino.grid();
+
+    let (field, pde_rmse_before, pde_rmse_after, tto_info) = if do_tto {
+        let mut tto_cfg = crate::rom::PinoTtoConfig {
+            steps: tto_steps,
+            lbfgs_iters: tto_lbfgs,
+            ..Default::default()
+        };
+        if let Some(lr) = f_arg(a, "tto_lr")? {
+            if !(lr > 0.0 && lr.is_finite()) {
+                return Err("'tto_lr' must be finite and > 0".into());
+            }
+            tto_cfg.lr = lr;
+        }
+        if let Some(v) = f_arg(a, "lambda_pde")? {
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err("'lambda_pde' must be finite and >= 0".into());
+            }
+            tto_cfg.lambda_pde = v;
+        }
+        if let Some(v) = f_arg(a, "lambda_ic")? {
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err("'lambda_ic' must be finite and >= 0".into());
+            }
+            tto_cfg.lambda_ic = v;
+        }
+        if let Some(v) = f_arg(a, "lambda_bc")? {
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err("'lambda_bc' must be finite and >= 0".into());
+            }
+            tto_cfg.lambda_bc = v;
+        }
+        if let Some(v) = f_arg(a, "anchor_weight")? {
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err("'anchor_weight' must be finite and >= 0".into());
+            }
+            tto_cfg.anchor_weight = v;
+        }
+        let ic_values = match arg(a, "ic_values") {
+            None => None,
+            Some(v) => Some(num_vec(v, "ic_values")?),
+        };
+        let bc_constraints = match arg(a, "bc_constraints") {
+            None => Vec::new(),
+            Some(v) => {
+                let arr = v.as_array().ok_or("'bc_constraints' must be an array of BC objects")?;
+                arr.iter()
+                    .enumerate()
+                    .map(|(k, p)| parse_pino_bc_point(p, &format!("bc_constraints[{k}]")))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let sample = crate::rom::PinoSample {
+            input: input_field,
+            target: None,
+            target_grid: Some(eval_grid.clone()),
+            ic_values,
+            bc_constraints,
+        };
+        let res = pino.test_time_optimize(&sample, &tto_cfg)?;
+        let info = json!({
+            "enabled": true,
+            "steps": tto_steps,
+            "lbfgs_iters": tto_lbfgs,
+            "loss_initial": res.loss_history.first().copied(),
+            "loss_final": res.loss_history.last().copied(),
+        });
+        (res.field, res.pde_rmse_before, Some(res.pde_rmse_after), info)
+    } else {
+        let pred = if super_resolution {
+            pino.predict_at_resolution(&input_field, &eval_grid)?
+        } else {
+            pino.predict(&input_field)
+        };
+        let rmse = pino.eval_pde_rmse_at(&eval_grid, &input_field, &pred);
+        (pred, rmse, None, json!({"enabled": false}))
+    };
+
+    let (tnx, tny) = pino.grid().shape();
+    let mut payload = json!({
+        "name": name,
+        "field_name": pino.meta().name,
+        "unit": pino.meta().unit,
+        "grid": grid_summary_json(&eval_grid),
+        "trained_grid": [tnx, tny],
+        "super_resolution": super_resolution,
+        "out_channels": oc,
+        "n_values": field.len(),
+        "stats": field_stats_json(&field),
+        "pde_rmse_before": pde_rmse_before,
+        "pde_rmse_after": pde_rmse_after,
+        "tto": tto_info,
+        "warnings": warnings,
+        "disclaimer": format!(
+            "Surrogate prediction only (not a high-fidelity physics simulation result); confirm critical designs with run_study or promote_and_verify. {}",
+            crate::attest::DISCLAIMER
+        ),
+    });
+    if oc > 1 {
+        let per_ch: Vec<Json> = (0..oc)
+            .map(|c| {
+                let slice: Vec<f64> = (0..n_pts).map(|p| field[p * oc + c]).collect();
+                json!({"channel": c, "stats": field_stats_json(&slice)})
+            })
+            .collect();
+        payload["per_channel"] = Json::Array(per_ch);
+    }
+    let include_values = b_arg(a, "include_values")?.unwrap_or(field.len() <= 32);
+    if include_values {
+        const MAX_VALS: usize = 256;
+        if field.len() > MAX_VALS {
+            payload["values"] = json!(&field[..MAX_VALS]);
+            payload["values_truncated"] = Json::Bool(true);
+        } else {
+            payload["values"] = json!(field);
+        }
+    }
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
 }
 
 fn save_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
@@ -1116,6 +2028,20 @@ fn save_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
             sys.r,
             sys.m,
             sys.mode
+        ));
+    }
+    if let Some(p) = rom.pino() {
+        p.save(&path)?;
+        let (nx, ny) = p.grid().shape();
+        return Ok(format!(
+            "PINO ROM '{name}' written to {} ({}D grid {nx}x{ny}, {} -> {} ch, {} params, rel L2 = {:.4e}, PDE RMSE = {:.4e}); load with PinoModel::load or run_inverse(pino_rom_path=...)\n",
+            path.display(),
+            p.grid().dim(),
+            p.config().in_channels,
+            p.config().out_channels,
+            p.n_params(),
+            p.train_rel_l2(),
+            p.train_pde_rmse()
         ));
     }
     Err("this ROM cannot be saved".into())
@@ -1164,6 +2090,30 @@ fn export_rom(acc: &dyn Access, a: &Json) -> Result<String, String> {
                 "dynamic ROM '{name}' (rank {}, {} input(s), dt={dt} s) written to {} as {format}",
                 sys.r,
                 sys.m,
+                path.display()
+            ),
+        )
+    } else if let Some(p) = rom.pino() {
+        let bytes = match format.as_str() {
+            "c99" | "c" => {
+                let prefix = s_arg(a, "prefix").unwrap_or(name);
+                p.export_c99(prefix).into_bytes()
+            }
+            "onnx" => {
+                return Err(
+                    "ONNX export is not supported for PINO ROMs; use format='c99' for an allocation-free C99 header or save_rom for a .omprom file"
+                        .into(),
+                );
+            }
+            other => return Err(format!("unknown format '{other}'; use c99 or onnx")),
+        };
+        let (nx, ny) = p.grid().shape();
+        (
+            bytes,
+            format!(
+                "PINO ROM '{name}' ({}D grid {nx}x{ny}, {} params) written to {} as c99",
+                p.grid().dim(),
+                p.n_params(),
                 path.display()
             ),
         )

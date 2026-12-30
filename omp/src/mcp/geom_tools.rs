@@ -91,8 +91,8 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                 json!({
                     "name": st("unique asset name (default: generated)"),
                     "dim": st("1D | 2D | 3D (default: inferred from preset, else 3D)"),
-                    "preset": st("optional initial shape: 3D (Box, Sphere, Cylinder, Cone, Torus, Ellipsoid), 2D (Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca), 1D (Line, Arc, Polyline, Helix, Spline)"),
-                    "params": json!({"type": "object", "description": "optional preset fields (numbers, unit strings like '20 mm', or '[param]' expressions). 3D: Box {center [m], size [m], rot_deg [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}. 2D: Rect {center [m], size [m], angle_deg [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides, angle_deg [deg]}, AirfoilNaca {code, chord [m], origin [m], angle_deg [deg], n_pts}. 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed}, Helix {center [m], axis, radius [m], pitch [m], turns}, Spline {ctrl [[x,y,z] m], closed, samples}"}),
+                    "preset": st("optional initial shape: 3D (Box, Sphere, Cylinder, Cone, Torus, Ellipsoid, Gear, GearRack), 2D (Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca), 1D (Line, Arc, Polyline, Helix, Spline)"),
+                    "params": json!({"type": "object", "description": "optional preset fields (numbers, unit strings like '20 mm', or '[param]' expressions). 3D: Box {center [m], size [m], rot_deg [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}, Gear {gear_kind? (external|internal|bevel), tooth_form? (spur|helical|herringbone|straight|spiral), teeth?, mate_teeth?, module_m? [m], pressure_angle_deg? [deg], helix_angle_deg? [deg], shaft_angle_deg? [deg], face_width_m? [m], profile_shift?, ha_star?, hf_star?, rho_fp_star?, backlash_m? [m], tip_relief_m? [m], tip_relief_len_frac?, tip_relief_exp?, root_relief_m? [m], profile_crowning_m? [m], lead_crowning_m? [m], end_relief_m? [m], helix_slope_mod_m? [m], tip_chamfer_m? [m], edge_chamfer_m? [m], bore_radius_m? [m], rim_thickness_m? [m], hub_radius_m? [m], hub_length_m? [m], web_thickness_m? [m], lightening_holes?, lightening_hole_radius_m? [m], center? [m], rot_deg? [deg], phase_deg? [deg]}, GearRack {n_teeth?, module_m? [m], pressure_angle_deg? [deg], helix_angle_deg? [deg], face_width_m? [m], backing_height_m? [m], ha_star?, hf_star?, backlash_m? [m], tip_relief_m? [m], lead_crowning_m? [m], edge_chamfer_m? [m], center? [m], rot_deg? [deg]}. 2D: Rect {center [m], size [m], angle_deg [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides, angle_deg [deg]}, AirfoilNaca {code, chord [m], origin [m], angle_deg [deg], n_pts}. 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed}, Helix {center [m], axis, radius [m], pitch [m], turns}, Spline {ctrl [[x,y,z] m], closed, samples}"}),
                     "plane_origin": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane origin [x, y, z] m (default [0, 0, 0])"}),
                     "plane_rot": json!({"type": "array", "items": {"type": "number"}, "description": "2D plane Euler angles [rx, ry, rz] deg (default [0, 0, 0])"})
                 }),
@@ -166,7 +166,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                     "enabled": bo("whether feature is enabled (default true)"),
                     "op": st("Union | Subtract | Intersect | Partition | Modify (default Union for shapes, Modify for Transform/Fillet/Chamfer, Partition for CompoundPartition)"),
                     "region": st("optional multi-region tag name"),
-                    "shape": json!({"type": "object", "description": "shape/modifier object with 'type' (strictly rejects unknown fields). 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed?}, Helix {center [m], axis, radius [m], pitch [m], turns?}, Spline {ctrl [[x,y,z] m], closed?, samples?}, PointsCsv {embedded_b64, path?, sha256?, scale?, offset? [m], crease? [deg]}. 2D: Rect {center [m], size [m], angle_deg? [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg? [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides?, angle_deg? [deg]}, AirfoilNaca {code?, chord [m], origin [m], angle_deg? [deg], n_pts?}, Sketch {start [m], segs [{type: Line{to}|Arc{mid,to}|Quad{c,to}|Cubic{c1,c2,to}|Spline{through}}], closed?}, ShellMeshImport {embedded_b64, ...}. 3D: Box {center [m], size [m], rot_deg? [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}, Extrude2D {profile ({asset_id, profile?} or {features:[...]}), origin? [m], rot_deg? [deg], dir [m]}, Revolve2D {profile, origin? [m], rot_deg? [deg], axis_origin? [m], axis_dir?, angle_deg? [deg]}, SurfaceImport {embedded_b64, ...}, VolumeImport {embedded_b64, ...}. Modifiers: Transform {translate? [m], rot_deg? [deg], scale?}, Fillet {edge_ids, radius [m]}, Chamfer {edge_ids, dist [m]}, CompoundPartition {targets}"})
+                    "shape": json!({"type": "object", "description": "shape/modifier object with 'type' (strictly rejects unknown fields). 1D: Line {a [m], b [m]}, Arc {center [m], start [m], axis, angle_deg [deg]}, Polyline {pts [[x,y,z] m], closed?}, Helix {center [m], axis, radius [m], pitch [m], turns?}, Spline {ctrl [[x,y,z] m], closed?, samples?}, PointsCsv {embedded_b64, path?, sha256?, scale?, offset? [m], crease? [deg]}. 2D: Rect {center [m], size [m], angle_deg? [deg]}, Circle {center [m], radius [m]}, Ellipse {center [m], semi [m], angle_deg? [deg]}, Polygon {pts [[x,y] m]}, RegularPolygon {center [m], radius [m], sides?, angle_deg? [deg]}, AirfoilNaca {code?, chord [m], origin [m], angle_deg? [deg], n_pts?}, Sketch {start [m], segs [{type: Line{to}|Arc{mid,to}|Quad{c,to}|Cubic{c1,c2,to}|Spline{through}}], closed?}, ShellMeshImport {embedded_b64, ...}. 3D: Box {center [m], size [m], rot_deg? [deg]}, Sphere {center [m], radius [m]}, Cylinder {a [m], b [m], radius [m]}, Cone {a [m], b [m], ra [m], rb [m]}, Torus {center [m], axis, major [m], minor [m]}, Ellipsoid {center [m], semi [m]}, Gear {gear_kind? (external|internal|bevel), tooth_form? (spur|helical|herringbone|straight|spiral), teeth?, mate_teeth?, module_m? [m], pressure_angle_deg? [deg], helix_angle_deg? [deg], shaft_angle_deg? [deg], face_width_m? [m], profile_shift?, ha_star?, hf_star?, rho_fp_star?, backlash_m? [m], tip_relief_m? [m], tip_relief_len_frac?, tip_relief_exp?, root_relief_m? [m], profile_crowning_m? [m], lead_crowning_m? [m], end_relief_m? [m], helix_slope_mod_m? [m], tip_chamfer_m? [m], edge_chamfer_m? [m], bore_radius_m? [m], rim_thickness_m? [m], hub_radius_m? [m], hub_length_m? [m], web_thickness_m? [m], lightening_holes?, lightening_hole_radius_m? [m], center? [m], rot_deg? [deg], phase_deg? [deg]}, GearRack {n_teeth?, module_m? [m], pressure_angle_deg? [deg], helix_angle_deg? [deg], face_width_m? [m], backing_height_m? [m], ha_star?, hf_star?, backlash_m? [m], tip_relief_m? [m], lead_crowning_m? [m], edge_chamfer_m? [m], center? [m], rot_deg? [deg]}, Extrude2D {profile ({asset_id, profile?} or {features:[...]}), origin? [m], rot_deg? [deg], dir [m]}, Revolve2D {profile, origin? [m], rot_deg? [deg], axis_origin? [m], axis_dir?, angle_deg? [deg]}, SurfaceImport {embedded_b64, ...}, VolumeImport {embedded_b64, ...}. Modifiers: Transform {translate? [m], rot_deg? [deg], scale?}, Fillet {edge_ids, radius [m]}, Chamfer {edge_ids, dist [m]}, CompoundPartition {targets}"})
                 }),
                 &["asset"],
             ),
@@ -263,8 +263,10 @@ fn infer_dim_from_preset(preset: &str) -> Option<GeomDim> {
         "line" | "arc" | "polyline" | "helix" | "spline" | "pointscsv" | "pointsfile" => Some(GeomDim::D1),
         "rect" | "rectangle" | "circle" | "ellipse" | "polygon" | "regularpolygon" | "regpoly" | "airfoil"
         | "airfoilnaca" | "naca" | "sketch" | "shellmeshimport" | "shellmesh" => Some(GeomDim::D2),
-        "box" | "sphere" | "cylinder" | "cone" | "torus" | "ellipsoid" | "extrude" | "extrude2d" | "revolve"
-        | "revolve2d" | "surfaceimport" | "surfacemesh" | "volumeimport" | "volumemesh" => Some(GeomDim::D3),
+        "box" | "sphere" | "cylinder" | "cone" | "torus" | "ellipsoid" | "gear" | "gearrack" | "rack" | "extrude"
+        | "extrude2d" | "revolve" | "revolve2d" | "surfaceimport" | "surfacemesh" | "volumeimport" | "volumemesh" => {
+            Some(GeomDim::D3)
+        }
         _ => None,
     }
 }
@@ -690,6 +692,21 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
             })
             .collect()
     };
+    let opt_u32 = |keys: &[&str], default: u32, min: u32, op_name: &str| -> Result<u32, String> {
+        match opt_field(o, keys) {
+            None => Ok(default),
+            Some(v) => {
+                let val = params::num_of(v)
+                    .filter(|n| *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64)
+                    .map(|n| n as u32)
+                    .ok_or_else(|| format!("{op_name}: '{}' must be a non-negative integer", keys[0]))?;
+                if val < min {
+                    return Err(format!("{op_name}: '{}' must be >= {min}", keys[0]));
+                }
+                Ok(val)
+            }
+        }
+    };
     let (shape, def_op) = match n.as_str() {
         // ---- 1D
         "line" => {
@@ -915,6 +932,178 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
                 BoolOpOrMod::Union,
             )
         }
+        "gear" => {
+            reject_unknown_keys(
+                o,
+                &[
+                    "type",
+                    "kind",
+                    "gear_kind",
+                    "tooth_form",
+                    "teeth",
+                    "z",
+                    "mate_teeth",
+                    "z_mate",
+                    "module_m",
+                    "module",
+                    "pressure_angle_deg",
+                    "helix_angle_deg",
+                    "shaft_angle_deg",
+                    "face_width_m",
+                    "face_width",
+                    "profile_shift",
+                    "ha_star",
+                    "hf_star",
+                    "rho_fp_star",
+                    "backlash_m",
+                    "tip_relief_m",
+                    "tip_relief_len_frac",
+                    "tip_relief_exp",
+                    "root_relief_m",
+                    "profile_crowning_m",
+                    "lead_crowning_m",
+                    "end_relief_m",
+                    "helix_slope_mod_m",
+                    "tip_chamfer_m",
+                    "edge_chamfer_m",
+                    "bore_radius_m",
+                    "rim_thickness_m",
+                    "hub_radius_m",
+                    "hub_length_m",
+                    "web_thickness_m",
+                    "lightening_holes",
+                    "lightening_hole_radius_m",
+                    "center",
+                    "rot_deg",
+                    "rot",
+                    "phase_deg",
+                ],
+                "Gear",
+            )?;
+            let gear_kind = match opt_field(o, &["gear_kind"]) {
+                None => "External".to_string(),
+                Some(v) => {
+                    let s = v.as_str().ok_or("Gear: 'gear_kind' must be a string (External, Internal, or Bevel)")?;
+                    match norm(s).as_str() {
+                        "external" | "ext" | "cylindrical" => "External".to_string(),
+                        "internal" | "int" | "ring" => "Internal".to_string(),
+                        "bevel" => "Bevel".to_string(),
+                        _ => return Err(format!("Gear: unknown gear_kind '{s}'; use External, Internal, or Bevel")),
+                    }
+                }
+            };
+            let tooth_form = match opt_field(o, &["tooth_form"]) {
+                None => "Spur".to_string(),
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or("Gear: 'tooth_form' must be a string (Spur, Helical, or Herringbone)")?;
+                    match norm(s).as_str() {
+                        "spur" | "straight" => "Spur".to_string(),
+                        "helical" | "spiral" => "Helical".to_string(),
+                        "herringbone" | "doublehelical" => "Herringbone".to_string(),
+                        _ => {
+                            return Err(format!(
+                                "Gear: unknown tooth_form '{s}'; use Spur, Helical, or Herringbone"
+                            ));
+                        }
+                    }
+                }
+            };
+            let (default_teeth, min_teeth) = if gear_kind == "Internal" { (40, 12) } else { (20, 6) };
+            let default_ha_star = if gear_kind == "Internal" { 0.8 } else { 1.0 };
+            let teeth = opt_u32(&["teeth", "z"], default_teeth, min_teeth, "Gear")?;
+            let min_mate = if gear_kind == "Bevel" { 6 } else { 0 };
+            let mate_teeth = opt_u32(&["mate_teeth", "z_mate"], 36, min_mate, "Gear")?;
+            let lightening_holes = opt_u32(&["lightening_holes"], 0, 0, "Gear")?;
+            (
+                GeomOp::Gear {
+                    gear_kind,
+                    tooth_form,
+                    teeth,
+                    mate_teeth,
+                    module_m: opt_num(o, &["module_m", "module"], "m", 0.003)?,
+                    pressure_angle_deg: opt_num(o, &["pressure_angle_deg"], "deg", 20.0)?,
+                    helix_angle_deg: opt_num(o, &["helix_angle_deg"], "deg", 0.0)?,
+                    shaft_angle_deg: opt_num(o, &["shaft_angle_deg"], "deg", 90.0)?,
+                    face_width_m: opt_num(o, &["face_width_m", "face_width"], "m", 0.02)?,
+                    profile_shift: opt_num(o, &["profile_shift"], "", 0.0)?,
+                    ha_star: opt_num(o, &["ha_star"], "", default_ha_star)?,
+                    hf_star: opt_num(o, &["hf_star"], "", 1.25)?,
+                    rho_fp_star: opt_num(o, &["rho_fp_star"], "", 0.38)?,
+                    backlash_m: opt_num(o, &["backlash_m"], "m", 0.0)?,
+                    tip_relief_m: opt_num(o, &["tip_relief_m"], "m", 0.0)?,
+                    tip_relief_len_frac: opt_num(o, &["tip_relief_len_frac"], "", 0.25)?,
+                    tip_relief_exp: opt_num(o, &["tip_relief_exp"], "", 1.5)?,
+                    root_relief_m: opt_num(o, &["root_relief_m"], "m", 0.0)?,
+                    profile_crowning_m: opt_num(o, &["profile_crowning_m"], "m", 0.0)?,
+                    lead_crowning_m: opt_num(o, &["lead_crowning_m"], "m", 0.0)?,
+                    end_relief_m: opt_num(o, &["end_relief_m"], "m", 0.0)?,
+                    helix_slope_mod_m: opt_num(o, &["helix_slope_mod_m"], "m", 0.0)?,
+                    tip_chamfer_m: opt_num(o, &["tip_chamfer_m"], "m", 0.0)?,
+                    edge_chamfer_m: opt_num(o, &["edge_chamfer_m"], "m", 0.0)?,
+                    bore_radius_m: opt_num(o, &["bore_radius_m"], "m", 0.0)?,
+                    rim_thickness_m: opt_num(o, &["rim_thickness_m"], "m", 0.0)?,
+                    hub_radius_m: opt_num(o, &["hub_radius_m"], "m", 0.0)?,
+                    hub_length_m: opt_num(o, &["hub_length_m"], "m", 0.0)?,
+                    web_thickness_m: opt_num(o, &["web_thickness_m"], "m", 0.0)?,
+                    lightening_holes,
+                    lightening_hole_radius_m: opt_num(o, &["lightening_hole_radius_m"], "m", 0.0)?,
+                    center: opt_v3(o, &["center"], "m", [0.0, 0.0, 0.0])?,
+                    rot_deg: opt_v3(o, &["rot_deg", "rot"], "deg", [0.0, 0.0, 0.0])?,
+                    phase_deg: opt_num(o, &["phase_deg"], "deg", 0.0)?,
+                },
+                BoolOpOrMod::Union,
+            )
+        }
+        "gearrack" | "rack" => {
+            reject_unknown_keys(
+                o,
+                &[
+                    "type",
+                    "kind",
+                    "n_teeth",
+                    "teeth",
+                    "module_m",
+                    "module",
+                    "pressure_angle_deg",
+                    "helix_angle_deg",
+                    "face_width_m",
+                    "face_width",
+                    "backing_height_m",
+                    "ha_star",
+                    "hf_star",
+                    "backlash_m",
+                    "tip_relief_m",
+                    "lead_crowning_m",
+                    "edge_chamfer_m",
+                    "center",
+                    "rot_deg",
+                    "rot",
+                ],
+                "GearRack",
+            )?;
+            let n_teeth = opt_u32(&["n_teeth", "teeth"], 12, 1, "GearRack")?;
+            (
+                GeomOp::GearRack {
+                    n_teeth,
+                    module_m: opt_num(o, &["module_m", "module"], "m", 0.003)?,
+                    pressure_angle_deg: opt_num(o, &["pressure_angle_deg"], "deg", 20.0)?,
+                    helix_angle_deg: opt_num(o, &["helix_angle_deg"], "deg", 0.0)?,
+                    face_width_m: opt_num(o, &["face_width_m", "face_width"], "m", 0.02)?,
+                    backing_height_m: opt_num(o, &["backing_height_m"], "m", 0.01)?,
+                    ha_star: opt_num(o, &["ha_star"], "", 1.0)?,
+                    hf_star: opt_num(o, &["hf_star"], "", 1.25)?,
+                    backlash_m: opt_num(o, &["backlash_m"], "m", 0.0)?,
+                    tip_relief_m: opt_num(o, &["tip_relief_m"], "m", 0.0)?,
+                    lead_crowning_m: opt_num(o, &["lead_crowning_m"], "m", 0.0)?,
+                    edge_chamfer_m: opt_num(o, &["edge_chamfer_m"], "m", 0.0)?,
+                    center: opt_v3(o, &["center"], "m", [0.0, 0.0, 0.0])?,
+                    rot_deg: opt_v3(o, &["rot_deg", "rot"], "deg", [0.0, 0.0, 0.0])?,
+                },
+                BoolOpOrMod::Union,
+            )
+        }
         "extrude2d" | "extrude" => {
             reject_unknown_keys(o, &["type", "kind", "profile", "origin", "rot_deg", "rot", "dir"], "Extrude2D")?;
             (
@@ -1015,7 +1204,7 @@ fn parse_geom_op(p: Option<&Project>, dim: GeomDim, v: &Json) -> Result<(GeomOp,
                     "Rect, Circle, Ellipse, Polygon, RegularPolygon, AirfoilNaca, Sketch, Polyline, ShellMeshImport, Transform"
                 }
                 GeomDim::D3 => {
-                    "Box, Sphere, Cylinder, Cone, Torus, Ellipsoid, Extrude2D, Revolve2D, SurfaceImport, VolumeImport, PointsCsv, Transform, Fillet, Chamfer, CompoundPartition"
+                    "Box, Sphere, Cylinder, Cone, Torus, Ellipsoid, Gear, GearRack, Extrude2D, Revolve2D, SurfaceImport, VolumeImport, PointsCsv, Transform, Fillet, Chamfer, CompoundPartition"
                 }
             };
             return Err(format!("unknown shape type '{ty}' for {} geometry; valid types: {valid}", dim_label(dim)));
@@ -1068,6 +1257,14 @@ fn fmt_extrude_target(t: &ExtrudeTarget) -> String {
             None => format!("Profile(asset=#{asset_id})"),
         },
     }
+}
+
+fn is_pnum_default(n: &ParamNum, def: f64) -> bool {
+    matches!(n, ParamNum::Num(v) if (*v - def).abs() <= 1e-12)
+}
+
+fn is_pv3_zero(v: &ParamV3) -> bool {
+    v.iter().all(|c| is_pnum_default(c, 0.0))
 }
 
 fn fmt_geom_op(op: &GeomOp) -> String {
@@ -1140,6 +1337,138 @@ fn fmt_geom_op(op: &GeomOp) -> String {
         ),
         GeomOp::Ellipsoid { center, semi } => {
             format!("Ellipsoid {{center={}, semi={}}}", fmt_pv3(center), fmt_pv3(semi))
+        }
+        GeomOp::Gear {
+            gear_kind,
+            tooth_form,
+            teeth,
+            mate_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            shaft_angle_deg,
+            face_width_m,
+            profile_shift,
+            ha_star,
+            hf_star,
+            rho_fp_star,
+            backlash_m,
+            tip_relief_m,
+            tip_relief_len_frac,
+            tip_relief_exp,
+            root_relief_m,
+            profile_crowning_m,
+            lead_crowning_m,
+            end_relief_m,
+            helix_slope_mod_m,
+            tip_chamfer_m,
+            edge_chamfer_m,
+            bore_radius_m,
+            rim_thickness_m,
+            hub_radius_m,
+            hub_length_m,
+            web_thickness_m,
+            lightening_holes,
+            lightening_hole_radius_m,
+            center,
+            rot_deg,
+            phase_deg,
+        } => {
+            let mut parts = vec![
+                format!("gear_kind='{gear_kind}'"),
+                format!("tooth_form='{tooth_form}'"),
+                format!("teeth={teeth}"),
+                format!("module_m={}", fmt_pnum(module_m)),
+                format!("face_width_m={}", fmt_pnum(face_width_m)),
+                format!("pressure_angle_deg={}", fmt_pnum(pressure_angle_deg)),
+            ];
+            if gear_kind.eq_ignore_ascii_case("bevel") {
+                parts.push(format!("mate_teeth={mate_teeth}"));
+                parts.push(format!("shaft_angle_deg={}", fmt_pnum(shaft_angle_deg)));
+            }
+            for (k, v, def) in [
+                ("helix_angle_deg", helix_angle_deg, 0.0),
+                ("profile_shift", profile_shift, 0.0),
+                ("ha_star", ha_star, 1.0),
+                ("hf_star", hf_star, 1.25),
+                ("rho_fp_star", rho_fp_star, 0.38),
+                ("backlash_m", backlash_m, 0.0),
+                ("tip_relief_m", tip_relief_m, 0.0),
+                ("tip_relief_len_frac", tip_relief_len_frac, 0.25),
+                ("tip_relief_exp", tip_relief_exp, 1.5),
+                ("root_relief_m", root_relief_m, 0.0),
+                ("profile_crowning_m", profile_crowning_m, 0.0),
+                ("lead_crowning_m", lead_crowning_m, 0.0),
+                ("end_relief_m", end_relief_m, 0.0),
+                ("helix_slope_mod_m", helix_slope_mod_m, 0.0),
+                ("tip_chamfer_m", tip_chamfer_m, 0.0),
+                ("edge_chamfer_m", edge_chamfer_m, 0.0),
+                ("bore_radius_m", bore_radius_m, 0.0),
+                ("rim_thickness_m", rim_thickness_m, 0.0),
+                ("hub_radius_m", hub_radius_m, 0.0),
+                ("hub_length_m", hub_length_m, 0.0),
+                ("web_thickness_m", web_thickness_m, 0.0),
+                ("lightening_hole_radius_m", lightening_hole_radius_m, 0.0),
+                ("phase_deg", phase_deg, 0.0),
+            ] {
+                if !is_pnum_default(v, def) {
+                    parts.push(format!("{k}={}", fmt_pnum(v)));
+                }
+            }
+            if *lightening_holes > 0 {
+                parts.push(format!("lightening_holes={lightening_holes}"));
+            }
+            if !is_pv3_zero(center) {
+                parts.push(format!("center={}", fmt_pv3(center)));
+            }
+            if !is_pv3_zero(rot_deg) {
+                parts.push(format!("rot_deg={}", fmt_pv3(rot_deg)));
+            }
+            format!("Gear {{{}}}", parts.join(", "))
+        }
+        GeomOp::GearRack {
+            n_teeth,
+            module_m,
+            pressure_angle_deg,
+            helix_angle_deg,
+            face_width_m,
+            backing_height_m,
+            ha_star,
+            hf_star,
+            backlash_m,
+            tip_relief_m,
+            lead_crowning_m,
+            edge_chamfer_m,
+            center,
+            rot_deg,
+        } => {
+            let mut parts = vec![
+                format!("n_teeth={n_teeth}"),
+                format!("module_m={}", fmt_pnum(module_m)),
+                format!("face_width_m={}", fmt_pnum(face_width_m)),
+                format!("backing_height_m={}", fmt_pnum(backing_height_m)),
+                format!("pressure_angle_deg={}", fmt_pnum(pressure_angle_deg)),
+            ];
+            for (k, v, def) in [
+                ("helix_angle_deg", helix_angle_deg, 0.0),
+                ("ha_star", ha_star, 1.0),
+                ("hf_star", hf_star, 1.25),
+                ("backlash_m", backlash_m, 0.0),
+                ("tip_relief_m", tip_relief_m, 0.0),
+                ("lead_crowning_m", lead_crowning_m, 0.0),
+                ("edge_chamfer_m", edge_chamfer_m, 0.0),
+            ] {
+                if !is_pnum_default(v, def) {
+                    parts.push(format!("{k}={}", fmt_pnum(v)));
+                }
+            }
+            if !is_pv3_zero(center) {
+                parts.push(format!("center={}", fmt_pv3(center)));
+            }
+            if !is_pv3_zero(rot_deg) {
+                parts.push(format!("rot_deg={}", fmt_pv3(rot_deg)));
+            }
+            format!("GearRack {{{}}}", parts.join(", "))
         }
         GeomOp::Extrude2D { profile, origin, rot_deg, dir } => format!(
             "Extrude2D {{profile={}, origin={}, rot_deg={}, dir={}}}",

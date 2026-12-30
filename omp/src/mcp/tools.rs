@@ -158,6 +158,7 @@ const TOOL_MODULES: &[fn() -> Vec<ToolEntry>] = &[
     post_tools::entries,
     super::sub::entries,
     super::opt::entries,
+    super::inverse::entries,
     super::daq::entries,
     super::render::entries,
     super::platform::entries,

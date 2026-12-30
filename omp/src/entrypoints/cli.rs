@@ -319,6 +319,13 @@ const COMMANDS: &[CommandHelp] = &[
         long: r#"  mc <model.json|demo_id> [--out <file.ompr>] [--json]      run Monte Carlo uncertainty quantification"#,
     },
     CommandHelp {
+        name: "inverse",
+        synopsis: r#"<model> [--method auto|pinn|pino|adjoint|lm|esmda] [--json]"#,
+        purpose: r#"inverse problem analysis (estimate BCs, ICs, or parameters from sensors)"#,
+        long: r#"  inverse <model.json|demo_id> [--method auto|pinn|pino|adjoint|lm|esmda] [--json]
+                                         run inverse problem analysis from sensor measurements"#,
+    },
+    CommandHelp {
         name: "show",
         synopsis: r#"<saved.ompr>"#,
         purpose: r#"summarize a saved model with results"#,
@@ -668,13 +675,14 @@ fn command_help(name: &str) -> Option<String> {
     let c = COMMANDS.iter().find(|c| c.name == name)?;
     let mut out = c.long.replace("%PHYSICS%", &physics_names());
     let extra: Option<String> = match name {
-        "export" | "export-fmu" | "export-usd" | "psycho" | "post" | "cad" | "plc" | "reliability" | "doe" | "opt" | "mc" | "pcb" => crate::mcp::cli_call::alias_help(name),
+        "export" | "export-fmu" | "export-usd" | "psycho" | "post" | "cad" | "plc" | "reliability" | "doe" | "opt" | "mc" | "inverse" | "pcb" => crate::mcp::cli_call::alias_help(name),
         "diff" => Some(diff_usage().to_string()),
         "scorecard" => Some(scorecard_usage().to_string()),
         "daq" | "calibrate" | "efficiency-map" | "drive-cycle" | "report" => Some(studies_usage().to_string()),
         "topopt" => Some(topopt_usage().to_string()),
         "attest" => Some(crate::attest::usage().to_string()),
         "pkg" => Some(crate::pkg::usage().to_string()),
+        "rom" => Some(crate::rom::cli::USAGE.to_string()),
         "cluster" => Some(crate::cloud::cluster::usage().to_string()),
         _ => None,
     };
@@ -1203,6 +1211,60 @@ fn render_command(args: &[String]) {
     }
     let flag = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
     let has = |n: &str| args.iter().any(|a| a == n);
+    const VALUE_FLAGS: &[&str] = &[
+        "--aovs",
+        "--baseline-cam",
+        "--camera",
+        "--camera-exposure",
+        "--camera-path",
+        "--color-mode",
+        "--crf",
+        "--env",
+        "--examples-from",
+        "--exposure",
+        "--format",
+        "--fps",
+        "--frame",
+        "--frames",
+        "--mag-baseline",
+        "--mag3d",
+        "--max-depth",
+        "--out",
+        "--preset",
+        "--repeat-frame",
+        "--seed",
+        "--size",
+        "--spp",
+        "--time-budget",
+        "--video",
+        "--volume",
+        "--volume-opacity",
+    ];
+    const BOOL_FLAGS: &[&str] = &["--all-frames", "--no-cfd-box", "--oidn", "--run", "--spectral"];
+    let mut skip_next = false;
+    for a in args.iter().skip(2) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a.starts_with("--") {
+            let key = a.split('=').next().unwrap_or(a);
+            if matches!(key, "--width" | "--height") {
+                die(&format!("unknown flag '{key}'; use --size WxH instead (e.g. --size 640x480)"));
+            }
+            if a.contains('=') && VALUE_FLAGS.contains(&key) {
+                die(&format!("flag '{key}' does not use '='; pass '{key} <value>'"));
+            }
+            if a.contains('=') && BOOL_FLAGS.contains(&key) {
+                die(&format!("flag '{key}' takes no value; pass '{key}'"));
+            }
+            if VALUE_FLAGS.contains(&key) {
+                skip_next = true;
+            } else if !BOOL_FLAGS.contains(&a.as_str()) {
+                die(&format!("unknown flag '{a}'\n{USAGE}"));
+            }
+        }
+    }
     let num = |n: &str| {
         flag(n).map(|v| {
             v.parse::<usize>().unwrap_or_else(|_| die(&format!("{n} expects a non-negative integer (got '{v}')")))
@@ -2316,7 +2378,7 @@ pub fn main() {
                 std::process::exit(2);
             }
         }
-        Some(command @ ("doe" | "opt" | "mc")) => {
+        Some(command @ ("doe" | "opt" | "mc" | "inverse")) => {
             std::process::exit(crate::mcp::cli_call::emit(crate::mcp::cli_call::run_alias(command, &args[2..])))
         }
         Some("audio") => {

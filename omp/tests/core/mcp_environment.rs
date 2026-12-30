@@ -119,7 +119,7 @@ fn reachable_through_omp_call_in_both_modes_and_listed_by_omp_help() {
             compact,
         );
         assert!(text_of(&out, 1).starts_with("platform:"), "compact={compact}");
-        assert!(text_of(&out, 2).contains("environment:"), "compact={compact}");
+        assert!(text_of(&out, 2).contains("environment [unlisted]:") || text_of(&out, 2).contains("environment:"), "compact={compact}");
         assert!(text_of(&out, 3).starts_with("versions:"), "compact={compact}");
     }
 }

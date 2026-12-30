@@ -8,15 +8,16 @@
 
 use super::tools::{Access, Ctx, Effect, ToolEntry, arg, b_arg, f_arg, s_arg, u_arg};
 use crate::pcb::board::BoardModel;
-use crate::pcb::cavity::CavitySpec;
 use crate::pcb::intent::{BoardType, DesignIntent};
 use crate::pcb::ipc2581::read_ipc2581_file;
 use crate::pcb::kicad::{PartChange, export_kicad_changes, parse_kicad_pcb, read_kicad_pcb_file};
-use crate::pcb::optimize::{TraceFabSpec, optimize_decaps, optimize_key_part_placement, trace_fab_yield_mc};
+use crate::pcb::optimize::{
+    TraceFabSpec, build_pdn_problem_from_board, optimize_decaps, optimize_key_part_placement, trace_fab_yield_mc,
+};
 use crate::pcb::review::build_review_report;
-use crate::pcb::si_pi::{PdnAcProblem, PdnDecap};
 use crate::pcb::{EvalOptions, EvalReport, Fidelity, PcbCache, evaluate_pcb, explain_kpi};
 use serde_json::{Value as Json, json};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -44,7 +45,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
             Files,
             "Import a PCB layout from a KiCad 7-9 (.kicad_pcb) or open XML IPC-2581 (.xml/.cvg) file, inline KiCad text, or built-in synthetic benchmark ('sample_mixed_signal'). Optionally loads a DesignIntent JSON file or initializes a board-type checklist (general | mixed_signal | power | rf | high_speed). Returns stackup, net/footprint/track/via/zone counts, and geometry hash.",
             crate::mcp_tool_args! {
-                path: string => "path to a .kicad_pcb or IPC-2581 .xml/.cvg file",
+                path: string => "path to a .kicad_pcb or IPC-2581 .xml/.cvg file (or alias 'sample_mixed_signal' / 'builtin:sample_mixed_signal')",
                 kicad_text: string => "inline KiCad 7-9 .kicad_pcb s-expression text (alternative to path)",
                 preset: string => "built-in synthetic board preset: 'sample_mixed_signal'",
                 board_type: string => "general | mixed_signal | power | rf | high_speed (default mixed_signal)",
@@ -130,6 +131,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                 h_conv: number => "effective board convection coefficient [W/(m²·K)] (default 12.0)",
                 min_power_w: number => "only create individual thermal nodes for footprints with power_w >= min_power_w [W] (default 0.05)",
                 include_joule_loss: boolean => "include latest L1 PDN DC Joule loss [W] as board heating source (default true)",
+                power_w_by_refdes: object => "optional map of component refdes to power dissipation [W], e.g. {\"Q1\": 2.5, \"U1\": 1.2} (overrides footprint power_w when present)",
             },
             tool_pcb_to_thermal_model,
         ),
@@ -159,14 +161,27 @@ fn tool_import_pcb(acc: &dyn Access, a: &Json) -> Result<String, String> {
 
     let board = if let Some(path_str) = s_arg(a, "path") {
         let p = Path::new(path_str);
-        source_path = Some(p.to_path_buf());
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext == "xml" || ext == "cvg" {
-            read_ipc2581_file(p)?
+        let key = path_str.trim().to_ascii_lowercase();
+        let is_builtin_alias = key == "builtin:sample_mixed_signal"
+            || (key == "sample_mixed_signal" && !p.is_file());
+        if is_builtin_alias {
+            BoardModel::sample_4layer_mixed_signal()
         } else {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("failed to read '{}': {e}", p.display()))?;
-            source_kicad_text = Some(text);
-            read_kicad_pcb_file(p)?
+            source_path = Some(p.to_path_buf());
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let missing_hint = if !p.exists() {
+                " (for the built-in synthetic board, pass preset: \"sample_mixed_signal\")"
+            } else {
+                ""
+            };
+            if ext == "xml" || ext == "cvg" {
+                read_ipc2581_file(p).map_err(|e| format!("{e}{missing_hint}"))?
+            } else {
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| format!("failed to read '{}': {e}{missing_hint}", p.display()))?;
+                source_kicad_text = Some(text);
+                read_kicad_pcb_file(p)?
+            }
         }
     } else if let Some(kt) = s_arg(a, "kicad_text") {
         source_kicad_text = Some(kt.to_string());
@@ -297,59 +312,28 @@ fn tool_optimize_pcb(acc: &dyn Access, a: &Json) -> Result<String, String> {
 
     match mode.as_str() {
         "decap" => {
-            let bb = board.bbox_mm();
-            let (_, h_mm, er, td) =
-                board.stackup.adjacent_reference_plane("F.Cu").unwrap_or(("In1.Cu".into(), 0.2, 4.2, 0.02));
             let z_target = f_arg(a, "z_target_ohm")?.unwrap_or(0.15);
-            let prob = PdnAcProblem {
-                cavity: CavitySpec {
-                    bbox_mm: bb,
-                    d_mm: h_mm.max(0.1),
-                    eps_r: er,
-                    tan_d: td,
-                    conductivity_s_m: 5.8e7,
-                    cutouts_mm: vec![],
-                },
-                vrm_pos_mm: [bb.min[0] + 0.15 * bb.width(), bb.center()[1]],
-                vrm_r_ohm: 0.01,
-                vrm_l_h: 120e-9,
-                load_pos_mm: bb.center(),
-                z_target_ohm: z_target,
-                decaps: vec![
-                    PdnDecap {
-                        name: "C_bulk".into(),
-                        pos_mm: [bb.min[0] + 0.25 * bb.width(), bb.center()[1]],
-                        c_f: 4.7e-6,
-                        esr_ohm: 0.01,
-                        esl_h: 1.2e-9,
-                        count: 1.0,
-                    },
-                    PdnDecap {
-                        name: "C_mid".into(),
-                        pos_mm: [bb.center()[0] - 8.0, bb.center()[1]],
-                        c_f: 470e-9,
-                        esr_ohm: 0.015,
-                        esl_h: 0.9e-9,
-                        count: 1.0,
-                    },
-                    PdnDecap {
-                        name: "C_hf".into(),
-                        pos_mm: [bb.center()[0] - 3.0, bb.center()[1] + 2.0],
-                        c_f: 47e-9,
-                        esr_ohm: 0.03,
-                        esl_h: 0.7e-9,
-                        count: 1.0,
-                    },
-                ],
-            };
+            let prob = build_pdn_problem_from_board(&board, z_target);
             let freqs: Vec<f64> = (0..25).map(|i| 1.0e5 * 10.0_f64.powf(3.0 * (i as f64) / 24.0)).collect();
             let res = optimize_decaps(&prob, &freqs, max_evals.min(30), wall_budget_s)?;
-            if apply
-                && let Some(b_mut) = g.board.as_mut()
-                && let Some(fp) = b_mut.footprints.iter_mut().find(|f| f.refdes.starts_with('C'))
-                && let Some(lbl) = res.selected_part_labels.last()
-            {
-                fp.value = lbl.clone();
+            if apply && let Some(b_mut) = g.board.as_mut() {
+                let mut applied_any = false;
+                for (d, lbl) in res.selected_decaps.iter().zip(&res.selected_part_labels) {
+                    if lbl.ends_with("_base") {
+                        continue;
+                    }
+                    if let Some(fp) = b_mut.footprints.iter_mut().find(|f| f.refdes == d.name) {
+                        fp.value = lbl.clone();
+                        applied_any = true;
+                    }
+                }
+                if !applied_any
+                    && let Some(fp) = b_mut.footprints.iter_mut().find(|f| f.refdes.starts_with('C'))
+                    && let Some(lbl) = res.selected_part_labels.last()
+                    && !lbl.ends_with("_base")
+                {
+                    fp.value = lbl.clone();
+                }
                 g.last_eval = None;
             }
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
@@ -489,6 +473,26 @@ fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
     let h_conv = f_arg(a, "h_conv")?.unwrap_or(12.0).max(0.1);
     let min_power_w = f_arg(a, "min_power_w")?.unwrap_or(0.05).max(0.0);
     let include_joule = b_arg(a, "include_joule_loss")?.unwrap_or(true);
+    let mut power_overrides: HashMap<String, f64> = HashMap::new();
+    let mut power_override_keys: Vec<String> = Vec::new();
+    if let Some(raw) = arg(a, "power_w_by_refdes") {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| "'power_w_by_refdes' must be a JSON object mapping refdes to power [W]".to_string())?;
+        for (k, v) in obj {
+            let pw = v
+                .as_f64()
+                .ok_or_else(|| format!("'power_w_by_refdes.{k}' must be a number [W]"))?;
+            if !pw.is_finite() || pw < 0.0 {
+                return Err(format!("'power_w_by_refdes.{k}' must be finite and >= 0 W (got {pw})"));
+            }
+            let key = k.trim().to_ascii_uppercase();
+            if !key.is_empty() {
+                power_overrides.insert(key, pw);
+                power_override_keys.push(k.clone());
+            }
+        }
+    }
 
     let (board, joule_w) = {
         let st = omp_core::ops::Extensions::get::<Mutex<PcbSession>>(&c.extensions());
@@ -546,9 +550,19 @@ fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
 
     let mut created_parts = 0usize;
     let mut total_part_w = 0.0;
+    let mut overrides_applied = 0usize;
+    let mut matched_override_keys: HashSet<String> = HashSet::new();
     let mut y = -160.0_f32;
     for fp in &board.footprints {
-        if fp.power_w < min_power_w {
+        let fp_key = fp.refdes.trim().to_ascii_uppercase();
+        let power_w = if let Some(&ov) = power_overrides.get(&fp_key) {
+            overrides_applied += 1;
+            matched_override_keys.insert(fp_key);
+            ov
+        } else {
+            fp.power_w
+        };
+        if power_w < min_power_w {
             continue;
         }
         let fp_area = (fp.size_mm[0].max(1.0) * fp.size_mm[1].max(1.0) * 1e-6).max(1e-7);
@@ -568,7 +582,7 @@ fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
         let q_name = p.unique_component_name(Some(q_id), &format!("Q_{}", fp.refdes));
         if let Some(comp) = p.comp_mut(q_id) {
             comp.name = q_name;
-            comp.params.insert("P".into(), crate::model::Value::Func(crate::model::FnSpec::Const { v: fp.power_w }));
+            comp.params.insert("P".into(), crate::model::Value::Func(crate::model::FnSpec::Const { v: power_w }));
         }
         let r_name = p.unique_component_name(Some(r_id), &format!("Rth_{}", fp.refdes));
         if let Some(comp) = p.comp_mut(r_id) {
@@ -581,8 +595,13 @@ fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
         p.connect((r_id, "b"), (board_id, "node"));
         y -= 110.0;
         created_parts += 1;
-        total_part_w += fp.power_w;
+        total_part_w += power_w;
     }
+
+    let unmatched_power_refdes: Vec<String> = power_override_keys
+        .into_iter()
+        .filter(|k| !matched_override_keys.contains(&k.trim().to_ascii_uppercase()))
+        .collect();
 
     let joule_added = if include_joule && joule_w > 0.0 {
         let j_id = p.add("th_heat_source", [0.0, 140.0]);
@@ -608,6 +627,8 @@ fn tool_pcb_to_thermal_model(c: &mut Ctx, a: &Json) -> Result<String, String> {
         "ambient_c": amb_c,
         "footprint_nodes_created": created_parts,
         "footprint_power_w": total_part_w,
+        "power_overrides_applied": overrides_applied,
+        "unmatched_power_refdes": unmatched_power_refdes,
         "pdn_joule_loss_w": joule_added,
     });
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())

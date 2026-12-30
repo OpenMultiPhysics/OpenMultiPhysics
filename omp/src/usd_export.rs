@@ -1213,6 +1213,7 @@ fn comp_names(src: &StillSource) -> HashMap<u32, String> {
     for v in &src.visuals {
         match v {
             Visual::Body { comp, name, .. }
+            | Visual::GearMesh { comp, name, .. }
             | Visual::Mesh { comp, name, .. }
             | Visual::Particles { comp, name, .. } => {
                 m.entry(*comp).or_insert_with(|| name.clone());
@@ -1287,7 +1288,10 @@ pub fn export_usda_with(
             Visual::Particles { comp, .. } => {
                 particle_comps.insert(*comp);
             }
-            Visual::Body { comp, .. } | Visual::Mesh { comp, .. } | Visual::Valvetrain { comp, .. } => {
+            Visual::Body { comp, .. }
+            | Visual::GearMesh { comp, .. }
+            | Visual::Mesh { comp, .. }
+            | Visual::Valvetrain { comp, .. } => {
                 non_particle_comps.insert(*comp);
             }
             _ => {}

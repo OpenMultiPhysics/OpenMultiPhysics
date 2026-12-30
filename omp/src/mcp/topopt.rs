@@ -154,7 +154,7 @@ pub(super) fn entries() -> Vec<ToolEntry> {
                 dim: string => "optional dimension hint: 2d | 3d",
                 bbox: array => "optional explicit extraction bounding box [m]",
                 blend_k: number => "smooth C2 boolean blend radius k [m] for multi-region stacks (default 0.0)",
-                req format: enum ["dxf", "svg", "stl_binary", "stl_ascii", "3mf", "3mf_xml", "obj", "glb", "step", "vtu"] => "output CAD / AM / field format (2D profiles automatically extrude along +Z by extrude_thickness_mm when exporting to stl_binary, stl_ascii, 3mf, 3mf_xml, obj, glb, or step; '3mf' writes a valid OPC-ZIP .3mf archive)",
+                req format: enum ["dxf", "svg", "stl", "stl_binary", "stl_ascii", "3mf", "3mf_xml", "obj", "glb", "step", "vtu"] => "output CAD / AM / field format ('stl' aliases 'stl_binary'; 2D profiles automatically extrude along +Z by extrude_thickness_mm when exporting to stl, stl_binary, stl_ascii, 3mf, 3mf_xml, obj, glb, or step; '3mf' writes a valid OPC-ZIP .3mf archive)",
                 req output_path: string => "destination file path on disk (parent directories are created if needed)",
                 resolution: integer => "grid cells per axis for extraction (default 96 in 2D [8..=384], default 48 in 3D [6..=160])",
                 project_iters: integer => "Newton iso-surface projection iterations (0..=6, default 2)",
@@ -1953,9 +1953,16 @@ fn run_rf_workflow(
         .unwrap_or_default();
 
     let improved = res.objective <= base_ev.objective;
+    let status = if !improved {
+        "outside_criterion"
+    } else if res.converged {
+        "meets_criterion"
+    } else {
+        "max_iter_reached"
+    };
     let mut out = json!({
         "workflow": workflow,
-        "status": if improved { "meets_criterion" } else { "outside_criterion" },
+        "status": status,
         "iterations": res.iterations,
         "converged": res.converged,
         "elapsed_ms": round2(t0.elapsed().as_secs_f64() * 1e3),
@@ -1984,6 +1991,11 @@ fn run_rf_workflow(
         },
         "disclaimer": crate::attest::DISCLAIMER
     });
+    if improved && !res.converged {
+        out["status_note"] = json!(format!(
+            "objective improved vs baseline, but optimizer hit max_iter ({max_iter}) without converging"
+        ));
+    }
     if let Some((path, fmt)) = export_req {
         let nx_p = prob.nx_phys;
         let ny_p = prob.ny_phys;
@@ -3378,10 +3390,15 @@ fn export_snapshot_geometry(
 fn tool_export_implicit_cad(acc: Option<&dyn Access>, a: &Json) -> Result<String, String> {
     let t0 = Instant::now();
     let resolved = resolve_implicit(acc, a)?;
-    let fmt = s_arg(a, "format")
-        .ok_or("'format' is required (dxf | svg | stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb | step | vtu)")?
+    let fmt = match s_arg(a, "format")
+        .ok_or("'format' is required (dxf | svg | stl | stl_binary | stl_ascii | 3mf | 3mf_xml | obj | glb | step | vtu)")?
         .trim()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "stl" => "stl_binary".to_string(),
+        other => other.to_string(),
+    };
     let out_path_str = s_arg(a, "output_path").ok_or("'output_path' is required")?.trim();
     if out_path_str.is_empty() {
         return Err("'output_path' must not be empty".into());

@@ -9,13 +9,14 @@ use omp::mcp::tools::tool_defs;
 use std::collections::BTreeSet;
 
 /// The registered tools, sorted by name.
-const PINNED: [&str; 163] = [
+const PINNED: [&str; 168] = [
     "add_case",
     "add_component",
     "add_geometry_feature",
     "add_subassembly_instance",
     "analyze_psychoacoustics",
     "apply_design",
+    "apply_inverse",
     "arrange_layout",
     "assimilate_data",
     "attest_model",
@@ -58,6 +59,7 @@ const PINNED: [&str; 163] = [
     "create_subassembly",
     "define_geometry_interface",
     "define_implicit_geometry",
+    "define_inverse",
     "define_monte_carlo",
     "define_optimization",
     "define_random_field",
@@ -125,6 +127,7 @@ const PINNED: [&str; 163] = [
     "plc_set_program",
     "plc_validate_interlocks",
     "post_structural",
+    "predict_pino",
     "predict_rom",
     "probe_line",
     "promote_and_verify",
@@ -140,6 +143,7 @@ const PINNED: [&str; 163] = [
     "review_pcb",
     "rom_compile",
     "run_doe",
+    "run_inverse",
     "run_monte_carlo",
     "run_mop",
     "run_on_workers",
@@ -166,6 +170,7 @@ const PINNED: [&str; 163] = [
     "trace_plan",
     "trace_search",
     "train_field_rom",
+    "train_pino",
     "train_rom",
     "train_surrogate",
     "unexpose",

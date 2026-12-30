@@ -26,6 +26,7 @@ mod post_report;
 mod psycho;
 mod usd;
 mod geom_tools;
+mod inverse;
 pub mod llm;
 mod mat_tools;
 mod opt;

@@ -119,6 +119,22 @@ fn post_structural_props() -> Json {
             "channel": st("biomed_analysis (bioheat_cem43): temperature channel selector in stored CaseResult"),
             "params": json!({"type": "object", "description": "biomed_analysis / impact_analysis / gear_nvh: optional nested parameter object with domain-specific fields"})
         }),
+        json!({
+            "tip_relief_pinion_m": nu("gear_nvh: pinion tip relief amplitude Ca1 [m] (default 0)"),
+            "tip_relief_wheel_m": nu("gear_nvh: wheel tip relief amplitude Ca2 [m] (default 0)"),
+            "tip_relief_length_frac": nu("gear_nvh: tip relief active-profile roll fraction (default 0.25)"),
+            "tip_relief_exponent": nu("gear_nvh: tip relief profile exponent (1.0=linear, 2.0=parabolic; default 1.5)"),
+            "root_relief_pinion_m": nu("gear_nvh: pinion root relief amplitude Cf1 [m] (default 0)"),
+            "root_relief_wheel_m": nu("gear_nvh: wheel root relief amplitude Cf2 [m] (default 0)"),
+            "profile_crowning_m": nu("gear_nvh: symmetric parabolic profile crowning C_alpha [m] (default 0)"),
+            "lead_crowning_m": nu("gear_nvh: symmetric parabolic lead crowning C_beta [m] (default 0)"),
+            "end_relief_m": nu("gear_nvh: symmetric parabolic face-end relief [m] over outer 15% of face width (default 0)"),
+            "helix_slope_mod_m": nu("gear_nvh: helix slope modification C_Hbeta [m] across full face width (default 0)"),
+            "misalignment_rad": nu("gear_nvh: effective mesh misalignment angle [rad] in the plane of action (default 0)"),
+            "backlash_m": nu("gear_nvh: circumferential pitch-circle backlash clearance jt [m] (default 0)"),
+            "tip_chamfer_m": nu("gear_nvh: tooth tip chamfer size [m] (default 0)"),
+            "edge_chamfer_m": nu("gear_nvh: 45° front/back face tooth edge chamfer size [m] (default 0)")
+        }),
     ];
     for ch in chunks {
         if let Json::Object(o) = ch {
@@ -1357,16 +1373,34 @@ fn handle_gear_nvh(c: &Ctx, a: &Json) -> Result<String, String> {
         tip_relief_length_frac: f_opt(a, "tip_relief_length_frac").unwrap_or(0.25),
         tip_relief_exponent: f_opt(a, "tip_relief_exponent").unwrap_or(1.5),
         root_relief_pinion_m: f_opt(a, "root_relief_pinion_m").unwrap_or(0.0),
+        root_relief_wheel_m: f_opt(a, "root_relief_wheel_m").unwrap_or(0.0),
         profile_crowning_m: f_opt(a, "profile_crowning_m").unwrap_or(0.0),
         lead_crowning_m: f_opt(a, "lead_crowning_m").unwrap_or(0.0),
+        end_relief_m: f_opt(a, "end_relief_m").unwrap_or(0.0),
         helix_slope_mod_m: f_opt(a, "helix_slope_mod_m").unwrap_or(0.0),
         misalignment_rad: f_opt(a, "misalignment_rad").unwrap_or(0.0),
+        backlash_m: f_opt(a, "backlash_m").unwrap_or(0.0),
+        tip_chamfer_m: f_opt(a, "tip_chamfer_m").unwrap_or(0.0),
+        edge_chamfer_m: f_opt(a, "edge_chamfer_m").unwrap_or(0.0),
     };
-    let has_micro = f_opt(a, "tip_relief_pinion_m").is_some()
-        || f_opt(a, "tip_relief_wheel_m").is_some()
-        || f_opt(a, "profile_crowning_m").is_some()
-        || f_opt(a, "lead_crowning_m").is_some()
-        || f_opt(a, "misalignment_rad").is_some();
+    let has_micro = [
+        "tip_relief_pinion_m",
+        "tip_relief_wheel_m",
+        "tip_relief_length_frac",
+        "tip_relief_exponent",
+        "root_relief_pinion_m",
+        "root_relief_wheel_m",
+        "profile_crowning_m",
+        "lead_crowning_m",
+        "end_relief_m",
+        "helix_slope_mod_m",
+        "misalignment_rad",
+        "backlash_m",
+        "tip_chamfer_m",
+        "edge_chamfer_m",
+    ]
+    .iter()
+    .any(|k| f_opt(a, k).is_some());
 
     let overrides = GearNvhOverrides {
         z1: u_opt(a, "z1").map(|u| u as u32),

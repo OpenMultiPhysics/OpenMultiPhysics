@@ -116,6 +116,36 @@ fn skipped(kind: &str) -> Option<&'static str> {
             "Frequency / Static study (2D rectangular waveguide Helmholtz FEM), channels (one sample): '|S11| mid-band' [dB], '|S21| mid-band' [dB], 'passivity mid-band' [-]; curves over frequency [Hz]: '|S11| (dB)' [dB], '|S21| (dB)' [dB], '|S11|^2 + |S21|^2' [-], 'arg(S21)' [deg]; metrics: 'cutoff frequency' [Hz], 'mid-band |S11|' [dB], 'mid-band |S21|' [dB], 'mid-band passivity |S11|^2+|S21|^2' [-], 'max passivity |S11|^2+|S21|^2' [-], 'analytic |S21| error (mid-band)' [-]; 2D field 'electric field E_z' [V/m] (TE) or 'magnetic field H_z' [A/m] (TM). Self-contained",
         );
     }
+    if kind == "rf_cavity_3d" {
+        return Some(
+            "Static / Modal / Frequency / Transient study (3D Nédélec H(curl) RF cavity & waveguide FEM with lossy IBC, Loewner-AAA adaptive frequency sweep, and Slater thermo-elastic detuning): metrics 'resonant frequency' [Hz], 'quality factor Q' [-], 'analytic resonant frequency' [Hz], 'analytic Q' [-], 'df/dT sensitivity' [Hz/K], 'final frequency shift' [Hz], 'final temperature' [K], 'AFS full-wave evals' [-], 'AFS speedup' [-]; curves '|S11| (dB)' [dB], '|S21| (dB)' [dB], 'temperature (K)' [K], 'frequency shift (Hz)' [Hz], 'Q factor' [-]. Runs standalone or imports geometry/thermal/tuner settings from wired part, port, heat, and signal interfaces",
+        );
+    }
+    if kind == "rf_fdtd_3d" {
+        return Some(
+            "Transient / Wideband study (3D/1D explicit Yee FDTD with CPML, ADE dispersive media, lumped ports/elements, live circuit co-simulation, and 3D NTFF radiation patterns): curves '|S11| (dB)' [dB], '|S21| (dB)' [dB], 'E-plane directivity (dBi)' [dBi], 'H-plane directivity (dBi)' [dBi], 'port voltage (V)' [V]; metrics 'resonant frequency' [Hz], 'min |S11|' [dB], 'peak directivity' [dBi], 'radiation efficiency' [-], 'delivered energy' [J]. Runs standalone or imports port/part settings from wired interfaces",
+        );
+    }
+    if kind == "rf_em_2d" {
+        return Some(
+            "Frequency / Modal / Transient study (2D Floquet periodic FEM, scattered-field RCS FEM, 2.5D vector boundary-mode eigensolver, and 2D Nodal DG-TD Maxwell solver): metrics '|R0|' [-], '|T0|' [-], 'absorption' [-], 'power balance error' [-], 'monostatic echo width' [m], 'dominant n_eff' [-], 'dominant cutoff frequency' [Hz], 'DG peak frequency' [Hz], 'DG energy drift' [-]; curves 'bistatic echo width (m)' [m], 'DG probe E_z (V/m)' [V/m], 'DG energy (J)' [J]. Runs standalone or imports part/port settings",
+        );
+    }
+    if kind == "rf_antenna" {
+        return Some(
+            "Frequency study (3D thin-wire MoM dipole/monopole/phased array, 3D Physical Optics RCS, 2D CFIE BEM, and exact Mie sphere reference with Stratton-Chu far-field and Jones polarization): metrics 'Re(Z_in)' [Ohm], 'Im(Z_in)' [Ohm], '|S11|' [dB], 'matched |S11|' [dB], 'peak directivity' [dBi], 'realized gain' [dBi], 'HPBW E-plane' [deg], 'axial ratio' [dB], 'monostatic RCS' [m^2], 'monostatic RCS (dBsm)' [dBsm]; curves 'directivity E-plane (dBi)' [dBi], 'bistatic RCS (dBsm)' [dBsm]. Runs standalone or couples to wired matching circuit components",
+        );
+    }
+    if kind == "rf_tline" {
+        return Some(
+            "Frequency / Transient study (2D cross-section RLGC/Z0/gamma parameter extraction, 1D frequency-domain & transient Bergeron/FDTD transmission lines, Wilkinson/branch-line/quarter-wave microwave networks, and transient Schottky-diode rectifier co-simulation with Touchstone/SPICE export): metrics 'Z0' [Ohm], 'eps_eff' [-], 'attenuation' [dB/m], 'R' [Ohm/m], 'L' [H/m], 'G' [S/m], 'C' [F/m], 'mid-band |S11|' [dB], 'mid-band |S21|' [dB], 'isolation |S23|' [dB], 'DC output voltage' [V], 'RF-to-DC efficiency' [-], 'line power loss' [W]; curves '|S11| (dB)', '|S21| (dB)', '|S23| (dB)', 'V_in (V)', 'V_load (V)'. Runs standalone or imports source/load circuit components on port1/port2",
+        );
+    }
+    if kind == "rf_microwave_heating" {
+        return Some(
+            "Transient multiphysics study (two-way coupled 1D stratified or 2D TE10 waveguide RF electromagnetic heating with temperature-dependent Debye/lossy permittivity, convection/radiation cooling, and optional PID temperature control): curves 'T_max (K)' [K], 'T_mean (K)' [K], 'P_in (W)' [W], 'P_abs (W)' [W], '|S11| (dB)' [dB], 'T(x) final (K)' [K]; metrics 'final max temperature' [K], 'final mean temperature' [K], 'final absorbed power' [W], 'final |S11|' [dB], 'energy balance error' [-]. Runs standalone or imports part/heat/signal settings from wired components",
+        );
+    }
     if kind == "topopt_simp_2d" {
         return Some(
             "Static study (2D plane-stress SIMP topology optimization), channels (one sample): 'final compliance' [J], 'volume fraction' [-]; curves over iteration [-]: 'compliance' [J], 'max density change' [-]; metrics: 'initial compliance' [J], 'final compliance' [J], 'compliance reduction ratio' [-], 'volume fraction' [-], 'iterations' [-], 'final max change' [-]; 2D field '2D density field' [-]",

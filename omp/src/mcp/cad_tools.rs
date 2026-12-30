@@ -235,12 +235,12 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "cad_brep_command",
             Edits,
-            "Execute a single parametric B-rep CAD command (solid.box, solid.cylinder, solid.sphere, sketch.create, sketch.rect, sketch.finish, solid.extrude, solid.fillet, solid.chamfer, solid.shell, parameters.add, parameters.change, file.export_step, etc.) on an assembly's embedded B-rep CAD document. For multi-step modeling, prefer cad_brep_batch.",
+            "Bare numbers default to mm (or pass '100 mm'/'0.1 m'); sketch/feature/measure use SI m. Execute a single parametric B-rep CAD command (solid.box, solid.cylinder, solid.sphere, sketch.create, sketch.rect, sketch.finish, solid.extrude, solid.fillet, solid.chamfer, solid.shell, parameters.add, parameters.change, file.export_step, etc.) on an assembly's embedded B-rep CAD document (unlike cad_create_sketch, cad_add_feature, and cad_brep_measure, which expect/report SI meters [m]). For multi-step modeling, prefer cad_brep_batch.",
             obj(
                 json!({
                     "assembly": st("assembly name (created if missing)"),
                     "command": st("CAD command id (e.g. solid.box, parameters.add, file.export_step)"),
-                    "params": json!({"type": "object", "description": "JSON parameters object passed to the CAD session"})
+                    "params": json!({"type": "object", "description": "JSON parameters object passed to the CAD session (bare numbers default to millimeters [mm]; pass explicit unit strings like '100 mm' or '0.1 m' to override)"})
                 }),
                 &["assembly", "command"],
             ),
@@ -249,11 +249,11 @@ pub(super) fn entries() -> Vec<ToolEntry> {
         ToolEntry::edit_project(
             "cad_brep_batch",
             Edits,
-            "Execute a transactional code-first batch of parametric B-rep CAD steps on an assembly's embedded B-rep document with variables (vars), {{var}}/arithmetic substitution, repeat loops, live $select semantic topology queries, post-batch SI assertions, and automatic rollback on error.",
+            "Bare numbers default to mm (or pass '100 mm'/'0.1 m'); sketch/feature/measure use SI m. Execute a transactional code-first batch of parametric B-rep CAD steps on an assembly's embedded B-rep document with variables (vars), {{var}}/arithmetic substitution, repeat loops, live $select semantic topology queries, post-batch SI assertions (unlike cad_create_sketch, cad_add_feature, and cad_brep_measure, which expect/report SI meters [m]), and automatic rollback on error.",
             obj(
                 json!({
                     "assembly": st("assembly name (optional: defaults to existing single assembly or creates 'Assembly')"),
-                    "steps": json!({"type": "array", "items": {"type": "object"}, "description": "ordered batch steps, e.g. [{cmd: 'solid.box', params: {...}}, {repeat: N, var: 'i', steps: [...]}]"}),
+                    "steps": json!({"type": "array", "items": {"type": "object"}, "description": "ordered batch steps, e.g. [{cmd: 'solid.box', params: {...}}, {repeat: N, var: 'i', steps: [...]}] (bare numbers default to millimeters [mm]; pass explicit unit strings like '100 mm' or '0.1 m' to override)"}),
                     "commands": json!({"type": "array", "items": {"type": "object"}, "description": "alias for 'steps'"}),
                     "vars": json!({"type": "object", "description": "optional batch variable map available via {{var}} substitution"}),
                     "assertions": json!({"type": "array", "items": {"type": "object"}, "description": "optional post-batch SI assertions checked against measure_si (volume_m3, area_m2, bbox_m, body_count, etc.)"}),

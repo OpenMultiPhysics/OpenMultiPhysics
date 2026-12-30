@@ -134,10 +134,11 @@ fn compact_tool_list() -> Vec<Json> {
     for &name in COMPACT_TOOLS {
         let Some(d) = tools::tool_def(name) else { continue };
         let ro = d.effect == tools::Effect::ReadOnly;
+        let destructive = matches!(d.effect, tools::Effect::Replaces | tools::Effect::Files);
         let desc = if name == "set_study" {
-            "Configure study kind, time step, end time, integrator, gravity, and solver. Call omp_help(tool='set_study') for all options.".to_string()
+            "Configure study kind, dt, t_end, integrator, gravity, solver (see omp_help for options).".to_string()
         } else {
-            short_desc(d.description, 120)
+            short_desc(d.description, 90)
         };
         let schema = if name == "set_study" {
             json!({
@@ -155,18 +156,26 @@ fn compact_tool_list() -> Vec<Json> {
         } else {
             strip_prop_descriptions(&d.schema)
         };
-        list.push(json!({
+        let mut entry = json!({
             "name": d.name,
-            "title": d.name.replace('_', " "),
             "description": desc,
             "inputSchema": schema,
-            "annotations": {"readOnlyHint": ro, "destructiveHint": matches!(d.effect, tools::Effect::Replaces | tools::Effect::Files), "idempotentHint": ro, "openWorldHint": false},
-        }));
+        });
+        if ro || destructive {
+            let mut ann = serde_json::Map::new();
+            if ro {
+                ann.insert("readOnlyHint".into(), json!(true));
+            }
+            if destructive {
+                ann.insert("destructiveHint".into(), json!(true));
+            }
+            entry["annotations"] = Json::Object(ann);
+        }
+        list.push(entry);
     }
     list.push(json!({
         "name": "omp_help",
-        "title": "omp help",
-        "description": "List all OpenMultiPhysics tools (optional substring filter) or return the full description and JSON schema for a named tool.",
+        "description": "List all tools (optional filter) or inspect full description and schema for a tool.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -175,12 +184,11 @@ fn compact_tool_list() -> Vec<Json> {
             },
             "additionalProperties": false
         },
-        "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        "annotations": {"readOnlyHint": true}
     }));
     list.push(json!({
         "name": "omp_call",
-        "title": "omp call",
-        "description": "Invoke any OpenMultiPhysics tool by name (use omp_help to discover all tools and their schemas, e.g. CAD, PCB, ROM, optimization, rendering, export, subassemblies, materials, tables). Also environment: what this machine and build can do (compute devices, Cantera, render back ends, helpers).",
+        "description": "Invoke any OpenMultiPhysics tool by name (discover via omp_help), including environment.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -190,7 +198,7 @@ fn compact_tool_list() -> Vec<Json> {
             "required": ["tool"],
             "additionalProperties": false
         },
-        "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false}
+        "annotations": {"destructiveHint": true}
     }));
     list
 }
@@ -204,23 +212,37 @@ fn handle_omp_help(args: &Json) -> Result<String, String> {
         return Ok(format!("{} — {}\n\ninputSchema:\n{}", d.name, d.description, schema));
     }
     let filter = args.get("filter").and_then(Json::as_str).unwrap_or("").trim().to_lowercase();
+    let reg = tools::registry();
+    let mcp_total = reg.mcp_defs().len();
+    let mut mcp_count = 0usize;
+    let mut unlisted_count = 0usize;
     let mut lines = Vec::new();
-    // the listed tools and the operations that are only callable by name (environment)
-    for d in tools::registry().callable_defs() {
+    // listed MCP tools first, followed by unlisted MCP-callable operations (e.g. environment)
+    for (i, d) in reg.callable_defs().iter().enumerate() {
         if !filter.is_empty()
             && !d.name.to_lowercase().contains(&filter)
             && !d.description.to_lowercase().contains(&filter)
         {
             continue;
         }
-        lines.push(format!("{}: {}", d.name, short_desc(d.description, 110)));
+        if i >= mcp_total {
+            unlisted_count += 1;
+            lines.push(format!("{} [unlisted]: {}", d.name, short_desc(d.description, 110)));
+        } else {
+            mcp_count += 1;
+            lines.push(format!("{}: {}", d.name, short_desc(d.description, 110)));
+        }
     }
     if lines.is_empty() {
         Ok(format!("no tools matching '{filter}'"))
     } else {
+        let header = if unlisted_count == 0 {
+            format!("{mcp_count} MCP tool(s)")
+        } else {
+            format!("{mcp_count} MCP tool(s) (+ {unlisted_count} unlisted callable op(s))")
+        };
         Ok(format!(
-            "{} tool(s) (call omp_help(tool=...) for full schema; invoke non-core tools via omp_call):\n{}",
-            lines.len(),
+            "{header} (call omp_help(tool=...) for full schema; invoke non-core tools via omp_call):\n{}",
             lines.join("\n")
         ))
     }

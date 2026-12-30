@@ -21,6 +21,9 @@ crate::demo_group! {
     cal_thermal_rc_bench: "0D", "Heat transfer", "Calibration bench - thermal RC fitted to a measured temperature record", "", Advanced;
     pinn_heatsink_thermal_opt: "0D", "Heat transfer", "Heat sink sizing with a PINN surrogate - junction temperature versus area", "", Advanced;
     opt_thermal_adjoint_heatsink: "0D", "Heat transfer", "Thermal heatsink sizing with exact adjoint L-BFGS-B", "", Advanced;
+    pino_heat_conduction_operator: "2D", "Heat transfer", "Parametric heat conduction - PINO neural operator ROM and super-resolution", "", Advanced;
+    inverse_heat_wall_flux: "2D", "Heat transfer", "Inverse wall heat flux - steady conduction boundary estimation from interior sensors", "", Advanced;
+    inverse_thermal_initial_cond: "2D", "Heat transfer", "Inverse thermal initial condition - transient mode reconstruction from interior sensors", "", Advanced;
     opt_cmos_inverter_delay_power: "0D", "Semiconductors", "Electro-thermal MOSFET inverter - switching delay versus power (Pareto)", "", Advanced;
     mc_tolerance_stackup_circuit_thermal: "0D", "Electrical circuits", "Electro-thermal tolerance stack-up - correlated Monte Carlo and Sobol indices", "", Advanced;
     mc_gas_blowdown_uncertainty: "0D", "Gas dynamics", "Gas tank blowdown - correlated Monte Carlo uncertainty and Sobol indices", "", Advanced;

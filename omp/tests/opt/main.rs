@@ -7,6 +7,7 @@ mod cad_shape_fd_and_workcell_kpis;
 mod cal_lut_export_tables;
 mod cal_rc_recovers_parameters;
 mod cal_thermal_demo_project;
+mod inverse_problems;
 mod mc_copula_and_surrogate_uq;
 mod mc_ishigami_sobol;
 mod mop_tournament_cop;

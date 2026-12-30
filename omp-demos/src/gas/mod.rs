@@ -50,5 +50,6 @@ crate::demo_group! {
     rocket_nozzle_gimbal_3d: "0D+3D", "Propulsion", "3D rocket nozzle: side load on a gimballed engine", "", Flagship;
     gas_rotary_single_rotor_ecu: "0D+1D", "Engines", "Single-rotor Wankel engine - ECU fueling and ignition, eccentric shaft, wall heat node and lambda sensor", "", Advanced;
     cryo_slosh_tvc_nozzle_3d: "0D+3D", "Propulsion", "Propellant sloshing and gimbal control - 3D VOF tank, PID nozzle and tank heating", "", Flagship;
+    electric_ion_thruster_3d: "0D+2D+3D", "Propulsion", "Electric ion rocket thruster - 3D optics, ring-cusp magnets, PPU and thermal radiation", "", Advanced;
     housing_cold_gas_thruster: "1D+3D", "Propulsion", "Cold-gas thruster on a free body - impulse of the nozzle mount", "";
 }

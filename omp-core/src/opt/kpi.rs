@@ -767,6 +767,9 @@ fn const_eval(n: &MeasNode) -> Option<f64> {
 // ----------------------------------------------------------------------------- result reductions
 
 fn split_comp_name(q: &str) -> Option<(&str, &str)> {
+    if let Some((a, b)) = q.split_once(" | ") {
+        return Some((a.trim(), b.trim()));
+    }
     if let Some((a, b)) = q.split_once(" / ") {
         return Some((a.trim(), b.trim()));
     }
@@ -790,17 +793,18 @@ fn resolve_named<T>(
     if q.is_empty() {
         return Err(format!("empty {kind} name"));
     }
-    // 1. Exact combined match ("Comp.name", "Comp / name", "Comp/name")
+    // 1. Exact combined match ("Comp | name", "Comp.name", "Comp / name", "Comp/name")
     for (i, item) in items.iter().enumerate() {
         let (c, n) = (comp_fn(item), name_fn(item));
-        if format!("{c}.{n}") == q || format!("{c} / {n}") == q || format!("{c}/{n}") == q {
+        if format!("{c} | {n}") == q || format!("{c}.{n}") == q || format!("{c} / {n}") == q || format!("{c}/{n}") == q {
             return Ok(i);
         }
     }
     // 2. Case-insensitive combined match
     for (i, item) in items.iter().enumerate() {
         let (c, n) = (comp_fn(item), name_fn(item));
-        if format!("{c}.{n}").eq_ignore_ascii_case(q)
+        if format!("{c} | {n}").eq_ignore_ascii_case(q)
+            || format!("{c}.{n}").eq_ignore_ascii_case(q)
             || format!("{c} / {n}").eq_ignore_ascii_case(q)
             || format!("{c}/{n}").eq_ignore_ascii_case(q)
         {

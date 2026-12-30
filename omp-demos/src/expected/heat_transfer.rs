@@ -22,6 +22,12 @@ pub const ENTRIES: &[Expected] = &[
         Tol::Rel(1e-6),
         "first law: Q_pri + Q_pcb = Q_chip = 120 W",
     ),
+    // --- PINO parametric heat conduction and inverse heat transfer demos (baseline forward-run checks):
+    ex("pino_heat_conduction_operator", 0, "HeatedPlate", "T max", Stat::Metric, 425.0, Tol::Rel(1e-4), "1D parabola 300 + q_vol L^2 / (8 k_0)"),
+    ex("pino_heat_conduction_operator", 0, "HeatedPlate", "heat inflow left", Stat::Metric, -2000.0, Tol::Rel(1e-4), "energy balance -0.5 q_vol L_x L_y"),
+    ex("inverse_heat_wall_flux", 0, "HeatedWall", "T probe", Stat::Metric, 330.0, Tol::Rel(1e-4), "initial guess q_wall = 1500: 300 + 15 + 15"),
+    ex("inverse_heat_wall_flux", 0, "HeatedWall", "T min", Stat::Metric, 315.0, Tol::Rel(1e-4), "initial guess convective face 300 + q_wall / h_conv"),
+    ex("inverse_thermal_initial_cond", 0, "ThermalBar", "T probe", Stat::Final, 324.4199, Tol::Rel(2e-3), "initial guess 300 + 40 * exp(-0.1 pi^2 * 0.5)"),
     // --- surface-to-surface radiation between two large parallel gray plates (100 x 100 m, gap 0.1 m, eps1 = 0.8 at 400 K, eps2 = 0.5 at 300 K):
     // infinite parallel plates: Q_12 = sigma A (T1^4 - T2^4) / (1/eps1 + 1/eps2 - 1) = 4.4103 MW (finite gap edge loss lowers by 0.24 %).
     ex("th_s2s_parallel_plates", 0, "Plates [bottom-top]", "heat flow", Stat::Metric, 4.4103e6, Tol::Rel(5e-3), "Stefan-Boltzmann gray parallel plates sigma A (T1^4 - T2^4) / (1/e1 + 1/e2 - 1)"),

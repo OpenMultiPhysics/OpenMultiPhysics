@@ -11,6 +11,7 @@
 use super::field_rom::FieldRom;
 use super::io::{RomFile, from_bytes, read_gz_json};
 use super::opinf::ReducedSystem;
+use super::pino::PinoModel;
 use std::path::{Path, PathBuf};
 
 /// Most input and output interfaces of a `ctl_rom` block.
@@ -38,6 +39,7 @@ pub fn resolve_rom_path(spec: &str) -> Result<PathBuf, String> {
 enum Inner {
     System { sys: ReducedSystem, x: Vec<f64>, started: bool },
     Field { rom: Box<FieldRom>, probes: Vec<usize>, with_std: bool },
+    Pino { rom: Box<PinoModel>, probes: Vec<usize> },
 }
 
 /// A loaded ROM stepped by the signal graph.
@@ -75,6 +77,12 @@ impl RomBlock {
                 let rom = FieldRom::from_file(f)?;
                 let probes = parse_probes(probes, rom.n_dof())?;
                 Self::from_field(rom, probes, with_std)
+            }
+            RomFile::Pino(pf) => {
+                let rom = PinoModel::from_file(pf)?;
+                let n_dof = rom.grid().len() * rom.config().out_channels;
+                let probes = parse_probes(probes, n_dof)?;
+                Self::from_pino(rom, probes)
             }
         }
     }
@@ -118,6 +126,22 @@ impl RomBlock {
         })
     }
 
+    /// From a PINO neural operator ROM with probe degrees of freedom.
+    pub fn from_pino(rom: PinoModel, probes: Vec<usize>) -> Result<RomBlock, String> {
+        let n_in = rom.param_names().len().max(rom.config().in_channels);
+        if n_in > ROM_BLOCK_INTERFACES || probes.len() > ROM_BLOCK_INTERFACES {
+            return Err(format!(
+                "a ctl_rom block has at most {ROM_BLOCK_INTERFACES} inputs and outputs (the PINO ROM has {n_in} inputs, {} outputs)",
+                probes.len()
+            ));
+        }
+        let name = rom.meta().name.clone();
+        let unit = rom.meta().unit.clone();
+        let out_names = probes.iter().map(|i| format!("{name}[{i}]")).collect();
+        let out_units = vec![unit; probes.len()];
+        Ok(RomBlock { n_in, out_names, out_units, inner: Inner::Pino { rom: Box::new(rom), probes } })
+    }
+
     /// Sets the inputs of this instant, advances over `dt` [s] (time since the previous sample; the first
     /// call only evaluates) and returns the outputs.
     pub fn step(&mut self, dt: f64, u: &[f64]) -> Vec<f64> {
@@ -141,6 +165,18 @@ impl RomBlock {
                     y.extend(probes.iter().map(|&i| s.as_ref().map(|s| s[i]).unwrap_or(0.0)));
                 }
                 y
+            }
+            Inner::Pino { rom, probes } => {
+                let n_in = rom.param_names().len().max(rom.config().in_channels);
+                let p: Vec<f64> = (0..n_in)
+                    .map(|k| {
+                        u.get(k).copied().unwrap_or_else(|| {
+                            rom.bounds().get(k).map(|&(lo, hi)| 0.5 * (lo + hi)).unwrap_or(0.0)
+                        })
+                    })
+                    .collect();
+                let (f, _) = rom.predict_from_params(&p);
+                probes.iter().map(|&i| f.get(i).copied().unwrap_or(0.0)).collect()
             }
         }
     }

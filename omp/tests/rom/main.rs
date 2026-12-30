@@ -12,6 +12,7 @@ mod rom_dmd_linear_eigenvalues;
 mod rom_export_c99_onnx_block;
 mod rom_field_parametric;
 mod rom_opinf_operator_recovery;
+mod rom_pino_operator;
 mod rom_pod_heat_truncation;
 mod rom_shaft_interface_energy;
 mod rom_stability_and_embedded_block;

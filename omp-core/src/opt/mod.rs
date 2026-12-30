@@ -119,6 +119,7 @@ pub mod cmaes;
 pub mod copula;
 pub mod engine;
 pub mod gp;
+pub mod inverse;
 pub mod kpi;
 pub mod lbfgsb;
 pub mod local;
@@ -142,6 +143,14 @@ pub use engine::{
 pub use onnx_npu::{
     CompiledPinnInference, InferenceBackend, JsonMlpLayerSpec, JsonMlpSpec, NpuRuntimeInfo, OnnxModelSession,
     PolicyActivation, WeightMatrix, encode_json_mlp_onnx, probe_npu_runtime,
+};
+pub use inverse::{
+    BcKind, BoundarySide, EstimatedUnknown, IdentifiabilityReport, InteractiveBcSpec, InteractiveFieldEval,
+    InteractivePdePlayground, InverseKnownBc, InverseMethod, InverseMsg, InversePdeSpec, InverseResult,
+    InverseSensor, InverseSettings, InverseSetup, InverseUnknown, RegularizationConfig, SensorFit, SensorTarget,
+    UnknownRole, UnknownTarget, apply_playground_to_project, build_interactive_playground,
+    eval_interactive_playground, sensors_from_daq, solve_inverse, train_pino_from_playground,
+    validate_inverse_setup,
 };
 pub use schema::*;
 

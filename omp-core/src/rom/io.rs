@@ -2,6 +2,7 @@
 
 use super::field_rom::FieldRomFile;
 use super::opinf::ReducedSystem;
+use super::pino::PinoFile;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -17,6 +18,8 @@ pub enum RomFile {
     Field(FieldRomFile),
     /// reduced dynamical system ([`ReducedSystem`], from operator inference or DMD)
     System(ReducedSystem),
+    /// physics-informed neural operator ROM ([`super::PinoModel`])
+    Pino(PinoFile),
 }
 
 /// Writes `value` as gzip-compressed JSON (plain JSON when the path ends in `.json`).
@@ -64,6 +67,8 @@ pub fn save_system(path: &Path, sys: &ReducedSystem) -> Result<(), String> {
 pub fn load_system(path: &Path) -> Result<ReducedSystem, String> {
     match read_gz_json(path)? {
         RomFile::System(s) => Ok(s),
-        RomFile::Field(_) => Err(format!("{} holds a field ROM, not a reduced dynamical system", path.display())),
+        RomFile::Field(_) | RomFile::Pino(_) => {
+            Err(format!("{} holds a field/PINO ROM, not a reduced dynamical system", path.display()))
+        }
     }
 }

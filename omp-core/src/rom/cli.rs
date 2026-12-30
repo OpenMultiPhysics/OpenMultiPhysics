@@ -25,16 +25,19 @@ use super::export_onnx::{pod_decoder_onnx, reduced_system_step_onnx};
 use super::field_rom::{FieldRom, FieldRomOptions, parse_kind};
 use super::io::{RomFile, read_gz_json, write_gz_json};
 use super::opinf::{OpInfOptions, ReducedSystem, TimeMode, opinf_from_snapshots};
+use super::pino::{PinoConfig, PinoGrid, PinoModel, parse_pino_pde};
 use super::pod::{Pod, PodOptions};
 use super::snapshots::{CollectOptions, FieldSource, collect};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: omp-cli rom train <saved.ompr> --field <pde:COMP | nodes | temperature:PART | stress:PART | channels:A;B> \
-[--out rom.omprom] [--kind gp|pce|rbf|mlp] [--energy E] [--max-rank R] [--every N] [--last-only] [--time-param] [--dynamic opinf|dmd] [--inputs \"A; B\"]\n\
+[--out rom.omprom] [--kind gp|pce|rbf|mlp|pino] [--energy E] [--max-rank R] [--every N] [--last-only] [--time-param] \
+[--pino-nx NX] [--pino-ny NY] [--pino-modes K] [--pino-width W] [--pino-layers L] [--pino-epochs E] [--pino-pde SPEC] [--dynamic opinf|dmd] [--inputs \"A; B\"]\n\
        omp-cli rom info <rom.omprom>\n\
        omp-cli rom export <rom.omprom> --format c99|onnx [--out PATH] [--prefix NAME] [--dt S]\n\
          field ROM: exports the POD decoder (field = mean + basis * a); the regressor from the parameters to the\n\
-         coefficients a stays in the .omprom (ctl_rom loads it). Dynamic ROM: exports one step x -> x' and y.";
+         coefficients a stays in the .omprom (ctl_rom loads it). Dynamic ROM: exports one step x -> x' and y.\n\
+         PINO ROM: exports a standalone C99 forward-pass header (--format c99).";
 
 /// Parses a field source (see the module documentation).
 pub fn parse_source(s: &str) -> Result<FieldSource, String> {
@@ -73,6 +76,7 @@ fn num(args: &[String], name: &str) -> Result<Option<f64>, String> {
 /// Runs `omp-cli rom <args>` (`args` start after `rom`) and returns the text to print.
 pub fn cli(args: &[String]) -> Result<String, String> {
     match args.first().map(|s| s.as_str()) {
+        Some("help" | "-h" | "--help") => Ok(USAGE.to_string()),
         Some("train") => train(&args[1..]),
         Some("info") => info(Path::new(args.get(1).ok_or(USAGE)?)),
         Some("export") => export(&args[1..]),
@@ -114,14 +118,52 @@ fn train(args: &[String]) -> Result<String, String> {
     );
     match dynamic.as_deref() {
         None => {
-            let opts = FieldRomOptions {
-                pod: pod_opts,
-                kind: parse_kind(opt(args, "--kind").unwrap_or("gp"))?,
-                ..Default::default()
-            };
-            let rom = FieldRom::from_snapshots(&set, Some(set.param_bounds()), &opts)?;
-            rom.save(&out)?;
-            text.push_str(&field_summary(&rom));
+            let kind_str = opt(args, "--kind").unwrap_or("gp");
+            if matches!(kind_str.trim().to_ascii_lowercase().as_str(), "pino" | "fno") {
+                if set.n_dof < 2 {
+                    return Err(format!("PINO ROM needs at least 2 field DOFs (got {})", set.n_dof));
+                }
+                let mut cfg = PinoConfig::default();
+                let req_nx = num(args, "--pino-nx")?.map(|v| (v.max(2.0) as usize).max(2));
+                let req_ny = num(args, "--pino-ny")?.map(|v| (v.max(2.0) as usize).max(2));
+                if let Some(k) = num(args, "--pino-modes")? {
+                    let m = (k.max(1.0) as usize).max(1);
+                    cfg.modes_x = m;
+                    cfg.modes_y = m;
+                }
+                if let Some(w) = num(args, "--pino-width")? {
+                    cfg.width = (w.max(2.0) as usize).max(2);
+                }
+                if let Some(l) = num(args, "--pino-layers")? {
+                    cfg.n_layers = (l.max(1.0) as usize).max(1);
+                }
+                if let Some(e) = num(args, "--pino-epochs")? {
+                    cfg.epochs = (e.max(1.0) as usize).max(1);
+                }
+                if let Some(pde_s) = opt(args, "--pino-pde") {
+                    cfg.pde = parse_pino_pde(pde_s)?;
+                }
+                let (train_set, grid) = prepare_pino_snapshots(&set, req_nx, req_ny)?;
+                if let PinoGrid::Grid2d { nx, ny, .. } = &grid {
+                    cfg.modes_x = cfg.modes_x.min((*nx / 2).max(1));
+                    cfg.modes_y = cfg.modes_y.min((*ny / 2).max(1));
+                } else if let PinoGrid::Grid1d { n, .. } = &grid {
+                    cfg.modes_x = cfg.modes_x.min((*n / 2).max(1));
+                }
+                let rom = PinoModel::from_snapshots(&train_set, grid, cfg)?;
+                rom.save(&out)?;
+                text.push_str(&rom.summary());
+                text.push('\n');
+            } else {
+                let opts = FieldRomOptions {
+                    pod: pod_opts,
+                    kind: parse_kind(kind_str)?,
+                    ..Default::default()
+                };
+                let rom = FieldRom::from_snapshots(&set, Some(set.param_bounds()), &opts)?;
+                rom.save(&out)?;
+                text.push_str(&field_summary(&rom));
+            }
         }
         Some("opinf") => {
             let pod = Pod::fit(&set.snapshots, &pod_opts)?;
@@ -210,7 +252,134 @@ fn info(path: &Path) -> Result<String, String> {
     match read_gz_json(path)? {
         RomFile::Field(f) => Ok(field_summary(&FieldRom::from_file(f)?)),
         RomFile::System(sys) => Ok(system_summary(&sys)),
+        RomFile::Pino(pf) => Ok(PinoModel::from_file(pf)?.summary()),
     }
+}
+
+/// Maps a [`SnapshotSet`] onto a structured [`PinoGrid`]: planar 2D surface meshes (`pde_field_2d`) are
+/// resampled via barycentric triangle interpolation onto a regular `nx x ny` grid (avoiding feeding
+/// unordered FEM nodes into a 1D FFT), while 1D or explicit `(nx, ny)` vectors use their native grid.
+fn prepare_pino_snapshots(
+    set: &super::snapshots::SnapshotSet,
+    req_nx: Option<usize>,
+    req_ny: Option<usize>,
+) -> Result<(super::snapshots::SnapshotSet, PinoGrid), String> {
+    use super::snapshots::{FieldLocation, FieldMesh};
+    if let Some(mesh) = &set.meta.mesh
+        && !mesh.tris.is_empty()
+        && mesh.nodes.len() == set.n_dof
+    {
+        let (mut x_lo, mut x_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut y_lo, mut y_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &[x, y, z] in &mesh.nodes {
+            x_lo = x_lo.min(x);
+            x_hi = x_hi.max(x);
+            y_lo = y_lo.min(y);
+            y_hi = y_hi.max(y);
+            z_lo = z_lo.min(z);
+            z_hi = z_hi.max(z);
+        }
+        let planar_2d = (z_hi - z_lo).abs() <= 1e-6 * (x_hi - x_lo).max(y_hi - y_lo).max(1.0);
+        if !planar_2d {
+            return Err("PINO training currently supports 1D and planar 2D fields; for 3D surface meshes use --kind gp|pce|rbf|mlp".into());
+        }
+        let nx = req_nx.unwrap_or(24).max(4);
+        let ny = req_ny.unwrap_or(16).max(4);
+        let grid = PinoGrid::Grid2d {
+            nx,
+            ny,
+            domain_x: (x_lo, x_hi),
+            domain_y: (y_lo, y_hi),
+            periodic_x: false,
+            periodic_y: false,
+        };
+        let xs = grid.coords_x();
+        let ys = grid.coords_y();
+        let mut weights: Vec<([usize; 3], [f64; 3])> = Vec::with_capacity(nx * ny);
+        for &gx in &xs {
+            for &gy in &ys {
+                let mut hit: Option<([usize; 3], [f64; 3])> = None;
+                for &[a, b, c] in &mesh.tris {
+                    let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                    let (pa, pb, pc) = (mesh.nodes[ia], mesh.nodes[ib], mesh.nodes[ic]);
+                    let den = (pb[1] - pc[1]) * (pa[0] - pc[0]) + (pc[0] - pb[0]) * (pa[1] - pc[1]);
+                    if den.abs() <= 1e-30 {
+                        continue;
+                    }
+                    let w0 = ((pb[1] - pc[1]) * (gx - pc[0]) + (pc[0] - pb[0]) * (gy - pc[1])) / den;
+                    let w1 = ((pc[1] - pa[1]) * (gx - pc[0]) + (pa[0] - pc[0]) * (gy - pc[1])) / den;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                        hit = Some(([ia, ib, ic], [w0.clamp(0.0, 1.0), w1.clamp(0.0, 1.0), w2.clamp(0.0, 1.0)]));
+                        break;
+                    }
+                }
+                if let Some(h) = hit {
+                    weights.push(h);
+                } else {
+                    let mut best = 0usize;
+                    let mut best_d2 = f64::INFINITY;
+                    for (idx, &[nx_p, ny_p, _]) in mesh.nodes.iter().enumerate() {
+                        let d2 = (nx_p - gx).powi(2) + (ny_p - gy).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = idx;
+                        }
+                    }
+                    weights.push(([best, best, best], [1.0, 0.0, 0.0]));
+                }
+            }
+        }
+        let mut reg_nodes = Vec::with_capacity(nx * ny);
+        for &gx in &xs {
+            for &gy in &ys {
+                reg_nodes.push([gx, gy, 0.0]);
+            }
+        }
+        let mut reg_tris = Vec::with_capacity((nx - 1) * (ny - 1) * 2);
+        for ix in 0..(nx - 1) {
+            for iy in 0..(ny - 1) {
+                let p00 = (ix * ny + iy) as u32;
+                let p10 = ((ix + 1) * ny + iy) as u32;
+                let p01 = p00 + 1;
+                let p11 = p10 + 1;
+                reg_tris.push([p00, p10, p11]);
+                reg_tris.push([p00, p11, p01]);
+            }
+        }
+        let mut out = set.clone();
+        out.n_dof = nx * ny;
+        out.meta.location = FieldLocation::Nodes;
+        out.meta.mesh = Some(FieldMesh { nodes: reg_nodes, tris: reg_tris });
+        out.snapshots = set
+            .snapshots
+            .iter()
+            .map(|snap| {
+                weights
+                    .iter()
+                    .map(|([i0, i1, i2], [w0, w1, w2])| w0 * snap[*i0] + w1 * snap[*i1] + w2 * snap[*i2])
+                    .collect()
+            })
+            .collect();
+        return Ok((out, grid));
+    }
+    if let (Some(nx), Some(ny)) = (req_nx, req_ny) {
+        if nx * ny != set.n_dof {
+            return Err(format!("--pino-nx {nx} * --pino-ny {ny} = {} does not match snapshot DOF {}", nx * ny, set.n_dof));
+        }
+        let grid = PinoGrid::Grid2d {
+            nx,
+            ny,
+            domain_x: (0.0, 1.0),
+            domain_y: (0.0, 1.0),
+            periodic_x: false,
+            periodic_y: false,
+        };
+        return Ok((set.clone(), grid));
+    }
+    let grid = PinoGrid::Grid1d { n: set.n_dof, domain: (0.0, 1.0), periodic: false };
+    Ok((set.clone(), grid))
 }
 
 fn export(args: &[String]) -> Result<String, String> {
@@ -242,6 +411,10 @@ fn export(args: &[String]) -> Result<String, String> {
                 }
             };
             reduced_system_step_onnx(&sys, dt)
+        }
+        (RomFile::Pino(pf), "h") => PinoModel::from_file(pf)?.export_c99(&prefix).into_bytes(),
+        (RomFile::Pino(_), _) => {
+            return Err("PINO ONNX export is not supported in opset 17 (lacks portable complex RFFT); use --format c99 or load the .omprom directly".into());
         }
     };
     std::fs::write(&out, &bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;

@@ -28,6 +28,7 @@ pub mod interface;
 pub mod io;
 pub mod linalg;
 pub mod opinf;
+pub mod pino;
 pub mod pod;
 pub mod rt_compile;
 pub mod snapshots;
@@ -37,6 +38,11 @@ pub use dmd::{Dmd, DmdOptions};
 pub use field_rom::{FieldRom, FieldRomFile, FieldRomOptions, parse_kind};
 pub use interface::{InterfaceData, InterfaceRomOptions, Passivity, fit_interface_rom, passivity};
 pub use opinf::{OpInfOptions, OutputMap, ReducedSystem, TimeMode, Trajectory, opinf_fit, opinf_from_snapshots};
+pub use pino::{
+    DiffMethod, PINO_FORMAT, PadMode, PinoActivation, PinoBcPoint, PinoConfig, PinoFile, PinoGrid,
+    PinoInverseConfig, PinoInverseResult, PinoLayerWeights, PinoModel, PinoObservation, PinoPde, PinoSample,
+    PinoTtoConfig, PinoTtoResult, parse_pino_pde, sample_grid_field,
+};
 pub use pod::{Pod, PodOptions};
 pub use rt_compile::{
     AeroForceSurrogate, AeroSample, AeroSurrogateBundle, BakedThermalRom, DomainValidation, MvemCalibrationPoint,

@@ -689,11 +689,70 @@ pub(crate) enum PreparedMarginal {
 impl PreparedMarginal {
     pub(crate) fn from_dist(dist: &Distribution) -> Result<Self, String> {
         match dist {
+            Distribution::Normal { mean, std } => {
+                if !mean.is_finite() || !std.is_finite() || *std <= 0.0 {
+                    return Err(format!("Normal requires finite mean and std > 0 (got mean={mean}, std={std})"));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
+            Distribution::TruncatedNormal { mean, std, lo, hi } => {
+                if !mean.is_finite() || !std.is_finite() || *std <= 0.0 || !lo.is_finite() || !hi.is_finite() || lo >= hi
+                {
+                    return Err(format!(
+                        "TruncatedNormal requires finite mean, std > 0, and finite lo < hi (got mean={mean}, std={std}, lo={lo}, hi={hi})"
+                    ));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
+            Distribution::LogNormal { mu_ln, sigma_ln } => {
+                if !mu_ln.is_finite() || !sigma_ln.is_finite() || *sigma_ln <= 0.0 {
+                    return Err(format!(
+                        "LogNormal requires finite mu_ln and sigma_ln > 0 (got mu_ln={mu_ln}, sigma_ln={sigma_ln})"
+                    ));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
+            Distribution::Uniform { lo, hi } => {
+                if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                    return Err(format!("Uniform requires finite lo < hi (got lo={lo}, hi={hi})"));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
+            Distribution::Triangular { lo, mode, hi } => {
+                if !lo.is_finite() || !mode.is_finite() || !hi.is_finite() || lo >= hi || mode < lo || mode > hi {
+                    return Err(format!(
+                        "Triangular requires finite lo < hi and lo <= mode <= hi (got lo={lo}, mode={mode}, hi={hi})"
+                    ));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
+            Distribution::Weibull { shape, scale } => {
+                if !shape.is_finite() || !scale.is_finite() || *shape <= 0.0 || *scale <= 0.0 {
+                    return Err(format!(
+                        "Weibull requires finite shape > 0 and scale > 0 (got shape={shape}, scale={scale})"
+                    ));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
+            Distribution::Beta { alpha, beta, lo, hi } => {
+                if !alpha.is_finite()
+                    || !beta.is_finite()
+                    || !lo.is_finite()
+                    || !hi.is_finite()
+                    || *alpha <= 0.0
+                    || *beta <= 0.0
+                    || lo >= hi
+                {
+                    return Err(format!(
+                        "Beta requires finite alpha > 0, beta > 0, and lo < hi (got alpha={alpha}, beta={beta}, lo={lo}, hi={hi})"
+                    ));
+                }
+                Ok(Self::Direct(dist.clone()))
+            }
             Distribution::Empirical { values, weights } => {
                 let (xs, cum) = prepare_empirical(values, weights)?;
                 Ok(Self::Empirical { xs, cum })
             }
-            other => Ok(Self::Direct(other.clone())),
         }
     }
 

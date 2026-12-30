@@ -152,8 +152,8 @@ pub fn load_rom(file: &str, data: Option<&serde_json::Value>) -> Result<ReducedS
     };
     match rf {
         RomFile::System(s) => Ok(s),
-        RomFile::Field(_) => {
-            Err("the ROM is a parametric field ROM; the filter needs a reduced dynamical system".into())
+        RomFile::Field(_) | RomFile::Pino(_) => {
+            Err("the ROM is a field/PINO ROM; the filter needs a reduced dynamical system".into())
         }
     }
 }

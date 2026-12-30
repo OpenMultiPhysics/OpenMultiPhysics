@@ -25,6 +25,11 @@ pub fn c_identifier(s: &str) -> String {
     out
 }
 
+/// Self-contained C99 header implementing a [`super::pino::PinoModel`] forward pass.
+pub fn pino_c99(model: &super::pino::PinoModel, prefix: &str) -> String {
+    model.export_c99(prefix)
+}
+
 fn num(v: f64) -> String {
     if v.is_finite() {
         // shortest round-trip representation, always with an exponent (a valid C double literal)

@@ -215,7 +215,7 @@ pub fn load_system(p: &P) -> Result<ReducedSystem, String> {
     };
     match rf {
         RomFile::System(s) => Ok(s),
-        RomFile::Field(_) => Err("the ROM is a parametric field ROM; a component on physical interfaces needs a reduced dynamical system (operator inference or DMD)".into()),
+        RomFile::Field(_) | RomFile::Pino(_) => Err("the ROM is a field/PINO ROM; a component on physical interfaces needs a reduced dynamical system (operator inference or DMD)".into()),
     }
 }
 

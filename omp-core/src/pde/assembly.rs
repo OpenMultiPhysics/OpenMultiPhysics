@@ -725,8 +725,11 @@ pub fn cell_gradients(mesh: &SimplexMesh, space: &Space, u: &[f64]) -> Vec<[f64;
 /// Inward boundary flux ∫ n·(c∇u) per boundary tag, recovered from the residual of the volume
 /// equations (Hughes et al. 2000, "The continuous Galerkin method is locally conservative", JCP 163):
 /// R = K_vol u − F_vol (+ M u̇) vanishes at interior DOFs and equals the consistent boundary flux at
-/// boundary DOFs; each DOF is shared equally between the boundary facets touching it. The fluxes of
-/// all tags sum exactly to ∫(a u − f + d_a u̇) (discrete conservation).
+/// boundary DOFs. At corner DOFs where an active (Dirichlet / Neumann / Robin) boundary meets an
+/// adiabatic (zero-flux) boundary, the residual is assigned exclusively to the active facets rather
+/// than leaking onto the zero-flux tag; at Dirichlet/Robin-or-Neumann corners the known `fb − K_b u`
+/// share goes to the active natural boundary and `R − (fb − K_b u)` to the Dirichlet boundary. The
+/// fluxes of all tags still sum identically to Σ R_d = ∫(a u − f + d_a u̇) (discrete conservation).
 pub fn boundary_inflow(
     mesh: &SimplexMesh,
     space: &Space,
@@ -736,19 +739,130 @@ pub fn boundary_inflow(
 ) -> Vec<f64> {
     let r = sys.volume_residual(u, udot);
     let ntag = mesh.bnd.iter().map(|b| b.tag as usize + 1).max().unwrap_or(0).max(mesh.tag_names.len());
-    let mut share = vec![0u32; space.ndof];
-    for b in &mesh.bnd {
-        let dofs = space.cell_dofs(b.cell as usize);
-        for l in space.facet_local_dofs(mesh, b.local as usize) {
-            share[dofs[l] as usize] += 1;
+
+    // Known natural-BC (Neumann/Robin) nodal inflow q_nr = fb - K_b u, and which DOFs carry natural BCs.
+    let mut q_nr = sys.fb.clone();
+    let mut nr_dof: Vec<bool> = sys.fb.iter().map(|&v| v != 0.0).collect();
+    for &(i, j, v) in &sys.kb {
+        if v != 0.0 {
+            let ii = i as usize;
+            q_nr[ii] -= v * u[j as usize];
+            nr_dof[ii] = true;
         }
     }
-    let mut flux = vec![0.0; ntag];
+
+    // Track per-DOF facet incidence and tag ownership so we can classify Dirichlet vs active natural
+    // vs zero-flux (adiabatic) boundary tags.
+    let mut share_all = vec![0u32; space.ndof];
+    let mut dof_tag: Vec<Option<u32>> = vec![None; space.ndof];
+    let mut dof_multi_tag = vec![false; space.ndof];
+    let mut tag_has_facets = vec![false; ntag];
+    let mut tag_all_fixed = vec![true; ntag];
+    let mut facet_all_fixed = vec![false; mesh.bnd.len()];
+
+    for (bi, b) in mesh.bnd.iter().enumerate() {
+        let tag = b.tag as usize;
+        tag_has_facets[tag] = true;
+        let dofs = space.cell_dofs(b.cell as usize);
+        let mut all_fix = true;
+        for l in space.facet_local_dofs(mesh, b.local as usize) {
+            let d = dofs[l] as usize;
+            share_all[d] += 1;
+            if !sys.fixed[d] {
+                all_fix = false;
+                tag_all_fixed[tag] = false;
+            }
+            match dof_tag[d] {
+                None => dof_tag[d] = Some(b.tag),
+                Some(prev) if prev != b.tag => dof_multi_tag[d] = true,
+                _ => {}
+            }
+        }
+        facet_all_fixed[bi] = all_fix;
+    }
+
+    let tag_is_dirichlet: Vec<bool> =
+        (0..ntag).map(|t| tag_has_facets[t] && tag_all_fixed[t]).collect();
+
+    // A non-Dirichlet tag is an active natural (Neumann/Robin) tag if any DOF exclusive to that tag
+    // carries a `kb`/`fb` entry (or, if a tiny single-facet tag has no exclusive DOFs, all its DOFs do).
+    let mut tag_has_excl_dof = vec![false; ntag];
+    let mut tag_has_excl_nr = vec![false; ntag];
+    let mut tag_all_nr = vec![true; ntag];
     for b in &mesh.bnd {
+        let tag = b.tag as usize;
         let dofs = space.cell_dofs(b.cell as usize);
         for l in space.facet_local_dofs(mesh, b.local as usize) {
             let d = dofs[l] as usize;
-            flux[b.tag as usize] += r[d] / share[d].max(1) as f64;
+            if !dof_multi_tag[d] {
+                tag_has_excl_dof[tag] = true;
+                if nr_dof[d] {
+                    tag_has_excl_nr[tag] = true;
+                }
+            }
+            if !nr_dof[d] {
+                tag_all_nr[tag] = false;
+            }
+        }
+    }
+    let tag_is_natural: Vec<bool> = (0..ntag)
+        .map(|t| {
+            tag_has_facets[t]
+                && !tag_is_dirichlet[t]
+                && if tag_has_excl_dof[t] { tag_has_excl_nr[t] } else { tag_all_nr[t] }
+        })
+        .collect();
+
+    let mut share_dir = vec![0u32; space.ndof];
+    let mut share_nr = vec![0u32; space.ndof];
+    for (bi, b) in mesh.bnd.iter().enumerate() {
+        let tag = b.tag as usize;
+        let is_dir = tag_is_dirichlet[tag] && facet_all_fixed[bi];
+        let is_nr = tag_is_natural[tag];
+        let dofs = space.cell_dofs(b.cell as usize);
+        for l in space.facet_local_dofs(mesh, b.local as usize) {
+            let d = dofs[l] as usize;
+            if is_dir {
+                share_dir[d] += 1;
+            } else if is_nr {
+                share_nr[d] += 1;
+            }
+        }
+    }
+
+    let mut flux = vec![0.0; ntag];
+    for (bi, b) in mesh.bnd.iter().enumerate() {
+        let tag = b.tag as usize;
+        let is_dir = tag_is_dirichlet[tag] && facet_all_fixed[bi];
+        let is_nr = tag_is_natural[tag];
+        let dofs = space.cell_dofs(b.cell as usize);
+        for l in space.facet_local_dofs(mesh, b.local as usize) {
+            let d = dofs[l] as usize;
+            let contrib = if sys.fixed[d] {
+                let nd = share_dir[d];
+                let nn = share_nr[d];
+                if nd > 0 && nn > 0 {
+                    if is_dir {
+                        (r[d] - q_nr[d]) / nd as f64
+                    } else if is_nr {
+                        q_nr[d] / nn as f64
+                    } else {
+                        0.0
+                    }
+                } else if nd > 0 {
+                    if is_dir { r[d] / nd as f64 } else { 0.0 }
+                } else {
+                    r[d] / share_all[d].max(1) as f64
+                }
+            } else {
+                let nn = share_nr[d];
+                if nn > 0 {
+                    if is_nr { r[d] / nn as f64 } else { 0.0 }
+                } else {
+                    r[d] / share_all[d].max(1) as f64
+                }
+            };
+            flux[tag] += contrib;
         }
     }
     flux
@@ -774,5 +888,23 @@ mod tests {
         let u = sys.solve().unwrap();
         let (e0, _) = errors(&m, &sp, &u, &ex, None, 6);
         assert!(e0 < 1e-12, "{e0}");
+    }
+
+    #[test]
+    fn boundary_inflow_does_not_leak_onto_adiabatic_corners() {
+        // 1D steady heat generation -d/dx(10 dT/dx) = 10000 on [0, 1] x [0, 0.4] with T(0) = T(1) = 300 K
+        // and insulated (zero-flux) bottom/top walls. Exact inflows: Q_left = Q_right = -2000 W, Q_bottom = Q_top = 0 W.
+        let m = SimplexMesh::rectangle(0.0, 0.0, 1.0, 0.4, 20, 8).unwrap();
+        let sp = Space::new(&m, SpaceKind::P2);
+        let pde = ScalarPde::<f64>::poisson(Coef::constant(10.0), Coef::constant(10_000.0))
+            .with_bc(0, Bc::Dirichlet(Coef::constant(300.0)))
+            .with_bc(1, Bc::Dirichlet(Coef::constant(300.0)));
+        let sys = assemble_scalar(&m, &sp, &pde, 0.0, false).unwrap();
+        let u = sys.solve().unwrap();
+        let fl = boundary_inflow(&m, &sp, &sys, &u, None);
+        assert!((fl[0] - (-2000.0)).abs() < 1e-9, "left inflow got {}, expected -2000.0", fl[0]);
+        assert!((fl[1] - (-2000.0)).abs() < 1e-9, "right inflow got {}, expected -2000.0", fl[1]);
+        assert!(fl[2].abs() < 1e-10, "adiabatic bottom leaked {}", fl[2]);
+        assert!(fl[3].abs() < 1e-10, "adiabatic top leaked {}", fl[3]);
     }
 }

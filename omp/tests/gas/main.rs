@@ -24,6 +24,7 @@ mod chem_sensitivity_finite_difference;
 mod chem_sensitivity_rate_scaling_sum;
 mod chem_transport_air_vs_tables;
 mod echem_catalyst_and_fc_live_coupling;
+mod electric_ion_thruster_3d;
 mod exact_riemann_lax_and_blast;
 mod fanno_choking_length;
 mod gas_acoustic_duct_kirchhoff_dispersion;

@@ -65,7 +65,7 @@ pub const ENTRIES: &[Expected] = &[
     ex("fvm_half_channel_symmetry_cases", 0, "Half channel", "mass imbalance (max cell, relative)", Stat::Metric, 0.0, Tol::Abs(1e-12), "every cell conserves mass"),
     // --- heated channel, 500 W/m^2 on both walls, 0.2 m/s, 1 m long: wall heat flow 2 q'' L = 1000 W per metre of depth, bulk temperature 400 K + 250 K x / L,
     // centre line T_b - 0.139 q'' (H/2) / k = 637.5 - 23.2 = 614.3 K at x = 0.95 m (constant-flux parallel plates, Shah and London)
-    ex("fvm_heated_channel_radiation_quadrature", 0, "Heated channel", "wall heat flow into the fluid", Stat::Metric, 1000.0, Tol::Rel(1e-3), "2 q'' L"),
+    ex("fvm_heated_channel_radiation_quadrature", 0, "Heated channel", "wall heat flow into the fluid", Stat::Metric, 1000.0, Tol::Rel(1e-3), "2 q'' L (global wall heat balance)"),
     ex("fvm_heated_channel_radiation_quadrature", 0, "Heated channel", "T probe", Stat::Metric, 614.3, Tol::Rel(0.005), "T_b - 0.139 q'' (H/2) / k at x = 0.95 m"),
     // with radiation the walls re-radiate what they absorb: the total wall heat flow stays 2 q'' L, the radiative wall flux is zero and the radiation power balance closes
     ex("fvm_heated_channel_radiation_quadrature", 1, "Heated channel", "total wall heat flow (conduction + radiation)", Stat::Metric, 1000.0, Tol::Rel(1e-3), "walls re-radiate what they absorb (S4)"),

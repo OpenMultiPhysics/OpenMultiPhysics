@@ -12,6 +12,7 @@ use super::effect::Effect;
 use super::registry::{CliAlias, CliMeta, Needs, OpEntry, RunCtl};
 use super::target::{Target, load};
 use crate::model::Project;
+use crate::opt::inverse::{InverseMsg, InverseResult, InverseSetup};
 use crate::opt::schema::{McSetup, OptSetup};
 use crate::opt::{EvalStatus, McMsg, MonteCarloResult, OptMsg, OptimizationResult};
 use std::sync::atomic::AtomicBool;
@@ -125,6 +126,28 @@ pub fn run_mc_study(
     })
 }
 
+/// Runs the inverse problem analysis of `setup` (optionally coupled to `project`), with the progress
+/// handling of [`run_opt_study`].
+pub fn run_inverse_study(
+    project: Option<&Project>,
+    setup: &InverseSetup,
+    cancel: &AtomicBool,
+    progress: Option<OptProgress<'_>>,
+) -> Result<InverseResult, String> {
+    let Some(progress) = progress else {
+        return crate::opt::inverse::solve_inverse(project, setup, cancel, None);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let handle = s.spawn(move || crate::opt::inverse::solve_inverse(project, setup, cancel, Some(&tx)));
+        for msg in rx {
+            let InverseMsg::Progress { done, total, loss, stage } = msg;
+            progress(done, total, loss, &stage);
+        }
+        handle.join().unwrap_or_else(|_| Err("inverse problem thread panicked".into()))
+    })
+}
+
 /// Writes the model with its stored results and the new study result to `out`.
 fn save(
     out: &str,
@@ -221,6 +244,41 @@ pub fn mc_study(_acc: &dyn Access, a: &Json, ctl: &RunCtl) -> Result<String, Str
         text.push_str(&mc_summary_text(&p.name, &res));
     }
     Ok(text)
+}
+
+/// The inverse problem analysis of the model, run as `project.inverse` sets it up.
+pub fn inverse_study(_acc: &dyn Access, a: &Json, ctl: &RunCtl) -> Result<String, String> {
+    let target = s_arg(a, "target").ok_or("missing <model.json|demo_id>")?;
+    let json = b_arg(a, "json")?.unwrap_or(false);
+    let loaded = load(target)?;
+    let p = &loaded.project;
+    let mut setup = p
+        .inverse
+        .clone()
+        .ok_or_else(|| format!("model '{}' has no inverse setup (`inverse` is not configured)", p.name))?;
+    if let Some(m) = s_arg(a, "method") {
+        setup.settings.method = crate::opt::inverse::InverseMethod::parse(m)
+            .ok_or_else(|| format!("unknown inverse method '{m}'; use auto, pinn, pino, adjoint, lm, or esmda"))?;
+    }
+    if !p.components.is_empty() {
+        check_model(p, json)?;
+    }
+    if !json {
+        println!("== {} (Inverse Problem)", p.name);
+    }
+    let mut on_progress = |done: usize, total: usize, loss: Option<f64>, stage: &str| {
+        ctl.report(done as f32 / total.max(1) as f32, stage);
+        if !json {
+            let ls = loss.map(|v| format!(" | loss = {v:.6e}")).unwrap_or_default();
+            println!("   [{stage}] {done}/{total}{ls}");
+        }
+    };
+    let res = run_inverse_study(Some(p), &setup, &ctl.cancel, Some(&mut on_progress))?;
+    if json {
+        json_line(&res, "inverse")
+    } else {
+        Ok(res.summary_text(&p.name))
+    }
 }
 
 /// Text summary of an optimization / DOE result (`omp-cli show` prints the same).
@@ -401,6 +459,19 @@ static MC_CLI: CliMeta = CliMeta {
     status: None,
 };
 
+static INVERSE_CLI: CliMeta = CliMeta {
+    aliases: &[CliAlias {
+        command: "inverse",
+        positionals: &["target"],
+        flag_map: &[],
+        fixed: &[],
+        purpose: "inverse problem analysis (estimate BCs, ICs, sources, or parameters from sensors)",
+    }],
+    synopsis: "<model.json|example> [--method auto|pinn|pino|adjoint|lm|esmda] [--json]",
+    examples: &["omp-cli inverse inverse_heat_wall_flux --json"],
+    status: None,
+};
+
 /// The operations of this module (command line only: the MCP tools `run_doe`, `run_optimization` and `run_monte_carlo`
 /// run the same engines with tool limits and a compact reply).
 pub fn entries() -> Vec<OpEntry> {
@@ -431,6 +502,19 @@ pub fn entries() -> Vec<OpEntry> {
             mc_study,
         )
         .with_cli(Needs::None, None, &MC_CLI)
+        .command_line_only(),
+        OpEntry::direct_ctl(
+            "inverse_study",
+            Effect::Files,
+            "Inverse problem analysis of a model file or example, run as the model's 'inverse' setup specifies (PINN, PINO, Tier-A adjoint, MAP Gauss-Newton, or ES-MDA) to estimate boundary conditions, initial conditions, sources, or physical parameters from sensor measurements.",
+            crate::mcp_tool_args! {
+                req target: string => "model file or example number / id",
+                method: string => "optional solver override: auto | pinn | pino | adjoint | lm | esmda",
+                json: boolean => "print the full result as one line of JSON instead of the summary (default false)",
+            },
+            inverse_study,
+        )
+        .with_cli(Needs::None, None, &INVERSE_CLI)
         .command_line_only(),
     ]
 }

@@ -75,7 +75,9 @@ impl ExportFormat {
             "csv" => Some(Self::Csv),
             "vtu" | "vtk" | "pvd" => Some(Self::Vtu),
             "hdf5" | "vtkhdf" | "h5" => Some(Self::VtkHdf),
-            "touchstone" | "ts" | "s1p" | "s2p" | "snp" => Some(Self::Touchstone),
+            "touchstone" | "ts" | "s1p" | "s2p" | "s3p" | "s4p" | "s5p" | "s6p" | "s7p" | "s8p" | "s9p" | "snp" => {
+                Some(Self::Touchstone)
+            }
             "spice" | "cir" | "sp" | "net" | "netlist" => Some(Self::Spice),
             "glb" | "gltf" => Some(Self::Glb),
             "html" | "html3d" | "viewer" => Some(Self::Html3d),
@@ -4302,8 +4304,140 @@ fn s2x2_convert(s: [Complex64; 4], param: TouchstoneParam) -> [Complex64; 4] {
     }
 }
 
-/// Formats frequency-domain impedance (`el_zprobe`) or AC transfer/reflection spectra from a
-/// [`CaseResult`] into a standard Touchstone v1.1 (`.s1p` or `.s2p`) string.
+/// Detects a complete square multi-port S-parameter matrix stored as `|S{r}{c}|` [dB] and
+/// `arg(S{r}{c})` [deg] spectrum pairs (`1 <= r, c <= N <= 9`) in `result.spectra`.
+///
+/// When `preferred_ports` is `Some(n)`, prefers a component with exactly `n` ports.
+/// Returns `(comp_name, n_ports, freqs_hz, s_matrices, z0_ohm)`.
+fn extract_s_matrix_spectra(
+    result: &CaseResult,
+    default_z0: f64,
+    preferred_ports: Option<usize>,
+) -> Option<(String, usize, Vec<f64>, Vec<crate::rf::network::NPortMatrix>, f64)> {
+    use std::collections::BTreeMap;
+
+    // Collect `(comp -> ((r0, c0) -> (&mag_spec, &phase_spec)))` with 0-based indices.
+    let mut by_comp: BTreeMap<&str, BTreeMap<(usize, usize), (&Spectrum, &Spectrum)>> = BTreeMap::new();
+    for sp in &result.spectra {
+        let bytes = sp.name.as_bytes();
+        if bytes.len() != 5 || bytes[0] != b'|' || bytes[1] != b'S' || bytes[4] != b'|' {
+            continue;
+        }
+        if !bytes[2].is_ascii_digit() || !bytes[3].is_ascii_digit() || bytes[2] == b'0' || bytes[3] == b'0' {
+            continue;
+        }
+        if !sp.unit.eq_ignore_ascii_case("dB") || sp.freq.is_empty() || sp.data.len() != sp.freq.len() {
+            continue;
+        }
+        let r = (bytes[2] - b'0') as usize;
+        let c = (bytes[3] - b'0') as usize;
+        let ph_name = format!("arg(S{r}{c})");
+        let Some(ph) = result.spectra.iter().find(|q| {
+            q.comp == sp.comp
+                && q.name == ph_name
+                && q.freq.len() == sp.freq.len()
+                && q.data.len() == sp.freq.len()
+        }) else {
+            continue;
+        };
+        by_comp
+            .entry(sp.comp.as_str())
+            .or_default()
+            .entry((r - 1, c - 1))
+            .or_insert((sp, ph));
+    }
+
+    let mut fallback: Option<(String, usize, Vec<f64>, Vec<crate::rf::network::NPortMatrix>, f64)> = None;
+    for (comp, entries) in by_comp {
+        let max_idx = entries.keys().flat_map(|&(r, c)| [r, c]).max()?;
+        let n_ports = max_idx + 1;
+        if entries.len() != n_ports * n_ports {
+            continue;
+        }
+        let Some(&(first_mag, _)) = entries.get(&(0, 0)) else {
+            continue;
+        };
+        let n_f = first_mag.freq.len();
+        let mut consistent = true;
+        for r in 0..n_ports {
+            for c in 0..n_ports {
+                let Some(&(mag, ph)) = entries.get(&(r, c)) else {
+                    consistent = false;
+                    break;
+                };
+                if mag.freq.len() != n_f || ph.freq.len() != n_f {
+                    consistent = false;
+                    break;
+                }
+                if mag
+                    .freq
+                    .iter()
+                    .zip(&first_mag.freq)
+                    .any(|(&a, &b)| (a - b).abs() > 1e-6 * b.abs().max(1.0))
+                {
+                    consistent = false;
+                    break;
+                }
+            }
+            if !consistent {
+                break;
+            }
+        }
+        if !consistent {
+            continue;
+        }
+
+        // Keep native Z0 from component metric "Z0" unconditionally so S-parameters carry their true
+        // reference impedance; any explicit opts.z0 override renormalizes via Kurokawa power waves.
+        let z0_native = result
+            .metrics
+            .iter()
+            .find(|(mc, mn, v, _)| mc == comp && mn == "Z0" && v.is_finite() && *v > 0.0)
+            .map(|(_, _, v, _)| *v)
+            .unwrap_or(default_z0);
+
+        let mut order: Vec<usize> = (0..n_f)
+            .filter(|&i| first_mag.freq[i].is_finite() && first_mag.freq[i] >= 0.0)
+            .collect();
+        order.sort_by(|&a, &b| first_mag.freq[a].total_cmp(&first_mag.freq[b]));
+        if order.is_empty() {
+            continue;
+        }
+
+        let mut freqs_hz = Vec::with_capacity(order.len());
+        let mut mats = Vec::with_capacity(order.len());
+        let z0_vec = vec![z0_native; n_ports];
+        for i in order {
+            freqs_hz.push(first_mag.freq[i]);
+            let mut data = Vec::with_capacity(n_ports * n_ports);
+            for r in 0..n_ports {
+                for c in 0..n_ports {
+                    let (mag, ph) = entries[&(r, c)];
+                    let mag_lin = 10.0_f64.powf(mag.data[i] / 20.0);
+                    data.push(Complex64::from_polar(mag_lin, ph.data[i].to_radians()));
+                }
+            }
+            mats.push(crate::rf::network::NPortMatrix {
+                n_ports,
+                data,
+                z0: z0_vec.clone(),
+            });
+        }
+
+        let cand = (comp.to_string(), n_ports, freqs_hz, mats, z0_native);
+        if preferred_ports == Some(n_ports) {
+            return Some(cand);
+        }
+        if fallback.is_none() {
+            fallback = Some(cand);
+        }
+    }
+    fallback
+}
+
+/// Formats multi-port S-parameter spectra (`|S{r}{c}|` [dB] + `arg(S{r}{c})` [deg]), frequency-domain
+/// impedance (`el_zprobe`), or AC transfer/reflection spectra from a [`CaseResult`] into a standard
+/// Touchstone v1.1/v2.0 (`.sNp`) string.
 ///
 /// Returns `(touchstone_text, n_ports, n_frequencies)`.
 pub fn export_touchstone_to_string(
@@ -4313,9 +4447,113 @@ pub fn export_touchstone_to_string(
     if !(opts.z0.is_finite() && opts.z0 > 0.0) {
         return Err(format!("Touchstone reference impedance Z0 must be positive (got {})", opts.z0));
     }
+
+    // Fast path: complete square complex S-parameter spectra (`|S{r}{c}|` [dB] + `arg(S{r}{c})` [deg])
+    // when the user has not explicitly selected el_zprobe / AC channels.
+    if opts.probe.is_none()
+        && opts.port2_probe.is_none()
+        && opts.s21_channel.is_none()
+        && opts.ref_channel.is_none()
+        && let Some((comp, n_ports, freqs_hz, s_mats, z0_native)) =
+            extract_s_matrix_spectra(result, opts.z0, opts.ports)
+        && opts.ports.is_none_or(|p| p == n_ports)
+    {
+        // Renormalize S-parameters via exact Kurokawa power-wave conversion (S -> Z -> S') when
+        // the caller requests a non-default opts.z0 that differs from the solved native Z0.
+        let do_renorm = (opts.z0 - 50.0).abs() > 1e-9 && (opts.z0 - z0_native).abs() > 1e-6 * z0_native.max(1.0);
+        let z0 = if do_renorm { opts.z0 } else { z0_native };
+        let mut matrices = Vec::with_capacity(s_mats.len());
+        for s_mat in s_mats {
+            let s_eff = if do_renorm {
+                let z_abs = s_mat.s_to_z().map_err(|e| {
+                    format!("cannot renormalize Touchstone S-parameters from Z0={z0_native} to {} Ohm: {e}", opts.z0)
+                })?;
+                let z_new = crate::rf::network::NPortMatrix {
+                    n_ports,
+                    data: z_abs.data,
+                    z0: vec![opts.z0; n_ports],
+                };
+                z_new.z_to_s().map_err(|e| {
+                    format!("cannot renormalize Touchstone S-parameters from Z0={z0_native} to {} Ohm: {e}", opts.z0)
+                })?
+            } else {
+                s_mat
+            };
+            let m = match opts.param {
+                TouchstoneParam::S => s_eff,
+                TouchstoneParam::Z => {
+                    let mut z = s_eff.s_to_z()?;
+                    for r in 0..n_ports {
+                        for c in 0..n_ports {
+                            let norm_f = (z.z0[r] * z.z0[c]).sqrt();
+                            z.set(r, c, z.get(r, c) / norm_f);
+                        }
+                    }
+                    z
+                }
+                TouchstoneParam::Y => {
+                    let mut y = s_eff.s_to_y()?;
+                    for r in 0..n_ports {
+                        for c in 0..n_ports {
+                            let norm_f = (y.z0[r] * y.z0[c]).sqrt();
+                            y.set(r, c, y.get(r, c) * norm_f);
+                        }
+                    }
+                    y
+                }
+            };
+            matrices.push(m);
+        }
+        let param_kind = match opts.param {
+            TouchstoneParam::S => crate::rf::network::TouchstoneParamKind::S,
+            TouchstoneParam::Z => crate::rf::network::TouchstoneParamKind::Z,
+            TouchstoneParam::Y => crate::rf::network::TouchstoneParamKind::Y,
+        };
+        let version = if n_ports >= 5 {
+            crate::rf::network::TouchstoneVersion::V2_0
+        } else {
+            crate::rf::network::TouchstoneVersion::V1_1
+        };
+        let mut comments = vec![
+            format!(
+                "OpenMultiPhysics Touchstone {} export",
+                if n_ports >= 5 { "v2.0" } else { "v1.1" }
+            ),
+            format!("Case: {}", result.case_name),
+            format!("Source component: {comp}"),
+            format!(
+                "Ports: {n_ports}, Parameter: {}, Format: {}, R = {z0} Ohm",
+                opts.param.code(),
+                opts.format.code()
+            ),
+        ];
+        if do_renorm {
+            comments.push(format!("Renormalized from native Z0 = {z0_native} Ohm to R = {z0} Ohm"));
+        }
+        if matches!(opts.param, TouchstoneParam::Z | TouchstoneParam::Y) {
+            comments.push(format!(
+                "Note: per Touchstone spec, Z and Y values are normalized to R = {z0} Ohm"
+            ));
+        }
+        let ts = crate::rf::network::TouchstoneData {
+            version,
+            n_ports,
+            param: param_kind,
+            format: opts.format,
+            freq_unit: opts.freq_unit,
+            z0: vec![z0; n_ports],
+            freqs_hz,
+            matrices,
+            comments,
+        };
+        let n_freqs = ts.freqs_hz.len();
+        let text = crate::rf::network::format_touchstone_snp(&ts)?;
+        return Ok((text, n_ports, n_freqs));
+    }
+
     let all = extract_complex_spectra(&result.spectra);
     if all.is_empty() {
-        return Err("no frequency-domain impedance (el_zprobe) or complex amplitude/phase spectra found in this case result; run a Steady State (Frequency) study first".into());
+        return Err("no frequency-domain S-parameter, impedance (el_zprobe), or complex amplitude/phase spectra found in this case result; run a Steady State (Frequency) study first".into());
     }
     let zprobes: Vec<&ComplexSpectrum> = all.iter().filter(|s| s.is_impedance).collect();
     let others: Vec<&ComplexSpectrum> = all.iter().filter(|s| !s.is_impedance).collect();
@@ -4323,7 +4561,11 @@ pub fn export_touchstone_to_string(
     let n_ports = match opts.ports {
         Some(1) => 1,
         Some(2) => 2,
-        Some(p) => return Err(format!("Touchstone exporter supports 1-port (.s1p) and 2-port (.s2p) files (got {p})")),
+        Some(p) => {
+            return Err(format!(
+                "Touchstone exporter supports 1-port (.s1p) and 2-port (.s2p) for el_zprobe/AC spectra, and arbitrary N-port (.sNp) for S-parameter spectra (got {p})"
+            ));
+        }
         None => {
             if opts.port2_probe.is_some() || opts.s21_channel.is_some() || zprobes.len() >= 2 {
                 2
@@ -4542,30 +4784,31 @@ pub fn export_touchstone_to_string(
     Ok((out, 2, rows.len()))
 }
 
-/// Writes Touchstone v1.1 (`.s1p` or `.s2p`) network parameters from a [`CaseResult`] to `path`.
+/// Writes Touchstone v1.1 / v2.0 (`.s1p` .. `.s9p`) network parameters from a [`CaseResult`] to `path`.
 ///
-/// If `opts.ports` is `None` and `path` ends with `.s1p` or `.s2p`, the port count is inferred
+/// If `opts.ports` is `None` and `path` ends with `.sNp` (`N in 1..=9`), the port count is inferred
 /// from the filename extension.
 pub fn export_touchstone(path: &Path, result: &CaseResult, opts: &TouchstoneOptions) -> Result<ExportSummary, String> {
     let mut effective = opts.clone();
     if effective.ports.is_none()
         && let Some(ext) = path.extension().and_then(|e| e.to_str())
     {
-        if ext.eq_ignore_ascii_case("s1p") {
-            effective.ports = Some(1);
-        } else if ext.eq_ignore_ascii_case("s2p") {
-            effective.ports = Some(2);
+        let lower = ext.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        if bytes.len() == 3 && bytes[0] == b's' && bytes[2] == b'p' && bytes[1].is_ascii_digit() && bytes[1] != b'0' {
+            effective.ports = Some((bytes[1] - b'0') as usize);
         }
     }
     let (text, n_ports, n_freqs) = export_touchstone_to_string(result, &effective)?;
     let bytes = write_text_file(path, &text)?;
+    let ver = if n_ports >= 5 { "v2.0" } else { "v1.1" };
     Ok(ExportSummary {
         path: path.to_path_buf(),
         format: ExportFormat::Touchstone,
         bytes,
         records: n_freqs,
         note: format!(
-            "Touchstone v1.1 .s{n_ports}p ({} {} R={}, {n_freqs} freq pts)",
+            "Touchstone {ver} .s{n_ports}p ({} {} R={}, {n_freqs} freq pts)",
             effective.param.code(),
             effective.format.code(),
             effective.z0
@@ -4916,8 +5159,15 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
     let case = opts.case.min(proj.cases.cases.len().saturating_sub(1));
     let t_end = proj.study.t_end;
 
+    enum SpicePrintProbe {
+        VoltageDiff(usize, usize),
+        Current(String),
+    }
+
     let mut used_names: HashSet<String> = HashSet::new();
     let mut comp_spice_name: HashMap<String, String> = HashMap::new();
+    let mut exported_nodes: BTreeMap<usize, String> = BTreeMap::new();
+    let mut print_probes: Vec<SpicePrintProbe> = vec![];
     let mut body = String::new();
     let mut models: Vec<String> = vec![];
     let mut subckts: Vec<String> = vec![];
@@ -4926,9 +5176,11 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
     for c in &comps {
         let p = P { comp: c, project: proj, case };
         let nd = |pin: &str| node_label(nets.n(c.id, pin));
+        let mut record_nodes = true;
         match c.kind.as_str() {
             "el_ground" => {
                 // Ground defines SPICE reference node 0
+                record_nodes = false;
             }
             "el_resistor" => {
                 let name = alloc_spice_name('R', &c.name, &mut used_names);
@@ -5360,17 +5612,28 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
             "el_ammeter" => {
                 let name = alloc_spice_name('V', &c.name, &mut used_names);
                 let _ = writeln!(body, "{name} {} {} 0 ; Ammeter '{}'", nd("p"), nd("n"), c.name);
+                print_probes.push(SpicePrintProbe::Current(name));
                 n_devices += 1;
             }
             "el_voltmeter" => {
-                let nn = if nets.pins.get(&nets.n(c.id, "n")).copied().unwrap_or(0) <= 1 && nets.n(c.id, "n") != 0 {
-                    "0".to_string()
+                record_nodes = false;
+                let np = nets.n(c.id, "p");
+                let nn_raw = nets.n(c.id, "n");
+                let nn = if nets.pins.get(&nn_raw).copied().unwrap_or(0) <= 1 && nn_raw != 0 {
+                    0
                 } else {
-                    nd("n")
+                    nn_raw
                 };
-                let _ = writeln!(body, "* Voltmeter '{}' across {} and {}", c.name, nd("p"), nn);
+                let nn_lbl = if nn == 0 { "0".to_string() } else { node_label(nn) };
+                let _ = writeln!(body, "* Voltmeter '{}' across {} and {}", c.name, nd("p"), nn_lbl);
+                if np != nn {
+                    print_probes.push(SpicePrintProbe::VoltageDiff(np, nn));
+                }
             }
             "el_zprobe" => {
+                record_nodes = false;
+                let np = nets.n(c.id, "p");
+                let nn = nets.n(c.id, "n");
                 let _ = writeln!(body, "* Impedance Probe '{}' across {} and {}", c.name, nd("p"), nd("n"));
                 let _ = writeln!(
                     body,
@@ -5381,14 +5644,28 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
                     nd("p"),
                     nd("n")
                 );
+                if np != nn {
+                    print_probes.push(SpicePrintProbe::VoltageDiff(np, nn));
+                }
             }
             other => {
+                record_nodes = false;
                 let pins: Vec<String> = crate::library::interfaces_of(c)
                     .into_iter()
                     .filter(|pt| matches!(pt.domain, crate::library::Domain::Electric))
                     .map(|pt| format!("{}={}", pt.name, nd(&pt.name)))
                     .collect();
                 let _ = writeln!(body, "* [not exported to SPICE] {other} '{}' ({})", c.name, pins.join(", "));
+            }
+        }
+        if record_nodes {
+            for pt in crate::library::interfaces_of(c) {
+                if matches!(pt.domain, crate::library::Domain::Electric) {
+                    let n = nets.n(c.id, &pt.name);
+                    if n != 0 {
+                        exported_nodes.insert(n, node_label(n));
+                    }
+                }
             }
         }
     }
@@ -5401,7 +5678,7 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
         comps.len(),
         nets.n_nodes
     );
-    let _ = writeln!(out, ".OPTIONS TEMP={}", fmt_spice_num(proj.study.circuit.t_amb));
+    let _ = writeln!(out, ".OPTIONS TEMP={} GMIN=1e-11 RSHUNT=1e12", fmt_spice_num(proj.study.circuit.t_amb));
 
     if opts.include_node_map {
         let mut by_node: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -5438,6 +5715,7 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
     }
 
     if opts.include_analysis {
+        let mut print_kind: Option<&'static str> = None;
         out.push_str("\n* --- Study analysis ---\n");
         match proj.study.kind {
             StudyKind::Static | StudyKind::Modal | StudyKind::Buckling | StudyKind::RandomVibration => {
@@ -5448,6 +5726,7 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
                 let te = proj.study.t_end.max(dt);
                 let uic = if proj.study.circuit.dc_init { "" } else { " UIC" };
                 let _ = writeln!(out, ".TRAN {} {}{uic}", fmt_spice_num(dt), fmt_spice_num(te));
+                print_kind = Some("TRAN");
             }
             StudyKind::Frequency => {
                 let f1 = proj.study.f_min.max(1e-9);
@@ -5460,6 +5739,7 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
                 } else {
                     let _ = writeln!(out, ".AC LIN {nf} {} {}", fmt_spice_num(f1), fmt_spice_num(f2));
                 }
+                print_kind = Some("AC");
             }
             StudyKind::DcSweep => {
                 let dc = &proj.study.dc_sweep;
@@ -5474,9 +5754,66 @@ pub fn export_spice_to_string(project: &Project, opts: &SpiceOptions) -> Result<
                         fmt_spice_num(dc.stop),
                         fmt_spice_num(step)
                     );
+                    print_kind = Some("DC");
                 } else {
                     out.push_str(".OP\n");
                 }
+            }
+        }
+        if let Some(kind) = print_kind {
+            let is_ac = kind == "AC";
+            let mut terms: Vec<String> = vec![];
+            let mut seen_terms: HashSet<String> = HashSet::new();
+            for probe in &print_probes {
+                match probe {
+                    SpicePrintProbe::VoltageDiff(np, nn) => {
+                        let p_ok = *np == 0 || exported_nodes.contains_key(np);
+                        let n_ok = *nn == 0 || exported_nodes.contains_key(nn);
+                        if !p_ok || !n_ok || np == nn {
+                            continue;
+                        }
+                        // Avoid literal node `0` inside `V(0,n)` / `VM(0,n)`, which ngspice warns on;
+                        // negate voltage (and shift AC phase in radians by +pi) to preserve polarity.
+                        let exprs = match (is_ac, *np, *nn) {
+                            (true, p, 0) => vec![format!("VM({})", node_label(p)), format!("VP({})", node_label(p))],
+                            (true, 0, n) => vec![
+                                format!("VM({})", node_label(n)),
+                                format!("VP({})+3.141592653589793", node_label(n)),
+                            ],
+                            (true, p, n) => vec![
+                                format!("VM({},{})", node_label(p), node_label(n)),
+                                format!("VP({},{})", node_label(p), node_label(n)),
+                            ],
+                            (false, p, 0) => vec![format!("V({})", node_label(p))],
+                            (false, 0, n) => vec![format!("-V({})", node_label(n))],
+                            (false, p, n) => vec![format!("V({},{})", node_label(p), node_label(n))],
+                        };
+                        for e in exprs {
+                            if seen_terms.insert(e.clone()) {
+                                terms.push(e);
+                            }
+                        }
+                    }
+                    SpicePrintProbe::Current(vname) => {
+                        let e = format!("I({vname})");
+                        if seen_terms.insert(e.clone()) {
+                            terms.push(e);
+                        }
+                    }
+                }
+            }
+            if terms.is_empty() {
+                for lbl in exported_nodes.values().take(6) {
+                    if is_ac {
+                        terms.push(format!("VM({lbl})"));
+                        terms.push(format!("VP({lbl})"));
+                    } else {
+                        terms.push(format!("V({lbl})"));
+                    }
+                }
+            }
+            if !terms.is_empty() {
+                let _ = writeln!(out, ".PRINT {kind} {}", terms.join(" "));
             }
         }
     }

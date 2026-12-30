@@ -1,0 +1,116 @@
+{
+  "case": "rf_benchmarks",
+  "solvers": [
+    "COMSOL Multiphysics RF Module 6.4",
+    "openEMS FDTD"
+  ],
+  "date_read": "2026-12-29",
+  "performance": "none published",
+  "comsol_cavity_resonators": {
+    "benchmark": "Q-factors and resonant frequencies of rectangular, cylindrical, and spherical copper cavity resonators (Application ID 14527)",
+    "solver": "COMSOL Multiphysics RF Module",
+    "version": "6.4",
+    "source": "https://www.comsol.com/model/computing-q-factors-and-resonant-frequencies-of-cavity-resonators-14527",
+    "date_read": "2026-12-29",
+    "performance": "none published",
+    "model": {
+      "sigma_wall_s_m": 5.7e7,
+      "eps_r": 1.0,
+      "mu_r": 1.0,
+      "rect_a_m": 0.02286,
+      "rect_b_m": 0.01016,
+      "rect_d_m": 0.02286,
+      "cyl_radius_m": 0.012192,
+      "cyl_height_m": 0.01016,
+      "sphere_radius_m": 0.0135
+    },
+    "reference": {
+      "rect_te101": {
+        "analytic_f0_ghz": 9.273,
+        "analytic_q": 7770.0
+      },
+      "cyl_tm010": {
+        "comsol_f0_ghz": 9.411,
+        "comsol_q": 8065.0,
+        "analytic_f0_ghz": 9.412,
+        "analytic_q": 8065.0
+      },
+      "sphere_tm011": {
+        "comsol_f0_ghz": 9.697,
+        "comsol_q": 14641.0,
+        "analytic_f0_ghz": 9.698,
+        "analytic_q": 14594.0
+      }
+    }
+  },
+  "comsol_rcs_pec_sphere": {
+    "benchmark": "Radar cross section of a perfectly conducting sphere in the Mie resonance and optical regions (Application ID 10332)",
+    "solver": "COMSOL Multiphysics RF Module",
+    "version": "6.4",
+    "source": "https://www.comsol.com/model/computing-the-radar-cross-section-of-a-perfectly-conducting-sphere-10332",
+    "date_read": "2026-12-29",
+    "performance": "none published",
+    "model": {
+      "radius_m": 1.0,
+      "mie_r_over_lambda_min": 0.1,
+      "mie_r_over_lambda_max": 0.8,
+      "optical_r_over_lambda": [3.0, 5.0]
+    },
+    "reference": {
+      "first_mie_peak_r_over_lambda": 0.16364,
+      "first_mie_peak_sigma_norm": 3.655,
+      "mie_checkpoints": [
+        { "r_over_lambda": 0.10, "sigma_norm": 1.2315 },
+        { "r_over_lambda": 0.16364, "sigma_norm": 3.6550 },
+        { "r_over_lambda": 0.25, "sigma_norm": 0.6976 },
+        { "r_over_lambda": 0.50, "sigma_norm": 0.7564 },
+        { "r_over_lambda": 0.80, "sigma_norm": 1.1222 }
+      ],
+      "optical_limit_sigma_norm": 1.0
+    }
+  },
+  "openems_wr42_waveguide": {
+    "benchmark": "K-band WR-42 rectangular waveguide TE10 propagation and matched transmission (python/Tutorials/Rect_Waveguide.py)",
+    "solver": "openEMS FDTD",
+    "version": "git-main",
+    "source": "https://github.com/thliebig/openEMS-Project",
+    "date_read": "2026-12-29",
+    "performance": "none published",
+    "model": {
+      "width_a_m": 0.0107,
+      "height_b_m": 0.0043,
+      "f_min_hz": 20.0e9,
+      "f_center_hz": 24.0e9,
+      "f_max_hz": 26.0e9,
+      "eps_r": 1.0
+    },
+    "reference": {
+      "fc_ghz": 14.009,
+      "beta_24ghz_rad_m": 408.42,
+      "matched_s11_max_db": -20.0,
+      "matched_s21_target_db": 0.0
+    }
+  },
+  "comsol_coax_tlp": {
+    "benchmark": "Characteristic impedance and per-unit-length RLCG parameters of a coaxial cable (Application ID 14533)",
+    "solver": "COMSOL Multiphysics RF Module",
+    "version": "6.4",
+    "source": "https://www.comsol.com/model/characteristic-parameters-of-a-coaxial-cable-14533",
+    "date_read": "2026-12-29",
+    "performance": "none published",
+    "model": {
+      "r_inner_m": 0.00065,
+      "r_outer_m": 0.00220,
+      "eps_r": 2.2,
+      "tan_d": 0.0,
+      "sigma_cond_s_m": 5.8e7,
+      "freq_hz": 1.0e9
+    },
+    "reference": {
+      "z0_ohm": 49.2866,
+      "c_pf_m": 100.3834,
+      "l_nh_m": 243.8481,
+      "eps_eff": 2.2
+    }
+  }
+}

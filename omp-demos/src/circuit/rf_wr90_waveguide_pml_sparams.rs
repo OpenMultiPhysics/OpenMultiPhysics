@@ -22,7 +22,7 @@ pub fn build() -> Project {
     let mut b = B::new(
         "WR-90 waveguide TE10 S-parameters - 8 to 12 GHz UPML sweep with dielectric slab",
         "2D frequency-domain electromagnetic simulation of a standard X-band WR-90 rectangular waveguide \
-(broad wall a = 22.86 mm, physical length L = 60 mm, TE10 Ez mode) terminated by 10-cell Uniaxial \
+(broad wall a = 22.86 mm, physical length L = 60 mm, TE10 Ez mode) terminated by 14-cell Uniaxial \
 Perfectly Matched Layers (UPML) and excited by discrete TF/SF wave ports across 8–12 GHz (17 points, \
 0.25 GHz step, 48x12 physical mesh). Compares two cases: (1) a centered 10 mm lossless dielectric slab \
 (eps_r = 4.0, mu_r = 1.0) exhibiting Fabry-Perot interference ripples in |S11| and |S21|, and (2) an empty \
@@ -153,7 +153,7 @@ across the entire X-band sweep. Inspect the S-parameter curves and mid-band 2D c
             ("n_freq", i(17)),
             ("nx_phys", i(48)),
             ("ny", i(12)),
-            ("pml_cells", i(10)),
+            ("pml_cells", i(14)),
         ],
     );
     if let Some(c) = b.p.comp_mut(wg) {

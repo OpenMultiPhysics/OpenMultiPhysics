@@ -56,6 +56,7 @@ mod permanent_magnet_motors;
 mod plastic_cantilever;
 mod plasticity;
 mod r744_heat_pump;
+mod rf_benchmarks;
 mod rotors_and_bearings;
 mod rubber_and_sma;
 mod runaway_spread;

@@ -563,12 +563,18 @@ fn run_rf_waveguide(
         });
     }
 
+    // Scale PML depth to at least 0.65 * lambda_max so WR-90 passivity ripple stays <= 1.0005.
+    let lam_max = crate::rf::materials::C0 / f_start.max(1.0);
+    let dx_phys = length_l / nx_phys as f64;
+    let min_pml = ((0.65 * lam_max / dx_phys).ceil() as usize).clamp(10, 32);
+    let pml_cells_eff = pml_cells.max(min_pml);
+
     let cfg = WaveguideConfig {
         width: width_a,
         length: length_l,
         nx_phys,
         ny,
-        pml_cells,
+        pml_cells: pml_cells_eff,
         pml_order: 3,
         pml_kappa: 1.0,
         polarization: pol,
@@ -588,6 +594,7 @@ fn run_rf_waveguide(
     let mut s21_db = Vec::with_capacity(n_freq);
     let mut s11_deg = Vec::with_capacity(n_freq);
     let mut s21_deg = Vec::with_capacity(n_freq);
+    let mut s_mats = Vec::with_capacity(n_freq);
     let mut passivity = Vec::with_capacity(n_freq);
     let mut field_nodes: Option<Vec<[f32; 2]>> = None;
     let mut field_tris: Option<Vec<[u32; 3]>> = None;
@@ -608,6 +615,13 @@ fn run_rf_waveguide(
         s21_db.push(20.0 * m21.max(1e-12).log10());
         s11_deg.push(sol.s11.arg().to_degrees());
         s21_deg.push(sol.s21.arg().to_degrees());
+        // Waveguide S-parameters are normalized to the frequency-dependent modal impedance Z_mode(f).
+        // Stored z0 = 50.0 is a nominal reference so Touchstone headers emit `R 50` for unitless S-data.
+        s_mats.push(crate::rf::network::NPortMatrix {
+            n_ports: 2,
+            data: vec![sol.s11, sol.s21, sol.s21, sol.s11],
+            z0: vec![50.0, 50.0],
+        });
         passivity.push(m11 * m11 + m21 * m21);
         if i == mid_idx {
             mid_s21_mag = m21;
@@ -667,34 +681,7 @@ fn run_rf_waveguide(
     push_curve(res, comp, "arg(S11)", "frequency", "Hz", "deg", freqs.clone(), s11_deg.clone());
     push_curve(res, comp, "arg(S21)", "frequency", "Hz", "deg", freqs.clone(), s21_deg.clone());
 
-    res.spectra.push(crate::wbm_link::Spectrum {
-        comp: comp.into(),
-        name: "|S11|".into(),
-        unit: "dB".into(),
-        freq: freqs.clone(),
-        data: s11_db.clone(),
-    });
-    res.spectra.push(crate::wbm_link::Spectrum {
-        comp: comp.into(),
-        name: "|S21|".into(),
-        unit: "dB".into(),
-        freq: freqs.clone(),
-        data: s21_db.clone(),
-    });
-    res.spectra.push(crate::wbm_link::Spectrum {
-        comp: comp.into(),
-        name: "arg(S11)".into(),
-        unit: "deg".into(),
-        freq: freqs.clone(),
-        data: s11_deg,
-    });
-    res.spectra.push(crate::wbm_link::Spectrum {
-        comp: comp.into(),
-        name: "arg(S21)".into(),
-        unit: "deg".into(),
-        freq: freqs.clone(),
-        data: s21_deg,
-    });
+    crate::rf::comps::push_s_matrix_spectra(res, comp, &freqs, &s_mats, 50.0);
     res.spectra.push(crate::wbm_link::Spectrum {
         comp: comp.into(),
         name: "|S11|^2 + |S21|^2".into(),
@@ -744,7 +731,7 @@ fn run_rf_waveguide(
     }
 
     log(format!(
-        "{comp}: waveguide a = {:.2} mm (f_c = {:.3} GHz), sweep {:.2}–{:.2} GHz: mid |S11| = {:.2} dB, |S21| = {:.2} dB, |S11|^2+|S21|^2 = {:.4}",
+        "{comp}: waveguide a = {:.2} mm (f_c = {:.3} GHz), sweep {:.2}–{:.2} GHz: mid |S11| = {:.2} dB, |S21| = {:.2} dB, |S11|^2+|S21|^2 = {:.4} (modal-normalized; Touchstone R = 50 Ohm is nominal)",
         width_a * 1e3,
         fc * 1e-9,
         f_start * 1e-9,

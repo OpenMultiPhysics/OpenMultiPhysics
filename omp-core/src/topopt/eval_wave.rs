@@ -380,10 +380,9 @@ fn quad_nodes(ix: usize, iy: usize, nny: usize) -> [usize; 4] {
     [ix * nny + iy, (ix + 1) * nny + iy, (ix + 1) * nny + (iy + 1), ix * nny + (iy + 1)]
 }
 
-/// Evaluates 1D UPML stretching factor $s(\xi) = \kappa - j \frac{\sigma_{\max}}{k_0} \xi^p$
-/// under the $e^{+j\omega t}$ convention (`sigma_max_norm` is $\sigma_{\max} / k_0$ or
-/// $\sigma_{\max} \eta_0$ depending on formulation, wait: here we pass dimensionless
-/// `sig_over_k0 = 0.8 * (p + 1) / (h * k0)` directly!).
+/// Evaluates 1D UPML stretching factor $s(\xi) = \kappa - j \frac{\sigma_{\max}}{\omega\varepsilon_0} \xi^p$
+/// under the $e^{+j\omega t}$ convention using the physical-thickness polynomial target
+/// $\sigma_{\max} / (\omega\varepsilon_0) = -\frac{(p + 1)\ln R_0}{2 k_0 d_{\text{pml}}}$ with $R_0 = 10^{-6}$.
 #[inline]
 fn upml_stretch(
     coord: f64,
@@ -391,20 +390,20 @@ fn upml_stretch(
     hi: f64,
     pml_lo: f64,
     pml_hi: f64,
-    h: f64,
+    _h: f64,
     order: u32,
     kappa: f64,
     k0: f64,
 ) -> C64 {
-    let xi = if pml_lo > 0.0 && coord < lo {
-        ((lo - coord) / pml_lo).clamp(0.0, 1.0)
+    let (xi, d_pml) = if pml_lo > 0.0 && coord < lo {
+        (((lo - coord) / pml_lo).clamp(0.0, 1.0), pml_lo)
     } else if pml_hi > 0.0 && coord > hi {
-        ((coord - hi) / pml_hi).clamp(0.0, 1.0)
+        (((coord - hi) / pml_hi).clamp(0.0, 1.0), pml_hi)
     } else {
         return C64::new(1.0, 0.0);
     };
     let p_ord = order.max(1) as f64;
-    let sig_dimless = 0.8 * (p_ord + 1.0) / (h * k0.max(1e-30));
+    let sig_dimless = -(p_ord + 1.0) * (1.0e-6_f64).ln() / (2.0 * k0.max(1e-30) * d_pml.max(1e-30));
     C64::new(kappa, -sig_dimless * xi.powf(p_ord))
 }
 

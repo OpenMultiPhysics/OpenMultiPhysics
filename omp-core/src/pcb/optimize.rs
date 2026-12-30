@@ -21,6 +21,7 @@ use super::board::{
     BBox2, BoardModel, Footprint, LayerKind, Net, NetClass, Pad, PadShape, Point2, Stackup, StackupLayer, Track, Via,
     ViaKind, Zone,
 };
+use super::cavity::CavitySpec;
 use super::intent::{BoardType, DesignIntent};
 use super::l0::{
     diff_microstrip_kirschning_jansen, evaluate_l0, microstrip_hammerstad_jansen, rectangular_loop_inductance_nh,
@@ -30,6 +31,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::StandardNormal;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -133,7 +135,9 @@ pub struct DecapOptResult {
 }
 
 /// Optimizes decap values and active site counts using exact AC adjoint gradients followed by
-/// discrete open-catalog MLCC selection and redundancy pruning.
+/// discrete open-catalog MLCC selection, coordinate anti-resonance damping search, and redundancy
+/// pruning. Enforces strict monotonicity: never returns a configuration whose peak `|Z(f)|`
+/// exceeds the unmodified baseline `initial_peak_z_ohm`.
 pub fn optimize_decaps(
     base: &PdnAcProblem,
     freqs_hz: &[f64],
@@ -142,24 +146,44 @@ pub fn optimize_decaps(
 ) -> Result<DecapOptResult, String> {
     let t0 = Instant::now();
     let initial = solve_pdn_ac_with_adjoint(base, freqs_hz)?;
+    let catalog = generic_mlcc_catalog();
+    let budget_s = wall_budget_s.max(0.5);
+    let k = base.decaps.len();
+
+    let baseline_labels: Vec<String> = base.decaps.iter().map(|d| format_cap_label(d.c_f)).collect();
+    if k == 0 {
+        let total_part_count = 0usize;
+        return Ok(DecapOptResult {
+            initial_peak_z_ohm: initial.peak_z_ohm,
+            optimized_peak_z_ohm: initial.peak_z_ohm,
+            z_target_ohm: base.z_target_ohm,
+            meets_target: initial.meets_target,
+            total_part_count,
+            total_cost: 0.0,
+            selected_decaps: vec![],
+            selected_part_labels: vec![],
+            evaluations: 1,
+            wall_time_ms: t0.elapsed().as_secs_f64() * 1e3,
+        });
+    }
+
     let mut prob = base.clone();
     let mut evals = 1usize;
-    let k = prob.decaps.len();
 
     // Stage 1: Continuous log-space projected gradient descent on `log10(C_k)` using exact AC adjoint.
-    let mut best_prob = prob.clone();
-    let mut best_peak = initial.peak_z_ohm;
+    let mut best_cont_prob = prob.clone();
+    let mut best_cont_peak = initial.peak_z_ohm;
     let lr = 0.25;
 
     for _ in 0..max_iters.clamp(1, 40) {
-        if t0.elapsed().as_secs_f64() > wall_budget_s.max(0.5) {
+        if t0.elapsed().as_secs_f64() > budget_s {
             break;
         }
         let sweep = solve_pdn_ac_with_adjoint(&prob, freqs_hz)?;
         evals += 1;
-        if sweep.peak_z_ohm < best_peak {
-            best_peak = sweep.peak_z_ohm;
-            best_prob = prob.clone();
+        if sweep.peak_z_ohm < best_cont_peak {
+            best_cont_peak = sweep.peak_z_ohm;
+            best_cont_prob = prob.clone();
         }
         if sweep.meets_target {
             break;
@@ -184,11 +208,37 @@ pub fn optimize_decaps(
         }
     }
 
-    // Stage 2: Discrete snapping to open generic MLCC catalog + greedy pruning.
-    let catalog = generic_mlcc_catalog();
-    let mut discrete_prob = best_prob.clone();
+    // Track best-so-far configuration guaranteed to satisfy `peak_z_ohm <= initial.peak_z_ohm`.
+    let mut best_discrete_prob = base.clone();
+    let mut best_discrete_labels = baseline_labels;
+    let mut best_discrete_sweep = initial.clone();
+
+    let count_parts = |p: &PdnAcProblem| -> usize { p.decaps.iter().map(|d| d.count.round() as usize).sum() };
+    let maybe_update_best = |cand_prob: &PdnAcProblem,
+                             cand_labels: &[String],
+                             cand_sweep: &super::si_pi::PdnAcSweepResult,
+                             best_prob: &mut PdnAcProblem,
+                             best_labels: &mut Vec<String>,
+                             best_sweep: &mut super::si_pi::PdnAcSweepResult| {
+        if cand_sweep.peak_z_ohm > initial.peak_z_ohm {
+            return;
+        }
+        let better_peak = cand_sweep.peak_z_ohm < best_sweep.peak_z_ohm - 1e-12;
+        let same_peak_fewer_parts = cand_sweep.meets_target
+            && best_sweep.meets_target
+            && (cand_sweep.peak_z_ohm - best_sweep.peak_z_ohm).abs() <= 1e-12
+            && count_parts(cand_prob) < count_parts(best_prob);
+        if better_peak || same_peak_fewer_parts {
+            *best_prob = cand_prob.clone();
+            *best_labels = cand_labels.to_vec();
+            *best_sweep = cand_sweep.clone();
+        }
+    };
+
+    // Stage 2: Discrete snapping to open generic MLCC catalog.
+    let mut discrete_prob = best_cont_prob.clone();
     let mut labels = Vec::with_capacity(k);
-    for d in &mut discrete_prob.decaps {
+    for (i, d) in discrete_prob.decaps.iter_mut().enumerate() {
         let best_part = catalog
             .iter()
             .min_by(|a, b| {
@@ -200,57 +250,140 @@ pub fn optimize_decaps(
         d.c_f = best_part.c_f;
         d.esr_ohm = best_part.esr_ohm;
         // Preserve board mounting inductance above package ESL.
-        d.esl_h = d.esl_h.max(best_part.esl_h + 0.35e-9);
+        d.esl_h = base.decaps[i].esl_h.max(best_part.esl_h + 0.35e-9);
         d.count = d.count.round().max(1.0);
         labels.push(best_part.label.clone());
     }
 
     let mut cur_sweep = solve_pdn_ac_with_adjoint(&discrete_prob, freqs_hz)?;
     evals += 1;
+    maybe_update_best(
+        &discrete_prob,
+        &labels,
+        &cur_sweep,
+        &mut best_discrete_prob,
+        &mut best_discrete_labels,
+        &mut best_discrete_sweep,
+    );
 
-    // If still above target, boost counts at the site with largest negative `∂|Z|/∂C` or lowest ESL.
-    for _ in 0..8 {
-        if cur_sweep.meets_target || t0.elapsed().as_secs_f64() > wall_budget_s.max(0.5) {
-            break;
-        }
-        if let Some(peak_pt) = cur_sweep.points.iter().max_by(|a, b| a.z_mag_ohm.total_cmp(&b.z_mag_ohm)) {
-            let mut best_site = 0usize;
-            let mut best_score = f64::INFINITY;
-            for i in 0..k {
-                let s = peak_pt.dz_dc[i] * discrete_prob.decaps[i].c_f;
-                if s < best_score {
-                    best_score = s;
-                    best_site = i;
-                }
+    // Stage 2b: Anti-resonance damping / coordinate catalog search when snapping fails to meet target.
+    // (If snapping already met target with higher peak Z than baseline, `best_discrete_*` stays at baseline.)
+    if !cur_sweep.meets_target {
+        for _pass in 0..2 {
+            if cur_sweep.meets_target || t0.elapsed().as_secs_f64() > budget_s {
+                break;
             }
-            discrete_prob.decaps[best_site].count += 1.0;
-            cur_sweep = solve_pdn_ac_with_adjoint(&discrete_prob, freqs_hz)?;
-            evals += 1;
+            let mut improved = false;
+            for i in 0..k {
+                if t0.elapsed().as_secs_f64() > budget_s {
+                    break;
+                }
+                let mut best_site_d = discrete_prob.decaps[i].clone();
+                let mut best_site_lbl = labels[i].clone();
+                let mut best_site_sweep = cur_sweep.clone();
+                for part in &catalog {
+                    discrete_prob.decaps[i].c_f = part.c_f;
+                    discrete_prob.decaps[i].esr_ohm = part.esr_ohm;
+                    discrete_prob.decaps[i].esl_h = base.decaps[i].esl_h.max(part.esl_h + 0.35e-9);
+                    let trial = solve_pdn_ac_with_adjoint(&discrete_prob, freqs_hz)?;
+                    evals += 1;
+                    maybe_update_best(
+                        &discrete_prob,
+                        &labels_with(&labels, i, &part.label),
+                        &trial,
+                        &mut best_discrete_prob,
+                        &mut best_discrete_labels,
+                        &mut best_discrete_sweep,
+                    );
+                    if trial.peak_z_ohm < best_site_sweep.peak_z_ohm - 1e-12 {
+                        best_site_d = discrete_prob.decaps[i].clone();
+                        best_site_lbl = part.label.clone();
+                        best_site_sweep = trial;
+                        improved = true;
+                    }
+                }
+                discrete_prob.decaps[i] = best_site_d;
+                labels[i] = best_site_lbl;
+                cur_sweep = best_site_sweep;
+            }
+            if !improved {
+                break;
+            }
         }
     }
 
-    // Greedy prune redundant decaps while preserving `meets_target`.
-    if cur_sweep.meets_target {
+    // If still above target, boost counts at sites that actually reduce peak Z (reject moves that
+    // excite parallel anti-resonance).
+    for _ in 0..8 {
+        if cur_sweep.meets_target || t0.elapsed().as_secs_f64() > budget_s {
+            break;
+        }
+        let mut order: Vec<usize> = (0..k).collect();
+        if let Some(peak_pt) = cur_sweep.points.iter().max_by(|a, b| a.z_mag_ohm.total_cmp(&b.z_mag_ohm)) {
+            order.sort_by(|&a, &b| {
+                let sa = peak_pt.dz_dc[a] * discrete_prob.decaps[a].c_f;
+                let sb = peak_pt.dz_dc[b] * discrete_prob.decaps[b].c_f;
+                sa.total_cmp(&sb)
+            });
+        }
+        let mut best_inc: Option<(usize, super::si_pi::PdnAcSweepResult)> = None;
+        for site in order {
+            if t0.elapsed().as_secs_f64() > budget_s {
+                break;
+            }
+            discrete_prob.decaps[site].count += 1.0;
+            let trial = solve_pdn_ac_with_adjoint(&discrete_prob, freqs_hz)?;
+            evals += 1;
+            maybe_update_best(
+                &discrete_prob,
+                &labels,
+                &trial,
+                &mut best_discrete_prob,
+                &mut best_discrete_labels,
+                &mut best_discrete_sweep,
+            );
+            let improved = match &best_inc {
+                Some((_, bs)) => trial.peak_z_ohm < bs.peak_z_ohm - 1e-12,
+                None => trial.peak_z_ohm < cur_sweep.peak_z_ohm - 1e-12,
+            };
+            if improved {
+                best_inc = Some((site, trial));
+                discrete_prob.decaps[site].count -= 1.0;
+                break;
+            }
+            discrete_prob.decaps[site].count -= 1.0;
+        }
+        if let Some((site, trial)) = best_inc {
+            discrete_prob.decaps[site].count += 1.0;
+            cur_sweep = trial;
+        } else {
+            break;
+        }
+    }
+
+    // Greedy prune redundant decaps from the best configuration while preserving both
+    // `meets_target` and `peak_z_ohm <= initial.peak_z_ohm`.
+    if best_discrete_sweep.meets_target {
         for i in 0..k {
-            while discrete_prob.decaps[i].count > 1.0 {
-                discrete_prob.decaps[i].count -= 1.0;
-                let trial = solve_pdn_ac_with_adjoint(&discrete_prob, freqs_hz)?;
+            while best_discrete_prob.decaps[i].count > 1.0 {
+                best_discrete_prob.decaps[i].count -= 1.0;
+                let trial = solve_pdn_ac_with_adjoint(&best_discrete_prob, freqs_hz)?;
                 evals += 1;
-                if trial.meets_target {
-                    cur_sweep = trial;
+                if trial.meets_target && trial.peak_z_ohm <= initial.peak_z_ohm {
+                    best_discrete_sweep = trial;
                 } else {
-                    discrete_prob.decaps[i].count += 1.0;
+                    best_discrete_prob.decaps[i].count += 1.0;
                     break;
                 }
             }
         }
     }
 
-    let total_part_count: usize = discrete_prob.decaps.iter().map(|d| d.count.round() as usize).sum();
-    let total_cost: f64 = discrete_prob
+    let total_part_count = count_parts(&best_discrete_prob);
+    let total_cost: f64 = best_discrete_prob
         .decaps
         .iter()
-        .zip(&labels)
+        .zip(&best_discrete_labels)
         .map(|(d, lbl)| {
             let uc = catalog.iter().find(|p| &p.label == lbl).map(|p| p.unit_cost).unwrap_or(0.02);
             uc * d.count.round()
@@ -259,16 +392,276 @@ pub fn optimize_decaps(
 
     Ok(DecapOptResult {
         initial_peak_z_ohm: initial.peak_z_ohm,
-        optimized_peak_z_ohm: cur_sweep.peak_z_ohm,
+        optimized_peak_z_ohm: best_discrete_sweep.peak_z_ohm,
         z_target_ohm: base.z_target_ohm,
-        meets_target: cur_sweep.meets_target,
+        meets_target: best_discrete_sweep.meets_target,
         total_part_count,
         total_cost,
-        selected_decaps: discrete_prob.decaps,
-        selected_part_labels: labels,
+        selected_decaps: best_discrete_prob.decaps,
+        selected_part_labels: best_discrete_labels,
         evaluations: evals,
         wall_time_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+fn labels_with(labels: &[String], idx: usize, replacement: &str) -> Vec<String> {
+    let mut out = labels.to_vec();
+    if idx < out.len() {
+        out[idx] = replacement.to_string();
+    }
+    out
+}
+
+fn format_cap_label(c_f: f64) -> String {
+    let (val, unit) = if c_f >= 1e-6 {
+        (c_f * 1e6, "uF_base")
+    } else if c_f >= 1e-9 {
+        (c_f * 1e9, "nF_base")
+    } else {
+        (c_f * 1e12, "pF_base")
+    };
+    let s = format!("{val:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}{unit}")
+}
+
+fn is_ground_net_name(board: &BoardModel, name: &str) -> bool {
+    if let Some(n) = board.nets.iter().find(|n| n.name == name) {
+        return n.is_ground;
+    }
+    let u = name.to_ascii_uppercase();
+    u == "GND" || u.contains("GND") || u.contains("VSS") || u.contains("AGND") || u.contains("DGND")
+}
+
+fn is_power_net_name(board: &BoardModel, name: &str) -> bool {
+    if is_ground_net_name(board, name) {
+        return false;
+    }
+    if let Some(n) = board.nets.iter().find(|n| n.name == name) {
+        return n.is_power;
+    }
+    let u = name.to_ascii_uppercase();
+    u.starts_with("VCC")
+        || u.starts_with("VDD")
+        || u.starts_with("+3V")
+        || u.starts_with("+5V")
+        || u.starts_with("+12V")
+        || u.starts_with("VBUS")
+        || u.contains("PWR")
+        || u.contains("3V3")
+        || u.contains("5V")
+        || u.contains("1V8")
+}
+
+/// Parses a capacitance value in farads from component value strings such as `"100nF"`, `"10uF"`,
+/// `"4.7uF"`, `"100pF"`, `"100nF_0402"`, or `"Capacitor_SMD_C_0603_1608Metric_100nF"`.
+pub fn parse_capacitance_f(raw: &str) -> Option<f64> {
+    let parse_tok = |tok: &str| -> Option<f64> {
+        let t = tok.trim();
+        let num_end = t.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        if num_end == 0 {
+            return None;
+        }
+        let val = t[..num_end].parse::<f64>().ok()?;
+        let unit = t[num_end..].trim().to_ascii_lowercase();
+        let scale = match unit.as_str() {
+            "pf" | "p" => 1e-12,
+            "nf" | "n" => 1e-9,
+            "uf" | "u" | "µf" | "µ" | "μf" | "μ" => 1e-6,
+            "mf" => 1e-3,
+            "f" => 1.0,
+            _ => return None,
+        };
+        let c_f = val * scale;
+        if c_f.is_finite() && (1e-12..=1e-1).contains(&c_f) { Some(c_f) } else { None }
+    };
+    raw.split(['_', ' ', '-', '/']).rev().find_map(parse_tok)
+}
+
+/// Builds a [`CavitySpec`] from the loaded board outline and stackup plane pair (preferring an
+/// adjacent GND/PWR [`LayerKind::Plane`] pair and falling back to `F.Cu`'s adjacent reference plane).
+pub fn pdn_cavity_from_board(board: &BoardModel) -> CavitySpec {
+    let bb = board.bbox_mm();
+    let layers = &board.stackup.layers;
+    let plane_indices: Vec<usize> =
+        layers.iter().enumerate().filter(|(_, l)| l.kind == LayerKind::Plane).map(|(i, _)| i).collect();
+
+    let mut chosen: Option<(f64, f64, f64, f64)> = None;
+    for pair in plane_indices.windows(2) {
+        let (i, j) = (pair[0], pair[1]);
+        let mut h_sum = 0.0;
+        let mut er_h = 0.0;
+        let mut td_h = 0.0;
+        for l in &layers[(i + 1)..j] {
+            if !l.is_copper() && l.thickness_mm > 0.0 {
+                h_sum += l.thickness_mm;
+                er_h += l.eps_r * l.thickness_mm;
+                td_h += l.tan_d * l.thickness_mm;
+            }
+        }
+        if h_sum <= 0.0 {
+            continue;
+        }
+        let n_i = layers[i].plane_net.as_deref().unwrap_or("");
+        let n_j = layers[j].plane_net.as_deref().unwrap_or("");
+        let is_gnd_pwr = (is_ground_net_name(board, n_i) && is_power_net_name(board, n_j))
+            || (is_power_net_name(board, n_i) && is_ground_net_name(board, n_j));
+        let sigma = layers[i].conductivity_s_m.max(1e6);
+        let cand = (h_sum, er_h / h_sum, td_h / h_sum, sigma);
+        if is_gnd_pwr {
+            chosen = Some(cand);
+            break;
+        } else if chosen.is_none() {
+            chosen = Some(cand);
+        }
+    }
+
+    let (h_mm, eps_r, tan_d, conductivity_s_m) = chosen.unwrap_or_else(|| {
+        let (_, h, er, td) = board.stackup.adjacent_reference_plane("F.Cu").unwrap_or(("In1.Cu".into(), 0.2, 4.2, 0.02));
+        (h, er, td, 5.8e7)
+    });
+
+    CavitySpec { bbox_mm: bb, d_mm: h_mm.max(0.05), eps_r, tan_d, conductivity_s_m, cutouts_mm: vec![] }
+}
+
+/// Builds a [`PdnAcProblem`] from the real board outline, stackup plane pair, load/VRM footprints,
+/// and decoupling capacitor footprints (`C*` spanning power + GND on the dominant rail).
+/// Falls back to three board-scaled sites only when the board has zero power+GND decap footprints.
+pub fn build_pdn_problem_from_board(board: &BoardModel, z_target_ohm: f64) -> PdnAcProblem {
+    let bb = board.bbox_mm();
+    let w = bb.width().max(1.0);
+    let h = bb.height().max(1.0);
+    let clamp_in_bb = |p: [f64; 2]| -> [f64; 2] { [p[0].clamp(bb.min[0], bb.max[0]), p[1].clamp(bb.min[1], bb.max[1])] };
+
+    let load_fp = board
+        .footprints
+        .iter()
+        .filter(|f| f.refdes.starts_with('U'))
+        .max_by(|a, b| a.power_w.total_cmp(&b.power_w))
+        .or_else(|| board.footprints.iter().max_by(|a, b| a.power_w.total_cmp(&b.power_w)));
+    let load_pos_mm = load_fp.map(|f| clamp_in_bb(f.pos_mm)).unwrap_or_else(|| bb.center());
+
+    let vrm_fp = board.footprints.iter().find(|f| {
+        let u_val = f.value.to_ascii_uppercase();
+        let u_pkg = f.package.to_ascii_uppercase();
+        u_val.contains("BUCK")
+            || u_val.contains("VRM")
+            || u_val.contains("LDO")
+            || u_val.contains("PMIC")
+            || u_val.contains("REG")
+            || u_val.contains("MOSFET")
+            || u_pkg.contains("BUCK")
+            || u_pkg.contains("VRM")
+    });
+    let mut vrm_pos_mm = vrm_fp.map(|f| clamp_in_bb(f.pos_mm)).unwrap_or([bb.min[0] + 0.15 * w, bb.center()[1]]);
+    if (vrm_pos_mm[0] - load_pos_mm[0]).hypot(vrm_pos_mm[1] - load_pos_mm[1]) < 1.0 {
+        vrm_pos_mm = clamp_in_bb([bb.min[0] + 0.15 * w, bb.center()[1]]);
+    }
+
+    // Group decoupling capacitor footprints (`C*` spanning power + GND) by power rail.
+    let mut decaps_by_rail: BTreeMap<String, Vec<&Footprint>> = BTreeMap::new();
+    for fp in &board.footprints {
+        let is_cap = fp.refdes.starts_with('C')
+            && fp.refdes.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit() || *b == b'_');
+        if !is_cap {
+            continue;
+        }
+        let has_gnd = fp.pads.iter().any(|p| is_ground_net_name(board, &p.net));
+        let pwr_net = fp.pads.iter().find(|p| is_power_net_name(board, &p.net)).map(|p| p.net.clone());
+        if has_gnd && let Some(rail) = pwr_net {
+            decaps_by_rail.entry(rail).or_default().push(fp);
+        }
+    }
+
+    let load_pwr_nets: HashSet<String> = load_fp
+        .into_iter()
+        .flat_map(|f| f.pads.iter())
+        .filter(|p| is_power_net_name(board, &p.net))
+        .map(|p| p.net.clone())
+        .collect();
+
+    let catalog = generic_mlcc_catalog();
+    let selected_fps = decaps_by_rail
+        .into_iter()
+        .max_by(|(ra, fa), (rb, fb)| {
+            fa.len()
+                .cmp(&fb.len())
+                .then_with(|| load_pwr_nets.contains(ra).cmp(&load_pwr_nets.contains(rb)))
+                .then_with(|| rb.cmp(ra))
+        })
+        .map(|(_, fps)| fps)
+        .unwrap_or_default();
+
+    let decaps: Vec<PdnDecap> = if !selected_fps.is_empty() {
+        selected_fps
+            .into_iter()
+            .map(|fp| {
+                let c_f = parse_capacitance_f(&fp.value).unwrap_or(100e-9);
+                let matched = catalog
+                    .iter()
+                    .min_by(|a, b| (a.c_f.ln() - c_f.ln()).abs().total_cmp(&(b.c_f.ln() - c_f.ln()).abs()))
+                    .unwrap();
+                let pkg_str = format!("{} {}", fp.package, fp.value);
+                let pkg_esl_h = if pkg_str.contains("0402") {
+                    0.50e-9
+                } else if pkg_str.contains("0603") {
+                    0.75e-9
+                } else if pkg_str.contains("0805") {
+                    1.00e-9
+                } else if pkg_str.contains("1206") {
+                    1.25e-9
+                } else {
+                    matched.esl_h
+                };
+                PdnDecap {
+                    name: fp.refdes.clone(),
+                    pos_mm: clamp_in_bb(fp.pos_mm),
+                    c_f,
+                    esr_ohm: matched.esr_ohm,
+                    esl_h: pkg_esl_h + 0.35e-9,
+                    count: 1.0,
+                }
+            })
+            .collect()
+    } else {
+        // Fallback only when the board has zero decap footprints connected to power and ground.
+        vec![
+            PdnDecap {
+                name: "C_bulk".into(),
+                pos_mm: clamp_in_bb([bb.min[0] + 0.25 * w, bb.center()[1]]),
+                c_f: 4.7e-6,
+                esr_ohm: 0.01,
+                esl_h: 1.2e-9,
+                count: 1.0,
+            },
+            PdnDecap {
+                name: "C_mid".into(),
+                pos_mm: clamp_in_bb([bb.center()[0] - 0.12 * w, bb.center()[1]]),
+                c_f: 470e-9,
+                esr_ohm: 0.015,
+                esl_h: 0.9e-9,
+                count: 1.0,
+            },
+            PdnDecap {
+                name: "C_hf".into(),
+                pos_mm: clamp_in_bb([bb.center()[0] - 0.05 * w, bb.center()[1] + 0.05 * h]),
+                c_f: 47e-9,
+                esr_ohm: 0.03,
+                esl_h: 0.7e-9,
+                count: 1.0,
+            },
+        ]
+    };
+
+    PdnAcProblem {
+        cavity: pdn_cavity_from_board(board),
+        vrm_pos_mm,
+        vrm_r_ohm: 0.01,
+        vrm_l_h: 120e-9,
+        load_pos_mm,
+        z_target_ohm,
+        decaps,
+    }
 }
 
 // ---------------------------------------------------------------------------

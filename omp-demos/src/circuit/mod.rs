@@ -76,6 +76,12 @@ crate::demo_group! {
     pemfc_electrolyzer_bop_p2d_battery: "0D+1D", "Electrical circuits", "Green H2 PEM electrolyzer and fuel cell BoP with P2D Li-ion buffer battery", "", Advanced;
     el_saturable_inductor_flux_current_heat: "0D", "Electrical circuits", "Saturable choke under a current ramp - flux-current curve and winding heating", "";
     rf_wr90_waveguide_pml_sparams: "2D", "Frequency response", "WR-90 waveguide TE10 S-parameters - 8 to 12 GHz UPML sweep with dielectric slab", "";
+    rf_cavity_resonator_q_detuning: "3D", "Frequency response", "RF 3D cavity resonator - H(curl) eigenmodes, IBC Q factor and Slater thermal detuning", "", Advanced;
+    rf_patch_antenna_fdtd_wideband: "3D", "Frequency response", "RF 3D FDTD wideband - 2.45 GHz FR-4 microstrip patch antenna and WR-90 waveguide", "", Advanced;
+    rf_wilkinson_divider_tline_circuit: "0D+1D", "Electrical circuits", "RF transmission line - Wilkinson divider, 2D FEM coaxial TLP and rectifier co-simulation", "";
+    rf_microwave_heating_multiphysics: "2D", "Heat transfer", "Microwave dielectric heating - two-way Kaatze EM-thermal coupling and PID temperature control", "", Flagship;
+    rf_floquet_metamaterial_fss: "2D", "Frequency response", "RF 2D electromagnetic waves - Floquet Brewster slab, Salisbury absorber and DG-TD cavity", "";
+    rf_dipole_array_mom_po_rcs: "3D", "Frequency response", "RF 3D antenna and RCS - thin-wire MoM dipole, phased array and Physical Optics plate", "", Advanced;
     drive_pmsm_switching_vs_average: "0D", "Electrical drives", "PMSM drive - switching inverter against the averaged inverter", "";
     drive_induction_generator_flywheel: "0D", "Electrical drives", "Induction machine generating on a free flywheel", "";
     drive_two_pmsm_one_shaft: "0D", "Electrical drives", "Two PMSM drives on one shaft - torques add", "";

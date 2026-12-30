@@ -393,9 +393,21 @@ pub fn solve_waveguide_single(cfg: &WaveguideConfig, freq_hz: f64) -> Result<Wav
         }
     };
 
-    // Gedney (1996) optimal UPML conductivity
+    // Physical-thickness polynomial UPML target (R0 = 1e-6) matched to mode propagation constant beta_0.
+    // For s_x = kappa - j * sigma / (omega * eps0), round-trip attenuation across d_pml is
+    // exp(-2 * beta_0 * sigma_max * d_pml / (omega * eps0 * (p + 1))) = R0.
     let p_ord = cfg.pml_order.max(1) as f64;
-    let sigma_max = 0.8 * (p_ord + 1.0) / (ETA0 * dx);
+    let cos_wave = if beta_0.re > 0.0 && k0 > 0.0 {
+        (beta_0.re / k0).clamp(0.2, 1.0)
+    } else {
+        1.0
+    };
+    let eta_wave = ETA0 * cos_wave;
+    let sigma_max = if d_pml > 0.0 {
+        -(p_ord + 1.0) * (1.0e-6_f64).ln() / (2.0 * eta_wave * d_pml)
+    } else {
+        0.0
+    };
     let sx_at = |xc: f64| -> C64 {
         if d_pml <= 0.0 {
             return C64::new(1.0, 0.0);

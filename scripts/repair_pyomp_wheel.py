@@ -274,6 +274,10 @@ def platform_tag(system: str, current: str, root: Path) -> str:
             if p.is_file() and (p.suffix in (".dylib", ".so") or p.parent.name == "bin")
         ]
         major, minor = macos_min_version(files)
+        if major >= 11:
+            # PyPA packaging.tags only emits macosx_<major>_0_<arch> for macOS 11+; a non-zero minor
+            # (e.g. macosx_27_3_arm64 from a dylib minos) is rejected by pip on every macOS 11+ host.
+            minor = 0
         arch = "arm64" if platform.machine() == "arm64" else "x86_64"
         return f"macosx_{major}_{minor}_{arch}"
     return current

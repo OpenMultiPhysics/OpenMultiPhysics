@@ -845,6 +845,17 @@ pub fn bbox_iter_opt<'v>(visuals: impl Iterator<Item = &'v Visual>, snap: &Snaps
                     }
                 }
             }
+            Visual::GearMesh { body, surf, .. } => {
+                if let Some(b) = usize::try_from(*body).ok().and_then(|idx| snap.bodies.get(idx))
+                    && !surf.verts.is_empty()
+                {
+                    let pos = [b[0], b[1], b[2]];
+                    let q = [b[3], b[4], b[5], b[6]];
+                    for p in &surf.verts {
+                        addp(add(pos, qrot(q, [p[0] as f64, p[1] as f64, p[2] as f64])), 0.0);
+                    }
+                }
+            }
             Visual::Mesh { src, nodes, tris, line_radius, .. } => {
                 let r = if tris.is_empty() && line_radius.is_finite() && *line_radius > 0.0 {
                     *line_radius as f64
@@ -1360,23 +1371,39 @@ impl SceneCache {
         let mut surfs: Vec<Weak<TriSurf>> = Vec::new();
         let mut has_body = false;
         for v in visuals {
-            let Visual::Body { id, shape, dims, surf, .. } = v else { continue };
-            if *id < 0 {
-                continue;
-            }
-            has_body = true;
-            id.hash(&mut h);
-            shape.hash(&mut h);
-            for d in dims {
-                d.to_bits().hash(&mut h);
-            }
-            match surf {
-                Some(s) => {
-                    (Arc::as_ptr(s) as usize).hash(&mut h);
-                    s.verts.len().hash(&mut h);
-                    surfs.push(Arc::downgrade(s));
+            match v {
+                Visual::Body { id, shape, dims, surf, .. } => {
+                    if *id < 0 {
+                        continue;
+                    }
+                    has_body = true;
+                    0u8.hash(&mut h);
+                    id.hash(&mut h);
+                    shape.hash(&mut h);
+                    for d in dims {
+                        d.to_bits().hash(&mut h);
+                    }
+                    match surf {
+                        Some(s) => {
+                            (Arc::as_ptr(s) as usize).hash(&mut h);
+                            s.verts.len().hash(&mut h);
+                            surfs.push(Arc::downgrade(s));
+                        }
+                        None => 0usize.hash(&mut h),
+                    }
                 }
-                None => 0usize.hash(&mut h),
+                Visual::GearMesh { body, surf, .. } => {
+                    if *body < 0 {
+                        continue;
+                    }
+                    has_body = true;
+                    1u8.hash(&mut h);
+                    body.hash(&mut h);
+                    (Arc::as_ptr(surf) as usize).hash(&mut h);
+                    surf.verts.len().hash(&mut h);
+                    surfs.push(Arc::downgrade(surf));
+                }
+                _ => {}
             }
         }
         if !has_body {
@@ -1468,40 +1495,59 @@ fn box_char_size(dx: f64, dy: f64, dz: f64) -> f64 {
 fn compute_body_sizes(visuals: &[Visual], reference: &Snapshot) -> (HashMap<i32, f64>, f64) {
     let mut sizes: HashMap<i32, f64> = HashMap::new();
     for v in visuals {
-        let Visual::Body { id, shape, dims, surf, .. } = v else { continue };
-        if *id < 0 {
-            continue;
-        }
-        let s = match *shape {
-            0 => box_char_size(dims[0], dims[1], dims[2]),
-            1 => 2.0 * dims[0].abs(),
-            2 => {
-                let d = 2.0 * dims[0].abs();
-                let l = dims[1].abs();
-                if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
-            }
-            3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
-            4 => {
-                if let Some(surf) = surf
-                    && !surf.verts.is_empty()
-                {
-                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                    for p in &surf.verts {
-                        for k in 0..3 {
-                            let val = p[k] as f64;
-                            lo[k] = lo[k].min(val);
-                            hi[k] = hi[k].max(val);
+        let (id, s) = match v {
+            Visual::Body { id, shape, dims, surf, .. } => {
+                if *id < 0 {
+                    continue;
+                }
+                let s = match *shape {
+                    0 => box_char_size(dims[0], dims[1], dims[2]),
+                    1 => 2.0 * dims[0].abs(),
+                    2 => {
+                        let d = 2.0 * dims[0].abs();
+                        let l = dims[1].abs();
+                        if d > 1e-9 && l > 1e-9 { (d * d * l).cbrt() } else { d.max(l) }
+                    }
+                    3 => 2.0 * box_char_size(dims[0], dims[1], dims[2]),
+                    4 => {
+                        if let Some(surf) = surf
+                            && !surf.verts.is_empty()
+                        {
+                            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                            for p in &surf.verts {
+                                for k in 0..3 {
+                                    let val = p[k] as f64;
+                                    lo[k] = lo[k].min(val);
+                                    hi[k] = hi[k].max(val);
+                                }
+                            }
+                            box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+                        } else {
+                            box_char_size(dims[0], dims[1], dims[2])
                         }
                     }
-                    box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
-                } else {
-                    box_char_size(dims[0], dims[1], dims[2])
-                }
+                    _ => 0.0,
+                };
+                (*id, s)
             }
-            _ => 0.0,
+            Visual::GearMesh { body, surf, .. } => {
+                if *body < 0 || surf.verts.is_empty() {
+                    continue;
+                }
+                let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for p in &surf.verts {
+                    for k in 0..3 {
+                        let val = p[k] as f64;
+                        lo[k] = lo[k].min(val);
+                        hi[k] = hi[k].max(val);
+                    }
+                }
+                (*body, box_char_size(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]))
+            }
+            _ => continue,
         };
         if s > 1e-9 && s.is_finite() {
-            sizes.entry(*id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
+            sizes.entry(id).and_modify(|cur| *cur = cur.max(s)).or_insert(s);
         }
     }
     let fallback = if !sizes.is_empty() {
@@ -1793,6 +1839,66 @@ impl<'a> Ctx<'a> {
                             });
                         }
                     }
+                }
+                sc.mat = prev_mat;
+                sc.clear_look();
+                sc.blend = prev_blend;
+            }
+            Visual::GearMesh { body, comp, surf, color, name } => {
+                let Some(b) = usize::try_from(*body).ok().and_then(|idx| snap.bodies.get(idx)) else { return };
+                sc.comp = *comp;
+                let q = [b[3], b[4], b[5], b[6]];
+                let x = [b[0], b[1], b[2]];
+                let w = |l: [f64; 3]| add(x, qrot(q, l));
+                let app = if self.fixed.contains_key(comp) || self.hl(*comp) {
+                    None
+                } else {
+                    o.appearances.and_then(|m| m.get(comp))
+                };
+                let mut col = if let Some(a) = app {
+                    let alpha = ((a.opacity.clamp(0.05, 1.0) * 255.0).round() as u8).min(a.color[3].max(13));
+                    Color32::from_rgba_unmultiplied(a.color[0], a.color[1], a.color[2], alpha)
+                } else {
+                    self.fixed.get(comp).copied().unwrap_or(Color32::from_rgb(color[0], color[1], color[2]))
+                };
+                if self.hl(*comp) {
+                    col = HL_COL;
+                }
+                let prev_mat = sc.mat;
+                let prev_blend = sc.blend;
+                if let Some(a) = app {
+                    sc.mat = Some((a.metallic, a.roughness));
+                    if col.a() < 255 {
+                        sc.blend = true;
+                    }
+                } else {
+                    sc.mat = Some((0.65, 0.32));
+                }
+                sc.set_look(app, Some((x, q)));
+                if sc.front(x) {
+                    sc.anchors.push((*comp, x));
+                }
+                if o.show_names && !name.is_empty() && self.label_ok[i] && sc.front(x) {
+                    sc.labels.push((x, name.clone(), tc));
+                }
+                let info = self.cache.surf_info(surf);
+                if sc.lod && !cam.visible(x, info.radius) {
+                    sc.mat = prev_mat;
+                    sc.clear_look();
+                    sc.blend = prev_blend;
+                    return;
+                }
+                if !surf.verts.is_empty() && !surf.tris.is_empty() {
+                    let pos: Vec<[f64; 3]> =
+                        surf.verts.iter().map(|p| w([p[0] as f64, p[1] as f64, p[2] as f64])).collect();
+                    par_build(sc, surf.tris.len().min(info.normals.len()), 4096, |sc, k| {
+                        let t = surf.tris[k];
+                        sc.tri_smooth(
+                            t.map(|k| pos[k as usize]),
+                            info.normals[k].map(|n| qrot(q, n)),
+                            [col; 3],
+                        );
+                    });
                 }
                 sc.mat = prev_mat;
                 sc.clear_look();
@@ -2726,7 +2832,9 @@ impl RenderScene {
             visuals
                 .iter()
                 .map(|v| match v {
-                    Visual::Body { comp, name, .. } => named.insert((*comp, name.as_str())),
+                    Visual::Body { comp, name, .. } | Visual::GearMesh { comp, name, .. } => {
+                        named.insert((*comp, name.as_str()))
+                    }
                     _ => true,
                 })
                 .collect()

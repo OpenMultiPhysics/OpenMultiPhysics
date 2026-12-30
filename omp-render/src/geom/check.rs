@@ -34,9 +34,10 @@ const PIXEL_TIE_FRACTION: f64 = 5e-5;
 const PIXEL_TIE_FRACTION_CPU: f64 = 5e-4;
 /// Smallest fraction of the image that the CPU path must cover for the comparison to mean anything.
 const MIN_FOREGROUND: f64 = 0.002;
-/// Limits of the GPU raster against the software raster (mean absolute channel difference, fraction of pixels over 24).
-const RASTER_MEAN_DIFF: f64 = 3.0;
-const RASTER_FRACTION_OVER: f64 = 0.01;
+/// Largest fraction of pixels whose foreground mask (vs background) may differ between GPU and software raster.
+/// Raw RGB differs intentionally because `GpuRaster` uses per-pixel linear studio PBR/AgX shading while `cpu_raster`
+/// uses baked per-vertex gamma Lambert shading.
+const RASTER_SILHOUETTE_DIFF: f64 = 0.01;
 /// Largest synthetic displacement of the mesh stage [fraction of the model radius].
 const AMPLITUDE: f32 = 0.02;
 
@@ -226,7 +227,9 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
         "ms_pipelined_ms": path_entry(&report, "ms").map(|p| p.pipelined_ms_median),
     });
 
-    // GPU raster against the software rasterizer (informational: the near plane and the interpolated shading differ a little)
+    // GPU raster against the software rasterizer: verify non-error rendering, primitive output, and silhouette agreement
+    // (raw RGB differs intentionally because GpuRaster uses per-pixel linear studio PBR/AgX while cpu_raster uses baked
+    // per-vertex gamma shading; mean_abs_diff and fraction_over_24 are kept informational).
     let raster = (|| -> Result<Value, String> {
         let mut gr = GpuRaster::new(rd)?;
         let _ = gr.render(rd, &b.scene, &b.cam, b.bg, w as usize, h as usize, false)?;
@@ -236,13 +239,20 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
         let soft = cpu_raster::rasterize(&sc, emath::Pos2::ZERO, w as usize, h as usize, 1.0, b.bg, false);
         let soft_ms = t.elapsed().as_secs_f64() * 1e3;
         let (a, s) = (out.raster.rgba_bytes(), soft.rgba_bytes());
+        let bg = b.bg.to_array();
         let (mut sum, mut over) = (0u64, 0u64);
+        let (mut gpu_fg_px, mut cpu_fg_px, mut sil_diff_px) = (0u64, 0u64, 0u64);
         for (p, q) in a.chunks_exact(4).zip(s.chunks_exact(4)) {
             let d = (0..3).map(|c| (p[c] as i32 - q[c] as i32).unsigned_abs()).max().unwrap_or(0);
             sum += d as u64;
             if d > 24 {
                 over += 1;
             }
+            let fg_g = (0..3).any(|c| (p[c] as i32 - bg[c] as i32).abs() > 4);
+            let fg_c = (0..3).any(|c| (q[c] as i32 - bg[c] as i32).abs() > 4);
+            gpu_fg_px += fg_g as u64;
+            cpu_fg_px += fg_c as u64;
+            sil_diff_px += (fg_g != fg_c) as u64;
         }
         let n = (a.len() / 4).max(1) as f64;
         png(out_dir, &format!("{id}_raster_gpu"), w, h, &a);
@@ -252,16 +262,40 @@ fn check_example(rd: &RenderDevice, id: &str, out_dir: &Path) -> Result<Value, S
             "gpu_prepare_ms": out.prepare_ms, "gpu_ms": out.gpu_ms, "gpu_readback_ms": out.readback_ms,
             "cpu_project_and_raster_ms": soft_ms,
             "mean_abs_diff": sum as f64 / n, "fraction_over_24": over as f64 / n,
+            "gpu_foreground": gpu_fg_px as f64 / n,
+            "cpu_foreground": cpu_fg_px as f64 / n,
+            "silhouette_diff_fraction": sil_diff_px as f64 / n,
+            "shading_note": "mean_abs_diff and fraction_over_24 are informational (GpuRaster uses linear studio PBR/AgX; cpu_raster uses baked per-vertex gamma shading)",
             "triangles": out.triangles, "spheres": out.spheres, "segments": out.segments,
         }))
     })()
     .unwrap_or_else(|e| json!({ "error": e }));
-    match (raster["mean_abs_diff"].as_f64(), raster["fraction_over_24"].as_f64()) {
-        (Some(m), Some(f)) if m < RASTER_MEAN_DIFF && f < RASTER_FRACTION_OVER => {}
-        (Some(m), Some(f)) => {
-            problems.push(format!("GPU raster differs from the software raster: mean {m:.2}, fraction over 24 {f:.4}"))
+    if !raster["error"].is_null() {
+        problems.push(format!("GPU raster failed: {}", raster["error"]));
+    } else {
+        let prims = raster["triangles"].as_u64().unwrap_or(0)
+            + raster["spheres"].as_u64().unwrap_or(0)
+            + raster["segments"].as_u64().unwrap_or(0);
+        if prims == 0 {
+            problems.push("GPU raster rendered no primitives".into());
         }
-        _ => problems.push(format!("GPU raster failed: {}", raster["error"])),
+        match (
+            raster["gpu_foreground"].as_f64(),
+            raster["cpu_foreground"].as_f64(),
+            raster["silhouette_diff_fraction"].as_f64(),
+        ) {
+            (Some(gf), Some(cf), Some(sd)) => {
+                if cf >= MIN_FOREGROUND && gf < MIN_FOREGROUND {
+                    problems.push(format!("GPU raster image is nearly blank: gpu_foreground {gf:.4}, cpu_foreground {cf:.4}"));
+                }
+                if sd > RASTER_SILHOUETTE_DIFF {
+                    problems.push(format!(
+                        "GPU raster silhouette differs from the software raster: fraction {sd:.4} (limit {RASTER_SILHOUETTE_DIFF})"
+                    ));
+                }
+            }
+            _ => problems.push("GPU raster did not produce comparison metrics".into()),
+        }
     }
 
     // the triangles of the selected path as the path tracer BVH would read them

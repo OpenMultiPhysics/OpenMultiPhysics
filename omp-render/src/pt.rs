@@ -110,6 +110,8 @@ pub struct PhysicalCameraSettings {
     pub shutter_s: f32,
     /// ISO film / sensor sensitivity speed (e.g. `100.0`).
     pub iso: f32,
+    /// Lens focal length [mm] on `sensor_width_mm` (default `35.0`).
+    pub focal_length_mm: f32,
     /// Full-frame horizontal sensor width [mm] (default `36.0`).
     pub sensor_width_mm: f32,
     /// Lens optical transmittance $T \in (0, 1]$ (default `0.90`).
@@ -120,7 +122,7 @@ pub struct PhysicalCameraSettings {
     pub focus_dist_m: Option<f32>,
     /// Apply shot + read sensor noise model in `ColorMode::PhysicalSensor`.
     pub sensor_noise: bool,
-    /// Render the camera exposure badge pill (e.g. `"f/8 | 1/250 s | ISO 100"`) in exported frames.
+    /// Render the camera exposure badge pill (e.g. `"35 mm | f/8 | 1/250 s | ISO 100"`) in exported frames.
     pub show_hud: bool,
 }
 
@@ -130,6 +132,7 @@ impl Default for PhysicalCameraSettings {
             aperture_f_stop: 8.0,
             shutter_s: 1.0 / 250.0,
             iso: 100.0,
+            focal_length_mm: 35.0,
             sensor_width_mm: 36.0,
             lens_transmittance: 0.90,
             vignetting: 0.35,
@@ -147,6 +150,7 @@ impl PhysicalCameraSettings {
             aperture_f_stop: 8.0,
             shutter_s: 1.0 / 250.0,
             iso: 100.0,
+            focal_length_mm: 35.0,
             sensor_width_mm: 36.0,
             lens_transmittance: 0.90,
             vignetting: 0.35,
@@ -163,6 +167,7 @@ impl PhysicalCameraSettings {
             aperture_f_stop: 2.0,
             shutter_s: 1.0 / 60.0,
             iso: 400.0,
+            focal_length_mm: 35.0,
             sensor_width_mm: 36.0,
             lens_transmittance: 0.90,
             vignetting: 0.35,
@@ -170,6 +175,14 @@ impl PhysicalCameraSettings {
             sensor_noise: false,
             show_hud: true,
         }
+    }
+
+    /// Pinhole focal length [px] for an image of width `width_px` pixels given `focal_length_mm`
+    /// and `sensor_width_mm`.
+    pub fn focal_px(&self, width_px: f32) -> f32 {
+        let fl = if self.focal_length_mm.is_finite() { self.focal_length_mm.clamp(8.0, 400.0) } else { 35.0 };
+        let sw = if self.sensor_width_mm.is_finite() { self.sensor_width_mm.max(1.0) } else { 36.0 };
+        (width_px * (fl / sw)).max(1.0)
     }
 
     /// True when aperture, shutter, and ISO match [`Self::solar_daylight`].
@@ -196,8 +209,9 @@ impl PhysicalCameraSettings {
         K_RAD_TO_LUM * (std::f32::consts::FRAC_PI_4 / 78.0) * t * iso / (n * n) * trans
     }
 
-    /// Compact exposure badge text (e.g. `"f/8 | 1/250 s | ISO 100"`).
+    /// Compact exposure badge text (e.g. `"35 mm | f/8 | 1/250 s | ISO 100"`).
     pub fn hud_label(&self) -> String {
+        let fl = if self.focal_length_mm.is_finite() { self.focal_length_mm.clamp(8.0, 400.0) } else { 35.0 };
         let f_str = if (self.aperture_f_stop - self.aperture_f_stop.round()).abs() < 0.05 {
             format!("f/{:.0}", self.aperture_f_stop.round())
         } else {
@@ -210,7 +224,7 @@ impl PhysicalCameraSettings {
         } else {
             format!("{t:.1} s")
         };
-        format!("{f_str} | {s_str} | ISO {:.0}", self.iso.round())
+        format!("{fl:.0} mm | {f_str} | {s_str} | ISO {:.0}", self.iso.round())
     }
 }
 
@@ -1859,7 +1873,7 @@ fn phys_pixel_srgb(
     let g = if w > 1 && h > 1 {
         let cx = 0.5 * w as f32;
         let cy = 0.5 * h as f32;
-        let focal_est = w.max(h) as f32 * 0.9;
+        let focal_est = phys_cam.focal_px(w as f32);
         let x = (px_idx as u32 % w) as f32 + 0.5 - cx;
         let y = (px_idx as u32 / w) as f32 + 0.5 - cy;
         let dx = x / focal_est;

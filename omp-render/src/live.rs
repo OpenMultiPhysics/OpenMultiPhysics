@@ -531,7 +531,7 @@ struct Cfg {
     mode: ColorMode,
     exposure_bits: u32,
     spectral: bool,
-    phys_bits: [u32; 5],
+    phys_bits: [u32; 6],
     shadows: bool,
     ao: bool,
     reflections: bool,
@@ -1427,6 +1427,7 @@ impl LiveRenderer {
             s.phys_cam.aperture_f_stop.to_bits(),
             s.phys_cam.shutter_s.to_bits(),
             s.phys_cam.iso.to_bits(),
+            s.phys_cam.focal_length_mm.to_bits(),
             s.phys_cam.vignetting.to_bits(),
             u32::from(s.phys_cam.sensor_noise),
         ];
@@ -1447,11 +1448,14 @@ impl LiveRenderer {
             volume: has_volume,
         };
         let pcam = PtCamera::from_cam(&pixel_cam(cam, ws, hs), &sc.space(), ws, hs);
+        let scene_changed = !matches!(sync, SceneSync::Same);
+        // Reset temporal history whenever geometry/poses change (`SceneSync::Refit` or `Rebuilt`):
+        // camera-only reprojection cannot track per-object motion or moving shadows on static
+        // ground, so reusing history across dynamic animation frames leaves ghost trails.
         let reset = tr.need_reset
             || tr.prev_cfg.as_ref() != Some(&cfg)
-            || matches!(sync, SceneSync::Rebuilt)
+            || scene_changed
             || tr.prev_cam.is_none();
-        let scene_changed = !matches!(sync, SceneSync::Same);
         let static_ = !reset && !scene_changed && tr.prev_cam.as_ref() == Some(&pcam);
         let spp = plan.spp;
         if static_ {

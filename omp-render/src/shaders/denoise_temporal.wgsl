@@ -77,8 +77,9 @@ fn dn_temporal(
     let pos = g0.xyz;
     let nrm = g1.xyz;
     let id = g1.w;
-    // mean luminance of the 5 x 5 neighborhood on the same surface (firefly bound)
+    // mean and variance of luminance over the 5 x 5 neighborhood on the same surface (firefly + anti-ghosting clamp)
     var nb1 = 0.0;
+    var nb2 = 0.0;
     var nbn = 0.0;
     let z0 = tile_zl[ci].x;
     let tol = 0.02 * z0 + footprint(pa.cur, z0) * 4.0;
@@ -98,6 +99,7 @@ fn dn_temporal(
                 continue;
             }
             nb1 += q_zl.y;
+            nb2 += q_zl.y * q_zl.y;
             nbn += 1.0;
         }
     }
@@ -161,6 +163,22 @@ fn dn_temporal(
     if (wsum > 1.0e-3) {
         hist_s = hist_s / wsum;
         hist_n = hist_n / wsum;
+        // Neighborhood variance clamping while camera is moving suppresses residual disocclusion ghosting.
+        if (!flag(FL_STATIC) && nbn >= 4.0) {
+            let cur_l = lum(s_cur);
+            let mu = (nb1 + cur_l) / (nbn + 1.0);
+            let var_l = max((nb2 + cur_l * cur_l) / (nbn + 1.0) - mu * mu, 0.0);
+            let sig = sqrt(var_l);
+            let lo = max(mu - 2.5 * sig - 0.02, 0.0);
+            let hi = mu + 2.5 * sig + 0.05;
+            let hl = lum(hist_s);
+            if (hl > hi && hl > 1.0e-5) {
+                hist_s = hist_s * (hi / hl);
+            } else if (hl < lo) {
+                let scale_up = select(1.0, lo / hl, hl > 1.0e-5);
+                hist_s = select(vec3<f32>(lo), hist_s * scale_up, hl > 1.0e-5);
+            }
+        }
         count = min(hist_n + 1.0, pa.cfg.y);
         let alpha = max(1.0 / count, pa.cfg.x);
         s = mix(hist_s, s_cur, alpha);

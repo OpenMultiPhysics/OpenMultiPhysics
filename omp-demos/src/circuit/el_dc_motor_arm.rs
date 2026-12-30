@@ -37,7 +37,26 @@ pub fn build() -> Project {
         &[("ref", f(FnSpec::Table { pts: vec![[0.0, 0.0], [0.2, 0.0], [0.3, 100.0], [0.8, 100.0], [0.9, 0.0], [2.0, 0.0]] })), ("j_est", n(9.2e-4)), ("i_max", n(8.0))],
     );
     let rotor = b.add("shaft", "MotorShaft", 580.0, 40.0, &[("inertia", n(5e-4))]);
-    let gear = b.add("gear", "Gear20", 720.0, 120.0, &[("ratio", n(1.0 / 20.0))]);
+    let gear = b.add(
+        "gear",
+        "Gear20",
+        720.0,
+        120.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Spur")),
+            ("internal", yes()),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(400)),
+            ("module_mm", n(1.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("face_width_mm", n(12.0)),
+            ("backlash_mm", n(0.05)),
+            ("tip_relief_um", n(8.0)),
+            ("tip_relief_b_um", n(8.0)),
+            ("lead_crowning_um", n(5.0)),
+        ],
+    );
     let out = b.add("shaft", "ArmShaft", 860.0, 40.0, &[("inertia", n(1e-3))]);
     let sb = b.add("shaft_body", "ShaftToArm", 1000.0, 120.0, &[("axis", v3(0.0, -1.0, 0.0))]);
     // the drawn link does not set the mass properties: they are those of a 0.5 x 0.04 x 0.04 m bar

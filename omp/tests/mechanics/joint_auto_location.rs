@@ -1,4 +1,6 @@
-//! joint auto location.
+//! Kinematic auto-location check for joints without explicit coordinates: in the Slider-crank
+//! demo (crank length R = 0.2 m along +x from the origin), the crank-pin revolute joint must
+//! resolve automatically at the crank/connecting-rod overlap `(0.2, 0.0, 0.0) m`.
 
 use crate::common::*;
 

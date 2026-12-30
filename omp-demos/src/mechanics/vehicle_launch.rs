@@ -9,11 +9,57 @@ pub fn build() -> Project {
     let crank = b.add("shaft", "Crankshaft", 220.0, 120.0, &[("inertia", n(0.25)), ("speed0", n(100.0))]);
     let clutch = b.add("clutch", "Clutch", 360.0, 200.0, &[("tmax", n(350.0)), ("modulation", f(FnSpec::Step { t0: 0.5, y0: 0.0, t1: 1.5, y1: 1.0 }))]);
     let gin = b.add("shaft", "GearboxInput", 500.0, 120.0, &[("inertia", n(0.05))]);
-    let gb = b.add("gear", "Gearbox1st", 640.0, 200.0, &[("ratio", n(1.0 / 3.5))]);
+    let gb = b.add(
+        "gear",
+        "Gearbox1st",
+        640.0,
+        200.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", Value::Bool(true)),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(70)),
+            ("module_mm", n(2.5)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(20.0)),
+            ("face_width_mm", n(22.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.08)),
+            ("tip_relief_um", n(15.0)),
+            ("tip_relief_b_um", n(15.0)),
+            ("lead_crowning_um", n(10.0)),
+            ("edge_chamfer_mm", n(0.3)),
+        ],
+    );
     let gout = b.add("shaft", "GearboxOutput", 780.0, 120.0, &[("inertia", n(0.05))]);
     let ds = b.add("torsion_spring", "DriveShaft", 920.0, 200.0, &[("k", n(8000.0)), ("c", n(40.0))]);
     let fdin = b.add("shaft", "FinalDriveIn", 1060.0, 120.0, &[("inertia", n(0.02))]);
-    let fd = b.add("gear", "FinalDrive", 1200.0, 200.0, &[("ratio", n(1.0 / 4.1))]);
+    let fd = b.add(
+        "gear",
+        "FinalDrive",
+        1200.0,
+        200.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", Value::Bool(true)),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(82)),
+            ("module_mm", n(3.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(20.0)),
+            ("face_width_mm", n(28.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.10)),
+            ("tip_relief_um", n(18.0)),
+            ("tip_relief_b_um", n(18.0)),
+            ("lead_crowning_um", n(12.0)),
+            ("edge_chamfer_mm", n(0.4)),
+        ],
+    );
     let wheel = b.add("shaft", "Wheels+Vehicle", 1340.0, 120.0, &[("inertia", n(1300.0 * 0.3 * 0.3))]);
     let road = b.add("brake", "RoadLoad", 1480.0, 200.0, &[("tmax", n(150.0)), ("modulation", f(FnSpec::Const { v: 1.0 }))]);
     let gnd = b.add("shaft_ground", "Chassis", 80.0, 340.0, &[]);

@@ -19,7 +19,25 @@ pub fn build() -> Project {
         "Gearbox",
         460.0,
         200.0,
-        &[("ratio", n(-0.25)), ("teeth_in", i(20)), ("teeth_out", i(80)), ("dir", v3(1.0, 0.0, 0.0))],
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", Value::Bool(false)),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(80)),
+            ("module_mm", n(3.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(15.0)),
+            ("face_width_mm", n(30.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.10)),
+            ("tip_relief_um", n(18.0)),
+            ("tip_relief_b_um", n(18.0)),
+            ("lead_crowning_um", n(12.0)),
+            ("edge_chamfer_mm", n(0.4)),
+            ("dir", v3(1.0, 0.0, 0.0)),
+        ],
     );
     let sout = b.add("shaft", "OutputShaft", 620.0, 100.0, &[("inertia", n(0.5))]);
     let drag = b.add("torque_source", "Load", 780.0, 100.0, &[("torque", f(FnSpec::Const { v: -5.0 }))]);

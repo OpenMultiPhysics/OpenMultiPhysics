@@ -498,16 +498,45 @@ pub fn build() -> Project {
         motor_ids.push(mot);
 
         let rotor = b.add("shaft", &format!("{nm}Rotor"), 600.0, y, &[("inertia", n(sp.j_rotor))]);
-        let gear = b.add(
-            "gearbox",
-            &format!("{nm}Reducer"),
-            760.0,
-            y,
-            &[
-                ("ratio", if nm == "Knee" { Value::Param("knee_ratio".into()) } else { n(1.0 / sp.ratio) }),
+        let gear_params: Vec<(&str, Value)> = if nm == "Knee" {
+            vec![
+                ("sizing", ch("Ratio")),
+                ("ratio", Value::Param("knee_ratio".into())),
+                ("tooth_form", ch("Helical")),
+                ("module_mm", n(1.0)),
+                ("pressure_angle_deg", n(20.0)),
+                ("helix_angle_deg", n(12.0)),
+                ("face_width_mm", n(14.0)),
+                ("backlash_mm", n(0.04)),
+                ("tip_relief_um", n(6.0)),
+                ("tip_relief_b_um", n(6.0)),
+                ("profile_crowning_um", n(2.0)),
+                ("lead_crowning_um", n(4.0)),
                 ("dir", v3(0.0, 1.0, 0.0)),
-            ],
-        );
+            ]
+        } else {
+            let z_in = 20_i64;
+            let z_out = (z_in as f64 * sp.ratio).round() as i64;
+            let face_w = if nm == "Hip" { 14.0 } else { 12.0 };
+            vec![
+                ("sizing", ch("Module & teeth")),
+                ("tooth_form", ch("Helical")),
+                ("internal", yes()),
+                ("teeth_in", i(z_in)),
+                ("teeth_out", i(z_out)),
+                ("module_mm", n(1.0)),
+                ("pressure_angle_deg", n(20.0)),
+                ("helix_angle_deg", n(12.0)),
+                ("face_width_mm", n(face_w)),
+                ("backlash_mm", n(0.04)),
+                ("tip_relief_um", n(6.0)),
+                ("tip_relief_b_um", n(6.0)),
+                ("profile_crowning_um", n(2.0)),
+                ("lead_crowning_um", n(4.0)),
+                ("dir", v3(0.0, 1.0, 0.0)),
+            ]
+        };
+        let gear = b.add("gearbox", &format!("{nm}Reducer"), 760.0, y, &gear_params);
         let out = b.add("shaft", &format!("{nm}Out"), 920.0, y, &[("inertia", n(0.005))]);
         let drive = b.add(
             "shaft_body",

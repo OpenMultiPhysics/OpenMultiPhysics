@@ -231,7 +231,27 @@ pub fn build() -> Project {
         ],
     );
     let m_shaft = b.add("shaft", "MotorShaft", 680.0, 110.0, &[("inertia", n(0.25))]);
-    let gear = b.add("gear", "HubReduction", 830.0, 110.0, &[("ratio", n(hub_ratio))]);
+    let gear = b.add(
+        "gear",
+        "HubReduction",
+        830.0,
+        110.0,
+        &[
+            ("sizing", ch("Ratio")),
+            ("ratio", n(hub_ratio)),
+            ("tooth_form", ch("Helical")),
+            ("module_mm", n(6.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(15.0)),
+            ("face_width_mm", n(65.0)),
+            ("backlash_mm", n(0.18)),
+            ("tip_relief_um", n(25.0)),
+            ("tip_relief_b_um", n(25.0)),
+            ("profile_crowning_um", n(6.0)),
+            ("lead_crowning_um", n(15.0)),
+            ("edge_chamfer_mm", n(0.6)),
+        ],
+    );
     let wheel_eq = b.add("shaft", "CrowdDrive", 980.0, 110.0, &[("inertia", n(1.0))]);
 
     b.con(batt, "n", gnd_e, "p");

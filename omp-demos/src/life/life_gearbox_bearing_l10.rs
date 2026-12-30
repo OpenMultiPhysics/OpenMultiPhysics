@@ -12,7 +12,30 @@ pub fn build() -> Project {
     let stator = b.add("shaft_ground", "Stator", 60.0, 340.0, &[]);
     let motor = b.add("motor_speed", "Motor", 160.0, 200.0, &[("speed", f(FnSpec::Step { t0: 0.0, y0: 0.0, t1: 0.5, y1: 157.07963 }))]);
     let sin = b.add("shaft", "InputShaft", 300.0, 100.0, &[("inertia", n(0.01))]);
-    let gb = b.add("gearbox", "Gearbox", 460.0, 200.0, &[("ratio", n(-0.25)), ("teeth_in", i(20)), ("teeth_out", i(80)), ("dir", v3(1.0, 0.0, 0.0))]);
+    let gb = b.add(
+        "gearbox",
+        "Gearbox",
+        460.0,
+        200.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Spur")),
+            ("internal", Value::Bool(false)),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(80)),
+            ("module_mm", n(3.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("face_width_mm", n(30.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.10)),
+            ("tip_relief_um", n(18.0)),
+            ("tip_relief_b_um", n(18.0)),
+            ("lead_crowning_um", n(12.0)),
+            ("edge_chamfer_mm", n(0.4)),
+            ("dir", v3(1.0, 0.0, 0.0)),
+        ],
+    );
     let sout = b.add("shaft", "OutputShaft", 620.0, 100.0, &[("inertia", n(0.5))]);
     let duty = FnSpec::Table { pts: vec![[0.0, 0.0], [0.5, 0.0], [0.52, -800.0], [1.5, -800.0], [1.52, -1500.0], [2.5, -1500.0], [2.52, -2000.0], [3.5, -2000.0]] };
     let load = b.add("torque_source", "Load", 780.0, 100.0, &[("torque", f(duty))]);

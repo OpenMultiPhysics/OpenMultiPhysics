@@ -100,7 +100,31 @@ pub fn build() -> Project {
         );
         let pm = b.add("el_pmsm", &format!("{side} Motor"), x0 + 200.0, y0, &[("preset", ch("0.75 kW / 48 V surface-magnet (generic)")), ("housing_axis", v3(0.0, 1.0, 0.0))]);
         let rotor = b.add("shaft", &format!("{side} Rotor"), x0 + 380.0, y0, &[("inertia", n(2.5e-4))]);
-        let gear = b.add("gearbox", &format!("{side} Gear"), x0 + 540.0, y0, &[("ratio", n(1.0 / GEAR)), ("dir", v3(0.0, 1.0, 0.0))]);
+        let z_in = 20_i64;
+        let z_out = (z_in as f64 * GEAR).round() as i64;
+        let gear = b.add(
+            "gearbox",
+            &format!("{side} Gear"),
+            x0 + 540.0,
+            y0,
+            &[
+                ("sizing", ch("Module & teeth")),
+                ("tooth_form", ch("Helical")),
+                ("internal", yes()),
+                ("teeth_in", i(z_in)),
+                ("teeth_out", i(z_out)),
+                ("module_mm", n(1.25)),
+                ("pressure_angle_deg", n(20.0)),
+                ("helix_angle_deg", n(15.0)),
+                ("face_width_mm", n(14.0)),
+                ("backlash_mm", n(0.05)),
+                ("tip_relief_um", n(8.0)),
+                ("tip_relief_b_um", n(8.0)),
+                ("profile_crowning_um", n(3.0)),
+                ("lead_crowning_um", n(5.0)),
+                ("dir", v3(0.0, 1.0, 0.0)),
+            ],
+        );
         let out = b.add("shaft", &format!("{side} Output"), x0 + 700.0, y0, &[("inertia", n(1e-4))]);
         let drive = b.add("shaft_body", &format!("{side} Drive"), x0 + 860.0, y0, &[("axis", v3(0.0, 1.0, 0.0))]);
         let axle = b.add("revolute", &format!("{side} Axle"), x0 + 860.0, y0 + 200.0, &[("pos", v3(0.0, y, R_W)), ("axis", v3(0.0, 1.0, 0.0))]);

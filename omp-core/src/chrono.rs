@@ -1154,8 +1154,10 @@ impl FrameRef {
 /// Rigid body creation data for [`Sim::body_add`].
 #[derive(Clone, Debug)]
 pub struct BodySpec {
-    /// 0 box, 1 sphere, 2 cylinder, 3 ellipsoid, 4 convex hull, 5 OBJ mesh, 6 point mass
+    /// 0 box, 1 sphere, 2 cylinder, 3 ellipsoid, 4 convex hull, 5 OBJ mesh, 6 point mass, 7 capsule, 8 cone
     pub shape: i32,
+    /// Shape-dependent dimensions. For shape 5 (OBJ mesh): `dims[0]` = uniform scale,
+    /// `dims[1]` = optional collision swept sphere radius [m] (`0` = default 2 mm, `> 0` = explicit, `< 0` = exact 0.0).
     pub dims: [f64; 3],
     pub pts: Vec<f64>,
     pub path: String,
@@ -2320,6 +2322,14 @@ impl Sim {
         self.check(r)
     }
 
+    /// Adds a 3D coupling between two rigid bodies (`omp_coupling3d_add`).
+    ///
+    /// For `ty = 0` (`ChLinkLockGear`):
+    /// - `p.len() == 5`: `[ra, rb, epicyclic, alpha_deg, beta_deg]` (rigid, body origins).
+    /// - `p.len() == 11`: `+ [pos_a[3], pos_b[3]]` (absolute shaft points; `NaN` in `p[5]` uses body origins).
+    /// - `p.len() >= 15`: `+ [compliant (>0.5), k_mean [N/m], c_damp [N·s/m], backlash_m [m]]`.
+    /// - `p.len() >= 29`: `+ [has_tvms (>0.5), z1, ak0..bk2 (6) [N/m], ae0..be2 (6) [rad]]`.
+    /// `item_get` appends `[14] = contact force [N]` and `[15] = active teeth stiffness [N/m]`.
     pub fn coupling3d_add(&mut self, ty: i32, a: i32, b: i32, pos: [f64; 3], axis: [f64; 3], p: &[f64]) -> R<i32> {
         if self.is_inert() {
             return Err("coupling3d_add requires an active Chrono system".into());
@@ -2419,6 +2429,14 @@ impl Sim {
         o
     }
 
+    /// Adds a 1D shaft coupling (`omp_shaft_couple_add`).
+    ///
+    /// For `ty = 9` (`ChShaftsElasticGear`):
+    /// - `p.len() == 5`: `[ra, rb, internal, k, c]`.
+    /// - `p.len() == 6`: `[ra, rb, internal, k, c, backlash_m]`.
+    /// - `p.len() == 19`: `[..., z1, k_mean, ak0..bk2 (6), ae0..be2 (6)]`.
+    /// - `p.len() >= 20`: `[..., (same 19), backlash_m]`.
+    /// `item_get` returns `[contact_force [N], torque_a [N·m], torque_b [N·m], teeth_stiffness [N/m]]`.
     pub fn shaft_couple_add(&mut self, ty: i32, s1: i32, s2: i32, s3: i32, p: &[f64], f1: i32, f2: i32) -> R<i32> {
         if self.is_inert() {
             return Ok(0);
@@ -2435,6 +2453,8 @@ impl Sim {
         unsafe { omp_shaft_torque_set(self.p, item, torque) }
     }
 
+    /// Sets the accumulated wear backlash deadband [m] (added onto any initial geometric backlash)
+    /// on a type-9 `elastic_gear` or compliant type-0 `gear_3d` coupling (no-op for rigid gear items).
     pub fn shaft_gear_backlash_set(&mut self, item: i32, delta_m: f64) {
         if self.is_inert() {
             return;

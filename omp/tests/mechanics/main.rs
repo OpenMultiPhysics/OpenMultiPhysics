@@ -28,6 +28,7 @@ mod fourbar_grashof_limits;
 mod free_fall_kinematics;
 mod freewheel_one_way;
 mod frequency_response_sdof;
+mod gear_choice_options_coverage;
 mod gear_pair_kinematics;
 mod gear_pulley_rotated_body_b;
 mod gearbox_corotation_invariance;

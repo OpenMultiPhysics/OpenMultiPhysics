@@ -21,6 +21,7 @@ crate::demo_group! {
     tendon_block_and_tackle: "3D", "Mechanisms", "Block and tackle - 2:1 multi-roller spatial tendon hoist", "", Simple;
     fourbar: "3D", "Mechanisms", "Four-bar linkage", "demo_MBS_fourbar", Simple;
     gears: "3D", "Mechanisms", "Gear train and belt pulley", "demo_MBS_gears", Simple;
+    internal_gear_contact: "3D", "Mechanisms", "Internal gear pair - direct 3D tooth contact", "", Intermediate;
     motors: "3D", "Mechanisms", "Rotary and linear motors", "demo_MBS_motors", Simple;
     motor_guides_cases: "3D", "Mechanisms", "Motor guides - revolute, cylindrical and free (cases)", "", Simple;
     rev_limits: "3D", "Joints", "Revolute joint with limits", "demo_MBS_rev_limits", Simple;

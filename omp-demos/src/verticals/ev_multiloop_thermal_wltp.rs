@@ -310,7 +310,7 @@ the pack energy balance, and the loss fit is not a motor or inverter model.",
     let s = &mut b.p.study;
     s.kind = StudyKind::Transient;
     s.t_end = 1800.0;
-    s.dt = 1.0;
+    s.dt = 0.25;
     s.out_dt = 10.0;
     s.gravity = [0.0; 3];
     b.p

@@ -485,12 +485,33 @@ pub fn build() -> Project {
                 ],
             );
             let rotor = b.add("shaft", &format!("{name} Rotor"), x0 + 380.0, y0, &[("inertia", n(j_rot))]);
+            let z_in = 20_i64;
+            let z_out = (z_in as f64 * g).round() as i64;
+            let module_mm = if idx < 3 { 0.75 } else { 0.5 };
+            let face_width_mm = if idx < 3 { 18.0 } else { 12.0 };
             let gear = b.add(
                 "gearbox",
                 &format!("{name} Gear"),
                 x0 + 540.0,
                 y0,
-                &[("ratio", n(1.0 / g)), ("eta", n(GEAR_ETA)), ("dir", v3(axis_local[0], axis_local[1], axis_local[2]))],
+                &[
+                    ("sizing", ch("Module & teeth")),
+                    ("tooth_form", ch("Helical")),
+                    ("internal", yes()),
+                    ("teeth_in", i(z_in)),
+                    ("teeth_out", i(z_out)),
+                    ("module_mm", n(module_mm)),
+                    ("pressure_angle_deg", n(20.0)),
+                    ("helix_angle_deg", n(15.0)),
+                    ("face_width_mm", n(face_width_mm)),
+                    ("backlash_mm", n(0.02)),
+                    ("tip_relief_um", n(6.0)),
+                    ("tip_relief_b_um", n(6.0)),
+                    ("profile_crowning_um", n(2.0)),
+                    ("lead_crowning_um", n(4.0)),
+                    ("eta", n(GEAR_ETA)),
+                    ("dir", v3(axis_local[0], axis_local[1], axis_local[2])),
+                ],
             );
             let out = b.add("shaft", &format!("{name} Output"), x0 + 700.0, y0, &[("inertia", n(1e-4))]);
             let drive = b.add(
@@ -960,12 +981,33 @@ pub fn build() -> Project {
                 ],
             );
             let rotor = b.add("shaft", &format!("{name} Rotor"), x0 + 380.0, y0, &[("inertia", n(J_ROTOR))]);
+            let z_in = 20_i64;
+            let z_out = (z_in as f64 * g).round() as i64;
+            let module_mm = if i < 3 { 0.5 } else { 0.4 };
+            let face_width_mm = if i < 3 { 14.0 } else { 10.0 };
             let gear = b.add(
                 "gearbox",
                 &format!("{name} Gear"),
                 x0 + 540.0,
                 y0,
-                &[("ratio", n(1.0 / g)), ("eta", n(GEAR_ETA)), ("dir", v3(parent_axis[0], parent_axis[1], parent_axis[2]))],
+                &[
+                    ("sizing", ch("Module & teeth")),
+                    ("tooth_form", ch("Helical")),
+                    ("internal", yes()),
+                    ("teeth_in", Value::Int(z_in)),
+                    ("teeth_out", Value::Int(z_out)),
+                    ("module_mm", n(module_mm)),
+                    ("pressure_angle_deg", n(20.0)),
+                    ("helix_angle_deg", n(15.0)),
+                    ("face_width_mm", n(face_width_mm)),
+                    ("backlash_mm", n(0.02)),
+                    ("tip_relief_um", n(6.0)),
+                    ("tip_relief_b_um", n(6.0)),
+                    ("profile_crowning_um", n(2.0)),
+                    ("lead_crowning_um", n(4.0)),
+                    ("eta", n(GEAR_ETA)),
+                    ("dir", v3(parent_axis[0], parent_axis[1], parent_axis[2])),
+                ],
             );
             let out = b.add("shaft", &format!("{name} Output"), x0 + 700.0, y0, &[("inertia", n(1e-4))]);
             let drive = b.add(

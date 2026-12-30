@@ -256,6 +256,7 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
             JointKind::Gear { ratio, radius_a, radius_b } => {
                 let ra = radius_a.unwrap_or(0.1);
                 let rb = radius_b.unwrap_or_else(|| (ra * ratio.abs()).max(1e-4));
+                params.insert("sizing".into(), json!("Pitch radii"));
                 params.insert("ra".into(), json!(ra));
                 params.insert("rb".into(), json!(rb));
                 params.insert("axis".into(), json!(ax));
@@ -283,6 +284,7 @@ pub fn migrate_joints(asm: &AssemblyAsset) -> MateMigrationReport {
                     let (u, _) = ortho_basis(ax);
                     u
                 });
+                params.insert("sizing".into(), json!("Pitch radius"));
                 params.insert("radius".into(), json!(*radius));
                 params.insert("pinion_pos".into(), json!(j.frame_origin));
                 params.insert("pinion_axis".into(), json!(ax));

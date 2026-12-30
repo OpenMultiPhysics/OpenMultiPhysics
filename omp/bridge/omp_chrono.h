@@ -165,7 +165,9 @@ void omp_function_set_override(OmpSys* s, int fn, int enable, double v, double d
 
 // ---- rigid bodies -------------------------------------------------------------
 // shape 0 box [lx, ly, lz]; 1 sphere [r]; 2 cylinder [r, length, axis 0/1/2];
-//       3 ellipsoid [a, b, c]; 4 convex hull (pts); 5 triangle mesh (OBJ path, dims[0] = scale);
+//       3 ellipsoid [a, b, c]; 4 convex hull (pts);
+//       5 triangle mesh (OBJ path, dims[0] = scale, dims[1] = optional collision swept sphere radius [m]:
+//         0 = default 0.002 m, > 0 = explicit radius, < 0 = exact 0.0);
 //       6 point mass (no geometry); 7 capsule [r, height, axis 0/1/2] (total length = height + 2*r);
 //       8 cone [r, height, axis 0/1/2] (base at -height/2, apex at +height/2 along +axis; ChBodyAuxRef COM at -height/4)
 // mass_mode 0 from density; 1 given mass, inertia scaled from the shape; 2 given mass and
@@ -264,9 +266,15 @@ typedef int (*omp_bodybody_law_fn)(void* ctx, int mode, const double* in, double
 typedef void (*omp_bodybody_free_fn)(void* ctx);
 int omp_bodybody_law_add(OmpSys* s, int ia, int ib, const double pos[3], const double axis[3],
                          omp_bodybody_law_fn law, omp_bodybody_free_fn free_fn, void* ctx, int ndiag);
-// 3D couplings between bodies: type 0 gear (ChLinkLockGear) p = [ra, rb, epicyclic, alpha, beta],
-//      1 pulley (ChLinkLockPulley) p = [ra, rb], 2 screw (ChLinkLockScrew) p = [pitch],
-//      3 rack-pinion (ChLinkMateRackPinion) p = [radius, alpha, rack dir x, y, z]
+// 3D couplings between bodies:
+//   type 0 gear (ChLinkLockGear):
+//     np == 5:  p = [ra, rb, epicyclic, alpha_deg, beta_deg] (rigid, shaft origins at body origins)
+//     np == 11: + [pos_a[3], pos_b[3]] (absolute shaft points; NaN in p[5] selects body origins)
+//     np >= 15: + [compliant (>0.5), k_mean [N/m], c_damp [N*s/m], backlash_m [m]]
+//     np >= 29: + [has_tvms (>0.5), z1, ak0,bk0,ak1,bk1,ak2,bk2 [N/m], ae0,be0,ae1,be1,ae2,be2 [rad]]
+//     omp_item_get indices 0..13 match standard links; 14 = tooth contact force [N], 15 = mesh stiffness [N/m]
+//   type 1 pulley (ChLinkLockPulley) p = [ra, rb], 2 screw (ChLinkLockScrew) p = [pitch],
+//   type 3 rack-pinion (ChLinkMateRackPinion) p = [radius, alpha, rack dir x, y, z]
 // For gear/pulley `axis` is the shaft axis in body A's frame (the same physical direction is
 // transformed into body B's frame); for screw/rack `pos`/`axis` are absolute.
 int omp_coupling3d_add(OmpSys* s, int type, int ia, int ib, const double pos[3], const double axis[3],
@@ -302,14 +310,21 @@ void omp_shaft_get(OmpSys* s, int shaft, double out[3]);
 //      7 planetary [t0 ordinary ratio]   (ChShaftsPlanetary: s1 carrier, s2 ring, s3 sun)
 //      8 torque converter                (ChShaftsTorqueConverter: s1 in, s2 out, s3 stator,
 //                                         fn1 = capacity factor(speed ratio), fn2 = torque ratio(speed ratio))
-//      9 elastic gear [ra, rb, internal, k, c] (ChShaftsElasticGear)
+//      9 elastic gear (ChShaftsElasticGear):
+//          np == 5:  [ra, rb, internal, k, c]
+//          np == 6:  [ra, rb, internal, k, c, backlash_m]
+//          np == 19: [ra, rb, internal, k, c, z1, k_mean, ak0..bk2 (6), ae0..be2 (6)]
+//          np >= 20: [..., (same 19), backlash_m]
+//          omp_item_get: [0] contact force [N], [1] torque_a = ra*f [N*m],
+//                        [2] torque_b = -(ra/ratio)*f [N*m], [3] teeth stiffness [N/m]
 //     10 freewheel [mode 0 jamming / 1 ratcheting, teeth, free reverse] (ChShaftsFreewheel)
 //     11 applied torque on s1 (ChShaftsAppliedTorque, fn1 = torque)
 //     12 externally driven torque on s1 (ChShaftsAppliedTorque, set with omp_shaft_torque_set)
 int omp_shaft_couple_add(OmpSys* s, int type, int s1, int s2, int s3, const double* p, int np, int fn1, int fn2);
 // Sets the torque of a type-12 shaft coupling (electric motor torque of the circuit co-simulation).
 void omp_shaft_torque_set(OmpSys* s, int item, double torque);
-// Sets the accumulated wear backlash deadband [m] on a type-9 elastic gear coupling (no-op for rigid gear items).
+// Sets the accumulated wear backlash deadband [m] (added onto any initial geometric backlash) on a
+// type-9 elastic gear coupling or a compliant type-0 3D gear coupling (no-op for rigid gear items).
 void omp_shaft_gear_backlash_set(OmpSys* s, int item, double delta_m);
 // ChShaftBodyRotation (type 0) / ChShaftBodyTranslation (type 1)
 int omp_shaft_body_add(OmpSys* s, int type, int shaft, int body, const double dir[3], const double pos[3]);

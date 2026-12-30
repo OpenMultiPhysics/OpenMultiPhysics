@@ -32,7 +32,28 @@ pub fn build() -> Project {
     let profile = FnSpec::Table { pts: vec![[0.0, 0.0], [0.1, 0.0], [0.2, 300.0], [0.5, 300.0], [0.6, 0.0], [0.9, 0.0], [1.0, -300.0], [1.3, -300.0], [1.4, 0.0], [1.8, 0.0]] };
     let foc = b.add("el_foc", "Servo", 340.0, 20.0, &[("mode", ch("Speed")), ("ref", f(profile)), ("alpha_c", n(400.0)), ("alpha_s", n(25.0)), ("j_est", n(0.014)), ("i_max", n(12.0))]);
     let rotor = b.add("shaft", "MotorShaft", 580.0, 40.0, &[("inertia", n(2e-3))]);
-    let gear = b.add("gear", "Gear10", 720.0, 120.0, &[("ratio", n(0.1))]);
+    let gear = b.add(
+        "gear",
+        "Gear10",
+        720.0,
+        120.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", yes()),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(200)),
+            ("module_mm", n(1.5)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(15.0)),
+            ("face_width_mm", n(18.0)),
+            ("backlash_mm", n(0.06)),
+            ("tip_relief_um", n(10.0)),
+            ("tip_relief_b_um", n(10.0)),
+            ("profile_crowning_um", n(3.0)),
+            ("lead_crowning_um", n(6.0)),
+        ],
+    );
     let out = b.add("shaft", "ArmShaft", 860.0, 40.0, &[("inertia", n(1e-3))]);
     let sb = b.add("shaft_body", "ShaftToArm", 1000.0, 120.0, &[("axis", v3(0.0, -1.0, 0.0))]);
     // the drawn link does not set the mass properties: they are those of a 0.6 x 0.05 x 0.05 m bar

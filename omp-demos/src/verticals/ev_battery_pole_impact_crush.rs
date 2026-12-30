@@ -237,22 +237,22 @@ simulated, and the cold plate removes too little in this window to matter.",
         ],
     );
     let r_isc = b.add("el_resistor", "ShortResistance", 700.0, 190.0, &[("r", n(0.0035)), ("alpha_r", n(0.0))]);
-    let sw = b.add("el_switch", "CrushSwitch", 700.0, 300.0, &[("r_on", n(0.001)), ("g_off", n(1e-9)), ("vth", n(5.0))]);
     let melt = b.add(
         "el_thermostat",
         "CollectorBurnout",
         840.0,
-        300.0,
+        190.0,
         &[("T_hi", n(873.15)), ("T_lo", n(t0)), ("r_on", n(0.0015)), ("r_off", n(100.0)), ("latch", yes())],
     );
+    let sw = b.add("el_switch", "CrushSwitch", 700.0, 300.0, &[("r_on", n(0.001)), ("g_off", n(1e-9)), ("vth", n(5.0))]);
 
     b.con(gate_v, "n", gnd, "p");
     b.con(gate_v, "p", sw, "g");
     b.con(cell, "n", gnd, "p");
     b.con(cell, "p", r_isc, "p");
-    b.con(r_isc, "n", sw, "d");
-    b.con(sw, "s", melt, "p");
-    b.con(melt, "n", gnd, "p");
+    b.con(r_isc, "n", melt, "p");
+    b.con(melt, "n", sw, "d");
+    b.con(sw, "s", gnd, "p");
 
     // ------------------------------------------------------------------ Lane 4: Thermal runaway + neighbor cell + liquid cold-plate loop
     let m1 = b.add(

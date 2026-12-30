@@ -17,7 +17,30 @@ Check (steady state, so the shaft inertias do not matter): the gear torque on th
     let sun = b.add("shaft", "Sun", 200.0, 20.0, &[("inertia", n(0.01)), ("speed0", n(ws))]);
     let ring = b.add("shaft", "Ring", 200.0, 220.0, &[("inertia", n(0.05)), ("speed0", n(wr))]);
     let car = b.add("shaft", "Carrier", 600.0, 120.0, &[("inertia", n(0.02)), ("speed0", n(wc))]);
-    let gear = b.add("planetary", "Gear", 400.0, 120.0, &[("t0", n(t0))]);
+    let gear = b.add(
+        "planetary",
+        "Gear",
+        400.0,
+        120.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Spur")),
+            ("teeth_sun", i(24)),
+            ("teeth_ring", i(60)),
+            ("n_planets", i(3)),
+            ("module_mm", n(2.5)),
+            ("pressure_angle_deg", n(20.0)),
+            ("face_width_mm", n(22.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("profile_shift_ring", n(0.0)),
+            ("backlash_mm", n(0.08)),
+            ("tip_relief_um", n(12.0)),
+            ("tip_relief_b_um", n(12.0)),
+            ("lead_crowning_um", n(8.0)),
+            ("edge_chamfer_mm", n(0.3)),
+        ],
+    );
     let sd = b.add("motor_speed", "SunDrive", 40.0, 20.0, &[("speed", fc(ws))]);
     let rd = b.add("motor_speed", "RingDrive", 40.0, 220.0, &[("speed", fc(wr))]);
     let load = b.add("torque_source", "Load", 780.0, 120.0, &[("torque", fc(-5.0))]);

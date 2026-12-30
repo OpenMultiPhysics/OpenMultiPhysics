@@ -189,7 +189,8 @@ int omp_body_add(OmpSys* s, int shape, const double dims[3], const double* pts, 
             if (dims[0] > 0 && dims[0] != 1.0)
                 tm->Transform(VNULL, ChMatrix33<>(dims[0]));
             hmin = 0.5 * BoxExtentMin(tm->GetCoordsVertices());
-            b = chrono_types::make_shared<ChBodyEasyMesh>(tm, rho, true, true, col, mat, 0.002);
+            const double swept_r = (dims[1] > 0.0) ? dims[1] : ((dims[1] < 0.0) ? 0.0 : 0.002);
+            b = chrono_types::make_shared<ChBodyEasyMesh>(tm, rho, true, true, col, mat, swept_r);
             break;
         }
         case 6:

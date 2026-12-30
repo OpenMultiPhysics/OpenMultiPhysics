@@ -527,6 +527,18 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
             "teeth_out",
             "teeth_sun",
             "teeth_ring",
+            "module_mm",
+            "pressure_angle_deg",
+            "helix_angle_deg",
+            "alpha",
+            "beta",
+            "face_width_mm",
+            "profile_shift_a",
+            "profile_shift_b",
+            "backlash_mm",
+            "n_planets",
+            "radius",
+            "rack_length",
             "rate",
             "damping",
         ] {
@@ -535,6 +547,15 @@ pub fn build(project: &Project, res: &CaseResult, energy: &[[f64; 4]]) -> Option
             {
                 par.push((k.to_string(), v));
             }
+        }
+        if library::def(&c.kind).is_some_and(|d| d.param("tooth_form").is_some()) {
+            let tf_code = match p.choice("tooth_form").as_str() {
+                "Helical" => 1.0,
+                "Herringbone" => 2.0,
+                "Bevel" => 3.0,
+                _ => 0.0,
+            };
+            par.push(("tooth_form".to_string(), tf_code));
         }
         let tsda_table = if c.kind == "tsda" && p.choice("law") == "Nonlinear table" {
             Some(p.func("f_defl"))
@@ -1395,6 +1416,72 @@ pub mod teeth {
             |r: f64| ((DRAW_DEFAULT as f64) * r.abs() / small).round().clamp(DRAW_MIN as f64, DRAW_MAX as f64) as u32;
         [z(ra), z(rb)]
     }
+
+    /// Returns `true` when a gear component should use legacy sizing (`"Pitch radii"`, `"Ratio"`,
+    /// `"Ordinary ratio t0"`, or `"Pitch radius"`) rather than physical `"Module & teeth"`.
+    ///
+    /// Rules (100% backward compatible with existing demos, tests, and saved models):
+    /// 1. Explicit `"sizing"` choice always wins.
+    /// 2. Without `"sizing"`, if positive `"module_mm"` AND all required `tooth_keys` (positive)
+    ///    are explicitly set in `comp.params`, physical `"Module & teeth"` sizing is used.
+    /// 3. Otherwise, if any legacy key (`ra`/`rb`/`ratio`/`t0`/`radius`) is present in
+    ///    `comp.params`, legacy sizing is used.
+    /// 4. Otherwise (fresh default component), physical `"Module & teeth"` sizing is used.
+    pub fn gear_uses_legacy_sizing(
+        comp: &crate::model::Component,
+        legacy_choice: &str,
+        legacy_keys: &[&str],
+        tooth_keys: &[&str],
+    ) -> bool {
+        if let Some(crate::model::Value::Choice(s)) = comp.params.get("sizing") {
+            return s == legacy_choice;
+        }
+        let has_pos = |k: &str| match comp.params.get(k) {
+            Some(crate::model::Value::Num(x)) => *x > 0.0,
+            Some(crate::model::Value::Int(i)) => *i > 0,
+            Some(crate::model::Value::Param(_)) => true,
+            _ => false,
+        };
+        let has_pos_module = has_pos("module_mm");
+        let has_pos_teeth = !tooth_keys.is_empty() && tooth_keys.iter().all(|k| has_pos(k));
+        if has_pos_module && (tooth_keys.is_empty() || has_pos_teeth) {
+            return false;
+        }
+        if legacy_keys.iter().any(|k| comp.params.contains_key(*k)) {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `val` only for pre-overhaul components that did not store an explicit `"sizing"`
+    /// choice, so default tooth counts inserted by `Project::add` never override an explicit
+    /// `"Ratio"`, `"Ordinary ratio t0"`, `"Pitch radii"`, or `"Pitch radius"` sizing mode.
+    pub fn legacy_explicit_teeth(comp: &crate::model::Component, key: &str, val: i64) -> i64 {
+        if !comp.params.contains_key("sizing") && comp.params.contains_key(key) { val } else { 0 }
+    }
+
+    /// Resolves the effective cylindrical [`crate::gears::involute::ToothForm`] of a gear component,
+    /// preserving non-zero helix angles on legacy models that did not specify `"tooth_form"`.
+    pub fn gear_effective_tooth_form(
+        comp: &crate::model::Component,
+        beta_deg: f64,
+    ) -> crate::gears::involute::ToothForm {
+        use crate::gears::involute::ToothForm;
+        match comp.params.get("tooth_form") {
+            Some(crate::model::Value::Choice(s)) | Some(crate::model::Value::Text(s)) => match s.as_str() {
+                "Helical" => ToothForm::Helical,
+                "Herringbone" => ToothForm::Herringbone,
+                _ => ToothForm::Spur,
+            },
+            _ => {
+                if beta_deg.abs() > 1e-9 {
+                    ToothForm::Helical
+                } else {
+                    ToothForm::Spur
+                }
+            }
+        }
+    }
 }
 
 /// Mechanical joint and drivetrain glyphs of the 3D animation viewer: pure geometry (world-space
@@ -1428,6 +1515,8 @@ pub mod glyph {
         Bushing,
         /// screw: a threaded rod with a nut
         Screw,
+        /// rack and pinion: pinion pitch circle & involute profile with mating rack pitch line
+        RackPinion,
     }
 
     impl GlyphKind {
@@ -1447,6 +1536,7 @@ pub mod glyph {
                 "rsda" => GlyphKind::Rsda,
                 "bushing" => GlyphKind::Bushing,
                 "screw" => GlyphKind::Screw,
+                "rack_pinion" => GlyphKind::RackPinion,
                 _ => return None,
             })
         }
@@ -1460,7 +1550,7 @@ pub mod glyph {
         /// body when `body_frame` (gears and pulleys)
         pub axis: [f64; 3],
         pub body_frame: bool,
-        /// pitch radii of a gear pair or pulleys [m]
+        /// pitch radii of a gear pair or pulleys [m] (for `RackPinion`: `[r_pinion, rack_length]`)
         pub r: [f64; 2],
         /// tooth counts (0: not given, see `teeth::draw_counts`)
         pub teeth: [u32; 2],
@@ -1469,12 +1559,48 @@ pub mod glyph {
         /// thread pitch of a screw (advance per turn) [m]
         #[serde(default)]
         pub pitch: f64,
+        /// normal pressure angle [deg] (0 falls back to 20 deg)
+        #[serde(default)]
+        pub pressure_angle_deg: f64,
+        /// reference helix angle [deg] (0 = spur)
+        #[serde(default)]
+        pub helix_angle_deg: f64,
+        /// face width [m] (0 = derive from pitch radius)
+        #[serde(default)]
+        pub face_width: f64,
+        /// profile shift coefficients `[x1, x2]` [-]
+        #[serde(default)]
+        pub profile_shift: [f64; 2],
+        /// circumferential pitch-circle backlash [m]
+        #[serde(default)]
+        pub backlash: f64,
+        /// double-helical herringbone tooth form
+        #[serde(default)]
+        pub herringbone: bool,
+        /// rack translation direction in world/reference frame (for `RackPinion` glyphs so the pitch line stays fixed during stroke)
+        #[serde(default)]
+        pub rack_dir: [f64; 3],
     }
 
     impl Glyph {
         /// Joint or motor at a point with an axis (absolute at the reference pose).
         pub fn joint(kind: GlyphKind, axis: [f64; 3]) -> Glyph {
-            Glyph { kind, axis, body_frame: false, r: [0.0; 2], teeth: [0; 2], internal: false, pitch: 0.0 }
+            Glyph {
+                kind,
+                axis,
+                body_frame: false,
+                r: [0.0; 2],
+                teeth: [0; 2],
+                internal: false,
+                pitch: 0.0,
+                pressure_angle_deg: 0.0,
+                helix_angle_deg: 0.0,
+                face_width: 0.0,
+                profile_shift: [0.0; 2],
+                backlash: 0.0,
+                herringbone: false,
+                rack_dir: [0.0; 3],
+            }
         }
         /// Screw with the thread pitch `pitch` [m per turn] about an axis (absolute at the reference pose).
         pub fn screw(axis: [f64; 3], pitch: f64) -> Glyph {
@@ -1482,7 +1608,90 @@ pub mod glyph {
         }
         /// Gear pair or pulleys on the two bodies' origins; `axis` in the frame of the first body.
         pub fn coupling(kind: GlyphKind, axis: [f64; 3], r: [f64; 2], teeth: [u32; 2], internal: bool) -> Glyph {
-            Glyph { kind, axis, body_frame: true, r, teeth, internal, pitch: 0.0 }
+            Glyph {
+                kind,
+                axis,
+                body_frame: true,
+                r,
+                teeth,
+                internal,
+                pitch: 0.0,
+                pressure_angle_deg: 20.0,
+                helix_angle_deg: 0.0,
+                face_width: 0.0,
+                profile_shift: [0.0; 2],
+                backlash: 0.0,
+                herringbone: false,
+                rack_dir: [0.0; 3],
+            }
+        }
+        /// Detailed gear pair overlay carrying physical macro- and micro-geometry.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gear_detailed(
+            axis: [f64; 3],
+            r: [f64; 2],
+            teeth: [u32; 2],
+            internal: bool,
+            pressure_angle_deg: f64,
+            helix_angle_deg: f64,
+            face_width: f64,
+            profile_shift: [f64; 2],
+            backlash: f64,
+            herringbone: bool,
+        ) -> Glyph {
+            Glyph {
+                kind: GlyphKind::Gear,
+                axis,
+                body_frame: true,
+                r,
+                teeth,
+                internal,
+                pitch: 0.0,
+                pressure_angle_deg,
+                helix_angle_deg,
+                face_width,
+                profile_shift,
+                backlash,
+                herringbone,
+                rack_dir: [0.0; 3],
+            }
+        }
+        /// Rack-and-pinion overlay: `r = [r_pinion, rack_length]`, `teeth = [teeth_pinion, 0]`,
+        /// `axis` = pinion axis in the pinion body's local frame.
+        #[allow(clippy::too_many_arguments)]
+        pub fn rack_pinion(
+            axis: [f64; 3],
+            r_pinion: f64,
+            rack_length: f64,
+            teeth_pinion: u32,
+            pressure_angle_deg: f64,
+            helix_angle_deg: f64,
+            face_width: f64,
+            profile_shift: f64,
+            backlash: f64,
+        ) -> Glyph {
+            Glyph {
+                kind: GlyphKind::RackPinion,
+                axis,
+                body_frame: true,
+                r: [r_pinion, rack_length],
+                teeth: [teeth_pinion, 0],
+                internal: false,
+                pitch: 0.0,
+                pressure_angle_deg,
+                helix_angle_deg,
+                face_width,
+                profile_shift: [profile_shift, 0.0],
+                backlash,
+                herringbone: false,
+                rack_dir: [0.0; 3],
+            }
+        }
+        /// Sets the fixed rack translation direction so the rack pitch-line overlay stays aligned
+        /// across arbitrary rack strokes.
+        pub fn with_rack_dir(mut self, rack_dir: [f64; 3]) -> Self {
+            self.rack_dir = rack_dir;
+            self
         }
     }
 
@@ -1765,7 +1974,7 @@ pub mod glyph {
                     tone: Tone::Moving,
                 });
             }
-            GlyphKind::Gear | GlyphKind::Pulley => {}
+            GlyphKind::Gear | GlyphKind::Pulley | GlyphKind::RackPinion => {}
         }
         out
     }
@@ -1809,10 +2018,17 @@ pub mod glyph {
         radial.max(axial).max(twist).clamp(0.0, 1.0)
     }
 
-    /// Outline of a gear with `z` teeth and pitch radius `rp` about `c` in the plane of `f`,
-    /// first tooth centered at angle `phi`, at offset `zo` along the axis. Internal gears have
-    /// their teeth pointing inward.
-    fn gear_outline(c: [f64; 3], f: &Frame, rp: f64, z: u32, phi: f64, zo: f64, internal: bool) -> Vec<[f64; 3]> {
+    /// Fallback trapezoidal outline when involute generation is out of valid range (e.g., `z < 6`).
+    fn gear_outline_fallback(
+        c: [f64; 3],
+        f: &Frame,
+        rp: f64,
+        z: u32,
+        phi: f64,
+        zo: f64,
+        internal: bool,
+    ) -> Vec<[f64; 3]> {
+        let z = z.max(3);
         let m = 2.0 * rp / z as f64;
         let (tip, root) = if internal { (rp - m, rp + 1.25 * m) } else { (rp + m, (rp - 1.25 * m).max(0.4 * rp)) };
         let d = TAU / z as f64;
@@ -1828,11 +2044,102 @@ pub mod glyph {
         pts
     }
 
-    /// Planar tooth outline (x right, y up) of a gear with pitch radius `rp` and `z` teeth, the
-    /// first tooth centered at angle `phi`, for 2D schematics.
+    /// Evaluates a closed 2D involute outline via [`crate::gears::mesh3d::gear_outline_2d`],
+    /// returning `None` if the parameters fall outside valid involute bounds.
+    #[allow(clippy::too_many_arguments)]
+    fn involute_loop_2d(
+        rp: f64,
+        z: u32,
+        phi: f64,
+        internal: bool,
+        alpha_deg: f64,
+        beta_deg: f64,
+        face_width: f64,
+        x_shift: f64,
+        backlash: f64,
+        herringbone: bool,
+        zeta: f64,
+    ) -> Option<Vec<[f64; 2]>> {
+        if !(rp > 0.0 && rp.is_finite()) {
+            return None;
+        }
+        let min_z = if internal { 12 } else { 6 };
+        if z < min_z {
+            return None;
+        }
+        let alpha = if alpha_deg > 5.0 && alpha_deg < 40.0 { alpha_deg } else { 20.0 }.to_radians();
+        let beta = beta_deg.clamp(-45.0, 45.0).to_radians();
+        let mn = 2.0 * rp * beta.cos() / (z as f64);
+        if !(mn > 0.0 && mn.is_finite()) {
+            return None;
+        }
+        let b = if face_width > 1e-6 { face_width } else { (10.0 * mn).max(1e-4) };
+        let spec = crate::gears::mesh3d::GearSolidSpec {
+            z,
+            module_n_m: mn,
+            pressure_angle_n_rad: alpha,
+            helix_angle_rad: beta,
+            herringbone,
+            is_internal: internal,
+            face_width_m: b,
+            profile_shift: x_shift,
+            ha_star: if internal { 0.8 } else { 1.0 },
+            hf_star: 1.25,
+            rho_fp_star: 0.38,
+            backlash_m: 0.5 * backlash.max(0.0),
+            phase_rad: phi,
+            profile_samples: 4,
+            ..Default::default()
+        };
+        let mut pts = crate::gears::mesh3d::gear_outline_2d(&spec, zeta).ok()?;
+        if let Some(&first) = pts.first() {
+            pts.push(first);
+        }
+        Some(pts)
+    }
+
+    /// Outline of a gear with `z` teeth and pitch radius `rp` about `c` in the plane of `f`,
+    /// first tooth centered at angle `phi`, at offset `zo` along the axis. Uses true involute
+    /// tooth geometry when valid, falling back to a trapezoidal profile otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn gear_outline(
+        c: [f64; 3],
+        f: &Frame,
+        rp: f64,
+        z: u32,
+        phi: f64,
+        zo: f64,
+        internal: bool,
+        alpha_deg: f64,
+        beta_deg: f64,
+        face_width: f64,
+        x_shift: f64,
+        backlash: f64,
+        herringbone: bool,
+        zeta: f64,
+    ) -> Vec<[f64; 3]> {
+        if let Some(loop2d) =
+            involute_loop_2d(rp, z, phi, internal, alpha_deg, beta_deg, face_width, x_shift, backlash, herringbone, zeta)
+        {
+            return loop2d
+                .into_iter()
+                .map(|p| add(c, add(add(mul(f.0, p[0]), mul(f.1, p[1])), mul(f.2, zo))))
+                .collect();
+        }
+        gear_outline_fallback(c, f, rp, z, phi, zo, internal)
+    }
+
+    /// Planar involute tooth outline (x right, y up) of a gear with pitch radius `rp` and `z` teeth,
+    /// the first tooth centered at angle `phi`, for 2D schematics.
     pub fn outline_2d(rp: f64, z: u32, phi: f64, internal: bool) -> Vec<[f64; 2]> {
+        if let Some(pts) = involute_loop_2d(rp, z, phi, internal, 20.0, 0.0, 0.0, 0.0, 0.0, false, 0.5) {
+            return pts;
+        }
         let f = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
-        gear_outline([0.0; 3], &f, rp, z.max(3), phi, 0.0, internal).into_iter().map(|p| [p[0], p[1]]).collect()
+        gear_outline_fallback([0.0; 3], &f, rp, z.max(3), phi, 0.0, internal)
+            .into_iter()
+            .map(|p| [p[0], p[1]])
+            .collect()
     }
 
     /// In-plane frame of a two-center drawing: u along the line of centers, w along the axis.
@@ -1847,25 +2154,92 @@ pub mod glyph {
         (u, cross(w, u), w)
     }
 
-    /// Gear pair on the body origins `a.pos` / `b.pos`: toothed outlines (front and back face)
-    /// meshing at the line of centers, spokes marking the rotation of each body.
+    /// Gear pair on the body origins `a.pos` / `b.pos`: involute tooth outlines (front and back
+    /// faces), pitch circles, line of action at the working pressure angle, spokes, and axis pins.
     pub fn gear(g: &Glyph, axis: [f64; 3], a: Side, b: Side) -> Vec<Poly> {
-        let f = plane(axis, a.pos, b.pos);
+        let f = if dot(g.rack_dir, g.rack_dir) > 1e-12 {
+            let w = unit(axis);
+            let rd_proj = sub(g.rack_dir, mul(w, dot(g.rack_dir, w)));
+            if dot(rd_proj, rd_proj) > 1e-12 {
+                let rd = unit(rd_proj);
+                let n_cand = cross(w, rd);
+                let sgn = if dot(sub(b.pos, a.pos), n_cand) >= 0.0 { 1.0 } else { -1.0 };
+                let u = mul(n_cand, sgn);
+                (u, cross(w, u), w)
+            } else {
+                plane(axis, a.pos, b.pos)
+            }
+        } else {
+            plane(axis, a.pos, b.pos)
+        };
         let [ra, rb] = g.r;
         if ra <= 0.0 || rb <= 0.0 {
             return vec![];
         }
         let [za, zb] = super::teeth::draw_counts(ra, rb, g.teeth[0] as i64, g.teeth[1] as i64);
+        let alpha_deg = if g.pressure_angle_deg > 5.0 { g.pressure_angle_deg } else { 20.0 };
+        let beta_deg = g.helix_angle_deg;
+        let hw = if g.face_width > 1e-6 { 0.5 * g.face_width } else { 0.15 * ra.min(rb) };
+        let fw = 2.0 * hw;
         // at the contact point (line of centers) gear A has a tooth and gear B a gap
         let (dir_a, dir_b) = if g.internal { (PI, PI) } else { (0.0, PI) };
         let phi_a = dir_a + a.phase;
         let phi_b = dir_b + PI / zb as f64 + b.phase;
-        let hw = 0.15 * ra.min(rb);
+        let beta_b = if g.internal { beta_deg } else { -beta_deg };
         let mut out = vec![];
-        for z in [-hw, hw] {
-            out.push(Poly { pts: gear_outline(a.pos, &f, ra, za, phi_a, z, false), tone: Tone::Moving });
-            out.push(Poly { pts: gear_outline(b.pos, &f, rb, zb, phi_b, z, g.internal), tone: Tone::Moving });
+        for (z, zeta) in [(-hw, 0.0), (hw, 1.0)] {
+            out.push(Poly {
+                pts: gear_outline(
+                    a.pos,
+                    &f,
+                    ra,
+                    za,
+                    phi_a,
+                    z,
+                    false,
+                    alpha_deg,
+                    beta_deg,
+                    fw,
+                    g.profile_shift[0],
+                    g.backlash,
+                    g.herringbone,
+                    zeta,
+                ),
+                tone: Tone::Moving,
+            });
+            out.push(Poly {
+                pts: gear_outline(
+                    b.pos,
+                    &f,
+                    rb,
+                    zb,
+                    phi_b,
+                    z,
+                    g.internal,
+                    alpha_deg,
+                    beta_b,
+                    fw,
+                    g.profile_shift[1],
+                    g.backlash,
+                    g.herringbone,
+                    zeta,
+                ),
+                tone: Tone::Moving,
+            });
         }
+        // Pitch circles (mid-plane overlay)
+        out.push(Poly { pts: arc(a.pos, &f, ra, 0.0, TAU, 0.0, 48), tone: Tone::Housing });
+        out.push(Poly { pts: arc(b.pos, &f, rb, 0.0, TAU, 0.0, 48), tone: Tone::Housing });
+        // Line of action through the pitch point tilted by the transverse pressure angle
+        let alpha_t = (alpha_deg.to_radians().tan() / beta_deg.to_radians().cos().max(1e-3)).atan();
+        let pitch_sign = if g.internal { -1.0 } else { 1.0 };
+        let p_pitch = add(a.pos, mul(f.0, pitch_sign * ra));
+        let loa_dir = add(mul(f.1, alpha_t.cos()), mul(f.0, pitch_sign * alpha_t.sin()));
+        let loa_half = 0.55 * ra.min(rb);
+        out.push(Poly {
+            pts: vec![add(p_pitch, mul(loa_dir, -loa_half)), add(p_pitch, mul(loa_dir, loa_half))],
+            tone: Tone::Pin,
+        });
         spokes(a.pos, &f, ra * 0.9, a.phase, hw, 3, Tone::Moving, &mut out);
         spokes(b.pos, &f, rb * 0.9, b.phase, hw, 3, Tone::Moving, &mut out);
         out.push(Poly {
@@ -1874,6 +2248,80 @@ pub mod glyph {
         });
         out.push(Poly {
             pts: vec![at(b.pos, &f, 0.0, 0.0, -1.4 * hw), at(b.pos, &f, 0.0, 0.0, 1.4 * hw)],
+            tone: Tone::Pin,
+        });
+        out
+    }
+
+    /// Rack-and-pinion overlay: involute pinion tooth outline & pitch circle on `a.pos`, mating
+    /// rack pitch line on `b.pos`, line of action, spokes, and pinion axis pin.
+    pub fn rack_pinion_polys(g: &Glyph, axis: [f64; 3], a: Side, b: Side) -> Vec<Poly> {
+        let rp = g.r[0];
+        if rp <= 0.0 {
+            return vec![];
+        }
+        let rack_len = if g.r[1] > 1e-6 { g.r[1] } else { 4.0 * rp };
+        let z = if g.teeth[0] >= 6 { g.teeth[0] } else { super::teeth::DRAW_DEFAULT };
+        let alpha_deg = if g.pressure_angle_deg > 5.0 { g.pressure_angle_deg } else { 20.0 };
+        let beta_deg = g.helix_angle_deg;
+        let hw = if g.face_width > 1e-6 { 0.5 * g.face_width } else { 0.15 * rp };
+        let fw = 2.0 * hw;
+        let f = if dot(g.rack_dir, g.rack_dir) > 1e-12 {
+            let w = unit(axis);
+            let rd_proj = sub(g.rack_dir, mul(w, dot(g.rack_dir, w)));
+            if dot(rd_proj, rd_proj) > 1e-12 {
+                let rd = unit(rd_proj);
+                let n_cand = cross(w, rd);
+                let sgn = if dot(sub(b.pos, a.pos), n_cand) >= 0.0 { 1.0 } else { -1.0 };
+                let u = mul(n_cand, sgn);
+                (u, cross(w, u), w)
+            } else {
+                plane(axis, a.pos, b.pos)
+            }
+        } else {
+            plane(axis, a.pos, b.pos)
+        };
+        let mut out = vec![];
+        for (zc, zeta) in [(-hw, 0.0), (hw, 1.0)] {
+            out.push(Poly {
+                pts: gear_outline(
+                    a.pos,
+                    &f,
+                    rp,
+                    z,
+                    a.phase,
+                    zc,
+                    false,
+                    alpha_deg,
+                    beta_deg,
+                    fw,
+                    g.profile_shift[0],
+                    g.backlash,
+                    false,
+                    zeta,
+                ),
+                tone: Tone::Moving,
+            });
+        }
+        // Pinion pitch circle and spokes
+        out.push(Poly { pts: arc(a.pos, &f, rp, 0.0, TAU, 0.0, 48), tone: Tone::Housing });
+        spokes(a.pos, &f, rp * 0.9, a.phase, hw, 3, Tone::Moving, &mut out);
+        out.push(Poly {
+            pts: vec![at(a.pos, &f, 0.0, 0.0, -1.4 * hw), at(a.pos, &f, 0.0, 0.0, 1.4 * hw)],
+            tone: Tone::Pin,
+        });
+        // Rack pitch line and contact line of action
+        let p_pitch = add(a.pos, mul(f.0, rp));
+        let half_l = 0.5 * rack_len;
+        out.push(Poly {
+            pts: vec![add(b.pos, mul(f.1, -half_l)), add(b.pos, mul(f.1, half_l))],
+            tone: Tone::Housing,
+        });
+        let alpha_t = (alpha_deg.to_radians().tan() / beta_deg.to_radians().cos().max(1e-3)).atan();
+        let loa_dir = add(mul(f.1, alpha_t.cos()), mul(f.0, alpha_t.sin()));
+        let loa_half = 0.55 * rp;
+        out.push(Poly {
+            pts: vec![add(p_pitch, mul(loa_dir, -loa_half)), add(p_pitch, mul(loa_dir, loa_half))],
             tone: Tone::Pin,
         });
         out
@@ -1902,7 +2350,21 @@ pub mod glyph {
     /// Belt (open, around both pulleys) between pulleys at `a.pos` / `b.pos`; tick marks run
     /// along the belt with the first pulley's rotation (belt speed r_a ω_a).
     pub fn pulley(g: &Glyph, axis: [f64; 3], a: Side, b: Side, size: f64) -> Vec<Poly> {
-        let f = plane(axis, a.pos, b.pos);
+        let f = if dot(g.rack_dir, g.rack_dir) > 1e-12 {
+            let w = unit(axis);
+            let rd_proj = sub(g.rack_dir, mul(w, dot(g.rack_dir, w)));
+            if dot(rd_proj, rd_proj) > 1e-12 {
+                let rd = unit(rd_proj);
+                let n_cand = cross(w, rd);
+                let sgn = if dot(sub(b.pos, a.pos), n_cand) >= 0.0 { 1.0 } else { -1.0 };
+                let u = mul(n_cand, sgn);
+                (u, cross(w, u), w)
+            } else {
+                plane(axis, a.pos, b.pos)
+            }
+        } else {
+            plane(axis, a.pos, b.pos)
+        };
         let r = g.r;
         if r[0] <= 0.0 || r[1] <= 0.0 {
             return vec![];
@@ -1947,6 +2409,7 @@ pub mod glyph {
         match g.kind {
             GlyphKind::Gear => gear(g, axis, a, b),
             GlyphKind::Pulley => pulley(g, axis, a, b, size),
+            GlyphKind::RackPinion => rack_pinion_polys(g, axis, a, b),
             _ => joint(g, axis, size, a, b),
         }
     }

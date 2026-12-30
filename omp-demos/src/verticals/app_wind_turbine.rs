@@ -50,7 +50,31 @@ pub fn build() -> Project {
     );
     let lss = b.add("torsion_spring", "LowSpeedShaft", 510.0, 60.0, &[("k", n(1e5)), ("c", n(1.0))]);
     let gin = b.add("shaft", "GearInput", 660.0, 60.0, &[("inertia", n(0.1)), ("speed0", n(ws))]);
-    let gear = b.add("gear", "Gearbox", 810.0, 60.0, &[("ratio", n(6.0))]);
+    let gear = b.add(
+        "gear",
+        "Gearbox",
+        810.0,
+        60.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", yes()),
+            ("teeth_in", i(120)),
+            ("teeth_out", i(20)),
+            ("module_mm", n(2.5)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(15.0)),
+            ("face_width_mm", n(30.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.10)),
+            ("tip_relief_um", n(15.0)),
+            ("tip_relief_b_um", n(15.0)),
+            ("profile_crowning_um", n(4.0)),
+            ("lead_crowning_um", n(10.0)),
+            ("edge_chamfer_mm", n(0.3)),
+        ],
+    );
     let hss = b.add("shaft", "HighSpeedShaft", 960.0, 60.0, &[("inertia", n(0.05)), ("speed0", n(157.08))]);
     b.add("energy_probe", "Energy", 960.0, 180.0, &[]);
     b.con(wind, "shaft", rotor, "shaft");

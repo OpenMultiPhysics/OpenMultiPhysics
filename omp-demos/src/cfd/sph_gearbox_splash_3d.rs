@@ -1,54 +1,53 @@
 use crate::prelude::*;
-use omp_core::geom::ExtrudeTarget;
 use omp_core::materials::{MaterialAppearance, find_builtin_material};
 use omp_core::sph::defs::{BODY_HEATS, BODY_SOURCES, DETAIL_LEVELS, DIMS, FLUIDS, LIQUID_SOURCES, OUTPUT_DETAILS, PLANES, SOLVERS, WALL_MODES};
 
-/// Outline of an involute spur gear in its plane: `z` teeth of module `m` with profile shift `x`, pressure angle 20°.
-/// Every flank runs from the root circle over three points of the involute to the tip circle.
-fn gear_profile(z: usize, m: f64, x: f64) -> Vec<[f64; 2]> {
-    let alpha = 20.0f64.to_radians();
-    let pitch_r = 0.5 * m * z as f64;
-    let base_r = pitch_r * alpha.cos();
-    let tip_r = pitch_r + m * (1.0 + x);
-    let root_r = pitch_r - m * (1.25 - x);
-    let inv = |a: f64| a.tan() - a;
-    // half angle of a tooth at radius r
-    let psi = |r: f64| (std::f64::consts::FRAC_PI_4 + x * alpha.tan()) * m / pitch_r + inv(alpha) - inv((base_r / r).acos());
-    let flank = [(root_r, psi(base_r)), (base_r, psi(base_r)), (0.5 * (base_r + tip_r), psi(0.5 * (base_r + tip_r))), (tip_r, psi(tip_r))];
-    let mut pts = Vec::with_capacity(z * 2 * flank.len());
-    for k in 0..z {
-        let c = std::f64::consts::TAU * k as f64 / z as f64;
-        for &(r, h) in &flank {
-            pts.push([r * (c - h).cos(), r * (c - h).sin()]);
-        }
-        for &(r, h) in flank.iter().rev() {
-            pts.push([r * (c + h).cos(), r * (c + h).sin()]);
-        }
-    }
-    pts
-}
-
-/// Gear wheel on its shaft along y: 20 teeth of module 5 mm (profile shift 0.2, tip radius 56 mm), 44 mm face width,
-/// a recessed web, a hub and two journals.
+/// Parametric watertight 3D involute spur gear wheel along the Y axis: 20 teeth of module 5 mm
+/// (pressure angle 20°, profile shift 0.2, tip radius 56 mm, root radius 44.75 mm), 44 mm face width,
+/// 0.4 mm face edge chamfers, recessed 28 mm web inside a 38 mm inner rim radius, and a 20 mm hub
+/// of length 52 mm.
 fn gear_asset() -> GeometryAsset {
-    let teeth = GeomOp::Extrude2D {
-        profile: Box::new(ExtrudeTarget::Inline {
-            features: vec![geom_union(GeomOp::Polygon { pts: gear_profile(20, 0.005, 0.2).into_iter().map(pv2).collect() })],
-        }),
-        origin: pv3([0.0, -0.022, 0.0]),
-        rot_deg: pv3([90.0, 0.0, 0.0]),
-        dir: pv3([0.0, 0.044, 0.0]),
-    };
-    let cyl = |y0: f64, y1: f64, r: f64| GeomOp::Cylinder { a: pv3([0.0, y0, 0.0]), b: pv3([0.0, y1, 0.0]), radius: pnum(r) };
-    cad_csg(
+    cad_union(
         "SpurGearRotor",
-        vec![
-            ("Teeth", BoolOpOrMod::Union, teeth),
-            ("Web recess front", BoolOpOrMod::Subtract, cyl(-0.030, -0.014, 0.038)),
-            ("Web recess rear", BoolOpOrMod::Subtract, cyl(0.014, 0.030, 0.038)),
-            ("Hub", BoolOpOrMod::Union, cyl(-0.026, 0.026, 0.020)),
-            ("Shaft journals", BoolOpOrMod::Union, cyl(-0.064, 0.064, 0.011)),
-        ],
+        vec![(
+            "Gear",
+            GeomOp::Gear {
+                gear_kind: "External".into(),
+                tooth_form: "Spur".into(),
+                teeth: 20,
+                mate_teeth: 20,
+                module_m: pnum(0.005),
+                pressure_angle_deg: pnum(20.0),
+                helix_angle_deg: pnum(0.0),
+                shaft_angle_deg: pnum(90.0),
+                face_width_m: pnum(0.044),
+                profile_shift: pnum(0.2),
+                ha_star: pnum(1.0),
+                hf_star: pnum(1.25),
+                rho_fp_star: pnum(0.38),
+                backlash_m: pnum(0.0),
+                tip_relief_m: pnum(20e-6),
+                tip_relief_len_frac: pnum(0.25),
+                tip_relief_exp: pnum(1.5),
+                root_relief_m: pnum(0.0),
+                profile_crowning_m: pnum(0.0),
+                lead_crowning_m: pnum(15e-6),
+                end_relief_m: pnum(0.0),
+                helix_slope_mod_m: pnum(0.0),
+                tip_chamfer_m: pnum(0.0),
+                edge_chamfer_m: pnum(4e-4),
+                bore_radius_m: pnum(0.0),
+                rim_thickness_m: pnum(0.00675),
+                hub_radius_m: pnum(0.020),
+                hub_length_m: pnum(0.052),
+                web_thickness_m: pnum(0.028),
+                lightening_holes: 0,
+                lightening_hole_radius_m: pnum(0.0),
+                center: pv3([0.0; 3]),
+                rot_deg: pv3([90.0, 0.0, 0.0]),
+                phase_deg: pnum(0.0),
+            },
+        )],
     )
 }
 

@@ -3,8 +3,10 @@ use BoolOpOrMod::{Subtract, Union};
 use omp_core::geom::ExtrudeTarget;
 use std::f64::consts::{PI, TAU};
 
-/// Module of the gear pair [m]: pitch radius = module x teeth / 2.
+/// Normal module of the gear pair [m]: pitch radius = module x teeth / 2.
 const MODULE: f64 = 0.01;
+/// Face width of gears A and B [m].
+const GEAR_FACE_WIDTH: f64 = 0.05;
 
 /// A profile in the x-y plane extruded from `-width / 2` to `width / 2`.
 fn extruded(profile: Vec<[f64; 2]>, width: f64) -> GeomOp {
@@ -24,35 +26,62 @@ fn extruded(profile: Vec<[f64; 2]>, width: f64) -> GeomOp {
     }
 }
 
-/// Outline of an involute spur gear with 20 degree pressure angle, addendum 1 and dedendum 1.25 modules. A tooth is
-/// centered at the angle `phase` [rad].
-fn involute_outline(teeth: u32, phase: f64) -> Vec<[f64; 2]> {
-    let r = MODULE * f64::from(teeth) / 2.0;
-    let alpha = 20f64.to_radians();
-    let (base, tip, root) = (r * alpha.cos(), r + MODULE, r - 1.25 * MODULE);
-    let involute = |a: f64| a.tan() - a;
-    // half of the tooth's angle at radius `rho`, with 0.1 mm of backlash per gear
-    let half =
-        |rho: f64| PI / (2.0 * f64::from(teeth)) - 1e-4 / r + involute(alpha) - involute((base / rho).min(1.0).acos());
-    let start = base.max(root);
-    let at = |rho: f64, a: f64| [rho * a.cos(), rho * a.sin()];
-    let mut pts = Vec::new();
-    for k in 0..teeth {
-        let c = phase + TAU * f64::from(k) / f64::from(teeth);
-        pts.push(at(root, c - half(start)));
-        for j in 0..5 {
-            let rho = start + (tip - start) * f64::from(j) / 4.0;
-            pts.push(at(rho, c - half(rho)));
-        }
-        pts.push(at(tip, c));
-        for j in (0..5).rev() {
-            let rho = start + (tip - start) * f64::from(j) / 4.0;
-            pts.push(at(rho, c + half(rho)));
-        }
-        pts.push(at(root, c + half(start)));
-        pts.push(at(root, c + PI / f64::from(teeth)));
-    }
-    pts
+/// Parametric watertight 3D involute spur gear asset with bore, recessed web, hub, optional
+/// lightening holes, backlash, tip relief, lead crowning, and face edge chamfers.
+#[allow(clippy::too_many_arguments)]
+fn gear_asset(
+    name: &str,
+    teeth: u32,
+    mate_teeth: u32,
+    bore_radius_m: f64,
+    rim_thickness_m: f64,
+    hub_radius_m: f64,
+    lightening_holes: u32,
+    lightening_hole_radius_m: f64,
+    phase_deg: f64,
+) -> GeometryAsset {
+    cad_union(
+        name,
+        vec![(
+            "Gear",
+            GeomOp::Gear {
+                gear_kind: "External".into(),
+                tooth_form: "Spur".into(),
+                teeth,
+                mate_teeth,
+                module_m: pnum(MODULE),
+                pressure_angle_deg: pnum(20.0),
+                helix_angle_deg: pnum(0.0),
+                shaft_angle_deg: pnum(90.0),
+                face_width_m: pnum(GEAR_FACE_WIDTH),
+                profile_shift: pnum(0.0),
+                ha_star: pnum(1.0),
+                hf_star: pnum(1.25),
+                rho_fp_star: pnum(0.38),
+                backlash_m: pnum(1e-4),
+                tip_relief_m: pnum(30e-6),
+                tip_relief_len_frac: pnum(0.25),
+                tip_relief_exp: pnum(1.5),
+                root_relief_m: pnum(0.0),
+                profile_crowning_m: pnum(0.0),
+                lead_crowning_m: pnum(20e-6),
+                end_relief_m: pnum(0.0),
+                helix_slope_mod_m: pnum(0.0),
+                tip_chamfer_m: pnum(0.0),
+                edge_chamfer_m: pnum(5e-4),
+                bore_radius_m: pnum(bore_radius_m),
+                rim_thickness_m: pnum(rim_thickness_m),
+                hub_radius_m: pnum(hub_radius_m),
+                hub_length_m: pnum(GEAR_FACE_WIDTH),
+                web_thickness_m: pnum(0.02),
+                lightening_holes,
+                lightening_hole_radius_m: pnum(lightening_hole_radius_m),
+                center: pv3([0.0; 3]),
+                rot_deg: pv3([0.0; 3]),
+                phase_deg: pnum(phase_deg),
+            },
+        )],
+    )
 }
 
 /// Outline of a toothed belt pulley: the belt's pitch line (radius `r`) runs 2 mm outside the tooth tips.
@@ -68,9 +97,9 @@ fn pulley_outline(teeth: u32, r: f64) -> Vec<[f64; 2]> {
     pts
 }
 
-/// A wheel about z: toothed rim, recessed web on both faces (between `hub` and `rim`), `holes` round lightening holes
-/// (circle radius, hole radius) and its shaft, which reaches down to the bearing.
-fn wheel_asset(
+/// A belt pulley wheel about z: toothed rim, recessed web on both faces (between `hub` and `rim`),
+/// `holes` round lightening holes (circle radius, hole radius) and its shaft, which reaches down to the bearing.
+fn pulley_asset(
     name: &str,
     outline: Vec<[f64; 2]>,
     width: f64,
@@ -107,7 +136,7 @@ fn wheel_asset(
 pub fn build() -> Project {
     let mut b = B::new(
         "Gear train and pulley",
-        "After demo_MBS_gears: a motor drives gear A, which meshes with gear B (ChLinkLockGear); a belt pulley (ChLinkLockPulley) couples gear B to wheel C. The gears and pulleys carry tooth counts (20 : 40 gear pair, 40 : 30 toothed belt) that are consistent with the pitch radii. Shafts are revolute joints at each body origin. Check: the speed ratios follow the tooth counts, omega_B = -omega_A * 20 / 40 = -3 rad/s and omega_C = omega_B * 40 / 30 = -4 rad/s for the 6 rad/s motor (wheel C at -4 rad/s from the first sample). The gears have involute teeth of module 10 mm (20 deg pressure angle) and wheel C is a belt pulley; mass and inertia are those of solid 50 mm discs of the pitch radius with 1000 kg/m^3.",
+        "After demo_MBS_gears: a motor drives gear A, which meshes with gear B (ChLinkLockGear); a belt pulley (ChLinkLockPulley) couples gear B to wheel C. The gears and pulleys carry tooth counts (20 : 40 gear pair, 40 : 30 toothed belt) that are consistent with the pitch radii. Shafts are revolute joints at each body origin. Check: the speed ratios follow the tooth counts, omega_B = -omega_A * 20 / 40 = -3 rad/s and omega_C = omega_B * 40 / 30 = -4 rad/s for the 6 rad/s motor (wheel C at -4 rad/s from the first sample). The gears are parametric involute solids of module 10 mm (20 deg pressure angle, 50 mm face width, 0.2 mm backlash, 30 um tip relief, 20 um lead crowning, 0.5 mm edge chamfer) and wheel C is a belt pulley; mass and inertia are those of solid 50 mm discs of the pitch radius with 1000 kg/m^3.",
     );
     let gnd = b.add("ground", "Truss", 80.0, 360.0, &[]);
     // mass and inertia of solid 50 mm discs of the pitch radius with 1000 kg/m^3; the teeth are drawn only
@@ -123,12 +152,12 @@ pub fn build() -> Project {
         b.add("body", name, x, 80.0, &params)
     };
     let ga = wheel(&mut b, "GearA", 280.0, 0.1, v3(0.0, 0.0, 0.0));
-    b.set_geom(ga, wheel_asset("GearA", involute_outline(20, 0.0), 0.05, 0.035, 0.07, None));
+    b.set_geom(ga, gear_asset("GearA", 20, 40, 0.02, 0.0175, 0.035, 0, 0.0, 0.0));
     let gb = wheel(&mut b, "GearB", 520.0, 0.2, v3(0.3, 0.0, 0.0));
     // half a pitch turned, so that a gap faces the tooth of gear A on the line of centers
-    b.set_geom(gb, wheel_asset("GearB", involute_outline(40, PI / 40.0), 0.05, 0.045, 0.165, Some((0.105, 0.03))));
+    b.set_geom(gb, gear_asset("GearB", 40, 20, 0.02, 0.0225, 0.045, 6, 0.03, 180.0 / 40.0));
     let wc = wheel(&mut b, "WheelC", 760.0, 0.15, v3(0.3, 0.6, 0.0));
-    b.set_geom(wc, wheel_asset("WheelC", pulley_outline(30, 0.15), 0.04, 0.038, 0.12, Some((0.08, 0.024))));
+    b.set_geom(wc, pulley_asset("WheelC", pulley_outline(30, 0.15), 0.04, 0.038, 0.12, Some((0.08, 0.024))));
     let mot = b.add(
         "motor_rot",
         "Motor",
@@ -148,7 +177,19 @@ pub fn build() -> Project {
         "GearAB",
         400.0,
         160.0,
-        &[("ra", n(0.1)), ("rb", n(0.2)), ("teeth_a", i(20)), ("teeth_b", i(40))],
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Spur")),
+            ("module_mm", n(10.0)),
+            ("teeth_a", i(20)),
+            ("teeth_b", i(40)),
+            ("face_width_mm", n(50.0)),
+            ("backlash_mm", n(0.2)),
+            ("tip_relief_um", n(30.0)),
+            ("tip_relief_b_um", n(30.0)),
+            ("lead_crowning_um", n(20.0)),
+            ("edge_chamfer_mm", n(0.5)),
+        ],
     );
     let pul = b.add(
         "pulley",

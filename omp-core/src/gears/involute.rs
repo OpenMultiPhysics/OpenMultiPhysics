@@ -1,7 +1,7 @@
-//! 3D involute spur & helical gear geometry, micro-geometry modifications, Weber–Banaschek
-//! tooth/foundation compliance, slice-method time-varying mesh stiffness $k_m(\theta)$, loaded
-//! static transmission error (STE), peak-to-peak transmission error (PPTE), and face load
-//! distribution factor $K_{H\beta}$.
+//! 3D involute spur, helical, herringbone, and internal gear geometry, micro-geometry modifications,
+//! Weber–Banaschek tooth/foundation compliance, slice-method time-varying mesh stiffness $k_m(\theta)$,
+//! loaded static transmission error (STE), peak-to-peak transmission error (PPTE), face load
+//! distribution factor $K_{H\beta}$, and mesh/planetary feasibility diagnostics.
 //!
 //! # Governing equations (SI units)
 //!
@@ -126,6 +126,15 @@ impl GearMaterial {
     }
 }
 
+/// Axial tooth form of a cylindrical involute gear pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToothForm {
+    #[default]
+    Spur,
+    Helical,
+    Herringbone,
+}
+
 /// Flank micro-geometry modifications and shaft misalignment (all clearances/reliefs in [m], angles in [rad]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MicroGeometry {
@@ -139,14 +148,29 @@ pub struct MicroGeometry {
     pub tip_relief_exponent: f64,
     /// Root relief amplitude on pinion $C_{f1}$ [m] (adds ease-off at mesh entry $\xi \to 0$).
     pub root_relief_pinion_m: f64,
+    /// Root relief amplitude on wheel $C_{f2}$ [m] (acts near $\xi \to 1$ together with pinion tip relief).
+    #[serde(default)]
+    pub root_relief_wheel_m: f64,
     /// Symmetric profile crowning $C_\alpha$ [m] (parabolic $4 C_\alpha (\xi - 0.5)^2$ along line of action).
     pub profile_crowning_m: f64,
     /// Symmetric lead (barreling) crowning $C_\beta$ [m] (parabolic $4 C_\beta (\zeta - 0.5)^2$ across face width).
     pub lead_crowning_m: f64,
+    /// Face-end relief $C_{\text{end}}$ [m] (parabolic ease-off over outer 15% of face width at both ends).
+    #[serde(default)]
+    pub end_relief_m: f64,
     /// Helix slope modification $C_{H\beta}$ [m] across full face width (compensates shaft misalignment).
     pub helix_slope_mod_m: f64,
     /// Effective mesh misalignment angle $\gamma_{\text{mis}}$ [rad] in the plane of action.
     pub misalignment_rad: f64,
+    /// Circumferential pitch-circle backlash clearance $j_t$ [m] (used in 3D tooth thinning and clearance checks).
+    #[serde(default)]
+    pub backlash_m: f64,
+    /// Tooth tip chamfer size [m] (used in 3D solid tooth tip beveling).
+    #[serde(default)]
+    pub tip_chamfer_m: f64,
+    /// 45° front/back face tooth edge chamfer size [m] (used in 3D solid tooth edge beveling).
+    #[serde(default)]
+    pub edge_chamfer_m: f64,
 }
 
 impl MicroGeometry {
@@ -164,10 +188,15 @@ impl MicroGeometry {
         let len = if self.tip_relief_length_frac > 1e-6 { self.tip_relief_length_frac.clamp(0.02, 0.5) } else { 0.25 };
         let exp = if self.tip_relief_exponent > 0.1 { self.tip_relief_exponent } else { 1.5 };
 
-        // Pinion tip relief acts near xi -> 1 (end of mesh cycle for pinion)
-        let e_tip1 = if xi > 1.0 - len && self.tip_relief_pinion_m > 0.0 {
-            let u = (xi - (1.0 - len)) / len;
-            self.tip_relief_pinion_m * u.powf(exp)
+        // Pinion tip relief + wheel root relief act near xi -> 1 (end of mesh cycle for pinion)
+        let e_tip1 = if xi > 1.0 - len {
+            let amp = self.tip_relief_pinion_m.max(0.0) + self.root_relief_wheel_m.max(0.0);
+            if amp > 0.0 {
+                let u = (xi - (1.0 - len)) / len;
+                amp * u.powf(exp)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -186,34 +215,51 @@ impl MicroGeometry {
         let e_prof = 4.0 * self.profile_crowning_m.max(0.0) * dx * dx;
         let e_lead = 4.0 * self.lead_crowning_m.max(0.0) * dz * dz;
 
+        // Symmetric parabolic end relief over outer 15% of face width at both ends
+        let e_end = if self.end_relief_m > 0.0 {
+            let end_frac = 0.15;
+            if zeta < end_frac {
+                let u = (end_frac - zeta) / end_frac;
+                self.end_relief_m * u * u
+            } else if zeta > 1.0 - end_frac {
+                let u = (zeta - (1.0 - end_frac)) / end_frac;
+                self.end_relief_m * u * u
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
         // Net linear helix error = misalignment minus helix slope correction
         let f_net = face_width_m * self.misalignment_rad - self.helix_slope_mod_m;
         let e_mis = f_net * dz;
 
-        e_tip1 + e_entry + e_prof + e_lead + e_mis
+        e_tip1 + e_entry + e_prof + e_lead + e_end + e_mis
     }
 }
 
-/// Macro- and micro-geometric specification of an external cylindrical spur or helical gear pair.
+/// Macro- and micro-geometric specification of an external or internal cylindrical involute gear pair
+/// (spur, helical, or herringbone).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InvoluteGearPair {
-    /// Pinion tooth count $z_1$ (driving gear).
+    /// Pinion tooth count $z_1$ (driving external gear).
     pub z1: u32,
-    /// Wheel tooth count $z_2$ (driven gear).
+    /// Wheel or internal ring tooth count $z_2$ (driven gear; must satisfy $z_2 > z_1$ when `is_internal`).
     pub z2: u32,
     /// Normal module $m_n$ [m].
     pub module_n_m: f64,
     /// Normal pressure angle $\alpha_n$ [rad] (typically 20° = 0.349066 rad).
     pub pressure_angle_n_rad: f64,
-    /// Helix angle at reference cylinder $\beta$ [rad] (`0.0` for spur gears).
+    /// Helix angle at reference cylinder $\beta$ [rad] (used when `tooth_form` is `Helical` or `Herringbone`).
     pub helix_angle_rad: f64,
     /// Common working face width $b$ [m].
     pub face_width_m: f64,
     /// Profile shift coefficient of pinion $x_1$ [-].
     pub x1: f64,
-    /// Profile shift coefficient of wheel $x_2$ [-].
+    /// Profile shift coefficient of wheel $x_2$ [-] (for internal ring, positive shifts cavity outward per ISO 21771).
     pub x2: f64,
-    /// Addendum factor $h_a^*$ [-] (standard 1.0).
+    /// Addendum factor $h_{a1}^*$ [-] (standard 1.0).
     pub ha_star: f64,
     /// Dedendum factor $h_f^*$ [-] (standard 1.25).
     pub hf_star: f64,
@@ -229,6 +275,15 @@ pub struct InvoluteGearPair {
     pub mat2: GearMaterial,
     /// Flank micro-geometry and misalignment.
     pub micro: MicroGeometry,
+    /// False for an external pair; true for an external pinion `z1` meshing inside an internal ring `z2`.
+    #[serde(default)]
+    pub is_internal: bool,
+    /// Tooth form (`Spur`, `Helical`, or `Herringbone`).
+    #[serde(default)]
+    pub tooth_form: ToothForm,
+    /// Optional wheel addendum factor $h_{a2}^*$. Defaults to `0.8` when `is_internal` and `self.ha_star` otherwise.
+    #[serde(default)]
+    pub ha_star_2: Option<f64>,
 }
 
 impl InvoluteGearPair {
@@ -251,19 +306,65 @@ impl InvoluteGearPair {
             mat1: GearMaterial::case_hardened_steel(),
             mat2: GearMaterial::case_hardened_steel(),
             micro: MicroGeometry::ideal(),
+            is_internal: false,
+            tooth_form: ToothForm::Spur,
+            ha_star_2: None,
         }
     }
 
     /// Creates a standard external helical gear pair with helix angle `helix_deg` [deg].
     pub fn helical(z1: u32, z2: u32, module_n_m: f64, helix_deg: f64, face_width_m: f64) -> Self {
         let mut g = Self::spur(z1, z2, module_n_m, face_width_m);
+        g.tooth_form = ToothForm::Helical;
         g.helix_angle_rad = helix_deg.to_radians();
         g
     }
 
+    /// Creates a standard external herringbone (double-helical) gear pair with helix angle `helix_deg` [deg].
+    pub fn herringbone(z1: u32, z2: u32, module_n_m: f64, helix_deg: f64, face_width_m: f64) -> Self {
+        let mut g = Self::helical(z1, z2, module_n_m, helix_deg, face_width_m);
+        g.tooth_form = ToothForm::Herringbone;
+        g
+    }
+
+    /// Creates a standard internal gear pair (external pinion `z1` inside internal ring `z2`, `z2 > z1`).
+    /// Uses `ha_star_2 = Some(0.8)` per standard internal-gear anti-interference practice.
+    pub fn internal(z1: u32, z2: u32, module_n_m: f64, helix_deg: f64, face_width_m: f64) -> Self {
+        let mut g = Self::spur(z1, z2, module_n_m, face_width_m);
+        g.is_internal = true;
+        g.ha_star_2 = Some(0.8);
+        if helix_deg.abs() > 1e-9 {
+            g.tooth_form = ToothForm::Helical;
+            g.helix_angle_rad = helix_deg.to_radians();
+        }
+        g
+    }
+
+    /// Effective signed helix angle [rad], equal to `0.0` when `tooth_form == ToothForm::Spur`.
+    #[inline]
+    pub fn effective_helix_rad(&self) -> f64 {
+        match self.tooth_form {
+            ToothForm::Spur => 0.0,
+            ToothForm::Helical | ToothForm::Herringbone => self.helix_angle_rad,
+        }
+    }
+
+    /// Effective wheel addendum factor $h_{a2}^*$: defaults to `0.8` for internal rings and `self.ha_star` otherwise.
+    #[inline]
+    pub fn effective_ha_star_2(&self) -> f64 {
+        self.ha_star_2.unwrap_or(if self.is_internal { 0.8 } else { self.ha_star })
+    }
+
     /// Validates geometry and computes derived kinematic and contact-ratio properties.
     pub fn geometry(&self) -> Result<GearPairGeometry, String> {
-        if self.z1 < 6 || self.z2 < 6 {
+        if self.is_internal {
+            if self.z1 < 6 || self.z2 < 12 {
+                return Err("internal gear pair requires z1 >= 6 and z2 >= 12".into());
+            }
+            if self.z2 <= self.z1 {
+                return Err("internal gear pair requires z2 > z1".into());
+            }
+        } else if self.z1 < 6 || self.z2 < 6 {
             return Err("gear tooth counts z1 and z2 must be >= 6".into());
         }
         if !(self.module_n_m > 0.0 && self.face_width_m > 0.0) {
@@ -272,16 +373,17 @@ impl InvoluteGearPair {
         if !(self.pressure_angle_n_rad > 0.05 && self.pressure_angle_n_rad < 0.75) {
             return Err("pressure_angle_n_rad must lie in (0.05, 0.75) rad".into());
         }
-        if self.helix_angle_rad.abs() > 0.85 {
+        let beta = self.effective_helix_rad();
+        if beta.abs() > 0.85 {
             return Err("|helix_angle_rad| must be <= 0.85 rad (~48.7 deg)".into());
         }
 
         let mn = self.module_n_m;
-        let cos_b = self.helix_angle_rad.cos();
-        let sin_b = self.helix_angle_rad.abs().sin();
+        let cos_b = beta.cos();
+        let sin_b = beta.abs().sin();
         let mt = mn / cos_b;
         let alpha_t = (self.pressure_angle_n_rad.tan() / cos_b).atan();
-        let beta_b = (self.helix_angle_rad.abs().tan() * alpha_t.cos()).atan();
+        let beta_b = (beta.abs().tan() * alpha_t.cos()).atan();
 
         let z1 = self.z1 as f64;
         let z2 = self.z2 as f64;
@@ -289,9 +391,91 @@ impl InvoluteGearPair {
         let r2 = 0.5 * z2 * mt;
         let rb1 = r1 * alpha_t.cos();
         let rb2 = r2 * alpha_t.cos();
-        let a0 = r1 + r2;
+        let ha1 = self.ha_star;
+        let ha2 = self.effective_ha_star_2();
+        let tan_an = self.pressure_angle_n_rad.tan();
+        let pbt = PI * mt * alpha_t.cos();
+        let eps_beta = if self.tooth_form == ToothForm::Herringbone {
+            0.5 * self.face_width_m * sin_b / (PI * mn)
+        } else {
+            self.face_width_m * sin_b / (PI * mn)
+        };
 
-        let inv_awt = involute_fn(alpha_t) + 2.0 * (self.x1 + self.x2) / (z1 + z2) * self.pressure_angle_n_rad.tan();
+        if self.is_internal {
+            // ISO 21771 positive-magnitude internal gear pair geometry (same-hand helix)
+            let a0 = r2 - r1;
+            let inv_awt = involute_fn(alpha_t) + 2.0 * (self.x2 - self.x1) / (z2 - z1) * tan_an;
+            if inv_awt < 0.0 {
+                return Err("negative working involute angle (internal profile shift difference too negative)".into());
+            }
+            let alpha_wt = involute_inv(inv_awt);
+            let aw = a0 * alpha_t.cos() / alpha_wt.cos();
+            let rw1 = aw * z1 / (z2 - z1);
+            let rw2 = aw * z2 / (z2 - z1);
+
+            let ra1 = r1 + (ha1 + self.x1) * mn;
+            let rf1 = r1 - (self.hf_star - self.x1) * mn;
+            let ra2 = r2 - (ha2 - self.x2) * mn;
+            let rf2 = r2 + (self.hf_star + self.x2) * mn;
+
+            let g1 = (ra1 * ra1 - rb1 * rb1).max(0.0).sqrt();
+            let g2 = (ra2 * ra2 - rb2 * rb2).max(0.0).sqrt();
+            let path_of_contact = g1 - g2 + aw * alpha_wt.sin();
+            if path_of_contact <= 0.0 {
+                return Err("internal gear pair has non-positive path of contact".into());
+            }
+
+            let eps_alpha = path_of_contact / pbt;
+            let eps_gamma = eps_alpha + eps_beta;
+
+            let tip_clearance_1_m = rf2 - aw - ra1;
+            let tip_clearance_2_m = ra2 - aw - rf1;
+
+            let aa1 = (rb1 / ra1.max(1e-12)).clamp(-1.0, 1.0).acos();
+            let psi_a1 = (0.5 * PI + 2.0 * self.x1 * tan_an) / z1 + involute_fn(alpha_t) - involute_fn(aa1);
+            let tip_thickness_1_m = 2.0 * ra1 * psi_a1;
+
+            let tip_thickness_2_m = if ra2 >= rb2 {
+                let aa2 = (rb2 / ra2).clamp(-1.0, 1.0).acos();
+                let psi_a2 = (0.5 * PI - 2.0 * self.x2 * tan_an) / z2 - involute_fn(alpha_t) + involute_fn(aa2);
+                2.0 * ra2 * psi_a2
+            } else {
+                0.0
+            };
+
+            return Ok(GearPairGeometry {
+                u: z2 / z1,
+                module_t_m: mt,
+                alpha_t_rad: alpha_t,
+                alpha_wt_rad: alpha_wt,
+                beta_b_rad: beta_b,
+                r1_m: r1,
+                r2_m: r2,
+                rb1_m: rb1,
+                rb2_m: rb2,
+                rw1_m: rw1,
+                rw2_m: rw2,
+                ra1_m: ra1,
+                ra2_m: ra2,
+                rf1_m: rf1,
+                rf2_m: rf2,
+                a0_m: a0,
+                aw_m: aw,
+                pbt_m: pbt,
+                path_of_contact_m: path_of_contact,
+                eps_alpha,
+                eps_beta,
+                eps_gamma,
+                is_internal: true,
+                tip_clearance_1_m,
+                tip_clearance_2_m,
+                tip_thickness_1_m,
+                tip_thickness_2_m,
+            });
+        }
+
+        let a0 = r1 + r2;
+        let inv_awt = involute_fn(alpha_t) + 2.0 * (self.x1 + self.x2) / (z1 + z2) * tan_an;
         if inv_awt < 0.0 {
             return Err("negative working involute angle (profile shift sum too negative)".into());
         }
@@ -304,12 +488,11 @@ impl InvoluteGearPair {
         let y_mod = (aw - a0) / mn;
         let delta_y = (self.x1 + self.x2 - y_mod).max(0.0);
 
-        let ra1 = r1 + (self.ha_star + self.x1 - delta_y) * mn;
-        let ra2 = r2 + (self.ha_star + self.x2 - delta_y) * mn;
+        let ra1 = r1 + (ha1 + self.x1 - delta_y) * mn;
+        let ra2 = r2 + (ha2 + self.x2 - delta_y) * mn;
         let rf1 = r1 - (self.hf_star - self.x1) * mn;
         let rf2 = r2 - (self.hf_star - self.x2) * mn;
 
-        let pbt = PI * mt * alpha_t.cos();
         let g1 = (ra1 * ra1 - rb1 * rb1).max(0.0).sqrt();
         let g2 = (ra2 * ra2 - rb2 * rb2).max(0.0).sqrt();
         let path_of_contact = g1 + g2 - aw * alpha_wt.sin();
@@ -318,8 +501,17 @@ impl InvoluteGearPair {
         }
 
         let eps_alpha = path_of_contact / pbt;
-        let eps_beta = self.face_width_m * sin_b / (PI * mn);
         let eps_gamma = eps_alpha + eps_beta;
+
+        let tip_clearance_1_m = aw - ra1 - rf2;
+        let tip_clearance_2_m = aw - ra2 - rf1;
+
+        let aa1 = (rb1 / ra1.max(1e-12)).clamp(-1.0, 1.0).acos();
+        let aa2 = (rb2 / ra2.max(1e-12)).clamp(-1.0, 1.0).acos();
+        let tip_thickness_1_m =
+            2.0 * ra1 * ((0.5 * PI + 2.0 * self.x1 * tan_an) / z1 + involute_fn(alpha_t) - involute_fn(aa1));
+        let tip_thickness_2_m =
+            2.0 * ra2 * ((0.5 * PI + 2.0 * self.x2 * tan_an) / z2 + involute_fn(alpha_t) - involute_fn(aa2));
 
         Ok(GearPairGeometry {
             u: z2 / z1,
@@ -344,6 +536,11 @@ impl InvoluteGearPair {
             eps_alpha,
             eps_beta,
             eps_gamma,
+            is_internal: false,
+            tip_clearance_1_m,
+            tip_clearance_2_m,
+            tip_thickness_1_m,
+            tip_thickness_2_m,
         })
     }
 }
@@ -375,11 +572,11 @@ pub struct GearPairGeometry {
     pub rw2_m: f64,
     /// Pinion tip radius $r_{a1}$ [m].
     pub ra1_m: f64,
-    /// Wheel tip radius $r_{a2}$ [m].
+    /// Wheel tip radius $r_{a2}$ [m] (inner tip radius for an internal ring gear).
     pub ra2_m: f64,
     /// Pinion root radius $r_{f1}$ [m].
     pub rf1_m: f64,
-    /// Wheel root radius $r_{f2}$ [m].
+    /// Wheel root radius $r_{f2}$ [m] (outer root radius for an internal ring gear).
     pub rf2_m: f64,
     /// Standard center distance $a_0$ [m].
     pub a0_m: f64,
@@ -395,6 +592,21 @@ pub struct GearPairGeometry {
     pub eps_beta: f64,
     /// Total contact ratio $\varepsilon_\gamma = \varepsilon_\alpha + \varepsilon_\beta$ [-].
     pub eps_gamma: f64,
+    /// True for an internal ring gear mesh.
+    #[serde(default)]
+    pub is_internal: bool,
+    /// Radial tip clearance of pinion tip to wheel root [m].
+    #[serde(default)]
+    pub tip_clearance_1_m: f64,
+    /// Radial tip clearance of wheel tip to pinion root [m].
+    #[serde(default)]
+    pub tip_clearance_2_m: f64,
+    /// Nominal transverse tooth thickness at pinion tip circle [m].
+    #[serde(default)]
+    pub tip_thickness_1_m: f64,
+    /// Nominal transverse tooth thickness at wheel tip circle [m].
+    #[serde(default)]
+    pub tip_thickness_2_m: f64,
 }
 
 /// 3D structured involute flank mesh with micro-geometry ease-off applied along the surface normal.
@@ -436,6 +648,7 @@ pub fn involute_flank_surface(
     let mut points_m = Vec::with_capacity(np * na);
     let mut relief_m = Vec::with_capacity(np * na);
 
+    let beta = pair.effective_helix_rad();
     for i in 0..np {
         let xi = i as f64 / (np - 1) as f64;
         let t = t_start + xi * (t_end - t_start);
@@ -445,14 +658,18 @@ pub fn involute_flank_surface(
         let phi = t - psi_b;
         let x_inv = rb * (phi.cos() + t * phi.sin());
         let y_inv = rb * (phi.sin() - t * phi.cos());
-        // Outward unit normal to involute at roll angle t (tangent to base circle)
-        let nx0 = -phi.sin();
-        let ny0 = phi.cos();
+        // Outward unit normal to this lower (-y) involute flank (tangent to base circle, pointing into space)
+        let nx0 = phi.sin();
+        let ny0 = -phi.cos();
 
         for j in 0..na {
             let zeta = j as f64 / (na - 1) as f64;
             let z = (zeta - 0.5) * pair.face_width_m;
-            let twist = z * pair.helix_angle_rad.tan() / r_ref;
+            let twist = match pair.tooth_form {
+                ToothForm::Spur => 0.0,
+                ToothForm::Helical => z * beta.tan() / r_ref,
+                ToothForm::Herringbone => (0.5 * pair.face_width_m - z.abs()) * beta.tan() / r_ref,
+            };
             let e = pair.micro.gap_at(xi, zeta, pair.face_width_m).max(0.0);
             // Apply relief inward along flank normal
             let xl = x_inv - e * nx0;
@@ -496,7 +713,8 @@ fn single_tooth_compliance_per_unit_width(
     let r_lo = rf.max(rb * 0.98);
     let r_hi = r_ref + (ha_star + x) * mn;
     let frac = ((r_contact - r_lo) / (r_hi - r_lo).max(1e-9)).clamp(0.05, 1.0);
-    let rc_n = (rf_n + frac * (ra_n - rf_n)).clamp(rb_n.max(rf_n + 0.1 * mn), ra_n);
+    let rc_lo = rb_n.max(rf_n + 0.1 * mn);
+    let rc_n = (rf_n + frac * (ra_n - rf_n)).clamp(rc_lo, ra_n.max(rc_lo));
 
     // Contact pressure angle and half-tooth angle at contact point
     let alpha_c = (rb_n / rc_n).clamp(-1.0, 1.0).acos();
@@ -562,24 +780,110 @@ fn single_tooth_compliance_per_unit_width(
     plane_strain * (c_beam + c_found)
 }
 
+/// Single-tooth compliance of an internal ring gear tooth (plane-strain Timoshenko cantilever
+/// pointing inward from outer root circle `rf` to inner tip circle `ra`, plus Sainsot–Velex
+/// fillet foundation compliance), returning `[m^2 / N]`.
+#[allow(clippy::too_many_arguments)]
+fn single_internal_tooth_compliance_per_unit_width(
+    z: u32,
+    mn: f64,
+    alpha_n: f64,
+    beta: f64,
+    x: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rim_ratio: f64,
+    mat: GearMaterial,
+    r_contact: f64,
+    rb: f64,
+    ra: f64,
+    rf: f64,
+) -> f64 {
+    let zn = (z as f64) / beta.cos().powi(3);
+    let r_n = 0.5 * zn * mn;
+    let rb_n = r_n * alpha_n.cos();
+    let ra_n = r_n - (ha_star - x) * mn;
+    let rf_n = r_n + (hf_star + x) * mn;
+
+    // Map transverse contact radius fraction from inner tip (ra) to outer root (rf)
+    let frac = ((r_contact - ra) / (rf - ra).max(1e-9)).clamp(0.0, 0.95);
+    let rc_lo = rb_n.max(ra_n);
+    let rc_n = (ra_n + frac * (rf_n - ra_n)).clamp(rc_lo, (rf_n - 0.1 * mn).max(rc_lo));
+
+    let alpha_c = (rb_n / rc_n).clamp(-1.0, 1.0).acos();
+    let psi_ref = (0.5 * PI - 2.0 * x * alpha_n.tan()) / zn;
+    let psi_c = (psi_ref - involute_fn(alpha_n) + involute_fn(alpha_c)).max(0.0);
+    let alpha_load = (alpha_c + psi_c).min(1.35);
+
+    // Distance from outer root circle inward to load point along tooth centerline
+    let y_c = (rf_n - rc_n * psi_c.cos()).max(0.15 * mn);
+
+    let alpha_rf = (rb_n / rf_n).clamp(-1.0, 1.0).acos();
+    let psi_hi = (PI / zn).max(1e-4);
+    let psi_lo = (0.05 / zn).min(0.5 * psi_hi);
+    let psi_root = (psi_ref - involute_fn(alpha_n) + involute_fn(alpha_rf) + 0.30 / zn).clamp(psi_lo, psi_hi);
+    let s_root = 2.0 * rf_n * psi_root.sin().max(1e-4);
+
+    let n_int = 16usize;
+    let dy = y_c / n_int as f64;
+    let cos_al = alpha_load.cos();
+    let tan_al = alpha_load.tan();
+    let shear_coeff = 2.4 * (1.0 + mat.nu) + tan_al * tan_al;
+
+    let mut int_term = 0.0;
+    for k in 0..n_int {
+        let y = (k as f64 + 0.5) * dy;
+        let r_y = rf_n - y;
+        let s_y = if r_y >= rb_n {
+            let a_y = (rb_n / r_y).clamp(-1.0, 1.0).acos();
+            let psi_y = (psi_ref - involute_fn(alpha_n) + involute_fn(a_y)).max(1e-4);
+            2.0 * r_y * psi_y.sin().max(1e-4)
+        } else {
+            let s_tip = 2.0 * ra_n.max(1e-6) * psi_ref.max(1e-4).sin().max(1e-4);
+            let t = ((rb_n - r_y) / (rb_n - ra_n).max(1e-9)).clamp(0.0, 1.0);
+            s_root * (1.0 - t) + s_tip * t
+        };
+        let arm = y_c - y;
+        int_term += (12.0 * arm * arm / (s_y * s_y * s_y) + shear_coeff / s_y) * dy;
+    }
+
+    let c_beam = cos_al * cos_al * int_term;
+
+    // Sainsot, Velex & Duverger (2004) foundation compliance adapted with wide internal root chord
+    let h_fi = (1.0 + rim_ratio.max(0.5)).clamp(1.5, 4.0);
+    let theta_f = psi_root.clamp(0.02, 0.30);
+    let coeff = |a: f64, b: f64, c: f64, d: f64, e: f64, f: f64| -> f64 {
+        a / (theta_f * theta_f) + b * h_fi * h_fi + c * h_fi / theta_f + d / theta_f + e * h_fi + f
+    };
+    let l_star = coeff(-5.574e-5, -1.9986e-3, -2.3015e-4, 4.7702e-3, 0.0271, 6.8045).max(1.0);
+    let m_star = coeff(60.111e-5, 28.100e-3, -83.431e-4, -9.9256e-3, 0.1624, 0.9086).max(0.2);
+    let p_star = coeff(-50.952e-5, 185.50e-3, 0.0538e-4, 53.300e-3, 0.2895, 0.9236).max(0.5);
+    let q_star = coeff(-6.2042e-5, 9.0889e-3, -4.0964e-4, 7.8297e-3, -0.1472, 0.6904).max(0.1);
+
+    let uf_sf = y_c / s_root.max(1e-6);
+    let c_found =
+        cos_al * cos_al * (l_star * uf_sf * uf_sf + m_star * uf_sf + p_star * (1.0 + q_star * tan_al * tan_al));
+
+    let _ = rb;
+    let plane_strain = (1.0 - mat.nu * mat.nu) / mat.e_pa;
+    plane_strain * (c_beam + c_found)
+}
+
 /// Evaluates the Weber–Banaschek single-pair mesh stiffness per unit face width $c'(\xi)$ [N/(m·m)]
 /// at normalized position $\xi \in [0, 1]$ along the active path of contact.
 pub fn single_pair_stiffness_per_width(pair: &InvoluteGearPair, geom: &GearPairGeometry, xi: f64) -> f64 {
     let xi = xi.clamp(0.0, 1.0);
+    let beta = pair.effective_helix_rad();
     let s_max1 = (geom.ra1_m * geom.ra1_m - geom.rb1_m * geom.rb1_m).max(0.0).sqrt();
     let s_min1 = (s_max1 - geom.path_of_contact_m).max(0.0);
     let s1 = s_min1 + xi * geom.path_of_contact_m;
     let r_c1 = (geom.rb1_m * geom.rb1_m + s1 * s1).sqrt();
 
-    let s_max2 = (geom.ra2_m * geom.ra2_m - geom.rb2_m * geom.rb2_m).max(0.0).sqrt();
-    let s2 = (s_max2 - xi * geom.path_of_contact_m).max(0.0);
-    let r_c2 = (geom.rb2_m * geom.rb2_m + s2 * s2).sqrt();
-
     let d1 = single_tooth_compliance_per_unit_width(
         pair.z1,
         pair.module_n_m,
         pair.pressure_angle_n_rad,
-        pair.helix_angle_rad,
+        beta,
         pair.x1,
         pair.ha_star,
         pair.hf_star,
@@ -591,26 +895,58 @@ pub fn single_pair_stiffness_per_width(pair: &InvoluteGearPair, geom: &GearPairG
         geom.r1_m,
         geom.alpha_t_rad,
     );
-    let d2 = single_tooth_compliance_per_unit_width(
-        pair.z2,
-        pair.module_n_m,
-        pair.pressure_angle_n_rad,
-        pair.helix_angle_rad,
-        pair.x2,
-        pair.ha_star,
-        pair.hf_star,
-        pair.rim_ratio_2,
-        pair.mat2,
-        r_c2,
-        geom.rb2_m,
-        geom.rf2_m,
-        geom.r2_m,
-        geom.alpha_t_rad,
-    );
 
     // Local Hertzian line-contact compliance (Yang & Lin 1987 / Weber-Banaschek)
-    let d_hertz =
+    let d_hertz_base =
         (2.0 / PI) * ((1.0 - pair.mat1.nu.powi(2)) / pair.mat1.e_pa + (1.0 - pair.mat2.nu.powi(2)) / pair.mat2.e_pa);
+
+    let (d2, d_hertz) = if pair.is_internal {
+        // Internal ring contact moves outward from inner tip (ra2) toward outer root (rf2) as xi: 0 -> 1
+        let s_min2 = (geom.ra2_m * geom.ra2_m - geom.rb2_m * geom.rb2_m).max(0.0).sqrt();
+        let s2 = s_min2 + xi * geom.path_of_contact_m;
+        let r_c2 = (geom.rb2_m * geom.rb2_m + s2 * s2).sqrt();
+        let d2_int = single_internal_tooth_compliance_per_unit_width(
+            pair.z2,
+            pair.module_n_m,
+            pair.pressure_angle_n_rad,
+            beta,
+            pair.x2,
+            pair.effective_ha_star_2(),
+            pair.hf_star,
+            pair.rim_ratio_2,
+            pair.mat2,
+            r_c2,
+            geom.rb2_m,
+            geom.ra2_m,
+            geom.rf2_m,
+        );
+        // Concave-convex contact has larger equivalent curvature radius rho_eq = rho1*rho2/(rho2-rho1),
+        // reducing local Hertzian indentation compliance weakly (Weber & Banaschek 1953 logarithmic term).
+        let rho_ratio = if s2 > 1e-9 { (s1 / s2).clamp(0.0, 0.9) } else { 0.0 };
+        let hertz_scale = (1.0 - 0.18 * rho_ratio).clamp(0.75, 1.0);
+        (d2_int, d_hertz_base * hertz_scale)
+    } else {
+        let s_max2 = (geom.ra2_m * geom.ra2_m - geom.rb2_m * geom.rb2_m).max(0.0).sqrt();
+        let s2 = (s_max2 - xi * geom.path_of_contact_m).max(0.0);
+        let r_c2 = (geom.rb2_m * geom.rb2_m + s2 * s2).sqrt();
+        let d2_ext = single_tooth_compliance_per_unit_width(
+            pair.z2,
+            pair.module_n_m,
+            pair.pressure_angle_n_rad,
+            beta,
+            pair.x2,
+            pair.effective_ha_star_2(),
+            pair.hf_star,
+            pair.rim_ratio_2,
+            pair.mat2,
+            r_c2,
+            geom.rb2_m,
+            geom.rf2_m,
+            geom.r2_m,
+            geom.alpha_t_rad,
+        );
+        (d2_ext, d_hertz_base)
+    };
 
     1.0 / (d1 + d2 + d_hertz).max(1e-18)
 }
@@ -753,7 +1089,11 @@ pub fn solve_mesh_cycle(
 
         for j in 0..n_sl {
             let zeta = (j as f64 + 0.5) / n_sl as f64;
-            let shift = (zeta - 0.5) * total_axial_pitch_shift;
+            let shift = match pair.tooth_form {
+                ToothForm::Spur => 0.0,
+                ToothForm::Helical => (zeta - 0.5) * total_axial_pitch_shift,
+                ToothForm::Herringbone => (0.5 - (zeta - 0.5).abs()) * total_axial_pitch_shift,
+            };
             for k in -k_span..=k_span {
                 let s_pitch = phi + shift + k as f64;
                 if s_pitch >= 0.0 && s_pitch <= geom.eps_alpha {
@@ -832,4 +1172,327 @@ pub fn solve_mesh_cycle(
         ste_harmonics_m,
         stiffness_harmonics_n_per_m,
     })
+}
+
+/// Interference, undercut, tip-pointing, and contact-ratio diagnostics for a cylindrical gear pair
+/// (ISO 21771 / DIN 3960 / Litvin & Fuentes 2004 / Maitra *Handbook of Gear Design*).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GearMeshDiagnostics {
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+    pub undercut_1: bool,
+    pub undercut_2: bool,
+    pub tip_pointing_1: bool,
+    pub tip_pointing_2: bool,
+    pub internal_involute_interference: bool,
+    pub internal_trochoid_interference: bool,
+    pub eps_alpha: f64,
+    pub eps_beta: f64,
+    pub eps_gamma: f64,
+    pub tip_clearance_1_m: f64,
+    pub tip_clearance_2_m: f64,
+}
+
+/// Evaluates kinematic feasibility, undercut, tip pointing, radial tip clearance, contact ratio,
+/// and (for internal pairs) base-circle/involute and secondary trochoidal tip interference.
+pub fn check_mesh_feasibility(pair: &InvoluteGearPair) -> Result<GearMeshDiagnostics, String> {
+    let g = pair.geometry()?;
+    let mn = pair.module_n_m;
+    let beta = pair.effective_helix_rad();
+    let sin_an = pair.pressure_angle_n_rad.sin();
+    let sin2_an = sin_an * sin_an;
+    let cos3_b = beta.cos().powi(3);
+
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    // Virtual normal tooth counts for undercut limit (external gear generated by standard rack):
+    //   x_min = ha* - 0.5 * z_n * sin^2(alpha_n)
+    let zn1 = (pair.z1 as f64) / cos3_b;
+    let zn2 = (pair.z2 as f64) / cos3_b;
+    let x_min_1 = pair.ha_star - 0.5 * zn1 * sin2_an;
+    let undercut_1 = pair.x1 < x_min_1 - 1e-9;
+    if undercut_1 {
+        warnings.push(format!(
+            "pinion undercut risk: x1 = {:.3} < x_min = {:.3} (z_n1 = {:.1})",
+            pair.x1, x_min_1, zn1
+        ));
+    }
+
+    let undercut_2 = if pair.is_internal {
+        false
+    } else {
+        let x_min_2 = pair.effective_ha_star_2() - 0.5 * zn2 * sin2_an;
+        let u2 = pair.x2 < x_min_2 - 1e-9;
+        if u2 {
+            warnings.push(format!(
+                "wheel undercut risk: x2 = {:.3} < x_min = {:.3} (z_n2 = {:.1})",
+                pair.x2, x_min_2, zn2
+            ));
+        }
+        u2
+    };
+
+    // Contact ratio checks
+    if g.eps_gamma <= 1.0 {
+        errors.push(format!("total contact ratio eps_gamma = {:.3} <= 1.0 (discontinuous tooth engagement)", g.eps_gamma));
+    }
+    if g.eps_alpha < 1.2 {
+        warnings.push(format!("low transverse contact ratio eps_alpha = {:.3} < 1.2", g.eps_alpha));
+    }
+
+    // Tip pointing checks (standard minimum top land s_a >= 0.2 * m_n)
+    let tip_pointing_1 = g.tip_thickness_1_m < 0.2 * mn;
+    let tip_pointing_2 = g.tip_thickness_2_m < 0.2 * mn;
+    if tip_pointing_1 {
+        warnings.push(format!(
+            "pinion tip pointing: s_a1 = {:.3}*m_n < 0.2*m_n",
+            g.tip_thickness_1_m / mn
+        ));
+    }
+    if tip_pointing_2 {
+        warnings.push(format!(
+            "{} tip pointing: s_a2 = {:.3}*m_n < 0.2*m_n",
+            if pair.is_internal { "ring" } else { "wheel" },
+            g.tip_thickness_2_m / mn
+        ));
+    }
+
+    // Radial tip clearance checks
+    for (label, c) in [("pinion tip to wheel root", g.tip_clearance_1_m), ("wheel tip to pinion root", g.tip_clearance_2_m)] {
+        if c <= 0.0 {
+            errors.push(format!("radial interference ({label}): clearance = {:.3}*m_n <= 0", c / mn));
+        } else if c < 0.1 * mn {
+            warnings.push(format!("tight tip clearance ({label}): {:.3}*m_n < 0.1*m_n", c / mn));
+        }
+    }
+
+    // Internal-gear involute/base-circle and secondary trochoidal tip-to-tip interference
+    let mut internal_involute_interference = false;
+    let mut internal_trochoid_interference = false;
+    if pair.is_internal {
+        let g2 = (g.ra2_m * g.ra2_m - g.rb2_m * g.rb2_m).max(0.0).sqrt();
+        let aw_sin = g.aw_m * g.alpha_wt_rad.sin();
+        if g.ra2_m < g.rb2_m || aw_sin > g2 + 1e-12 {
+            internal_involute_interference = true;
+            errors.push(format!(
+                "internal involute/base-circle interference: ring tip circle enters below pinion base circle (a_w*sin(alpha_wt) = {:.4} m > sqrt(ra2^2 - rb2^2) = {:.4} m)",
+                aw_sin, g2
+            ));
+        }
+
+        // Exact analytical tip-to-tip secondary (trochoidal) interference criterion (DIN 3960 / Colbourne 1987):
+        // At intersection S of tip circles ra1 (centered at O1 = aw) and ra2 (centered at O2 = 0):
+        //   cos(gamma1) = (ra2^2 - ra1^2 - aw^2) / (2 * aw * ra1)
+        //   cos(gamma2) = (ra2^2 + aw^2 - ra1^2) / (2 * aw * ra2)
+        //   delta_theta = (z1/z2)*(gamma1 + inv(alpha_a1) - inv(alpha_wt)) + (inv(alpha_wt) - inv(alpha_a2)) - gamma2
+        // Tip interference occurs when delta_theta < 0 (pinion tip overtakes ring tip before clearing ra2).
+        let aw = g.aw_m;
+        let ra1 = g.ra1_m;
+        let ra2 = g.ra2_m;
+        if aw + ra1 > ra2 + 1e-12 {
+            if (ra1 - aw).abs() >= ra2 - 1e-12 {
+                internal_trochoid_interference = true;
+                errors.push("internal trochoidal interference: pinion tip circle envelops ring tip circle".into());
+            } else {
+                let cg1 = ((ra2 * ra2 - ra1 * ra1 - aw * aw) / (2.0 * aw * ra1)).clamp(-1.0, 1.0);
+                let cg2 = ((ra2 * ra2 + aw * aw - ra1 * ra1) / (2.0 * aw * ra2)).clamp(-1.0, 1.0);
+                let gamma1 = cg1.acos();
+                let gamma2 = cg2.acos();
+                let aa1 = (g.rb1_m / ra1.max(1e-12)).clamp(-1.0, 1.0).acos();
+                let aa2 = if ra2 >= g.rb2_m { (g.rb2_m / ra2).clamp(-1.0, 1.0).acos() } else { 0.0 };
+                let z_ratio = (pair.z1 as f64) / (pair.z2 as f64);
+                let inv_awt = involute_fn(g.alpha_wt_rad);
+                let delta_theta = z_ratio * (gamma1 + involute_fn(aa1) - inv_awt) + (inv_awt - involute_fn(aa2)) - gamma2;
+                if delta_theta < 0.0 {
+                    internal_trochoid_interference = true;
+                    errors.push(format!(
+                        "internal trochoidal tip interference: delta_theta = {:.5} rad < 0 (increase z2 - z1, reduce ha_star_2, or adjust profile shift)",
+                        delta_theta
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(GearMeshDiagnostics {
+        warnings,
+        errors,
+        undercut_1,
+        undercut_2,
+        tip_pointing_1,
+        tip_pointing_2,
+        internal_involute_interference,
+        internal_trochoid_interference,
+        eps_alpha: g.eps_alpha,
+        eps_beta: g.eps_beta,
+        eps_gamma: g.eps_gamma,
+        tip_clearance_1_m: g.tip_clearance_1_m,
+        tip_clearance_2_m: g.tip_clearance_2_m,
+    })
+}
+
+/// Assembly, coaxiality, planet-clearance, and mesh-feasibility diagnostics for a simple epicyclic planetary set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanetaryDiagnostics {
+    pub z_sun: u32,
+    pub z_planet: u32,
+    pub z_ring: u32,
+    pub n_planets: u32,
+    pub coaxial_ok: bool,
+    pub assembly_ok: bool,
+    pub planet_clearance_ok: bool,
+    pub planet_tip_clearance_m: f64,
+    pub sun_planet_aw_m: f64,
+    pub planet_ring_aw_m: f64,
+    pub sun_planet_diag: Option<GearMeshDiagnostics>,
+    pub planet_ring_diag: Option<GearMeshDiagnostics>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Validates coaxiality, equal-spacing assembly condition, adjacent planet tip clearance,
+/// sun–planet external mesh feasibility, and planet–ring internal mesh feasibility.
+#[allow(clippy::too_many_arguments)]
+pub fn check_planetary_set(
+    z_sun: u32,
+    z_ring: u32,
+    n_planets: u32,
+    module_n_m: f64,
+    alpha_n_rad: f64,
+    beta_rad: f64,
+    x_sun: f64,
+    x_planet: f64,
+    x_ring: f64,
+) -> PlanetaryDiagnostics {
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    if z_ring <= z_sun + 6 {
+        errors.push(format!("planetary set requires z_ring > z_sun + 6 (got z_sun={z_sun}, z_ring={z_ring})"));
+    }
+    let coaxial_ok = z_ring > z_sun && (z_ring - z_sun) % 2 == 0;
+    let z_planet = if z_ring > z_sun { (z_ring - z_sun) / 2 } else { 0 };
+    if !coaxial_ok {
+        errors.push(format!("coaxiality violated: (z_ring - z_sun) = {} is not even", z_ring.saturating_sub(z_sun)));
+    }
+    let assembly_ok = n_planets > 0 && (z_sun + z_ring) % n_planets == 0;
+    if !assembly_ok {
+        errors.push(format!(
+            "equal-spacing assembly condition violated: (z_sun + z_ring) = {} is not divisible by n_planets = {n_planets}",
+            z_sun + z_ring
+        ));
+    }
+
+    let make_sp = || {
+        let mut p = if beta_rad.abs() > 1e-9 {
+            InvoluteGearPair::helical(z_sun, z_planet, module_n_m, beta_rad.to_degrees(), 10.0 * module_n_m)
+        } else {
+            InvoluteGearPair::spur(z_sun, z_planet, module_n_m, 10.0 * module_n_m)
+        };
+        p.pressure_angle_n_rad = alpha_n_rad;
+        p.x1 = x_sun;
+        p.x2 = x_planet;
+        p
+    };
+
+    let make_pr = || {
+        let mut p = InvoluteGearPair::internal(z_planet, z_ring, module_n_m, beta_rad.to_degrees(), 10.0 * module_n_m);
+        p.pressure_angle_n_rad = alpha_n_rad;
+        p.x1 = x_planet;
+        p.x2 = x_ring;
+        p
+    };
+
+    let mut sun_planet_aw_m = 0.0;
+    let mut planet_ring_aw_m = 0.0;
+    let mut planet_tip_clearance_m = 0.0;
+    let mut planet_clearance_ok = false;
+
+    let sun_planet_diag = if z_sun >= 6 && z_planet >= 6 {
+        let sp = make_sp();
+        match (sp.geometry(), check_mesh_feasibility(&sp)) {
+            (Ok(g_sp), Ok(diag)) => {
+                sun_planet_aw_m = g_sp.aw_m;
+                for w in &diag.warnings {
+                    warnings.push(format!("sun-planet: {w}"));
+                }
+                for e in &diag.errors {
+                    errors.push(format!("sun-planet: {e}"));
+                }
+                if n_planets >= 2 {
+                    let chord = 2.0 * g_sp.aw_m * (PI / (n_planets as f64)).sin();
+                    planet_tip_clearance_m = chord - 2.0 * g_sp.ra2_m;
+                    planet_clearance_ok = planet_tip_clearance_m > 0.0;
+                    if !planet_clearance_ok {
+                        errors.push(format!(
+                            "adjacent planets interfere: 2*ra_planet = {:.4} m >= center chord {:.4} m",
+                            2.0 * g_sp.ra2_m,
+                            chord
+                        ));
+                    } else if planet_tip_clearance_m < 0.2 * module_n_m {
+                        warnings.push(format!(
+                            "tight adjacent-planet tip clearance: {:.3}*m_n",
+                            planet_tip_clearance_m / module_n_m
+                        ));
+                    }
+                } else {
+                    planet_clearance_ok = n_planets == 1;
+                    planet_tip_clearance_m = f64::INFINITY;
+                }
+                Some(diag)
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                errors.push(format!("sun-planet: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let planet_ring_diag = if z_planet >= 6 && z_ring >= 12 && z_ring > z_planet {
+        let pr = make_pr();
+        match (pr.geometry(), check_mesh_feasibility(&pr)) {
+            (Ok(g_pr), Ok(diag)) => {
+                planet_ring_aw_m = g_pr.aw_m;
+                for w in &diag.warnings {
+                    warnings.push(format!("planet-ring: {w}"));
+                }
+                for e in &diag.errors {
+                    errors.push(format!("planet-ring: {e}"));
+                }
+                if sun_planet_aw_m > 0.0 && (planet_ring_aw_m - sun_planet_aw_m).abs() > 0.05 * module_n_m {
+                    warnings.push(format!(
+                        "center-distance mismatch between sun-planet ({:.4} m) and planet-ring ({:.4} m); adjust profile shifts",
+                        sun_planet_aw_m, planet_ring_aw_m
+                    ));
+                }
+                Some(diag)
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                errors.push(format!("planet-ring: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    PlanetaryDiagnostics {
+        z_sun,
+        z_planet,
+        z_ring,
+        n_planets,
+        coaxial_ok,
+        assembly_ok,
+        planet_clearance_ok,
+        planet_tip_clearance_m,
+        sun_planet_aw_m,
+        planet_ring_aw_m,
+        sun_planet_diag,
+        planet_ring_diag,
+        warnings,
+        errors,
+    }
 }

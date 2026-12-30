@@ -5,8 +5,8 @@ use std::f64::consts::PI;
 
 // Kinematic link lengths [m] of the embedded 3-DOF RRR articulated arm:
 // - Base pedestal + turret brings shoulder pitch joint2 to world z0 = 0.12 + 0.18 = 0.30 m.
-// - Upper arm length L1 = 0.35 m (visual span [0.03, 0.32] m gives 30 mm joint clearance).
-// - Forearm length L2 = 0.30 m (visual span [0.03, 0.27] m, distal TCP at local [0.30, 0, 0]).
+// - Upper arm length L1 = 0.35 m (visual span [0.05, 0.32] m gives 10 mm shoulder and 30 mm elbow clearance).
+// - Forearm length L2 = 0.30 m (visual span [0.00, 0.30] m, distal TCP at local [0.30, 0, 0]).
 // - Joint axes: joint1 = +Z (waist yaw), joint2 = -Y (shoulder pitch up), joint3 = -Y (elbow pitch up).
 const Z_SHOULDER: f64 = 0.30;
 const L1: f64 = 0.35;
@@ -48,8 +48,8 @@ const URDF_3DOF_ARM: &str = r#"<?xml version="1.0"?>
       <inertia ixx="0.002" ixy="0" ixz="0" iyy="0.015" iyz="0" izz="0.015"/>
     </inertial>
     <visual>
-      <origin xyz="0.175 0 0"/>
-      <geometry><box size="0.35 0.05 0.05"/></geometry>
+      <origin xyz="0.185 0 0"/>
+      <geometry><box size="0.27 0.05 0.05"/></geometry>
     </visual>
   </link>
   <link name="forearm">

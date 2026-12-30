@@ -129,7 +129,7 @@ pub fn build() -> Project {
     let r_rotor = 120.0_f64; // 240 m diameter IEA-15MW class rotor
     let v_wind_rated = 10.5_f64; // 10.5 m/s rated hub wind speed
     let pitch_deg = 2.0_f64;
-    let gear_ratio = 200.0_f64; // ~7.6 rpm rotor -> ~1525 rpm 4-pole 50 Hz 15 MW induction generator
+    let gear_ratio = 200.0_f64; // equivalent multi-stage drivetrain ratio (not a single helical stage): ~7.6 rpm rotor -> ~1525 rpm 4-pole 50 Hz 15 MW induction generator
     let omega_rotor0 = 159.44_f64 / gear_ratio; // 0.7972 rad/s (~7.61 rpm rated)
     let aero_nom = eval_wind_rotor(r_rotor, 1.225, v_wind_rated, 0.0, omega_rotor0, pitch_deg, 0.0, 0.1, None, None);
     let f_thrust = aero_nom.thrust; // ~2.36 MN aerodynamic hub thrust at 10.5 m/s
@@ -185,7 +185,8 @@ pub fn build() -> Project {
          added mass, radiation memory, JONSWAP waves Hs = {hs:.1} m, Tp = {tp:.1} s, gamma = {gamma:.1}; BEM tables \
          if TDPF is absent), three ANCF chains with seabed contact (200 m depth, {w:.2} kN/m submerged, EA 3.27 GN, \
          layout of the public VolturnUS-S reference, anchors drawn in at {ranc:.0} m radius), a 140 m Euler-beam \
-         tower, a wind rotor of {rr:.0} m radius at {v:.1} m/s and a geared 6.6 kV / 50 Hz induction generator (a \
+         tower, a wind rotor of {rr:.0} m radius at {v:.1} m/s and a geared 6.6 kV / 50 Hz induction generator (an \
+         equivalent multi-stage ratio of 200:1, not a single helical stage; a \
          simplification: the reference machine is direct-drive with a converter). \
          Hand checks: the rotor gives {paero:.1} MW and {ft:.2} MN of thrust (below rated: 15 MW electrical needs \
          about 15.7 MW); each chain holds {tf:.2} MN at the fairlead at rest with {laid:.0} m of the 850 m on the \
@@ -657,7 +658,27 @@ pub fn build() -> Project {
         b.con(grid[k], "n", gnd_e, "p");
     }
     let hss = b.add("shaft", "GenShaft", 1200.0, 120.0, &[("inertia", n(50.0)), ("speed0", n(omega_rotor0 * gear_ratio))]);
-    let gear = b.add("gear", "DrivetrainGear", 1200.0, 200.0, &[("ratio", n(gear_ratio))]);
+    let gear = b.add(
+        "gear",
+        "DrivetrainGear",
+        1200.0,
+        200.0,
+        &[
+            ("sizing", ch("Ratio")),
+            ("ratio", n(gear_ratio)),
+            ("tooth_form", ch("Helical")),
+            ("module_mm", n(18.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(12.0)),
+            ("face_width_mm", n(280.0)),
+            ("backlash_mm", n(0.35)),
+            ("tip_relief_um", n(45.0)),
+            ("tip_relief_b_um", n(45.0)),
+            ("profile_crowning_um", n(12.0)),
+            ("lead_crowning_um", n(30.0)),
+            ("edge_chamfer_mm", n(1.5)),
+        ],
+    );
     let rotor_s = b.add("shaft", "Rotor15MW", 1200.0, 280.0, &[("inertia", n(120.0)), ("speed0", n(omega_rotor0))]);
     b.add("energy_probe", "SystemEnergy", 1380.0, 120.0, &[]);
 

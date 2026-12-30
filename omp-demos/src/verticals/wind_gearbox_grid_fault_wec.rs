@@ -159,7 +159,27 @@ pub fn build() -> Project {
         "PlanetaryStage",
         780.0,
         120.0,
-        &[("t0", n(-2.5)), ("teeth_sun", i(24)), ("teeth_ring", i(60)), ("eta", n(0.985))],
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("teeth_sun", i(24)),
+            ("teeth_ring", i(60)),
+            ("n_planets", i(3)),
+            ("module_mm", n(5.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(12.0)),
+            ("face_width_mm", n(40.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("profile_shift_ring", n(0.0)),
+            ("backlash_mm", n(0.14)),
+            ("eta", n(0.985)),
+            ("tip_relief_um", n(20.0)),
+            ("tip_relief_b_um", n(20.0)),
+            ("profile_crowning_um", n(5.0)),
+            ("lead_crowning_um", n(12.0)),
+            ("edge_chamfer_mm", n(0.4)),
+        ],
     );
     let inter1 = b.add("shaft", "InterShaft1", 940.0, 120.0, &[("inertia", n(0.40)), ("speed0", n(ws_in * 3.5))]);
     let gear2 = b.add(
@@ -167,7 +187,26 @@ pub fn build() -> Project {
         "InterGearStage",
         1080.0,
         120.0,
-        &[("ratio", n(-2.0)), ("teeth_in", i(60)), ("teeth_out", i(30)), ("eta", n(0.985))],
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", no()),
+            ("teeth_in", i(60)),
+            ("teeth_out", i(30)),
+            ("module_mm", n(3.5)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(14.0)),
+            ("face_width_mm", n(35.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.12)),
+            ("eta", n(0.985)),
+            ("tip_relief_um", n(18.0)),
+            ("tip_relief_b_um", n(18.0)),
+            ("profile_crowning_um", n(5.0)),
+            ("lead_crowning_um", n(10.0)),
+            ("edge_chamfer_mm", n(0.4)),
+        ],
     );
     let inter2 = b.add("shaft", "InterShaft2", 1220.0, 120.0, &[("inertia", n(0.15)), ("speed0", n(-ws_in * 7.0))]);
     let gear3 = b.add(
@@ -175,7 +214,26 @@ pub fn build() -> Project {
         "HighSpeedStage",
         1360.0,
         120.0,
-        &[("ratio", n(-3.0)), ("teeth_in", i(72)), ("teeth_out", i(24)), ("eta", n(0.985))],
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", no()),
+            ("teeth_in", i(72)),
+            ("teeth_out", i(24)),
+            ("module_mm", n(2.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(14.0)),
+            ("face_width_mm", n(20.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.08)),
+            ("eta", n(0.985)),
+            ("tip_relief_um", n(12.0)),
+            ("tip_relief_b_um", n(12.0)),
+            ("profile_crowning_um", n(4.0)),
+            ("lead_crowning_um", n(8.0)),
+            ("edge_chamfer_mm", n(0.3)),
+        ],
     );
     let hss = b.add("shaft", "HSSShaft", 1500.0, 120.0, &[("inertia", n(0.08)), ("speed0", n(157.08))]);
 
@@ -210,30 +268,45 @@ pub fn build() -> Project {
             ("angvel", v3(157.08, 0.0, 0.0)),
         ],
     );
-    let mut hss_feats: Vec<(&str, GeomOp)> = vec![
-        ("HSSMainShaft", GeomOp::Cylinder { a: pv3([-0.32, 0.0, 0.0]), b: pv3([0.32, 0.0, 0.0]), radius: pnum(0.044) }),
-        ("RollerJournalA", GeomOp::Cylinder { a: pv3([-0.21, 0.0, 0.0]), b: pv3([-0.15, 0.0, 0.0]), radius: pnum(0.056) }),
-        ("RollerRaceA", GeomOp::Torus { center: pv3([-0.18, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.060), minor: pnum(0.011) }),
-        ("RollerJournalB", GeomOp::Cylinder { a: pv3([0.15, 0.0, 0.0]), b: pv3([0.21, 0.0, 0.0]), radius: pnum(0.056) }),
-        ("RollerRaceB", GeomOp::Torus { center: pv3([0.18, 0.0, 0.0]), axis: pv3([1.0, 0.0, 0.0]), major: pnum(0.060), minor: pnum(0.011) }),
-        ("Stage3HelicalPinion", GeomOp::Cylinder { a: pv3([-0.062, 0.0, 0.0]), b: pv3([0.062, 0.0, 0.0]), radius: pnum(0.088) }),
-        ("PinionBevelL", GeomOp::Cone { a: pv3([-0.082, 0.0, 0.0]), b: pv3([-0.062, 0.0, 0.0]), ra: pnum(0.056), rb: pnum(0.088) }),
-        ("PinionBevelR", GeomOp::Cone { a: pv3([0.062, 0.0, 0.0]), b: pv3([0.082, 0.0, 0.0]), ra: pnum(0.088), rb: pnum(0.056) }),
-        ("GeneratorFlange", GeomOp::Cylinder { a: pv3([0.28, 0.0, 0.0]), b: pv3([0.315, 0.0, 0.0]), radius: pnum(0.078) }),
-    ];
-    for k in 0..10usize {
-        let ang = 36.0 * k as f64;
-        let rad = ang.to_radians();
-        hss_feats.push((
-            "HelicalToothRib",
-            GeomOp::Box {
-                center: pv3([0.0, 0.092 * rad.cos(), 0.092 * rad.sin()]),
-                size: pv3([0.118, 0.014, 0.016]),
-                rot_deg: pv3([ang, 0.0, 14.0]),
-            },
-        ));
-    }
-    b.set_geom(hss_body, cad_union("HSSRotor3D", hss_feats));
+    // Watertight parametric 24-tooth helical high-speed pinion with integral rotor shaft along +X
+    // (3D visual proportions match the bearing saddles and brake disc; inertia is preserved explicitly above).
+    let hss_pinion = GeomOp::Gear {
+        gear_kind: "External".into(),
+        tooth_form: "Helical".into(),
+        teeth: 24,
+        mate_teeth: 72,
+        module_m: pnum(0.007),
+        pressure_angle_deg: pnum(20.0),
+        helix_angle_deg: pnum(14.0),
+        shaft_angle_deg: pnum(90.0),
+        face_width_m: pnum(0.124),
+        profile_shift: pnum(0.0),
+        ha_star: pnum(1.0),
+        hf_star: pnum(1.25),
+        rho_fp_star: pnum(0.38),
+        backlash_m: pnum(9e-5),
+        tip_relief_m: pnum(25e-6),
+        tip_relief_len_frac: pnum(0.25),
+        tip_relief_exp: pnum(1.5),
+        root_relief_m: pnum(0.0),
+        profile_crowning_m: pnum(6e-6),
+        lead_crowning_m: pnum(15e-6),
+        end_relief_m: pnum(0.0),
+        helix_slope_mod_m: pnum(0.0),
+        tip_chamfer_m: pnum(0.0),
+        edge_chamfer_m: pnum(6e-4),
+        bore_radius_m: pnum(0.015),
+        rim_thickness_m: pnum(0.021),
+        hub_radius_m: pnum(0.048),
+        hub_length_m: pnum(0.640),
+        web_thickness_m: pnum(0.0),
+        lightening_holes: 0,
+        lightening_hole_radius_m: pnum(0.0),
+        center: pv3([0.0; 3]),
+        rot_deg: pv3([0.0, 90.0, 0.0]),
+        phase_deg: pnum(0.0),
+    };
+    b.set_geom(hss_body, cad_union("HSSRotor3D", vec![("Stage3HelicalPinion", hss_pinion)]));
     b.p.comp_mut(hss_body).unwrap().material = Some("wind_chrome_steel".into());
 
     // Casing-like body (mass 20 kg, geometry asset); the caller attaches it to ground or to the casing.

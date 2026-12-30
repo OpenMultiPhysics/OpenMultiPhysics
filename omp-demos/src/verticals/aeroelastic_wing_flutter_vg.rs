@@ -247,7 +247,7 @@ read the trend across airspeeds, not damping ratios or the onset speed.",
     s.kind = StudyKind::Transient;
     s.gravity = [0.0; 3];
     s.t_end = 1.10;
-    s.dt = 1.0e-3;
+    s.dt = 5.0e-4;
     s.out_dt = 0.01;
     s.integrator = Integrator::Hht;
     s.solver_qr = false;

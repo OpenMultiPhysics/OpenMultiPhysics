@@ -247,11 +247,12 @@ pub fn build() -> Project {
     b.set_geom(legs, cad_csg("TankLegs", leg_shapes.iter().map(|(name, op, shape)| (name.as_str(), *op, shape.clone())).collect()));
     b.p.comp_mut(legs).unwrap().material = Some("steel_aisi304".into());
 
-    // The drive shaft stands in the flow: 28 mm diameter = 1.8 lattice cells (dx = 0.50 m / 32 = 15.6 mm), a 2 x 2 voxel column, so it is an
-    // immersed wall that the tank flow goes around (the head plate and drive above z = 0.25 m lie outside the domain).
-    let shaft_flow = b.add("cfd_body", "ShaftFlow", 1180.0, 540.0, &[("source", ch("Wired body")), ("gravity", no())]);
+    // The immersed 28 mm drive shaft stands inside the flow domain (z = -0.10 to +0.25 m, 1.8 lattice cells at
+    // dx = 0.50 m / 32 = 15.6 mm, a 2 x 2 voxel column) as a dedicated geometry asset so the head plate, clamp screws,
+    // and gear motor above z = 0.25 m stay outside the CFD box without triggering out-of-bounds cutoff.
+    let shaft_flow = b.add("cfd_body", "ShaftFlow", 1180.0, 540.0, &[("source", ch("Geometry asset")), ("gravity", no())]);
+    b.set_geom(shaft_flow, cyl_asset("ShaftFlow", [0.0, 0.0, -0.10], [0.0, 0.0, 0.25], 0.014));
     b.p.comp_mut(shaft_flow).unwrap().material = Some("steel_aisi304".into());
-    b.con(shaft_flow, "body", headplate, "frame");
     b.con(shaft_flow, "domain", tank, "objects");
 
     // Four symmetric stainless steel wall baffles inside the 0.50 m vessel to suppress vortexing & promote axial circulation

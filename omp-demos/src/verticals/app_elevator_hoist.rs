@@ -175,7 +175,31 @@ pub fn build() -> Project {
     // shaft row
     let rotor = b.add("shaft", "MotorShaft", 510.0, 60.0, &[("inertia", n(2e-3))]);
     let brake = b.add("brake", "HoldingBrake", 510.0, 180.0, &[("tmax", n(25.0)), ("modulation", f(FnSpec::Step { t0: 5.4, y0: 0.0, t1: 5.5, y1: 1.0 }))]);
-    let gear = b.add("gear", "Gear20", 660.0, 60.0, &[("ratio", n(0.05))]);
+    let gear = b.add(
+        "gear",
+        "Gear20",
+        660.0,
+        60.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Helical")),
+            ("internal", yes()),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(400)),
+            ("module_mm", n(2.0)),
+            ("pressure_angle_deg", n(20.0)),
+            ("helix_angle_deg", n(15.0)),
+            ("face_width_mm", n(30.0)),
+            ("profile_shift_a", n(0.0)),
+            ("profile_shift_b", n(0.0)),
+            ("backlash_mm", n(0.08)),
+            ("tip_relief_um", n(12.0)),
+            ("tip_relief_b_um", n(12.0)),
+            ("profile_crowning_um", n(4.0)),
+            ("lead_crowning_um", n(8.0)),
+            ("edge_chamfer_mm", n(0.3)),
+        ],
+    );
     let out = b.add("shaft", "DrumShaft", 810.0, 60.0, &[("inertia", n(0.01))]);
     let sb = b.add("shaft_body", "ShaftToDrum", 960.0, 60.0, &[("axis", v3(0.0, 1.0, 0.0))]);
     // 3D mechanical row
@@ -279,7 +303,14 @@ pub fn build() -> Project {
     );
     b.p.comp_mut(machine).unwrap().material = Some("elevator_cw_painted".into());
     import_step(&mut b, machine, "hoist_machine");
-    let rope = [("pinion_pos", v3(0.0, 0.0, Z_DRUM)), ("radius", n(0.25)), ("pinion_axis", v3(0.0, 1.0, 0.0)), ("rack_dir", v3(0.0, 0.0, 1.0))];
+    let rope = [
+        ("sizing", ch("Pitch radius")),
+        ("radius", n(0.25)),
+        ("show_3d_gears", Value::Bool(false)),
+        ("pinion_pos", v3(0.0, 0.0, Z_DRUM)),
+        ("pinion_axis", v3(0.0, 1.0, 0.0)),
+        ("rack_dir", v3(0.0, 0.0, 1.0)),
+    ];
     let rope1 = b.add("rack_pinion", "CarRope", 1110.0, 60.0, &rope);
     let rope2 = b.add("rack_pinion", "CounterweightRope", 1260.0, 60.0, &rope);
     let g1 = b.add("prismatic", "CarGuide", 1110.0, 300.0, &[("loc_mode", ch("Relative to A")), ("axis", v3(0.0, 0.0, 1.0))]);

@@ -33,9 +33,9 @@
 //!    [`crate::psychoacoustics::sharpness`], [`crate::psychoacoustics::roughness`], and
 //!    [`crate::psychoacoustics::analyze_tonality`].
 
-use super::involute::{InvoluteGearPair, MeshCycleResult, MicroGeometry, solve_mesh_cycle};
+use super::involute::{InvoluteGearPair, MeshCycleResult, MicroGeometry, ToothForm, solve_mesh_cycle};
 use crate::acoustics1d::special::piston_impedance;
-use crate::model::{Component, Project};
+use crate::model::{Component, Project, Value};
 use crate::params::P;
 use crate::psychoacoustics::{
     FieldType, LoudnessResult, OrderTrackingResult, TonalityResult, Weighting, analyze_tonality, order_tracking,
@@ -522,7 +522,7 @@ pub fn evaluate_gear_nvh_pair(
         z2: pair.z2,
         module_n_m: pair.module_n_m,
         pressure_angle_deg: pair.pressure_angle_n_rad.to_degrees(),
-        helix_angle_deg: pair.helix_angle_rad.to_degrees(),
+        helix_angle_deg: pair.effective_helix_rad().to_degrees(),
         face_width_m: pair.face_width_m,
         pinion_rpm: rpm,
         torque_nm: torque,
@@ -562,7 +562,39 @@ pub fn evaluate_gear_nvh_pair(
 }
 
 fn is_gear_component_kind(kind: &str) -> bool {
-    matches!(kind, "gear" | "gearbox" | "elastic_gear" | "gear_3d" | "planetary")
+    matches!(kind, "gear" | "gearbox" | "elastic_gear" | "gear_3d" | "planetary" | "rack_pinion")
+}
+
+/// Flank microgeometry parameter keys (excluding macro clearance `backlash_mm`).
+const FLANK_MICROGEOMETRY_KEYS: &[&str] = &[
+    "tip_relief_um",
+    "tip_relief_b_um",
+    "root_relief_um",
+    "root_relief_b_um",
+    "profile_crowning_um",
+    "lead_crowning_um",
+    "end_relief_um",
+    "helix_slope_um",
+    "misalignment_mrad",
+    "tip_chamfer_mm",
+    "edge_chamfer_mm",
+];
+
+/// Returns `true` when flank microgeometry inputs are enabled on a gear component.
+///
+/// If `"microgeometry"` is explicitly stored as a boolean, its value is used directly. Otherwise
+/// (legacy models or demos predating the toggle), returns `true` when any flank microgeometry key
+/// is present with a non-zero numeric value or a parameter expression, and `false` otherwise.
+pub fn gear_microgeometry_enabled(comp: &Component) -> bool {
+    if let Some(Value::Bool(b)) = comp.params.get("microgeometry") {
+        return *b;
+    }
+    FLANK_MICROGEOMETRY_KEYS.iter().any(|k| match comp.params.get(*k) {
+        Some(Value::Num(v)) => v.abs() > 0.0,
+        Some(Value::Int(i)) => *i != 0,
+        Some(Value::Param(_)) => true,
+        _ => false,
+    })
 }
 
 fn channel_steady_magnitude(res: &CaseResult, ch_idx: usize) -> Option<f64> {
@@ -590,56 +622,166 @@ fn channel_steady_magnitude(res: &CaseResult, ch_idx: usize) -> Option<f64> {
     Some(if mean > 1e-9 { mean } else { peak })
 }
 
+const MAX_SINGLE_STAGE_RATIO: f64 = 12.0;
+
 fn extract_speed_and_torque(project: &Project, comp: &Component, res: &CaseResult) -> (f64, f64) {
-    // Collect names of the gear component itself and any directly connected components (shafts/motors/loads).
-    let mut neighbor_names: Vec<String> = vec![comp.name.to_ascii_lowercase()];
+    // Partition directly connected neighbor components by gear port side so speed and torque are
+    // strictly paired from the same side of the stage (never mixing e.g. output-shaft speed with
+    // input-side torque).
+    let comp_name = comp.name.to_ascii_lowercase();
+    let mut in_names: Vec<String> = Vec::new();
+    let mut out_names: Vec<String> = Vec::new();
+    let mut other_names: Vec<String> = Vec::new();
     for conn in &project.connections {
-        let other_id = if conn.a.comp == comp.id {
-            Some(conn.b.comp)
+        let (my_iface, other_id) = if conn.a.comp == comp.id {
+            (conn.a.interface.as_str(), conn.b.comp)
         } else if conn.b.comp == comp.id {
-            Some(conn.a.comp)
+            (conn.b.interface.as_str(), conn.a.comp)
         } else {
-            None
+            continue;
         };
-        if let Some(oid) = other_id
-            && let Some(other) = project.components.iter().find(|c| c.id == oid)
-        {
-            neighbor_names.push(other.name.to_ascii_lowercase());
+        if let Some(other) = project.components.iter().find(|c| c.id == other_id) {
+            let oname = other.name.to_ascii_lowercase();
+            match my_iface.to_ascii_lowercase().as_str() {
+                "in" | "a" | "sun" | "pinion" => in_names.push(oname),
+                "out" | "b" | "ring" | "carrier" | "wheel" => out_names.push(oname),
+                _ => other_names.push(oname),
+            }
         }
     }
 
-    let mut speed_rpm: Option<f64> = None;
-    let mut torque_nm: Option<f64> = None;
+    #[derive(Clone, Copy)]
+    enum Side {
+        In,
+        Out,
+        SelfSide,
+    }
 
-    for pass in 0..2 {
-        for (idx, ch) in res.channels.iter().enumerate() {
-            let cl = ch.comp.to_ascii_lowercase();
-            let nl = ch.name.to_ascii_lowercase();
-            let related = pass == 1 || neighbor_names.iter().any(|n| cl == *n || cl.contains(n));
-            if !related {
-                continue;
+    let mut in_rpm: Option<f64> = None;
+    let mut in_tq: Option<f64> = None;
+    let mut out_rpm: Option<f64> = None;
+    let mut out_tq: Option<f64> = None;
+    let mut self_rpm: Option<f64> = None;
+    let mut self_tq: Option<f64> = None;
+
+    for (idx, ch) in res.channels.iter().enumerate() {
+        let cl = ch.comp.to_ascii_lowercase();
+        let nl = ch.name.to_ascii_lowercase();
+        let side = if cl == comp_name {
+            if nl.contains("output") || nl.ends_with(" out") || nl.contains(" out ") {
+                Side::Out
+            } else if nl.contains("input") || nl.ends_with(" in") || nl.contains(" in ") {
+                Side::In
+            } else {
+                Side::SelfSide
             }
-            if speed_rpm.is_none()
-                && (ch.unit == "rad/s" || ch.unit.eq_ignore_ascii_case("rpm") || nl.contains("speed") || nl.contains("omega"))
-                && let Some(val) = channel_steady_magnitude(res, idx)
-                && val > 1e-6
-            {
-                let rpm = if ch.unit.eq_ignore_ascii_case("rpm") { val } else { val * 60.0 / TAU };
-                if rpm.is_finite() && rpm > 1.0 {
-                    speed_rpm = Some(rpm);
+        } else if in_names.iter().any(|n| cl == *n) {
+            Side::In
+        } else if out_names.iter().any(|n| cl == *n) {
+            Side::Out
+        } else if other_names.iter().any(|n| cl == *n) {
+            Side::SelfSide
+        } else {
+            continue;
+        };
+
+        let is_speed =
+            ch.unit == "rad/s" || ch.unit.eq_ignore_ascii_case("rpm") || nl.contains("speed") || nl.contains("omega");
+        let is_torque = ch.unit.contains("N·m") || ch.unit.eq_ignore_ascii_case("nm") || nl.contains("torque");
+
+        if is_speed
+            && let Some(val) = channel_steady_magnitude(res, idx)
+            && val > 1e-6
+        {
+            let rpm = if ch.unit.eq_ignore_ascii_case("rpm") { val } else { val * 60.0 / TAU };
+            if rpm.is_finite() && rpm > 1.0 {
+                let slot = match side {
+                    Side::In => &mut in_rpm,
+                    Side::Out => &mut out_rpm,
+                    Side::SelfSide => &mut self_rpm,
+                };
+                if slot.is_none() {
+                    *slot = Some(rpm);
                 }
             }
-            if torque_nm.is_none()
-                && (ch.unit.contains("N·m") || ch.unit.eq_ignore_ascii_case("nm") || nl.contains("torque"))
-                && let Some(val) = channel_steady_magnitude(res, idx)
-                && val > 1e-6
-            {
-                torque_nm = Some(val);
+        }
+        if is_torque
+            && let Some(val) = channel_steady_magnitude(res, idx)
+            && val > 1e-6
+        {
+            let slot = match side {
+                Side::In => &mut in_tq,
+                Side::Out => &mut out_tq,
+                Side::SelfSide => &mut self_tq,
+            };
+            if slot.is_none() {
+                *slot = Some(val);
             }
         }
     }
 
-    (speed_rpm.unwrap_or(1500.0), torque_nm.unwrap_or(100.0))
+    // Prefer the higher-speed (pinion) side when both sides are completely instrumented.
+    match (in_rpm.zip(in_tq), out_rpm.zip(out_tq)) {
+        (Some((r_in, t_in)), Some((r_out, t_out))) => {
+            if r_out > r_in {
+                (r_out, t_out)
+            } else {
+                (r_in, t_in)
+            }
+        }
+        (Some(p), None) | (None, Some(p)) => p,
+        (None, None) => {
+            if let Some(p) = self_rpm.zip(self_tq) {
+                p
+            } else if let Some(r) = out_rpm {
+                (r, self_tq.unwrap_or(100.0))
+            } else if let Some(r) = in_rpm {
+                (r, self_tq.unwrap_or(100.0))
+            } else {
+                (self_rpm.unwrap_or(1500.0), self_tq.or(out_tq).or(in_tq).unwrap_or(100.0))
+            }
+        }
+    }
+}
+
+fn single_stage_skip_reason(
+    project: &Project,
+    comp: &Component,
+    case: usize,
+    overrides: &GearNvhOverrides,
+) -> Option<String> {
+    if !matches!(comp.kind.as_str(), "gear" | "gearbox") || (overrides.z1.is_some() && overrides.z2.is_some()) {
+        return None;
+    }
+    let p = P { comp, project, case };
+    let legacy =
+        crate::mechviz::teeth::gear_uses_legacy_sizing(comp, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]);
+    let zi = if !legacy {
+        p.int("teeth_in").unwrap_or(0) as i64
+    } else {
+        crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", p.int("teeth_in").unwrap_or(0) as i64)
+    };
+    let zo = if !legacy {
+        p.int("teeth_out").unwrap_or(0) as i64
+    } else {
+        crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", p.int("teeth_out").unwrap_or(0) as i64)
+    };
+    if zi >= 6 && zo >= 6 {
+        return None;
+    }
+    let raw_ratio = p.num("ratio").unwrap_or(-0.5).abs();
+    if !raw_ratio.is_finite() || raw_ratio <= 0.0 {
+        return None;
+    }
+    let u = if raw_ratio >= 1.0 { raw_ratio } else { 1.0 / raw_ratio };
+    if u > MAX_SINGLE_STAGE_RATIO {
+        Some(format!(
+            "gear NVH skipped for '{}': ratio magnitude {u:.2} exceeds the single-stage helical limit ({MAX_SINGLE_STAGE_RATIO:.0}); model individual stages or specify per-stage teeth to evaluate involute mesh NVH",
+            comp.name
+        ))
+    } else {
+        None
+    }
 }
 
 fn infer_gear_pair_for_component(
@@ -649,26 +791,72 @@ fn infer_gear_pair_for_component(
     overrides: &GearNvhOverrides,
 ) -> (InvoluteGearPair, f64, f64) {
     let p = P { comp, project, case: res.case };
+    let opt_num = |key: &str| -> Option<f64> {
+        match p.get_opt(key)? {
+            Value::Num(v) if v.is_finite() => Some(v),
+            Value::Int(i) => Some(i as f64),
+            Value::Param(name) => project
+                .cases
+                .eval_attr(&name, res.case, &crate::model::attr_unit(&comp.kind, key))
+                .ok()
+                .filter(|v| v.is_finite()),
+            _ => None,
+        }
+    };
+    let opt_bool = |key: &str| -> Option<bool> {
+        match p.get_opt(key)? {
+            Value::Bool(b) => Some(b),
+            _ => None,
+        }
+    };
+    let opt_str = |key: &str| -> Option<String> {
+        match p.get_opt(key)? {
+            Value::Choice(s) | Value::Text(s) => Some(s),
+            _ => None,
+        }
+    };
 
     let (z1_def, z2_def, mod_def, alpha_def, beta_def, width_def) = match comp.kind.as_str() {
         "gear" | "gearbox" => {
-            let zi = p.int("teeth_in").unwrap_or(0);
-            let zo = p.int("teeth_out").unwrap_or(0);
-            let ratio = p.num("ratio").unwrap_or(-0.5).abs().clamp(0.08, 12.0);
+            let legacy = crate::mechviz::teeth::gear_uses_legacy_sizing(comp, "Ratio", &["ratio"], &["teeth_in", "teeth_out"]);
+            let zi = if !legacy {
+                p.int("teeth_in").unwrap_or(0) as i64
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_in", p.int("teeth_in").unwrap_or(0) as i64)
+            };
+            let zo = if !legacy {
+                p.int("teeth_out").unwrap_or(0) as i64
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_out", p.int("teeth_out").unwrap_or(0) as i64)
+            };
+            let raw_ratio = p.num("ratio").unwrap_or(-0.5).abs().max(1e-6);
+            // Map both speed-down (|ratio| < 1) and speed-up (|ratio| > 1) stages so z1 is always
+            // the pinion (faster shaft) and z2 >= z1 without inverting z1/z2.
+            let u = if raw_ratio >= 1.0 { raw_ratio } else { 1.0 / raw_ratio };
+            let u_clamped = u.clamp(1.0, MAX_SINGLE_STAGE_RATIO);
             let (z1, z2) = if zi >= 6 && zo >= 6 {
                 (zi as u32, zo as u32)
             } else {
                 let z1 = 20u32;
-                let z2 = ((z1 as f64) / ratio).round().clamp(12.0, 200.0) as u32;
+                let z2 = ((z1 as f64) * u_clamped).round().clamp(12.0, 240.0) as u32;
                 (z1, z2)
             };
             (z1, z2, 0.003, 20.0, 0.0, 0.025)
         }
         "elastic_gear" | "gear_3d" => {
+            let legacy = crate::mechviz::teeth::gear_uses_legacy_sizing(comp, "Pitch radii", &["ra", "rb"], &["teeth_a", "teeth_b"]);
             let ra = p.num("ra").unwrap_or(0.05).abs().max(0.005);
             let rb = p.num("rb").unwrap_or(0.10).abs().max(0.005);
-            let ta = p.int("teeth_a").unwrap_or(0);
-            let tb = p.int("teeth_b").unwrap_or(0);
+            let ta = if !legacy {
+                p.int("teeth_a").unwrap_or(0) as i64
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_a", p.int("teeth_a").unwrap_or(0) as i64)
+            };
+            let tb = if !legacy {
+                p.int("teeth_b").unwrap_or(0) as i64
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_b", p.int("teeth_b").unwrap_or(0) as i64)
+            };
             let alpha = if comp.kind == "gear_3d" { p.num("alpha").unwrap_or(20.0) } else { 20.0 };
             let beta = if comp.kind == "gear_3d" { p.num("beta").unwrap_or(0.0) } else { 0.0 };
             let (z1, z2) = if ta >= 6 && tb >= 6 {
@@ -683,8 +871,17 @@ fn infer_gear_pair_for_component(
             (z1, z2, mn, alpha, beta, width)
         }
         "planetary" => {
-            let zs_in = p.int("teeth_sun").unwrap_or(0);
-            let zr_in = p.int("teeth_ring").unwrap_or(0);
+            let legacy = crate::mechviz::teeth::gear_uses_legacy_sizing(comp, "Ordinary ratio t0", &["t0"], &["teeth_sun", "teeth_ring"]);
+            let zs_in = if !legacy {
+                p.int("teeth_sun").unwrap_or(0) as i64
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_sun", p.int("teeth_sun").unwrap_or(0) as i64)
+            };
+            let zr_in = if !legacy {
+                p.int("teeth_ring").unwrap_or(0) as i64
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(comp, "teeth_ring", p.int("teeth_ring").unwrap_or(0) as i64)
+            };
             let t0 = p.num("t0").unwrap_or(-2.5).abs().clamp(1.5, 8.0);
             let (z_sun, z_ring) = if zs_in >= 6 && zr_in >= 18 && zr_in > zs_in + 6 {
                 (zs_in as u32, zr_in as u32)
@@ -696,30 +893,166 @@ fn infer_gear_pair_for_component(
             let z_planet = ((z_ring.saturating_sub(z_sun)) / 2).max(12);
             (z_sun, z_planet, 0.0025, 20.0, 0.0, 0.022)
         }
+        "rack_pinion" => {
+            let legacy = crate::mechviz::teeth::gear_uses_legacy_sizing(comp, "Pitch radius", &["radius"], &["teeth_a"]);
+            let rad = opt_num("radius").unwrap_or(0.05).abs().max(0.005);
+            let alpha = opt_num("alpha").or_else(|| opt_num("pressure_angle_deg")).unwrap_or(20.0);
+            let beta = opt_num("helix_angle_deg").unwrap_or(0.0);
+            let mn_opt = if !legacy || (!comp.params.contains_key("sizing") && comp.params.contains_key("module_mm")) {
+                opt_num("module_mm").filter(|&v| v > 0.0).map(|v| v * 1e-3)
+            } else {
+                None
+            };
+            let ta = if !legacy {
+                opt_num("teeth_a").unwrap_or(0.0).round() as i32
+            } else {
+                crate::mechviz::teeth::legacy_explicit_teeth(
+                    comp,
+                    "teeth_a",
+                    opt_num("teeth_a").unwrap_or(0.0).round() as i64,
+                ) as i32
+            };
+            let (z1, mn) = if ta >= 6 {
+                let z = ta as u32;
+                let m = mn_opt.unwrap_or((2.0 * rad * beta.to_radians().cos() / (z as f64)).clamp(0.0005, 0.05));
+                (z, m)
+            } else {
+                let m = mn_opt.unwrap_or(0.003);
+                let z = ((2.0 * rad * beta.to_radians().cos() / m).round() as u32).clamp(6, 200);
+                (z, m)
+            };
+            let width = (10.0 * mn).clamp(0.010, 0.12);
+            // Large virtual wheel z2 = 200 approximates the flat rack pitch line
+            (z1, 200, mn, alpha, beta, width)
+        }
         _ => (20, 40, 0.003, 20.0, 0.0, 0.025),
     };
 
     // Prefer explicit component geometry parameters (never guess helix angle from component names).
-    let mod_param = p.num("module_mm").ok().filter(|&v| v > 0.0).map(|v| v * 1e-3);
-    let alpha_param = p.num("pressure_angle_deg").ok().filter(|&v| v > 0.0);
-    let helix_param = p.num("helix_angle_deg").ok();
-    let width_param = p.num("face_width_mm").ok().filter(|&v| v > 0.0).map(|v| v * 1e-3);
-    let tip_relief_param = p.num("tip_relief_um").ok().filter(|&v| v > 0.0).map(|v| v * 1e-6);
+    let mod_param = comp.params.contains_key("module_mm").then(|| opt_num("module_mm")).flatten().filter(|&v| v > 0.0).map(|v| v * 1e-3);
+    let alpha_param = opt_num("pressure_angle_deg").filter(|&v| v > 0.0);
+    let helix_param = opt_num("helix_angle_deg");
+    let width_param = comp.params.contains_key("face_width_mm").then(|| opt_num("face_width_mm")).flatten().filter(|&v| v > 0.0).map(|v| v * 1e-3);
 
-    let z1 = overrides.z1.unwrap_or(z1_def).max(6);
-    let z2 = overrides.z2.unwrap_or(z2_def).max(6);
+    let mut z1 = overrides.z1.unwrap_or(z1_def).max(6);
+    let mut z2 = overrides.z2.unwrap_or(z2_def).max(6);
     let module_n_m = overrides.module_n_m.or(mod_param).unwrap_or(mod_def).clamp(0.0003, 0.1);
     let alpha_deg = overrides.pressure_angle_deg.or(alpha_param).unwrap_or(alpha_def).clamp(10.0, 35.0);
     let helix_deg = overrides.helix_angle_deg.or(helix_param).unwrap_or(beta_def).clamp(-45.0, 45.0);
     let face_width_m = overrides.face_width_m.or(width_param).unwrap_or(width_def).max(0.002);
 
-    let mut pair = InvoluteGearPair::helical(z1, z2, module_n_m, helix_deg, face_width_m);
+    let is_internal_param = opt_bool("epicyclic").unwrap_or(false) || opt_bool("internal").unwrap_or(false);
+    let mut swapped_internal = false;
+    if is_internal_param && comp.kind != "rack_pinion" && z1 > z2 && z1 >= 12 {
+        std::mem::swap(&mut z1, &mut z2);
+        swapped_internal = true;
+    }
+    let is_internal = is_internal_param && z2 > z1 && z2 >= 12 && comp.kind != "rack_pinion";
+
+    let tooth_form = match opt_str("tooth_form").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("herringbone") | Some("double_helical") | Some("double-helical") => ToothForm::Herringbone,
+        Some("helical") => ToothForm::Helical,
+        Some("spur") if overrides.helix_angle_deg.is_none() => ToothForm::Spur,
+        _ => {
+            if helix_deg.abs() > 1e-9 {
+                ToothForm::Helical
+            } else {
+                ToothForm::Spur
+            }
+        }
+    };
+
+    let mut pair = if is_internal {
+        let mut g = InvoluteGearPair::internal(z1, z2, module_n_m, helix_deg, face_width_m);
+        g.tooth_form = tooth_form;
+        if tooth_form != ToothForm::Spur {
+            g.helix_angle_rad = helix_deg.to_radians();
+        }
+        g
+    } else if tooth_form == ToothForm::Herringbone {
+        InvoluteGearPair::herringbone(z1, z2, module_n_m, helix_deg, face_width_m)
+    } else if tooth_form == ToothForm::Helical || overrides.helix_angle_deg.is_some() {
+        InvoluteGearPair::helical(z1, z2, module_n_m, helix_deg, face_width_m)
+    } else {
+        InvoluteGearPair::spur(z1, z2, module_n_m, face_width_m)
+    };
     pair.pressure_angle_n_rad = alpha_deg.to_radians();
+
+    if let Some(x1) = opt_num("profile_shift_a") {
+        if swapped_internal {
+            pair.x2 = x1;
+        } else {
+            pair.x1 = x1;
+        }
+    }
+    if let Some(x2) = opt_num("profile_shift_b") {
+        if swapped_internal {
+            pair.x1 = x2;
+        } else {
+            pair.x2 = x2;
+        }
+    }
+    if let Some(ha) = opt_num("ha_star").filter(|&v| v > 0.2) {
+        pair.ha_star = ha;
+    }
+    if let Some(hf) = opt_num("hf_star").filter(|&v| v > 0.2) {
+        pair.hf_star = hf;
+    }
+    if let Some(rho_fp) = opt_num("rho_fp_star").filter(|&v| v > 0.0) {
+        pair.rho_fp_star = rho_fp;
+    }
+
     if let Some(micro) = overrides.micro {
         pair.micro = micro;
-    } else if let Some(c_a) = tip_relief_param {
-        pair.micro.tip_relief_pinion_m = c_a;
-        pair.micro.tip_relief_wheel_m = c_a;
+    } else {
+        if let Some(jt) = opt_num("backlash_mm").filter(|&v| v >= 0.0) {
+            pair.micro.backlash_m = jt * 1e-3;
+        }
+        if gear_microgeometry_enabled(comp) {
+            if let Some(c_a1) = opt_num("tip_relief_um").filter(|&v| v > 0.0) {
+                pair.micro.tip_relief_pinion_m = c_a1 * 1e-6;
+                // Preserve legacy behavior when separate wheel relief is not specified
+                if opt_num("tip_relief_b_um").is_none() {
+                    pair.micro.tip_relief_wheel_m = c_a1 * 1e-6;
+                }
+            }
+            if let Some(c_a2) = opt_num("tip_relief_b_um").filter(|&v| v >= 0.0) {
+                pair.micro.tip_relief_wheel_m = c_a2 * 1e-6;
+            }
+            if let Some(len_frac) = opt_num("tip_relief_len_frac").filter(|&v| v > 0.0) {
+                pair.micro.tip_relief_length_frac = len_frac;
+            }
+            if let Some(exp) = opt_num("tip_relief_exp").filter(|&v| v > 0.0) {
+                pair.micro.tip_relief_exponent = exp;
+            }
+            if let Some(c_f1) = opt_num("root_relief_um").filter(|&v| v >= 0.0) {
+                pair.micro.root_relief_pinion_m = c_f1 * 1e-6;
+            }
+            if let Some(c_f2) = opt_num("root_relief_b_um").filter(|&v| v >= 0.0) {
+                pair.micro.root_relief_wheel_m = c_f2 * 1e-6;
+            }
+            if let Some(c_alpha) = opt_num("profile_crowning_um").filter(|&v| v >= 0.0) {
+                pair.micro.profile_crowning_m = c_alpha * 1e-6;
+            }
+            if let Some(c_beta) = opt_num("lead_crowning_um").filter(|&v| v >= 0.0) {
+                pair.micro.lead_crowning_m = c_beta * 1e-6;
+            }
+            if let Some(c_end) = opt_num("end_relief_um").filter(|&v| v >= 0.0) {
+                pair.micro.end_relief_m = c_end * 1e-6;
+            }
+            if let Some(c_hb) = opt_num("helix_slope_um") {
+                pair.micro.helix_slope_mod_m = c_hb * 1e-6;
+            }
+            if let Some(mis) = opt_num("misalignment_mrad") {
+                pair.micro.misalignment_rad = mis * 1e-3;
+            }
+            if let Some(tc) = opt_num("tip_chamfer_mm").filter(|&v| v >= 0.0) {
+                pair.micro.tip_chamfer_m = tc * 1e-3;
+            }
+            if let Some(ec) = opt_num("edge_chamfer_mm").filter(|&v| v >= 0.0) {
+                pair.micro.edge_chamfer_m = ec * 1e-3;
+            }
+        }
     }
 
     let (rpm_case, torque_case) = extract_speed_and_torque(project, comp, res);
@@ -761,6 +1094,34 @@ fn housing_model_from_case_modes(res: &CaseResult) -> Option<(EdriveHousingAcous
     Some((model, format!("FE modal ({count} modes)")))
 }
 
+/// Scales the default 3-in-1 EV housing modal-acoustic fallback to match the rated torque/power
+/// class using geometric similarity `λ = (T / T_ref)^(1/3)` (`T_ref = 250 N·m`, clamped to `[1, 10]`):
+/// - modal mass `m_r ∝ λ³`
+/// - radiating area `S_rad ∝ λ²`
+/// - natural frequencies `f_r ∝ λ⁻¹`
+/// - microphone distance `r_mic = 1.0 + 0.5 · (λ − 1.0)` [m]
+fn scaled_housing_fallback(torque_nm: f64, rpm: f64) -> (EdriveHousingAcousticModel, String) {
+    const T_REF_NM: f64 = 250.0;
+    let torque_abs = torque_nm.abs().max(1e-3);
+    let power_kw = torque_abs * rpm.abs() * TAU / 60.0 * 1e-3;
+    let lambda = (torque_abs / T_REF_NM).cbrt().clamp(1.0, 10.0);
+    let mut model = EdriveHousingAcousticModel::default();
+    if lambda > 1.01 {
+        for m in &mut model.modes {
+            m.freq_hz /= lambda;
+            m.modal_mass_kg *= lambda.powi(3);
+        }
+        model.radiating_area_m2 *= lambda.powi(2);
+        model.mic_distance_m = (model.mic_distance_m + 0.5 * (lambda - 1.0)).max(1.0);
+        let label = format!(
+            "estimated scaled housing fallback (lambda = {lambda:.2}x from {torque_abs:.0} N·m, ~{power_kw:.1} kW; no FE modes)"
+        );
+        (model, label)
+    } else {
+        (model, "estimated analytic 4-mode fallback (EV reference class, T >= 250 N·m scaling; no FE modes)".to_string())
+    }
+}
+
 /// Extracts gear pair parameters, operating speed, and transmitted torque from `gear` / `gearbox` /
 /// `elastic_gear` / `gear_3d` / `planetary` components in `project` + `res` and evaluates STE,
 /// mesh stiffness ripple, GMF 1x/2x/3x harmonics, and housing-radiated whine order metrics.
@@ -771,19 +1132,20 @@ pub fn evaluate_gear_nvh_from_case(
     overrides: &GearNvhOverrides,
 ) -> Result<GearNvhCaseReport, String> {
     let q = comp_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let (housing, housing_source) = if let Some(ref h) = overrides.housing {
-        (h.clone(), format!("override ({} modes)", h.modes.len()))
-    } else if let Some((h, src)) = housing_model_from_case_modes(res) {
-        (h, src)
+    let fixed_housing = if let Some(ref h) = overrides.housing {
+        Some((h.clone(), format!("override ({} modes)", h.modes.len())))
     } else {
-        (EdriveHousingAcousticModel::default(), "analytic 4-mode fallback".to_string())
+        housing_model_from_case_modes(res)
     };
+    let mut housing_source = fixed_housing.as_ref().map(|(_, s)| s.clone()).unwrap_or_default();
+    let mut max_fallback_torque = -1.0_f64;
     let rpm_range = match (overrides.rpm_start, overrides.rpm_end) {
         (Some(a), Some(b)) if a >= 0.0 && b > a => Some((a, b)),
         _ => None,
     };
 
     let mut pairs = Vec::new();
+    let mut skipped = Vec::new();
     for comp in &project.components {
         if !is_gear_component_kind(&comp.kind) {
             continue;
@@ -793,15 +1155,31 @@ pub fn evaluate_gear_nvh_from_case(
         {
             continue;
         }
+        if let Some(reason) = single_stage_skip_reason(project, comp, res.case, overrides) {
+            skipped.push(reason);
+            continue;
+        }
         let (pair, rpm, torque) = infer_gear_pair_for_component(project, comp, res, overrides);
-        let summary = evaluate_gear_nvh_pair(&pair, &comp.name, &comp.kind, rpm, torque, &housing, rpm_range)?;
+        let summary = if let Some((ref h, _)) = fixed_housing {
+            evaluate_gear_nvh_pair(&pair, &comp.name, &comp.kind, rpm, torque, h, rpm_range)?
+        } else {
+            let (h, label) = scaled_housing_fallback(torque, rpm);
+            if torque.abs() > max_fallback_torque {
+                max_fallback_torque = torque.abs();
+                housing_source = label;
+            }
+            evaluate_gear_nvh_pair(&pair, &comp.name, &comp.kind, rpm, torque, &h, rpm_range)?
+        };
         pairs.push(summary);
     }
 
     if pairs.is_empty() {
+        if !skipped.is_empty() {
+            return Err(skipped.join("; "));
+        }
         return Err(match comp_filter {
             Some(name) => format!("no gear component matching '{name}' found in project"),
-            None => "no gear, gearbox, elastic_gear, gear_3d, or planetary components found in project".into(),
+            None => "no gear, gearbox, elastic_gear, gear_3d, planetary, or rack_pinion components found in project".into(),
         });
     }
     Ok(GearNvhCaseReport { pairs, housing_source })
@@ -944,7 +1322,15 @@ pub fn run_gear_nvh_post_analysis(project: &Project, res: &mut CaseResult) -> Op
     if res.error.is_some() || !project.components.iter().any(|c| is_gear_component_kind(&c.kind)) {
         return None;
     }
-    let report = evaluate_gear_nvh_from_case(project, res, None, &GearNvhOverrides::default()).ok()?;
+    let overrides = GearNvhOverrides::default();
+    for comp in &project.components {
+        if is_gear_component_kind(&comp.kind)
+            && let Some(reason) = single_stage_skip_reason(project, comp, res.case, &overrides)
+        {
+            res.log.push(reason);
+        }
+    }
+    let report = evaluate_gear_nvh_from_case(project, res, None, &overrides).ok()?;
     res.log.push(format!("gear NVH housing model: {}", report.housing_source));
     append_gear_nvh_to_case(res, &report);
     Some(report)

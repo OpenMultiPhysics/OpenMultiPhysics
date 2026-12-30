@@ -190,7 +190,8 @@ fn root_geometry_factors(
     let p_bn = PI * mn * alpha_n.cos();
     let s_tip = (ra_n * ra_n - rb_n * rb_n).max(0.0).sqrt();
     let s_hpstc = (s_tip - (eps_alpha - 1.0).max(0.0) * p_bn).max(0.5 * s_tip);
-    let r_load = (rb_n * rb_n + s_hpstc * s_hpstc).sqrt().clamp(rb_n * 1.001, ra_n);
+    let r_load_lo = rb_n * 1.001;
+    let r_load = (rb_n * rb_n + s_hpstc * s_hpstc).sqrt().clamp(r_load_lo, ra_n.max(r_load_lo));
 
     let alpha_en = (rb_n / r_load).clamp(-1.0, 1.0).acos();
     let half_s_ref = (0.5 * PI + 2.0 * x * alpha_n.tan()) / zn;
@@ -241,6 +242,58 @@ fn root_geometry_factors(
     let rho_f = rho_f_star * mn;
 
     let y_f = 6.0 * (h_fe / mn) * alpha_fen.cos() / (s_fn_star * s_fn_star * cos_a);
+    let l_a = (s_fn / h_fe).max(0.2);
+    let q_s = (s_fn / (2.0 * rho_f)).clamp(0.5, 10.0);
+    let y_s = (1.2 + 0.13 * l_a) * q_s.powf(1.0 / (1.21 + 2.3 / l_a));
+
+    let beta_deg = beta.abs().to_degrees();
+    let y_beta = (1.0 - eps_beta.min(1.0) * (beta_deg / 120.0)).clamp(0.75, 1.0);
+
+    (y_f, y_s, y_beta, s_fn, h_fe, rho_f)
+}
+
+/// Open analytical root geometry factors $(Y_F, Y_S, Y_\beta, s_{Fn}, h_{Fe}, \rho_F)$ for an
+/// internal ring gear tooth (wider concave root chord, shaped by pinion cutter).
+#[allow(clippy::too_many_arguments)]
+fn internal_root_geometry_factors(
+    z: u32,
+    mn: f64,
+    alpha_n: f64,
+    beta: f64,
+    x: f64,
+    ha_star: f64,
+    hf_star: f64,
+    rho_fp_star: f64,
+    eps_alpha: f64,
+    eps_beta: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let zn = (z as f64) / beta.cos().powi(3);
+    let r_n = 0.5 * zn * mn;
+    let rb_n = r_n * alpha_n.cos();
+    let ra_n = r_n - (ha_star - x) * mn;
+    let rf_n = r_n + (hf_star + x) * mn;
+
+    let p_bn = PI * mn * alpha_n.cos();
+    let s_tip = (ra_n * ra_n - rb_n * rb_n).max(0.0).sqrt();
+    let s_hpstc = s_tip + (eps_alpha - 1.0).max(0.0) * p_bn;
+    let r_load = (rb_n * rb_n + s_hpstc * s_hpstc)
+        .sqrt()
+        .clamp(rb_n.max(ra_n), (rf_n - 0.1 * mn).max(rb_n.max(ra_n) + 1e-6));
+
+    let rho_f = (rho_fp_star * mn).max(0.15 * mn);
+    let r_root_eff = (rf_n - rho_f).max(r_load + 0.1 * mn);
+    let alpha_rf = (rb_n / r_root_eff).clamp(-1.0, 1.0).acos();
+    let psi_ref = (0.5 * PI - 2.0 * x * alpha_n.tan()) / zn;
+    let psi_root = (psi_ref - involute_fn(alpha_n) + involute_fn(alpha_rf)).clamp(0.05 / zn, PI / zn);
+    let s_fn = (2.0 * r_root_eff * psi_root.sin()).clamp(1.2 * mn, 3.8 * mn);
+    let s_fn_star = s_fn / mn;
+
+    let alpha_en = (rb_n / r_load).clamp(-1.0, 1.0).acos();
+    let psi_en = (psi_ref - involute_fn(alpha_n) + involute_fn(alpha_en)).max(0.0);
+    let alpha_fen = (alpha_en + psi_en).min(1.2);
+    let h_fe = (rf_n - r_load).max(0.35 * mn);
+
+    let y_f = 6.0 * (h_fe / mn) * alpha_fen.cos() / (s_fn_star * s_fn_star * alpha_n.cos());
     let l_a = (s_fn / h_fe).max(0.2);
     let q_s = (s_fn / (2.0 * rho_f)).clamp(0.5, 10.0);
     let y_s = (1.2 + 0.13 * l_a) * q_s.powf(1.0 / (1.21 + 2.3 / l_a));
@@ -319,12 +372,14 @@ pub fn rate_gear_pair(
     let k_f_alpha = opts.k_f_alpha.max(1.0);
 
     // Bending face-load exponent N_F = (b/h)^2 / (1 + b/h + (b/h)^2)
-    let h_tooth = (pair.ha_star + pair.hf_star) * pair.module_n_m;
+    let beta = pair.effective_helix_rad();
+    let ha_max = pair.ha_star.max(pair.effective_ha_star_2());
+    let h_tooth = (ha_max + pair.hf_star) * pair.module_n_m;
     let bh = (pair.face_width_m / h_tooth).clamp(1.0, 12.0);
     let n_f = (bh * bh) / (1.0 + bh + bh * bh);
     let k_f_beta = k_h_beta.powf(n_f);
 
-    // --- Flank contact stress (Hertz 1882) ---
+    // --- Flank contact stress (Hertz 1882; concave-convex factor (u - 1)/u for internal pairs) ---
     let z_h = (2.0 * geom.beta_b_rad.cos() * geom.alpha_wt_rad.cos()
         / (geom.alpha_t_rad.cos().powi(2) * geom.alpha_wt_rad.sin()))
     .sqrt();
@@ -336,37 +391,52 @@ pub fn rate_gear_pair(
     } else {
         (1.0 / geom.eps_alpha).sqrt()
     };
-    let z_beta = (1.0 / pair.helix_angle_rad.cos()).sqrt();
+    let z_beta = (1.0 / beta.cos()).sqrt();
+    let u_factor = if pair.is_internal { (geom.u - 1.0) / geom.u } else { (geom.u + 1.0) / geom.u };
 
-    let sigma_h0_pa =
-        z_h * z_e_sqrt_pa * z_eps * z_beta * ((ft_n / (d1 * pair.face_width_m)) * (geom.u + 1.0) / geom.u).sqrt();
+    let sigma_h0_pa = z_h * z_e_sqrt_pa * z_eps * z_beta * ((ft_n / (d1 * pair.face_width_m)) * u_factor).sqrt();
     let sigma_h_pa = sigma_h0_pa * (k_a * k_v * k_h_beta * k_h_alpha).sqrt();
 
     let safety_factor_sh1 = pair.mat1.sigma_hp_pa / sigma_h_pa.max(1.0);
     let safety_factor_sh2 = pair.mat2.sigma_hp_pa / sigma_h_pa.max(1.0);
 
-    // --- Tooth-root bending stress (Lewis / Dolan-Broghamer) ---
-    let eval_bending = |z: u32, x: f64, mat: GearMaterial| -> BendingRating {
-        let (y_f, y_s, y_beta, s_fn_m, h_fe_m, rho_f_m) = root_geometry_factors(
-            z,
-            pair.module_n_m,
-            pair.pressure_angle_n_rad,
-            pair.helix_angle_rad,
-            x,
-            pair.ha_star,
-            pair.hf_star,
-            pair.rho_fp_star,
-            geom.eps_alpha,
-            geom.eps_beta,
-        );
+    // --- Tooth-root bending stress (Lewis / Dolan-Broghamer; adapted concave root for internal ring) ---
+    let eval_bending = |z: u32, x: f64, ha_star: f64, mat: GearMaterial, is_int_wheel: bool| -> BendingRating {
+        let (y_f, y_s, y_beta, s_fn_m, h_fe_m, rho_f_m) = if is_int_wheel {
+            internal_root_geometry_factors(
+                z,
+                pair.module_n_m,
+                pair.pressure_angle_n_rad,
+                beta,
+                x,
+                ha_star,
+                pair.hf_star,
+                pair.rho_fp_star,
+                geom.eps_alpha,
+                geom.eps_beta,
+            )
+        } else {
+            root_geometry_factors(
+                z,
+                pair.module_n_m,
+                pair.pressure_angle_n_rad,
+                beta,
+                x,
+                ha_star,
+                pair.hf_star,
+                pair.rho_fp_star,
+                geom.eps_alpha,
+                geom.eps_beta,
+            )
+        };
         let sigma_f0_pa = (ft_n / (pair.face_width_m * pair.module_n_m)) * y_f * y_s * y_beta;
         let sigma_f_pa = sigma_f0_pa * k_a * k_v * k_f_beta * k_f_alpha;
         let safety_factor_sf = mat.sigma_fp_pa / sigma_f_pa.max(1.0);
         BendingRating { y_f, y_s, y_beta, s_fn_m, h_fe_m, rho_f_m, sigma_f0_pa, sigma_f_pa, safety_factor_sf }
     };
 
-    let bending_pinion = eval_bending(pair.z1, pair.x1, pair.mat1);
-    let bending_wheel = eval_bending(pair.z2, pair.x2, pair.mat2);
+    let bending_pinion = eval_bending(pair.z1, pair.x1, pair.ha_star, pair.mat1, false);
+    let bending_wheel = eval_bending(pair.z2, pair.x2, pair.effective_ha_star_2(), pair.mat2, pair.is_internal);
 
     Ok(GearRatingResult {
         geom,
@@ -425,6 +495,7 @@ pub fn ev_helical_input_stage_preset() -> InvoluteGearPair {
         lead_crowning_m: 8.0e-6,
         helix_slope_mod_m: 0.0,
         misalignment_rad: 0.0,
+        ..MicroGeometry::ideal()
     };
     g
 }

@@ -642,7 +642,26 @@ exhaust fundamental is 4 RPM / 60 (160 Hz at idle, 610 Hz at 9150 rpm) with stro
     // Shafts, quadratic hydraulic water-brake dyno & 1:3 planetary orbital gear
     let dyno_brake = b.add("applied_torque", "WaterBrakeDyno", 220.0, 1080.0, &[("torque", fc(0.0))]);
     let fw = b.add("shaft", "Flywheel", 460.0, 1080.0, &[("inertia", n(0.135)), ("angle0", n(-2.0 * PI)), ("speed0", n(w0))]);
-    let gear = b.add("gear", "PlanetaryGear", 640.0, 1080.0, &[("ratio", n(1.0 / 3.0)), ("teeth_in", i(0)), ("teeth_out", i(0))]);
+    let gear = b.add(
+        "gear",
+        "PlanetaryGear",
+        640.0,
+        1080.0,
+        &[
+            ("sizing", ch("Module & teeth")),
+            ("tooth_form", ch("Spur")),
+            ("internal", yes()),
+            ("teeth_in", i(20)),
+            ("teeth_out", i(60)),
+            ("module_mm", n(2.5)),
+            ("pressure_angle_deg", n(20.0)),
+            ("face_width_mm", n(20.0)),
+            ("backlash_mm", n(0.08)),
+            ("tip_relief_um", n(10.0)),
+            ("tip_relief_b_um", n(10.0)),
+            ("lead_crowning_um", n(6.0)),
+        ],
+    );
     let spin_shaft = b.add("shaft", "RotorSpinShaft", 820.0, 1080.0, &[("inertia", n(1e-4)), ("angle0", n(-2.0 * PI / 3.0)), ("speed0", n(w0 / 3.0))]);
     b.con(dyno_brake, "shaft", fw, "shaft");
     b.con(gear, "in", fw, "shaft");

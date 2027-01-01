@@ -11,7 +11,7 @@ It is intentionally kept free of `omp-demos`, `omp-render` (`wgpu`), and desktop
 | Model graph, schema & validation | `src/model.rs`, `src/library.rs`, `src/validate.rs`, `src/migrate.rs`, `src/subassembly.rs`, `src/docs.rs` |
 | Assembly, co-simulation & studies | `src/assemble.rs`, `src/cosim.rs`, `src/run.rs`, `src/studies/`, `src/audit.rs`, `src/realtime.rs` |
 | Multibody, FEA, mechanics & robotics | `src/chrono.rs` (links `../omp/bridge/`), `src/fe/`, `src/pde/`, `src/robotics/`, `src/control.rs`, `src/control_blocks.rs`, `src/plc/`, `src/sensors/`, `src/bearing/`, `src/gears/`, `src/drivetrain/`, `src/hydroelastic/`, `src/tendon/`, `src/impact/`, `src/life/`, `src/valvetrain/`, `src/vehicle.rs` |
-| Electrical, magnetics, optics & echem | `src/circuit/`, `src/pcb/`, `src/electrochem/`, `src/mag/`, `src/mhd/`, `src/optics/` |
+| Electrical, magnetics, optics, RF & echem | `src/circuit/`, `src/pcb/`, `src/electrochem/`, `src/mag/`, `src/mhd/`, `src/optics/`, `src/rf/` |
 | Thermal, fluids, CFD, gas & acoustics | `src/thermal_net.rs`, `src/radiation.rs`, `src/pcm.rs`, `src/psychro.rs`, `src/delphi_dc.rs`, `src/am/`, `src/biomed/`, `src/gas/`, `src/chem/`, `src/turbo/`, `src/refrig/`, `src/fluids/`, `src/hyd/`, `src/hydro/`, `src/sph/`, `src/cfd/`, `src/mpm/`, `src/vbd/`, `src/wbm/`, `src/acoustics1d/`, `src/psychoacoustics.rs`, `src/audio.rs` |
 | Optimization, UQ, ROM & assimilation | `src/opt/`, `src/topopt/`, `src/rom/`, `src/assimilate/` |
 | Geometry, CAD & post-processing | `src/geom/`, `src/geom2d.rs`, `src/post.rs`, `src/post3d/`, `src/usd_crate.rs`, `src/usd_import.rs`, `src/gltf_export.rs`, `src/html3d/`, `src/hdf5.rs`, `src/export.rs` |

@@ -1,6 +1,6 @@
 # `omp-demos`: OpenMultiPhysics Example Library
 
-`omp-demos` contains the built-in multiphysics example library for OpenMultiPhysics: **693 registered models** spanning mechanics, FEA, contact, vehicles, robotics, circuits, power electronics, PCB, magnetics, optics, thermal networks, additive manufacturing, CFD (LBM, SPH, FVM), MPM, VBD, gas dynamics, chemistry, refrigeration, hydraulics, acoustics, optimization, topology optimization, and co-simulation.
+`omp-demos` contains the built-in multiphysics example library for OpenMultiPhysics: **773 registered models** spanning mechanics, 3D involute gears, FEA, contact, vehicles, robotics, PLC virtual commissioning, circuits, power electronics, PCB, magnetics, optics, full-wave RF electromagnetics, thermal networks, additive manufacturing, CFD (LBM, SPH, FVM), MPM, VBD, gas dynamics, chemistry, electric propulsion, refrigeration, hydraulics, acoustics, optimization, topology optimization, PINO neural operators, inverse problems, and co-simulation.
 
 Splitting the example builders into `omp-demos` keeps `omp-core` and `omp-fmu` fast to compile when working on solver internals.
 

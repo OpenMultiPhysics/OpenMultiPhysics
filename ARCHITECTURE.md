@@ -107,7 +107,7 @@ Model JSON / Demo Builder (omp-core/src/model.rs, omp-demos/src/)
 
 ## 4. Physics Domain & Test Module Map
 
-Integration tests live under `omp/tests/<module>/` (36 domain binaries) so you never need to compile the whole test suite to verify a focused change. Always run only the affected module(s):
+Integration tests live under `omp/tests/<module>/` (38 domain binaries) so you never need to compile the whole test suite to verify a focused change. Always run only the affected module(s):
 
 ```bash
 cargo test --release -p omp --test <module>
